@@ -1154,7 +1154,7 @@ function isContinueMessage(msg) {
 function detectContinueRequest(messages, prevRawMessages, chatMessageIds) {
   const list = Array.isArray(messages) ? messages : [];
   if (list.length === 0) return false;
-  // Explicit TokenSaver/RisuAI continue sentinel
+  // Explicit RisuAI continue sentinel
   for (let i = list.length - 1; i >= Math.max(0, list.length - 3); i--) {
     if (isContinueMessage(list[i])) return true;
   }
@@ -2071,7 +2071,6 @@ function createEmptyLedger(firstChatId, staticHash, epochId = createEpochId()) {
 
 /**
  * Verify that all turns referenced via `ref` or `replaces` still exist in the active context.
- * Mirrors TokenSaver v1.3.0 ledger integrity verification.
  */
 function validateLedgerIntegrity(ledger, activeChatIds) {
   if (!ledger || ledger.version !== LEDGER_VERSION || !Array.isArray(ledger.turns)) {
@@ -2128,7 +2127,7 @@ function validateLedgerIntegrity(ledger, activeChatIds) {
 }
 
 /**
- * Escape any built-in Jevcache wrapper tags inside relocated block content (TokenSaver Yh pattern).
+ * Escape any built-in Jevcache wrapper tags inside relocated block content.
  */
 function escapeDeltaTagContent(text) {
   const tags = [DELTA_TAGS.envelope, DELTA_TAGS.entry, DELTA_TAGS.retained].join('|');

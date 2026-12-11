@@ -41,7 +41,6 @@ export function createEmptyLedger(firstChatId, staticHash, epochId = createEpoch
 
 /**
  * Verify that all turns referenced via `ref` or `replaces` still exist in the active context.
- * Mirrors TokenSaver v1.3.0 ledger integrity verification.
  */
 export function validateLedgerIntegrity(ledger, activeChatIds) {
   if (!ledger || ledger.version !== LEDGER_VERSION || !Array.isArray(ledger.turns)) {
@@ -98,7 +97,7 @@ export function validateLedgerIntegrity(ledger, activeChatIds) {
 }
 
 /**
- * Escape any built-in Jevcache wrapper tags inside relocated block content (TokenSaver Yh pattern).
+ * Escape any built-in Jevcache wrapper tags inside relocated block content.
  */
 export function escapeDeltaTagContent(text) {
   const tags = [DELTA_TAGS.envelope, DELTA_TAGS.entry, DELTA_TAGS.retained].join('|');

@@ -2,23 +2,22 @@
 
 > 대상 저장소: `magarindev-ctrl/Jevcache`  
 > 기반 플랫폼: RisuAI Plugin API v3.0 (`addRisuReplacer('beforeRequest', ...)`)  
-> 핵심 판정 엔진: OpenRouter · TypeSafe Jev (`~typesafe/jev-latest`, 현재 `typesafe/jev-1.14`)  
-> 참조 캐싱 프레임워크: `TokenSaver v1.3.0` (`tokensaver_최신.js`)
+> 핵심 판정 엔진: OpenRouter · TypeSafe Jev (`~typesafe/jev-latest`, 현재 `typesafe/jev-1.14`)
 
 ---
 
 ## 1. 한 줄 정의
 
-**RisuAI 메인 모델로 나가는 송신 전문을 직전 턴과 계층적으로 비교하고, OpenRouter의 초고속·초저비용 결정 모델 Jev(`~typesafe/jev-latest`)로 "뒤로 보낼지 여부·블럭 경계·출처·우선순위"만 판정해 앞쪽 프리픽스를 바이트 단위로 동결(Freeze)하고 변경 블럭만 말미 마크다운 섹션으로 재배치함으로써 LLM 프롬프트 캐시 적중률을 극대화하는 플러그인.**
+**RisuAI 메인 모델로 나가는 송신 전문을 직전 턴과 계층적으로 비교하고, OpenRouter의 초고속·초저비용 결정 모델 Jev(`~typesafe/jev-latest`)로 "뒤로 보낼지 여부·블럭 경계·출처·우선순위"만 판정해 앞쪽 프리픽스를 바이트 단위로 동결(Freeze)하고 변경 블럭만 말미 구조화 섹션으로 재배치함으로써 LLM 프롬프트 캐시 적중률을 극대화하는 플러그인.**
 
-### 기존 캐시키퍼(`TokenSaver`) 대비 방향
+### 핵심 설계 축
 
-| 항목 | 기존 `TokenSaver v1.3.0` (이어붙이기 모드) | `Jevcache` 목표 구조 |
-|---|---|---|
-| **동적 블럭 탐지 방식** | 로어북 CBS 템플릿 매칭, 특정 모듈 정규식, 사용자 수동 `추가 키워드` 등록에 의존 | **이전 턴 vs 현재 턴 송신 전문 Diff**로 변경 지점을 범용 탐지하고, **Jev가 의미적으로 판정** |
-| **예상 밖 변경 대응** | 봇·모듈·상태창·정규식이 메시지 내부를 일부만 바꿔도 `unmatched` → 프리픽스 붕괴 | 메시지 내부의 부분 변경(Hunk)까지 후보 경계 단위로 추출해 **앞쪽 동결 + 변경분만 말미 재배치** |
-| **적용 방식** | 전용 Provider 플러그인(`addProvider`) | **RisuAI API v3 `beforeRequest` replacer**로 메인 모델 송신 전문에 범용 적용 |
-| **계승하는 캐싱 기본 틀** | 이어붙이기 Ledger, 엣지케이스 방어, 손익분기 리베이스, 비용·로그·키 분리 | **핵심 캐싱 틀 4가지만 선별해 경량·견고하게 이식 (5절)** |
+| 축 | 구현 방식 |
+|---|---|
+| **범용 변경 탐지** | 특정 봇·모듈 정규식이나 수동 키워드에 의존하지 않고, **이전 턴 vs 현재 턴 송신 전문 Diff**로 변경 지점을 자동 탐지 |
+| **Jev 의미 판정** | 메시지 내부 부분 변경(Hunk)과 `L0~L4` 후보 경계를 **Jev 1-Pass Decisions API**로 판정해 앞쪽 동결 + 변경분만 말미 재배치 |
+| **범용 진입점** | **RisuAI API v3 `beforeRequest` replacer**로 메인 모델 송신 전문에 프로바이더와 무관하게 적용 |
+| **캐싱 안정성 틀** | Append Ledger(`full`/`update`/`ref`), 엣지케이스 방어, 손익분기·TTL 자동 리베이스, `usage.cost` 통계·마스킹 로그·로컬 키 분리 (5절) |
 
 ---
 
@@ -173,21 +172,21 @@ Still active from earlier updates without change (do not discard): `T3-1` (로�
 </turn_context_updates>
 ```
 
-- **태그 충돌 방어**: 원문 블럭 안에 `<turn_context_updates>`, `<update_entry>`, `<retained_references>` 여닫는 태그가 포함되어 있으면 `TokenSaver`의 `Yh()` 방식처럼 자동 이스케이프합니다.
+- **태그 충돌 방어**: 원문 블럭 안에 `<turn_context_updates>`, `<update_entry>`, `<retained_references>` 여닫는 태그가 포함되어 있으면 안전하게 이스케이프합니다.
 
 ---
 
-## 5. 캐시키퍼(`TokenSaver v1.3.0`)에서 선별·반영하는 LLM 캐싱 기본 틀 (요구사항 6)
+## 5. LLM 프롬프트 캐싱 안정성 기본 틀
 
-`아르곤캐시플러그인.zip`의 `tokensaver_최신.js` (v1.3.0)에서 검증된 핵심 캐싱 기반 틀 중 **필수 4개 축**만 엄선해 반영합니다.
+실전 LLM 프롬프트 캐싱 운영에 필요한 4가지 기반 구조를 설계에 반영합니다.
 
 ### 5.1 이어붙이기(Append Layout) & Ledger 구조
-- `TokenSaver`의 `ledger` 스키마(`version`, `firstChatId`, `staticHash`, `turns[]`, `items[]`)를 Jevcache에 맞게 일반화해 채택합니다.
+- 채팅별 Append Ledger(`version`, `firstChatId`, `staticHash`, `turns[]`, `items[]`)로 턴별 재배치 이력을 추적합니다.
 - 각 동적 블럭에 안정적 키(`source + 위치/제목/구조 지문`)와 내용 해시(`hash`)를 부여하고 3상태로 관리합니다.
   - **`full` (최초 등장)**: 원문 블럭 전체를 삽입하고 `T{turn}-{seq}` 라벨 부여.
-  - **`update` (내용 변경)**: 같은 키의 해시가 바뀌면 `replaces: T{prev}` 교체 체인을 명시해 최신 원문 삽입.
-  - **`ref` (동일 재등장)**: 이전 턴 말미에 이미 보냈고 해시가 같으면 원문을 반복하지 않고 하단 "유지 중인 자료" 목록에만 `ref` 표기 → 중복 토큰 폭발 방지.
-- **참조 무결성 검증**: 이전 `ref`나 `replaces`가 가리키는 턴이 컨텍스트 창 밖으로 밀려나 사라진 경우, 깨진 참조가 남지 않도록 즉시 **자동 Epoch Reset**을 수행합니다.
+  - **`update` (내용 변경)**: 같은 키의 해시가 바뀌면 `supersedes: T{prev}` 교체 체인을 명시해 최신 원문 삽입.
+  - **`ref` (동일 재등장)**: 이전 턴 말미에 이미 보냈고 해시가 같으면 원문을 반복하지 않고 하단 `<retained_references>` 목록에만 `ref` 표기 → 중복 토큰 폭발 방지.
+- **참조 무결성 검증**: 이전 `ref`나 `supersedes`가 가리키는 턴이 컨텍스트 창 밖으로 밀려나 사라진 경우, 깨진 참조가 남지 않도록 즉시 **자동 Epoch Reset**을 수행합니다.
 
 ### 5.2 실전 엣지케이스 방어
 1. **첫 요청 보호 (`first_request_blank`)**: 채팅 첫 전송/오프닝은 비교 기준이 없으므로 재구성 없이 원본 그대로 전송하고 초기 Baseline 스냅샷만 기록.
@@ -202,12 +201,12 @@ Still active from earlier updates without change (do not discard): `T3-1` (로�
   1. **변경 비율 상한 초과**: 앞쪽 동결 영역 대비 변경량 비율이 설정 상한(기본 `30%`)을 초과하거나 Jev가 `rebase_reset` 판정.
   2. **누적 델타 토큰 / 턴 상한 초과**: 말미에 누적된 변경 블럭의 총 추정 토큰(기본 예: `8,000 tokens`) 또는 연속 동결 턴 수(기본 예: `12턴`)가 임계치를 초과.
   3. **비활성 시간(암시적 캐시 TTL 만료 추정) 초과**: 직전 요청 이후 설정 시간(기본 `5~10분`)이 지났고 누적 델타가 존재하면 어차피 서버 암시적 캐시가 만료되었으므로 깨끗하게 리베이스.
-  4. **참조 무결성 붕괴**: `firstChatId` 이동 등으로 기존 `ref` / `replaces` 대상 턴이 컨텍스트에서 사라진 경우.
+  4. **참조 무결성 붕괴**: `firstChatId` 이동 등으로 기존 `ref` / `supersedes` 대상 턴이 컨텍스트에서 사라진 경우.
 - **수동 초기화 버튼**: 채팅 메뉴 또는 플러그인 설정에 **"캐시 기준점 초기화"** 버튼을 두어 언제든 즉시 수동 리베이스 가능.
 
 ### 5.4 비용 통계 · 마스킹 로그 · API 키 로컬 분리
 - **`usage.cost` 비용 통계**: OpenRouter Jev 응답의 `usage.input_tokens`와 `usage.cost`(USD)를 집계해 총 호출 횟수, Fast Path 스킵 횟수, 평균 지연(ms), 누적 Jev 비용을 설정 화면에 표시.
-- **민감정보 마스킹 진단 로그**: 최근 80건 순환 저장, API 키(`sk-or-...`)·`Authorization` 헤더·민감 URL을 자동 마스킹(`TokenSaver` `Gf`/`Hf` 패턴 참조), 복사·비우기 버튼 제공.
+- **민감정보 마스킹 진단 로그**: 최근 80건 순환 저장, API 키(`sk-or-...`)·`Authorization` 헤더·민감 URL 쿼리를 자동 마스킹, 복사·비우기 버튼 제공.
 - **OpenRouter API 키 기기 로컬 저장소 분리**: API 키는 `Risuai.getLocalPluginStorage()`(기기 로컬 전용)에만 보관하고 세이브 파일과 동기화되는 `pluginStorage`에는 절대 저장하지 않음.
 
 ---

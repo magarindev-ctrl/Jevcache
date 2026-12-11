@@ -176,7 +176,7 @@ export function isContinueMessage(msg) {
 export function detectContinueRequest(messages, prevRawMessages, chatMessageIds) {
   const list = Array.isArray(messages) ? messages : [];
   if (list.length === 0) return false;
-  // Explicit TokenSaver/RisuAI continue sentinel
+  // Explicit RisuAI continue sentinel
   for (let i = list.length - 1; i >= Math.max(0, list.length - 3); i--) {
     if (isContinueMessage(list[i])) return true;
   }
