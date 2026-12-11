@@ -35,18 +35,29 @@ export function extractPrefixZone(rawMessages, chatMessageIds) {
   const list = Array.isArray(rawMessages) ? rawMessages : [];
   const part = partitionMessages(list, chatMessageIds);
   const end = part.chatEnd >= 0 ? part.chatEnd + 1 : list.length;
+  const preChatEnd = Math.min(part.chatStart, end);
   return {
+    preChatMessages: list.slice(0, preChatEnd),
+    chatMessages: list.slice(preChatEnd, end),
     prefixMessages: list.slice(0, end),
     postMessages: list.slice(end),
     part,
   };
 }
 
+function messagesEqualRange(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (messageFingerprint(a[i]) !== messageFingerprint(b[i])) return false;
+  }
+  return true;
+}
+
 /**
  * Detect whether current raw messages are a clean append-only extension of previous raw messages
- * (ignoring newly appended chat turn messages and identical trailing post-chat messages).
+ * (or a clean maxContext sliding-window step where the entire preChat prefix stayed identical).
  */
-export function checkFastPath(prevRawMessages, currRawMessages, chatMessageIds) {
+export function checkFastPath(prevRawMessages, currRawMessages, chatMessageIds, historyInfo = null) {
   const prevZone = extractPrefixZone(prevRawMessages, chatMessageIds);
   const currZone = extractPrefixZone(currRawMessages, chatMessageIds);
 
@@ -54,37 +65,64 @@ export function checkFastPath(prevRawMessages, currRawMessages, chatMessageIds) 
     return { isFastPath: false, reason: 'no_previous_prefix' };
   }
 
-  // Every message in prevZone.prefixMessages must match currRawMessages[0..N-1] byte-for-byte.
-  if (currZone.prefixMessages.length < prevZone.prefixMessages.length) {
-    return { isFastPath: false, reason: 'prefix_shorter' };
-  }
+  const postMatches = messagesEqualRange(prevZone.postMessages, currZone.postMessages);
 
-  for (let i = 0; i < prevZone.prefixMessages.length; i++) {
-    if (messageFingerprint(prevZone.prefixMessages[i]) !== messageFingerprint(currZone.prefixMessages[i])) {
+  // 1. Full append-only Fast Path (no sliding window): every previous prefix message matches byte-for-byte.
+  if (currZone.prefixMessages.length >= prevZone.prefixMessages.length) {
+    let allPrefixMatch = true;
+    let firstMismatchIndex = null;
+    for (let i = 0; i < prevZone.prefixMessages.length; i++) {
+      if (messageFingerprint(prevZone.prefixMessages[i]) !== messageFingerprint(currZone.prefixMessages[i])) {
+        allPrefixMatch = false;
+        firstMismatchIndex = i;
+        break;
+      }
+    }
+    if (allPrefixMatch && postMatches) {
+      return {
+        isFastPath: true,
+        slidingWindow: false,
+        reason: 'exact_prefix_match',
+        prefixLength: prevZone.prefixMessages.length,
+        newTailMessages: currZone.prefixMessages.slice(prevZone.prefixMessages.length),
+        chatMessages: currZone.chatMessages,
+        postMessages: currZone.postMessages,
+      };
+    }
+    if (!allPrefixMatch && (!historyInfo || historyInfo.frontTrimmedCount === 0)) {
       return {
         isFastPath: false,
         reason: 'prefix_modified',
-        firstMismatchIndex: i,
+        firstMismatchIndex,
       };
     }
   }
 
-  // Also ensure trailing post-chat instructions (if any) didn't mutate.
-  if (prevZone.postMessages.length !== currZone.postMessages.length) {
-    return { isFastPath: false, reason: 'post_chat_count_changed' };
-  }
-  for (let i = 0; i < prevZone.postMessages.length; i++) {
-    if (messageFingerprint(prevZone.postMessages[i]) !== messageFingerprint(currZone.postMessages[i])) {
-      return { isFastPath: false, reason: 'post_chat_modified' };
-    }
+  // 2. Sliding-window Fast Path: oldest chat turns slid off the front due to maxContext,
+  //    but preChat (system/preset/lorebook/memory before chat) and surviving chat turns are 100% identical!
+  if (
+    historyInfo &&
+    historyInfo.frontTrimmedCount > 0 &&
+    historyInfo.midDeletedCount === 0 &&
+    historyInfo.rewrittenCount === 0 &&
+    prevZone.preChatMessages.length > 0 &&
+    messagesEqualRange(prevZone.preChatMessages, currZone.preChatMessages) &&
+    postMatches
+  ) {
+    return {
+      isFastPath: true,
+      slidingWindow: true,
+      reason: 'sliding_window_prechat_match',
+      prefixLength: prevZone.preChatMessages.length,
+      newTailMessages: currZone.chatMessages,
+      chatMessages: currZone.chatMessages,
+      postMessages: currZone.postMessages,
+    };
   }
 
   return {
-    isFastPath: true,
-    reason: 'exact_prefix_match',
-    prefixLength: prevZone.prefixMessages.length,
-    newTailMessages: currZone.prefixMessages.slice(prevZone.prefixMessages.length),
-    postMessages: currZone.postMessages,
+    isFastPath: false,
+    reason: postMatches ? 'prefix_modified' : 'post_chat_modified',
   };
 }
 
@@ -540,6 +578,8 @@ function alignPrefixMessages(prevPrefix, currPrefix) {
 export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   const chatMessageIds = options.chatMessageIds || new Set();
   const lorebookHints = options.lorebookHints || [];
+  const frontTrimmedIds = options.frontTrimmedIds || new Set();
+  const isSlidingWindow = frontTrimmedIds.size > 0;
 
   const prevZone = extractPrefixZone(prevRawMessages, chatMessageIds);
   const currZone = extractPrefixZone(currRawMessages, chatMessageIds);
@@ -559,18 +599,38 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     );
     if (foundIdx >= 0) {
       currOverlapEnd = foundIdx + 1;
+    } else if (isSlidingWindow) {
+      // Every previous chat turn slid out — compare preChat only!
+      currOverlapEnd = currZone.preChatMessages.length;
     }
   }
 
   const currOverlapPrefix = currZone.prefixMessages.slice(0, currOverlapEnd);
   const newTailMessages = currZone.prefixMessages.slice(currOverlapEnd);
 
+  // When maxContext sliding-window trimmed oldest chat turns off the front, exclude those
+  // front-trimmed chat turns from the prev comparison list so they never produce false
+  // 'removed' hunks or inflate changeRatio!
+  const prevCompareEntries = [];
+  for (let idx = 0; idx < prevZone.prefixMessages.length; idx++) {
+    const m = prevZone.prefixMessages[idx];
+    if (isSlidingWindow && idx >= prevZone.preChatMessages.length) {
+      const id = getTurnMessageId(m, idx);
+      if (frontTrimmedIds.has(id)) continue;
+    }
+    prevCompareEntries.push({ origIdx: idx, msg: m });
+  }
+  const currCompareEntries = currOverlapPrefix.map((m, idx) => ({ origIdx: idx, msg: m }));
+
+  const prevCompareMsgs = prevCompareEntries.map((e) => e.msg);
+  const currCompareMsgs = currCompareEntries.map((e) => e.msg);
+
   const totalPrevChars = Math.max(
     1,
-    prevZone.prefixMessages.reduce((sum, m) => sum + String(m?.content || '').length, 0)
+    prevCompareMsgs.reduce((sum, m) => sum + String(m?.content || '').length, 0)
   );
 
-  const alignments = alignPrefixMessages(prevZone.prefixMessages, currOverlapPrefix);
+  const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs);
   const hunks = [];
   let changedChars = 0;
 
@@ -578,7 +638,9 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     if (pair.kind === 'same') continue;
 
     if (pair.kind === 'added') {
-      const msg = currOverlapPrefix[pair.currIdx];
+      const entry = currCompareEntries[pair.currIdx];
+      const msg = entry.msg;
+      const origCurrIdx = entry.origIdx;
       const text = String(msg?.content || '');
       if (!text.trim()) continue;
       changedChars += text.length;
@@ -587,12 +649,13 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       const enclosingTag = xmls[0]?.tag || null;
       const enclosingHeading = mds[0]?.heading || null;
       const matchedLorebook = matchLorebookHint(text, lorebookHints);
-      const hunkId = `msg_${pair.currIdx}_added_${hunks.length}`;
+      const hunkId = `msg_${origCurrIdx}_added_${hunks.length}`;
 
       hunks.push({
         id: hunkId,
         changeKind: 'added',
-        messageIndex: pair.currIdx,
+        messageIndex: origCurrIdx,
+        inPreChat: origCurrIdx < currZone.preChatMessages.length,
         role: msg.role || 'system',
         memo: msg.memo || null,
         beforeText: '',
@@ -615,23 +678,26 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
           enclosingTag,
           enclosingHeading,
           matchedLorebook,
-          positionLabel: `${capitalizeRole(msg.role)} #${pair.currIdx + 1}`,
-          stableKeySeed: `${msg.role || 'system'}:${pair.currIdx}:${enclosingTag || enclosingHeading || matchedLorebook || hashText(text.slice(0, 64))}`,
+          positionLabel: `${capitalizeRole(msg.role)} #${origCurrIdx + 1}`,
+          stableKeySeed: `${msg.role || 'system'}:${origCurrIdx}:${enclosingTag || enclosingHeading || matchedLorebook || hashText(text.slice(0, 64))}`,
         },
       });
       continue;
     }
 
     if (pair.kind === 'removed') {
-      const msg = prevZone.prefixMessages[pair.prevIdx];
+      const entry = prevCompareEntries[pair.prevIdx];
+      const msg = entry.msg;
+      const origPrevIdx = entry.origIdx;
       const text = String(msg?.content || '');
       if (!text.trim()) continue;
       changedChars += text.length;
       const matchedLorebook = matchLorebookHint(text, lorebookHints);
       hunks.push({
-        id: `msg_${pair.prevIdx}_removed_${hunks.length}`,
+        id: `msg_${origPrevIdx}_removed_${hunks.length}`,
         changeKind: 'removed',
-        messageIndex: pair.prevIdx,
+        messageIndex: origPrevIdx,
+        inPreChat: origPrevIdx < prevZone.preChatMessages.length,
         role: msg.role || 'system',
         memo: msg.memo || null,
         beforeText: text,
@@ -644,16 +710,20 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
           enclosingTag: null,
           enclosingHeading: null,
           matchedLorebook,
-          positionLabel: `${capitalizeRole(msg.role)} #${pair.prevIdx + 1}`,
-          stableKeySeed: `${msg.role || 'system'}:${pair.prevIdx}:${matchedLorebook || hashText(text.slice(0, 64))}`,
+          positionLabel: `${capitalizeRole(msg.role)} #${origPrevIdx + 1}`,
+          stableKeySeed: `${msg.role || 'system'}:${origPrevIdx}:${matchedLorebook || hashText(text.slice(0, 64))}`,
         },
       });
       continue;
     }
 
     // pair.kind === 'modified'
-    const prevMsg = prevZone.prefixMessages[pair.prevIdx];
-    const currMsg = currOverlapPrefix[pair.currIdx];
+    const prevEntry = prevCompareEntries[pair.prevIdx];
+    const currEntry = currCompareEntries[pair.currIdx];
+    const prevMsg = prevEntry.msg;
+    const currMsg = currEntry.msg;
+    const origPrevIdx = prevEntry.origIdx;
+    const origCurrIdx = currEntry.origIdx;
 
     // If only multimodal attachment changed while text is identical, skip text slicing
     // and let prefix change ratio account for it safely.
@@ -685,10 +755,11 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       const ctxAfter = currText.slice(th.afterEnd, Math.min(currText.length, th.afterEnd + 220));
 
       hunks.push({
-        id: `msg_${pair.currIdx}_hunk_${hunks.length}`,
+        id: `msg_${origCurrIdx}_hunk_${hunks.length}`,
         changeKind: th.changeKind,
-        messageIndex: pair.currIdx,
-        prevMessageIndex: pair.prevIdx,
+        messageIndex: origCurrIdx,
+        prevMessageIndex: origPrevIdx,
+        inPreChat: origCurrIdx < currZone.preChatMessages.length,
         role: currMsg.role || 'system',
         memo: currMsg.memo || null,
         beforeText: th.beforeText,
@@ -703,22 +774,22 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
           enclosingTag,
           enclosingHeading,
           matchedLorebook,
-          positionLabel: `${capitalizeRole(currMsg.role)} #${pair.currIdx + 1}`,
-          stableKeySeed: `${currMsg.role || 'system'}:${pair.currIdx}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
+          positionLabel: `${capitalizeRole(currMsg.role)} #${origCurrIdx + 1}`,
+          stableKeySeed: `${currMsg.role || 'system'}:${origCurrIdx}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
         },
       });
     }
   }
 
-  // Also check if trailing post-chat instructions changed (not a prefix breaker, kept in postMessages naturally,
-  // but noted for completeness).
   return {
     hunks,
     changedChars,
     totalPrevChars,
     changeRatio: changedChars / totalPrevChars,
+    slidingWindow: isSlidingWindow,
     prevPrefixLength: prevZone.prefixMessages.length,
     currOverlapPrefix,
+    currChatMessages: currZone.chatMessages,
     newTailMessages,
     postMessages: currZone.postMessages,
   };

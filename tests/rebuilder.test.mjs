@@ -467,3 +467,113 @@ test('escapeDeltaTagContent prevents tag injection and validateLedgerIntegrity c
   assert.equal(broken.valid, false);
   assert.equal(broken.reason, 'ledger_ref_evicted');
 });
+
+test('Sliding-window maxContext chat freezes preChat instead of falsely firing past_chat_deleted', async () => {
+  const jev = makeMockJev();
+  const chatIds = new Set(['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7', 'm8']);
+  const hugePreStatic = 'Static world & preset instructions.\n'.repeat(80);
+  const hugePreLate = 'Huge OOC / long-term background block.\n'.repeat(120);
+
+  const makePreChat = (turnCounter, dynSys) => [
+    { role: 'system', content: hugePreStatic },
+    { role: 'user', content: `World sheet\n<TurnMeta>\nDay: ${turnCounter}\n</TurnMeta>\nRest of sheet.` },
+    { role: 'user', content: hugePreLate },
+    { role: 'user', content: `[System]\n${dynSys}` },
+  ];
+
+  // Turn 1 (Baseline): 4-message sliding window [m1, m2, m3, m4]
+  const raw1 = [
+    ...makePreChat(1, 'Quest: Find key'),
+    { role: 'assistant', memo: 'm1', content: 'A1' },
+    { role: 'user', memo: 'm2', content: 'U1' },
+    { role: 'assistant', memo: 'm3', content: 'A2' },
+    { role: 'user', memo: 'm4', content: 'U2' },
+  ];
+  const r1 = await processRequestTurn({
+    scopeKey: 's_slide',
+    currRawMessages: raw1,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  assert.equal(r1.outcome, 'baseline_created');
+
+  // Turn 2: maxContext slides window to [m3, m4, m5, m6] (m1, m2 trimmed off front!)
+  // AND TurnMeta changes Day 1 -> Day 2 AND [System] grows!
+  const raw2 = [
+    ...makePreChat(2, 'Quest: Find key\nHint: Check tower'),
+    { role: 'assistant', memo: 'm3', content: 'A2' },
+    { role: 'user', memo: 'm4', content: 'U2' },
+    { role: 'assistant', memo: 'm5', content: 'A3' },
+    { role: 'user', memo: 'm6', content: 'U3' },
+  ];
+  const r2 = await processRequestTurn({
+    scopeKey: 's_slide',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(r2.reason, 'jev_relocated_sliding_window');
+  assert.equal(r2.prefixPreserved, true);
+  assert.equal(jev.getCallCount(), 1);
+  // Entire preChat (4 messages including hugePreStatic, Day: 1, hugePreLate, old [System]) MUST stay byte-exact!
+  assert.equal(findCommonPrefix(r1.nextScopeState.frozenPreChat, r2.messages).preserved, true);
+  assert.ok(r2.messages[1].content.includes('Day: 1'));
+  const delta2 = r2.messages.find((m) => m.name === DELTA_MSG_NAME);
+  assert.ok(delta2);
+  assert.ok(delta2.content.includes('Day: 2'));
+  assert.ok(delta2.content.includes('Hint: Check tower'));
+
+  // Turn 3: maxContext slides again to [m5, m6, m7, m8], preChat UNCHANGED -> Fast Path (0 Jev calls!)
+  const raw3 = [
+    ...makePreChat(2, 'Quest: Find key\nHint: Check tower'),
+    { role: 'assistant', memo: 'm5', content: 'A3' },
+    { role: 'user', memo: 'm6', content: 'U3' },
+    { role: 'assistant', memo: 'm7', content: 'A4' },
+    { role: 'user', memo: 'm8', content: 'U4' },
+  ];
+  const r3 = await processRequestTurn({
+    scopeKey: 's_slide',
+    currRawMessages: raw3,
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(r3.outcome, 'fast_path');
+  assert.equal(r3.reason, 'sliding_window_prechat_match');
+  assert.equal(r3.prefixPreserved, true);
+  assert.equal(jev.getCallCount(), 1); // Still 1!
+  assert.equal(findCommonPrefix(r1.nextScopeState.frozenPreChat, r3.messages).preserved, true);
+
+  // True mid-chat deletion (m6 deleted while m5 and m7 remain) MUST still trigger past_chat_deleted!
+  const rawMidDel = [
+    ...makePreChat(2, 'Quest: Find key\nHint: Check tower'),
+    { role: 'assistant', memo: 'm5', content: 'A3' },
+    { role: 'assistant', memo: 'm7', content: 'A4' },
+    { role: 'user', memo: 'm8', content: 'U4' },
+  ];
+  const rMidDel = await processRequestTurn({
+    scopeKey: 's_slide',
+    currRawMessages: rawMidDel,
+    prevScopeState: r3.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  assert.equal(rMidDel.outcome, 'auto_rebase');
+  assert.equal(rMidDel.reason, 'past_chat_deleted');
+});
+

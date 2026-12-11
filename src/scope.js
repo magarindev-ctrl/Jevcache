@@ -3,7 +3,15 @@ import { DELTA_TAGS, hashText } from './config.js';
 export const CONTINUE_SENTINEL = '[Continue the last response]';
 export const DELTA_MSG_NAME = '__jevcache_delta__';
 
-const NON_CHAT_MEMOS = new Set(['NewChat', 'supaMemory', 'inlay', 'example']);
+const NON_CHAT_MEMOS = new Set([
+  'NewChat',
+  'NewChatExample',
+  'supaMemory',
+  'supaPrompt',
+  'hypaMemory',
+  'inlay',
+  'example',
+]);
 
 export function cloneMessage(msg) {
   if (!msg || typeof msg !== 'object') return msg;
@@ -221,7 +229,16 @@ export function detectReroll(messages, prevScopeState, chatMessageIds) {
 
 export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds) {
   if (!Array.isArray(prevRawMessages) || !Array.isArray(currRawMessages)) {
-    return { rewrittenCount: 0, deletedCount: 0, rewrittenIndices: [] };
+    return {
+      rewrittenCount: 0,
+      deletedCount: 0,
+      midDeletedCount: 0,
+      frontTrimmedCount: 0,
+      frontTrimmedIds: new Set(),
+      survivingChatIds: new Set(),
+      chatCleared: false,
+      rewrittenIndices: [],
+    };
   }
   const prevPart = partitionMessages(prevRawMessages, chatMessageIds);
   const currPart = partitionMessages(currRawMessages, chatMessageIds);
@@ -233,25 +250,72 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     currById.set(id, { index: idx, fp: messageFingerprint(m), msg: m });
   }
 
-  // Ignore the very last user turn (handled by reroll detector) and check strictly older turns.
-  const prevHistoryIndices = prevPart.chatIndices.slice(0, Math.max(0, prevPart.chatIndices.length - 1));
-  let rewrittenCount = 0;
-  let deletedCount = 0;
-  const rewrittenIndices = [];
+  const prevEntries = prevPart.chatIndices.map((idx) => {
+    const m = prevRawMessages[idx];
+    return { index: idx, id: getTurnMessageId(m, idx), fp: messageFingerprint(m) };
+  });
 
-  for (const prevIdx of prevHistoryIndices) {
-    const pm = prevRawMessages[prevIdx];
-    const id = getTurnMessageId(pm, prevIdx);
-    const currEntry = currById.get(id);
-    if (!currEntry) {
-      deletedCount += 1;
-    } else if (currEntry.fp !== messageFingerprint(pm)) {
-      rewrittenCount += 1;
-      rewrittenIndices.push(currEntry.index);
+  // Find the first previous chat turn that still exists in the current prompt window.
+  // Contiguous missing entries BEFORE it are normal maxContext sliding-window trims;
+  // missing entries AFTER it are genuine user deletions.
+  let firstSurvivingPos = -1;
+  for (let p = 0; p < prevEntries.length; p++) {
+    if (currById.has(prevEntries[p].id)) {
+      firstSurvivingPos = p;
+      break;
     }
   }
 
-  return { rewrittenCount, deletedCount, rewrittenIndices };
+  const frontTrimmedIds = new Set();
+  const survivingChatIds = new Set();
+  const rewrittenIndices = [];
+  let rewrittenCount = 0;
+  let midDeletedCount = 0;
+  let chatCleared = false;
+
+  if (firstSurvivingPos === -1) {
+    if (prevEntries.length > 0) {
+      if (currPart.chatIndices.length <= 1 && prevEntries.length > 1) {
+        // User cleared/restarted the chat.
+        chatCleared = true;
+        midDeletedCount = prevEntries.length;
+      } else {
+        // Ultra-narrow sliding window where all previous turns slid out together.
+        for (const pe of prevEntries) {
+          frontTrimmedIds.add(pe.id);
+        }
+      }
+    }
+  } else {
+    for (let p = 0; p < firstSurvivingPos; p++) {
+      frontTrimmedIds.add(prevEntries[p].id);
+    }
+    for (let p = firstSurvivingPos; p < prevEntries.length; p++) {
+      const pe = prevEntries[p];
+      const currEntry = currById.get(pe.id);
+      if (!currEntry) {
+        midDeletedCount += 1;
+      } else {
+        survivingChatIds.add(pe.id);
+        // Check historical edits (ignore the very last turn if it's being rerolled/edited)
+        if (p < prevEntries.length - 1 && currEntry.fp !== pe.fp) {
+          rewrittenCount += 1;
+          rewrittenIndices.push(currEntry.index);
+        }
+      }
+    }
+  }
+
+  return {
+    rewrittenCount,
+    deletedCount: midDeletedCount,
+    midDeletedCount,
+    frontTrimmedCount: frontTrimmedIds.size,
+    frontTrimmedIds,
+    survivingChatIds,
+    chatCleared,
+    rewrittenIndices,
+  };
 }
 
 export async function resolveChatScope(api, messages, settings) {

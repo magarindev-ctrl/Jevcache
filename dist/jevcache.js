@@ -993,7 +993,15 @@ async function testJevConnection({ apiKey, settings, fetchFn = null, api = null 
 const CONTINUE_SENTINEL = '[Continue the last response]';
 const DELTA_MSG_NAME = '__jevcache_delta__';
 
-const NON_CHAT_MEMOS = new Set(['NewChat', 'supaMemory', 'inlay', 'example']);
+const NON_CHAT_MEMOS = new Set([
+  'NewChat',
+  'NewChatExample',
+  'supaMemory',
+  'supaPrompt',
+  'hypaMemory',
+  'inlay',
+  'example',
+]);
 function cloneMessage(msg) {
   if (!msg || typeof msg !== 'object') return msg;
   const copy = { ...msg };
@@ -1197,7 +1205,16 @@ function detectReroll(messages, prevScopeState, chatMessageIds) {
 }
 function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds) {
   if (!Array.isArray(prevRawMessages) || !Array.isArray(currRawMessages)) {
-    return { rewrittenCount: 0, deletedCount: 0, rewrittenIndices: [] };
+    return {
+      rewrittenCount: 0,
+      deletedCount: 0,
+      midDeletedCount: 0,
+      frontTrimmedCount: 0,
+      frontTrimmedIds: new Set(),
+      survivingChatIds: new Set(),
+      chatCleared: false,
+      rewrittenIndices: [],
+    };
   }
   const prevPart = partitionMessages(prevRawMessages, chatMessageIds);
   const currPart = partitionMessages(currRawMessages, chatMessageIds);
@@ -1209,25 +1226,72 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
     currById.set(id, { index: idx, fp: messageFingerprint(m), msg: m });
   }
 
-  // Ignore the very last user turn (handled by reroll detector) and check strictly older turns.
-  const prevHistoryIndices = prevPart.chatIndices.slice(0, Math.max(0, prevPart.chatIndices.length - 1));
-  let rewrittenCount = 0;
-  let deletedCount = 0;
-  const rewrittenIndices = [];
+  const prevEntries = prevPart.chatIndices.map((idx) => {
+    const m = prevRawMessages[idx];
+    return { index: idx, id: getTurnMessageId(m, idx), fp: messageFingerprint(m) };
+  });
 
-  for (const prevIdx of prevHistoryIndices) {
-    const pm = prevRawMessages[prevIdx];
-    const id = getTurnMessageId(pm, prevIdx);
-    const currEntry = currById.get(id);
-    if (!currEntry) {
-      deletedCount += 1;
-    } else if (currEntry.fp !== messageFingerprint(pm)) {
-      rewrittenCount += 1;
-      rewrittenIndices.push(currEntry.index);
+  // Find the first previous chat turn that still exists in the current prompt window.
+  // Contiguous missing entries BEFORE it are normal maxContext sliding-window trims;
+  // missing entries AFTER it are genuine user deletions.
+  let firstSurvivingPos = -1;
+  for (let p = 0; p < prevEntries.length; p++) {
+    if (currById.has(prevEntries[p].id)) {
+      firstSurvivingPos = p;
+      break;
     }
   }
 
-  return { rewrittenCount, deletedCount, rewrittenIndices };
+  const frontTrimmedIds = new Set();
+  const survivingChatIds = new Set();
+  const rewrittenIndices = [];
+  let rewrittenCount = 0;
+  let midDeletedCount = 0;
+  let chatCleared = false;
+
+  if (firstSurvivingPos === -1) {
+    if (prevEntries.length > 0) {
+      if (currPart.chatIndices.length <= 1 && prevEntries.length > 1) {
+        // User cleared/restarted the chat.
+        chatCleared = true;
+        midDeletedCount = prevEntries.length;
+      } else {
+        // Ultra-narrow sliding window where all previous turns slid out together.
+        for (const pe of prevEntries) {
+          frontTrimmedIds.add(pe.id);
+        }
+      }
+    }
+  } else {
+    for (let p = 0; p < firstSurvivingPos; p++) {
+      frontTrimmedIds.add(prevEntries[p].id);
+    }
+    for (let p = firstSurvivingPos; p < prevEntries.length; p++) {
+      const pe = prevEntries[p];
+      const currEntry = currById.get(pe.id);
+      if (!currEntry) {
+        midDeletedCount += 1;
+      } else {
+        survivingChatIds.add(pe.id);
+        // Check historical edits (ignore the very last turn if it's being rerolled/edited)
+        if (p < prevEntries.length - 1 && currEntry.fp !== pe.fp) {
+          rewrittenCount += 1;
+          rewrittenIndices.push(currEntry.index);
+        }
+      }
+    }
+  }
+
+  return {
+    rewrittenCount,
+    deletedCount: midDeletedCount,
+    midDeletedCount,
+    frontTrimmedCount: frontTrimmedIds.size,
+    frontTrimmedIds,
+    survivingChatIds,
+    chatCleared,
+    rewrittenIndices,
+  };
 }
 async function resolveChatScope(api, messages, settings) {
   let charId = 'default';
@@ -1359,18 +1423,29 @@ function extractPrefixZone(rawMessages, chatMessageIds) {
   const list = Array.isArray(rawMessages) ? rawMessages : [];
   const part = partitionMessages(list, chatMessageIds);
   const end = part.chatEnd >= 0 ? part.chatEnd + 1 : list.length;
+  const preChatEnd = Math.min(part.chatStart, end);
   return {
+    preChatMessages: list.slice(0, preChatEnd),
+    chatMessages: list.slice(preChatEnd, end),
     prefixMessages: list.slice(0, end),
     postMessages: list.slice(end),
     part,
   };
 }
 
+function messagesEqualRange(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (messageFingerprint(a[i]) !== messageFingerprint(b[i])) return false;
+  }
+  return true;
+}
+
 /**
  * Detect whether current raw messages are a clean append-only extension of previous raw messages
- * (ignoring newly appended chat turn messages and identical trailing post-chat messages).
+ * (or a clean maxContext sliding-window step where the entire preChat prefix stayed identical).
  */
-function checkFastPath(prevRawMessages, currRawMessages, chatMessageIds) {
+function checkFastPath(prevRawMessages, currRawMessages, chatMessageIds, historyInfo = null) {
   const prevZone = extractPrefixZone(prevRawMessages, chatMessageIds);
   const currZone = extractPrefixZone(currRawMessages, chatMessageIds);
 
@@ -1378,37 +1453,64 @@ function checkFastPath(prevRawMessages, currRawMessages, chatMessageIds) {
     return { isFastPath: false, reason: 'no_previous_prefix' };
   }
 
-  // Every message in prevZone.prefixMessages must match currRawMessages[0..N-1] byte-for-byte.
-  if (currZone.prefixMessages.length < prevZone.prefixMessages.length) {
-    return { isFastPath: false, reason: 'prefix_shorter' };
-  }
+  const postMatches = messagesEqualRange(prevZone.postMessages, currZone.postMessages);
 
-  for (let i = 0; i < prevZone.prefixMessages.length; i++) {
-    if (messageFingerprint(prevZone.prefixMessages[i]) !== messageFingerprint(currZone.prefixMessages[i])) {
+  // 1. Full append-only Fast Path (no sliding window): every previous prefix message matches byte-for-byte.
+  if (currZone.prefixMessages.length >= prevZone.prefixMessages.length) {
+    let allPrefixMatch = true;
+    let firstMismatchIndex = null;
+    for (let i = 0; i < prevZone.prefixMessages.length; i++) {
+      if (messageFingerprint(prevZone.prefixMessages[i]) !== messageFingerprint(currZone.prefixMessages[i])) {
+        allPrefixMatch = false;
+        firstMismatchIndex = i;
+        break;
+      }
+    }
+    if (allPrefixMatch && postMatches) {
+      return {
+        isFastPath: true,
+        slidingWindow: false,
+        reason: 'exact_prefix_match',
+        prefixLength: prevZone.prefixMessages.length,
+        newTailMessages: currZone.prefixMessages.slice(prevZone.prefixMessages.length),
+        chatMessages: currZone.chatMessages,
+        postMessages: currZone.postMessages,
+      };
+    }
+    if (!allPrefixMatch && (!historyInfo || historyInfo.frontTrimmedCount === 0)) {
       return {
         isFastPath: false,
         reason: 'prefix_modified',
-        firstMismatchIndex: i,
+        firstMismatchIndex,
       };
     }
   }
 
-  // Also ensure trailing post-chat instructions (if any) didn't mutate.
-  if (prevZone.postMessages.length !== currZone.postMessages.length) {
-    return { isFastPath: false, reason: 'post_chat_count_changed' };
-  }
-  for (let i = 0; i < prevZone.postMessages.length; i++) {
-    if (messageFingerprint(prevZone.postMessages[i]) !== messageFingerprint(currZone.postMessages[i])) {
-      return { isFastPath: false, reason: 'post_chat_modified' };
-    }
+  // 2. Sliding-window Fast Path: oldest chat turns slid off the front due to maxContext,
+  //    but preChat (system/preset/lorebook/memory before chat) and surviving chat turns are 100% identical!
+  if (
+    historyInfo &&
+    historyInfo.frontTrimmedCount > 0 &&
+    historyInfo.midDeletedCount === 0 &&
+    historyInfo.rewrittenCount === 0 &&
+    prevZone.preChatMessages.length > 0 &&
+    messagesEqualRange(prevZone.preChatMessages, currZone.preChatMessages) &&
+    postMatches
+  ) {
+    return {
+      isFastPath: true,
+      slidingWindow: true,
+      reason: 'sliding_window_prechat_match',
+      prefixLength: prevZone.preChatMessages.length,
+      newTailMessages: currZone.chatMessages,
+      chatMessages: currZone.chatMessages,
+      postMessages: currZone.postMessages,
+    };
   }
 
   return {
-    isFastPath: true,
-    reason: 'exact_prefix_match',
-    prefixLength: prevZone.prefixMessages.length,
-    newTailMessages: currZone.prefixMessages.slice(prevZone.prefixMessages.length),
-    postMessages: currZone.postMessages,
+    isFastPath: false,
+    reason: postMatches ? 'prefix_modified' : 'post_chat_modified',
   };
 }
 
@@ -1864,6 +1966,8 @@ function alignPrefixMessages(prevPrefix, currPrefix) {
 function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   const chatMessageIds = options.chatMessageIds || new Set();
   const lorebookHints = options.lorebookHints || [];
+  const frontTrimmedIds = options.frontTrimmedIds || new Set();
+  const isSlidingWindow = frontTrimmedIds.size > 0;
 
   const prevZone = extractPrefixZone(prevRawMessages, chatMessageIds);
   const currZone = extractPrefixZone(currRawMessages, chatMessageIds);
@@ -1883,18 +1987,38 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     );
     if (foundIdx >= 0) {
       currOverlapEnd = foundIdx + 1;
+    } else if (isSlidingWindow) {
+      // Every previous chat turn slid out — compare preChat only!
+      currOverlapEnd = currZone.preChatMessages.length;
     }
   }
 
   const currOverlapPrefix = currZone.prefixMessages.slice(0, currOverlapEnd);
   const newTailMessages = currZone.prefixMessages.slice(currOverlapEnd);
 
+  // When maxContext sliding-window trimmed oldest chat turns off the front, exclude those
+  // front-trimmed chat turns from the prev comparison list so they never produce false
+  // 'removed' hunks or inflate changeRatio!
+  const prevCompareEntries = [];
+  for (let idx = 0; idx < prevZone.prefixMessages.length; idx++) {
+    const m = prevZone.prefixMessages[idx];
+    if (isSlidingWindow && idx >= prevZone.preChatMessages.length) {
+      const id = getTurnMessageId(m, idx);
+      if (frontTrimmedIds.has(id)) continue;
+    }
+    prevCompareEntries.push({ origIdx: idx, msg: m });
+  }
+  const currCompareEntries = currOverlapPrefix.map((m, idx) => ({ origIdx: idx, msg: m }));
+
+  const prevCompareMsgs = prevCompareEntries.map((e) => e.msg);
+  const currCompareMsgs = currCompareEntries.map((e) => e.msg);
+
   const totalPrevChars = Math.max(
     1,
-    prevZone.prefixMessages.reduce((sum, m) => sum + String(m?.content || '').length, 0)
+    prevCompareMsgs.reduce((sum, m) => sum + String(m?.content || '').length, 0)
   );
 
-  const alignments = alignPrefixMessages(prevZone.prefixMessages, currOverlapPrefix);
+  const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs);
   const hunks = [];
   let changedChars = 0;
 
@@ -1902,7 +2026,9 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     if (pair.kind === 'same') continue;
 
     if (pair.kind === 'added') {
-      const msg = currOverlapPrefix[pair.currIdx];
+      const entry = currCompareEntries[pair.currIdx];
+      const msg = entry.msg;
+      const origCurrIdx = entry.origIdx;
       const text = String(msg?.content || '');
       if (!text.trim()) continue;
       changedChars += text.length;
@@ -1911,12 +2037,13 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       const enclosingTag = xmls[0]?.tag || null;
       const enclosingHeading = mds[0]?.heading || null;
       const matchedLorebook = matchLorebookHint(text, lorebookHints);
-      const hunkId = `msg_${pair.currIdx}_added_${hunks.length}`;
+      const hunkId = `msg_${origCurrIdx}_added_${hunks.length}`;
 
       hunks.push({
         id: hunkId,
         changeKind: 'added',
-        messageIndex: pair.currIdx,
+        messageIndex: origCurrIdx,
+        inPreChat: origCurrIdx < currZone.preChatMessages.length,
         role: msg.role || 'system',
         memo: msg.memo || null,
         beforeText: '',
@@ -1939,23 +2066,26 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           enclosingTag,
           enclosingHeading,
           matchedLorebook,
-          positionLabel: `${capitalizeRole(msg.role)} #${pair.currIdx + 1}`,
-          stableKeySeed: `${msg.role || 'system'}:${pair.currIdx}:${enclosingTag || enclosingHeading || matchedLorebook || hashText(text.slice(0, 64))}`,
+          positionLabel: `${capitalizeRole(msg.role)} #${origCurrIdx + 1}`,
+          stableKeySeed: `${msg.role || 'system'}:${origCurrIdx}:${enclosingTag || enclosingHeading || matchedLorebook || hashText(text.slice(0, 64))}`,
         },
       });
       continue;
     }
 
     if (pair.kind === 'removed') {
-      const msg = prevZone.prefixMessages[pair.prevIdx];
+      const entry = prevCompareEntries[pair.prevIdx];
+      const msg = entry.msg;
+      const origPrevIdx = entry.origIdx;
       const text = String(msg?.content || '');
       if (!text.trim()) continue;
       changedChars += text.length;
       const matchedLorebook = matchLorebookHint(text, lorebookHints);
       hunks.push({
-        id: `msg_${pair.prevIdx}_removed_${hunks.length}`,
+        id: `msg_${origPrevIdx}_removed_${hunks.length}`,
         changeKind: 'removed',
-        messageIndex: pair.prevIdx,
+        messageIndex: origPrevIdx,
+        inPreChat: origPrevIdx < prevZone.preChatMessages.length,
         role: msg.role || 'system',
         memo: msg.memo || null,
         beforeText: text,
@@ -1968,16 +2098,20 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           enclosingTag: null,
           enclosingHeading: null,
           matchedLorebook,
-          positionLabel: `${capitalizeRole(msg.role)} #${pair.prevIdx + 1}`,
-          stableKeySeed: `${msg.role || 'system'}:${pair.prevIdx}:${matchedLorebook || hashText(text.slice(0, 64))}`,
+          positionLabel: `${capitalizeRole(msg.role)} #${origPrevIdx + 1}`,
+          stableKeySeed: `${msg.role || 'system'}:${origPrevIdx}:${matchedLorebook || hashText(text.slice(0, 64))}`,
         },
       });
       continue;
     }
 
     // pair.kind === 'modified'
-    const prevMsg = prevZone.prefixMessages[pair.prevIdx];
-    const currMsg = currOverlapPrefix[pair.currIdx];
+    const prevEntry = prevCompareEntries[pair.prevIdx];
+    const currEntry = currCompareEntries[pair.currIdx];
+    const prevMsg = prevEntry.msg;
+    const currMsg = currEntry.msg;
+    const origPrevIdx = prevEntry.origIdx;
+    const origCurrIdx = currEntry.origIdx;
 
     // If only multimodal attachment changed while text is identical, skip text slicing
     // and let prefix change ratio account for it safely.
@@ -2009,10 +2143,11 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       const ctxAfter = currText.slice(th.afterEnd, Math.min(currText.length, th.afterEnd + 220));
 
       hunks.push({
-        id: `msg_${pair.currIdx}_hunk_${hunks.length}`,
+        id: `msg_${origCurrIdx}_hunk_${hunks.length}`,
         changeKind: th.changeKind,
-        messageIndex: pair.currIdx,
-        prevMessageIndex: pair.prevIdx,
+        messageIndex: origCurrIdx,
+        prevMessageIndex: origPrevIdx,
+        inPreChat: origCurrIdx < currZone.preChatMessages.length,
         role: currMsg.role || 'system',
         memo: currMsg.memo || null,
         beforeText: th.beforeText,
@@ -2027,22 +2162,22 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           enclosingTag,
           enclosingHeading,
           matchedLorebook,
-          positionLabel: `${capitalizeRole(currMsg.role)} #${pair.currIdx + 1}`,
-          stableKeySeed: `${currMsg.role || 'system'}:${pair.currIdx}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
+          positionLabel: `${capitalizeRole(currMsg.role)} #${origCurrIdx + 1}`,
+          stableKeySeed: `${currMsg.role || 'system'}:${origCurrIdx}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
         },
       });
     }
   }
 
-  // Also check if trailing post-chat instructions changed (not a prefix breaker, kept in postMessages naturally,
-  // but noted for completeness).
   return {
     hunks,
     changedChars,
     totalPrevChars,
     changeRatio: changedChars / totalPrevChars,
+    slidingWindow: isSlidingWindow,
     prevPrefixLength: prevZone.prefixMessages.length,
     currOverlapPrefix,
+    currChatMessages: currZone.chatMessages,
     newTailMessages,
     postMessages: currZone.postMessages,
   };
@@ -2262,6 +2397,77 @@ function formatDeltaMarkdown(turnLabel, items) {
   return lines.join('\n');
 }
 
+function getFrozenPreChat(scopeState, chatMessageIds) {
+  if (Array.isArray(scopeState?.frozenPreChat)) {
+    return scopeState.frozenPreChat;
+  }
+  if (Array.isArray(scopeState?.frozenSentPrefix)) {
+    return extractPrefixZone(scopeState.frozenSentPrefix, chatMessageIds).preChatMessages;
+  }
+  return [];
+}
+
+/**
+ * Partition ledger turns into surviving vs evicted (slid out of maxContext window),
+ * collecting the latest non-superseded active delta items from evicted turns so they can
+ * be carried forward into the current turn without losing state or breaking frozenPreChat.
+ */
+function pruneEvictedLedgerTurns(ledger, activeTurnIds) {
+  const turns = Array.isArray(ledger?.turns) ? ledger.turns : [];
+  const survivingTurns = [];
+  const evictedTurns = [];
+
+  for (const t of turns) {
+    if (t && t.id && activeTurnIds.has(t.id)) {
+      survivingTurns.push(t);
+    } else if (t) {
+      evictedTurns.push(t);
+    }
+  }
+
+  const survivingKeys = new Set();
+  const survivingLabels = new Set();
+  for (const t of survivingTurns) {
+    for (const item of t.items || []) {
+      if (item.mode !== 'ref') {
+        survivingKeys.add(item.key);
+        survivingLabels.add(item.contentLabel);
+      }
+    }
+  }
+
+  let hasDanglingSurvivingRef = false;
+  for (const t of survivingTurns) {
+    for (const item of t.items || []) {
+      if (item.mode === 'ref' && !survivingLabels.has(item.contentLabel)) {
+        hasDanglingSurvivingRef = true;
+      }
+      if (item.mode === 'update' && item.replaces && !survivingLabels.has(item.replaces)) {
+        hasDanglingSurvivingRef = true;
+      }
+    }
+  }
+
+  // Keep latest non-ref item per key among evicted turns that isn't already updated in survivingTurns.
+  const latestEvictedByKey = new Map();
+  for (const t of evictedTurns) {
+    for (const item of t.items || []) {
+      if (item.mode !== 'ref' && item.text && !survivingKeys.has(item.key)) {
+        latestEvictedByKey.set(item.key, item);
+      }
+    }
+  }
+
+  const survivingDeltaTokens = survivingTurns.reduce((sum, t) => sum + (Number(t.tokens) || 0), 0);
+  return {
+    survivingTurns,
+    evictedTurns,
+    carriedItems: [...latestEvictedByKey.values()],
+    hasDanglingSurvivingRef,
+    survivingDeltaTokens,
+  };
+}
+
 /**
  * Check automatic Epoch Reset (break-even / TTL / integrity / rewrite) conditions BEFORE calling Jev.
  */
@@ -2280,29 +2486,43 @@ function evaluatePreJevEpochReset({
 
   const ledger = prevScopeState.ledger;
   const currZone = extractPrefixZone(currRawMessages, chatMessageIds);
+  const frozenPreChat = getFrozenPreChat(prevScopeState, chatMessageIds);
 
-  // 1. First chat message shifted out of context window or ledger refs broken
-  if (ledger.firstChatId && currZone.part.firstChatId && ledger.firstChatId !== currZone.part.firstChatId) {
-    return { shouldReset: true, reason: 'context_window_shifted' };
-  }
-
-  const activeTurnIds = new Set(
-    currZone.part.chatIndices.map((idx) => {
-      const m = currRawMessages[idx];
-      return m?.memo || `idx:${idx}`;
-    })
-  );
-  const integrity = validateLedgerIntegrity(ledger, activeTurnIds);
-  if (!integrity.valid) {
-    return { shouldReset: true, reason: integrity.reason };
-  }
-
-  // 2. Past conversation messages deleted or heavily rewritten
-  if (rewrittenHistory && rewrittenHistory.deletedCount > 0) {
+  // Genuine mid-chat deletion or chat clear always triggers reset.
+  if (rewrittenHistory && (rewrittenHistory.midDeletedCount > 0 || rewrittenHistory.chatCleared)) {
     return { shouldReset: true, reason: 'past_chat_deleted' };
   }
 
-  // 3. Inactivity TTL expired AND accumulated delta exists (implicit cache already expired on server)
+  const isSlidingWindow = Boolean(
+    rewrittenHistory &&
+      rewrittenHistory.frontTrimmedCount > 0 &&
+      rewrittenHistory.midDeletedCount === 0 &&
+      !rewrittenHistory.chatCleared &&
+      frozenPreChat.length > 0
+  );
+
+  const activeTurnIds = new Set(
+    currZone.part.chatIndices.map((idx) => getTurnMessageId(currRawMessages[idx], idx))
+  );
+
+  // 1. Context window shift / ledger integrity check
+  if (!isSlidingWindow) {
+    if (ledger.firstChatId && currZone.part.firstChatId && ledger.firstChatId !== currZone.part.firstChatId) {
+      return { shouldReset: true, reason: 'context_window_shifted' };
+    }
+    const integrity = validateLedgerIntegrity(ledger, activeTurnIds);
+    if (!integrity.valid) {
+      return { shouldReset: true, reason: integrity.reason };
+    }
+  } else {
+    // In maxContext sliding-window mode, keep frozenPreChat intact unless a surviving turn has dangling refs.
+    const pruned = pruneEvictedLedgerTurns(ledger, activeTurnIds);
+    if (pruned.hasDanglingSurvivingRef) {
+      return { shouldReset: true, reason: 'ledger_ref_evicted' };
+    }
+  }
+
+  // 2. Inactivity TTL expired AND accumulated delta exists (implicit cache already expired on server)
   const ttlMs = Math.max(0, Number(settings?.implicitTtlSeconds || 0)) * 1000;
   if (
     ttlMs > 0 &&
@@ -2313,7 +2533,7 @@ function evaluatePreJevEpochReset({
     return { shouldReset: true, reason: 'implicit_ttl_expired' };
   }
 
-  // 4. Break-even thresholds: accumulated delta tokens or consecutive frozen turns exceeded
+  // 3. Break-even thresholds: accumulated delta tokens or consecutive frozen turns exceeded
   const maxDeltaTokens = settings?.maxDeltaTokens ?? 8000;
   if (ledger.totalDeltaTokens >= maxDeltaTokens && ledger.turns.length > 0) {
     return { shouldReset: true, reason: 'delta_tokens_limit' };
@@ -2324,7 +2544,7 @@ function evaluatePreJevEpochReset({
     return { shouldReset: true, reason: 'frozen_turns_limit' };
   }
 
-  // 5. Prefix change ratio exceeded threshold
+  // 4. Prefix change ratio exceeded threshold
   const maxChangeRatio = settings?.maxChangeRatio ?? 0.3;
   if (diffSummary && diffSummary.changeRatio > maxChangeRatio) {
     return { shouldReset: true, reason: 'change_ratio_exceeded' };
@@ -2407,18 +2627,80 @@ function assembleTailWithDelta(newTailMessages, deltaText, insertPosition) {
 }
 
 /**
+ * Reassemble the sliding chat tail (after frozenPreChat) by re-attaching surviving ledger deltas
+ * at their anchored user turns and placing the current turn's delta according to `insertPosition`.
+ */
+function assembleSlidingChatWithDeltas(
+  currChatMessages,
+  chatStartOffset,
+  survivingTurns,
+  activeUserId,
+  currentDeltaText,
+  insertPosition
+) {
+  const deltaByTurnId = new Map();
+  for (const t of survivingTurns) {
+    if (t && t.id && t.text) {
+      deltaByTurnId.set(t.id, t.text);
+    }
+  }
+  if (activeUserId && currentDeltaText) {
+    deltaByTurnId.set(activeUserId, currentDeltaText);
+  }
+
+  const out = [];
+  for (let i = 0; i < currChatMessages.length; i++) {
+    const msg = cloneMessage(currChatMessages[i]);
+    const id = getTurnMessageId(msg, chatStartOffset + i);
+    const deltaText = deltaByTurnId.get(id);
+
+    if (!deltaText) {
+      out.push(msg);
+      continue;
+    }
+
+    const deltaMsg = {
+      role: 'user',
+      name: DELTA_MSG_NAME,
+      content: deltaText,
+    };
+
+    if (insertPosition === 'append_last_user') {
+      out.push({ ...msg, content: `${msg.content || ''}\n\n${deltaText}` });
+    } else if (insertPosition === 'after_last_user') {
+      out.push(msg, deltaMsg);
+    } else {
+      out.push(deltaMsg, msg);
+    }
+  }
+
+  // If currentDeltaText wasn't anchored (no matching user ID), append safely at end.
+  if (currentDeltaText && (!activeUserId || !currChatMessages.some((m, i) => getTurnMessageId(m, chatStartOffset + i) === activeUserId))) {
+    out.push({
+      role: 'user',
+      name: DELTA_MSG_NAME,
+      content: currentDeltaText,
+    });
+  }
+
+  return out;
+}
+
+/**
  * Build a fresh Epoch 0 baseline state from current raw messages.
  */
 function buildBaselineState(scopeKey, currRawMessages, chatMessageIds, nowMs) {
   const zone = extractPrefixZone(currRawMessages, chatMessageIds);
   const activeUser = findActiveUserTurn(currRawMessages, chatMessageIds);
+  const frozenPreChat = cloneMessages(zone.preChatMessages);
   const frozenSentPrefix = cloneMessages(zone.prefixMessages);
-  const staticHash = hashText(frozenSentPrefix.map(messageFingerprint).join('|'));
+  const staticHash = hashText(frozenPreChat.map(messageFingerprint).join('|'));
   const epochId = createEpochId(nowMs);
 
   return {
     scopeKey,
     epochId,
+    frozenPreChat,
     frozenSentPrefix,
     lastRawMessages: cloneMessages(currRawMessages),
     lastRawHash: rawMessagesHash(currRawMessages),
@@ -2437,9 +2719,10 @@ function buildBaselineState(scopeKey, currRawMessages, chatMessageIds, nowMs) {
  * - First request / blank protection
  * - Reroll (Regenerate) deduplication & rollback
  * - Continue transient handling
- * - Fast Path (0ms, 0 Jev calls)
+ * - Fast Path (0ms, 0 Jev calls) — both growing chat & sliding-window preChat
  * - Hierarchical Diff + Jev 1-pass Decisions
  * - Frozen Prefix byte-exact preservation + Ledger (full/update/ref/replaces) + Auto Epoch Reset
+ * - Sliding-window preChat freezing & active delta carry-forward
  * - Fail-Open pass-through on any Jev error/timeout
  */
 async function processRequestTurn({
@@ -2499,10 +2782,14 @@ async function processRequestTurn({
   // 3. Continue request detection -> transient pass keeping frozen prefix intact, zero ledger mutation
   const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds);
   if (isContinue) {
-    const fast = checkFastPath(prevScopeState.lastRawMessages, rawList, chatMessageIds);
+    const contHistory = detectRewrittenHistory(prevScopeState.lastRawMessages, rawList, chatMessageIds);
+    const fast = checkFastPath(prevScopeState.lastRawMessages, rawList, chatMessageIds, contHistory);
     if (fast.isFastPath) {
+      const basePrefix = fast.slidingWindow
+        ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
+        : cloneMessages(prevScopeState.frozenSentPrefix);
       const out = [
-        ...cloneMessages(prevScopeState.frozenSentPrefix),
+        ...basePrefix,
         ...cloneMessages(fast.newTailMessages),
         ...cloneMessages(fast.postMessages),
       ];
@@ -2522,7 +2809,6 @@ async function processRequestTurn({
   const reroll = detectReroll(rawList, prevScopeState, chatMessageIds);
   if (reroll.isReroll) {
     if (!prevScopeState.beforeLastTurn) {
-      // Rerolling the very first baseline turn with edited content: rebuild baseline cleanly.
       const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
       return {
         outcome: 'baseline_created',
@@ -2535,6 +2821,7 @@ async function processRequestTurn({
     }
     workingPrev = {
       ...prevScopeState,
+      frozenPreChat: cloneMessages(getFrozenPreChat(prevScopeState.beforeLastTurn, chatMessageIds)),
       frozenSentPrefix: cloneMessages(prevScopeState.beforeLastTurn.frozenSentPrefix),
       lastRawMessages: cloneMessages(prevScopeState.beforeLastTurn.lastRawMessages),
       lastRawHash: prevScopeState.beforeLastTurn.lastRawHash,
@@ -2546,7 +2833,9 @@ async function processRequestTurn({
     };
   }
 
+  const workingFrozenPreChat = cloneMessages(getFrozenPreChat(workingPrev, chatMessageIds));
   const snapshotBeforeThisTurn = {
+    frozenPreChat: cloneMessages(workingFrozenPreChat),
     frozenSentPrefix: cloneMessages(workingPrev.frozenSentPrefix),
     lastRawMessages: cloneMessages(workingPrev.lastRawMessages),
     lastRawHash: workingPrev.lastRawHash,
@@ -2556,15 +2845,31 @@ async function processRequestTurn({
     ledger: JSON.parse(JSON.stringify(workingPrev.ledger)),
   };
 
-  // 5. Fast Path check (byte-exact match of previous raw prefix -> 0ms, 0 Jev calls!)
-  const fastPath = checkFastPath(workingPrev.lastRawMessages, rawList, chatMessageIds);
+  // Detect history relationship (normal growth vs maxContext sliding-window front trim vs mid deletion)
+  const rewrittenHistory = detectRewrittenHistory(
+    workingPrev.lastRawMessages,
+    rawList,
+    chatMessageIds
+  );
+  const currZone = extractPrefixZone(rawList, chatMessageIds);
+  const activeTurnIds = new Set(
+    currZone.part.chatIndices.map((idx) => getTurnMessageId(rawList[idx], idx))
+  );
+  const isSlidingWindow = Boolean(
+    rewrittenHistory.frontTrimmedCount > 0 &&
+      rewrittenHistory.midDeletedCount === 0 &&
+      !rewrittenHistory.chatCleared &&
+      workingFrozenPreChat.length > 0
+  );
+
+  // 5. Fast Path check (byte-exact match of previous raw prefix or sliding-window preChat -> 0ms, 0 Jev calls!)
+  const fastPath = checkFastPath(workingPrev.lastRawMessages, rawList, chatMessageIds, rewrittenHistory);
   if (fastPath.isFastPath) {
-    // Even on Fast Path, check TTL / turn-limit / integrity if we have accumulated deltas.
     const preReset = evaluatePreJevEpochReset({
       prevScopeState: workingPrev,
       currRawMessages: rawList,
       diffSummary: null,
-      rewrittenHistory: null,
+      rewrittenHistory,
       chatMessageIds,
       settings,
       nowMs,
@@ -2581,24 +2886,78 @@ async function processRequestTurn({
       };
     }
 
-    const nextFrozenPrefix = [
-      ...cloneMessages(workingPrev.frozenSentPrefix),
-      ...cloneMessages(fastPath.newTailMessages),
-    ];
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+    let nextFrozenPrefix;
+    let verify;
+
+    if (fastPath.slidingWindow) {
+      const pruned = pruneEvictedLedgerTurns(nextLedger, activeTurnIds);
+      nextLedger.turns = pruned.survivingTurns;
+      nextLedger.totalDeltaTokens = pruned.survivingDeltaTokens;
+      nextLedger.firstChatId = currZone.part.firstChatId;
+
+      let carriedDeltaText = '';
+      if (pruned.carriedItems.length > 0) {
+        const turnLabel =
+          nextLedger.turns.reduce((max, t) => Math.max(max, Number(t.label) || 0), 0) + 1;
+        let seq = 0;
+        const carriedTurnItems = pruned.carriedItems.map((it) => {
+          seq += 1;
+          return {
+            ...it,
+            mode: 'full',
+            contentLabel: `T${turnLabel}-${seq}`,
+            replaces: undefined,
+          };
+        });
+        carriedDeltaText = formatDeltaMarkdown(turnLabel, carriedTurnItems);
+        const carriedTokens = estimateTokens(carriedDeltaText);
+        nextLedger.turns.push({
+          id: activeUser.id,
+          label: turnLabel,
+          messageHash: activeUser.messageHash,
+          text: carriedDeltaText,
+          tokens: carriedTokens,
+          items: carriedTurnItems,
+        });
+        nextLedger.totalDeltaTokens += carriedTokens;
+      }
+
+      const slidingChat = assembleSlidingChatWithDeltas(
+        currZone.chatMessages,
+        currZone.preChatMessages.length,
+        pruned.survivingTurns,
+        activeUser.id,
+        carriedDeltaText,
+        settings?.insertPosition || 'before_last_user'
+      );
+      nextFrozenPrefix = [...workingFrozenPreChat, ...slidingChat];
+      verify = findCommonPrefix(workingFrozenPreChat, nextFrozenPrefix);
+    } else {
+      nextFrozenPrefix = [
+        ...cloneMessages(workingPrev.frozenSentPrefix),
+        ...cloneMessages(fastPath.newTailMessages),
+      ];
+      verify = findCommonPrefix(workingPrev.frozenSentPrefix, nextFrozenPrefix);
+    }
+
     if (nextLedger.turns.length > 0 && !reroll.isReroll) {
       nextLedger.frozenTurnCount += 1;
     }
 
     const outMessages = [...nextFrozenPrefix, ...cloneMessages(fastPath.postMessages)];
-    const verify = findCommonPrefix(workingPrev.frozenSentPrefix, outMessages);
 
     return {
       outcome: 'fast_path',
-      reason: reroll.isReroll ? 'reroll_fast_path' : 'exact_prefix_match',
+      reason: reroll.isReroll
+        ? 'reroll_fast_path'
+        : fastPath.slidingWindow
+          ? 'sliding_window_prechat_match'
+          : 'exact_prefix_match',
       messages: outMessages,
       nextScopeState: {
         ...workingPrev,
+        frozenPreChat: workingFrozenPreChat,
         frozenSentPrefix: nextFrozenPrefix,
         lastRawMessages: cloneMessages(rawList),
         lastRawHash: currRawHash,
@@ -2614,15 +2973,11 @@ async function processRequestTurn({
     };
   }
 
-  // 6. Hierarchical prefix diff + past-history rewrite detection
-  const rewrittenHistory = detectRewrittenHistory(
-    workingPrev.lastRawMessages,
-    rawList,
-    chatMessageIds
-  );
+  // 6. Hierarchical prefix diff (excluding front-trimmed sliding-window chat turns)
   const diffSummary = extractPrefixDiff(workingPrev.lastRawMessages, rawList, {
     chatMessageIds,
     lorebookHints,
+    frontTrimmedIds: isSlidingWindow ? rewrittenHistory.frontTrimmedIds : new Set(),
   });
 
   // 7. Pre-Jev automatic Epoch Reset check (saves Jev call when reset is already required!)
@@ -2654,18 +3009,39 @@ async function processRequestTurn({
 
   // If diff yielded zero hunks (e.g., only trailing post-chat instruction changed while prefix stayed identical)
   if (diffSummary.hunks.length === 0) {
-    const nextFrozenPrefix = [
-      ...cloneMessages(workingPrev.frozenSentPrefix),
-      ...cloneMessages(diffSummary.newTailMessages),
-    ];
+    const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+    let nextFrozenPrefix;
+    let verify;
+    if (isSlidingWindow) {
+      const pruned = pruneEvictedLedgerTurns(nextLedger, activeTurnIds);
+      nextLedger.turns = pruned.survivingTurns;
+      nextLedger.totalDeltaTokens = pruned.survivingDeltaTokens;
+      nextLedger.firstChatId = currZone.part.firstChatId;
+      const slidingChat = assembleSlidingChatWithDeltas(
+        currZone.chatMessages,
+        currZone.preChatMessages.length,
+        pruned.survivingTurns,
+        activeUser.id,
+        '',
+        settings?.insertPosition || 'before_last_user'
+      );
+      nextFrozenPrefix = [...workingFrozenPreChat, ...slidingChat];
+      verify = findCommonPrefix(workingFrozenPreChat, nextFrozenPrefix);
+    } else {
+      nextFrozenPrefix = [
+        ...cloneMessages(workingPrev.frozenSentPrefix),
+        ...cloneMessages(diffSummary.newTailMessages),
+      ];
+      verify = findCommonPrefix(workingPrev.frozenSentPrefix, nextFrozenPrefix);
+    }
     const outMessages = [...nextFrozenPrefix, ...cloneMessages(diffSummary.postMessages)];
-    const verify = findCommonPrefix(workingPrev.frozenSentPrefix, outMessages);
     return {
       outcome: 'fast_path',
       reason: 'post_chat_only_change',
       messages: outMessages,
       nextScopeState: {
         ...workingPrev,
+        frozenPreChat: workingFrozenPreChat,
         frozenSentPrefix: nextFrozenPrefix,
         lastRawMessages: cloneMessages(rawList),
         lastRawHash: currRawHash,
@@ -2674,6 +3050,7 @@ async function processRequestTurn({
         lastActiveUserHash: activeUser.messageHash,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
+        ledger: nextLedger,
       },
       prefixPreserved: verify.preserved,
       jevResult: null,
@@ -2700,7 +3077,6 @@ async function processRequestTurn({
   });
 
   if (!jevResult || !jevResult.ok) {
-    // Fail-Open: pass original messages untouched and update baseline so next turn isn't desynced.
     const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
     return {
       outcome: 'fail_open',
@@ -2729,6 +3105,15 @@ async function processRequestTurn({
 
   // 10. Select candidate blocks, deduplicate overlapping spans, and update Append Ledger
   const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+  let carriedEvictedItems = [];
+  if (isSlidingWindow) {
+    const pruned = pruneEvictedLedgerTurns(nextLedger, activeTurnIds);
+    nextLedger.turns = pruned.survivingTurns;
+    nextLedger.totalDeltaTokens = pruned.survivingDeltaTokens;
+    nextLedger.firstChatId = currZone.part.firstChatId;
+    carriedEvictedItems = pruned.carriedItems;
+  }
+
   const priorLatestByKey = new Map();
   for (const turn of nextLedger.turns) {
     for (const item of turn.items || []) {
@@ -2819,6 +3204,19 @@ async function processRequestTurn({
     }
   }
 
+  // Carry forward any active items from evicted sliding-window turns that weren't updated this turn.
+  for (const carried of carriedEvictedItems) {
+    if (seenKeysThisTurn.has(carried.key)) continue;
+    seenKeysThisTurn.add(carried.key);
+    seq += 1;
+    turnItems.push({
+      ...carried,
+      mode: 'full',
+      contentLabel: `T${turnLabel}-${seq}`,
+      replaces: undefined,
+    });
+  }
+
   const deltaText = formatDeltaMarkdown(turnLabel, turnItems);
   const deltaTokens = estimateTokens(deltaText);
 
@@ -2839,17 +3237,31 @@ async function processRequestTurn({
     };
   }
 
-  const tailWithDelta = assembleTailWithDelta(
-    diffSummary.newTailMessages,
-    deltaText,
-    settings?.insertPosition || 'before_last_user'
-  );
+  let nextFrozenPrefix;
+  let prefixCheck;
 
-  const nextFrozenPrefix = [...cloneMessages(workingPrev.frozenSentPrefix), ...tailWithDelta];
+  if (isSlidingWindow) {
+    const slidingChat = assembleSlidingChatWithDeltas(
+      currZone.chatMessages,
+      currZone.preChatMessages.length,
+      nextLedger.turns,
+      activeUser.id,
+      deltaText,
+      settings?.insertPosition || 'before_last_user'
+    );
+    nextFrozenPrefix = [...workingFrozenPreChat, ...slidingChat];
+    prefixCheck = findCommonPrefix(workingFrozenPreChat, nextFrozenPrefix);
+  } else {
+    const tailWithDelta = assembleTailWithDelta(
+      diffSummary.newTailMessages,
+      deltaText,
+      settings?.insertPosition || 'before_last_user'
+    );
+    nextFrozenPrefix = [...cloneMessages(workingPrev.frozenSentPrefix), ...tailWithDelta];
+    prefixCheck = findCommonPrefix(workingPrev.frozenSentPrefix, nextFrozenPrefix);
+  }
+
   const outMessages = [...nextFrozenPrefix, ...cloneMessages(diffSummary.postMessages)];
-
-  // Guarantee byte-exact prefix preservation against previous frozen prefix!
-  const prefixCheck = findCommonPrefix(workingPrev.frozenSentPrefix, outMessages);
 
   if (deltaText) {
     nextLedger.turns.push({
@@ -2858,7 +3270,7 @@ async function processRequestTurn({
       messageHash: activeUser.messageHash,
       text: deltaText,
       tokens: deltaTokens,
-      items: turnItems.map(({ text: _omitText, ...meta }) => meta),
+      items: turnItems,
     });
     nextLedger.totalDeltaTokens += deltaTokens;
   }
@@ -2871,13 +3283,16 @@ async function processRequestTurn({
     outcome: relocatedCount > 0 || refCount > 0 ? 'relocated' : 'frozen_noise_ignored',
     reason:
       relocatedCount > 0
-        ? 'jev_relocated_to_tail'
+        ? isSlidingWindow
+          ? 'jev_relocated_sliding_window'
+          : 'jev_relocated_to_tail'
         : refCount > 0
           ? 'jev_ref_only'
           : 'jev_ignored_noise',
     messages: outMessages,
     nextScopeState: {
       ...workingPrev,
+      frozenPreChat: workingFrozenPreChat,
       frozenSentPrefix: nextFrozenPrefix,
       lastRawMessages: cloneMessages(rawList),
       lastRawHash: currRawHash,
@@ -2892,9 +3307,11 @@ async function processRequestTurn({
     jevResult,
     summary: {
       turnLabel: deltaText ? turnLabel : null,
+      slidingWindow: isSlidingWindow,
       relocatedCount,
       refCount,
       ignoredCount,
+      carriedCount: carriedEvictedItems.length,
       deltaTokens,
     },
   };
