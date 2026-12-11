@@ -1,4 +1,4 @@
-export const VERSION = '0.1.0';
+export const VERSION = '0.2.0';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -49,6 +49,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   pinnedModel: '',
   timeoutMs: 4000,
   insertPosition: 'before_last_user',
+  blueprintReuseEnabled: true,
   actionConfidenceThreshold: 0.6,
   boundaryConfidenceThreshold: 0.55,
   contradictionWarningThreshold: 0.75,
@@ -83,6 +84,7 @@ export function normalizeSettings(raw) {
     pinnedModel,
     timeoutMs: clampNumber(input.timeoutMs, DEFAULT_SETTINGS.timeoutMs, 1000, 30000, true),
     insertPosition,
+    blueprintReuseEnabled: input.blueprintReuseEnabled !== false,
     actionConfidenceThreshold: clampNumber(
       input.actionConfidenceThreshold,
       DEFAULT_SETTINGS.actionConfidenceThreshold,

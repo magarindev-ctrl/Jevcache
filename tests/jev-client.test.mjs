@@ -59,6 +59,56 @@ test('buildDecisionBatchPayload skips boundary question when only 1 candidate ex
   assert.equal(payload.questions.h0_boundary, undefined);
 });
 
+test('buildDecisionBatchPayload embeds 3-turn stability profile and trajectories within 28KB budget', () => {
+  const hunks = [
+    {
+      id: 'hunk_volatile',
+      changeKind: 'modified',
+      messageIndex: 15,
+      role: 'user',
+      beforeText: 'Day: 2',
+      afterText: 'Day: 3',
+      prefixShare: 0.002,
+      candidates: [
+        { level: 'L0_line', text: 'Day: 3', description: 'line' },
+        { level: 'L2_section', text: '<TurnMeta>\nDay: 3\n</TurnMeta>', description: 'section' },
+      ],
+      hints: { enclosingTag: 'TurnMeta' },
+    },
+  ];
+  const threeTurnProfile = {
+    windowTurns: 3,
+    chatWindowPattern: 'sliding_window',
+    preChatSegmentCount: 32,
+    chatSegmentCount: 4,
+    stabilityMap: [
+      { range: '#1..#15', status: 'stable_3of3', segments: 15, totalChars: 71000 },
+      { range: '#16', role: 'user', status: 'mutated_every_turn_2of2', chars: 38998, charRange: '38994..38998', head: 'World' },
+      { range: '#17..#31', status: 'stable_3of3', segments: 15, totalChars: 75000 },
+    ],
+    hunkTrajectories: {
+      hunk_volatile: {
+        slotKey: 'user:15:<TurnMeta>',
+        observedInRecentTurns: 2,
+        windowTurns: 3,
+        isHabitualVolatile: true,
+        recentTransitions: [
+          { turnSeq: 2, changeKind: 'modified', deltaChars: 6, before: 'Day: 1', after: 'Day: 2' },
+          { turnSeq: 3, changeKind: 'modified', deltaChars: 6, before: 'Day: 2', after: 'Day: 3' },
+        ],
+      },
+    },
+  };
+
+  const payload = buildDecisionBatchPayload(hunks, DEFAULT_SETTINGS, threeTurnProfile);
+  assert.equal(payload.state.promptStability3Turns.windowTurns, 3);
+  assert.equal(payload.state.promptStability3Turns.chatWindowPattern, 'sliding_window');
+  assert.equal(payload.state.promptStability3Turns.stabilityMap.length, 3);
+  assert.equal(payload.state.hunks[0].threeTurnHistory.isHabitualVolatile, true);
+  assert.equal(payload.state.hunks[0].threeTurnHistory.recentTransitions.length, 2);
+  assert.ok(utf8ByteLength(JSON.stringify(payload)) <= DEFAULT_SETTINGS.maxStateBytes);
+});
+
 test('callJevDecisions parses exact usage.cost and resolved snapshot model', async () => {
   let capturedUrl = '';
   let capturedAuth = '';

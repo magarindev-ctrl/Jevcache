@@ -382,6 +382,13 @@ export function createSettingsUI(controller) {
         draft.useLorebookHints = e.target.checked;
       },
     });
+    const blueprintCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.blueprintReuseEnabled,
+      onChange: (e) => {
+        draft.blueprintReuseEnabled = e.target.checked;
+      },
+    });
 
     const insertSelect = el(
       'select',
@@ -402,6 +409,10 @@ export function createSettingsUI(controller) {
     const rebuildCard = el('section', { className: 'jc-card' }, [
       el('h2', { text: '2. 송신 전문 재구성 설정' }),
       el('label', { className: 'jc-check' }, [enabledCheck, 'Jevcache 활성화 (메인 모델 요청 캐싱 최적화)']),
+      el('label', { className: 'jc-check' }, [
+        blueprintCheck,
+        '3턴 변동 청사진 학습·재사용 (확정된 상습 변동 슬롯은 Jev 호출 0회)',
+      ]),
       el('label', { className: 'jc-check' }, [loreHintCheck, '활성 로어북 이름 힌트 수집 (출처 라벨 정확도 향상)']),
       el('div', { className: 'jc-field' }, [
         el('label', { text: '변경 자료 블럭 삽입 위치' }),
@@ -411,6 +422,17 @@ export function createSettingsUI(controller) {
     frag.appendChild(rebuildCard);
 
     // 3. Auto Epoch Reset & Break-Even Controls
+    const blueprintSummaryLine =
+      currentScopeInfo && currentScopeInfo.blueprintSlotCount > 0
+        ? `학습된 청사진 슬롯 ${currentScopeInfo.blueprintSlotCount}개 (관측 ${currentScopeInfo.turnsTracked}턴): ` +
+          currentScopeInfo.blueprintSlots
+            .map(
+              (s) =>
+                `${s.positionLabel}→${s.action === 'ignore_keep_frozen' ? '무시' : s.boundaryLevel}(${s.learnedFromTurns >= 3 ? `확정·재사용 ${s.hitCount}회` : `${s.learnedFromTurns}/3턴 학습중`})`
+            )
+            .join(' · ')
+        : null;
+
     const rebaseCard = el('section', { className: 'jc-card' }, [
       el('h2', { text: '3. 자동 리베이스(Epoch Reset) 손익분기 제어' }),
       el('p', {
@@ -419,6 +441,7 @@ export function createSettingsUI(controller) {
           ? `현재 채팅(${currentScopeInfo.scopeKey}): 동결 ${currentScopeInfo.frozenTurnCount}턴 · 누적 델타 약 ${currentScopeInfo.totalDeltaTokens.toLocaleString()} 토큰`
           : '현재 채팅에 저장된 캐시 기준점이 아직 없습니다 (다음 전송 시 자동 생성).',
       }),
+      blueprintSummaryLine ? el('p', { className: 'jc-help', text: blueprintSummaryLine }) : null,
       el('div', { className: 'jc-grid' }, [
         el('div', { className: 'jc-field' }, [
           el('label', { text: '프리픽스 변경 비율 상한 (%)' }),
@@ -618,6 +641,11 @@ export function createSettingsUI(controller) {
           el('span', { className: 'jc-kpi-label', text: 'Fast Path 스킵 (Jev 0회)' }),
           el('span', { className: 'jc-kpi-val', text: `${stats.fastPathSkips} (${fastRate}%)` }),
           el('span', { className: 'jc-kpi-sub', text: `전체 처리 요청 ${stats.totalRequests}회` }),
+        ]),
+        el('div', { className: 'jc-kpi' }, [
+          el('span', { className: 'jc-kpi-label', text: '청사진 재사용 (Jev 0회)' }),
+          el('span', { className: 'jc-kpi-val', text: `${stats.blueprintReuseHits || 0}회` }),
+          el('span', { className: 'jc-kpi-sub', text: '3턴 학습 완료 슬롯 즉시 적용' }),
         ]),
         el('div', { className: 'jc-kpi' }, [
           el('span', { className: 'jc-kpi-label', text: '프리픽스 바이트 유지' }),

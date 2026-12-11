@@ -187,6 +187,109 @@ test('End-to-end controller: local API key isolation, main-model filter, retry c
   assert.ok(!JSON.stringify(logs).includes('localonlysecret999'));
 });
 
+test('Controller tracks blueprintReuseHits stat and exposes learned blueprint slots in scope summary', async () => {
+  let jevHttpCalls = 0;
+  let lastPayload = null;
+  const mockFetch = async (_url, opts) => {
+    jevHttpCalls += 1;
+    lastPayload = JSON.parse(opts.body);
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          id: `gen-dec-bp-${jevHttpCalls}`,
+          model: 'typesafe/jev-1.14-20261201',
+          answers: {
+            h0_action: { type: 'choice', choice: 'relocate_to_tail', confidence: 0.96 },
+            h0_boundary: { type: 'choice', choice: 'L2_section', confidence: 0.93 },
+            h0_source: { type: 'choice', choice: 'status_tracker', confidence: 0.95 },
+            h0_contradiction: { type: 'noul', noul: 0.1 },
+            h0_priority: { type: 'score', score: 1.8 },
+          },
+          usage: { input_tokens: 700, output_tokens: 40, cost: 0.0000294 },
+        });
+      },
+    };
+  };
+
+  const api = createMockRisuApi({ nativeFetch: mockFetch });
+  api.getCharacter = async () => ({
+    chaId: 'char-bp',
+    name: 'Aria',
+    chats: [
+      {
+        id: 'chat-bp',
+        message: [
+          { chatId: 'u1', role: 'user', data: '1' },
+          { chatId: 'a1', role: 'char', data: '1r' },
+          { chatId: 'u2', role: 'user', data: '2' },
+          { chatId: 'a2', role: 'char', data: '2r' },
+          { chatId: 'u3', role: 'user', data: '3' },
+          { chatId: 'a3', role: 'char', data: '3r' },
+          { chatId: 'u4', role: 'user', data: '4' },
+        ],
+      },
+    ],
+  });
+
+  let clock = 10_000;
+  const ctrl = createJevcacheController(api, { nowFn: () => clock });
+  await ctrl.saveApiKey('sk-or-v1-bptestsecret999');
+
+  const sysBase = 'You are Aria. Keep story coherent across turns.\n'.repeat(12);
+  const turn1 = [
+    { role: 'system', content: `${sysBase}<Status>\nHP: 100\n</Status>` },
+    { role: 'user', memo: 'u1', content: '1' },
+  ];
+  await ctrl.handleBeforeRequest(turn1, 'model');
+  assert.equal(jevHttpCalls, 0);
+
+  clock += 5000;
+  const turn2 = [
+    { role: 'system', content: `${sysBase}<Status>\nHP: 90\n</Status>` },
+    { role: 'user', memo: 'u1', content: '1' },
+    { role: 'assistant', memo: 'a1', content: '1r' },
+    { role: 'user', memo: 'u2', content: '2' },
+  ];
+  await ctrl.handleBeforeRequest(turn2, 'model');
+  assert.equal(jevHttpCalls, 1);
+  assert.equal(lastPayload.state.promptStability3Turns.windowTurns, 2);
+
+  clock += 5000;
+  const turn3 = [
+    { role: 'system', content: `${sysBase}<Status>\nHP: 80\n</Status>` },
+    ...turn2.slice(1),
+    { role: 'assistant', memo: 'a2', content: '2r' },
+    { role: 'user', memo: 'u3', content: '3' },
+  ];
+  await ctrl.handleBeforeRequest(turn3, 'model');
+  assert.equal(jevHttpCalls, 2);
+  assert.equal(lastPayload.state.promptStability3Turns.windowTurns, 3);
+
+  // Turn 4: pure blueprint hit -> 0 HTTP calls!
+  clock += 5000;
+  const turn4 = [
+    { role: 'system', content: `${sysBase}<Status>\nHP: 70\n</Status>` },
+    ...turn3.slice(1),
+    { role: 'assistant', memo: 'a3', content: '3r' },
+    { role: 'user', memo: 'u4', content: '4' },
+  ];
+  const out4 = await ctrl.handleBeforeRequest(turn4, 'model');
+  assert.equal(jevHttpCalls, 2);
+  assert.ok(out4[0].content.includes('HP: 100'));
+  assert.ok(out4.filter((m) => m.name === DELTA_MSG_NAME).at(-1).content.includes('HP: 70'));
+
+  const stats = await ctrl.getStats();
+  assert.equal(stats.jevCalls, 2);
+  assert.equal(stats.blueprintReuseHits, 1);
+
+  const summary = await ctrl.getCurrentScopeSummary();
+  assert.equal(summary.blueprintSlotCount, 1);
+  assert.equal(summary.turnsTracked, 3);
+  assert.equal(summary.blueprintSlots[0].hitCount, 1);
+});
+
 test('Built dist/jevcache.js bundle has valid RisuAI v3 headers and initializes cleanly in sandbox', async () => {
   const bundlePath = resolve(rootDir, 'dist/jevcache.js');
   const code = await readFile(bundlePath, 'utf8');

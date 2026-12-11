@@ -21,6 +21,7 @@ const MODULE_ORDER = [
   'src/jev-client.js',
   'src/scope.js',
   'src/diff.js',
+  'src/profiler.js',
   'src/rebuilder.js',
   'src/ui.js',
   'src/main.js',

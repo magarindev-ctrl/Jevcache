@@ -48,6 +48,7 @@ export function createDefaultStats() {
     schemaVersion: 1,
     totalRequests: 0,
     fastPathSkips: 0,
+    blueprintReuseHits: 0,
     jevCalls: 0,
     jevErrors: 0,
     jevInputTokens: 0,

@@ -46,7 +46,7 @@ function truncatePreview(text, maxChars) {
   return `${s.slice(0, head)}\n...[truncated]...\n${s.slice(-tail)}`;
 }
 
-function serializeHunkForState(hunk, previewBudget) {
+function serializeHunkForState(hunk, previewBudget, trajectory = null) {
   const candidatesObj = {};
   const list = Array.isArray(hunk.candidates) ? hunk.candidates : [];
   const candBudget = Math.max(160, Math.floor(previewBudget * 0.8));
@@ -56,6 +56,22 @@ function serializeHunkForState(hunk, previewBudget) {
       preview: truncatePreview(c.text, candBudget),
     };
   }
+  const historyObj = trajectory
+    ? {
+        slotKey: trajectory.slotKey,
+        observedInRecentTurns: trajectory.observedInRecentTurns,
+        windowTurns: trajectory.windowTurns,
+        isHabitualVolatile: trajectory.isHabitualVolatile,
+        recentTransitions: (trajectory.recentTransitions || []).slice(-3).map((t) => ({
+          turnSeq: t.turnSeq,
+          changeKind: t.changeKind,
+          deltaChars: t.deltaChars,
+          before: truncatePreview(t.before || '', Math.min(120, Math.floor(previewBudget * 0.3))),
+          after: truncatePreview(t.after || '', Math.min(120, Math.floor(previewBudget * 0.3))),
+        })),
+      }
+    : null;
+
   return {
     id: hunk.id,
     changeKind: hunk.changeKind,
@@ -72,22 +88,40 @@ function serializeHunkForState(hunk, previewBudget) {
     after: truncatePreview(hunk.afterText || '', previewBudget),
     contextBefore: truncatePreview(hunk.contextBefore || '', Math.floor(previewBudget * 0.4)),
     contextAfter: truncatePreview(hunk.contextAfter || '', Math.floor(previewBudget * 0.4)),
+    ...(historyObj ? { threeTurnHistory: historyObj } : {}),
     candidates: candidatesObj,
   };
 }
 
-export function buildDecisionBatchPayload(hunks, settings) {
+export function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = null) {
   const model = resolveModelSlug(settings);
   const maxBytes = settings?.maxStateBytes || 28000;
 
-  let previewBudget = 700;
+  let previewBudget = 680;
   let state = null;
   let questions = null;
 
+  const compactProfile = threeTurnProfile
+    ? {
+        windowTurns: threeTurnProfile.windowTurns,
+        chatWindowPattern: threeTurnProfile.chatWindowPattern,
+        preChatSegmentCount: threeTurnProfile.preChatSegmentCount,
+        chatSegmentCount: threeTurnProfile.chatSegmentCount,
+        stabilityMap: (threeTurnProfile.stabilityMap || []).slice(0, 24),
+      }
+    : null;
+
   for (let attempt = 0; attempt < 4; attempt++) {
     state = {
-      task: 'Optimize RisuAI prompt caching by judging prefix diffs and choosing self-contained boundary blocks.',
-      hunks: hunks.map((h) => serializeHunkForState(h, previewBudget)),
+      task: 'Optimize RisuAI prompt caching by analyzing the 3-turn prompt stability profile and judging prefix diffs to pick optimal reusable slot rules and self-contained boundary blocks.',
+      ...(compactProfile ? { promptStability3Turns: compactProfile } : {}),
+      hunks: hunks.map((h) =>
+        serializeHunkForState(
+          h,
+          previewBudget,
+          threeTurnProfile?.hunkTrajectories?.[h.id] || null
+        )
+      ),
     };
     questions = {};
 
@@ -96,7 +130,7 @@ export function buildDecisionBatchPayload(hunks, settings) {
       const prefix = `h${i}`;
       questions[`${prefix}_action`] = {
         type: 'choice',
-        instructions: `For hunk "${h.id}" (role=${h.role}, changeKind=${h.changeKind}), should we freeze the old prefix and relocate this change to the tail, ignore it as noise, or rebase/reset the cache?`,
+        instructions: `Using state.promptStability3Turns and state.hunks[${i}].threeTurnHistory (when present), for hunk "${h.id}" (role=${h.role}, changeKind=${h.changeKind}), should we freeze the prefix and relocate this change to the tail, ignore it as trivial noise, or rebase/reset the cache?`,
         criteria: ACTION_CRITERIA,
       };
 
@@ -108,7 +142,7 @@ export function buildDecisionBatchPayload(hunks, settings) {
         }
         questions[`${prefix}_boundary`] = {
           type: 'choice',
-          instructions: `For hunk "${h.id}", choose the smallest candidate boundary in state.hunks[${i}].candidates that remains completely self-contained and understandable if relocated to a separate Markdown section at the end of the prompt.`,
+          instructions: `For hunk "${h.id}", choose the smallest candidate boundary in state.hunks[${i}].candidates that remains completely self-contained and understandable if relocated to a separate structured section at the end of the prompt.`,
           criteria: boundaryCriteria,
         };
       }
@@ -133,10 +167,10 @@ export function buildDecisionBatchPayload(hunks, settings) {
     }
 
     const totalBytes = utf8ByteLength(JSON.stringify({ model, state, questions }));
-    if (totalBytes <= maxBytes || previewBudget <= 140) {
+    if (totalBytes <= maxBytes || previewBudget <= 120) {
       break;
     }
-    previewBudget = Math.max(140, Math.floor(previewBudget * 0.55));
+    previewBudget = Math.max(120, Math.floor(previewBudget * 0.55));
   }
 
   return { model, state, questions };
@@ -377,7 +411,14 @@ export function interpretHunkDecision(hunk, answers, index, settings) {
   };
 }
 
-export async function evaluateHunksWithJev({ hunks, apiKey, settings, fetchFn = null, api = null }) {
+export async function evaluateHunksWithJev({
+  hunks,
+  apiKey,
+  settings,
+  threeTurnProfile = null,
+  fetchFn = null,
+  api = null,
+}) {
   const batches = chunkHunksForJev(hunks, settings);
   if (batches.length === 0) {
     return {
@@ -392,7 +433,7 @@ export async function evaluateHunksWithJev({ hunks, apiKey, settings, fetchFn = 
 
   const results = await Promise.all(
     batches.map((batch) => {
-      const payload = buildDecisionBatchPayload(batch, settings);
+      const payload = buildDecisionBatchPayload(batch, settings, threeTurnProfile);
       return callJevDecisions({
         apiKey,
         model: payload.model,

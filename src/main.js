@@ -73,8 +73,8 @@ export function createJevcacheController(api, options = {}) {
         settings,
         apiKey,
         nowMs,
-        evaluateJevFn: ({ hunks, apiKey: key, settings: cfg }) =>
-          evaluateHunksWithJev({ hunks, apiKey: key, settings: cfg, fetchFn, api }),
+        evaluateJevFn: ({ hunks, apiKey: key, settings: cfg, threeTurnProfile }) =>
+          evaluateHunksWithJev({ hunks, apiKey: key, settings: cfg, threeTurnProfile, fetchFn, api }),
       });
 
       if (result.nextScopeState) {
@@ -95,6 +95,9 @@ export function createJevcacheController(api, options = {}) {
           result.outcome === 'continue_transient'
         ) {
           st.fastPathSkips += 1;
+        }
+        if (result.summary?.blueprintReusedCount > 0 && result.summary?.jevEvaluatedCount === 0) {
+          st.blueprintReuseHits = (st.blueprintReuseHits || 0) + 1;
         }
         if (result.prefixPreserved) {
           st.prefixKeptCount += 1;
@@ -184,11 +187,24 @@ export function createJevcacheController(api, options = {}) {
     const scope = await resolveChatScope(api, [], settings);
     const state = await storage.getScopeState(scope.scopeKey);
     if (!state || !state.ledger) return null;
+    const slots = Object.values(state.blueprint?.slots || {});
     return {
       scopeKey: scope.scopeKey,
       frozenTurnCount: state.ledger.frozenTurnCount || 0,
       totalDeltaTokens: state.ledger.totalDeltaTokens || 0,
       turnsCount: Array.isArray(state.ledger.turns) ? state.ledger.turns.length : 0,
+      turnsTracked: Array.isArray(state.turnHistory) ? state.turnHistory.length : 0,
+      blueprintSlotCount: slots.length,
+      blueprintSlots: slots
+        .sort((a, b) => (b.hitCount || 0) - (a.hitCount || 0) || (b.lastSeenAtMs || 0) - (a.lastSeenAtMs || 0))
+        .slice(0, 8)
+        .map((s) => ({
+          positionLabel: s.positionLabel,
+          action: s.action,
+          boundaryLevel: s.boundaryLevel,
+          learnedFromTurns: s.learnedFromTurns || 0,
+          hitCount: s.hitCount || 0,
+        })),
     };
   }
 

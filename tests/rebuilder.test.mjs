@@ -577,3 +577,165 @@ test('Sliding-window maxContext chat freezes preChat instead of falsely firing p
   assert.equal(rMidDel.reason, 'past_chat_deleted');
 });
 
+test('3-turn blueprint learning reuses confirmed volatile slots with 0 Jev calls on Turn 4+, partially calls Jev for novel hunks, and survives TTL reset', async () => {
+  const seenProfiles = [];
+  const seenHunkCounts = [];
+  const baseMock = makeMockJev();
+  const jev = async (args) => {
+    seenProfiles.push(args.threeTurnProfile);
+    seenHunkCounts.push(args.hunks.length);
+    return baseMock(args);
+  };
+  jev.getCallCount = () => baseMock.getCallCount();
+
+  const chatIds = new Set(['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7', 'm8', 'm9', 'm10', 'm11', 'm12']);
+  const hugePreStatic = 'Static world & preset instructions.\n'.repeat(80);
+  const hugePreLate = 'Huge OOC / long-term background block.\n'.repeat(120);
+
+  const makePrompt = (day, dynSys, chatSlice, extraLore = '') => [
+    { role: 'system', content: extraLore ? `${hugePreStatic}\n<Lore>\n${extraLore}\n</Lore>` : hugePreStatic },
+    { role: 'user', content: `World sheet\n<TurnMeta>\nDay: ${day}\n</TurnMeta>\nRest of sheet.` },
+    { role: 'user', content: hugePreLate },
+    { role: 'user', content: `[System]\n${dynSys}` },
+    ...chatSlice,
+  ];
+
+  // Turn 1: Baseline
+  const r1 = await processRequestTurn({
+    scopeKey: 's_bp',
+    currRawMessages: makePrompt(1, 'Step: 1', [
+      { role: 'assistant', memo: 'm1', content: 'A1' },
+      { role: 'user', memo: 'm2', content: 'U1' },
+      { role: 'assistant', memo: 'm3', content: 'A2' },
+      { role: 'user', memo: 'm4', content: 'U2' },
+    ]),
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  assert.equal(r1.outcome, 'baseline_created');
+
+  // Turn 2: 2 slots mutate -> Jev called (windowTurns = 2, learns draft rules)
+  const r2 = await processRequestTurn({
+    scopeKey: 's_bp',
+    currRawMessages: makePrompt(2, 'Step: 2', [
+      { role: 'assistant', memo: 'm3', content: 'A2' },
+      { role: 'user', memo: 'm4', content: 'U2' },
+      { role: 'assistant', memo: 'm5', content: 'A3' },
+      { role: 'user', memo: 'm6', content: 'U3' },
+    ]),
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(jev.getCallCount(), 1);
+  assert.equal(seenProfiles[0].windowTurns, 2);
+  assert.equal(seenHunkCounts[0], 2);
+
+  // Turn 3: Same 2 slots mutate again -> Jev called with full 3-turn profile (confirms blueprint!)
+  const r3 = await processRequestTurn({
+    scopeKey: 's_bp',
+    currRawMessages: makePrompt(3, 'Step: 3', [
+      { role: 'assistant', memo: 'm5', content: 'A3' },
+      { role: 'user', memo: 'm6', content: 'U3' },
+      { role: 'assistant', memo: 'm7', content: 'A4' },
+      { role: 'user', memo: 'm8', content: 'U4' },
+    ]),
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(r3.outcome, 'relocated');
+  assert.equal(jev.getCallCount(), 2);
+  assert.equal(seenProfiles[1].windowTurns, 3);
+  assert.equal(seenProfiles[1].chatWindowPattern, 'sliding_window');
+  assert.equal(r3.summary.blueprintSlotCount, 2);
+
+  // Turn 4: Same 2 slots mutate -> PURE BLUEPRINT REUSE! 0 Jev calls, byte-exact frozenPreChat!
+  const r4 = await processRequestTurn({
+    scopeKey: 's_bp',
+    currRawMessages: makePrompt(4, 'Step: 4', [
+      { role: 'assistant', memo: 'm7', content: 'A4' },
+      { role: 'user', memo: 'm8', content: 'U4' },
+      { role: 'assistant', memo: 'm9', content: 'A5' },
+      { role: 'user', memo: 'm10', content: 'U5' },
+    ]),
+    prevScopeState: r3.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  assert.equal(r4.outcome, 'relocated');
+  assert.equal(r4.reason, 'blueprint_reused_sliding_window');
+  assert.equal(r4.prefixPreserved, true);
+  assert.equal(jev.getCallCount(), 2); // Still 2 -> 0 Jev calls on Turn 4!
+  assert.equal(r4.jevResult, null);
+  assert.equal(r4.summary.blueprintReusedCount, 2);
+  assert.equal(r4.summary.jevEvaluatedCount, 0);
+  assert.equal(findCommonPrefix(r1.nextScopeState.frozenPreChat, r4.messages).preserved, true);
+  const delta4 = r4.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+  assert.ok(delta4.content.includes('Day: 4'));
+  assert.ok(delta4.content.includes('Step: 4'));
+
+  // Turn 5: Known slots mutate AND a brand-new <Lore> hunk appears in system #1 -> ONLY the 1 novel hunk goes to Jev!
+  const r5 = await processRequestTurn({
+    scopeKey: 's_bp',
+    currRawMessages: makePrompt(
+      5,
+      'Step: 5',
+      [
+        { role: 'assistant', memo: 'm9', content: 'A5' },
+        { role: 'user', memo: 'm10', content: 'U5' },
+        { role: 'assistant', memo: 'm11', content: 'A6' },
+        { role: 'user', memo: 'm12', content: 'U6' },
+      ],
+      'Arcadia Knights lore activated'
+    ),
+    prevScopeState: r4.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 5000,
+  });
+  assert.equal(r5.outcome, 'relocated');
+  assert.equal(jev.getCallCount(), 3);
+  assert.equal(seenHunkCounts[2], 1); // Only the novel <Lore> hunk sent to Jev!
+  assert.equal(r5.summary.blueprintReusedCount, 2);
+  assert.equal(r5.summary.jevEvaluatedCount, 1);
+  assert.equal(r5.prefixPreserved, true);
+
+  // Turn 6: Routine TTL auto-rebase preserves learned blueprint slots!
+  const r6Ttl = await processRequestTurn({
+    scopeKey: 's_bp',
+    currRawMessages: makePrompt(6, 'Step: 6', [
+      { role: 'assistant', memo: 'm9', content: 'A5' },
+      { role: 'user', memo: 'm10', content: 'U5' },
+      { role: 'assistant', memo: 'm11', content: 'A6' },
+      { role: 'user', memo: 'm12', content: 'U6' },
+    ]),
+    prevScopeState: r5.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 5000 + 700_000,
+  });
+  assert.equal(r6Ttl.outcome, 'auto_rebase');
+  assert.equal(r6Ttl.reason, 'implicit_ttl_expired');
+  assert.ok(Object.keys(r6Ttl.nextScopeState.blueprint.slots).length >= 2);
+});
+
+

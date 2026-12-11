@@ -23,6 +23,15 @@ import {
   extractPrefixDiff,
   findCommonPrefix,
 } from './diff.js';
+import {
+  createTurnHistoryEntry,
+  nextTurnSeq,
+  appendTurnHistory,
+  buildThreeTurnProfile,
+  createEmptyBlueprint,
+  matchHunksAgainstBlueprint,
+  updateBlueprint,
+} from './profiler.js';
 
 function createEpochId(nowMs = Date.now()) {
   return `ep-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -275,10 +284,10 @@ function pruneEvictedLedgerTurns(ledger, activeTurnIds) {
   let hasDanglingSurvivingRef = false;
   for (const t of survivingTurns) {
     for (const item of t.items || []) {
+      // Only `ref` entries omit body text and genuinely depend on an evicted turn's content.
+      // `update` entries already carry the complete latest text verbatim, so evicting a
+      // previously superseded older turn in a sliding window leaves zero missing context.
       if (item.mode === 'ref' && !survivingLabels.has(item.contentLabel)) {
-        hasDanglingSurvivingRef = true;
-      }
-      if (item.mode === 'update' && item.replaces && !survivingLabels.has(item.replaces)) {
         hasDanglingSurvivingRef = true;
       }
     }
@@ -399,6 +408,7 @@ export function evaluatePostJevEpochReset(hunks, decisions, settings) {
 
   for (let i = 0; i < decisions.length; i++) {
     const d = decisions[i];
+    if (!d) continue;
     const h = hunks[i];
     if (d.action === 'rebase_reset') {
       return { shouldReset: true, reason: 'jev_rebase_reset', hunkId: h?.id };
@@ -522,16 +532,44 @@ function assembleSlidingChatWithDeltas(
   return out;
 }
 
+const ROUTINE_RESET_REASONS = new Set([
+  'implicit_ttl_expired',
+  'delta_tokens_limit',
+  'frozen_turns_limit',
+  'delta_tokens_limit_projected',
+]);
+
 /**
  * Build a fresh Epoch 0 baseline state from current raw messages.
+ * Optionally preserves a learned caching blueprint and rolling 3-turn history
+ * across routine break-even / TTL resets where prompt structure did not change.
  */
-function buildBaselineState(scopeKey, currRawMessages, chatMessageIds, nowMs) {
+function buildBaselineState(
+  scopeKey,
+  currRawMessages,
+  chatMessageIds,
+  nowMs,
+  preservedBlueprint = null,
+  prevTurnHistory = []
+) {
   const zone = extractPrefixZone(currRawMessages, chatMessageIds);
   const activeUser = findActiveUserTurn(currRawMessages, chatMessageIds);
   const frozenPreChat = cloneMessages(zone.preChatMessages);
   const frozenSentPrefix = cloneMessages(zone.prefixMessages);
   const staticHash = hashText(frozenPreChat.map(messageFingerprint).join('|'));
   const epochId = createEpochId(nowMs);
+  const baseHistory = Array.isArray(prevTurnHistory) ? prevTurnHistory : [];
+  const entry = createTurnHistoryEntry({
+    currRawMessages,
+    chatMessageIds,
+    diffSummary: null,
+    slidingWindow: false,
+    turnSeq: nextTurnSeq(baseHistory),
+    nowMs,
+  });
+  const blueprint = preservedBlueprint
+    ? { ...JSON.parse(JSON.stringify(preservedBlueprint)), epochId }
+    : createEmptyBlueprint(epochId);
 
   return {
     scopeKey,
@@ -545,8 +583,22 @@ function buildBaselineState(scopeKey, currRawMessages, chatMessageIds, nowMs) {
     lastActiveUserHash: activeUser?.messageHash || null,
     lastRequestAtMs: nowMs,
     beforeLastTurn: null,
+    turnHistory: appendTurnHistory(baseHistory, entry),
+    blueprint,
     ledger: createEmptyLedger(zone.part.firstChatId, staticHash, epochId),
   };
+}
+
+function buildResetState(scopeKey, currRawMessages, chatMessageIds, nowMs, reason, prevState, blueprintOverride = null) {
+  const keepBlueprint = ROUTINE_RESET_REASONS.has(reason) && Boolean(blueprintOverride || prevState?.blueprint);
+  return buildBaselineState(
+    scopeKey,
+    currRawMessages,
+    chatMessageIds,
+    nowMs,
+    keepBlueprint ? blueprintOverride || prevState.blueprint : null,
+    keepBlueprint ? prevState?.turnHistory || [] : []
+  );
 }
 
 /**
@@ -556,6 +608,7 @@ function buildBaselineState(scopeKey, currRawMessages, chatMessageIds, nowMs) {
  * - Reroll (Regenerate) deduplication & rollback
  * - Continue transient handling
  * - Fast Path (0ms, 0 Jev calls) — both growing chat & sliding-window preChat
+ * - 3-Turn Volatility Profile + Jev Caching Blueprint learning & 0-call reuse
  * - Hierarchical Diff + Jev 1-pass Decisions
  * - Frozen Prefix byte-exact preservation + Ledger (full/update/ref/replaces) + Auto Epoch Reset
  * - Sliding-window preChat freezing & active delta carry-forward
@@ -664,6 +717,12 @@ export async function processRequestTurn({
       lastPostMessages: cloneMessages(prevScopeState.beforeLastTurn.lastPostMessages || []),
       lastActiveUserId: prevScopeState.beforeLastTurn.lastActiveUserId,
       lastActiveUserHash: prevScopeState.beforeLastTurn.lastActiveUserHash,
+      turnHistory: Array.isArray(prevScopeState.beforeLastTurn.turnHistory)
+        ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.turnHistory))
+        : [],
+      blueprint: prevScopeState.beforeLastTurn.blueprint
+        ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.blueprint))
+        : createEmptyBlueprint(prevScopeState.epochId),
       ledger: JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.ledger)),
       beforeLastTurn: prevScopeState.beforeLastTurn,
     };
@@ -678,6 +737,12 @@ export async function processRequestTurn({
     lastPostMessages: cloneMessages(workingPrev.lastPostMessages || []),
     lastActiveUserId: workingPrev.lastActiveUserId,
     lastActiveUserHash: workingPrev.lastActiveUserHash,
+    turnHistory: Array.isArray(workingPrev.turnHistory)
+      ? JSON.parse(JSON.stringify(workingPrev.turnHistory))
+      : [],
+    blueprint: workingPrev.blueprint
+      ? JSON.parse(JSON.stringify(workingPrev.blueprint))
+      : createEmptyBlueprint(workingPrev.epochId),
     ledger: JSON.parse(JSON.stringify(workingPrev.ledger)),
   };
 
@@ -711,7 +776,7 @@ export async function processRequestTurn({
       nowMs,
     });
     if (preReset.shouldReset) {
-      const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+      const fresh = buildResetState(scopeKey, rawList, chatMessageIds, nowMs, preReset.reason, workingPrev);
       return {
         outcome: 'auto_rebase',
         reason: preReset.reason,
@@ -781,6 +846,18 @@ export async function processRequestTurn({
       nextLedger.frozenTurnCount += 1;
     }
 
+    const nextTurnHistory = appendTurnHistory(
+      workingPrev.turnHistory,
+      createTurnHistoryEntry({
+        currRawMessages: rawList,
+        chatMessageIds,
+        diffSummary: null,
+        slidingWindow: Boolean(fastPath.slidingWindow),
+        turnSeq: nextTurnSeq(workingPrev.turnHistory),
+        nowMs,
+      })
+    );
+
     const outMessages = [...nextFrozenPrefix, ...cloneMessages(fastPath.postMessages)];
 
     return {
@@ -802,6 +879,8 @@ export async function processRequestTurn({
         lastActiveUserHash: activeUser.messageHash,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
+        turnHistory: nextTurnHistory,
+        blueprint: workingPrev.blueprint || createEmptyBlueprint(workingPrev.epochId),
         ledger: nextLedger,
       },
       prefixPreserved: verify.preserved,
@@ -828,7 +907,7 @@ export async function processRequestTurn({
   });
 
   if (preReset.shouldReset) {
-    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    const fresh = buildResetState(scopeKey, rawList, chatMessageIds, nowMs, preReset.reason, workingPrev);
     return {
       outcome: 'auto_rebase',
       reason: preReset.reason,
@@ -870,6 +949,17 @@ export async function processRequestTurn({
       ];
       verify = findCommonPrefix(workingPrev.frozenSentPrefix, nextFrozenPrefix);
     }
+    const nextTurnHistory = appendTurnHistory(
+      workingPrev.turnHistory,
+      createTurnHistoryEntry({
+        currRawMessages: rawList,
+        chatMessageIds,
+        diffSummary: null,
+        slidingWindow: isSlidingWindow,
+        turnSeq: nextTurnSeq(workingPrev.turnHistory),
+        nowMs,
+      })
+    );
     const outMessages = [...nextFrozenPrefix, ...cloneMessages(diffSummary.postMessages)];
     return {
       outcome: 'fast_path',
@@ -886,6 +976,8 @@ export async function processRequestTurn({
         lastActiveUserHash: activeUser.messageHash,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
+        turnHistory: nextTurnHistory,
+        blueprint: workingPrev.blueprint || createEmptyBlueprint(workingPrev.epochId),
         ledger: nextLedger,
       },
       prefixPreserved: verify.preserved,
@@ -893,42 +985,85 @@ export async function processRequestTurn({
     };
   }
 
-  // 8. Call OpenRouter Jev (~typesafe/jev-latest) — Fail-Open on missing key / error / timeout
-  if (!apiKey || typeof evaluateJevFn !== 'function') {
-    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
-    return {
-      outcome: 'fail_open',
-      reason: 'missing_api_key',
-      messages: cloneMessages(rawList),
-      nextScopeState: fresh,
-      prefixPreserved: false,
-      jevResult: null,
-    };
-  }
-
-  const jevResult = await evaluateJevFn({
-    hunks: diffSummary.hunks,
-    apiKey,
-    settings,
+  // 8. Build 3-turn volatility profile & match against confirmed caching blueprint before calling Jev
+  const threeTurnProfile = buildThreeTurnProfile({
+    prevTurnHistory: workingPrev.turnHistory,
+    currRawMessages: rawList,
+    chatMessageIds,
+    diffSummary,
+    slidingWindow: isSlidingWindow,
+    nowMs,
   });
 
-  if (!jevResult || !jevResult.ok) {
-    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
-    return {
-      outcome: 'fail_open',
-      reason: jevResult?.reason || 'jev_error',
-      error: jevResult?.error || 'Jev 호출 실패',
-      messages: cloneMessages(rawList),
-      nextScopeState: fresh,
-      prefixPreserved: false,
-      jevResult,
-    };
+  const { reusedDecisionsByIndex, hunksNeedingJev } = matchHunksAgainstBlueprint(
+    diffSummary.hunks,
+    workingPrev.blueprint,
+    settings
+  );
+
+  let jevResult = null;
+  const decisions = new Array(diffSummary.hunks.length);
+  for (const [origIdx, dec] of reusedDecisionsByIndex.entries()) {
+    decisions[origIdx] = dec;
+  }
+
+  if (hunksNeedingJev.length > 0) {
+    // Call OpenRouter Jev (~typesafe/jev-latest) only for unconfirmed/new/anomalous hunks — Fail-Open on error
+    if (!apiKey || typeof evaluateJevFn !== 'function') {
+      const fresh = buildBaselineState(
+        scopeKey,
+        rawList,
+        chatMessageIds,
+        nowMs,
+        workingPrev.blueprint || null,
+        workingPrev.turnHistory || []
+      );
+      return {
+        outcome: 'fail_open',
+        reason: 'missing_api_key',
+        messages: cloneMessages(rawList),
+        nextScopeState: fresh,
+        prefixPreserved: false,
+        jevResult: null,
+      };
+    }
+
+    jevResult = await evaluateJevFn({
+      hunks: hunksNeedingJev.map((x) => x.hunk),
+      apiKey,
+      settings,
+      threeTurnProfile,
+    });
+
+    if (!jevResult || !jevResult.ok) {
+      const fresh = buildBaselineState(
+        scopeKey,
+        rawList,
+        chatMessageIds,
+        nowMs,
+        workingPrev.blueprint || null,
+        workingPrev.turnHistory || []
+      );
+      return {
+        outcome: 'fail_open',
+        reason: jevResult?.reason || 'jev_error',
+        error: jevResult?.error || 'Jev 호출 실패',
+        messages: cloneMessages(rawList),
+        nextScopeState: fresh,
+        prefixPreserved: false,
+        jevResult,
+      };
+    }
+
+    for (let j = 0; j < hunksNeedingJev.length; j++) {
+      decisions[hunksNeedingJev[j].origIndex] = jevResult.decisions[j];
+    }
   }
 
   // 9. Post-Jev Epoch Reset evaluation
-  const postReset = evaluatePostJevEpochReset(diffSummary.hunks, jevResult.decisions, settings);
+  const postReset = evaluatePostJevEpochReset(diffSummary.hunks, decisions, settings);
   if (postReset.shouldReset) {
-    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    const fresh = buildResetState(scopeKey, rawList, chatMessageIds, nowMs, postReset.reason, workingPrev);
     return {
       outcome: 'auto_rebase',
       reason: postReset.reason,
@@ -939,7 +1074,17 @@ export async function processRequestTurn({
     };
   }
 
-  // 10. Select candidate blocks, deduplicate overlapping spans, and update Append Ledger
+  // 10. Select candidate blocks, deduplicate overlapping spans, update Blueprint & Append Ledger
+  const nextBlueprint = updateBlueprint({
+    prevBlueprint: workingPrev.blueprint,
+    epochId: workingPrev.epochId,
+    hunks: diffSummary.hunks,
+    decisions,
+    windowTurns: threeTurnProfile.windowTurns,
+    resolvedModel: jevResult?.resolvedModel || workingPrev.blueprint?.resolvedModel || '',
+    nowMs,
+  });
+
   const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
   let carriedEvictedItems = [];
   if (isSlidingWindow) {
@@ -971,7 +1116,7 @@ export async function processRequestTurn({
 
   for (let i = 0; i < diffSummary.hunks.length; i++) {
     const hunk = diffSummary.hunks[i];
-    const decision = jevResult.decisions[i];
+    const decision = decisions[i];
     if (!decision || decision.action === 'ignore_keep_frozen') {
       ignoredCount += 1;
       continue;
@@ -1062,7 +1207,15 @@ export async function processRequestTurn({
     nextLedger.turns.length > 0 &&
     nextLedger.totalDeltaTokens + deltaTokens > (settings?.maxDeltaTokens ?? 8000)
   ) {
-    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    const fresh = buildResetState(
+      scopeKey,
+      rawList,
+      chatMessageIds,
+      nowMs,
+      'delta_tokens_limit_projected',
+      workingPrev,
+      nextBlueprint
+    );
     return {
       outcome: 'auto_rebase',
       reason: 'delta_tokens_limit_projected',
@@ -1114,17 +1267,28 @@ export async function processRequestTurn({
 
   const refCount = turnItems.filter((it) => it.mode === 'ref').length;
   const relocatedCount = turnItems.filter((it) => it.mode !== 'ref').length;
+  const pureBlueprintHit = reusedDecisionsByIndex.size > 0 && hunksNeedingJev.length === 0;
+
+  const reason =
+    relocatedCount > 0
+      ? pureBlueprintHit
+        ? isSlidingWindow
+          ? 'blueprint_reused_sliding_window'
+          : 'blueprint_reused_to_tail'
+        : isSlidingWindow
+          ? 'jev_relocated_sliding_window'
+          : 'jev_relocated_to_tail'
+      : refCount > 0
+        ? pureBlueprintHit
+          ? 'blueprint_reused_ref_only'
+          : 'jev_ref_only'
+        : pureBlueprintHit
+          ? 'blueprint_reused_ignored_noise'
+          : 'jev_ignored_noise';
 
   return {
     outcome: relocatedCount > 0 || refCount > 0 ? 'relocated' : 'frozen_noise_ignored',
-    reason:
-      relocatedCount > 0
-        ? isSlidingWindow
-          ? 'jev_relocated_sliding_window'
-          : 'jev_relocated_to_tail'
-        : refCount > 0
-          ? 'jev_ref_only'
-          : 'jev_ignored_noise',
+    reason,
     messages: outMessages,
     nextScopeState: {
       ...workingPrev,
@@ -1137,6 +1301,8 @@ export async function processRequestTurn({
       lastActiveUserHash: activeUser.messageHash,
       lastRequestAtMs: nowMs,
       beforeLastTurn: snapshotBeforeThisTurn,
+      turnHistory: threeTurnProfile.nextTurnHistory,
+      blueprint: nextBlueprint,
       ledger: nextLedger,
     },
     prefixPreserved: prefixCheck.preserved,
@@ -1149,6 +1315,10 @@ export async function processRequestTurn({
       ignoredCount,
       carriedCount: carriedEvictedItems.length,
       deltaTokens,
+      windowTurns: threeTurnProfile.windowTurns,
+      blueprintReusedCount: reusedDecisionsByIndex.size,
+      jevEvaluatedCount: hunksNeedingJev.length,
+      blueprintSlotCount: Object.keys(nextBlueprint.slots || {}).length,
     },
   };
 }

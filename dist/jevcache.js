@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.1.0
+//@display-name Jevcache v0.2.0
 //@api 3.0
-//@version 0.1.0
+//@version 0.2.0
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
@@ -53,6 +53,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   pinnedModel: '',
   timeoutMs: 4000,
   insertPosition: 'before_last_user',
+  blueprintReuseEnabled: true,
   actionConfidenceThreshold: 0.6,
   boundaryConfidenceThreshold: 0.55,
   contradictionWarningThreshold: 0.75,
@@ -86,6 +87,7 @@ function normalizeSettings(raw) {
     pinnedModel,
     timeoutMs: clampNumber(input.timeoutMs, DEFAULT_SETTINGS.timeoutMs, 1000, 30000, true),
     insertPosition,
+    blueprintReuseEnabled: input.blueprintReuseEnabled !== false,
     actionConfidenceThreshold: clampNumber(
       input.actionConfidenceThreshold,
       DEFAULT_SETTINGS.actionConfidenceThreshold,
@@ -244,6 +246,7 @@ function createDefaultStats() {
     schemaVersion: 1,
     totalRequests: 0,
     fastPathSkips: 0,
+    blueprintReuseHits: 0,
     jevCalls: 0,
     jevErrors: 0,
     jevInputTokens: 0,
@@ -571,7 +574,7 @@ function truncatePreview(text, maxChars) {
   return `${s.slice(0, head)}\n...[truncated]...\n${s.slice(-tail)}`;
 }
 
-function serializeHunkForState(hunk, previewBudget) {
+function serializeHunkForState(hunk, previewBudget, trajectory = null) {
   const candidatesObj = {};
   const list = Array.isArray(hunk.candidates) ? hunk.candidates : [];
   const candBudget = Math.max(160, Math.floor(previewBudget * 0.8));
@@ -581,6 +584,22 @@ function serializeHunkForState(hunk, previewBudget) {
       preview: truncatePreview(c.text, candBudget),
     };
   }
+  const historyObj = trajectory
+    ? {
+        slotKey: trajectory.slotKey,
+        observedInRecentTurns: trajectory.observedInRecentTurns,
+        windowTurns: trajectory.windowTurns,
+        isHabitualVolatile: trajectory.isHabitualVolatile,
+        recentTransitions: (trajectory.recentTransitions || []).slice(-3).map((t) => ({
+          turnSeq: t.turnSeq,
+          changeKind: t.changeKind,
+          deltaChars: t.deltaChars,
+          before: truncatePreview(t.before || '', Math.min(120, Math.floor(previewBudget * 0.3))),
+          after: truncatePreview(t.after || '', Math.min(120, Math.floor(previewBudget * 0.3))),
+        })),
+      }
+    : null;
+
   return {
     id: hunk.id,
     changeKind: hunk.changeKind,
@@ -597,21 +616,39 @@ function serializeHunkForState(hunk, previewBudget) {
     after: truncatePreview(hunk.afterText || '', previewBudget),
     contextBefore: truncatePreview(hunk.contextBefore || '', Math.floor(previewBudget * 0.4)),
     contextAfter: truncatePreview(hunk.contextAfter || '', Math.floor(previewBudget * 0.4)),
+    ...(historyObj ? { threeTurnHistory: historyObj } : {}),
     candidates: candidatesObj,
   };
 }
-function buildDecisionBatchPayload(hunks, settings) {
+function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = null) {
   const model = resolveModelSlug(settings);
   const maxBytes = settings?.maxStateBytes || 28000;
 
-  let previewBudget = 700;
+  let previewBudget = 680;
   let state = null;
   let questions = null;
 
+  const compactProfile = threeTurnProfile
+    ? {
+        windowTurns: threeTurnProfile.windowTurns,
+        chatWindowPattern: threeTurnProfile.chatWindowPattern,
+        preChatSegmentCount: threeTurnProfile.preChatSegmentCount,
+        chatSegmentCount: threeTurnProfile.chatSegmentCount,
+        stabilityMap: (threeTurnProfile.stabilityMap || []).slice(0, 24),
+      }
+    : null;
+
   for (let attempt = 0; attempt < 4; attempt++) {
     state = {
-      task: 'Optimize RisuAI prompt caching by judging prefix diffs and choosing self-contained boundary blocks.',
-      hunks: hunks.map((h) => serializeHunkForState(h, previewBudget)),
+      task: 'Optimize RisuAI prompt caching by analyzing the 3-turn prompt stability profile and judging prefix diffs to pick optimal reusable slot rules and self-contained boundary blocks.',
+      ...(compactProfile ? { promptStability3Turns: compactProfile } : {}),
+      hunks: hunks.map((h) =>
+        serializeHunkForState(
+          h,
+          previewBudget,
+          threeTurnProfile?.hunkTrajectories?.[h.id] || null
+        )
+      ),
     };
     questions = {};
 
@@ -620,7 +657,7 @@ function buildDecisionBatchPayload(hunks, settings) {
       const prefix = `h${i}`;
       questions[`${prefix}_action`] = {
         type: 'choice',
-        instructions: `For hunk "${h.id}" (role=${h.role}, changeKind=${h.changeKind}), should we freeze the old prefix and relocate this change to the tail, ignore it as noise, or rebase/reset the cache?`,
+        instructions: `Using state.promptStability3Turns and state.hunks[${i}].threeTurnHistory (when present), for hunk "${h.id}" (role=${h.role}, changeKind=${h.changeKind}), should we freeze the prefix and relocate this change to the tail, ignore it as trivial noise, or rebase/reset the cache?`,
         criteria: ACTION_CRITERIA,
       };
 
@@ -632,7 +669,7 @@ function buildDecisionBatchPayload(hunks, settings) {
         }
         questions[`${prefix}_boundary`] = {
           type: 'choice',
-          instructions: `For hunk "${h.id}", choose the smallest candidate boundary in state.hunks[${i}].candidates that remains completely self-contained and understandable if relocated to a separate Markdown section at the end of the prompt.`,
+          instructions: `For hunk "${h.id}", choose the smallest candidate boundary in state.hunks[${i}].candidates that remains completely self-contained and understandable if relocated to a separate structured section at the end of the prompt.`,
           criteria: boundaryCriteria,
         };
       }
@@ -657,10 +694,10 @@ function buildDecisionBatchPayload(hunks, settings) {
     }
 
     const totalBytes = utf8ByteLength(JSON.stringify({ model, state, questions }));
-    if (totalBytes <= maxBytes || previewBudget <= 140) {
+    if (totalBytes <= maxBytes || previewBudget <= 120) {
       break;
     }
-    previewBudget = Math.max(140, Math.floor(previewBudget * 0.55));
+    previewBudget = Math.max(120, Math.floor(previewBudget * 0.55));
   }
 
   return { model, state, questions };
@@ -897,7 +934,14 @@ function interpretHunkDecision(hunk, answers, index, settings) {
     priorityScore,
   };
 }
-async function evaluateHunksWithJev({ hunks, apiKey, settings, fetchFn = null, api = null }) {
+async function evaluateHunksWithJev({
+  hunks,
+  apiKey,
+  settings,
+  threeTurnProfile = null,
+  fetchFn = null,
+  api = null,
+}) {
   const batches = chunkHunksForJev(hunks, settings);
   if (batches.length === 0) {
     return {
@@ -912,7 +956,7 @@ async function evaluateHunksWithJev({ hunks, apiKey, settings, fetchFn = null, a
 
   const results = await Promise.all(
     batches.map((batch) => {
-      const payload = buildDecisionBatchPayload(batch, settings);
+      const payload = buildDecisionBatchPayload(batch, settings, threeTurnProfile);
       return callJevDecisions({
         apiKey,
         model: payload.model,
@@ -2188,6 +2232,412 @@ function capitalizeRole(role) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
+  // ===== src/profiler.js =====
+const MAX_TURN_HISTORY = 3;
+const BLUEPRINT_VERSION = 1;
+
+function compactPreview(text, maxChars = 160) {
+  const s = typeof text === 'string' ? text.trim() : '';
+  if (s.length <= maxChars) return s;
+  const head = Math.floor(maxChars * 0.65);
+  const tail = Math.max(16, maxChars - head - 9);
+  return `${s.slice(0, head)} [...] ${s.slice(-tail)}`;
+}
+
+/**
+ * Derive a stable slot key for a diff hunk so recurring changes at the same prompt slot
+ * (e.g. user #16 <TurnMeta> or user #32 [System]) map to the same blueprint rule across turns.
+ */
+function computeSlotKey(hunk) {
+  if (!hunk || typeof hunk !== 'object') return 'unknown';
+  const role = hunk.role || 'system';
+  const idx = Number.isInteger(hunk.messageIndex) ? hunk.messageIndex : -1;
+  const anchor =
+    hunk.hints?.matchedLorebook ||
+    (hunk.hints?.enclosingTag ? `<${hunk.hints.enclosingTag}>` : '') ||
+    (hunk.hints?.enclosingHeading ? `##${hunk.hints.enclosingHeading}` : '') ||
+    (hunk.changeKind === 'added' || hunk.changeKind === 'removed' ? hunk.changeKind : 'body');
+  return `${role}:${idx}:${anchor}`;
+}
+
+/**
+ * Create a lightweight (<3KB) structural snapshot of a turn's raw messages and observed hunks
+ * to retain across a 3-turn rolling window without bloating device storage.
+ */
+function createTurnHistoryEntry({
+  currRawMessages,
+  chatMessageIds,
+  diffSummary = null,
+  slidingWindow = false,
+  turnSeq = 1,
+  nowMs = Date.now(),
+}) {
+  const zone = extractPrefixZone(currRawMessages, chatMessageIds);
+  const preChatSigs = zone.preChatMessages.map((m, idx) => {
+    const content = String(m?.content || '');
+    return {
+      idx,
+      role: m?.role || 'system',
+      chars: content.length,
+      fp: messageFingerprint(m),
+      head: content.trim().slice(0, 48).replace(/\s+/g, ' '),
+    };
+  });
+
+  const observedHunks = (diffSummary?.hunks || []).slice(0, 12).map((h) => ({
+    slotKey: computeSlotKey(h),
+    messageIndex: h.messageIndex,
+    role: h.role || 'system',
+    changeKind: h.changeKind,
+    enclosingTag: h.hints?.enclosingTag || null,
+    enclosingHeading: h.hints?.enclosingHeading || null,
+    matchedLorebook: h.hints?.matchedLorebook || null,
+    beforePreview: compactPreview(h.beforeText || '', 140),
+    afterPreview: compactPreview(h.afterText || '', 140),
+    deltaChars: Math.max((h.beforeText || '').length, (h.afterText || '').length),
+    prefixShare: Number((h.prefixShare || 0).toFixed(4)),
+  }));
+
+  return {
+    atMs: nowMs,
+    turnSeq,
+    slidingWindow: Boolean(slidingWindow),
+    preChatCount: zone.preChatMessages.length,
+    chatCount: zone.chatMessages.length,
+    postCount: zone.postMessages.length,
+    preChatHash: hashText(preChatSigs.map((s) => `${s.idx}:${s.fp}`).join('|')),
+    preChatSigs,
+    observedHunks,
+  };
+}
+function nextTurnSeq(prevHistory) {
+  if (!Array.isArray(prevHistory) || prevHistory.length === 0) return 1;
+  const last = prevHistory[prevHistory.length - 1];
+  return Math.max(prevHistory.length, Number(last?.turnSeq || 0)) + 1;
+}
+
+/**
+ * Append a new turn entry to the rolling 3-turn history ring buffer.
+ */
+function appendTurnHistory(prevHistory, entry) {
+  const list = Array.isArray(prevHistory) ? prevHistory.slice(-(MAX_TURN_HISTORY - 1)) : [];
+  list.push(entry);
+  return list;
+}
+
+/**
+ * Build a compressed 3-turn volatility profile (<2-6KB) summarizing:
+ * 1. Contiguous static vs recurring-volatile preChat segment runs across the last 3 turns.
+ * 2. Chat window mode (growing vs sliding window).
+ * 3. Per-hunk 3-turn trajectory (how many turns it mutated + previous transitions).
+ */
+function buildThreeTurnProfile({
+  prevTurnHistory,
+  currRawMessages,
+  chatMessageIds,
+  diffSummary,
+  slidingWindow = false,
+  nowMs = Date.now(),
+}) {
+  const currEntry = createTurnHistoryEntry({
+    currRawMessages,
+    chatMessageIds,
+    diffSummary,
+    slidingWindow,
+    turnSeq: nextTurnSeq(prevTurnHistory),
+    nowMs,
+  });
+
+  const windowTurns = appendTurnHistory(prevTurnHistory, currEntry);
+  const turnCount = windowTurns.length;
+  const latestSigs = currEntry.preChatSigs;
+
+  // Analyze per-segment stability across the rolling window (up to 3 turns).
+  const perSegStatus = latestSigs.map((sig) => {
+    const fps = [];
+    const charCounts = [];
+    for (const t of windowTurns) {
+      const match = Array.isArray(t.preChatSigs) ? t.preChatSigs[sig.idx] : null;
+      if (match && match.role === sig.role) {
+        fps.push(match.fp);
+        charCounts.push(match.chars);
+      }
+    }
+    const uniqueFps = new Set(fps).size;
+    let mutations = 0;
+    for (let i = 1; i < fps.length; i++) {
+      if (fps[i] !== fps[i - 1]) mutations += 1;
+    }
+    const status =
+      uniqueFps <= 1
+        ? `stable_${fps.length}of${turnCount}`
+        : mutations >= Math.max(1, fps.length - 1) && turnCount >= 2
+          ? `mutated_every_turn_${mutations}of${Math.max(1, fps.length - 1)}`
+          : `mutated_${mutations}of${Math.max(1, fps.length - 1)}`;
+
+    return {
+      idx: sig.idx,
+      role: sig.role,
+      chars: sig.chars,
+      head: sig.head,
+      stable: uniqueFps <= 1,
+      mutations,
+      status,
+      minChars: Math.min(...charCounts),
+      maxChars: Math.max(...charCounts),
+    };
+  });
+
+  // Compress consecutive stable segments into compact ranges (#1..#15) to stay tiny for Jev.
+  const stabilityMap = [];
+  let runStart = null;
+  let runEnd = null;
+  let runChars = 0;
+
+  const flushStableRun = () => {
+    if (runStart === null) return;
+    stabilityMap.push({
+      range: runStart === runEnd ? `#${runStart + 1}` : `#${runStart + 1}..#${runEnd + 1}`,
+      status: `stable_${turnCount}of${turnCount}`,
+      segments: runEnd - runStart + 1,
+      totalChars: runChars,
+    });
+    runStart = null;
+    runEnd = null;
+    runChars = 0;
+  };
+
+  for (const s of perSegStatus) {
+    if (s.stable) {
+      if (runStart === null) runStart = s.idx;
+      runEnd = s.idx;
+      runChars += s.chars;
+    } else {
+      flushStableRun();
+      stabilityMap.push({
+        range: `#${s.idx + 1}`,
+        role: s.role,
+        status: s.status,
+        chars: s.chars,
+        charRange: s.minChars === s.maxChars ? `${s.chars}` : `${s.minChars}..${s.maxChars}`,
+        head: s.head,
+      });
+    }
+  }
+  flushStableRun();
+
+  const slidingTurnsCount = windowTurns.filter((t) => t.slidingWindow).length;
+  if (currEntry.chatCount > 0) {
+    stabilityMap.push({
+      range: `#${latestSigs.length + 1}..#${latestSigs.length + currEntry.chatCount}`,
+      status: slidingTurnsCount > 0 ? 'sliding_chat_window' : 'growing_chat_history',
+      segments: currEntry.chatCount,
+    });
+  }
+
+  // Build per-hunk 3-turn trajectory from previous turns' observedHunks + current turn.
+  const historyBySlot = new Map();
+  for (const t of windowTurns) {
+    for (const oh of t.observedHunks || []) {
+      if (!historyBySlot.has(oh.slotKey)) historyBySlot.set(oh.slotKey, []);
+      historyBySlot.get(oh.slotKey).push({
+        turnSeq: t.turnSeq,
+        changeKind: oh.changeKind,
+        before: oh.beforePreview,
+        after: oh.afterPreview,
+        deltaChars: oh.deltaChars,
+      });
+    }
+  }
+
+  const hunkTrajectories = {};
+  for (const h of diffSummary?.hunks || []) {
+    const slotKey = computeSlotKey(h);
+    const transitions = historyBySlot.get(slotKey) || [];
+    hunkTrajectories[h.id] = {
+      slotKey,
+      observedInRecentTurns: transitions.length,
+      windowTurns: turnCount,
+      isHabitualVolatile: transitions.length >= 2,
+      recentTransitions: transitions.slice(-3),
+    };
+  }
+
+  return {
+    windowTurns: turnCount,
+    chatWindowPattern: slidingTurnsCount > 0 ? 'sliding_window' : 'growing',
+    preChatSegmentCount: latestSigs.length,
+    chatSegmentCount: currEntry.chatCount,
+    stabilityMap,
+    hunkTrajectories,
+    currHistoryEntry: currEntry,
+    nextTurnHistory: windowTurns,
+  };
+}
+function createEmptyBlueprint(epochId) {
+  return {
+    version: BLUEPRINT_VERSION,
+    epochId: epochId || null,
+    turnsAnalyzed: 0,
+    updatedAtMs: null,
+    resolvedModel: '',
+    slots: {},
+  };
+}
+
+/**
+ * Partition current hunks into:
+ * - `reused`: hunks matching a validated (3-turn confirmed or high-confidence) blueprint slot
+ *   whose size & candidate boundaries remain consistent -> 0ms, 0 Jev calls!
+ * - `needsJev`: new/unvalidated/anomalous hunks that require Jev Decisions API evaluation.
+ */
+function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
+  const list = Array.isArray(hunks) ? hunks : [];
+  if (!settings?.blueprintReuseEnabled || !blueprint || typeof blueprint.slots !== 'object') {
+    return {
+      reusedDecisionsByIndex: new Map(),
+      hunksNeedingJev: list.map((hunk, origIndex) => ({ hunk, origIndex })),
+    };
+  }
+
+  const minActionConf = settings?.actionConfidenceThreshold ?? 0.6;
+  const maxChangeRatio = settings?.maxChangeRatio ?? 0.3;
+  const reusedDecisionsByIndex = new Map();
+  const hunksNeedingJev = [];
+
+  for (let i = 0; i < list.length; i++) {
+    const hunk = list[i];
+    const slotKey = computeSlotKey(hunk);
+    const rule = blueprint.slots[slotKey];
+
+    if (!rule || rule.action === 'rebase_reset') {
+      hunksNeedingJev.push({ hunk, origIndex: i });
+      continue;
+    }
+
+    // Require 3-turn confirmation (learnedFromTurns >= 3) before skipping Jev,
+    // so Jev genuinely sees and validates the 3-turn volatility pattern first!
+    const confirmed = Number(rule.learnedFromTurns || 0) >= 3 && Number(rule.confidence || 0) >= minActionConf;
+    if (!confirmed) {
+      hunksNeedingJev.push({ hunk, origIndex: i });
+      continue;
+    }
+
+    // Safety anomaly guard: if a known slot suddenly explodes in delta size, re-verify with Jev.
+    const deltaChars = Math.max((hunk.beforeText || '').length, (hunk.afterText || '').length);
+    const baselineChars = Math.max(64, Number(rule.typicalDeltaChars || 0));
+    const sizeExploded = deltaChars > baselineChars * 4 && (hunk.prefixShare || 0) >= maxChangeRatio * 0.45;
+    if (sizeExploded) {
+      hunksNeedingJev.push({ hunk, origIndex: i });
+      continue;
+    }
+
+    // Ensure the learned boundary level still exists among current candidates (for non-removed hunks).
+    const availableLevels = (hunk.candidates || []).map((c) => c.level);
+    const boundaryStillValid =
+      hunk.changeKind === 'removed' ||
+      availableLevels.length === 0 ||
+      availableLevels.includes(rule.boundaryLevel);
+    if (!boundaryStillValid) {
+      hunksNeedingJev.push({ hunk, origIndex: i });
+      continue;
+    }
+
+    reusedDecisionsByIndex.set(i, {
+      hunkId: hunk.id,
+      action: rule.action,
+      actionConfidence: rule.confidence,
+      lowActionConfidenceFallback: false,
+      boundaryLevel: rule.boundaryLevel,
+      boundaryConfidence: rule.boundaryConfidence ?? rule.confidence,
+      lowBoundaryConfidencePromoted: false,
+      sourceCategory: rule.sourceCategory,
+      sourceConfidence: rule.sourceConfidence ?? rule.confidence,
+      contradictionProb: rule.contradictionProb ?? 0,
+      strongOverrideWarning: Boolean(rule.strongOverrideWarning),
+      severeContradiction: false,
+      priorityScore: rule.priorityScore ?? 1,
+      fromBlueprint: true,
+      slotKey,
+    });
+  }
+
+  return { reusedDecisionsByIndex, hunksNeedingJev };
+}
+
+/**
+ * Update the chat's caching blueprint with freshly evaluated Jev decisions (and increment reuse counts).
+ */
+function updateBlueprint({
+  prevBlueprint,
+  epochId,
+  hunks,
+  decisions,
+  windowTurns,
+  resolvedModel,
+  nowMs = Date.now(),
+}) {
+  const next =
+    prevBlueprint && prevBlueprint.version === BLUEPRINT_VERSION
+      ? JSON.parse(JSON.stringify(prevBlueprint))
+      : createEmptyBlueprint(epochId);
+
+  next.epochId = epochId || next.epochId;
+  next.turnsAnalyzed = Math.max(Number(next.turnsAnalyzed || 0), Number(windowTurns || 0));
+  next.updatedAtMs = nowMs;
+  if (resolvedModel) next.resolvedModel = resolvedModel;
+  if (!next.slots || typeof next.slots !== 'object') next.slots = {};
+
+  for (let i = 0; i < hunks.length; i++) {
+    const hunk = hunks[i];
+    const dec = decisions[i];
+    if (!hunk || !dec || dec.action === 'rebase_reset') continue;
+
+    const slotKey = computeSlotKey(hunk);
+    const existing = next.slots[slotKey];
+    const deltaChars = Math.max((hunk.beforeText || '').length, (hunk.afterText || '').length);
+
+    if (dec.fromBlueprint && existing) {
+      existing.hitCount = (existing.hitCount || 0) + 1;
+      existing.lastSeenAtMs = nowMs;
+      existing.typicalDeltaChars = Math.round(
+        (Number(existing.typicalDeltaChars || deltaChars) * 2 + deltaChars) / 3
+      );
+      continue;
+    }
+
+    // Record / upgrade slot rule with Jev's latest decision
+    next.slots[slotKey] = {
+      slotKey,
+      positionLabel: hunk.hints?.positionLabel || `${hunk.role} #${(hunk.messageIndex ?? 0) + 1}`,
+      action: dec.action,
+      boundaryLevel: dec.boundaryLevel,
+      sourceCategory: dec.sourceCategory,
+      priorityScore: dec.priorityScore,
+      strongOverrideWarning: Boolean(dec.strongOverrideWarning),
+      contradictionProb: dec.contradictionProb ?? 0,
+      confidence: dec.actionConfidence ?? 0,
+      boundaryConfidence: dec.boundaryConfidence ?? 0,
+      sourceConfidence: dec.sourceConfidence ?? 0,
+      learnedFromTurns: Math.max(Number(existing?.learnedFromTurns || 0), Number(windowTurns || 1)),
+      typicalDeltaChars: existing
+        ? Math.round((Number(existing.typicalDeltaChars || deltaChars) + deltaChars) / 2)
+        : deltaChars,
+      hitCount: existing?.hitCount || 0,
+      lastSeenAtMs: nowMs,
+    };
+  }
+
+  // Cap stored blueprint slots to 24 most recently seen slots.
+  const entries = Object.entries(next.slots);
+  if (entries.length > 24) {
+    entries.sort((a, b) => (b[1]?.lastSeenAtMs || 0) - (a[1]?.lastSeenAtMs || 0));
+    next.slots = Object.fromEntries(entries.slice(0, 24));
+  }
+
+  return next;
+}
+
   // ===== src/rebuilder.js =====
 function createEpochId(nowMs = Date.now()) {
   return `ep-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -2439,10 +2889,10 @@ function pruneEvictedLedgerTurns(ledger, activeTurnIds) {
   let hasDanglingSurvivingRef = false;
   for (const t of survivingTurns) {
     for (const item of t.items || []) {
+      // Only `ref` entries omit body text and genuinely depend on an evicted turn's content.
+      // `update` entries already carry the complete latest text verbatim, so evicting a
+      // previously superseded older turn in a sliding window leaves zero missing context.
       if (item.mode === 'ref' && !survivingLabels.has(item.contentLabel)) {
-        hasDanglingSurvivingRef = true;
-      }
-      if (item.mode === 'update' && item.replaces && !survivingLabels.has(item.replaces)) {
         hasDanglingSurvivingRef = true;
       }
     }
@@ -2563,6 +3013,7 @@ function evaluatePostJevEpochReset(hunks, decisions, settings) {
 
   for (let i = 0; i < decisions.length; i++) {
     const d = decisions[i];
+    if (!d) continue;
     const h = hunks[i];
     if (d.action === 'rebase_reset') {
       return { shouldReset: true, reason: 'jev_rebase_reset', hunkId: h?.id };
@@ -2686,16 +3137,44 @@ function assembleSlidingChatWithDeltas(
   return out;
 }
 
+const ROUTINE_RESET_REASONS = new Set([
+  'implicit_ttl_expired',
+  'delta_tokens_limit',
+  'frozen_turns_limit',
+  'delta_tokens_limit_projected',
+]);
+
 /**
  * Build a fresh Epoch 0 baseline state from current raw messages.
+ * Optionally preserves a learned caching blueprint and rolling 3-turn history
+ * across routine break-even / TTL resets where prompt structure did not change.
  */
-function buildBaselineState(scopeKey, currRawMessages, chatMessageIds, nowMs) {
+function buildBaselineState(
+  scopeKey,
+  currRawMessages,
+  chatMessageIds,
+  nowMs,
+  preservedBlueprint = null,
+  prevTurnHistory = []
+) {
   const zone = extractPrefixZone(currRawMessages, chatMessageIds);
   const activeUser = findActiveUserTurn(currRawMessages, chatMessageIds);
   const frozenPreChat = cloneMessages(zone.preChatMessages);
   const frozenSentPrefix = cloneMessages(zone.prefixMessages);
   const staticHash = hashText(frozenPreChat.map(messageFingerprint).join('|'));
   const epochId = createEpochId(nowMs);
+  const baseHistory = Array.isArray(prevTurnHistory) ? prevTurnHistory : [];
+  const entry = createTurnHistoryEntry({
+    currRawMessages,
+    chatMessageIds,
+    diffSummary: null,
+    slidingWindow: false,
+    turnSeq: nextTurnSeq(baseHistory),
+    nowMs,
+  });
+  const blueprint = preservedBlueprint
+    ? { ...JSON.parse(JSON.stringify(preservedBlueprint)), epochId }
+    : createEmptyBlueprint(epochId);
 
   return {
     scopeKey,
@@ -2709,8 +3188,22 @@ function buildBaselineState(scopeKey, currRawMessages, chatMessageIds, nowMs) {
     lastActiveUserHash: activeUser?.messageHash || null,
     lastRequestAtMs: nowMs,
     beforeLastTurn: null,
+    turnHistory: appendTurnHistory(baseHistory, entry),
+    blueprint,
     ledger: createEmptyLedger(zone.part.firstChatId, staticHash, epochId),
   };
+}
+
+function buildResetState(scopeKey, currRawMessages, chatMessageIds, nowMs, reason, prevState, blueprintOverride = null) {
+  const keepBlueprint = ROUTINE_RESET_REASONS.has(reason) && Boolean(blueprintOverride || prevState?.blueprint);
+  return buildBaselineState(
+    scopeKey,
+    currRawMessages,
+    chatMessageIds,
+    nowMs,
+    keepBlueprint ? blueprintOverride || prevState.blueprint : null,
+    keepBlueprint ? prevState?.turnHistory || [] : []
+  );
 }
 
 /**
@@ -2720,6 +3213,7 @@ function buildBaselineState(scopeKey, currRawMessages, chatMessageIds, nowMs) {
  * - Reroll (Regenerate) deduplication & rollback
  * - Continue transient handling
  * - Fast Path (0ms, 0 Jev calls) — both growing chat & sliding-window preChat
+ * - 3-Turn Volatility Profile + Jev Caching Blueprint learning & 0-call reuse
  * - Hierarchical Diff + Jev 1-pass Decisions
  * - Frozen Prefix byte-exact preservation + Ledger (full/update/ref/replaces) + Auto Epoch Reset
  * - Sliding-window preChat freezing & active delta carry-forward
@@ -2828,6 +3322,12 @@ async function processRequestTurn({
       lastPostMessages: cloneMessages(prevScopeState.beforeLastTurn.lastPostMessages || []),
       lastActiveUserId: prevScopeState.beforeLastTurn.lastActiveUserId,
       lastActiveUserHash: prevScopeState.beforeLastTurn.lastActiveUserHash,
+      turnHistory: Array.isArray(prevScopeState.beforeLastTurn.turnHistory)
+        ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.turnHistory))
+        : [],
+      blueprint: prevScopeState.beforeLastTurn.blueprint
+        ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.blueprint))
+        : createEmptyBlueprint(prevScopeState.epochId),
       ledger: JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.ledger)),
       beforeLastTurn: prevScopeState.beforeLastTurn,
     };
@@ -2842,6 +3342,12 @@ async function processRequestTurn({
     lastPostMessages: cloneMessages(workingPrev.lastPostMessages || []),
     lastActiveUserId: workingPrev.lastActiveUserId,
     lastActiveUserHash: workingPrev.lastActiveUserHash,
+    turnHistory: Array.isArray(workingPrev.turnHistory)
+      ? JSON.parse(JSON.stringify(workingPrev.turnHistory))
+      : [],
+    blueprint: workingPrev.blueprint
+      ? JSON.parse(JSON.stringify(workingPrev.blueprint))
+      : createEmptyBlueprint(workingPrev.epochId),
     ledger: JSON.parse(JSON.stringify(workingPrev.ledger)),
   };
 
@@ -2875,7 +3381,7 @@ async function processRequestTurn({
       nowMs,
     });
     if (preReset.shouldReset) {
-      const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+      const fresh = buildResetState(scopeKey, rawList, chatMessageIds, nowMs, preReset.reason, workingPrev);
       return {
         outcome: 'auto_rebase',
         reason: preReset.reason,
@@ -2945,6 +3451,18 @@ async function processRequestTurn({
       nextLedger.frozenTurnCount += 1;
     }
 
+    const nextTurnHistory = appendTurnHistory(
+      workingPrev.turnHistory,
+      createTurnHistoryEntry({
+        currRawMessages: rawList,
+        chatMessageIds,
+        diffSummary: null,
+        slidingWindow: Boolean(fastPath.slidingWindow),
+        turnSeq: nextTurnSeq(workingPrev.turnHistory),
+        nowMs,
+      })
+    );
+
     const outMessages = [...nextFrozenPrefix, ...cloneMessages(fastPath.postMessages)];
 
     return {
@@ -2966,6 +3484,8 @@ async function processRequestTurn({
         lastActiveUserHash: activeUser.messageHash,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
+        turnHistory: nextTurnHistory,
+        blueprint: workingPrev.blueprint || createEmptyBlueprint(workingPrev.epochId),
         ledger: nextLedger,
       },
       prefixPreserved: verify.preserved,
@@ -2992,7 +3512,7 @@ async function processRequestTurn({
   });
 
   if (preReset.shouldReset) {
-    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    const fresh = buildResetState(scopeKey, rawList, chatMessageIds, nowMs, preReset.reason, workingPrev);
     return {
       outcome: 'auto_rebase',
       reason: preReset.reason,
@@ -3034,6 +3554,17 @@ async function processRequestTurn({
       ];
       verify = findCommonPrefix(workingPrev.frozenSentPrefix, nextFrozenPrefix);
     }
+    const nextTurnHistory = appendTurnHistory(
+      workingPrev.turnHistory,
+      createTurnHistoryEntry({
+        currRawMessages: rawList,
+        chatMessageIds,
+        diffSummary: null,
+        slidingWindow: isSlidingWindow,
+        turnSeq: nextTurnSeq(workingPrev.turnHistory),
+        nowMs,
+      })
+    );
     const outMessages = [...nextFrozenPrefix, ...cloneMessages(diffSummary.postMessages)];
     return {
       outcome: 'fast_path',
@@ -3050,6 +3581,8 @@ async function processRequestTurn({
         lastActiveUserHash: activeUser.messageHash,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
+        turnHistory: nextTurnHistory,
+        blueprint: workingPrev.blueprint || createEmptyBlueprint(workingPrev.epochId),
         ledger: nextLedger,
       },
       prefixPreserved: verify.preserved,
@@ -3057,42 +3590,85 @@ async function processRequestTurn({
     };
   }
 
-  // 8. Call OpenRouter Jev (~typesafe/jev-latest) — Fail-Open on missing key / error / timeout
-  if (!apiKey || typeof evaluateJevFn !== 'function') {
-    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
-    return {
-      outcome: 'fail_open',
-      reason: 'missing_api_key',
-      messages: cloneMessages(rawList),
-      nextScopeState: fresh,
-      prefixPreserved: false,
-      jevResult: null,
-    };
-  }
-
-  const jevResult = await evaluateJevFn({
-    hunks: diffSummary.hunks,
-    apiKey,
-    settings,
+  // 8. Build 3-turn volatility profile & match against confirmed caching blueprint before calling Jev
+  const threeTurnProfile = buildThreeTurnProfile({
+    prevTurnHistory: workingPrev.turnHistory,
+    currRawMessages: rawList,
+    chatMessageIds,
+    diffSummary,
+    slidingWindow: isSlidingWindow,
+    nowMs,
   });
 
-  if (!jevResult || !jevResult.ok) {
-    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
-    return {
-      outcome: 'fail_open',
-      reason: jevResult?.reason || 'jev_error',
-      error: jevResult?.error || 'Jev 호출 실패',
-      messages: cloneMessages(rawList),
-      nextScopeState: fresh,
-      prefixPreserved: false,
-      jevResult,
-    };
+  const { reusedDecisionsByIndex, hunksNeedingJev } = matchHunksAgainstBlueprint(
+    diffSummary.hunks,
+    workingPrev.blueprint,
+    settings
+  );
+
+  let jevResult = null;
+  const decisions = new Array(diffSummary.hunks.length);
+  for (const [origIdx, dec] of reusedDecisionsByIndex.entries()) {
+    decisions[origIdx] = dec;
+  }
+
+  if (hunksNeedingJev.length > 0) {
+    // Call OpenRouter Jev (~typesafe/jev-latest) only for unconfirmed/new/anomalous hunks — Fail-Open on error
+    if (!apiKey || typeof evaluateJevFn !== 'function') {
+      const fresh = buildBaselineState(
+        scopeKey,
+        rawList,
+        chatMessageIds,
+        nowMs,
+        workingPrev.blueprint || null,
+        workingPrev.turnHistory || []
+      );
+      return {
+        outcome: 'fail_open',
+        reason: 'missing_api_key',
+        messages: cloneMessages(rawList),
+        nextScopeState: fresh,
+        prefixPreserved: false,
+        jevResult: null,
+      };
+    }
+
+    jevResult = await evaluateJevFn({
+      hunks: hunksNeedingJev.map((x) => x.hunk),
+      apiKey,
+      settings,
+      threeTurnProfile,
+    });
+
+    if (!jevResult || !jevResult.ok) {
+      const fresh = buildBaselineState(
+        scopeKey,
+        rawList,
+        chatMessageIds,
+        nowMs,
+        workingPrev.blueprint || null,
+        workingPrev.turnHistory || []
+      );
+      return {
+        outcome: 'fail_open',
+        reason: jevResult?.reason || 'jev_error',
+        error: jevResult?.error || 'Jev 호출 실패',
+        messages: cloneMessages(rawList),
+        nextScopeState: fresh,
+        prefixPreserved: false,
+        jevResult,
+      };
+    }
+
+    for (let j = 0; j < hunksNeedingJev.length; j++) {
+      decisions[hunksNeedingJev[j].origIndex] = jevResult.decisions[j];
+    }
   }
 
   // 9. Post-Jev Epoch Reset evaluation
-  const postReset = evaluatePostJevEpochReset(diffSummary.hunks, jevResult.decisions, settings);
+  const postReset = evaluatePostJevEpochReset(diffSummary.hunks, decisions, settings);
   if (postReset.shouldReset) {
-    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    const fresh = buildResetState(scopeKey, rawList, chatMessageIds, nowMs, postReset.reason, workingPrev);
     return {
       outcome: 'auto_rebase',
       reason: postReset.reason,
@@ -3103,7 +3679,17 @@ async function processRequestTurn({
     };
   }
 
-  // 10. Select candidate blocks, deduplicate overlapping spans, and update Append Ledger
+  // 10. Select candidate blocks, deduplicate overlapping spans, update Blueprint & Append Ledger
+  const nextBlueprint = updateBlueprint({
+    prevBlueprint: workingPrev.blueprint,
+    epochId: workingPrev.epochId,
+    hunks: diffSummary.hunks,
+    decisions,
+    windowTurns: threeTurnProfile.windowTurns,
+    resolvedModel: jevResult?.resolvedModel || workingPrev.blueprint?.resolvedModel || '',
+    nowMs,
+  });
+
   const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
   let carriedEvictedItems = [];
   if (isSlidingWindow) {
@@ -3135,7 +3721,7 @@ async function processRequestTurn({
 
   for (let i = 0; i < diffSummary.hunks.length; i++) {
     const hunk = diffSummary.hunks[i];
-    const decision = jevResult.decisions[i];
+    const decision = decisions[i];
     if (!decision || decision.action === 'ignore_keep_frozen') {
       ignoredCount += 1;
       continue;
@@ -3226,7 +3812,15 @@ async function processRequestTurn({
     nextLedger.turns.length > 0 &&
     nextLedger.totalDeltaTokens + deltaTokens > (settings?.maxDeltaTokens ?? 8000)
   ) {
-    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    const fresh = buildResetState(
+      scopeKey,
+      rawList,
+      chatMessageIds,
+      nowMs,
+      'delta_tokens_limit_projected',
+      workingPrev,
+      nextBlueprint
+    );
     return {
       outcome: 'auto_rebase',
       reason: 'delta_tokens_limit_projected',
@@ -3278,17 +3872,28 @@ async function processRequestTurn({
 
   const refCount = turnItems.filter((it) => it.mode === 'ref').length;
   const relocatedCount = turnItems.filter((it) => it.mode !== 'ref').length;
+  const pureBlueprintHit = reusedDecisionsByIndex.size > 0 && hunksNeedingJev.length === 0;
+
+  const reason =
+    relocatedCount > 0
+      ? pureBlueprintHit
+        ? isSlidingWindow
+          ? 'blueprint_reused_sliding_window'
+          : 'blueprint_reused_to_tail'
+        : isSlidingWindow
+          ? 'jev_relocated_sliding_window'
+          : 'jev_relocated_to_tail'
+      : refCount > 0
+        ? pureBlueprintHit
+          ? 'blueprint_reused_ref_only'
+          : 'jev_ref_only'
+        : pureBlueprintHit
+          ? 'blueprint_reused_ignored_noise'
+          : 'jev_ignored_noise';
 
   return {
     outcome: relocatedCount > 0 || refCount > 0 ? 'relocated' : 'frozen_noise_ignored',
-    reason:
-      relocatedCount > 0
-        ? isSlidingWindow
-          ? 'jev_relocated_sliding_window'
-          : 'jev_relocated_to_tail'
-        : refCount > 0
-          ? 'jev_ref_only'
-          : 'jev_ignored_noise',
+    reason,
     messages: outMessages,
     nextScopeState: {
       ...workingPrev,
@@ -3301,6 +3906,8 @@ async function processRequestTurn({
       lastActiveUserHash: activeUser.messageHash,
       lastRequestAtMs: nowMs,
       beforeLastTurn: snapshotBeforeThisTurn,
+      turnHistory: threeTurnProfile.nextTurnHistory,
+      blueprint: nextBlueprint,
       ledger: nextLedger,
     },
     prefixPreserved: prefixCheck.preserved,
@@ -3313,6 +3920,10 @@ async function processRequestTurn({
       ignoredCount,
       carriedCount: carriedEvictedItems.length,
       deltaTokens,
+      windowTurns: threeTurnProfile.windowTurns,
+      blueprintReusedCount: reusedDecisionsByIndex.size,
+      jevEvaluatedCount: hunksNeedingJev.length,
+      blueprintSlotCount: Object.keys(nextBlueprint.slots || {}).length,
     },
   };
 }
@@ -3692,6 +4303,13 @@ function createSettingsUI(controller) {
         draft.useLorebookHints = e.target.checked;
       },
     });
+    const blueprintCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.blueprintReuseEnabled,
+      onChange: (e) => {
+        draft.blueprintReuseEnabled = e.target.checked;
+      },
+    });
 
     const insertSelect = el(
       'select',
@@ -3712,6 +4330,10 @@ function createSettingsUI(controller) {
     const rebuildCard = el('section', { className: 'jc-card' }, [
       el('h2', { text: '2. 송신 전문 재구성 설정' }),
       el('label', { className: 'jc-check' }, [enabledCheck, 'Jevcache 활성화 (메인 모델 요청 캐싱 최적화)']),
+      el('label', { className: 'jc-check' }, [
+        blueprintCheck,
+        '3턴 변동 청사진 학습·재사용 (확정된 상습 변동 슬롯은 Jev 호출 0회)',
+      ]),
       el('label', { className: 'jc-check' }, [loreHintCheck, '활성 로어북 이름 힌트 수집 (출처 라벨 정확도 향상)']),
       el('div', { className: 'jc-field' }, [
         el('label', { text: '변경 자료 블럭 삽입 위치' }),
@@ -3721,6 +4343,17 @@ function createSettingsUI(controller) {
     frag.appendChild(rebuildCard);
 
     // 3. Auto Epoch Reset & Break-Even Controls
+    const blueprintSummaryLine =
+      currentScopeInfo && currentScopeInfo.blueprintSlotCount > 0
+        ? `학습된 청사진 슬롯 ${currentScopeInfo.blueprintSlotCount}개 (관측 ${currentScopeInfo.turnsTracked}턴): ` +
+          currentScopeInfo.blueprintSlots
+            .map(
+              (s) =>
+                `${s.positionLabel}→${s.action === 'ignore_keep_frozen' ? '무시' : s.boundaryLevel}(${s.learnedFromTurns >= 3 ? `확정·재사용 ${s.hitCount}회` : `${s.learnedFromTurns}/3턴 학습중`})`
+            )
+            .join(' · ')
+        : null;
+
     const rebaseCard = el('section', { className: 'jc-card' }, [
       el('h2', { text: '3. 자동 리베이스(Epoch Reset) 손익분기 제어' }),
       el('p', {
@@ -3729,6 +4362,7 @@ function createSettingsUI(controller) {
           ? `현재 채팅(${currentScopeInfo.scopeKey}): 동결 ${currentScopeInfo.frozenTurnCount}턴 · 누적 델타 약 ${currentScopeInfo.totalDeltaTokens.toLocaleString()} 토큰`
           : '현재 채팅에 저장된 캐시 기준점이 아직 없습니다 (다음 전송 시 자동 생성).',
       }),
+      blueprintSummaryLine ? el('p', { className: 'jc-help', text: blueprintSummaryLine }) : null,
       el('div', { className: 'jc-grid' }, [
         el('div', { className: 'jc-field' }, [
           el('label', { text: '프리픽스 변경 비율 상한 (%)' }),
@@ -3930,6 +4564,11 @@ function createSettingsUI(controller) {
           el('span', { className: 'jc-kpi-sub', text: `전체 처리 요청 ${stats.totalRequests}회` }),
         ]),
         el('div', { className: 'jc-kpi' }, [
+          el('span', { className: 'jc-kpi-label', text: '청사진 재사용 (Jev 0회)' }),
+          el('span', { className: 'jc-kpi-val', text: `${stats.blueprintReuseHits || 0}회` }),
+          el('span', { className: 'jc-kpi-sub', text: '3턴 학습 완료 슬롯 즉시 적용' }),
+        ]),
+        el('div', { className: 'jc-kpi' }, [
           el('span', { className: 'jc-kpi-label', text: '프리픽스 바이트 유지' }),
           el('span', { className: 'jc-kpi-val', text: `${stats.prefixKeptCount}회` }),
           el('span', {
@@ -4079,8 +4718,8 @@ function createJevcacheController(api, options = {}) {
         settings,
         apiKey,
         nowMs,
-        evaluateJevFn: ({ hunks, apiKey: key, settings: cfg }) =>
-          evaluateHunksWithJev({ hunks, apiKey: key, settings: cfg, fetchFn, api }),
+        evaluateJevFn: ({ hunks, apiKey: key, settings: cfg, threeTurnProfile }) =>
+          evaluateHunksWithJev({ hunks, apiKey: key, settings: cfg, threeTurnProfile, fetchFn, api }),
       });
 
       if (result.nextScopeState) {
@@ -4101,6 +4740,9 @@ function createJevcacheController(api, options = {}) {
           result.outcome === 'continue_transient'
         ) {
           st.fastPathSkips += 1;
+        }
+        if (result.summary?.blueprintReusedCount > 0 && result.summary?.jevEvaluatedCount === 0) {
+          st.blueprintReuseHits = (st.blueprintReuseHits || 0) + 1;
         }
         if (result.prefixPreserved) {
           st.prefixKeptCount += 1;
@@ -4190,11 +4832,24 @@ function createJevcacheController(api, options = {}) {
     const scope = await resolveChatScope(api, [], settings);
     const state = await storage.getScopeState(scope.scopeKey);
     if (!state || !state.ledger) return null;
+    const slots = Object.values(state.blueprint?.slots || {});
     return {
       scopeKey: scope.scopeKey,
       frozenTurnCount: state.ledger.frozenTurnCount || 0,
       totalDeltaTokens: state.ledger.totalDeltaTokens || 0,
       turnsCount: Array.isArray(state.ledger.turns) ? state.ledger.turns.length : 0,
+      turnsTracked: Array.isArray(state.turnHistory) ? state.turnHistory.length : 0,
+      blueprintSlotCount: slots.length,
+      blueprintSlots: slots
+        .sort((a, b) => (b.hitCount || 0) - (a.hitCount || 0) || (b.lastSeenAtMs || 0) - (a.lastSeenAtMs || 0))
+        .slice(0, 8)
+        .map((s) => ({
+          positionLabel: s.positionLabel,
+          action: s.action,
+          boundaryLevel: s.boundaryLevel,
+          learnedFromTurns: s.learnedFromTurns || 0,
+          hitCount: s.hitCount || 0,
+        })),
     };
   }
 

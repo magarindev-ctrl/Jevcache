@@ -1,0 +1,219 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DEFAULT_SETTINGS } from '../src/config.js';
+import { extractPrefixDiff } from '../src/diff.js';
+import {
+  MAX_TURN_HISTORY,
+  computeSlotKey,
+  createTurnHistoryEntry,
+  nextTurnSeq,
+  appendTurnHistory,
+  buildThreeTurnProfile,
+  createEmptyBlueprint,
+  matchHunksAgainstBlueprint,
+  updateBlueprint,
+} from '../src/profiler.js';
+
+test('3-turn rolling history ring buffer caps at 3 entries with monotonic turnSeq', () => {
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  let history = [];
+  for (let i = 1; i <= 5; i++) {
+    const raw = [
+      { role: 'system', content: 'Static system rules' },
+      { role: 'user', memo: 'u1', content: `Turn ${i}` },
+    ];
+    const seq = nextTurnSeq(history);
+    assert.equal(seq, i);
+    const entry = createTurnHistoryEntry({
+      currRawMessages: raw,
+      chatMessageIds: chatIds,
+      turnSeq: seq,
+      nowMs: i * 1000,
+    });
+    history = appendTurnHistory(history, entry);
+  }
+  assert.equal(history.length, MAX_TURN_HISTORY);
+  assert.deepEqual(
+    history.map((h) => h.turnSeq),
+    [3, 4, 5]
+  );
+});
+
+test('buildThreeTurnProfile compresses consecutive static segments and flags habitual volatile slots', () => {
+  const chatIds = new Set(['m1', 'm2', 'm3', 'm4', 'm5', 'm6']);
+  const makePrompt = (day, chatSlice) => [
+    { role: 'system', content: 'Static #1 policy prompt' },
+    { role: 'user', content: 'Static #2 OOC rules' },
+    { role: 'user', content: 'Static #3 world lorebook' },
+    { role: 'user', content: `Character sheet\n<TurnMeta>\nDay: ${day}\n</TurnMeta>\nFooter.` },
+    ...chatSlice,
+  ];
+
+  const t1 = makePrompt(1, [
+    { role: 'assistant', memo: 'm1', content: 'A1' },
+    { role: 'user', memo: 'm2', content: 'U1' },
+  ]);
+  const t2 = makePrompt(2, [
+    { role: 'assistant', memo: 'm1', content: 'A1' },
+    { role: 'user', memo: 'm2', content: 'U1' },
+    { role: 'assistant', memo: 'm3', content: 'A2' },
+    { role: 'user', memo: 'm4', content: 'U2' },
+  ]);
+  const t3 = makePrompt(3, [
+    { role: 'assistant', memo: 'm3', content: 'A2' },
+    { role: 'user', memo: 'm4', content: 'U2' },
+    { role: 'assistant', memo: 'm5', content: 'A3' },
+    { role: 'user', memo: 'm6', content: 'U3' },
+  ]);
+
+  const h1 = appendTurnHistory(
+    [],
+    createTurnHistoryEntry({ currRawMessages: t1, chatMessageIds: chatIds, turnSeq: 1, nowMs: 1000 })
+  );
+
+  const diff2 = extractPrefixDiff(t1, t2, { chatMessageIds: chatIds });
+  const prof2 = buildThreeTurnProfile({
+    prevTurnHistory: h1,
+    currRawMessages: t2,
+    chatMessageIds: chatIds,
+    diffSummary: diff2,
+    slidingWindow: false,
+    nowMs: 2000,
+  });
+  assert.equal(prof2.windowTurns, 2);
+  assert.equal(prof2.chatWindowPattern, 'growing');
+
+  const diff3 = extractPrefixDiff(t2, t3, {
+    chatMessageIds: chatIds,
+    frontTrimmedIds: new Set(['m1', 'm2']),
+  });
+  const prof3 = buildThreeTurnProfile({
+    prevTurnHistory: prof2.nextTurnHistory,
+    currRawMessages: t3,
+    chatMessageIds: chatIds,
+    diffSummary: diff3,
+    slidingWindow: true,
+    nowMs: 3000,
+  });
+
+  assert.equal(prof3.windowTurns, 3);
+  assert.equal(prof3.chatWindowPattern, 'sliding_window');
+  // Segments #1..#3 should be compressed into a single stable_3of3 run
+  assert.equal(prof3.stabilityMap[0].range, '#1..#3');
+  assert.equal(prof3.stabilityMap[0].status, 'stable_3of3');
+  assert.equal(prof3.stabilityMap[0].segments, 3);
+  // Segment #4 mutated every turn (2 transitions across 3 turns)
+  assert.equal(prof3.stabilityMap[1].range, '#4');
+  assert.equal(prof3.stabilityMap[1].status, 'mutated_every_turn_2of2');
+  // Chat tail marked as sliding_chat_window
+  assert.equal(prof3.stabilityMap[2].status, 'sliding_chat_window');
+
+  const h0 = diff3.hunks[0];
+  assert.ok(h0);
+  const traj = prof3.hunkTrajectories[h0.id];
+  assert.equal(traj.isHabitualVolatile, true);
+  assert.equal(traj.observedInRecentTurns, 2);
+  assert.equal(traj.recentTransitions.length, 2);
+});
+
+test('matchHunksAgainstBlueprint enforces 3-turn confirmation, anomaly size guard, and boundary check', () => {
+  const hunk = {
+    id: 'h0',
+    role: 'user',
+    messageIndex: 3,
+    changeKind: 'modified',
+    beforeText: 'Day: 2',
+    afterText: 'Day: 3',
+    prefixShare: 0.01,
+    hints: { enclosingTag: 'TurnMeta', positionLabel: 'User #4' },
+    candidates: [
+      { level: 'L0_line', text: 'Day: 3' },
+      { level: 'L2_section', text: '<TurnMeta>\nDay: 3\n</TurnMeta>' },
+    ],
+  };
+
+  const slotKey = computeSlotKey(hunk);
+  assert.equal(slotKey, 'user:3:<TurnMeta>');
+
+  const dec = {
+    hunkId: 'h0',
+    action: 'relocate_to_tail',
+    actionConfidence: 0.94,
+    boundaryLevel: 'L2_section',
+    boundaryConfidence: 0.91,
+    sourceCategory: 'status_tracker',
+    sourceConfidence: 0.95,
+    contradictionProb: 0.15,
+    strongOverrideWarning: false,
+    priorityScore: 1.7,
+  };
+
+  // After 2 turns only -> NOT yet confirmed, still needs Jev on Turn 3
+  const bp2 = updateBlueprint({
+    prevBlueprint: createEmptyBlueprint('ep1'),
+    epochId: 'ep1',
+    hunks: [hunk],
+    decisions: [dec],
+    windowTurns: 2,
+    resolvedModel: 'typesafe/jev-1.14',
+    nowMs: 2000,
+  });
+  const m2 = matchHunksAgainstBlueprint([hunk], bp2, DEFAULT_SETTINGS);
+  assert.equal(m2.reusedDecisionsByIndex.size, 0);
+  assert.equal(m2.hunksNeedingJev.length, 1);
+
+  // After 3 turns -> confirmed! Turn 4 matches with 0 Jev calls
+  const bp3 = updateBlueprint({
+    prevBlueprint: bp2,
+    epochId: 'ep1',
+    hunks: [hunk],
+    decisions: [dec],
+    windowTurns: 3,
+    resolvedModel: 'typesafe/jev-1.14',
+    nowMs: 3000,
+  });
+  const m4 = matchHunksAgainstBlueprint([hunk], bp3, DEFAULT_SETTINGS);
+  assert.equal(m4.reusedDecisionsByIndex.size, 1);
+  assert.equal(m4.hunksNeedingJev.length, 0);
+  assert.equal(m4.reusedDecisionsByIndex.get(0).fromBlueprint, true);
+  assert.equal(m4.reusedDecisionsByIndex.get(0).boundaryLevel, 'L2_section');
+
+  // Re-updating blueprint with reused decision increments hitCount
+  const bp4 = updateBlueprint({
+    prevBlueprint: bp3,
+    epochId: 'ep1',
+    hunks: [hunk],
+    decisions: [m4.reusedDecisionsByIndex.get(0)],
+    windowTurns: 3,
+    resolvedModel: '',
+    nowMs: 4000,
+  });
+  assert.equal(bp4.slots[slotKey].hitCount, 1);
+
+  // Disabled setting forces Jev
+  const mDisabled = matchHunksAgainstBlueprint([hunk], bp3, {
+    ...DEFAULT_SETTINGS,
+    blueprintReuseEnabled: false,
+  });
+  assert.equal(mDisabled.reusedDecisionsByIndex.size, 0);
+  assert.equal(mDisabled.hunksNeedingJev.length, 1);
+
+  // Anomaly guard: sudden huge size explosion (>4x typical + high prefixShare) forces Jev re-check
+  const explodedHunk = {
+    ...hunk,
+    afterText: 'X'.repeat(2000),
+    prefixShare: 0.2,
+  };
+  const mExploded = matchHunksAgainstBlueprint([explodedHunk], bp3, DEFAULT_SETTINGS);
+  assert.equal(mExploded.reusedDecisionsByIndex.size, 0);
+  assert.equal(mExploded.hunksNeedingJev.length, 1);
+
+  // Boundary guard: missing learned L2_section forces Jev re-check
+  const missingBoundaryHunk = {
+    ...hunk,
+    candidates: [{ level: 'L0_line', text: 'Day: 4' }],
+  };
+  const mMissing = matchHunksAgainstBlueprint([missingBoundaryHunk], bp3, DEFAULT_SETTINGS);
+  assert.equal(mMissing.reusedDecisionsByIndex.size, 0);
+  assert.equal(mMissing.hunksNeedingJev.length, 1);
+});

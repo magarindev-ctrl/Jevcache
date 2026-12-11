@@ -226,18 +226,20 @@ Jevcache/
 │   ├── storage.js          # pluginStorage / getLocalPluginStorage 분리(API 키 로컬), Ledger LRU, 로그 마스킹
 │   ├── scope.js            # 캐릭터·채팅 scopeKey 식별, 첫 요청/리롤/수정/Continue 감지
 │   ├── diff.js             # 메시지 공통 프리픽스 스캔, 세그먼트 분할(XML/MD/문단/줄), Hunk 및 L0~L4 후보 경계 생성
-│   ├── jev-client.js       # OpenRouter Decisions API 클라이언트, 질문 빌더, 타임아웃·Fail-Open, usage.cost 집계
-│   ├── rebuilder.js        # Frozen Prefix 유지, Ledger(full/update/ref/replaces), 마크다운 조립, Epoch Reset
-│   └── ui.js               # 설정 UI(API 키, 모델, 임계값, 태그명), 수동 리베이스 버튼, usage.cost 통계, 마스킹 로그
+│   ├── profiler.js         # 최근 3턴 변동 프로파일 압축(stabilityMap·궤적) 및 채팅별 캐싱 청사진(Blueprint) 학습·재사용
+│   ├── jev-client.js       # OpenRouter Decisions API 클라이언트, 3턴 프로파일 직렬화, 타임아웃·Fail-Open, usage.cost 집계
+│   ├── rebuilder.js        # Frozen Prefix/PreChat 유지, 슬라이딩 윈도우 대응, Ledger(full/update/ref), 청사진 적용, Epoch Reset
+│   └── ui.js               # 설정 UI(API 키, 모델, 청사진 토글, 임계값), 수동 리베이스 버튼, usage.cost 통계, 마스킹 로그
 ├── tools/
 │   └── build.mjs           # src/ -> dist/jevcache.js 단일 번들러 (RisuAI 메타 헤더 보존)
 ├── dist/
 │   └── jevcache.js         # 배포용 단일 플러그인 파일
 └── tests/
     ├── diff.test.mjs       # 세그먼트 분할, Hunk 추출, L0~L4 후보 경계 테스트
-    ├── rebuilder.test.mjs  # 프리픽스 바이트 동결, Ledger full/update/ref, 리롤/Continue/Epoch Reset 테스트
-    ├── jev-client.test.mjs # Decisions API 요청/응답 파싱, 저신뢰 폴백, 타임아웃 Fail-Open, 마스킹 테스트
-    └── pipeline.test.mjs   # 로어북·상태창·리롤·수정·멀티모달·프리셋 교체 종단간(E2E) 시나리오 테스트
+    ├── profiler.test.mjs   # 3턴 변동 프로파일 압축, 청사진 3턴 확정·재사용·이상치 가드 테스트
+    ├── rebuilder.test.mjs  # 프리픽스 바이트 동결, 슬라이딩 윈도우, 청사진 학습·재사용, Ledger·Epoch Reset 테스트
+    ├── jev-client.test.mjs # Decisions API 요청/응답 파싱, 3턴 프로파일 28KB 예산, 저신뢰 폴백, 타임아웃 Fail-Open 테스트
+    └── pipeline.test.mjs   # 로어북·상태창·리롤·수정·멀티모달·슬라이딩 윈도우·청사진 재사용 종단간(E2E) 시나리오 테스트
 ```
 
 ---
@@ -245,26 +247,28 @@ Jevcache/
 ## 7. 단계별 마일스톤
 
 ### Milestone 1 — 플러그인 골격 & OpenRouter Jev 연동
-- [ ] `package.json`, `tools/build.mjs`, RisuAI API v3 메타 헤더(`//@name jevcache`, `//@api 3.0`) 구성.
-- [ ] OpenRouter API 키 기기 로컬 저장(`getLocalPluginStorage`) + 민감정보 마스킹 + 설정 UI.
-- [ ] 기본 모델 `~typesafe/jev-latest` 자동 등록 및 버전 고정(옵션) 지원.
-- [ ] `src/jev-client.js`: `POST https://openrouter.ai/api/alpha/decisions` 연동, 연결 테스트 버튼(실제 해석 모델명·지연·`usage.cost` 표시), Fail-Open 타임아웃 처리.
+- [x] `package.json`, `tools/build.mjs`, RisuAI API v3 메타 헤더(`//@name jevcache`, `//@api 3.0`) 구성.
+- [x] OpenRouter API 키 기기 로컬 저장(`getLocalPluginStorage`) + 민감정보 마스킹 + 설정 UI.
+- [x] 기본 모델 `~typesafe/jev-latest` 자동 등록 및 버전 고정(옵션) 지원.
+- [x] `src/jev-client.js`: `POST https://openrouter.ai/api/alpha/decisions` 연동, 연결 테스트 버튼(실제 해석 모델명·지연·`usage.cost` 표시), Fail-Open 타임아웃 처리.
 
 ### Milestone 2 — 송신 전문 저장 & 계층적 Diff / 후보 경계 엔진
-- [ ] `addRisuReplacer('beforeRequest', ...)` 메인 모델 선별 캡처(보조·번역 모델 제외).
-- [ ] `src/scope.js`: 채팅별 `scopeKey` 스냅샷 저장(LRU), 첫 요청 보호, 리롤/수정/Continue 감지, 멀티모달 이미지 보존.
-- [ ] `src/diff.js`: 메시지 공통 프리픽스 스캔(Fast Path), 내부 세그먼트 분할(XML/마크다운/문단/줄), 변경 Hunk 추출, `L0~L4` 후보 경계 및 출처 힌트 생성.
-- [ ] 단위 테스트(`diff.test.mjs`) 통과.
+- [x] `addRisuReplacer('beforeRequest', ...)` 메인 모델 선별 캡처(보조·번역 모델 제외).
+- [x] `src/scope.js`: 채팅별 `scopeKey` 스냅샷 저장(LRU), 첫 요청 보호, 리롤/수정/Continue/슬라이딩 윈도우 감지, 멀티모달 이미지 보존.
+- [x] `src/diff.js`: 메시지 공통 프리픽스 스캔(Fast Path), 내부 세그먼트 분할(XML/마크다운/문단/줄), 변경 Hunk 추출, `L0~L4` 후보 경계 및 출처 힌트 생성.
+- [x] 단위 테스트(`diff.test.mjs`) 통과.
 
 ### Milestone 3 — Jev 1-Pass 판정 & 프롬프트 재구성 · Ledger · Epoch Reset
-- [ ] Hunk + 후보 경계 + 출처 힌트를 32KB 예산 내 `state`로 직렬화해 Jev `action` / `boundary` / `source` / `contradiction_risk` / `priority` 병렬 호출.
-- [ ] `src/rebuilder.js`: 앞쪽 Frozen Prefix 바이트 동결 + 말미 `<turn_context_updates>` 마크다운 조립 + 태그 이스케이프.
-- [ ] Append Ledger(`full` / `update` / `ref` / `replaces`), 참조 무결성 검증, 자동 Epoch Reset(변경 비율·누적 델타 토큰/턴·TTL 만료 추정) + 수동 초기화 버튼.
-- [ ] 단위·종단간 파이프라인 테스트(`rebuilder.test.mjs`, `pipeline.test.mjs`) 통과.
+- [x] Hunk + 후보 경계 + 출처 힌트를 32KB 예산 내 `state`로 직렬화해 Jev `action` / `boundary` / `source` / `contradiction_risk` / `priority` 병렬 호출.
+- [x] `src/rebuilder.js`: 앞쪽 Frozen Prefix(`frozenPreChat`) 바이트 동결 + 말미 `<turn_context_updates>` 마크다운 조립 + 태그 이스케이프.
+- [x] Append Ledger(`full` / `update` / `ref` / `replaces`), 참조 무결성 검증, 자동 Epoch Reset(변경 비율·누적 델타 토큰/턴·TTL 만료 추정) + 수동 초기화 버튼.
+- [x] 단위·종단간 파이프라인 테스트(`rebuilder.test.mjs`, `pipeline.test.mjs`) 통과.
 
-### Milestone 4 — 통계 · 진단 로그 UI & 실전 캘리브레이션 · 배포
+### Milestone 4 — 3턴 변동 프로파일 · 청사진 학습 & 실전 캘리브레이션 · 배포
 - [x] `usage.cost` 비용·호출 통계 패널 및 민감정보 마스킹 진단 로그 UI(복사/비우기).
 - [x] 내장 표준 XML+마크다운 스키마(`<turn_context_updates>`, `<update_entry>`, `<retained_references>`) 확정 및 태그 충돌 이스케이프 적용.
+- [x] `maxContext` 슬라이딩 윈도우 환경에서 앞쪽 오래된 대화 밀림(`frontTrimmedCount`)과 중간 삭제(`midDeletedCount`)를 구분해 `frozenPreChat`을 바이트 단위로 동결 보존.
+- [x] `src/profiler.js`: 최근 3턴 변동 프로파일(`stabilityMap` + Hunk 3턴 궤적)을 Jev에 전달해 **채팅별 캐싱 청사진(Blueprint)** 을 학습하고, 3턴 확정 슬롯은 4턴째부터 **Jev 호출 0회**로 즉시 재사용.
 - [ ] 실제 RisuAI 환경에서 실구동 테스트 및 Jev 확률 임계값(`action`, `boundary`, `contradiction_risk`) 캘리브레이션.
 - [x] `dist/jevcache.js` 단일 번들 생성 및 `//@update-url` 연결.
 
@@ -274,3 +278,15 @@ Jevcache/
 
 - 한 턴에 변경 Hunk가 1~5개일 때 **단일 Decisions 요청**의 `questions`에 `h0_action`, `h0_boundary`, `h0_source`, `h1_action`, ... 형태로 묶어 1회 왕복(70~500ms)으로 끝냅니다.
 - 6개 이상 다수 Hunk 또는 state > 28KB 초과 시 최대 3개 배치로 병렬 분할 호출합니다.
+
+---
+
+## 9. 3턴 변동 프로파일 & 캐싱 청사진(Blueprint) 학습 구조 (v0.2.0)
+
+- **왜 3턴 원문 통째 전송 대신 "3턴 변동 프로파일"인가?**  
+  실전 장문 채팅(예: 84K 토큰 × 3턴 ≈ 252K 토큰 / 1MB)을 원문 그대로 Jev에 보내면 32KB 고속·고정밀 구간을 크게 초과합니다. 대신 `src/profiler.js`가 최근 3턴의 세그먼트 지문을 링 버퍼로 유지하며 연속 고정 구간(`#1..#15: stable_3of3`)과 상습 변동 슬롯(`#16: mutated_every_turn_2of2`), Hunk별 3턴 변화 궤적을 **2~6KB 이내**로 압축해 Jev의 `state.promptStability3Turns`에 함께 전달합니다.
+- **3턴 확정 → 4턴째부터 Jev 0회 재사용**:
+  1. **1~3턴 (학습 단계)**: Jev가 3턴의 변동 패턴을 보고 각 상습 변동 슬롯(`slotKey = role:index:anchor`)의 최적 `action` / `boundaryLevel` / `sourceCategory` / `priority`를 확정해 채팅별 청사진(`blueprint.slots`)에 저장합니다.
+  2. **4턴 이후 (재사용 단계)**: 동일 슬롯에 예상 크기 범위 내의 변경만 발생하면 Jev를 호출하지 않고(`0ms · $0`) 청사진 규칙을 즉시 적용합니다.
+  3. **안전 이상치 가드**: 처음 보는 신규 슬롯(새 로어북 발동 등), 변경 크기가 기존 평균 대비 4배 이상 급증한 경우, 또는 학습된 경계 레벨이 사라진 경우에만 해당 Hunk만 Jev로 재검증합니다.
+  4. **루틴 리베이스 보존**: 비활성 TTL 만료나 누적 델타 상한 등 루틴 리베이스 시에는 학습된 청사진을 유지하고, 프리셋 전면 교체·과거 대화 삭제·수동 초기화 시에만 청사진을 초기화합니다.
