@@ -738,4 +738,158 @@ test('3-turn blueprint learning reuses confirmed volatile slots with 0 Jev calls
   assert.ok(Object.keys(r6Ttl.nextScopeState.blueprint.slots).length >= 2);
 });
 
+test('Split-range template (pinned early turns + summaries + sliding tail) freezes full pre-sliding prefix without false past_chat_deleted', async () => {
+  const jev = makeMockJev();
+  const allStoreIds = new Set(['p1', 'p2', 'm1', 'm2', 'm3', 'm4', 'm5', 'm6']);
+  const chatIdToIndex = new Map([...allStoreIds].map((id, i) => [id, i]));
+  const chatMeta = {
+    allChatIds: allStoreIds,
+    disabledChatIds: new Set(),
+    chatIdToIndex,
+    lastActiveUserData: 'U3',
+    lastActiveUserChatId: 'm6',
+    storeMessageCount: allStoreIds.size,
+  };
+
+  const makeSplitPrompt = (day, dynSummary, slidingTail) => [
+    { role: 'system', content: 'Policy prompt\n'.repeat(40) },
+    { role: 'user', content: `World\n<TurnMeta>\nDay: ${day}\n</TurnMeta>\nTail` },
+    { role: 'system', memo: 'NewChat', content: '[Start a new chat]' },
+    { role: 'user', memo: 'p1', removable: true, content: 'Pinned opening user prompt' },
+    { role: 'assistant', memo: 'p2', removable: true, content: 'Pinned opening assistant reply' },
+    { role: 'system', content: 'user: systemized old turn' },
+    { role: 'user', content: `[System]\n${dynSummary}` },
+    ...slidingTail,
+  ];
+
+  const raw1 = makeSplitPrompt(1, 'Summary v1', [
+    { role: 'assistant', memo: 'm1', removable: true, content: 'A1' },
+    { role: 'user', memo: 'm2', removable: true, content: 'U1' },
+    { role: 'assistant', memo: 'm3', removable: true, content: 'A2' },
+    { role: 'user', memo: 'm4', removable: true, content: 'U2' },
+  ]);
+  const r1 = await processRequestTurn({
+    scopeKey: 's_split',
+    currRawMessages: raw1,
+    prevScopeState: null,
+    chatMessageIds: allStoreIds,
+    liveChatMessageIds: allStoreIds,
+    chatMeta,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  assert.equal(r1.outcome, 'baseline_created');
+
+  // Turn 2: p1/p2 stay pinned, m1/m2 slide out of the recent tail, Day & [System] mutate!
+  const raw2 = makeSplitPrompt(2, 'Summary v1\nSummary v2', [
+    { role: 'assistant', memo: 'm3', removable: true, content: 'A2' },
+    { role: 'user', memo: 'm4', removable: true, content: 'U2' },
+    { role: 'assistant', memo: 'm5', removable: true, content: 'A3' },
+    { role: 'user', memo: 'm6', removable: true, content: 'U3' },
+  ]);
+  const r2 = await processRequestTurn({
+    scopeKey: 's_split',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: allStoreIds,
+    liveChatMessageIds: allStoreIds,
+    chatMeta,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(r2.reason, 'jev_relocated_sliding_window');
+  assert.equal(r2.prefixPreserved, true);
+  // All 7 pre-sliding segments (policy, TurnMeta, NewChat, p1, p2, systemized, [System]) MUST stay byte-exact frozen!
+  assert.equal(r2.nextScopeState.frozenPreChat.length, 7);
+  assert.equal(findCommonPrefix(raw1.slice(0, 7), r2.messages).preserved, true);
+  assert.equal(r2.diag.midDeleted, 0);
+  assert.equal(r2.diag.frontTrimmed, 2);
+
+  // Genuine deletion: m4 is removed from chat.message (not in allChatIds) -> MUST trigger past_chat_deleted!
+  const deletedStoreIds = new Set(['p1', 'p2', 'm1', 'm2', 'm3', 'm5', 'm6']);
+  const deletedMeta = {
+    ...chatMeta,
+    allChatIds: deletedStoreIds,
+    chatIdToIndex: new Map([...deletedStoreIds].map((id, i) => [id, i])),
+  };
+  const rawDeleted = makeSplitPrompt(2, 'Summary v1\nSummary v2', [
+    { role: 'assistant', memo: 'm3', removable: true, content: 'A2' },
+    { role: 'assistant', memo: 'm5', removable: true, content: 'A3' },
+    { role: 'user', memo: 'm6', removable: true, content: 'U3' },
+  ]);
+  const rDel = await processRequestTurn({
+    scopeKey: 's_split',
+    currRawMessages: rawDeleted,
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: deletedStoreIds,
+    liveChatMessageIds: deletedStoreIds,
+    chatMeta: deletedMeta,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(rDel.outcome, 'auto_rebase');
+  assert.equal(rDel.reason, 'past_chat_deleted');
+  assert.equal(rDel.diag.midDeleted, 1);
+});
+
+test('Stripped memo/removable fallback respects [Start a new chat] marker and uses stable content-hash anchors', async () => {
+  const jev = makeMockJev();
+  const makeStripped = (day, chatSlice) => [
+    { role: 'system', content: 'Policy prompt\n'.repeat(30) },
+    { role: 'user', content: '[OOC] static rule' },
+    { role: 'assistant', content: 'Understood.' },
+    { role: 'user', content: `World\n<TurnMeta>\nDay: ${day}\n</TurnMeta>\nEnd` },
+    { role: 'system', content: '[Start a new chat]' },
+    ...chatSlice,
+  ];
+
+  const raw1 = makeStripped(1, [
+    { role: 'assistant', content: 'Turn 1 assistant text' },
+    { role: 'user', content: 'Turn 1 user text' },
+    { role: 'assistant', content: 'Turn 2 assistant text' },
+    { role: 'user', content: 'Turn 2 user text' },
+  ]);
+  const r1 = await processRequestTurn({
+    scopeKey: 's_nomemo',
+    currRawMessages: raw1,
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  // Everything up through [Start a new chat] (5 messages) must stay in frozenPreChat!
+  assert.equal(r1.nextScopeState.frozenPreChat.length, 5);
+
+  const raw2 = makeStripped(2, [
+    { role: 'assistant', content: 'Turn 2 assistant text' },
+    { role: 'user', content: 'Turn 2 user text' },
+    { role: 'assistant', content: 'Turn 3 assistant text' },
+    { role: 'user', content: 'Turn 3 user text' },
+  ]);
+  const r2 = await processRequestTurn({
+    scopeKey: 's_nomemo',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(r2.prefixPreserved, true);
+  assert.equal(findCommonPrefix(raw1.slice(0, 5), r2.messages).preserved, true);
+});
+
+
 

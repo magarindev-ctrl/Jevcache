@@ -89,16 +89,40 @@ export function isDeltaMessage(msg) {
   return false;
 }
 
+function isNewChatMarker(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.memo === 'NewChat') return true;
+  if (msg.role === 'system' && typeof msg.content === 'string' && msg.content.trim() === '[Start a new chat]') {
+    return true;
+  }
+  return false;
+}
+
+function hasLineBoundedText(haystack, needle) {
+  let pos = haystack.indexOf(needle);
+  while (pos >= 0) {
+    const end = pos + needle.length;
+    if ((pos === 0 || haystack[pos - 1] === '\n') && (end === haystack.length || haystack[end] === '\n')) {
+      return true;
+    }
+    pos = haystack.indexOf(needle, pos + 1);
+  }
+  return false;
+}
+
 export function isChatTurnMessage(msg, chatMessageIds) {
   if (!msg || typeof msg !== 'object') return false;
   if (msg.role !== 'user' && msg.role !== 'assistant') return false;
   if (msg.name === DELTA_MSG_NAME) return false;
   if (typeof msg.name === 'string' && msg.name.startsWith('example_')) return false;
+  if (typeof msg.memo === 'string' && NON_CHAT_MEMOS.has(msg.memo)) return false;
   if (isContinueMessage(msg)) return true;
+  // RisuAI natively tags actual chat turns with `removable: true` in beforeRequest.
+  if (msg.removable === true) return true;
   if (chatMessageIds && chatMessageIds.size > 0) {
     return typeof msg.memo === 'string' && chatMessageIds.has(msg.memo);
   }
-  if (typeof msg.memo === 'string' && msg.memo.trim() && !NON_CHAT_MEMOS.has(msg.memo)) {
+  if (typeof msg.memo === 'string' && msg.memo.trim()) {
     return true;
   }
   return false;
@@ -109,26 +133,88 @@ export function isChatTurnMessage(msg, chatMessageIds) {
  * - preChat: system/character/lorebook messages before the conversation history
  * - chatEnd: index of the last actual chat turn message (-1 if none)
  * - chatIndices: indices of all chat turn messages
+ * - trailingChatStart: start of the trailing contiguous chat turn block
  * - postChatStart: index where trailing post-history instructions begin (messages.length if none)
  */
-export function partitionMessages(messages, chatMessageIds) {
+export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
   const list = Array.isArray(messages) ? messages : [];
   const chatIndices = [];
+  const rescuedAnchors = new Map();
+
   for (let i = 0; i < list.length; i++) {
     if (isChatTurnMessage(list[i], chatMessageIds)) {
       chatIndices.push(i);
     }
   }
 
-  // Fallback when memos are absent (e.g., synthetic/minimal chat prompts):
-  // treat user/assistant messages after initial system block as chat turns.
+  const hasExplicitMarkers = chatIndices.length > 0;
+
+  // Rescue: when explicit removable/chatId markers exist, occasionally the newly submitted
+  // last user message loses removable/memo due to a template or plugin wrapper.
+  // Match trailing non-chat user message against the latest active user text from chat.message.
+  const lastActiveUserData =
+    typeof chatMeta?.lastActiveUserData === 'string' ? chatMeta.lastActiveUserData.trim() : '';
+  const lastActiveUserChatId =
+    typeof chatMeta?.lastActiveUserChatId === 'string' ? chatMeta.lastActiveUserChatId.trim() : '';
+
+  if (hasExplicitMarkers && lastActiveUserData) {
+    const normTarget = lastActiveUserData.replace(/\r\n?/g, '\n');
+    const curLastIdx = chatIndices[chatIndices.length - 1];
+    const curLastMsg = list[curLastIdx];
+    const alreadyCovered =
+      curLastMsg &&
+      curLastMsg.role === 'user' &&
+      ((lastActiveUserChatId && curLastMsg.memo === lastActiveUserChatId) ||
+        String(curLastMsg.content || '').replace(/\r\n?/g, '\n').includes(normTarget));
+
+    if (!alreadyCovered) {
+      for (let i = list.length - 1; i > curLastIdx; i--) {
+        const m = list[i];
+        if (!m || m.role !== 'user') continue;
+        if (m.name === DELTA_MSG_NAME) continue;
+        if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
+        if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
+        const normContent = String(m.content || '').replace(/\r\n?/g, '\n');
+        const normTrim = normContent.trim();
+        const matched =
+          normTrim === normTarget ||
+          (normTarget.length >= 4 &&
+            normTrim.length > normTarget.length &&
+            normTrim.endsWith(normTarget) &&
+            normTrim[normTrim.length - normTarget.length - 1] === '\n') ||
+          (normTarget.length >= 6 &&
+            normContent.length > normTarget.length &&
+            hasLineBoundedText(normContent, normTarget));
+        if (matched) {
+          chatIndices.push(i);
+          if (lastActiveUserChatId) {
+            rescuedAnchors.set(i, lastActiveUserChatId);
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  // Fallback when both `removable` and `memo` markers were stripped:
+  // If a `[Start a new chat]` / `NewChat` marker exists, only scan after it so pre-chat
+  // [OOC]/character/lorebook user+assistant blocks are never misclassified as chat turns.
   if (chatIndices.length === 0) {
-    let sawNonSystem = false;
+    let newChatIdx = -1;
     for (let i = 0; i < list.length; i++) {
+      if (isNewChatMarker(list[i])) {
+        newChatIdx = i;
+        break;
+      }
+    }
+    const startScan = newChatIdx >= 0 ? newChatIdx + 1 : 0;
+    let sawNonSystem = newChatIdx >= 0;
+    for (let i = startScan; i < list.length; i++) {
       const m = list[i];
       if (!m) continue;
       if (m.name === DELTA_MSG_NAME) continue;
       if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
+      if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
       if (m.role === 'user' || m.role === 'assistant') {
         sawNonSystem = true;
         chatIndices.push(i);
@@ -142,12 +228,31 @@ export function partitionMessages(messages, chatMessageIds) {
   const chatEnd = chatIndices.length > 0 ? chatIndices[chatIndices.length - 1] : -1;
   const postChatStart = chatEnd >= 0 ? chatEnd + 1 : list.length;
 
+  // Walk backward from the end of chatIndices to locate the trailing contiguous chat block
+  // (important when a prompt template has pinned earlier chat messages + non-chat summaries
+  // before a sliding recent chat window).
+  let trailingChatStart = chatStart;
+  if (chatIndices.length > 0) {
+    let k = chatIndices.length - 1;
+    while (k > 0 && chatIndices[k] - chatIndices[k - 1] === 1) {
+      k -= 1;
+    }
+    trailingChatStart = chatIndices[k];
+  }
+
   return {
     chatIndices,
     chatStart,
+    trailingChatStart,
+    hasSplitChatRanges: trailingChatStart > chatStart,
+    hasExplicitMarkers,
+    rescuedAnchors,
     chatEnd,
     postChatStart,
-    firstChatId: chatIndices.length > 0 ? getTurnMessageId(list[chatIndices[0]], chatIndices[0]) : null,
+    firstChatId:
+      chatIndices.length > 0
+        ? rescuedAnchors.get(chatIndices[0]) || getTurnMessageId(list[chatIndices[0]], chatIndices[0])
+        : null,
   };
 }
 
@@ -155,19 +260,22 @@ export function getTurnMessageId(msg, fallbackIndex) {
   if (msg && typeof msg.memo === 'string' && msg.memo.trim() && !NON_CHAT_MEMOS.has(msg.memo)) {
     return msg.memo.trim();
   }
+  if (msg && typeof msg.content === 'string' && msg.content.trim()) {
+    return `anon:${msg.role || 'user'}:${hashText(msg.content.trim())}`;
+  }
   return `idx:${fallbackIndex}`;
 }
 
-export function findActiveUserTurn(messages, chatMessageIds) {
+export function findActiveUserTurn(messages, chatMessageIds, chatMeta = null) {
   const list = Array.isArray(messages) ? messages : [];
-  const part = partitionMessages(list, chatMessageIds);
+  const part = partitionMessages(list, chatMessageIds, chatMeta);
   for (let i = part.chatIndices.length - 1; i >= 0; i--) {
     const idx = part.chatIndices[i];
     const m = list[idx];
     if (m && m.role === 'user' && !isContinueMessage(m)) {
       return {
         index: idx,
-        id: getTurnMessageId(m, idx),
+        id: part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx),
         message: m,
         messageHash: messageFingerprint(m),
       };
@@ -181,7 +289,7 @@ export function isContinueMessage(msg) {
   return msg.content.trim() === CONTINUE_SENTINEL;
 }
 
-export function detectContinueRequest(messages, prevRawMessages, chatMessageIds) {
+export function detectContinueRequest(messages, prevRawMessages, chatMessageIds, chatMeta = null) {
   const list = Array.isArray(messages) ? messages : [];
   if (list.length === 0) return false;
   // Explicit RisuAI continue sentinel
@@ -189,7 +297,7 @@ export function detectContinueRequest(messages, prevRawMessages, chatMessageIds)
     if (isContinueMessage(list[i])) return true;
   }
   // Trailing chat message is assistant (user clicked "Continue" on assistant reply)
-  const part = partitionMessages(list, chatMessageIds);
+  const part = partitionMessages(list, chatMessageIds, chatMeta);
   if (part.chatEnd >= 0 && list[part.chatEnd]?.role === 'assistant') {
     if (Array.isArray(prevRawMessages) && prevRawMessages.length > 0) {
       return true;
@@ -198,9 +306,9 @@ export function detectContinueRequest(messages, prevRawMessages, chatMessageIds)
   return false;
 }
 
-export function detectReroll(messages, prevScopeState, chatMessageIds) {
+export function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null) {
   if (!prevScopeState || !prevScopeState.ledger) return { isReroll: false, sameUserContent: false };
-  const activeUser = findActiveUserTurn(messages, chatMessageIds);
+  const activeUser = findActiveUserTurn(messages, chatMessageIds, chatMeta);
   if (!activeUser) return { isReroll: false, sameUserContent: false };
 
   const turns = Array.isArray(prevScopeState.ledger.turns) ? prevScopeState.ledger.turns : [];
@@ -227,42 +335,76 @@ export function detectReroll(messages, prevScopeState, chatMessageIds) {
   return { isReroll: false, sameUserContent: false };
 }
 
-export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds) {
+function buildDisambiguatedEntries(rawMessages, part) {
+  const seenCounts = new Map();
+  return part.chatIndices.map((idx) => {
+    const m = rawMessages[idx];
+    const baseId = part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx);
+    let id = baseId;
+    if (baseId.startsWith('anon:')) {
+      const cnt = (seenCounts.get(baseId) || 0) + 1;
+      seenCounts.set(baseId, cnt);
+      id = cnt === 1 ? baseId : `${baseId}#${cnt}`;
+    }
+    return { index: idx, id, fp: messageFingerprint(m), msg: m };
+  });
+}
+
+export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds, options = {}) {
+  const empty = {
+    rewrittenCount: 0,
+    deletedCount: 0,
+    midDeletedCount: 0,
+    frontTrimmedCount: 0,
+    frontTrimmedIds: new Set(),
+    survivingChatIds: new Set(),
+    chatCleared: false,
+    rewrittenIndices: [],
+    prevChatCount: 0,
+    currChatCount: 0,
+    firstTrimmedPrevIdx: -1,
+    currSlidingStartIdx: -1,
+  };
   if (!Array.isArray(prevRawMessages) || !Array.isArray(currRawMessages)) {
-    return {
-      rewrittenCount: 0,
-      deletedCount: 0,
-      midDeletedCount: 0,
-      frontTrimmedCount: 0,
-      frontTrimmedIds: new Set(),
-      survivingChatIds: new Set(),
-      chatCleared: false,
-      rewrittenIndices: [],
-    };
+    return empty;
   }
-  const prevPart = partitionMessages(prevRawMessages, chatMessageIds);
-  const currPart = partitionMessages(currRawMessages, chatMessageIds);
+
+  const chatMeta = options?.chatMeta || null;
+  const allStoreIds = chatMeta?.allChatIds || options?.liveChatMessageIds || null;
+  const disabledStoreIds = chatMeta?.disabledChatIds || null;
+  const chatIdToIndex = chatMeta?.chatIdToIndex || null;
+  const hasLiveStore = Boolean(allStoreIds && allStoreIds.size > 0);
+
+  const prevPart = partitionMessages(prevRawMessages, chatMessageIds, chatMeta);
+  const currPart = partitionMessages(currRawMessages, chatMessageIds, chatMeta);
+
+  const prevEntries = buildDisambiguatedEntries(prevRawMessages, prevPart);
+  const currEntries = buildDisambiguatedEntries(currRawMessages, currPart);
+
+  const prevById = new Map();
+  for (const pe of prevEntries) {
+    prevById.set(pe.id, pe);
+  }
 
   const currById = new Map();
-  for (const idx of currPart.chatIndices) {
-    const m = currRawMessages[idx];
-    const id = getTurnMessageId(m, idx);
-    currById.set(id, { index: idx, fp: messageFingerprint(m), msg: m });
+  let hasNewTailTurns = false;
+  let minCurrStoreIdx = Infinity;
+  for (const ce of currEntries) {
+    if (!prevById.has(ce.id)) hasNewTailTurns = true;
+    currById.set(ce.id, ce);
+    if (chatIdToIndex && chatIdToIndex.has(ce.id)) {
+      const sIdx = chatIdToIndex.get(ce.id);
+      if (sIdx < minCurrStoreIdx) minCurrStoreIdx = sIdx;
+    }
   }
 
-  const prevEntries = prevPart.chatIndices.map((idx) => {
-    const m = prevRawMessages[idx];
-    return { index: idx, id: getTurnMessageId(m, idx), fp: messageFingerprint(m) };
-  });
-
-  // Find the first previous chat turn that still exists in the current prompt window.
-  // Contiguous missing entries BEFORE it are normal maxContext sliding-window trims;
-  // missing entries AFTER it are genuine user deletions.
+  // Find first and last surviving previous chat positions.
   let firstSurvivingPos = -1;
+  let lastSurvivingPos = -1;
   for (let p = 0; p < prevEntries.length; p++) {
     if (currById.has(prevEntries[p].id)) {
-      firstSurvivingPos = p;
-      break;
+      if (firstSurvivingPos === -1) firstSurvivingPos = p;
+      lastSurvivingPos = p;
     }
   }
 
@@ -272,29 +414,87 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
   let rewrittenCount = 0;
   let midDeletedCount = 0;
   let chatCleared = false;
+  let firstTrimmedPrevIdx = -1;
+
+  const markTrimmed = (pe) => {
+    frontTrimmedIds.add(pe.id);
+    if (firstTrimmedPrevIdx === -1 || pe.index < firstTrimmedPrevIdx) {
+      firstTrimmedPrevIdx = pe.index;
+    }
+  };
 
   if (firstSurvivingPos === -1) {
     if (prevEntries.length > 0) {
-      if (currPart.chatIndices.length <= 1 && prevEntries.length > 1) {
+      const activeStoreCount = hasLiveStore
+        ? allStoreIds.size - (disabledStoreIds ? disabledStoreIds.size : 0)
+        : 0;
+      const storeHasHistory = hasLiveStore && activeStoreCount > 2;
+      if (currPart.chatIndices.length <= 1 && prevEntries.length > 1 && !storeHasHistory) {
         // User cleared/restarted the chat.
         chatCleared = true;
         midDeletedCount = prevEntries.length;
       } else {
         // Ultra-narrow sliding window where all previous turns slid out together.
         for (const pe of prevEntries) {
-          frontTrimmedIds.add(pe.id);
+          markTrimmed(pe);
         }
       }
     }
   } else {
     for (let p = 0; p < firstSurvivingPos; p++) {
-      frontTrimmedIds.add(prevEntries[p].id);
+      markTrimmed(prevEntries[p]);
     }
+
+    // Check whether missing entries after firstSurvivingPos form a single contiguous gap
+    // strictly before lastSurvivingPos (characteristic of split chat ranges such as
+    // pinned opening turns [0..k] + sliding recent window [-4..end]).
+    const missingAfterPositions = [];
+    for (let p = firstSurvivingPos; p < prevEntries.length; p++) {
+      if (!currById.has(prevEntries[p].id)) {
+        missingAfterPositions.push(p);
+      }
+    }
+    const isContiguousSplitSlide =
+      hasNewTailTurns &&
+      missingAfterPositions.length > 0 &&
+      missingAfterPositions[missingAfterPositions.length - 1] < lastSurvivingPos &&
+      missingAfterPositions.every(
+        (pos, i) => i === 0 || pos === missingAfterPositions[i - 1] + 1
+      );
+
     for (let p = firstSurvivingPos; p < prevEntries.length; p++) {
       const pe = prevEntries[p];
       const currEntry = currById.get(pe.id);
       if (!currEntry) {
-        midDeletedCount += 1;
+        if (pe.id.startsWith('idx:')) {
+          markTrimmed(pe);
+        } else if (pe.id.startsWith('anon:')) {
+          // Content-hash fallback ID (memo stripped): treat as window trim when tail grew.
+          if (hasNewTailTurns || isContiguousSplitSlide) {
+            markTrimmed(pe);
+          } else {
+            midDeletedCount += 1;
+          }
+        } else if (hasLiveStore) {
+          // Ground truth from RisuAI DB:
+          // - Active in chat.message => NOT deleted (trimmed by maxContext / split range / LTM).
+          // - Disabled strictly BEFORE the current active window => older cut/summary, NOT mid-delete.
+          // - Missing from chat.message OR disabled mid-window => genuine user deletion.
+          const existsInStore = allStoreIds.has(pe.id);
+          const isDisabled = Boolean(disabledStoreIds && disabledStoreIds.has(pe.id));
+          const storeIdx = chatIdToIndex && chatIdToIndex.has(pe.id) ? chatIdToIndex.get(pe.id) : null;
+          if (existsInStore && !isDisabled) {
+            markTrimmed(pe);
+          } else if (existsInStore && isDisabled && storeIdx !== null && storeIdx < minCurrStoreIdx) {
+            markTrimmed(pe);
+          } else {
+            midDeletedCount += 1;
+          }
+        } else if (isContiguousSplitSlide) {
+          markTrimmed(pe);
+        } else {
+          midDeletedCount += 1;
+        }
       } else {
         survivingChatIds.add(pe.id);
         // Check historical edits (ignore the very last turn if it's being rerolled/edited)
@@ -303,6 +503,22 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
           rewrittenIndices.push(currEntry.index);
         }
       }
+    }
+  }
+
+  // Locate where the sliding chat tail starts inside currRawMessages.
+  let currSlidingStartIdx = -1;
+  if (frontTrimmedIds.size > 0) {
+    for (const pe of prevEntries) {
+      if (pe.index > firstTrimmedPrevIdx && currById.has(pe.id)) {
+        const currIdx = currById.get(pe.id).index;
+        if (currSlidingStartIdx === -1 || currIdx < currSlidingStartIdx) {
+          currSlidingStartIdx = currIdx;
+        }
+      }
+    }
+    if (currSlidingStartIdx === -1) {
+      currSlidingStartIdx = currPart.trailingChatStart;
     }
   }
 
@@ -315,6 +531,56 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     survivingChatIds,
     chatCleared,
     rewrittenIndices,
+    prevChatCount: prevEntries.length,
+    currChatCount: currPart.chatIndices.length,
+    firstTrimmedPrevIdx,
+    currSlidingStartIdx,
+  };
+}
+
+function extractChatMetaFromChatObj(chatObj) {
+  const allChatIds = new Set();
+  const disabledChatIds = new Set();
+  const chatIdToIndex = new Map();
+  let lastActiveUserData = '';
+  let lastActiveUserChatId = '';
+
+  const msgs = Array.isArray(chatObj?.message) ? chatObj.message : [];
+  let allBeforeIdx = -1;
+  for (let i = 0; i < msgs.length; i++) {
+    if (msgs[i]?.disabled === 'allBefore') {
+      allBeforeIdx = i;
+    }
+  }
+
+  for (let i = 0; i < msgs.length; i++) {
+    const entry = msgs[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const cid = typeof entry.chatId === 'string' ? entry.chatId.trim() : '';
+    const isDis =
+      entry.disabled === true ||
+      entry.disabled === 'allBefore' ||
+      (allBeforeIdx >= 0 && i < allBeforeIdx) ||
+      entry.isComment === true;
+
+    if (cid) {
+      allChatIds.add(cid);
+      chatIdToIndex.set(cid, i);
+      if (isDis) disabledChatIds.add(cid);
+    }
+    if (!isDis && entry.role === 'user' && typeof entry.data === 'string' && entry.data.trim()) {
+      lastActiveUserData = entry.data.trim();
+      lastActiveUserChatId = cid;
+    }
+  }
+
+  return {
+    allChatIds,
+    disabledChatIds,
+    chatIdToIndex,
+    lastActiveUserData,
+    lastActiveUserChatId,
+    storeMessageCount: msgs.length,
   };
 }
 
@@ -323,6 +589,8 @@ export async function resolveChatScope(api, messages, settings) {
   let chatId = 'default';
   let charName = '';
   const chatMessageIds = new Set();
+  let chatMeta = null;
+  let storeMessageCount = 0;
   const lorebookHints = [];
 
   if (api) {
@@ -331,41 +599,67 @@ export async function resolveChatScope(api, messages, settings) {
         typeof api.getCurrentCharacterIndex === 'function'
           ? await api.getCurrentCharacterIndex()
           : -1;
+      // Guard: avoid calling getCurrentChatIndex() when no character is selected (charIdx < 0).
       const chatIdx =
-        typeof api.getCurrentChatIndex === 'function' ? await api.getCurrentChatIndex() : -1;
+        charIdx >= 0 && typeof api.getCurrentChatIndex === 'function'
+          ? await api.getCurrentChatIndex()
+          : -1;
 
-      const char =
-        typeof api.getCharacter === 'function'
-          ? await api.getCharacter()
-          : charIdx >= 0 && typeof api.getCharacterFromIndex === 'function'
-            ? await api.getCharacterFromIndex(charIdx)
-            : null;
+      // 1. Prefer lightweight `getChatFromIndex(charIdx, chatIdx)` FIRST to avoid copying the
+      //    entire character object and to bypass PocketRisu's lazy `_placeholder: true` stubs.
+      let chat = null;
+      if (charIdx >= 0 && chatIdx >= 0 && typeof api.getChatFromIndex === 'function') {
+        try {
+          const fetched = await api.getChatFromIndex(charIdx, chatIdx);
+          if (fetched && typeof fetched === 'object' && fetched._placeholder !== true) {
+            chat = fetched;
+          }
+        } catch {
+          // Fall through to getCharacter
+        }
+      }
+
+      // 2. Fetch character metadata (chaId/name) and fallback chat object if needed.
+      let char = null;
+      if (typeof api.getCharacter === 'function') {
+        try {
+          char = await api.getCharacter();
+        } catch {
+          char = null;
+        }
+      }
+      if (!char && charIdx >= 0 && typeof api.getCharacterFromIndex === 'function') {
+        try {
+          char = await api.getCharacterFromIndex(charIdx);
+        } catch {
+          char = null;
+        }
+      }
 
       if (char && typeof char === 'object') {
         charId = String(char.chaId || (charIdx >= 0 ? `idx_${charIdx}` : 'default'));
-        charName = String(char.name || '');
-        const chat =
-          chatIdx >= 0 && Array.isArray(char.chats) && char.chats[chatIdx]
-            ? char.chats[chatIdx]
-            : charIdx >= 0 && chatIdx >= 0 && typeof api.getChatFromIndex === 'function'
-              ? await api.getChatFromIndex(charIdx, chatIdx)
-              : null;
-
-        if (chat && typeof chat === 'object') {
-          chatId = String(chat.id || (chatIdx >= 0 ? `chat_${chatIdx}` : 'default'));
-          if (Array.isArray(chat.message)) {
-            for (const entry of chat.message) {
-              if (entry && typeof entry.chatId === 'string' && entry.chatId.trim()) {
-                chatMessageIds.add(entry.chatId.trim());
-              }
-            }
+        charName = String(char.nickname || char.name || '');
+        if (!chat && chatIdx >= 0 && Array.isArray(char.chats) && char.chats[chatIdx]) {
+          const candChat = char.chats[chatIdx];
+          if (candChat && typeof candChat === 'object' && candChat._placeholder !== true) {
+            chat = candChat;
           }
-        } else if (chatIdx >= 0) {
-          chatId = `chat_${chatIdx}`;
         }
       } else if (charIdx >= 0) {
         charId = `idx_${charIdx}`;
-        if (chatIdx >= 0) chatId = `chat_${chatIdx}`;
+      }
+
+      if (chat && typeof chat === 'object') {
+        chatId = String(chat.id || (chatIdx >= 0 ? `chat_${chatIdx}` : 'default'));
+        if (Array.isArray(chat.message)) {
+          chatMeta = extractChatMetaFromChatObj(chat);
+          storeMessageCount = chatMeta.storeMessageCount;
+          for (const cid of chatMeta.allChatIds) {
+            chatMessageIds.add(cid);
+          }
+        }
+      } else if (chatIdx >= 0) {
+        chatId = `chat_${chatIdx}`;
       }
     } catch {
       // Fall back safely to message-derived scope
@@ -414,6 +708,9 @@ export async function resolveChatScope(api, messages, settings) {
     chatId,
     charName,
     chatMessageIds,
+    chatMeta,
+    liveChatMessageIds: chatMeta ? chatMeta.allChatIds : null,
+    storeMessageCount,
     lorebookHints,
   };
 }

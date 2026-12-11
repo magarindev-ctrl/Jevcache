@@ -290,6 +290,42 @@ test('Controller tracks blueprintReuseHits stat and exposes learned blueprint sl
   assert.equal(summary.blueprintSlots[0].hitCount, 1);
 });
 
+test('resolveChatScope prefers getChatFromIndex over PocketRisu _placeholder stubs and captures versioned diag logs', async () => {
+  const api = createMockRisuApi();
+  // Simulate PocketRisu where getCharacter().chats[0] is a lazy `_placeholder: true` stub
+  api.getCharacter = async () => ({
+    chaId: 'char-pocket',
+    name: 'PocketChar',
+    chats: [{ id: 'chat-pocket-1', _placeholder: true }],
+  });
+  api.getChatFromIndex = async (_ci, _chi) => ({
+    id: 'chat-pocket-1',
+    message: [
+      { chatId: 'old1', role: 'user', data: 'old', disabled: 'allBefore' },
+      { chatId: 'u1', role: 'user', data: '안녕 포켓' },
+      { chatId: 'a1', role: 'char', data: '반가워' },
+      { chatId: 'u2', role: 'user', data: '최신 질문' },
+    ],
+  });
+
+  const ctrl = createJevcacheController(api, { nowFn: () => 50_000 });
+  const raw = [
+    { role: 'system', content: 'Static prompt\n'.repeat(20) },
+    { role: 'user', memo: 'u1', removable: true, content: '안녕 포켓' },
+    { role: 'assistant', memo: 'a1', removable: true, content: '반가워' },
+    // Last user message missing removable/memo -> should be rescued by lastActiveUserData!
+    { role: 'user', content: '최신 질문' },
+  ];
+  await ctrl.handleBeforeRequest(raw, 'model');
+
+  const logs = await ctrl.getLogs();
+  assert.equal(logs[0].event, 'request.baseline_created');
+  assert.equal(logs[0].details.v, '0.2.1');
+  assert.equal(logs[0].details.scopeKey, 'char:char-pocket:chat:chat-pocket-1');
+  assert.equal(logs[0].details.diag.storeChatIds, 4);
+  assert.equal(logs[0].details.diag.preChatCount, 1);
+});
+
 test('Built dist/jevcache.js bundle has valid RisuAI v3 headers and initializes cleanly in sandbox', async () => {
   const bundlePath = resolve(rootDir, 'dist/jevcache.js');
   const code = await readFile(bundlePath, 'utf8');

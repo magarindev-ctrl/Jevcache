@@ -11,6 +11,7 @@ import {
   cloneMessages,
   messageFingerprint,
   rawMessagesHash,
+  isDeltaMessage,
   getTurnMessageId,
   findActiveUserTurn,
   detectContinueRequest,
@@ -619,6 +620,8 @@ export async function processRequestTurn({
   currRawMessages,
   prevScopeState,
   chatMessageIds,
+  liveChatMessageIds = null,
+  chatMeta = null,
   lorebookHints = [],
   settings,
   apiKey,
@@ -637,7 +640,8 @@ export async function processRequestTurn({
   }
 
   const currRawHash = rawMessagesHash(rawList);
-  const activeUser = findActiveUserTurn(rawList, chatMessageIds);
+  const activeUser = findActiveUserTurn(rawList, chatMessageIds, chatMeta);
+  const storeChatIdsCount = chatMeta?.allChatIds ? chatMeta.allChatIds.size : liveChatMessageIds ? liveChatMessageIds.size : 0;
 
   // 1. First request protection (no previous baseline or no user turn yet)
   if (!prevScopeState || !Array.isArray(prevScopeState.lastRawMessages) || !activeUser) {
@@ -649,6 +653,11 @@ export async function processRequestTurn({
       nextScopeState: fresh,
       prefixPreserved: false,
       jevResult: null,
+      diag: {
+        totalMsgs: rawList.length,
+        preChatCount: fresh.frozenPreChat.length,
+        storeChatIds: storeChatIdsCount,
+      },
     };
   }
 
@@ -669,14 +678,28 @@ export async function processRequestTurn({
   }
 
   // 3. Continue request detection -> transient pass keeping frozen prefix intact, zero ledger mutation
-  const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds);
+  const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
   if (isContinue) {
-    const contHistory = detectRewrittenHistory(prevScopeState.lastRawMessages, rawList, chatMessageIds);
+    const contHistory = detectRewrittenHistory(
+      prevScopeState.lastRawMessages,
+      rawList,
+      chatMessageIds,
+      { liveChatMessageIds, chatMeta }
+    );
     const fast = checkFastPath(prevScopeState.lastRawMessages, rawList, chatMessageIds, contHistory);
     if (fast.isFastPath) {
-      const basePrefix = fast.slidingWindow
+      let basePrefix = fast.slidingWindow
         ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
         : cloneMessages(prevScopeState.frozenSentPrefix);
+      if (
+        fast.slidingWindow &&
+        contHistory.firstTrimmedPrevIdx > basePrefix.length &&
+        Array.isArray(prevScopeState.frozenSentPrefix) &&
+        prevScopeState.frozenSentPrefix.length >= contHistory.firstTrimmedPrevIdx
+      ) {
+        const cand = prevScopeState.frozenSentPrefix.slice(0, contHistory.firstTrimmedPrevIdx);
+        if (!cand.some(isDeltaMessage)) basePrefix = cloneMessages(cand);
+      }
       const out = [
         ...basePrefix,
         ...cloneMessages(fast.newTailMessages),
@@ -695,7 +718,7 @@ export async function processRequestTurn({
 
   // 4. Reroll detection (same active user turn ID, but edited user text or changed prefix)
   let workingPrev = prevScopeState;
-  const reroll = detectReroll(rawList, prevScopeState, chatMessageIds);
+  const reroll = detectReroll(rawList, prevScopeState, chatMessageIds, chatMeta);
   if (reroll.isReroll) {
     if (!prevScopeState.beforeLastTurn) {
       const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
@@ -728,7 +751,7 @@ export async function processRequestTurn({
     };
   }
 
-  const workingFrozenPreChat = cloneMessages(getFrozenPreChat(workingPrev, chatMessageIds));
+  let workingFrozenPreChat = cloneMessages(getFrozenPreChat(workingPrev, chatMessageIds));
   const snapshotBeforeThisTurn = {
     frozenPreChat: cloneMessages(workingFrozenPreChat),
     frozenSentPrefix: cloneMessages(workingPrev.frozenSentPrefix),
@@ -746,16 +769,32 @@ export async function processRequestTurn({
     ledger: JSON.parse(JSON.stringify(workingPrev.ledger)),
   };
 
-  // Detect history relationship (normal growth vs maxContext sliding-window front trim vs mid deletion)
+  // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
   const rewrittenHistory = detectRewrittenHistory(
     workingPrev.lastRawMessages,
     rawList,
-    chatMessageIds
+    chatMessageIds,
+    { liveChatMessageIds, chatMeta }
   );
-  const currZone = extractPrefixZone(rawList, chatMessageIds);
-  const activeTurnIds = new Set(
-    currZone.part.chatIndices.map((idx) => getTurnMessageId(rawList[idx], idx))
-  );
+
+  // In split-range templates (pinned early chat turns + non-chat summaries + sliding recent window),
+  // upgrade workingFrozenPreChat to include everything up to the first trimmed sliding-window message
+  // so all pinned segments stay byte-exact frozen!
+  if (
+    rewrittenHistory.frontTrimmedCount > 0 &&
+    rewrittenHistory.midDeletedCount === 0 &&
+    !rewrittenHistory.chatCleared &&
+    Number.isInteger(rewrittenHistory.firstTrimmedPrevIdx) &&
+    rewrittenHistory.firstTrimmedPrevIdx > workingFrozenPreChat.length &&
+    Array.isArray(workingPrev.frozenSentPrefix) &&
+    workingPrev.frozenSentPrefix.length >= rewrittenHistory.firstTrimmedPrevIdx
+  ) {
+    const candidatePre = workingPrev.frozenSentPrefix.slice(0, rewrittenHistory.firstTrimmedPrevIdx);
+    if (!candidatePre.some(isDeltaMessage)) {
+      workingFrozenPreChat = cloneMessages(candidatePre);
+    }
+  }
+
   const isSlidingWindow = Boolean(
     rewrittenHistory.frontTrimmedCount > 0 &&
       rewrittenHistory.midDeletedCount === 0 &&
@@ -763,11 +802,45 @@ export async function processRequestTurn({
       workingFrozenPreChat.length > 0
   );
 
+  const currPreChatSplitIdx =
+    isSlidingWindow &&
+    Number.isInteger(rewrittenHistory.currSlidingStartIdx) &&
+    rewrittenHistory.currSlidingStartIdx >= 0
+      ? rewrittenHistory.currSlidingStartIdx
+      : null;
+
+  const currZone = extractPrefixZone(rawList, chatMessageIds, currPreChatSplitIdx, chatMeta);
+  const activeTurnIds = new Set(
+    currZone.part.chatIndices.map((idx) => getTurnMessageId(rawList[idx], idx))
+  );
+
+  const effectivePrevForReset =
+    workingFrozenPreChat.length !== (workingPrev.frozenPreChat?.length || 0)
+      ? { ...workingPrev, frozenPreChat: workingFrozenPreChat }
+      : workingPrev;
+
+  const buildDiag = (diffSum = null) => ({
+    totalMsgs: rawList.length,
+    preChatCount: workingFrozenPreChat.length,
+    prevChatCount: rewrittenHistory.prevChatCount,
+    currChatCount: rewrittenHistory.currChatCount,
+    frontTrimmed: rewrittenHistory.frontTrimmedCount,
+    midDeleted: rewrittenHistory.midDeletedCount,
+    chatCleared: rewrittenHistory.chatCleared,
+    storeChatIds: storeChatIdsCount,
+    ...(diffSum
+      ? {
+          hunkCount: diffSum.hunks.length,
+          changeRatio: Number((diffSum.changeRatio || 0).toFixed(4)),
+        }
+      : {}),
+  });
+
   // 5. Fast Path check (byte-exact match of previous raw prefix or sliding-window preChat -> 0ms, 0 Jev calls!)
   const fastPath = checkFastPath(workingPrev.lastRawMessages, rawList, chatMessageIds, rewrittenHistory);
   if (fastPath.isFastPath) {
     const preReset = evaluatePreJevEpochReset({
-      prevScopeState: workingPrev,
+      prevScopeState: effectivePrevForReset,
       currRawMessages: rawList,
       diffSummary: null,
       rewrittenHistory,
@@ -784,6 +857,7 @@ export async function processRequestTurn({
         nextScopeState: fresh,
         prefixPreserved: false,
         jevResult: null,
+        diag: buildDiag(),
       };
     }
 
@@ -853,6 +927,7 @@ export async function processRequestTurn({
         chatMessageIds,
         diffSummary: null,
         slidingWindow: Boolean(fastPath.slidingWindow),
+        preChatSplitIdx: currPreChatSplitIdx,
         turnSeq: nextTurnSeq(workingPrev.turnHistory),
         nowMs,
       })
@@ -885,19 +960,22 @@ export async function processRequestTurn({
       },
       prefixPreserved: verify.preserved,
       jevResult: null,
+      diag: buildDiag(),
     };
   }
 
-  // 6. Hierarchical prefix diff (excluding front-trimmed sliding-window chat turns)
+  // 6. Hierarchical prefix diff (excluding trimmed sliding-window chat turns)
   const diffSummary = extractPrefixDiff(workingPrev.lastRawMessages, rawList, {
     chatMessageIds,
     lorebookHints,
     frontTrimmedIds: isSlidingWindow ? rewrittenHistory.frontTrimmedIds : new Set(),
+    prevPreChatSplitIdx: isSlidingWindow ? rewrittenHistory.firstTrimmedPrevIdx : null,
+    currPreChatSplitIdx,
   });
 
   // 7. Pre-Jev automatic Epoch Reset check (saves Jev call when reset is already required!)
   const preReset = evaluatePreJevEpochReset({
-    prevScopeState: workingPrev,
+    prevScopeState: effectivePrevForReset,
     currRawMessages: rawList,
     diffSummary,
     rewrittenHistory,
@@ -919,6 +997,7 @@ export async function processRequestTurn({
         hunkCount: diffSummary.hunks.length,
         changeRatio: diffSummary.changeRatio,
       },
+      diag: buildDiag(diffSummary),
     };
   }
 
@@ -956,6 +1035,7 @@ export async function processRequestTurn({
         chatMessageIds,
         diffSummary: null,
         slidingWindow: isSlidingWindow,
+        preChatSplitIdx: currPreChatSplitIdx,
         turnSeq: nextTurnSeq(workingPrev.turnHistory),
         nowMs,
       })
@@ -982,6 +1062,7 @@ export async function processRequestTurn({
       },
       prefixPreserved: verify.preserved,
       jevResult: null,
+      diag: buildDiag(diffSummary),
     };
   }
 
@@ -992,6 +1073,7 @@ export async function processRequestTurn({
     chatMessageIds,
     diffSummary,
     slidingWindow: isSlidingWindow,
+    preChatSplitIdx: currPreChatSplitIdx,
     nowMs,
   });
 
@@ -1025,6 +1107,7 @@ export async function processRequestTurn({
         nextScopeState: fresh,
         prefixPreserved: false,
         jevResult: null,
+        diag: buildDiag(diffSummary),
       };
     }
 
@@ -1052,6 +1135,7 @@ export async function processRequestTurn({
         nextScopeState: fresh,
         prefixPreserved: false,
         jevResult,
+        diag: buildDiag(diffSummary),
       };
     }
 
@@ -1071,6 +1155,7 @@ export async function processRequestTurn({
       nextScopeState: fresh,
       prefixPreserved: false,
       jevResult,
+      diag: buildDiag(diffSummary),
     };
   }
 
@@ -1223,6 +1308,7 @@ export async function processRequestTurn({
       nextScopeState: fresh,
       prefixPreserved: false,
       jevResult,
+      diag: buildDiag(diffSummary),
     };
   }
 
@@ -1307,6 +1393,7 @@ export async function processRequestTurn({
     },
     prefixPreserved: prefixCheck.preserved,
     jevResult,
+    diag: buildDiag(diffSummary),
     summary: {
       turnLabel: deltaText ? turnLabel : null,
       slidingWindow: isSlidingWindow,

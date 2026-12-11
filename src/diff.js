@@ -31,11 +31,15 @@ export function findCommonPrefix(prevMessages, currMessages) {
  * everything up through the previous turn's last chat message (excluding trailing post-chat instructions
  * that naturally shift after the newly appended turn).
  */
-export function extractPrefixZone(rawMessages, chatMessageIds) {
+export function extractPrefixZone(rawMessages, chatMessageIds, splitIdxOverride = null, chatMeta = null) {
   const list = Array.isArray(rawMessages) ? rawMessages : [];
-  const part = partitionMessages(list, chatMessageIds);
+  const part = partitionMessages(list, chatMessageIds, chatMeta);
   const end = part.chatEnd >= 0 ? part.chatEnd + 1 : list.length;
-  const preChatEnd = Math.min(part.chatStart, end);
+  const defaultPreEnd = Math.min(part.chatStart, end);
+  const preChatEnd =
+    Number.isInteger(splitIdxOverride) && splitIdxOverride >= 0 && splitIdxOverride <= end
+      ? splitIdxOverride
+      : defaultPreEnd;
   return {
     preChatMessages: list.slice(0, preChatEnd),
     chatMessages: list.slice(preChatEnd, end),
@@ -55,11 +59,27 @@ function messagesEqualRange(a, b) {
 
 /**
  * Detect whether current raw messages are a clean append-only extension of previous raw messages
- * (or a clean maxContext sliding-window step where the entire preChat prefix stayed identical).
+ * (or a clean maxContext / split-range sliding-window step where the entire preChat prefix stayed identical).
  */
 export function checkFastPath(prevRawMessages, currRawMessages, chatMessageIds, historyInfo = null) {
-  const prevZone = extractPrefixZone(prevRawMessages, chatMessageIds);
-  const currZone = extractPrefixZone(currRawMessages, chatMessageIds);
+  const hasSlidingSplit = Boolean(
+    historyInfo &&
+      historyInfo.frontTrimmedCount > 0 &&
+      Number.isInteger(historyInfo.firstTrimmedPrevIdx) &&
+      historyInfo.firstTrimmedPrevIdx >= 0
+  );
+  const prevZone = extractPrefixZone(
+    prevRawMessages,
+    chatMessageIds,
+    hasSlidingSplit ? historyInfo.firstTrimmedPrevIdx : null
+  );
+  const currZone = extractPrefixZone(
+    currRawMessages,
+    chatMessageIds,
+    hasSlidingSplit && Number.isInteger(historyInfo.currSlidingStartIdx) && historyInfo.currSlidingStartIdx >= 0
+      ? historyInfo.currSlidingStartIdx
+      : null
+  );
 
   if (prevZone.prefixMessages.length === 0) {
     return { isFastPath: false, reason: 'no_previous_prefix' };
@@ -98,8 +118,8 @@ export function checkFastPath(prevRawMessages, currRawMessages, chatMessageIds, 
     }
   }
 
-  // 2. Sliding-window Fast Path: oldest chat turns slid off the front due to maxContext,
-  //    but preChat (system/preset/lorebook/memory before chat) and surviving chat turns are 100% identical!
+  // 2. Sliding-window Fast Path: oldest chat turns slid off the window due to maxContext or split chat range,
+  //    but preChat (system/preset/lorebook/pinned turns/memory before sliding chat) is 100% identical!
   if (
     historyInfo &&
     historyInfo.frontTrimmedCount > 0 &&
@@ -581,8 +601,16 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
   const frontTrimmedIds = options.frontTrimmedIds || new Set();
   const isSlidingWindow = frontTrimmedIds.size > 0;
 
-  const prevZone = extractPrefixZone(prevRawMessages, chatMessageIds);
-  const currZone = extractPrefixZone(currRawMessages, chatMessageIds);
+  const prevZone = extractPrefixZone(
+    prevRawMessages,
+    chatMessageIds,
+    isSlidingWindow && Number.isInteger(options.prevPreChatSplitIdx) ? options.prevPreChatSplitIdx : null
+  );
+  const currZone = extractPrefixZone(
+    currRawMessages,
+    chatMessageIds,
+    isSlidingWindow && Number.isInteger(options.currPreChatSplitIdx) ? options.currPreChatSplitIdx : null
+  );
 
   // Locate where the previous conversation ended inside current raw messages.
   // Match by previous last chat message ID if present, otherwise by count.
@@ -608,13 +636,13 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
   const currOverlapPrefix = currZone.prefixMessages.slice(0, currOverlapEnd);
   const newTailMessages = currZone.prefixMessages.slice(currOverlapEnd);
 
-  // When maxContext sliding-window trimmed oldest chat turns off the front, exclude those
-  // front-trimmed chat turns from the prev comparison list so they never produce false
-  // 'removed' hunks or inflate changeRatio!
+  // When maxContext / split-range sliding window trimmed older chat turns, exclude those
+  // trimmed turns from the prev comparison list so they never produce false 'removed' hunks
+  // or inflate changeRatio!
   const prevCompareEntries = [];
   for (let idx = 0; idx < prevZone.prefixMessages.length; idx++) {
     const m = prevZone.prefixMessages[idx];
-    if (isSlidingWindow && idx >= prevZone.preChatMessages.length) {
+    if (isSlidingWindow) {
       const id = getTurnMessageId(m, idx);
       if (frontTrimmedIds.has(id)) continue;
     }

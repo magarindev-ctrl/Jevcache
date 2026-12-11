@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.2.0
+//@display-name Jevcache v0.2.1
 //@api 3.0
-//@version 0.2.0
+//@version 0.2.1
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.2.0';
+const VERSION = '0.2.1';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
@@ -1115,16 +1115,40 @@ function isDeltaMessage(msg) {
   }
   return false;
 }
+
+function isNewChatMarker(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.memo === 'NewChat') return true;
+  if (msg.role === 'system' && typeof msg.content === 'string' && msg.content.trim() === '[Start a new chat]') {
+    return true;
+  }
+  return false;
+}
+
+function hasLineBoundedText(haystack, needle) {
+  let pos = haystack.indexOf(needle);
+  while (pos >= 0) {
+    const end = pos + needle.length;
+    if ((pos === 0 || haystack[pos - 1] === '\n') && (end === haystack.length || haystack[end] === '\n')) {
+      return true;
+    }
+    pos = haystack.indexOf(needle, pos + 1);
+  }
+  return false;
+}
 function isChatTurnMessage(msg, chatMessageIds) {
   if (!msg || typeof msg !== 'object') return false;
   if (msg.role !== 'user' && msg.role !== 'assistant') return false;
   if (msg.name === DELTA_MSG_NAME) return false;
   if (typeof msg.name === 'string' && msg.name.startsWith('example_')) return false;
+  if (typeof msg.memo === 'string' && NON_CHAT_MEMOS.has(msg.memo)) return false;
   if (isContinueMessage(msg)) return true;
+  // RisuAI natively tags actual chat turns with `removable: true` in beforeRequest.
+  if (msg.removable === true) return true;
   if (chatMessageIds && chatMessageIds.size > 0) {
     return typeof msg.memo === 'string' && chatMessageIds.has(msg.memo);
   }
-  if (typeof msg.memo === 'string' && msg.memo.trim() && !NON_CHAT_MEMOS.has(msg.memo)) {
+  if (typeof msg.memo === 'string' && msg.memo.trim()) {
     return true;
   }
   return false;
@@ -1135,26 +1159,88 @@ function isChatTurnMessage(msg, chatMessageIds) {
  * - preChat: system/character/lorebook messages before the conversation history
  * - chatEnd: index of the last actual chat turn message (-1 if none)
  * - chatIndices: indices of all chat turn messages
+ * - trailingChatStart: start of the trailing contiguous chat turn block
  * - postChatStart: index where trailing post-history instructions begin (messages.length if none)
  */
-function partitionMessages(messages, chatMessageIds) {
+function partitionMessages(messages, chatMessageIds, chatMeta = null) {
   const list = Array.isArray(messages) ? messages : [];
   const chatIndices = [];
+  const rescuedAnchors = new Map();
+
   for (let i = 0; i < list.length; i++) {
     if (isChatTurnMessage(list[i], chatMessageIds)) {
       chatIndices.push(i);
     }
   }
 
-  // Fallback when memos are absent (e.g., synthetic/minimal chat prompts):
-  // treat user/assistant messages after initial system block as chat turns.
+  const hasExplicitMarkers = chatIndices.length > 0;
+
+  // Rescue: when explicit removable/chatId markers exist, occasionally the newly submitted
+  // last user message loses removable/memo due to a template or plugin wrapper.
+  // Match trailing non-chat user message against the latest active user text from chat.message.
+  const lastActiveUserData =
+    typeof chatMeta?.lastActiveUserData === 'string' ? chatMeta.lastActiveUserData.trim() : '';
+  const lastActiveUserChatId =
+    typeof chatMeta?.lastActiveUserChatId === 'string' ? chatMeta.lastActiveUserChatId.trim() : '';
+
+  if (hasExplicitMarkers && lastActiveUserData) {
+    const normTarget = lastActiveUserData.replace(/\r\n?/g, '\n');
+    const curLastIdx = chatIndices[chatIndices.length - 1];
+    const curLastMsg = list[curLastIdx];
+    const alreadyCovered =
+      curLastMsg &&
+      curLastMsg.role === 'user' &&
+      ((lastActiveUserChatId && curLastMsg.memo === lastActiveUserChatId) ||
+        String(curLastMsg.content || '').replace(/\r\n?/g, '\n').includes(normTarget));
+
+    if (!alreadyCovered) {
+      for (let i = list.length - 1; i > curLastIdx; i--) {
+        const m = list[i];
+        if (!m || m.role !== 'user') continue;
+        if (m.name === DELTA_MSG_NAME) continue;
+        if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
+        if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
+        const normContent = String(m.content || '').replace(/\r\n?/g, '\n');
+        const normTrim = normContent.trim();
+        const matched =
+          normTrim === normTarget ||
+          (normTarget.length >= 4 &&
+            normTrim.length > normTarget.length &&
+            normTrim.endsWith(normTarget) &&
+            normTrim[normTrim.length - normTarget.length - 1] === '\n') ||
+          (normTarget.length >= 6 &&
+            normContent.length > normTarget.length &&
+            hasLineBoundedText(normContent, normTarget));
+        if (matched) {
+          chatIndices.push(i);
+          if (lastActiveUserChatId) {
+            rescuedAnchors.set(i, lastActiveUserChatId);
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  // Fallback when both `removable` and `memo` markers were stripped:
+  // If a `[Start a new chat]` / `NewChat` marker exists, only scan after it so pre-chat
+  // [OOC]/character/lorebook user+assistant blocks are never misclassified as chat turns.
   if (chatIndices.length === 0) {
-    let sawNonSystem = false;
+    let newChatIdx = -1;
     for (let i = 0; i < list.length; i++) {
+      if (isNewChatMarker(list[i])) {
+        newChatIdx = i;
+        break;
+      }
+    }
+    const startScan = newChatIdx >= 0 ? newChatIdx + 1 : 0;
+    let sawNonSystem = newChatIdx >= 0;
+    for (let i = startScan; i < list.length; i++) {
       const m = list[i];
       if (!m) continue;
       if (m.name === DELTA_MSG_NAME) continue;
       if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
+      if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
       if (m.role === 'user' || m.role === 'assistant') {
         sawNonSystem = true;
         chatIndices.push(i);
@@ -1168,30 +1254,52 @@ function partitionMessages(messages, chatMessageIds) {
   const chatEnd = chatIndices.length > 0 ? chatIndices[chatIndices.length - 1] : -1;
   const postChatStart = chatEnd >= 0 ? chatEnd + 1 : list.length;
 
+  // Walk backward from the end of chatIndices to locate the trailing contiguous chat block
+  // (important when a prompt template has pinned earlier chat messages + non-chat summaries
+  // before a sliding recent chat window).
+  let trailingChatStart = chatStart;
+  if (chatIndices.length > 0) {
+    let k = chatIndices.length - 1;
+    while (k > 0 && chatIndices[k] - chatIndices[k - 1] === 1) {
+      k -= 1;
+    }
+    trailingChatStart = chatIndices[k];
+  }
+
   return {
     chatIndices,
     chatStart,
+    trailingChatStart,
+    hasSplitChatRanges: trailingChatStart > chatStart,
+    hasExplicitMarkers,
+    rescuedAnchors,
     chatEnd,
     postChatStart,
-    firstChatId: chatIndices.length > 0 ? getTurnMessageId(list[chatIndices[0]], chatIndices[0]) : null,
+    firstChatId:
+      chatIndices.length > 0
+        ? rescuedAnchors.get(chatIndices[0]) || getTurnMessageId(list[chatIndices[0]], chatIndices[0])
+        : null,
   };
 }
 function getTurnMessageId(msg, fallbackIndex) {
   if (msg && typeof msg.memo === 'string' && msg.memo.trim() && !NON_CHAT_MEMOS.has(msg.memo)) {
     return msg.memo.trim();
   }
+  if (msg && typeof msg.content === 'string' && msg.content.trim()) {
+    return `anon:${msg.role || 'user'}:${hashText(msg.content.trim())}`;
+  }
   return `idx:${fallbackIndex}`;
 }
-function findActiveUserTurn(messages, chatMessageIds) {
+function findActiveUserTurn(messages, chatMessageIds, chatMeta = null) {
   const list = Array.isArray(messages) ? messages : [];
-  const part = partitionMessages(list, chatMessageIds);
+  const part = partitionMessages(list, chatMessageIds, chatMeta);
   for (let i = part.chatIndices.length - 1; i >= 0; i--) {
     const idx = part.chatIndices[i];
     const m = list[idx];
     if (m && m.role === 'user' && !isContinueMessage(m)) {
       return {
         index: idx,
-        id: getTurnMessageId(m, idx),
+        id: part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx),
         message: m,
         messageHash: messageFingerprint(m),
       };
@@ -1203,7 +1311,7 @@ function isContinueMessage(msg) {
   if (!msg || typeof msg.content !== 'string') return false;
   return msg.content.trim() === CONTINUE_SENTINEL;
 }
-function detectContinueRequest(messages, prevRawMessages, chatMessageIds) {
+function detectContinueRequest(messages, prevRawMessages, chatMessageIds, chatMeta = null) {
   const list = Array.isArray(messages) ? messages : [];
   if (list.length === 0) return false;
   // Explicit RisuAI continue sentinel
@@ -1211,7 +1319,7 @@ function detectContinueRequest(messages, prevRawMessages, chatMessageIds) {
     if (isContinueMessage(list[i])) return true;
   }
   // Trailing chat message is assistant (user clicked "Continue" on assistant reply)
-  const part = partitionMessages(list, chatMessageIds);
+  const part = partitionMessages(list, chatMessageIds, chatMeta);
   if (part.chatEnd >= 0 && list[part.chatEnd]?.role === 'assistant') {
     if (Array.isArray(prevRawMessages) && prevRawMessages.length > 0) {
       return true;
@@ -1219,9 +1327,9 @@ function detectContinueRequest(messages, prevRawMessages, chatMessageIds) {
   }
   return false;
 }
-function detectReroll(messages, prevScopeState, chatMessageIds) {
+function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null) {
   if (!prevScopeState || !prevScopeState.ledger) return { isReroll: false, sameUserContent: false };
-  const activeUser = findActiveUserTurn(messages, chatMessageIds);
+  const activeUser = findActiveUserTurn(messages, chatMessageIds, chatMeta);
   if (!activeUser) return { isReroll: false, sameUserContent: false };
 
   const turns = Array.isArray(prevScopeState.ledger.turns) ? prevScopeState.ledger.turns : [];
@@ -1247,42 +1355,76 @@ function detectReroll(messages, prevScopeState, chatMessageIds) {
 
   return { isReroll: false, sameUserContent: false };
 }
-function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds) {
+
+function buildDisambiguatedEntries(rawMessages, part) {
+  const seenCounts = new Map();
+  return part.chatIndices.map((idx) => {
+    const m = rawMessages[idx];
+    const baseId = part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx);
+    let id = baseId;
+    if (baseId.startsWith('anon:')) {
+      const cnt = (seenCounts.get(baseId) || 0) + 1;
+      seenCounts.set(baseId, cnt);
+      id = cnt === 1 ? baseId : `${baseId}#${cnt}`;
+    }
+    return { index: idx, id, fp: messageFingerprint(m), msg: m };
+  });
+}
+function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds, options = {}) {
+  const empty = {
+    rewrittenCount: 0,
+    deletedCount: 0,
+    midDeletedCount: 0,
+    frontTrimmedCount: 0,
+    frontTrimmedIds: new Set(),
+    survivingChatIds: new Set(),
+    chatCleared: false,
+    rewrittenIndices: [],
+    prevChatCount: 0,
+    currChatCount: 0,
+    firstTrimmedPrevIdx: -1,
+    currSlidingStartIdx: -1,
+  };
   if (!Array.isArray(prevRawMessages) || !Array.isArray(currRawMessages)) {
-    return {
-      rewrittenCount: 0,
-      deletedCount: 0,
-      midDeletedCount: 0,
-      frontTrimmedCount: 0,
-      frontTrimmedIds: new Set(),
-      survivingChatIds: new Set(),
-      chatCleared: false,
-      rewrittenIndices: [],
-    };
+    return empty;
   }
-  const prevPart = partitionMessages(prevRawMessages, chatMessageIds);
-  const currPart = partitionMessages(currRawMessages, chatMessageIds);
+
+  const chatMeta = options?.chatMeta || null;
+  const allStoreIds = chatMeta?.allChatIds || options?.liveChatMessageIds || null;
+  const disabledStoreIds = chatMeta?.disabledChatIds || null;
+  const chatIdToIndex = chatMeta?.chatIdToIndex || null;
+  const hasLiveStore = Boolean(allStoreIds && allStoreIds.size > 0);
+
+  const prevPart = partitionMessages(prevRawMessages, chatMessageIds, chatMeta);
+  const currPart = partitionMessages(currRawMessages, chatMessageIds, chatMeta);
+
+  const prevEntries = buildDisambiguatedEntries(prevRawMessages, prevPart);
+  const currEntries = buildDisambiguatedEntries(currRawMessages, currPart);
+
+  const prevById = new Map();
+  for (const pe of prevEntries) {
+    prevById.set(pe.id, pe);
+  }
 
   const currById = new Map();
-  for (const idx of currPart.chatIndices) {
-    const m = currRawMessages[idx];
-    const id = getTurnMessageId(m, idx);
-    currById.set(id, { index: idx, fp: messageFingerprint(m), msg: m });
+  let hasNewTailTurns = false;
+  let minCurrStoreIdx = Infinity;
+  for (const ce of currEntries) {
+    if (!prevById.has(ce.id)) hasNewTailTurns = true;
+    currById.set(ce.id, ce);
+    if (chatIdToIndex && chatIdToIndex.has(ce.id)) {
+      const sIdx = chatIdToIndex.get(ce.id);
+      if (sIdx < minCurrStoreIdx) minCurrStoreIdx = sIdx;
+    }
   }
 
-  const prevEntries = prevPart.chatIndices.map((idx) => {
-    const m = prevRawMessages[idx];
-    return { index: idx, id: getTurnMessageId(m, idx), fp: messageFingerprint(m) };
-  });
-
-  // Find the first previous chat turn that still exists in the current prompt window.
-  // Contiguous missing entries BEFORE it are normal maxContext sliding-window trims;
-  // missing entries AFTER it are genuine user deletions.
+  // Find first and last surviving previous chat positions.
   let firstSurvivingPos = -1;
+  let lastSurvivingPos = -1;
   for (let p = 0; p < prevEntries.length; p++) {
     if (currById.has(prevEntries[p].id)) {
-      firstSurvivingPos = p;
-      break;
+      if (firstSurvivingPos === -1) firstSurvivingPos = p;
+      lastSurvivingPos = p;
     }
   }
 
@@ -1292,29 +1434,87 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
   let rewrittenCount = 0;
   let midDeletedCount = 0;
   let chatCleared = false;
+  let firstTrimmedPrevIdx = -1;
+
+  const markTrimmed = (pe) => {
+    frontTrimmedIds.add(pe.id);
+    if (firstTrimmedPrevIdx === -1 || pe.index < firstTrimmedPrevIdx) {
+      firstTrimmedPrevIdx = pe.index;
+    }
+  };
 
   if (firstSurvivingPos === -1) {
     if (prevEntries.length > 0) {
-      if (currPart.chatIndices.length <= 1 && prevEntries.length > 1) {
+      const activeStoreCount = hasLiveStore
+        ? allStoreIds.size - (disabledStoreIds ? disabledStoreIds.size : 0)
+        : 0;
+      const storeHasHistory = hasLiveStore && activeStoreCount > 2;
+      if (currPart.chatIndices.length <= 1 && prevEntries.length > 1 && !storeHasHistory) {
         // User cleared/restarted the chat.
         chatCleared = true;
         midDeletedCount = prevEntries.length;
       } else {
         // Ultra-narrow sliding window where all previous turns slid out together.
         for (const pe of prevEntries) {
-          frontTrimmedIds.add(pe.id);
+          markTrimmed(pe);
         }
       }
     }
   } else {
     for (let p = 0; p < firstSurvivingPos; p++) {
-      frontTrimmedIds.add(prevEntries[p].id);
+      markTrimmed(prevEntries[p]);
     }
+
+    // Check whether missing entries after firstSurvivingPos form a single contiguous gap
+    // strictly before lastSurvivingPos (characteristic of split chat ranges such as
+    // pinned opening turns [0..k] + sliding recent window [-4..end]).
+    const missingAfterPositions = [];
+    for (let p = firstSurvivingPos; p < prevEntries.length; p++) {
+      if (!currById.has(prevEntries[p].id)) {
+        missingAfterPositions.push(p);
+      }
+    }
+    const isContiguousSplitSlide =
+      hasNewTailTurns &&
+      missingAfterPositions.length > 0 &&
+      missingAfterPositions[missingAfterPositions.length - 1] < lastSurvivingPos &&
+      missingAfterPositions.every(
+        (pos, i) => i === 0 || pos === missingAfterPositions[i - 1] + 1
+      );
+
     for (let p = firstSurvivingPos; p < prevEntries.length; p++) {
       const pe = prevEntries[p];
       const currEntry = currById.get(pe.id);
       if (!currEntry) {
-        midDeletedCount += 1;
+        if (pe.id.startsWith('idx:')) {
+          markTrimmed(pe);
+        } else if (pe.id.startsWith('anon:')) {
+          // Content-hash fallback ID (memo stripped): treat as window trim when tail grew.
+          if (hasNewTailTurns || isContiguousSplitSlide) {
+            markTrimmed(pe);
+          } else {
+            midDeletedCount += 1;
+          }
+        } else if (hasLiveStore) {
+          // Ground truth from RisuAI DB:
+          // - Active in chat.message => NOT deleted (trimmed by maxContext / split range / LTM).
+          // - Disabled strictly BEFORE the current active window => older cut/summary, NOT mid-delete.
+          // - Missing from chat.message OR disabled mid-window => genuine user deletion.
+          const existsInStore = allStoreIds.has(pe.id);
+          const isDisabled = Boolean(disabledStoreIds && disabledStoreIds.has(pe.id));
+          const storeIdx = chatIdToIndex && chatIdToIndex.has(pe.id) ? chatIdToIndex.get(pe.id) : null;
+          if (existsInStore && !isDisabled) {
+            markTrimmed(pe);
+          } else if (existsInStore && isDisabled && storeIdx !== null && storeIdx < minCurrStoreIdx) {
+            markTrimmed(pe);
+          } else {
+            midDeletedCount += 1;
+          }
+        } else if (isContiguousSplitSlide) {
+          markTrimmed(pe);
+        } else {
+          midDeletedCount += 1;
+        }
       } else {
         survivingChatIds.add(pe.id);
         // Check historical edits (ignore the very last turn if it's being rerolled/edited)
@@ -1323,6 +1523,22 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
           rewrittenIndices.push(currEntry.index);
         }
       }
+    }
+  }
+
+  // Locate where the sliding chat tail starts inside currRawMessages.
+  let currSlidingStartIdx = -1;
+  if (frontTrimmedIds.size > 0) {
+    for (const pe of prevEntries) {
+      if (pe.index > firstTrimmedPrevIdx && currById.has(pe.id)) {
+        const currIdx = currById.get(pe.id).index;
+        if (currSlidingStartIdx === -1 || currIdx < currSlidingStartIdx) {
+          currSlidingStartIdx = currIdx;
+        }
+      }
+    }
+    if (currSlidingStartIdx === -1) {
+      currSlidingStartIdx = currPart.trailingChatStart;
     }
   }
 
@@ -1335,6 +1551,56 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
     survivingChatIds,
     chatCleared,
     rewrittenIndices,
+    prevChatCount: prevEntries.length,
+    currChatCount: currPart.chatIndices.length,
+    firstTrimmedPrevIdx,
+    currSlidingStartIdx,
+  };
+}
+
+function extractChatMetaFromChatObj(chatObj) {
+  const allChatIds = new Set();
+  const disabledChatIds = new Set();
+  const chatIdToIndex = new Map();
+  let lastActiveUserData = '';
+  let lastActiveUserChatId = '';
+
+  const msgs = Array.isArray(chatObj?.message) ? chatObj.message : [];
+  let allBeforeIdx = -1;
+  for (let i = 0; i < msgs.length; i++) {
+    if (msgs[i]?.disabled === 'allBefore') {
+      allBeforeIdx = i;
+    }
+  }
+
+  for (let i = 0; i < msgs.length; i++) {
+    const entry = msgs[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const cid = typeof entry.chatId === 'string' ? entry.chatId.trim() : '';
+    const isDis =
+      entry.disabled === true ||
+      entry.disabled === 'allBefore' ||
+      (allBeforeIdx >= 0 && i < allBeforeIdx) ||
+      entry.isComment === true;
+
+    if (cid) {
+      allChatIds.add(cid);
+      chatIdToIndex.set(cid, i);
+      if (isDis) disabledChatIds.add(cid);
+    }
+    if (!isDis && entry.role === 'user' && typeof entry.data === 'string' && entry.data.trim()) {
+      lastActiveUserData = entry.data.trim();
+      lastActiveUserChatId = cid;
+    }
+  }
+
+  return {
+    allChatIds,
+    disabledChatIds,
+    chatIdToIndex,
+    lastActiveUserData,
+    lastActiveUserChatId,
+    storeMessageCount: msgs.length,
   };
 }
 async function resolveChatScope(api, messages, settings) {
@@ -1342,6 +1608,8 @@ async function resolveChatScope(api, messages, settings) {
   let chatId = 'default';
   let charName = '';
   const chatMessageIds = new Set();
+  let chatMeta = null;
+  let storeMessageCount = 0;
   const lorebookHints = [];
 
   if (api) {
@@ -1350,41 +1618,67 @@ async function resolveChatScope(api, messages, settings) {
         typeof api.getCurrentCharacterIndex === 'function'
           ? await api.getCurrentCharacterIndex()
           : -1;
+      // Guard: avoid calling getCurrentChatIndex() when no character is selected (charIdx < 0).
       const chatIdx =
-        typeof api.getCurrentChatIndex === 'function' ? await api.getCurrentChatIndex() : -1;
+        charIdx >= 0 && typeof api.getCurrentChatIndex === 'function'
+          ? await api.getCurrentChatIndex()
+          : -1;
 
-      const char =
-        typeof api.getCharacter === 'function'
-          ? await api.getCharacter()
-          : charIdx >= 0 && typeof api.getCharacterFromIndex === 'function'
-            ? await api.getCharacterFromIndex(charIdx)
-            : null;
+      // 1. Prefer lightweight `getChatFromIndex(charIdx, chatIdx)` FIRST to avoid copying the
+      //    entire character object and to bypass PocketRisu's lazy `_placeholder: true` stubs.
+      let chat = null;
+      if (charIdx >= 0 && chatIdx >= 0 && typeof api.getChatFromIndex === 'function') {
+        try {
+          const fetched = await api.getChatFromIndex(charIdx, chatIdx);
+          if (fetched && typeof fetched === 'object' && fetched._placeholder !== true) {
+            chat = fetched;
+          }
+        } catch {
+          // Fall through to getCharacter
+        }
+      }
+
+      // 2. Fetch character metadata (chaId/name) and fallback chat object if needed.
+      let char = null;
+      if (typeof api.getCharacter === 'function') {
+        try {
+          char = await api.getCharacter();
+        } catch {
+          char = null;
+        }
+      }
+      if (!char && charIdx >= 0 && typeof api.getCharacterFromIndex === 'function') {
+        try {
+          char = await api.getCharacterFromIndex(charIdx);
+        } catch {
+          char = null;
+        }
+      }
 
       if (char && typeof char === 'object') {
         charId = String(char.chaId || (charIdx >= 0 ? `idx_${charIdx}` : 'default'));
-        charName = String(char.name || '');
-        const chat =
-          chatIdx >= 0 && Array.isArray(char.chats) && char.chats[chatIdx]
-            ? char.chats[chatIdx]
-            : charIdx >= 0 && chatIdx >= 0 && typeof api.getChatFromIndex === 'function'
-              ? await api.getChatFromIndex(charIdx, chatIdx)
-              : null;
-
-        if (chat && typeof chat === 'object') {
-          chatId = String(chat.id || (chatIdx >= 0 ? `chat_${chatIdx}` : 'default'));
-          if (Array.isArray(chat.message)) {
-            for (const entry of chat.message) {
-              if (entry && typeof entry.chatId === 'string' && entry.chatId.trim()) {
-                chatMessageIds.add(entry.chatId.trim());
-              }
-            }
+        charName = String(char.nickname || char.name || '');
+        if (!chat && chatIdx >= 0 && Array.isArray(char.chats) && char.chats[chatIdx]) {
+          const candChat = char.chats[chatIdx];
+          if (candChat && typeof candChat === 'object' && candChat._placeholder !== true) {
+            chat = candChat;
           }
-        } else if (chatIdx >= 0) {
-          chatId = `chat_${chatIdx}`;
         }
       } else if (charIdx >= 0) {
         charId = `idx_${charIdx}`;
-        if (chatIdx >= 0) chatId = `chat_${chatIdx}`;
+      }
+
+      if (chat && typeof chat === 'object') {
+        chatId = String(chat.id || (chatIdx >= 0 ? `chat_${chatIdx}` : 'default'));
+        if (Array.isArray(chat.message)) {
+          chatMeta = extractChatMetaFromChatObj(chat);
+          storeMessageCount = chatMeta.storeMessageCount;
+          for (const cid of chatMeta.allChatIds) {
+            chatMessageIds.add(cid);
+          }
+        }
+      } else if (chatIdx >= 0) {
+        chatId = `chat_${chatIdx}`;
       }
     } catch {
       // Fall back safely to message-derived scope
@@ -1433,6 +1727,9 @@ async function resolveChatScope(api, messages, settings) {
     chatId,
     charName,
     chatMessageIds,
+    chatMeta,
+    liveChatMessageIds: chatMeta ? chatMeta.allChatIds : null,
+    storeMessageCount,
     lorebookHints,
   };
 }
@@ -1463,11 +1760,15 @@ function findCommonPrefix(prevMessages, currMessages) {
  * everything up through the previous turn's last chat message (excluding trailing post-chat instructions
  * that naturally shift after the newly appended turn).
  */
-function extractPrefixZone(rawMessages, chatMessageIds) {
+function extractPrefixZone(rawMessages, chatMessageIds, splitIdxOverride = null, chatMeta = null) {
   const list = Array.isArray(rawMessages) ? rawMessages : [];
-  const part = partitionMessages(list, chatMessageIds);
+  const part = partitionMessages(list, chatMessageIds, chatMeta);
   const end = part.chatEnd >= 0 ? part.chatEnd + 1 : list.length;
-  const preChatEnd = Math.min(part.chatStart, end);
+  const defaultPreEnd = Math.min(part.chatStart, end);
+  const preChatEnd =
+    Number.isInteger(splitIdxOverride) && splitIdxOverride >= 0 && splitIdxOverride <= end
+      ? splitIdxOverride
+      : defaultPreEnd;
   return {
     preChatMessages: list.slice(0, preChatEnd),
     chatMessages: list.slice(preChatEnd, end),
@@ -1487,11 +1788,27 @@ function messagesEqualRange(a, b) {
 
 /**
  * Detect whether current raw messages are a clean append-only extension of previous raw messages
- * (or a clean maxContext sliding-window step where the entire preChat prefix stayed identical).
+ * (or a clean maxContext / split-range sliding-window step where the entire preChat prefix stayed identical).
  */
 function checkFastPath(prevRawMessages, currRawMessages, chatMessageIds, historyInfo = null) {
-  const prevZone = extractPrefixZone(prevRawMessages, chatMessageIds);
-  const currZone = extractPrefixZone(currRawMessages, chatMessageIds);
+  const hasSlidingSplit = Boolean(
+    historyInfo &&
+      historyInfo.frontTrimmedCount > 0 &&
+      Number.isInteger(historyInfo.firstTrimmedPrevIdx) &&
+      historyInfo.firstTrimmedPrevIdx >= 0
+  );
+  const prevZone = extractPrefixZone(
+    prevRawMessages,
+    chatMessageIds,
+    hasSlidingSplit ? historyInfo.firstTrimmedPrevIdx : null
+  );
+  const currZone = extractPrefixZone(
+    currRawMessages,
+    chatMessageIds,
+    hasSlidingSplit && Number.isInteger(historyInfo.currSlidingStartIdx) && historyInfo.currSlidingStartIdx >= 0
+      ? historyInfo.currSlidingStartIdx
+      : null
+  );
 
   if (prevZone.prefixMessages.length === 0) {
     return { isFastPath: false, reason: 'no_previous_prefix' };
@@ -1530,8 +1847,8 @@ function checkFastPath(prevRawMessages, currRawMessages, chatMessageIds, history
     }
   }
 
-  // 2. Sliding-window Fast Path: oldest chat turns slid off the front due to maxContext,
-  //    but preChat (system/preset/lorebook/memory before chat) and surviving chat turns are 100% identical!
+  // 2. Sliding-window Fast Path: oldest chat turns slid off the window due to maxContext or split chat range,
+  //    but preChat (system/preset/lorebook/pinned turns/memory before sliding chat) is 100% identical!
   if (
     historyInfo &&
     historyInfo.frontTrimmedCount > 0 &&
@@ -2013,8 +2330,16 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   const frontTrimmedIds = options.frontTrimmedIds || new Set();
   const isSlidingWindow = frontTrimmedIds.size > 0;
 
-  const prevZone = extractPrefixZone(prevRawMessages, chatMessageIds);
-  const currZone = extractPrefixZone(currRawMessages, chatMessageIds);
+  const prevZone = extractPrefixZone(
+    prevRawMessages,
+    chatMessageIds,
+    isSlidingWindow && Number.isInteger(options.prevPreChatSplitIdx) ? options.prevPreChatSplitIdx : null
+  );
+  const currZone = extractPrefixZone(
+    currRawMessages,
+    chatMessageIds,
+    isSlidingWindow && Number.isInteger(options.currPreChatSplitIdx) ? options.currPreChatSplitIdx : null
+  );
 
   // Locate where the previous conversation ended inside current raw messages.
   // Match by previous last chat message ID if present, otherwise by count.
@@ -2040,13 +2365,13 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   const currOverlapPrefix = currZone.prefixMessages.slice(0, currOverlapEnd);
   const newTailMessages = currZone.prefixMessages.slice(currOverlapEnd);
 
-  // When maxContext sliding-window trimmed oldest chat turns off the front, exclude those
-  // front-trimmed chat turns from the prev comparison list so they never produce false
-  // 'removed' hunks or inflate changeRatio!
+  // When maxContext / split-range sliding window trimmed older chat turns, exclude those
+  // trimmed turns from the prev comparison list so they never produce false 'removed' hunks
+  // or inflate changeRatio!
   const prevCompareEntries = [];
   for (let idx = 0; idx < prevZone.prefixMessages.length; idx++) {
     const m = prevZone.prefixMessages[idx];
-    if (isSlidingWindow && idx >= prevZone.preChatMessages.length) {
+    if (isSlidingWindow) {
       const id = getTurnMessageId(m, idx);
       if (frontTrimmedIds.has(id)) continue;
     }
@@ -2269,10 +2594,11 @@ function createTurnHistoryEntry({
   chatMessageIds,
   diffSummary = null,
   slidingWindow = false,
+  preChatSplitIdx = null,
   turnSeq = 1,
   nowMs = Date.now(),
 }) {
-  const zone = extractPrefixZone(currRawMessages, chatMessageIds);
+  const zone = extractPrefixZone(currRawMessages, chatMessageIds, preChatSplitIdx);
   const preChatSigs = zone.preChatMessages.map((m, idx) => {
     const content = String(m?.content || '');
     return {
@@ -2337,6 +2663,7 @@ function buildThreeTurnProfile({
   chatMessageIds,
   diffSummary,
   slidingWindow = false,
+  preChatSplitIdx = null,
   nowMs = Date.now(),
 }) {
   const currEntry = createTurnHistoryEntry({
@@ -2344,6 +2671,7 @@ function buildThreeTurnProfile({
     chatMessageIds,
     diffSummary,
     slidingWindow,
+    preChatSplitIdx,
     turnSeq: nextTurnSeq(prevTurnHistory),
     nowMs,
   });
@@ -3224,6 +3552,8 @@ async function processRequestTurn({
   currRawMessages,
   prevScopeState,
   chatMessageIds,
+  liveChatMessageIds = null,
+  chatMeta = null,
   lorebookHints = [],
   settings,
   apiKey,
@@ -3242,7 +3572,8 @@ async function processRequestTurn({
   }
 
   const currRawHash = rawMessagesHash(rawList);
-  const activeUser = findActiveUserTurn(rawList, chatMessageIds);
+  const activeUser = findActiveUserTurn(rawList, chatMessageIds, chatMeta);
+  const storeChatIdsCount = chatMeta?.allChatIds ? chatMeta.allChatIds.size : liveChatMessageIds ? liveChatMessageIds.size : 0;
 
   // 1. First request protection (no previous baseline or no user turn yet)
   if (!prevScopeState || !Array.isArray(prevScopeState.lastRawMessages) || !activeUser) {
@@ -3254,6 +3585,11 @@ async function processRequestTurn({
       nextScopeState: fresh,
       prefixPreserved: false,
       jevResult: null,
+      diag: {
+        totalMsgs: rawList.length,
+        preChatCount: fresh.frozenPreChat.length,
+        storeChatIds: storeChatIdsCount,
+      },
     };
   }
 
@@ -3274,14 +3610,28 @@ async function processRequestTurn({
   }
 
   // 3. Continue request detection -> transient pass keeping frozen prefix intact, zero ledger mutation
-  const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds);
+  const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
   if (isContinue) {
-    const contHistory = detectRewrittenHistory(prevScopeState.lastRawMessages, rawList, chatMessageIds);
+    const contHistory = detectRewrittenHistory(
+      prevScopeState.lastRawMessages,
+      rawList,
+      chatMessageIds,
+      { liveChatMessageIds, chatMeta }
+    );
     const fast = checkFastPath(prevScopeState.lastRawMessages, rawList, chatMessageIds, contHistory);
     if (fast.isFastPath) {
-      const basePrefix = fast.slidingWindow
+      let basePrefix = fast.slidingWindow
         ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
         : cloneMessages(prevScopeState.frozenSentPrefix);
+      if (
+        fast.slidingWindow &&
+        contHistory.firstTrimmedPrevIdx > basePrefix.length &&
+        Array.isArray(prevScopeState.frozenSentPrefix) &&
+        prevScopeState.frozenSentPrefix.length >= contHistory.firstTrimmedPrevIdx
+      ) {
+        const cand = prevScopeState.frozenSentPrefix.slice(0, contHistory.firstTrimmedPrevIdx);
+        if (!cand.some(isDeltaMessage)) basePrefix = cloneMessages(cand);
+      }
       const out = [
         ...basePrefix,
         ...cloneMessages(fast.newTailMessages),
@@ -3300,7 +3650,7 @@ async function processRequestTurn({
 
   // 4. Reroll detection (same active user turn ID, but edited user text or changed prefix)
   let workingPrev = prevScopeState;
-  const reroll = detectReroll(rawList, prevScopeState, chatMessageIds);
+  const reroll = detectReroll(rawList, prevScopeState, chatMessageIds, chatMeta);
   if (reroll.isReroll) {
     if (!prevScopeState.beforeLastTurn) {
       const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
@@ -3333,7 +3683,7 @@ async function processRequestTurn({
     };
   }
 
-  const workingFrozenPreChat = cloneMessages(getFrozenPreChat(workingPrev, chatMessageIds));
+  let workingFrozenPreChat = cloneMessages(getFrozenPreChat(workingPrev, chatMessageIds));
   const snapshotBeforeThisTurn = {
     frozenPreChat: cloneMessages(workingFrozenPreChat),
     frozenSentPrefix: cloneMessages(workingPrev.frozenSentPrefix),
@@ -3351,16 +3701,32 @@ async function processRequestTurn({
     ledger: JSON.parse(JSON.stringify(workingPrev.ledger)),
   };
 
-  // Detect history relationship (normal growth vs maxContext sliding-window front trim vs mid deletion)
+  // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
   const rewrittenHistory = detectRewrittenHistory(
     workingPrev.lastRawMessages,
     rawList,
-    chatMessageIds
+    chatMessageIds,
+    { liveChatMessageIds, chatMeta }
   );
-  const currZone = extractPrefixZone(rawList, chatMessageIds);
-  const activeTurnIds = new Set(
-    currZone.part.chatIndices.map((idx) => getTurnMessageId(rawList[idx], idx))
-  );
+
+  // In split-range templates (pinned early chat turns + non-chat summaries + sliding recent window),
+  // upgrade workingFrozenPreChat to include everything up to the first trimmed sliding-window message
+  // so all pinned segments stay byte-exact frozen!
+  if (
+    rewrittenHistory.frontTrimmedCount > 0 &&
+    rewrittenHistory.midDeletedCount === 0 &&
+    !rewrittenHistory.chatCleared &&
+    Number.isInteger(rewrittenHistory.firstTrimmedPrevIdx) &&
+    rewrittenHistory.firstTrimmedPrevIdx > workingFrozenPreChat.length &&
+    Array.isArray(workingPrev.frozenSentPrefix) &&
+    workingPrev.frozenSentPrefix.length >= rewrittenHistory.firstTrimmedPrevIdx
+  ) {
+    const candidatePre = workingPrev.frozenSentPrefix.slice(0, rewrittenHistory.firstTrimmedPrevIdx);
+    if (!candidatePre.some(isDeltaMessage)) {
+      workingFrozenPreChat = cloneMessages(candidatePre);
+    }
+  }
+
   const isSlidingWindow = Boolean(
     rewrittenHistory.frontTrimmedCount > 0 &&
       rewrittenHistory.midDeletedCount === 0 &&
@@ -3368,11 +3734,45 @@ async function processRequestTurn({
       workingFrozenPreChat.length > 0
   );
 
+  const currPreChatSplitIdx =
+    isSlidingWindow &&
+    Number.isInteger(rewrittenHistory.currSlidingStartIdx) &&
+    rewrittenHistory.currSlidingStartIdx >= 0
+      ? rewrittenHistory.currSlidingStartIdx
+      : null;
+
+  const currZone = extractPrefixZone(rawList, chatMessageIds, currPreChatSplitIdx, chatMeta);
+  const activeTurnIds = new Set(
+    currZone.part.chatIndices.map((idx) => getTurnMessageId(rawList[idx], idx))
+  );
+
+  const effectivePrevForReset =
+    workingFrozenPreChat.length !== (workingPrev.frozenPreChat?.length || 0)
+      ? { ...workingPrev, frozenPreChat: workingFrozenPreChat }
+      : workingPrev;
+
+  const buildDiag = (diffSum = null) => ({
+    totalMsgs: rawList.length,
+    preChatCount: workingFrozenPreChat.length,
+    prevChatCount: rewrittenHistory.prevChatCount,
+    currChatCount: rewrittenHistory.currChatCount,
+    frontTrimmed: rewrittenHistory.frontTrimmedCount,
+    midDeleted: rewrittenHistory.midDeletedCount,
+    chatCleared: rewrittenHistory.chatCleared,
+    storeChatIds: storeChatIdsCount,
+    ...(diffSum
+      ? {
+          hunkCount: diffSum.hunks.length,
+          changeRatio: Number((diffSum.changeRatio || 0).toFixed(4)),
+        }
+      : {}),
+  });
+
   // 5. Fast Path check (byte-exact match of previous raw prefix or sliding-window preChat -> 0ms, 0 Jev calls!)
   const fastPath = checkFastPath(workingPrev.lastRawMessages, rawList, chatMessageIds, rewrittenHistory);
   if (fastPath.isFastPath) {
     const preReset = evaluatePreJevEpochReset({
-      prevScopeState: workingPrev,
+      prevScopeState: effectivePrevForReset,
       currRawMessages: rawList,
       diffSummary: null,
       rewrittenHistory,
@@ -3389,6 +3789,7 @@ async function processRequestTurn({
         nextScopeState: fresh,
         prefixPreserved: false,
         jevResult: null,
+        diag: buildDiag(),
       };
     }
 
@@ -3458,6 +3859,7 @@ async function processRequestTurn({
         chatMessageIds,
         diffSummary: null,
         slidingWindow: Boolean(fastPath.slidingWindow),
+        preChatSplitIdx: currPreChatSplitIdx,
         turnSeq: nextTurnSeq(workingPrev.turnHistory),
         nowMs,
       })
@@ -3490,19 +3892,22 @@ async function processRequestTurn({
       },
       prefixPreserved: verify.preserved,
       jevResult: null,
+      diag: buildDiag(),
     };
   }
 
-  // 6. Hierarchical prefix diff (excluding front-trimmed sliding-window chat turns)
+  // 6. Hierarchical prefix diff (excluding trimmed sliding-window chat turns)
   const diffSummary = extractPrefixDiff(workingPrev.lastRawMessages, rawList, {
     chatMessageIds,
     lorebookHints,
     frontTrimmedIds: isSlidingWindow ? rewrittenHistory.frontTrimmedIds : new Set(),
+    prevPreChatSplitIdx: isSlidingWindow ? rewrittenHistory.firstTrimmedPrevIdx : null,
+    currPreChatSplitIdx,
   });
 
   // 7. Pre-Jev automatic Epoch Reset check (saves Jev call when reset is already required!)
   const preReset = evaluatePreJevEpochReset({
-    prevScopeState: workingPrev,
+    prevScopeState: effectivePrevForReset,
     currRawMessages: rawList,
     diffSummary,
     rewrittenHistory,
@@ -3524,6 +3929,7 @@ async function processRequestTurn({
         hunkCount: diffSummary.hunks.length,
         changeRatio: diffSummary.changeRatio,
       },
+      diag: buildDiag(diffSummary),
     };
   }
 
@@ -3561,6 +3967,7 @@ async function processRequestTurn({
         chatMessageIds,
         diffSummary: null,
         slidingWindow: isSlidingWindow,
+        preChatSplitIdx: currPreChatSplitIdx,
         turnSeq: nextTurnSeq(workingPrev.turnHistory),
         nowMs,
       })
@@ -3587,6 +3994,7 @@ async function processRequestTurn({
       },
       prefixPreserved: verify.preserved,
       jevResult: null,
+      diag: buildDiag(diffSummary),
     };
   }
 
@@ -3597,6 +4005,7 @@ async function processRequestTurn({
     chatMessageIds,
     diffSummary,
     slidingWindow: isSlidingWindow,
+    preChatSplitIdx: currPreChatSplitIdx,
     nowMs,
   });
 
@@ -3630,6 +4039,7 @@ async function processRequestTurn({
         nextScopeState: fresh,
         prefixPreserved: false,
         jevResult: null,
+        diag: buildDiag(diffSummary),
       };
     }
 
@@ -3657,6 +4067,7 @@ async function processRequestTurn({
         nextScopeState: fresh,
         prefixPreserved: false,
         jevResult,
+        diag: buildDiag(diffSummary),
       };
     }
 
@@ -3676,6 +4087,7 @@ async function processRequestTurn({
       nextScopeState: fresh,
       prefixPreserved: false,
       jevResult,
+      diag: buildDiag(diffSummary),
     };
   }
 
@@ -3828,6 +4240,7 @@ async function processRequestTurn({
       nextScopeState: fresh,
       prefixPreserved: false,
       jevResult,
+      diag: buildDiag(diffSummary),
     };
   }
 
@@ -3912,6 +4325,7 @@ async function processRequestTurn({
     },
     prefixPreserved: prefixCheck.preserved,
     jevResult,
+    diag: buildDiag(diffSummary),
     summary: {
       turnLabel: deltaText ? turnLabel : null,
       slidingWindow: isSlidingWindow,
@@ -4714,6 +5128,8 @@ function createJevcacheController(api, options = {}) {
         currRawMessages: messages,
         prevScopeState,
         chatMessageIds: scope.chatMessageIds,
+        liveChatMessageIds: scope.liveChatMessageIds,
+        chatMeta: scope.chatMeta,
         lorebookHints: scope.lorebookHints,
         settings,
         apiKey,
@@ -4772,11 +5188,13 @@ function createJevcacheController(api, options = {}) {
       if (settings.debugLogging) {
         const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
         await storage.appendLog(severity, `request.${result.outcome}`, {
+          v: VERSION,
           scopeKey: scope.scopeKey,
           reason: result.reason || null,
           prefixPreserved: result.prefixPreserved,
           error: result.error || null,
           summary: result.summary || null,
+          diag: result.diag || null,
           jev: result.jevResult
             ? {
                 ok: result.jevResult.ok,

@@ -1,4 +1,5 @@
 import {
+  VERSION,
   DISPLAY_NAME,
   RECENT_REQUEST_TTL_MS,
 } from './config.js';
@@ -69,6 +70,8 @@ export function createJevcacheController(api, options = {}) {
         currRawMessages: messages,
         prevScopeState,
         chatMessageIds: scope.chatMessageIds,
+        liveChatMessageIds: scope.liveChatMessageIds,
+        chatMeta: scope.chatMeta,
         lorebookHints: scope.lorebookHints,
         settings,
         apiKey,
@@ -127,11 +130,13 @@ export function createJevcacheController(api, options = {}) {
       if (settings.debugLogging) {
         const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
         await storage.appendLog(severity, `request.${result.outcome}`, {
+          v: VERSION,
           scopeKey: scope.scopeKey,
           reason: result.reason || null,
           prefixPreserved: result.prefixPreserved,
           error: result.error || null,
           summary: result.summary || null,
+          diag: result.diag || null,
           jev: result.jevResult
             ? {
                 ok: result.jevResult.ok,
