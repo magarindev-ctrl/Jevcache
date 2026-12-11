@@ -1,0 +1,339 @@
+import {
+  DISPLAY_NAME,
+  RECENT_REQUEST_TTL_MS,
+} from './config.js';
+import { createStorage, redactString } from './storage.js';
+import { evaluateHunksWithJev, testJevConnection } from './jev-client.js';
+import {
+  cloneMessages,
+  rawMessagesHash,
+  resolveChatScope,
+} from './scope.js';
+import { processRequestTurn } from './rebuilder.js';
+import { createSettingsUI } from './ui.js';
+
+export function createJevcacheController(api, options = {}) {
+  const storage = createStorage(api);
+  const fetchFn = options.fetchFn || null;
+  const nowFn = options.nowFn || (() => Date.now());
+
+  // Short-lived in-memory replay cache so RisuAI's internal retry loop
+  // (`while(true)` in request.ts) never triggers a duplicate Jev API call.
+  const recentRawCache = new Map();
+
+  function pruneRecentCache(nowMs) {
+    for (const [k, v] of recentRawCache.entries()) {
+      if (nowMs - v.at > RECENT_REQUEST_TTL_MS) {
+        recentRawCache.delete(k);
+      }
+    }
+    while (recentRawCache.size > 16) {
+      const oldestKey = recentRawCache.keys().next().value;
+      recentRawCache.delete(oldestKey);
+    }
+  }
+
+  async function handleBeforeRequest(messages, modelMode) {
+    // Only optimize RisuAI main model requests; pass through submodel/memory/emotion/translate/otherAx.
+    if (modelMode && modelMode !== 'model') {
+      return messages;
+    }
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return messages;
+    }
+
+    const nowMs = nowFn();
+    try {
+      const settings = await storage.getSettings();
+      if (!settings.enabled) {
+        return messages;
+      }
+
+      const scope = await resolveChatScope(api, messages, settings);
+      const rawHash = rawMessagesHash(messages);
+      const cacheKey = `${scope.scopeKey}:${rawHash}`;
+
+      pruneRecentCache(nowMs);
+      const recent = recentRawCache.get(cacheKey);
+      if (recent && nowMs - recent.at <= RECENT_REQUEST_TTL_MS) {
+        return cloneMessages(recent.messages);
+      }
+
+      const [prevScopeState, apiKey] = await Promise.all([
+        storage.getScopeState(scope.scopeKey),
+        storage.getApiKey(),
+      ]);
+
+      const result = await processRequestTurn({
+        scopeKey: scope.scopeKey,
+        currRawMessages: messages,
+        prevScopeState,
+        chatMessageIds: scope.chatMessageIds,
+        lorebookHints: scope.lorebookHints,
+        settings,
+        apiKey,
+        nowMs,
+        evaluateJevFn: ({ hunks, apiKey: key, settings: cfg }) =>
+          evaluateHunksWithJev({ hunks, apiKey: key, settings: cfg, fetchFn, api }),
+      });
+
+      if (result.nextScopeState) {
+        await storage.saveScopeState(scope.scopeKey, result.nextScopeState);
+      }
+
+      recentRawCache.set(cacheKey, {
+        at: nowMs,
+        messages: cloneMessages(result.messages),
+      });
+
+      // Update usage.cost and cache stats
+      await storage.updateStats((st) => {
+        st.totalRequests += 1;
+        if (
+          result.outcome === 'fast_path' ||
+          result.outcome === 'fast_path_replay' ||
+          result.outcome === 'continue_transient'
+        ) {
+          st.fastPathSkips += 1;
+        }
+        if (result.prefixPreserved) {
+          st.prefixKeptCount += 1;
+        }
+        if (result.outcome === 'auto_rebase') {
+          st.autoRebaseCount += 1;
+        }
+        if (result.summary) {
+          st.relocatedBlocksCount += result.summary.relocatedCount || 0;
+          st.refDeduplicatedCount += result.summary.refCount || 0;
+        }
+        if (result.jevResult) {
+          if (result.jevResult.ok) {
+            st.jevCalls += result.jevResult.callCount || 1;
+            st.jevInputTokens += result.jevResult.usage?.inputTokens || 0;
+            st.jevCostUsd += result.jevResult.usage?.costUsd || 0;
+            st.jevTotalLatencyMs += result.jevResult.latencyMs || 0;
+            if (result.jevResult.resolvedModel) {
+              st.lastResolvedModel = result.jevResult.resolvedModel;
+            }
+          } else {
+            st.jevErrors += 1;
+          }
+        }
+      });
+
+      if (settings.debugLogging) {
+        const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
+        await storage.appendLog(severity, `request.${result.outcome}`, {
+          scopeKey: scope.scopeKey,
+          reason: result.reason || null,
+          prefixPreserved: result.prefixPreserved,
+          error: result.error || null,
+          summary: result.summary || null,
+          jev: result.jevResult
+            ? {
+                ok: result.jevResult.ok,
+                model: result.jevResult.resolvedModel || null,
+                latencyMs: result.jevResult.latencyMs || 0,
+                inputTokens: result.jevResult.usage?.inputTokens || 0,
+                costUsd: result.jevResult.usage?.costUsd || 0,
+                decisions: (result.jevResult.decisions || []).map((d) => ({
+                  id: d.hunkId,
+                  action: d.action,
+                  actionConf: Number((d.actionConfidence || 0).toFixed(2)),
+                  boundary: d.boundaryLevel,
+                  source: d.sourceCategory,
+                  contradiction: Number((d.contradictionProb || 0).toFixed(2)),
+                })),
+              }
+            : null,
+        });
+      }
+
+      return result.messages;
+    } catch (err) {
+      // Fail-Open: never block main model chat generation on plugin errors.
+      try {
+        await storage.updateStats((st) => {
+          st.totalRequests += 1;
+          st.jevErrors += 1;
+        });
+        await storage.appendLog('error', 'request.unhandled_fail_open', {
+          error: redactString(err?.message || String(err)),
+        });
+      } catch {
+        // Ignore secondary logging failures
+      }
+      return messages;
+    }
+  }
+
+  async function manualResetCurrentScope() {
+    const settings = await storage.getSettings();
+    const scope = await resolveChatScope(api, [], settings);
+    await storage.deleteScopeState(scope.scopeKey);
+    recentRawCache.clear();
+    await storage.updateStats((st) => {
+      st.manualRebaseCount += 1;
+    });
+    await storage.appendLog('info', 'scope.manual_reset', { scopeKey: scope.scopeKey });
+    return scope;
+  }
+
+  async function getCurrentScopeSummary() {
+    const settings = await storage.getSettings();
+    const scope = await resolveChatScope(api, [], settings);
+    const state = await storage.getScopeState(scope.scopeKey);
+    if (!state || !state.ledger) return null;
+    return {
+      scopeKey: scope.scopeKey,
+      frozenTurnCount: state.ledger.frozenTurnCount || 0,
+      totalDeltaTokens: state.ledger.totalDeltaTokens || 0,
+      turnsCount: Array.isArray(state.ledger.turns) ? state.ledger.turns.length : 0,
+    };
+  }
+
+  const controller = {
+    handleBeforeRequest,
+    manualResetCurrentScope,
+    getCurrentScopeSummary,
+    getSettings: () => storage.getSettings(),
+    saveSettings: (next) => storage.saveSettings(next),
+    getApiKey: () => storage.getApiKey(),
+    saveApiKey: (key) => storage.setApiKey(key),
+    getLocalStorageKind: () => storage.getLocalStorageKind(),
+    getStats: () => storage.getStats(),
+    resetStats: () => storage.resetStats(),
+    getLogs: () => storage.getLogs(),
+    clearLogs: () => storage.clearLogs(),
+    async clearAllScopes() {
+      await storage.clearAllScopes();
+      recentRawCache.clear();
+      await storage.appendLog('warn', 'scope.clear_all', {});
+    },
+    async testConnection(keyOverride) {
+      const [settings, savedKey] = await Promise.all([
+        storage.getSettings(),
+        storage.getApiKey(),
+      ]);
+      const key = typeof keyOverride === 'string' && keyOverride.trim() ? keyOverride.trim() : savedKey;
+      const res = await testJevConnection({ apiKey: key, settings, fetchFn, api });
+      if (res.ok) {
+        await storage.updateStats((st) => {
+          st.jevCalls += 1;
+          st.jevInputTokens += res.usage?.inputTokens || 0;
+          st.jevCostUsd += res.usage?.costUsd || 0;
+          st.jevTotalLatencyMs += res.latencyMs || 0;
+          st.lastResolvedModel = res.resolvedModel || st.lastResolvedModel;
+        });
+        await storage.appendLog('info', 'connection.test_ok', {
+          model: res.resolvedModel,
+          latencyMs: res.latencyMs,
+          costUsd: res.usage?.costUsd || 0,
+        });
+      } else {
+        await storage.appendLog('error', 'connection.test_failed', {
+          reason: res.reason,
+          httpStatus: res.httpStatus || null,
+          error: res.error,
+        });
+      }
+      return res;
+    },
+    async openPanel() {
+      if (api && typeof api.showContainer === 'function') {
+        await api.showContainer('fullscreen');
+      }
+      await ui.render();
+    },
+    async closePanel() {
+      if (api && typeof api.hideContainer === 'function') {
+        await api.hideContainer();
+      }
+    },
+  };
+
+  const ui = createSettingsUI(controller);
+  return controller;
+}
+
+export async function initJevcachePlugin() {
+  const api = globalThis.Risuai || globalThis.risuai;
+  if (!api) return null;
+
+  const controller = createJevcacheController(api);
+  const registeredUiIds = [];
+
+  if (typeof api.addRisuReplacer === 'function') {
+    await api.addRisuReplacer('beforeRequest', controller.handleBeforeRequest);
+  }
+
+  if (typeof api.registerSetting === 'function') {
+    try {
+      const id = await api.registerSetting(
+        DISPLAY_NAME,
+        () => controller.openPanel(),
+        '',
+        'none',
+        'jevcache:settings'
+      );
+      if (id) registeredUiIds.push(id);
+    } catch {
+      // Ignore if host setting registration signature differs
+    }
+  }
+
+  if (typeof api.registerButton === 'function') {
+    try {
+      const openBtnId = await api.registerButton(
+        {
+          name: 'Jevcache 설정',
+          icon: '⚡',
+          iconType: 'html',
+          location: 'chat',
+          id: 'jevcache-open-chat',
+        },
+        () => controller.openPanel()
+      );
+      if (openBtnId) registeredUiIds.push(openBtnId);
+
+      const resetBtnId = await api.registerButton(
+        {
+          name: 'Jevcache 기준점 초기화',
+          icon: '↺',
+          iconType: 'html',
+          location: 'chat',
+          id: 'jevcache-reset-chat',
+        },
+        async () => {
+          await controller.manualResetCurrentScope();
+        }
+      );
+      if (resetBtnId) registeredUiIds.push(resetBtnId);
+    } catch {
+      // Ignore if chat menu button registration is unavailable
+    }
+  }
+
+  if (typeof api.onUnload === 'function') {
+    await api.onUnload(async () => {
+      if (typeof api.removeRisuReplacer === 'function') {
+        try {
+          await api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest);
+        } catch {
+          // Ignore unload cleanup errors
+        }
+      }
+      if (typeof api.unregisterUIPart === 'function') {
+        for (const id of registeredUiIds) {
+          try {
+            await api.unregisterUIPart(id);
+          } catch {
+            // Ignore unload cleanup errors
+          }
+        }
+      }
+    });
+  }
+
+  return controller;
+}

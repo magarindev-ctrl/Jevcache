@@ -1,0 +1,722 @@
+import {
+  VERSION,
+  DISPLAY_NAME,
+  DEFAULT_JEV_MODEL,
+  DEFAULT_SETTINGS,
+  resolveModelSlug,
+} from './config.js';
+import { maskApiKeyPreview } from './storage.js';
+
+const STYLE_ID = 'jevcache-ui-style';
+
+const UI_CSS = `
+:root {
+  color-scheme: dark;
+  --jc-bg: #0f1218;
+  --jc-surface: #171c26;
+  --jc-surface-2: #1f2633;
+  --jc-border: #2c3547;
+  --jc-text: #e6ebf5;
+  --jc-muted: #98a4bc;
+  --jc-accent: #5b8cff;
+  --jc-accent-hover: #739dff;
+  --jc-ok: #34d399;
+  --jc-warn: #fbbf24;
+  --jc-err: #f87171;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; width: 100%; height: 100%;
+  background: var(--jc-bg); color: var(--jc-text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
+  font-size: 14px; line-height: 1.5;
+}
+.jc-shell {
+  display: flex; flex-direction: column; height: 100%; max-width: 860px; margin: 0 auto;
+}
+.jc-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 14px 18px; border-bottom: 1px solid var(--jc-border); background: var(--jc-surface);
+}
+.jc-title-wrap { display: flex; align-items: center; gap: 10px; }
+.jc-title { font-size: 16px; font-weight: 700; margin: 0; }
+.jc-badge {
+  font-size: 11px; padding: 2px 8px; border-radius: 999px;
+  background: var(--jc-surface-2); border: 1px solid var(--jc-border); color: var(--jc-muted);
+}
+.jc-badge.on { border-color: rgba(52,211,153,.4); color: var(--jc-ok); }
+.jc-badge.off { border-color: rgba(248,113,113,.4); color: var(--jc-err); }
+.jc-header-actions { display: flex; align-items: center; gap: 8px; }
+.jc-tabs {
+  display: flex; gap: 4px; padding: 10px 18px 0;
+  border-bottom: 1px solid var(--jc-border); background: var(--jc-surface);
+}
+.jc-tab {
+  border: none; background: transparent; color: var(--jc-muted);
+  padding: 8px 14px; cursor: pointer; font-weight: 600; font-size: 13px;
+  border-bottom: 2px solid transparent;
+}
+.jc-tab.active { color: var(--jc-text); border-bottom-color: var(--jc-accent); }
+.jc-body { flex: 1; overflow-y: auto; padding: 16px 18px 28px; display: flex; flex-direction: column; gap: 14px; }
+.jc-card {
+  background: var(--jc-surface); border: 1px solid var(--jc-border);
+  border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;
+}
+.jc-card h2 { font-size: 14px; margin: 0; font-weight: 700; }
+.jc-help { font-size: 12px; color: var(--jc-muted); margin: 0; }
+.jc-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.jc-field { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 180px; }
+.jc-field label { font-size: 12px; font-weight: 600; color: var(--jc-muted); }
+.jc-input, .jc-select {
+  width: 100%; background: var(--jc-surface-2); color: var(--jc-text);
+  border: 1px solid var(--jc-border); border-radius: 7px; padding: 8px 10px; font-size: 13px;
+}
+.jc-input:focus, .jc-select:focus { outline: none; border-color: var(--jc-accent); }
+.jc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+.jc-btn {
+  border: 1px solid var(--jc-border); background: var(--jc-surface-2); color: var(--jc-text);
+  border-radius: 7px; padding: 7px 12px; font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.jc-btn:hover { border-color: var(--jc-accent); }
+.jc-btn.primary { background: var(--jc-accent); border-color: var(--jc-accent); color: #fff; }
+.jc-btn.primary:hover { background: var(--jc-accent-hover); }
+.jc-btn.danger { border-color: rgba(248,113,113,.45); color: var(--jc-err); }
+.jc-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.jc-status {
+  padding: 9px 12px; border-radius: 8px; font-size: 12.5px;
+  background: var(--jc-surface-2); border: 1px solid var(--jc-border);
+}
+.jc-status.ok { border-color: rgba(52,211,153,.45); color: var(--jc-ok); }
+.jc-status.err { border-color: rgba(248,113,113,.45); color: var(--jc-err); }
+.jc-status.warn { border-color: rgba(251,191,36,.45); color: var(--jc-warn); }
+.jc-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
+.jc-kpi {
+  background: var(--jc-surface-2); border: 1px solid var(--jc-border);
+  border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px;
+}
+.jc-kpi-label { font-size: 11.5px; color: var(--jc-muted); }
+.jc-kpi-val { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.jc-kpi-sub { font-size: 11px; color: var(--jc-muted); }
+.jc-log-list { display: flex; flex-direction: column; gap: 6px; }
+.jc-log-item {
+  background: var(--jc-surface-2); border: 1px solid var(--jc-border);
+  border-radius: 7px; padding: 8px 10px; font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap; word-break: break-word;
+}
+.jc-log-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 4px; color: var(--jc-muted); }
+.jc-log-sev-error { color: var(--jc-err); font-weight: 700; }
+.jc-log-sev-warn { color: var(--jc-warn); font-weight: 700; }
+.jc-log-sev-info { color: var(--jc-ok); font-weight: 700; }
+.jc-check { display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; font-size: 13px; }
+details.jc-details { border-top: 1px solid var(--jc-border); padding-top: 10px; }
+details.jc-details summary { cursor: pointer; font-size: 12.5px; color: var(--jc-muted); font-weight: 600; }
+`;
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'className') node.className = v;
+    else if (k === 'text') node.textContent = String(v);
+    else if (k === 'type') node.type = v;
+    else if (k === 'value') node.value = String(v);
+    else if (k === 'placeholder') node.placeholder = String(v);
+    else if (k === 'checked') node.checked = Boolean(v);
+    else if (k === 'disabled') node.disabled = Boolean(v);
+    else if (k === 'step' || k === 'min' || k === 'max') node.setAttribute(k, String(v));
+    else if (k.startsWith('on') && typeof v === 'function') {
+      node.addEventListener(k.slice(2).toLowerCase(), v);
+    } else if (v != null) {
+      node.setAttribute(k, String(v));
+    }
+  }
+  for (const child of Array.isArray(children) ? children : [children]) {
+    if (child == null) continue;
+    node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+  }
+  return node;
+}
+
+function formatUsd(usd) {
+  const n = Number(usd || 0);
+  if (!Number.isFinite(n) || n <= 0) return '$0.000000';
+  return `$${n.toFixed(6)}`;
+}
+
+export function createSettingsUI(controller) {
+  let activeTab = 'settings';
+  let statusBanner = null; // { tone: 'ok'|'err'|'warn'|'', text: string }
+  let testingConnection = false;
+  let showKey = false;
+
+  function ensureStyles() {
+    if (typeof document === 'undefined') return;
+    if (!document.getElementById(STYLE_ID)) {
+      const style = document.createElement('style');
+      style.id = STYLE_ID;
+      style.textContent = UI_CSS;
+      document.head.appendChild(style);
+    }
+  }
+
+  function setStatus(tone, text) {
+    statusBanner = text ? { tone, text } : null;
+  }
+
+  async function render() {
+    if (typeof document === 'undefined' || !document.body) return;
+    ensureStyles();
+
+    const [settings, apiKey, storageKind, stats, logs, currentScopeInfo] = await Promise.all([
+      controller.getSettings(),
+      controller.getApiKey(),
+      controller.getLocalStorageKind(),
+      controller.getStats(),
+      controller.getLogs(),
+      controller.getCurrentScopeSummary(),
+    ]);
+
+    document.body.textContent = '';
+
+    const shell = el('div', { className: 'jc-shell' });
+
+    // Header
+    const header = el('header', { className: 'jc-header' }, [
+      el('div', { className: 'jc-title-wrap' }, [
+        el('h1', { className: 'jc-title', text: `${DISPLAY_NAME} v${VERSION}` }),
+        el('span', {
+          className: `jc-badge ${settings.enabled ? 'on' : 'off'}`,
+          text: settings.enabled ? '활성' : '비활성',
+        }),
+        el('span', { className: 'jc-badge', text: resolveModelSlug(settings) }),
+      ]),
+      el('div', { className: 'jc-header-actions' }, [
+        el('button', {
+          className: 'jc-btn',
+          type: 'button',
+          text: '기준점 초기화',
+          onClick: async () => {
+            const res = await controller.manualResetCurrentScope();
+            setStatus('ok', `현재 채팅(${res.scopeKey})의 캐시 기준점을 초기화했습니다.`);
+            await render();
+          },
+        }),
+        el('button', {
+          className: 'jc-btn',
+          type: 'button',
+          text: '닫기',
+          onClick: async () => {
+            await controller.closePanel();
+          },
+        }),
+      ]),
+    ]);
+    shell.appendChild(header);
+
+    // Tabs
+    const tabs = el('nav', { className: 'jc-tabs' }, [
+      el('button', {
+        className: `jc-tab ${activeTab === 'settings' ? 'active' : ''}`,
+        type: 'button',
+        text: '설정',
+        onClick: async () => {
+          activeTab = 'settings';
+          await render();
+        },
+      }),
+      el('button', {
+        className: `jc-tab ${activeTab === 'stats' ? 'active' : ''}`,
+        type: 'button',
+        text: `통계 (${stats.jevCalls})`,
+        onClick: async () => {
+          activeTab = 'stats';
+          await render();
+        },
+      }),
+      el('button', {
+        className: `jc-tab ${activeTab === 'logs' ? 'active' : ''}`,
+        type: 'button',
+        text: `진단 로그 (${logs.length})`,
+        onClick: async () => {
+          activeTab = 'logs';
+          await render();
+        },
+      }),
+    ]);
+    shell.appendChild(tabs);
+
+    const body = el('main', { className: 'jc-body' });
+
+    if (statusBanner) {
+      body.appendChild(
+        el('div', {
+          className: `jc-status ${statusBanner.tone || ''}`,
+          text: statusBanner.text,
+        })
+      );
+    }
+
+    if (activeTab === 'settings') {
+      body.appendChild(buildSettingsTab(settings, apiKey, storageKind, currentScopeInfo));
+    } else if (activeTab === 'stats') {
+      body.appendChild(buildStatsTab(stats));
+    } else {
+      body.appendChild(buildLogsTab(logs));
+    }
+
+    shell.appendChild(body);
+    document.body.appendChild(shell);
+  }
+
+  function buildSettingsTab(settings, apiKey, storageKind, currentScopeInfo) {
+    const frag = document.createDocumentFragment();
+    const draft = { ...settings };
+
+    // 1. OpenRouter API Key & Jev Model
+    const keyInput = el('input', {
+      className: 'jc-input',
+      type: showKey ? 'text' : 'password',
+      value: apiKey,
+      placeholder: 'sk-or-v1-...',
+    });
+
+    const apiCard = el('section', { className: 'jc-card' }, [
+      el('h2', { text: '1. OpenRouter 키 & Jev AI 모델' }),
+      el('p', {
+        className: 'jc-help',
+        text: `API 키는 세이브 파일과 분리된 기기 로컬 저장소(${storageKind})에만 저장되며, 로그에서는 자동 마스킹됩니다. 현재 등록 상태: ${maskApiKeyPreview(apiKey)}`,
+      }),
+      el('div', { className: 'jc-row' }, [
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: 'OpenRouter API Key' }),
+          keyInput,
+        ]),
+      ]),
+      el('div', { className: 'jc-row' }, [
+        el('div', { className: 'jc-header-actions' }, [
+          el('button', {
+            className: 'jc-btn primary',
+            type: 'button',
+            text: '키 저장',
+            onClick: async () => {
+              await controller.saveApiKey(keyInput.value);
+              setStatus('ok', keyInput.value.trim() ? 'OpenRouter API 키를 기기 로컬 저장소에 저장했습니다.' : '저장된 API 키를 삭제했습니다.');
+              await render();
+            },
+          }),
+          el('button', {
+            className: 'jc-btn',
+            type: 'button',
+            text: showKey ? '숨기기' : '보기',
+            onClick: async () => {
+              showKey = !showKey;
+              await render();
+            },
+          }),
+          el('button', {
+            className: 'jc-btn',
+            type: 'button',
+            disabled: testingConnection,
+            text: testingConnection ? '테스트 중…' : '연결 테스트',
+            onClick: async () => {
+              testingConnection = true;
+              setStatus('', 'OpenRouter Jev Decisions API 연결을 확인하고 있습니다…');
+              await render();
+              try {
+                const keyToTest = keyInput.value.trim() || apiKey;
+                const res = await controller.testConnection(keyToTest);
+                if (res.ok) {
+                  setStatus(
+                    'ok',
+                    `연결 성공 · 해석 모델: ${res.resolvedModel} · 지연: ${res.latencyMs}ms · 비용: ${formatUsd(res.usage?.costUsd)}`
+                  );
+                } else {
+                  setStatus('err', `연결 실패 (${res.reason}): ${res.error}`);
+                }
+              } finally {
+                testingConnection = false;
+                await render();
+              }
+            },
+          }),
+        ]),
+      ]),
+      el('div', { className: 'jc-grid' }, [
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '자동 등록 기본 모델 (읽기 전용)' }),
+          el('input', {
+            className: 'jc-input',
+            type: 'text',
+            value: DEFAULT_JEV_MODEL,
+            disabled: true,
+          }),
+        ]),
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '모델 버전 고정 (선택 · 비우면 최신 자동 추적)' }),
+          el('input', {
+            className: 'jc-input',
+            type: 'text',
+            value: draft.pinnedModel,
+            placeholder: '예: typesafe/jev-1.14 (비워두면 ~typesafe/jev-latest)',
+            onInput: (e) => {
+              draft.pinnedModel = e.target.value;
+            },
+          }),
+        ]),
+      ]),
+    ]);
+    frag.appendChild(apiCard);
+
+    // 2. Prompt Rebuild Settings
+    const enabledCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.enabled,
+      onChange: (e) => {
+        draft.enabled = e.target.checked;
+      },
+    });
+    const loreHintCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.useLorebookHints,
+      onChange: (e) => {
+        draft.useLorebookHints = e.target.checked;
+      },
+    });
+
+    const insertSelect = el(
+      'select',
+      {
+        className: 'jc-select',
+        onChange: (e) => {
+          draft.insertPosition = e.target.value;
+        },
+      },
+      [
+        el('option', { value: 'before_last_user', text: '최신 사용자 입력 직전 (별도 참고 블럭 · 권장)' }),
+        el('option', { value: 'after_last_user', text: '최신 사용자 입력 직후 (별도 참고 블럭)' }),
+        el('option', { value: 'append_last_user', text: '최신 사용자 메시지 본문 말미에 합치기' }),
+      ]
+    );
+    insertSelect.value = draft.insertPosition;
+
+    const rebuildCard = el('section', { className: 'jc-card' }, [
+      el('h2', { text: '2. 송신 전문 재구성 설정' }),
+      el('label', { className: 'jc-check' }, [enabledCheck, 'Jevcache 활성화 (메인 모델 요청 캐싱 최적화)']),
+      el('label', { className: 'jc-check' }, [loreHintCheck, '활성 로어북 이름 힌트 수집 (출처 라벨 정확도 향상)']),
+      el('div', { className: 'jc-grid' }, [
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '말미 변경 자료 태그명' }),
+          el('input', {
+            className: 'jc-input',
+            type: 'text',
+            value: draft.deltaTagName,
+            placeholder: DEFAULT_SETTINGS.deltaTagName,
+            onInput: (e) => {
+              draft.deltaTagName = e.target.value;
+            },
+          }),
+        ]),
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '말미 블럭 삽입 위치' }),
+          insertSelect,
+        ]),
+      ]),
+    ]);
+    frag.appendChild(rebuildCard);
+
+    // 3. Auto Epoch Reset & Break-Even Controls
+    const rebaseCard = el('section', { className: 'jc-card' }, [
+      el('h2', { text: '3. 자동 리베이스(Epoch Reset) 손익분기 제어' }),
+      el('p', {
+        className: 'jc-help',
+        text: currentScopeInfo
+          ? `현재 채팅(${currentScopeInfo.scopeKey}): 동결 ${currentScopeInfo.frozenTurnCount}턴 · 누적 델타 약 ${currentScopeInfo.totalDeltaTokens.toLocaleString()} 토큰`
+          : '현재 채팅에 저장된 캐시 기준점이 아직 없습니다 (다음 전송 시 자동 생성).',
+      }),
+      el('div', { className: 'jc-grid' }, [
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '프리픽스 변경 비율 상한 (%)' }),
+          el('input', {
+            className: 'jc-input',
+            type: 'number',
+            min: 5,
+            max: 95,
+            step: 5,
+            value: Math.round(draft.maxChangeRatio * 100),
+            onInput: (e) => {
+              draft.maxChangeRatio = Number(e.target.value) / 100;
+            },
+          }),
+        ]),
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '누적 델타 토큰 상한' }),
+          el('input', {
+            className: 'jc-input',
+            type: 'number',
+            min: 500,
+            max: 200000,
+            step: 500,
+            value: draft.maxDeltaTokens,
+            onInput: (e) => {
+              draft.maxDeltaTokens = Number(e.target.value);
+            },
+          }),
+        ]),
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '최대 연속 동결 턴 수' }),
+          el('input', {
+            className: 'jc-input',
+            type: 'number',
+            min: 1,
+            max: 200,
+            step: 1,
+            value: draft.maxFrozenTurns,
+            onInput: (e) => {
+              draft.maxFrozenTurns = Number(e.target.value);
+            },
+          }),
+        ]),
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '비활성 TTL 만료 리베이스 (초 · 0=끔)' }),
+          el('input', {
+            className: 'jc-input',
+            type: 'number',
+            min: 0,
+            max: 86400,
+            step: 60,
+            value: draft.implicitTtlSeconds,
+            onInput: (e) => {
+              draft.implicitTtlSeconds = Number(e.target.value);
+            },
+          }),
+        ]),
+      ]),
+      el('details', { className: 'jc-details' }, [
+        el('summary', { text: '고급 설정 (Jev 타임아웃 및 신뢰도 임계값)' }),
+        el('div', { className: 'jc-grid', style: 'margin-top: 10px;' }, [
+          el('div', { className: 'jc-field' }, [
+            el('label', { text: 'Jev 요청 타임아웃 (ms · 초과 시 Fail-Open)' }),
+            el('input', {
+              className: 'jc-input',
+              type: 'number',
+              min: 1000,
+              max: 30000,
+              step: 500,
+              value: draft.timeoutMs,
+              onInput: (e) => {
+                draft.timeoutMs = Number(e.target.value);
+              },
+            }),
+          ]),
+          el('div', { className: 'jc-field' }, [
+            el('label', { text: 'Action 신뢰도 임계값 (0.1~0.99)' }),
+            el('input', {
+              className: 'jc-input',
+              type: 'number',
+              min: 0.1,
+              max: 0.99,
+              step: 0.05,
+              value: draft.actionConfidenceThreshold,
+              onInput: (e) => {
+                draft.actionConfidenceThreshold = Number(e.target.value);
+              },
+            }),
+          ]),
+          el('div', { className: 'jc-field' }, [
+            el('label', { text: 'Boundary 신뢰도 임계값 (0.1~0.99)' }),
+            el('input', {
+              className: 'jc-input',
+              type: 'number',
+              min: 0.1,
+              max: 0.99,
+              step: 0.05,
+              value: draft.boundaryConfidenceThreshold,
+              onInput: (e) => {
+                draft.boundaryConfidenceThreshold = Number(e.target.value);
+              },
+            }),
+          ]),
+          el('div', { className: 'jc-field' }, [
+            el('label', { text: '상충 경고 확률 임계값 (0.1~0.99)' }),
+            el('input', {
+              className: 'jc-input',
+              type: 'number',
+              min: 0.1,
+              max: 0.99,
+              step: 0.05,
+              value: draft.contradictionWarningThreshold,
+              onInput: (e) => {
+                draft.contradictionWarningThreshold = Number(e.target.value);
+              },
+            }),
+          ]),
+        ]),
+      ]),
+      el('div', { className: 'jc-row' }, [
+        el('div', { className: 'jc-header-actions' }, [
+          el('button', {
+            className: 'jc-btn primary',
+            type: 'button',
+            text: '설정 저장',
+            onClick: async () => {
+              await controller.saveSettings(draft);
+              setStatus('ok', '설정을 저장했습니다.');
+              await render();
+            },
+          }),
+          el('button', {
+            className: 'jc-btn',
+            type: 'button',
+            text: '기본값 복원',
+            onClick: async () => {
+              await controller.saveSettings(DEFAULT_SETTINGS);
+              setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
+              await render();
+            },
+          }),
+        ]),
+        el('button', {
+          className: 'jc-btn danger',
+          type: 'button',
+          text: '전체 채팅 기준점 초기화',
+          onClick: async () => {
+            await controller.clearAllScopes();
+            setStatus('warn', '저장된 모든 채팅의 캐시 기준점을 초기화했습니다.');
+            await render();
+          },
+        }),
+      ]),
+    ]);
+    frag.appendChild(rebaseCard);
+
+    return frag;
+  }
+
+  function buildStatsTab(stats) {
+    const avgLatency =
+      stats.jevCalls > 0 ? Math.round(stats.jevTotalLatencyMs / stats.jevCalls) : 0;
+    const fastRate =
+      stats.totalRequests > 0
+        ? Math.round((stats.fastPathSkips / stats.totalRequests) * 100)
+        : 0;
+
+    return el('section', { className: 'jc-card' }, [
+      el('div', { className: 'jc-row' }, [
+        el('h2', { text: 'Jev usage.cost 및 캐시 유지 통계' }),
+        el('button', {
+          className: 'jc-btn danger',
+          type: 'button',
+          text: '통계 초기화',
+          onClick: async () => {
+            await controller.resetStats();
+            setStatus('warn', '통계를 초기화했습니다.');
+            await render();
+          },
+        }),
+      ]),
+      el('div', { className: 'jc-kpi-grid' }, [
+        el('div', { className: 'jc-kpi' }, [
+          el('span', { className: 'jc-kpi-label', text: '누적 Jev 비용 (usage.cost)' }),
+          el('span', { className: 'jc-kpi-val', text: formatUsd(stats.jevCostUsd) }),
+          el('span', {
+            className: 'jc-kpi-sub',
+            text: `입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok · 출력 무료`,
+          }),
+        ]),
+        el('div', { className: 'jc-kpi' }, [
+          el('span', { className: 'jc-kpi-label', text: 'Jev 호출 / 오류' }),
+          el('span', { className: 'jc-kpi-val', text: `${stats.jevCalls} / ${stats.jevErrors}` }),
+          el('span', { className: 'jc-kpi-sub', text: `평균 지연 ${avgLatency}ms` }),
+        ]),
+        el('div', { className: 'jc-kpi' }, [
+          el('span', { className: 'jc-kpi-label', text: 'Fast Path 스킵 (Jev 0회)' }),
+          el('span', { className: 'jc-kpi-val', text: `${stats.fastPathSkips} (${fastRate}%)` }),
+          el('span', { className: 'jc-kpi-sub', text: `전체 처리 요청 ${stats.totalRequests}회` }),
+        ]),
+        el('div', { className: 'jc-kpi' }, [
+          el('span', { className: 'jc-kpi-label', text: '프리픽스 바이트 유지' }),
+          el('span', { className: 'jc-kpi-val', text: `${stats.prefixKeptCount}회` }),
+          el('span', {
+            className: 'jc-kpi-sub',
+            text: `자동 리베이스 ${stats.autoRebaseCount} · 수동 ${stats.manualRebaseCount}`,
+          }),
+        ]),
+        el('div', { className: 'jc-kpi' }, [
+          el('span', { className: 'jc-kpi-label', text: '재배치 블럭 / ref 중복 생략' }),
+          el('span', {
+            className: 'jc-kpi-val',
+            text: `${stats.relocatedBlocksCount} / ${stats.refDeduplicatedCount}`,
+          }),
+          el('span', {
+            className: 'jc-kpi-sub',
+            text: stats.lastResolvedModel ? `최근 모델: ${stats.lastResolvedModel}` : '호출 이력 없음',
+          }),
+        ]),
+      ]),
+    ]);
+  }
+
+  function buildLogsTab(logs) {
+    const list = el('div', { className: 'jc-log-list' });
+    if (!logs || logs.length === 0) {
+      list.appendChild(el('p', { className: 'jc-help', text: '기록된 진단 로그가 없습니다.' }));
+    } else {
+      for (const entry of logs) {
+        const sevClass =
+          entry.severity === 'error'
+            ? 'jc-log-sev-error'
+            : entry.severity === 'warn'
+              ? 'jc-log-sev-warn'
+              : 'jc-log-sev-info';
+        list.appendChild(
+          el('div', { className: 'jc-log-item' }, [
+            el('div', { className: 'jc-log-head' }, [
+              el('span', { className: sevClass, text: `[${entry.severity.toUpperCase()}] ${entry.event}` }),
+              el('span', { text: entry.time }),
+            ]),
+            entry.details ? el('div', { text: JSON.stringify(entry.details) }) : null,
+          ])
+        );
+      }
+    }
+
+    return el('section', { className: 'jc-card' }, [
+      el('div', { className: 'jc-row' }, [
+        el('h2', { text: '진단 로그 (민감정보 자동 마스킹 · 최근 80건)' }),
+        el('div', { className: 'jc-header-actions' }, [
+          el('button', {
+            className: 'jc-btn',
+            type: 'button',
+            text: '복사',
+            onClick: async () => {
+              const text = JSON.stringify(logs, null, 2);
+              try {
+                await navigator.clipboard.writeText(text);
+                setStatus('ok', '마스킹된 로그를 클립보드에 복사했습니다.');
+              } catch {
+                setStatus('warn', '클립보드 권한이 없어 복사에 실패했습니다.');
+              }
+              await render();
+            },
+          }),
+          el('button', {
+            className: 'jc-btn danger',
+            type: 'button',
+            text: '비우기',
+            onClick: async () => {
+              await controller.clearLogs();
+              setStatus('warn', '진단 로그를 비웠습니다.');
+              await render();
+            },
+          }),
+        ]),
+      ]),
+      list,
+    ]);
+  }
+
+  return {
+    render,
+    setStatus,
+  };
+}

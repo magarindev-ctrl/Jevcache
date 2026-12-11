@@ -1,0 +1,227 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+import { createJevcacheController } from '../src/main.js';
+import { DELTA_MSG_NAME } from '../src/scope.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const rootDir = resolve(__dirname, '..');
+
+function createMockRisuApi({ nativeFetch } = {}) {
+  const pluginStore = new Map();
+  const localStore = new Map();
+  const replacers = new Map();
+  const buttons = [];
+  const settingsHooks = [];
+  const unloadHooks = [];
+
+  const api = {
+    pluginStorage: {
+      async getItem(k) { return pluginStore.has(k) ? pluginStore.get(k) : null; },
+      async setItem(k, v) { pluginStore.set(k, String(v)); },
+      async removeItem(k) { pluginStore.delete(k); },
+      async keys() { return [...pluginStore.keys()]; },
+    },
+    async getLocalPluginStorage() {
+      return {
+        async getItem(k) { return localStore.has(k) ? localStore.get(k) : null; },
+        async setItem(k, v) { localStore.set(k, v); },
+        async removeItem(k) { localStore.delete(k); },
+        async keys() { return [...localStore.keys()]; },
+      };
+    },
+    async getCurrentCharacterIndex() { return 0; },
+    async getCurrentChatIndex() { return 0; },
+    async getCharacter() {
+      return {
+        chaId: 'char-aria',
+        name: 'Aria',
+        chats: [
+          {
+            id: 'chat-001',
+            message: [
+              { chatId: 'u1', role: 'user', data: '안녕' },
+              { chatId: 'a1', role: 'char', data: '반가워' },
+              { chatId: 'u2', role: 'user', data: '상태 확인' },
+            ],
+          },
+        ],
+      };
+    },
+    async getCurrentLorebookEntries() {
+      return [
+        { comment: '왕국 법전', key: '왕국', content: '왕국 법전 제1조: 시민의 안전을 최우선으로 지킨다.' },
+      ];
+    },
+    async nativeFetch(url, opts) {
+      if (nativeFetch) return nativeFetch(url, opts);
+      throw new Error('No mock nativeFetch provided');
+    },
+    async addRisuReplacer(type, fn) {
+      if (!replacers.has(type)) replacers.set(type, new Set());
+      replacers.get(type).add(fn);
+    },
+    async removeRisuReplacer(type, fn) {
+      replacers.get(type)?.delete(fn);
+    },
+    async registerSetting(name, cb) {
+      settingsHooks.push({ name, cb });
+      return `setting:${name}`;
+    },
+    async registerButton(opts, cb) {
+      buttons.push({ opts, cb });
+      return opts.id;
+    },
+    async unregisterUIPart() {},
+    async onUnload(cb) {
+      unloadHooks.push(cb);
+    },
+    async showContainer() {},
+    async hideContainer() {},
+    _debug: { pluginStore, localStore, replacers, buttons, settingsHooks, unloadHooks },
+  };
+
+  return api;
+}
+
+test('End-to-end controller: local API key isolation, main-model filter, retry cache, usage.cost, Fail-Open, manual reset', async () => {
+  let jevHttpCalls = 0;
+  let shouldFail = false;
+
+  const mockFetch = async () => {
+    jevHttpCalls += 1;
+    if (shouldFail) {
+      return { ok: false, status: 500, async text() { return 'Upstream error'; } };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          id: 'gen-dec-e2e',
+          model: 'typesafe/jev-1.14-20261201',
+          answers: {
+            h0_action: { type: 'choice', choice: 'relocate_to_tail', confidence: 0.94 },
+            h0_boundary: { type: 'choice', choice: 'L2_section', confidence: 0.91 },
+            h0_source: { type: 'choice', choice: 'status_tracker', confidence: 0.96 },
+            h0_contradiction: { type: 'noul', noul: 0.2 },
+            h0_priority: { type: 'score', score: 1.9 },
+          },
+          usage: { input_tokens: 800, output_tokens: 45, cost: 0.0000336 },
+        });
+      },
+    };
+  };
+
+  const api = createMockRisuApi({ nativeFetch: mockFetch });
+  let clock = 10_000;
+  const ctrl = createJevcacheController(api, { nowFn: () => clock });
+
+  // 1. API key is strictly isolated to device-local storage (never in synced pluginStorage)
+  await ctrl.saveApiKey('sk-or-v1-localonlysecret999');
+  assert.equal(await ctrl.getApiKey(), 'sk-or-v1-localonlysecret999');
+  for (const val of api._debug.pluginStore.values()) {
+    assert.ok(!val.includes('localonlysecret999'));
+  }
+
+  // 2. Non-main models ('submodel', 'translate', 'memory') pass through untouched
+  const auxMessages = [{ role: 'user', content: 'Translate this' }];
+  const auxOut = await ctrl.handleBeforeRequest(auxMessages, 'translate');
+  assert.strictEqual(auxOut, auxMessages);
+  assert.equal(jevHttpCalls, 0);
+
+  // 3. Turn 1 baseline
+  const sysBase = 'You are Aria. Keep story coherent across turns.\n'.repeat(12);
+  const turn1 = [
+    { role: 'system', content: `${sysBase}<Status>\nHP: 100\n</Status>` },
+    { role: 'user', memo: 'u1', content: '안녕' },
+  ];
+  const out1 = await ctrl.handleBeforeRequest(turn1, 'model');
+  assert.equal(out1.length, 2);
+  assert.equal(jevHttpCalls, 0);
+
+  // 4. Turn 2 status change -> Jev relocates <Status> to tail while freezing prefix
+  clock += 5000;
+  const turn2 = [
+    { role: 'system', content: `${sysBase}<Status>\nHP: 70\n</Status>` },
+    { role: 'user', memo: 'u1', content: '안녕' },
+    { role: 'assistant', memo: 'a1', content: '반가워' },
+    { role: 'user', memo: 'u2', content: '상태 확인' },
+  ];
+  const out2 = await ctrl.handleBeforeRequest(turn2, 'model');
+  assert.equal(jevHttpCalls, 1);
+  assert.ok(out2[0].content.includes('HP: 100'));
+  assert.ok(out2.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 70')));
+
+  // 5. Immediate RisuAI internal retry with identical raw payload -> 0 extra Jev calls!
+  clock += 1000;
+  const out2Retry = await ctrl.handleBeforeRequest(turn2, 'model');
+  assert.equal(jevHttpCalls, 1);
+  assert.deepEqual(out2Retry, out2);
+
+  // 6. Check usage.cost stats
+  const stats = await ctrl.getStats();
+  assert.equal(stats.jevCalls, 1);
+  assert.equal(stats.jevInputTokens, 800);
+  assert.ok(Math.abs(stats.jevCostUsd - 0.0000336) < 1e-12);
+  assert.equal(stats.lastResolvedModel, 'typesafe/jev-1.14-20261201');
+  assert.equal(stats.relocatedBlocksCount, 1);
+
+  // 7. Manual Epoch Reset clears scope state and increments manualRebaseCount
+  await ctrl.manualResetCurrentScope();
+  assert.equal(await ctrl.getCurrentScopeSummary(), null);
+  assert.equal((await ctrl.getStats()).manualRebaseCount, 1);
+
+  // 8. Fail-Open on HTTP 500: rebuild baseline, then trigger error on next changed turn
+  clock += 2000;
+  await ctrl.handleBeforeRequest(turn1, 'model');
+  shouldFail = true;
+  clock += 2000;
+  const outFailOpen = await ctrl.handleBeforeRequest(turn2, 'model');
+  assert.deepEqual(outFailOpen, turn2); // Passed through untouched!
+  const logs = await ctrl.getLogs();
+  assert.ok(logs.some((l) => l.event === 'request.fail_open'));
+  assert.ok(!JSON.stringify(logs).includes('localonlysecret999'));
+});
+
+test('Built dist/jevcache.js bundle has valid RisuAI v3 headers and initializes cleanly in sandbox', async () => {
+  const bundlePath = resolve(rootDir, 'dist/jevcache.js');
+  const code = await readFile(bundlePath, 'utf8');
+
+  // Verify RisuAI API v3 headers sit in the first 512 bytes
+  const head = code.slice(0, 512);
+  assert.match(head, /^\/\/@name jevcache$/m);
+  assert.match(head, /^\/\/@api 3\.0$/m);
+  assert.match(head, /^\/\/@version \d+\.\d+\.\d+$/m);
+  assert.match(head, /^\/\/@update-url https:\/\/raw\.githubusercontent\.com\/magarindev-ctrl\/Jevcache\/main\/dist\/jevcache\.js$/m);
+
+  // Execute bundle inside an isolated VM with mock Risuai global
+  const api = createMockRisuApi();
+  const sandbox = {
+    Risuai: api,
+    console,
+    setTimeout,
+    clearTimeout,
+    TextEncoder,
+    AbortController,
+    URL,
+    Promise,
+  };
+  sandbox.globalThis = sandbox;
+
+  vm.runInNewContext(code, sandbox, { filename: 'dist/jevcache.js' });
+  // Allow async initJevcachePlugin microtasks to settle
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(api._debug.replacers.get('beforeRequest')?.size, 1);
+  assert.equal(api._debug.settingsHooks.length, 1);
+  assert.equal(api._debug.buttons.length, 2);
+  assert.equal(api._debug.unloadHooks.length, 1);
+
+  // Verify unload cleanly removes the beforeRequest replacer
+  await api._debug.unloadHooks[0]();
+  assert.equal(api._debug.replacers.get('beforeRequest')?.size, 0);
+});

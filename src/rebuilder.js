@@ -1,0 +1,831 @@
+import {
+  LEDGER_VERSION,
+  SOURCE_CATEGORY_LABELS,
+  estimateTokens,
+  hashText,
+  sanitizeTagName,
+} from './config.js';
+import {
+  DELTA_MSG_NAME,
+  cloneMessage,
+  cloneMessages,
+  messageFingerprint,
+  rawMessagesHash,
+  findActiveUserTurn,
+  detectContinueRequest,
+  detectReroll,
+  detectRewrittenHistory,
+} from './scope.js';
+import {
+  extractPrefixZone,
+  checkFastPath,
+  extractPrefixDiff,
+  findCommonPrefix,
+} from './diff.js';
+
+function createEpochId(nowMs = Date.now()) {
+  return `ep-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export function createEmptyLedger(firstChatId, staticHash, epochId = createEpochId()) {
+  return {
+    version: LEDGER_VERSION,
+    epochId,
+    firstChatId: firstChatId || null,
+    staticHash: staticHash || null,
+    frozenTurnCount: 0,
+    totalDeltaTokens: 0,
+    turns: [],
+  };
+}
+
+/**
+ * Verify that all turns referenced via `ref` or `replaces` still exist in the active context.
+ * Mirrors TokenSaver v1.3.0 ledger integrity verification.
+ */
+export function validateLedgerIntegrity(ledger, activeChatIds) {
+  if (!ledger || ledger.version !== LEDGER_VERSION || !Array.isArray(ledger.turns)) {
+    return { valid: false, reason: 'ledger_schema_invalid' };
+  }
+  if (ledger.turns.length === 0) {
+    return { valid: true, reason: null };
+  }
+
+  // Filter turns whose anchored user message is still inside the active prompt window.
+  const survivingTurns = activeChatIds
+    ? ledger.turns.filter((t) => t && t.id && activeChatIds.has(t.id))
+    : ledger.turns;
+
+  if (survivingTurns.length !== ledger.turns.length) {
+    // At least one delta-bearing turn scrolled out of context. Check if remaining turns have dangling refs.
+    const availableLabels = new Set();
+    for (const turn of survivingTurns) {
+      for (const item of turn.items || []) {
+        if (item.mode !== 'ref') availableLabels.add(item.contentLabel);
+      }
+    }
+    for (const turn of survivingTurns) {
+      for (const item of turn.items || []) {
+        if (item.mode === 'ref' && !availableLabels.has(item.contentLabel)) {
+          return { valid: false, reason: 'ledger_ref_evicted' };
+        }
+        if (item.mode === 'update' && item.replaces && !availableLabels.has(item.replaces)) {
+          return { valid: false, reason: 'ledger_replaces_evicted' };
+        }
+      }
+    }
+    // Even without dangling refs, a previously frozen delta turn was evicted from prefix -> prefix shifted.
+    return { valid: false, reason: 'ledger_turn_evicted' };
+  }
+
+  // Also verify internal ref/replaces consistency across all turns.
+  const definedLabels = new Set();
+  for (const turn of ledger.turns) {
+    for (const item of turn.items || []) {
+      if (item.mode === 'ref' && !definedLabels.has(item.contentLabel)) {
+        return { valid: false, reason: 'ledger_dangling_ref' };
+      }
+      if (item.mode === 'update' && item.replaces && !definedLabels.has(item.replaces)) {
+        return { valid: false, reason: 'ledger_dangling_replaces' };
+      }
+      if (item.mode !== 'ref') {
+        definedLabels.add(item.contentLabel);
+      }
+    }
+  }
+
+  return { valid: true, reason: null };
+}
+
+/**
+ * Escape occurrences of the outer delta tag inside relocated block content (TokenSaver Yh pattern).
+ */
+export function escapeDeltaTagContent(text, tagName) {
+  const safeTag = sanitizeTagName(tagName);
+  const escapedForRegex = safeTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return String(text || '').replace(
+    new RegExp(`<(\\/?)(${escapedForRegex})(?=[\\s>/])`, 'gi'),
+    '&lt;$1$2'
+  );
+}
+
+/**
+ * Build a human/LLM-friendly source label combining Jev's category + deterministic structural hints.
+ */
+function buildSourceLabel(hunk, decision) {
+  const catLabel = SOURCE_CATEGORY_LABELS[decision.sourceCategory] || SOURCE_CATEGORY_LABELS.other_dynamic;
+  const parts = [];
+  if (hunk.hints?.matchedLorebook) {
+    parts.push(`\`${hunk.hints.matchedLorebook}\``);
+  }
+  if (hunk.hints?.enclosingTag) {
+    parts.push(`\`<${hunk.hints.enclosingTag}>\``);
+  } else if (hunk.hints?.enclosingHeading) {
+    parts.push(`\`${hunk.hints.enclosingHeading}\``);
+  }
+  if (hunk.hints?.positionLabel) {
+    parts.push(hunk.hints.positionLabel);
+  }
+  const origin = parts.length > 0 ? parts.join(' · ') : '프롬프트 본문';
+  return {
+    fullLabel: `${catLabel} · 출처: ${origin}`,
+    shortLabel: `${catLabel} · ${parts[0] || origin}`,
+  };
+}
+
+/**
+ * Build a stable ledger key for a relocated block so future updates to the same block
+ * produce `update` + `replaces` instead of duplicates.
+ */
+function buildBlockKey(hunk, decision, selectedCandidate) {
+  const tag = selectedCandidate?.enclosingTag || hunk.hints?.enclosingTag || '';
+  const heading = selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
+  const lore = hunk.hints?.matchedLorebook || '';
+  const anchor = lore || tag || heading || hunk.hints?.stableKeySeed || hunk.id;
+  return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${anchor}`;
+}
+
+/**
+ * Format the Markdown tail block for the current turn's relocated items.
+ */
+export function formatDeltaMarkdown(turnLabel, items, tagName) {
+  const safeTag = sanitizeTagName(tagName);
+  const activeItems = items.filter((it) => it.mode !== 'ref');
+  const refItems = items.filter((it) => it.mode === 'ref');
+
+  if (activeItems.length === 0 && refItems.length === 0) {
+    return '';
+  }
+
+  // Sort active items by priority ascending so highest-priority blocks sit closest to the end
+  // (strongest LLM recency attention).
+  const sortedActive = [...activeItems].sort((a, b) => (a.priority ?? 1) - (b.priority ?? 1));
+
+  const lines = [
+    `<${safeTag} turn="${turnLabel}">`,
+    '> 이 섹션은 이번 턴에 새로 추가되거나 변경된 참고 자료입니다. 위쪽 이전 컨텍스트와 내용이 다를 경우 반드시 이 섹션의 최신 자료를 우선 적용하세요.',
+  ];
+
+  const hasReplaces = sortedActive.some((it) => it.mode === 'update' && it.replaces);
+  if (hasReplaces) {
+    lines.push('> `replaces`가 표시된 항목은 이전 참조 번호의 자료를 완전히 대체합니다.');
+  }
+
+  for (const item of sortedActive) {
+    const meta = [`ref: ${item.contentLabel}`];
+    if (item.mode === 'update' && item.replaces) {
+      meta.push(`replaces: ${item.replaces}`);
+    }
+    if (item.strongOverrideWarning) {
+      meta.push('최신 우선 덮어쓰기');
+    }
+    lines.push('');
+    lines.push(`### [${item.sourceLabel}] (${meta.map((m) => `\`${m}\``).join(', ')})`);
+    lines.push(escapeDeltaTagContent(item.text, safeTag));
+  }
+
+  if (refItems.length > 0) {
+    const refs = refItems.map((r) => `\`${r.contentLabel}\` (${r.shortLabel})`).join(', ');
+    lines.push('');
+    lines.push(`- **이전 턴에서 이미 전달되어 유지 중인 자료 (중복 생략)**: ${refs}`);
+  }
+
+  lines.push(`</${safeTag}>`);
+  return lines.join('\n');
+}
+
+/**
+ * Check automatic Epoch Reset (break-even / TTL / integrity / rewrite) conditions BEFORE calling Jev.
+ */
+export function evaluatePreJevEpochReset({
+  prevScopeState,
+  currRawMessages,
+  diffSummary,
+  rewrittenHistory,
+  chatMessageIds,
+  settings,
+  nowMs = Date.now(),
+}) {
+  if (!prevScopeState || !prevScopeState.ledger || !Array.isArray(prevScopeState.frozenSentPrefix)) {
+    return { shouldReset: true, reason: 'no_baseline' };
+  }
+
+  const ledger = prevScopeState.ledger;
+  const currZone = extractPrefixZone(currRawMessages, chatMessageIds);
+
+  // 1. First chat message shifted out of context window or ledger refs broken
+  if (ledger.firstChatId && currZone.part.firstChatId && ledger.firstChatId !== currZone.part.firstChatId) {
+    return { shouldReset: true, reason: 'context_window_shifted' };
+  }
+
+  const activeTurnIds = new Set(
+    currZone.part.chatIndices.map((idx) => {
+      const m = currRawMessages[idx];
+      return m?.memo || `idx:${idx}`;
+    })
+  );
+  const integrity = validateLedgerIntegrity(ledger, activeTurnIds);
+  if (!integrity.valid) {
+    return { shouldReset: true, reason: integrity.reason };
+  }
+
+  // 2. Past conversation messages deleted or heavily rewritten
+  if (rewrittenHistory && rewrittenHistory.deletedCount > 0) {
+    return { shouldReset: true, reason: 'past_chat_deleted' };
+  }
+
+  // 3. Inactivity TTL expired AND accumulated delta exists (implicit cache already expired on server)
+  const ttlMs = Math.max(0, Number(settings?.implicitTtlSeconds || 0)) * 1000;
+  if (
+    ttlMs > 0 &&
+    ledger.turns.length > 0 &&
+    Number.isFinite(prevScopeState.lastRequestAtMs) &&
+    nowMs - prevScopeState.lastRequestAtMs >= ttlMs
+  ) {
+    return { shouldReset: true, reason: 'implicit_ttl_expired' };
+  }
+
+  // 4. Break-even thresholds: accumulated delta tokens or consecutive frozen turns exceeded
+  const maxDeltaTokens = settings?.maxDeltaTokens ?? 8000;
+  if (ledger.totalDeltaTokens >= maxDeltaTokens && ledger.turns.length > 0) {
+    return { shouldReset: true, reason: 'delta_tokens_limit' };
+  }
+
+  const maxFrozenTurns = settings?.maxFrozenTurns ?? 12;
+  if (ledger.frozenTurnCount >= maxFrozenTurns && ledger.turns.length > 0) {
+    return { shouldReset: true, reason: 'frozen_turns_limit' };
+  }
+
+  // 5. Prefix change ratio exceeded threshold
+  const maxChangeRatio = settings?.maxChangeRatio ?? 0.3;
+  if (diffSummary && diffSummary.changeRatio > maxChangeRatio) {
+    return { shouldReset: true, reason: 'change_ratio_exceeded' };
+  }
+
+  return { shouldReset: false, reason: null };
+}
+
+/**
+ * Evaluate post-Jev decisions to see if Jev recommended a rebase_reset or severe contradiction.
+ */
+export function evaluatePostJevEpochReset(hunks, decisions, settings) {
+  let severeCount = 0;
+  let rebaseShare = 0;
+  const maxChangeRatio = settings?.maxChangeRatio ?? 0.3;
+
+  for (let i = 0; i < decisions.length; i++) {
+    const d = decisions[i];
+    const h = hunks[i];
+    if (d.action === 'rebase_reset') {
+      return { shouldReset: true, reason: 'jev_rebase_reset', hunkId: h?.id };
+    }
+    if (d.severeContradiction) {
+      severeCount += 1;
+      rebaseShare += h?.prefixShare || 0;
+    }
+  }
+
+  if (severeCount >= 2 || rebaseShare >= maxChangeRatio * 0.6) {
+    return { shouldReset: true, reason: 'jev_severe_contradiction' };
+  }
+
+  return { shouldReset: false, reason: null };
+}
+
+/**
+ * Insert the formatted delta block into the new tail messages according to `insertPosition`.
+ */
+function assembleTailWithDelta(newTailMessages, deltaText, insertPosition) {
+  const tail = cloneMessages(newTailMessages);
+  if (!deltaText) return tail;
+
+  const deltaMsg = {
+    role: 'user',
+    name: DELTA_MSG_NAME,
+    content: deltaText,
+  };
+
+  // Find the last user message inside the newly added tail.
+  let lastUserIdx = -1;
+  for (let i = tail.length - 1; i >= 0; i--) {
+    if (tail[i] && tail[i].role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+
+  if (insertPosition === 'append_last_user' && lastUserIdx >= 0) {
+    const target = tail[lastUserIdx];
+    tail[lastUserIdx] = {
+      ...target,
+      content: `${target.content || ''}\n\n${deltaText}`,
+    };
+    return tail;
+  }
+
+  if (insertPosition === 'after_last_user' && lastUserIdx >= 0) {
+    tail.splice(lastUserIdx + 1, 0, deltaMsg);
+    return tail;
+  }
+
+  // Default: 'before_last_user' (or at end if no user message in tail)
+  if (lastUserIdx >= 0) {
+    tail.splice(lastUserIdx, 0, deltaMsg);
+    return tail;
+  }
+
+  tail.push(deltaMsg);
+  return tail;
+}
+
+/**
+ * Build a fresh Epoch 0 baseline state from current raw messages.
+ */
+function buildBaselineState(scopeKey, currRawMessages, chatMessageIds, nowMs) {
+  const zone = extractPrefixZone(currRawMessages, chatMessageIds);
+  const activeUser = findActiveUserTurn(currRawMessages, chatMessageIds);
+  const frozenSentPrefix = cloneMessages(zone.prefixMessages);
+  const staticHash = hashText(frozenSentPrefix.map(messageFingerprint).join('|'));
+  const epochId = createEpochId(nowMs);
+
+  return {
+    scopeKey,
+    epochId,
+    frozenSentPrefix,
+    lastRawMessages: cloneMessages(currRawMessages),
+    lastRawHash: rawMessagesHash(currRawMessages),
+    lastPostMessages: cloneMessages(zone.postMessages),
+    lastActiveUserId: activeUser?.id || null,
+    lastActiveUserHash: activeUser?.messageHash || null,
+    lastRequestAtMs: nowMs,
+    beforeLastTurn: null,
+    ledger: createEmptyLedger(zone.part.firstChatId, staticHash, epochId),
+  };
+}
+
+/**
+ * Main end-to-end turn processor.
+ * Coordinates:
+ * - First request / blank protection
+ * - Reroll (Regenerate) deduplication & rollback
+ * - Continue transient handling
+ * - Fast Path (0ms, 0 Jev calls)
+ * - Hierarchical Diff + Jev 1-pass Decisions
+ * - Frozen Prefix byte-exact preservation + Ledger (full/update/ref/replaces) + Auto Epoch Reset
+ * - Fail-Open pass-through on any Jev error/timeout
+ */
+export async function processRequestTurn({
+  scopeKey,
+  currRawMessages,
+  prevScopeState,
+  chatMessageIds,
+  lorebookHints = [],
+  settings,
+  apiKey,
+  evaluateJevFn,
+  nowMs = Date.now(),
+}) {
+  const rawList = Array.isArray(currRawMessages) ? currRawMessages : [];
+  if (rawList.length === 0) {
+    return {
+      outcome: 'passthrough_empty',
+      messages: rawList,
+      nextScopeState: prevScopeState || null,
+      prefixPreserved: false,
+      jevResult: null,
+    };
+  }
+
+  const currRawHash = rawMessagesHash(rawList);
+  const activeUser = findActiveUserTurn(rawList, chatMessageIds);
+
+  // 1. First request protection (no previous baseline or no user turn yet)
+  if (!prevScopeState || !Array.isArray(prevScopeState.lastRawMessages) || !activeUser) {
+    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    return {
+      outcome: 'baseline_created',
+      reason: prevScopeState ? 'first_request_blank' : 'no_previous_baseline',
+      messages: cloneMessages(rawList),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult: null,
+    };
+  }
+
+  // 2. Identical raw retry / exact reroll -> return exact same transformed output, 0 Jev calls
+  if (prevScopeState.lastRawHash && prevScopeState.lastRawHash === currRawHash) {
+    const replayed = [
+      ...cloneMessages(prevScopeState.frozenSentPrefix),
+      ...cloneMessages(prevScopeState.lastPostMessages || []),
+    ];
+    return {
+      outcome: 'fast_path_replay',
+      reason: 'identical_request_replay',
+      messages: replayed,
+      nextScopeState: { ...prevScopeState, lastRequestAtMs: nowMs },
+      prefixPreserved: true,
+      jevResult: null,
+    };
+  }
+
+  // 3. Continue request detection -> transient pass keeping frozen prefix intact, zero ledger mutation
+  const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds);
+  if (isContinue) {
+    const fast = checkFastPath(prevScopeState.lastRawMessages, rawList, chatMessageIds);
+    if (fast.isFastPath) {
+      const out = [
+        ...cloneMessages(prevScopeState.frozenSentPrefix),
+        ...cloneMessages(fast.newTailMessages),
+        ...cloneMessages(fast.postMessages),
+      ];
+      return {
+        outcome: 'continue_transient',
+        reason: 'continue_prefix_preserved',
+        messages: out,
+        nextScopeState: { ...prevScopeState, lastRequestAtMs: nowMs },
+        prefixPreserved: true,
+        jevResult: null,
+      };
+    }
+  }
+
+  // 4. Reroll detection (same active user turn ID, but edited user text or changed prefix)
+  let workingPrev = prevScopeState;
+  const reroll = detectReroll(rawList, prevScopeState, chatMessageIds);
+  if (reroll.isReroll) {
+    if (!prevScopeState.beforeLastTurn) {
+      // Rerolling the very first baseline turn with edited content: rebuild baseline cleanly.
+      const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+      return {
+        outcome: 'baseline_created',
+        reason: 'baseline_turn_rerolled',
+        messages: cloneMessages(rawList),
+        nextScopeState: fresh,
+        prefixPreserved: false,
+        jevResult: null,
+      };
+    }
+    workingPrev = {
+      ...prevScopeState,
+      frozenSentPrefix: cloneMessages(prevScopeState.beforeLastTurn.frozenSentPrefix),
+      lastRawMessages: cloneMessages(prevScopeState.beforeLastTurn.lastRawMessages),
+      lastRawHash: prevScopeState.beforeLastTurn.lastRawHash,
+      lastPostMessages: cloneMessages(prevScopeState.beforeLastTurn.lastPostMessages || []),
+      lastActiveUserId: prevScopeState.beforeLastTurn.lastActiveUserId,
+      lastActiveUserHash: prevScopeState.beforeLastTurn.lastActiveUserHash,
+      ledger: JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.ledger)),
+      beforeLastTurn: prevScopeState.beforeLastTurn,
+    };
+  }
+
+  const snapshotBeforeThisTurn = {
+    frozenSentPrefix: cloneMessages(workingPrev.frozenSentPrefix),
+    lastRawMessages: cloneMessages(workingPrev.lastRawMessages),
+    lastRawHash: workingPrev.lastRawHash,
+    lastPostMessages: cloneMessages(workingPrev.lastPostMessages || []),
+    lastActiveUserId: workingPrev.lastActiveUserId,
+    lastActiveUserHash: workingPrev.lastActiveUserHash,
+    ledger: JSON.parse(JSON.stringify(workingPrev.ledger)),
+  };
+
+  // 5. Fast Path check (byte-exact match of previous raw prefix -> 0ms, 0 Jev calls!)
+  const fastPath = checkFastPath(workingPrev.lastRawMessages, rawList, chatMessageIds);
+  if (fastPath.isFastPath) {
+    // Even on Fast Path, check TTL / turn-limit / integrity if we have accumulated deltas.
+    const preReset = evaluatePreJevEpochReset({
+      prevScopeState: workingPrev,
+      currRawMessages: rawList,
+      diffSummary: null,
+      rewrittenHistory: null,
+      chatMessageIds,
+      settings,
+      nowMs,
+    });
+    if (preReset.shouldReset) {
+      const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+      return {
+        outcome: 'auto_rebase',
+        reason: preReset.reason,
+        messages: cloneMessages(rawList),
+        nextScopeState: fresh,
+        prefixPreserved: false,
+        jevResult: null,
+      };
+    }
+
+    const nextFrozenPrefix = [
+      ...cloneMessages(workingPrev.frozenSentPrefix),
+      ...cloneMessages(fastPath.newTailMessages),
+    ];
+    const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+    if (nextLedger.turns.length > 0 && !reroll.isReroll) {
+      nextLedger.frozenTurnCount += 1;
+    }
+
+    const outMessages = [...nextFrozenPrefix, ...cloneMessages(fastPath.postMessages)];
+    const verify = findCommonPrefix(workingPrev.frozenSentPrefix, outMessages);
+
+    return {
+      outcome: 'fast_path',
+      reason: reroll.isReroll ? 'reroll_fast_path' : 'exact_prefix_match',
+      messages: outMessages,
+      nextScopeState: {
+        ...workingPrev,
+        frozenSentPrefix: nextFrozenPrefix,
+        lastRawMessages: cloneMessages(rawList),
+        lastRawHash: currRawHash,
+        lastPostMessages: cloneMessages(fastPath.postMessages),
+        lastActiveUserId: activeUser.id,
+        lastActiveUserHash: activeUser.messageHash,
+        lastRequestAtMs: nowMs,
+        beforeLastTurn: snapshotBeforeThisTurn,
+        ledger: nextLedger,
+      },
+      prefixPreserved: verify.preserved,
+      jevResult: null,
+    };
+  }
+
+  // 6. Hierarchical prefix diff + past-history rewrite detection
+  const rewrittenHistory = detectRewrittenHistory(
+    workingPrev.lastRawMessages,
+    rawList,
+    chatMessageIds
+  );
+  const diffSummary = extractPrefixDiff(workingPrev.lastRawMessages, rawList, {
+    chatMessageIds,
+    lorebookHints,
+  });
+
+  // 7. Pre-Jev automatic Epoch Reset check (saves Jev call when reset is already required!)
+  const preReset = evaluatePreJevEpochReset({
+    prevScopeState: workingPrev,
+    currRawMessages: rawList,
+    diffSummary,
+    rewrittenHistory,
+    chatMessageIds,
+    settings,
+    nowMs,
+  });
+
+  if (preReset.shouldReset) {
+    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    return {
+      outcome: 'auto_rebase',
+      reason: preReset.reason,
+      messages: cloneMessages(rawList),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult: null,
+      diffSummary: {
+        hunkCount: diffSummary.hunks.length,
+        changeRatio: diffSummary.changeRatio,
+      },
+    };
+  }
+
+  // If diff yielded zero hunks (e.g., only trailing post-chat instruction changed while prefix stayed identical)
+  if (diffSummary.hunks.length === 0) {
+    const nextFrozenPrefix = [
+      ...cloneMessages(workingPrev.frozenSentPrefix),
+      ...cloneMessages(diffSummary.newTailMessages),
+    ];
+    const outMessages = [...nextFrozenPrefix, ...cloneMessages(diffSummary.postMessages)];
+    const verify = findCommonPrefix(workingPrev.frozenSentPrefix, outMessages);
+    return {
+      outcome: 'fast_path',
+      reason: 'post_chat_only_change',
+      messages: outMessages,
+      nextScopeState: {
+        ...workingPrev,
+        frozenSentPrefix: nextFrozenPrefix,
+        lastRawMessages: cloneMessages(rawList),
+        lastRawHash: currRawHash,
+        lastPostMessages: cloneMessages(diffSummary.postMessages),
+        lastActiveUserId: activeUser.id,
+        lastActiveUserHash: activeUser.messageHash,
+        lastRequestAtMs: nowMs,
+        beforeLastTurn: snapshotBeforeThisTurn,
+      },
+      prefixPreserved: verify.preserved,
+      jevResult: null,
+    };
+  }
+
+  // 8. Call OpenRouter Jev (~typesafe/jev-latest) — Fail-Open on missing key / error / timeout
+  if (!apiKey || typeof evaluateJevFn !== 'function') {
+    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    return {
+      outcome: 'fail_open',
+      reason: 'missing_api_key',
+      messages: cloneMessages(rawList),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult: null,
+    };
+  }
+
+  const jevResult = await evaluateJevFn({
+    hunks: diffSummary.hunks,
+    apiKey,
+    settings,
+  });
+
+  if (!jevResult || !jevResult.ok) {
+    // Fail-Open: pass original messages untouched and update baseline so next turn isn't desynced.
+    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    return {
+      outcome: 'fail_open',
+      reason: jevResult?.reason || 'jev_error',
+      error: jevResult?.error || 'Jev 호출 실패',
+      messages: cloneMessages(rawList),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult,
+    };
+  }
+
+  // 9. Post-Jev Epoch Reset evaluation
+  const postReset = evaluatePostJevEpochReset(diffSummary.hunks, jevResult.decisions, settings);
+  if (postReset.shouldReset) {
+    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    return {
+      outcome: 'auto_rebase',
+      reason: postReset.reason,
+      messages: cloneMessages(rawList),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult,
+    };
+  }
+
+  // 10. Select candidate blocks, deduplicate overlapping spans, and update Append Ledger
+  const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+  const priorLatestByKey = new Map();
+  for (const turn of nextLedger.turns) {
+    for (const item of turn.items || []) {
+      priorLatestByKey.set(item.key, {
+        hash: item.hash,
+        contentLabel: item.contentLabel,
+        shortLabel: item.shortLabel,
+      });
+    }
+  }
+
+  const turnLabel =
+    nextLedger.turns.reduce((max, t) => Math.max(max, Number(t.label) || 0), 0) + 1;
+  const seenSpans = new Set();
+  const seenKeysThisTurn = new Set();
+  const turnItems = [];
+  let seq = 0;
+  let ignoredCount = 0;
+
+  for (let i = 0; i < diffSummary.hunks.length; i++) {
+    const hunk = diffSummary.hunks[i];
+    const decision = jevResult.decisions[i];
+    if (!decision || decision.action === 'ignore_keep_frozen') {
+      ignoredCount += 1;
+      continue;
+    }
+
+    let selectedCandidate = null;
+    let blockText = '';
+    if (hunk.changeKind === 'removed') {
+      const label = buildSourceLabel(hunk, decision);
+      blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.shortLabel})`;
+    } else {
+      selectedCandidate =
+        (hunk.candidates || []).find((c) => c.level === decision.boundaryLevel) ||
+        (hunk.candidates || [])[0] ||
+        null;
+      blockText = selectedCandidate ? selectedCandidate.text : String(hunk.afterText || '').trim();
+    }
+
+    if (!blockText) continue;
+
+    // Deduplicate identical selected character span within the same message
+    if (selectedCandidate) {
+      const spanId = `${hunk.messageIndex}:${selectedCandidate.start}:${selectedCandidate.end}`;
+      if (seenSpans.has(spanId)) continue;
+      seenSpans.add(spanId);
+    }
+
+    const blockKey = buildBlockKey(hunk, decision, selectedCandidate);
+    if (seenKeysThisTurn.has(blockKey)) continue;
+    seenKeysThisTurn.add(blockKey);
+
+    const contentHash = hashText(blockText);
+    const { fullLabel, shortLabel } = buildSourceLabel(hunk, decision);
+    const prior = priorLatestByKey.get(blockKey);
+
+    if (prior && prior.hash === contentHash) {
+      turnItems.push({
+        key: blockKey,
+        hash: contentHash,
+        mode: 'ref',
+        contentLabel: prior.contentLabel,
+        sourceCategory: decision.sourceCategory,
+        sourceLabel: fullLabel,
+        shortLabel: prior.shortLabel || shortLabel,
+        priority: decision.priorityScore,
+        strongOverrideWarning: false,
+      });
+    } else {
+      seq += 1;
+      const contentLabel = `T${turnLabel}-${seq}`;
+      turnItems.push({
+        key: blockKey,
+        hash: contentHash,
+        mode: prior ? 'update' : 'full',
+        contentLabel,
+        ...(prior ? { replaces: prior.contentLabel } : {}),
+        sourceCategory: decision.sourceCategory,
+        sourceLabel: fullLabel,
+        shortLabel,
+        priority: decision.priorityScore,
+        strongOverrideWarning: Boolean(decision.strongOverrideWarning),
+        text: blockText,
+      });
+    }
+  }
+
+  const deltaText = formatDeltaMarkdown(turnLabel, turnItems, settings?.deltaTagName);
+  const deltaTokens = estimateTokens(deltaText);
+
+  // Check if adding this delta would cross the break-even token ceiling right now.
+  if (
+    deltaText &&
+    nextLedger.turns.length > 0 &&
+    nextLedger.totalDeltaTokens + deltaTokens > (settings?.maxDeltaTokens ?? 8000)
+  ) {
+    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    return {
+      outcome: 'auto_rebase',
+      reason: 'delta_tokens_limit_projected',
+      messages: cloneMessages(rawList),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult,
+    };
+  }
+
+  const tailWithDelta = assembleTailWithDelta(
+    diffSummary.newTailMessages,
+    deltaText,
+    settings?.insertPosition || 'before_last_user'
+  );
+
+  const nextFrozenPrefix = [...cloneMessages(workingPrev.frozenSentPrefix), ...tailWithDelta];
+  const outMessages = [...nextFrozenPrefix, ...cloneMessages(diffSummary.postMessages)];
+
+  // Guarantee byte-exact prefix preservation against previous frozen prefix!
+  const prefixCheck = findCommonPrefix(workingPrev.frozenSentPrefix, outMessages);
+
+  if (deltaText) {
+    nextLedger.turns.push({
+      id: activeUser.id,
+      label: turnLabel,
+      messageHash: activeUser.messageHash,
+      text: deltaText,
+      tokens: deltaTokens,
+      items: turnItems.map(({ text: _omitText, ...meta }) => meta),
+    });
+    nextLedger.totalDeltaTokens += deltaTokens;
+  }
+  nextLedger.frozenTurnCount += 1;
+
+  const refCount = turnItems.filter((it) => it.mode === 'ref').length;
+  const relocatedCount = turnItems.filter((it) => it.mode !== 'ref').length;
+
+  return {
+    outcome: relocatedCount > 0 || refCount > 0 ? 'relocated' : 'frozen_noise_ignored',
+    reason:
+      relocatedCount > 0
+        ? 'jev_relocated_to_tail'
+        : refCount > 0
+          ? 'jev_ref_only'
+          : 'jev_ignored_noise',
+    messages: outMessages,
+    nextScopeState: {
+      ...workingPrev,
+      frozenSentPrefix: nextFrozenPrefix,
+      lastRawMessages: cloneMessages(rawList),
+      lastRawHash: currRawHash,
+      lastPostMessages: cloneMessages(diffSummary.postMessages),
+      lastActiveUserId: activeUser.id,
+      lastActiveUserHash: activeUser.messageHash,
+      lastRequestAtMs: nowMs,
+      beforeLastTurn: snapshotBeforeThisTurn,
+      ledger: nextLedger,
+    },
+    prefixPreserved: prefixCheck.preserved,
+    jevResult,
+    summary: {
+      turnLabel: deltaText ? turnLabel : null,
+      relocatedCount,
+      refCount,
+      ignoredCount,
+      deltaTokens,
+    },
+  };
+}

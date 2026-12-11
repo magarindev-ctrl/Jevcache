@@ -1,0 +1,3911 @@
+//@name jevcache
+//@display-name Jevcache v0.1.0
+//@api 3.0
+//@version 0.1.0
+//@link https://github.com/magarindev-ctrl/Jevcache GitHub
+//@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
+
+(() => {
+  'use strict';
+
+  // ===== src/config.js =====
+const VERSION = '0.1.0';
+const PLUGIN_NAME = 'jevcache';
+const DISPLAY_NAME = 'Jevcache';
+const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
+const DEFAULT_JEV_MODEL = '~typesafe/jev-latest';
+const LEDGER_VERSION = 1;
+const STORAGE_KEYS = Object.freeze({
+  // Synced plugin storage (never stores API keys or heavy snapshots)
+  settings: 'jevcache:settings',
+  stats: 'jevcache:stats',
+  logs: 'jevcache:logs',
+  // Device-local storage (API key & per-chat snapshots/ledgers)
+  localApiKey: 'jevcache:local:openrouter-api-key',
+  localScopeIndex: 'jevcache:local:scope-index',
+  localScopePrefix: 'jevcache:local:scope:',
+});
+const MAX_SCOPES = 30;
+const MAX_LOG_ENTRIES = 80;
+const RECENT_REQUEST_TTL_MS = 30_000;
+const INSERT_POSITIONS = Object.freeze([
+  'before_last_user',
+  'after_last_user',
+  'append_last_user',
+]);
+const SOURCE_CATEGORY_LABELS = Object.freeze({
+  lorebook: '로어북',
+  status_tracker: '상태창',
+  memory_summary: '기억·요약',
+  system_directive: '시스템 지침',
+  persona_character: '캐릭터·페르소나',
+  chat_correction: '과거 대화 보정',
+  other_dynamic: '동적 자료',
+});
+const DEFAULT_SETTINGS = Object.freeze({
+  enabled: true,
+  model: DEFAULT_JEV_MODEL,
+  pinnedModel: '',
+  timeoutMs: 4000,
+  deltaTagName: '이번턴_변경된_자료',
+  insertPosition: 'before_last_user',
+  actionConfidenceThreshold: 0.6,
+  boundaryConfidenceThreshold: 0.55,
+  contradictionWarningThreshold: 0.75,
+  contradictionRebaseThreshold: 0.9,
+  maxChangeRatio: 0.3,
+  maxDeltaTokens: 8000,
+  maxFrozenTurns: 12,
+  implicitTtlSeconds: 600,
+  maxStateBytes: 28000,
+  maxHunksPerBatch: 5,
+  useLorebookHints: true,
+  debugLogging: true,
+});
+
+function clampNumber(value, fallback, min, max, integer = false) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.min(max, Math.max(min, n));
+  return integer ? Math.trunc(clamped) : clamped;
+}
+function sanitizeTagName(raw) {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[<>"'`/\s]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 64);
+  return cleaned || DEFAULT_SETTINGS.deltaTagName;
+}
+function normalizeSettings(raw) {
+  const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const pinnedModel = typeof input.pinnedModel === 'string' ? input.pinnedModel.trim() : '';
+  const insertPosition = INSERT_POSITIONS.includes(input.insertPosition)
+    ? input.insertPosition
+    : DEFAULT_SETTINGS.insertPosition;
+
+  return {
+    enabled: input.enabled !== false,
+    model: DEFAULT_JEV_MODEL,
+    pinnedModel,
+    timeoutMs: clampNumber(input.timeoutMs, DEFAULT_SETTINGS.timeoutMs, 1000, 30000, true),
+    deltaTagName: sanitizeTagName(input.deltaTagName),
+    insertPosition,
+    actionConfidenceThreshold: clampNumber(
+      input.actionConfidenceThreshold,
+      DEFAULT_SETTINGS.actionConfidenceThreshold,
+      0.1,
+      0.99
+    ),
+    boundaryConfidenceThreshold: clampNumber(
+      input.boundaryConfidenceThreshold,
+      DEFAULT_SETTINGS.boundaryConfidenceThreshold,
+      0.1,
+      0.99
+    ),
+    contradictionWarningThreshold: clampNumber(
+      input.contradictionWarningThreshold,
+      DEFAULT_SETTINGS.contradictionWarningThreshold,
+      0.1,
+      0.99
+    ),
+    contradictionRebaseThreshold: clampNumber(
+      input.contradictionRebaseThreshold,
+      DEFAULT_SETTINGS.contradictionRebaseThreshold,
+      0.2,
+      0.99
+    ),
+    maxChangeRatio: clampNumber(input.maxChangeRatio, DEFAULT_SETTINGS.maxChangeRatio, 0.05, 0.95),
+    maxDeltaTokens: clampNumber(
+      input.maxDeltaTokens,
+      DEFAULT_SETTINGS.maxDeltaTokens,
+      500,
+      200000,
+      true
+    ),
+    maxFrozenTurns: clampNumber(
+      input.maxFrozenTurns,
+      DEFAULT_SETTINGS.maxFrozenTurns,
+      1,
+      200,
+      true
+    ),
+    implicitTtlSeconds: clampNumber(
+      input.implicitTtlSeconds,
+      DEFAULT_SETTINGS.implicitTtlSeconds,
+      0,
+      86400,
+      true
+    ),
+    maxStateBytes: clampNumber(
+      input.maxStateBytes,
+      DEFAULT_SETTINGS.maxStateBytes,
+      4000,
+      32000,
+      true
+    ),
+    maxHunksPerBatch: clampNumber(
+      input.maxHunksPerBatch,
+      DEFAULT_SETTINGS.maxHunksPerBatch,
+      1,
+      10,
+      true
+    ),
+    useLorebookHints: input.useLorebookHints !== false,
+    debugLogging: input.debugLogging !== false,
+  };
+}
+function resolveModelSlug(settings) {
+  const pinned = settings && typeof settings.pinnedModel === 'string'
+    ? settings.pinnedModel.trim()
+    : '';
+  return pinned || DEFAULT_JEV_MODEL;
+}
+
+/**
+ * Fast deterministic 64-bit hex hash (dual FNV-1a) for synchronous prefix/segment comparison.
+ */
+function hashText(input) {
+  const str = typeof input === 'string' ? input : JSON.stringify(input ?? '');
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5 ^ 0x9e3779b9;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + ((i + 1) & 0xff);
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * Conservative token estimator that accounts for CJK/Korean denser tokenization (~1.5 chars/token)
+ * and ASCII/Latin text (~3.8 chars/token).
+ */
+function estimateTokens(text) {
+  const str = typeof text === 'string' ? text : '';
+  if (!str) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (
+      (code >= 0xac00 && code <= 0xd7af) ||
+      (code >= 0x3040 && code <= 0x30ff) ||
+      (code >= 0x4e00 && code <= 0x9fff)
+    ) {
+      cjk += 1;
+    } else {
+      other += 1;
+    }
+  }
+  return Math.ceil(cjk / 1.5 + other / 3.8);
+}
+function utf8ByteLength(text) {
+  const str = typeof text === 'string' ? text : '';
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(str).byteLength;
+  }
+  return str.length * 2;
+}
+
+  // ===== src/storage.js =====
+const SENSITIVE_KEY_RE =
+  /^(authorization|api[-_]?key|openrouter[-_]?api[-_]?key|token|secret|password|private[-_]?key|cookie)$/i;
+function redactString(input) {
+  if (typeof input !== 'string') return input;
+  return input
+    .replace(/\bsk-or-[A-Za-z0-9_-]{8,}\b/gi, 'sk-or-[REDACTED]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
+    .replace(
+      /(https?:\/\/[^\s<>"'?#]+)\?([^\s<>"'#]+)/gi,
+      '$1?[REDACTED]'
+    );
+}
+function redactObject(value, depth = 0) {
+  if (depth > 8) return '[MaxDepth]';
+  if (typeof value === 'string') return redactString(value);
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => redactObject(item, depth + 1));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (SENSITIVE_KEY_RE.test(k)) {
+      out[k] = v ? '[REDACTED]' : '';
+    } else {
+      out[k] = redactObject(v, depth + 1);
+    }
+  }
+  return out;
+}
+function maskApiKeyPreview(key) {
+  const s = typeof key === 'string' ? key.trim() : '';
+  if (!s) return '미등록';
+  if (s.length <= 12) return '••••••';
+  return `${s.slice(0, 8)}…${s.slice(-4)}`;
+}
+function createDefaultStats() {
+  return {
+    schemaVersion: 1,
+    totalRequests: 0,
+    fastPathSkips: 0,
+    jevCalls: 0,
+    jevErrors: 0,
+    jevInputTokens: 0,
+    jevCostUsd: 0,
+    jevTotalLatencyMs: 0,
+    prefixKeptCount: 0,
+    autoRebaseCount: 0,
+    manualRebaseCount: 0,
+    relocatedBlocksCount: 0,
+    refDeduplicatedCount: 0,
+    lastResolvedModel: '',
+    lastUpdatedAt: null,
+  };
+}
+
+function safeJsonParse(raw, fallback) {
+  if (raw == null) return fallback;
+  if (typeof raw === 'object') return raw;
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return fallback;
+  }
+}
+
+function createMemoryDriver() {
+  const map = new Map();
+  return {
+    async getItem(key) {
+      return map.has(key) ? map.get(key) : null;
+    },
+    async setItem(key, value) {
+      map.set(key, value);
+    },
+    async removeItem(key) {
+      map.delete(key);
+    },
+  };
+}
+function createStorage(api) {
+  const memLocal = createMemoryDriver();
+  const memPlugin = createMemoryDriver();
+  let localDriverPromise = null;
+  let writeChain = Promise.resolve();
+
+  function enqueue(fn) {
+    const next = writeChain.then(fn, fn);
+    writeChain = next.catch(() => {});
+    return next;
+  }
+
+  async function getLocalDriver() {
+    if (!localDriverPromise) {
+      localDriverPromise = (async () => {
+        if (api && typeof api.getLocalPluginStorage === 'function') {
+          try {
+            const drv = await api.getLocalPluginStorage();
+            if (drv && typeof drv.getItem === 'function' && typeof drv.setItem === 'function') {
+              return { driver: drv, structured: true, kind: 'localPluginStorage' };
+            }
+          } catch {
+            // Fall through to safeLocalStorage
+          }
+        }
+        if (
+          api &&
+          api.safeLocalStorage &&
+          typeof api.safeLocalStorage.getItem === 'function' &&
+          typeof api.safeLocalStorage.setItem === 'function'
+        ) {
+          return { driver: api.safeLocalStorage, structured: false, kind: 'safeLocalStorage' };
+        }
+        return { driver: memLocal, structured: true, kind: 'memory' };
+      })();
+    }
+    return localDriverPromise;
+  }
+
+  function getPluginDriver() {
+    if (
+      api &&
+      api.pluginStorage &&
+      typeof api.pluginStorage.getItem === 'function' &&
+      typeof api.pluginStorage.setItem === 'function'
+    ) {
+      return { driver: api.pluginStorage, structured: false, kind: 'pluginStorage' };
+    }
+    return { driver: memPlugin, structured: true, kind: 'memory' };
+  }
+
+  async function readLocalJson(key, fallback) {
+    const { driver } = await getLocalDriver();
+    const raw = await driver.getItem(key);
+    return safeJsonParse(raw, fallback);
+  }
+
+  async function writeLocalJson(key, value) {
+    const { driver, structured } = await getLocalDriver();
+    await driver.setItem(key, structured ? value : JSON.stringify(value));
+  }
+
+  async function removeLocalKey(key) {
+    const { driver } = await getLocalDriver();
+    if (typeof driver.removeItem === 'function') {
+      await driver.removeItem(key);
+    }
+  }
+
+  async function readPluginJson(key, fallback) {
+    const { driver } = getPluginDriver();
+    const raw = await driver.getItem(key);
+    return safeJsonParse(raw, fallback);
+  }
+
+  async function writePluginJson(key, value) {
+    const { driver, structured } = getPluginDriver();
+    await driver.setItem(key, structured ? value : JSON.stringify(value));
+  }
+
+  function scopeStorageKey(scopeKey) {
+    return `${STORAGE_KEYS.localScopePrefix}${hashText(scopeKey)}`;
+  }
+
+  return {
+    async getLocalStorageKind() {
+      const info = await getLocalDriver();
+      return info.kind;
+    },
+
+    // --- OpenRouter API Key (strictly device-local, never synced to pluginStorage) ---
+    async getApiKey() {
+      const { driver } = await getLocalDriver();
+      const raw = await driver.getItem(STORAGE_KEYS.localApiKey);
+      if (typeof raw === 'string') return raw.trim();
+      if (raw && typeof raw === 'object' && typeof raw.key === 'string') return raw.key.trim();
+      return '';
+    },
+
+    async setApiKey(apiKey) {
+      const trimmed = typeof apiKey === 'string' ? apiKey.trim() : '';
+      return enqueue(async () => {
+        if (!trimmed) {
+          await removeLocalKey(STORAGE_KEYS.localApiKey);
+          return '';
+        }
+        const { driver, structured } = await getLocalDriver();
+        await driver.setItem(STORAGE_KEYS.localApiKey, structured ? { key: trimmed } : trimmed);
+        return trimmed;
+      });
+    },
+
+    // --- Settings (synced pluginStorage, guaranteed API-key-free) ---
+    async getSettings() {
+      const raw = await readPluginJson(STORAGE_KEYS.settings, null);
+      return normalizeSettings(raw);
+    },
+
+    async saveSettings(next) {
+      const normalized = normalizeSettings(next);
+      return enqueue(async () => {
+        await writePluginJson(STORAGE_KEYS.settings, normalized);
+        return normalized;
+      });
+    },
+
+    // --- Per-chat Scope State (Baseline Snapshot + Append Ledger) in device-local LRU ---
+    async getScopeState(scopeKey) {
+      if (!scopeKey) return null;
+      const data = await readLocalJson(scopeStorageKey(scopeKey), null);
+      if (!data || typeof data !== 'object' || data.scopeKey !== scopeKey) return null;
+      return data;
+    },
+
+    async saveScopeState(scopeKey, state) {
+      if (!scopeKey || !state) return null;
+      return enqueue(async () => {
+        const nowIso = new Date().toISOString();
+        const payload = { ...state, scopeKey, updatedAt: nowIso };
+        const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
+        const scopes =
+          index && typeof index.scopes === 'object' && !Array.isArray(index.scopes)
+            ? { ...index.scopes }
+            : {};
+
+        scopes[scopeKey] = {
+          updatedAt: nowIso,
+          turnCount: Array.isArray(payload.ledger?.turns) ? payload.ledger.turns.length : 0,
+        };
+
+        // Enforce LRU cap (MAX_SCOPES)
+        const sortedKeys = Object.entries(scopes)
+          .sort((a, b) => String(b[1]?.updatedAt || '').localeCompare(String(a[1]?.updatedAt || '')))
+          .map(([k]) => k);
+        const evicted = sortedKeys.slice(MAX_SCOPES);
+        for (const oldKey of evicted) {
+          delete scopes[oldKey];
+          await removeLocalKey(scopeStorageKey(oldKey));
+        }
+
+        await writeLocalJson(scopeStorageKey(scopeKey), payload);
+        await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+        return payload;
+      });
+    },
+
+    async deleteScopeState(scopeKey) {
+      if (!scopeKey) return;
+      return enqueue(async () => {
+        const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
+        if (index && index.scopes && Object.prototype.hasOwnProperty.call(index.scopes, scopeKey)) {
+          delete index.scopes[scopeKey];
+          await writeLocalJson(STORAGE_KEYS.localScopeIndex, index);
+        }
+        await removeLocalKey(scopeStorageKey(scopeKey));
+      });
+    },
+
+    async clearAllScopes() {
+      return enqueue(async () => {
+        const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
+        const keys = index && index.scopes ? Object.keys(index.scopes) : [];
+        for (const k of keys) {
+          await removeLocalKey(scopeStorageKey(k));
+        }
+        await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
+      });
+    },
+
+    // --- Jev usage.cost & cache statistics ---
+    async getStats() {
+      const raw = await readPluginJson(STORAGE_KEYS.stats, null);
+      return { ...createDefaultStats(), ...(raw && typeof raw === 'object' ? raw : {}) };
+    },
+
+    async updateStats(mutator) {
+      return enqueue(async () => {
+        const current = await this.getStats();
+        const next = { ...current };
+        mutator(next);
+        next.lastUpdatedAt = new Date().toISOString();
+        await writePluginJson(STORAGE_KEYS.stats, next);
+        return next;
+      });
+    },
+
+    async resetStats() {
+      return enqueue(async () => {
+        const fresh = createDefaultStats();
+        await writePluginJson(STORAGE_KEYS.stats, fresh);
+        return fresh;
+      });
+    },
+
+    // --- Masked diagnostic logs (ring buffer, max 80 entries) ---
+    async getLogs() {
+      const raw = await readPluginJson(STORAGE_KEYS.logs, []);
+      return Array.isArray(raw) ? raw : [];
+    },
+
+    async appendLog(severity, event, details = null) {
+      return enqueue(async () => {
+        const logs = await this.getLogs();
+        const entry = {
+          time: new Date().toISOString(),
+          severity: String(severity || 'info'),
+          event: String(event || 'unknown'),
+          details: details != null ? redactObject(details) : null,
+        };
+        const updated = [entry, ...logs].slice(0, MAX_LOG_ENTRIES);
+        await writePluginJson(STORAGE_KEYS.logs, updated);
+        return entry;
+      });
+    },
+
+    async clearLogs() {
+      return enqueue(async () => {
+        await writePluginJson(STORAGE_KEYS.logs, []);
+      });
+    },
+  };
+}
+
+  // ===== src/jev-client.js =====
+const JEV_INPUT_PRICE_PER_TOKEN = 0.042 / 1_000_000;
+const BOUNDARY_ORDER = ['L0_line', 'L1_paragraph', 'L2_section', 'L3_parent', 'L4_message'];
+
+const ACTION_CRITERIA = Object.freeze({
+  relocate_to_tail:
+    'Dynamic or turn-updated context (lorebook trigger, status window, tracker, stats, memory, quest, per-turn instruction) that should be frozen in the prefix and moved to the tail delta section.',
+  ignore_keep_frozen:
+    'Trivial noise with no meaningful semantic impact (whitespace, line-break tweak, formatting glitch, ephemeral timestamp/counter) where keeping the previous prefix verbatim is safe without appending anything.',
+  rebase_reset:
+    'Major structural rewrite (system prompt or preset overhaul, character swap, massive deletion or rewrite of prior conversation) where freezing the old prefix would seriously confuse the assistant.',
+});
+
+const SOURCE_CRITERIA = Object.freeze({
+  lorebook: 'World info, lorebook entry, setting/faction/character background triggered by keywords.',
+  status_tracker: 'Status window, RPG stats, HP/MP, time/date, location, affection, inventory, quest tracker.',
+  memory_summary: 'Long-term memory, past event summary, recap, compressed conversation history.',
+  system_directive: 'System prompt rules, preset guidelines, OOC/author note, formatting or style instructions.',
+  persona_character: 'Main character profile, user persona sheet, core relationship/appearance definition.',
+  chat_correction: 'Edited or revised turn inside the prior chat conversation history.',
+  other_dynamic: 'Other dynamic reference material that does not fit the categories above.',
+});
+
+const CONTRADICTION_CRITERIA = Object.freeze({
+  true: 'Keeping the outdated version in the earlier prefix while appending the updated version at the tail is likely to cause severe semantic contradiction or model confusion.',
+  false: 'A clear tail update instruction stating that the latest block supersedes earlier text is sufficient for the assistant to follow accurately.',
+});
+
+const PRIORITY_CRITERIA = Object.freeze([
+  'Low priority background reference',
+  'Standard updated context for this turn',
+  'Critical current state or mandatory instruction for this turn',
+]);
+
+function truncatePreview(text, maxChars) {
+  const s = typeof text === 'string' ? text : '';
+  if (s.length <= maxChars) return s;
+  const head = Math.max(40, Math.floor(maxChars * 0.65));
+  const tail = Math.max(20, maxChars - head - 18);
+  return `${s.slice(0, head)}\n...[truncated]...\n${s.slice(-tail)}`;
+}
+
+function serializeHunkForState(hunk, previewBudget) {
+  const candidatesObj = {};
+  const list = Array.isArray(hunk.candidates) ? hunk.candidates : [];
+  const candBudget = Math.max(160, Math.floor(previewBudget * 0.8));
+  for (const c of list) {
+    candidatesObj[c.level] = {
+      chars: c.text.length,
+      preview: truncatePreview(c.text, candBudget),
+    };
+  }
+  return {
+    id: hunk.id,
+    changeKind: hunk.changeKind,
+    messageIndex: hunk.messageIndex,
+    role: hunk.role,
+    memo: hunk.memo || null,
+    hints: {
+      enclosingTag: hunk.hints?.enclosingTag || null,
+      enclosingHeading: hunk.hints?.enclosingHeading || null,
+      matchedLorebook: hunk.hints?.matchedLorebook || null,
+    },
+    prefixShare: Number((hunk.prefixShare || 0).toFixed(4)),
+    before: truncatePreview(hunk.beforeText || '', previewBudget),
+    after: truncatePreview(hunk.afterText || '', previewBudget),
+    contextBefore: truncatePreview(hunk.contextBefore || '', Math.floor(previewBudget * 0.4)),
+    contextAfter: truncatePreview(hunk.contextAfter || '', Math.floor(previewBudget * 0.4)),
+    candidates: candidatesObj,
+  };
+}
+function buildDecisionBatchPayload(hunks, settings) {
+  const model = resolveModelSlug(settings);
+  const maxBytes = settings?.maxStateBytes || 28000;
+
+  let previewBudget = 700;
+  let state = null;
+  let questions = null;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    state = {
+      task: 'Optimize RisuAI prompt caching by judging prefix diffs and choosing self-contained boundary blocks.',
+      hunks: hunks.map((h) => serializeHunkForState(h, previewBudget)),
+    };
+    questions = {};
+
+    for (let i = 0; i < hunks.length; i++) {
+      const h = hunks[i];
+      const prefix = `h${i}`;
+      questions[`${prefix}_action`] = {
+        type: 'choice',
+        instructions: `For hunk "${h.id}" (role=${h.role}, changeKind=${h.changeKind}), should we freeze the old prefix and relocate this change to the tail, ignore it as noise, or rebase/reset the cache?`,
+        criteria: ACTION_CRITERIA,
+      };
+
+      const cands = Array.isArray(h.candidates) ? h.candidates : [];
+      if (cands.length > 1 && h.changeKind !== 'removed') {
+        const boundaryCriteria = {};
+        for (const c of cands) {
+          boundaryCriteria[c.level] = c.description || `Candidate boundary ${c.level} (${c.text.length} chars)`;
+        }
+        questions[`${prefix}_boundary`] = {
+          type: 'choice',
+          instructions: `For hunk "${h.id}", choose the smallest candidate boundary in state.hunks[${i}].candidates that remains completely self-contained and understandable if relocated to a separate Markdown section at the end of the prompt.`,
+          criteria: boundaryCriteria,
+        };
+      }
+
+      questions[`${prefix}_source`] = {
+        type: 'choice',
+        instructions: `For hunk "${h.id}", what kind of prompt source did this changed content originate from?`,
+        criteria: SOURCE_CRITERIA,
+      };
+
+      questions[`${prefix}_contradiction`] = {
+        type: 'noul',
+        instructions: `For hunk "${h.id}", would keeping state.hunks[${i}].before frozen in the earlier prefix while appending state.hunks[${i}].after at the end cause severe model confusion?`,
+        criteria: CONTRADICTION_CRITERIA,
+      };
+
+      questions[`${prefix}_priority`] = {
+        type: 'score',
+        instructions: `For hunk "${h.id}", how critical is this changed block for generating the immediate next reply?`,
+        criteria: PRIORITY_CRITERIA,
+      };
+    }
+
+    const totalBytes = utf8ByteLength(JSON.stringify({ model, state, questions }));
+    if (totalBytes <= maxBytes || previewBudget <= 140) {
+      break;
+    }
+    previewBudget = Math.max(140, Math.floor(previewBudget * 0.55));
+  }
+
+  return { model, state, questions };
+}
+function chunkHunksForJev(hunks, settings) {
+  const list = Array.isArray(hunks) ? hunks : [];
+  if (list.length === 0) return [];
+  const batchSize = Math.max(1, settings?.maxHunksPerBatch || 5);
+  const batches = [];
+  for (let i = 0; i < list.length; i += batchSize) {
+    batches.push(list.slice(i, i + batchSize));
+  }
+  // Cap at 3 batches to guarantee bounded latency/cost per turn.
+  return batches.slice(0, 3);
+}
+
+function getDefaultFetch(api) {
+  if (api && typeof api.nativeFetch === 'function') {
+    return (url, options) => api.nativeFetch(url, options);
+  }
+  if (typeof globalThis.fetch === 'function') {
+    return (url, options) => globalThis.fetch(url, options);
+  }
+  return null;
+}
+async function callJevDecisions({
+  apiKey,
+  model,
+  state,
+  questions,
+  timeoutMs = 4000,
+  fetchFn = null,
+  api = null,
+}) {
+  const key = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (!key) {
+    return { ok: false, reason: 'missing_api_key', error: 'OpenRouter API 키가 등록되지 않았습니다.', latencyMs: 0 };
+  }
+
+  const fetcher = fetchFn || getDefaultFetch(api);
+  if (!fetcher) {
+    return { ok: false, reason: 'fetch_unavailable', error: '네트워크 fetch 함수를 찾을 수 없습니다.', latencyMs: 0 };
+  }
+
+  const startedAt = Date.now();
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = null;
+  let timedOut = false;
+
+  if (controller && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort errors
+      }
+    }, timeoutMs);
+  }
+
+  try {
+    const response = await fetcher(OPENROUTER_DECISIONS_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${key}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://github.com/magarindev-ctrl/Jevcache',
+        'X-Title': 'Jevcache',
+      },
+      body: JSON.stringify({ model, state, questions }),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    const status = Number(response?.status || 0);
+    let data = null;
+    let rawText = '';
+
+    if (typeof response?.text === 'function') {
+      rawText = await response.text();
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+    } else if (typeof response?.json === 'function') {
+      data = await response.json();
+    }
+
+    if (!response?.ok) {
+      const apiMsg =
+        data?.error?.message ||
+        (typeof data?.error === 'string' ? data.error : '') ||
+        rawText.slice(0, 200) ||
+        `HTTP ${status}`;
+      return {
+        ok: false,
+        reason: status === 401 || status === 403 ? 'auth_error' : status === 429 ? 'rate_limited' : 'http_error',
+        httpStatus: status,
+        error: redactString(String(apiMsg)),
+        latencyMs,
+      };
+    }
+
+    if (!data || typeof data !== 'object' || !data.answers || typeof data.answers !== 'object') {
+      return {
+        ok: false,
+        reason: 'invalid_response',
+        httpStatus: status,
+        error: 'OpenRouter Decisions 응답에 answers 필드가 없습니다.',
+        latencyMs,
+      };
+    }
+
+    const usage = data.usage && typeof data.usage === 'object' ? data.usage : {};
+    const inputTokens = Number.isFinite(Number(usage.input_tokens)) ? Math.max(0, Math.trunc(Number(usage.input_tokens))) : 0;
+    const outputTokens = Number.isFinite(Number(usage.output_tokens)) ? Math.max(0, Math.trunc(Number(usage.output_tokens))) : 0;
+    const rawCost = Number(usage.cost);
+    const costUsd = Number.isFinite(rawCost) && rawCost >= 0
+      ? rawCost
+      : inputTokens * JEV_INPUT_PRICE_PER_TOKEN;
+
+    return {
+      ok: true,
+      id: data.id || null,
+      resolvedModel: String(data.model || model),
+      provider: data.provider || 'TypeSafe',
+      answers: data.answers,
+      usage: {
+        inputTokens,
+        outputTokens,
+        costUsd,
+        costEstimated: !(Number.isFinite(rawCost) && rawCost >= 0),
+      },
+      latencyMs,
+    };
+  } catch (err) {
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    const isAbort = timedOut || err?.name === 'AbortError';
+    return {
+      ok: false,
+      reason: isAbort ? 'timeout' : 'network_error',
+      error: redactString(isAbort ? `Jev 요청 시간 초과 (${timeoutMs}ms)` : err?.message || String(err)),
+      latencyMs,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function promoteBoundaryLevel(level, availableLevels) {
+  const idx = BOUNDARY_ORDER.indexOf(level);
+  if (idx < 0) return availableLevels[0] || level;
+  for (let i = idx + 1; i < BOUNDARY_ORDER.length; i++) {
+    if (availableLevels.includes(BOUNDARY_ORDER[i])) {
+      return BOUNDARY_ORDER[i];
+    }
+  }
+  return level;
+}
+
+function pickSafeDefaultBoundary(availableLevels) {
+  if (availableLevels.includes('L2_section')) return 'L2_section';
+  if (availableLevels.includes('L1_paragraph')) return 'L1_paragraph';
+  if (availableLevels.includes('L3_parent')) return 'L3_parent';
+  return availableLevels[0] || 'L4_message';
+}
+function interpretHunkDecision(hunk, answers, index, settings) {
+  const prefix = `h${index}`;
+  const actionAns = answers?.[`${prefix}_action`] || null;
+  const boundaryAns = answers?.[`${prefix}_boundary`] || null;
+  const sourceAns = answers?.[`${prefix}_source`] || null;
+  const contradictionAns = answers?.[`${prefix}_contradiction`] || null;
+  const priorityAns = answers?.[`${prefix}_priority`] || null;
+
+  const availableLevels = (hunk.candidates || []).map((c) => c.level);
+  const actionThreshold = settings?.actionConfidenceThreshold ?? 0.6;
+  const boundaryThreshold = settings?.boundaryConfidenceThreshold ?? 0.55;
+  const contradictionWarn = settings?.contradictionWarningThreshold ?? 0.75;
+  const contradictionRebase = settings?.contradictionRebaseThreshold ?? 0.9;
+  const maxChangeRatio = settings?.maxChangeRatio ?? 0.3;
+
+  let action = actionAns?.choice || 'relocate_to_tail';
+  const actionConfidence = Number(actionAns?.confidence ?? 0);
+  let lowActionConfidenceFallback = false;
+
+  if (actionConfidence < actionThreshold) {
+    lowActionConfidenceFallback = true;
+    action = (hunk.prefixShare || 0) >= maxChangeRatio * 0.7 ? 'rebase_reset' : 'relocate_to_tail';
+  }
+
+  let boundaryLevel =
+    boundaryAns?.choice && availableLevels.includes(boundaryAns.choice)
+      ? boundaryAns.choice
+      : pickSafeDefaultBoundary(availableLevels);
+  const boundaryConfidence = Number(boundaryAns?.confidence ?? (availableLevels.length <= 1 ? 1 : 0));
+  let lowBoundaryConfidencePromoted = false;
+
+  if (lowActionConfidenceFallback && action === 'relocate_to_tail') {
+    const safeMin = pickSafeDefaultBoundary(availableLevels);
+    if (BOUNDARY_ORDER.indexOf(boundaryLevel) < BOUNDARY_ORDER.indexOf(safeMin)) {
+      boundaryLevel = safeMin;
+    }
+  } else if (availableLevels.length > 1 && boundaryConfidence < boundaryThreshold) {
+    const promoted = promoteBoundaryLevel(boundaryLevel, availableLevels);
+    if (promoted !== boundaryLevel) {
+      boundaryLevel = promoted;
+      lowBoundaryConfidencePromoted = true;
+    }
+  }
+
+  const sourceCategory = sourceAns?.choice || (hunk.hints?.matchedLorebook ? 'lorebook' : 'other_dynamic');
+  const sourceConfidence = Number(sourceAns?.confidence ?? 0);
+
+  const contradictionProb = Number(contradictionAns?.noul ?? 0);
+  const strongOverrideWarning = contradictionProb >= contradictionWarn;
+  const severeContradiction = contradictionProb >= contradictionRebase;
+
+  const priorityScore = Number.isFinite(Number(priorityAns?.score)) ? Number(priorityAns.score) : 1;
+
+  return {
+    hunkId: hunk.id,
+    action,
+    actionConfidence,
+    lowActionConfidenceFallback,
+    boundaryLevel,
+    boundaryConfidence,
+    lowBoundaryConfidencePromoted,
+    sourceCategory,
+    sourceConfidence,
+    contradictionProb,
+    strongOverrideWarning,
+    severeContradiction,
+    priorityScore,
+  };
+}
+async function evaluateHunksWithJev({ hunks, apiKey, settings, fetchFn = null, api = null }) {
+  const batches = chunkHunksForJev(hunks, settings);
+  if (batches.length === 0) {
+    return {
+      ok: true,
+      decisions: [],
+      resolvedModel: resolveModelSlug(settings),
+      usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+      latencyMs: 0,
+      callCount: 0,
+    };
+  }
+
+  const results = await Promise.all(
+    batches.map((batch) => {
+      const payload = buildDecisionBatchPayload(batch, settings);
+      return callJevDecisions({
+        apiKey,
+        model: payload.model,
+        state: payload.state,
+        questions: payload.questions,
+        timeoutMs: settings?.timeoutMs ?? 4000,
+        fetchFn,
+        api,
+      }).then((res) => ({ batch, res }));
+    })
+  );
+
+  const decisions = [];
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCostUsd = 0;
+  let maxLatencyMs = 0;
+  let resolvedModel = resolveModelSlug(settings);
+
+  for (const { batch, res } of results) {
+    maxLatencyMs = Math.max(maxLatencyMs, res.latencyMs || 0);
+    if (!res.ok) {
+      return {
+        ok: false,
+        reason: res.reason,
+        httpStatus: res.httpStatus || null,
+        error: res.error,
+        latencyMs: maxLatencyMs,
+        callCount: results.length,
+      };
+    }
+    resolvedModel = res.resolvedModel || resolvedModel;
+    totalInputTokens += res.usage?.inputTokens || 0;
+    totalOutputTokens += res.usage?.outputTokens || 0;
+    totalCostUsd += res.usage?.costUsd || 0;
+
+    for (let i = 0; i < batch.length; i++) {
+      decisions.push(interpretHunkDecision(batch[i], res.answers, i, settings));
+    }
+  }
+
+  return {
+    ok: true,
+    decisions,
+    resolvedModel,
+    usage: {
+      inputTokens: totalInputTokens,
+      outputTokens: totalOutputTokens,
+      costUsd: totalCostUsd,
+    },
+    latencyMs: maxLatencyMs,
+    callCount: results.length,
+  };
+}
+async function testJevConnection({ apiKey, settings, fetchFn = null, api = null }) {
+  const model = resolveModelSlug(settings);
+  return callJevDecisions({
+    apiKey,
+    model,
+    state: { ping: 'Jevcache OpenRouter connectivity check', status: 'ok' },
+    questions: {
+      ready: {
+        type: 'noul',
+        instructions: 'Does the state report status ok?',
+        criteria: {
+          true: 'The state indicates ok.',
+          false: 'The state indicates an error or missing status.',
+        },
+      },
+    },
+    timeoutMs: Math.min(8000, Math.max(3000, settings?.timeoutMs || 4000)),
+    fetchFn,
+    api,
+  });
+}
+
+  // ===== src/scope.js =====
+const CONTINUE_SENTINEL = '[Continue the last response]';
+const DELTA_MSG_NAME = '__jevcache_delta__';
+
+const NON_CHAT_MEMOS = new Set(['NewChat', 'supaMemory', 'inlay', 'example']);
+function cloneMessage(msg) {
+  if (!msg || typeof msg !== 'object') return msg;
+  const copy = { ...msg };
+  if (Array.isArray(msg.multimodals)) {
+    copy.multimodals = msg.multimodals.map((m) => (m && typeof m === 'object' ? { ...m } : m));
+  }
+  if (Array.isArray(msg.images)) {
+    copy.images = msg.images.map((m) => (m && typeof m === 'object' ? { ...m } : m));
+  }
+  if (Array.isArray(msg.attr)) {
+    copy.attr = [...msg.attr];
+  }
+  if (Array.isArray(msg.thoughts)) {
+    copy.thoughts = [...msg.thoughts];
+  }
+  return copy;
+}
+function cloneMessages(messages) {
+  return Array.isArray(messages) ? messages.map(cloneMessage) : [];
+}
+function multimodalFingerprint(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  const parts = [];
+  if (Array.isArray(msg.multimodals) && msg.multimodals.length > 0) {
+    for (const m of msg.multimodals) {
+      const b64 = typeof m?.base64 === 'string' ? m.base64 : '';
+      parts.push(
+        `mm:${m?.type || 'unknown'}:${b64.length}:${b64.slice(0, 48)}:${b64.slice(-48)}`
+      );
+    }
+  }
+  if (Array.isArray(msg.images) && msg.images.length > 0) {
+    for (const img of msg.images) {
+      const data = typeof img?.data === 'string' ? img.data : typeof img?.url === 'string' ? img.url : '';
+      parts.push(
+        `img:${img?.mediaType || img?.type || 'unknown'}:${data.length}:${data.slice(0, 48)}:${data.slice(-48)}`
+      );
+    }
+  }
+  return parts.length > 0 ? hashText(parts.join('|')) : '';
+}
+function hasMultimodal(msg) {
+  return Boolean(
+    msg &&
+      ((Array.isArray(msg.multimodals) && msg.multimodals.length > 0) ||
+        (Array.isArray(msg.images) && msg.images.length > 0))
+  );
+}
+function messageFingerprint(msg) {
+  if (!msg || typeof msg !== 'object') return 'null';
+  const role = String(msg.role || '');
+  const content = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '');
+  const name = typeof msg.name === 'string' ? msg.name : '';
+  const mm = multimodalFingerprint(msg);
+  return hashText(`${role}\x00${name}\x00${mm}\x00${content}`);
+}
+function rawMessagesHash(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  return hashText(list.map((m) => `${m?.memo || ''}:${messageFingerprint(m)}`).join('\n'));
+}
+function isDeltaMessage(msg, deltaTagName) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.name === DELTA_MSG_NAME) return true;
+  if (deltaTagName && typeof msg.content === 'string') {
+    const trimmed = msg.content.trimStart();
+    if (trimmed.startsWith(`<${deltaTagName}`)) return true;
+  }
+  return false;
+}
+function isChatTurnMessage(msg, chatMessageIds) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.role !== 'user' && msg.role !== 'assistant') return false;
+  if (msg.name === DELTA_MSG_NAME) return false;
+  if (typeof msg.name === 'string' && msg.name.startsWith('example_')) return false;
+  if (isContinueMessage(msg)) return true;
+  if (chatMessageIds && chatMessageIds.size > 0) {
+    return typeof msg.memo === 'string' && chatMessageIds.has(msg.memo);
+  }
+  if (typeof msg.memo === 'string' && msg.memo.trim() && !NON_CHAT_MEMOS.has(msg.memo)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Partition a RisuAI OpenAIChat[] array into:
+ * - preChat: system/character/lorebook messages before the conversation history
+ * - chatEnd: index of the last actual chat turn message (-1 if none)
+ * - chatIndices: indices of all chat turn messages
+ * - postChatStart: index where trailing post-history instructions begin (messages.length if none)
+ */
+function partitionMessages(messages, chatMessageIds) {
+  const list = Array.isArray(messages) ? messages : [];
+  const chatIndices = [];
+  for (let i = 0; i < list.length; i++) {
+    if (isChatTurnMessage(list[i], chatMessageIds)) {
+      chatIndices.push(i);
+    }
+  }
+
+  // Fallback when memos are absent (e.g., synthetic/minimal chat prompts):
+  // treat user/assistant messages after initial system block as chat turns.
+  if (chatIndices.length === 0) {
+    let sawNonSystem = false;
+    for (let i = 0; i < list.length; i++) {
+      const m = list[i];
+      if (!m) continue;
+      if (m.name === DELTA_MSG_NAME) continue;
+      if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
+      if (m.role === 'user' || m.role === 'assistant') {
+        sawNonSystem = true;
+        chatIndices.push(i);
+      } else if (sawNonSystem && m.role === 'system') {
+        // Inline or trailing system message — do not push as chat turn
+      }
+    }
+  }
+
+  const chatStart = chatIndices.length > 0 ? chatIndices[0] : list.length;
+  const chatEnd = chatIndices.length > 0 ? chatIndices[chatIndices.length - 1] : -1;
+  const postChatStart = chatEnd >= 0 ? chatEnd + 1 : list.length;
+
+  return {
+    chatIndices,
+    chatStart,
+    chatEnd,
+    postChatStart,
+    firstChatId: chatIndices.length > 0 ? getTurnMessageId(list[chatIndices[0]], chatIndices[0]) : null,
+  };
+}
+function getTurnMessageId(msg, fallbackIndex) {
+  if (msg && typeof msg.memo === 'string' && msg.memo.trim() && !NON_CHAT_MEMOS.has(msg.memo)) {
+    return msg.memo.trim();
+  }
+  return `idx:${fallbackIndex}`;
+}
+function findActiveUserTurn(messages, chatMessageIds) {
+  const list = Array.isArray(messages) ? messages : [];
+  const part = partitionMessages(list, chatMessageIds);
+  for (let i = part.chatIndices.length - 1; i >= 0; i--) {
+    const idx = part.chatIndices[i];
+    const m = list[idx];
+    if (m && m.role === 'user' && !isContinueMessage(m)) {
+      return {
+        index: idx,
+        id: getTurnMessageId(m, idx),
+        message: m,
+        messageHash: messageFingerprint(m),
+      };
+    }
+  }
+  return null;
+}
+function isContinueMessage(msg) {
+  if (!msg || typeof msg.content !== 'string') return false;
+  return msg.content.trim() === CONTINUE_SENTINEL;
+}
+function detectContinueRequest(messages, prevRawMessages, chatMessageIds) {
+  const list = Array.isArray(messages) ? messages : [];
+  if (list.length === 0) return false;
+  // Explicit TokenSaver/RisuAI continue sentinel
+  for (let i = list.length - 1; i >= Math.max(0, list.length - 3); i--) {
+    if (isContinueMessage(list[i])) return true;
+  }
+  // Trailing chat message is assistant (user clicked "Continue" on assistant reply)
+  const part = partitionMessages(list, chatMessageIds);
+  if (part.chatEnd >= 0 && list[part.chatEnd]?.role === 'assistant') {
+    if (Array.isArray(prevRawMessages) && prevRawMessages.length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+function detectReroll(messages, prevScopeState, chatMessageIds) {
+  if (!prevScopeState || !prevScopeState.ledger) return { isReroll: false, sameUserContent: false };
+  const activeUser = findActiveUserTurn(messages, chatMessageIds);
+  if (!activeUser) return { isReroll: false, sameUserContent: false };
+
+  const turns = Array.isArray(prevScopeState.ledger.turns) ? prevScopeState.ledger.turns : [];
+  const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+  if (lastTurn && lastTurn.id && lastTurn.id === activeUser.id) {
+    return {
+      isReroll: true,
+      sameUserContent: lastTurn.messageHash === activeUser.messageHash,
+      turnId: activeUser.id,
+      turnIndex: turns.length - 1,
+    };
+  }
+
+  // Also check against previous raw snapshot's last user message even when no delta turn was recorded yet.
+  if (prevScopeState.lastActiveUserId && prevScopeState.lastActiveUserId === activeUser.id) {
+    return {
+      isReroll: true,
+      sameUserContent: prevScopeState.lastActiveUserHash === activeUser.messageHash,
+      turnId: activeUser.id,
+      turnIndex: -1,
+    };
+  }
+
+  return { isReroll: false, sameUserContent: false };
+}
+function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds) {
+  if (!Array.isArray(prevRawMessages) || !Array.isArray(currRawMessages)) {
+    return { rewrittenCount: 0, deletedCount: 0, rewrittenIndices: [] };
+  }
+  const prevPart = partitionMessages(prevRawMessages, chatMessageIds);
+  const currPart = partitionMessages(currRawMessages, chatMessageIds);
+
+  const currById = new Map();
+  for (const idx of currPart.chatIndices) {
+    const m = currRawMessages[idx];
+    const id = getTurnMessageId(m, idx);
+    currById.set(id, { index: idx, fp: messageFingerprint(m), msg: m });
+  }
+
+  // Ignore the very last user turn (handled by reroll detector) and check strictly older turns.
+  const prevHistoryIndices = prevPart.chatIndices.slice(0, Math.max(0, prevPart.chatIndices.length - 1));
+  let rewrittenCount = 0;
+  let deletedCount = 0;
+  const rewrittenIndices = [];
+
+  for (const prevIdx of prevHistoryIndices) {
+    const pm = prevRawMessages[prevIdx];
+    const id = getTurnMessageId(pm, prevIdx);
+    const currEntry = currById.get(id);
+    if (!currEntry) {
+      deletedCount += 1;
+    } else if (currEntry.fp !== messageFingerprint(pm)) {
+      rewrittenCount += 1;
+      rewrittenIndices.push(currEntry.index);
+    }
+  }
+
+  return { rewrittenCount, deletedCount, rewrittenIndices };
+}
+async function resolveChatScope(api, messages, settings) {
+  let charId = 'default';
+  let chatId = 'default';
+  let charName = '';
+  const chatMessageIds = new Set();
+  const lorebookHints = [];
+
+  if (api) {
+    try {
+      const charIdx =
+        typeof api.getCurrentCharacterIndex === 'function'
+          ? await api.getCurrentCharacterIndex()
+          : -1;
+      const chatIdx =
+        typeof api.getCurrentChatIndex === 'function' ? await api.getCurrentChatIndex() : -1;
+
+      const char =
+        typeof api.getCharacter === 'function'
+          ? await api.getCharacter()
+          : charIdx >= 0 && typeof api.getCharacterFromIndex === 'function'
+            ? await api.getCharacterFromIndex(charIdx)
+            : null;
+
+      if (char && typeof char === 'object') {
+        charId = String(char.chaId || (charIdx >= 0 ? `idx_${charIdx}` : 'default'));
+        charName = String(char.name || '');
+        const chat =
+          chatIdx >= 0 && Array.isArray(char.chats) && char.chats[chatIdx]
+            ? char.chats[chatIdx]
+            : charIdx >= 0 && chatIdx >= 0 && typeof api.getChatFromIndex === 'function'
+              ? await api.getChatFromIndex(charIdx, chatIdx)
+              : null;
+
+        if (chat && typeof chat === 'object') {
+          chatId = String(chat.id || (chatIdx >= 0 ? `chat_${chatIdx}` : 'default'));
+          if (Array.isArray(chat.message)) {
+            for (const entry of chat.message) {
+              if (entry && typeof entry.chatId === 'string' && entry.chatId.trim()) {
+                chatMessageIds.add(entry.chatId.trim());
+              }
+            }
+          }
+        } else if (chatIdx >= 0) {
+          chatId = `chat_${chatIdx}`;
+        }
+      } else if (charIdx >= 0) {
+        charId = `idx_${charIdx}`;
+        if (chatIdx >= 0) chatId = `chat_${chatIdx}`;
+      }
+    } catch {
+      // Fall back safely to message-derived scope
+    }
+
+    if (settings?.useLorebookHints !== false && typeof api.getCurrentLorebookEntries === 'function') {
+      try {
+        const entries = await api.getCurrentLorebookEntries();
+        if (Array.isArray(entries)) {
+          for (const e of entries) {
+            const body = typeof e?.content === 'string' ? e.content.trim() : '';
+            if (!body || body.length < 12) continue;
+            const name = String(e?.comment || e?.key || '').trim();
+            if (!name) continue;
+            lorebookHints.push({
+              name,
+              snippet: body.slice(0, 120),
+              alwaysActive: Boolean(e?.alwaysActive),
+            });
+          }
+        }
+      } catch {
+        // Optional hint only — ignore failures
+      }
+    }
+  }
+
+  // If RisuAI chat message IDs were unavailable, infer from message memos.
+  if (chatMessageIds.size === 0 && Array.isArray(messages)) {
+    for (const m of messages) {
+      if (
+        m &&
+        (m.role === 'user' || m.role === 'assistant') &&
+        typeof m.memo === 'string' &&
+        m.memo.trim() &&
+        !NON_CHAT_MEMOS.has(m.memo)
+      ) {
+        chatMessageIds.add(m.memo.trim());
+      }
+    }
+  }
+
+  return {
+    scopeKey: `char:${charId}:chat:${chatId}`,
+    charId,
+    chatId,
+    charName,
+    chatMessageIds,
+    lorebookHints,
+  };
+}
+
+  // ===== src/diff.js =====
+/**
+ * Exact message-level common prefix scan.
+ */
+function findCommonPrefix(prevMessages, currMessages) {
+  const a = Array.isArray(prevMessages) ? prevMessages : [];
+  const b = Array.isArray(currMessages) ? currMessages : [];
+  let i = 0;
+  while (i < a.length && i < b.length && messageFingerprint(a[i]) === messageFingerprint(b[i])) {
+    i += 1;
+  }
+  return {
+    matchedCount: i,
+    previousCount: a.length,
+    currentCount: b.length,
+    firstMismatchIndex: i < a.length || i < b.length ? i : null,
+    preserved: i === a.length,
+  };
+}
+
+/**
+ * Compute byte-exact prefix slice of raw messages that should have remained unchanged
+ * between previous turn and current turn:
+ * everything up through the previous turn's last chat message (excluding trailing post-chat instructions
+ * that naturally shift after the newly appended turn).
+ */
+function extractPrefixZone(rawMessages, chatMessageIds) {
+  const list = Array.isArray(rawMessages) ? rawMessages : [];
+  const part = partitionMessages(list, chatMessageIds);
+  const end = part.chatEnd >= 0 ? part.chatEnd + 1 : list.length;
+  return {
+    prefixMessages: list.slice(0, end),
+    postMessages: list.slice(end),
+    part,
+  };
+}
+
+/**
+ * Detect whether current raw messages are a clean append-only extension of previous raw messages
+ * (ignoring newly appended chat turn messages and identical trailing post-chat messages).
+ */
+function checkFastPath(prevRawMessages, currRawMessages, chatMessageIds) {
+  const prevZone = extractPrefixZone(prevRawMessages, chatMessageIds);
+  const currZone = extractPrefixZone(currRawMessages, chatMessageIds);
+
+  if (prevZone.prefixMessages.length === 0) {
+    return { isFastPath: false, reason: 'no_previous_prefix' };
+  }
+
+  // Every message in prevZone.prefixMessages must match currRawMessages[0..N-1] byte-for-byte.
+  if (currZone.prefixMessages.length < prevZone.prefixMessages.length) {
+    return { isFastPath: false, reason: 'prefix_shorter' };
+  }
+
+  for (let i = 0; i < prevZone.prefixMessages.length; i++) {
+    if (messageFingerprint(prevZone.prefixMessages[i]) !== messageFingerprint(currZone.prefixMessages[i])) {
+      return {
+        isFastPath: false,
+        reason: 'prefix_modified',
+        firstMismatchIndex: i,
+      };
+    }
+  }
+
+  // Also ensure trailing post-chat instructions (if any) didn't mutate.
+  if (prevZone.postMessages.length !== currZone.postMessages.length) {
+    return { isFastPath: false, reason: 'post_chat_count_changed' };
+  }
+  for (let i = 0; i < prevZone.postMessages.length; i++) {
+    if (messageFingerprint(prevZone.postMessages[i]) !== messageFingerprint(currZone.postMessages[i])) {
+      return { isFastPath: false, reason: 'post_chat_modified' };
+    }
+  }
+
+  return {
+    isFastPath: true,
+    reason: 'exact_prefix_match',
+    prefixLength: prevZone.prefixMessages.length,
+    newTailMessages: currZone.prefixMessages.slice(prevZone.prefixMessages.length),
+    postMessages: currZone.postMessages,
+  };
+}
+
+/**
+ * Find enclosing balanced XML/HTML tags around a character span [start, end].
+ */
+function findEnclosingXmlBlocks(text, start, end) {
+  const blocks = [];
+  const tagRe = /<(\/?)([A-Za-z가-힣_][A-Za-z0-9가-힣_:-]*)(?:\s[^<>]*)?(\/?)>/g;
+  const stack = [];
+  let match;
+  while ((match = tagRe.exec(text)) !== null) {
+    const isClose = match[1] === '/';
+    const name = match[2];
+    const isSelfClose = match[3] === '/';
+    if (isSelfClose) continue;
+    if (!isClose) {
+      stack.push({ name, openStart: match.index, openEnd: match.index + match[0].length });
+    } else {
+      for (let s = stack.length - 1; s >= 0; s--) {
+        if (stack[s].name.toLowerCase() === name.toLowerCase()) {
+          const open = stack.splice(s, 1)[0];
+          const closeEnd = match.index + match[0].length;
+          if (open.openStart <= start && closeEnd >= end) {
+            blocks.push({
+              tag: open.name,
+              start: open.openStart,
+              end: closeEnd,
+            });
+          }
+          break;
+        }
+      }
+    }
+  }
+  // Sort innermost to outermost
+  blocks.sort((a, b) => (a.end - a.start) - (b.end - b.start));
+  return blocks;
+}
+
+/**
+ * Find enclosing Markdown heading sections around [start, end].
+ */
+function findEnclosingMarkdownSections(text, start, end) {
+  const lines = [];
+  let offset = 0;
+  for (const rawLine of text.split('\n')) {
+    lines.push({ text: rawLine, start: offset, end: offset + rawLine.length });
+    offset += rawLine.length + 1;
+  }
+
+  const headings = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].text.match(/^(#{1,4})\s+(.+)$/);
+    if (m) {
+      headings.push({ lineIdx: i, level: m[1].length, title: m[2].trim(), start: lines[i].start });
+    }
+  }
+  if (headings.length === 0) return [];
+
+  const sections = [];
+  for (let h = 0; h < headings.length; h++) {
+    const cur = headings[h];
+    if (cur.start > start) break;
+    let secEnd = text.length;
+    for (let next = h + 1; next < headings.length; next++) {
+      if (headings[next].level <= cur.level) {
+        secEnd = headings[next].start;
+        // Trim trailing newlines before next heading
+        while (secEnd > cur.start && (text[secEnd - 1] === '\n' || text[secEnd - 1] === '\r')) {
+          secEnd -= 1;
+        }
+        break;
+      }
+    }
+    if (cur.start <= start && secEnd >= end) {
+      sections.push({
+        heading: cur.title,
+        level: cur.level,
+        start: cur.start,
+        end: secEnd,
+      });
+    }
+  }
+  // Sort innermost (deepest heading level / smallest span) first
+  sections.sort((a, b) => (a.end - a.start) - (b.end - b.start));
+  return sections;
+}
+
+/**
+ * Expand [start, end] to full line boundaries and enclosing double-newline paragraph boundaries.
+ */
+function expandLineBounds(text, start, end) {
+  let s = Math.max(0, Math.min(text.length, start));
+  let e = Math.max(s, Math.min(text.length, end));
+  while (s > 0 && text[s - 1] !== '\n') s -= 1;
+  while (e < text.length && text[e] !== '\n') e += 1;
+  return { start: s, end: e };
+}
+
+function expandParagraphBounds(text, start, end) {
+  const lineBounds = expandLineBounds(text, start, end);
+  let s = lineBounds.start;
+  let e = lineBounds.end;
+
+  // Walk backward until blank line
+  while (s > 0) {
+    const prevNl = text.lastIndexOf('\n', s - 2);
+    const prevLineStart = prevNl < 0 ? 0 : prevNl + 1;
+    const prevLine = text.slice(prevLineStart, s - 1);
+    if (!prevLine.trim()) break;
+    s = prevLineStart;
+  }
+
+  // Walk forward until blank line
+  while (e < text.length) {
+    if (text[e] !== '\n') break;
+    const nextNl = text.indexOf('\n', e + 1);
+    const nextLineEnd = nextNl < 0 ? text.length : nextNl;
+    const nextLine = text.slice(e + 1, nextLineEnd);
+    if (!nextLine.trim()) break;
+    e = nextLineEnd;
+  }
+
+  return { start: s, end: e };
+}
+
+/**
+ * Build deduplicated L0..L4 deterministic candidate boundaries for a changed span in `text`.
+ */
+function buildCandidateBoundaries(text, spanStart, spanEnd) {
+  const fullLen = text.length;
+  if (fullLen === 0) return [];
+
+  const lineB = expandLineBounds(text, spanStart, spanEnd);
+  const paraB = expandParagraphBounds(text, spanStart, spanEnd);
+  const xmlBlocks = findEnclosingXmlBlocks(text, lineB.start, lineB.end);
+  const mdSections = findEnclosingMarkdownSections(text, lineB.start, lineB.end);
+
+  // Merge structural containers (XML tags & Markdown sections) ordered smallest -> largest
+  const structural = [
+    ...xmlBlocks.map((b) => ({
+      start: b.start,
+      end: b.end,
+      label: `<${b.tag}>`,
+      enclosingTag: b.tag,
+      enclosingHeading: null,
+    })),
+    ...mdSections.map((s) => ({
+      start: s.start,
+      end: s.end,
+      label: `## ${s.heading}`,
+      enclosingTag: null,
+      enclosingHeading: s.heading,
+    })),
+  ].sort((a, b) => (a.end - a.start) - (b.end - b.start));
+
+  const rawCandidates = [
+    {
+      level: 'L0_line',
+      start: lineB.start,
+      end: lineB.end,
+      description: 'Changed line(s) only',
+    },
+    {
+      level: 'L1_paragraph',
+      start: paraB.start,
+      end: paraB.end,
+      description: 'Enclosing paragraph / list block separated by blank lines',
+    },
+  ];
+
+  if (structural.length >= 1) {
+    rawCandidates.push({
+      level: 'L2_section',
+      start: structural[0].start,
+      end: structural[0].end,
+      description: `Enclosing structural section (${structural[0].label})`,
+      enclosingTag: structural[0].enclosingTag,
+      enclosingHeading: structural[0].enclosingHeading,
+    });
+  }
+
+  if (structural.length >= 2) {
+    rawCandidates.push({
+      level: 'L3_parent',
+      start: structural[1].start,
+      end: structural[1].end,
+      description: `Outer parent container (${structural[1].label})`,
+      enclosingTag: structural[1].enclosingTag,
+      enclosingHeading: structural[1].enclosingHeading,
+    });
+  }
+
+  rawCandidates.push({
+    level: 'L4_message',
+    start: 0,
+    end: fullLen,
+    description: 'Entire message content',
+  });
+
+  // Prefer structural candidates (L2_section, L3_parent) over generic L1_paragraph/L0_line
+  // whenever two levels produce the exact same trimmed span.
+  const priorityRank = {
+    L2_section: 5,
+    L3_parent: 4,
+    L0_line: 3,
+    L1_paragraph: 2,
+    L4_message: 1,
+  };
+
+  const bySpan = new Map();
+  for (const c of rawCandidates) {
+    const sliced = text.slice(c.start, c.end).trim();
+    if (!sliced) continue;
+    const spanKey = `${c.start}:${c.end}`;
+    const candidate = {
+      level: c.level,
+      start: c.start,
+      end: c.end,
+      text: sliced,
+      description: `${c.description} (${sliced.length} chars)`,
+      enclosingTag: c.enclosingTag || null,
+      enclosingHeading: c.enclosingHeading || null,
+    };
+    const existing = bySpan.get(spanKey);
+    if (!existing || (priorityRank[candidate.level] || 0) > (priorityRank[existing.level] || 0)) {
+      bySpan.set(spanKey, candidate);
+    }
+  }
+
+  return [...bySpan.values()].sort((a, b) => a.text.length - b.text.length);
+}
+
+/**
+ * Compute line-level diff hunks between `beforeText` and `afterText` using LCS on lines,
+ * with a fast prefix/suffix trim for large texts to guarantee O(N) performance on long prompts.
+ */
+function diffTextHunks(beforeText, afterText) {
+  const aStr = typeof beforeText === 'string' ? beforeText : '';
+  const bStr = typeof afterText === 'string' ? afterText : '';
+  if (aStr === bStr) return [];
+
+  const aLines = aStr ? aStr.split('\n') : [];
+  const bLines = bStr ? bStr.split('\n') : [];
+
+  // Precompute character start offsets for each line in bStr
+  const bOffsets = [];
+  let off = 0;
+  for (const l of bLines) {
+    bOffsets.push({ start: off, end: off + l.length });
+    off += l.length + 1;
+  }
+
+  // Trim identical leading and trailing lines first
+  let lead = 0;
+  while (lead < aLines.length && lead < bLines.length && aLines[lead] === bLines[lead]) {
+    lead += 1;
+  }
+  let aEnd = aLines.length;
+  let bEnd = bLines.length;
+  while (aEnd > lead && bEnd > lead && aLines[aEnd - 1] === bLines[bEnd - 1]) {
+    aEnd -= 1;
+    bEnd -= 1;
+  }
+
+  const aMid = aLines.slice(lead, aEnd);
+  const bMid = bLines.slice(lead, bEnd);
+
+  // If the middle slice is small enough, run exact LCS to separate multiple independent hunks;
+  // otherwise emit one combined hunk for the bounded changed region.
+  const MAX_LCS_CELLS = 120_000;
+  if (aMid.length === 0 || bMid.length === 0 || aMid.length * bMid.length > MAX_LCS_CELLS) {
+    const startOff = bMid.length > 0 ? bOffsets[lead].start : lead < bOffsets.length ? bOffsets[lead].start : bStr.length;
+    const endOff = bMid.length > 0 ? bOffsets[bEnd - 1].end : startOff;
+    return [
+      {
+        changeKind: aMid.length === 0 ? 'added' : bMid.length === 0 ? 'removed' : 'modified',
+        beforeText: aMid.join('\n'),
+        afterText: bMid.join('\n'),
+        afterStart: startOff,
+        afterEnd: endOff,
+        bLineStart: lead,
+        bLineEnd: bEnd,
+      },
+    ];
+  }
+
+  // Exact DP LCS on aMid vs bMid
+  const m = aMid.length;
+  const n = bMid.length;
+  const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (aMid[i] === bMid[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+      }
+    }
+  }
+
+  // Walk DP table to collect raw operations
+  const ops = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (aMid[i] === bMid[j]) {
+      ops.push({ type: 'eq', aIdx: lead + i, bIdx: lead + j });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      ops.push({ type: 'del', aIdx: lead + i });
+      i += 1;
+    } else {
+      ops.push({ type: 'ins', bIdx: lead + j });
+      j += 1;
+    }
+  }
+  while (i < m) {
+    ops.push({ type: 'del', aIdx: lead + i });
+    i += 1;
+  }
+  while (j < n) {
+    ops.push({ type: 'ins', bIdx: lead + j });
+    j += 1;
+  }
+
+  // Group consecutive non-eq ops (merging hunks separated by <= 1 blank/eq line to avoid fragmentation)
+  const hunks = [];
+  let k = 0;
+  while (k < ops.length) {
+    if (ops[k].type === 'eq') {
+      k += 1;
+      continue;
+    }
+    const delLines = [];
+    const insIndices = [];
+    while (k < ops.length) {
+      if (ops[k].type === 'del') {
+        delLines.push(aLines[ops[k].aIdx]);
+        k += 1;
+      } else if (ops[k].type === 'ins') {
+        insIndices.push(ops[k].bIdx);
+        k += 1;
+      } else if (
+        k + 1 < ops.length &&
+        ops[k + 1].type !== 'eq' &&
+        !bLines[ops[k].bIdx].trim()
+      ) {
+        // Bridge single blank line between adjacent changes
+        delLines.push(aLines[ops[k].aIdx]);
+        insIndices.push(ops[k].bIdx);
+        k += 1;
+      } else {
+        break;
+      }
+    }
+
+    const bStartLine = insIndices.length > 0 ? insIndices[0] : Math.min(bLines.length, lead);
+    const bEndLine = insIndices.length > 0 ? insIndices[insIndices.length - 1] + 1 : bStartLine;
+    const afterStart = insIndices.length > 0 ? bOffsets[bStartLine].start : bStartLine < bOffsets.length ? bOffsets[bStartLine].start : bStr.length;
+    const afterEnd = insIndices.length > 0 ? bOffsets[bEndLine - 1].end : afterStart;
+
+    hunks.push({
+      changeKind: delLines.length === 0 ? 'added' : insIndices.length === 0 ? 'removed' : 'modified',
+      beforeText: delLines.join('\n'),
+      afterText: insIndices.map((idx) => bLines[idx]).join('\n'),
+      afterStart,
+      afterEnd,
+      bLineStart: bStartLine,
+      bLineEnd: bEndLine,
+    });
+  }
+
+  return hunks;
+}
+
+function matchLorebookHint(text, lorebookHints) {
+  if (!text || !Array.isArray(lorebookHints) || lorebookHints.length === 0) return null;
+  const normalized = text.trim();
+  if (normalized.length < 10) return null;
+  for (const hint of lorebookHints) {
+    if (hint.snippet && (normalized.includes(hint.snippet.slice(0, 40)) || hint.snippet.includes(normalized.slice(0, 40)))) {
+      return hint.name;
+    }
+  }
+  return null;
+}
+
+/**
+ * Align two prefix message lists using message fingerprints & memos so inserted/removed
+ * system or lorebook messages don't cascade into false mismatches on every subsequent message.
+ */
+function alignPrefixMessages(prevPrefix, currPrefix) {
+  const m = prevPrefix.length;
+  const n = currPrefix.length;
+
+  // Build exact key for LCS alignment: exact fingerprint, or chat memo ID when both share a chat memo.
+  const prevFps = prevPrefix.map(messageFingerprint);
+  const currFps = currPrefix.map(messageFingerprint);
+
+  const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (prevFps[i] === currFps[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+      }
+    }
+  }
+
+  const pairs = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (prevFps[i] === currFps[j]) {
+      pairs.push({ kind: 'same', prevIdx: i, currIdx: j });
+      i += 1;
+      j += 1;
+    } else if (
+      prevPrefix[i]?.role === currPrefix[j]?.role &&
+      ((prevPrefix[i]?.memo && prevPrefix[i].memo === currPrefix[j]?.memo) ||
+        dp[i + 1][j + 1] >= Math.max(dp[i + 1][j], dp[i][j + 1]))
+    ) {
+      pairs.push({ kind: 'modified', prevIdx: i, currIdx: j });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      pairs.push({ kind: 'removed', prevIdx: i, currIdx: null });
+      i += 1;
+    } else {
+      pairs.push({ kind: 'added', prevIdx: null, currIdx: j });
+      j += 1;
+    }
+  }
+  while (i < m) {
+    pairs.push({ kind: 'removed', prevIdx: i, currIdx: null });
+    i += 1;
+  }
+  while (j < n) {
+    pairs.push({ kind: 'added', prevIdx: null, currIdx: j });
+    j += 1;
+  }
+  return pairs;
+}
+
+/**
+ * Extract all prefix diff hunks between previous raw messages and current raw messages,
+ * with L0..L4 candidate boundaries and zero-cost structural source hints.
+ */
+function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
+  const chatMessageIds = options.chatMessageIds || new Set();
+  const lorebookHints = options.lorebookHints || [];
+
+  const prevZone = extractPrefixZone(prevRawMessages, chatMessageIds);
+  const currZone = extractPrefixZone(currRawMessages, chatMessageIds);
+
+  // Locate where the previous conversation ended inside current raw messages.
+  // Match by previous last chat message ID if present, otherwise by count.
+  const prevLastChat =
+    prevZone.part.chatEnd >= 0 ? prevRawMessages[prevZone.part.chatEnd] : null;
+  const prevLastChatId = prevLastChat
+    ? getTurnMessageId(prevLastChat, prevZone.part.chatEnd)
+    : null;
+
+  let currOverlapEnd = Math.min(currZone.prefixMessages.length, prevZone.prefixMessages.length);
+  if (prevLastChatId && !prevLastChatId.startsWith('idx:')) {
+    const foundIdx = currZone.prefixMessages.findIndex(
+      (m, idx) => getTurnMessageId(m, idx) === prevLastChatId
+    );
+    if (foundIdx >= 0) {
+      currOverlapEnd = foundIdx + 1;
+    }
+  }
+
+  const currOverlapPrefix = currZone.prefixMessages.slice(0, currOverlapEnd);
+  const newTailMessages = currZone.prefixMessages.slice(currOverlapEnd);
+
+  const totalPrevChars = Math.max(
+    1,
+    prevZone.prefixMessages.reduce((sum, m) => sum + String(m?.content || '').length, 0)
+  );
+
+  const alignments = alignPrefixMessages(prevZone.prefixMessages, currOverlapPrefix);
+  const hunks = [];
+  let changedChars = 0;
+
+  for (const pair of alignments) {
+    if (pair.kind === 'same') continue;
+
+    if (pair.kind === 'added') {
+      const msg = currOverlapPrefix[pair.currIdx];
+      const text = String(msg?.content || '');
+      if (!text.trim()) continue;
+      changedChars += text.length;
+      const xmls = findEnclosingXmlBlocks(text, 0, text.length);
+      const mds = findEnclosingMarkdownSections(text, 0, text.length);
+      const enclosingTag = xmls[0]?.tag || null;
+      const enclosingHeading = mds[0]?.heading || null;
+      const matchedLorebook = matchLorebookHint(text, lorebookHints);
+      const hunkId = `msg_${pair.currIdx}_added_${hunks.length}`;
+
+      hunks.push({
+        id: hunkId,
+        changeKind: 'added',
+        messageIndex: pair.currIdx,
+        role: msg.role || 'system',
+        memo: msg.memo || null,
+        beforeText: '',
+        afterText: text,
+        contextBefore: '',
+        contextAfter: '',
+        prefixShare: text.length / totalPrevChars,
+        candidates: [
+          {
+            level: 'L4_message',
+            start: 0,
+            end: text.length,
+            text: text.trim(),
+            description: `Newly inserted ${msg.role || 'system'} message (${text.trim().length} chars)`,
+            enclosingTag,
+            enclosingHeading,
+          },
+        ],
+        hints: {
+          enclosingTag,
+          enclosingHeading,
+          matchedLorebook,
+          positionLabel: `${capitalizeRole(msg.role)} #${pair.currIdx + 1}`,
+          stableKeySeed: `${msg.role || 'system'}:${pair.currIdx}:${enclosingTag || enclosingHeading || matchedLorebook || hashText(text.slice(0, 64))}`,
+        },
+      });
+      continue;
+    }
+
+    if (pair.kind === 'removed') {
+      const msg = prevZone.prefixMessages[pair.prevIdx];
+      const text = String(msg?.content || '');
+      if (!text.trim()) continue;
+      changedChars += text.length;
+      const matchedLorebook = matchLorebookHint(text, lorebookHints);
+      hunks.push({
+        id: `msg_${pair.prevIdx}_removed_${hunks.length}`,
+        changeKind: 'removed',
+        messageIndex: pair.prevIdx,
+        role: msg.role || 'system',
+        memo: msg.memo || null,
+        beforeText: text,
+        afterText: '',
+        contextBefore: '',
+        contextAfter: '',
+        prefixShare: text.length / totalPrevChars,
+        candidates: [],
+        hints: {
+          enclosingTag: null,
+          enclosingHeading: null,
+          matchedLorebook,
+          positionLabel: `${capitalizeRole(msg.role)} #${pair.prevIdx + 1}`,
+          stableKeySeed: `${msg.role || 'system'}:${pair.prevIdx}:${matchedLorebook || hashText(text.slice(0, 64))}`,
+        },
+      });
+      continue;
+    }
+
+    // pair.kind === 'modified'
+    const prevMsg = prevZone.prefixMessages[pair.prevIdx];
+    const currMsg = currOverlapPrefix[pair.currIdx];
+
+    // If only multimodal attachment changed while text is identical, skip text slicing
+    // and let prefix change ratio account for it safely.
+    const prevText = String(prevMsg?.content || '');
+    const currText = String(currMsg?.content || '');
+    if (prevText === currText && multimodalFingerprint(prevMsg) !== multimodalFingerprint(currMsg)) {
+      changedChars += Math.ceil(totalPrevChars * 0.4);
+      continue;
+    }
+
+    const textHunks = diffTextHunks(prevText, currText);
+    for (const th of textHunks) {
+      const deltaLen = Math.max(th.beforeText.length, th.afterText.length);
+      changedChars += deltaLen;
+      const candidates =
+        th.changeKind === 'removed'
+          ? []
+          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd);
+
+      const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
+      const enclosingTag = sectionCand?.enclosingTag || null;
+      const enclosingHeading = sectionCand?.enclosingHeading || null;
+      const matchedLorebook = matchLorebookHint(
+        sectionCand?.text || th.afterText || th.beforeText,
+        lorebookHints
+      );
+
+      const ctxBefore = currText.slice(Math.max(0, th.afterStart - 220), th.afterStart);
+      const ctxAfter = currText.slice(th.afterEnd, Math.min(currText.length, th.afterEnd + 220));
+
+      hunks.push({
+        id: `msg_${pair.currIdx}_hunk_${hunks.length}`,
+        changeKind: th.changeKind,
+        messageIndex: pair.currIdx,
+        prevMessageIndex: pair.prevIdx,
+        role: currMsg.role || 'system',
+        memo: currMsg.memo || null,
+        beforeText: th.beforeText,
+        afterText: th.afterText,
+        afterStart: th.afterStart,
+        afterEnd: th.afterEnd,
+        contextBefore: ctxBefore,
+        contextAfter: ctxAfter,
+        prefixShare: deltaLen / totalPrevChars,
+        candidates,
+        hints: {
+          enclosingTag,
+          enclosingHeading,
+          matchedLorebook,
+          positionLabel: `${capitalizeRole(currMsg.role)} #${pair.currIdx + 1}`,
+          stableKeySeed: `${currMsg.role || 'system'}:${pair.currIdx}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
+        },
+      });
+    }
+  }
+
+  // Also check if trailing post-chat instructions changed (not a prefix breaker, kept in postMessages naturally,
+  // but noted for completeness).
+  return {
+    hunks,
+    changedChars,
+    totalPrevChars,
+    changeRatio: changedChars / totalPrevChars,
+    prevPrefixLength: prevZone.prefixMessages.length,
+    currOverlapPrefix,
+    newTailMessages,
+    postMessages: currZone.postMessages,
+  };
+}
+
+function capitalizeRole(role) {
+  const s = String(role || 'system');
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+  // ===== src/rebuilder.js =====
+function createEpochId(nowMs = Date.now()) {
+  return `ep-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+function createEmptyLedger(firstChatId, staticHash, epochId = createEpochId()) {
+  return {
+    version: LEDGER_VERSION,
+    epochId,
+    firstChatId: firstChatId || null,
+    staticHash: staticHash || null,
+    frozenTurnCount: 0,
+    totalDeltaTokens: 0,
+    turns: [],
+  };
+}
+
+/**
+ * Verify that all turns referenced via `ref` or `replaces` still exist in the active context.
+ * Mirrors TokenSaver v1.3.0 ledger integrity verification.
+ */
+function validateLedgerIntegrity(ledger, activeChatIds) {
+  if (!ledger || ledger.version !== LEDGER_VERSION || !Array.isArray(ledger.turns)) {
+    return { valid: false, reason: 'ledger_schema_invalid' };
+  }
+  if (ledger.turns.length === 0) {
+    return { valid: true, reason: null };
+  }
+
+  // Filter turns whose anchored user message is still inside the active prompt window.
+  const survivingTurns = activeChatIds
+    ? ledger.turns.filter((t) => t && t.id && activeChatIds.has(t.id))
+    : ledger.turns;
+
+  if (survivingTurns.length !== ledger.turns.length) {
+    // At least one delta-bearing turn scrolled out of context. Check if remaining turns have dangling refs.
+    const availableLabels = new Set();
+    for (const turn of survivingTurns) {
+      for (const item of turn.items || []) {
+        if (item.mode !== 'ref') availableLabels.add(item.contentLabel);
+      }
+    }
+    for (const turn of survivingTurns) {
+      for (const item of turn.items || []) {
+        if (item.mode === 'ref' && !availableLabels.has(item.contentLabel)) {
+          return { valid: false, reason: 'ledger_ref_evicted' };
+        }
+        if (item.mode === 'update' && item.replaces && !availableLabels.has(item.replaces)) {
+          return { valid: false, reason: 'ledger_replaces_evicted' };
+        }
+      }
+    }
+    // Even without dangling refs, a previously frozen delta turn was evicted from prefix -> prefix shifted.
+    return { valid: false, reason: 'ledger_turn_evicted' };
+  }
+
+  // Also verify internal ref/replaces consistency across all turns.
+  const definedLabels = new Set();
+  for (const turn of ledger.turns) {
+    for (const item of turn.items || []) {
+      if (item.mode === 'ref' && !definedLabels.has(item.contentLabel)) {
+        return { valid: false, reason: 'ledger_dangling_ref' };
+      }
+      if (item.mode === 'update' && item.replaces && !definedLabels.has(item.replaces)) {
+        return { valid: false, reason: 'ledger_dangling_replaces' };
+      }
+      if (item.mode !== 'ref') {
+        definedLabels.add(item.contentLabel);
+      }
+    }
+  }
+
+  return { valid: true, reason: null };
+}
+
+/**
+ * Escape occurrences of the outer delta tag inside relocated block content (TokenSaver Yh pattern).
+ */
+function escapeDeltaTagContent(text, tagName) {
+  const safeTag = sanitizeTagName(tagName);
+  const escapedForRegex = safeTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return String(text || '').replace(
+    new RegExp(`<(\\/?)(${escapedForRegex})(?=[\\s>/])`, 'gi'),
+    '&lt;$1$2'
+  );
+}
+
+/**
+ * Build a human/LLM-friendly source label combining Jev's category + deterministic structural hints.
+ */
+function buildSourceLabel(hunk, decision) {
+  const catLabel = SOURCE_CATEGORY_LABELS[decision.sourceCategory] || SOURCE_CATEGORY_LABELS.other_dynamic;
+  const parts = [];
+  if (hunk.hints?.matchedLorebook) {
+    parts.push(`\`${hunk.hints.matchedLorebook}\``);
+  }
+  if (hunk.hints?.enclosingTag) {
+    parts.push(`\`<${hunk.hints.enclosingTag}>\``);
+  } else if (hunk.hints?.enclosingHeading) {
+    parts.push(`\`${hunk.hints.enclosingHeading}\``);
+  }
+  if (hunk.hints?.positionLabel) {
+    parts.push(hunk.hints.positionLabel);
+  }
+  const origin = parts.length > 0 ? parts.join(' · ') : '프롬프트 본문';
+  return {
+    fullLabel: `${catLabel} · 출처: ${origin}`,
+    shortLabel: `${catLabel} · ${parts[0] || origin}`,
+  };
+}
+
+/**
+ * Build a stable ledger key for a relocated block so future updates to the same block
+ * produce `update` + `replaces` instead of duplicates.
+ */
+function buildBlockKey(hunk, decision, selectedCandidate) {
+  const tag = selectedCandidate?.enclosingTag || hunk.hints?.enclosingTag || '';
+  const heading = selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
+  const lore = hunk.hints?.matchedLorebook || '';
+  const anchor = lore || tag || heading || hunk.hints?.stableKeySeed || hunk.id;
+  return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${anchor}`;
+}
+
+/**
+ * Format the Markdown tail block for the current turn's relocated items.
+ */
+function formatDeltaMarkdown(turnLabel, items, tagName) {
+  const safeTag = sanitizeTagName(tagName);
+  const activeItems = items.filter((it) => it.mode !== 'ref');
+  const refItems = items.filter((it) => it.mode === 'ref');
+
+  if (activeItems.length === 0 && refItems.length === 0) {
+    return '';
+  }
+
+  // Sort active items by priority ascending so highest-priority blocks sit closest to the end
+  // (strongest LLM recency attention).
+  const sortedActive = [...activeItems].sort((a, b) => (a.priority ?? 1) - (b.priority ?? 1));
+
+  const lines = [
+    `<${safeTag} turn="${turnLabel}">`,
+    '> 이 섹션은 이번 턴에 새로 추가되거나 변경된 참고 자료입니다. 위쪽 이전 컨텍스트와 내용이 다를 경우 반드시 이 섹션의 최신 자료를 우선 적용하세요.',
+  ];
+
+  const hasReplaces = sortedActive.some((it) => it.mode === 'update' && it.replaces);
+  if (hasReplaces) {
+    lines.push('> `replaces`가 표시된 항목은 이전 참조 번호의 자료를 완전히 대체합니다.');
+  }
+
+  for (const item of sortedActive) {
+    const meta = [`ref: ${item.contentLabel}`];
+    if (item.mode === 'update' && item.replaces) {
+      meta.push(`replaces: ${item.replaces}`);
+    }
+    if (item.strongOverrideWarning) {
+      meta.push('최신 우선 덮어쓰기');
+    }
+    lines.push('');
+    lines.push(`### [${item.sourceLabel}] (${meta.map((m) => `\`${m}\``).join(', ')})`);
+    lines.push(escapeDeltaTagContent(item.text, safeTag));
+  }
+
+  if (refItems.length > 0) {
+    const refs = refItems.map((r) => `\`${r.contentLabel}\` (${r.shortLabel})`).join(', ');
+    lines.push('');
+    lines.push(`- **이전 턴에서 이미 전달되어 유지 중인 자료 (중복 생략)**: ${refs}`);
+  }
+
+  lines.push(`</${safeTag}>`);
+  return lines.join('\n');
+}
+
+/**
+ * Check automatic Epoch Reset (break-even / TTL / integrity / rewrite) conditions BEFORE calling Jev.
+ */
+function evaluatePreJevEpochReset({
+  prevScopeState,
+  currRawMessages,
+  diffSummary,
+  rewrittenHistory,
+  chatMessageIds,
+  settings,
+  nowMs = Date.now(),
+}) {
+  if (!prevScopeState || !prevScopeState.ledger || !Array.isArray(prevScopeState.frozenSentPrefix)) {
+    return { shouldReset: true, reason: 'no_baseline' };
+  }
+
+  const ledger = prevScopeState.ledger;
+  const currZone = extractPrefixZone(currRawMessages, chatMessageIds);
+
+  // 1. First chat message shifted out of context window or ledger refs broken
+  if (ledger.firstChatId && currZone.part.firstChatId && ledger.firstChatId !== currZone.part.firstChatId) {
+    return { shouldReset: true, reason: 'context_window_shifted' };
+  }
+
+  const activeTurnIds = new Set(
+    currZone.part.chatIndices.map((idx) => {
+      const m = currRawMessages[idx];
+      return m?.memo || `idx:${idx}`;
+    })
+  );
+  const integrity = validateLedgerIntegrity(ledger, activeTurnIds);
+  if (!integrity.valid) {
+    return { shouldReset: true, reason: integrity.reason };
+  }
+
+  // 2. Past conversation messages deleted or heavily rewritten
+  if (rewrittenHistory && rewrittenHistory.deletedCount > 0) {
+    return { shouldReset: true, reason: 'past_chat_deleted' };
+  }
+
+  // 3. Inactivity TTL expired AND accumulated delta exists (implicit cache already expired on server)
+  const ttlMs = Math.max(0, Number(settings?.implicitTtlSeconds || 0)) * 1000;
+  if (
+    ttlMs > 0 &&
+    ledger.turns.length > 0 &&
+    Number.isFinite(prevScopeState.lastRequestAtMs) &&
+    nowMs - prevScopeState.lastRequestAtMs >= ttlMs
+  ) {
+    return { shouldReset: true, reason: 'implicit_ttl_expired' };
+  }
+
+  // 4. Break-even thresholds: accumulated delta tokens or consecutive frozen turns exceeded
+  const maxDeltaTokens = settings?.maxDeltaTokens ?? 8000;
+  if (ledger.totalDeltaTokens >= maxDeltaTokens && ledger.turns.length > 0) {
+    return { shouldReset: true, reason: 'delta_tokens_limit' };
+  }
+
+  const maxFrozenTurns = settings?.maxFrozenTurns ?? 12;
+  if (ledger.frozenTurnCount >= maxFrozenTurns && ledger.turns.length > 0) {
+    return { shouldReset: true, reason: 'frozen_turns_limit' };
+  }
+
+  // 5. Prefix change ratio exceeded threshold
+  const maxChangeRatio = settings?.maxChangeRatio ?? 0.3;
+  if (diffSummary && diffSummary.changeRatio > maxChangeRatio) {
+    return { shouldReset: true, reason: 'change_ratio_exceeded' };
+  }
+
+  return { shouldReset: false, reason: null };
+}
+
+/**
+ * Evaluate post-Jev decisions to see if Jev recommended a rebase_reset or severe contradiction.
+ */
+function evaluatePostJevEpochReset(hunks, decisions, settings) {
+  let severeCount = 0;
+  let rebaseShare = 0;
+  const maxChangeRatio = settings?.maxChangeRatio ?? 0.3;
+
+  for (let i = 0; i < decisions.length; i++) {
+    const d = decisions[i];
+    const h = hunks[i];
+    if (d.action === 'rebase_reset') {
+      return { shouldReset: true, reason: 'jev_rebase_reset', hunkId: h?.id };
+    }
+    if (d.severeContradiction) {
+      severeCount += 1;
+      rebaseShare += h?.prefixShare || 0;
+    }
+  }
+
+  if (severeCount >= 2 || rebaseShare >= maxChangeRatio * 0.6) {
+    return { shouldReset: true, reason: 'jev_severe_contradiction' };
+  }
+
+  return { shouldReset: false, reason: null };
+}
+
+/**
+ * Insert the formatted delta block into the new tail messages according to `insertPosition`.
+ */
+function assembleTailWithDelta(newTailMessages, deltaText, insertPosition) {
+  const tail = cloneMessages(newTailMessages);
+  if (!deltaText) return tail;
+
+  const deltaMsg = {
+    role: 'user',
+    name: DELTA_MSG_NAME,
+    content: deltaText,
+  };
+
+  // Find the last user message inside the newly added tail.
+  let lastUserIdx = -1;
+  for (let i = tail.length - 1; i >= 0; i--) {
+    if (tail[i] && tail[i].role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+
+  if (insertPosition === 'append_last_user' && lastUserIdx >= 0) {
+    const target = tail[lastUserIdx];
+    tail[lastUserIdx] = {
+      ...target,
+      content: `${target.content || ''}\n\n${deltaText}`,
+    };
+    return tail;
+  }
+
+  if (insertPosition === 'after_last_user' && lastUserIdx >= 0) {
+    tail.splice(lastUserIdx + 1, 0, deltaMsg);
+    return tail;
+  }
+
+  // Default: 'before_last_user' (or at end if no user message in tail)
+  if (lastUserIdx >= 0) {
+    tail.splice(lastUserIdx, 0, deltaMsg);
+    return tail;
+  }
+
+  tail.push(deltaMsg);
+  return tail;
+}
+
+/**
+ * Build a fresh Epoch 0 baseline state from current raw messages.
+ */
+function buildBaselineState(scopeKey, currRawMessages, chatMessageIds, nowMs) {
+  const zone = extractPrefixZone(currRawMessages, chatMessageIds);
+  const activeUser = findActiveUserTurn(currRawMessages, chatMessageIds);
+  const frozenSentPrefix = cloneMessages(zone.prefixMessages);
+  const staticHash = hashText(frozenSentPrefix.map(messageFingerprint).join('|'));
+  const epochId = createEpochId(nowMs);
+
+  return {
+    scopeKey,
+    epochId,
+    frozenSentPrefix,
+    lastRawMessages: cloneMessages(currRawMessages),
+    lastRawHash: rawMessagesHash(currRawMessages),
+    lastPostMessages: cloneMessages(zone.postMessages),
+    lastActiveUserId: activeUser?.id || null,
+    lastActiveUserHash: activeUser?.messageHash || null,
+    lastRequestAtMs: nowMs,
+    beforeLastTurn: null,
+    ledger: createEmptyLedger(zone.part.firstChatId, staticHash, epochId),
+  };
+}
+
+/**
+ * Main end-to-end turn processor.
+ * Coordinates:
+ * - First request / blank protection
+ * - Reroll (Regenerate) deduplication & rollback
+ * - Continue transient handling
+ * - Fast Path (0ms, 0 Jev calls)
+ * - Hierarchical Diff + Jev 1-pass Decisions
+ * - Frozen Prefix byte-exact preservation + Ledger (full/update/ref/replaces) + Auto Epoch Reset
+ * - Fail-Open pass-through on any Jev error/timeout
+ */
+async function processRequestTurn({
+  scopeKey,
+  currRawMessages,
+  prevScopeState,
+  chatMessageIds,
+  lorebookHints = [],
+  settings,
+  apiKey,
+  evaluateJevFn,
+  nowMs = Date.now(),
+}) {
+  const rawList = Array.isArray(currRawMessages) ? currRawMessages : [];
+  if (rawList.length === 0) {
+    return {
+      outcome: 'passthrough_empty',
+      messages: rawList,
+      nextScopeState: prevScopeState || null,
+      prefixPreserved: false,
+      jevResult: null,
+    };
+  }
+
+  const currRawHash = rawMessagesHash(rawList);
+  const activeUser = findActiveUserTurn(rawList, chatMessageIds);
+
+  // 1. First request protection (no previous baseline or no user turn yet)
+  if (!prevScopeState || !Array.isArray(prevScopeState.lastRawMessages) || !activeUser) {
+    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    return {
+      outcome: 'baseline_created',
+      reason: prevScopeState ? 'first_request_blank' : 'no_previous_baseline',
+      messages: cloneMessages(rawList),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult: null,
+    };
+  }
+
+  // 2. Identical raw retry / exact reroll -> return exact same transformed output, 0 Jev calls
+  if (prevScopeState.lastRawHash && prevScopeState.lastRawHash === currRawHash) {
+    const replayed = [
+      ...cloneMessages(prevScopeState.frozenSentPrefix),
+      ...cloneMessages(prevScopeState.lastPostMessages || []),
+    ];
+    return {
+      outcome: 'fast_path_replay',
+      reason: 'identical_request_replay',
+      messages: replayed,
+      nextScopeState: { ...prevScopeState, lastRequestAtMs: nowMs },
+      prefixPreserved: true,
+      jevResult: null,
+    };
+  }
+
+  // 3. Continue request detection -> transient pass keeping frozen prefix intact, zero ledger mutation
+  const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds);
+  if (isContinue) {
+    const fast = checkFastPath(prevScopeState.lastRawMessages, rawList, chatMessageIds);
+    if (fast.isFastPath) {
+      const out = [
+        ...cloneMessages(prevScopeState.frozenSentPrefix),
+        ...cloneMessages(fast.newTailMessages),
+        ...cloneMessages(fast.postMessages),
+      ];
+      return {
+        outcome: 'continue_transient',
+        reason: 'continue_prefix_preserved',
+        messages: out,
+        nextScopeState: { ...prevScopeState, lastRequestAtMs: nowMs },
+        prefixPreserved: true,
+        jevResult: null,
+      };
+    }
+  }
+
+  // 4. Reroll detection (same active user turn ID, but edited user text or changed prefix)
+  let workingPrev = prevScopeState;
+  const reroll = detectReroll(rawList, prevScopeState, chatMessageIds);
+  if (reroll.isReroll) {
+    if (!prevScopeState.beforeLastTurn) {
+      // Rerolling the very first baseline turn with edited content: rebuild baseline cleanly.
+      const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+      return {
+        outcome: 'baseline_created',
+        reason: 'baseline_turn_rerolled',
+        messages: cloneMessages(rawList),
+        nextScopeState: fresh,
+        prefixPreserved: false,
+        jevResult: null,
+      };
+    }
+    workingPrev = {
+      ...prevScopeState,
+      frozenSentPrefix: cloneMessages(prevScopeState.beforeLastTurn.frozenSentPrefix),
+      lastRawMessages: cloneMessages(prevScopeState.beforeLastTurn.lastRawMessages),
+      lastRawHash: prevScopeState.beforeLastTurn.lastRawHash,
+      lastPostMessages: cloneMessages(prevScopeState.beforeLastTurn.lastPostMessages || []),
+      lastActiveUserId: prevScopeState.beforeLastTurn.lastActiveUserId,
+      lastActiveUserHash: prevScopeState.beforeLastTurn.lastActiveUserHash,
+      ledger: JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.ledger)),
+      beforeLastTurn: prevScopeState.beforeLastTurn,
+    };
+  }
+
+  const snapshotBeforeThisTurn = {
+    frozenSentPrefix: cloneMessages(workingPrev.frozenSentPrefix),
+    lastRawMessages: cloneMessages(workingPrev.lastRawMessages),
+    lastRawHash: workingPrev.lastRawHash,
+    lastPostMessages: cloneMessages(workingPrev.lastPostMessages || []),
+    lastActiveUserId: workingPrev.lastActiveUserId,
+    lastActiveUserHash: workingPrev.lastActiveUserHash,
+    ledger: JSON.parse(JSON.stringify(workingPrev.ledger)),
+  };
+
+  // 5. Fast Path check (byte-exact match of previous raw prefix -> 0ms, 0 Jev calls!)
+  const fastPath = checkFastPath(workingPrev.lastRawMessages, rawList, chatMessageIds);
+  if (fastPath.isFastPath) {
+    // Even on Fast Path, check TTL / turn-limit / integrity if we have accumulated deltas.
+    const preReset = evaluatePreJevEpochReset({
+      prevScopeState: workingPrev,
+      currRawMessages: rawList,
+      diffSummary: null,
+      rewrittenHistory: null,
+      chatMessageIds,
+      settings,
+      nowMs,
+    });
+    if (preReset.shouldReset) {
+      const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+      return {
+        outcome: 'auto_rebase',
+        reason: preReset.reason,
+        messages: cloneMessages(rawList),
+        nextScopeState: fresh,
+        prefixPreserved: false,
+        jevResult: null,
+      };
+    }
+
+    const nextFrozenPrefix = [
+      ...cloneMessages(workingPrev.frozenSentPrefix),
+      ...cloneMessages(fastPath.newTailMessages),
+    ];
+    const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+    if (nextLedger.turns.length > 0 && !reroll.isReroll) {
+      nextLedger.frozenTurnCount += 1;
+    }
+
+    const outMessages = [...nextFrozenPrefix, ...cloneMessages(fastPath.postMessages)];
+    const verify = findCommonPrefix(workingPrev.frozenSentPrefix, outMessages);
+
+    return {
+      outcome: 'fast_path',
+      reason: reroll.isReroll ? 'reroll_fast_path' : 'exact_prefix_match',
+      messages: outMessages,
+      nextScopeState: {
+        ...workingPrev,
+        frozenSentPrefix: nextFrozenPrefix,
+        lastRawMessages: cloneMessages(rawList),
+        lastRawHash: currRawHash,
+        lastPostMessages: cloneMessages(fastPath.postMessages),
+        lastActiveUserId: activeUser.id,
+        lastActiveUserHash: activeUser.messageHash,
+        lastRequestAtMs: nowMs,
+        beforeLastTurn: snapshotBeforeThisTurn,
+        ledger: nextLedger,
+      },
+      prefixPreserved: verify.preserved,
+      jevResult: null,
+    };
+  }
+
+  // 6. Hierarchical prefix diff + past-history rewrite detection
+  const rewrittenHistory = detectRewrittenHistory(
+    workingPrev.lastRawMessages,
+    rawList,
+    chatMessageIds
+  );
+  const diffSummary = extractPrefixDiff(workingPrev.lastRawMessages, rawList, {
+    chatMessageIds,
+    lorebookHints,
+  });
+
+  // 7. Pre-Jev automatic Epoch Reset check (saves Jev call when reset is already required!)
+  const preReset = evaluatePreJevEpochReset({
+    prevScopeState: workingPrev,
+    currRawMessages: rawList,
+    diffSummary,
+    rewrittenHistory,
+    chatMessageIds,
+    settings,
+    nowMs,
+  });
+
+  if (preReset.shouldReset) {
+    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    return {
+      outcome: 'auto_rebase',
+      reason: preReset.reason,
+      messages: cloneMessages(rawList),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult: null,
+      diffSummary: {
+        hunkCount: diffSummary.hunks.length,
+        changeRatio: diffSummary.changeRatio,
+      },
+    };
+  }
+
+  // If diff yielded zero hunks (e.g., only trailing post-chat instruction changed while prefix stayed identical)
+  if (diffSummary.hunks.length === 0) {
+    const nextFrozenPrefix = [
+      ...cloneMessages(workingPrev.frozenSentPrefix),
+      ...cloneMessages(diffSummary.newTailMessages),
+    ];
+    const outMessages = [...nextFrozenPrefix, ...cloneMessages(diffSummary.postMessages)];
+    const verify = findCommonPrefix(workingPrev.frozenSentPrefix, outMessages);
+    return {
+      outcome: 'fast_path',
+      reason: 'post_chat_only_change',
+      messages: outMessages,
+      nextScopeState: {
+        ...workingPrev,
+        frozenSentPrefix: nextFrozenPrefix,
+        lastRawMessages: cloneMessages(rawList),
+        lastRawHash: currRawHash,
+        lastPostMessages: cloneMessages(diffSummary.postMessages),
+        lastActiveUserId: activeUser.id,
+        lastActiveUserHash: activeUser.messageHash,
+        lastRequestAtMs: nowMs,
+        beforeLastTurn: snapshotBeforeThisTurn,
+      },
+      prefixPreserved: verify.preserved,
+      jevResult: null,
+    };
+  }
+
+  // 8. Call OpenRouter Jev (~typesafe/jev-latest) — Fail-Open on missing key / error / timeout
+  if (!apiKey || typeof evaluateJevFn !== 'function') {
+    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    return {
+      outcome: 'fail_open',
+      reason: 'missing_api_key',
+      messages: cloneMessages(rawList),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult: null,
+    };
+  }
+
+  const jevResult = await evaluateJevFn({
+    hunks: diffSummary.hunks,
+    apiKey,
+    settings,
+  });
+
+  if (!jevResult || !jevResult.ok) {
+    // Fail-Open: pass original messages untouched and update baseline so next turn isn't desynced.
+    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    return {
+      outcome: 'fail_open',
+      reason: jevResult?.reason || 'jev_error',
+      error: jevResult?.error || 'Jev 호출 실패',
+      messages: cloneMessages(rawList),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult,
+    };
+  }
+
+  // 9. Post-Jev Epoch Reset evaluation
+  const postReset = evaluatePostJevEpochReset(diffSummary.hunks, jevResult.decisions, settings);
+  if (postReset.shouldReset) {
+    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    return {
+      outcome: 'auto_rebase',
+      reason: postReset.reason,
+      messages: cloneMessages(rawList),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult,
+    };
+  }
+
+  // 10. Select candidate blocks, deduplicate overlapping spans, and update Append Ledger
+  const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+  const priorLatestByKey = new Map();
+  for (const turn of nextLedger.turns) {
+    for (const item of turn.items || []) {
+      priorLatestByKey.set(item.key, {
+        hash: item.hash,
+        contentLabel: item.contentLabel,
+        shortLabel: item.shortLabel,
+      });
+    }
+  }
+
+  const turnLabel =
+    nextLedger.turns.reduce((max, t) => Math.max(max, Number(t.label) || 0), 0) + 1;
+  const seenSpans = new Set();
+  const seenKeysThisTurn = new Set();
+  const turnItems = [];
+  let seq = 0;
+  let ignoredCount = 0;
+
+  for (let i = 0; i < diffSummary.hunks.length; i++) {
+    const hunk = diffSummary.hunks[i];
+    const decision = jevResult.decisions[i];
+    if (!decision || decision.action === 'ignore_keep_frozen') {
+      ignoredCount += 1;
+      continue;
+    }
+
+    let selectedCandidate = null;
+    let blockText = '';
+    if (hunk.changeKind === 'removed') {
+      const label = buildSourceLabel(hunk, decision);
+      blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.shortLabel})`;
+    } else {
+      selectedCandidate =
+        (hunk.candidates || []).find((c) => c.level === decision.boundaryLevel) ||
+        (hunk.candidates || [])[0] ||
+        null;
+      blockText = selectedCandidate ? selectedCandidate.text : String(hunk.afterText || '').trim();
+    }
+
+    if (!blockText) continue;
+
+    // Deduplicate identical selected character span within the same message
+    if (selectedCandidate) {
+      const spanId = `${hunk.messageIndex}:${selectedCandidate.start}:${selectedCandidate.end}`;
+      if (seenSpans.has(spanId)) continue;
+      seenSpans.add(spanId);
+    }
+
+    const blockKey = buildBlockKey(hunk, decision, selectedCandidate);
+    if (seenKeysThisTurn.has(blockKey)) continue;
+    seenKeysThisTurn.add(blockKey);
+
+    const contentHash = hashText(blockText);
+    const { fullLabel, shortLabel } = buildSourceLabel(hunk, decision);
+    const prior = priorLatestByKey.get(blockKey);
+
+    if (prior && prior.hash === contentHash) {
+      turnItems.push({
+        key: blockKey,
+        hash: contentHash,
+        mode: 'ref',
+        contentLabel: prior.contentLabel,
+        sourceCategory: decision.sourceCategory,
+        sourceLabel: fullLabel,
+        shortLabel: prior.shortLabel || shortLabel,
+        priority: decision.priorityScore,
+        strongOverrideWarning: false,
+      });
+    } else {
+      seq += 1;
+      const contentLabel = `T${turnLabel}-${seq}`;
+      turnItems.push({
+        key: blockKey,
+        hash: contentHash,
+        mode: prior ? 'update' : 'full',
+        contentLabel,
+        ...(prior ? { replaces: prior.contentLabel } : {}),
+        sourceCategory: decision.sourceCategory,
+        sourceLabel: fullLabel,
+        shortLabel,
+        priority: decision.priorityScore,
+        strongOverrideWarning: Boolean(decision.strongOverrideWarning),
+        text: blockText,
+      });
+    }
+  }
+
+  const deltaText = formatDeltaMarkdown(turnLabel, turnItems, settings?.deltaTagName);
+  const deltaTokens = estimateTokens(deltaText);
+
+  // Check if adding this delta would cross the break-even token ceiling right now.
+  if (
+    deltaText &&
+    nextLedger.turns.length > 0 &&
+    nextLedger.totalDeltaTokens + deltaTokens > (settings?.maxDeltaTokens ?? 8000)
+  ) {
+    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    return {
+      outcome: 'auto_rebase',
+      reason: 'delta_tokens_limit_projected',
+      messages: cloneMessages(rawList),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult,
+    };
+  }
+
+  const tailWithDelta = assembleTailWithDelta(
+    diffSummary.newTailMessages,
+    deltaText,
+    settings?.insertPosition || 'before_last_user'
+  );
+
+  const nextFrozenPrefix = [...cloneMessages(workingPrev.frozenSentPrefix), ...tailWithDelta];
+  const outMessages = [...nextFrozenPrefix, ...cloneMessages(diffSummary.postMessages)];
+
+  // Guarantee byte-exact prefix preservation against previous frozen prefix!
+  const prefixCheck = findCommonPrefix(workingPrev.frozenSentPrefix, outMessages);
+
+  if (deltaText) {
+    nextLedger.turns.push({
+      id: activeUser.id,
+      label: turnLabel,
+      messageHash: activeUser.messageHash,
+      text: deltaText,
+      tokens: deltaTokens,
+      items: turnItems.map(({ text: _omitText, ...meta }) => meta),
+    });
+    nextLedger.totalDeltaTokens += deltaTokens;
+  }
+  nextLedger.frozenTurnCount += 1;
+
+  const refCount = turnItems.filter((it) => it.mode === 'ref').length;
+  const relocatedCount = turnItems.filter((it) => it.mode !== 'ref').length;
+
+  return {
+    outcome: relocatedCount > 0 || refCount > 0 ? 'relocated' : 'frozen_noise_ignored',
+    reason:
+      relocatedCount > 0
+        ? 'jev_relocated_to_tail'
+        : refCount > 0
+          ? 'jev_ref_only'
+          : 'jev_ignored_noise',
+    messages: outMessages,
+    nextScopeState: {
+      ...workingPrev,
+      frozenSentPrefix: nextFrozenPrefix,
+      lastRawMessages: cloneMessages(rawList),
+      lastRawHash: currRawHash,
+      lastPostMessages: cloneMessages(diffSummary.postMessages),
+      lastActiveUserId: activeUser.id,
+      lastActiveUserHash: activeUser.messageHash,
+      lastRequestAtMs: nowMs,
+      beforeLastTurn: snapshotBeforeThisTurn,
+      ledger: nextLedger,
+    },
+    prefixPreserved: prefixCheck.preserved,
+    jevResult,
+    summary: {
+      turnLabel: deltaText ? turnLabel : null,
+      relocatedCount,
+      refCount,
+      ignoredCount,
+      deltaTokens,
+    },
+  };
+}
+
+  // ===== src/ui.js =====
+const STYLE_ID = 'jevcache-ui-style';
+
+const UI_CSS = `
+:root {
+  color-scheme: dark;
+  --jc-bg: #0f1218;
+  --jc-surface: #171c26;
+  --jc-surface-2: #1f2633;
+  --jc-border: #2c3547;
+  --jc-text: #e6ebf5;
+  --jc-muted: #98a4bc;
+  --jc-accent: #5b8cff;
+  --jc-accent-hover: #739dff;
+  --jc-ok: #34d399;
+  --jc-warn: #fbbf24;
+  --jc-err: #f87171;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; width: 100%; height: 100%;
+  background: var(--jc-bg); color: var(--jc-text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
+  font-size: 14px; line-height: 1.5;
+}
+.jc-shell {
+  display: flex; flex-direction: column; height: 100%; max-width: 860px; margin: 0 auto;
+}
+.jc-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 14px 18px; border-bottom: 1px solid var(--jc-border); background: var(--jc-surface);
+}
+.jc-title-wrap { display: flex; align-items: center; gap: 10px; }
+.jc-title { font-size: 16px; font-weight: 700; margin: 0; }
+.jc-badge {
+  font-size: 11px; padding: 2px 8px; border-radius: 999px;
+  background: var(--jc-surface-2); border: 1px solid var(--jc-border); color: var(--jc-muted);
+}
+.jc-badge.on { border-color: rgba(52,211,153,.4); color: var(--jc-ok); }
+.jc-badge.off { border-color: rgba(248,113,113,.4); color: var(--jc-err); }
+.jc-header-actions { display: flex; align-items: center; gap: 8px; }
+.jc-tabs {
+  display: flex; gap: 4px; padding: 10px 18px 0;
+  border-bottom: 1px solid var(--jc-border); background: var(--jc-surface);
+}
+.jc-tab {
+  border: none; background: transparent; color: var(--jc-muted);
+  padding: 8px 14px; cursor: pointer; font-weight: 600; font-size: 13px;
+  border-bottom: 2px solid transparent;
+}
+.jc-tab.active { color: var(--jc-text); border-bottom-color: var(--jc-accent); }
+.jc-body { flex: 1; overflow-y: auto; padding: 16px 18px 28px; display: flex; flex-direction: column; gap: 14px; }
+.jc-card {
+  background: var(--jc-surface); border: 1px solid var(--jc-border);
+  border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;
+}
+.jc-card h2 { font-size: 14px; margin: 0; font-weight: 700; }
+.jc-help { font-size: 12px; color: var(--jc-muted); margin: 0; }
+.jc-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.jc-field { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 180px; }
+.jc-field label { font-size: 12px; font-weight: 600; color: var(--jc-muted); }
+.jc-input, .jc-select {
+  width: 100%; background: var(--jc-surface-2); color: var(--jc-text);
+  border: 1px solid var(--jc-border); border-radius: 7px; padding: 8px 10px; font-size: 13px;
+}
+.jc-input:focus, .jc-select:focus { outline: none; border-color: var(--jc-accent); }
+.jc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+.jc-btn {
+  border: 1px solid var(--jc-border); background: var(--jc-surface-2); color: var(--jc-text);
+  border-radius: 7px; padding: 7px 12px; font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.jc-btn:hover { border-color: var(--jc-accent); }
+.jc-btn.primary { background: var(--jc-accent); border-color: var(--jc-accent); color: #fff; }
+.jc-btn.primary:hover { background: var(--jc-accent-hover); }
+.jc-btn.danger { border-color: rgba(248,113,113,.45); color: var(--jc-err); }
+.jc-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.jc-status {
+  padding: 9px 12px; border-radius: 8px; font-size: 12.5px;
+  background: var(--jc-surface-2); border: 1px solid var(--jc-border);
+}
+.jc-status.ok { border-color: rgba(52,211,153,.45); color: var(--jc-ok); }
+.jc-status.err { border-color: rgba(248,113,113,.45); color: var(--jc-err); }
+.jc-status.warn { border-color: rgba(251,191,36,.45); color: var(--jc-warn); }
+.jc-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
+.jc-kpi {
+  background: var(--jc-surface-2); border: 1px solid var(--jc-border);
+  border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px;
+}
+.jc-kpi-label { font-size: 11.5px; color: var(--jc-muted); }
+.jc-kpi-val { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.jc-kpi-sub { font-size: 11px; color: var(--jc-muted); }
+.jc-log-list { display: flex; flex-direction: column; gap: 6px; }
+.jc-log-item {
+  background: var(--jc-surface-2); border: 1px solid var(--jc-border);
+  border-radius: 7px; padding: 8px 10px; font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap; word-break: break-word;
+}
+.jc-log-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 4px; color: var(--jc-muted); }
+.jc-log-sev-error { color: var(--jc-err); font-weight: 700; }
+.jc-log-sev-warn { color: var(--jc-warn); font-weight: 700; }
+.jc-log-sev-info { color: var(--jc-ok); font-weight: 700; }
+.jc-check { display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; font-size: 13px; }
+details.jc-details { border-top: 1px solid var(--jc-border); padding-top: 10px; }
+details.jc-details summary { cursor: pointer; font-size: 12.5px; color: var(--jc-muted); font-weight: 600; }
+`;
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'className') node.className = v;
+    else if (k === 'text') node.textContent = String(v);
+    else if (k === 'type') node.type = v;
+    else if (k === 'value') node.value = String(v);
+    else if (k === 'placeholder') node.placeholder = String(v);
+    else if (k === 'checked') node.checked = Boolean(v);
+    else if (k === 'disabled') node.disabled = Boolean(v);
+    else if (k === 'step' || k === 'min' || k === 'max') node.setAttribute(k, String(v));
+    else if (k.startsWith('on') && typeof v === 'function') {
+      node.addEventListener(k.slice(2).toLowerCase(), v);
+    } else if (v != null) {
+      node.setAttribute(k, String(v));
+    }
+  }
+  for (const child of Array.isArray(children) ? children : [children]) {
+    if (child == null) continue;
+    node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+  }
+  return node;
+}
+
+function formatUsd(usd) {
+  const n = Number(usd || 0);
+  if (!Number.isFinite(n) || n <= 0) return '$0.000000';
+  return `$${n.toFixed(6)}`;
+}
+function createSettingsUI(controller) {
+  let activeTab = 'settings';
+  let statusBanner = null; // { tone: 'ok'|'err'|'warn'|'', text: string }
+  let testingConnection = false;
+  let showKey = false;
+
+  function ensureStyles() {
+    if (typeof document === 'undefined') return;
+    if (!document.getElementById(STYLE_ID)) {
+      const style = document.createElement('style');
+      style.id = STYLE_ID;
+      style.textContent = UI_CSS;
+      document.head.appendChild(style);
+    }
+  }
+
+  function setStatus(tone, text) {
+    statusBanner = text ? { tone, text } : null;
+  }
+
+  async function render() {
+    if (typeof document === 'undefined' || !document.body) return;
+    ensureStyles();
+
+    const [settings, apiKey, storageKind, stats, logs, currentScopeInfo] = await Promise.all([
+      controller.getSettings(),
+      controller.getApiKey(),
+      controller.getLocalStorageKind(),
+      controller.getStats(),
+      controller.getLogs(),
+      controller.getCurrentScopeSummary(),
+    ]);
+
+    document.body.textContent = '';
+
+    const shell = el('div', { className: 'jc-shell' });
+
+    // Header
+    const header = el('header', { className: 'jc-header' }, [
+      el('div', { className: 'jc-title-wrap' }, [
+        el('h1', { className: 'jc-title', text: `${DISPLAY_NAME} v${VERSION}` }),
+        el('span', {
+          className: `jc-badge ${settings.enabled ? 'on' : 'off'}`,
+          text: settings.enabled ? '활성' : '비활성',
+        }),
+        el('span', { className: 'jc-badge', text: resolveModelSlug(settings) }),
+      ]),
+      el('div', { className: 'jc-header-actions' }, [
+        el('button', {
+          className: 'jc-btn',
+          type: 'button',
+          text: '기준점 초기화',
+          onClick: async () => {
+            const res = await controller.manualResetCurrentScope();
+            setStatus('ok', `현재 채팅(${res.scopeKey})의 캐시 기준점을 초기화했습니다.`);
+            await render();
+          },
+        }),
+        el('button', {
+          className: 'jc-btn',
+          type: 'button',
+          text: '닫기',
+          onClick: async () => {
+            await controller.closePanel();
+          },
+        }),
+      ]),
+    ]);
+    shell.appendChild(header);
+
+    // Tabs
+    const tabs = el('nav', { className: 'jc-tabs' }, [
+      el('button', {
+        className: `jc-tab ${activeTab === 'settings' ? 'active' : ''}`,
+        type: 'button',
+        text: '설정',
+        onClick: async () => {
+          activeTab = 'settings';
+          await render();
+        },
+      }),
+      el('button', {
+        className: `jc-tab ${activeTab === 'stats' ? 'active' : ''}`,
+        type: 'button',
+        text: `통계 (${stats.jevCalls})`,
+        onClick: async () => {
+          activeTab = 'stats';
+          await render();
+        },
+      }),
+      el('button', {
+        className: `jc-tab ${activeTab === 'logs' ? 'active' : ''}`,
+        type: 'button',
+        text: `진단 로그 (${logs.length})`,
+        onClick: async () => {
+          activeTab = 'logs';
+          await render();
+        },
+      }),
+    ]);
+    shell.appendChild(tabs);
+
+    const body = el('main', { className: 'jc-body' });
+
+    if (statusBanner) {
+      body.appendChild(
+        el('div', {
+          className: `jc-status ${statusBanner.tone || ''}`,
+          text: statusBanner.text,
+        })
+      );
+    }
+
+    if (activeTab === 'settings') {
+      body.appendChild(buildSettingsTab(settings, apiKey, storageKind, currentScopeInfo));
+    } else if (activeTab === 'stats') {
+      body.appendChild(buildStatsTab(stats));
+    } else {
+      body.appendChild(buildLogsTab(logs));
+    }
+
+    shell.appendChild(body);
+    document.body.appendChild(shell);
+  }
+
+  function buildSettingsTab(settings, apiKey, storageKind, currentScopeInfo) {
+    const frag = document.createDocumentFragment();
+    const draft = { ...settings };
+
+    // 1. OpenRouter API Key & Jev Model
+    const keyInput = el('input', {
+      className: 'jc-input',
+      type: showKey ? 'text' : 'password',
+      value: apiKey,
+      placeholder: 'sk-or-v1-...',
+    });
+
+    const apiCard = el('section', { className: 'jc-card' }, [
+      el('h2', { text: '1. OpenRouter 키 & Jev AI 모델' }),
+      el('p', {
+        className: 'jc-help',
+        text: `API 키는 세이브 파일과 분리된 기기 로컬 저장소(${storageKind})에만 저장되며, 로그에서는 자동 마스킹됩니다. 현재 등록 상태: ${maskApiKeyPreview(apiKey)}`,
+      }),
+      el('div', { className: 'jc-row' }, [
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: 'OpenRouter API Key' }),
+          keyInput,
+        ]),
+      ]),
+      el('div', { className: 'jc-row' }, [
+        el('div', { className: 'jc-header-actions' }, [
+          el('button', {
+            className: 'jc-btn primary',
+            type: 'button',
+            text: '키 저장',
+            onClick: async () => {
+              await controller.saveApiKey(keyInput.value);
+              setStatus('ok', keyInput.value.trim() ? 'OpenRouter API 키를 기기 로컬 저장소에 저장했습니다.' : '저장된 API 키를 삭제했습니다.');
+              await render();
+            },
+          }),
+          el('button', {
+            className: 'jc-btn',
+            type: 'button',
+            text: showKey ? '숨기기' : '보기',
+            onClick: async () => {
+              showKey = !showKey;
+              await render();
+            },
+          }),
+          el('button', {
+            className: 'jc-btn',
+            type: 'button',
+            disabled: testingConnection,
+            text: testingConnection ? '테스트 중…' : '연결 테스트',
+            onClick: async () => {
+              testingConnection = true;
+              setStatus('', 'OpenRouter Jev Decisions API 연결을 확인하고 있습니다…');
+              await render();
+              try {
+                const keyToTest = keyInput.value.trim() || apiKey;
+                const res = await controller.testConnection(keyToTest);
+                if (res.ok) {
+                  setStatus(
+                    'ok',
+                    `연결 성공 · 해석 모델: ${res.resolvedModel} · 지연: ${res.latencyMs}ms · 비용: ${formatUsd(res.usage?.costUsd)}`
+                  );
+                } else {
+                  setStatus('err', `연결 실패 (${res.reason}): ${res.error}`);
+                }
+              } finally {
+                testingConnection = false;
+                await render();
+              }
+            },
+          }),
+        ]),
+      ]),
+      el('div', { className: 'jc-grid' }, [
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '자동 등록 기본 모델 (읽기 전용)' }),
+          el('input', {
+            className: 'jc-input',
+            type: 'text',
+            value: DEFAULT_JEV_MODEL,
+            disabled: true,
+          }),
+        ]),
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '모델 버전 고정 (선택 · 비우면 최신 자동 추적)' }),
+          el('input', {
+            className: 'jc-input',
+            type: 'text',
+            value: draft.pinnedModel,
+            placeholder: '예: typesafe/jev-1.14 (비워두면 ~typesafe/jev-latest)',
+            onInput: (e) => {
+              draft.pinnedModel = e.target.value;
+            },
+          }),
+        ]),
+      ]),
+    ]);
+    frag.appendChild(apiCard);
+
+    // 2. Prompt Rebuild Settings
+    const enabledCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.enabled,
+      onChange: (e) => {
+        draft.enabled = e.target.checked;
+      },
+    });
+    const loreHintCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.useLorebookHints,
+      onChange: (e) => {
+        draft.useLorebookHints = e.target.checked;
+      },
+    });
+
+    const insertSelect = el(
+      'select',
+      {
+        className: 'jc-select',
+        onChange: (e) => {
+          draft.insertPosition = e.target.value;
+        },
+      },
+      [
+        el('option', { value: 'before_last_user', text: '최신 사용자 입력 직전 (별도 참고 블럭 · 권장)' }),
+        el('option', { value: 'after_last_user', text: '최신 사용자 입력 직후 (별도 참고 블럭)' }),
+        el('option', { value: 'append_last_user', text: '최신 사용자 메시지 본문 말미에 합치기' }),
+      ]
+    );
+    insertSelect.value = draft.insertPosition;
+
+    const rebuildCard = el('section', { className: 'jc-card' }, [
+      el('h2', { text: '2. 송신 전문 재구성 설정' }),
+      el('label', { className: 'jc-check' }, [enabledCheck, 'Jevcache 활성화 (메인 모델 요청 캐싱 최적화)']),
+      el('label', { className: 'jc-check' }, [loreHintCheck, '활성 로어북 이름 힌트 수집 (출처 라벨 정확도 향상)']),
+      el('div', { className: 'jc-grid' }, [
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '말미 변경 자료 태그명' }),
+          el('input', {
+            className: 'jc-input',
+            type: 'text',
+            value: draft.deltaTagName,
+            placeholder: DEFAULT_SETTINGS.deltaTagName,
+            onInput: (e) => {
+              draft.deltaTagName = e.target.value;
+            },
+          }),
+        ]),
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '말미 블럭 삽입 위치' }),
+          insertSelect,
+        ]),
+      ]),
+    ]);
+    frag.appendChild(rebuildCard);
+
+    // 3. Auto Epoch Reset & Break-Even Controls
+    const rebaseCard = el('section', { className: 'jc-card' }, [
+      el('h2', { text: '3. 자동 리베이스(Epoch Reset) 손익분기 제어' }),
+      el('p', {
+        className: 'jc-help',
+        text: currentScopeInfo
+          ? `현재 채팅(${currentScopeInfo.scopeKey}): 동결 ${currentScopeInfo.frozenTurnCount}턴 · 누적 델타 약 ${currentScopeInfo.totalDeltaTokens.toLocaleString()} 토큰`
+          : '현재 채팅에 저장된 캐시 기준점이 아직 없습니다 (다음 전송 시 자동 생성).',
+      }),
+      el('div', { className: 'jc-grid' }, [
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '프리픽스 변경 비율 상한 (%)' }),
+          el('input', {
+            className: 'jc-input',
+            type: 'number',
+            min: 5,
+            max: 95,
+            step: 5,
+            value: Math.round(draft.maxChangeRatio * 100),
+            onInput: (e) => {
+              draft.maxChangeRatio = Number(e.target.value) / 100;
+            },
+          }),
+        ]),
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '누적 델타 토큰 상한' }),
+          el('input', {
+            className: 'jc-input',
+            type: 'number',
+            min: 500,
+            max: 200000,
+            step: 500,
+            value: draft.maxDeltaTokens,
+            onInput: (e) => {
+              draft.maxDeltaTokens = Number(e.target.value);
+            },
+          }),
+        ]),
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '최대 연속 동결 턴 수' }),
+          el('input', {
+            className: 'jc-input',
+            type: 'number',
+            min: 1,
+            max: 200,
+            step: 1,
+            value: draft.maxFrozenTurns,
+            onInput: (e) => {
+              draft.maxFrozenTurns = Number(e.target.value);
+            },
+          }),
+        ]),
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '비활성 TTL 만료 리베이스 (초 · 0=끔)' }),
+          el('input', {
+            className: 'jc-input',
+            type: 'number',
+            min: 0,
+            max: 86400,
+            step: 60,
+            value: draft.implicitTtlSeconds,
+            onInput: (e) => {
+              draft.implicitTtlSeconds = Number(e.target.value);
+            },
+          }),
+        ]),
+      ]),
+      el('details', { className: 'jc-details' }, [
+        el('summary', { text: '고급 설정 (Jev 타임아웃 및 신뢰도 임계값)' }),
+        el('div', { className: 'jc-grid', style: 'margin-top: 10px;' }, [
+          el('div', { className: 'jc-field' }, [
+            el('label', { text: 'Jev 요청 타임아웃 (ms · 초과 시 Fail-Open)' }),
+            el('input', {
+              className: 'jc-input',
+              type: 'number',
+              min: 1000,
+              max: 30000,
+              step: 500,
+              value: draft.timeoutMs,
+              onInput: (e) => {
+                draft.timeoutMs = Number(e.target.value);
+              },
+            }),
+          ]),
+          el('div', { className: 'jc-field' }, [
+            el('label', { text: 'Action 신뢰도 임계값 (0.1~0.99)' }),
+            el('input', {
+              className: 'jc-input',
+              type: 'number',
+              min: 0.1,
+              max: 0.99,
+              step: 0.05,
+              value: draft.actionConfidenceThreshold,
+              onInput: (e) => {
+                draft.actionConfidenceThreshold = Number(e.target.value);
+              },
+            }),
+          ]),
+          el('div', { className: 'jc-field' }, [
+            el('label', { text: 'Boundary 신뢰도 임계값 (0.1~0.99)' }),
+            el('input', {
+              className: 'jc-input',
+              type: 'number',
+              min: 0.1,
+              max: 0.99,
+              step: 0.05,
+              value: draft.boundaryConfidenceThreshold,
+              onInput: (e) => {
+                draft.boundaryConfidenceThreshold = Number(e.target.value);
+              },
+            }),
+          ]),
+          el('div', { className: 'jc-field' }, [
+            el('label', { text: '상충 경고 확률 임계값 (0.1~0.99)' }),
+            el('input', {
+              className: 'jc-input',
+              type: 'number',
+              min: 0.1,
+              max: 0.99,
+              step: 0.05,
+              value: draft.contradictionWarningThreshold,
+              onInput: (e) => {
+                draft.contradictionWarningThreshold = Number(e.target.value);
+              },
+            }),
+          ]),
+        ]),
+      ]),
+      el('div', { className: 'jc-row' }, [
+        el('div', { className: 'jc-header-actions' }, [
+          el('button', {
+            className: 'jc-btn primary',
+            type: 'button',
+            text: '설정 저장',
+            onClick: async () => {
+              await controller.saveSettings(draft);
+              setStatus('ok', '설정을 저장했습니다.');
+              await render();
+            },
+          }),
+          el('button', {
+            className: 'jc-btn',
+            type: 'button',
+            text: '기본값 복원',
+            onClick: async () => {
+              await controller.saveSettings(DEFAULT_SETTINGS);
+              setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
+              await render();
+            },
+          }),
+        ]),
+        el('button', {
+          className: 'jc-btn danger',
+          type: 'button',
+          text: '전체 채팅 기준점 초기화',
+          onClick: async () => {
+            await controller.clearAllScopes();
+            setStatus('warn', '저장된 모든 채팅의 캐시 기준점을 초기화했습니다.');
+            await render();
+          },
+        }),
+      ]),
+    ]);
+    frag.appendChild(rebaseCard);
+
+    return frag;
+  }
+
+  function buildStatsTab(stats) {
+    const avgLatency =
+      stats.jevCalls > 0 ? Math.round(stats.jevTotalLatencyMs / stats.jevCalls) : 0;
+    const fastRate =
+      stats.totalRequests > 0
+        ? Math.round((stats.fastPathSkips / stats.totalRequests) * 100)
+        : 0;
+
+    return el('section', { className: 'jc-card' }, [
+      el('div', { className: 'jc-row' }, [
+        el('h2', { text: 'Jev usage.cost 및 캐시 유지 통계' }),
+        el('button', {
+          className: 'jc-btn danger',
+          type: 'button',
+          text: '통계 초기화',
+          onClick: async () => {
+            await controller.resetStats();
+            setStatus('warn', '통계를 초기화했습니다.');
+            await render();
+          },
+        }),
+      ]),
+      el('div', { className: 'jc-kpi-grid' }, [
+        el('div', { className: 'jc-kpi' }, [
+          el('span', { className: 'jc-kpi-label', text: '누적 Jev 비용 (usage.cost)' }),
+          el('span', { className: 'jc-kpi-val', text: formatUsd(stats.jevCostUsd) }),
+          el('span', {
+            className: 'jc-kpi-sub',
+            text: `입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok · 출력 무료`,
+          }),
+        ]),
+        el('div', { className: 'jc-kpi' }, [
+          el('span', { className: 'jc-kpi-label', text: 'Jev 호출 / 오류' }),
+          el('span', { className: 'jc-kpi-val', text: `${stats.jevCalls} / ${stats.jevErrors}` }),
+          el('span', { className: 'jc-kpi-sub', text: `평균 지연 ${avgLatency}ms` }),
+        ]),
+        el('div', { className: 'jc-kpi' }, [
+          el('span', { className: 'jc-kpi-label', text: 'Fast Path 스킵 (Jev 0회)' }),
+          el('span', { className: 'jc-kpi-val', text: `${stats.fastPathSkips} (${fastRate}%)` }),
+          el('span', { className: 'jc-kpi-sub', text: `전체 처리 요청 ${stats.totalRequests}회` }),
+        ]),
+        el('div', { className: 'jc-kpi' }, [
+          el('span', { className: 'jc-kpi-label', text: '프리픽스 바이트 유지' }),
+          el('span', { className: 'jc-kpi-val', text: `${stats.prefixKeptCount}회` }),
+          el('span', {
+            className: 'jc-kpi-sub',
+            text: `자동 리베이스 ${stats.autoRebaseCount} · 수동 ${stats.manualRebaseCount}`,
+          }),
+        ]),
+        el('div', { className: 'jc-kpi' }, [
+          el('span', { className: 'jc-kpi-label', text: '재배치 블럭 / ref 중복 생략' }),
+          el('span', {
+            className: 'jc-kpi-val',
+            text: `${stats.relocatedBlocksCount} / ${stats.refDeduplicatedCount}`,
+          }),
+          el('span', {
+            className: 'jc-kpi-sub',
+            text: stats.lastResolvedModel ? `최근 모델: ${stats.lastResolvedModel}` : '호출 이력 없음',
+          }),
+        ]),
+      ]),
+    ]);
+  }
+
+  function buildLogsTab(logs) {
+    const list = el('div', { className: 'jc-log-list' });
+    if (!logs || logs.length === 0) {
+      list.appendChild(el('p', { className: 'jc-help', text: '기록된 진단 로그가 없습니다.' }));
+    } else {
+      for (const entry of logs) {
+        const sevClass =
+          entry.severity === 'error'
+            ? 'jc-log-sev-error'
+            : entry.severity === 'warn'
+              ? 'jc-log-sev-warn'
+              : 'jc-log-sev-info';
+        list.appendChild(
+          el('div', { className: 'jc-log-item' }, [
+            el('div', { className: 'jc-log-head' }, [
+              el('span', { className: sevClass, text: `[${entry.severity.toUpperCase()}] ${entry.event}` }),
+              el('span', { text: entry.time }),
+            ]),
+            entry.details ? el('div', { text: JSON.stringify(entry.details) }) : null,
+          ])
+        );
+      }
+    }
+
+    return el('section', { className: 'jc-card' }, [
+      el('div', { className: 'jc-row' }, [
+        el('h2', { text: '진단 로그 (민감정보 자동 마스킹 · 최근 80건)' }),
+        el('div', { className: 'jc-header-actions' }, [
+          el('button', {
+            className: 'jc-btn',
+            type: 'button',
+            text: '복사',
+            onClick: async () => {
+              const text = JSON.stringify(logs, null, 2);
+              try {
+                await navigator.clipboard.writeText(text);
+                setStatus('ok', '마스킹된 로그를 클립보드에 복사했습니다.');
+              } catch {
+                setStatus('warn', '클립보드 권한이 없어 복사에 실패했습니다.');
+              }
+              await render();
+            },
+          }),
+          el('button', {
+            className: 'jc-btn danger',
+            type: 'button',
+            text: '비우기',
+            onClick: async () => {
+              await controller.clearLogs();
+              setStatus('warn', '진단 로그를 비웠습니다.');
+              await render();
+            },
+          }),
+        ]),
+      ]),
+      list,
+    ]);
+  }
+
+  return {
+    render,
+    setStatus,
+  };
+}
+
+  // ===== src/main.js =====
+function createJevcacheController(api, options = {}) {
+  const storage = createStorage(api);
+  const fetchFn = options.fetchFn || null;
+  const nowFn = options.nowFn || (() => Date.now());
+
+  // Short-lived in-memory replay cache so RisuAI's internal retry loop
+  // (`while(true)` in request.ts) never triggers a duplicate Jev API call.
+  const recentRawCache = new Map();
+
+  function pruneRecentCache(nowMs) {
+    for (const [k, v] of recentRawCache.entries()) {
+      if (nowMs - v.at > RECENT_REQUEST_TTL_MS) {
+        recentRawCache.delete(k);
+      }
+    }
+    while (recentRawCache.size > 16) {
+      const oldestKey = recentRawCache.keys().next().value;
+      recentRawCache.delete(oldestKey);
+    }
+  }
+
+  async function handleBeforeRequest(messages, modelMode) {
+    // Only optimize RisuAI main model requests; pass through submodel/memory/emotion/translate/otherAx.
+    if (modelMode && modelMode !== 'model') {
+      return messages;
+    }
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return messages;
+    }
+
+    const nowMs = nowFn();
+    try {
+      const settings = await storage.getSettings();
+      if (!settings.enabled) {
+        return messages;
+      }
+
+      const scope = await resolveChatScope(api, messages, settings);
+      const rawHash = rawMessagesHash(messages);
+      const cacheKey = `${scope.scopeKey}:${rawHash}`;
+
+      pruneRecentCache(nowMs);
+      const recent = recentRawCache.get(cacheKey);
+      if (recent && nowMs - recent.at <= RECENT_REQUEST_TTL_MS) {
+        return cloneMessages(recent.messages);
+      }
+
+      const [prevScopeState, apiKey] = await Promise.all([
+        storage.getScopeState(scope.scopeKey),
+        storage.getApiKey(),
+      ]);
+
+      const result = await processRequestTurn({
+        scopeKey: scope.scopeKey,
+        currRawMessages: messages,
+        prevScopeState,
+        chatMessageIds: scope.chatMessageIds,
+        lorebookHints: scope.lorebookHints,
+        settings,
+        apiKey,
+        nowMs,
+        evaluateJevFn: ({ hunks, apiKey: key, settings: cfg }) =>
+          evaluateHunksWithJev({ hunks, apiKey: key, settings: cfg, fetchFn, api }),
+      });
+
+      if (result.nextScopeState) {
+        await storage.saveScopeState(scope.scopeKey, result.nextScopeState);
+      }
+
+      recentRawCache.set(cacheKey, {
+        at: nowMs,
+        messages: cloneMessages(result.messages),
+      });
+
+      // Update usage.cost and cache stats
+      await storage.updateStats((st) => {
+        st.totalRequests += 1;
+        if (
+          result.outcome === 'fast_path' ||
+          result.outcome === 'fast_path_replay' ||
+          result.outcome === 'continue_transient'
+        ) {
+          st.fastPathSkips += 1;
+        }
+        if (result.prefixPreserved) {
+          st.prefixKeptCount += 1;
+        }
+        if (result.outcome === 'auto_rebase') {
+          st.autoRebaseCount += 1;
+        }
+        if (result.summary) {
+          st.relocatedBlocksCount += result.summary.relocatedCount || 0;
+          st.refDeduplicatedCount += result.summary.refCount || 0;
+        }
+        if (result.jevResult) {
+          if (result.jevResult.ok) {
+            st.jevCalls += result.jevResult.callCount || 1;
+            st.jevInputTokens += result.jevResult.usage?.inputTokens || 0;
+            st.jevCostUsd += result.jevResult.usage?.costUsd || 0;
+            st.jevTotalLatencyMs += result.jevResult.latencyMs || 0;
+            if (result.jevResult.resolvedModel) {
+              st.lastResolvedModel = result.jevResult.resolvedModel;
+            }
+          } else {
+            st.jevErrors += 1;
+          }
+        }
+      });
+
+      if (settings.debugLogging) {
+        const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
+        await storage.appendLog(severity, `request.${result.outcome}`, {
+          scopeKey: scope.scopeKey,
+          reason: result.reason || null,
+          prefixPreserved: result.prefixPreserved,
+          error: result.error || null,
+          summary: result.summary || null,
+          jev: result.jevResult
+            ? {
+                ok: result.jevResult.ok,
+                model: result.jevResult.resolvedModel || null,
+                latencyMs: result.jevResult.latencyMs || 0,
+                inputTokens: result.jevResult.usage?.inputTokens || 0,
+                costUsd: result.jevResult.usage?.costUsd || 0,
+                decisions: (result.jevResult.decisions || []).map((d) => ({
+                  id: d.hunkId,
+                  action: d.action,
+                  actionConf: Number((d.actionConfidence || 0).toFixed(2)),
+                  boundary: d.boundaryLevel,
+                  source: d.sourceCategory,
+                  contradiction: Number((d.contradictionProb || 0).toFixed(2)),
+                })),
+              }
+            : null,
+        });
+      }
+
+      return result.messages;
+    } catch (err) {
+      // Fail-Open: never block main model chat generation on plugin errors.
+      try {
+        await storage.updateStats((st) => {
+          st.totalRequests += 1;
+          st.jevErrors += 1;
+        });
+        await storage.appendLog('error', 'request.unhandled_fail_open', {
+          error: redactString(err?.message || String(err)),
+        });
+      } catch {
+        // Ignore secondary logging failures
+      }
+      return messages;
+    }
+  }
+
+  async function manualResetCurrentScope() {
+    const settings = await storage.getSettings();
+    const scope = await resolveChatScope(api, [], settings);
+    await storage.deleteScopeState(scope.scopeKey);
+    recentRawCache.clear();
+    await storage.updateStats((st) => {
+      st.manualRebaseCount += 1;
+    });
+    await storage.appendLog('info', 'scope.manual_reset', { scopeKey: scope.scopeKey });
+    return scope;
+  }
+
+  async function getCurrentScopeSummary() {
+    const settings = await storage.getSettings();
+    const scope = await resolveChatScope(api, [], settings);
+    const state = await storage.getScopeState(scope.scopeKey);
+    if (!state || !state.ledger) return null;
+    return {
+      scopeKey: scope.scopeKey,
+      frozenTurnCount: state.ledger.frozenTurnCount || 0,
+      totalDeltaTokens: state.ledger.totalDeltaTokens || 0,
+      turnsCount: Array.isArray(state.ledger.turns) ? state.ledger.turns.length : 0,
+    };
+  }
+
+  const controller = {
+    handleBeforeRequest,
+    manualResetCurrentScope,
+    getCurrentScopeSummary,
+    getSettings: () => storage.getSettings(),
+    saveSettings: (next) => storage.saveSettings(next),
+    getApiKey: () => storage.getApiKey(),
+    saveApiKey: (key) => storage.setApiKey(key),
+    getLocalStorageKind: () => storage.getLocalStorageKind(),
+    getStats: () => storage.getStats(),
+    resetStats: () => storage.resetStats(),
+    getLogs: () => storage.getLogs(),
+    clearLogs: () => storage.clearLogs(),
+    async clearAllScopes() {
+      await storage.clearAllScopes();
+      recentRawCache.clear();
+      await storage.appendLog('warn', 'scope.clear_all', {});
+    },
+    async testConnection(keyOverride) {
+      const [settings, savedKey] = await Promise.all([
+        storage.getSettings(),
+        storage.getApiKey(),
+      ]);
+      const key = typeof keyOverride === 'string' && keyOverride.trim() ? keyOverride.trim() : savedKey;
+      const res = await testJevConnection({ apiKey: key, settings, fetchFn, api });
+      if (res.ok) {
+        await storage.updateStats((st) => {
+          st.jevCalls += 1;
+          st.jevInputTokens += res.usage?.inputTokens || 0;
+          st.jevCostUsd += res.usage?.costUsd || 0;
+          st.jevTotalLatencyMs += res.latencyMs || 0;
+          st.lastResolvedModel = res.resolvedModel || st.lastResolvedModel;
+        });
+        await storage.appendLog('info', 'connection.test_ok', {
+          model: res.resolvedModel,
+          latencyMs: res.latencyMs,
+          costUsd: res.usage?.costUsd || 0,
+        });
+      } else {
+        await storage.appendLog('error', 'connection.test_failed', {
+          reason: res.reason,
+          httpStatus: res.httpStatus || null,
+          error: res.error,
+        });
+      }
+      return res;
+    },
+    async openPanel() {
+      if (api && typeof api.showContainer === 'function') {
+        await api.showContainer('fullscreen');
+      }
+      await ui.render();
+    },
+    async closePanel() {
+      if (api && typeof api.hideContainer === 'function') {
+        await api.hideContainer();
+      }
+    },
+  };
+
+  const ui = createSettingsUI(controller);
+  return controller;
+}
+async function initJevcachePlugin() {
+  const api = globalThis.Risuai || globalThis.risuai;
+  if (!api) return null;
+
+  const controller = createJevcacheController(api);
+  const registeredUiIds = [];
+
+  if (typeof api.addRisuReplacer === 'function') {
+    await api.addRisuReplacer('beforeRequest', controller.handleBeforeRequest);
+  }
+
+  if (typeof api.registerSetting === 'function') {
+    try {
+      const id = await api.registerSetting(
+        DISPLAY_NAME,
+        () => controller.openPanel(),
+        '',
+        'none',
+        'jevcache:settings'
+      );
+      if (id) registeredUiIds.push(id);
+    } catch {
+      // Ignore if host setting registration signature differs
+    }
+  }
+
+  if (typeof api.registerButton === 'function') {
+    try {
+      const openBtnId = await api.registerButton(
+        {
+          name: 'Jevcache 설정',
+          icon: '⚡',
+          iconType: 'html',
+          location: 'chat',
+          id: 'jevcache-open-chat',
+        },
+        () => controller.openPanel()
+      );
+      if (openBtnId) registeredUiIds.push(openBtnId);
+
+      const resetBtnId = await api.registerButton(
+        {
+          name: 'Jevcache 기준점 초기화',
+          icon: '↺',
+          iconType: 'html',
+          location: 'chat',
+          id: 'jevcache-reset-chat',
+        },
+        async () => {
+          await controller.manualResetCurrentScope();
+        }
+      );
+      if (resetBtnId) registeredUiIds.push(resetBtnId);
+    } catch {
+      // Ignore if chat menu button registration is unavailable
+    }
+  }
+
+  if (typeof api.onUnload === 'function') {
+    await api.onUnload(async () => {
+      if (typeof api.removeRisuReplacer === 'function') {
+        try {
+          await api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest);
+        } catch {
+          // Ignore unload cleanup errors
+        }
+      }
+      if (typeof api.unregisterUIPart === 'function') {
+        for (const id of registeredUiIds) {
+          try {
+            await api.unregisterUIPart(id);
+          } catch {
+            // Ignore unload cleanup errors
+          }
+        }
+      }
+    });
+  }
+
+  return controller;
+}
+
+  if (typeof initJevcachePlugin === 'function') {
+    initJevcachePlugin();
+  }
+})();

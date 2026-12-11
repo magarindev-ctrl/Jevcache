@@ -1,0 +1,210 @@
+export const VERSION = '0.1.0';
+export const PLUGIN_NAME = 'jevcache';
+export const DISPLAY_NAME = 'Jevcache';
+
+export const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
+export const DEFAULT_JEV_MODEL = '~typesafe/jev-latest';
+export const LEDGER_VERSION = 1;
+
+export const STORAGE_KEYS = Object.freeze({
+  // Synced plugin storage (never stores API keys or heavy snapshots)
+  settings: 'jevcache:settings',
+  stats: 'jevcache:stats',
+  logs: 'jevcache:logs',
+  // Device-local storage (API key & per-chat snapshots/ledgers)
+  localApiKey: 'jevcache:local:openrouter-api-key',
+  localScopeIndex: 'jevcache:local:scope-index',
+  localScopePrefix: 'jevcache:local:scope:',
+});
+
+export const MAX_SCOPES = 30;
+export const MAX_LOG_ENTRIES = 80;
+export const RECENT_REQUEST_TTL_MS = 30_000;
+
+export const INSERT_POSITIONS = Object.freeze([
+  'before_last_user',
+  'after_last_user',
+  'append_last_user',
+]);
+
+export const SOURCE_CATEGORY_LABELS = Object.freeze({
+  lorebook: '로어북',
+  status_tracker: '상태창',
+  memory_summary: '기억·요약',
+  system_directive: '시스템 지침',
+  persona_character: '캐릭터·페르소나',
+  chat_correction: '과거 대화 보정',
+  other_dynamic: '동적 자료',
+});
+
+export const DEFAULT_SETTINGS = Object.freeze({
+  enabled: true,
+  model: DEFAULT_JEV_MODEL,
+  pinnedModel: '',
+  timeoutMs: 4000,
+  deltaTagName: '이번턴_변경된_자료',
+  insertPosition: 'before_last_user',
+  actionConfidenceThreshold: 0.6,
+  boundaryConfidenceThreshold: 0.55,
+  contradictionWarningThreshold: 0.75,
+  contradictionRebaseThreshold: 0.9,
+  maxChangeRatio: 0.3,
+  maxDeltaTokens: 8000,
+  maxFrozenTurns: 12,
+  implicitTtlSeconds: 600,
+  maxStateBytes: 28000,
+  maxHunksPerBatch: 5,
+  useLorebookHints: true,
+  debugLogging: true,
+});
+
+function clampNumber(value, fallback, min, max, integer = false) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.min(max, Math.max(min, n));
+  return integer ? Math.trunc(clamped) : clamped;
+}
+
+export function sanitizeTagName(raw) {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[<>"'`/\s]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 64);
+  return cleaned || DEFAULT_SETTINGS.deltaTagName;
+}
+
+export function normalizeSettings(raw) {
+  const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const pinnedModel = typeof input.pinnedModel === 'string' ? input.pinnedModel.trim() : '';
+  const insertPosition = INSERT_POSITIONS.includes(input.insertPosition)
+    ? input.insertPosition
+    : DEFAULT_SETTINGS.insertPosition;
+
+  return {
+    enabled: input.enabled !== false,
+    model: DEFAULT_JEV_MODEL,
+    pinnedModel,
+    timeoutMs: clampNumber(input.timeoutMs, DEFAULT_SETTINGS.timeoutMs, 1000, 30000, true),
+    deltaTagName: sanitizeTagName(input.deltaTagName),
+    insertPosition,
+    actionConfidenceThreshold: clampNumber(
+      input.actionConfidenceThreshold,
+      DEFAULT_SETTINGS.actionConfidenceThreshold,
+      0.1,
+      0.99
+    ),
+    boundaryConfidenceThreshold: clampNumber(
+      input.boundaryConfidenceThreshold,
+      DEFAULT_SETTINGS.boundaryConfidenceThreshold,
+      0.1,
+      0.99
+    ),
+    contradictionWarningThreshold: clampNumber(
+      input.contradictionWarningThreshold,
+      DEFAULT_SETTINGS.contradictionWarningThreshold,
+      0.1,
+      0.99
+    ),
+    contradictionRebaseThreshold: clampNumber(
+      input.contradictionRebaseThreshold,
+      DEFAULT_SETTINGS.contradictionRebaseThreshold,
+      0.2,
+      0.99
+    ),
+    maxChangeRatio: clampNumber(input.maxChangeRatio, DEFAULT_SETTINGS.maxChangeRatio, 0.05, 0.95),
+    maxDeltaTokens: clampNumber(
+      input.maxDeltaTokens,
+      DEFAULT_SETTINGS.maxDeltaTokens,
+      500,
+      200000,
+      true
+    ),
+    maxFrozenTurns: clampNumber(
+      input.maxFrozenTurns,
+      DEFAULT_SETTINGS.maxFrozenTurns,
+      1,
+      200,
+      true
+    ),
+    implicitTtlSeconds: clampNumber(
+      input.implicitTtlSeconds,
+      DEFAULT_SETTINGS.implicitTtlSeconds,
+      0,
+      86400,
+      true
+    ),
+    maxStateBytes: clampNumber(
+      input.maxStateBytes,
+      DEFAULT_SETTINGS.maxStateBytes,
+      4000,
+      32000,
+      true
+    ),
+    maxHunksPerBatch: clampNumber(
+      input.maxHunksPerBatch,
+      DEFAULT_SETTINGS.maxHunksPerBatch,
+      1,
+      10,
+      true
+    ),
+    useLorebookHints: input.useLorebookHints !== false,
+    debugLogging: input.debugLogging !== false,
+  };
+}
+
+export function resolveModelSlug(settings) {
+  const pinned = settings && typeof settings.pinnedModel === 'string'
+    ? settings.pinnedModel.trim()
+    : '';
+  return pinned || DEFAULT_JEV_MODEL;
+}
+
+/**
+ * Fast deterministic 64-bit hex hash (dual FNV-1a) for synchronous prefix/segment comparison.
+ */
+export function hashText(input) {
+  const str = typeof input === 'string' ? input : JSON.stringify(input ?? '');
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5 ^ 0x9e3779b9;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + ((i + 1) & 0xff);
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * Conservative token estimator that accounts for CJK/Korean denser tokenization (~1.5 chars/token)
+ * and ASCII/Latin text (~3.8 chars/token).
+ */
+export function estimateTokens(text) {
+  const str = typeof text === 'string' ? text : '';
+  if (!str) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (
+      (code >= 0xac00 && code <= 0xd7af) ||
+      (code >= 0x3040 && code <= 0x30ff) ||
+      (code >= 0x4e00 && code <= 0x9fff)
+    ) {
+      cjk += 1;
+    } else {
+      other += 1;
+    }
+  }
+  return Math.ceil(cjk / 1.5 + other / 3.8);
+}
+
+export function utf8ByteLength(text) {
+  const str = typeof text === 'string' ? text : '';
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(str).byteLength;
+  }
+  return str.length * 2;
+}

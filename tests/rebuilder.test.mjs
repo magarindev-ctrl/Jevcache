@@ -1,0 +1,468 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DEFAULT_SETTINGS } from '../src/config.js';
+import { findCommonPrefix } from '../src/diff.js';
+import {
+  processRequestTurn,
+  escapeDeltaTagContent,
+  validateLedgerIntegrity,
+} from '../src/rebuilder.js';
+import { CONTINUE_SENTINEL, DELTA_MSG_NAME } from '../src/scope.js';
+
+function makeMockJev(overrides = {}) {
+  let callCount = 0;
+  const fn = async ({ hunks }) => {
+    callCount += 1;
+    const decisions = hunks.map((h) => ({
+      hunkId: h.id,
+      action: overrides.action || 'relocate_to_tail',
+      actionConfidence: 0.94,
+      boundaryLevel:
+        overrides.boundaryLevel ||
+        (h.candidates.some((c) => c.level === 'L2_section')
+          ? 'L2_section'
+          : h.candidates[0]?.level || 'L4_message'),
+      boundaryConfidence: 0.9,
+      sourceCategory: overrides.sourceCategory || 'status_tracker',
+      sourceConfidence: 0.95,
+      contradictionProb: overrides.contradictionProb ?? 0.25,
+      strongOverrideWarning: (overrides.contradictionProb ?? 0.25) >= 0.75,
+      severeContradiction: (overrides.contradictionProb ?? 0.25) >= 0.9,
+      priorityScore: overrides.priorityScore ?? 1.8,
+    }));
+    return {
+      ok: true,
+      decisions,
+      resolvedModel: 'typesafe/jev-1.14-test',
+      usage: { inputTokens: 600, outputTokens: 40, costUsd: 0.0000252 },
+      latencyMs: 120,
+      callCount: 1,
+    };
+  };
+  fn.getCallCount = () => callCount;
+  return fn;
+}
+
+const LONG_STATIC_SYSTEM =
+  'You are an immersive Korean RPG narrator. Maintain world consistency, rich sensory description, and character voice at all times.\n' +
+  'Rule 1: Respect player agency.\nRule 2: Keep pacing engaging.\nRule 3: Track physical geography accurately.\n' +
+  'Rule 4: Describe lighting, temperature, sound, and NPC reactions naturally without breaking immersion.\n' +
+  'Rule 5: Always output well-structured Korean prose with clean paragraph breaks and clear dialogue formatting.\n';
+
+test('Multi-turn byte-exact prefix freezing + Fast Path + update/replaces + ref deduplication', async () => {
+  const jev = makeMockJev();
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5']);
+  const post = { role: 'system', content: '[Post-History Note]' };
+
+  // Turn 1: Baseline (no prior snapshot)
+  const raw1 = [
+    { role: 'system', content: `${LONG_STATIC_SYSTEM}\n<Status>\nHP: 100/100\nLocation: 광장\n</Status>` },
+    { role: 'user', memo: 'u1', content: '모험을 시작한다.' },
+    post,
+  ];
+  const r1 = await processRequestTurn({
+    scopeKey: 'char:c1:chat:t1',
+    currRawMessages: raw1,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  assert.equal(r1.outcome, 'baseline_created');
+  assert.equal(jev.getCallCount(), 0);
+
+  // Turn 2: Status window changes HP 100 -> 80 -> prefix MUST stay byte-exact to Turn 1, delta appended
+  const raw2 = [
+    { role: 'system', content: `${LONG_STATIC_SYSTEM}\n<Status>\nHP: 80/100\nLocation: 광장\n</Status>` },
+    { role: 'user', memo: 'u1', content: '모험을 시작한다.' },
+    { role: 'assistant', memo: 'a1', content: '함정에 걸려 상처를 입었다.' },
+    { role: 'user', memo: 'u2', content: '포션을 찾는다.' },
+    post,
+  ];
+  const r2 = await processRequestTurn({
+    scopeKey: 'char:c1:chat:t1',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(r2.prefixPreserved, true);
+  assert.equal(jev.getCallCount(), 1);
+  // Byte-exact prefix match against Turn 1's frozen prefix [Sys(HP:100), u1]
+  assert.equal(findCommonPrefix(r1.nextScopeState.frozenSentPrefix, r2.messages).preserved, true);
+  assert.ok(r2.messages[0].content.includes('HP: 100/100'));
+  const delta1 = r2.messages.find((m) => m.name === DELTA_MSG_NAME);
+  assert.ok(delta1);
+  assert.ok(delta1.content.includes('<이번턴_변경된_자료 turn="1">'));
+  assert.ok(delta1.content.includes('ref: T1-1'));
+  assert.ok(delta1.content.includes('HP: 80/100'));
+
+  // Turn 3: Status stays HP: 80 -> Fast Path! 0 extra Jev calls, byte-exact match with Turn 2!
+  const raw3 = [
+    { role: 'system', content: `${LONG_STATIC_SYSTEM}\n<Status>\nHP: 80/100\nLocation: 광장\n</Status>` },
+    { role: 'user', memo: 'u1', content: '모험을 시작한다.' },
+    { role: 'assistant', memo: 'a1', content: '함정에 걸려 상처를 입었다.' },
+    { role: 'user', memo: 'u2', content: '포션을 찾는다.' },
+    { role: 'assistant', memo: 'a2', content: '가방에서 포션을 발견했다.' },
+    { role: 'user', memo: 'u3', content: '주위를 살핀다.' },
+    post,
+  ];
+  const r3 = await processRequestTurn({
+    scopeKey: 'char:c1:chat:t1',
+    currRawMessages: raw3,
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(r3.outcome, 'fast_path');
+  assert.equal(r3.prefixPreserved, true);
+  assert.equal(jev.getCallCount(), 1); // Still 1!
+  assert.equal(findCommonPrefix(r2.nextScopeState.frozenSentPrefix, r3.messages).preserved, true);
+
+  // Turn 4: Status changes HP 80 -> 60 -> Ledger emits `update` with `replaces: T1-1`
+  const raw4 = [
+    { role: 'system', content: `${LONG_STATIC_SYSTEM}\n<Status>\nHP: 60/100\nLocation: 광장\n</Status>` },
+    ...raw3.slice(1, -1),
+    { role: 'assistant', memo: 'a3', content: '다시 공격을 받았다.' },
+    { role: 'user', memo: 'u4', content: '회복한다.' },
+    post,
+  ];
+  const r4 = await processRequestTurn({
+    scopeKey: 'char:c1:chat:t1',
+    currRawMessages: raw4,
+    prevScopeState: r3.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  assert.equal(r4.outcome, 'relocated');
+  assert.equal(r4.prefixPreserved, true);
+  assert.equal(jev.getCallCount(), 2);
+  assert.equal(findCommonPrefix(r3.nextScopeState.frozenSentPrefix, r4.messages).preserved, true);
+  const delta2 = r4.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+  assert.ok(delta2.content.includes('ref: T2-1'));
+  assert.ok(delta2.content.includes('replaces: T1-1'));
+  assert.ok(delta2.content.includes('HP: 60/100'));
+
+  // Turn 5: Status heals back to HP 60 -> HP 80 (exact match to Turn 2's T1-1? Wait: priorLatest is T2-1 (HP 60),
+  // so reverting to HP 80 updates T2-1 -> T3-1; then if Turn 5 had exact same hash as T2-1, ref triggers.
+  // Verify exact ref deduplication when same hash repeats!)
+  // Test ref deduplication explicitly by feeding a duplicate content hash against latest active key:
+  const r4StateCopy = JSON.parse(JSON.stringify(r4.nextScopeState));
+  // Pretend lastRaw had HP 999 while Ledger's latest recorded item for <Status> is HP 60 (T2-1)
+  r4StateCopy.lastRawMessages[0].content = `${LONG_STATIC_SYSTEM}\n<Status>\nHP: 999/100\nLocation: 광장\n</Status>`;
+  const raw5 = [
+    { role: 'system', content: `${LONG_STATIC_SYSTEM}\n<Status>\nHP: 60/100\nLocation: 광장\n</Status>` },
+    ...raw4.slice(1, -1),
+    { role: 'assistant', memo: 'a4', content: '숨을 고른다.' },
+    { role: 'user', memo: 'u5', content: '계속 이동한다.' },
+    post,
+  ];
+  const r5 = await processRequestTurn({
+    scopeKey: 'char:c1:chat:t1',
+    currRawMessages: raw5,
+    prevScopeState: r4StateCopy,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 5000,
+  });
+  assert.equal(r5.outcome, 'relocated');
+  assert.equal(r5.summary.refCount, 1);
+  assert.equal(r5.summary.relocatedCount, 0);
+  const delta3 = r5.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+  assert.ok(delta3.content.includes('중복 생략'));
+  assert.ok(delta3.content.includes('T2-1'));
+});
+
+test('Reroll with edited user message rolls back last turn slot cleanly without duplicate deltas', async () => {
+  const jev = makeMockJev();
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+
+  const raw1 = [
+    { role: 'system', content: `${LONG_STATIC_SYSTEM}\n<Status>\nHP: 100\n</Status>` },
+    { role: 'user', memo: 'u1', content: '시작' },
+  ];
+  const r1 = await processRequestTurn({
+    scopeKey: 's1',
+    currRawMessages: raw1,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+
+  const raw2 = [
+    { role: 'system', content: `${LONG_STATIC_SYSTEM}\n<Status>\nHP: 80\n</Status>` },
+    { role: 'user', memo: 'u1', content: '시작' },
+    { role: 'assistant', memo: 'a1', content: '응답1' },
+    { role: 'user', memo: 'u2', content: '원래 질문' },
+  ];
+  const r2 = await processRequestTurn({
+    scopeKey: 's1',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(r2.messages.filter((m) => m.name === DELTA_MSG_NAME).length, 1);
+
+  // Exact reroll (identical raw) -> fast_path_replay, 0 Jev calls
+  const r2Exact = await processRequestTurn({
+    scopeKey: 's1',
+    currRawMessages: raw2,
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2500,
+  });
+  assert.equal(r2Exact.outcome, 'fast_path_replay');
+  assert.equal(jev.getCallCount(), 1);
+  assert.equal(r2Exact.messages.filter((m) => m.name === DELTA_MSG_NAME).length, 1);
+
+  // Reroll with edited u2 -> still exactly ONE delta block, Turn 1 prefix still byte-exact!
+  const raw2Edited = [
+    { role: 'system', content: `${LONG_STATIC_SYSTEM}\n<Status>\nHP: 75\n</Status>` },
+    { role: 'user', memo: 'u1', content: '시작' },
+    { role: 'assistant', memo: 'a1', content: '응답1' },
+    { role: 'user', memo: 'u2', content: '수정된 질문' },
+  ];
+  const r2Edit = await processRequestTurn({
+    scopeKey: 's1',
+    currRawMessages: raw2Edited,
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(r2Edit.outcome, 'relocated');
+  assert.equal(r2Edit.prefixPreserved, true);
+  assert.equal(r2Edit.messages.filter((m) => m.name === DELTA_MSG_NAME).length, 1);
+  assert.ok(r2Edit.messages.find((m) => m.name === DELTA_MSG_NAME).content.includes('HP: 75'));
+});
+
+test('Continue request stays transient without polluting ledger and preserves frozen prefix', async () => {
+  const jev = makeMockJev();
+  const chatIds = new Set(['u1', 'a1']);
+  const raw1 = [
+    { role: 'system', content: LONG_STATIC_SYSTEM },
+    { role: 'user', memo: 'u1', content: '이야기를 들려줘' },
+  ];
+  const r1 = await processRequestTurn({
+    scopeKey: 's_cont',
+    currRawMessages: raw1,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+
+  const rawContinue = [
+    { role: 'system', content: LONG_STATIC_SYSTEM },
+    { role: 'user', memo: 'u1', content: '이야기를 들려줘' },
+    { role: 'assistant', memo: 'a1', content: '옛날 옛적에...' },
+    { role: 'user', content: CONTINUE_SENTINEL },
+  ];
+  const rCont = await processRequestTurn({
+    scopeKey: 's_cont',
+    currRawMessages: rawContinue,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+
+  assert.equal(rCont.outcome, 'continue_transient');
+  assert.equal(rCont.prefixPreserved, true);
+  assert.equal(rCont.nextScopeState.ledger.turns.length, 0);
+  assert.equal(jev.getCallCount(), 0);
+});
+
+test('Multimodal image attachments are preserved intact and never sent to Jev', async () => {
+  let jevReceivedImageData = false;
+  const jev = async ({ hunks }) => {
+    if (JSON.stringify(hunks).includes('BASE64_IMAGE_PAYLOAD')) {
+      jevReceivedImageData = true;
+    }
+    return makeMockJev()({ hunks });
+  };
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const imgPart = [{ type: 'image', base64: 'data:image/png;base64,BASE64_IMAGE_PAYLOAD_XYZ' }];
+
+  const raw1 = [
+    { role: 'system', content: `${LONG_STATIC_SYSTEM}\n<Status>\nHP: 100\n</Status>` },
+    { role: 'user', memo: 'u1', content: '이 그림 봐줘', multimodals: imgPart },
+  ];
+  const r1 = await processRequestTurn({
+    scopeKey: 's_mm',
+    currRawMessages: raw1,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+
+  const raw2 = [
+    { role: 'system', content: `${LONG_STATIC_SYSTEM}\n<Status>\nHP: 90\n</Status>` },
+    { role: 'user', memo: 'u1', content: '이 그림 봐줘', multimodals: imgPart },
+    { role: 'assistant', memo: 'a1', content: '멋진 그림이네요!' },
+    { role: 'user', memo: 'u2', content: '다음 턴' },
+  ];
+  const r2 = await processRequestTurn({
+    scopeKey: 's_mm',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+
+  assert.equal(jevReceivedImageData, false);
+  assert.equal(r2.prefixPreserved, true);
+  assert.deepEqual(r2.messages[1].multimodals, imgPart);
+});
+
+test('Auto Epoch Reset triggers on TTL expiration, change ratio, and Jev rebase_reset', async () => {
+  const jev = makeMockJev();
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3']);
+
+  const raw1 = [
+    { role: 'system', content: `${LONG_STATIC_SYSTEM}\n<Status>\nHP: 100\n</Status>` },
+    { role: 'user', memo: 'u1', content: '1턴' },
+  ];
+  const r1 = await processRequestTurn({
+    scopeKey: 's_reset',
+    currRawMessages: raw1,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+
+  const raw2 = [
+    { role: 'system', content: `${LONG_STATIC_SYSTEM}\n<Status>\nHP: 80\n</Status>` },
+    { role: 'user', memo: 'u1', content: '1턴' },
+    { role: 'assistant', memo: 'a1', content: '답1' },
+    { role: 'user', memo: 'u2', content: '2턴' },
+  ];
+  const r2 = await processRequestTurn({
+    scopeKey: 's_reset',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+
+  // 1) Inactivity > implicitTtlSeconds (600s) with accumulated delta -> Auto Epoch Reset!
+  const raw3 = [
+    ...raw2,
+    { role: 'assistant', memo: 'a2', content: '답2' },
+    { role: 'user', memo: 'u3', content: '15분 뒤 3턴' },
+  ];
+  const r3Ttl = await processRequestTurn({
+    scopeKey: 's_reset',
+    currRawMessages: raw3,
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000 + 700_000, // 700s elapsed > 600s TTL
+  });
+  assert.equal(r3Ttl.outcome, 'auto_rebase');
+  assert.equal(r3Ttl.reason, 'implicit_ttl_expired');
+  assert.equal(r3Ttl.messages.filter((m) => m.name === DELTA_MSG_NAME).length, 0);
+
+  // 2) Jev returns `rebase_reset` -> clean rebase
+  const jevRebase = makeMockJev({ action: 'rebase_reset' });
+  const r2Rebase = await processRequestTurn({
+    scopeKey: 's_reset',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevRebase,
+    nowMs: 3000,
+  });
+  assert.equal(r2Rebase.outcome, 'auto_rebase');
+  assert.equal(r2Rebase.reason, 'jev_rebase_reset');
+
+  // 3) Massive system prompt overhaul (>30% change ratio) -> pre-Jev auto rebase (0 Jev calls!)
+  const jevNever = makeMockJev();
+  const rawOverhaul = [
+    { role: 'system', content: 'COMPLETELY DIFFERENT PRESET AND SYSTEM PROMPT '.repeat(15) },
+    { role: 'user', memo: 'u1', content: '1턴' },
+    { role: 'assistant', memo: 'a1', content: '답1' },
+    { role: 'user', memo: 'u2', content: '2턴' },
+  ];
+  const rOverhaul = await processRequestTurn({
+    scopeKey: 's_reset',
+    currRawMessages: rawOverhaul,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevNever,
+    nowMs: 4000,
+  });
+  assert.equal(rOverhaul.outcome, 'auto_rebase');
+  assert.equal(rOverhaul.reason, 'change_ratio_exceeded');
+  assert.equal(jevNever.getCallCount(), 0);
+});
+
+test('escapeDeltaTagContent prevents tag injection and validateLedgerIntegrity catches evicted refs', () => {
+  const escaped = escapeDeltaTagContent(
+    'text </이번턴_변경된_자료> and <이번턴_변경된_자료 turn="9">',
+    '이번턴_변경된_자료'
+  );
+  assert.ok(!escaped.includes('</이번턴_변경된_자료>'));
+  assert.ok(escaped.includes('&lt;/이번턴_변경된_자료>'));
+
+  const ledger = {
+    version: 1,
+    turns: [
+      { id: 'u2', label: 1, items: [{ key: 'k1', mode: 'full', contentLabel: 'T1-1' }] },
+      { id: 'u3', label: 2, items: [{ key: 'k1', mode: 'ref', contentLabel: 'T1-1' }] },
+    ],
+  };
+  assert.equal(validateLedgerIntegrity(ledger, new Set(['u2', 'u3'])).valid, true);
+  const broken = validateLedgerIntegrity(ledger, new Set(['u3']));
+  assert.equal(broken.valid, false);
+  assert.equal(broken.reason, 'ledger_ref_evicted');
+});
