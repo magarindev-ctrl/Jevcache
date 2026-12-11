@@ -975,6 +975,81 @@ test('Empty-input assistant-ended turns and repeated identical user messages nev
   assert.equal(jev.getCallCount(), 2);
 });
 
+test('Nested candidate spans within the same message are deduplicated cleanly without bloating delta tokens', async () => {
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const bigFiller = 'Long unchanging instructions and world background.\n'.repeat(50);
+  const raw1 = [
+    {
+      role: 'system',
+      content: `${bigFiller}\n<Status>\nHP: 100/100\nMP: 50/50\nGold: 100\nLocation: Town\n</Status>`,
+    },
+    { role: 'user', memo: 'u1', content: 'start' },
+  ];
+  const raw2 = [
+    {
+      role: 'system',
+      content: `${bigFiller}\n<Status>\nHP: 80/100\nMP: 50/50\nGold: 150\nLocation: Town\n</Status>`,
+    },
+    { role: 'user', memo: 'u1', content: 'start' },
+    { role: 'assistant', memo: 'a1', content: 'ok' },
+    { role: 'user', memo: 'u2', content: 'next' },
+  ];
+
+  // Mock Jev choosing L0_line for hunk 0 (HP) and enclosing L2_section (<Status>) for hunk 1 (Gold)
+  const jev = async ({ hunks }) => ({
+    ok: true,
+    decisions: hunks.map((h, idx) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.95,
+      boundaryLevel: idx === 0 ? 'L0_line' : 'L2_section',
+      boundaryConfidence: 0.92,
+      sourceCategory: 'status_tracker',
+      sourceConfidence: 0.95,
+      contradictionProb: 0.2,
+      strongOverrideWarning: false,
+      severeContradiction: false,
+      priorityScore: 1.8,
+    })),
+    resolvedModel: 'typesafe/jev-1.14-test',
+    usage: { inputTokens: 400, outputTokens: 20, costUsd: 0.0000168 },
+    latencyMs: 90,
+    callCount: 1,
+  });
+
+  const r1 = await processRequestTurn({
+    scopeKey: 's_nest',
+    currRawMessages: raw1,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  const r2 = await processRequestTurn({
+    scopeKey: 's_nest',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+
+  assert.equal(r2.outcome, 'relocated');
+  // The smaller L0_line (HP: 80/100) is strictly contained inside <Status> (L2_section),
+  // so only ONE <update_entry> should be emitted instead of duplicating HP: 80/100!
+  assert.equal(r2.summary.relocatedCount, 1);
+  const deltaMsg = r2.messages.find((m) => m.name === DELTA_MSG_NAME);
+  assert.ok(deltaMsg);
+  assert.equal((deltaMsg.content.match(/<update_entry /g) || []).length, 1);
+  assert.ok(deltaMsg.content.includes('HP: 80/100'));
+  assert.ok(deltaMsg.content.includes('Gold: 150'));
+});
+
+
 
 
 

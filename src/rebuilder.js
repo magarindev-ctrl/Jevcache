@@ -380,7 +380,7 @@ export function evaluatePreJevEpochReset({
   }
 
   // 3. Break-even thresholds: accumulated delta tokens or consecutive frozen turns exceeded
-  const maxDeltaTokens = settings?.maxDeltaTokens ?? 8000;
+  const maxDeltaTokens = settings?.maxDeltaTokens ?? 16000;
   if (ledger.totalDeltaTokens >= maxDeltaTokens && ledger.turns.length > 0) {
     return { shouldReset: true, reason: 'delta_tokens_limit' };
   }
@@ -1232,12 +1232,15 @@ export async function processRequestTurn({
 
   const turnLabel =
     nextLedger.turns.reduce((max, t) => Math.max(max, Number(t.label) || 0), 0) + 1;
-  const seenSpans = new Set();
+  const selectedSpansByMsg = new Map();
   const seenKeysThisTurn = new Set();
   const turnItems = [];
   let seq = 0;
   let ignoredCount = 0;
 
+  // Pre-resolve candidate spans and process wider spans first so a smaller hunk contained
+  // inside an already-selected block from the same message is never duplicated.
+  const resolvedEntries = [];
   for (let i = 0; i < diffSummary.hunks.length; i++) {
     const hunk = diffSummary.hunks[i];
     const decision = decisions[i];
@@ -1245,7 +1248,6 @@ export async function processRequestTurn({
       ignoredCount += 1;
       continue;
     }
-
     let selectedCandidate = null;
     let blockText = '';
     if (hunk.changeKind === 'removed') {
@@ -1258,14 +1260,30 @@ export async function processRequestTurn({
         null;
       blockText = selectedCandidate ? selectedCandidate.text : String(hunk.afterText || '').trim();
     }
-
     if (!blockText) continue;
+    const spanWidth = selectedCandidate ? selectedCandidate.end - selectedCandidate.start : 0;
+    resolvedEntries.push({ origOrder: i, hunk, decision, selectedCandidate, blockText, spanWidth });
+  }
 
-    // Deduplicate identical selected character span within the same message
+  resolvedEntries.sort((a, b) => {
+    if (a.hunk.messageIndex === b.hunk.messageIndex) {
+      return b.spanWidth - a.spanWidth || a.origOrder - b.origOrder;
+    }
+    return a.origOrder - b.origOrder;
+  });
+
+  for (const entry of resolvedEntries) {
+    const { hunk, decision, selectedCandidate, blockText } = entry;
+
+    // Deduplicate identical or strictly contained character spans within the same message
     if (selectedCandidate) {
-      const spanId = `${hunk.messageIndex}:${selectedCandidate.start}:${selectedCandidate.end}`;
-      if (seenSpans.has(spanId)) continue;
-      seenSpans.add(spanId);
+      const existingSpans = selectedSpansByMsg.get(hunk.messageIndex) || [];
+      const covered = existingSpans.some(
+        (sp) => sp.start <= selectedCandidate.start && selectedCandidate.end <= sp.end
+      );
+      if (covered) continue;
+      existingSpans.push({ start: selectedCandidate.start, end: selectedCandidate.end });
+      selectedSpansByMsg.set(hunk.messageIndex, existingSpans);
     }
 
     const blockKey = buildBlockKey(hunk, decision, selectedCandidate);
@@ -1329,7 +1347,7 @@ export async function processRequestTurn({
   if (
     deltaText &&
     nextLedger.turns.length > 0 &&
-    nextLedger.totalDeltaTokens + deltaTokens > (settings?.maxDeltaTokens ?? 8000)
+    nextLedger.totalDeltaTokens + deltaTokens > (settings?.maxDeltaTokens ?? 16000)
   ) {
     const fresh = buildResetState(
       scopeKey,

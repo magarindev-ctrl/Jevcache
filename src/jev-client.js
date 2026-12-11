@@ -142,7 +142,7 @@ export function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = nu
         }
         questions[`${prefix}_boundary`] = {
           type: 'choice',
-          instructions: `For hunk "${h.id}", choose the smallest candidate boundary in state.hunks[${i}].candidates that remains completely self-contained and understandable if relocated to a separate structured section at the end of the prompt.`,
+          instructions: `For hunk "${h.id}", choose the smallest candidate boundary in state.hunks[${i}].candidates that remains completely self-contained and understandable when relocated to a tail reference block. Strongly prefer compact blocks (L0_line / L1_paragraph / L2_section) to avoid wasting delta tokens.`,
           criteria: boundaryCriteria,
         };
       }
@@ -179,13 +179,13 @@ export function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = nu
 export function chunkHunksForJev(hunks, settings) {
   const list = Array.isArray(hunks) ? hunks : [];
   if (list.length === 0) return [];
-  const batchSize = Math.max(1, settings?.maxHunksPerBatch || 5);
+  const batchSize = Math.max(1, settings?.maxHunksPerBatch || 8);
   const batches = [];
   for (let i = 0; i < list.length; i += batchSize) {
     batches.push(list.slice(i, i + batchSize));
   }
-  // Cap at 3 batches to guarantee bounded latency/cost per turn.
-  return batches.slice(0, 3);
+  // Cap at 4 batches (up to 32 hunks with default batchSize=8) to guarantee bounded latency/cost.
+  return batches.slice(0, 4);
 }
 
 function getDefaultFetch(api) {

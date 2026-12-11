@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.2.2
+//@display-name Jevcache v0.2.3
 //@api 3.0
-//@version 0.2.2
+//@version 0.2.3
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.2.2';
+const VERSION = '0.2.3';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
@@ -59,11 +59,11 @@ const DEFAULT_SETTINGS = Object.freeze({
   contradictionWarningThreshold: 0.75,
   contradictionRebaseThreshold: 0.9,
   maxChangeRatio: 0.3,
-  maxDeltaTokens: 8000,
+  maxDeltaTokens: 16000,
   maxFrozenTurns: 12,
   implicitTtlSeconds: 600,
-  maxStateBytes: 28000,
-  maxHunksPerBatch: 5,
+  maxStateBytes: 24000,
+  maxHunksPerBatch: 8,
   useLorebookHints: true,
   debugLogging: true,
 });
@@ -669,7 +669,7 @@ function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = null) {
         }
         questions[`${prefix}_boundary`] = {
           type: 'choice',
-          instructions: `For hunk "${h.id}", choose the smallest candidate boundary in state.hunks[${i}].candidates that remains completely self-contained and understandable if relocated to a separate structured section at the end of the prompt.`,
+          instructions: `For hunk "${h.id}", choose the smallest candidate boundary in state.hunks[${i}].candidates that remains completely self-contained and understandable when relocated to a tail reference block. Strongly prefer compact blocks (L0_line / L1_paragraph / L2_section) to avoid wasting delta tokens.`,
           criteria: boundaryCriteria,
         };
       }
@@ -705,13 +705,13 @@ function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = null) {
 function chunkHunksForJev(hunks, settings) {
   const list = Array.isArray(hunks) ? hunks : [];
   if (list.length === 0) return [];
-  const batchSize = Math.max(1, settings?.maxHunksPerBatch || 5);
+  const batchSize = Math.max(1, settings?.maxHunksPerBatch || 8);
   const batches = [];
   for (let i = 0; i < list.length; i += batchSize) {
     batches.push(list.slice(i, i + batchSize));
   }
-  // Cap at 3 batches to guarantee bounded latency/cost per turn.
-  return batches.slice(0, 3);
+  // Cap at 4 batches (up to 32 hunks with default batchSize=8) to guarantee bounded latency/cost.
+  return batches.slice(0, 4);
 }
 
 function getDefaultFetch(api) {
@@ -2108,6 +2108,10 @@ function buildCandidateBoundaries(text, spanStart, spanEnd) {
     })),
   ].sort((a, b) => (a.end - a.start) - (b.end - b.start));
 
+  const deltaLen = Math.max(1, lineB.end - lineB.start);
+  const maxOuterContainerChars = Math.max(4000, deltaLen * 12);
+  const maxFullMessageCandidateChars = 2400;
+
   const rawCandidates = [
     {
       level: 'L0_line',
@@ -2123,34 +2127,44 @@ function buildCandidateBoundaries(text, spanStart, spanEnd) {
     },
   ];
 
-  if (structural.length >= 1) {
+  // Only include structural containers (L2_section / L3_parent) when they aren't giant
+  // whole-document wrappers (e.g. a 39KB <World> tag around a 1-line edit).
+  const compactStructural = structural.filter(
+    (s) => s.end - s.start <= maxOuterContainerChars
+  );
+
+  if (compactStructural.length >= 1) {
     rawCandidates.push({
       level: 'L2_section',
-      start: structural[0].start,
-      end: structural[0].end,
-      description: `Enclosing structural section (${structural[0].label})`,
-      enclosingTag: structural[0].enclosingTag,
-      enclosingHeading: structural[0].enclosingHeading,
+      start: compactStructural[0].start,
+      end: compactStructural[0].end,
+      description: `Enclosing structural section (${compactStructural[0].label})`,
+      enclosingTag: compactStructural[0].enclosingTag,
+      enclosingHeading: compactStructural[0].enclosingHeading,
     });
   }
 
-  if (structural.length >= 2) {
+  if (compactStructural.length >= 2) {
     rawCandidates.push({
       level: 'L3_parent',
-      start: structural[1].start,
-      end: structural[1].end,
-      description: `Outer parent container (${structural[1].label})`,
-      enclosingTag: structural[1].enclosingTag,
-      enclosingHeading: structural[1].enclosingHeading,
+      start: compactStructural[1].start,
+      end: compactStructural[1].end,
+      description: `Outer parent container (${compactStructural[1].label})`,
+      enclosingTag: compactStructural[1].enclosingTag,
+      enclosingHeading: compactStructural[1].enclosingHeading,
     });
   }
 
-  rawCandidates.push({
-    level: 'L4_message',
-    start: 0,
-    end: fullLen,
-    description: 'Entire message content',
-  });
+  // Only offer L4_message (entire message copy) for compact messages (<= 2400 chars)
+  // or when a large fraction (>= 35%) of the message actually changed.
+  if (fullLen <= maxFullMessageCandidateChars || deltaLen >= fullLen * 0.35) {
+    rawCandidates.push({
+      level: 'L4_message',
+      start: 0,
+      end: fullLen,
+      description: 'Entire message content',
+    });
+  }
 
   // Prefer structural candidates (L2_section, L3_parent) over generic L1_paragraph/L0_line
   // whenever two levels produce the exact same trimmed span.
@@ -2179,6 +2193,22 @@ function buildCandidateBoundaries(text, spanStart, spanEnd) {
     const existing = bySpan.get(spanKey);
     if (!existing || (priorityRank[candidate.level] || 0) > (priorityRank[existing.level] || 0)) {
       bySpan.set(spanKey, candidate);
+    }
+  }
+
+  // Fallback: if all candidates somehow trimmed empty, include whole message safely.
+  if (bySpan.size === 0) {
+    const trimmed = text.trim();
+    if (trimmed) {
+      bySpan.set(`0:${fullLen}`, {
+        level: 'L4_message',
+        start: 0,
+        end: fullLen,
+        text: trimmed,
+        description: `Entire message content (${trimmed.length} chars)`,
+        enclosingTag: null,
+        enclosingHeading: null,
+      });
     }
   }
 
@@ -3391,7 +3421,7 @@ function evaluatePreJevEpochReset({
   }
 
   // 3. Break-even thresholds: accumulated delta tokens or consecutive frozen turns exceeded
-  const maxDeltaTokens = settings?.maxDeltaTokens ?? 8000;
+  const maxDeltaTokens = settings?.maxDeltaTokens ?? 16000;
   if (ledger.totalDeltaTokens >= maxDeltaTokens && ledger.turns.length > 0) {
     return { shouldReset: true, reason: 'delta_tokens_limit' };
   }
@@ -4243,12 +4273,15 @@ async function processRequestTurn({
 
   const turnLabel =
     nextLedger.turns.reduce((max, t) => Math.max(max, Number(t.label) || 0), 0) + 1;
-  const seenSpans = new Set();
+  const selectedSpansByMsg = new Map();
   const seenKeysThisTurn = new Set();
   const turnItems = [];
   let seq = 0;
   let ignoredCount = 0;
 
+  // Pre-resolve candidate spans and process wider spans first so a smaller hunk contained
+  // inside an already-selected block from the same message is never duplicated.
+  const resolvedEntries = [];
   for (let i = 0; i < diffSummary.hunks.length; i++) {
     const hunk = diffSummary.hunks[i];
     const decision = decisions[i];
@@ -4256,7 +4289,6 @@ async function processRequestTurn({
       ignoredCount += 1;
       continue;
     }
-
     let selectedCandidate = null;
     let blockText = '';
     if (hunk.changeKind === 'removed') {
@@ -4269,14 +4301,30 @@ async function processRequestTurn({
         null;
       blockText = selectedCandidate ? selectedCandidate.text : String(hunk.afterText || '').trim();
     }
-
     if (!blockText) continue;
+    const spanWidth = selectedCandidate ? selectedCandidate.end - selectedCandidate.start : 0;
+    resolvedEntries.push({ origOrder: i, hunk, decision, selectedCandidate, blockText, spanWidth });
+  }
 
-    // Deduplicate identical selected character span within the same message
+  resolvedEntries.sort((a, b) => {
+    if (a.hunk.messageIndex === b.hunk.messageIndex) {
+      return b.spanWidth - a.spanWidth || a.origOrder - b.origOrder;
+    }
+    return a.origOrder - b.origOrder;
+  });
+
+  for (const entry of resolvedEntries) {
+    const { hunk, decision, selectedCandidate, blockText } = entry;
+
+    // Deduplicate identical or strictly contained character spans within the same message
     if (selectedCandidate) {
-      const spanId = `${hunk.messageIndex}:${selectedCandidate.start}:${selectedCandidate.end}`;
-      if (seenSpans.has(spanId)) continue;
-      seenSpans.add(spanId);
+      const existingSpans = selectedSpansByMsg.get(hunk.messageIndex) || [];
+      const covered = existingSpans.some(
+        (sp) => sp.start <= selectedCandidate.start && selectedCandidate.end <= sp.end
+      );
+      if (covered) continue;
+      existingSpans.push({ start: selectedCandidate.start, end: selectedCandidate.end });
+      selectedSpansByMsg.set(hunk.messageIndex, existingSpans);
     }
 
     const blockKey = buildBlockKey(hunk, decision, selectedCandidate);
@@ -4340,7 +4388,7 @@ async function processRequestTurn({
   if (
     deltaText &&
     nextLedger.turns.length > 0 &&
-    nextLedger.totalDeltaTokens + deltaTokens > (settings?.maxDeltaTokens ?? 8000)
+    nextLedger.totalDeltaTokens + deltaTokens > (settings?.maxDeltaTokens ?? 16000)
   ) {
     const fresh = buildResetState(
       scopeKey,

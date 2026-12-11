@@ -300,6 +300,10 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd) {
     })),
   ].sort((a, b) => (a.end - a.start) - (b.end - b.start));
 
+  const deltaLen = Math.max(1, lineB.end - lineB.start);
+  const maxOuterContainerChars = Math.max(4000, deltaLen * 12);
+  const maxFullMessageCandidateChars = 2400;
+
   const rawCandidates = [
     {
       level: 'L0_line',
@@ -315,34 +319,44 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd) {
     },
   ];
 
-  if (structural.length >= 1) {
+  // Only include structural containers (L2_section / L3_parent) when they aren't giant
+  // whole-document wrappers (e.g. a 39KB <World> tag around a 1-line edit).
+  const compactStructural = structural.filter(
+    (s) => s.end - s.start <= maxOuterContainerChars
+  );
+
+  if (compactStructural.length >= 1) {
     rawCandidates.push({
       level: 'L2_section',
-      start: structural[0].start,
-      end: structural[0].end,
-      description: `Enclosing structural section (${structural[0].label})`,
-      enclosingTag: structural[0].enclosingTag,
-      enclosingHeading: structural[0].enclosingHeading,
+      start: compactStructural[0].start,
+      end: compactStructural[0].end,
+      description: `Enclosing structural section (${compactStructural[0].label})`,
+      enclosingTag: compactStructural[0].enclosingTag,
+      enclosingHeading: compactStructural[0].enclosingHeading,
     });
   }
 
-  if (structural.length >= 2) {
+  if (compactStructural.length >= 2) {
     rawCandidates.push({
       level: 'L3_parent',
-      start: structural[1].start,
-      end: structural[1].end,
-      description: `Outer parent container (${structural[1].label})`,
-      enclosingTag: structural[1].enclosingTag,
-      enclosingHeading: structural[1].enclosingHeading,
+      start: compactStructural[1].start,
+      end: compactStructural[1].end,
+      description: `Outer parent container (${compactStructural[1].label})`,
+      enclosingTag: compactStructural[1].enclosingTag,
+      enclosingHeading: compactStructural[1].enclosingHeading,
     });
   }
 
-  rawCandidates.push({
-    level: 'L4_message',
-    start: 0,
-    end: fullLen,
-    description: 'Entire message content',
-  });
+  // Only offer L4_message (entire message copy) for compact messages (<= 2400 chars)
+  // or when a large fraction (>= 35%) of the message actually changed.
+  if (fullLen <= maxFullMessageCandidateChars || deltaLen >= fullLen * 0.35) {
+    rawCandidates.push({
+      level: 'L4_message',
+      start: 0,
+      end: fullLen,
+      description: 'Entire message content',
+    });
+  }
 
   // Prefer structural candidates (L2_section, L3_parent) over generic L1_paragraph/L0_line
   // whenever two levels produce the exact same trimmed span.
@@ -371,6 +385,22 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd) {
     const existing = bySpan.get(spanKey);
     if (!existing || (priorityRank[candidate.level] || 0) > (priorityRank[existing.level] || 0)) {
       bySpan.set(spanKey, candidate);
+    }
+  }
+
+  // Fallback: if all candidates somehow trimmed empty, include whole message safely.
+  if (bySpan.size === 0) {
+    const trimmed = text.trim();
+    if (trimmed) {
+      bySpan.set(`0:${fullLen}`, {
+        level: 'L4_message',
+        start: 0,
+        end: fullLen,
+        text: trimmed,
+        description: `Entire message content (${trimmed.length} chars)`,
+        enclosingTag: null,
+        enclosingHeading: null,
+      });
     }
   }
 

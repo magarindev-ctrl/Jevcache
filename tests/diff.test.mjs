@@ -153,3 +153,18 @@ test('extractPrefixDiff aligns newly inserted lorebook message without breaking 
   assert.equal(diff.newTailMessages.length, 2);
   assert.equal(findCommonPrefix(prev, prev).preserved, true);
 });
+
+test('buildCandidateBoundaries excludes giant L4_message and oversized outer wrappers on small edits inside large docs', () => {
+  const filler = 'Static lorebook and world setting paragraph.\n'.repeat(400); // ~18,000 chars
+  const doc = `<World>\n${filler}\n<TurnMeta>\nDay: 42\nMood: Calm\n</TurnMeta>\n\n${filler}\n</World>`;
+  const idx = doc.indexOf('Day: 42');
+  const cands = buildCandidateBoundaries(doc, idx, idx + 'Day: 42'.length);
+  const levels = cands.map((c) => c.level);
+
+  assert.ok(levels.includes('L0_line'));
+  assert.ok(levels.includes('L2_section'));
+  assert.ok(!levels.includes('L4_message')); // Must NEVER copy entire 36KB doc!
+  assert.ok(!levels.includes('L3_parent'));  // Giant <World> wrapper must be excluded!
+  assert.ok(cands.every((c) => c.text.length < 500));
+});
+

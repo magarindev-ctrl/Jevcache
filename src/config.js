@@ -1,4 +1,4 @@
-export const VERSION = '0.2.2';
+export const VERSION = '0.2.3';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -55,11 +55,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
   contradictionWarningThreshold: 0.75,
   contradictionRebaseThreshold: 0.9,
   maxChangeRatio: 0.3,
-  maxDeltaTokens: 8000,
+  maxDeltaTokens: 16000,
   maxFrozenTurns: 12,
   implicitTtlSeconds: 600,
-  maxStateBytes: 28000,
-  maxHunksPerBatch: 5,
+  maxStateBytes: 24000,
+  maxHunksPerBatch: 8,
   useLorebookHints: true,
   debugLogging: true,
 });
