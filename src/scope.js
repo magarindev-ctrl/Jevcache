@@ -276,8 +276,36 @@ export function findActiveUserTurn(messages, chatMessageIds, chatMeta = null) {
       return {
         index: idx,
         id: part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx),
+        role: 'user',
         message: m,
         messageHash: messageFingerprint(m),
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Find the active turn anchor for the current request:
+ * - Prefers the trailing non-continue chat message (whether `user` in normal chat,
+ *   or `assistant` when the user advances the chat via empty-input Continue/Generate).
+ */
+export function findActiveTurn(messages, chatMessageIds, chatMeta = null) {
+  const list = Array.isArray(messages) ? messages : [];
+  const part = partitionMessages(list, chatMessageIds, chatMeta);
+  const entries = buildDisambiguatedEntries(list, part);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (e.msg && !isContinueMessage(e.msg)) {
+      return {
+        index: e.index,
+        id: e.id,
+        role: e.msg.role || 'user',
+        message: e.msg,
+        messageHash: e.fp,
+        precedingId: i > 0 ? entries[i - 1].id : null,
+        precedingHash: i > 0 ? entries[i - 1].fp : null,
+        chatCount: entries.length,
       };
     }
   }
@@ -296,11 +324,18 @@ export function detectContinueRequest(messages, prevRawMessages, chatMessageIds,
   for (let i = list.length - 1; i >= Math.max(0, list.length - 3); i--) {
     if (isContinueMessage(list[i])) return true;
   }
-  // Trailing chat message is assistant (user clicked "Continue" on assistant reply)
+  // Trailing chat message is assistant ONLY when it is the exact same assistant turn as before
+  // (true "Continue" on the same response, NOT a brand new turn in empty-input RP).
   const part = partitionMessages(list, chatMessageIds, chatMeta);
   if (part.chatEnd >= 0 && list[part.chatEnd]?.role === 'assistant') {
     if (Array.isArray(prevRawMessages) && prevRawMessages.length > 0) {
-      return true;
+      const prevPart = partitionMessages(prevRawMessages, chatMessageIds, chatMeta);
+      const prevEnd = prevPart.chatEnd;
+      const currEndId = getTurnMessageId(list[part.chatEnd], part.chatEnd);
+      const prevEndId = prevEnd >= 0 ? getTurnMessageId(prevRawMessages[prevEnd], prevEnd) : null;
+      if (prevEnd >= 0 && prevEndId === currEndId) {
+        return true;
+      }
     }
   }
   return false;
@@ -308,26 +343,70 @@ export function detectContinueRequest(messages, prevRawMessages, chatMessageIds,
 
 export function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null) {
   if (!prevScopeState || !prevScopeState.ledger) return { isReroll: false, sameUserContent: false };
-  const activeUser = findActiveUserTurn(messages, chatMessageIds, chatMeta);
-  if (!activeUser) return { isReroll: false, sameUserContent: false };
+  const activeTurn = findActiveTurn(messages, chatMessageIds, chatMeta);
+  if (!activeTurn) return { isReroll: false, sameUserContent: false };
+
+  // 1. Live RisuAI DB guard: if chat.message grew since the previous request,
+  //    a brand new message was added -> NEVER a reroll!
+  const currStoreCount = Number(chatMeta?.storeMessageCount || 0);
+  const prevStoreCount = Number(prevScopeState.lastStoreMessageCount || 0);
+  if (prevStoreCount > 0 && currStoreCount > prevStoreCount) {
+    return { isReroll: false, sameUserContent: false };
+  }
+
+  // 2. Compare chat window structure against prevScopeState.lastRawMessages:
+  //    a genuine reroll never grows the chat tail, never slides the window forward,
+  //    and never changes the preceding message right before the active turn.
+  if (Array.isArray(prevScopeState.lastRawMessages) && prevScopeState.lastRawMessages.length > 0) {
+    const prevPart = partitionMessages(prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
+    const currPart = partitionMessages(messages, chatMessageIds, chatMeta);
+    const prevEntries = buildDisambiguatedEntries(prevScopeState.lastRawMessages, prevPart);
+    const currEntries = buildDisambiguatedEntries(messages, currPart);
+
+    if (currEntries.length > prevEntries.length) {
+      return { isReroll: false, sameUserContent: false };
+    }
+
+    const prevLast = prevEntries.length > 0 ? prevEntries[prevEntries.length - 1] : null;
+    const currLast = currEntries.length > 0 ? currEntries[currEntries.length - 1] : null;
+    if (prevLast && currLast && prevLast.id !== currLast.id) {
+      return { isReroll: false, sameUserContent: false };
+    }
+
+    // Check preceding chat turn right before the active turn (catches repeated identical
+    // user text like "다음 이어서 계속" when memo was stripped to an `anon:` hash!).
+    const prevBefore = prevEntries.length >= 2 ? prevEntries[prevEntries.length - 2] : null;
+    const currBefore = currEntries.length >= 2 ? currEntries[currEntries.length - 2] : null;
+    if (prevBefore && currBefore && (prevBefore.id !== currBefore.id || prevBefore.fp !== currBefore.fp)) {
+      return { isReroll: false, sameUserContent: false };
+    }
+
+    // Check if the first previous chat entry disappeared (sliding window advanced -> NOT a reroll!)
+    if (prevEntries.length >= 2 && currEntries.length >= 2) {
+      const currIdSet = new Set(currEntries.map((e) => e.id));
+      if (!currIdSet.has(prevEntries[0].id)) {
+        return { isReroll: false, sameUserContent: false };
+      }
+    }
+  }
 
   const turns = Array.isArray(prevScopeState.ledger.turns) ? prevScopeState.ledger.turns : [];
   const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
-  if (lastTurn && lastTurn.id && lastTurn.id === activeUser.id) {
+  if (lastTurn && lastTurn.id && lastTurn.id === activeTurn.id) {
     return {
       isReroll: true,
-      sameUserContent: lastTurn.messageHash === activeUser.messageHash,
-      turnId: activeUser.id,
+      sameUserContent: lastTurn.messageHash === activeTurn.messageHash,
+      turnId: activeTurn.id,
       turnIndex: turns.length - 1,
     };
   }
 
-  // Also check against previous raw snapshot's last user message even when no delta turn was recorded yet.
-  if (prevScopeState.lastActiveUserId && prevScopeState.lastActiveUserId === activeUser.id) {
+  // Also check against previous raw snapshot's last active turn even when no delta turn was recorded yet.
+  if (prevScopeState.lastActiveUserId && prevScopeState.lastActiveUserId === activeTurn.id) {
     return {
       isReroll: true,
-      sameUserContent: prevScopeState.lastActiveUserHash === activeUser.messageHash,
-      turnId: activeUser.id,
+      sameUserContent: prevScopeState.lastActiveUserHash === activeTurn.messageHash,
+      turnId: activeTurn.id,
       turnIndex: -1,
     };
   }

@@ -891,5 +891,90 @@ test('Stripped memo/removable fallback respects [Start a new chat] marker and us
   assert.equal(findCommonPrefix(raw1.slice(0, 5), r2.messages).preserved, true);
 });
 
+test('Empty-input assistant-ended turns and repeated identical user messages never falsely trigger baseline_turn_rerolled', async () => {
+  const jev = makeMockJev();
+  const makePrompt = (day, tail) => [
+    { role: 'system', content: 'Long static policy prompt\n'.repeat(35) },
+    { role: 'user', content: `World\n<TurnMeta>\nDay: ${day}\n</TurnMeta>\nEnd` },
+    { role: 'system', memo: 'NewChat', content: '[Start a new chat]' },
+    ...tail,
+  ];
+
+  // Case A: User clicks Send with empty input (assistant-ended turns advancing u1,a1 -> u1,a1,a2 -> u1,a1,a2,a3)
+  const idsA = new Set(['u1', 'a1', 'a2', 'a3']);
+  const rA1 = await processRequestTurn({
+    scopeKey: 's_empty_send',
+    currRawMessages: makePrompt(1, [
+      { role: 'user', memo: 'u1', removable: true, content: '다음 이어서 계속' },
+      { role: 'assistant', memo: 'a1', removable: true, content: '장면 1 응답' },
+    ]),
+    prevScopeState: null,
+    chatMessageIds: idsA,
+    chatMeta: { allChatIds: new Set(['u1', 'a1']), disabledChatIds: new Set(), chatIdToIndex: new Map([['u1', 0], ['a1', 1]]), storeMessageCount: 2 },
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  assert.equal(rA1.outcome, 'baseline_created');
+
+  const rA2 = await processRequestTurn({
+    scopeKey: 's_empty_send',
+    currRawMessages: makePrompt(2, [
+      { role: 'user', memo: 'u1', removable: true, content: '다음 이어서 계속' },
+      { role: 'assistant', memo: 'a1', removable: true, content: '장면 1 응답' },
+      { role: 'assistant', memo: 'a2', removable: true, content: '장면 2 응답' },
+    ]),
+    prevScopeState: rA1.nextScopeState,
+    chatMessageIds: idsA,
+    chatMeta: { allChatIds: new Set(['u1', 'a1', 'a2']), disabledChatIds: new Set(), chatIdToIndex: new Map([['u1', 0], ['a1', 1], ['a2', 2]]), storeMessageCount: 3 },
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(rA2.outcome, 'relocated');
+  assert.equal(rA2.prefixPreserved, true);
+  assert.equal(jev.getCallCount(), 1);
+
+  // Case B: User sends identical text ("다음 이어서 계속") every turn AND memo was stripped (same anon:user hash!)
+  const rB1 = await processRequestTurn({
+    scopeKey: 's_same_text',
+    currRawMessages: makePrompt(1, [
+      { role: 'assistant', content: '응답 1' },
+      { role: 'user', content: '다음 이어서 계속' },
+      { role: 'assistant', content: '응답 2' },
+      { role: 'user', content: '다음 이어서 계속' },
+    ]),
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(rB1.outcome, 'baseline_created');
+
+  const rB2 = await processRequestTurn({
+    scopeKey: 's_same_text',
+    currRawMessages: makePrompt(2, [
+      { role: 'assistant', content: '응답 2' },
+      { role: 'user', content: '다음 이어서 계속' },
+      { role: 'assistant', content: '응답 3' },
+      { role: 'user', content: '다음 이어서 계속' },
+    ]),
+    prevScopeState: rB1.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  assert.equal(rB2.outcome, 'relocated');
+  assert.equal(rB2.prefixPreserved, true);
+  assert.equal(jev.getCallCount(), 2);
+});
+
+
 
 

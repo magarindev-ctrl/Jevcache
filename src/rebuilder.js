@@ -13,7 +13,7 @@ import {
   rawMessagesHash,
   isDeltaMessage,
   getTurnMessageId,
-  findActiveUserTurn,
+  findActiveTurn,
   detectContinueRequest,
   detectReroll,
   detectRewrittenHistory,
@@ -512,16 +512,16 @@ function assembleSlidingChatWithDeltas(
       content: deltaText,
     };
 
-    if (insertPosition === 'append_last_user') {
+    if (insertPosition === 'append_last_user' && msg.role === 'user') {
       out.push({ ...msg, content: `${msg.content || ''}\n\n${deltaText}` });
-    } else if (insertPosition === 'after_last_user') {
+    } else if (insertPosition === 'after_last_user' || msg.role === 'assistant') {
       out.push(msg, deltaMsg);
     } else {
       out.push(deltaMsg, msg);
     }
   }
 
-  // If currentDeltaText wasn't anchored (no matching user ID), append safely at end.
+  // If currentDeltaText wasn't anchored (no matching turn ID), append safely at end.
   if (currentDeltaText && (!activeUserId || !currChatMessages.some((m, i) => getTurnMessageId(m, chatStartOffset + i) === activeUserId))) {
     out.push({
       role: 'user',
@@ -540,6 +540,13 @@ const ROUTINE_RESET_REASONS = new Set([
   'delta_tokens_limit_projected',
 ]);
 
+function describeIdKind(id) {
+  if (!id) return 'none';
+  if (id.startsWith('anon:')) return 'anon';
+  if (id.startsWith('idx:')) return 'idx';
+  return 'memo';
+}
+
 /**
  * Build a fresh Epoch 0 baseline state from current raw messages.
  * Optionally preserves a learned caching blueprint and rolling 3-turn history
@@ -551,10 +558,11 @@ function buildBaselineState(
   chatMessageIds,
   nowMs,
   preservedBlueprint = null,
-  prevTurnHistory = []
+  prevTurnHistory = [],
+  chatMeta = null
 ) {
-  const zone = extractPrefixZone(currRawMessages, chatMessageIds);
-  const activeUser = findActiveUserTurn(currRawMessages, chatMessageIds);
+  const zone = extractPrefixZone(currRawMessages, chatMessageIds, null, chatMeta);
+  const activeTurn = findActiveTurn(currRawMessages, chatMessageIds, chatMeta);
   const frozenPreChat = cloneMessages(zone.preChatMessages);
   const frozenSentPrefix = cloneMessages(zone.prefixMessages);
   const staticHash = hashText(frozenPreChat.map(messageFingerprint).join('|'));
@@ -580,8 +588,9 @@ function buildBaselineState(
     lastRawMessages: cloneMessages(currRawMessages),
     lastRawHash: rawMessagesHash(currRawMessages),
     lastPostMessages: cloneMessages(zone.postMessages),
-    lastActiveUserId: activeUser?.id || null,
-    lastActiveUserHash: activeUser?.messageHash || null,
+    lastActiveUserId: activeTurn?.id || null,
+    lastActiveUserHash: activeTurn?.messageHash || null,
+    lastStoreMessageCount: Number(chatMeta?.storeMessageCount || 0),
     lastRequestAtMs: nowMs,
     beforeLastTurn: null,
     turnHistory: appendTurnHistory(baseHistory, entry),
@@ -590,7 +599,16 @@ function buildBaselineState(
   };
 }
 
-function buildResetState(scopeKey, currRawMessages, chatMessageIds, nowMs, reason, prevState, blueprintOverride = null) {
+function buildResetState(
+  scopeKey,
+  currRawMessages,
+  chatMessageIds,
+  nowMs,
+  reason,
+  prevState,
+  blueprintOverride = null,
+  chatMeta = null
+) {
   const keepBlueprint = ROUTINE_RESET_REASONS.has(reason) && Boolean(blueprintOverride || prevState?.blueprint);
   return buildBaselineState(
     scopeKey,
@@ -598,7 +616,8 @@ function buildResetState(scopeKey, currRawMessages, chatMessageIds, nowMs, reaso
     chatMessageIds,
     nowMs,
     keepBlueprint ? blueprintOverride || prevState.blueprint : null,
-    keepBlueprint ? prevState?.turnHistory || [] : []
+    keepBlueprint ? prevState?.turnHistory || [] : [],
+    chatMeta
   );
 }
 
@@ -640,12 +659,14 @@ export async function processRequestTurn({
   }
 
   const currRawHash = rawMessagesHash(rawList);
-  const activeUser = findActiveUserTurn(rawList, chatMessageIds, chatMeta);
+  const activeUser = findActiveTurn(rawList, chatMessageIds, chatMeta);
   const storeChatIdsCount = chatMeta?.allChatIds ? chatMeta.allChatIds.size : liveChatMessageIds ? liveChatMessageIds.size : 0;
+  const currStoreCount = Number(chatMeta?.storeMessageCount || storeChatIdsCount || 0);
+  const prevStoreCount = Number(prevScopeState?.lastStoreMessageCount || 0);
 
-  // 1. First request protection (no previous baseline or no user turn yet)
+  // 1. First request protection (no previous baseline or no chat turn yet)
   if (!prevScopeState || !Array.isArray(prevScopeState.lastRawMessages) || !activeUser) {
-    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+    const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs, null, [], chatMeta);
     return {
       outcome: 'baseline_created',
       reason: prevScopeState ? 'first_request_blank' : 'no_previous_baseline',
@@ -657,6 +678,8 @@ export async function processRequestTurn({
         totalMsgs: rawList.length,
         preChatCount: fresh.frozenPreChat.length,
         storeChatIds: storeChatIdsCount,
+        activeIdKind: describeIdKind(activeUser?.id),
+        activeRole: activeUser?.role || null,
       },
     };
   }
@@ -716,12 +739,12 @@ export async function processRequestTurn({
     }
   }
 
-  // 4. Reroll detection (same active user turn ID, but edited user text or changed prefix)
+  // 4. Reroll detection (same active turn ID with no new turn / DB growth / window advance)
   let workingPrev = prevScopeState;
   const reroll = detectReroll(rawList, prevScopeState, chatMessageIds, chatMeta);
   if (reroll.isReroll) {
     if (!prevScopeState.beforeLastTurn) {
-      const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs);
+      const fresh = buildBaselineState(scopeKey, rawList, chatMessageIds, nowMs, null, [], chatMeta);
       return {
         outcome: 'baseline_created',
         reason: 'baseline_turn_rerolled',
@@ -729,6 +752,14 @@ export async function processRequestTurn({
         nextScopeState: fresh,
         prefixPreserved: false,
         jevResult: null,
+        diag: {
+          totalMsgs: rawList.length,
+          preChatCount: fresh.frozenPreChat.length,
+          storeChatIds: storeChatIdsCount,
+          prevStoreChatIds: prevStoreCount,
+          activeIdKind: describeIdKind(activeUser?.id),
+          activeRole: activeUser?.role || null,
+        },
       };
     }
     workingPrev = {
@@ -740,6 +771,7 @@ export async function processRequestTurn({
       lastPostMessages: cloneMessages(prevScopeState.beforeLastTurn.lastPostMessages || []),
       lastActiveUserId: prevScopeState.beforeLastTurn.lastActiveUserId,
       lastActiveUserHash: prevScopeState.beforeLastTurn.lastActiveUserHash,
+      lastStoreMessageCount: Number(prevScopeState.beforeLastTurn.lastStoreMessageCount || 0),
       turnHistory: Array.isArray(prevScopeState.beforeLastTurn.turnHistory)
         ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.turnHistory))
         : [],
@@ -760,6 +792,7 @@ export async function processRequestTurn({
     lastPostMessages: cloneMessages(workingPrev.lastPostMessages || []),
     lastActiveUserId: workingPrev.lastActiveUserId,
     lastActiveUserHash: workingPrev.lastActiveUserHash,
+    lastStoreMessageCount: Number(workingPrev.lastStoreMessageCount || 0),
     turnHistory: Array.isArray(workingPrev.turnHistory)
       ? JSON.parse(JSON.stringify(workingPrev.turnHistory))
       : [],
@@ -828,6 +861,8 @@ export async function processRequestTurn({
     midDeleted: rewrittenHistory.midDeletedCount,
     chatCleared: rewrittenHistory.chatCleared,
     storeChatIds: storeChatIdsCount,
+    activeIdKind: describeIdKind(activeUser?.id),
+    activeRole: activeUser?.role || null,
     ...(diffSum
       ? {
           hunkCount: diffSum.hunks.length,
@@ -849,7 +884,7 @@ export async function processRequestTurn({
       nowMs,
     });
     if (preReset.shouldReset) {
-      const fresh = buildResetState(scopeKey, rawList, chatMessageIds, nowMs, preReset.reason, workingPrev);
+      const fresh = buildResetState(scopeKey, rawList, chatMessageIds, nowMs, preReset.reason, workingPrev, null, chatMeta);
       return {
         outcome: 'auto_rebase',
         reason: preReset.reason,
@@ -952,6 +987,7 @@ export async function processRequestTurn({
         lastPostMessages: cloneMessages(fastPath.postMessages),
         lastActiveUserId: activeUser.id,
         lastActiveUserHash: activeUser.messageHash,
+        lastStoreMessageCount: currStoreCount,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
         turnHistory: nextTurnHistory,
@@ -985,7 +1021,7 @@ export async function processRequestTurn({
   });
 
   if (preReset.shouldReset) {
-    const fresh = buildResetState(scopeKey, rawList, chatMessageIds, nowMs, preReset.reason, workingPrev);
+    const fresh = buildResetState(scopeKey, rawList, chatMessageIds, nowMs, preReset.reason, workingPrev, null, chatMeta);
     return {
       outcome: 'auto_rebase',
       reason: preReset.reason,
@@ -1054,6 +1090,7 @@ export async function processRequestTurn({
         lastPostMessages: cloneMessages(diffSummary.postMessages),
         lastActiveUserId: activeUser.id,
         lastActiveUserHash: activeUser.messageHash,
+        lastStoreMessageCount: currStoreCount,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
         turnHistory: nextTurnHistory,
@@ -1098,7 +1135,8 @@ export async function processRequestTurn({
         chatMessageIds,
         nowMs,
         workingPrev.blueprint || null,
-        workingPrev.turnHistory || []
+        workingPrev.turnHistory || [],
+        chatMeta
       );
       return {
         outcome: 'fail_open',
@@ -1125,7 +1163,8 @@ export async function processRequestTurn({
         chatMessageIds,
         nowMs,
         workingPrev.blueprint || null,
-        workingPrev.turnHistory || []
+        workingPrev.turnHistory || [],
+        chatMeta
       );
       return {
         outcome: 'fail_open',
@@ -1147,7 +1186,7 @@ export async function processRequestTurn({
   // 9. Post-Jev Epoch Reset evaluation
   const postReset = evaluatePostJevEpochReset(diffSummary.hunks, decisions, settings);
   if (postReset.shouldReset) {
-    const fresh = buildResetState(scopeKey, rawList, chatMessageIds, nowMs, postReset.reason, workingPrev);
+    const fresh = buildResetState(scopeKey, rawList, chatMessageIds, nowMs, postReset.reason, workingPrev, null, chatMeta);
     return {
       outcome: 'auto_rebase',
       reason: postReset.reason,
@@ -1299,7 +1338,8 @@ export async function processRequestTurn({
       nowMs,
       'delta_tokens_limit_projected',
       workingPrev,
-      nextBlueprint
+      nextBlueprint,
+      chatMeta
     );
     return {
       outcome: 'auto_rebase',
@@ -1385,6 +1425,7 @@ export async function processRequestTurn({
       lastPostMessages: cloneMessages(diffSummary.postMessages),
       lastActiveUserId: activeUser.id,
       lastActiveUserHash: activeUser.messageHash,
+      lastStoreMessageCount: currStoreCount,
       lastRequestAtMs: nowMs,
       beforeLastTurn: snapshotBeforeThisTurn,
       turnHistory: threeTurnProfile.nextTurnHistory,
