@@ -74,7 +74,7 @@
 | `boundary` | `choice` | **② 적당한 블럭 경계 판정** | JS가 사전 추출한 구조적 후보 3~5개 중 택1:<br>`L0_line` (변경된 줄/항목)<br>`L1_paragraph` (빈 줄 문단/리스트)<br>`L2_section` (감싸는 XML 태그·마크다운 헤더 섹션)<br>`L3_parent` (상위 컨테이너 블럭)<br>`L4_message` (해당 메시지 전체) | 선택된 후보의 **정확한 문자 오프셋 원문**을 그대로 슬라이싱 → 문맥 깨짐 방지 + 불필요한 토큰 중복 최소화 + 인덱스 오류 0% |
 | `source` | `choice` | **③ 출처(어디서 가져온 건지) 분류** | `lorebook` (로어북·세계관/인물)<br>`status_tracker` (상태창·수치/시간/호감도)<br>`memory_summary` (기억·요약 정보)<br>`system_directive` (시스템/프리셋/OOC/작가의 노트)<br>`persona_character` (캐릭터·페르소나 정보)<br>`chat_correction` (과거 대화 수정)<br>`other_dynamic` (기타 동적 자료) | JS가 확보한 위치 메타데이터(`System #2`, 감싸는 태그명, 매칭된 로어북 엔트리명 등)와 합쳐 말미 마크다운 소제목 생성 |
 | `contradiction_risk` | `noul` | **④ 상충 위험도 판정** | `true`: 앞쪽 구버전을 남기고 뒤에서 덮어쓰면 모델이 심각하게 혼동할 모순<br>`false`: 말미 최신 자료 우선 안내만으로 안전하게 처리 가능 | 확률 ≥ 임계치(예: `0.75`)이면 강력한 교체(`replaces`) 안내 부착; 다수 블럭이 고위험(`≥ 0.90`)이면 자동 리베이스 트리거 |
-| `priority` | `score` | **⑤ 말미 배치 우선순위** *(선택/고도화)* | `0`: 보조 배경 참고<br>`1`: 일반 갱신 자료<br>`2`: 현재 턴 필수 상태·지시 | 점수가 높을수록 `<이번턴_변경된_자료>` 내부 하단(어텐션이 가장 강한 끝부분)에 정렬 |
+| `priority` | `score` | **⑤ 말미 배치 우선순위** *(선택/고도화)* | `0`: 보조 배경 참고<br>`1`: 일반 갱신 자료<br>`2`: 현재 턴 필수 상태·지시 | 점수가 높을수록 `<turn_context_updates>` 내부 하단(어텐션이 가장 강한 끝부분)에 정렬 |
 
 #### 왜 "JS 후보 경계 생성 + Jev `choice` 선택" 방식인가?
 - 순수 줄 단위 diff만 쓰면 `<Status>\nHP: 80→70\nMP: 50\n</Status>`에서 `HP: 70` 한 줄만 떼어내 문맥이 증발합니다.
@@ -119,7 +119,7 @@
 [6. 프롬프트 재구성 & Ledger 갱신 (JS)]
         │          - 앞쪽 프리픽스: 직전 턴 송신 원문 바이트 그대로 동결 유지
         │          - 말미 추가: 변경 블럭을 Ledger(full/update/ref)와 대조 후
-        │            `<이번턴_변경된_자료>` 마크다운 섹션으로 출처와 함께 조립
+        │            `<turn_context_updates>` 마크다운 섹션으로 출처와 함께 조립
         │          - 이번 턴 최종 송신 스냅샷 · Ledger · usage.cost 통계 저장
         ▼
 [메인 모델 API로 전송]  ──► 높은 프롬프트 캐시 적중률 달성
@@ -144,29 +144,36 @@
    - `getCurrentLorebookEntries()`로 현재 활성 로어북 이름·키워드와 부분 매칭 시 정확한 로어북 항목명 확보
    - 위 위치·출처 힌트를 Jev의 `state`에 함께 전달해 분류 정확도를 높입니다.
 
-### 4.3 말미 마크다운 재구성 형식 (요구사항 5)
-- **태그/제목**: `<이번턴_변경된_자료>` *(아직 미정 — 설정에서 사용자 지정 가능하며, 영문 `<turn_delta_updates>`와 한글 제목 간 모델 준수율 테스트 후 기본값 확정)*
+### 4.3 말미 XML + 마크다운 재구성 형식 (요구사항 5)
+- **내장 표준 스키마 (사용자 수동 입력 불필요)**: LLM이 가장 안정적으로 파싱하고 최신 우선 규칙을 따르도록 플러그인 내부에서 고정 XML 래퍼(`<turn_context_updates>`, `<update_entry>`, `<retained_references>`)와 마크다운 소제목을 결합해 자동 구조화합니다.
 - **삽입 위치**: 동결된 이전 턴 컨텍스트와 새 턴 경계 뒤, 최신 사용자 입력 인접 위치(별도 `user` 참고 블럭 또는 최신 `user` 메시지 말미 중 설정 선택).
 - **출력 템플릿 예시**:
 
-```markdown
-<이번턴_변경된_자료 turn="6">
-> 이 섹션은 이번 턴에 새로 추가되거나 변경된 참고 자료입니다. 위쪽 이전 컨텍스트와 내용이 다를 경우 반드시 이 섹션의 최신 자료를 우선 적용하세요.
+```xml
+<turn_context_updates turn="6" authority="latest_overrides_earlier">
+> System reference block (NOT spoken by the user). These entries are newly activated or updated context for this turn, relocated here to keep the earlier prompt prefix cacheable. If any entry conflicts with earlier context, ALWAYS treat this block as the current authoritative truth.
+> Entries with `supersedes` completely replace the referenced earlier entry.
 
-### [상태창 · 출처: System #1 / `<Status>`] (`ref: T6-1`, `replaces: T4-1`)
+<update_entry id="T6-1" category="status_tracker" origin="<Status> / System #1" priority="high" supersedes="T4-1">
+### [상태창 · 출처: `<Status>` · System #1] (`ref: T6-1`, `supersedes: T4-1`)
 <Status>
-HP: 70/100 (이전: 80/100)
+HP: 70/100
 위치: 왕도 중앙광장
 </Status>
+</update_entry>
 
-### [로어북 · 출처: `아르카디아 기사단` (System #3)] (`ref: T6-2`)
+<update_entry id="T6-2" category="lorebook" origin="아르카디아 기사단 / System #3" priority="normal">
+### [로어북 · 출처: `아르카디아 기사단` · System #3] (`ref: T6-2`)
 아르카디아 기사단은 왕실 직속 정예 부대로...
+</update_entry>
 
-- **이전 턴에서 이미 전달되어 유지 중인 자료 (중복 생략)**: `T3-1 (로어북 · 엘리나)`, `T5-2 (상태창 · 퀘스트 목록)`
-</이번턴_변경된_자료>
+<retained_references>
+Still active from earlier updates without change (do not discard): `T3-1` (로어북 · `엘리나`), `T5-2` (상태창 · `퀘스트 목록`)
+</retained_references>
+</turn_context_updates>
 ```
 
-- **태그 충돌 방어**: 원문 블럭 안에 `<이번턴_변경된_자료>` 또는 종료 태그가 포함되어 있으면 `TokenSaver`의 `Yh()` 방식처럼 자동 이스케이프합니다.
+- **태그 충돌 방어**: 원문 블럭 안에 `<turn_context_updates>`, `<update_entry>`, `<retained_references>` 여닫는 태그가 포함되어 있으면 `TokenSaver`의 `Yh()` 방식처럼 자동 이스케이프합니다.
 
 ---
 
@@ -190,7 +197,7 @@ HP: 70/100 (이전: 80/100)
 5. **멀티모달 이미지 보존**: 이미지 파트(`multimodals` / `images` / `inlineData`)는 해시로만 동일성을 비교하고 Jev에 이미지를 전송하지 않으며, 재조립 시 원본 멀티모달 구조를 손실 없이 그대로 보존.
 
 ### 5.3 자동 리베이스(Epoch Reset) 손익분기 제어 + 수동 초기화
-앞쪽을 영원히 동결하면 말미 `<이번턴_변경된_자료>` 블럭이 계속 쌓여 **누적 델타 토큰 비용 > 캐시 리베이스 1회 비용**이 되는 지점이 옵니다. 이를 자동으로 제어합니다.
+앞쪽을 영원히 동결하면 말미 `<turn_context_updates>` 블럭이 계속 쌓여 **누적 델타 토큰 비용 > 캐시 리베이스 1회 비용**이 되는 지점이 옵니다. 이를 자동으로 제어합니다.
 - **자동 리베이스 조건** (어느 하나라도 충족 시 새 기준점으로 리셋):
   1. **변경 비율 상한 초과**: 앞쪽 동결 영역 대비 변경량 비율이 설정 상한(기본 `30%`)을 초과하거나 Jev가 `rebase_reset` 판정.
   2. **누적 델타 토큰 / 턴 상한 초과**: 말미에 누적된 변경 블럭의 총 추정 토큰(기본 예: `8,000 tokens`) 또는 연속 동결 턴 수(기본 예: `12턴`)가 임계치를 초과.
@@ -252,24 +259,19 @@ Jevcache/
 
 ### Milestone 3 — Jev 1-Pass 판정 & 프롬프트 재구성 · Ledger · Epoch Reset
 - [ ] Hunk + 후보 경계 + 출처 힌트를 32KB 예산 내 `state`로 직렬화해 Jev `action` / `boundary` / `source` / `contradiction_risk` / `priority` 병렬 호출.
-- [ ] `src/rebuilder.js`: 앞쪽 Frozen Prefix 바이트 동결 + 말미 `<이번턴_변경된_자료>` 마크다운 조립 + 태그 이스케이프.
+- [ ] `src/rebuilder.js`: 앞쪽 Frozen Prefix 바이트 동결 + 말미 `<turn_context_updates>` 마크다운 조립 + 태그 이스케이프.
 - [ ] Append Ledger(`full` / `update` / `ref` / `replaces`), 참조 무결성 검증, 자동 Epoch Reset(변경 비율·누적 델타 토큰/턴·TTL 만료 추정) + 수동 초기화 버튼.
 - [ ] 단위·종단간 파이프라인 테스트(`rebuilder.test.mjs`, `pipeline.test.mjs`) 통과.
 
 ### Milestone 4 — 통계 · 진단 로그 UI & 실전 캘리브레이션 · 배포
-- [ ] `usage.cost` 비용·호출 통계 패널 및 민감정보 마스킹 진단 로그 UI(복사/비우기).
+- [x] `usage.cost` 비용·호출 통계 패널 및 민감정보 마스킹 진단 로그 UI(복사/비우기).
+- [x] 내장 표준 XML+마크다운 스키마(`<turn_context_updates>`, `<update_entry>`, `<retained_references>`) 확정 및 태그 충돌 이스케이프 적용.
 - [ ] 실제 RisuAI 환경에서 실구동 테스트 및 Jev 확률 임계값(`action`, `boundary`, `contradiction_risk`) 캘리브레이션.
-- [ ] 말미 섹션 제목 태그(`한글` vs `영문`)에 대한 모델 지시 준수율 비교 후 기본값 확정.
-- [ ] `dist/jevcache.js` 단일 번들 배포 및 `//@update-url` 연결.
+- [x] `dist/jevcache.js` 단일 번들 생성 및 `//@update-url` 연결.
 
 ---
 
-## 8. 구현 전 확정할 오픈 항목
+## 8. 다중 Hunk 호출 전략
 
-1. **말미 섹션 태그명(요구사항 5의 미정 제목)**:  
-   - 후보 A: `<이번턴_변경된_자료>` (직관적 한글)  
-   - 후보 B: `<turn_delta_updates>` (영문 XML 태그 + 한글 안내문, 다국어 모델 지시 준수율 유리)  
-   - 기본값으로 하나를 채택하되 설정에서 사용자가 자유롭게 변경 가능하도록 제공 예정.
-2. **다중 Hunk 발생 시 Jev 호출 전략**:  
-   - 기본안: 한 턴에 변경 Hunk가 1~5개일 때 **단일 Decisions 요청**의 `questions`에 `h0_action`, `h0_boundary`, `h0_source`, `h1_action`, ... 형태로 묶어 1회 왕복(70~500ms)으로 끝냄.  
-   - 6개 이상 다수 Hunk 또는 state > 28KB 초과 시 2~3개 배치로 병렬 분할 호출.
+- 한 턴에 변경 Hunk가 1~5개일 때 **단일 Decisions 요청**의 `questions`에 `h0_action`, `h0_boundary`, `h0_source`, `h1_action`, ... 형태로 묶어 1회 왕복(70~500ms)으로 끝냅니다.
+- 6개 이상 다수 Hunk 또는 state > 28KB 초과 시 최대 3개 배치로 병렬 분할 호출합니다.

@@ -27,6 +27,12 @@ export const INSERT_POSITIONS = Object.freeze([
   'append_last_user',
 ]);
 
+export const DELTA_TAGS = Object.freeze({
+  envelope: 'turn_context_updates',
+  entry: 'update_entry',
+  retained: 'retained_references',
+});
+
 export const SOURCE_CATEGORY_LABELS = Object.freeze({
   lorebook: '로어북',
   status_tracker: '상태창',
@@ -42,7 +48,6 @@ export const DEFAULT_SETTINGS = Object.freeze({
   model: DEFAULT_JEV_MODEL,
   pinnedModel: '',
   timeoutMs: 4000,
-  deltaTagName: '이번턴_변경된_자료',
   insertPosition: 'before_last_user',
   actionConfidenceThreshold: 0.6,
   boundaryConfidenceThreshold: 0.55,
@@ -65,15 +70,6 @@ function clampNumber(value, fallback, min, max, integer = false) {
   return integer ? Math.trunc(clamped) : clamped;
 }
 
-export function sanitizeTagName(raw) {
-  const cleaned = String(raw || '')
-    .trim()
-    .replace(/[<>"'`/\s]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 64);
-  return cleaned || DEFAULT_SETTINGS.deltaTagName;
-}
-
 export function normalizeSettings(raw) {
   const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const pinnedModel = typeof input.pinnedModel === 'string' ? input.pinnedModel.trim() : '';
@@ -86,7 +82,6 @@ export function normalizeSettings(raw) {
     model: DEFAULT_JEV_MODEL,
     pinnedModel,
     timeoutMs: clampNumber(input.timeoutMs, DEFAULT_SETTINGS.timeoutMs, 1000, 30000, true),
-    deltaTagName: sanitizeTagName(input.deltaTagName),
     insertPosition,
     actionConfidenceThreshold: clampNumber(
       input.actionConfidenceThreshold,

@@ -1,4 +1,4 @@
-import { hashText } from './config.js';
+import { DELTA_TAGS, hashText } from './config.js';
 
 export const CONTINUE_SENTINEL = '[Continue the last response]';
 export const DELTA_MSG_NAME = '__jevcache_delta__';
@@ -71,12 +71,12 @@ export function rawMessagesHash(messages) {
   return hashText(list.map((m) => `${m?.memo || ''}:${messageFingerprint(m)}`).join('\n'));
 }
 
-export function isDeltaMessage(msg, deltaTagName) {
+export function isDeltaMessage(msg) {
   if (!msg || typeof msg !== 'object') return false;
   if (msg.name === DELTA_MSG_NAME) return true;
-  if (deltaTagName && typeof msg.content === 'string') {
+  if (typeof msg.content === 'string') {
     const trimmed = msg.content.trimStart();
-    if (trimmed.startsWith(`<${deltaTagName}`)) return true;
+    if (trimmed.startsWith(`<${DELTA_TAGS.envelope}`)) return true;
   }
   return false;
 }

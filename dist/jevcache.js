@@ -33,6 +33,11 @@ const INSERT_POSITIONS = Object.freeze([
   'after_last_user',
   'append_last_user',
 ]);
+const DELTA_TAGS = Object.freeze({
+  envelope: 'turn_context_updates',
+  entry: 'update_entry',
+  retained: 'retained_references',
+});
 const SOURCE_CATEGORY_LABELS = Object.freeze({
   lorebook: '로어북',
   status_tracker: '상태창',
@@ -47,7 +52,6 @@ const DEFAULT_SETTINGS = Object.freeze({
   model: DEFAULT_JEV_MODEL,
   pinnedModel: '',
   timeoutMs: 4000,
-  deltaTagName: '이번턴_변경된_자료',
   insertPosition: 'before_last_user',
   actionConfidenceThreshold: 0.6,
   boundaryConfidenceThreshold: 0.55,
@@ -69,14 +73,6 @@ function clampNumber(value, fallback, min, max, integer = false) {
   const clamped = Math.min(max, Math.max(min, n));
   return integer ? Math.trunc(clamped) : clamped;
 }
-function sanitizeTagName(raw) {
-  const cleaned = String(raw || '')
-    .trim()
-    .replace(/[<>"'`/\s]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 64);
-  return cleaned || DEFAULT_SETTINGS.deltaTagName;
-}
 function normalizeSettings(raw) {
   const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const pinnedModel = typeof input.pinnedModel === 'string' ? input.pinnedModel.trim() : '';
@@ -89,7 +85,6 @@ function normalizeSettings(raw) {
     model: DEFAULT_JEV_MODEL,
     pinnedModel,
     timeoutMs: clampNumber(input.timeoutMs, DEFAULT_SETTINGS.timeoutMs, 1000, 30000, true),
-    deltaTagName: sanitizeTagName(input.deltaTagName),
     insertPosition,
     actionConfidenceThreshold: clampNumber(
       input.actionConfidenceThreshold,
@@ -1059,12 +1054,12 @@ function rawMessagesHash(messages) {
   const list = Array.isArray(messages) ? messages : [];
   return hashText(list.map((m) => `${m?.memo || ''}:${messageFingerprint(m)}`).join('\n'));
 }
-function isDeltaMessage(msg, deltaTagName) {
+function isDeltaMessage(msg) {
   if (!msg || typeof msg !== 'object') return false;
   if (msg.name === DELTA_MSG_NAME) return true;
-  if (deltaTagName && typeof msg.content === 'string') {
+  if (typeof msg.content === 'string') {
     const trimmed = msg.content.trimStart();
-    if (trimmed.startsWith(`<${deltaTagName}`)) return true;
+    if (trimmed.startsWith(`<${DELTA_TAGS.envelope}`)) return true;
   }
   return false;
 }
@@ -2133,15 +2128,30 @@ function validateLedgerIntegrity(ledger, activeChatIds) {
 }
 
 /**
- * Escape occurrences of the outer delta tag inside relocated block content (TokenSaver Yh pattern).
+ * Escape any built-in Jevcache wrapper tags inside relocated block content (TokenSaver Yh pattern).
  */
-function escapeDeltaTagContent(text, tagName) {
-  const safeTag = sanitizeTagName(tagName);
-  const escapedForRegex = safeTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function escapeDeltaTagContent(text) {
+  const tags = [DELTA_TAGS.envelope, DELTA_TAGS.entry, DELTA_TAGS.retained].join('|');
   return String(text || '').replace(
-    new RegExp(`<(\\/?)(${escapedForRegex})(?=[\\s>/])`, 'gi'),
+    new RegExp(`<(\\/?)(${tags})(?=[\\s>/])`, 'gi'),
     '&lt;$1$2'
   );
+}
+
+function escapeXmlAttr(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function priorityTier(score) {
+  const n = Number(score);
+  if (!Number.isFinite(n)) return 'normal';
+  if (n >= 1.5) return 'high';
+  if (n <= 0.5) return 'low';
+  return 'normal';
 }
 
 /**
@@ -2149,22 +2159,29 @@ function escapeDeltaTagContent(text, tagName) {
  */
 function buildSourceLabel(hunk, decision) {
   const catLabel = SOURCE_CATEGORY_LABELS[decision.sourceCategory] || SOURCE_CATEGORY_LABELS.other_dynamic;
-  const parts = [];
+  const mdParts = [];
+  const plainParts = [];
   if (hunk.hints?.matchedLorebook) {
-    parts.push(`\`${hunk.hints.matchedLorebook}\``);
+    mdParts.push(`\`${hunk.hints.matchedLorebook}\``);
+    plainParts.push(hunk.hints.matchedLorebook);
   }
   if (hunk.hints?.enclosingTag) {
-    parts.push(`\`<${hunk.hints.enclosingTag}>\``);
+    mdParts.push(`\`<${hunk.hints.enclosingTag}>\``);
+    plainParts.push(`<${hunk.hints.enclosingTag}>`);
   } else if (hunk.hints?.enclosingHeading) {
-    parts.push(`\`${hunk.hints.enclosingHeading}\``);
+    mdParts.push(`\`${hunk.hints.enclosingHeading}\``);
+    plainParts.push(hunk.hints.enclosingHeading);
   }
   if (hunk.hints?.positionLabel) {
-    parts.push(hunk.hints.positionLabel);
+    mdParts.push(hunk.hints.positionLabel);
+    plainParts.push(hunk.hints.positionLabel);
   }
-  const origin = parts.length > 0 ? parts.join(' · ') : '프롬프트 본문';
+  const mdOrigin = mdParts.length > 0 ? mdParts.join(' · ') : '프롬프트 본문';
+  const plainOrigin = plainParts.length > 0 ? plainParts.join(' / ') : 'prompt';
   return {
-    fullLabel: `${catLabel} · 출처: ${origin}`,
-    shortLabel: `${catLabel} · ${parts[0] || origin}`,
+    fullLabel: `${catLabel} · 출처: ${mdOrigin}`,
+    shortLabel: `${catLabel} · ${mdParts[0] || mdOrigin}`,
+    plainOrigin,
   };
 }
 
@@ -2181,10 +2198,9 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
 }
 
 /**
- * Format the Markdown tail block for the current turn's relocated items.
+ * Format the structured XML + Markdown tail block for the current turn's relocated items.
  */
-function formatDeltaMarkdown(turnLabel, items, tagName) {
-  const safeTag = sanitizeTagName(tagName);
+function formatDeltaMarkdown(turnLabel, items) {
   const activeItems = items.filter((it) => it.mode !== 'ref');
   const refItems = items.filter((it) => it.mode === 'ref');
 
@@ -2197,35 +2213,53 @@ function formatDeltaMarkdown(turnLabel, items, tagName) {
   const sortedActive = [...activeItems].sort((a, b) => (a.priority ?? 1) - (b.priority ?? 1));
 
   const lines = [
-    `<${safeTag} turn="${turnLabel}">`,
-    '> 이 섹션은 이번 턴에 새로 추가되거나 변경된 참고 자료입니다. 위쪽 이전 컨텍스트와 내용이 다를 경우 반드시 이 섹션의 최신 자료를 우선 적용하세요.',
+    `<${DELTA_TAGS.envelope} turn="${turnLabel}" authority="latest_overrides_earlier">`,
+    '> System reference block (NOT spoken by the user). These entries are newly activated or updated context for this turn, relocated here to keep the earlier prompt prefix cacheable. If any entry conflicts with earlier context, ALWAYS treat this block as the current authoritative truth.',
   ];
 
-  const hasReplaces = sortedActive.some((it) => it.mode === 'update' && it.replaces);
-  if (hasReplaces) {
-    lines.push('> `replaces`가 표시된 항목은 이전 참조 번호의 자료를 완전히 대체합니다.');
+  const hasSupersedes = sortedActive.some((it) => it.mode === 'update' && it.replaces);
+  if (hasSupersedes) {
+    lines.push('> Entries with `supersedes` completely replace the referenced earlier entry.');
   }
 
   for (const item of sortedActive) {
-    const meta = [`ref: ${item.contentLabel}`];
+    const attrs = [
+      `id="${escapeXmlAttr(item.contentLabel)}"`,
+      `category="${escapeXmlAttr(item.sourceCategory || 'other_dynamic')}"`,
+      `origin="${escapeXmlAttr(item.plainOrigin || item.shortLabel || 'prompt')}"`,
+      `priority="${priorityTier(item.priority)}"`,
+    ];
     if (item.mode === 'update' && item.replaces) {
-      meta.push(`replaces: ${item.replaces}`);
+      attrs.push(`supersedes="${escapeXmlAttr(item.replaces)}"`);
     }
     if (item.strongOverrideWarning) {
-      meta.push('최신 우선 덮어쓰기');
+      attrs.push('conflict_override="true"');
     }
+
+    const mdMeta = [`ref: ${item.contentLabel}`];
+    if (item.mode === 'update' && item.replaces) {
+      mdMeta.push(`supersedes: ${item.replaces}`);
+    }
+    if (item.strongOverrideWarning) {
+      mdMeta.push('latest overrides earlier');
+    }
+
     lines.push('');
-    lines.push(`### [${item.sourceLabel}] (${meta.map((m) => `\`${m}\``).join(', ')})`);
-    lines.push(escapeDeltaTagContent(item.text, safeTag));
+    lines.push(`<${DELTA_TAGS.entry} ${attrs.join(' ')}>`);
+    lines.push(`### [${item.sourceLabel}] (${mdMeta.map((m) => `\`${m}\``).join(', ')})`);
+    lines.push(escapeDeltaTagContent(item.text));
+    lines.push(`</${DELTA_TAGS.entry}>`);
   }
 
   if (refItems.length > 0) {
     const refs = refItems.map((r) => `\`${r.contentLabel}\` (${r.shortLabel})`).join(', ');
     lines.push('');
-    lines.push(`- **이전 턴에서 이미 전달되어 유지 중인 자료 (중복 생략)**: ${refs}`);
+    lines.push(`<${DELTA_TAGS.retained}>`);
+    lines.push(`Still active from earlier updates without change (do not discard): ${refs}`);
+    lines.push(`</${DELTA_TAGS.retained}>`);
   }
 
-  lines.push(`</${safeTag}>`);
+  lines.push(`</${DELTA_TAGS.envelope}>`);
   return lines.join('\n');
 }
 
@@ -2750,7 +2784,7 @@ async function processRequestTurn({
     seenKeysThisTurn.add(blockKey);
 
     const contentHash = hashText(blockText);
-    const { fullLabel, shortLabel } = buildSourceLabel(hunk, decision);
+    const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(hunk, decision);
     const prior = priorLatestByKey.get(blockKey);
 
     if (prior && prior.hash === contentHash) {
@@ -2762,6 +2796,7 @@ async function processRequestTurn({
         sourceCategory: decision.sourceCategory,
         sourceLabel: fullLabel,
         shortLabel: prior.shortLabel || shortLabel,
+        plainOrigin,
         priority: decision.priorityScore,
         strongOverrideWarning: false,
       });
@@ -2777,6 +2812,7 @@ async function processRequestTurn({
         sourceCategory: decision.sourceCategory,
         sourceLabel: fullLabel,
         shortLabel,
+        plainOrigin,
         priority: decision.priorityScore,
         strongOverrideWarning: Boolean(decision.strongOverrideWarning),
         text: blockText,
@@ -2784,7 +2820,7 @@ async function processRequestTurn({
     }
   }
 
-  const deltaText = formatDeltaMarkdown(turnLabel, turnItems, settings?.deltaTagName);
+  const deltaText = formatDeltaMarkdown(turnLabel, turnItems);
   const deltaTokens = estimateTokens(deltaText);
 
   // Check if adding this delta would cross the break-even token ceiling right now.
@@ -3261,23 +3297,9 @@ function createSettingsUI(controller) {
       el('h2', { text: '2. 송신 전문 재구성 설정' }),
       el('label', { className: 'jc-check' }, [enabledCheck, 'Jevcache 활성화 (메인 모델 요청 캐싱 최적화)']),
       el('label', { className: 'jc-check' }, [loreHintCheck, '활성 로어북 이름 힌트 수집 (출처 라벨 정확도 향상)']),
-      el('div', { className: 'jc-grid' }, [
-        el('div', { className: 'jc-field' }, [
-          el('label', { text: '말미 변경 자료 태그명' }),
-          el('input', {
-            className: 'jc-input',
-            type: 'text',
-            value: draft.deltaTagName,
-            placeholder: DEFAULT_SETTINGS.deltaTagName,
-            onInput: (e) => {
-              draft.deltaTagName = e.target.value;
-            },
-          }),
-        ]),
-        el('div', { className: 'jc-field' }, [
-          el('label', { text: '말미 블럭 삽입 위치' }),
-          insertSelect,
-        ]),
+      el('div', { className: 'jc-field' }, [
+        el('label', { text: '변경 자료 블럭 삽입 위치' }),
+        insertSelect,
       ]),
     ]);
     frag.appendChild(rebuildCard);

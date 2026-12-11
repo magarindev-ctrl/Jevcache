@@ -403,23 +403,9 @@ export function createSettingsUI(controller) {
       el('h2', { text: '2. 송신 전문 재구성 설정' }),
       el('label', { className: 'jc-check' }, [enabledCheck, 'Jevcache 활성화 (메인 모델 요청 캐싱 최적화)']),
       el('label', { className: 'jc-check' }, [loreHintCheck, '활성 로어북 이름 힌트 수집 (출처 라벨 정확도 향상)']),
-      el('div', { className: 'jc-grid' }, [
-        el('div', { className: 'jc-field' }, [
-          el('label', { text: '말미 변경 자료 태그명' }),
-          el('input', {
-            className: 'jc-input',
-            type: 'text',
-            value: draft.deltaTagName,
-            placeholder: DEFAULT_SETTINGS.deltaTagName,
-            onInput: (e) => {
-              draft.deltaTagName = e.target.value;
-            },
-          }),
-        ]),
-        el('div', { className: 'jc-field' }, [
-          el('label', { text: '말미 블럭 삽입 위치' }),
-          insertSelect,
-        ]),
+      el('div', { className: 'jc-field' }, [
+        el('label', { text: '변경 자료 블럭 삽입 위치' }),
+        insertSelect,
       ]),
     ]);
     frag.appendChild(rebuildCard);

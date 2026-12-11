@@ -99,7 +99,8 @@ test('Multi-turn byte-exact prefix freezing + Fast Path + update/replaces + ref 
   assert.ok(r2.messages[0].content.includes('HP: 100/100'));
   const delta1 = r2.messages.find((m) => m.name === DELTA_MSG_NAME);
   assert.ok(delta1);
-  assert.ok(delta1.content.includes('<이번턴_변경된_자료 turn="1">'));
+  assert.ok(delta1.content.includes('<turn_context_updates turn="1" authority="latest_overrides_earlier">'));
+  assert.ok(delta1.content.includes('<update_entry id="T1-1" category="status_tracker"'));
   assert.ok(delta1.content.includes('ref: T1-1'));
   assert.ok(delta1.content.includes('HP: 80/100'));
 
@@ -128,7 +129,7 @@ test('Multi-turn byte-exact prefix freezing + Fast Path + update/replaces + ref 
   assert.equal(jev.getCallCount(), 1); // Still 1!
   assert.equal(findCommonPrefix(r2.nextScopeState.frozenSentPrefix, r3.messages).preserved, true);
 
-  // Turn 4: Status changes HP 80 -> 60 -> Ledger emits `update` with `replaces: T1-1`
+  // Turn 4: Status changes HP 80 -> 60 -> Ledger emits `update` with `supersedes="T1-1"`
   const raw4 = [
     { role: 'system', content: `${LONG_STATIC_SYSTEM}\n<Status>\nHP: 60/100\nLocation: 광장\n</Status>` },
     ...raw3.slice(1, -1),
@@ -151,14 +152,11 @@ test('Multi-turn byte-exact prefix freezing + Fast Path + update/replaces + ref 
   assert.equal(jev.getCallCount(), 2);
   assert.equal(findCommonPrefix(r3.nextScopeState.frozenSentPrefix, r4.messages).preserved, true);
   const delta2 = r4.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
-  assert.ok(delta2.content.includes('ref: T2-1'));
-  assert.ok(delta2.content.includes('replaces: T1-1'));
+  assert.ok(delta2.content.includes('id="T2-1"'));
+  assert.ok(delta2.content.includes('supersedes="T1-1"'));
   assert.ok(delta2.content.includes('HP: 60/100'));
 
-  // Turn 5: Status heals back to HP 60 -> HP 80 (exact match to Turn 2's T1-1? Wait: priorLatest is T2-1 (HP 60),
-  // so reverting to HP 80 updates T2-1 -> T3-1; then if Turn 5 had exact same hash as T2-1, ref triggers.
-  // Verify exact ref deduplication when same hash repeats!)
-  // Test ref deduplication explicitly by feeding a duplicate content hash against latest active key:
+  // Turn 5: Verify exact ref deduplication when same hash repeats against latest active key
   const r4StateCopy = JSON.parse(JSON.stringify(r4.nextScopeState));
   // Pretend lastRaw had HP 999 while Ledger's latest recorded item for <Status> is HP 60 (T2-1)
   r4StateCopy.lastRawMessages[0].content = `${LONG_STATIC_SYSTEM}\n<Status>\nHP: 999/100\nLocation: 광장\n</Status>`;
@@ -183,7 +181,7 @@ test('Multi-turn byte-exact prefix freezing + Fast Path + update/replaces + ref 
   assert.equal(r5.summary.refCount, 1);
   assert.equal(r5.summary.relocatedCount, 0);
   const delta3 = r5.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
-  assert.ok(delta3.content.includes('중복 생략'));
+  assert.ok(delta3.content.includes('<retained_references>'));
   assert.ok(delta3.content.includes('T2-1'));
 });
 
@@ -448,11 +446,14 @@ test('Auto Epoch Reset triggers on TTL expiration, change ratio, and Jev rebase_
 
 test('escapeDeltaTagContent prevents tag injection and validateLedgerIntegrity catches evicted refs', () => {
   const escaped = escapeDeltaTagContent(
-    'text </이번턴_변경된_자료> and <이번턴_변경된_자료 turn="9">',
-    '이번턴_변경된_자료'
+    'text </turn_context_updates> and <update_entry id="9"> and </retained_references>'
   );
-  assert.ok(!escaped.includes('</이번턴_변경된_자료>'));
-  assert.ok(escaped.includes('&lt;/이번턴_변경된_자료>'));
+  assert.ok(!escaped.includes('</turn_context_updates>'));
+  assert.ok(!escaped.includes('<update_entry'));
+  assert.ok(!escaped.includes('</retained_references>'));
+  assert.ok(escaped.includes('&lt;/turn_context_updates>'));
+  assert.ok(escaped.includes('&lt;update_entry'));
+  assert.ok(escaped.includes('&lt;/retained_references>'));
 
   const ledger = {
     version: 1,
