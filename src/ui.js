@@ -406,6 +406,31 @@ export function createSettingsUI(controller) {
     );
     insertSelect.value = draft.insertPosition;
 
+    const promotionSelect = el(
+      'select',
+      {
+        className: 'jc-select',
+        onChange: (e) => {
+          draft.preChatSystemPromotion = e.target.value;
+        },
+      },
+      [
+        el('option', {
+          value: 'smart',
+          text: '스마트 승격 — 대화쌍 외 정적·로어북 user 블럭을 system으로 (권장)',
+        }),
+        el('option', {
+          value: 'all_prechat',
+          text: '전체 preChat user 승격 (OOC 대화쌍 포함)',
+        }),
+        el('option', {
+          value: 'off',
+          text: '끄기 (프리셋 원본 Role 그대로 유지)',
+        }),
+      ]
+    );
+    promotionSelect.value = draft.preChatSystemPromotion || 'smart';
+
     const rebuildCard = el('section', { className: 'jc-card' }, [
       el('h2', { text: '2. 송신 전문 재구성 설정' }),
       el('label', { className: 'jc-check' }, [enabledCheck, 'Jevcache 활성화 (메인 모델 요청 캐싱 최적화)']),
@@ -417,6 +442,15 @@ export function createSettingsUI(controller) {
       el('div', { className: 'jc-field' }, [
         el('label', { text: '변경 자료 블럭 삽입 위치' }),
         insertSelect,
+      ]),
+      el('div', { className: 'jc-field', style: 'margin-top: 10px;' }, [
+        el('label', { text: '동결 프리픽스 Role 정규화 (systemInstruction 캐시 극대화)' }),
+        promotionSelect,
+        el('p', {
+          className: 'jc-help',
+          style: 'margin-top: 4px;',
+          text: '프리셋 순서에 관계없이 대화 앞쪽(preChat)의 대형 세계관·로어북 user 블럭을 system으로 자동 정규화해 프록시/Gemini systemInstruction 캐시 적중률을 높입니다. 멀티모달 이미지·예시 대화·실제 채팅은 건드리지 않습니다.',
+        }),
       ]),
     ]);
     frag.appendChild(rebuildCard);

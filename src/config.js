@@ -1,4 +1,4 @@
-export const VERSION = '0.2.4';
+export const VERSION = '0.2.5';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -27,6 +27,12 @@ export const INSERT_POSITIONS = Object.freeze([
   'append_last_user',
 ]);
 
+export const PRECHAT_PROMOTION_MODES = Object.freeze([
+  'smart',
+  'all_prechat',
+  'off',
+]);
+
 export const DELTA_TAGS = Object.freeze({
   envelope: 'turn_context_updates',
   entry: 'update_entry',
@@ -49,6 +55,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   pinnedModel: '',
   timeoutMs: 4000,
   insertPosition: 'before_last_user',
+  preChatSystemPromotion: 'smart',
   blueprintReuseEnabled: true,
   actionConfidenceThreshold: 0.6,
   boundaryConfidenceThreshold: 0.55,
@@ -77,6 +84,9 @@ export function normalizeSettings(raw) {
   const insertPosition = INSERT_POSITIONS.includes(input.insertPosition)
     ? input.insertPosition
     : DEFAULT_SETTINGS.insertPosition;
+  const preChatSystemPromotion = PRECHAT_PROMOTION_MODES.includes(input.preChatSystemPromotion)
+    ? input.preChatSystemPromotion
+    : DEFAULT_SETTINGS.preChatSystemPromotion;
 
   return {
     enabled: input.enabled !== false,
@@ -84,6 +94,7 @@ export function normalizeSettings(raw) {
     pinnedModel,
     timeoutMs: clampNumber(input.timeoutMs, DEFAULT_SETTINGS.timeoutMs, 1000, 30000, true),
     insertPosition,
+    preChatSystemPromotion,
     blueprintReuseEnabled: input.blueprintReuseEnabled !== false,
     actionConfidenceThreshold: clampNumber(
       input.actionConfidenceThreshold,

@@ -7,7 +7,7 @@ import {
   escapeDeltaTagContent,
   validateLedgerIntegrity,
 } from '../src/rebuilder.js';
-import { CONTINUE_SENTINEL, DELTA_MSG_NAME } from '../src/scope.js';
+import { CONTINUE_SENTINEL, DELTA_MSG_NAME, promotePreChatMessages } from '../src/scope.js';
 
 function makeMockJev(overrides = {}) {
   let callCount = 0;
@@ -1207,8 +1207,11 @@ test('Shifted trailing post-chat suffix (depth card + active user + static cards
   // ONLY msg_2 and msg_16 should be diffed (2 hunks), NOT the 7 shifted post-chat/memory/chat msgs!
   assert.equal(lastHunkCount, 2);
   assert.ok(r1.summary.deltaTokens < 500, `Expected tiny deltaTokens, got ${r1.summary.deltaTokens}`);
-  // Baseline preChat (0..45) stays byte-identical, with Withdrawal frozen at 34/100!
-  assert.equal(findCommonPrefix(raw0.slice(0, 46), r1.messages).preserved, true);
+  // Baseline preChat (0..45) stays byte-identical (with large lorebook #16 promoted to system on Turn 0 -> Turn 1)
+  assert.equal(r0.messages[16].role, 'system');
+  assert.equal(r1.messages[16].role, 'system');
+  assert.ok(r0.diag.promotedSystem >= 1);
+  assert.equal(findCommonPrefix(r0.messages.slice(0, 46), r1.messages).preserved, true);
   assert.ok(r1.messages[16].content.includes('(34/100)'));
   // Latest memory summary v1 and active Turn 1 input sit cleanly in postMessages at the end
   assert.ok(r1.messages.at(-2).content.includes('Memory Summary v1'));
@@ -1363,6 +1366,111 @@ test('Shifted post-suffix detection handles repeated identical user prompts ("�
   assert.equal(r2.diag.shiftedPost, 5); // Must NOT over-scan into unique reply 1!
   assert.equal(r2.prefixPreserved, true);
   assert.equal(findCommonPrefix(r1.messages.slice(0, -5), r2.messages).preserved, true);
+});
+
+test('promotePreChatMessages is preset/position-agnostic and safely protects OOC pairs, multimodal images, examples, and live chat turns', () => {
+  const preChat = [
+    { role: 'user', content: `# World Setting at Index 0\n${'World background text. '.repeat(30)}` },
+    { role: 'user', content: '[OOC] Please confirm roleplay tone.' },
+    { role: 'assistant', content: 'Understood, I will keep the requested tone.' },
+    { role: 'user', content: 'Lorebook part A (short lead-in)' },
+    { role: 'user', content: `Lorebook part B\n${'Deep lore details. '.repeat(30)}` },
+    { role: 'system', content: '# Glossary' },
+    { role: 'user', content: 'Reference map image', multimodals: [{ type: 'image', base64: 'data:image/png;base64,AAA' }] },
+    { role: 'user', name: 'example_user', content: 'Example user dialogue line '.repeat(25) },
+    { role: 'user', content: '[System] Compressed history note' },
+    { role: 'system', content: '[Start a new chat]' },
+  ];
+
+  // 'smart' mode: promotes #0 (world at index 0!), #3+#4 (multi-msg lorebook run), and #8 ([System]),
+  // while keeping #1/#2 (OOC pair), #6 (multimodal), and #7 (example_user) untouched!
+  const smart = promotePreChatMessages(preChat, { mode: 'smart', hasLaterNonSystem: true });
+  assert.equal(smart.promotedCount, 4);
+  assert.equal(smart.messages[0].role, 'system');
+  assert.equal(smart.messages[1].role, 'user');
+  assert.equal(smart.messages[2].role, 'assistant');
+  assert.equal(smart.messages[3].role, 'system');
+  assert.equal(smart.messages[4].role, 'system');
+  assert.equal(smart.messages[6].role, 'user'); // multimodal protected!
+  assert.equal(smart.messages[7].role, 'user'); // example_user protected!
+  assert.equal(smart.messages[8].role, 'system');
+
+  // 'all_prechat' mode: also promotes #1 (OOC user), still protects multimodal (#6) & example (#7)
+  const allPre = promotePreChatMessages(preChat, { mode: 'all_prechat', hasLaterNonSystem: true });
+  assert.equal(allPre.promotedCount, 5);
+  assert.equal(allPre.messages[1].role, 'system');
+  assert.equal(allPre.messages[6].role, 'user');
+  assert.equal(allPre.messages[7].role, 'user');
+
+  // 'off' mode: zero modifications
+  const off = promotePreChatMessages(preChat, { mode: 'off', hasLaterNonSystem: true });
+  assert.equal(off.promotedCount, 0);
+  assert.equal(off.messages[0].role, 'user');
+  assert.equal(off.messages[4].role, 'user');
+});
+
+test('Switching preChatSystemPromotion mode (or upgrading from an older snapshot) auto-rebases cleanly while preserving learned blueprint', async () => {
+  const jev = makeMockJev();
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const worldBlock = `# Overall Lore\n${'Static world bible paragraph.\n'.repeat(40)}`;
+  const raw1 = [
+    { role: 'system', content: 'Policy prompt' },
+    { role: 'user', content: worldBlock },
+    { role: 'user', content: '[OOC] Stay concise.' },
+    { role: 'assistant', content: 'Will do.' },
+    { role: 'system', memo: 'NewChat', content: '[Start a new chat]' },
+    { role: 'user', memo: 'u1', removable: true, content: '안녕' },
+  ];
+
+  // Start with mode = 'off' (simulates pre-v0.2.5 snapshot or user disabling promotion)
+  const rOff = await processRequestTurn({
+    scopeKey: 's_promo_switch',
+    currRawMessages: raw1,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, preChatSystemPromotion: 'off' },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  assert.equal(rOff.outcome, 'baseline_created');
+  assert.equal(rOff.messages[1].role, 'user'); // unpromoted when off
+  assert.equal(rOff.diag.promotedSystem, 0);
+
+  // Attach a synthetic learned blueprint slot to verify promotion_mode_changed preserves it!
+  const stateWithBlueprint = {
+    ...rOff.nextScopeState,
+    blueprint: {
+      ...rOff.nextScopeState.blueprint,
+      slots: {
+        'user:1:body': { slotKey: 'user:1:body', action: 'relocate_to_tail', learnedFromTurns: 3, hitCount: 2 },
+      },
+    },
+  };
+
+  // Switch to 'smart' -> triggers clean promotion_mode_changed auto_rebase preserving blueprint!
+  const raw2 = [
+    ...raw1,
+    { role: 'assistant', memo: 'a1', removable: true, content: '반가워' },
+    { role: 'user', memo: 'u2', removable: true, content: '다음' },
+  ];
+  const rSmart = await processRequestTurn({
+    scopeKey: 's_promo_switch',
+    currRawMessages: raw2,
+    prevScopeState: stateWithBlueprint,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, preChatSystemPromotion: 'smart' },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(rSmart.outcome, 'auto_rebase');
+  assert.equal(rSmart.reason, 'promotion_mode_changed');
+  assert.equal(rSmart.messages[1].role, 'system'); // World block promoted immediately!
+  assert.equal(rSmart.messages[2].role, 'user');   // OOC pair preserved!
+  assert.equal(rSmart.messages[3].role, 'assistant');
+  assert.equal(rSmart.diag.promotedSystem, 1);
+  assert.equal(Object.keys(rSmart.nextScopeState.blueprint.slots).length, 1); // Blueprint preserved!
 });
 
 

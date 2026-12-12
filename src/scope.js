@@ -487,6 +487,117 @@ export function validateDetectedPostCount(prevRawMessages, currRawMessages, dete
   return 0;
 }
 
+const STRUCTURAL_HEADER_RE =
+  /^(?:\[(?:system|world|lore|lorebook|character|char|persona|note|memory|rule|rules|context|scenario|instruction|ooc|meta)\b|#{1,4}\s|<[A-Za-z가-힣_]|---+\s*$)/i;
+
+function isPromotablePreChatUser(msg, chatMessageIds) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.role !== 'user') return false;
+  if (hasMultimodal(msg)) return false;
+  if (isDeltaMessage(msg)) return false;
+  if (typeof msg.name === 'string' && msg.name.startsWith('example_')) return false;
+  if (msg.removable === true) return false;
+  if (typeof msg.memo === 'string' && chatMessageIds && chatMessageIds.has(msg.memo)) return false;
+  return typeof msg.content === 'string' && msg.content.trim().length > 0;
+}
+
+/**
+ * Position-agnostic, preset-independent role normalization for frozen `preChat` messages.
+ * Promotes eligible static/lorebook/world `user` messages in `preChat` to `role: 'system'` so
+ * OpenAI-to-Gemini/Vertex proxies that cache `systemInstruction` achieve high server cache hit rates
+ * regardless of where those blocks sit in any RisuAI preset.
+ *
+ * Modes:
+ * - `'smart'`: Preserves `user` -> `assistant` few-shot/OOC dialogue pairs intact (never orphans an
+ *   `assistant` reply), while promoting non-dialogue `user` runs (>= 400 chars or structural header)
+ *   and large leading blocks before a paired `user` turn. Never touches multimodal, `example_*`,
+ *   or live chat messages.
+ * - `'all_prechat'`: Promotes every eligible `user` message in `preChat`.
+ * - `'off'`: No role modification.
+ */
+export function promotePreChatMessages(
+  preChatMessages,
+  { mode = 'smart', chatMessageIds = null, hasLaterNonSystem = true } = {}
+) {
+  const list = cloneMessages(preChatMessages);
+  if (mode === 'off' || list.length === 0) {
+    return { messages: list, promotedCount: 0, promotedChars: 0 };
+  }
+
+  const promotedIndices = new Set();
+
+  if (mode === 'all_prechat') {
+    for (let i = 0; i < list.length; i++) {
+      if (isPromotablePreChatUser(list[i], chatMessageIds)) {
+        promotedIndices.add(i);
+      }
+    }
+  } else {
+    // `'smart'` mode: scan consecutive `role: 'user'` runs anywhere inside `preChat`
+    let i = 0;
+    while (i < list.length) {
+      if (list[i]?.role !== 'user') {
+        i += 1;
+        continue;
+      }
+      const runStart = i;
+      while (i < list.length && list[i]?.role === 'user') {
+        i += 1;
+      }
+      const runEnd = i - 1;
+      const followedByAssistant = list[runEnd + 1]?.role === 'assistant';
+
+      // If immediately followed by an `assistant` reply in `preChat`, preserve `runEnd` as `user`
+      // so the few-shot/OOC dialogue pair stays intact; still allow earlier big blocks in the run.
+      const eligibleEnd = followedByAssistant ? runEnd - 1 : runEnd;
+      if (eligibleEnd < runStart) continue;
+
+      const eligible = [];
+      let runChars = 0;
+      let hasStructuralHeader = false;
+      for (let k = runStart; k <= eligibleEnd; k++) {
+        if (!isPromotablePreChatUser(list[k], chatMessageIds)) continue;
+        const trimmed = list[k].content.trim();
+        eligible.push(k);
+        runChars += trimmed.length;
+        if (STRUCTURAL_HEADER_RE.test(trimmed)) {
+          hasStructuralHeader = true;
+        }
+      }
+
+      if (eligible.length > 0 && (runChars >= 400 || hasStructuralHeader)) {
+        for (const idx of eligible) {
+          promotedIndices.add(idx);
+        }
+      }
+    }
+  }
+
+  // Safety guard: if there are no later non-system messages in the entire request, keep at least
+  // one `user` message unpromoted so providers requiring non-empty `contents[]` never reject it.
+  if (!hasLaterNonSystem && promotedIndices.size > 0) {
+    const anyNonSystemRemaining = list.some(
+      (m, idx) => m && m.role !== 'system' && !promotedIndices.has(idx)
+    );
+    if (!anyNonSystemRemaining) {
+      const lastPromoted = Math.max(...promotedIndices);
+      promotedIndices.delete(lastPromoted);
+    }
+  }
+
+  let promotedChars = 0;
+  for (const idx of promotedIndices) {
+    list[idx] = { ...list[idx], role: 'system' };
+    promotedChars += String(list[idx].content || '').length;
+  }
+
+  return {
+    messages: list,
+    promotedCount: promotedIndices.size,
+    promotedChars,
+  };
+}
+
 export function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null) {
   if (!prevScopeState || !prevScopeState.ledger) return { isReroll: false, sameUserContent: false };
   const activeTurn = findActiveTurn(messages, chatMessageIds, chatMeta);
