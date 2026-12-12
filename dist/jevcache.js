@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.3.6
+//@display-name Jevcache v0.3.7
 //@api 3.0
-//@version 0.3.6
+//@version 0.3.7
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.3.6';
+const VERSION = '0.3.7';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
@@ -6617,27 +6617,51 @@ async function processRequestTurn({
     ledger: JSON.parse(JSON.stringify(workingPrev.ledger)),
   };
 
-  // Detect or validate a shifted trailing post-chat suffix (e.g., depth-injected cards +
-  // post-history instructions + trailing `[System]` memory summary + static user/OOC cards)
-  // that shifts right together as the chat grows. Run BEFORE detectRewrittenHistory so mutating
-  // `user`-role memory cards inside the shifted suffix are never misclassified as trimmed turns.
+  // Compute natural post-chat count first so a partial shifted-suffix match (e.g. only the last 2
+  // trailing cards matching byte-for-byte while earlier rolling memory cards mutated) can NEVER
+  // shrink a larger native postMessages zone (e.g. 9 -> 2) or destroy a validated Baseline tailPlan!
+  const rawCurrPart = partitionMessages(rawList, chatMessageIds, chatMeta);
+  const naturalPostCount =
+    rawCurrPart.chatEnd >= 0 ? Math.max(0, rawList.length - (rawCurrPart.chatEnd + 1)) : 0;
+
+  const hasExistingNativeTailPlan = Boolean(
+    tailOptEnabled &&
+      workingPrev.tailPlan &&
+      workingPrev.tailPlan.source !== 'shifted_post' &&
+      Number.isInteger(workingPrev.tailPlan.postCount) &&
+      workingPrev.tailPlan.postCount > 0
+  );
+  const nativeTailPlanValidNatural =
+    hasExistingNativeTailPlan &&
+    naturalPostCount > 0 &&
+    validateTailPlan(workingPrev.tailPlan, rawList, naturalPostCount);
+  const nativeTailPlanValidFallback =
+    hasExistingNativeTailPlan &&
+    !nativeTailPlanValidNatural &&
+    validateTailPlan(workingPrev.tailPlan, rawList, workingPrev.tailPlan.postCount);
+  const hasActiveNativeTailPlan = nativeTailPlanValidNatural || nativeTailPlanValidFallback;
+
+  // Detect or validate a shifted trailing post-chat suffix ONLY when no active `native_post`
+  // tailPlan already governs the tail AND only when it strictly extends beyond `naturalPostCount`.
   const prevDetectedPost = Number(workingPrev.detectedPostCount || 0);
   let detectedShiftedPostCount = 0;
-  if (prevDetectedPost > 0) {
-    detectedShiftedPostCount = validateDetectedPostCount(
-      workingPrev.lastRawMessages,
-      rawList,
-      prevDetectedPost,
-      chatMessageIds
-    );
-  } else {
-    const shiftedPost = detectShiftedPostSuffix(workingPrev.lastRawMessages, rawList, chatMessageIds);
-    if (shiftedPost.postCount > 0) {
-      const canAdoptCleanly =
-        workingPrev.ledger.turns.length === 0 ||
-        (workingPrev.lastPostMessages?.length || 0) >= shiftedPost.postCount;
-      if (canAdoptCleanly) {
-        detectedShiftedPostCount = shiftedPost.postCount;
+  if (!hasActiveNativeTailPlan) {
+    if (prevDetectedPost > 0) {
+      detectedShiftedPostCount = validateDetectedPostCount(
+        workingPrev.lastRawMessages,
+        rawList,
+        prevDetectedPost,
+        chatMessageIds
+      );
+    } else {
+      const shiftedPost = detectShiftedPostSuffix(workingPrev.lastRawMessages, rawList, chatMessageIds);
+      if (shiftedPost.postCount > naturalPostCount) {
+        const canAdoptCleanly =
+          workingPrev.ledger.turns.length === 0 ||
+          (workingPrev.lastPostMessages?.length || 0) >= shiftedPost.postCount;
+        if (canAdoptCleanly) {
+          detectedShiftedPostCount = shiftedPost.postCount;
+        }
       }
     }
   }
@@ -6657,18 +6681,8 @@ async function processRequestTurn({
       if (validateTailPlan(workingPrev.tailPlan, rawList, workingPrev.tailPlan.postCount)) {
         lockedTailPlanPostCount = workingPrev.tailPlan.postCount;
       }
-    } else {
-      const rawCurrPart = partitionMessages(rawList, chatMessageIds, chatMeta);
-      const naturalPostCount =
-        rawCurrPart.chatEnd >= 0 ? Math.max(0, rawList.length - (rawCurrPart.chatEnd + 1)) : 0;
-      const naturalValid =
-        naturalPostCount > 0 && validateTailPlan(workingPrev.tailPlan, rawList, naturalPostCount);
-      if (
-        !naturalValid &&
-        validateTailPlan(workingPrev.tailPlan, rawList, workingPrev.tailPlan.postCount)
-      ) {
-        lockedTailPlanPostCount = workingPrev.tailPlan.postCount;
-      }
+    } else if (nativeTailPlanValidFallback) {
+      lockedTailPlanPostCount = workingPrev.tailPlan.postCount;
     }
   }
 
@@ -6767,8 +6781,7 @@ async function processRequestTurn({
     currZone.postMessages.length > 0
       ? Math.min(prevZone.postMessages.length, currZone.postMessages.length)
       : 0;
-  const currTailCheckCount =
-    effectivePostCount > 0 ? effectivePostCount : currZone.postMessages.length;
+  const currTailCheckCount = Math.max(effectivePostCount, currZone.postMessages.length);
   const tailPlanPostCount = Math.max(effectivePostCount, nativePostCount);
 
   // Fast Path probe (needed both for Call #1 budget guard when maxJevCalls === 1 and Step 5)
@@ -6805,6 +6818,7 @@ async function processRequestTurn({
     } else if (
       tailPlanPostCount > 0 &&
       workingPrev.ledger.turns.length === 0 &&
+      prevInsertedTailCount === 0 &&
       Boolean(apiKey) &&
       typeof evaluateTailLayoutFn === 'function' &&
       jevCallsUsed < maxJevCalls &&

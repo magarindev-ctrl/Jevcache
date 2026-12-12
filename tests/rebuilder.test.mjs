@@ -3129,6 +3129,193 @@ test('v0.3.5: Baseline immediate Call #1 + transient tail card disappearance (po
   );
 });
 
+test('v0.3.7: partial detectShiftedPostSuffix match (shiftedPost=2 on static last 2 cards) MUST NOT override validated 9-slot native_post Baseline tailPlan or cause system_appended / 14k tail leak', async () => {
+  let layoutCalls = 0;
+  const seenHunksByTurn = [];
+
+  const mockLayout = async ({ candidateSlots }) => {
+    layoutCalls += 1;
+    return {
+      ok: true,
+      decisions: candidateSlots.map((slot) => ({
+        negOffset: slot.negOffset,
+        action: slot.estimatedTokens >= 400 ? 'freeze_base_and_diff' : 'keep_at_tail',
+        hoistRole: slot.estimatedTokens >= 400 ? 'system' : 'keep_role',
+        actionConfidence: 0.9,
+        recencyProb: 0.32,
+      })),
+      resolvedModel: 'typesafe/jev-1.14',
+      usage: { inputTokens: 600, outputTokens: 15, costUsd: 0.000025 },
+      latencyMs: 90,
+      callCount: 1,
+    };
+  };
+
+  const mockDiff = async ({ hunks }) => {
+    seenHunksByTurn.push(hunks.map((h) => h.id));
+    return {
+      ok: true,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.92,
+        boundaryLevel: h.candidates.some((c) => c.level === 'L0_line')
+          ? 'L0_line'
+          : h.candidates[0]?.level || 'L4_message',
+        boundaryConfidence: 0.9,
+        sourceCategory: h.isFrozenTailSlot ? 'memory_summary' : 'status_tracker',
+        sourceConfidence: 0.9,
+        contradictionProb: 0.25,
+        strongOverrideWarning: false,
+        severeContradiction: false,
+        priorityScore: 1.5,
+      })),
+      resolvedModel: 'typesafe/jev-1.14',
+      usage: { inputTokens: 500, outputTokens: 15, costUsd: 0.00002 },
+      latencyMs: 85,
+      callCount: 1,
+    };
+  };
+
+  // Reproduces exact v0.3.6 live tail shape:
+  // [-9: u:138, -8: u:115, -7: u:185, -6: u:6023 (mutates), -5: u:558, -4: u:35 (mutates slightly),
+  //  -3: u:7555 (mutates), -2: u:1977 (static!), -1: u:27 (static!)]
+  // Because -2 and -1 are static while -3 and -4 both mutate on Turn 1, detectShiftedPostSuffix
+  // returns `postCount = 2`! v0.3.7 MUST ignore that partial 2-slot match and preserve the 9-slot tailPlan!
+  const makePrompt = ({ turns, mem6, tiny4, mem3, includeCard2 = true }) => {
+    const post = [
+      { role: 'user', content: '[Depth A] Short instruction helper.' },
+      { role: 'user', content: '[Depth B] Short narrative reminder.' },
+      { role: 'user', content: '[Depth C] Maintain continuity and pacing.' },
+      { role: 'user', content: `[Memory Archive Alpha]\n${'Archived memory block A.\n'.repeat(220)}\n${mem6.join('\n')}` },
+      { role: 'user', content: `[Rule Card Beta]\n${'Immutable campaign guideline clause B.\n'.repeat(65)}` },
+      { role: 'user', content: `[Counter ${tiny4}]` },
+      { role: 'user', content: `[Memory Archive Gamma]\n${'Archived memory block C.\n'.repeat(260)}\n${mem3.join('\n')}` },
+    ];
+    if (includeCard2) {
+      post.push({
+        role: 'user',
+        content: `[Static Lore Card Delta]\n${'Static long reference sheet D.\n'.repeat(110)}`,
+      });
+    }
+    post.push({ role: 'user', content: '[End] Reply naturally.' });
+
+    return [
+      { role: 'system', content: `<policy>Platform Safety Instructions.</policy>\n${'Policy body.\n'.repeat(80)}` },
+      { role: 'system', memo: 'NewChat', content: '[Start a new chat]' },
+      ...turns,
+      ...post,
+    ];
+  };
+
+  // Turn 0 (Baseline): 9 native postMessages -> Call #1 freezes 4 heavy slots (Alpha, Beta, Gamma, Delta)
+  const raw0 = makePrompt({
+    turns: [
+      { role: 'user', removable: true, content: 'Turn 0 user action' },
+      { role: 'assistant', removable: true, content: 'Turn 0 assistant reply' },
+      { role: 'user', removable: true, content: 'Turn 1 user action' },
+    ],
+    mem6: ['Ep A1: Gate opened.'],
+    tiny4: 't0',
+    mem3: ['Ep C1: Met Aria.'],
+    includeCard2: true,
+  });
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v037_no_partial_shifted_override',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+  assert.equal(layoutCalls, 1);
+  assert.equal(r0.diag.frozenMemorySlots, 4);
+  assert.ok(r0.diag.keptTailTokens < 600);
+  const baseLeadSysChars = r0.diag.topSystemChars;
+
+  // Turn 1 (+2 turns): -2 (Delta) and -1 (End) stay byte-identical while -3 (Gamma) & -4 (Counter) mutate!
+  // detectShiftedPostSuffix would return 2 here, which previously wiped the 4-slot tailPlan!
+  const raw1 = makePrompt({
+    turns: [
+      { role: 'user', removable: true, content: 'Turn 0 user action' },
+      { role: 'assistant', removable: true, content: 'Turn 0 assistant reply' },
+      { role: 'user', removable: true, content: 'Turn 1 user action' },
+      { role: 'assistant', removable: true, content: 'Turn 1 assistant reply' },
+      { role: 'user', removable: true, content: 'Turn 2 user action' },
+    ],
+    mem6: ['Ep A1: Gate opened.', 'Ep A2: Entered courtyard.'],
+    tiny4: 't1',
+    mem3: ['Ep C1: Met Aria.', 'Ep C2: Took lantern.'],
+    includeCard2: true,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v037_no_partial_shifted_override',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(r1.diag.shiftedPost, 0, 'Partial shiftedPost=2 must NOT override 9-slot native_post tailPlan!');
+  assert.equal(layoutCalls, 1, 'Must NOT re-run Call #1 or duplicate frozenTailSlots into #1 system!');
+  assert.equal(r1.diag.frozenMemorySlots, 4);
+  assert.equal(r1.diag.hoistedTailSlots, 0);
+  assert.equal(r1.diag.topSystemChars, baseLeadSysChars, '#1 system MUST stay 100% unchanged (no system_appended!)');
+  assert.ok(r1.summary.keptTailTokens < 600, `keptTailTokens (${r1.summary.keptTailTokens}) must stay < 600, not leak 14k!`);
+  // Entire Turn 0 prefix (including #1 system + all 3 turns, minus 5 tiny keptPost) MUST match Turn 1 100%!
+  const keptCount0 = r0.nextScopeState.lastPostMessages.length;
+  assert.equal(findCommonPrefix(r0.messages.slice(0, -keptCount0), r1.messages).preserved, true);
+  // Zero false msg_*_added / msg_*_removed hunks from mis-sliced postMessages!
+  assert.equal(
+    seenHunksByTurn[0].some((id) => id.startsWith('msg_')),
+    false,
+    `Unexpected prefix msg_* hunks: ${JSON.stringify(seenHunksByTurn[0])}`
+  );
+
+  // Turn 2 (+2 turns, Delta card disappears -> 9 -> 8): signature matching keeps all remaining slots frozen!
+  const raw2 = makePrompt({
+    turns: [
+      { role: 'user', removable: true, content: 'Turn 0 user action' },
+      { role: 'assistant', removable: true, content: 'Turn 0 assistant reply' },
+      { role: 'user', removable: true, content: 'Turn 1 user action' },
+      { role: 'assistant', removable: true, content: 'Turn 1 assistant reply' },
+      { role: 'user', removable: true, content: 'Turn 2 user action' },
+      { role: 'assistant', removable: true, content: 'Turn 2 assistant reply' },
+      { role: 'user', removable: true, content: 'Turn 3 user action' },
+    ],
+    mem6: ['Ep A1: Gate opened.', 'Ep A2: Entered courtyard.', 'Ep A3: Climbed stairs.'],
+    tiny4: 't2',
+    mem3: ['Ep C1: Met Aria.', 'Ep C2: Took lantern.', 'Ep C3: Found map.'],
+    includeCard2: false,
+  });
+  const r2 = await processRequestTurn({
+    scopeKey: 's_v037_no_partial_shifted_override',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(layoutCalls, 1);
+  assert.equal(r2.diag.frozenMemorySlots, 4);
+  assert.ok(r2.summary.keptTailTokens < 600);
+  const keptCount1 = r1.nextScopeState.lastPostMessages.length;
+  assert.equal(findCommonPrefix(r1.messages.slice(0, -keptCount1), r2.messages).preserved, true);
+});
+
+
 
 
 
