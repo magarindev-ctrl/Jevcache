@@ -340,6 +340,31 @@ export function evaluatePreJevEpochReset({
     currZone.part.chatIndices.map((idx) => getTurnMessageId(currRawMessages[idx], idx))
   );
 
+  // In append-only mode with stripped `memo` (`anon:` content-hash IDs), a sibling plugin may
+  // slightly reformat a prior turn's text while the chat grows cleanly. Because that turn's delta
+  // remains verbatim inside `prevScopeState.frozenSentPrefix`, its refs/replaces stay 100% intact.
+  const isCleanGrowingAppend = Boolean(
+    !isSlidingWindow &&
+      rewrittenHistory &&
+      rewrittenHistory.frontTrimmedCount === 0 &&
+      rewrittenHistory.midDeletedCount === 0 &&
+      !rewrittenHistory.chatCleared &&
+      rewrittenHistory.currChatCount > rewrittenHistory.prevChatCount
+  );
+  if (isCleanGrowingAppend && Array.isArray(ledger.turns) && ledger.turns.length > 0) {
+    for (const t of ledger.turns) {
+      if (!t || !t.id || activeTurnIds.has(t.id) || !t.id.startsWith('anon:')) continue;
+      if (
+        t.text &&
+        prevScopeState.frozenSentPrefix.some(
+          (m) => m && typeof m.content === 'string' && m.content.includes(t.text)
+        )
+      ) {
+        activeTurnIds.add(t.id);
+      }
+    }
+  }
+
   // 1. Context window shift / ledger integrity check
   const isBaselineShiftedSuffixTransition =
     Number.isInteger(postCountOverride) && postCountOverride > 0 && ledger.turns.length === 0;
@@ -1449,9 +1474,9 @@ export async function processRequestTurn({
   // that shifts right together as the chat grows. Run BEFORE detectRewrittenHistory so mutating
   // `user`-role memory cards inside the shifted suffix are never misclassified as trimmed turns.
   const prevDetectedPost = Number(workingPrev.detectedPostCount || 0);
-  let effectivePostCount = 0;
+  let detectedShiftedPostCount = 0;
   if (prevDetectedPost > 0) {
-    effectivePostCount = validateDetectedPostCount(
+    detectedShiftedPostCount = validateDetectedPostCount(
       workingPrev.lastRawMessages,
       rawList,
       prevDetectedPost,
@@ -1464,11 +1489,24 @@ export async function processRequestTurn({
         workingPrev.ledger.turns.length === 0 ||
         (workingPrev.lastPostMessages?.length || 0) >= shiftedPost.postCount;
       if (canAdoptCleanly) {
-        effectivePostCount = shiftedPost.postCount;
+        detectedShiftedPostCount = shiftedPost.postCount;
       }
     }
   }
 
+  // Preserve an already-baked Epoch tailPlan whenever its trailing slot structure still validates
+  // against `rawList` (even if `partitionMessages` transiently shifts `postMessages` on one turn).
+  // Dropping a validated tailPlan mid-epoch would re-leak frozen heavy memory slots back into the tail.
+  const lockedTailPlanPostCount =
+    tailOptEnabled &&
+    workingPrev.tailPlan &&
+    Number.isInteger(workingPrev.tailPlan.postCount) &&
+    workingPrev.tailPlan.postCount > 0 &&
+    validateTailPlan(workingPrev.tailPlan, rawList, workingPrev.tailPlan.postCount)
+      ? workingPrev.tailPlan.postCount
+      : 0;
+
+  const effectivePostCount = Math.max(detectedShiftedPostCount, lockedTailPlanPostCount);
   const postCountOverride = effectivePostCount > 0 ? effectivePostCount : null;
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
@@ -1502,15 +1540,15 @@ export async function processRequestTurn({
   // trim those trailing suffix messages off the baseline frozenSentPrefix so they stay cleanly
   // in `postMessages` and never sit frozen in the middle of subsequent turns!
   if (
-    effectivePostCount > 0 &&
+    detectedShiftedPostCount > 0 &&
     workingPrev.ledger.turns.length === 0 &&
-    (workingPrev.lastPostMessages?.length || 0) < effectivePostCount &&
+    (workingPrev.lastPostMessages?.length || 0) < detectedShiftedPostCount &&
     workingFrozenSentPrefix.length === workingPrev.lastRawMessages.length &&
-    workingFrozenSentPrefix.length > effectivePostCount
+    workingFrozenSentPrefix.length > detectedShiftedPostCount
   ) {
     workingFrozenSentPrefix = workingFrozenSentPrefix.slice(
       0,
-      workingPrev.lastRawMessages.length - effectivePostCount
+      workingPrev.lastRawMessages.length - detectedShiftedPostCount
     );
     if (workingFrozenPreChat.length > workingFrozenSentPrefix.length) {
       workingFrozenPreChat = workingFrozenPreChat.slice(0, workingFrozenSentPrefix.length);
@@ -1552,12 +1590,12 @@ export async function processRequestTurn({
   );
   const hasPriorNonSystemChat = currZone.chatMessages.some((m) => m && m.role !== 'system');
   const nativePostCount =
-    effectivePostCount === 0 &&
+    detectedShiftedPostCount === 0 &&
     prevZone.postMessages.length > 0 &&
     currZone.postMessages.length > 0
       ? Math.min(prevZone.postMessages.length, currZone.postMessages.length)
       : 0;
-  const tailPlanPostCount = effectivePostCount > 0 ? effectivePostCount : nativePostCount;
+  const tailPlanPostCount = Math.max(effectivePostCount, nativePostCount);
 
   // Fast Path probe (needed both for Call #1 budget guard when maxJevCalls === 1 and Step 5)
   const fastPath = checkFastPath(
@@ -1682,8 +1720,9 @@ export async function processRequestTurn({
       storeChatIds: storeChatIdsCount,
       activeIdKind: describeIdKind(activeUser?.id),
       activeRole: activeUser?.role || null,
-      shiftedPost: effectivePostCount,
+      shiftedPost: detectedShiftedPostCount,
       nativePost: nativePostCount,
+      lockedTailPost: lockedTailPlanPostCount,
       promotedSystem: Number(workingPrev.promotedSystemCount || 0),
       hoistedSystem: Number(workingPrev.hoistedSystemCount || 0),
       topSystemChars: workingTopSystemChars,
@@ -1731,7 +1770,7 @@ export async function processRequestTurn({
         workingPrev,
         null,
         chatMeta,
-        effectivePostCount,
+        detectedShiftedPostCount,
         promotionMode,
         hoistToTop,
         tailOptEnabled,
@@ -1831,7 +1870,7 @@ export async function processRequestTurn({
         tailPlan: activeTailPlan,
         frozenTailSlots: activeFrozenTailSlots,
         topSystemChars: workingTopSystemChars,
-        detectedPostCount: effectivePostCount,
+        detectedPostCount: detectedShiftedPostCount,
         lastRawMessages: cloneMessages(rawList),
         lastRawHash: currRawHash,
         lastPostMessages: postPart.keptPostMessages,
@@ -1933,7 +1972,7 @@ export async function processRequestTurn({
       workingPrev,
       null,
       chatMeta,
-      effectivePostCount,
+      detectedShiftedPostCount,
       promotionMode,
       hoistToTop,
       tailOptEnabled,
@@ -2022,7 +2061,7 @@ export async function processRequestTurn({
         tailPlan: activeTailPlan,
         frozenTailSlots: activeFrozenTailSlots,
         topSystemChars: workingTopSystemChars,
-        detectedPostCount: effectivePostCount,
+        detectedPostCount: detectedShiftedPostCount,
         lastRawMessages: cloneMessages(rawList),
         lastRawHash: currRawHash,
         lastPostMessages: postPart.keptPostMessages,
@@ -2075,7 +2114,7 @@ export async function processRequestTurn({
         workingPrev.blueprint || null,
         workingPrev.turnHistory || [],
         chatMeta,
-        effectivePostCount,
+        detectedShiftedPostCount,
         'off',
         false,
         false,
@@ -2120,7 +2159,7 @@ export async function processRequestTurn({
         workingPrev.blueprint || null,
         workingPrev.turnHistory || [],
         chatMeta,
-        effectivePostCount,
+        detectedShiftedPostCount,
         'off',
         false,
         false,
@@ -2156,7 +2195,7 @@ export async function processRequestTurn({
       workingPrev,
       null,
       chatMeta,
-      effectivePostCount,
+      detectedShiftedPostCount,
       promotionMode,
       hoistToTop,
       tailOptEnabled,
@@ -2374,7 +2413,7 @@ export async function processRequestTurn({
       workingPrev,
       nextBlueprint,
       chatMeta,
-      effectivePostCount,
+      detectedShiftedPostCount,
       promotionMode,
       hoistToTop,
       tailOptEnabled,
@@ -2416,7 +2455,7 @@ export async function processRequestTurn({
       diffSummary.newTailMessages,
       deltaText,
       settings?.insertPosition || 'before_last_user',
-      effectivePostCount > 0
+      detectedShiftedPostCount > 0
     );
     nextFrozenPrefix = [...cloneMessages(workingFrozenSentPrefix), ...tailWithDelta];
     prefixCheck = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
@@ -2472,7 +2511,7 @@ export async function processRequestTurn({
       tailPlan: activeTailPlan,
       frozenTailSlots: activeFrozenTailSlots,
       topSystemChars: workingTopSystemChars,
-      detectedPostCount: effectivePostCount,
+      detectedPostCount: detectedShiftedPostCount,
       lastRawMessages: cloneMessages(rawList),
       lastRawHash: currRawHash,
       lastPostMessages: postPart.keptPostMessages,

@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.3.2
+//@display-name Jevcache v0.3.3
 //@api 3.0
-//@version 0.3.2
+//@version 0.3.3
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.3.2';
+const VERSION = '0.3.3';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
@@ -1692,6 +1692,9 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         String(curLastMsg.content || '').replace(/\r\n?/g, '\n').includes(normTarget));
 
     if (!alreadyCovered) {
+      const maxWrapperLen = Math.max(1500, normTarget.length * 4);
+      let exactOrSuffixIdx = -1;
+      let boundedIdx = -1;
       for (let i = list.length - 1; i > curLastIdx; i--) {
         const m = list[i];
         if (!m || m.role !== 'user') continue;
@@ -1700,21 +1703,35 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
         const normContent = String(m.content || '').replace(/\r\n?/g, '\n');
         const normTrim = normContent.trim();
-        const matched =
-          normTrim === normTarget ||
-          (normTarget.length >= 4 &&
-            normTrim.length > normTarget.length &&
-            normTrim.endsWith(normTarget) &&
-            normTrim[normTrim.length - normTarget.length - 1] === '\n') ||
-          (normTarget.length >= 6 &&
-            normContent.length > normTarget.length &&
-            hasLineBoundedText(normContent, normTarget));
-        if (matched) {
-          chatIndices.push(i);
-          if (lastActiveUserChatId) {
-            rescuedAnchors.set(i, lastActiveUserChatId);
-          }
+        if (normTrim === normTarget) {
+          exactOrSuffixIdx = i;
           break;
+        }
+        // Giant post-history memory/lore blocks (e.g. 5k-token summaries quoting short past user
+        // inputs like "다음 이어서 계속") must never be misclassified as the active user turn.
+        if (normTrim.length > maxWrapperLen) continue;
+        if (
+          exactOrSuffixIdx < 0 &&
+          normTarget.length >= 4 &&
+          normTrim.length > normTarget.length &&
+          normTrim.endsWith(normTarget) &&
+          normTrim[normTrim.length - normTarget.length - 1] === '\n'
+        ) {
+          exactOrSuffixIdx = i;
+        } else if (
+          boundedIdx < 0 &&
+          normTarget.length >= 6 &&
+          normContent.length > normTarget.length &&
+          hasLineBoundedText(normContent, normTarget)
+        ) {
+          boundedIdx = i;
+        }
+      }
+      const chosenIdx = exactOrSuffixIdx >= 0 ? exactOrSuffixIdx : boundedIdx;
+      if (chosenIdx >= 0) {
+        chatIndices.push(chosenIdx);
+        if (lastActiveUserChatId) {
+          rescuedAnchors.set(chosenIdx, lastActiveUserChatId);
         }
       }
     }
@@ -2714,6 +2731,8 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
         (pos, i) => i === 0 || pos === missingAfterPositions[i - 1] + 1
       );
 
+    const isGrowingChat = hasNewTailTurns && currEntries.length > prevEntries.length;
+
     for (let p = firstSurvivingPos; p < prevEntries.length; p++) {
       const pe = prevEntries[p];
       const currEntry = currById.get(pe.id);
@@ -2721,8 +2740,11 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
         if (pe.id.startsWith('idx:')) {
           markTrimmed(pe);
         } else if (pe.id.startsWith('anon:')) {
-          // Content-hash fallback ID (memo stripped): treat as window trim when tail grew.
-          if (hasNewTailTurns || isContiguousSplitSlide) {
+          if (p > lastSurvivingPos && isGrowingChat) {
+            // Trailing `anon:` message AFTER `lastSurvivingPos` mutated in place while the chat
+            // grew (e.g. previous active turn reformatted by a sibling plugin). It is NOT a
+            // sliding-window front trim and NOT a deletion — let normal append-only diff handle it!
+          } else if (hasNewTailTurns || isContiguousSplitSlide) {
             markTrimmed(pe);
           } else {
             midDeletedCount += 1;
@@ -2736,7 +2758,9 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
           const isDisabled = Boolean(disabledStoreIds && disabledStoreIds.has(pe.id));
           const storeIdx = chatIdToIndex && chatIdToIndex.has(pe.id) ? chatIdToIndex.get(pe.id) : null;
           if (existsInStore && !isDisabled) {
-            markTrimmed(pe);
+            if (!(p > lastSurvivingPos && isGrowingChat)) {
+              markTrimmed(pe);
+            }
           } else if (existsInStore && isDisabled && storeIdx !== null && storeIdx < minCurrStoreIdx) {
             markTrimmed(pe);
           } else {
@@ -4693,6 +4717,31 @@ function evaluatePreJevEpochReset({
     currZone.part.chatIndices.map((idx) => getTurnMessageId(currRawMessages[idx], idx))
   );
 
+  // In append-only mode with stripped `memo` (`anon:` content-hash IDs), a sibling plugin may
+  // slightly reformat a prior turn's text while the chat grows cleanly. Because that turn's delta
+  // remains verbatim inside `prevScopeState.frozenSentPrefix`, its refs/replaces stay 100% intact.
+  const isCleanGrowingAppend = Boolean(
+    !isSlidingWindow &&
+      rewrittenHistory &&
+      rewrittenHistory.frontTrimmedCount === 0 &&
+      rewrittenHistory.midDeletedCount === 0 &&
+      !rewrittenHistory.chatCleared &&
+      rewrittenHistory.currChatCount > rewrittenHistory.prevChatCount
+  );
+  if (isCleanGrowingAppend && Array.isArray(ledger.turns) && ledger.turns.length > 0) {
+    for (const t of ledger.turns) {
+      if (!t || !t.id || activeTurnIds.has(t.id) || !t.id.startsWith('anon:')) continue;
+      if (
+        t.text &&
+        prevScopeState.frozenSentPrefix.some(
+          (m) => m && typeof m.content === 'string' && m.content.includes(t.text)
+        )
+      ) {
+        activeTurnIds.add(t.id);
+      }
+    }
+  }
+
   // 1. Context window shift / ledger integrity check
   const isBaselineShiftedSuffixTransition =
     Number.isInteger(postCountOverride) && postCountOverride > 0 && ledger.turns.length === 0;
@@ -5802,9 +5851,9 @@ async function processRequestTurn({
   // that shifts right together as the chat grows. Run BEFORE detectRewrittenHistory so mutating
   // `user`-role memory cards inside the shifted suffix are never misclassified as trimmed turns.
   const prevDetectedPost = Number(workingPrev.detectedPostCount || 0);
-  let effectivePostCount = 0;
+  let detectedShiftedPostCount = 0;
   if (prevDetectedPost > 0) {
-    effectivePostCount = validateDetectedPostCount(
+    detectedShiftedPostCount = validateDetectedPostCount(
       workingPrev.lastRawMessages,
       rawList,
       prevDetectedPost,
@@ -5817,11 +5866,24 @@ async function processRequestTurn({
         workingPrev.ledger.turns.length === 0 ||
         (workingPrev.lastPostMessages?.length || 0) >= shiftedPost.postCount;
       if (canAdoptCleanly) {
-        effectivePostCount = shiftedPost.postCount;
+        detectedShiftedPostCount = shiftedPost.postCount;
       }
     }
   }
 
+  // Preserve an already-baked Epoch tailPlan whenever its trailing slot structure still validates
+  // against `rawList` (even if `partitionMessages` transiently shifts `postMessages` on one turn).
+  // Dropping a validated tailPlan mid-epoch would re-leak frozen heavy memory slots back into the tail.
+  const lockedTailPlanPostCount =
+    tailOptEnabled &&
+    workingPrev.tailPlan &&
+    Number.isInteger(workingPrev.tailPlan.postCount) &&
+    workingPrev.tailPlan.postCount > 0 &&
+    validateTailPlan(workingPrev.tailPlan, rawList, workingPrev.tailPlan.postCount)
+      ? workingPrev.tailPlan.postCount
+      : 0;
+
+  const effectivePostCount = Math.max(detectedShiftedPostCount, lockedTailPlanPostCount);
   const postCountOverride = effectivePostCount > 0 ? effectivePostCount : null;
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
@@ -5855,15 +5917,15 @@ async function processRequestTurn({
   // trim those trailing suffix messages off the baseline frozenSentPrefix so they stay cleanly
   // in `postMessages` and never sit frozen in the middle of subsequent turns!
   if (
-    effectivePostCount > 0 &&
+    detectedShiftedPostCount > 0 &&
     workingPrev.ledger.turns.length === 0 &&
-    (workingPrev.lastPostMessages?.length || 0) < effectivePostCount &&
+    (workingPrev.lastPostMessages?.length || 0) < detectedShiftedPostCount &&
     workingFrozenSentPrefix.length === workingPrev.lastRawMessages.length &&
-    workingFrozenSentPrefix.length > effectivePostCount
+    workingFrozenSentPrefix.length > detectedShiftedPostCount
   ) {
     workingFrozenSentPrefix = workingFrozenSentPrefix.slice(
       0,
-      workingPrev.lastRawMessages.length - effectivePostCount
+      workingPrev.lastRawMessages.length - detectedShiftedPostCount
     );
     if (workingFrozenPreChat.length > workingFrozenSentPrefix.length) {
       workingFrozenPreChat = workingFrozenPreChat.slice(0, workingFrozenSentPrefix.length);
@@ -5905,12 +5967,12 @@ async function processRequestTurn({
   );
   const hasPriorNonSystemChat = currZone.chatMessages.some((m) => m && m.role !== 'system');
   const nativePostCount =
-    effectivePostCount === 0 &&
+    detectedShiftedPostCount === 0 &&
     prevZone.postMessages.length > 0 &&
     currZone.postMessages.length > 0
       ? Math.min(prevZone.postMessages.length, currZone.postMessages.length)
       : 0;
-  const tailPlanPostCount = effectivePostCount > 0 ? effectivePostCount : nativePostCount;
+  const tailPlanPostCount = Math.max(effectivePostCount, nativePostCount);
 
   // Fast Path probe (needed both for Call #1 budget guard when maxJevCalls === 1 and Step 5)
   const fastPath = checkFastPath(
@@ -6035,8 +6097,9 @@ async function processRequestTurn({
       storeChatIds: storeChatIdsCount,
       activeIdKind: describeIdKind(activeUser?.id),
       activeRole: activeUser?.role || null,
-      shiftedPost: effectivePostCount,
+      shiftedPost: detectedShiftedPostCount,
       nativePost: nativePostCount,
+      lockedTailPost: lockedTailPlanPostCount,
       promotedSystem: Number(workingPrev.promotedSystemCount || 0),
       hoistedSystem: Number(workingPrev.hoistedSystemCount || 0),
       topSystemChars: workingTopSystemChars,
@@ -6084,7 +6147,7 @@ async function processRequestTurn({
         workingPrev,
         null,
         chatMeta,
-        effectivePostCount,
+        detectedShiftedPostCount,
         promotionMode,
         hoistToTop,
         tailOptEnabled,
@@ -6184,7 +6247,7 @@ async function processRequestTurn({
         tailPlan: activeTailPlan,
         frozenTailSlots: activeFrozenTailSlots,
         topSystemChars: workingTopSystemChars,
-        detectedPostCount: effectivePostCount,
+        detectedPostCount: detectedShiftedPostCount,
         lastRawMessages: cloneMessages(rawList),
         lastRawHash: currRawHash,
         lastPostMessages: postPart.keptPostMessages,
@@ -6286,7 +6349,7 @@ async function processRequestTurn({
       workingPrev,
       null,
       chatMeta,
-      effectivePostCount,
+      detectedShiftedPostCount,
       promotionMode,
       hoistToTop,
       tailOptEnabled,
@@ -6375,7 +6438,7 @@ async function processRequestTurn({
         tailPlan: activeTailPlan,
         frozenTailSlots: activeFrozenTailSlots,
         topSystemChars: workingTopSystemChars,
-        detectedPostCount: effectivePostCount,
+        detectedPostCount: detectedShiftedPostCount,
         lastRawMessages: cloneMessages(rawList),
         lastRawHash: currRawHash,
         lastPostMessages: postPart.keptPostMessages,
@@ -6428,7 +6491,7 @@ async function processRequestTurn({
         workingPrev.blueprint || null,
         workingPrev.turnHistory || [],
         chatMeta,
-        effectivePostCount,
+        detectedShiftedPostCount,
         'off',
         false,
         false,
@@ -6473,7 +6536,7 @@ async function processRequestTurn({
         workingPrev.blueprint || null,
         workingPrev.turnHistory || [],
         chatMeta,
-        effectivePostCount,
+        detectedShiftedPostCount,
         'off',
         false,
         false,
@@ -6509,7 +6572,7 @@ async function processRequestTurn({
       workingPrev,
       null,
       chatMeta,
-      effectivePostCount,
+      detectedShiftedPostCount,
       promotionMode,
       hoistToTop,
       tailOptEnabled,
@@ -6727,7 +6790,7 @@ async function processRequestTurn({
       workingPrev,
       nextBlueprint,
       chatMeta,
-      effectivePostCount,
+      detectedShiftedPostCount,
       promotionMode,
       hoistToTop,
       tailOptEnabled,
@@ -6769,7 +6832,7 @@ async function processRequestTurn({
       diffSummary.newTailMessages,
       deltaText,
       settings?.insertPosition || 'before_last_user',
-      effectivePostCount > 0
+      detectedShiftedPostCount > 0
     );
     nextFrozenPrefix = [...cloneMessages(workingFrozenSentPrefix), ...tailWithDelta];
     prefixCheck = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
@@ -6825,7 +6888,7 @@ async function processRequestTurn({
       tailPlan: activeTailPlan,
       frozenTailSlots: activeFrozenTailSlots,
       topSystemChars: workingTopSystemChars,
-      detectedPostCount: effectivePostCount,
+      detectedPostCount: detectedShiftedPostCount,
       lastRawMessages: cloneMessages(rawList),
       lastRawHash: currRawHash,
       lastPostMessages: postPart.keptPostMessages,

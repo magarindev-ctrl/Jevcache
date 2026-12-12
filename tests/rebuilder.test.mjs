@@ -2347,6 +2347,199 @@ test('Call #2 reserves 1 call for Call #3 tail refinement when 20+ hunks fit wit
   assert.ok(r1.summary.refinedTightenedCount > 0);
 });
 
+test('v0.3.3: giant memory card quoting user prompt never hijacks activeUser, tailPlan stays locked across turns, and growing chat stays append-only', async () => {
+  let layoutCalls = 0;
+
+  const mockLayout = async ({ candidateSlots }) => {
+    layoutCalls += 1;
+    return {
+      ok: true,
+      decisions: candidateSlots.map((slot) => ({
+        negOffset: slot.negOffset,
+        action:
+          slot.negOffset === 5 || slot.negOffset === 2
+            ? 'freeze_base_and_diff'
+            : 'keep_at_tail',
+        hoistRole: slot.negOffset === 5 || slot.negOffset === 2 ? 'system' : 'keep_role',
+        actionConfidence: 0.94,
+        recencyProb: 0.25,
+      })),
+      resolvedModel: 'typesafe/jev-1.14-test',
+      usage: { inputTokens: 900, outputTokens: 40, costUsd: 0.0000378 },
+      latencyMs: 90,
+      callCount: 1,
+    };
+  };
+
+  const mockDiff = async ({ hunks }) => ({
+    ok: true,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.92,
+      boundaryLevel: h.candidates.find((c) => c.level === 'L1_paragraph')
+        ? 'L1_paragraph'
+        : h.candidates[0]?.level || 'L0_line',
+      boundaryConfidence: 0.9,
+      sourceCategory: String(h.id || '').startsWith('tail_') ? 'memory_summary' : 'status_tracker',
+      sourceConfidence: 0.92,
+      contradictionProb: 0.35,
+      strongOverrideWarning: false,
+      severeContradiction: false,
+      priorityScore: 1.6,
+    })),
+    resolvedModel: 'typesafe/jev-1.14-test',
+    usage: { inputTokens: 700, outputTokens: 30, costUsd: 0.0000294 },
+    latencyMs: 80,
+    callCount: 1,
+  });
+
+  const makePrompt = ({ day, turns, lastUserText, memNeg5Episodes, memNeg2Episodes, quoteActiveInNeg5 = false }) => [
+    {
+      role: 'system',
+      content: `<policy>Platform instructions</policy>\nDay: ${day}\n${'Static world bible lore. '.repeat(200)}`,
+    },
+    ...turns,
+    // 8-slot native postMessages mirroring live v0.3.2 layout:
+    { role: 'user', content: '[Post-8] Compact card 8 '.repeat(4) },
+    { role: 'user', content: '[Post-7] Compact card 7 '.repeat(4) },
+    { role: 'user', content: '[Post-6] Compact card 6 '.repeat(4) },
+    // negOffset 5: giant ~5,700-char rolling memory archive that on Turn 3 quotes the user's exact short prompt!
+    {
+      role: 'user',
+      content:
+        `## Rolling Memory Archive A\n${'Archived narrative details and world state log. '.repeat(120)}\n\n` +
+        (quoteActiveInNeg5 ? `${lastUserText}\n\n` : '') +
+        memNeg5Episodes.join('\n\n'),
+    },
+    { role: 'user', content: '[Post-4] Compact card 4 '.repeat(6) },
+    { role: 'user', content: '[Post-3] Compact card 3' },
+    // negOffset 2: giant ~7,000-char rolling memory archive B
+    {
+      role: 'user',
+      content:
+        `## Rolling Memory Archive B\n${'Archived character relationship and timeline entries. '.repeat(150)}\n\n` +
+        memNeg2Episodes.join('\n\n'),
+    },
+    { role: 'user', content: '[Post-1] Tiny footer' },
+  ];
+
+  const makeMeta = (storeCount, lastActiveUserData, lastActiveUserChatId) => ({
+    allChatIds: new Set(Array.from({ length: storeCount }, (_, i) => `c_${i}`)),
+    disabledChatIds: new Set(),
+    chatIdToIndex: new Map(Array.from({ length: storeCount }, (_, i) => [`c_${i}`, i])),
+    storeMessageCount: storeCount,
+    lastActiveUserData,
+    lastActiveUserChatId,
+  });
+
+  // Turn 0 (Baseline): 4 chat turns (last turn has stripped memo -> anon)
+  const raw0 = makePrompt({
+    day: 1,
+    turns: [
+      { role: 'user', removable: true, content: 'Turn 0 opening' },
+      { role: 'assistant', removable: true, content: 'Reply 0 '.repeat(30) },
+      { role: 'user', removable: true, content: 'Turn 1 prompt (v0)' },
+    ],
+    lastUserText: 'Turn 1 prompt (v0)',
+    memNeg5Episodes: ['Ep A1: Gate opened.'],
+    memNeg2Episodes: ['Ep B1: Met Aria.'],
+  });
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v033_tail_lock',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    chatMeta: makeMeta(10, 'Turn 1 prompt (v0)', 'c_9'),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+
+  // Turn 1: chat grows +2; previous trailing anon turn mutated slightly ("v0" -> "v0-formatted")
+  const raw1 = makePrompt({
+    day: 2,
+    turns: [
+      { role: 'user', removable: true, content: 'Turn 0 opening' },
+      { role: 'assistant', removable: true, content: 'Reply 0 '.repeat(30) },
+      { role: 'user', removable: true, content: 'Turn 1 prompt (v0-formatted)' },
+      { role: 'assistant', removable: true, content: 'Reply 1 '.repeat(30) },
+      { role: 'user', removable: true, content: 'Turn 2 prompt' },
+    ],
+    lastUserText: 'Turn 2 prompt',
+    memNeg5Episodes: ['Ep A1: Gate opened.', 'Ep A2: Found silver key.'],
+    memNeg2Episodes: ['Ep B1: Met Aria.', 'Ep B2: Formed alliance.'],
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v033_tail_lock',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: new Set(),
+    chatMeta: makeMeta(12, 'Turn 2 prompt', 'c_11'),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(layoutCalls, 1);
+  assert.equal(r1.summary.slidingWindow, false, 'mutated trailing anon turn on growing chat must NOT trigger false slidingWindow');
+  assert.equal(r1.summary.frozenMemorySlots, 2);
+  assert.ok(r1.summary.keptTailTokens < 1200, `keptTailTokens (${r1.summary.keptTailTokens}) must stay well under 2049`);
+
+  // Turn 2: user sends short prompt "다음 이어서 계속", which ALSO appears verbatim inside negOffset 5 memory!
+  const raw2 = makePrompt({
+    day: 3,
+    turns: [
+      { role: 'user', removable: true, content: 'Turn 0 opening' },
+      { role: 'assistant', removable: true, content: 'Reply 0 '.repeat(30) },
+      { role: 'user', removable: true, content: 'Turn 1 prompt (v0-formatted)' },
+      { role: 'assistant', removable: true, content: 'Reply 1 '.repeat(30) },
+      { role: 'user', removable: true, content: 'Turn 2 prompt (formatted)' },
+      { role: 'assistant', removable: true, content: 'Reply 2 '.repeat(30) },
+      { role: 'user', removable: true, content: '다음 이어서 계속' },
+    ],
+    lastUserText: '다음 이어서 계속',
+    memNeg5Episodes: ['Ep A1: Gate opened.', 'Ep A2: Found silver key.', 'Ep A3: Crossed bridge.'],
+    memNeg2Episodes: ['Ep B1: Met Aria.', 'Ep B2: Formed alliance.', 'Ep B3: Reached citadel.'],
+    quoteActiveInNeg5: true,
+  });
+  const r2 = await processRequestTurn({
+    scopeKey: 's_v033_tail_lock',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: new Set(),
+    chatMeta: makeMeta(14, '다음 이어서 계속', 'c_13'),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(layoutCalls, 1, 'tailPlan must be reused without extra Call #1');
+  assert.equal(r2.summary.slidingWindow, false);
+  assert.equal(r2.summary.pinnedSlidingTurns, 0);
+  assert.equal(r2.summary.frozenMemorySlots, 2, 'tailPlan MUST stay intact even when negOffset 5 quotes user prompt!');
+  assert.equal(r2.diag.lockedTailPost, 8);
+  assert.ok(r2.summary.keptTailTokens < 1200, `keptTailTokens (${r2.summary.keptTailTokens}) must NOT leak 14k memory back to tail`);
+  // Byte-exact prefix check: everything before the 6 tiny keptPostMessages in r1 must match r2 100%!
+  const keptCount1 = r1.nextScopeState.lastPostMessages.length;
+  assert.equal(
+    findCommonPrefix(r1.messages.slice(0, -keptCount1), r2.messages).preserved,
+    true,
+    'Entire r1 prefix up to tiny keptPostMessages must be 100% byte-exact in r2!'
+  );
+  // Newly added memory episodes from BOTH frozen memory slots must appear in r2 delta
+  const lastDelta2 = r2.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+  assert.ok(lastDelta2 && lastDelta2.content.includes('Ep A3'));
+  assert.ok(lastDelta2 && lastDelta2.content.includes('Ep B3'));
+});
+
 
 
 

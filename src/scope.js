@@ -168,6 +168,9 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         String(curLastMsg.content || '').replace(/\r\n?/g, '\n').includes(normTarget));
 
     if (!alreadyCovered) {
+      const maxWrapperLen = Math.max(1500, normTarget.length * 4);
+      let exactOrSuffixIdx = -1;
+      let boundedIdx = -1;
       for (let i = list.length - 1; i > curLastIdx; i--) {
         const m = list[i];
         if (!m || m.role !== 'user') continue;
@@ -176,21 +179,35 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
         const normContent = String(m.content || '').replace(/\r\n?/g, '\n');
         const normTrim = normContent.trim();
-        const matched =
-          normTrim === normTarget ||
-          (normTarget.length >= 4 &&
-            normTrim.length > normTarget.length &&
-            normTrim.endsWith(normTarget) &&
-            normTrim[normTrim.length - normTarget.length - 1] === '\n') ||
-          (normTarget.length >= 6 &&
-            normContent.length > normTarget.length &&
-            hasLineBoundedText(normContent, normTarget));
-        if (matched) {
-          chatIndices.push(i);
-          if (lastActiveUserChatId) {
-            rescuedAnchors.set(i, lastActiveUserChatId);
-          }
+        if (normTrim === normTarget) {
+          exactOrSuffixIdx = i;
           break;
+        }
+        // Giant post-history memory/lore blocks (e.g. 5k-token summaries quoting short past user
+        // inputs like "다음 이어서 계속") must never be misclassified as the active user turn.
+        if (normTrim.length > maxWrapperLen) continue;
+        if (
+          exactOrSuffixIdx < 0 &&
+          normTarget.length >= 4 &&
+          normTrim.length > normTarget.length &&
+          normTrim.endsWith(normTarget) &&
+          normTrim[normTrim.length - normTarget.length - 1] === '\n'
+        ) {
+          exactOrSuffixIdx = i;
+        } else if (
+          boundedIdx < 0 &&
+          normTarget.length >= 6 &&
+          normContent.length > normTarget.length &&
+          hasLineBoundedText(normContent, normTarget)
+        ) {
+          boundedIdx = i;
+        }
+      }
+      const chosenIdx = exactOrSuffixIdx >= 0 ? exactOrSuffixIdx : boundedIdx;
+      if (chosenIdx >= 0) {
+        chatIndices.push(chosenIdx);
+        if (lastActiveUserChatId) {
+          rescuedAnchors.set(chosenIdx, lastActiveUserChatId);
         }
       }
     }
@@ -1198,6 +1215,8 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
         (pos, i) => i === 0 || pos === missingAfterPositions[i - 1] + 1
       );
 
+    const isGrowingChat = hasNewTailTurns && currEntries.length > prevEntries.length;
+
     for (let p = firstSurvivingPos; p < prevEntries.length; p++) {
       const pe = prevEntries[p];
       const currEntry = currById.get(pe.id);
@@ -1205,8 +1224,11 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
         if (pe.id.startsWith('idx:')) {
           markTrimmed(pe);
         } else if (pe.id.startsWith('anon:')) {
-          // Content-hash fallback ID (memo stripped): treat as window trim when tail grew.
-          if (hasNewTailTurns || isContiguousSplitSlide) {
+          if (p > lastSurvivingPos && isGrowingChat) {
+            // Trailing `anon:` message AFTER `lastSurvivingPos` mutated in place while the chat
+            // grew (e.g. previous active turn reformatted by a sibling plugin). It is NOT a
+            // sliding-window front trim and NOT a deletion — let normal append-only diff handle it!
+          } else if (hasNewTailTurns || isContiguousSplitSlide) {
             markTrimmed(pe);
           } else {
             midDeletedCount += 1;
@@ -1220,7 +1242,9 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
           const isDisabled = Boolean(disabledStoreIds && disabledStoreIds.has(pe.id));
           const storeIdx = chatIdToIndex && chatIdToIndex.has(pe.id) ? chatIdToIndex.get(pe.id) : null;
           if (existsInStore && !isDisabled) {
-            markTrimmed(pe);
+            if (!(p > lastSurvivingPos && isGrowingChat)) {
+              markTrimmed(pe);
+            }
           } else if (existsInStore && isDisabled && storeIdx !== null && storeIdx < minCurrStoreIdx) {
             markTrimmed(pe);
           } else {
