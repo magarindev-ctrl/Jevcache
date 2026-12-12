@@ -7,6 +7,7 @@ import {
   buildCandidateBoundaries,
   extractPrefixDiff,
 } from '../src/diff.js';
+import { detectShiftedPostSuffix } from '../src/scope.js';
 
 test('checkFastPath detects clean append-only extension with trailing post-chat instructions', () => {
   const chatIds = new Set(['u1', 'a1', 'u2']);
@@ -166,5 +167,67 @@ test('buildCandidateBoundaries excludes giant L4_message and oversized outer wra
   assert.ok(!levels.includes('L4_message')); // Must NEVER copy entire 36KB doc!
   assert.ok(!levels.includes('L3_parent'));  // Giant <World> wrapper must be excluded!
   assert.ok(cands.every((c) => c.text.length < 500));
+});
+
+test('detectShiftedPostSuffix identifies 5-card post suffix and rejects distinct chat UUIDs or trivial short repeated chats', () => {
+  // Positive: 5-card shifted post-chat suffix [C, D, E, mutatingMemory, F] without depth card
+  const prev5 = [
+    { role: 'system', content: 'System rules' },
+    { role: 'system', content: '[Start a new chat]' },
+    { role: 'user', content: 'Turn 0 user' },
+    { role: 'assistant', content: '[Static Card C] '.repeat(8) },
+    { role: 'system', content: '[Static Card D] '.repeat(8) },
+    { role: 'assistant', content: '[Static Card E] '.repeat(8) },
+    { role: 'system', content: '[Memory v0] Old summary' },
+    { role: 'user', content: '[Static User Card F] '.repeat(6) },
+  ];
+  const curr5 = [
+    { role: 'system', content: 'System rules' },
+    { role: 'system', content: '[Start a new chat]' },
+    { role: 'user', content: 'Turn 0 user' },
+    { role: 'assistant', content: 'Turn 0 assistant reply' },
+    { role: 'user', content: 'Turn 1 user' },
+    { role: 'assistant', content: '[Static Card C] '.repeat(8) },
+    { role: 'system', content: '[Static Card D] '.repeat(8) },
+    { role: 'assistant', content: '[Static Card E] '.repeat(8) },
+    { role: 'system', content: '[Memory v1] Updated summary' },
+    { role: 'user', content: '[Static User Card F] '.repeat(6) },
+  ];
+  const res5 = detectShiftedPostSuffix(prev5, curr5, new Set());
+  assert.equal(res5.postCount, 5);
+
+  // Negative 1: Distinct live chat UUIDs with identical text must NEVER be classified as shifted suffix
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3']);
+  const prevUuid = [
+    { role: 'system', content: 'System rules' },
+    { role: 'user', memo: 'u1', content: 'A very long repeated chat message '.repeat(6) },
+    { role: 'assistant', memo: 'a1', content: 'A very long repeated reply '.repeat(6) },
+    { role: 'user', memo: 'u2', content: 'A very long repeated chat message '.repeat(6) },
+  ];
+  const currUuid = [
+    ...prevUuid,
+    { role: 'assistant', memo: 'a2', content: 'A very long repeated reply '.repeat(6) },
+    { role: 'user', memo: 'u3', content: 'A very long repeated chat message '.repeat(6) },
+  ];
+  assert.equal(detectShiftedPostSuffix(prevUuid, currUuid, chatIds).postCount, 0);
+
+  // Negative 2: Short repeated user/assistant lines ("hi"/"ok") with stripped memos -> postCount 0
+  const prevShort = [
+    { role: 'system', content: 'System rules' },
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: 'ok' },
+    { role: 'user', content: 'hi' },
+  ];
+  const currShort = [
+    ...prevShort,
+    { role: 'assistant', content: 'ok' },
+    { role: 'user', content: 'hi' },
+  ];
+  assert.equal(detectShiftedPostSuffix(prevShort, currShort, new Set()).postCount, 0);
+
+  // Also verify extractPrefixDiff never lets an anon: repeated user message swallow newTailMessages
+  const diffShort = extractPrefixDiff(prevShort, currShort, { chatMessageIds: new Set() });
+  assert.equal(diffShort.hunks.length, 0);
+  assert.equal(diffShort.newTailMessages.length, 2);
 });
 

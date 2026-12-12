@@ -341,6 +341,152 @@ export function detectContinueRequest(messages, prevRawMessages, chatMessageIds,
   return false;
 }
 
+/**
+ * Helper to check whether two aligned trailing messages carry distinct live chat UUID memos
+ * (meaning they are distinct conversation turns that merely share identical text, NOT a shifted suffix).
+ */
+function hasDistinctChatUuids(pm, cm, chatMessageIds) {
+  if (!chatMessageIds || chatMessageIds.size === 0) return false;
+  const pMemo = typeof pm?.memo === 'string' && chatMessageIds.has(pm.memo) ? pm.memo : '';
+  const cMemo = typeof cm?.memo === 'string' && chatMessageIds.has(cm.memo) ? cm.memo : '';
+  if (pMemo && cMemo && pMemo !== cMemo) return true;
+  if (pMemo && !cMemo) return true;
+  if (!pMemo && cMemo) return true;
+  return false;
+}
+
+/**
+ * Detect a trailing post-chat suffix (e.g., depth-injected cards before the latest user turn,
+ * post-history instructions, trailing `[System]` memory summaries, and static trailing user/OOC cards)
+ * that shifts right together as the chat grows (`curr.length > prev.length`), even when `memo` markers
+ * were stripped or trailing cards look like `user`/`assistant` messages.
+ */
+export function detectShiftedPostSuffix(prevRawMessages, currRawMessages, chatMessageIds) {
+  const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
+  const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
+  const prevLen = prev.length;
+  const currLen = curr.length;
+  if (prevLen < 3 || currLen <= prevLen) {
+    return { postCount: 0, exactMatchCount: 0 };
+  }
+
+  // Never scan backward into or past `[Start a new chat]` / `NewChat`.
+  let prevNewChatIdx = -1;
+  for (let i = 0; i < prevLen; i++) {
+    if (isNewChatMarker(prev[i])) {
+      prevNewChatIdx = i;
+      break;
+    }
+  }
+
+  const maxScan = Math.min(12, prevLen - 1 - Math.max(0, prevNewChatIdx));
+  let k = 0;
+  let exactMatchCount = 0;
+  let shiftedCount = 0;
+  let totalExactChars = 0;
+  let hasSystemInSuffix = false;
+
+  while (k < maxScan) {
+    const pIdx = prevLen - 1 - k;
+    const cIdx = currLen - 1 - k;
+    const pm = prev[pIdx];
+    const cm = curr[cIdx];
+    if (!pm || !cm) break;
+    if (isNewChatMarker(pm) || isNewChatMarker(cm)) break;
+    if (hasDistinctChatUuids(pm, cm, chatMessageIds)) break;
+
+    const pmFp = messageFingerprint(pm);
+    const cmFp = messageFingerprint(cm);
+    const unshiftedMatch = Boolean(curr[pIdx] && pmFp === messageFingerprint(curr[pIdx]));
+
+    if (pmFp === cmFp) {
+      exactMatchCount += 1;
+      if (!unshiftedMatch) shiftedCount += 1;
+      totalExactChars += String(pm.content || '').trim().length;
+      if (pm.role === 'system') hasSystemInSuffix = true;
+      k += 1;
+      continue;
+    }
+
+    // Stop if prev[pIdx] stayed put at the exact same unshifted index in curr
+    // (it belongs to the unshifted conversation prefix, NOT a shifted trailing suffix).
+    if (unshiftedMatch) {
+      break;
+    }
+
+    // Allow a single-slot mutated block inside the shifted suffix (e.g. a trailing `[System]`
+    // memory summary at `total-2`, or the active user turn right after a depth-1 injected card)
+    // ONLY when it keeps the same role, did not stay unshifted, and is immediately preceded by
+    // an exact matching shifted suffix message at `k + 1` (which also did not stay unshifted).
+    if (k + 1 < maxScan && pm.role === cm.role) {
+      const pPrevIdx = pIdx - 1;
+      const cPrevIdx = cIdx - 1;
+      const pPrev = prev[pPrevIdx];
+      const cPrev = curr[cPrevIdx];
+      if (
+        pPrev &&
+        cPrev &&
+        !isNewChatMarker(pPrev) &&
+        !isNewChatMarker(cPrev) &&
+        !hasDistinctChatUuids(pPrev, cPrev, chatMessageIds) &&
+        !(curr[pPrevIdx] && messageFingerprint(pPrev) === messageFingerprint(curr[pPrevIdx])) &&
+        messageFingerprint(pPrev) === messageFingerprint(cPrev)
+      ) {
+        shiftedCount += 1;
+        if (pm.role === 'system') hasSystemInSuffix = true;
+        k += 1;
+        continue;
+      }
+    }
+
+    break;
+  }
+
+  // Require strong structural evidence + at least one genuinely shifted position so pure
+  // append-only repeated short user/assistant replies ("hi"/"ok") are never misclassified.
+  if (
+    shiftedCount >= 1 &&
+    ((exactMatchCount >= 2 && (hasSystemInSuffix || totalExactChars >= 120)) ||
+      (k === 1 && prev[prevLen - 1]?.role === 'system'))
+  ) {
+    return { postCount: k, exactMatchCount };
+  }
+
+  return { postCount: 0, exactMatchCount: 0 };
+}
+
+/**
+ * Validate whether a previously detected shifted post-chat suffix count still holds
+ * between `prevRawMessages` and `currRawMessages` (including when total length stayed equal,
+ * e.g. under a maxContext cap or reroll).
+ */
+export function validateDetectedPostCount(prevRawMessages, currRawMessages, detectedPostCount, chatMessageIds) {
+  const count = Number(detectedPostCount) || 0;
+  if (count <= 0) return 0;
+  const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
+  const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
+  if (prev.length <= count + 1 || curr.length <= count + 1) return 0;
+
+  let exactMatches = 0;
+  let hasSystem = false;
+  for (let k = 0; k < count; k++) {
+    const pm = prev[prev.length - 1 - k];
+    const cm = curr[curr.length - 1 - k];
+    if (!pm || !cm) return 0;
+    if (isNewChatMarker(pm) || isNewChatMarker(cm)) return 0;
+    if (hasDistinctChatUuids(pm, cm, chatMessageIds)) return 0;
+    if (pm.role === 'system' && cm.role === 'system') hasSystem = true;
+    if (messageFingerprint(pm) === messageFingerprint(cm)) {
+      exactMatches += 1;
+    }
+  }
+
+  if (exactMatches >= 2 || (count === 1 && hasSystem)) {
+    return count;
+  }
+  return 0;
+}
+
 export function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null) {
   if (!prevScopeState || !prevScopeState.ledger) return { isReroll: false, sameUserContent: false };
   const activeTurn = findActiveTurn(messages, chatMessageIds, chatMeta);
@@ -358,6 +504,13 @@ export function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta 
   //    a genuine reroll never grows the chat tail, never slides the window forward,
   //    and never changes the preceding message right before the active turn.
   if (Array.isArray(prevScopeState.lastRawMessages) && prevScopeState.lastRawMessages.length > 0) {
+    if (
+      messages.length > prevScopeState.lastRawMessages.length &&
+      detectShiftedPostSuffix(prevScopeState.lastRawMessages, messages, chatMessageIds).postCount > 0
+    ) {
+      return { isReroll: false, sameUserContent: false };
+    }
+
     const prevPart = partitionMessages(prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
     const currPart = partitionMessages(messages, chatMessageIds, chatMeta);
     const prevEntries = buildDisambiguatedEntries(prevScopeState.lastRawMessages, prevPart);

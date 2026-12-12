@@ -1049,6 +1049,322 @@ test('Nested candidate spans within the same message are deduplicated cleanly wi
   assert.ok(deltaMsg.content.includes('Gold: 150'));
 });
 
+test('Shifted trailing post-chat suffix (depth card + active user + static cards + mutating memory) stays excluded from prefix diff and hits 0-call blueprint reuse on Turn 4', async () => {
+  let jevCalls = 0;
+  let lastHunkCount = 0;
+  const jev = async ({ hunks }) => {
+    jevCalls += 1;
+    lastHunkCount = hunks.length;
+    return {
+      ok: true,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.96,
+        boundaryLevel: 'L0_line',
+        boundaryConfidence: 0.94,
+        sourceCategory: h.messageIndex === 2 ? 'status_tracker' : 'lorebook',
+        sourceConfidence: 0.95,
+        contradictionProb: 0.45,
+        strongOverrideWarning: false,
+        severeContradiction: false,
+        priorityScore: 1.6,
+      })),
+      resolvedModel: 'typesafe/jev-1.14-test',
+      usage: { inputTokens: 800, outputTokens: 30, costUsd: 0.000034 },
+      latencyMs: 110,
+      callCount: 1,
+    };
+  };
+
+  // Reproduces the exact 53 -> 55 -> 57 -> 59 growing prompt layout with stripped `memo`:
+  // - 0..45: 46 preChat messages ending at `[Start a new chat]`, with tiny recurring line changes at #2 and #16
+  // - growing completed turns (Z_k, X_k)
+  // - 7-message shifted suffix: [depthCard(A), activeUser(Z_latest), staticC, staticD, staticE, mutatingMemory(M), staticUser(F)]
+  const makePrompt = ({ withdrawal, day, completedTurns, activeUserText, memoryVersion }) => {
+    const preChat = [];
+    for (let i = 0; i < 45; i++) {
+      if (i === 2) {
+        preChat.push({
+          role: 'user',
+          content: `[OOC] Session Header\nDay Count: ${day}\nStatic Rules: Always stay in character.\nKeep pacing consistent.`,
+        });
+      } else if (i === 16) {
+        preChat.push({
+          role: 'user',
+          content: `${'World Lorebook Background Paragraph.\n'.repeat(40)}Current Withdrawal Status: Lv.0 (${withdrawal}/100) - [Strict Conservative Pacing Rule]\n${'More static lorebook details.\n'.repeat(40)}`,
+        });
+      } else {
+        preChat.push({
+          role: i % 2 === 0 ? 'system' : 'user',
+          content: `Static preChat block #${i}: ${'Lorem ipsum static content. '.repeat(8)}`,
+        });
+      }
+    }
+    preChat.push({ role: 'system', content: '[Start a new chat]' }); // index 45
+
+    const depthCardA = {
+      role: 'user',
+      removable: true,
+      content: '[Depth-1 Style & Continuity Directive] Maintain narrative tone and character voice strictly across turns.',
+    };
+    const activeUserZ = {
+      role: 'user',
+      content: activeUserText,
+    };
+    const staticC = {
+      role: 'assistant',
+      removable: true,
+      content: '[Post-History Anchor C] '.repeat(12),
+    };
+    const staticD = {
+      role: 'system',
+      content: '[Post-History Anchor D] '.repeat(12),
+    };
+    const staticE = {
+      role: 'assistant',
+      removable: true,
+      content: '[Post-History Anchor E] '.repeat(12),
+    };
+    const mutatingMemoryM = {
+      role: 'system',
+      content: `[Long-Term Memory Summary v${memoryVersion}]\n${'Detailed rolling memory paragraph that mutates every single turn.\n'.repeat(30)}`,
+    };
+    const staticUserF = {
+      role: 'user',
+      removable: true,
+      content: '[Final Formatting Checklist] Verify JSON/Markdown structure before replying. '.repeat(4),
+    };
+
+    return [
+      ...preChat,
+      ...completedTurns,
+      depthCardA,
+      activeUserZ,
+      staticC,
+      staticD,
+      staticE,
+      mutatingMemoryM,
+      staticUserF,
+    ];
+  };
+
+  const makeMeta = (storeCount) => ({
+    allChatIds: new Set(Array.from({ length: storeCount }, (_, i) => `db_${i}`)),
+    disabledChatIds: new Set(),
+    chatIdToIndex: new Map(Array.from({ length: storeCount }, (_, i) => [`db_${i}`, i])),
+    storeMessageCount: storeCount,
+  });
+
+  // Turn 0 (totalMsgs = 53): baseline
+  const raw0 = makePrompt({
+    withdrawal: 34,
+    day: 1,
+    completedTurns: [],
+    activeUserText: '[System] Turn 0 user input',
+    memoryVersion: 0,
+  });
+  assert.equal(raw0.length, 53);
+  const r0 = await processRequestTurn({
+    scopeKey: 's_shifted7',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    chatMeta: makeMeta(49),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+
+  // Turn 1 (totalMsgs = 55): +2 msgs (Z0, X1), Withdrawal 34 -> 52, memory v0 -> v1
+  const raw1 = makePrompt({
+    withdrawal: 52,
+    day: 2,
+    completedTurns: [
+      { role: 'user', content: '[System] Turn 0 user input' },
+      { role: 'system', content: 'assistant: ## Response Turn 0 '.repeat(40) },
+    ],
+    activeUserText: '[System] Turn 1 user input',
+    memoryVersion: 1,
+  });
+  assert.equal(raw1.length, 55);
+  const r1 = await processRequestTurn({
+    scopeKey: 's_shifted7',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: new Set(),
+    chatMeta: makeMeta(51),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(r1.prefixPreserved, true);
+  assert.equal(r1.diag.shiftedPost, 7);
+  // ONLY msg_2 and msg_16 should be diffed (2 hunks), NOT the 7 shifted post-chat/memory/chat msgs!
+  assert.equal(lastHunkCount, 2);
+  assert.ok(r1.summary.deltaTokens < 500, `Expected tiny deltaTokens, got ${r1.summary.deltaTokens}`);
+  // Baseline preChat (0..45) stays byte-identical, with Withdrawal frozen at 34/100!
+  assert.equal(findCommonPrefix(raw0.slice(0, 46), r1.messages).preserved, true);
+  assert.ok(r1.messages[16].content.includes('(34/100)'));
+  // Latest memory summary v1 and active Turn 1 input sit cleanly in postMessages at the end
+  assert.ok(r1.messages.at(-2).content.includes('Memory Summary v1'));
+  assert.ok(r1.messages.at(-6).content.includes('Turn 1 user input'));
+  // Delta sits right after X1 and right before Depth-1 card A
+  assert.equal(r1.messages[48].name, DELTA_MSG_NAME);
+  assert.ok(r1.messages[48].content.includes('(52/100)'));
+
+  // Turn 2 (totalMsgs = 57): +2 msgs (Z1, X2), Withdrawal 52 -> 68, memory v1 -> v2
+  const raw2 = makePrompt({
+    withdrawal: 68,
+    day: 3,
+    completedTurns: [
+      { role: 'user', content: '[System] Turn 0 user input' },
+      { role: 'system', content: 'assistant: ## Response Turn 0 '.repeat(40) },
+      { role: 'user', content: '[System] Turn 1 user input' },
+      { role: 'system', content: 'assistant: ## Response Turn 1 '.repeat(40) },
+    ],
+    activeUserText: '[System] Turn 2 user input',
+    memoryVersion: 2,
+  });
+  assert.equal(raw2.length, 57);
+  const r2 = await processRequestTurn({
+    scopeKey: 's_shifted7',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: new Set(),
+    chatMeta: makeMeta(53),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(r2.prefixPreserved, true);
+  assert.equal(r2.diag.shiftedPost, 7);
+  assert.equal(lastHunkCount, 2);
+  assert.equal(jevCalls, 2);
+  // ENTIRE Turn 1 prefix (0..48 including Z0, X1, delta T1) matches byte-for-byte on Turn 2!
+  assert.equal(findCommonPrefix(r1.messages.slice(0, -7), r2.messages).preserved, true);
+
+  // Turn 3 (totalMsgs = 59): +2 msgs (Z2, X3), Withdrawal 68 -> 82, memory v2 -> v3
+  // 3-Turn Blueprint MUST kick in with 0 Jev calls and NO delta_tokens_limit_projected auto-rebase!
+  const raw3 = makePrompt({
+    withdrawal: 82,
+    day: 4,
+    completedTurns: [
+      { role: 'user', content: '[System] Turn 0 user input' },
+      { role: 'system', content: 'assistant: ## Response Turn 0 '.repeat(40) },
+      { role: 'user', content: '[System] Turn 1 user input' },
+      { role: 'system', content: 'assistant: ## Response Turn 1 '.repeat(40) },
+      { role: 'user', content: '[System] Turn 2 user input' },
+      { role: 'system', content: 'assistant: ## Response Turn 2 '.repeat(40) },
+    ],
+    activeUserText: '[System] Turn 3 user input',
+    memoryVersion: 3,
+  });
+  assert.equal(raw3.length, 59);
+  const r3 = await processRequestTurn({
+    scopeKey: 's_shifted7',
+    currRawMessages: raw3,
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: new Set(),
+    chatMeta: makeMeta(55),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  assert.equal(r3.outcome, 'relocated');
+  assert.equal(r3.reason, 'blueprint_reused_to_tail');
+  assert.equal(r3.prefixPreserved, true);
+  assert.equal(r3.diag.shiftedPost, 7);
+  assert.equal(r3.summary.blueprintReusedCount, 2);
+  assert.equal(r3.summary.jevEvaluatedCount, 0);
+  assert.equal(jevCalls, 2); // ZERO extra Jev calls on Turn 3!
+  // ENTIRE Turn 2 prefix (0..51 including Z0, X1, delta T1, Z1, X2, delta T2) matches byte-for-byte!
+  assert.equal(findCommonPrefix(r2.messages.slice(0, -7), r3.messages).preserved, true);
+  assert.ok(r3.messages[16].content.includes('(34/100)'));
+  assert.ok(r3.messages.at(-8).content.includes('(82/100)'));
+  assert.ok(r3.messages.at(-2).content.includes('Memory Summary v3'));
+});
+
+test('Shifted post-suffix detection handles repeated identical user prompts ("다음 이어서 계속") without swallowing earlier replies', async () => {
+  const jev = makeMockJev();
+  const makePrompt = (day, completedTurns, memVer) => [
+    { role: 'system', content: 'Static System Rules\n'.repeat(30) },
+    { role: 'user', content: `Lorebook\n<Status>\nDay: ${day}\n</Status>\nTail` },
+    { role: 'system', content: '[Start a new chat]' },
+    ...completedTurns,
+    { role: 'user', content: '[Depth-1 Card] Always follow narrative style rules strictly.' },
+    { role: 'user', content: '다음 이어서 계속' },
+    { role: 'assistant', content: '[Static Post Card 1] '.repeat(8) },
+    { role: 'system', content: `[Memory v${memVer}] Rolling summary update ${memVer}` },
+    { role: 'user', content: '[Static Post Card 2] '.repeat(8) },
+  ];
+
+  // Even without chatMeta.storeMessageCount, shifted suffix growth must not trigger reroll or over-scan!
+  const raw0 = makePrompt(1, [], 0);
+  const r0 = await processRequestTurn({
+    scopeKey: 's_repeat_shifted',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  const raw1 = makePrompt(
+    2,
+    [
+      { role: 'user', content: '다음 이어서 계속' },
+      { role: 'system', content: 'assistant: unique reply 1' },
+    ],
+    1
+  );
+  const r1 = await processRequestTurn({
+    scopeKey: 's_repeat_shifted',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(r1.diag.shiftedPost, 5);
+
+  const raw2 = makePrompt(
+    3,
+    [
+      { role: 'user', content: '다음 이어서 계속' },
+      { role: 'system', content: 'assistant: unique reply 1' },
+      { role: 'user', content: '다음 이어서 계속' },
+      { role: 'system', content: 'assistant: unique reply 2' },
+    ],
+    2
+  );
+  const r2 = await processRequestTurn({
+    scopeKey: 's_repeat_shifted',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(r2.diag.shiftedPost, 5); // Must NOT over-scan into unique reply 1!
+  assert.equal(r2.prefixPreserved, true);
+  assert.equal(findCommonPrefix(r1.messages.slice(0, -5), r2.messages).preserved, true);
+});
+
 
 
 

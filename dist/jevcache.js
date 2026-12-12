@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.2.3
+//@display-name Jevcache v0.2.4
 //@api 3.0
-//@version 0.2.3
+//@version 0.2.4
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.2.3';
+const VERSION = '0.2.4';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
@@ -1362,6 +1362,152 @@ function detectContinueRequest(messages, prevRawMessages, chatMessageIds, chatMe
   }
   return false;
 }
+
+/**
+ * Helper to check whether two aligned trailing messages carry distinct live chat UUID memos
+ * (meaning they are distinct conversation turns that merely share identical text, NOT a shifted suffix).
+ */
+function hasDistinctChatUuids(pm, cm, chatMessageIds) {
+  if (!chatMessageIds || chatMessageIds.size === 0) return false;
+  const pMemo = typeof pm?.memo === 'string' && chatMessageIds.has(pm.memo) ? pm.memo : '';
+  const cMemo = typeof cm?.memo === 'string' && chatMessageIds.has(cm.memo) ? cm.memo : '';
+  if (pMemo && cMemo && pMemo !== cMemo) return true;
+  if (pMemo && !cMemo) return true;
+  if (!pMemo && cMemo) return true;
+  return false;
+}
+
+/**
+ * Detect a trailing post-chat suffix (e.g., depth-injected cards before the latest user turn,
+ * post-history instructions, trailing `[System]` memory summaries, and static trailing user/OOC cards)
+ * that shifts right together as the chat grows (`curr.length > prev.length`), even when `memo` markers
+ * were stripped or trailing cards look like `user`/`assistant` messages.
+ */
+function detectShiftedPostSuffix(prevRawMessages, currRawMessages, chatMessageIds) {
+  const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
+  const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
+  const prevLen = prev.length;
+  const currLen = curr.length;
+  if (prevLen < 3 || currLen <= prevLen) {
+    return { postCount: 0, exactMatchCount: 0 };
+  }
+
+  // Never scan backward into or past `[Start a new chat]` / `NewChat`.
+  let prevNewChatIdx = -1;
+  for (let i = 0; i < prevLen; i++) {
+    if (isNewChatMarker(prev[i])) {
+      prevNewChatIdx = i;
+      break;
+    }
+  }
+
+  const maxScan = Math.min(12, prevLen - 1 - Math.max(0, prevNewChatIdx));
+  let k = 0;
+  let exactMatchCount = 0;
+  let shiftedCount = 0;
+  let totalExactChars = 0;
+  let hasSystemInSuffix = false;
+
+  while (k < maxScan) {
+    const pIdx = prevLen - 1 - k;
+    const cIdx = currLen - 1 - k;
+    const pm = prev[pIdx];
+    const cm = curr[cIdx];
+    if (!pm || !cm) break;
+    if (isNewChatMarker(pm) || isNewChatMarker(cm)) break;
+    if (hasDistinctChatUuids(pm, cm, chatMessageIds)) break;
+
+    const pmFp = messageFingerprint(pm);
+    const cmFp = messageFingerprint(cm);
+    const unshiftedMatch = Boolean(curr[pIdx] && pmFp === messageFingerprint(curr[pIdx]));
+
+    if (pmFp === cmFp) {
+      exactMatchCount += 1;
+      if (!unshiftedMatch) shiftedCount += 1;
+      totalExactChars += String(pm.content || '').trim().length;
+      if (pm.role === 'system') hasSystemInSuffix = true;
+      k += 1;
+      continue;
+    }
+
+    // Stop if prev[pIdx] stayed put at the exact same unshifted index in curr
+    // (it belongs to the unshifted conversation prefix, NOT a shifted trailing suffix).
+    if (unshiftedMatch) {
+      break;
+    }
+
+    // Allow a single-slot mutated block inside the shifted suffix (e.g. a trailing `[System]`
+    // memory summary at `total-2`, or the active user turn right after a depth-1 injected card)
+    // ONLY when it keeps the same role, did not stay unshifted, and is immediately preceded by
+    // an exact matching shifted suffix message at `k + 1` (which also did not stay unshifted).
+    if (k + 1 < maxScan && pm.role === cm.role) {
+      const pPrevIdx = pIdx - 1;
+      const cPrevIdx = cIdx - 1;
+      const pPrev = prev[pPrevIdx];
+      const cPrev = curr[cPrevIdx];
+      if (
+        pPrev &&
+        cPrev &&
+        !isNewChatMarker(pPrev) &&
+        !isNewChatMarker(cPrev) &&
+        !hasDistinctChatUuids(pPrev, cPrev, chatMessageIds) &&
+        !(curr[pPrevIdx] && messageFingerprint(pPrev) === messageFingerprint(curr[pPrevIdx])) &&
+        messageFingerprint(pPrev) === messageFingerprint(cPrev)
+      ) {
+        shiftedCount += 1;
+        if (pm.role === 'system') hasSystemInSuffix = true;
+        k += 1;
+        continue;
+      }
+    }
+
+    break;
+  }
+
+  // Require strong structural evidence + at least one genuinely shifted position so pure
+  // append-only repeated short user/assistant replies ("hi"/"ok") are never misclassified.
+  if (
+    shiftedCount >= 1 &&
+    ((exactMatchCount >= 2 && (hasSystemInSuffix || totalExactChars >= 120)) ||
+      (k === 1 && prev[prevLen - 1]?.role === 'system'))
+  ) {
+    return { postCount: k, exactMatchCount };
+  }
+
+  return { postCount: 0, exactMatchCount: 0 };
+}
+
+/**
+ * Validate whether a previously detected shifted post-chat suffix count still holds
+ * between `prevRawMessages` and `currRawMessages` (including when total length stayed equal,
+ * e.g. under a maxContext cap or reroll).
+ */
+function validateDetectedPostCount(prevRawMessages, currRawMessages, detectedPostCount, chatMessageIds) {
+  const count = Number(detectedPostCount) || 0;
+  if (count <= 0) return 0;
+  const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
+  const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
+  if (prev.length <= count + 1 || curr.length <= count + 1) return 0;
+
+  let exactMatches = 0;
+  let hasSystem = false;
+  for (let k = 0; k < count; k++) {
+    const pm = prev[prev.length - 1 - k];
+    const cm = curr[curr.length - 1 - k];
+    if (!pm || !cm) return 0;
+    if (isNewChatMarker(pm) || isNewChatMarker(cm)) return 0;
+    if (hasDistinctChatUuids(pm, cm, chatMessageIds)) return 0;
+    if (pm.role === 'system' && cm.role === 'system') hasSystem = true;
+    if (messageFingerprint(pm) === messageFingerprint(cm)) {
+      exactMatches += 1;
+    }
+  }
+
+  if (exactMatches >= 2 || (count === 1 && hasSystem)) {
+    return count;
+  }
+  return 0;
+}
 function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null) {
   if (!prevScopeState || !prevScopeState.ledger) return { isReroll: false, sameUserContent: false };
   const activeTurn = findActiveTurn(messages, chatMessageIds, chatMeta);
@@ -1379,6 +1525,13 @@ function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null)
   //    a genuine reroll never grows the chat tail, never slides the window forward,
   //    and never changes the preceding message right before the active turn.
   if (Array.isArray(prevScopeState.lastRawMessages) && prevScopeState.lastRawMessages.length > 0) {
+    if (
+      messages.length > prevScopeState.lastRawMessages.length &&
+      detectShiftedPostSuffix(prevScopeState.lastRawMessages, messages, chatMessageIds).postCount > 0
+    ) {
+      return { isReroll: false, sameUserContent: false };
+    }
+
     const prevPart = partitionMessages(prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
     const currPart = partitionMessages(messages, chatMessageIds, chatMeta);
     const prevEntries = buildDisambiguatedEntries(prevScopeState.lastRawMessages, prevPart);
@@ -1839,10 +1992,20 @@ function findCommonPrefix(prevMessages, currMessages) {
  * everything up through the previous turn's last chat message (excluding trailing post-chat instructions
  * that naturally shift after the newly appended turn).
  */
-function extractPrefixZone(rawMessages, chatMessageIds, splitIdxOverride = null, chatMeta = null) {
+function extractPrefixZone(
+  rawMessages,
+  chatMessageIds,
+  splitIdxOverride = null,
+  chatMeta = null,
+  postCountOverride = null
+) {
   const list = Array.isArray(rawMessages) ? rawMessages : [];
   const part = partitionMessages(list, chatMessageIds, chatMeta);
-  const end = part.chatEnd >= 0 ? part.chatEnd + 1 : list.length;
+  const defaultEnd = part.chatEnd >= 0 ? part.chatEnd + 1 : list.length;
+  const end =
+    Number.isInteger(postCountOverride) && postCountOverride > 0 && list.length - postCountOverride >= 1
+      ? Math.min(defaultEnd, list.length - postCountOverride)
+      : defaultEnd;
   const defaultPreEnd = Math.min(part.chatStart, end);
   const preChatEnd =
     Number.isInteger(splitIdxOverride) && splitIdxOverride >= 0 && splitIdxOverride <= end
@@ -1869,7 +2032,13 @@ function messagesEqualRange(a, b) {
  * Detect whether current raw messages are a clean append-only extension of previous raw messages
  * (or a clean maxContext / split-range sliding-window step where the entire preChat prefix stayed identical).
  */
-function checkFastPath(prevRawMessages, currRawMessages, chatMessageIds, historyInfo = null) {
+function checkFastPath(
+  prevRawMessages,
+  currRawMessages,
+  chatMessageIds,
+  historyInfo = null,
+  postCountOverride = null
+) {
   const hasSlidingSplit = Boolean(
     historyInfo &&
       historyInfo.frontTrimmedCount > 0 &&
@@ -1879,14 +2048,18 @@ function checkFastPath(prevRawMessages, currRawMessages, chatMessageIds, history
   const prevZone = extractPrefixZone(
     prevRawMessages,
     chatMessageIds,
-    hasSlidingSplit ? historyInfo.firstTrimmedPrevIdx : null
+    hasSlidingSplit ? historyInfo.firstTrimmedPrevIdx : null,
+    null,
+    postCountOverride
   );
   const currZone = extractPrefixZone(
     currRawMessages,
     chatMessageIds,
     hasSlidingSplit && Number.isInteger(historyInfo.currSlidingStartIdx) && historyInfo.currSlidingStartIdx >= 0
       ? historyInfo.currSlidingStartIdx
-      : null
+      : null,
+    null,
+    postCountOverride
   );
 
   if (prevZone.prefixMessages.length === 0) {
@@ -2437,29 +2610,46 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   const chatMessageIds = options.chatMessageIds || new Set();
   const lorebookHints = options.lorebookHints || [];
   const frontTrimmedIds = options.frontTrimmedIds || new Set();
+  const postCountOverride =
+    Number.isInteger(options.postCountOverride) && options.postCountOverride > 0
+      ? options.postCountOverride
+      : null;
   const isSlidingWindow = frontTrimmedIds.size > 0;
 
   const prevZone = extractPrefixZone(
     prevRawMessages,
     chatMessageIds,
-    isSlidingWindow && Number.isInteger(options.prevPreChatSplitIdx) ? options.prevPreChatSplitIdx : null
+    isSlidingWindow && Number.isInteger(options.prevPreChatSplitIdx) ? options.prevPreChatSplitIdx : null,
+    null,
+    postCountOverride
   );
   const currZone = extractPrefixZone(
     currRawMessages,
     chatMessageIds,
-    isSlidingWindow && Number.isInteger(options.currPreChatSplitIdx) ? options.currPreChatSplitIdx : null
+    isSlidingWindow && Number.isInteger(options.currPreChatSplitIdx) ? options.currPreChatSplitIdx : null,
+    null,
+    postCountOverride
   );
 
   // Locate where the previous conversation ended inside current raw messages.
-  // Match by previous last chat message ID if present, otherwise by count.
+  // Only consider `prevLastChat` when it actually resides inside `prevZone.prefixMessages`
+  // (not inside a trimmed shifted post-chat suffix).
+  const prevPrefixEnd = prevZone.prefixMessages.length;
   const prevLastChat =
-    prevZone.part.chatEnd >= 0 ? prevRawMessages[prevZone.part.chatEnd] : null;
+    prevZone.part.chatEnd >= 0 && prevZone.part.chatEnd < prevPrefixEnd
+      ? prevRawMessages[prevZone.part.chatEnd]
+      : null;
   const prevLastChatId = prevLastChat
     ? getTurnMessageId(prevLastChat, prevZone.part.chatEnd)
     : null;
 
-  let currOverlapEnd = Math.min(currZone.prefixMessages.length, prevZone.prefixMessages.length);
-  if (prevLastChatId && !prevLastChatId.startsWith('idx:')) {
+  let currOverlapEnd = Math.min(currZone.prefixMessages.length, prevPrefixEnd);
+  const hasUniquePrevLastChatId =
+    Boolean(prevLastChatId) &&
+    !prevLastChatId.startsWith('idx:') &&
+    !prevLastChatId.startsWith('anon:');
+
+  if (hasUniquePrevLastChatId) {
     const foundIdx = currZone.prefixMessages.findIndex(
       (m, idx) => getTurnMessageId(m, idx) === prevLastChatId
     );
@@ -2467,6 +2657,17 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       currOverlapEnd = foundIdx + 1;
     } else if (isSlidingWindow) {
       // Every previous chat turn slid out — compare preChat only!
+      currOverlapEnd = currZone.preChatMessages.length;
+    }
+  } else if (isSlidingWindow && prevLastChatId) {
+    // Content-hash fallback (`anon:`) ONLY in sliding-window mode, clamped to `prevPrefixEnd`
+    // so a repeated trailing message can never jump forward and swallow `newTailMessages`.
+    const foundIdx = currZone.prefixMessages.findIndex(
+      (m, idx) => idx < prevPrefixEnd && getTurnMessageId(m, idx) === prevLastChatId
+    );
+    if (foundIdx >= 0) {
+      currOverlapEnd = foundIdx + 1;
+    } else {
       currOverlapEnd = currZone.preChatMessages.length;
     }
   }
@@ -2704,10 +2905,17 @@ function createTurnHistoryEntry({
   diffSummary = null,
   slidingWindow = false,
   preChatSplitIdx = null,
+  postCountOverride = null,
   turnSeq = 1,
   nowMs = Date.now(),
 }) {
-  const zone = extractPrefixZone(currRawMessages, chatMessageIds, preChatSplitIdx);
+  const zone = extractPrefixZone(
+    currRawMessages,
+    chatMessageIds,
+    preChatSplitIdx,
+    null,
+    postCountOverride
+  );
   const preChatSigs = zone.preChatMessages.map((m, idx) => {
     const content = String(m?.content || '');
     return {
@@ -2773,6 +2981,7 @@ function buildThreeTurnProfile({
   diffSummary,
   slidingWindow = false,
   preChatSplitIdx = null,
+  postCountOverride = null,
   nowMs = Date.now(),
 }) {
   const currEntry = createTurnHistoryEntry({
@@ -2781,6 +2990,7 @@ function buildThreeTurnProfile({
     diffSummary,
     slidingWindow,
     preChatSplitIdx,
+    postCountOverride,
     turnSeq: nextTurnSeq(prevTurnHistory),
     nowMs,
   });
@@ -3365,6 +3575,7 @@ function evaluatePreJevEpochReset({
   rewrittenHistory,
   chatMessageIds,
   settings,
+  postCountOverride = null,
   nowMs = Date.now(),
 }) {
   if (!prevScopeState || !prevScopeState.ledger || !Array.isArray(prevScopeState.frozenSentPrefix)) {
@@ -3372,7 +3583,7 @@ function evaluatePreJevEpochReset({
   }
 
   const ledger = prevScopeState.ledger;
-  const currZone = extractPrefixZone(currRawMessages, chatMessageIds);
+  const currZone = extractPrefixZone(currRawMessages, chatMessageIds, null, null, postCountOverride);
   const frozenPreChat = getFrozenPreChat(prevScopeState, chatMessageIds);
 
   // Genuine mid-chat deletion or chat clear always triggers reset.
@@ -3393,8 +3604,15 @@ function evaluatePreJevEpochReset({
   );
 
   // 1. Context window shift / ledger integrity check
+  const isBaselineShiftedSuffixTransition =
+    Number.isInteger(postCountOverride) && postCountOverride > 0 && ledger.turns.length === 0;
   if (!isSlidingWindow) {
-    if (ledger.firstChatId && currZone.part.firstChatId && ledger.firstChatId !== currZone.part.firstChatId) {
+    if (
+      !isBaselineShiftedSuffixTransition &&
+      ledger.firstChatId &&
+      currZone.part.firstChatId &&
+      ledger.firstChatId !== currZone.part.firstChatId
+    ) {
       return { shouldReset: true, reason: 'context_window_shifted' };
     }
     const integrity = validateLedgerIntegrity(ledger, activeTurnIds);
@@ -3471,7 +3689,7 @@ function evaluatePostJevEpochReset(hunks, decisions, settings) {
 /**
  * Insert the formatted delta block into the new tail messages according to `insertPosition`.
  */
-function assembleTailWithDelta(newTailMessages, deltaText, insertPosition) {
+function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasShiftedPostSuffix = false) {
   const tail = cloneMessages(newTailMessages);
   if (!deltaText) return tail;
 
@@ -3480,6 +3698,15 @@ function assembleTailWithDelta(newTailMessages, deltaText, insertPosition) {
     name: DELTA_MSG_NAME,
     content: deltaText,
   };
+
+  // When a shifted post-chat suffix carries the active user turn (e.g. [depthCard, activeUser, ...postCards]),
+  // a newly appended tail like [prevUser, prevAssistant] ends with a non-user message: place the current turn's
+  // delta at the very end of `tail` (right before the active turn in `postMessages`) so it stays chronologically
+  // aligned and never merges into `prevUser`.
+  if (hasShiftedPostSuffix && tail.length > 0 && tail[tail.length - 1]?.role !== 'user') {
+    tail.push(deltaMsg);
+    return tail;
+  }
 
   // Find the last user message inside the newly added tail.
   let lastUserIdx = -1;
@@ -3600,9 +3827,12 @@ function buildBaselineState(
   nowMs,
   preservedBlueprint = null,
   prevTurnHistory = [],
-  chatMeta = null
+  chatMeta = null,
+  detectedPostCount = 0
 ) {
-  const zone = extractPrefixZone(currRawMessages, chatMessageIds, null, chatMeta);
+  const postOverride =
+    Number.isInteger(detectedPostCount) && detectedPostCount > 0 ? detectedPostCount : null;
+  const zone = extractPrefixZone(currRawMessages, chatMessageIds, null, chatMeta, postOverride);
   const activeTurn = findActiveTurn(currRawMessages, chatMessageIds, chatMeta);
   const frozenPreChat = cloneMessages(zone.preChatMessages);
   const frozenSentPrefix = cloneMessages(zone.prefixMessages);
@@ -3614,6 +3844,7 @@ function buildBaselineState(
     chatMessageIds,
     diffSummary: null,
     slidingWindow: false,
+    postCountOverride: postOverride,
     turnSeq: nextTurnSeq(baseHistory),
     nowMs,
   });
@@ -3626,6 +3857,7 @@ function buildBaselineState(
     epochId,
     frozenPreChat,
     frozenSentPrefix,
+    detectedPostCount: postOverride || 0,
     lastRawMessages: cloneMessages(currRawMessages),
     lastRawHash: rawMessagesHash(currRawMessages),
     lastPostMessages: cloneMessages(zone.postMessages),
@@ -3648,9 +3880,25 @@ function buildResetState(
   reason,
   prevState,
   blueprintOverride = null,
-  chatMeta = null
+  chatMeta = null,
+  detectedPostCountOverride = null
 ) {
   const keepBlueprint = ROUTINE_RESET_REASONS.has(reason) && Boolean(blueprintOverride || prevState?.blueprint);
+  let carriedPostCount = 0;
+  if (keepBlueprint) {
+    const candidatePost =
+      Number.isInteger(detectedPostCountOverride) && detectedPostCountOverride > 0
+        ? detectedPostCountOverride
+        : Number(prevState?.detectedPostCount || 0);
+    if (candidatePost > 0 && Array.isArray(prevState?.lastRawMessages)) {
+      carriedPostCount = validateDetectedPostCount(
+        prevState.lastRawMessages,
+        currRawMessages,
+        candidatePost,
+        chatMessageIds
+      );
+    }
+  }
   return buildBaselineState(
     scopeKey,
     currRawMessages,
@@ -3658,7 +3906,8 @@ function buildResetState(
     nowMs,
     keepBlueprint ? blueprintOverride || prevState.blueprint : null,
     keepBlueprint ? prevState?.turnHistory || [] : [],
-    chatMeta
+    chatMeta,
+    carriedPostCount
   );
 }
 
@@ -3750,7 +3999,19 @@ async function processRequestTurn({
       chatMessageIds,
       { liveChatMessageIds, chatMeta }
     );
-    const fast = checkFastPath(prevScopeState.lastRawMessages, rawList, chatMessageIds, contHistory);
+    const contPostCount = validateDetectedPostCount(
+      prevScopeState.lastRawMessages,
+      rawList,
+      prevScopeState.detectedPostCount || 0,
+      chatMessageIds
+    );
+    const fast = checkFastPath(
+      prevScopeState.lastRawMessages,
+      rawList,
+      chatMessageIds,
+      contHistory,
+      contPostCount || null
+    );
     if (fast.isFastPath) {
       let basePrefix = fast.slidingWindow
         ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
@@ -3807,6 +4068,7 @@ async function processRequestTurn({
       ...prevScopeState,
       frozenPreChat: cloneMessages(getFrozenPreChat(prevScopeState.beforeLastTurn, chatMessageIds)),
       frozenSentPrefix: cloneMessages(prevScopeState.beforeLastTurn.frozenSentPrefix),
+      detectedPostCount: Number(prevScopeState.beforeLastTurn.detectedPostCount || 0),
       lastRawMessages: cloneMessages(prevScopeState.beforeLastTurn.lastRawMessages),
       lastRawHash: prevScopeState.beforeLastTurn.lastRawHash,
       lastPostMessages: cloneMessages(prevScopeState.beforeLastTurn.lastPostMessages || []),
@@ -3828,6 +4090,7 @@ async function processRequestTurn({
   const snapshotBeforeThisTurn = {
     frozenPreChat: cloneMessages(workingFrozenPreChat),
     frozenSentPrefix: cloneMessages(workingPrev.frozenSentPrefix),
+    detectedPostCount: Number(workingPrev.detectedPostCount || 0),
     lastRawMessages: cloneMessages(workingPrev.lastRawMessages),
     lastRawHash: workingPrev.lastRawHash,
     lastPostMessages: cloneMessages(workingPrev.lastPostMessages || []),
@@ -3869,6 +4132,52 @@ async function processRequestTurn({
     }
   }
 
+  // Detect or validate a shifted trailing post-chat suffix (e.g., depth-injected cards +
+  // post-history instructions + trailing `[System]` memory summary + static user/OOC cards)
+  // that shifts right together as the chat grows.
+  const prevDetectedPost = Number(workingPrev.detectedPostCount || 0);
+  let effectivePostCount = 0;
+  if (prevDetectedPost > 0) {
+    effectivePostCount = validateDetectedPostCount(
+      workingPrev.lastRawMessages,
+      rawList,
+      prevDetectedPost,
+      chatMessageIds
+    );
+  } else {
+    const shiftedPost = detectShiftedPostSuffix(workingPrev.lastRawMessages, rawList, chatMessageIds);
+    if (shiftedPost.postCount > 0) {
+      const canAdoptCleanly =
+        workingPrev.ledger.turns.length === 0 ||
+        (workingPrev.lastPostMessages?.length || 0) >= shiftedPost.postCount;
+      if (canAdoptCleanly) {
+        effectivePostCount = shiftedPost.postCount;
+      }
+    }
+  }
+
+  let workingFrozenSentPrefix = cloneMessages(workingPrev.frozenSentPrefix);
+  // On the baseline -> Turn 1 transition when a shifted post-chat suffix is first detected,
+  // trim those trailing suffix messages off the baseline frozenSentPrefix so they stay cleanly
+  // in `postMessages` and never sit frozen in the middle of subsequent turns!
+  if (
+    effectivePostCount > 0 &&
+    workingPrev.ledger.turns.length === 0 &&
+    (workingPrev.lastPostMessages?.length || 0) < effectivePostCount &&
+    workingFrozenSentPrefix.length === workingPrev.lastRawMessages.length &&
+    workingFrozenSentPrefix.length > effectivePostCount
+  ) {
+    workingFrozenSentPrefix = workingFrozenSentPrefix.slice(
+      0,
+      workingPrev.lastRawMessages.length - effectivePostCount
+    );
+    if (workingFrozenPreChat.length > workingFrozenSentPrefix.length) {
+      workingFrozenPreChat = workingFrozenPreChat.slice(0, workingFrozenSentPrefix.length);
+    }
+  }
+
+  const postCountOverride = effectivePostCount > 0 ? effectivePostCount : null;
+
   const isSlidingWindow = Boolean(
     rewrittenHistory.frontTrimmedCount > 0 &&
       rewrittenHistory.midDeletedCount === 0 &&
@@ -3883,7 +4192,13 @@ async function processRequestTurn({
       ? rewrittenHistory.currSlidingStartIdx
       : null;
 
-  const currZone = extractPrefixZone(rawList, chatMessageIds, currPreChatSplitIdx, chatMeta);
+  const currZone = extractPrefixZone(
+    rawList,
+    chatMessageIds,
+    currPreChatSplitIdx,
+    chatMeta,
+    postCountOverride
+  );
   const activeTurnIds = new Set(
     currZone.part.chatIndices.map((idx) => getTurnMessageId(rawList[idx], idx))
   );
@@ -3904,6 +4219,7 @@ async function processRequestTurn({
     storeChatIds: storeChatIdsCount,
     activeIdKind: describeIdKind(activeUser?.id),
     activeRole: activeUser?.role || null,
+    shiftedPost: effectivePostCount,
     ...(diffSum
       ? {
           hunkCount: diffSum.hunks.length,
@@ -3913,7 +4229,13 @@ async function processRequestTurn({
   });
 
   // 5. Fast Path check (byte-exact match of previous raw prefix or sliding-window preChat -> 0ms, 0 Jev calls!)
-  const fastPath = checkFastPath(workingPrev.lastRawMessages, rawList, chatMessageIds, rewrittenHistory);
+  const fastPath = checkFastPath(
+    workingPrev.lastRawMessages,
+    rawList,
+    chatMessageIds,
+    rewrittenHistory,
+    postCountOverride
+  );
   if (fastPath.isFastPath) {
     const preReset = evaluatePreJevEpochReset({
       prevScopeState: effectivePrevForReset,
@@ -3922,10 +4244,21 @@ async function processRequestTurn({
       rewrittenHistory,
       chatMessageIds,
       settings,
+      postCountOverride,
       nowMs,
     });
     if (preReset.shouldReset) {
-      const fresh = buildResetState(scopeKey, rawList, chatMessageIds, nowMs, preReset.reason, workingPrev, null, chatMeta);
+      const fresh = buildResetState(
+        scopeKey,
+        rawList,
+        chatMessageIds,
+        nowMs,
+        preReset.reason,
+        workingPrev,
+        null,
+        chatMeta,
+        effectivePostCount
+      );
       return {
         outcome: 'auto_rebase',
         reason: preReset.reason,
@@ -3938,6 +4271,9 @@ async function processRequestTurn({
     }
 
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+    if (effectivePostCount > 0 && nextLedger.turns.length === 0 && currZone.part.firstChatId) {
+      nextLedger.firstChatId = currZone.part.firstChatId;
+    }
     let nextFrozenPrefix;
     let verify;
 
@@ -3986,10 +4322,10 @@ async function processRequestTurn({
       verify = findCommonPrefix(workingFrozenPreChat, nextFrozenPrefix);
     } else {
       nextFrozenPrefix = [
-        ...cloneMessages(workingPrev.frozenSentPrefix),
+        ...cloneMessages(workingFrozenSentPrefix),
         ...cloneMessages(fastPath.newTailMessages),
       ];
-      verify = findCommonPrefix(workingPrev.frozenSentPrefix, nextFrozenPrefix);
+      verify = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
     }
 
     if (nextLedger.turns.length > 0 && !reroll.isReroll) {
@@ -4004,6 +4340,7 @@ async function processRequestTurn({
         diffSummary: null,
         slidingWindow: Boolean(fastPath.slidingWindow),
         preChatSplitIdx: currPreChatSplitIdx,
+        postCountOverride,
         turnSeq: nextTurnSeq(workingPrev.turnHistory),
         nowMs,
       })
@@ -4023,6 +4360,7 @@ async function processRequestTurn({
         ...workingPrev,
         frozenPreChat: workingFrozenPreChat,
         frozenSentPrefix: nextFrozenPrefix,
+        detectedPostCount: effectivePostCount,
         lastRawMessages: cloneMessages(rawList),
         lastRawHash: currRawHash,
         lastPostMessages: cloneMessages(fastPath.postMessages),
@@ -4041,13 +4379,14 @@ async function processRequestTurn({
     };
   }
 
-  // 6. Hierarchical prefix diff (excluding trimmed sliding-window chat turns)
+  // 6. Hierarchical prefix diff (excluding trimmed sliding-window chat turns and shifted post-chat suffix)
   const diffSummary = extractPrefixDiff(workingPrev.lastRawMessages, rawList, {
     chatMessageIds,
     lorebookHints,
     frontTrimmedIds: isSlidingWindow ? rewrittenHistory.frontTrimmedIds : new Set(),
     prevPreChatSplitIdx: isSlidingWindow ? rewrittenHistory.firstTrimmedPrevIdx : null,
     currPreChatSplitIdx,
+    postCountOverride,
   });
 
   // 7. Pre-Jev automatic Epoch Reset check (saves Jev call when reset is already required!)
@@ -4058,11 +4397,22 @@ async function processRequestTurn({
     rewrittenHistory,
     chatMessageIds,
     settings,
+    postCountOverride,
     nowMs,
   });
 
   if (preReset.shouldReset) {
-    const fresh = buildResetState(scopeKey, rawList, chatMessageIds, nowMs, preReset.reason, workingPrev, null, chatMeta);
+    const fresh = buildResetState(
+      scopeKey,
+      rawList,
+      chatMessageIds,
+      nowMs,
+      preReset.reason,
+      workingPrev,
+      null,
+      chatMeta,
+      effectivePostCount
+    );
     return {
       outcome: 'auto_rebase',
       reason: preReset.reason,
@@ -4081,6 +4431,9 @@ async function processRequestTurn({
   // If diff yielded zero hunks (e.g., only trailing post-chat instruction changed while prefix stayed identical)
   if (diffSummary.hunks.length === 0) {
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+    if (effectivePostCount > 0 && nextLedger.turns.length === 0 && currZone.part.firstChatId) {
+      nextLedger.firstChatId = currZone.part.firstChatId;
+    }
     let nextFrozenPrefix;
     let verify;
     if (isSlidingWindow) {
@@ -4100,10 +4453,10 @@ async function processRequestTurn({
       verify = findCommonPrefix(workingFrozenPreChat, nextFrozenPrefix);
     } else {
       nextFrozenPrefix = [
-        ...cloneMessages(workingPrev.frozenSentPrefix),
+        ...cloneMessages(workingFrozenSentPrefix),
         ...cloneMessages(diffSummary.newTailMessages),
       ];
-      verify = findCommonPrefix(workingPrev.frozenSentPrefix, nextFrozenPrefix);
+      verify = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
     }
     const nextTurnHistory = appendTurnHistory(
       workingPrev.turnHistory,
@@ -4113,6 +4466,7 @@ async function processRequestTurn({
         diffSummary: null,
         slidingWindow: isSlidingWindow,
         preChatSplitIdx: currPreChatSplitIdx,
+        postCountOverride,
         turnSeq: nextTurnSeq(workingPrev.turnHistory),
         nowMs,
       })
@@ -4126,6 +4480,7 @@ async function processRequestTurn({
         ...workingPrev,
         frozenPreChat: workingFrozenPreChat,
         frozenSentPrefix: nextFrozenPrefix,
+        detectedPostCount: effectivePostCount,
         lastRawMessages: cloneMessages(rawList),
         lastRawHash: currRawHash,
         lastPostMessages: cloneMessages(diffSummary.postMessages),
@@ -4152,6 +4507,7 @@ async function processRequestTurn({
     diffSummary,
     slidingWindow: isSlidingWindow,
     preChatSplitIdx: currPreChatSplitIdx,
+    postCountOverride,
     nowMs,
   });
 
@@ -4177,7 +4533,8 @@ async function processRequestTurn({
         nowMs,
         workingPrev.blueprint || null,
         workingPrev.turnHistory || [],
-        chatMeta
+        chatMeta,
+        effectivePostCount
       );
       return {
         outcome: 'fail_open',
@@ -4205,7 +4562,8 @@ async function processRequestTurn({
         nowMs,
         workingPrev.blueprint || null,
         workingPrev.turnHistory || [],
-        chatMeta
+        chatMeta,
+        effectivePostCount
       );
       return {
         outcome: 'fail_open',
@@ -4251,6 +4609,9 @@ async function processRequestTurn({
   });
 
   const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+  if (effectivePostCount > 0 && nextLedger.turns.length === 0 && currZone.part.firstChatId) {
+    nextLedger.firstChatId = currZone.part.firstChatId;
+  }
   let carriedEvictedItems = [];
   if (isSlidingWindow) {
     const pruned = pruneEvictedLedgerTurns(nextLedger, activeTurnIds);
@@ -4398,7 +4759,8 @@ async function processRequestTurn({
       'delta_tokens_limit_projected',
       workingPrev,
       nextBlueprint,
-      chatMeta
+      chatMeta,
+      effectivePostCount
     );
     return {
       outcome: 'auto_rebase',
@@ -4429,10 +4791,11 @@ async function processRequestTurn({
     const tailWithDelta = assembleTailWithDelta(
       diffSummary.newTailMessages,
       deltaText,
-      settings?.insertPosition || 'before_last_user'
+      settings?.insertPosition || 'before_last_user',
+      effectivePostCount > 0
     );
-    nextFrozenPrefix = [...cloneMessages(workingPrev.frozenSentPrefix), ...tailWithDelta];
-    prefixCheck = findCommonPrefix(workingPrev.frozenSentPrefix, nextFrozenPrefix);
+    nextFrozenPrefix = [...cloneMessages(workingFrozenSentPrefix), ...tailWithDelta];
+    prefixCheck = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
   }
 
   const outMessages = [...nextFrozenPrefix, ...cloneMessages(diffSummary.postMessages)];
@@ -4479,6 +4842,7 @@ async function processRequestTurn({
       ...workingPrev,
       frozenPreChat: workingFrozenPreChat,
       frozenSentPrefix: nextFrozenPrefix,
+      detectedPostCount: effectivePostCount,
       lastRawMessages: cloneMessages(rawList),
       lastRawHash: currRawHash,
       lastPostMessages: cloneMessages(diffSummary.postMessages),

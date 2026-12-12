@@ -39,10 +39,17 @@ export function createTurnHistoryEntry({
   diffSummary = null,
   slidingWindow = false,
   preChatSplitIdx = null,
+  postCountOverride = null,
   turnSeq = 1,
   nowMs = Date.now(),
 }) {
-  const zone = extractPrefixZone(currRawMessages, chatMessageIds, preChatSplitIdx);
+  const zone = extractPrefixZone(
+    currRawMessages,
+    chatMessageIds,
+    preChatSplitIdx,
+    null,
+    postCountOverride
+  );
   const preChatSigs = zone.preChatMessages.map((m, idx) => {
     const content = String(m?.content || '');
     return {
@@ -109,6 +116,7 @@ export function buildThreeTurnProfile({
   diffSummary,
   slidingWindow = false,
   preChatSplitIdx = null,
+  postCountOverride = null,
   nowMs = Date.now(),
 }) {
   const currEntry = createTurnHistoryEntry({
@@ -117,6 +125,7 @@ export function buildThreeTurnProfile({
     diffSummary,
     slidingWindow,
     preChatSplitIdx,
+    postCountOverride,
     turnSeq: nextTurnSeq(prevTurnHistory),
     nowMs,
   });
