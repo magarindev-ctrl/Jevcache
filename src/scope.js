@@ -832,13 +832,18 @@ export function insertFrozenTailSlotsIntoPreChat(
  * slots that were hoisted/frozen into the prefix while guaranteeing at least one non-system
  * message (e.g. the active user turn) remains at the tail whenever `postMessages` contained one.
  */
-export function partitionPostMessagesByTailPlan(postMessages, tailPlan) {
+export function partitionPostMessagesByTailPlan(
+  postMessages,
+  tailPlan,
+  { hasPriorNonSystem = false } = {}
+) {
   const list = Array.isArray(postMessages) ? postMessages : [];
   if (
     !tailPlan ||
     !Array.isArray(tailPlan.slots) ||
     tailPlan.slots.length === 0 ||
-    list.length !== tailPlan.postCount
+    tailPlan.postCount <= 0 ||
+    list.length < tailPlan.postCount
   ) {
     const keptEstimatedTokens = list.reduce(
       (sum, m) => sum + estimateTokens(typeof m?.content === 'string' ? m.content : ''),
@@ -856,6 +861,8 @@ export function partitionPostMessagesByTailPlan(postMessages, tailPlan) {
     if (
       s &&
       Number.isInteger(s.negOffset) &&
+      s.negOffset >= 1 &&
+      s.negOffset <= tailPlan.postCount &&
       (s.action === 'hoist_static_to_prefix' || s.action === 'freeze_base_and_diff')
     ) {
       frozenNegSet.add(s.negOffset);
@@ -872,8 +879,13 @@ export function partitionPostMessagesByTailPlan(postMessages, tailPlan) {
     }
   }
 
-  // Safety invariant: never leave zero non-system messages at the tail if `postMessages` had one.
-  if (hadNonSystem && !keptIndices.some((idx) => list[idx] && list[idx].role !== 'system')) {
+  // Safety invariant: if there is no non-system chat message earlier in the prompt (e.g. active
+  // user turn resides inside `postMessages`), guarantee at least one non-system tail message remains.
+  if (
+    !hasPriorNonSystem &&
+    hadNonSystem &&
+    !keptIndices.some((idx) => list[idx] && list[idx].role !== 'system')
+  ) {
     let rescueIdx = -1;
     if (Number.isInteger(tailPlan.activeTurnNegOffset)) {
       const activeIdx = count - tailPlan.activeTurnNegOffset;
@@ -924,13 +936,14 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount) {
     !tailPlan ||
     tailPlan.version !== TAIL_PLAN_VERSION ||
     !Array.isArray(tailPlan.slots) ||
-    tailPlan.postCount !== postCount ||
-    postCount <= 0
+    !Number.isInteger(tailPlan.postCount) ||
+    tailPlan.postCount <= 0 ||
+    postCount < tailPlan.postCount
   ) {
     return false;
   }
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
-  if (curr.length <= postCount + 1) return false;
+  if (curr.length <= tailPlan.postCount + 1) return false;
 
   const activeSlots = tailPlan.slots.filter(
     (s) => s && (s.action === 'hoist_static_to_prefix' || s.action === 'freeze_base_and_diff')
@@ -938,7 +951,7 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount) {
   if (activeSlots.length === 0) return true;
 
   for (const s of activeSlots) {
-    if (!Number.isInteger(s.negOffset) || s.negOffset < 1 || s.negOffset > postCount) {
+    if (!Number.isInteger(s.negOffset) || s.negOffset < 1 || s.negOffset > tailPlan.postCount) {
       return false;
     }
     const cm = curr[curr.length - s.negOffset];

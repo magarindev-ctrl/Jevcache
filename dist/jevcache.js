@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.3.0
+//@display-name Jevcache v0.3.1
 //@api 3.0
-//@version 0.3.0
+//@version 0.3.1
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
@@ -1076,10 +1076,19 @@ const TAIL_RECENCY_CRITERIA = Object.freeze({
 
 const TAIL_LAYOUT_MIN_CONF = 0.65;
 const TAIL_LAYOUT_MAX_RECENCY = 0.7;
+
+function selectTopTailCandidates(candidateSlots, limit = 8) {
+  const arr = Array.isArray(candidateSlots) ? candidateSlots : [];
+  if (arr.length <= limit) return arr;
+  return [...arr]
+    .sort((a, b) => (Number(b?.estimatedTokens || 0) - Number(a?.estimatedTokens || 0)))
+    .slice(0, limit)
+    .sort((a, b) => Number(a?.slotIdx ?? 0) - Number(b?.slotIdx ?? 0));
+}
 function buildTailLayoutPayload(candidateSlots, contextInfo = {}, settings = null) {
   const model = resolveModelSlug(settings);
   const maxBytes = settings?.maxStateBytes || 24000;
-  const list = Array.isArray(candidateSlots) ? candidateSlots.slice(0, 8) : [];
+  const list = selectTopTailCandidates(candidateSlots, 8);
 
   let previewBudget = 760;
   let state = null;
@@ -1222,7 +1231,7 @@ async function evaluateTailLayoutWithJev({
   fetchFn = null,
   api = null,
 }) {
-  const list = Array.isArray(candidateSlots) ? candidateSlots.slice(0, 8) : [];
+  const list = selectTopTailCandidates(candidateSlots, 8);
   if (list.length === 0) {
     return {
       ok: true,
@@ -2302,13 +2311,18 @@ function insertFrozenTailSlotsIntoPreChat(
  * slots that were hoisted/frozen into the prefix while guaranteeing at least one non-system
  * message (e.g. the active user turn) remains at the tail whenever `postMessages` contained one.
  */
-function partitionPostMessagesByTailPlan(postMessages, tailPlan) {
+function partitionPostMessagesByTailPlan(
+  postMessages,
+  tailPlan,
+  { hasPriorNonSystem = false } = {}
+) {
   const list = Array.isArray(postMessages) ? postMessages : [];
   if (
     !tailPlan ||
     !Array.isArray(tailPlan.slots) ||
     tailPlan.slots.length === 0 ||
-    list.length !== tailPlan.postCount
+    tailPlan.postCount <= 0 ||
+    list.length < tailPlan.postCount
   ) {
     const keptEstimatedTokens = list.reduce(
       (sum, m) => sum + estimateTokens(typeof m?.content === 'string' ? m.content : ''),
@@ -2326,6 +2340,8 @@ function partitionPostMessagesByTailPlan(postMessages, tailPlan) {
     if (
       s &&
       Number.isInteger(s.negOffset) &&
+      s.negOffset >= 1 &&
+      s.negOffset <= tailPlan.postCount &&
       (s.action === 'hoist_static_to_prefix' || s.action === 'freeze_base_and_diff')
     ) {
       frozenNegSet.add(s.negOffset);
@@ -2342,8 +2358,13 @@ function partitionPostMessagesByTailPlan(postMessages, tailPlan) {
     }
   }
 
-  // Safety invariant: never leave zero non-system messages at the tail if `postMessages` had one.
-  if (hadNonSystem && !keptIndices.some((idx) => list[idx] && list[idx].role !== 'system')) {
+  // Safety invariant: if there is no non-system chat message earlier in the prompt (e.g. active
+  // user turn resides inside `postMessages`), guarantee at least one non-system tail message remains.
+  if (
+    !hasPriorNonSystem &&
+    hadNonSystem &&
+    !keptIndices.some((idx) => list[idx] && list[idx].role !== 'system')
+  ) {
     let rescueIdx = -1;
     if (Number.isInteger(tailPlan.activeTurnNegOffset)) {
       const activeIdx = count - tailPlan.activeTurnNegOffset;
@@ -2394,13 +2415,14 @@ function validateTailPlan(tailPlan, currRawMessages, postCount) {
     !tailPlan ||
     tailPlan.version !== TAIL_PLAN_VERSION ||
     !Array.isArray(tailPlan.slots) ||
-    tailPlan.postCount !== postCount ||
-    postCount <= 0
+    !Number.isInteger(tailPlan.postCount) ||
+    tailPlan.postCount <= 0 ||
+    postCount < tailPlan.postCount
   ) {
     return false;
   }
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
-  if (curr.length <= postCount + 1) return false;
+  if (curr.length <= tailPlan.postCount + 1) return false;
 
   const activeSlots = tailPlan.slots.filter(
     (s) => s && (s.action === 'hoist_static_to_prefix' || s.action === 'freeze_base_and_diff')
@@ -2408,7 +2430,7 @@ function validateTailPlan(tailPlan, currRawMessages, postCount) {
   if (activeSlots.length === 0) return true;
 
   for (const s of activeSlots) {
-    if (!Number.isInteger(s.negOffset) || s.negOffset < 1 || s.negOffset > postCount) {
+    if (!Number.isInteger(s.negOffset) || s.negOffset < 1 || s.negOffset > tailPlan.postCount) {
       return false;
     }
     const cm = curr[curr.length - s.negOffset];
@@ -4569,64 +4591,29 @@ function getFrozenPreChat(scopeState, chatMessageIds) {
 }
 
 /**
- * Partition ledger turns into surviving vs evicted (slid out of maxContext window),
- * collecting the latest non-superseded active delta items from evicted turns so they can
- * be carried forward into the current turn without losing state or breaking frozenPreChat.
+ * In sliding-window mode, preserve evicted turns' deltas verbatim as append-only pinned blocks
+ * right after `workingFrozenPreChat` instead of evicting and re-packing them into Turn N's delta.
+ * Once a turn is marked `pinnedToPrefix`, it stays at its exact chronological prefix position
+ * for the rest of the Epoch so Turn 1..K deltas remain 100% byte-identical and cacheable.
  */
-function pruneEvictedLedgerTurns(ledger, activeTurnIds) {
+function partitionSlidingLedgerTurns(ledger, activeTurnIds, currentActiveUserId = null) {
   const turns = Array.isArray(ledger?.turns) ? ledger.turns : [];
-  const survivingTurns = [];
-  const evictedTurns = [];
+  const pinnedTurns = [];
+  const anchoredTurns = [];
 
   for (const t of turns) {
-    if (t && t.id && activeTurnIds.has(t.id)) {
-      survivingTurns.push(t);
-    } else if (t) {
-      evictedTurns.push(t);
+    if (!t || !t.text) continue;
+    const collidesWithCurrent = Boolean(currentActiveUserId && t.id === currentActiveUserId);
+    const stillActive = Boolean(t.id && activeTurnIds && activeTurnIds.has(t.id));
+    if (t.pinnedToPrefix || !stillActive || collidesWithCurrent) {
+      t.pinnedToPrefix = true;
+      pinnedTurns.push(t);
+    } else {
+      anchoredTurns.push(t);
     }
   }
 
-  const survivingKeys = new Set();
-  const survivingLabels = new Set();
-  for (const t of survivingTurns) {
-    for (const item of t.items || []) {
-      if (item.mode !== 'ref') {
-        survivingKeys.add(item.key);
-        survivingLabels.add(item.contentLabel);
-      }
-    }
-  }
-
-  let hasDanglingSurvivingRef = false;
-  for (const t of survivingTurns) {
-    for (const item of t.items || []) {
-      // Only `ref` entries omit body text and genuinely depend on an evicted turn's content.
-      // `update` entries already carry the complete latest text verbatim, so evicting a
-      // previously superseded older turn in a sliding window leaves zero missing context.
-      if (item.mode === 'ref' && !survivingLabels.has(item.contentLabel)) {
-        hasDanglingSurvivingRef = true;
-      }
-    }
-  }
-
-  // Keep latest non-ref item per key among evicted turns that isn't already updated in survivingTurns.
-  const latestEvictedByKey = new Map();
-  for (const t of evictedTurns) {
-    for (const item of t.items || []) {
-      if (item.mode !== 'ref' && item.text && !survivingKeys.has(item.key)) {
-        latestEvictedByKey.set(item.key, item);
-      }
-    }
-  }
-
-  const survivingDeltaTokens = survivingTurns.reduce((sum, t) => sum + (Number(t.tokens) || 0), 0);
-  return {
-    survivingTurns,
-    evictedTurns,
-    carriedItems: [...latestEvictedByKey.values()],
-    hasDanglingSurvivingRef,
-    survivingDeltaTokens,
-  };
+  return { pinnedTurns, anchoredTurns };
 }
 
 /**
@@ -4684,10 +4671,11 @@ function evaluatePreJevEpochReset({
       return { shouldReset: true, reason: integrity.reason };
     }
   } else {
-    // In maxContext sliding-window mode, keep frozenPreChat intact unless a surviving turn has dangling refs.
-    const pruned = pruneEvictedLedgerTurns(ledger, activeTurnIds);
-    if (pruned.hasDanglingSurvivingRef) {
-      return { shouldReset: true, reason: 'ledger_ref_evicted' };
+    // In sliding-window mode, evicted turns stay pinned verbatim right after frozenPreChat,
+    // so internal ref/replaces integrity holds across the entire Epoch (verify internal consistency).
+    const integrity = validateLedgerIntegrity(ledger, null);
+    if (!integrity.valid) {
+      return { shouldReset: true, reason: integrity.reason };
     }
   }
 
@@ -4806,19 +4794,34 @@ function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasSh
 }
 
 /**
- * Reassemble the sliding chat tail (after frozenPreChat) by re-attaching surviving ledger deltas
- * at their anchored user turns and placing the current turn's delta according to `insertPosition`.
+ * Reassemble the sliding chat tail (after frozenPreChat) by:
+ * 1. Emitting previously pinned (evicted) sliding-window deltas verbatim in chronological order
+ *    right after `workingFrozenPreChat` so prior deltas stay 100% byte-identical and cacheable.
+ * 2. Re-attaching still-in-window ledger deltas and placing the current turn's delta according to `insertPosition`.
  */
 function assembleSlidingChatWithDeltas(
   currChatMessages,
   chatStartOffset,
-  survivingTurns,
+  pinnedTurns,
+  anchoredTurns,
   activeUserId,
   currentDeltaText,
   insertPosition
 ) {
+  const out = [];
+
+  for (const t of Array.isArray(pinnedTurns) ? pinnedTurns : []) {
+    if (t && t.text) {
+      out.push({
+        role: 'user',
+        name: DELTA_MSG_NAME,
+        content: t.text,
+      });
+    }
+  }
+
   const deltaByTurnId = new Map();
-  for (const t of survivingTurns) {
+  for (const t of Array.isArray(anchoredTurns) ? anchoredTurns : []) {
     if (t && t.id && t.text) {
       deltaByTurnId.set(t.id, t.text);
     }
@@ -4827,7 +4830,6 @@ function assembleSlidingChatWithDeltas(
     deltaByTurnId.set(activeUserId, currentDeltaText);
   }
 
-  const out = [];
   for (let i = 0; i < currChatMessages.length; i++) {
     const msg = cloneMessage(currChatMessages[i]);
     const id = getTurnMessageId(msg, chatStartOffset + i);
@@ -4948,17 +4950,23 @@ function buildTailPlanFromDecisions(analysis, layoutDecisions, postCount, nowMs)
   };
 }
 
-function buildFrozenTailSlotsFromPlan(tailPlan, currRawMessages) {
+function buildFrozenTailSlotsFromPlan(
+  tailPlan,
+  currRawMessages,
+  { rawPostMessages = null, hasPriorNonSystem = false } = {}
+) {
   const list = Array.isArray(currRawMessages) ? currRawMessages : [];
   if (!tailPlan || !Number.isInteger(tailPlan.postCount) || list.length <= tailPlan.postCount) {
     return {
       frozenTailSlots: [],
-      keptPostMessages: list.slice(-(tailPlan?.postCount || 0)),
+      keptPostMessages: cloneMessages(rawPostMessages || list.slice(-(tailPlan?.postCount || 0))),
       keptEstimatedTokens: 0,
     };
   }
-  const rawPost = list.slice(-tailPlan.postCount);
-  const part = partitionPostMessagesByTailPlan(rawPost, tailPlan);
+  const rawPost = Array.isArray(rawPostMessages)
+    ? rawPostMessages
+    : list.slice(-tailPlan.postCount);
+  const part = partitionPostMessagesByTailPlan(rawPost, tailPlan, { hasPriorNonSystem });
   const strippedSet = new Set(part.strippedNegOffsets);
   const frozenTailSlots = [];
 
@@ -5265,14 +5273,19 @@ function buildBaselineState(
   let tailPlan = null;
   let frozenTailSlots = [];
 
+  const baselineTailPostCount = postOverride || zone.postMessages.length;
+  const hasPriorNonSystemChat = zone.chatMessages.some((m) => m && m.role !== 'system');
   if (
     tailOptEnabled &&
-    postOverride &&
+    baselineTailPostCount > 0 &&
     preservedTailPlan &&
-    validateTailPlan(preservedTailPlan, currRawMessages, postOverride)
+    validateTailPlan(preservedTailPlan, currRawMessages, baselineTailPostCount)
   ) {
     tailPlan = JSON.parse(JSON.stringify(preservedTailPlan));
-    const built = buildFrozenTailSlotsFromPlan(tailPlan, currRawMessages);
+    const built = buildFrozenTailSlotsFromPlan(tailPlan, currRawMessages, {
+      rawPostMessages: zone.postMessages,
+      hasPriorNonSystem: hasPriorNonSystemChat,
+    });
     frozenTailSlots = built.frozenTailSlots;
     outPostMessages = built.keptPostMessages;
     if (frozenTailSlots.length > 0) {
@@ -5364,12 +5377,16 @@ function buildResetState(
       );
     }
     const candidatePlan = tailPlanOverride || prevState?.tailPlan || null;
+    const planPostCount =
+      carriedPostCount > 0
+        ? carriedPostCount
+        : extractPrefixZone(currRawMessages, chatMessageIds, null, chatMeta, null).postMessages.length;
     if (
       tailOptEnabled &&
       reason !== 'tail_optimization_toggled' &&
-      carriedPostCount > 0 &&
+      planPostCount > 0 &&
       candidatePlan &&
-      validateTailPlan(candidatePlan, currRawMessages, carriedPostCount)
+      validateTailPlan(candidatePlan, currRawMessages, planPostCount)
     ) {
       carriedTailPlan = candidatePlan;
     }
@@ -5592,16 +5609,26 @@ async function processRequestTurn({
         const cand = prevScopeState.frozenSentPrefix.slice(0, contHistory.firstTrimmedPrevIdx);
         if (!cand.some(isDeltaMessage)) basePrefix = cloneMessages(cand);
       }
+      const contTailPostCount = contPostCount || fast.postMessages.length;
       const contPlan =
         tailOptEnabled &&
-        contPostCount > 0 &&
+        contTailPostCount > 0 &&
         prevScopeState.tailPlan &&
-        validateTailPlan(prevScopeState.tailPlan, rawList, contPostCount)
+        validateTailPlan(prevScopeState.tailPlan, rawList, contTailPostCount)
           ? prevScopeState.tailPlan
           : null;
-      const contPost = partitionPostMessagesByTailPlan(fast.postMessages, contPlan).keptPostMessages;
+      const contHasPriorNonSystem = fast.newTailMessages.some((m) => m && m.role !== 'system');
+      const contPost = partitionPostMessagesByTailPlan(fast.postMessages, contPlan, {
+        hasPriorNonSystem: contHasPriorNonSystem,
+      }).keptPostMessages;
+      const pinnedContDeltas = fast.slidingWindow
+        ? (prevScopeState.ledger?.turns || [])
+            .filter((t) => t && t.pinnedToPrefix && t.text)
+            .map((t) => ({ role: 'user', name: DELTA_MSG_NAME, content: t.text }))
+        : [];
       const out = [
         ...basePrefix,
+        ...pinnedContDeltas,
         ...cloneMessages(fast.newTailMessages),
         ...contPost,
       ];
@@ -5818,6 +5845,15 @@ async function processRequestTurn({
       ? rewrittenHistory.currSlidingStartIdx
       : null;
 
+  const prevZone = extractPrefixZone(
+    workingPrev.lastRawMessages,
+    chatMessageIds,
+    isSlidingWindow && Number.isInteger(rewrittenHistory.firstTrimmedPrevIdx)
+      ? rewrittenHistory.firstTrimmedPrevIdx
+      : null,
+    null,
+    postCountOverride
+  );
   const currZone = extractPrefixZone(
     rawList,
     chatMessageIds,
@@ -5828,6 +5864,14 @@ async function processRequestTurn({
   const activeTurnIds = new Set(
     currZone.part.chatIndices.map((idx) => getTurnMessageId(rawList[idx], idx))
   );
+  const hasPriorNonSystemChat = currZone.chatMessages.some((m) => m && m.role !== 'system');
+  const nativePostCount =
+    effectivePostCount === 0 &&
+    prevZone.postMessages.length > 0 &&
+    currZone.postMessages.length > 0
+      ? Math.min(prevZone.postMessages.length, currZone.postMessages.length)
+      : 0;
+  const tailPlanPostCount = effectivePostCount > 0 ? effectivePostCount : nativePostCount;
 
   // Fast Path probe (needed both for Call #1 budget guard when maxJevCalls === 1 and Step 5)
   const fastPath = checkFastPath(
@@ -5840,6 +5884,7 @@ async function processRequestTurn({
 
   // ============================================================================
   // Step 4.5 — Call #1: Epoch Tail Layout Planner (cached in scopeState.tailPlan)
+  //            Runs on BOTH shifted post-suffixes AND native postMessages (even in sliding window!)
   // ============================================================================
   const jevTracker = createJevTracker();
   let jevCallsUsed = 0;
@@ -5848,10 +5893,10 @@ async function processRequestTurn({
   let tailPlanJustCreated = false;
   let workingTopSystemChars = Number(workingPrev.topSystemChars || 0);
 
-  if (tailOptEnabled && effectivePostCount > 0) {
+  if (tailOptEnabled && tailPlanPostCount > 0) {
     if (
       workingPrev.tailPlan &&
-      validateTailPlan(workingPrev.tailPlan, rawList, effectivePostCount)
+      validateTailPlan(workingPrev.tailPlan, rawList, tailPlanPostCount)
     ) {
       // Reuse existing validated Epoch tail layout (0 Jev calls!)
       activeTailPlan = workingPrev.tailPlan;
@@ -5859,22 +5904,21 @@ async function processRequestTurn({
         ? workingPrev.frozenTailSlots
         : [];
     } else if (
-      !isSlidingWindow &&
       workingPrev.ledger.turns.length === 0 &&
       Boolean(apiKey) &&
       typeof evaluateTailLayoutFn === 'function' &&
       jevCallsUsed < maxJevCalls &&
       (maxJevCalls >= 2 || fastPath.isFastPath)
     ) {
-      const prevPrefixEnd = Math.max(0, workingPrev.lastRawMessages.length - effectivePostCount);
-      const currPrefixEnd = Math.max(0, rawList.length - effectivePostCount);
+      const prevPrefixEnd = Math.max(0, workingPrev.lastRawMessages.length - tailPlanPostCount);
+      const currPrefixEnd = Math.max(0, rawList.length - tailPlanPostCount);
       const tentativeNewTail =
         currPrefixEnd > prevPrefixEnd ? rawList.slice(prevPrefixEnd, currPrefixEnd) : [];
 
       const analysis = analyzeShiftedTailSlots(
         workingPrev.lastRawMessages,
         rawList,
-        effectivePostCount,
+        tailPlanPostCount,
         tentativeNewTail,
         {
           chatMessageIds,
@@ -5887,7 +5931,7 @@ async function processRequestTurn({
           candidateSlots: analysis.candidateSlots,
           contextInfo: {
             totalMessages: rawList.length,
-            postCount: effectivePostCount,
+            postCount: tailPlanPostCount,
             estimatedPostTokens: analysis.totalEstimatedTokens,
             activeTurnNegOffset: analysis.activeTurnNegOffset,
           },
@@ -5901,10 +5945,13 @@ async function processRequestTurn({
           const planned = buildTailPlanFromDecisions(
             analysis,
             layoutRes.decisions,
-            effectivePostCount,
+            tailPlanPostCount,
             nowMs
           );
-          const built = buildFrozenTailSlotsFromPlan(planned, rawList);
+          const built = buildFrozenTailSlotsFromPlan(planned, rawList, {
+            rawPostMessages: currZone.postMessages,
+            hasPriorNonSystem: hasPriorNonSystemChat,
+          });
           activeTailPlan = planned;
           activeFrozenTailSlots = built.frozenTailSlots;
           tailPlanJustCreated = true;
@@ -5927,14 +5974,16 @@ async function processRequestTurn({
   }
 
   const partitionOutPost = (rawPost) =>
-    partitionPostMessagesByTailPlan(rawPost, activeTailPlan);
+    partitionPostMessagesByTailPlan(rawPost, activeTailPlan, {
+      hasPriorNonSystem: hasPriorNonSystemChat,
+    });
 
   const effectivePrevForReset =
     workingFrozenPreChat.length !== (workingPrev.frozenPreChat?.length || 0)
       ? { ...workingPrev, frozenPreChat: workingFrozenPreChat }
       : workingPrev;
 
-  const buildDiag = (diffSum = null, extraPostPart = null) => {
+  const buildDiag = (diffSum = null, extraPostPart = null, pinnedCount = 0) => {
     const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(activeFrozenTailSlots);
     return {
       totalMsgs: rawList.length,
@@ -5948,11 +5997,13 @@ async function processRequestTurn({
       activeIdKind: describeIdKind(activeUser?.id),
       activeRole: activeUser?.role || null,
       shiftedPost: effectivePostCount,
+      nativePost: nativePostCount,
       promotedSystem: Number(workingPrev.promotedSystemCount || 0),
       hoistedSystem: Number(workingPrev.hoistedSystemCount || 0),
       topSystemChars: workingTopSystemChars,
       hoistedTailSlots,
       frozenMemorySlots,
+      pinnedSlidingTurns: pinnedCount,
       ...(extraPostPart ? { keptTailTokens: extraPostPart.keptEstimatedTokens } : {}),
       jevCallsUsed,
       ...(jevTracker.stages.length > 0
@@ -6022,46 +6073,24 @@ async function processRequestTurn({
     }
     let nextFrozenPrefix;
     let verify;
+    let pinnedCount = 0;
 
     if (fastPath.slidingWindow) {
-      const pruned = pruneEvictedLedgerTurns(nextLedger, activeTurnIds);
-      nextLedger.turns = pruned.survivingTurns;
-      nextLedger.totalDeltaTokens = pruned.survivingDeltaTokens;
+      const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
+        nextLedger,
+        activeTurnIds,
+        activeUser.id
+      );
+      pinnedCount = pinnedTurns.length;
       nextLedger.firstChatId = currZone.part.firstChatId;
-
-      let carriedDeltaText = '';
-      if (pruned.carriedItems.length > 0) {
-        const turnLabel =
-          nextLedger.turns.reduce((max, t) => Math.max(max, Number(t.label) || 0), 0) + 1;
-        let seq = 0;
-        const carriedTurnItems = pruned.carriedItems.map((it) => {
-          seq += 1;
-          return {
-            ...it,
-            mode: 'full',
-            contentLabel: `T${turnLabel}-${seq}`,
-            replaces: undefined,
-          };
-        });
-        carriedDeltaText = formatDeltaMarkdown(turnLabel, carriedTurnItems);
-        const carriedTokens = estimateTokens(carriedDeltaText);
-        nextLedger.turns.push({
-          id: activeUser.id,
-          label: turnLabel,
-          messageHash: activeUser.messageHash,
-          text: carriedDeltaText,
-          tokens: carriedTokens,
-          items: carriedTurnItems,
-        });
-        nextLedger.totalDeltaTokens += carriedTokens;
-      }
 
       const slidingChat = assembleSlidingChatWithDeltas(
         currZone.chatMessages,
         currZone.preChatMessages.length,
-        pruned.survivingTurns,
+        pinnedTurns,
+        anchoredTurns,
         activeUser.id,
-        carriedDeltaText,
+        '',
         settings?.insertPosition || 'before_last_user'
       );
       nextFrozenPrefix = [...workingFrozenPreChat, ...slidingChat];
@@ -6131,7 +6160,7 @@ async function processRequestTurn({
       },
       prefixPreserved: verify.preserved,
       jevResult: finalizedJev,
-      diag: buildDiag(null, postPart),
+      diag: buildDiag(null, postPart, pinnedCount),
       ...(tailOptimizedNow
         ? {
             summary: {
@@ -6252,15 +6281,20 @@ async function processRequestTurn({
     }
     let nextFrozenPrefix;
     let verify;
+    let pinnedCount = 0;
     if (isSlidingWindow) {
-      const pruned = pruneEvictedLedgerTurns(nextLedger, activeTurnIds);
-      nextLedger.turns = pruned.survivingTurns;
-      nextLedger.totalDeltaTokens = pruned.survivingDeltaTokens;
+      const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
+        nextLedger,
+        activeTurnIds,
+        activeUser.id
+      );
+      pinnedCount = pinnedTurns.length;
       nextLedger.firstChatId = currZone.part.firstChatId;
       const slidingChat = assembleSlidingChatWithDeltas(
         currZone.chatMessages,
         currZone.preChatMessages.length,
-        pruned.survivingTurns,
+        pinnedTurns,
+        anchoredTurns,
         activeUser.id,
         '',
         settings?.insertPosition || 'before_last_user'
@@ -6317,7 +6351,7 @@ async function processRequestTurn({
       },
       prefixPreserved: verify.preserved,
       jevResult: finalizeJevTracker(jevTracker),
-      diag: buildDiag(diffSummary, postPart),
+      diag: buildDiag(diffSummary, postPart, pinnedCount),
     };
   }
 
@@ -6465,14 +6499,15 @@ async function processRequestTurn({
   if (effectivePostCount > 0 && nextLedger.turns.length === 0 && currZone.part.firstChatId) {
     nextLedger.firstChatId = currZone.part.firstChatId;
   }
-  let carriedEvictedItems = [];
+  let slidingPinnedTurns = [];
+  let slidingAnchoredTurns = [];
   if (isSlidingWindow) {
-    const pruned = pruneEvictedLedgerTurns(nextLedger, activeTurnIds);
-    nextLedger.turns = pruned.survivingTurns;
-    nextLedger.totalDeltaTokens = pruned.survivingDeltaTokens;
+    const parted = partitionSlidingLedgerTurns(nextLedger, activeTurnIds, activeUser.id);
+    slidingPinnedTurns = parted.pinnedTurns;
+    slidingAnchoredTurns = parted.anchoredTurns;
     nextLedger.firstChatId = currZone.part.firstChatId;
-    carriedEvictedItems = pruned.carriedItems;
   }
+  const carriedEvictedItems = [];
 
   const priorLatestByKey = new Map();
   for (const turn of nextLedger.turns) {
@@ -6659,7 +6694,7 @@ async function processRequestTurn({
       prefixPreserved: false,
       jevResult: finalizedJev,
       diag: {
-        ...buildDiag(diffSummary, postPart),
+        ...buildDiag(diffSummary, postPart, slidingPinnedTurns.length),
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
         topSystemChars: fresh.topSystemChars || 0,
@@ -6674,7 +6709,8 @@ async function processRequestTurn({
     const slidingChat = assembleSlidingChatWithDeltas(
       currZone.chatMessages,
       currZone.preChatMessages.length,
-      nextLedger.turns,
+      slidingPinnedTurns,
+      slidingAnchoredTurns,
       activeUser.id,
       deltaText,
       settings?.insertPosition || 'before_last_user'
@@ -6702,6 +6738,7 @@ async function processRequestTurn({
       text: deltaText,
       tokens: deltaTokens,
       items: turnItems,
+      pinnedToPrefix: false,
     });
     nextLedger.totalDeltaTokens += deltaTokens;
   }
@@ -6756,14 +6793,15 @@ async function processRequestTurn({
     },
     prefixPreserved: prefixCheck.preserved,
     jevResult: finalizedJev,
-    diag: buildDiag(diffSummary, postPart),
+    diag: buildDiag(diffSummary, postPart, slidingPinnedTurns.length),
     summary: {
       turnLabel: deltaText ? turnLabel : null,
       slidingWindow: isSlidingWindow,
       relocatedCount,
       refCount,
       ignoredCount,
-      carriedCount: carriedEvictedItems.length,
+      carriedCount: 0,
+      pinnedSlidingTurns: slidingPinnedTurns.length,
       deltaTokens,
       windowTurns: threeTurnProfile.windowTurns,
       blueprintReusedCount: reusedDecisionsByIndex.size,

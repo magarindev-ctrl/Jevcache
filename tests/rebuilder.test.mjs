@@ -2008,6 +2008,246 @@ test('v0.3.0 Call #3 adaptive refinement shrinks bloated non-memory deltas, stri
   assert.equal(rCap1.summary.jevCallsUsed, 1);
 });
 
+test('v0.3.1 sliding-window (currChatCount=1) + native postMessages (~14k tok): Call #1 hoists native post cards and prior sliding deltas stay append-only & byte-identical across turns', async () => {
+  let layoutCalls = 0;
+  let diffCalls = 0;
+
+  const mockLayout = async ({ candidateSlots }) => {
+    layoutCalls += 1;
+    return {
+      ok: true,
+      callCount: 1,
+      resolvedModel: 'typesafe/jev-1.14',
+      latencyMs: 110,
+      usage: { inputTokens: 1000, outputTokens: 25, costUsd: 0.000042 },
+      decisions: candidateSlots.map((s) => ({
+        negOffset: s.negOffset,
+        slotIdx: s.slotIdx,
+        role: s.role,
+        isStatic: s.isStatic,
+        action: s.isStatic ? 'hoist_static_to_prefix' : 'freeze_base_and_diff',
+        hoistRole: 'system',
+        actionConfidence: 0.94,
+        recencyProb: 0.1,
+        locked: false,
+      })),
+    };
+  };
+
+  const mockDiff = async ({ hunks }) => {
+    diffCalls += 1;
+    return {
+      ok: true,
+      callCount: 1,
+      resolvedModel: 'typesafe/jev-1.14',
+      latencyMs: 130,
+      usage: { inputTokens: 700, outputTokens: 20, costUsd: 0.000029 },
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.94,
+        boundaryLevel: h.candidates.some((c) => c.level === 'L1_paragraph')
+          ? 'L1_paragraph'
+          : h.candidates[0]?.level || 'L4_message',
+        boundaryConfidence: 0.91,
+        sourceCategory: h.isFrozenTailSlot ? 'memory_summary' : 'status_tracker',
+        sourceConfidence: 0.93,
+        contradictionProb: 0.2,
+        strongOverrideWarning: false,
+        severeContradiction: false,
+        priorityScore: 1.6,
+      })),
+    };
+  };
+
+  const staticPostA = `## Post World Rules A\n${'Immutable post-history reference card A. '.repeat(90)}`;
+  const staticPostB = `## Post World Rules B\n${'Immutable post-history reference card B. '.repeat(90)}`;
+  const staticPostC = `## Post World Rules C\n${'Immutable post-history reference card C. '.repeat(90)}`;
+  const memBase = '<memory>\nBase memory prologue archive. '.repeat(60);
+
+  // Reproduces real RisuAI preset where `currChatCount === 1` (single removable active user turn)
+  // followed by native `postMessages` (non-removable trailing cards + rolling memory + short footer).
+  const makePrompt = ({ day, activeMemo, activeText, episodes }) => [
+    { role: 'system', content: `<policy>Core Safety Policy</policy>\n${'Policy detail.\n'.repeat(30)}` },
+    { role: 'user', content: `# Lorebook\n${'Static lore.\n'.repeat(40)}\nDay: ${day}\n${'Static lore end.\n'.repeat(20)}` },
+    { role: 'system', memo: 'NewChat', content: '[Start a new chat]' },
+    { role: 'user', memo: activeMemo, removable: true, content: activeText },
+    // Native postMessages (NOT removable, sit after chatEnd -> `currZone.postMessages.length === 5`)
+    { role: 'assistant', content: staticPostA },
+    { role: 'assistant', content: staticPostB },
+    { role: 'assistant', content: staticPostC },
+    { role: 'assistant', content: `${memBase}\n\n${episodes.join('\n\n')}\n</memory>` },
+    { role: 'user', content: '[End] Keep reply vivid.' }, // tiny <160 chars -> locked keep_at_tail
+  ];
+
+  const allIds = new Set(['u0', 'u1', 'u2', 'u3']);
+  const chatMeta = {
+    allChatIds: allIds,
+    disabledChatIds: new Set(),
+    chatIdToIndex: new Map([['u0', 0], ['u1', 1], ['u2', 2], ['u3', 3]]),
+    storeMessageCount: 4,
+  };
+
+  // Turn 0: Baseline
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v031_sliding_post',
+    currRawMessages: makePrompt({
+      day: 1,
+      activeMemo: 'u0',
+      activeText: 'Turn 0 user action',
+      episodes: ['Episode 1: Arrived at the gate.'],
+    }),
+    prevScopeState: null,
+    chatMessageIds: allIds,
+    liveChatMessageIds: allIds,
+    chatMeta,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+  assert.equal(layoutCalls, 0);
+
+  // Turn 1: slidingWindow=true (u0 slid out, u1 is sole active turn), shiftedPost=0, nativePost=5!
+  // Call #1 MUST run on native postMessages even in slidingWindow mode!
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v031_sliding_post',
+    currRawMessages: makePrompt({
+      day: 2,
+      activeMemo: 'u1',
+      activeText: 'Turn 1 user action',
+      episodes: ['Episode 1: Arrived at the gate.', 'Episode 2: Met the captain.'],
+    }),
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: allIds,
+    liveChatMessageIds: allIds,
+    chatMeta,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(r1.summary.slidingWindow, true);
+  assert.equal(r1.diag.shiftedPost, 0);
+  assert.equal(r1.diag.nativePost, 5);
+  assert.equal(layoutCalls, 1);
+  assert.equal(diffCalls, 1);
+  assert.equal(r1.diag.hoistedTailSlots, 3);
+  assert.equal(r1.diag.frozenMemorySlots, 1);
+  assert.equal(r1.summary.turnLabel, 1);
+  assert.equal(r1.summary.carriedCount, 0);
+  assert.ok(r1.diag.keptTailTokens < 100, `Expected tiny kept tail, got ${r1.diag.keptTailTokens}`);
+  assert.equal(r1.nextScopeState.lastPostMessages.length, 1);
+
+  // Turn 2: Reuses tailPlan (0 Call #1 calls!). Turn 1 delta MUST stay pinned verbatim right after
+  // frozenPreChat -> Turn 1 prefix through delta_T1 is 100% BYTE-IDENTICAL on Turn 2!
+  const r2 = await processRequestTurn({
+    scopeKey: 's_v031_sliding_post',
+    currRawMessages: makePrompt({
+      day: 3,
+      activeMemo: 'u2',
+      activeText: 'Turn 2 user action',
+      episodes: [
+        'Episode 1: Arrived at the gate.',
+        'Episode 2: Met the captain.',
+        'Episode 3: Discovered the secret map.',
+      ],
+    }),
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: allIds,
+    liveChatMessageIds: allIds,
+    chatMeta,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(layoutCalls, 1); // ZERO extra Call #1 calls!
+  assert.equal(r2.summary.turnLabel, 2); // Incremented cleanly (NOT reset to 1!)
+  assert.equal(r2.summary.carriedCount, 0); // ZERO re-packing!
+  assert.equal(r2.diag.pinnedSlidingTurns, 1);
+  // Turn 1 messages except the last 2 ([u1, tinyFooter]) MUST be a 100% BYTE-EXACT prefix of Turn 2!
+  assert.equal(findCommonPrefix(r1.messages.slice(0, -2), r2.messages).preserved, true);
+  // Turn 2 delta contains ONLY Episode 3 & Day: 3 (with supersedes on Day: 2!)
+  const deltas2 = r2.messages.filter((m) => m.name === DELTA_MSG_NAME);
+  assert.equal(deltas2.length, 2);
+  assert.ok(deltas2[0].content.includes('Day: 2'));
+  assert.ok(deltas2[1].content.includes('Day: 3'));
+  assert.ok(deltas2[1].content.includes('supersedes='));
+  assert.ok(deltas2[1].content.includes('Episode 3'));
+
+  // Turn 3: Turn 1 + Turn 2 deltas BOTH stay pinned verbatim byte-for-byte!
+  const r3 = await processRequestTurn({
+    scopeKey: 's_v031_sliding_post',
+    currRawMessages: makePrompt({
+      day: 4,
+      activeMemo: 'u3',
+      activeText: 'Turn 3 user action',
+      episodes: [
+        'Episode 1: Arrived at the gate.',
+        'Episode 2: Met the captain.',
+        'Episode 3: Discovered the secret map.',
+        'Episode 4: Unlocked the inner vault.',
+      ],
+    }),
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: allIds,
+    liveChatMessageIds: allIds,
+    chatMeta,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 4000,
+  });
+  assert.equal(r3.outcome, 'relocated');
+  assert.equal(layoutCalls, 1);
+  assert.equal(r3.summary.turnLabel, 3);
+  assert.equal(r3.summary.carriedCount, 0);
+  assert.equal(r3.diag.pinnedSlidingTurns, 2);
+  // Turn 2 messages except the last 2 ([u2, tinyFooter]) MUST be a 100% BYTE-EXACT prefix of Turn 3!
+  assert.equal(findCommonPrefix(r2.messages.slice(0, -2), r3.messages).preserved, true);
+  const deltas3 = r3.messages.filter((m) => m.name === DELTA_MSG_NAME);
+  assert.equal(deltas3.length, 3);
+  assert.ok(deltas3[2].content.includes('Episode 4'));
+
+  // Routine TTL reset preserves native-post tailPlan with 0 extra Call #1 calls!
+  const rTtl = await processRequestTurn({
+    scopeKey: 's_v031_sliding_post',
+    currRawMessages: makePrompt({
+      day: 4,
+      activeMemo: 'u3',
+      activeText: 'Turn 3 after break',
+      episodes: [
+        'Episode 1: Arrived at the gate.',
+        'Episode 2: Met the captain.',
+        'Episode 3: Discovered the secret map.',
+        'Episode 4: Unlocked the inner vault.',
+      ],
+    }),
+    prevScopeState: r3.nextScopeState,
+    chatMessageIds: allIds,
+    liveChatMessageIds: allIds,
+    chatMeta,
+    settings: { ...DEFAULT_SETTINGS, implicitTtlSeconds: 60 },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 4000 + 120_000,
+  });
+  assert.equal(rTtl.outcome, 'auto_rebase');
+  assert.equal(rTtl.reason, 'implicit_ttl_expired');
+  assert.equal(layoutCalls, 1);
+  assert.equal(rTtl.nextScopeState.frozenTailSlots.length, 4);
+  assert.equal(rTtl.nextScopeState.lastPostMessages.length, 1);
+});
+
 
 
 

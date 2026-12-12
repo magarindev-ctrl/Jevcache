@@ -530,10 +530,19 @@ const TAIL_RECENCY_CRITERIA = Object.freeze({
 const TAIL_LAYOUT_MIN_CONF = 0.65;
 const TAIL_LAYOUT_MAX_RECENCY = 0.7;
 
+function selectTopTailCandidates(candidateSlots, limit = 8) {
+  const arr = Array.isArray(candidateSlots) ? candidateSlots : [];
+  if (arr.length <= limit) return arr;
+  return [...arr]
+    .sort((a, b) => (Number(b?.estimatedTokens || 0) - Number(a?.estimatedTokens || 0)))
+    .slice(0, limit)
+    .sort((a, b) => Number(a?.slotIdx ?? 0) - Number(b?.slotIdx ?? 0));
+}
+
 export function buildTailLayoutPayload(candidateSlots, contextInfo = {}, settings = null) {
   const model = resolveModelSlug(settings);
   const maxBytes = settings?.maxStateBytes || 24000;
-  const list = Array.isArray(candidateSlots) ? candidateSlots.slice(0, 8) : [];
+  const list = selectTopTailCandidates(candidateSlots, 8);
 
   let previewBudget = 760;
   let state = null;
@@ -678,7 +687,7 @@ export async function evaluateTailLayoutWithJev({
   fetchFn = null,
   api = null,
 }) {
-  const list = Array.isArray(candidateSlots) ? candidateSlots.slice(0, 8) : [];
+  const list = selectTopTailCandidates(candidateSlots, 8);
   if (list.length === 0) {
     return {
       ok: true,
