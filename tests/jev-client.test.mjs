@@ -559,5 +559,76 @@ test('interpretHunkDecision clamps oversized L4_message on frozen rolling tail s
     DEFAULT_SETTINGS
   );
   assert.equal(decLowConf.boundaryLevel, 'L2_section');
+
+  // Even when a frozen tail hunk only has [L0_line, L4_message], L4_message MUST clamp to L0_line!
+  const l0OnlyHunk = {
+    id: 'tail_neg3_hunk_23',
+    isFrozenTailSlot: true,
+    prefixShare: 0.05,
+    candidates: [
+      { level: 'L0_line', text: 'Updated memory line 23: Arrived at the tower.' },
+      { level: 'L4_message', text: 'Huge 7.5k token memory archive.\n'.repeat(120) },
+    ],
+    hints: {},
+  };
+  const decClampL0 = interpretHunkDecision(
+    l0OnlyHunk,
+    {
+      h0_action: { type: 'choice', choice: 'relocate_to_tail', confidence: 0.8 },
+      h0_boundary: { type: 'choice', choice: 'L4_message', confidence: 0.9 },
+      h0_source: { type: 'choice', choice: 'memory_summary', confidence: 0.95 },
+    },
+    0,
+    DEFAULT_SETTINGS
+  );
+  assert.equal(decClampL0.boundaryLevel, 'L0_line');
 });
+
+test('v0.3.6: interpretTailLayoutDecision hoists large (>=1000 tok) low-recency deadzone-threatening tail slots at conf >= 0.55 while keeping small or high-recency slots at tail', () => {
+  const bigTailSlot = {
+    slotIdx: 6,
+    negOffset: 1,
+    role: 'system',
+    estimatedTokens: 1947,
+    isStatic: false,
+    lockedKeepAtTail: false,
+  };
+  const promoted = interpretTailLayoutDecision(
+    bigTailSlot,
+    {
+      s0_action: { type: 'choice', choice: 'freeze_base_and_diff', confidence: 0.64 },
+      s0_role: { type: 'choice', choice: 'system', confidence: 0.85 },
+      s0_recency: { type: 'noul', noul: 0.5 },
+    },
+    0
+  );
+  assert.equal(promoted.action, 'freeze_base_and_diff');
+  assert.equal(promoted.hoistRole, 'system');
+
+  // Same 0.64 confidence on a small (<1000 tok) slot MUST stay safely at tail (< 0.65)!
+  const smallSlot = { ...bigTailSlot, estimatedTokens: 450 };
+  const keptSmall = interpretTailLayoutDecision(
+    smallSlot,
+    {
+      s0_action: { type: 'choice', choice: 'freeze_base_and_diff', confidence: 0.64 },
+      s0_role: { type: 'choice', choice: 'system', confidence: 0.85 },
+      s0_recency: { type: 'noul', noul: 0.3 },
+    },
+    0
+  );
+  assert.equal(keptSmall.action, 'keep_at_tail');
+
+  // Large slot with elevated recency risk (> 0.55) at moderate confidence (0.60) MUST stay at tail!
+  const keptHighRecency = interpretTailLayoutDecision(
+    bigTailSlot,
+    {
+      s0_action: { type: 'choice', choice: 'freeze_base_and_diff', confidence: 0.6 },
+      s0_role: { type: 'choice', choice: 'system', confidence: 0.85 },
+      s0_recency: { type: 'noul', noul: 0.62 },
+    },
+    0
+  );
+  assert.equal(keptHighRecency.action, 'keep_at_tail');
+});
+
 

@@ -397,19 +397,20 @@ export function interpretHunkDecision(hunk, answers, index, settings) {
 
   // Guard for frozen rolling-tail slots (e.g. rolling long-term memory summaries):
   // never re-emit a disproportionately huge whole-message (`L4_message`) block into the tail delta
-  // when a strict parent/section/paragraph candidate already encloses the changed episode cleanly.
+  // when a strict section/paragraph/line candidate already encloses the changed lines cleanly.
   if (hunk.isFrozenTailSlot && boundaryLevel === 'L4_message' && availableLevels.length > 1) {
     const l4Cand = (hunk.candidates || []).find((c) => c.level === 'L4_message');
     const tighterCand =
-      (hunk.candidates || []).find((c) => c.level === 'L3_parent') ||
       (hunk.candidates || []).find((c) => c.level === 'L2_section') ||
       (hunk.candidates || []).find((c) => c.level === 'L1_paragraph') ||
+      (hunk.candidates || []).find((c) => c.level === 'L0_line') ||
+      (hunk.candidates || []).find((c) => c.level === 'L3_parent') ||
       null;
     if (
       l4Cand &&
       tighterCand &&
       l4Cand.text.length >= 1200 &&
-      l4Cand.text.length > tighterCand.text.length * 2.2
+      l4Cand.text.length > tighterCand.text.length * 1.4
     ) {
       boundaryLevel = tighterCand.level;
     }
@@ -675,7 +676,13 @@ export function interpretTailLayoutDecision(slot, answers, index) {
   let action = 'keep_at_tail';
   let fallbackReason = null;
   if (rawAction === 'hoist_static_to_prefix' || rawAction === 'freeze_base_and_diff') {
-    if (actionConfidence < TAIL_LAYOUT_MIN_CONF) {
+    // Large (>= 1,000 tok) low-recency slots single-handedly threaten the 2,049-token deadzone:
+    // accept moderate confidence (>= 0.55) when recency risk is clearly low (<= 0.55).
+    const effectiveMinConf =
+      Number(slot.estimatedTokens || 0) >= 1000 && recencyProb <= 0.55
+        ? 0.55
+        : TAIL_LAYOUT_MIN_CONF;
+    if (actionConfidence < effectiveMinConf) {
       fallbackReason = 'low_confidence';
     } else if (recencyProb >= TAIL_LAYOUT_MAX_RECENCY) {
       fallbackReason = 'high_recency_sensitivity';

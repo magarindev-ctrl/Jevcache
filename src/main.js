@@ -46,6 +46,8 @@ export function createJevcacheController(api, options = {}) {
   const nowFn = options.nowFn || (() => Date.now());
   const getHookOrder = typeof options.getHookOrder === 'function' ? options.getHookOrder : null;
   const onManualReset = typeof options.onManualReset === 'function' ? options.onManualReset : null;
+  const onRequestCompleted =
+    typeof options.onRequestCompleted === 'function' ? options.onRequestCompleted : null;
 
   // Short-lived in-memory replay cache so RisuAI's internal retry loop
   // (`while(true)` in request.ts) never triggers a duplicate Jev API call.
@@ -241,6 +243,14 @@ export function createJevcacheController(api, options = {}) {
         });
       }
 
+      if (onRequestCompleted) {
+        try {
+          onRequestCompleted();
+        } catch {
+          // Ignore post-request hook scheduling errors
+        }
+      }
+
       return result.messages;
     } catch (err) {
       // Fail-Open: never block main model chat generation on plugin errors.
@@ -372,6 +382,8 @@ export function createJevcacheController(api, options = {}) {
 }
 
 const DEFAULT_LATE_REBIND_DELAY_MS = 2500;
+const DEFAULT_SECONDARY_REBIND_DELAY_MS = 8000;
+const DEFAULT_POST_FIRST_REQ_REBIND_DELAY_MS = 1500;
 
 export async function initJevcachePlugin(options = {}) {
   const api = options.api || globalThis.Risuai || globalThis.risuai;
@@ -381,12 +393,37 @@ export async function initJevcachePlugin(options = {}) {
     typeof options.rebindDelayMs === 'number' && Number.isFinite(options.rebindDelayMs)
       ? Math.max(0, options.rebindDelayMs)
       : DEFAULT_LATE_REBIND_DELAY_MS;
+  const secondaryRebindDelayMs =
+    typeof options.secondaryRebindDelayMs === 'number' && Number.isFinite(options.secondaryRebindDelayMs)
+      ? Math.max(0, options.secondaryRebindDelayMs)
+      : rebindDelayMs >= 500
+        ? DEFAULT_SECONDARY_REBIND_DELAY_MS
+        : 0;
+  const postFirstReqDelayMs =
+    typeof options.postFirstReqDelayMs === 'number' && Number.isFinite(options.postFirstReqDelayMs)
+      ? Math.max(0, options.postFirstReqDelayMs)
+      : rebindDelayMs >= 500
+        ? DEFAULT_POST_FIRST_REQ_REBIND_DELAY_MS
+        : 0;
 
   let unloaded = false;
   let rebindCount = 0;
   let rebindInFlight = false;
-  let rebindTimer = null;
+  let postFirstReqScheduled = false;
+  const activeTimers = new Set();
   let controller = null;
+
+  function scheduleTimer(fn, delayMs) {
+    if (unloaded || delayMs <= 0) return;
+    const t = setTimeout(() => {
+      activeTimers.delete(t);
+      if (!unloaded) void fn();
+    }, delayMs);
+    if (t && typeof t === 'object' && typeof t.unref === 'function') {
+      t.unref();
+    }
+    activeTimers.add(t);
+  }
 
   async function rebindBeforeRequestToEnd() {
     if (
@@ -416,6 +453,14 @@ export async function initJevcachePlugin(options = {}) {
     ...options,
     getHookOrder: () => (rebindCount > 0 ? `tail_rebound_${rebindCount}` : 'initial'),
     onManualReset: rebindBeforeRequestToEnd,
+    onRequestCompleted: () => {
+      // One-time deferred tail-rebind after the first main request settles (never during the
+      // active beforeRequest Set iteration) so plugins that register hooks lazily on first chat
+      // also end up strictly BEFORE Jevcache on subsequent turns.
+      if (postFirstReqScheduled || postFirstReqDelayMs <= 0) return;
+      postFirstReqScheduled = true;
+      scheduleTimer(rebindBeforeRequestToEnd, postFirstReqDelayMs);
+    },
   });
   const registeredUiIds = [];
 
@@ -471,15 +516,14 @@ export async function initJevcachePlugin(options = {}) {
   if (typeof api.addRisuReplacer === 'function') {
     await api.addRisuReplacer('beforeRequest', controller.handleBeforeRequest);
     // Because RisuAI loads v3 plugins concurrently, zero-dep Jevcache often finishes booting
-    // ahead of heavier prompt-formatter plugins. Re-append once after startup so Jevcache
+    // ahead of heavier prompt-formatter or memory plugins. Re-append after startup so Jevcache
     // runs LAST in `pluginV2.replacerbeforeRequest` (Set) without creating duplicate entries.
-    if (rebindDelayMs > 0 && typeof api.removeRisuReplacer === 'function') {
-      rebindTimer = setTimeout(() => {
-        rebindTimer = null;
-        void rebindBeforeRequestToEnd();
-      }, rebindDelayMs);
-      if (rebindTimer && typeof rebindTimer === 'object' && typeof rebindTimer.unref === 'function') {
-        rebindTimer.unref();
+    if (typeof api.removeRisuReplacer === 'function') {
+      if (rebindDelayMs > 0) {
+        scheduleTimer(rebindBeforeRequestToEnd, rebindDelayMs);
+      }
+      if (secondaryRebindDelayMs > rebindDelayMs) {
+        scheduleTimer(rebindBeforeRequestToEnd, secondaryRebindDelayMs);
       }
     }
   }
@@ -487,10 +531,10 @@ export async function initJevcachePlugin(options = {}) {
   if (typeof api.onUnload === 'function') {
     await api.onUnload(async () => {
       unloaded = true;
-      if (rebindTimer !== null) {
-        clearTimeout(rebindTimer);
-        rebindTimer = null;
+      for (const t of activeTimers) {
+        clearTimeout(t);
       }
+      activeTimers.clear();
       if (typeof api.removeRisuReplacer === 'function') {
         try {
           await api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest);

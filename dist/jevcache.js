@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.3.5
+//@display-name Jevcache v0.3.6
 //@api 3.0
-//@version 0.3.5
+//@version 0.3.6
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.3.5';
+const VERSION = '0.3.6';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
@@ -945,19 +945,20 @@ function interpretHunkDecision(hunk, answers, index, settings) {
 
   // Guard for frozen rolling-tail slots (e.g. rolling long-term memory summaries):
   // never re-emit a disproportionately huge whole-message (`L4_message`) block into the tail delta
-  // when a strict parent/section/paragraph candidate already encloses the changed episode cleanly.
+  // when a strict section/paragraph/line candidate already encloses the changed lines cleanly.
   if (hunk.isFrozenTailSlot && boundaryLevel === 'L4_message' && availableLevels.length > 1) {
     const l4Cand = (hunk.candidates || []).find((c) => c.level === 'L4_message');
     const tighterCand =
-      (hunk.candidates || []).find((c) => c.level === 'L3_parent') ||
       (hunk.candidates || []).find((c) => c.level === 'L2_section') ||
       (hunk.candidates || []).find((c) => c.level === 'L1_paragraph') ||
+      (hunk.candidates || []).find((c) => c.level === 'L0_line') ||
+      (hunk.candidates || []).find((c) => c.level === 'L3_parent') ||
       null;
     if (
       l4Cand &&
       tighterCand &&
       l4Cand.text.length >= 1200 &&
-      l4Cand.text.length > tighterCand.text.length * 2.2
+      l4Cand.text.length > tighterCand.text.length * 1.4
     ) {
       boundaryLevel = tighterCand.level;
     }
@@ -1220,7 +1221,13 @@ function interpretTailLayoutDecision(slot, answers, index) {
   let action = 'keep_at_tail';
   let fallbackReason = null;
   if (rawAction === 'hoist_static_to_prefix' || rawAction === 'freeze_base_and_diff') {
-    if (actionConfidence < TAIL_LAYOUT_MIN_CONF) {
+    // Large (>= 1,000 tok) low-recency slots single-handedly threaten the 2,049-token deadzone:
+    // accept moderate confidence (>= 0.55) when recency risk is clearly low (<= 0.55).
+    const effectiveMinConf =
+      Number(slot.estimatedTokens || 0) >= 1000 && recencyProb <= 0.55
+        ? 0.55
+        : TAIL_LAYOUT_MIN_CONF;
+    if (actionConfidence < effectiveMinConf) {
       fallbackReason = 'low_confidence';
     } else if (recencyProb >= TAIL_LAYOUT_MAX_RECENCY) {
       fallbackReason = 'high_recency_sensitivity';
@@ -3619,10 +3626,11 @@ function expandParagraphBounds(text, start, end) {
 /**
  * Build deduplicated L0..L4 deterministic candidate boundaries for a changed span in `text`.
  */
-function buildCandidateBoundaries(text, spanStart, spanEnd) {
+function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
   const fullLen = text.length;
   if (fullLen === 0) return [];
 
+  const forFrozenTailSlot = Boolean(options?.forFrozenTailSlot);
   const lineB = expandLineBounds(text, spanStart, spanEnd);
   const paraB = expandParagraphBounds(text, spanStart, spanEnd);
   const xmlBlocks = findEnclosingXmlBlocks(text, lineB.start, lineB.end);
@@ -3647,7 +3655,9 @@ function buildCandidateBoundaries(text, spanStart, spanEnd) {
   ].sort((a, b) => (a.end - a.start) - (b.end - b.start));
 
   const deltaLen = Math.max(1, lineB.end - lineB.start);
-  const maxOuterContainerChars = Math.max(4000, deltaLen * 12);
+  const maxOuterContainerChars = forFrozenTailSlot
+    ? Math.min(3200, Math.max(1200, deltaLen * 4))
+    : Math.max(4000, deltaLen * 12);
   const maxFullMessageCandidateChars = 2400;
 
   const rawCandidates = [
@@ -3657,13 +3667,19 @@ function buildCandidateBoundaries(text, spanStart, spanEnd) {
       end: lineB.end,
       description: 'Changed line(s) only',
     },
-    {
+  ];
+
+  // For large frozen tail slots (e.g. 6k-7.5k tok memory archives without blank-line breaks),
+  // skip a runaway L1_paragraph that wraps thousands of unchanged chars around a tiny line edit.
+  const paraLen = paraB.end - paraB.start;
+  if (!forFrozenTailSlot || paraLen <= 3200 || paraLen <= deltaLen * 3) {
+    rawCandidates.push({
       level: 'L1_paragraph',
       start: paraB.start,
       end: paraB.end,
       description: 'Enclosing paragraph / list block separated by blank lines',
-    },
-  ];
+    });
+  }
 
   // Only include structural containers (L2_section / L3_parent) when they aren't giant
   // whole-document wrappers (e.g. a 39KB <World> tag around a 1-line edit).
@@ -3693,9 +3709,13 @@ function buildCandidateBoundaries(text, spanStart, spanEnd) {
     });
   }
 
-  // Only offer L4_message (entire message copy) for compact messages (<= 2400 chars)
-  // or when a large fraction (>= 35%) of the message actually changed.
-  if (fullLen <= maxFullMessageCandidateChars || deltaLen >= fullLen * 0.35) {
+  // Only offer L4_message (entire message copy) for compact messages (<= 2400 chars),
+  // or non-frozen-tail prefix messages when >= 35% of the message changed.
+  // Large frozen tail slots (> 2400 chars) MUST NEVER re-emit the entire message as L4_message!
+  const allowFullMessage = forFrozenTailSlot
+    ? fullLen <= maxFullMessageCandidateChars
+    : fullLen <= maxFullMessageCandidateChars || deltaLen >= fullLen * 0.35;
+  if (allowFullMessage) {
     rawCandidates.push({
       level: 'L4_message',
       start: 0,
@@ -4412,14 +4432,29 @@ function extractFrozenTailSlotDiffs(
     const currText = String(cm.content || '');
     if (prevText === currText) continue;
 
-    const textHunks = diffTextHunks(prevText, currText);
+    const rawTextHunks = diffTextHunks(prevText, currText);
+    const textHunks = coalesceFrozenTailTextHunks(rawTextHunks, currText, 8);
     for (const th of textHunks) {
       const deltaLen = Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
       const candidates =
         th.changeKind === 'removed'
           ? []
-          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd);
+          : th.compactCombined
+            ? [
+                {
+                  level: 'L0_line',
+                  start: th.afterStart,
+                  end: th.afterEnd,
+                  text: String(th.afterText || '').trim(),
+                  description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
+                  enclosingTag: null,
+                  enclosingHeading: null,
+                },
+              ].filter((c) => Boolean(c.text))
+            : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
+                forFrozenTailSlot: true,
+              });
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
       const enclosingTag = sectionCand?.enclosingTag || null;
@@ -4464,6 +4499,93 @@ function extractFrozenTailSlotDiffs(
   }
 
   return { hunks, changedChars };
+}
+
+/**
+ * Losslessly coalesce fragmented line-level hunks inside a single frozen rolling-tail slot
+ * (e.g. a 6k-7.5k tok re-ranked memory block emitting 20-30 tiny scattered hunks):
+ * - Pass 1: merge adjacent non-removed hunks separated by <= 4 lines when combined span <= 1,800 chars.
+ * - Pass 2: if still > `maxHunks` (default 8), pack remaining changes into `maxHunks` ordered
+ *   buckets containing ONLY the actual changed lines (`compactCombined: true`) so zero memory
+ *   lines are ever lost while preventing 60-hunk Call #2 storms and multi-thousand-token bloat!
+ */
+function coalesceFrozenTailTextHunks(textHunks, currText, maxHunks = 8) {
+  const list = Array.isArray(textHunks) ? textHunks : [];
+  if (list.length <= 1) return list;
+
+  // Pass 1: merge nearby non-removed hunks cleanly along original text boundaries
+  const merged = [];
+  for (const h of list) {
+    const prev = merged[merged.length - 1];
+    if (
+      prev &&
+      prev.changeKind !== 'removed' &&
+      h.changeKind !== 'removed' &&
+      Number.isInteger(h.bLineStart) &&
+      Number.isInteger(prev.bLineEnd) &&
+      h.bLineStart - prev.bLineEnd <= 4 &&
+      h.afterEnd - prev.afterStart <= 1800
+    ) {
+      prev.changeKind = prev.changeKind === 'added' && h.changeKind === 'added' ? 'added' : 'modified';
+      prev.beforeText = [prev.beforeText, h.beforeText].filter(Boolean).join('\n');
+      prev.afterStart = Math.min(prev.afterStart, h.afterStart);
+      prev.afterEnd = Math.max(prev.afterEnd, h.afterEnd);
+      prev.afterText = currText.slice(prev.afterStart, prev.afterEnd);
+      prev.bLineEnd = Math.max(prev.bLineEnd, h.bLineEnd);
+    } else {
+      merged.push({ ...h });
+    }
+  }
+
+  if (merged.length <= maxHunks) return merged;
+
+  // Pass 2: bucket into <= maxHunks lossless compact changed-line groups
+  const nonRemoved = merged.filter((h) => h.changeKind !== 'removed' && String(h.afterText || '').trim());
+  const removedOnly = merged.filter((h) => h.changeKind === 'removed' && String(h.beforeText || '').trim());
+
+  const out = [];
+  const activeBudget = removedOnly.length > 0 ? Math.max(1, maxHunks - 1) : maxHunks;
+
+  if (nonRemoved.length <= activeBudget) {
+    out.push(...nonRemoved);
+  } else {
+    const groupSize = Math.ceil(nonRemoved.length / activeBudget);
+    for (let i = 0; i < nonRemoved.length; i += groupSize) {
+      const slice = nonRemoved.slice(i, i + groupSize);
+      if (slice.length === 1) {
+        out.push(slice[0]);
+        continue;
+      }
+      const first = slice[0];
+      const last = slice[slice.length - 1];
+      out.push({
+        changeKind: slice.every((s) => s.changeKind === 'added') ? 'added' : 'modified',
+        beforeText: slice.map((s) => s.beforeText).filter(Boolean).join('\n'),
+        afterText: slice.map((s) => String(s.afterText || '').trim()).filter(Boolean).join('\n'),
+        afterStart: first.afterStart,
+        afterEnd: last.afterEnd,
+        bLineStart: first.bLineStart,
+        bLineEnd: last.bLineEnd,
+        compactCombined: true,
+      });
+    }
+  }
+
+  if (removedOnly.length > 0) {
+    const firstRem = removedOnly[0];
+    const lastRem = removedOnly[removedOnly.length - 1];
+    out.push({
+      changeKind: 'removed',
+      beforeText: removedOnly.map((s) => s.beforeText).filter(Boolean).join('\n'),
+      afterText: '',
+      afterStart: firstRem.afterStart,
+      afterEnd: firstRem.afterStart,
+      bLineStart: firstRem.bLineStart,
+      bLineEnd: lastRem.bLineEnd,
+    });
+  }
+
+  return out;
 }
 
 function capitalizeRole(role) {
@@ -8526,6 +8648,8 @@ function createJevcacheController(api, options = {}) {
   const nowFn = options.nowFn || (() => Date.now());
   const getHookOrder = typeof options.getHookOrder === 'function' ? options.getHookOrder : null;
   const onManualReset = typeof options.onManualReset === 'function' ? options.onManualReset : null;
+  const onRequestCompleted =
+    typeof options.onRequestCompleted === 'function' ? options.onRequestCompleted : null;
 
   // Short-lived in-memory replay cache so RisuAI's internal retry loop
   // (`while(true)` in request.ts) never triggers a duplicate Jev API call.
@@ -8721,6 +8845,14 @@ function createJevcacheController(api, options = {}) {
         });
       }
 
+      if (onRequestCompleted) {
+        try {
+          onRequestCompleted();
+        } catch {
+          // Ignore post-request hook scheduling errors
+        }
+      }
+
       return result.messages;
     } catch (err) {
       // Fail-Open: never block main model chat generation on plugin errors.
@@ -8852,6 +8984,8 @@ function createJevcacheController(api, options = {}) {
 }
 
 const DEFAULT_LATE_REBIND_DELAY_MS = 2500;
+const DEFAULT_SECONDARY_REBIND_DELAY_MS = 8000;
+const DEFAULT_POST_FIRST_REQ_REBIND_DELAY_MS = 1500;
 async function initJevcachePlugin(options = {}) {
   const api = options.api || globalThis.Risuai || globalThis.risuai;
   if (!api) return null;
@@ -8860,12 +8994,37 @@ async function initJevcachePlugin(options = {}) {
     typeof options.rebindDelayMs === 'number' && Number.isFinite(options.rebindDelayMs)
       ? Math.max(0, options.rebindDelayMs)
       : DEFAULT_LATE_REBIND_DELAY_MS;
+  const secondaryRebindDelayMs =
+    typeof options.secondaryRebindDelayMs === 'number' && Number.isFinite(options.secondaryRebindDelayMs)
+      ? Math.max(0, options.secondaryRebindDelayMs)
+      : rebindDelayMs >= 500
+        ? DEFAULT_SECONDARY_REBIND_DELAY_MS
+        : 0;
+  const postFirstReqDelayMs =
+    typeof options.postFirstReqDelayMs === 'number' && Number.isFinite(options.postFirstReqDelayMs)
+      ? Math.max(0, options.postFirstReqDelayMs)
+      : rebindDelayMs >= 500
+        ? DEFAULT_POST_FIRST_REQ_REBIND_DELAY_MS
+        : 0;
 
   let unloaded = false;
   let rebindCount = 0;
   let rebindInFlight = false;
-  let rebindTimer = null;
+  let postFirstReqScheduled = false;
+  const activeTimers = new Set();
   let controller = null;
+
+  function scheduleTimer(fn, delayMs) {
+    if (unloaded || delayMs <= 0) return;
+    const t = setTimeout(() => {
+      activeTimers.delete(t);
+      if (!unloaded) void fn();
+    }, delayMs);
+    if (t && typeof t === 'object' && typeof t.unref === 'function') {
+      t.unref();
+    }
+    activeTimers.add(t);
+  }
 
   async function rebindBeforeRequestToEnd() {
     if (
@@ -8895,6 +9054,14 @@ async function initJevcachePlugin(options = {}) {
     ...options,
     getHookOrder: () => (rebindCount > 0 ? `tail_rebound_${rebindCount}` : 'initial'),
     onManualReset: rebindBeforeRequestToEnd,
+    onRequestCompleted: () => {
+      // One-time deferred tail-rebind after the first main request settles (never during the
+      // active beforeRequest Set iteration) so plugins that register hooks lazily on first chat
+      // also end up strictly BEFORE Jevcache on subsequent turns.
+      if (postFirstReqScheduled || postFirstReqDelayMs <= 0) return;
+      postFirstReqScheduled = true;
+      scheduleTimer(rebindBeforeRequestToEnd, postFirstReqDelayMs);
+    },
   });
   const registeredUiIds = [];
 
@@ -8950,15 +9117,14 @@ async function initJevcachePlugin(options = {}) {
   if (typeof api.addRisuReplacer === 'function') {
     await api.addRisuReplacer('beforeRequest', controller.handleBeforeRequest);
     // Because RisuAI loads v3 plugins concurrently, zero-dep Jevcache often finishes booting
-    // ahead of heavier prompt-formatter plugins. Re-append once after startup so Jevcache
+    // ahead of heavier prompt-formatter or memory plugins. Re-append after startup so Jevcache
     // runs LAST in `pluginV2.replacerbeforeRequest` (Set) without creating duplicate entries.
-    if (rebindDelayMs > 0 && typeof api.removeRisuReplacer === 'function') {
-      rebindTimer = setTimeout(() => {
-        rebindTimer = null;
-        void rebindBeforeRequestToEnd();
-      }, rebindDelayMs);
-      if (rebindTimer && typeof rebindTimer === 'object' && typeof rebindTimer.unref === 'function') {
-        rebindTimer.unref();
+    if (typeof api.removeRisuReplacer === 'function') {
+      if (rebindDelayMs > 0) {
+        scheduleTimer(rebindBeforeRequestToEnd, rebindDelayMs);
+      }
+      if (secondaryRebindDelayMs > rebindDelayMs) {
+        scheduleTimer(rebindBeforeRequestToEnd, secondaryRebindDelayMs);
       }
     }
   }
@@ -8966,10 +9132,10 @@ async function initJevcachePlugin(options = {}) {
   if (typeof api.onUnload === 'function') {
     await api.onUnload(async () => {
       unloaded = true;
-      if (rebindTimer !== null) {
-        clearTimeout(rebindTimer);
-        rebindTimer = null;
+      for (const t of activeTimers) {
+        clearTimeout(t);
       }
+      activeTimers.clear();
       if (typeof api.removeRisuReplacer === 'function') {
         try {
           await api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest);

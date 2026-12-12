@@ -6,6 +6,7 @@ import {
   diffTextHunks,
   buildCandidateBoundaries,
   extractPrefixDiff,
+  extractFrozenTailSlotDiffs,
 } from '../src/diff.js';
 import { detectShiftedPostSuffix } from '../src/scope.js';
 
@@ -230,4 +231,66 @@ test('detectShiftedPostSuffix identifies 5-card post suffix and rejects distinct
   assert.equal(diffShort.hunks.length, 0);
   assert.equal(diffShort.newTailMessages.length, 2);
 });
+
+test('v0.3.6: extractFrozenTailSlotDiffs losslessly coalesces 24 scattered edits in a 7.5k-tok memory slot into <=8 compact hunks with zero L4_message bloat', () => {
+  const prevLines = ['<MemoryArchive>'];
+  const currLines = ['<MemoryArchive>'];
+  for (let i = 0; i < 24; i++) {
+    for (let j = 0; j < 8; j++) {
+      const staticLine = `Archived immutable memory record block ${i}-${j}: detailed background context that stayed unchanged.`;
+      prevLines.push(staticLine);
+      currLines.push(staticLine);
+    }
+    prevLines.push(`Dynamic entry #${i}: old state v1`);
+    currLines.push(`Dynamic entry #${i}: UPDATED_TOKEN_${i}_V2`);
+  }
+  prevLines.push('</MemoryArchive>');
+  currLines.push('</MemoryArchive>');
+
+  const prevDoc = prevLines.join('\n');
+  const currDoc = currLines.join('\n');
+  assert.ok(currDoc.length > 15000, `Expected large doc > 15k chars, got ${currDoc.length}`);
+
+  const prevMsgs = [{ role: 'system', content: 'Prefix' }, { role: 'system', content: prevDoc }];
+  const currMsgs = [{ role: 'system', content: 'Prefix' }, { role: 'system', content: currDoc }];
+  const frozenSlots = [
+    {
+      negOffset: 1,
+      role: 'system',
+      action: 'freeze_base_and_diff',
+      baseMessage: prevMsgs[1],
+    },
+  ];
+
+  const res = extractFrozenTailSlotDiffs(prevMsgs, currMsgs, frozenSlots, {
+    totalPrevChars: prevDoc.length,
+  });
+
+  // Must coalesce 24 fragmented edits into <= 8 hunks (fitting Call #2 in 1 batch!)
+  assert.ok(res.hunks.length >= 1 && res.hunks.length <= 8, `Expected <= 8 hunks, got ${res.hunks.length}`);
+
+  // Zero L4_message candidates anywhere, and total candidate text must be tiny compared to the 15k+ doc!
+  let combinedCandidateChars = 0;
+  let combinedText = '';
+  for (const h of res.hunks) {
+    const levels = h.candidates.map((c) => c.level);
+    assert.ok(!levels.includes('L4_message'), `Frozen tail hunk ${h.id} must NEVER emit L4_message`);
+    const best = h.candidates[0];
+    assert.ok(best && best.text.length < 1500);
+    combinedCandidateChars += best.text.length;
+    combinedText += `\n${best.text}`;
+  }
+  assert.ok(
+    combinedCandidateChars < currDoc.length * 0.2,
+    `Expected compact delta (<20% of doc), got ${combinedCandidateChars}/${currDoc.length}`
+  );
+  // 100% lossless: EVERY SINGLE ONE of the 24 updated memory entries MUST survive!
+  for (let i = 0; i < 24; i++) {
+    assert.ok(
+      combinedText.includes(`UPDATED_TOKEN_${i}_V2`),
+      `Missing updated memory line #${i} after coalescing!`
+    );
+  }
+});
+
 

@@ -294,10 +294,11 @@ function expandParagraphBounds(text, start, end) {
 /**
  * Build deduplicated L0..L4 deterministic candidate boundaries for a changed span in `text`.
  */
-export function buildCandidateBoundaries(text, spanStart, spanEnd) {
+export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
   const fullLen = text.length;
   if (fullLen === 0) return [];
 
+  const forFrozenTailSlot = Boolean(options?.forFrozenTailSlot);
   const lineB = expandLineBounds(text, spanStart, spanEnd);
   const paraB = expandParagraphBounds(text, spanStart, spanEnd);
   const xmlBlocks = findEnclosingXmlBlocks(text, lineB.start, lineB.end);
@@ -322,7 +323,9 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd) {
   ].sort((a, b) => (a.end - a.start) - (b.end - b.start));
 
   const deltaLen = Math.max(1, lineB.end - lineB.start);
-  const maxOuterContainerChars = Math.max(4000, deltaLen * 12);
+  const maxOuterContainerChars = forFrozenTailSlot
+    ? Math.min(3200, Math.max(1200, deltaLen * 4))
+    : Math.max(4000, deltaLen * 12);
   const maxFullMessageCandidateChars = 2400;
 
   const rawCandidates = [
@@ -332,13 +335,19 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd) {
       end: lineB.end,
       description: 'Changed line(s) only',
     },
-    {
+  ];
+
+  // For large frozen tail slots (e.g. 6k-7.5k tok memory archives without blank-line breaks),
+  // skip a runaway L1_paragraph that wraps thousands of unchanged chars around a tiny line edit.
+  const paraLen = paraB.end - paraB.start;
+  if (!forFrozenTailSlot || paraLen <= 3200 || paraLen <= deltaLen * 3) {
+    rawCandidates.push({
       level: 'L1_paragraph',
       start: paraB.start,
       end: paraB.end,
       description: 'Enclosing paragraph / list block separated by blank lines',
-    },
-  ];
+    });
+  }
 
   // Only include structural containers (L2_section / L3_parent) when they aren't giant
   // whole-document wrappers (e.g. a 39KB <World> tag around a 1-line edit).
@@ -368,9 +377,13 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd) {
     });
   }
 
-  // Only offer L4_message (entire message copy) for compact messages (<= 2400 chars)
-  // or when a large fraction (>= 35%) of the message actually changed.
-  if (fullLen <= maxFullMessageCandidateChars || deltaLen >= fullLen * 0.35) {
+  // Only offer L4_message (entire message copy) for compact messages (<= 2400 chars),
+  // or non-frozen-tail prefix messages when >= 35% of the message changed.
+  // Large frozen tail slots (> 2400 chars) MUST NEVER re-emit the entire message as L4_message!
+  const allowFullMessage = forFrozenTailSlot
+    ? fullLen <= maxFullMessageCandidateChars
+    : fullLen <= maxFullMessageCandidateChars || deltaLen >= fullLen * 0.35;
+  if (allowFullMessage) {
     rawCandidates.push({
       level: 'L4_message',
       start: 0,
@@ -1087,14 +1100,29 @@ export function extractFrozenTailSlotDiffs(
     const currText = String(cm.content || '');
     if (prevText === currText) continue;
 
-    const textHunks = diffTextHunks(prevText, currText);
+    const rawTextHunks = diffTextHunks(prevText, currText);
+    const textHunks = coalesceFrozenTailTextHunks(rawTextHunks, currText, 8);
     for (const th of textHunks) {
       const deltaLen = Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
       const candidates =
         th.changeKind === 'removed'
           ? []
-          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd);
+          : th.compactCombined
+            ? [
+                {
+                  level: 'L0_line',
+                  start: th.afterStart,
+                  end: th.afterEnd,
+                  text: String(th.afterText || '').trim(),
+                  description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
+                  enclosingTag: null,
+                  enclosingHeading: null,
+                },
+              ].filter((c) => Boolean(c.text))
+            : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
+                forFrozenTailSlot: true,
+              });
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
       const enclosingTag = sectionCand?.enclosingTag || null;
@@ -1139,6 +1167,93 @@ export function extractFrozenTailSlotDiffs(
   }
 
   return { hunks, changedChars };
+}
+
+/**
+ * Losslessly coalesce fragmented line-level hunks inside a single frozen rolling-tail slot
+ * (e.g. a 6k-7.5k tok re-ranked memory block emitting 20-30 tiny scattered hunks):
+ * - Pass 1: merge adjacent non-removed hunks separated by <= 4 lines when combined span <= 1,800 chars.
+ * - Pass 2: if still > `maxHunks` (default 8), pack remaining changes into `maxHunks` ordered
+ *   buckets containing ONLY the actual changed lines (`compactCombined: true`) so zero memory
+ *   lines are ever lost while preventing 60-hunk Call #2 storms and multi-thousand-token bloat!
+ */
+function coalesceFrozenTailTextHunks(textHunks, currText, maxHunks = 8) {
+  const list = Array.isArray(textHunks) ? textHunks : [];
+  if (list.length <= 1) return list;
+
+  // Pass 1: merge nearby non-removed hunks cleanly along original text boundaries
+  const merged = [];
+  for (const h of list) {
+    const prev = merged[merged.length - 1];
+    if (
+      prev &&
+      prev.changeKind !== 'removed' &&
+      h.changeKind !== 'removed' &&
+      Number.isInteger(h.bLineStart) &&
+      Number.isInteger(prev.bLineEnd) &&
+      h.bLineStart - prev.bLineEnd <= 4 &&
+      h.afterEnd - prev.afterStart <= 1800
+    ) {
+      prev.changeKind = prev.changeKind === 'added' && h.changeKind === 'added' ? 'added' : 'modified';
+      prev.beforeText = [prev.beforeText, h.beforeText].filter(Boolean).join('\n');
+      prev.afterStart = Math.min(prev.afterStart, h.afterStart);
+      prev.afterEnd = Math.max(prev.afterEnd, h.afterEnd);
+      prev.afterText = currText.slice(prev.afterStart, prev.afterEnd);
+      prev.bLineEnd = Math.max(prev.bLineEnd, h.bLineEnd);
+    } else {
+      merged.push({ ...h });
+    }
+  }
+
+  if (merged.length <= maxHunks) return merged;
+
+  // Pass 2: bucket into <= maxHunks lossless compact changed-line groups
+  const nonRemoved = merged.filter((h) => h.changeKind !== 'removed' && String(h.afterText || '').trim());
+  const removedOnly = merged.filter((h) => h.changeKind === 'removed' && String(h.beforeText || '').trim());
+
+  const out = [];
+  const activeBudget = removedOnly.length > 0 ? Math.max(1, maxHunks - 1) : maxHunks;
+
+  if (nonRemoved.length <= activeBudget) {
+    out.push(...nonRemoved);
+  } else {
+    const groupSize = Math.ceil(nonRemoved.length / activeBudget);
+    for (let i = 0; i < nonRemoved.length; i += groupSize) {
+      const slice = nonRemoved.slice(i, i + groupSize);
+      if (slice.length === 1) {
+        out.push(slice[0]);
+        continue;
+      }
+      const first = slice[0];
+      const last = slice[slice.length - 1];
+      out.push({
+        changeKind: slice.every((s) => s.changeKind === 'added') ? 'added' : 'modified',
+        beforeText: slice.map((s) => s.beforeText).filter(Boolean).join('\n'),
+        afterText: slice.map((s) => String(s.afterText || '').trim()).filter(Boolean).join('\n'),
+        afterStart: first.afterStart,
+        afterEnd: last.afterEnd,
+        bLineStart: first.bLineStart,
+        bLineEnd: last.bLineEnd,
+        compactCombined: true,
+      });
+    }
+  }
+
+  if (removedOnly.length > 0) {
+    const firstRem = removedOnly[0];
+    const lastRem = removedOnly[removedOnly.length - 1];
+    out.push({
+      changeKind: 'removed',
+      beforeText: removedOnly.map((s) => s.beforeText).filter(Boolean).join('\n'),
+      afterText: '',
+      afterStart: firstRem.afterStart,
+      afterEnd: firstRem.afterStart,
+      bLineStart: firstRem.bLineStart,
+      bLineEnd: lastRem.bLineEnd,
+    });
+  }
+
+  return out;
 }
 
 function capitalizeRole(role) {
