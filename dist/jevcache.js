@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.3.1
+//@display-name Jevcache v0.3.2
 //@api 3.0
-//@version 0.3.1
+//@version 0.3.2
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.3.1';
+const VERSION = '0.3.2';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
@@ -878,12 +878,14 @@ async function callJevDecisions({
   }
 }
 
-function promoteBoundaryLevel(level, availableLevels) {
+function promoteBoundaryLevel(level, availableLevels, { allowFullMessage = true } = {}) {
   const idx = BOUNDARY_ORDER.indexOf(level);
   if (idx < 0) return availableLevels[0] || level;
   for (let i = idx + 1; i < BOUNDARY_ORDER.length; i++) {
-    if (availableLevels.includes(BOUNDARY_ORDER[i])) {
-      return BOUNDARY_ORDER[i];
+    const nextLevel = BOUNDARY_ORDER[i];
+    if (!allowFullMessage && nextLevel === 'L4_message') continue;
+    if (availableLevels.includes(nextLevel)) {
+      return nextLevel;
     }
   }
   return level;
@@ -932,10 +934,32 @@ function interpretHunkDecision(hunk, answers, index, settings) {
       boundaryLevel = safeMin;
     }
   } else if (availableLevels.length > 1 && boundaryConfidence < boundaryThreshold) {
-    const promoted = promoteBoundaryLevel(boundaryLevel, availableLevels);
+    const promoted = promoteBoundaryLevel(boundaryLevel, availableLevels, {
+      allowFullMessage: !hunk.isFrozenTailSlot,
+    });
     if (promoted !== boundaryLevel) {
       boundaryLevel = promoted;
       lowBoundaryConfidencePromoted = true;
+    }
+  }
+
+  // Guard for frozen rolling-tail slots (e.g. rolling long-term memory summaries):
+  // never re-emit a disproportionately huge whole-message (`L4_message`) block into the tail delta
+  // when a strict parent/section/paragraph candidate already encloses the changed episode cleanly.
+  if (hunk.isFrozenTailSlot && boundaryLevel === 'L4_message' && availableLevels.length > 1) {
+    const l4Cand = (hunk.candidates || []).find((c) => c.level === 'L4_message');
+    const tighterCand =
+      (hunk.candidates || []).find((c) => c.level === 'L3_parent') ||
+      (hunk.candidates || []).find((c) => c.level === 'L2_section') ||
+      (hunk.candidates || []).find((c) => c.level === 'L1_paragraph') ||
+      null;
+    if (
+      l4Cand &&
+      tighterCand &&
+      l4Cand.text.length >= 1200 &&
+      l4Cand.text.length > tighterCand.text.length * 2.2
+    ) {
+      boundaryLevel = tighterCand.level;
     }
   }
 
@@ -1288,10 +1312,25 @@ async function evaluateTailLayoutWithJev({
 // ============================================================================
 
 const REFINEMENT_MIN_CONF = 0.65;
+function selectTopRefinementCandidates(candidates, limit = 8) {
+  const arr = Array.isArray(candidates) ? candidates.filter(Boolean) : [];
+  if (arr.length <= limit) return arr;
+  return [...arr]
+    .map((c, idx) => {
+      const selectedTok = Number(c.selectedTokens || 0);
+      const minimalTok = Number(c.minimalTokens || 0);
+      const isMemory = c.sourceCategory === 'memory_summary';
+      const savable = isMemory ? Math.max(0, selectedTok - minimalTok) : selectedTok;
+      return { c, idx, score: Math.max(savable, Math.floor(selectedTok * 0.5)), selectedTok };
+    })
+    .sort((a, b) => b.score - a.score || b.selectedTok - a.selectedTok || a.idx - b.idx)
+    .slice(0, limit)
+    .map((item) => item.c);
+}
 function buildTailRefinementPayload(candidates, tailContext = {}, settings = null) {
   const model = resolveModelSlug(settings);
   const maxBytes = settings?.maxStateBytes || 24000;
-  const list = Array.isArray(candidates) ? candidates.slice(0, 8) : [];
+  const list = selectTopRefinementCandidates(candidates, 8);
 
   let previewBudget = 560;
   let state = null;
@@ -1419,7 +1458,7 @@ async function evaluateTailRefinementWithJev({
   fetchFn = null,
   api = null,
 }) {
-  const list = Array.isArray(candidates) ? candidates.slice(0, 8) : [];
+  const list = selectTopRefinementCandidates(candidates, 8);
   if (list.length === 0) {
     return {
       ok: true,
@@ -6406,7 +6445,15 @@ async function processRequestTurn({
       };
     }
 
-    const remainingBatchesForCall2 = Math.max(1, maxJevCalls - jevCallsUsed);
+    const remainingCallsBeforeCall2 = Math.max(1, maxJevCalls - jevCallsUsed);
+    const shouldReserveForCall3 =
+      settings?.adaptiveTailRefinement !== false &&
+      typeof evaluateTailRefinementFn === 'function' &&
+      remainingCallsBeforeCall2 >= 2 &&
+      hunksNeedingJev.length <= (remainingCallsBeforeCall2 - 1) * 16;
+    const remainingBatchesForCall2 = shouldReserveForCall3
+      ? remainingCallsBeforeCall2 - 1
+      : remainingCallsBeforeCall2;
     const diffJevRes = await evaluateJevFn({
       hunks: hunksNeedingJev.map((x) => x.hunk),
       apiKey,
@@ -7651,10 +7698,32 @@ function createSettingsUI(controller) {
 }
 
   // ===== src/main.js =====
+function summarizeMessageShape(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  let leadSys = 0;
+  let leadSysChars = 0;
+  while (leadSys < list.length && list[leadSys]?.role === 'system') {
+    leadSysChars += String(list[leadSys]?.content || '').length;
+    leadSys += 1;
+  }
+  const tail = list.slice(-6).map((m) => {
+    const r = m?.role === 'system' ? 's' : m?.role === 'assistant' ? 'a' : 'u';
+    const tok = estimateTokens(typeof m?.content === 'string' ? m.content : '');
+    return `${r}:${tok}`;
+  });
+  return {
+    len: list.length,
+    leadSys,
+    leadSysChars,
+    tail,
+  };
+}
 function createJevcacheController(api, options = {}) {
   const storage = createStorage(api);
   const fetchFn = options.fetchFn || null;
   const nowFn = options.nowFn || (() => Date.now());
+  const getHookOrder = typeof options.getHookOrder === 'function' ? options.getHookOrder : null;
+  const onManualReset = typeof options.onManualReset === 'function' ? options.onManualReset : null;
 
   // Short-lived in-memory replay cache so RisuAI's internal retry loop
   // (`while(true)` in request.ts) never triggers a duplicate Jev API call.
@@ -7793,6 +7862,12 @@ function createJevcacheController(api, options = {}) {
 
       if (settings.debugLogging) {
         const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
+        const diagPayload = {
+          ...(result.diag || {}),
+          ...(getHookOrder ? { hookOrder: getHookOrder() } : {}),
+          rawShape: summarizeMessageShape(messages),
+          outShape: summarizeMessageShape(result.messages),
+        };
         await storage.appendLog(severity, `request.${result.outcome}`, {
           v: VERSION,
           scopeKey: scope.scopeKey,
@@ -7800,7 +7875,7 @@ function createJevcacheController(api, options = {}) {
           prefixPreserved: result.prefixPreserved,
           error: result.error || null,
           summary: result.summary || null,
-          diag: result.diag || null,
+          diag: diagPayload,
           jev: result.jevResult
             ? {
                 ok: result.jevResult.ok,
@@ -7867,6 +7942,13 @@ function createJevcacheController(api, options = {}) {
     const scope = await resolveChatScope(api, [], settings);
     await storage.deleteScopeState(scope.scopeKey);
     recentRawCache.clear();
+    if (onManualReset) {
+      try {
+        await onManualReset();
+      } catch {
+        // Ignore hook rebind errors during manual reset
+      }
+    }
     await storage.updateStats((st) => {
       st.manualRebaseCount += 1;
     });
@@ -7966,17 +8048,56 @@ function createJevcacheController(api, options = {}) {
   const ui = createSettingsUI(controller);
   return controller;
 }
-async function initJevcachePlugin() {
-  const api = globalThis.Risuai || globalThis.risuai;
+
+const DEFAULT_LATE_REBIND_DELAY_MS = 2500;
+async function initJevcachePlugin(options = {}) {
+  const api = options.api || globalThis.Risuai || globalThis.risuai;
   if (!api) return null;
 
-  const controller = createJevcacheController(api);
-  const registeredUiIds = [];
+  const rebindDelayMs =
+    typeof options.rebindDelayMs === 'number' && Number.isFinite(options.rebindDelayMs)
+      ? Math.max(0, options.rebindDelayMs)
+      : DEFAULT_LATE_REBIND_DELAY_MS;
 
-  if (typeof api.addRisuReplacer === 'function') {
-    await api.addRisuReplacer('beforeRequest', controller.handleBeforeRequest);
+  let unloaded = false;
+  let rebindCount = 0;
+  let rebindInFlight = false;
+  let rebindTimer = null;
+  let controller = null;
+
+  async function rebindBeforeRequestToEnd() {
+    if (
+      unloaded ||
+      rebindInFlight ||
+      !controller ||
+      typeof api.addRisuReplacer !== 'function' ||
+      typeof api.removeRisuReplacer !== 'function'
+    ) {
+      return false;
+    }
+    rebindInFlight = true;
+    try {
+      await api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest);
+      if (unloaded) return false;
+      await api.addRisuReplacer('beforeRequest', controller.handleBeforeRequest);
+      rebindCount += 1;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      rebindInFlight = false;
+    }
   }
 
+  controller = createJevcacheController(api, {
+    ...options,
+    getHookOrder: () => (rebindCount > 0 ? `tail_rebound_${rebindCount}` : 'initial'),
+    onManualReset: rebindBeforeRequestToEnd,
+  });
+  const registeredUiIds = [];
+
+  // Register UI parts first so sibling plugins have extra time to register beforeRequest hooks
+  // before Jevcache attaches to the tail of RisuAI's beforeRequest Set.
   if (typeof api.registerSetting === 'function') {
     try {
       const id = await api.registerSetting(
@@ -8024,8 +8145,29 @@ async function initJevcachePlugin() {
     }
   }
 
+  if (typeof api.addRisuReplacer === 'function') {
+    await api.addRisuReplacer('beforeRequest', controller.handleBeforeRequest);
+    // Because RisuAI loads v3 plugins concurrently, zero-dep Jevcache often finishes booting
+    // ahead of heavier prompt-formatter plugins. Re-append once after startup so Jevcache
+    // runs LAST in `pluginV2.replacerbeforeRequest` (Set) without creating duplicate entries.
+    if (rebindDelayMs > 0 && typeof api.removeRisuReplacer === 'function') {
+      rebindTimer = setTimeout(() => {
+        rebindTimer = null;
+        void rebindBeforeRequestToEnd();
+      }, rebindDelayMs);
+      if (rebindTimer && typeof rebindTimer === 'object' && typeof rebindTimer.unref === 'function') {
+        rebindTimer.unref();
+      }
+    }
+  }
+
   if (typeof api.onUnload === 'function') {
     await api.onUnload(async () => {
+      unloaded = true;
+      if (rebindTimer !== null) {
+        clearTimeout(rebindTimer);
+        rebindTimer = null;
+      }
       if (typeof api.removeRisuReplacer === 'function') {
         try {
           await api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest);
@@ -8045,6 +8187,7 @@ async function initJevcachePlugin() {
     });
   }
 
+  controller.rebindBeforeRequestToEnd = rebindBeforeRequestToEnd;
   return controller;
 }
 

@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { createJevcacheController } from '../src/main.js';
+import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
 import { DELTA_MSG_NAME } from '../src/scope.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -320,10 +320,12 @@ test('resolveChatScope prefers getChatFromIndex over PocketRisu _placeholder stu
 
   const logs = await ctrl.getLogs();
   assert.equal(logs[0].event, 'request.baseline_created');
-  assert.equal(logs[0].details.v, '0.3.1');
+  assert.equal(logs[0].details.v, '0.3.2');
   assert.equal(logs[0].details.scopeKey, 'char:char-pocket:chat:chat-pocket-1');
   assert.equal(logs[0].details.diag.storeChatIds, 4);
   assert.equal(logs[0].details.diag.preChatCount, 1);
+  assert.equal(logs[0].details.diag.rawShape.len, 4);
+  assert.equal(logs[0].details.diag.outShape.len, 4);
 });
 
 test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-call cap and exposes tail plan summary', async () => {
@@ -525,3 +527,42 @@ test('Built dist/jevcache.js bundle has valid RisuAI v3 headers and initializes 
   await api._debug.unloadHooks[0]();
   assert.equal(api._debug.replacers.get('beforeRequest')?.size, 0);
 });
+
+test('initJevcachePlugin rebinds beforeRequest behind slower sibling plugins with zero duplicate hooks', async () => {
+  const api = createMockRisuApi();
+  const siblingFormatter = async (msgs) => msgs;
+
+  const ctrl = await initJevcachePlugin({ api, rebindDelayMs: 30 });
+  // Simulate a slower sibling plugin registering its beforeRequest hook after Jevcache boots
+  await api.addRisuReplacer('beforeRequest', siblingFormatter);
+
+  const beforeOrder = [...api._debug.replacers.get('beforeRequest')];
+  assert.equal(beforeOrder.length, 2);
+  assert.equal(beforeOrder[0], ctrl.handleBeforeRequest);
+  assert.equal(beforeOrder[1], siblingFormatter);
+
+  // Wait for deferred tail rebind to settle
+  await new Promise((r) => setTimeout(r, 70));
+
+  const afterOrder = [...api._debug.replacers.get('beforeRequest')];
+  assert.equal(afterOrder.length, 2, 'must not create duplicate beforeRequest entries');
+  assert.equal(afterOrder[0], siblingFormatter, 'sibling plugin must now run BEFORE Jevcache');
+  assert.equal(afterOrder[1], ctrl.handleBeforeRequest, 'Jevcache must run LAST');
+
+  // Verify hookOrder is recorded in request diagnostics
+  await ctrl.handleBeforeRequest(
+    [
+      { role: 'system', content: 'Base system prompt\n'.repeat(10) },
+      { role: 'user', memo: 'm1', removable: true, content: '안녕' },
+    ],
+    'model'
+  );
+  const logs = await ctrl.getLogs();
+  assert.equal(logs[0].details.diag.hookOrder, 'tail_rebound_1');
+
+  // Clean unload removes only Jevcache and leaves sibling intact
+  await api._debug.unloadHooks[0]();
+  const finalOrder = [...api._debug.replacers.get('beforeRequest')];
+  assert.deepEqual(finalOrder, [siblingFormatter]);
+});
+

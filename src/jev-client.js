@@ -329,12 +329,14 @@ export async function callJevDecisions({
   }
 }
 
-function promoteBoundaryLevel(level, availableLevels) {
+function promoteBoundaryLevel(level, availableLevels, { allowFullMessage = true } = {}) {
   const idx = BOUNDARY_ORDER.indexOf(level);
   if (idx < 0) return availableLevels[0] || level;
   for (let i = idx + 1; i < BOUNDARY_ORDER.length; i++) {
-    if (availableLevels.includes(BOUNDARY_ORDER[i])) {
-      return BOUNDARY_ORDER[i];
+    const nextLevel = BOUNDARY_ORDER[i];
+    if (!allowFullMessage && nextLevel === 'L4_message') continue;
+    if (availableLevels.includes(nextLevel)) {
+      return nextLevel;
     }
   }
   return level;
@@ -384,10 +386,32 @@ export function interpretHunkDecision(hunk, answers, index, settings) {
       boundaryLevel = safeMin;
     }
   } else if (availableLevels.length > 1 && boundaryConfidence < boundaryThreshold) {
-    const promoted = promoteBoundaryLevel(boundaryLevel, availableLevels);
+    const promoted = promoteBoundaryLevel(boundaryLevel, availableLevels, {
+      allowFullMessage: !hunk.isFrozenTailSlot,
+    });
     if (promoted !== boundaryLevel) {
       boundaryLevel = promoted;
       lowBoundaryConfidencePromoted = true;
+    }
+  }
+
+  // Guard for frozen rolling-tail slots (e.g. rolling long-term memory summaries):
+  // never re-emit a disproportionately huge whole-message (`L4_message`) block into the tail delta
+  // when a strict parent/section/paragraph candidate already encloses the changed episode cleanly.
+  if (hunk.isFrozenTailSlot && boundaryLevel === 'L4_message' && availableLevels.length > 1) {
+    const l4Cand = (hunk.candidates || []).find((c) => c.level === 'L4_message');
+    const tighterCand =
+      (hunk.candidates || []).find((c) => c.level === 'L3_parent') ||
+      (hunk.candidates || []).find((c) => c.level === 'L2_section') ||
+      (hunk.candidates || []).find((c) => c.level === 'L1_paragraph') ||
+      null;
+    if (
+      l4Cand &&
+      tighterCand &&
+      l4Cand.text.length >= 1200 &&
+      l4Cand.text.length > tighterCand.text.length * 2.2
+    ) {
+      boundaryLevel = tighterCand.level;
     }
   }
 
@@ -745,10 +769,26 @@ export async function evaluateTailLayoutWithJev({
 
 const REFINEMENT_MIN_CONF = 0.65;
 
+export function selectTopRefinementCandidates(candidates, limit = 8) {
+  const arr = Array.isArray(candidates) ? candidates.filter(Boolean) : [];
+  if (arr.length <= limit) return arr;
+  return [...arr]
+    .map((c, idx) => {
+      const selectedTok = Number(c.selectedTokens || 0);
+      const minimalTok = Number(c.minimalTokens || 0);
+      const isMemory = c.sourceCategory === 'memory_summary';
+      const savable = isMemory ? Math.max(0, selectedTok - minimalTok) : selectedTok;
+      return { c, idx, score: Math.max(savable, Math.floor(selectedTok * 0.5)), selectedTok };
+    })
+    .sort((a, b) => b.score - a.score || b.selectedTok - a.selectedTok || a.idx - b.idx)
+    .slice(0, limit)
+    .map((item) => item.c);
+}
+
 export function buildTailRefinementPayload(candidates, tailContext = {}, settings = null) {
   const model = resolveModelSlug(settings);
   const maxBytes = settings?.maxStateBytes || 24000;
-  const list = Array.isArray(candidates) ? candidates.slice(0, 8) : [];
+  const list = selectTopRefinementCandidates(candidates, 8);
 
   let previewBudget = 560;
   let state = null;
@@ -878,7 +918,7 @@ export async function evaluateTailRefinementWithJev({
   fetchFn = null,
   api = null,
 }) {
-  const list = Array.isArray(candidates) ? candidates.slice(0, 8) : [];
+  const list = selectTopRefinementCandidates(candidates, 8);
   if (list.length === 0) {
     return {
       ok: true,

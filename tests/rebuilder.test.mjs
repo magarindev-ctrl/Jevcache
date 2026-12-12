@@ -2248,6 +2248,105 @@ test('v0.3.1 sliding-window (currChatCount=1) + native postMessages (~14k tok): 
   assert.equal(rTtl.nextScopeState.lastPostMessages.length, 1);
 });
 
+test('Call #2 reserves 1 call for Call #3 tail refinement when 20+ hunks fit within widened batches', async () => {
+  let seenCall2MaxBatches = null;
+  let call3Ran = false;
+
+  const makeHeavySystem = (ver) => {
+    const sections = [];
+    for (let i = 0; i < 20; i++) {
+      sections.push(
+        `## Directive Block ${i}\nVersion=${ver} value_${i}=${ver * 10 + i}\n` +
+          `Verbose boilerplate context for directive ${i}. `.repeat(8)
+      );
+    }
+    return sections.join('\n\n') + '\n\n' + 'Static world anchor padding. '.repeat(260);
+  };
+
+  const mockDiff = async ({ hunks, maxBatches }) => {
+    seenCall2MaxBatches = maxBatches;
+    return {
+      ok: true,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.95,
+        boundaryLevel: h.candidates.find((c) => c.level === 'L2_section') ? 'L2_section' : 'L0_line',
+        boundaryConfidence: 0.9,
+        sourceCategory: 'system_directive',
+        sourceConfidence: 0.9,
+        contradictionProb: 0.25,
+        strongOverrideWarning: false,
+        severeContradiction: false,
+        priorityScore: 1.5,
+      })),
+      resolvedModel: 'typesafe/jev-1.14-test',
+      usage: { inputTokens: 1500, outputTokens: 80, costUsd: 0.000063 },
+      latencyMs: 120,
+      callCount: Math.min(maxBatches, Math.ceil(hunks.length / 16)),
+    };
+  };
+
+  const mockRefine = async ({ candidates }) => {
+    call3Ran = true;
+    return {
+      ok: true,
+      decisions: candidates.map((c) => ({
+        entryId: c.entryId,
+        hunkId: c.hunkId,
+        sourceCategory: c.sourceCategory,
+        action: c.minimalText ? 'tighten_to_minimal' : 'keep_selected',
+        confidence: 0.9,
+      })),
+      resolvedModel: 'typesafe/jev-1.14-test',
+      usage: { inputTokens: 400, outputTokens: 20, costUsd: 0.0000168 },
+      latencyMs: 80,
+      callCount: 1,
+    };
+  };
+
+  const raw0 = [
+    { role: 'system', content: makeHeavySystem(1) },
+    { role: 'user', memo: 'm1', removable: true, content: 'Turn 0' },
+  ];
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v032_budget_reserve',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: new Set(['m1']),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailRefinementFn: mockRefine,
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+
+  const raw1 = [
+    { role: 'system', content: makeHeavySystem(2) },
+    { role: 'user', memo: 'm1', removable: true, content: 'Turn 0' },
+    { role: 'assistant', memo: 'm2', removable: true, content: 'Reply 0' },
+    { role: 'user', memo: 'm3', removable: true, content: 'Turn 1' },
+  ];
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v032_budget_reserve',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: new Set(['m1', 'm2', 'm3']),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailRefinementFn: mockRefine,
+    nowMs: 2000,
+  });
+
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(seenCall2MaxBatches, 2, 'must reserve 1 call out of 3 for Call #3 when 20 hunks fit in 2 widened batches');
+  assert.equal(call3Ran, true, 'Call #3 tail refinement must run with reserved call');
+  assert.ok(r1.summary.jevCallsUsed <= 3);
+  assert.ok(r1.summary.refinedTightenedCount > 0);
+});
+
 
 
 

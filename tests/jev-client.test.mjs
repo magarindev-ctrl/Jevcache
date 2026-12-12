@@ -11,6 +11,7 @@ import {
   buildTailLayoutPayload,
   interpretTailLayoutDecision,
   evaluateTailLayoutWithJev,
+  selectTopRefinementCandidates,
   buildTailRefinementPayload,
   interpretTailRefinementDecision,
   evaluateTailRefinementWithJev,
@@ -495,3 +496,68 @@ test('Call #3 tail refinement omits drop option for memory_summary and hard-reje
   assert.equal(res.decisions[0].action, 'tighten_to_minimal');
   assert.equal(res.decisions[1].action, 'drop_redundant_noise');
 });
+
+test('selectTopRefinementCandidates prioritizes heaviest savable tail_neg2 candidates over tiny early hunks', () => {
+  const tinyEarly = Array.from({ length: 9 }, (_, i) => ({
+    entryId: i,
+    hunkId: `msg_${i}_hunk_0`,
+    sourceCategory: 'system_directive',
+    selectedText: 'tiny line',
+    selectedTokens: 15 + i,
+    minimalText: null,
+    minimalTokens: 0,
+  }));
+  const heavyMemory = {
+    entryId: 9,
+    hunkId: 'tail_neg2_hunk_8',
+    sourceCategory: 'memory_summary',
+    selectedText: 'M'.repeat(4000),
+    selectedTokens: 1400,
+    minimalText: 'M'.repeat(300),
+    minimalTokens: 120,
+  };
+  const chosen = selectTopRefinementCandidates([...tinyEarly, heavyMemory], 8);
+  assert.equal(chosen.length, 8);
+  assert.equal(chosen[0].hunkId, 'tail_neg2_hunk_8');
+});
+
+test('interpretHunkDecision clamps oversized L4_message on frozen rolling tail slots to L2_section/L1_paragraph', () => {
+  const hunk = {
+    id: 'tail_neg2_hunk_8',
+    isFrozenTailSlot: true,
+    prefixShare: 0.04,
+    candidates: [
+      { level: 'L1_paragraph', text: 'Episode 12: New secret uncovered. '.repeat(6) },
+      { level: 'L2_section', text: '## Recent Episodes\n' + 'Episode 12: New secret uncovered. '.repeat(8) },
+      { level: 'L4_message', text: '## Full Long Term Memory\n' + 'Old episode archive. '.repeat(120) },
+    ],
+    hints: {},
+  };
+
+  // Explicit L4_message choice on huge rolling memory should clamp to L2_section
+  const decExplicit = interpretHunkDecision(
+    hunk,
+    {
+      h0_action: { type: 'choice', choice: 'relocate_to_tail', confidence: 0.9 },
+      h0_boundary: { type: 'choice', choice: 'L4_message', confidence: 0.85 },
+      h0_source: { type: 'choice', choice: 'memory_summary', confidence: 0.95 },
+    },
+    0,
+    DEFAULT_SETTINGS
+  );
+  assert.equal(decExplicit.boundaryLevel, 'L2_section');
+
+  // Low boundary confidence on L2_section must not auto-promote into L4_message on frozen tail slot
+  const decLowConf = interpretHunkDecision(
+    hunk,
+    {
+      h0_action: { type: 'choice', choice: 'relocate_to_tail', confidence: 0.9 },
+      h0_boundary: { type: 'choice', choice: 'L2_section', confidence: 0.3 },
+      h0_source: { type: 'choice', choice: 'memory_summary', confidence: 0.95 },
+    },
+    0,
+    DEFAULT_SETTINGS
+  );
+  assert.equal(decLowConf.boundaryLevel, 'L2_section');
+});
+

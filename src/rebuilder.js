@@ -2092,7 +2092,15 @@ export async function processRequestTurn({
       };
     }
 
-    const remainingBatchesForCall2 = Math.max(1, maxJevCalls - jevCallsUsed);
+    const remainingCallsBeforeCall2 = Math.max(1, maxJevCalls - jevCallsUsed);
+    const shouldReserveForCall3 =
+      settings?.adaptiveTailRefinement !== false &&
+      typeof evaluateTailRefinementFn === 'function' &&
+      remainingCallsBeforeCall2 >= 2 &&
+      hunksNeedingJev.length <= (remainingCallsBeforeCall2 - 1) * 16;
+    const remainingBatchesForCall2 = shouldReserveForCall3
+      ? remainingCallsBeforeCall2 - 1
+      : remainingCallsBeforeCall2;
     const diffJevRes = await evaluateJevFn({
       hunks: hunksNeedingJev.map((x) => x.hunk),
       apiKey,
