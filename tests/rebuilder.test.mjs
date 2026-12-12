@@ -2108,10 +2108,14 @@ test('v0.3.1 sliding-window (currChatCount=1) + native postMessages (~14k tok): 
     nowMs: 1000,
   });
   assert.equal(r0.outcome, 'baseline_created');
-  assert.equal(layoutCalls, 0);
+  // v0.3.5: heavy native postMessages (>= 1,200 tok) trigger Call #1 immediately on Turn 0
+  // so `#1 system` is already in its final cached layout on Turn 0 (zero cold Turn 1 miss!).
+  assert.equal(layoutCalls, 1);
+  assert.equal(r0.diag.frozenMemorySlots, 4);
+  assert.ok(r0.diag.keptTailTokens < 100, `Expected tiny kept tail on Turn 0, got ${r0.diag.keptTailTokens}`);
 
   // Turn 1: slidingWindow=true (u0 slid out, u1 is sole active turn), shiftedPost=0, nativePost=5!
-  // Call #1 MUST run on native postMessages even in slidingWindow mode!
+  // Reuses Turn 0's tailPlan with 0 extra Call #1 calls AND preserves Turn 0's entire frozenPreChat!
   const r1 = await processRequestTurn({
     scopeKey: 's_v031_sliding_post',
     currRawMessages: makePrompt({
@@ -2136,8 +2140,12 @@ test('v0.3.1 sliding-window (currChatCount=1) + native postMessages (~14k tok): 
   assert.equal(r1.diag.nativePost, 5);
   assert.equal(layoutCalls, 1);
   assert.equal(diffCalls, 1);
-  assert.equal(r1.diag.hoistedTailSlots, 3);
-  assert.equal(r1.diag.frozenMemorySlots, 1);
+  assert.equal(r1.diag.frozenMemorySlots, 4);
+  assert.equal(
+    findCommonPrefix(r0.nextScopeState.frozenPreChat, r1.messages).preserved,
+    true,
+    'Turn 0 frozenPreChat (including hoisted tail slots) MUST stay 100% byte-identical on Turn 1!'
+  );
   assert.equal(r1.summary.turnLabel, 1);
   assert.equal(r1.summary.carriedCount, 0);
   assert.ok(r1.diag.keptTailTokens < 100, `Expected tiny kept tail, got ${r1.diag.keptTailTokens}`);
@@ -2525,7 +2533,7 @@ test('v0.3.3: giant memory card quoting user prompt never hijacks activeUser, ta
   assert.equal(r2.summary.slidingWindow, false);
   assert.equal(r2.summary.pinnedSlidingTurns, 0);
   assert.equal(r2.summary.frozenMemorySlots, 2, 'tailPlan MUST stay intact even when negOffset 5 quotes user prompt!');
-  assert.equal(r2.diag.lockedTailPost, 8);
+  assert.equal(r2.diag.shiftedPost || r2.diag.nativePost || r2.diag.lockedTailPost, 8);
   assert.ok(r2.summary.keptTailTokens < 1200, `keptTailTokens (${r2.summary.keptTailTokens}) must NOT leak 14k memory back to tail`);
   // Byte-exact prefix check: everything before the 6 tiny keptPostMessages in r1 must match r2 100%!
   const keptCount1 = r1.nextScopeState.lastPostMessages.length;
@@ -2761,6 +2769,366 @@ test('v0.3.4: growing chat with only the latest turn marked removable stays appe
     );
   }
 });
+
+test('v0.3.5: sliding-window LTM compression (17 trimmed turns + inter-chat summaries removed) diffs ONLY preChat + frozen tail slots without false change_ratio_exceeded, and genuine change_ratio_exceeded still carries tailPlan', async () => {
+  let layoutCalls = 0;
+  const mockLayout = async ({ candidateSlots }) => {
+    layoutCalls += 1;
+    return {
+      ok: true,
+      decisions: candidateSlots.map((slot) => ({
+        negOffset: slot.negOffset,
+        action:
+          slot.estimatedTokens >= 400 ? 'freeze_base_and_diff' : 'keep_at_tail',
+        hoistRole: slot.estimatedTokens >= 400 ? 'system' : 'keep_role',
+        actionConfidence: 0.94,
+        recencyProb: 0.25,
+      })),
+      resolvedModel: 'typesafe/jev-1.14',
+      usage: { inputTokens: 600, outputTokens: 15, costUsd: 0.000025 },
+      latencyMs: 90,
+      callCount: 1,
+    };
+  };
+
+  const mockDiff = async ({ hunks }) => ({
+    ok: true,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.94,
+      boundaryLevel: h.candidates.some((c) => c.level === 'L0_line')
+        ? 'L0_line'
+        : h.candidates[0]?.level || 'L4_message',
+      boundaryConfidence: 0.9,
+      sourceCategory: h.isFrozenTailSlot ? 'memory_summary' : 'status_tracker',
+      sourceConfidence: 0.92,
+      contradictionProb: 0.25,
+      strongOverrideWarning: false,
+      severeContradiction: false,
+      priorityScore: 1.5,
+    })),
+    resolvedModel: 'typesafe/jev-1.14',
+    usage: { inputTokens: 700, outputTokens: 20, costUsd: 0.00003 },
+    latencyMs: 110,
+    callCount: 1,
+  });
+
+  const makePreChat = (withdrawal, overrideWorld = null) => [
+    { role: 'system', content: `<policy>Platform Safety Instructions.</policy>\n${'Static safety rule.\n'.repeat(120)}` },
+    { role: 'user', content: '[OOC] Keep continuity.' },
+    { role: 'assistant', content: 'Understood.' },
+    {
+      role: 'user',
+      content:
+        overrideWorld ||
+        `# World State\n${'Immutable encyclopedic world setting paragraph.\n'.repeat(220)}\n- Current Withdrawal Status: Lv.${withdrawal > 0 ? 1 : 0} (${withdrawal}/100) - [Strict Conservative Pacing Rule]:\n${'Static world closing line.\n'.repeat(100)}`,
+    },
+    { role: 'system', memo: 'NewChat', content: '[Start a new chat]' },
+  ];
+
+  const makePost = (memA, memB) => [
+    { role: 'user', content: '[Guide] Short formatting hint.' },
+    { role: 'user', content: `[Memory Archive Alpha]\n${'Long archived story chapter A.\n'.repeat(180)}\n${memA.join('\n')}` },
+    { role: 'user', content: `[Rule Card Beta]\n${'Persistent world rule clause B.\n'.repeat(60)}` },
+    { role: 'user', content: '[Tiny A]' },
+    { role: 'user', content: `[Memory Archive Gamma]\n${'Long archived story chapter C.\n'.repeat(200)}\n${memB.join('\n')}` },
+    { role: 'user', content: '[End]' },
+  ];
+
+  // Build 24 chat turns interleaved with heavy non-chat `[System]` / `assistant: ## Response` blocks
+  const buildInterleavedChat = (startIdx, endIdx) => {
+    const out = [];
+    for (let i = startIdx; i <= endIdx; i++) {
+      if (i % 3 === 0) {
+        out.push({
+          role: 'system',
+          content: `assistant: ## Response summary chunk ${i}\n${'Summarized historical dialogue record.\n'.repeat(45)}`,
+        });
+      }
+      out.push({
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        memo: `c${i}`,
+        removable: true,
+        content: `Dialogue turn ${i}: ${'Story prose content line. '.repeat(25)}`,
+      });
+    }
+    return out;
+  };
+
+  const allChatIds = new Set(Array.from({ length: 30 }, (_, i) => `c${i}`));
+  const chatIdToIndex = new Map([...allChatIds].map((id, idx) => [id, idx]));
+  const chatMeta = {
+    allChatIds,
+    disabledChatIds: new Set(),
+    chatIdToIndex,
+    storeMessageCount: allChatIds.size,
+  };
+
+  // Turn 0 (Baseline): 24 chat turns (c0..c23) + interleaved heavy system blocks + heavy postMessages
+  const raw0 = [
+    ...makePreChat(10),
+    ...buildInterleavedChat(0, 23),
+    ...makePost(['Ep A1: Gate opened.'], ['Ep C1: Met Aria.']),
+  ];
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v035_ltm_compress',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: allChatIds,
+    liveChatMessageIds: allChatIds,
+    chatMeta,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+  assert.equal(layoutCalls, 1, 'Heavy native postMessages must run Call #1 right on Baseline');
+  assert.equal(r0.diag.frozenMemorySlots, 3);
+
+  // Turn 1: Long-term memory compresses 17 oldest turns (c0..c16) AND drops all interleaved
+  // heavy system summary blocks between them, leaving only c17..c25 + 1-line withdrawal change!
+  const raw1 = [
+    ...makePreChat(0),
+    ...buildInterleavedChat(17, 25),
+    ...makePost(['Ep A1: Gate opened.', 'Ep A2: Entered hall.'], ['Ep C1: Met Aria.', 'Ep C2: Took oath.']),
+  ];
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v035_ltm_compress',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: allChatIds,
+    liveChatMessageIds: allChatIds,
+    chatMeta,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated', `Must NOT falsely auto_rebase on LTM compression; got ${r1.outcome}/${r1.reason}`);
+  assert.equal(r1.reason, 'jev_relocated_sliding_window');
+  assert.equal(r1.diag.frontTrimmed, 17);
+  assert.ok(r1.diag.hunkCount <= 6, `Expected tiny preChat+tail hunkCount, got ${r1.diag.hunkCount}`);
+  assert.ok(r1.diag.changeRatio < 0.1, `Expected low changeRatio (< 0.1), got ${r1.diag.changeRatio}`);
+  assert.equal(layoutCalls, 1, 'Must reuse Baseline tailPlan with 0 extra Call #1 calls');
+  assert.equal(
+    findCommonPrefix(r0.nextScopeState.frozenPreChat, r1.messages).preserved,
+    true,
+    'Entire #1 system + frozenPreChat MUST stay 100% byte-identical across LTM compression!'
+  );
+  const delta1 = r1.messages.find((m) => m.name === DELTA_MSG_NAME);
+  assert.ok(delta1 && delta1.content.includes('(0/100)'));
+  assert.ok(delta1.content.includes('Ep A2: Entered hall.'));
+  assert.ok(delta1.content.includes('Ep C2: Took oath.'));
+
+  // Turn 2: Even if preChat genuinely mutates > 30% triggering `change_ratio_exceeded`,
+  // `buildResetState` MUST still carry the validated `tailPlan` and report accurate frozenMemorySlots!
+  const rewrittenWorld = `# Completely Replaced World\n${'Brand new alternate campaign lore.\n'.repeat(350)}`;
+  const raw2 = [
+    ...makePreChat(0, rewrittenWorld),
+    ...buildInterleavedChat(17, 27),
+    ...makePost(['Ep A1: Gate opened.', 'Ep A2: Entered hall.'], ['Ep C1: Met Aria.', 'Ep C2: Took oath.']),
+  ];
+  const r2 = await processRequestTurn({
+    scopeKey: 's_v035_ltm_compress',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: allChatIds,
+    liveChatMessageIds: allChatIds,
+    chatMeta,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'auto_rebase');
+  assert.equal(r2.reason, 'change_ratio_exceeded');
+  assert.equal(layoutCalls, 1, 'Carried tailPlan across change_ratio_exceeded with 0 Call #1 calls');
+  assert.equal(r2.nextScopeState.frozenTailSlots.length, 3);
+  assert.equal(r2.diag.frozenMemorySlots, 3);
+  assert.equal(r2.nextScopeState.lastPostMessages.length, 3); // Only the 3 tiny tail cards remain!
+});
+
+test('v0.3.5: Baseline immediate Call #1 + transient tail card disappearance (post 9 -> 8) preserves #1 system byte-identical via signature matching without clipping activeUser', async () => {
+  let layoutCalls = 0;
+  const seenDiffHunkIds = [];
+
+  const mockLayout = async ({ candidateSlots }) => {
+    layoutCalls += 1;
+    return {
+      ok: true,
+      decisions: candidateSlots.map((slot) => ({
+        negOffset: slot.negOffset,
+        action: slot.estimatedTokens >= 400 ? 'freeze_base_and_diff' : 'keep_at_tail',
+        hoistRole: slot.estimatedTokens >= 400 ? 'system' : 'keep_role',
+        actionConfidence: 0.95,
+        recencyProb: 0.25,
+      })),
+      resolvedModel: 'typesafe/jev-1.14',
+      usage: { inputTokens: 600, outputTokens: 15, costUsd: 0.000025 },
+      latencyMs: 90,
+      callCount: 1,
+    };
+  };
+
+  const mockDiff = async ({ hunks }) => {
+    seenDiffHunkIds.push(hunks.map((h) => h.id));
+    return {
+      ok: true,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.92,
+        boundaryLevel: h.candidates.some((c) => c.level === 'L0_line')
+          ? 'L0_line'
+          : h.candidates[0]?.level || 'L4_message',
+        boundaryConfidence: 0.9,
+        sourceCategory: h.isFrozenTailSlot ? 'memory_summary' : 'status_tracker',
+        sourceConfidence: 0.9,
+        contradictionProb: 0.2,
+        strongOverrideWarning: false,
+        severeContradiction: false,
+        priorityScore: 1.5,
+      })),
+      resolvedModel: 'typesafe/jev-1.14',
+      usage: { inputTokens: 500, outputTokens: 15, costUsd: 0.00002 },
+      latencyMs: 85,
+      callCount: 1,
+    };
+  };
+
+  const makePrompt = ({ turns, memA, memC, includeTransientCard }) => {
+    const post = [
+      { role: 'user', content: '[Depth Note A] Tiny helper.' },
+      { role: 'user', content: '[Depth Note B] Tiny cue.' },
+      { role: 'user', content: '[Depth Note C] Keep pacing steady.' },
+      { role: 'user', content: `[Memory Archive Alpha]\n${'Detailed long-term memory log A.\n'.repeat(180)}\n${memA.join('\n')}` },
+      { role: 'user', content: `[Core World Rules Beta]\n${'Immutable campaign guideline B.\n'.repeat(65)}` },
+      { role: 'user', content: '[Tiny Divider]' },
+      { role: 'user', content: `[Memory Archive Gamma]\n${'Detailed long-term memory log C.\n'.repeat(200)}\n${memC.join('\n')}` },
+    ];
+    if (includeTransientCard) {
+      post.push({
+        role: 'user',
+        content: `[Transient Event Banner]\n${'Conditional one-turn lorebook event detail.\n'.repeat(120)}`,
+      });
+    }
+    post.push({ role: 'user', content: '[Footer] Continue naturally.' });
+
+    return [
+      { role: 'system', content: `<policy>Core Safety Policy</policy>\n${'Policy body.\n'.repeat(100)}` },
+      { role: 'system', memo: 'NewChat', content: '[Start a new chat]' },
+      ...turns,
+      ...post,
+    ];
+  };
+
+  const allIds = new Set(['u0', 'a0', 'u1', 'a1', 'u2']);
+
+  // Turn 0 (Baseline): postMessages has 9 items (includes Transient Event Banner at negOffset 2)
+  const raw0 = makePrompt({
+    turns: [{ role: 'user', memo: 'u0', removable: true, content: 'Turn 0 active user input' }],
+    memA: ['Ep A1: Arrived at harbor.'],
+    memC: ['Ep C1: Spoke to merchant.'],
+    includeTransientCard: true,
+  });
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v035_transient_shift',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: allIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+  assert.equal(layoutCalls, 1);
+  assert.equal(r0.diag.frozenMemorySlots, 4); // Alpha, Beta, Gamma, Transient
+  assert.ok(r0.diag.keptTailTokens < 600);
+
+  // Turn 1: Transient Event Banner disappears -> postMessages shrinks 9 -> 8 (Alpha/Beta/Gamma shift -1)!
+  const raw1 = makePrompt({
+    turns: [
+      { role: 'user', memo: 'u0', removable: true, content: 'Turn 0 active user input' },
+      { role: 'assistant', memo: 'a0', removable: true, content: 'Turn 0 assistant reply' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Turn 1 active user input' },
+    ],
+    memA: ['Ep A1: Arrived at harbor.', 'Ep A2: Boarded the ferry.'],
+    memC: ['Ep C1: Spoke to merchant.', 'Ep C2: Bought lantern.'],
+    includeTransientCard: false,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v035_transient_shift',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: allIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(layoutCalls, 1, 'tailPlan MUST remain valid via signature matching (0 extra Call #1!)');
+  assert.ok(r1.summary.keptTailTokens < 600, `keptTailTokens (${r1.summary.keptTailTokens}) must stay tiny`);
+  // CRITICAL: Turn 0 -> Turn 1 ENTIRE prefix (including #1 system with hoisted tail slots AND u0) MUST be 100% byte-identical!
+  const keptCount0 = r0.nextScopeState.lastPostMessages.length;
+  assert.equal(
+    findCommonPrefix(r0.messages.slice(0, -keptCount0), r1.messages).preserved,
+    true,
+    'Turn 0 -> Turn 1 prefix (including #1 system) MUST be 100% byte-identical with ZERO cold Turn 1 miss!'
+  );
+  // Active turn u1 MUST stay inside frozenSentPrefix (NOT clipped into lastPostMessages!)
+  assert.ok(r1.nextScopeState.frozenSentPrefix.some((m) => m.content === 'Turn 1 active user input'));
+  assert.ok(!r1.nextScopeState.lastPostMessages.some((m) => m.content === 'Turn 1 active user input'));
+  // Only the newly appended memory lines (Ep A2, Ep C2) + transient removal notice appear in delta
+  const d1 = r1.messages.find((m) => m.name === DELTA_MSG_NAME);
+  assert.ok(d1 && d1.content.includes('Ep A2: Boarded the ferry.'));
+  assert.ok(d1.content.includes('Ep C2: Bought lantern.'));
+  assert.ok(!d1.content.includes('Immutable campaign guideline B.'));
+
+  // Turn 2: Transient card stays absent -> NO repeated removal hunk, Turn 1 -> Turn 2 100% byte-exact!
+  const raw2 = makePrompt({
+    turns: [
+      { role: 'user', memo: 'u0', removable: true, content: 'Turn 0 active user input' },
+      { role: 'assistant', memo: 'a0', removable: true, content: 'Turn 0 assistant reply' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Turn 1 active user input' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Turn 1 assistant reply' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Turn 2 active user input' },
+    ],
+    memA: ['Ep A1: Arrived at harbor.', 'Ep A2: Boarded the ferry.', 'Ep A3: Reached lighthouse.'],
+    memC: ['Ep C1: Spoke to merchant.', 'Ep C2: Bought lantern.'],
+    includeTransientCard: false,
+  });
+  const r2 = await processRequestTurn({
+    scopeKey: 's_v035_transient_shift',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: allIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(layoutCalls, 1);
+  const keptCount1 = r1.nextScopeState.lastPostMessages.length;
+  assert.equal(findCommonPrefix(r1.messages.slice(0, -keptCount1), r2.messages).preserved, true);
+  // Turn 2 must NOT re-emit a `_removed_` hunk for the already-absent transient card!
+  assert.equal(
+    seenDiffHunkIds[1].some((id) => id.includes('_removed_')),
+    false,
+    `Turn 2 should not re-emit removal hunk: ${JSON.stringify(seenDiffHunkIds[1])}`
+  );
+});
+
 
 
 

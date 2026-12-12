@@ -581,6 +581,7 @@ export function buildTailLayoutPayload(candidateSlots, contextInfo = {}, setting
         estimatedPostTokens: Number(contextInfo.estimatedPostTokens || 0),
         deadzoneTokenLimit: 2049,
         activeTurnNegOffset: contextInfo.activeTurnNegOffset ?? null,
+        ...(contextInfo.singleTurnBaseline ? { singleTurnBaseline: true } : {}),
       },
       slots: list.map((slot, idx) => ({
         slotKey: `s${idx}`,
@@ -592,14 +593,14 @@ export function buildTailLayoutPayload(candidateSlots, contextInfo = {}, setting
         isStaticAcrossTurns: Boolean(slot.isStatic),
         isLastMessage: slot.slotIdx === Number(contextInfo.postCount || 0) - 1,
         preview: truncatePreview(slot.currContent || '', previewBudget),
-        ...(slot.isStatic
-          ? {}
-          : {
+        ...(!slot.isStatic && slot.prevContent
+          ? {
               prevPreview: truncatePreview(
-                slot.prevContent || '',
+                slot.prevContent,
                 Math.max(120, Math.floor(previewBudget * 0.5))
               ),
-            }),
+            }
+          : {}),
       })),
     };
 
@@ -611,7 +612,9 @@ export function buildTailLayoutPayload(candidateSlots, contextInfo = {}, setting
         type: 'choice',
         instructions: slot.isStatic
           ? `For static trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we hoist it into the frozen prefix to eliminate deadzone overflow, or keep it at the tail?`
-          : `For mutating trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we freeze its base version in the prefix and append only per-turn incremental diffs to the tail (ideal for growing long-term memory/summaries), or keep the whole message at the tail?`,
+          : slot.singleTurnBaseline
+            ? `On this baseline turn, for trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we freeze its base version in the leading prefix and append only future incremental diffs to the tail (ideal for static rules/lore or growing long-term memory/summaries to prevent Turn 1 cache misses), or keep the whole message at the tail?`
+            : `For mutating trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we freeze its base version in the prefix and append only per-turn incremental diffs to the tail (ideal for growing long-term memory/summaries), or keep the whole message at the tail?`,
         criteria: slot.isStatic ? TAIL_STATIC_ACTION_CRITERIA : TAIL_MUTATING_ACTION_CRITERIA,
       };
 

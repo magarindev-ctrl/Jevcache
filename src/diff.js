@@ -4,6 +4,7 @@ import {
   multimodalFingerprint,
   partitionMessages,
   getTurnMessageId,
+  matchTailSlotsInPostMessages,
 } from './scope.js';
 
 /**
@@ -670,63 +671,72 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     postCountOverride
   );
 
-  // Locate where the previous conversation ended inside current raw messages.
-  // Only consider `prevLastChat` when it actually resides inside `prevZone.prefixMessages`
-  // (not inside a trimmed shifted post-chat suffix).
-  const prevPrefixEnd = prevZone.prefixMessages.length;
-  const prevLastChat =
-    prevZone.part.chatEnd >= 0 && prevZone.part.chatEnd < prevPrefixEnd
-      ? prevRawMessages[prevZone.part.chatEnd]
+  let currOverlapPrefix;
+  let newTailMessages;
+  let prevCompareEntries;
+  let currCompareEntries;
+
+  if (isSlidingWindow && prevZone.preChatMessages.length > 0) {
+    // In sliding-window mode, ONLY `preChat` is frozen across turns; `currZone.chatMessages`
+    // is emitted fresh via `assembleSlidingChatWithDeltas`. Never diff sliding chat turns or
+    // inter-chat summary/system injections that scrolled out or got compressed by long-term memory!
+    currOverlapPrefix = currZone.preChatMessages;
+    newTailMessages = currZone.chatMessages;
+    prevCompareEntries = prevZone.preChatMessages.map((m, idx) => ({ origIdx: idx, msg: m }));
+    currCompareEntries = currZone.preChatMessages.map((m, idx) => ({ origIdx: idx, msg: m }));
+  } else {
+    // Locate where the previous conversation ended inside current raw messages.
+    // Only consider `prevLastChat` when it actually resides inside `prevZone.prefixMessages`
+    // (not inside a trimmed shifted post-chat suffix).
+    const prevPrefixEnd = prevZone.prefixMessages.length;
+    const prevLastChat =
+      prevZone.part.chatEnd >= 0 && prevZone.part.chatEnd < prevPrefixEnd
+        ? prevRawMessages[prevZone.part.chatEnd]
+        : null;
+    const prevLastChatId = prevLastChat
+      ? getTurnMessageId(prevLastChat, prevZone.part.chatEnd)
       : null;
-  const prevLastChatId = prevLastChat
-    ? getTurnMessageId(prevLastChat, prevZone.part.chatEnd)
-    : null;
 
-  let currOverlapEnd = Math.min(currZone.prefixMessages.length, prevPrefixEnd);
-  const hasUniquePrevLastChatId =
-    Boolean(prevLastChatId) &&
-    !prevLastChatId.startsWith('idx:') &&
-    !prevLastChatId.startsWith('anon:');
+    let currOverlapEnd = Math.min(currZone.prefixMessages.length, prevPrefixEnd);
+    const hasUniquePrevLastChatId =
+      Boolean(prevLastChatId) &&
+      !prevLastChatId.startsWith('idx:') &&
+      !prevLastChatId.startsWith('anon:');
 
-  if (hasUniquePrevLastChatId) {
-    const foundIdx = currZone.prefixMessages.findIndex(
-      (m, idx) => getTurnMessageId(m, idx) === prevLastChatId
-    );
-    if (foundIdx >= 0) {
-      currOverlapEnd = foundIdx + 1;
-    } else if (isSlidingWindow) {
-      // Every previous chat turn slid out — compare preChat only!
-      currOverlapEnd = currZone.preChatMessages.length;
+    if (hasUniquePrevLastChatId) {
+      const foundIdx = currZone.prefixMessages.findIndex(
+        (m, idx) => getTurnMessageId(m, idx) === prevLastChatId
+      );
+      if (foundIdx >= 0) {
+        currOverlapEnd = foundIdx + 1;
+      } else if (isSlidingWindow) {
+        currOverlapEnd = currZone.preChatMessages.length;
+      }
+    } else if (isSlidingWindow && prevLastChatId) {
+      const foundIdx = currZone.prefixMessages.findIndex(
+        (m, idx) => idx < prevPrefixEnd && getTurnMessageId(m, idx) === prevLastChatId
+      );
+      if (foundIdx >= 0) {
+        currOverlapEnd = foundIdx + 1;
+      } else {
+        currOverlapEnd = currZone.preChatMessages.length;
+      }
     }
-  } else if (isSlidingWindow && prevLastChatId) {
-    // Content-hash fallback (`anon:`) ONLY in sliding-window mode, clamped to `prevPrefixEnd`
-    // so a repeated trailing message can never jump forward and swallow `newTailMessages`.
-    const foundIdx = currZone.prefixMessages.findIndex(
-      (m, idx) => idx < prevPrefixEnd && getTurnMessageId(m, idx) === prevLastChatId
-    );
-    if (foundIdx >= 0) {
-      currOverlapEnd = foundIdx + 1;
-    } else {
-      currOverlapEnd = currZone.preChatMessages.length;
+
+    currOverlapPrefix = currZone.prefixMessages.slice(0, currOverlapEnd);
+    newTailMessages = currZone.prefixMessages.slice(currOverlapEnd);
+
+    prevCompareEntries = [];
+    for (let idx = 0; idx < prevZone.prefixMessages.length; idx++) {
+      const m = prevZone.prefixMessages[idx];
+      if (isSlidingWindow) {
+        const id = getTurnMessageId(m, idx);
+        if (frontTrimmedIds.has(id)) continue;
+      }
+      prevCompareEntries.push({ origIdx: idx, msg: m });
     }
+    currCompareEntries = currOverlapPrefix.map((m, idx) => ({ origIdx: idx, msg: m }));
   }
-
-  const currOverlapPrefix = currZone.prefixMessages.slice(0, currOverlapEnd);
-  const newTailMessages = currZone.prefixMessages.slice(currOverlapEnd);
-
-  // When maxContext / split-range sliding window trimmed older chat turns, exclude those
-  // trimmed turns from the prev comparison list so they never produce false 'removed' hunks
-  // or inflate changeRatio!
-  const prevCompareEntries = [];
-  for (let idx = 0; idx < prevZone.prefixMessages.length; idx++) {
-    const m = prevZone.prefixMessages[idx];
-    if (isSlidingWindow) {
-      const id = getTurnMessageId(m, idx);
-      if (frontTrimmedIds.has(id)) continue;
-    }
-    prevCompareEntries.push({ origIdx: idx, msg: m });
-  }
-  const currCompareEntries = currOverlapPrefix.map((m, idx) => ({ origIdx: idx, msg: m }));
 
   const prevCompareMsgs = prevCompareEntries.map((e) => e.msg);
   const currCompareMsgs = currCompareEntries.map((e) => e.msg);
@@ -901,22 +911,80 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
   };
 }
 
+function resolveFrozenTailSlotPair(slot, prev, curr, prevPost, currPost, prevMatch, currMatch) {
+  const neg = Number(slot?.negOffset || 0);
+  if (neg <= 0) return { prevPresent: false, currPresent: false, pm: null, cm: null };
+
+  let prevPresent = false;
+  let pm = null;
+  if (prevMatch && Array.isArray(prevPost)) {
+    if (prevMatch.has(neg)) {
+      prevPresent = true;
+      pm = prevPost[prevMatch.get(neg)] || null;
+    }
+  } else if (prev.length >= neg) {
+    prevPresent = true;
+    pm = prev[prev.length - neg] || null;
+  }
+
+  let currPresent = false;
+  let cm = null;
+  if (currMatch && Array.isArray(currPost)) {
+    if (currMatch.has(neg)) {
+      currPresent = true;
+      cm = currPost[currMatch.get(neg)] || null;
+    }
+  } else if (curr.length >= neg) {
+    currPresent = true;
+    cm = curr[curr.length - neg] || null;
+  }
+
+  // If a transient card disappeared on an earlier turn and reappeared now, compare against
+  // the frozen baseMessage sitting in the prefix so an unchanged reappearance emits 0 diff.
+  if (!prevPresent && currPresent && slot?.baseMessage) {
+    pm = slot.baseMessage;
+  }
+
+  return { prevPresent, currPresent, pm, cm };
+}
+
 /**
  * Fast byte-exact check whether any frozen trailing tail slot (`hoist_static_to_prefix` or
  * `freeze_base_and_diff`) mutated between `prevRawMessages` and `currRawMessages`.
  */
-export function hasFrozenTailSlotChanges(prevRawMessages, currRawMessages, frozenTailSlots) {
+export function hasFrozenTailSlotChanges(
+  prevRawMessages,
+  currRawMessages,
+  frozenTailSlots,
+  { tailPlan = null, prevPostMessages = null, currPostMessages = null } = {}
+) {
   const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
   const slots = Array.isArray(frozenTailSlots) ? frozenTailSlots : [];
   if (slots.length === 0) return false;
 
+  const prevMatch =
+    tailPlan && Array.isArray(prevPostMessages)
+      ? matchTailSlotsInPostMessages(tailPlan, prevPostMessages).matchesByNegOffset
+      : null;
+  const currMatch =
+    tailPlan && Array.isArray(currPostMessages)
+      ? matchTailSlotsInPostMessages(tailPlan, currPostMessages).matchesByNegOffset
+      : null;
+
   for (const slot of slots) {
-    const neg = Number(slot?.negOffset || 0);
-    if (neg <= 0 || prev.length < neg || curr.length < neg) continue;
-    const pm = prev[prev.length - neg];
-    const cm = curr[curr.length - neg];
-    if (messageFingerprint(pm) !== messageFingerprint(cm)) {
+    const { prevPresent, currPresent, pm, cm } = resolveFrozenTailSlotPair(
+      slot,
+      prev,
+      curr,
+      prevPostMessages,
+      currPostMessages,
+      prevMatch,
+      currMatch
+    );
+    if (!prevPresent && !currPresent) continue;
+    if (prevPresent && !currPresent) return true;
+    if (pm && cm && messageFingerprint(pm) !== messageFingerprint(cm)) {
       return true;
     }
   }
@@ -933,7 +1001,13 @@ export function extractFrozenTailSlotDiffs(
   prevRawMessages,
   currRawMessages,
   frozenTailSlots,
-  { lorebookHints = [], totalPrevChars = 1 } = {}
+  {
+    lorebookHints = [],
+    totalPrevChars = 1,
+    tailPlan = null,
+    prevPostMessages = null,
+    currPostMessages = null,
+  } = {}
 ) {
   const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
@@ -946,13 +1020,66 @@ export function extractFrozenTailSlotDiffs(
     return { hunks, changedChars };
   }
 
+  const prevMatch =
+    tailPlan && Array.isArray(prevPostMessages)
+      ? matchTailSlotsInPostMessages(tailPlan, prevPostMessages).matchesByNegOffset
+      : null;
+  const currMatch =
+    tailPlan && Array.isArray(currPostMessages)
+      ? matchTailSlotsInPostMessages(tailPlan, currPostMessages).matchesByNegOffset
+      : null;
+
   const ordered = [...slots].sort((a, b) => Number(b?.negOffset || 0) - Number(a?.negOffset || 0));
 
   for (const slot of ordered) {
     const neg = Number(slot?.negOffset || 0);
-    if (neg <= 0 || prev.length < neg || curr.length < neg) continue;
-    const pm = prev[prev.length - neg];
-    const cm = curr[curr.length - neg];
+    if (neg <= 0) continue;
+    const { prevPresent, currPresent, pm, cm } = resolveFrozenTailSlotPair(
+      slot,
+      prev,
+      curr,
+      prevPostMessages,
+      currPostMessages,
+      prevMatch,
+      currMatch
+    );
+    if (!prevPresent && !currPresent) continue;
+
+    // A transient tail card that was frozen at baseline disappeared on this turn: emit a compact
+    // removal notice without breaking `#1 system` or mis-comparing adjacent cards.
+    if (prevPresent && !currPresent && pm) {
+      const removedText = String(pm.content || '');
+      if (!removedText.trim()) continue;
+      changedChars += Math.min(removedText.length, 400);
+      const matchedLorebook = matchLorebookHint(removedText, lorebookHints);
+      hunks.push({
+        id: `tail_neg${neg}_removed_${hunks.length}`,
+        changeKind: 'removed',
+        messageIndex: -neg,
+        prevMessageIndex: -neg,
+        inPreChat: false,
+        isFrozenTailSlot: true,
+        tailNegOffset: neg,
+        tailSlotAction: slot.action || 'freeze_base_and_diff',
+        role: pm.role || slot.role || 'system',
+        memo: pm.memo || null,
+        beforeText: removedText,
+        afterText: '',
+        contextBefore: '',
+        contextAfter: '',
+        prefixShare: Math.min(removedText.length, 400) / denom,
+        candidates: [],
+        hints: {
+          enclosingTag: null,
+          enclosingHeading: null,
+          matchedLorebook,
+          positionLabel: `Post-Slot -${neg} (${capitalizeRole(pm.role || slot.role)})`,
+          stableKeySeed: `tail:${neg}:${pm.role || slot.role || 'system'}:${matchedLorebook || hashText(removedText.slice(0, 64))}`,
+        },
+      });
+      continue;
+    }
+
     if (!pm || !cm) continue;
     if (messageFingerprint(pm) === messageFingerprint(cm)) continue;
 
