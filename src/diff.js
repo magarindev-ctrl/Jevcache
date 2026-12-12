@@ -901,6 +901,119 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
   };
 }
 
+/**
+ * Fast byte-exact check whether any frozen trailing tail slot (`hoist_static_to_prefix` or
+ * `freeze_base_and_diff`) mutated between `prevRawMessages` and `currRawMessages`.
+ */
+export function hasFrozenTailSlotChanges(prevRawMessages, currRawMessages, frozenTailSlots) {
+  const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
+  const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
+  const slots = Array.isArray(frozenTailSlots) ? frozenTailSlots : [];
+  if (slots.length === 0) return false;
+
+  for (const slot of slots) {
+    const neg = Number(slot?.negOffset || 0);
+    if (neg <= 0 || prev.length < neg || curr.length < neg) continue;
+    const pm = prev[prev.length - neg];
+    const cm = curr[curr.length - neg];
+    if (messageFingerprint(pm) !== messageFingerprint(cm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extract hierarchical diff hunks for trailing tail slots whose base versions are frozen in
+ * the prefix (e.g., rolling long-term memory summaries or hoisted static cards that later mutate).
+ * Uses unique negative `messageIndex = -negOffset` so span dedup & blueprint slot keys never
+ * collide with `preChat` indices `0..N`.
+ */
+export function extractFrozenTailSlotDiffs(
+  prevRawMessages,
+  currRawMessages,
+  frozenTailSlots,
+  { lorebookHints = [], totalPrevChars = 1 } = {}
+) {
+  const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
+  const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
+  const slots = Array.isArray(frozenTailSlots) ? frozenTailSlots : [];
+  const denom = Math.max(1, Number(totalPrevChars) || 1);
+  const hunks = [];
+  let changedChars = 0;
+
+  if (slots.length === 0) {
+    return { hunks, changedChars };
+  }
+
+  const ordered = [...slots].sort((a, b) => Number(b?.negOffset || 0) - Number(a?.negOffset || 0));
+
+  for (const slot of ordered) {
+    const neg = Number(slot?.negOffset || 0);
+    if (neg <= 0 || prev.length < neg || curr.length < neg) continue;
+    const pm = prev[prev.length - neg];
+    const cm = curr[curr.length - neg];
+    if (!pm || !cm) continue;
+    if (messageFingerprint(pm) === messageFingerprint(cm)) continue;
+
+    const prevText = String(pm.content || '');
+    const currText = String(cm.content || '');
+    if (prevText === currText) continue;
+
+    const textHunks = diffTextHunks(prevText, currText);
+    for (const th of textHunks) {
+      const deltaLen = Math.max(th.beforeText.length, th.afterText.length);
+      changedChars += deltaLen;
+      const candidates =
+        th.changeKind === 'removed'
+          ? []
+          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd);
+
+      const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
+      const enclosingTag = sectionCand?.enclosingTag || null;
+      const enclosingHeading = sectionCand?.enclosingHeading || null;
+      const matchedLorebook = matchLorebookHint(
+        sectionCand?.text || th.afterText || th.beforeText,
+        lorebookHints
+      );
+
+      const ctxBefore = currText.slice(Math.max(0, th.afterStart - 220), th.afterStart);
+      const ctxAfter = currText.slice(th.afterEnd, Math.min(currText.length, th.afterEnd + 220));
+
+      hunks.push({
+        id: `tail_neg${neg}_hunk_${hunks.length}`,
+        changeKind: th.changeKind,
+        messageIndex: -neg,
+        prevMessageIndex: -neg,
+        inPreChat: false,
+        isFrozenTailSlot: true,
+        tailNegOffset: neg,
+        tailSlotAction: slot.action || 'freeze_base_and_diff',
+        bLineStart: th.bLineStart,
+        role: cm.role || 'system',
+        memo: cm.memo || null,
+        beforeText: th.beforeText,
+        afterText: th.afterText,
+        afterStart: th.afterStart,
+        afterEnd: th.afterEnd,
+        contextBefore: ctxBefore,
+        contextAfter: ctxAfter,
+        prefixShare: deltaLen / denom,
+        candidates,
+        hints: {
+          enclosingTag,
+          enclosingHeading,
+          matchedLorebook,
+          positionLabel: `Post-Slot -${neg} (${capitalizeRole(cm.role)})`,
+          stableKeySeed: `tail:${neg}:${cm.role || 'system'}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
+        },
+      });
+    }
+  }
+
+  return { hunks, changedChars };
+}
+
 function capitalizeRole(role) {
   const s = String(role || 'system');
   return s.charAt(0).toUpperCase() + s.slice(1);

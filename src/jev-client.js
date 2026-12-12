@@ -176,16 +176,22 @@ export function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = nu
   return { model, state, questions };
 }
 
-export function chunkHunksForJev(hunks, settings) {
+export function chunkHunksForJev(hunks, settings, maxBatches = 4) {
   const list = Array.isArray(hunks) ? hunks : [];
   if (list.length === 0) return [];
-  const batchSize = Math.max(1, settings?.maxHunksPerBatch || 8);
+  const capBatches = Math.max(1, Math.trunc(Number(maxBatches) || 4));
+  const configuredSize = Math.max(1, settings?.maxHunksPerBatch || 8);
+  // If hunk count exceeds `capBatches * configuredSize`, widen batch size up to 16 so every hunk
+  // stays inside the strict per-turn Jev call cap (byte-budget loop shrinks previews automatically).
+  const effectiveBatchSize =
+    list.length > capBatches * configuredSize
+      ? Math.min(16, Math.ceil(list.length / capBatches))
+      : configuredSize;
   const batches = [];
-  for (let i = 0; i < list.length; i += batchSize) {
-    batches.push(list.slice(i, i + batchSize));
+  for (let i = 0; i < list.length; i += effectiveBatchSize) {
+    batches.push(list.slice(i, i + effectiveBatchSize));
   }
-  // Cap at 4 batches (up to 32 hunks with default batchSize=8) to guarantee bounded latency/cost.
-  return batches.slice(0, 4);
+  return batches.slice(0, capBatches);
 }
 
 function getDefaultFetch(api) {
@@ -416,10 +422,11 @@ export async function evaluateHunksWithJev({
   apiKey,
   settings,
   threeTurnProfile = null,
+  maxBatches = 4,
   fetchFn = null,
   api = null,
 }) {
-  const batches = chunkHunksForJev(hunks, settings);
+  const batches = chunkHunksForJev(hunks, settings, maxBatches);
   if (batches.length === 0) {
     return {
       ok: true,
@@ -486,6 +493,431 @@ export async function evaluateHunksWithJev({
     },
     latencyMs: maxLatencyMs,
     callCount: results.length,
+  };
+}
+
+// ============================================================================
+// Call #1: Epoch Tail Layout Planner (shifted trailing post-chat optimization)
+// ============================================================================
+
+const TAIL_STATIC_ACTION_CRITERIA = Object.freeze({
+  hoist_static_to_prefix:
+    'Unchanged static world/lore/rules/reference/OOC block whose behavior does not depend on sitting at the very end of the prompt. Hoisting it into the frozen prefix dramatically improves LLM prompt cache hits.',
+  keep_at_tail:
+    'Recency-critical final formatting rule, jailbreak/output directive, or immediate user-turn wrapper that MUST remain at the end of the prompt to preserve reply quality.',
+});
+
+const TAIL_MUTATING_ACTION_CRITERIA = Object.freeze({
+  freeze_base_and_diff:
+    'Large incrementally growing or updating reference block (such as long-term memory summary, story recap, dossier, or tracker) where freezing the base version in the earlier prefix and appending only per-turn diffs to the tail preserves complete memory while maximizing prompt caching.',
+  keep_at_tail:
+    'Ephemeral or completely turn-specific prompt block that is rewritten from scratch every turn or must stay verbatim at the very end of the prompt.',
+});
+
+const TAIL_ROLE_CRITERIA = Object.freeze({
+  system:
+    'Reference, memory, lore, rules, or system-framed context that works cleanly as role="system" inside the leading systemInstruction cache zone.',
+  keep_role:
+    'Dialogue, persona, or user-framed card that should preserve its original role inside the frozen prefix.',
+});
+
+const TAIL_RECENCY_CRITERIA = Object.freeze({
+  true: 'Moving this block from the trailing tail into the earlier frozen prefix would noticeably degrade reply quality, format adherence, or instruction following.',
+  false:
+    'Moving this block earlier (with incremental updates appended to the tail when it mutates) keeps reply quality intact while unlocking major prompt cache savings.',
+});
+
+const TAIL_LAYOUT_MIN_CONF = 0.65;
+const TAIL_LAYOUT_MAX_RECENCY = 0.7;
+
+export function buildTailLayoutPayload(candidateSlots, contextInfo = {}, settings = null) {
+  const model = resolveModelSlug(settings);
+  const maxBytes = settings?.maxStateBytes || 24000;
+  const list = Array.isArray(candidateSlots) ? candidateSlots.slice(0, 8) : [];
+
+  let previewBudget = 760;
+  let state = null;
+  let questions = null;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    state = {
+      task: 'Optimize LLM prompt caching (leading systemInstruction Checkpoint #1 and keeping trailing tail under the 2049-token implicit cache deadzone for Checkpoint #2) by classifying each shifted trailing post-chat slot.',
+      context: {
+        totalMessages: Number(contextInfo.totalMessages || 0),
+        postCount: Number(contextInfo.postCount || 0),
+        estimatedPostTokens: Number(contextInfo.estimatedPostTokens || 0),
+        deadzoneTokenLimit: 2049,
+        activeTurnNegOffset: contextInfo.activeTurnNegOffset ?? null,
+      },
+      slots: list.map((slot, idx) => ({
+        slotKey: `s${idx}`,
+        slotIndexInPost: slot.slotIdx,
+        negOffsetFromEnd: slot.negOffset,
+        role: slot.role,
+        chars: slot.chars,
+        estimatedTokens: slot.estimatedTokens,
+        isStaticAcrossTurns: Boolean(slot.isStatic),
+        isLastMessage: slot.slotIdx === Number(contextInfo.postCount || 0) - 1,
+        preview: truncatePreview(slot.currContent || '', previewBudget),
+        ...(slot.isStatic
+          ? {}
+          : {
+              prevPreview: truncatePreview(
+                slot.prevContent || '',
+                Math.max(120, Math.floor(previewBudget * 0.5))
+              ),
+            }),
+      })),
+    };
+
+    questions = {};
+    for (let i = 0; i < list.length; i++) {
+      const slot = list[i];
+      const prefix = `s${i}`;
+      questions[`${prefix}_action`] = {
+        type: 'choice',
+        instructions: slot.isStatic
+          ? `For static trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we hoist it into the frozen prefix to eliminate deadzone overflow, or keep it at the tail?`
+          : `For mutating trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we freeze its base version in the prefix and append only per-turn incremental diffs to the tail (ideal for growing long-term memory/summaries), or keep the whole message at the tail?`,
+        criteria: slot.isStatic ? TAIL_STATIC_ACTION_CRITERIA : TAIL_MUTATING_ACTION_CRITERIA,
+      };
+
+      questions[`${prefix}_role`] = {
+        type: 'choice',
+        instructions: `If slot "${prefix}" is moved into the frozen prefix, should it become role="system" (to join the leading systemInstruction cache block) or keep its original role="${slot.role}"?`,
+        criteria: TAIL_ROLE_CRITERIA,
+      };
+
+      questions[`${prefix}_recency`] = {
+        type: 'noul',
+        instructions: `For slot "${prefix}", would moving it out of the trailing tail noticeably harm reply quality or format adherence?`,
+        criteria: TAIL_RECENCY_CRITERIA,
+      };
+    }
+
+    const totalBytes = utf8ByteLength(JSON.stringify({ model, state, questions }));
+    if (totalBytes <= maxBytes || previewBudget <= 120) {
+      break;
+    }
+    previewBudget = Math.max(120, Math.floor(previewBudget * 0.55));
+  }
+
+  return { model, state, questions, evaluatedSlots: list };
+}
+
+export function interpretTailLayoutDecision(slot, answers, index) {
+  if (!slot || slot.lockedKeepAtTail) {
+    return {
+      negOffset: slot?.negOffset ?? 0,
+      slotIdx: slot?.slotIdx ?? index,
+      role: slot?.role || 'user',
+      action: 'keep_at_tail',
+      hoistRole: 'keep_role',
+      actionConfidence: 1,
+      recencyProb: 1,
+      locked: true,
+      fallbackReason: slot?.lockReason || 'locked',
+    };
+  }
+
+  const prefix = `s${index}`;
+  const actionAns = answers?.[`${prefix}_action`] || null;
+  const roleAns = answers?.[`${prefix}_role`] || null;
+  const recencyAns = answers?.[`${prefix}_recency`] || null;
+
+  let rawAction = actionAns?.choice || 'keep_at_tail';
+  const actionConfidence = Number(actionAns?.confidence ?? 0);
+  const recencyProb = Number.isFinite(Number(recencyAns?.noul)) ? Number(recencyAns.noul) : 0.5;
+
+  // Enforce consistency between static/mutating slots and action type.
+  if (slot.isStatic && rawAction === 'freeze_base_and_diff') {
+    rawAction = 'hoist_static_to_prefix';
+  } else if (!slot.isStatic && rawAction === 'hoist_static_to_prefix') {
+    rawAction = 'freeze_base_and_diff';
+  }
+
+  let action = 'keep_at_tail';
+  let fallbackReason = null;
+  if (rawAction === 'hoist_static_to_prefix' || rawAction === 'freeze_base_and_diff') {
+    if (actionConfidence < TAIL_LAYOUT_MIN_CONF) {
+      fallbackReason = 'low_confidence';
+    } else if (recencyProb >= TAIL_LAYOUT_MAX_RECENCY) {
+      fallbackReason = 'high_recency_sensitivity';
+    } else {
+      action = rawAction;
+    }
+  }
+
+  const roleConfidence = Number(roleAns?.confidence ?? 0);
+  const hoistRole =
+    slot.role === 'system'
+      ? 'system'
+      : roleAns?.choice === 'system' && roleConfidence >= 0.55
+        ? 'system'
+        : 'keep_role';
+
+  return {
+    negOffset: slot.negOffset,
+    slotIdx: slot.slotIdx,
+    role: slot.role,
+    isStatic: Boolean(slot.isStatic),
+    action,
+    hoistRole,
+    actionConfidence,
+    recencyProb,
+    locked: false,
+    fallbackReason,
+  };
+}
+
+export async function evaluateTailLayoutWithJev({
+  candidateSlots,
+  contextInfo = {},
+  apiKey,
+  settings,
+  fetchFn = null,
+  api = null,
+}) {
+  const list = Array.isArray(candidateSlots) ? candidateSlots.slice(0, 8) : [];
+  if (list.length === 0) {
+    return {
+      ok: true,
+      decisions: [],
+      resolvedModel: resolveModelSlug(settings),
+      usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+      latencyMs: 0,
+      callCount: 0,
+    };
+  }
+
+  const payload = buildTailLayoutPayload(list, contextInfo, settings);
+  const res = await callJevDecisions({
+    apiKey,
+    model: payload.model,
+    state: payload.state,
+    questions: payload.questions,
+    timeoutMs: settings?.timeoutMs ?? 4000,
+    fetchFn,
+    api,
+  });
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      reason: res.reason,
+      httpStatus: res.httpStatus || null,
+      error: res.error,
+      latencyMs: res.latencyMs || 0,
+      callCount: 1,
+    };
+  }
+
+  const decisions = payload.evaluatedSlots.map((slot, idx) =>
+    interpretTailLayoutDecision(slot, res.answers, idx)
+  );
+
+  return {
+    ok: true,
+    decisions,
+    resolvedModel: res.resolvedModel || payload.model,
+    usage: {
+      inputTokens: res.usage?.inputTokens || 0,
+      outputTokens: res.usage?.outputTokens || 0,
+      costUsd: res.usage?.costUsd || 0,
+    },
+    latencyMs: res.latencyMs || 0,
+    callCount: 1,
+  };
+}
+
+// ============================================================================
+// Call #3: Conditional Adaptive Tail Refinement (NEVER drops memory_summary)
+// ============================================================================
+
+const REFINEMENT_MIN_CONF = 0.65;
+
+export function buildTailRefinementPayload(candidates, tailContext = {}, settings = null) {
+  const model = resolveModelSlug(settings);
+  const maxBytes = settings?.maxStateBytes || 24000;
+  const list = Array.isArray(candidates) ? candidates.slice(0, 8) : [];
+
+  let previewBudget = 560;
+  let state = null;
+  let questions = null;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    state = {
+      task: 'Refine a large per-turn tail delta block to eliminate bloat and redundant noise so the prompt tail stays compact for implicit caching. CRITICAL RULE: Never drop or discard long-term memory (memory_summary) entries; memory_summary items may ONLY be kept as-is or tightened to a strictly complete minimal boundary that still contains the full newly added/changed memory content.',
+      tailContext: {
+        preliminaryDeltaTokens: Number(tailContext.preliminaryDeltaTokens || 0),
+        keptPostTokens: Number(tailContext.keptPostTokens || 0),
+        deadzoneTokenLimit: 2049,
+      },
+      candidates: list.map((c, idx) => ({
+        key: `r${idx}`,
+        hunkId: c.hunkId,
+        sourceCategory: c.sourceCategory,
+        positionLabel: c.positionLabel || null,
+        selectedLevel: c.selectedLevel || null,
+        selectedTokens: c.selectedTokens || 0,
+        selectedPreview: truncatePreview(c.selectedText || '', previewBudget),
+        ...(c.minimalText
+          ? {
+              minimalLevel: c.minimalLevel,
+              minimalTokens: c.minimalTokens || 0,
+              minimalPreview: truncatePreview(
+                c.minimalText,
+                Math.max(120, Math.floor(previewBudget * 0.6))
+              ),
+            }
+          : {}),
+      })),
+    };
+
+    questions = {};
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
+      const prefix = `r${i}`;
+      const isMemory = c.sourceCategory === 'memory_summary';
+      const hasMinimal = Boolean(
+        c.minimalText && c.selectedText && c.minimalText.length < c.selectedText.length
+      );
+
+      const criteria = {
+        keep_selected:
+          'The currently selected block needs its full surrounding context to remain clear and accurate; keep it unchanged.',
+      };
+      if (hasMinimal) {
+        criteria.tighten_to_minimal =
+          'The smaller minimal candidate already contains the complete meaningful change clearly on its own; tighten to minimal to save tail delta tokens without losing information.';
+      }
+      if (!isMemory) {
+        criteria.drop_redundant_noise =
+          'This non-memory item is redundant, already covered elsewhere, or minor cosmetic/formatting churn that can be safely omitted from the tail delta.';
+      }
+
+      questions[`${prefix}_refine`] = {
+        type: 'choice',
+        instructions: isMemory
+          ? `For long-term memory entry "${prefix}" (${c.hunkId}, ~${c.selectedTokens} tok), NEVER drop it. Choose whether to keep the selected block or tighten it to the minimal candidate (~${c.minimalTokens || c.selectedTokens} tok) if the minimal block is completely self-contained.`
+          : `For tail delta entry "${prefix}" (${c.hunkId}, category=${c.sourceCategory}, ~${c.selectedTokens} tok), choose whether to keep it, tighten to minimal${hasMinimal ? ` (~${c.minimalTokens} tok)` : ''}, or drop it as redundant noise.`,
+        criteria,
+      };
+    }
+
+    const totalBytes = utf8ByteLength(JSON.stringify({ model, state, questions }));
+    if (totalBytes <= maxBytes || previewBudget <= 120) {
+      break;
+    }
+    previewBudget = Math.max(120, Math.floor(previewBudget * 0.55));
+  }
+
+  return { model, state, questions, evaluatedCandidates: list };
+}
+
+export function interpretTailRefinementDecision(candidate, answers, index) {
+  const prefix = `r${index}`;
+  const ans = answers?.[`${prefix}_refine`] || null;
+  const rawChoice = ans?.choice || 'keep_selected';
+  const confidence = Number(ans?.confidence ?? 0);
+  const isMemory = candidate?.sourceCategory === 'memory_summary';
+  const hasValidMinimal = Boolean(
+    candidate?.minimalText &&
+      candidate?.selectedText &&
+      candidate.minimalText.length < candidate.selectedText.length
+  );
+
+  let action = 'keep_selected';
+  let rejectedReason = null;
+
+  if (confidence >= REFINEMENT_MIN_CONF) {
+    if (rawChoice === 'drop_redundant_noise') {
+      if (isMemory) {
+        // Hard invariant: long-term memory entries are NEVER dropped!
+        action = 'keep_selected';
+        rejectedReason = 'memory_protected_from_drop';
+      } else {
+        action = 'drop_redundant_noise';
+      }
+    } else if (rawChoice === 'tighten_to_minimal') {
+      if (hasValidMinimal) {
+        action = 'tighten_to_minimal';
+      } else {
+        action = 'keep_selected';
+        rejectedReason = 'no_smaller_minimal_candidate';
+      }
+    }
+  } else if (rawChoice !== 'keep_selected') {
+    rejectedReason = 'low_confidence';
+  }
+
+  return {
+    entryId: candidate?.entryId ?? index,
+    hunkId: candidate?.hunkId || null,
+    sourceCategory: candidate?.sourceCategory || 'other_dynamic',
+    action,
+    confidence,
+    rejectedReason,
+  };
+}
+
+export async function evaluateTailRefinementWithJev({
+  candidates,
+  tailContext = {},
+  apiKey,
+  settings,
+  fetchFn = null,
+  api = null,
+}) {
+  const list = Array.isArray(candidates) ? candidates.slice(0, 8) : [];
+  if (list.length === 0) {
+    return {
+      ok: true,
+      decisions: [],
+      resolvedModel: resolveModelSlug(settings),
+      usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+      latencyMs: 0,
+      callCount: 0,
+    };
+  }
+
+  const payload = buildTailRefinementPayload(list, tailContext, settings);
+  const res = await callJevDecisions({
+    apiKey,
+    model: payload.model,
+    state: payload.state,
+    questions: payload.questions,
+    timeoutMs: settings?.timeoutMs ?? 4000,
+    fetchFn,
+    api,
+  });
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      reason: res.reason,
+      httpStatus: res.httpStatus || null,
+      error: res.error,
+      latencyMs: res.latencyMs || 0,
+      callCount: 1,
+    };
+  }
+
+  const decisions = payload.evaluatedCandidates.map((c, idx) =>
+    interpretTailRefinementDecision(c, res.answers, idx)
+  );
+
+  return {
+    ok: true,
+    decisions,
+    resolvedModel: res.resolvedModel || payload.model,
+    usage: {
+      inputTokens: res.usage?.inputTokens || 0,
+      outputTokens: res.usage?.outputTokens || 0,
+      costUsd: res.usage?.costUsd || 0,
+    },
+    latencyMs: res.latencyMs || 0,
+    callCount: 1,
   };
 }
 

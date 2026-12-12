@@ -439,6 +439,38 @@ export function createSettingsUI(controller) {
       },
     });
 
+    const tailOptCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.tailOptimizationEnabled !== false,
+      onChange: (e) => {
+        draft.tailOptimizationEnabled = e.target.checked;
+      },
+    });
+
+    const adaptiveRefineCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.adaptiveTailRefinement !== false,
+      onChange: (e) => {
+        draft.adaptiveTailRefinement = e.target.checked;
+      },
+    });
+
+    const maxCallsSelect = el(
+      'select',
+      {
+        className: 'jc-select',
+        onChange: (e) => {
+          draft.maxJevCallsPerTurn = Number(e.target.value) || 3;
+        },
+      },
+      [
+        el('option', { value: '3', text: '최대 3회 (배치 설계 + 디프 판정 + 비대 꼬리 정제 · 권장)' }),
+        el('option', { value: '2', text: '최대 2회 (배치 설계 + 디프 판정)' }),
+        el('option', { value: '1', text: '최대 1회 (최소 지연 · 기본 디프 판정 우선)' }),
+      ]
+    );
+    maxCallsSelect.value = String(draft.maxJevCallsPerTurn || 3);
+
     const rebuildCard = el('section', { className: 'jc-card' }, [
       el('h2', { text: '2. 송신 전문 재구성 설정' }),
       el('label', { className: 'jc-check' }, [enabledCheck, 'Jevcache 활성화 (메인 모델 요청 캐싱 최적화)']),
@@ -464,10 +496,36 @@ export function createSettingsUI(controller) {
           text: '프리셋 순서에 관계없이 대화 앞쪽(preChat)의 대형 세계관·로어북·압축 기록을 최상단 연속 system 구간으로 모아 프록시/Gemini systemInstruction 캐시(체크포인트 #1) 적중률을 극대화합니다. OOC 대화쌍·멀티모달 이미지·예시 대화·실제 채팅은 건드리지 않습니다.',
         }),
       ]),
+      el('div', { className: 'jc-field', style: 'margin-top: 12px;' }, [
+        el('label', { text: '후미 꼬리 최적화 & 다단계 Jev 파이프라인 (체크포인트 #2 데드존 돌파)' }),
+        el('label', { className: 'jc-check', style: 'margin-top: 6px;' }, [
+          tailOptCheck,
+          '후미 블럭 Jev 자동 배치 최적화 (고정 후미 카드 승격 · 장기기억 동결/델타 분리 · 권장)',
+        ]),
+        el('label', { className: 'jc-check', style: 'margin-top: 4px;' }, [
+          adaptiveRefineCheck,
+          '적응형 델타 정제 패스 (꼬리 비대 시 자동 축약 · 장기기억은 절대 삭제 금지)',
+        ]),
+        el('div', { className: 'jc-field', style: 'margin-top: 8px;' }, [
+          el('label', { text: '턴당 최대 Jev 호출 수 (1~3회)' }),
+          maxCallsSelect,
+        ]),
+        el('p', {
+          className: 'jc-help',
+          style: 'margin-top: 4px;',
+          text: '대화 뒤에 붙어 밀려나는 정적 카드와 대형 장기기억을 Jev 1차 판정으로 동결 프리픽스에 안전하게 배치하고, 매 턴 새로 추가된 기억 단락만 꼬리 델타로 분리해 암시적 캐시 체크포인트 #2(2,049토큰 데드존) 적중률을 끌어올립니다. 장기기억 내용은 용량이 커져도 삭제하지 않고 원문을 보존합니다.',
+        }),
+      ]),
     ]);
     frag.appendChild(rebuildCard);
 
     // 3. Auto Epoch Reset & Break-Even Controls
+    const tailPlanSummaryLine =
+      currentScopeInfo &&
+      ((currentScopeInfo.hoistedTailSlots || 0) > 0 || (currentScopeInfo.frozenMemorySlots || 0) > 0)
+        ? `후미 배치 최적화 활성: 고정 후미 카드 승격 ${currentScopeInfo.hoistedTailSlots || 0}개 · 장기기억 동결/델타 분리 ${currentScopeInfo.frozenMemorySlots || 0}개`
+        : null;
+
     const blueprintSummaryLine =
       currentScopeInfo && currentScopeInfo.blueprintSlotCount > 0
         ? `학습된 청사진 슬롯 ${currentScopeInfo.blueprintSlotCount}개 (관측 ${currentScopeInfo.turnsTracked}턴): ` +
@@ -487,6 +545,7 @@ export function createSettingsUI(controller) {
           ? `현재 채팅(${currentScopeInfo.scopeKey}): 동결 ${currentScopeInfo.frozenTurnCount}턴 · 누적 델타 약 ${currentScopeInfo.totalDeltaTokens.toLocaleString()} 토큰`
           : '현재 채팅에 저장된 캐시 기준점이 아직 없습니다 (다음 전송 시 자동 생성).',
       }),
+      tailPlanSummaryLine ? el('p', { className: 'jc-help', text: tailPlanSummaryLine }) : null,
       blueprintSummaryLine ? el('p', { className: 'jc-help', text: blueprintSummaryLine }) : null,
       el('div', { className: 'jc-grid' }, [
         el('div', { className: 'jc-field' }, [

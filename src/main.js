@@ -4,7 +4,12 @@ import {
   RECENT_REQUEST_TTL_MS,
 } from './config.js';
 import { createStorage, redactString } from './storage.js';
-import { evaluateHunksWithJev, testJevConnection } from './jev-client.js';
+import {
+  evaluateHunksWithJev,
+  evaluateTailLayoutWithJev,
+  evaluateTailRefinementWithJev,
+  testJevConnection,
+} from './jev-client.js';
 import {
   cloneMessages,
   rawMessagesHash,
@@ -52,7 +57,7 @@ export function createJevcacheController(api, options = {}) {
 
       const scope = await resolveChatScope(api, messages, settings);
       const rawHash = rawMessagesHash(messages);
-      const cacheKey = `${scope.scopeKey}:${settings.preChatSystemPromotion || 'smart'}:${settings.hoistSystemPreChat !== false ? '1' : '0'}:${rawHash}`;
+      const cacheKey = `${scope.scopeKey}:${settings.preChatSystemPromotion || 'smart'}:${settings.hoistSystemPreChat !== false ? '1' : '0'}:${settings.tailOptimizationEnabled !== false ? '1' : '0'}:${settings.adaptiveTailRefinement !== false ? '1' : '0'}:${settings.maxJevCallsPerTurn || 3}:${rawHash}`;
 
       pruneRecentCache(nowMs);
       const recent = recentRawCache.get(cacheKey);
@@ -76,8 +81,34 @@ export function createJevcacheController(api, options = {}) {
         settings,
         apiKey,
         nowMs,
-        evaluateJevFn: ({ hunks, apiKey: key, settings: cfg, threeTurnProfile }) =>
-          evaluateHunksWithJev({ hunks, apiKey: key, settings: cfg, threeTurnProfile, fetchFn, api }),
+        evaluateJevFn: ({ hunks, apiKey: key, settings: cfg, threeTurnProfile, maxBatches }) =>
+          evaluateHunksWithJev({
+            hunks,
+            apiKey: key,
+            settings: cfg,
+            threeTurnProfile,
+            maxBatches,
+            fetchFn,
+            api,
+          }),
+        evaluateTailLayoutFn: ({ candidateSlots, contextInfo, apiKey: key, settings: cfg }) =>
+          evaluateTailLayoutWithJev({
+            candidateSlots,
+            contextInfo,
+            apiKey: key,
+            settings: cfg,
+            fetchFn,
+            api,
+          }),
+        evaluateTailRefinementFn: ({ candidates, tailContext, apiKey: key, settings: cfg }) =>
+          evaluateTailRefinementWithJev({
+            candidates,
+            tailContext,
+            apiKey: key,
+            settings: cfg,
+            fetchFn,
+            api,
+          }),
       });
 
       if (result.nextScopeState) {
@@ -141,9 +172,22 @@ export function createJevcacheController(api, options = {}) {
             ? {
                 ok: result.jevResult.ok,
                 model: result.jevResult.resolvedModel || null,
+                calls: result.jevResult.callCount || 0,
+                stages: result.jevResult.stages || [],
                 latencyMs: result.jevResult.latencyMs || 0,
                 inputTokens: result.jevResult.usage?.inputTokens || 0,
                 costUsd: result.jevResult.usage?.costUsd || 0,
+                ...(result.jevResult.tailLayoutDecisions?.length
+                  ? {
+                      tailLayout: result.jevResult.tailLayoutDecisions.map((d) => ({
+                        negOffset: d.negOffset,
+                        action: d.action,
+                        role: d.hoistRole,
+                        conf: Number((d.actionConfidence || 0).toFixed(2)),
+                        recency: Number((d.recencyProb || 0).toFixed(2)),
+                      })),
+                    }
+                  : {}),
                 decisions: (result.jevResult.decisions || []).map((d) => ({
                   id: d.hunkId,
                   action: d.action,
@@ -152,6 +196,16 @@ export function createJevcacheController(api, options = {}) {
                   source: d.sourceCategory,
                   contradiction: Number((d.contradictionProb || 0).toFixed(2)),
                 })),
+                ...(result.jevResult.refinementDecisions?.length
+                  ? {
+                      refinement: result.jevResult.refinementDecisions.map((d) => ({
+                        id: d.hunkId,
+                        source: d.sourceCategory,
+                        action: d.action,
+                        conf: Number((d.confidence || 0).toFixed(2)),
+                      })),
+                    }
+                  : {}),
               }
             : null,
         });
@@ -193,12 +247,15 @@ export function createJevcacheController(api, options = {}) {
     const state = await storage.getScopeState(scope.scopeKey);
     if (!state || !state.ledger) return null;
     const slots = Object.values(state.blueprint?.slots || {});
+    const frozenSlots = Array.isArray(state.frozenTailSlots) ? state.frozenTailSlots : [];
     return {
       scopeKey: scope.scopeKey,
       frozenTurnCount: state.ledger.frozenTurnCount || 0,
       totalDeltaTokens: state.ledger.totalDeltaTokens || 0,
       turnsCount: Array.isArray(state.ledger.turns) ? state.ledger.turns.length : 0,
       turnsTracked: Array.isArray(state.turnHistory) ? state.turnHistory.length : 0,
+      hoistedTailSlots: frozenSlots.filter((s) => s?.action === 'hoist_static_to_prefix').length,
+      frozenMemorySlots: frozenSlots.filter((s) => s?.action === 'freeze_base_and_diff').length,
       blueprintSlotCount: slots.length,
       blueprintSlots: slots
         .sort((a, b) => (b.hitCount || 0) - (a.hitCount || 0) || (b.lastSeenAtMs || 0) - (a.lastSeenAtMs || 0))

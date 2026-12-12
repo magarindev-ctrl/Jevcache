@@ -320,10 +320,171 @@ test('resolveChatScope prefers getChatFromIndex over PocketRisu _placeholder stu
 
   const logs = await ctrl.getLogs();
   assert.equal(logs[0].event, 'request.baseline_created');
-  assert.equal(logs[0].details.v, '0.2.6');
+  assert.equal(logs[0].details.v, '0.3.0');
   assert.equal(logs[0].details.scopeKey, 'char:char-pocket:chat:chat-pocket-1');
   assert.equal(logs[0].details.diag.storeChatIds, 4);
   assert.equal(logs[0].details.diag.preChatCount, 1);
+});
+
+test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-call cap and exposes tail plan summary', async () => {
+  let jevHttpCalls = 0;
+  const seenTasks = [];
+
+  const mockFetch = async (_url, opts) => {
+    jevHttpCalls += 1;
+    const body = JSON.parse(opts.body);
+    seenTasks.push(body.state.task);
+
+    // Call #1: Tail Layout Planner
+    if (Array.isArray(body.state.slots)) {
+      const answers = {};
+      for (let i = 0; i < body.state.slots.length; i++) {
+        const s = body.state.slots[i];
+        answers[`s${i}_action`] = {
+          type: 'choice',
+          choice: s.isStaticAcrossTurns ? 'hoist_static_to_prefix' : 'freeze_base_and_diff',
+          confidence: 0.94,
+        };
+        answers[`s${i}_role`] = { type: 'choice', choice: 'system', confidence: 0.92 };
+        answers[`s${i}_recency`] = { type: 'noul', noul: 0.15 };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            id: `gen-layout-${jevHttpCalls}`,
+            model: 'typesafe/jev-1.14-20261201',
+            answers,
+            usage: { input_tokens: 900, output_tokens: 40, cost: 0.0000378 },
+          });
+        },
+      };
+    }
+
+    // Call #2: Diff Decisions
+    const answers = {};
+    for (let i = 0; i < (body.state.hunks || []).length; i++) {
+      const h = body.state.hunks[i];
+      answers[`h${i}_action`] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 };
+      answers[`h${i}_boundary`] = {
+        type: 'choice',
+        choice: h.candidates?.L1_paragraph ? 'L1_paragraph' : 'L0_line',
+        confidence: 0.91,
+      };
+      answers[`h${i}_source`] = {
+        type: 'choice',
+        choice: String(h.id || '').startsWith('tail_') ? 'memory_summary' : 'status_tracker',
+        confidence: 0.93,
+      };
+      answers[`h${i}_contradiction`] = { type: 'noul', noul: 0.2 };
+      answers[`h${i}_priority`] = { type: 'score', score: 1.7 };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          id: `gen-diff-${jevHttpCalls}`,
+          model: 'typesafe/jev-1.14-20261201',
+          answers,
+          usage: { input_tokens: 600, output_tokens: 35, cost: 0.0000252 },
+        });
+      },
+    };
+  };
+
+  const api = createMockRisuApi({ nativeFetch: mockFetch });
+  api.getCharacter = async () => ({
+    chaId: 'char-tail3',
+    name: 'Aria',
+    chats: [
+      {
+        id: 'chat-tail3',
+        message: [
+          { chatId: 'm1', role: 'user', data: '첫 턴' },
+          { chatId: 'm2', role: 'char', data: '첫 응답' },
+          { chatId: 'm3', role: 'user', data: '둘째 턴' },
+          { chatId: 'm4', role: 'char', data: '둘째 응답' },
+          { chatId: 'm5', role: 'user', data: '셋째 턴' },
+        ],
+      },
+    ],
+  });
+
+  let clock = 100_000;
+  const ctrl = createJevcacheController(api, { nowFn: () => clock });
+  await ctrl.saveApiKey('sk-or-v1-tailtestkey999');
+
+  const staticCard = `## World Rules\n${'Static detailed lore card text.\n'.repeat(12)}`;
+  const buildMsgs = (hp, completed, activeText, memLines) => [
+    { role: 'system', content: `${'Policy line.\n'.repeat(20)}<Status>\nHP: ${hp}\n</Status>` },
+    { role: 'system', content: '[Start a new chat]' },
+    ...completed,
+    { role: 'user', content: '[Depth-1 Note] Keep prose vivid.' },
+    { role: 'user', content: activeText },
+    { role: 'user', content: staticCard },
+    { role: 'user', content: `<memory>\n${memLines.join('\n\n')}\n</memory>` },
+    { role: 'user', content: '[End] Reply now.' },
+  ];
+
+  // Turn 0 baseline
+  await ctrl.handleBeforeRequest(
+    buildMsgs(100, [], '첫 턴', ['Episode 1: Arrived at the ancient gate. '.repeat(8)]),
+    'model'
+  );
+  assert.equal(jevHttpCalls, 0);
+
+  // Turn 1: Call #1 (tail layout) + Call #2 (preChat diff) = 2 calls
+  clock += 5000;
+  const out1 = await ctrl.handleBeforeRequest(
+    buildMsgs(
+      90,
+      [
+        { role: 'user', content: '첫 턴' },
+        { role: 'assistant', content: '첫 응답' },
+      ],
+      '둘째 턴',
+      [
+        'Episode 1: Arrived at the ancient gate. '.repeat(8),
+        'Episode 2: Entered the crystal hall. '.repeat(8),
+      ]
+    ),
+    'model'
+  );
+  assert.equal(jevHttpCalls, 2);
+  assert.ok(out1.some((m) => m.role === 'system' && m.content.includes('World Rules')));
+  assert.ok(out1.some((m) => m.role === 'system' && m.content.includes('Episode 2')));
+  assert.ok(!out1.slice(-3).some((m) => m.content.includes('World Rules')));
+
+  const summary = await ctrl.getCurrentScopeSummary();
+  assert.equal(summary.hoistedTailSlots, 1);
+  assert.equal(summary.frozenMemorySlots, 1);
+
+  // Turn 2: Reuses tailPlan (0 Call #1 calls!) + Call #2 diffs preChat & new Episode 3 = 1 call
+  clock += 5000;
+  const out2 = await ctrl.handleBeforeRequest(
+    buildMsgs(
+      80,
+      [
+        { role: 'user', content: '첫 턴' },
+        { role: 'assistant', content: '첫 응답' },
+        { role: 'user', content: '둘째 턴' },
+        { role: 'assistant', content: '둘째 응답' },
+      ],
+      '셋째 턴',
+      [
+        'Episode 1: Arrived at the ancient gate. '.repeat(8),
+        'Episode 2: Entered the crystal hall. '.repeat(8),
+        'Episode 3: Discovered the hidden vault key. '.repeat(6),
+      ]
+    ),
+    'model'
+  );
+  assert.equal(jevHttpCalls, 3);
+  const lastDelta = out2.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+  assert.ok(lastDelta && lastDelta.content.includes('Episode 3'));
+  assert.ok(lastDelta.content.includes('HP: 80'));
 });
 
 test('Built dist/jevcache.js bundle has valid RisuAI v3 headers and initializes cleanly in sandbox', async () => {

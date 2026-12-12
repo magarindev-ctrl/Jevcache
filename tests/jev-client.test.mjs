@@ -4,9 +4,16 @@ import { DEFAULT_SETTINGS, DEFAULT_JEV_MODEL, utf8ByteLength } from '../src/conf
 import { redactString, redactObject } from '../src/storage.js';
 import {
   buildDecisionBatchPayload,
+  chunkHunksForJev,
   callJevDecisions,
   interpretHunkDecision,
   evaluateHunksWithJev,
+  buildTailLayoutPayload,
+  interpretTailLayoutDecision,
+  evaluateTailLayoutWithJev,
+  buildTailRefinementPayload,
+  interpretTailRefinementDecision,
+  evaluateTailRefinementWithJev,
 } from '../src/jev-client.js';
 
 test('buildDecisionBatchPayload defaults to ~typesafe/jev-latest and respects 32KB budget', () => {
@@ -301,4 +308,190 @@ test('evaluateHunksWithJev runs batches and aggregates usage and cost', async ()
   assert.equal(res.decisions.length, 1);
   assert.equal(res.decisions[0].sourceCategory, 'status_tracker');
   assert.equal(res.usage.costUsd, 0.000021);
+});
+
+test('chunkHunksForJev respects maxBatches budget by widening batch size without dropping hunks', () => {
+  const hunks = Array.from({ length: 14 }, (_, i) => ({ id: `h_${i}` }));
+  const batches1 = chunkHunksForJev(hunks, { maxHunksPerBatch: 8 }, 1);
+  assert.equal(batches1.length, 1);
+  assert.equal(batches1[0].length, 14);
+
+  const batches2 = chunkHunksForJev(hunks, { maxHunksPerBatch: 8 }, 2);
+  assert.equal(batches2.length, 2);
+  assert.equal(batches2[0].length + batches2[1].length, 14);
+});
+
+test('Call #1 tail layout payload & interpreter enforce static/mutating actions and conservative recency/confidence gates', async () => {
+  const slots = [
+    {
+      slotIdx: 2,
+      negOffset: 5,
+      role: 'user',
+      chars: 4000,
+      estimatedTokens: 1200,
+      isStatic: true,
+      lockedKeepAtTail: false,
+      currContent: '## Static World Card\n' + 'Rule detail. '.repeat(100),
+      prevContent: '## Static World Card\n' + 'Rule detail. '.repeat(100),
+    },
+    {
+      slotIdx: 5,
+      negOffset: 2,
+      role: 'user',
+      chars: 9000,
+      estimatedTokens: 3200,
+      isStatic: false,
+      lockedKeepAtTail: false,
+      currContent: '<memory>Long term memory v2...</memory>',
+      prevContent: '<memory>Long term memory v1...</memory>',
+    },
+    {
+      slotIdx: 6,
+      negOffset: 1,
+      role: 'user',
+      chars: 500,
+      estimatedTokens: 150,
+      isStatic: true,
+      lockedKeepAtTail: false,
+      currContent: '[OOC Output Format] Always end with JSON.',
+      prevContent: '[OOC Output Format] Always end with JSON.',
+    },
+  ];
+
+  const payload = buildTailLayoutPayload(slots, { totalMessages: 61, postCount: 7, estimatedPostTokens: 18000 }, DEFAULT_SETTINGS);
+  assert.ok(payload.questions.s0_action.criteria.hoist_static_to_prefix);
+  assert.equal(payload.questions.s0_action.criteria.freeze_base_and_diff, undefined);
+  assert.ok(payload.questions.s1_action.criteria.freeze_base_and_diff);
+  assert.equal(payload.questions.s1_action.criteria.hoist_static_to_prefix, undefined);
+  assert.ok(utf8ByteLength(JSON.stringify(payload)) <= DEFAULT_SETTINGS.maxStateBytes);
+
+  const mockFetch = async () => ({
+    ok: true,
+    status: 200,
+    async text() {
+      return JSON.stringify({
+        model: 'typesafe/jev-1.14',
+        answers: {
+          s0_action: { type: 'choice', choice: 'hoist_static_to_prefix', confidence: 0.91 },
+          s0_role: { type: 'choice', choice: 'system', confidence: 0.88 },
+          s0_recency: { type: 'noul', noul: 0.12 },
+          s1_action: { type: 'choice', choice: 'freeze_base_and_diff', confidence: 0.89 },
+          s1_role: { type: 'choice', choice: 'system', confidence: 0.92 },
+          s1_recency: { type: 'noul', noul: 0.25 },
+          // High recency sensitivity (0.82 >= 0.70) MUST force safe fallback to keep_at_tail!
+          s2_action: { type: 'choice', choice: 'hoist_static_to_prefix', confidence: 0.85 },
+          s2_role: { type: 'choice', choice: 'system', confidence: 0.7 },
+          s2_recency: { type: 'noul', noul: 0.82 },
+        },
+        usage: { input_tokens: 900, output_tokens: 30, cost: 0.0000378 },
+      });
+    },
+  });
+
+  const res = await evaluateTailLayoutWithJev({
+    candidateSlots: slots,
+    contextInfo: { totalMessages: 61, postCount: 7, estimatedPostTokens: 18000 },
+    apiKey: 'sk-or-v1-test12345678',
+    settings: DEFAULT_SETTINGS,
+    fetchFn: mockFetch,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.callCount, 1);
+  assert.equal(res.decisions[0].action, 'hoist_static_to_prefix');
+  assert.equal(res.decisions[0].hoistRole, 'system');
+  assert.equal(res.decisions[1].action, 'freeze_base_and_diff');
+  assert.equal(res.decisions[1].hoistRole, 'system');
+  assert.equal(res.decisions[2].action, 'keep_at_tail');
+  assert.equal(res.decisions[2].fallbackReason, 'high_recency_sensitivity');
+
+  // Low confidence (<0.65) also falls back safely to keep_at_tail
+  const lowConf = interpretTailLayoutDecision(
+    slots[0],
+    {
+      s0_action: { type: 'choice', choice: 'hoist_static_to_prefix', confidence: 0.5 },
+      s0_recency: { type: 'noul', noul: 0.1 },
+    },
+    0
+  );
+  assert.equal(lowConf.action, 'keep_at_tail');
+  assert.equal(lowConf.fallbackReason, 'low_confidence');
+});
+
+test('Call #3 tail refinement omits drop option for memory_summary and hard-rejects memory drops in interpreter', async () => {
+  const candidates = [
+    {
+      entryId: 0,
+      hunkId: 'tail_neg2_hunk_0',
+      sourceCategory: 'memory_summary',
+      positionLabel: 'Post-Slot -2 (User)',
+      selectedLevel: 'L2_section',
+      selectedText: '<memory>\nOld context...\nNew Episode 5: Hero crossed the bridge.\n</memory>',
+      selectedTokens: 450,
+      minimalLevel: 'L0_line',
+      minimalText: 'New Episode 5: Hero crossed the bridge.',
+      minimalTokens: 15,
+    },
+    {
+      entryId: 1,
+      hunkId: 'msg_2_hunk_1',
+      sourceCategory: 'other_dynamic',
+      positionLabel: 'User #3',
+      selectedLevel: 'L1_paragraph',
+      selectedText: 'Tick counter updated to 42',
+      selectedTokens: 120,
+      minimalLevel: null,
+      minimalText: null,
+      minimalTokens: 0,
+    },
+  ];
+
+  const payload = buildTailRefinementPayload(
+    candidates,
+    { preliminaryDeltaTokens: 1200, keptPostTokens: 400 },
+    DEFAULT_SETTINGS
+  );
+  // memory_summary MUST NOT expose drop_redundant_noise in criteria!
+  assert.equal(payload.questions.r0_refine.criteria.drop_redundant_noise, undefined);
+  assert.ok(payload.questions.r0_refine.criteria.tighten_to_minimal);
+  assert.ok(payload.questions.r1_refine.criteria.drop_redundant_noise);
+  assert.ok(utf8ByteLength(JSON.stringify(payload)) <= DEFAULT_SETTINGS.maxStateBytes);
+
+  // Even if API returns drop_redundant_noise for memory_summary, interpreter MUST hard-reject it!
+  const rejectedDrop = interpretTailRefinementDecision(
+    candidates[0],
+    { r0_refine: { type: 'choice', choice: 'drop_redundant_noise', confidence: 0.99 } },
+    0
+  );
+  assert.equal(rejectedDrop.action, 'keep_selected');
+  assert.equal(rejectedDrop.rejectedReason, 'memory_protected_from_drop');
+
+  // Evaluate full Call #3 with valid tighten on memory_summary and drop on non-memory noise
+  const mockFetch = async () => ({
+    ok: true,
+    status: 200,
+    async text() {
+      return JSON.stringify({
+        model: 'typesafe/jev-1.14',
+        answers: {
+          r0_refine: { type: 'choice', choice: 'tighten_to_minimal', confidence: 0.88 },
+          r1_refine: { type: 'choice', choice: 'drop_redundant_noise', confidence: 0.91 },
+        },
+        usage: { input_tokens: 400, output_tokens: 20, cost: 0.0000168 },
+      });
+    },
+  });
+
+  const res = await evaluateTailRefinementWithJev({
+    candidates,
+    tailContext: { preliminaryDeltaTokens: 1200, keptPostTokens: 400 },
+    apiKey: 'sk-or-v1-test12345678',
+    settings: DEFAULT_SETTINGS,
+    fetchFn: mockFetch,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.callCount, 1);
+  assert.equal(res.decisions[0].action, 'tighten_to_minimal');
+  assert.equal(res.decisions[1].action, 'drop_redundant_noise');
 });

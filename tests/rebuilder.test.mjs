@@ -1584,6 +1584,430 @@ test('hoistToTop consolidates mid-preChat system & promoted user blocks before O
   assert.equal(Object.keys(rV26.nextScopeState.blueprint.slots).length, 1);
 });
 
+test('v0.3.0 3-call pipeline: Call #1 hoists static post cards & freezes rolling memory, breaking the 2049-token deadzone while preserving prefix and additive memory across 4 turns + routine reset', async () => {
+  let layoutCalls = 0;
+  let diffCalls = 0;
+  let refineCalls = 0;
+
+  const mockLayoutFn = async ({ candidateSlots }) => {
+    layoutCalls += 1;
+    // Active turn Z must NEVER appear in candidateSlots (deterministically locked!)
+    assert.ok(
+      !candidateSlots.some((s) => s.currContent.includes('Turn ') && s.currContent.includes('user input')),
+      'Active user input slot must be deterministically locked out of Call #1 candidates'
+    );
+    return {
+      ok: true,
+      callCount: 1,
+      resolvedModel: 'typesafe/jev-1.14',
+      latencyMs: 120,
+      usage: { inputTokens: 1200, outputTokens: 30, costUsd: 0.00005 },
+      decisions: candidateSlots.map((s) => ({
+        negOffset: s.negOffset,
+        slotIdx: s.slotIdx,
+        role: s.role,
+        isStatic: s.isStatic,
+        action: s.isStatic ? 'hoist_static_to_prefix' : 'freeze_base_and_diff',
+        hoistRole: 'system',
+        actionConfidence: 0.94,
+        recencyProb: 0.12,
+        locked: false,
+      })),
+    };
+  };
+
+  const mockDiffFn = async ({ hunks, maxBatches }) => {
+    diffCalls += 1;
+    assert.ok(maxBatches >= 1 && maxBatches <= 3);
+    return {
+      ok: true,
+      callCount: 1,
+      resolvedModel: 'typesafe/jev-1.14',
+      latencyMs: 150,
+      usage: { inputTokens: 800, outputTokens: 25, costUsd: 0.000033 },
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.95,
+        boundaryLevel: h.candidates.some((c) => c.level === 'L1_paragraph')
+          ? 'L1_paragraph'
+          : h.candidates[0]?.level || 'L4_message',
+        boundaryConfidence: 0.92,
+        sourceCategory: h.isFrozenTailSlot ? 'memory_summary' : 'status_tracker',
+        sourceConfidence: 0.94,
+        contradictionProb: 0.2,
+        strongOverrideWarning: false,
+        severeContradiction: false,
+        priorityScore: 1.7,
+      })),
+    };
+  };
+
+  const mockRefineFn = async () => {
+    refineCalls += 1;
+    return { ok: true, callCount: 1, decisions: [], usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 }, latencyMs: 50 };
+  };
+
+  const largeStaticC = `## Static World Codex C\n${'Detailed codex lore entry for realm rules. '.repeat(80)}`;
+  const largeStaticD = `## Static NPC Roster D\n${'Detailed faction alliance description. '.repeat(80)}`;
+  const largeStaticE = `## Static Style Guide E\n${'Detailed narrative tone and cadence notes. '.repeat(80)}`;
+  const baseMemIntro = '<memory>\nEpisode 0: Prologue in the northern citadel with full historical background. '.repeat(60);
+
+  const makePrompt = ({ withdrawal, completedTurns, activeUserText, episodes }) => [
+    { role: 'system', content: `<policy>Platform Safety</policy>\n${'Safety rule.\n'.repeat(25)}` },
+    { role: 'user', content: '[OOC] Confirm roleplay rules.' },
+    { role: 'assistant', content: 'Confirmed, following all rules.' },
+    {
+      role: 'user',
+      content: `# World Lore\n${'Static world history.\n'.repeat(40)}\nCurrent Withdrawal Status: Lv.0 (${withdrawal}/100)\n${'Static tail lore.\n'.repeat(20)}`,
+    },
+    { role: 'system', content: '[Start a new chat]' },
+    ...completedTurns,
+    // 7-message shifted trailing post-chat suffix: [A, Z, C, D, E, M, F]
+    { role: 'user', content: '[Depth-1] Keep scene immersive.' }, // A (tiny <160 chars -> locked keep_at_tail)
+    { role: 'user', content: activeUserText }, // Z (active user input -> locked active_turn_slot!)
+    { role: 'user', content: largeStaticC }, // C (static -> hoist_static_to_prefix)
+    { role: 'user', content: largeStaticD }, // D (static -> hoist_static_to_prefix)
+    { role: 'user', content: largeStaticE }, // E (static -> hoist_static_to_prefix)
+    { role: 'user', content: `${baseMemIntro}\n\n${episodes.join('\n\n')}\n</memory>` }, // M (mutating -> freeze_base_and_diff)
+    { role: 'user', content: '[Final] Write in vivid Korean prose.' }, // F (tiny <160 chars -> locked keep_at_tail)
+  ];
+
+  // Turn 0: Baseline (0 Jev calls)
+  const raw0 = makePrompt({
+    withdrawal: 34,
+    completedTurns: [],
+    activeUserText: 'Turn 0 user input: examine the gate',
+    episodes: ['Episode 1: Arrived at the northern gate at dusk.'],
+  });
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v030_deadzone',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiffFn,
+    evaluateTailLayoutFn: mockLayoutFn,
+    evaluateTailRefinementFn: mockRefineFn,
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+  assert.equal(layoutCalls, 0);
+  assert.equal(diffCalls, 0);
+
+  // Measure Turn 0's leading contiguous system zone (Checkpoint #1)
+  let t0LeadSysEnd = 0;
+  while (t0LeadSysEnd < r0.messages.length && r0.messages[t0LeadSysEnd].role === 'system') {
+    t0LeadSysEnd += 1;
+  }
+  assert.ok(t0LeadSysEnd >= 2); // <policy> + hoisted # World Lore
+
+  // Turn 1: Shifted suffix detected -> Call #1 hoists C,D,E and freezes M1 at leadingSysEnd!
+  //         Call #2 relocates preChat withdrawal diff. Total = 2 calls (<= 3).
+  const raw1 = makePrompt({
+    withdrawal: 52,
+    completedTurns: [
+      { role: 'user', content: 'Turn 0 user input: examine the gate' },
+      { role: 'assistant', content: 'Turn 0 assistant reply: the iron gate creaks open.' },
+    ],
+    activeUserText: 'Turn 1 user input: step inside the courtyard',
+    episodes: [
+      'Episode 1: Arrived at the northern gate at dusk.',
+      'Episode 2: Stepped past the iron gate into the snowy courtyard.',
+    ],
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v030_deadzone',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiffFn,
+    evaluateTailLayoutFn: mockLayoutFn,
+    evaluateTailRefinementFn: mockRefineFn,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(r1.diag.shiftedPost, 7);
+  assert.equal(r1.diag.hoistedTailSlots, 3); // C, D, E
+  assert.equal(r1.diag.frozenMemorySlots, 1); // M
+  assert.equal(layoutCalls, 1);
+  assert.equal(diffCalls, 1);
+  assert.equal(refineCalls, 0);
+  assert.equal(r1.summary.jevCallsUsed, 2);
+  assert.ok(r1.diag.keptTailTokens < 500, `Kept tail must be far below 2049 deadzone, got ${r1.diag.keptTailTokens}`);
+  // Turn 0's leading system zone MUST remain 100% byte-identical on Turn 1 (zero cold turn for Checkpoint #1!)
+  assert.equal(findCommonPrefix(r0.messages.slice(0, t0LeadSysEnd), r1.messages).preserved, true);
+  // C, D, E, M1_base are now sitting right after Turn 0's leading system zone as `role: 'system'`!
+  assert.equal(r1.messages.slice(0, t0LeadSysEnd + 4).every((m) => m.role === 'system'), true);
+  assert.ok(r1.messages[t0LeadSysEnd].content.includes('Static World Codex C'));
+  assert.ok(r1.messages[t0LeadSysEnd + 3].content.includes('Episode 2'));
+  // Tail only keeps [A, Z1, F] (length 3, NO C/D/E/M duplication at the tail!)
+  assert.equal(r1.nextScopeState.lastPostMessages.length, 3);
+  assert.ok(r1.nextScopeState.lastPostMessages[1].content.includes('Turn 1 user input'));
+  assert.ok(!r1.nextScopeState.lastPostMessages.some((m) => m.content.includes('Static World Codex C')));
+
+  // Turn 2: Reuses tailPlan (0 Call #1 calls!). M2 appends Episode 3 -> ONLY Episode 3 is diffed to tail!
+  const raw2 = makePrompt({
+    withdrawal: 68,
+    completedTurns: [
+      { role: 'user', content: 'Turn 0 user input: examine the gate' },
+      { role: 'assistant', content: 'Turn 0 assistant reply: the iron gate creaks open.' },
+      { role: 'user', content: 'Turn 1 user input: step inside the courtyard' },
+      { role: 'assistant', content: 'Turn 1 assistant reply: lanterns flicker along the stone wall.' },
+    ],
+    activeUserText: 'Turn 2 user input: talk to the watchman',
+    episodes: [
+      'Episode 1: Arrived at the northern gate at dusk.',
+      'Episode 2: Stepped past the iron gate into the snowy courtyard.',
+      'Episode 3: Spoke with the watchman beside the brazier about the missing seal.',
+    ],
+  });
+  const r2 = await processRequestTurn({
+    scopeKey: 's_v030_deadzone',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiffFn,
+    evaluateTailLayoutFn: mockLayoutFn,
+    evaluateTailRefinementFn: mockRefineFn,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(layoutCalls, 1); // ZERO extra Call #1 calls!
+  assert.equal(diffCalls, 2);
+  assert.equal(r2.prefixPreserved, true);
+  // ENTIRE Turn 1 frozenSentPrefix (everything except the tiny 3-msg tail [A, Z1, F]) is 100% byte-identical!
+  assert.equal(findCommonPrefix(r1.messages.slice(0, -3), r2.messages).preserved, true);
+  // Turn 2 delta contains ONLY Episode 3 (not the 60-line prologue!) and updated withdrawal 68/100
+  const t2Delta = r2.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+  assert.ok(t2Delta.content.includes('Episode 3'));
+  assert.ok(!t2Delta.content.includes('Episode 0: Prologue'));
+  assert.ok(t2Delta.content.includes('(68/100)'));
+
+  // Turn 3: M3 appends Episode 4 -> additive chronological memory must NOT supersede Episode 3!
+  const raw3 = makePrompt({
+    withdrawal: 82,
+    completedTurns: [
+      { role: 'user', content: 'Turn 0 user input: examine the gate' },
+      { role: 'assistant', content: 'Turn 0 assistant reply: the iron gate creaks open.' },
+      { role: 'user', content: 'Turn 1 user input: step inside the courtyard' },
+      { role: 'assistant', content: 'Turn 1 assistant reply: lanterns flicker along the stone wall.' },
+      { role: 'user', content: 'Turn 2 user input: talk to the watchman' },
+      { role: 'assistant', content: 'Turn 2 assistant reply: the watchman hands over a brass key.' },
+    ],
+    activeUserText: 'Turn 3 user input: unlock the archive door',
+    episodes: [
+      'Episode 1: Arrived at the northern gate at dusk.',
+      'Episode 2: Stepped past the iron gate into the snowy courtyard.',
+      'Episode 3: Spoke with the watchman beside the brazier about the missing seal.',
+      'Episode 4: Received the brass archive key and opened the cellar stairs.',
+    ],
+  });
+  const r3 = await processRequestTurn({
+    scopeKey: 's_v030_deadzone',
+    currRawMessages: raw3,
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiffFn,
+    evaluateTailLayoutFn: mockLayoutFn,
+    evaluateTailRefinementFn: mockRefineFn,
+    nowMs: 4000,
+  });
+  assert.equal(r3.outcome, 'relocated');
+  assert.equal(layoutCalls, 1);
+  assert.equal(r3.prefixPreserved, true);
+  assert.equal(findCommonPrefix(r2.messages.slice(0, -3), r3.messages).preserved, true);
+  const t3Delta = r3.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+  assert.ok(t3Delta.content.includes('Episode 4'));
+  // Episode 4 must NOT have `supersedes=` pointing at Episode 3's memory entry!
+  const ep4Tag = t3Delta.content.match(/<update_entry[^>]*category="memory_summary"[^>]*>/);
+  assert.ok(ep4Tag && !ep4Tag[0].includes('supersedes='), `Additive memory entry must not supersede previous episode: ${ep4Tag?.[0]}`);
+
+  // Routine Epoch Reset (implicit TTL expired) preserves tailPlan with 0 extra Call #1 calls!
+  const rReset = await processRequestTurn({
+    scopeKey: 's_v030_deadzone',
+    currRawMessages: raw3.map((m, idx) =>
+      idx === raw3.length - 6 ? { ...m, content: 'Turn 4 user input after long break' } : m
+    ),
+    prevScopeState: r3.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: { ...DEFAULT_SETTINGS, implicitTtlSeconds: 60 },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiffFn,
+    evaluateTailLayoutFn: mockLayoutFn,
+    evaluateTailRefinementFn: mockRefineFn,
+    nowMs: 4000 + 120_000,
+  });
+  assert.equal(rReset.outcome, 'auto_rebase');
+  assert.equal(rReset.reason, 'implicit_ttl_expired');
+  assert.equal(layoutCalls, 1); // Preserved tailPlan across routine reset with 0 Call #1 calls!
+  assert.equal(rReset.nextScopeState.frozenTailSlots.length, 4);
+  assert.equal(rReset.nextScopeState.lastPostMessages.length, 3);
+  assert.ok(rReset.messages.slice(0, t0LeadSysEnd + 4).every((m) => m.role === 'system'));
+});
+
+test('v0.3.0 Call #3 adaptive refinement shrinks bloated non-memory deltas, strictly protects memory_summary from drop, and enforces maxJevCallsPerTurn cap', async () => {
+  const bigSectionA = (ver) =>
+    `<MemoryLog>\n${'Older archived memory summary context line.\n'.repeat(35)}New Event v${ver}: Crucial revelation about the crown.\n</MemoryLog>`;
+  const bigSectionB = (ver) =>
+    `<DirectiveNotes>\n${'Long boilerplate style guideline text that did not change.\n'.repeat(35)}Tone tweak v${ver}\n</DirectiveNotes>`;
+  const bigSectionC = (ver) =>
+    `<TempCounter>\n${'Ephemeral turn diagnostic banner text.\n'.repeat(30)}Tick: ${ver}\n</TempCounter>`;
+
+  const makeMsgs = (ver, extraTurns = []) => [
+    {
+      role: 'system',
+      content: `${'Static core system prompt.\n'.repeat(80)}${bigSectionA(ver)}\n\n${bigSectionB(ver)}\n\n${bigSectionC(ver)}`,
+    },
+    { role: 'user', memo: 'u1', removable: true, content: 'Turn 1' },
+    ...extraTurns,
+  ];
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+
+  const r0 = await processRequestTurn({
+    scopeKey: 's_call3_refine',
+    currRawMessages: makeMsgs(1),
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => ({ ok: true, decisions: [], callCount: 0 }),
+    nowMs: 1000,
+  });
+
+  let call2Count = 0;
+  let call3Count = 0;
+  const mockCall2 = async ({ hunks }) => {
+    call2Count += 1;
+    // Deliberately pick bulky L2_section for all 3 hunks so preliminary deltaTokens >= 900 triggers Call #3!
+    return {
+      ok: true,
+      callCount: 1,
+      resolvedModel: 'typesafe/jev-1.14',
+      latencyMs: 100,
+      usage: { inputTokens: 700, outputTokens: 20, costUsd: 0.00003 },
+      decisions: hunks.map((h) => {
+        const tag = h.hints?.enclosingTag || '';
+        return {
+          hunkId: h.id,
+          action: 'relocate_to_tail',
+          actionConfidence: 0.9,
+          boundaryLevel: 'L2_section',
+          boundaryConfidence: 0.85,
+          sourceCategory:
+            tag === 'MemoryLog'
+              ? 'memory_summary'
+              : tag === 'DirectiveNotes'
+                ? 'system_directive'
+                : 'other_dynamic',
+          sourceConfidence: 0.9,
+          contradictionProb: 0.2,
+          strongOverrideWarning: false,
+          severeContradiction: false,
+          priorityScore: 1.5,
+        };
+      }),
+    };
+  };
+
+  const mockCall3 = async ({ candidates }) => {
+    call3Count += 1;
+    return {
+      ok: true,
+      callCount: 1,
+      resolvedModel: 'typesafe/jev-1.14',
+      latencyMs: 90,
+      usage: { inputTokens: 500, outputTokens: 15, costUsd: 0.00002 },
+      decisions: candidates.map((c) => {
+        if (c.sourceCategory === 'memory_summary') {
+          // Even if an upstream decision attempts to drop memory_summary, rebuilder MUST refuse!
+          return {
+            entryId: c.entryId,
+            hunkId: c.hunkId,
+            sourceCategory: c.sourceCategory,
+            action: 'drop_redundant_noise',
+            confidence: 0.99,
+          };
+        }
+        if (c.sourceCategory === 'system_directive') {
+          return {
+            entryId: c.entryId,
+            hunkId: c.hunkId,
+            sourceCategory: c.sourceCategory,
+            action: 'tighten_to_minimal',
+            confidence: 0.92,
+          };
+        }
+        return {
+          entryId: c.entryId,
+          hunkId: c.hunkId,
+          sourceCategory: c.sourceCategory,
+          action: 'drop_redundant_noise',
+          confidence: 0.91,
+        };
+      }),
+    };
+  };
+
+  const raw2 = makeMsgs(2, [
+    { role: 'assistant', memo: 'a1', removable: true, content: 'Reply 1' },
+    { role: 'user', memo: 'u2', removable: true, content: 'Turn 2' },
+  ]);
+
+  const r1 = await processRequestTurn({
+    scopeKey: 's_call3_refine',
+    currRawMessages: raw2,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, maxJevCallsPerTurn: 3, adaptiveTailRefinement: true },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockCall2,
+    evaluateTailRefinementFn: mockCall3,
+    nowMs: 2000,
+  });
+
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(call2Count, 1);
+  assert.equal(call3Count, 1);
+  assert.equal(r1.summary.jevCallsUsed, 2);
+  assert.equal(r1.summary.refinedTightenedCount, 1);
+  assert.equal(r1.summary.refinedDroppedCount, 1);
+  const deltaMsg = r1.messages.find((m) => m.name === DELTA_MSG_NAME);
+  assert.ok(deltaMsg);
+  // memory_summary MUST still be intact (never dropped!)
+  assert.ok(deltaMsg.content.includes('Crucial revelation about the crown'));
+  // system_directive was tightened to minimal (contains Tone tweak v2 without 35 lines of boilerplate!)
+  assert.ok(deltaMsg.content.includes('Tone tweak v2'));
+  assert.ok(!deltaMsg.content.includes('Long boilerplate style guideline'));
+  // other_dynamic noise was dropped!
+  assert.ok(!deltaMsg.content.includes('Ephemeral turn diagnostic banner'));
+
+  // Now verify strict maxJevCallsPerTurn: 1 skips Call #3 so total calls NEVER exceed 1!
+  call2Count = 0;
+  call3Count = 0;
+  const rCap1 = await processRequestTurn({
+    scopeKey: 's_call3_refine',
+    currRawMessages: raw2,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, maxJevCallsPerTurn: 1, adaptiveTailRefinement: true },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockCall2,
+    evaluateTailRefinementFn: mockCall3,
+    nowMs: 3000,
+  });
+  assert.equal(call2Count, 1);
+  assert.equal(call3Count, 0);
+  assert.equal(rCap1.summary.jevCallsUsed, 1);
+});
+
 
 
 

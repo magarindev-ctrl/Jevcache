@@ -1,4 +1,4 @@
-import { DELTA_TAGS, hashText } from './config.js';
+import { DELTA_TAGS, estimateTokens, hashText } from './config.js';
 
 export const CONTINUE_SENTINEL = '[Continue the last response]';
 export const DELTA_MSG_NAME = '__jevcache_delta__';
@@ -515,19 +515,21 @@ function isPromotablePreChatUser(msg, chatMessageIds) {
  * - `'all_prechat'`: Promotes every eligible `user` message in `preChat`.
  * - `'off'`: No role modification.
  */
+export function measureTopSystemChars(messages) {
+  const arr = Array.isArray(messages) ? messages : [];
+  let chars = 0;
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i]?.role !== 'system') break;
+    chars += String(arr[i]?.content || '').length;
+  }
+  return chars;
+}
+
 export function promotePreChatMessages(
   preChatMessages,
   { mode = 'smart', hoistToTop = false, chatMessageIds = null, hasLaterNonSystem = true } = {}
 ) {
   let list = cloneMessages(preChatMessages);
-  const measureTopSystemChars = (arr) => {
-    let chars = 0;
-    for (let i = 0; i < arr.length; i++) {
-      if (arr[i]?.role !== 'system') break;
-      chars += String(arr[i]?.content || '').length;
-    }
-    return chars;
-  };
 
   if (mode === 'off' || list.length === 0) {
     return {
@@ -642,6 +644,309 @@ export function promotePreChatMessages(
     hoistedCount,
     topSystemChars: measureTopSystemChars(list),
   };
+}
+
+export const TAIL_PLAN_VERSION = 1;
+const MIN_TAIL_OPTIMIZE_CHARS = 160;
+
+/**
+ * Inspect each slot of a detected shifted trailing post-chat suffix (`postCount` messages at the end
+ * of `prevRawMessages` and `currRawMessages`) to deterministically lock active user turns, multimodal
+ * messages, continue sentinels, and tiny cards at the tail while surfacing substantive static or
+ * rolling-reference slots (e.g. static world/OOC cards or rolling long-term memory) for Jev Call #1.
+ */
+export function analyzeShiftedTailSlots(
+  prevRawMessages,
+  currRawMessages,
+  postCount,
+  newTailMessages = [],
+  { chatMessageIds = null, activeTurnIndex = -1 } = {}
+) {
+  const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
+  const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
+  const count = Number(postCount) || 0;
+  if (count <= 0 || prev.length <= count || curr.length <= count) {
+    return {
+      slots: [],
+      candidateSlots: [],
+      totalEstimatedTokens: 0,
+      activeTurnNegOffset: null,
+    };
+  }
+
+  const newTailFps = new Set(
+    (Array.isArray(newTailMessages) ? newTailMessages : []).map(messageFingerprint)
+  );
+  const slots = [];
+  const candidateSlots = [];
+  let totalEstimatedTokens = 0;
+  let activeTurnNegOffset = null;
+
+  for (let slotIdx = 0; slotIdx < count; slotIdx++) {
+    const negOffset = count - slotIdx;
+    const pIdx = prev.length - negOffset;
+    const cIdx = curr.length - negOffset;
+    const pm = prev[pIdx];
+    const cm = curr[cIdx];
+    const prevFp = messageFingerprint(pm);
+    const currFp = messageFingerprint(cm);
+    const isStatic = prevFp === currFp;
+    const prevContent = typeof pm?.content === 'string' ? pm.content : '';
+    const currContent = typeof cm?.content === 'string' ? cm.content : '';
+    const chars = currContent.length;
+    const estimatedTokens = estimateTokens(currContent);
+    totalEstimatedTokens += estimatedTokens;
+
+    let lockedKeepAtTail = false;
+    let lockReason = null;
+
+    if (
+      (!isStatic && newTailFps.has(prevFp)) ||
+      (Number.isInteger(activeTurnIndex) && activeTurnIndex === cIdx) ||
+      cm?.removable === true ||
+      (typeof cm?.memo === 'string' && chatMessageIds && chatMessageIds.has(cm.memo))
+    ) {
+      lockedKeepAtTail = true;
+      lockReason = 'active_turn_slot';
+      activeTurnNegOffset = negOffset;
+    } else if (hasMultimodal(cm) || hasMultimodal(pm)) {
+      lockedKeepAtTail = true;
+      lockReason = 'multimodal';
+    } else if (isContinueMessage(cm) || isContinueMessage(pm)) {
+      lockedKeepAtTail = true;
+      lockReason = 'continue_sentinel';
+    } else if (isDeltaMessage(cm) || isNewChatMarker(cm)) {
+      lockedKeepAtTail = true;
+      lockReason = 'structural_marker';
+    } else if (currContent.trim().length < MIN_TAIL_OPTIMIZE_CHARS) {
+      lockedKeepAtTail = true;
+      lockReason = 'tiny_tail_card';
+    }
+
+    const slot = {
+      slotIdx,
+      negOffset,
+      role: cm?.role || 'user',
+      chars,
+      estimatedTokens,
+      isStatic,
+      lockedKeepAtTail,
+      lockReason,
+      prevContent,
+      currContent,
+      prevMsg: pm,
+      currMsg: cm,
+    };
+    slots.push(slot);
+    if (!lockedKeepAtTail) {
+      candidateSlots.push(slot);
+    }
+  }
+
+  return {
+    slots,
+    candidateSlots,
+    totalEstimatedTokens,
+    activeTurnNegOffset,
+  };
+}
+
+/**
+ * Insert Jev-approved hoisted/frozen trailing tail slots into `frozenPreChat`.
+ * - Slots with `hoistRole === 'system'` are promoted to `role: 'system'` and appended right at the
+ *   end of the leading contiguous `system` zone when `hoistToTop` is true (preserving existing
+ *   Turn 0 leading `system` messages byte-for-byte while enlarging `systemInstruction`).
+ * - Slots with `hoistRole !== 'system'` (or when `hoistToTop` is false) are inserted right before
+ *   any `[Start a new chat]` marker (or at the end of `frozenPreChat`).
+ */
+export function insertFrozenTailSlotsIntoPreChat(
+  frozenPreChat,
+  frozenTailSlots,
+  hoistToTop = true
+) {
+  const list = cloneMessages(frozenPreChat);
+  const slots = Array.isArray(frozenTailSlots) ? frozenTailSlots : [];
+  if (slots.length === 0) {
+    return {
+      messages: list,
+      insertedCount: 0,
+      topSystemChars: measureTopSystemChars(list),
+    };
+  }
+
+  // Sort in chronological tail order (highest negOffset = earliest slot first).
+  const ordered = [...slots]
+    .filter((s) => s && s.baseMessage)
+    .sort((a, b) => Number(b.negOffset || 0) - Number(a.negOffset || 0));
+
+  const topSystemMsgs = [];
+  const preNewChatMsgs = [];
+
+  for (const s of ordered) {
+    const cloned = cloneMessage(s.baseMessage);
+    if (s.hoistRole === 'system') {
+      const asSys = { ...cloned, role: 'system' };
+      if (hoistToTop) {
+        topSystemMsgs.push(asSys);
+      } else {
+        preNewChatMsgs.push(asSys);
+      }
+    } else {
+      preNewChatMsgs.push(cloned);
+    }
+  }
+
+  let out = list;
+  if (topSystemMsgs.length > 0) {
+    let leadingSysEnd = 0;
+    while (leadingSysEnd < out.length && out[leadingSysEnd]?.role === 'system') {
+      leadingSysEnd += 1;
+    }
+    out = [...out.slice(0, leadingSysEnd), ...topSystemMsgs, ...out.slice(leadingSysEnd)];
+  }
+
+  if (preNewChatMsgs.length > 0) {
+    let newChatIdx = -1;
+    for (let i = out.length - 1; i >= 0; i--) {
+      if (isNewChatMarker(out[i])) {
+        newChatIdx = i;
+        break;
+      }
+    }
+    if (newChatIdx >= 0) {
+      out = [...out.slice(0, newChatIdx), ...preNewChatMsgs, ...out.slice(newChatIdx)];
+    } else {
+      out = [...out, ...preNewChatMsgs];
+    }
+  }
+
+  return {
+    messages: out,
+    insertedCount: topSystemMsgs.length + preNewChatMsgs.length,
+    topSystemChars: measureTopSystemChars(out),
+  };
+}
+
+/**
+ * Partition `postMessages` (length `postCount`) according to a validated `tailPlan`, stripping
+ * slots that were hoisted/frozen into the prefix while guaranteeing at least one non-system
+ * message (e.g. the active user turn) remains at the tail whenever `postMessages` contained one.
+ */
+export function partitionPostMessagesByTailPlan(postMessages, tailPlan) {
+  const list = Array.isArray(postMessages) ? postMessages : [];
+  if (
+    !tailPlan ||
+    !Array.isArray(tailPlan.slots) ||
+    tailPlan.slots.length === 0 ||
+    list.length !== tailPlan.postCount
+  ) {
+    const keptEstimatedTokens = list.reduce(
+      (sum, m) => sum + estimateTokens(typeof m?.content === 'string' ? m.content : ''),
+      0
+    );
+    return {
+      keptPostMessages: cloneMessages(list),
+      strippedNegOffsets: [],
+      keptEstimatedTokens,
+    };
+  }
+
+  const frozenNegSet = new Set();
+  for (const s of tailPlan.slots) {
+    if (
+      s &&
+      Number.isInteger(s.negOffset) &&
+      (s.action === 'hoist_static_to_prefix' || s.action === 'freeze_base_and_diff')
+    ) {
+      frozenNegSet.add(s.negOffset);
+    }
+  }
+
+  const count = list.length;
+  const hadNonSystem = list.some((m) => m && m.role !== 'system');
+  let keptIndices = [];
+  for (let i = 0; i < count; i++) {
+    const negOffset = count - i;
+    if (!frozenNegSet.has(negOffset)) {
+      keptIndices.push(i);
+    }
+  }
+
+  // Safety invariant: never leave zero non-system messages at the tail if `postMessages` had one.
+  if (hadNonSystem && !keptIndices.some((idx) => list[idx] && list[idx].role !== 'system')) {
+    let rescueIdx = -1;
+    if (Number.isInteger(tailPlan.activeTurnNegOffset)) {
+      const activeIdx = count - tailPlan.activeTurnNegOffset;
+      if (activeIdx >= 0 && activeIdx < count && list[activeIdx]?.role !== 'system') {
+        rescueIdx = activeIdx;
+      }
+    }
+    if (rescueIdx < 0) {
+      for (let i = count - 1; i >= 0; i--) {
+        if (list[i] && list[i].role !== 'system') {
+          rescueIdx = i;
+          break;
+        }
+      }
+    }
+    if (rescueIdx >= 0) {
+      frozenNegSet.delete(count - rescueIdx);
+      keptIndices = [];
+      for (let i = 0; i < count; i++) {
+        if (!frozenNegSet.has(count - i)) keptIndices.push(i);
+      }
+    }
+  }
+
+  const keptPostMessages = keptIndices.map((idx) => cloneMessage(list[idx]));
+  const strippedNegOffsets = [];
+  for (let i = 0; i < count; i++) {
+    const negOffset = count - i;
+    if (frozenNegSet.has(negOffset)) strippedNegOffsets.push(negOffset);
+  }
+  const keptEstimatedTokens = keptPostMessages.reduce(
+    (sum, m) => sum + estimateTokens(typeof m?.content === 'string' ? m.content : ''),
+    0
+  );
+
+  return {
+    keptPostMessages,
+    strippedNegOffsets,
+    keptEstimatedTokens,
+  };
+}
+
+/**
+ * Verify whether an existing `tailPlan` still structurally matches `currRawMessages` and `postCount`.
+ */
+export function validateTailPlan(tailPlan, currRawMessages, postCount) {
+  if (
+    !tailPlan ||
+    tailPlan.version !== TAIL_PLAN_VERSION ||
+    !Array.isArray(tailPlan.slots) ||
+    tailPlan.postCount !== postCount ||
+    postCount <= 0
+  ) {
+    return false;
+  }
+  const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
+  if (curr.length <= postCount + 1) return false;
+
+  const activeSlots = tailPlan.slots.filter(
+    (s) => s && (s.action === 'hoist_static_to_prefix' || s.action === 'freeze_base_and_diff')
+  );
+  if (activeSlots.length === 0) return true;
+
+  for (const s of activeSlots) {
+    if (!Number.isInteger(s.negOffset) || s.negOffset < 1 || s.negOffset > postCount) {
+      return false;
+    }
+    const cm = curr[curr.length - s.negOffset];
+    if (!cm) return false;
+    if (cm.role !== s.role) return false;
+    if (hasMultimodal(cm) || isContinueMessage(cm) || isNewChatMarker(cm)) return false;
+  }
+  return true;
 }
 
 export function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null) {
@@ -763,9 +1068,38 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
   const disabledStoreIds = chatMeta?.disabledChatIds || null;
   const chatIdToIndex = chatMeta?.chatIdToIndex || null;
   const hasLiveStore = Boolean(allStoreIds && allStoreIds.size > 0);
+  const postCountOverride =
+    Number.isInteger(options?.postCountOverride) && options.postCountOverride > 0
+      ? options.postCountOverride
+      : 0;
 
-  const prevPart = partitionMessages(prevRawMessages, chatMessageIds, chatMeta);
-  const currPart = partitionMessages(currRawMessages, chatMessageIds, chatMeta);
+  const trimPostFromPart = (part, len) => {
+    if (!postCountOverride || len <= postCountOverride) return part;
+    const cutoff = len - postCountOverride;
+    const filtered = part.chatIndices.filter((idx) => idx < cutoff);
+    let trailingChatStart = filtered.length > 0 ? filtered[0] : cutoff;
+    if (filtered.length > 0) {
+      let k = filtered.length - 1;
+      while (k > 0 && filtered[k] - filtered[k - 1] === 1) {
+        k -= 1;
+      }
+      trailingChatStart = filtered[k];
+    }
+    return {
+      ...part,
+      chatIndices: filtered,
+      trailingChatStart,
+    };
+  };
+
+  const prevPart = trimPostFromPart(
+    partitionMessages(prevRawMessages, chatMessageIds, chatMeta),
+    prevRawMessages.length
+  );
+  const currPart = trimPostFromPart(
+    partitionMessages(currRawMessages, chatMessageIds, chatMeta),
+    currRawMessages.length
+  );
 
   const prevEntries = buildDisambiguatedEntries(prevRawMessages, prevPart);
   const currEntries = buildDisambiguatedEntries(currRawMessages, currPart);
