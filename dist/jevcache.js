@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.3.3
+//@display-name Jevcache v0.3.4
 //@api 3.0
-//@version 0.3.3
+//@version 0.3.4
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.3.3';
+const VERSION = '0.3.4';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
@@ -2683,6 +2683,7 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
   let rewrittenCount = 0;
   let midDeletedCount = 0;
   let chatCleared = false;
+  let growingMarkerShift = false;
   let firstTrimmedPrevIdx = -1;
 
   const markTrimmed = (pe) => {
@@ -2698,7 +2699,23 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
         ? allStoreIds.size - (disabledStoreIds ? disabledStoreIds.size : 0)
         : 0;
       const storeHasHistory = hasLiveStore && activeStoreCount > 2;
-      if (currPart.chatIndices.length <= 1 && prevEntries.length > 1 && !storeHasHistory) {
+      // When a sibling formatter strips `removable`/UUID markers from older turns and leaves
+      // only the latest turn(s) marked, the raw prompt still grows (`curr.length > prev.length`)
+      // and the marked index advances strictly forward. That is an append-only growth, NOT a
+      // sliding-window eviction!
+      const isGrowingMarkerShift =
+        currRawMessages.length > prevRawMessages.length &&
+        currEntries.length > 0 &&
+        currEntries[0].index > prevEntries[prevEntries.length - 1].index &&
+        prevEntries.every(
+          (pe) =>
+            pe.id.startsWith('anon:') ||
+            (hasLiveStore && allStoreIds.has(pe.id) && !(disabledStoreIds && disabledStoreIds.has(pe.id)))
+        );
+
+      if (isGrowingMarkerShift) {
+        growingMarkerShift = true;
+      } else if (currPart.chatIndices.length <= 1 && prevEntries.length > 1 && !storeHasHistory) {
         // User cleared/restarted the chat.
         chatCleared = true;
         midDeletedCount = prevEntries.length;
@@ -2806,6 +2823,7 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
     frontTrimmedIds,
     survivingChatIds,
     chatCleared,
+    growingMarkerShift,
     rewrittenIndices,
     prevChatCount: prevEntries.length,
     currChatCount: currPart.chatIndices.length,
@@ -4726,7 +4744,8 @@ function evaluatePreJevEpochReset({
       rewrittenHistory.frontTrimmedCount === 0 &&
       rewrittenHistory.midDeletedCount === 0 &&
       !rewrittenHistory.chatCleared &&
-      rewrittenHistory.currChatCount > rewrittenHistory.prevChatCount
+      (rewrittenHistory.currChatCount > rewrittenHistory.prevChatCount ||
+        rewrittenHistory.growingMarkerShift)
   );
   if (isCleanGrowingAppend && Array.isArray(ledger.turns) && ledger.turns.length > 0) {
     for (const t of ledger.turns) {
@@ -4748,6 +4767,7 @@ function evaluatePreJevEpochReset({
   if (!isSlidingWindow) {
     if (
       !isBaselineShiftedSuffixTransition &&
+      !rewrittenHistory?.growingMarkerShift &&
       ledger.firstChatId &&
       currZone.part.firstChatId &&
       ledger.firstChatId !== currZone.part.firstChatId
@@ -6100,6 +6120,7 @@ async function processRequestTurn({
       shiftedPost: detectedShiftedPostCount,
       nativePost: nativePostCount,
       lockedTailPost: lockedTailPlanPostCount,
+      ...(rewrittenHistory.growingMarkerShift ? { growingMarkerShift: true } : {}),
       promotedSystem: Number(workingPrev.promotedSystemCount || 0),
       hoistedSystem: Number(workingPrev.hoistedSystemCount || 0),
       topSystemChars: workingTopSystemChars,
@@ -6170,7 +6191,11 @@ async function processRequestTurn({
     }
 
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
-    if (effectivePostCount > 0 && nextLedger.turns.length === 0 && currZone.part.firstChatId) {
+    if (
+      ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
+        rewrittenHistory.growingMarkerShift) &&
+      currZone.part.firstChatId
+    ) {
       nextLedger.firstChatId = currZone.part.firstChatId;
     }
     let nextFrozenPrefix;
@@ -6378,7 +6403,11 @@ async function processRequestTurn({
   // If diff yielded zero hunks (e.g., only trailing post-chat instruction changed while prefix stayed identical)
   if (diffSummary.hunks.length === 0) {
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
-    if (effectivePostCount > 0 && nextLedger.turns.length === 0 && currZone.part.firstChatId) {
+    if (
+      ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
+        rewrittenHistory.growingMarkerShift) &&
+      currZone.part.firstChatId
+    ) {
       nextLedger.firstChatId = currZone.part.firstChatId;
     }
     let nextFrozenPrefix;
@@ -6606,7 +6635,11 @@ async function processRequestTurn({
   });
 
   const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
-  if (effectivePostCount > 0 && nextLedger.turns.length === 0 && currZone.part.firstChatId) {
+  if (
+    ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
+      rewrittenHistory.growingMarkerShift) &&
+    currZone.part.firstChatId
+  ) {
     nextLedger.firstChatId = currZone.part.firstChatId;
   }
   let slidingPinnedTurns = [];

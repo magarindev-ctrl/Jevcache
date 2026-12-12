@@ -2540,6 +2540,228 @@ test('v0.3.3: giant memory card quoting user prompt never hijacks activeUser, ta
   assert.ok(lastDelta2 && lastDelta2.content.includes('Ep B3'));
 });
 
+test('v0.3.4: growing chat with only the latest turn marked removable stays append-only so the ~3k-tok prior turn stays frozen and only ~1k keptPost sits after divergence', async () => {
+  let layoutCalls = 0;
+  const seenHunkIdsByTurn = [];
+
+  const mockLayout = async ({ candidateSlots }) => {
+    layoutCalls += 1;
+    return {
+      ok: true,
+      decisions: candidateSlots.map((slot) => ({
+        negOffset: slot.negOffset,
+        action:
+          slot.negOffset === 5 || slot.negOffset === 2
+            ? 'freeze_base_and_diff'
+            : 'keep_at_tail',
+        hoistRole: slot.negOffset === 5 || slot.negOffset === 2 ? 'system' : 'keep_role',
+        actionConfidence: 0.94,
+        recencyProb: 0.25,
+      })),
+      resolvedModel: 'typesafe/jev-1.14-test',
+      usage: { inputTokens: 800, outputTokens: 35, costUsd: 0.0000336 },
+      latencyMs: 85,
+      callCount: 1,
+    };
+  };
+
+  const mockDiff = async ({ hunks }) => {
+    seenHunkIdsByTurn.push(hunks.map((h) => h.id));
+    return {
+      ok: true,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.92,
+        boundaryLevel: h.candidates.find((c) => c.level === 'L1_paragraph')
+          ? 'L1_paragraph'
+          : h.candidates[0]?.level || 'L0_line',
+        boundaryConfidence: 0.9,
+        sourceCategory: String(h.id || '').startsWith('tail_') ? 'memory_summary' : 'status_tracker',
+        sourceConfidence: 0.92,
+        contradictionProb: 0.35,
+        strongOverrideWarning: false,
+        severeContradiction: false,
+        priorityScore: 1.6,
+      })),
+      resolvedModel: 'typesafe/jev-1.14-test',
+      usage: { inputTokens: 600, outputTokens: 25, costUsd: 0.0000252 },
+      latencyMs: 75,
+      callCount: 1,
+    };
+  };
+
+  // Mimics live v0.3.3 layout: sibling plugin strips `removable` from all older chat turns
+  // and leaves ONLY the newest ~3,080-tok user/active message marked `removable: true`
+  // (`prevChatCount: 1, currChatCount: 1`) while `totalMsgs` grows +2 each turn (58 -> 60 -> 62)!
+  const makePrompt = ({ day, pastUnmarkedTurns, activeTurnText, memA, memB }) => [
+    {
+      role: 'system',
+      content: `<policy>Static platform safety instructions</policy>\nDay: ${day}\n${'World lore text. '.repeat(220)}`,
+    },
+    ...pastUnmarkedTurns,
+    // The ONLY message with `removable: true` (~3,000 tok / ~7,200 chars)
+    {
+      role: 'user',
+      removable: true,
+      content: activeTurnText,
+    },
+    // 8 native postMessages (neg5 & neg2 giant rolling memories; other 6 sum to ~1,000 tok)
+    { role: 'user', content: '[Post-8] '.repeat(35) },
+    { role: 'system', content: '[Post-7] '.repeat(30) },
+    { role: 'user', content: '[Post-6] '.repeat(45) },
+    {
+      role: 'system',
+      content: `## Memory A\n${'Long memory archive A text. '.repeat(120)}\n\n${memA.join('\n\n')}`,
+    },
+    { role: 'system', content: '[Post-4] '.repeat(120) },
+    { role: 'system', content: '[Post-3] tiny' },
+    {
+      role: 'system',
+      content: `## Memory B\n${'Long memory archive B text. '.repeat(150)}\n\n${memB.join('\n\n')}`,
+    },
+    { role: 'user', content: '[Post-1] tiny footer' },
+  ];
+
+  const heavyTurn = (n) =>
+    `[Turn ${n} Active Payload]\n${`Detailed narrative turn ${n} content block. `.repeat(150)}`;
+
+  // Turn 0 (Baseline)
+  const raw0 = makePrompt({
+    day: 1,
+    pastUnmarkedTurns: [
+      { role: 'system', content: 'Earlier summarized turn 0 '.repeat(30) },
+    ],
+    activeTurnText: heavyTurn(0),
+    memA: ['Ep A0'],
+    memB: ['Ep B0'],
+  });
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v034_single_marker_growth',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+
+  // Turn 1 (+2 msgs: Turn 0 loses `removable`, Turn 0 reply appended, Turn 1 marked `removable`)
+  const raw1 = makePrompt({
+    day: 2,
+    pastUnmarkedTurns: [
+      { role: 'system', content: 'Earlier summarized turn 0 '.repeat(30) },
+      { role: 'user', content: heavyTurn(0) },
+      { role: 'assistant', content: 'Assistant reply 0 '.repeat(40) },
+    ],
+    activeTurnText: heavyTurn(1),
+    memA: ['Ep A0', 'Ep A1'],
+    memB: ['Ep B0', 'Ep B1'],
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v034_single_marker_growth',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(layoutCalls, 1);
+  assert.equal(r1.summary.slidingWindow, false, 'growing 1-marker chat must stay append-only');
+  assert.equal(r1.diag.growingMarkerShift, true);
+  assert.equal(r1.summary.frozenMemorySlots, 2);
+  assert.ok(r1.summary.keptTailTokens < 1200);
+
+  // Turn 2 (+2 msgs: Turn 1 loses `removable`, Turn 1 reply appended, Turn 2 marked `removable`)
+  const raw2 = makePrompt({
+    day: 3,
+    pastUnmarkedTurns: [
+      { role: 'system', content: 'Earlier summarized turn 0 '.repeat(30) },
+      { role: 'user', content: heavyTurn(0) },
+      { role: 'assistant', content: 'Assistant reply 0 '.repeat(40) },
+      { role: 'user', content: heavyTurn(1) },
+      { role: 'assistant', content: 'Assistant reply 1 '.repeat(40) },
+    ],
+    activeTurnText: heavyTurn(2),
+    memA: ['Ep A0', 'Ep A1', 'Ep A2'],
+    memB: ['Ep B0', 'Ep B1', 'Ep B2'],
+  });
+  const r2 = await processRequestTurn({
+    scopeKey: 's_v034_single_marker_growth',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(r2.summary.slidingWindow, false);
+  assert.equal(r2.summary.pinnedSlidingTurns, 0);
+  assert.equal(r2.diag.growingMarkerShift, true);
+  assert.equal(r2.summary.frozenMemorySlots, 2);
+  assert.ok(r2.summary.keptTailTokens < 1200);
+
+  // Turn 3 (+2 msgs)
+  const raw3 = makePrompt({
+    day: 4,
+    pastUnmarkedTurns: [
+      { role: 'system', content: 'Earlier summarized turn 0 '.repeat(30) },
+      { role: 'user', content: heavyTurn(0) },
+      { role: 'assistant', content: 'Assistant reply 0 '.repeat(40) },
+      { role: 'user', content: heavyTurn(1) },
+      { role: 'assistant', content: 'Assistant reply 1 '.repeat(40) },
+      { role: 'user', content: heavyTurn(2) },
+      { role: 'assistant', content: 'Assistant reply 2 '.repeat(40) },
+    ],
+    activeTurnText: heavyTurn(3),
+    memA: ['Ep A0', 'Ep A1', 'Ep A2', 'Ep A3'],
+    memB: ['Ep B0', 'Ep B1', 'Ep B2', 'Ep B3'],
+  });
+  const r3 = await processRequestTurn({
+    scopeKey: 's_v034_single_marker_growth',
+    currRawMessages: raw3,
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 4000,
+  });
+  assert.equal(r3.outcome, 'relocated');
+  assert.equal(r3.summary.slidingWindow, false);
+  assert.equal(r3.summary.pinnedSlidingTurns, 0);
+  assert.equal(r3.summary.frozenMemorySlots, 2);
+  assert.ok(r3.summary.keptTailTokens < 1200);
+
+  // CRITICAL: Every message in r2 EXCEPT the 6 tiny keptPostMessages (~1,000 tok) — INCLUDING
+  // Turn 2's ~3,000-tok active turn (`heavyTurn(2)`) — MUST match r3 100% byte-for-byte!
+  const keptCount2 = r2.nextScopeState.lastPostMessages.length;
+  assert.equal(
+    findCommonPrefix(r2.messages.slice(0, -keptCount2), r3.messages).preserved,
+    true,
+    'r2 prefix including its ~3,000-tok active turn MUST stay 100% byte-exact in r3 (leaving only ~1k keptPost < 2,049 deadzone)!'
+  );
+  // Newly appended turns must NOT be misclassified as `msg_*_added` prefix hunks!
+  for (const hunkIds of seenHunkIdsByTurn) {
+    assert.equal(
+      hunkIds.some((id) => id.includes('_added_')),
+      false,
+      `unexpected added hunks: ${JSON.stringify(hunkIds)}`
+    );
+  }
+});
+
 
 
 

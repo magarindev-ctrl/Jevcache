@@ -349,7 +349,8 @@ export function evaluatePreJevEpochReset({
       rewrittenHistory.frontTrimmedCount === 0 &&
       rewrittenHistory.midDeletedCount === 0 &&
       !rewrittenHistory.chatCleared &&
-      rewrittenHistory.currChatCount > rewrittenHistory.prevChatCount
+      (rewrittenHistory.currChatCount > rewrittenHistory.prevChatCount ||
+        rewrittenHistory.growingMarkerShift)
   );
   if (isCleanGrowingAppend && Array.isArray(ledger.turns) && ledger.turns.length > 0) {
     for (const t of ledger.turns) {
@@ -371,6 +372,7 @@ export function evaluatePreJevEpochReset({
   if (!isSlidingWindow) {
     if (
       !isBaselineShiftedSuffixTransition &&
+      !rewrittenHistory?.growingMarkerShift &&
       ledger.firstChatId &&
       currZone.part.firstChatId &&
       ledger.firstChatId !== currZone.part.firstChatId
@@ -1723,6 +1725,7 @@ export async function processRequestTurn({
       shiftedPost: detectedShiftedPostCount,
       nativePost: nativePostCount,
       lockedTailPost: lockedTailPlanPostCount,
+      ...(rewrittenHistory.growingMarkerShift ? { growingMarkerShift: true } : {}),
       promotedSystem: Number(workingPrev.promotedSystemCount || 0),
       hoistedSystem: Number(workingPrev.hoistedSystemCount || 0),
       topSystemChars: workingTopSystemChars,
@@ -1793,7 +1796,11 @@ export async function processRequestTurn({
     }
 
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
-    if (effectivePostCount > 0 && nextLedger.turns.length === 0 && currZone.part.firstChatId) {
+    if (
+      ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
+        rewrittenHistory.growingMarkerShift) &&
+      currZone.part.firstChatId
+    ) {
       nextLedger.firstChatId = currZone.part.firstChatId;
     }
     let nextFrozenPrefix;
@@ -2001,7 +2008,11 @@ export async function processRequestTurn({
   // If diff yielded zero hunks (e.g., only trailing post-chat instruction changed while prefix stayed identical)
   if (diffSummary.hunks.length === 0) {
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
-    if (effectivePostCount > 0 && nextLedger.turns.length === 0 && currZone.part.firstChatId) {
+    if (
+      ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
+        rewrittenHistory.growingMarkerShift) &&
+      currZone.part.firstChatId
+    ) {
       nextLedger.firstChatId = currZone.part.firstChatId;
     }
     let nextFrozenPrefix;
@@ -2229,7 +2240,11 @@ export async function processRequestTurn({
   });
 
   const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
-  if (effectivePostCount > 0 && nextLedger.turns.length === 0 && currZone.part.firstChatId) {
+  if (
+    ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
+      rewrittenHistory.growingMarkerShift) &&
+    currZone.part.firstChatId
+  ) {
     nextLedger.firstChatId = currZone.part.firstChatId;
   }
   let slidingPinnedTurns = [];

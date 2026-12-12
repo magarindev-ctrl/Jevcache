@@ -1167,6 +1167,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
   let rewrittenCount = 0;
   let midDeletedCount = 0;
   let chatCleared = false;
+  let growingMarkerShift = false;
   let firstTrimmedPrevIdx = -1;
 
   const markTrimmed = (pe) => {
@@ -1182,7 +1183,23 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
         ? allStoreIds.size - (disabledStoreIds ? disabledStoreIds.size : 0)
         : 0;
       const storeHasHistory = hasLiveStore && activeStoreCount > 2;
-      if (currPart.chatIndices.length <= 1 && prevEntries.length > 1 && !storeHasHistory) {
+      // When a sibling formatter strips `removable`/UUID markers from older turns and leaves
+      // only the latest turn(s) marked, the raw prompt still grows (`curr.length > prev.length`)
+      // and the marked index advances strictly forward. That is an append-only growth, NOT a
+      // sliding-window eviction!
+      const isGrowingMarkerShift =
+        currRawMessages.length > prevRawMessages.length &&
+        currEntries.length > 0 &&
+        currEntries[0].index > prevEntries[prevEntries.length - 1].index &&
+        prevEntries.every(
+          (pe) =>
+            pe.id.startsWith('anon:') ||
+            (hasLiveStore && allStoreIds.has(pe.id) && !(disabledStoreIds && disabledStoreIds.has(pe.id)))
+        );
+
+      if (isGrowingMarkerShift) {
+        growingMarkerShift = true;
+      } else if (currPart.chatIndices.length <= 1 && prevEntries.length > 1 && !storeHasHistory) {
         // User cleared/restarted the chat.
         chatCleared = true;
         midDeletedCount = prevEntries.length;
@@ -1290,6 +1307,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     frontTrimmedIds,
     survivingChatIds,
     chatCleared,
+    growingMarkerShift,
     rewrittenIndices,
     prevChatCount: prevEntries.length,
     currChatCount: currPart.chatIndices.length,
