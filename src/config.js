@@ -1,4 +1,4 @@
-export const VERSION = '0.2.5';
+export const VERSION = '0.2.6';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -56,6 +56,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   timeoutMs: 4000,
   insertPosition: 'before_last_user',
   preChatSystemPromotion: 'smart',
+  hoistSystemPreChat: true,
   blueprintReuseEnabled: true,
   actionConfidenceThreshold: 0.6,
   boundaryConfidenceThreshold: 0.55,
@@ -95,6 +96,7 @@ export function normalizeSettings(raw) {
     timeoutMs: clampNumber(input.timeoutMs, DEFAULT_SETTINGS.timeoutMs, 1000, 30000, true),
     insertPosition,
     preChatSystemPromotion,
+    hoistSystemPreChat: input.hoistSystemPreChat !== false,
     blueprintReuseEnabled: input.blueprintReuseEnabled !== false,
     actionConfidenceThreshold: clampNumber(
       input.actionConfidenceThreshold,

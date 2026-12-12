@@ -1207,12 +1207,21 @@ test('Shifted trailing post-chat suffix (depth card + active user + static cards
   // ONLY msg_2 and msg_16 should be diffed (2 hunks), NOT the 7 shifted post-chat/memory/chat msgs!
   assert.equal(lastHunkCount, 2);
   assert.ok(r1.summary.deltaTokens < 500, `Expected tiny deltaTokens, got ${r1.summary.deltaTokens}`);
-  // Baseline preChat (0..45) stays byte-identical (with large lorebook #16 promoted to system on Turn 0 -> Turn 1)
-  assert.equal(r0.messages[16].role, 'system');
-  assert.equal(r1.messages[16].role, 'system');
+  // Baseline preChat (0..45) stays byte-identical, with large lorebook promoted & hoisted into
+  // the leading contiguous `system` zone (before any non-system preChat message)!
+  const findLoreIdx = (msgs) => msgs.findIndex((m) => String(m?.content || '').includes('Current Withdrawal Status'));
+  const r0LoreIdx = findLoreIdx(r0.messages);
+  const r1LoreIdx = findLoreIdx(r1.messages);
+  assert.ok(r0LoreIdx >= 0 && r0LoreIdx < 46);
+  assert.equal(r1LoreIdx, r0LoreIdx);
+  assert.equal(r0.messages[r0LoreIdx].role, 'system');
+  assert.equal(r1.messages[r1LoreIdx].role, 'system');
+  assert.ok(r0.messages.slice(0, r0LoreIdx + 1).every((m) => m.role === 'system'));
   assert.ok(r0.diag.promotedSystem >= 1);
+  assert.ok(r0.diag.hoistedSystem >= 1);
+  assert.ok(r0.diag.topSystemChars > 3000);
   assert.equal(findCommonPrefix(r0.messages.slice(0, 46), r1.messages).preserved, true);
-  assert.ok(r1.messages[16].content.includes('(34/100)'));
+  assert.ok(r1.messages[r1LoreIdx].content.includes('(34/100)'));
   // Latest memory summary v1 and active Turn 1 input sit cleanly in postMessages at the end
   assert.ok(r1.messages.at(-2).content.includes('Memory Summary v1'));
   assert.ok(r1.messages.at(-6).content.includes('Turn 1 user input'));
@@ -1290,7 +1299,7 @@ test('Shifted trailing post-chat suffix (depth card + active user + static cards
   assert.equal(jevCalls, 2); // ZERO extra Jev calls on Turn 3!
   // ENTIRE Turn 2 prefix (0..51 including Z0, X1, delta T1, Z1, X2, delta T2) matches byte-for-byte!
   assert.equal(findCommonPrefix(r2.messages.slice(0, -7), r3.messages).preserved, true);
-  assert.ok(r3.messages[16].content.includes('(34/100)'));
+  assert.ok(r3.messages[r0LoreIdx].content.includes('(34/100)'));
   assert.ok(r3.messages.at(-8).content.includes('(82/100)'));
   assert.ok(r3.messages.at(-2).content.includes('Memory Summary v3'));
 });
@@ -1471,6 +1480,108 @@ test('Switching preChatSystemPromotion mode (or upgrading from an older snapshot
   assert.equal(rSmart.messages[3].role, 'assistant');
   assert.equal(rSmart.diag.promotedSystem, 1);
   assert.equal(Object.keys(rSmart.nextScopeState.blueprint.slots).length, 1); // Blueprint preserved!
+});
+
+test('hoistToTop consolidates mid-preChat system & promoted user blocks before OOC pairs in chronological order while keeping NewChat at the chat boundary', async () => {
+  const preChat = [
+    { role: 'system', content: '<policy>Platform Safety</policy>' },
+    { role: 'user', content: '[OOC] Tone rule 1' },
+    { role: 'assistant', content: 'Acknowledged 1' },
+    { role: 'user', content: '[OOC] Tone rule 2' },
+    { role: 'assistant', content: 'Acknowledged 2' },
+    { role: 'user', content: `# Overall\n${'World setting text.\n'.repeat(30)}` },
+    { role: 'system', content: '# Glossary\nTerm A = B' },
+    { role: 'user', content: `[System] Lorebook\n${'Lorebook content.\n'.repeat(30)}` },
+    { role: 'system', memo: 'NewChat', content: '[Start a new chat]' },
+    { role: 'user', content: `[System] Turn 1 user summary\n${'Summary line.\n'.repeat(20)}` },
+    { role: 'system', content: 'assistant: ## Response Turn 1' },
+  ];
+
+  const hoisted = promotePreChatMessages(preChat, {
+    mode: 'smart',
+    hoistToTop: true,
+    hasLaterNonSystem: true,
+  });
+
+  // 3 promoted user blocks (#Overall, Lorebook, Turn 1 summary) + 2 existing mid-system blocks (#Glossary, Response Turn 1)
+  // = 5 hoisted blocks moved right after <policy>, keeping exact chronological order!
+  assert.equal(hoisted.promotedCount, 3);
+  assert.equal(hoisted.hoistedCount, 5);
+  assert.equal(hoisted.messages.length, preChat.length);
+  assert.deepEqual(
+    hoisted.messages.slice(0, 6).map((m) => [m.role, m.content.split('\n')[0]]),
+    [
+      ['system', '<policy>Platform Safety</policy>'],
+      ['system', '# Overall'],
+      ['system', '# Glossary'],
+      ['system', '[System] Lorebook'],
+      ['system', '[System] Turn 1 user summary'],
+      ['system', 'assistant: ## Response Turn 1'],
+    ]
+  );
+  // OOC pairs stay intact right after the contiguous top system zone, followed by [Start a new chat]!
+  assert.deepEqual(
+    hoisted.messages.slice(6).map((m) => [m.role, m.content]),
+    [
+      ['user', '[OOC] Tone rule 1'],
+      ['assistant', 'Acknowledged 1'],
+      ['user', '[OOC] Tone rule 2'],
+      ['assistant', 'Acknowledged 2'],
+      ['system', '[Start a new chat]'],
+    ]
+  );
+  assert.ok(hoisted.topSystemChars > 1000);
+
+  // Verify upgrading from a v0.2.5 snapshot (hoistSystemPreChat: undefined/false) to v0.2.6 (true)
+  // triggers clean promotion_mode_changed auto-rebase preserving blueprint!
+  const jev = makeMockJev();
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const raw1 = [
+    ...preChat,
+    { role: 'user', memo: 'u1', removable: true, content: 'Hello' },
+  ];
+  const rV25 = await processRequestTurn({
+    scopeKey: 's_hoist_upgrade',
+    currRawMessages: raw1,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, preChatSystemPromotion: 'smart', hoistSystemPreChat: false },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  assert.equal(rV25.diag.hoistedSystem, 0);
+  // Simulate v0.2.5 snapshot lacking hoistSystemPreChat flag but carrying a learned blueprint
+  const v25State = {
+    ...rV25.nextScopeState,
+    blueprint: {
+      ...rV25.nextScopeState.blueprint,
+      slots: { 'user:7:body': { slotKey: 'user:7:body', action: 'relocate_to_tail', learnedFromTurns: 3, hitCount: 1 } },
+    },
+  };
+  delete v25State.hoistSystemPreChat;
+
+  const raw2 = [
+    ...raw1,
+    { role: 'assistant', memo: 'a1', removable: true, content: 'Hi' },
+    { role: 'user', memo: 'u2', removable: true, content: 'Next' },
+  ];
+  const rV26 = await processRequestTurn({
+    scopeKey: 's_hoist_upgrade',
+    currRawMessages: raw2,
+    prevScopeState: v25State,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, preChatSystemPromotion: 'smart', hoistSystemPreChat: true },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(rV26.outcome, 'auto_rebase');
+  assert.equal(rV26.reason, 'promotion_mode_changed');
+  assert.equal(rV26.diag.hoistedSystem, 5);
+  assert.ok(rV26.diag.topSystemChars > 1000);
+  assert.equal(rV26.messages.slice(0, 6).every((m) => m.role === 'system'), true);
+  assert.equal(Object.keys(rV26.nextScopeState.blueprint.slots).length, 1);
 });
 
 

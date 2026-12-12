@@ -52,7 +52,7 @@ export function createJevcacheController(api, options = {}) {
 
       const scope = await resolveChatScope(api, messages, settings);
       const rawHash = rawMessagesHash(messages);
-      const cacheKey = `${scope.scopeKey}:${settings.preChatSystemPromotion || 'smart'}:${rawHash}`;
+      const cacheKey = `${scope.scopeKey}:${settings.preChatSystemPromotion || 'smart'}:${settings.hoistSystemPreChat !== false ? '1' : '0'}:${rawHash}`;
 
       pruneRecentCache(nowMs);
       const recent = recentRawCache.get(cacheKey);

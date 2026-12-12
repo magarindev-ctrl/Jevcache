@@ -517,11 +517,26 @@ function isPromotablePreChatUser(msg, chatMessageIds) {
  */
 export function promotePreChatMessages(
   preChatMessages,
-  { mode = 'smart', chatMessageIds = null, hasLaterNonSystem = true } = {}
+  { mode = 'smart', hoistToTop = false, chatMessageIds = null, hasLaterNonSystem = true } = {}
 ) {
-  const list = cloneMessages(preChatMessages);
+  let list = cloneMessages(preChatMessages);
+  const measureTopSystemChars = (arr) => {
+    let chars = 0;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i]?.role !== 'system') break;
+      chars += String(arr[i]?.content || '').length;
+    }
+    return chars;
+  };
+
   if (mode === 'off' || list.length === 0) {
-    return { messages: list, promotedCount: 0, promotedChars: 0 };
+    return {
+      messages: list,
+      promotedCount: 0,
+      promotedChars: 0,
+      hoistedCount: 0,
+      topSystemChars: measureTopSystemChars(list),
+    };
   }
 
   const promotedIndices = new Set();
@@ -591,10 +606,41 @@ export function promotePreChatMessages(
     promotedChars += String(list[idx].content || '').length;
   }
 
+  // Optional top-zone consolidation (`hoistToTop`): move all non-NewChat `role: 'system'` blocks
+  // located after the first non-system message (e.g. after [OOC] dialogue pairs) up into the
+  // leading contiguous `system` zone while preserving exact relative order. This prevents
+  // downstream triggers/formatters from rewriting mid-prompt `system` blocks back to `user`
+  // and maximizes Gemini/proxy `systemInstruction` cache hits (Checkpoint #1).
+  let hoistedCount = 0;
+  if (hoistToTop && list.length > 1) {
+    let leadingSysEnd = 0;
+    while (leadingSysEnd < list.length && list[leadingSysEnd]?.role === 'system') {
+      leadingSysEnd += 1;
+    }
+    if (leadingSysEnd < list.length) {
+      const hoisted = [];
+      const remaining = [];
+      for (let i = leadingSysEnd; i < list.length; i++) {
+        const m = list[i];
+        if (m && m.role === 'system' && !isNewChatMarker(m)) {
+          hoisted.push(m);
+        } else {
+          remaining.push(m);
+        }
+      }
+      if (hoisted.length > 0) {
+        hoistedCount = hoisted.length;
+        list = [...list.slice(0, leadingSysEnd), ...hoisted, ...remaining];
+      }
+    }
+  }
+
   return {
     messages: list,
     promotedCount: promotedIndices.size,
     promotedChars,
+    hoistedCount,
+    topSystemChars: measureTopSystemChars(list),
   };
 }
 

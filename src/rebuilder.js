@@ -575,6 +575,11 @@ function resolvePromotionMode(settings) {
   return DEFAULT_SETTINGS.preChatSystemPromotion;
 }
 
+function resolveHoistToTop(settings) {
+  if (typeof settings?.hoistSystemPreChat === 'boolean') return settings.hoistSystemPreChat;
+  return DEFAULT_SETTINGS.hoistSystemPreChat;
+}
+
 function assembleBaselineMessages(state) {
   return [
     ...cloneMessages(state?.frozenSentPrefix || []),
@@ -596,7 +601,8 @@ function buildBaselineState(
   prevTurnHistory = [],
   chatMeta = null,
   detectedPostCount = 0,
-  promotionMode = DEFAULT_SETTINGS.preChatSystemPromotion
+  promotionMode = DEFAULT_SETTINGS.preChatSystemPromotion,
+  hoistToTop = DEFAULT_SETTINGS.hoistSystemPreChat
 ) {
   const postOverride =
     Number.isInteger(detectedPostCount) && detectedPostCount > 0 ? detectedPostCount : null;
@@ -605,8 +611,10 @@ function buildBaselineState(
   const hasLaterNonSystem = [...zone.chatMessages, ...zone.postMessages].some(
     (m) => m && m.role !== 'system'
   );
+  const effectiveHoist = promotionMode !== 'off' && Boolean(hoistToTop);
   const promoted = promotePreChatMessages(zone.preChatMessages, {
     mode: promotionMode,
+    hoistToTop: effectiveHoist,
     chatMessageIds,
     hasLaterNonSystem,
   });
@@ -634,7 +642,10 @@ function buildBaselineState(
     frozenPreChat,
     frozenSentPrefix,
     preChatPromotionMode: promotionMode,
+    hoistSystemPreChat: effectiveHoist,
     promotedSystemCount: promoted.promotedCount,
+    hoistedSystemCount: promoted.hoistedCount,
+    topSystemChars: promoted.topSystemChars,
     detectedPostCount: postOverride || 0,
     lastRawMessages: cloneMessages(currRawMessages),
     lastRawHash: rawMessagesHash(currRawMessages),
@@ -660,7 +671,8 @@ function buildResetState(
   blueprintOverride = null,
   chatMeta = null,
   detectedPostCountOverride = null,
-  promotionMode = DEFAULT_SETTINGS.preChatSystemPromotion
+  promotionMode = DEFAULT_SETTINGS.preChatSystemPromotion,
+  hoistToTop = DEFAULT_SETTINGS.hoistSystemPreChat
 ) {
   const keepBlueprint = ROUTINE_RESET_REASONS.has(reason) && Boolean(blueprintOverride || prevState?.blueprint);
   let carriedPostCount = 0;
@@ -687,7 +699,8 @@ function buildResetState(
     keepBlueprint ? prevState?.turnHistory || [] : [],
     chatMeta,
     carriedPostCount,
-    promotionMode
+    promotionMode,
+    hoistToTop
   );
 }
 
@@ -729,6 +742,7 @@ export async function processRequestTurn({
   }
 
   const promotionMode = resolvePromotionMode(settings);
+  const hoistToTop = promotionMode !== 'off' && resolveHoistToTop(settings);
   const currRawHash = rawMessagesHash(rawList);
   const activeUser = findActiveTurn(rawList, chatMessageIds, chatMeta);
   const storeChatIdsCount = chatMeta?.allChatIds ? chatMeta.allChatIds.size : liveChatMessageIds ? liveChatMessageIds.size : 0;
@@ -746,7 +760,8 @@ export async function processRequestTurn({
       [],
       chatMeta,
       0,
-      promotionMode
+      promotionMode,
+      hoistToTop
     );
     return {
       outcome: 'baseline_created',
@@ -762,15 +777,18 @@ export async function processRequestTurn({
         activeIdKind: describeIdKind(activeUser?.id),
         activeRole: activeUser?.role || null,
         promotedSystem: fresh.promotedSystemCount || 0,
+        hoistedSystem: fresh.hoistedSystemCount || 0,
+        topSystemChars: fresh.topSystemChars || 0,
       },
     };
   }
 
-  // 1.5. Role-promotion setting changed (or upgraded from an older snapshot without it):
+  // 1.5. Role-promotion or top-hoisting setting changed (or upgraded from an older snapshot):
   //      perform a clean routine rebase preserving the learned blueprint and shifted post count
   //      so the new `systemInstruction` cache warms immediately on this request.
   const prevPromotionMode = prevScopeState.preChatPromotionMode || 'off';
-  if (prevPromotionMode !== promotionMode) {
+  const prevHoistToTop = Boolean(prevScopeState.hoistSystemPreChat);
+  if (prevPromotionMode !== promotionMode || prevHoistToTop !== hoistToTop) {
     const fresh = buildResetState(
       scopeKey,
       rawList,
@@ -781,7 +799,8 @@ export async function processRequestTurn({
       null,
       chatMeta,
       prevScopeState.detectedPostCount || 0,
-      promotionMode
+      promotionMode,
+      hoistToTop
     );
     return {
       outcome: 'auto_rebase',
@@ -798,6 +817,8 @@ export async function processRequestTurn({
         activeRole: activeUser?.role || null,
         shiftedPost: fresh.detectedPostCount || 0,
         promotedSystem: fresh.promotedSystemCount || 0,
+        hoistedSystem: fresh.hoistedSystemCount || 0,
+        topSystemChars: fresh.topSystemChars || 0,
       },
     };
   }
@@ -883,7 +904,8 @@ export async function processRequestTurn({
         [],
         chatMeta,
         0,
-        promotionMode
+        promotionMode,
+        hoistToTop
       );
       return {
         outcome: 'baseline_created',
@@ -900,6 +922,8 @@ export async function processRequestTurn({
           activeIdKind: describeIdKind(activeUser?.id),
           activeRole: activeUser?.role || null,
           promotedSystem: fresh.promotedSystemCount || 0,
+          hoistedSystem: fresh.hoistedSystemCount || 0,
+          topSystemChars: fresh.topSystemChars || 0,
         },
       };
     }
@@ -908,7 +932,13 @@ export async function processRequestTurn({
       frozenPreChat: cloneMessages(getFrozenPreChat(prevScopeState.beforeLastTurn, chatMessageIds)),
       frozenSentPrefix: cloneMessages(prevScopeState.beforeLastTurn.frozenSentPrefix),
       preChatPromotionMode: prevScopeState.beforeLastTurn.preChatPromotionMode || promotionMode,
+      hoistSystemPreChat:
+        typeof prevScopeState.beforeLastTurn.hoistSystemPreChat === 'boolean'
+          ? prevScopeState.beforeLastTurn.hoistSystemPreChat
+          : hoistToTop,
       promotedSystemCount: Number(prevScopeState.beforeLastTurn.promotedSystemCount || 0),
+      hoistedSystemCount: Number(prevScopeState.beforeLastTurn.hoistedSystemCount || 0),
+      topSystemChars: Number(prevScopeState.beforeLastTurn.topSystemChars || 0),
       detectedPostCount: Number(prevScopeState.beforeLastTurn.detectedPostCount || 0),
       lastRawMessages: cloneMessages(prevScopeState.beforeLastTurn.lastRawMessages),
       lastRawHash: prevScopeState.beforeLastTurn.lastRawHash,
@@ -932,7 +962,10 @@ export async function processRequestTurn({
     frozenPreChat: cloneMessages(workingFrozenPreChat),
     frozenSentPrefix: cloneMessages(workingPrev.frozenSentPrefix),
     preChatPromotionMode: workingPrev.preChatPromotionMode || promotionMode,
+    hoistSystemPreChat: Boolean(workingPrev.hoistSystemPreChat),
     promotedSystemCount: Number(workingPrev.promotedSystemCount || 0),
+    hoistedSystemCount: Number(workingPrev.hoistedSystemCount || 0),
+    topSystemChars: Number(workingPrev.topSystemChars || 0),
     detectedPostCount: Number(workingPrev.detectedPostCount || 0),
     lastRawMessages: cloneMessages(workingPrev.lastRawMessages),
     lastRawHash: workingPrev.lastRawHash,
@@ -1064,6 +1097,8 @@ export async function processRequestTurn({
     activeRole: activeUser?.role || null,
     shiftedPost: effectivePostCount,
     promotedSystem: Number(workingPrev.promotedSystemCount || 0),
+    hoistedSystem: Number(workingPrev.hoistedSystemCount || 0),
+    topSystemChars: Number(workingPrev.topSystemChars || 0),
     ...(diffSum
       ? {
           hunkCount: diffSum.hunks.length,
@@ -1102,7 +1137,8 @@ export async function processRequestTurn({
         null,
         chatMeta,
         effectivePostCount,
-        promotionMode
+        promotionMode,
+        hoistToTop
       );
       return {
         outcome: 'auto_rebase',
@@ -1111,7 +1147,12 @@ export async function processRequestTurn({
         nextScopeState: fresh,
         prefixPreserved: false,
         jevResult: null,
-        diag: { ...buildDiag(), promotedSystem: fresh.promotedSystemCount || 0 },
+        diag: {
+          ...buildDiag(),
+          promotedSystem: fresh.promotedSystemCount || 0,
+          hoistedSystem: fresh.hoistedSystemCount || 0,
+          topSystemChars: fresh.topSystemChars || 0,
+        },
       };
     }
 
@@ -1257,7 +1298,8 @@ export async function processRequestTurn({
       null,
       chatMeta,
       effectivePostCount,
-      promotionMode
+      promotionMode,
+      hoistToTop
     );
     return {
       outcome: 'auto_rebase',
@@ -1270,7 +1312,12 @@ export async function processRequestTurn({
         hunkCount: diffSummary.hunks.length,
         changeRatio: diffSummary.changeRatio,
       },
-      diag: { ...buildDiag(diffSummary), promotedSystem: fresh.promotedSystemCount || 0 },
+      diag: {
+        ...buildDiag(diffSummary),
+        promotedSystem: fresh.promotedSystemCount || 0,
+        hoistedSystem: fresh.hoistedSystemCount || 0,
+        topSystemChars: fresh.topSystemChars || 0,
+      },
     };
   }
 
@@ -1381,7 +1428,8 @@ export async function processRequestTurn({
         workingPrev.turnHistory || [],
         chatMeta,
         effectivePostCount,
-        'off'
+        'off',
+        false
       );
       return {
         outcome: 'fail_open',
@@ -1411,7 +1459,8 @@ export async function processRequestTurn({
         workingPrev.turnHistory || [],
         chatMeta,
         effectivePostCount,
-        'off'
+        'off',
+        false
       );
       return {
         outcome: 'fail_open',
@@ -1443,7 +1492,8 @@ export async function processRequestTurn({
       null,
       chatMeta,
       effectivePostCount,
-      promotionMode
+      promotionMode,
+      hoistToTop
     );
     return {
       outcome: 'auto_rebase',
@@ -1452,7 +1502,12 @@ export async function processRequestTurn({
       nextScopeState: fresh,
       prefixPreserved: false,
       jevResult,
-      diag: { ...buildDiag(diffSummary), promotedSystem: fresh.promotedSystemCount || 0 },
+      diag: {
+        ...buildDiag(diffSummary),
+        promotedSystem: fresh.promotedSystemCount || 0,
+        hoistedSystem: fresh.hoistedSystemCount || 0,
+        topSystemChars: fresh.topSystemChars || 0,
+      },
     };
   }
 
@@ -1620,7 +1675,8 @@ export async function processRequestTurn({
       nextBlueprint,
       chatMeta,
       effectivePostCount,
-      promotionMode
+      promotionMode,
+      hoistToTop
     );
     return {
       outcome: 'auto_rebase',
@@ -1629,7 +1685,12 @@ export async function processRequestTurn({
       nextScopeState: fresh,
       prefixPreserved: false,
       jevResult,
-      diag: { ...buildDiag(diffSummary), promotedSystem: fresh.promotedSystemCount || 0 },
+      diag: {
+        ...buildDiag(diffSummary),
+        promotedSystem: fresh.promotedSystemCount || 0,
+        hoistedSystem: fresh.hoistedSystemCount || 0,
+        topSystemChars: fresh.topSystemChars || 0,
+      },
     };
   }
 

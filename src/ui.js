@@ -431,6 +431,14 @@ export function createSettingsUI(controller) {
     );
     promotionSelect.value = draft.preChatSystemPromotion || 'smart';
 
+    const hoistCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.hoistSystemPreChat !== false,
+      onChange: (e) => {
+        draft.hoistSystemPreChat = e.target.checked;
+      },
+    });
+
     const rebuildCard = el('section', { className: 'jc-card' }, [
       el('h2', { text: '2. 송신 전문 재구성 설정' }),
       el('label', { className: 'jc-check' }, [enabledCheck, 'Jevcache 활성화 (메인 모델 요청 캐싱 최적화)']),
@@ -446,10 +454,14 @@ export function createSettingsUI(controller) {
       el('div', { className: 'jc-field', style: 'margin-top: 10px;' }, [
         el('label', { text: '동결 프리픽스 Role 정규화 (systemInstruction 캐시 극대화)' }),
         promotionSelect,
+        el('label', { className: 'jc-check', style: 'margin-top: 8px;' }, [
+          hoistCheck,
+          'preChat system 블럭을 최상단(#1)으로 모으기 (후처리 Role 되돌림 방지 · 권장)',
+        ]),
         el('p', {
           className: 'jc-help',
           style: 'margin-top: 4px;',
-          text: '프리셋 순서에 관계없이 대화 앞쪽(preChat)의 대형 세계관·로어북 user 블럭을 system으로 자동 정규화해 프록시/Gemini systemInstruction 캐시 적중률을 높입니다. 멀티모달 이미지·예시 대화·실제 채팅은 건드리지 않습니다.',
+          text: '프리셋 순서에 관계없이 대화 앞쪽(preChat)의 대형 세계관·로어북·압축 기록을 최상단 연속 system 구간으로 모아 프록시/Gemini systemInstruction 캐시(체크포인트 #1) 적중률을 극대화합니다. OOC 대화쌍·멀티모달 이미지·예시 대화·실제 채팅은 건드리지 않습니다.',
         }),
       ]),
     ]);
