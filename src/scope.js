@@ -693,26 +693,46 @@ export function sealPostPreChatSystemRoles(messages, enabled = true) {
 export const TAIL_PLAN_VERSION = 1;
 const MIN_TAIL_OPTIMIZE_CHARS = 160;
 export const BASELINE_TAIL_OPT_MIN_TOKENS = 1200;
+// Keep trailing un-frozen postMessages safely beneath the 2,049-token implicit cache deadzone
+// (leaving ~550 tokens of tokenizer-variance safety margin) by append-freezing heavy newly-appeared cards.
+export const DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS = 1500;
+export const DYNAMIC_TAIL_MIN_SLOT_TOKENS = 400;
+
+function extractOpeningMarker(firstLine) {
+  const s = String(firstLine || '').trim();
+  if (!s) return '';
+  const xml = s.match(/^<([a-zA-Z0-9_:-]{2,40})(?:\s|>)/);
+  if (xml) return `<${xml[1].toLowerCase()}>`;
+  const bracket = s.match(/^(\[[^\]]{2,44}\])/);
+  if (bracket) return bracket[1].toLowerCase();
+  const heading = s.match(/^(#{1,4}\s+\S.{1,40})/);
+  if (heading) return heading[1].toLowerCase().trim();
+  return '';
+}
 
 /**
  * Build a compact structural signature for a trailing post-chat slot so an active `tailPlan`
  * keeps matching the exact same logical cards even when a transient card appears or disappears
- * and shifts `negOffset` by 1-2 slots.
+ * and shifts `negOffset` by 1-2 slots, or when an auxiliary model rewrites opening lines.
  */
 export function extractTailSlotSignature(msg) {
   const raw = typeof msg?.content === 'string' ? msg.content : '';
   const trimmed = raw.trim();
   if (!trimmed) {
-    return { firstLine: '', headText: '', chars: 0 };
+    return { firstLine: '', lastLine: '', openingTag: '', headText: '', chars: 0 };
   }
   const lines = trimmed
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean);
   const firstLine = (lines[0] || '').replace(/\s+/g, ' ').slice(0, 120);
+  const lastLine = (lines[lines.length - 1] || '').replace(/\s+/g, ' ').slice(0, 120);
+  const openingTag = extractOpeningMarker(firstLine);
   const headText = trimmed.replace(/\s+/g, ' ').slice(0, 260);
   return {
     firstLine,
+    lastLine,
+    openingTag,
     headText,
     chars: raw.length,
   };
@@ -739,6 +759,27 @@ export function scoreTailSlotSignature(signature, msg) {
     signature.firstLine === currSig.firstLine
   ) {
     score = Math.max(score, 0.88);
+  }
+
+  // Structural XML / bracket / heading wrapper match (resilient even when opening prose changes)
+  if (
+    signature.openingTag &&
+    currSig.openingTag &&
+    signature.openingTag === currSig.openingTag
+  ) {
+    if (signature.lastLine && currSig.lastLine && signature.lastLine === currSig.lastLine) {
+      score = Math.max(score, 0.82);
+    } else {
+      score = Math.max(score, 0.62);
+    }
+  }
+  if (
+    signature.lastLine &&
+    currSig.lastLine &&
+    signature.lastLine === currSig.lastLine &&
+    /^<\/[a-zA-Z0-9_:-]{2,40}>$/.test(signature.lastLine)
+  ) {
+    score = Math.max(score, 0.78);
   }
 
   // Common normalized prefix ratio on the head snippet
@@ -997,7 +1038,11 @@ export function insertFrozenTailSlotsIntoPreChat(
   // Sort in chronological tail order (highest negOffset = earliest slot first).
   const ordered = [...slots]
     .filter((s) => s && s.baseMessage)
-    .sort((a, b) => Number(b.negOffset || 0) - Number(a.negOffset || 0));
+    .sort(
+      (a, b) =>
+        Number(b.preferredNegOffset || b.negOffset || 0) -
+        Number(a.preferredNegOffset || a.negOffset || 0)
+    );
 
   const topSystemMsgs = [];
   const preNewChatMsgs = [];
@@ -1048,11 +1093,24 @@ export function insertFrozenTailSlotsIntoPreChat(
 }
 
 /**
+ * Count frozen tail slots physically inserted into `frozenPreChat` (excluding `dynamicAppend`
+ * slots appended at the end of `frozenSentPrefix` after chat turns).
+ */
+export function countPreChatInsertedTailSlots(frozenTailSlots) {
+  let count = 0;
+  for (const s of Array.isArray(frozenTailSlots) ? frozenTailSlots : []) {
+    if (s && !s.dynamicAppend) count += 1;
+  }
+  return count;
+}
+
+/**
  * Match active hoisted/frozen slots from `tailPlan` against a trailing `postMessages` slice.
  * 1. Exact `negOffset` match first when `postMessages.length === tailPlan.postCount` and role/signature agree.
  * 2. Signature fallback across `postMessages` so a transient card appearing/disappearing (shifting
- *    `negOffset` by +/-1..2) still maps every persistent memory/rule slot cleanly without breaking
- *    `#1 system` or mis-comparing unrelated slots!
+ *    `negOffset` by +/-1..2) still maps every persistent memory/rule slot cleanly.
+ * 2.5. Role + scale + nearby-offset fallback for large (>= 1,200-char) rolling `freeze_base_and_diff`
+ *      cards whose opening prose was rewritten by an auxiliary model.
  */
 export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
   const list = Array.isArray(postMessages) ? postMessages : [];
@@ -1072,6 +1130,10 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
       matchedCount: 0,
       matchedWeight: 0,
       totalWeight: 0,
+      baselineActiveCount: 0,
+      baselineMatchedCount: 0,
+      baselineMatchedWeight: 0,
+      baselineTotalWeight: 0,
     };
   }
 
@@ -1086,6 +1148,10 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
       matchedCount: 0,
       matchedWeight: 0,
       totalWeight: 0,
+      baselineActiveCount: 0,
+      baselineMatchedCount: 0,
+      baselineMatchedWeight: 0,
+      baselineTotalWeight: 0,
     };
   }
 
@@ -1104,8 +1170,9 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
 
   // Pass 1: exact negOffset match (when postCount matches and signature does not contradict).
   for (const s of activeSlots) {
-    const idx = count - s.negOffset;
-    if (samePostCount && idx >= 0 && idx < count && !matchedPostIndices.has(idx)) {
+    const expectedNeg = Number(s.preferredNegOffset || s.negOffset || 0);
+    const idx = count - expectedNeg;
+    if (!s.dynamicAppend && samePostCount && idx >= 0 && idx < count && !matchedPostIndices.has(idx)) {
       const msg = list[idx];
       if (isEligibleCandidate(s, msg)) {
         const hasSig = Boolean(s.signature?.headText);
@@ -1124,13 +1191,13 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
   const scoredPairs = [];
   for (const s of unmatched) {
     if (!s.signature?.headText) continue;
+    const expectedIdx = count - Number(s.preferredNegOffset || s.negOffset || 0);
     for (let idx = 0; idx < count; idx++) {
       if (matchedPostIndices.has(idx)) continue;
       const msg = list[idx];
       if (!isEligibleCandidate(s, msg)) continue;
       const score = scoreTailSlotSignature(s.signature, msg);
       if (score >= 0.45) {
-        const expectedIdx = count - s.negOffset;
         const distPenalty = Math.abs(idx - expectedIdx) * 0.01;
         scoredPairs.push({ slot: s, idx, score: score - distPenalty });
       }
@@ -1143,9 +1210,42 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     matchedPostIndices.add(pair.idx);
   }
 
+  // Pass 2.5: role + scale + nearby-offset fallback for large (>= 1,200-char) rolling
+  // `freeze_base_and_diff` cards whose opening lines were rewritten by an auxiliary LLM.
+  for (const s of unmatched) {
+    if (matchesByNegOffset.has(s.negOffset)) continue;
+    if (s.action !== 'freeze_base_and_diff') continue;
+    const sigChars = Number(s.signature?.chars || 0);
+    if (sigChars < 1200) continue;
+    const expectedIdx = count - Number(s.preferredNegOffset || s.negOffset || 0);
+    const nearbyLarge = [];
+    for (let idx = 0; idx < count; idx++) {
+      if (matchedPostIndices.has(idx)) continue;
+      const msg = list[idx];
+      if (!isEligibleCandidate(s, msg)) continue;
+      const currChars = typeof msg?.content === 'string' ? msg.content.length : 0;
+      if (currChars < 1200) continue;
+      const scaleRatio = currChars / Math.max(1, sigChars);
+      if (scaleRatio < 0.35 || scaleRatio > 2.8) continue;
+      const dist = Math.abs(idx - expectedIdx);
+      if (dist > 2) continue;
+      const score = s.signature?.headText ? scoreTailSlotSignature(s.signature, msg) : 0;
+      nearbyLarge.push({ idx, dist, score, sizeDelta: Math.abs(1 - scaleRatio) });
+    }
+    if (nearbyLarge.length === 0) continue;
+    nearbyLarge.sort(
+      (a, b) => b.score - a.score || a.dist - b.dist || a.sizeDelta - b.sizeDelta
+    );
+    const best = nearbyLarge[0];
+    if (best.score >= 0.15 || nearbyLarge.length === 1) {
+      matchesByNegOffset.set(s.negOffset, best.idx);
+      matchedPostIndices.add(best.idx);
+    }
+  }
+
   // Pass 3: legacy fallback (plans without signatures when list.length >= tailPlan.postCount)
   for (const s of unmatched) {
-    if (matchesByNegOffset.has(s.negOffset) || s.signature?.headText) continue;
+    if (matchesByNegOffset.has(s.negOffset) || s.signature?.headText || s.dynamicAppend) continue;
     const idx = count - s.negOffset;
     if (idx >= 0 && idx < count && !matchedPostIndices.has(idx) && isEligibleCandidate(s, list[idx])) {
       matchesByNegOffset.set(s.negOffset, idx);
@@ -1155,10 +1255,23 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
 
   let matchedWeight = 0;
   let totalWeight = 0;
+  let baselineActiveCount = 0;
+  let baselineMatchedCount = 0;
+  let baselineMatchedWeight = 0;
+  let baselineTotalWeight = 0;
   for (const s of activeSlots) {
     const w = Math.max(1, Number(s.signature?.chars || 100));
+    const matched = matchesByNegOffset.has(s.negOffset);
     totalWeight += w;
-    if (matchesByNegOffset.has(s.negOffset)) matchedWeight += w;
+    if (matched) matchedWeight += w;
+    if (!s.dynamicAppend) {
+      baselineActiveCount += 1;
+      baselineTotalWeight += w;
+      if (matched) {
+        baselineMatchedCount += 1;
+        baselineMatchedWeight += w;
+      }
+    }
   }
 
   return {
@@ -1168,6 +1281,10 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     matchedCount: matchesByNegOffset.size,
     matchedWeight,
     totalWeight,
+    baselineActiveCount,
+    baselineMatchedCount,
+    baselineMatchedWeight,
+    baselineTotalWeight,
   };
 }
 
@@ -1195,6 +1312,7 @@ export function partitionPostMessagesByTailPlan(
     );
     return {
       keptPostMessages: cloneMessages(list),
+      keptOriginalIndices: list.map((_, idx) => idx),
       strippedNegOffsets: [],
       matchedByNegOffset: new Map(),
       keptEstimatedTokens,
@@ -1268,6 +1386,7 @@ export function partitionPostMessagesByTailPlan(
 
   return {
     keptPostMessages,
+    keptOriginalIndices: keptIndices,
     strippedNegOffsets,
     matchedByNegOffset: matchInfo.matchesByNegOffset,
     keptEstimatedTokens,
@@ -1275,9 +1394,262 @@ export function partitionPostMessagesByTailPlan(
 }
 
 /**
+ * Append-in-place dynamic tail slot freezing (`v0.3.10`):
+ * When a brand-new heavy non-chat card (e.g. an 8,251-tok rolling memory card or 2,128-tok card
+ * absent at Baseline Turn 0) appears mid-Epoch in `postMessages` and pushes `keptEstimatedTokens`
+ * above `DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS` (1,500 tok, safely beneath the 2,049-tok deadzone),
+ * freeze that card at the END of this turn's `frozenSentPrefix` (sealed as `role: 'user'` when
+ * `hoistToTop` is active) instead of leaving it in `keptPostMessages`.
+ *
+ * - Current turn keeps the previous turn's prefix 100% byte-identical (zero cache loss!).
+ * - Current turn's trailing divergence (`keptEstimatedTokens`) immediately drops below 1,500 tok,
+ *   preventing the 2,049-token deadzone failure on the NEXT turn!
+ * - On all subsequent turns, the dynamically frozen slot is stripped from `keptPostMessages` and
+ *   diffed incrementally via `extractFrozenTailSlotDiffs` (zero extra Jev layout calls!).
+ */
+export function freezeHeavyKeptTailSlots(
+  rawPostMessages,
+  postPart,
+  {
+    activeTailPlan = null,
+    activeFrozenTailSlots = [],
+    hasPriorNonSystem = false,
+    chatMessageIds = null,
+    activeTurnIndexInPost = -1,
+    hoistToTop = true,
+    nowMs = Date.now(),
+    deadzoneBudgetTokens = DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS,
+    minSlotTokens = DYNAMIC_TAIL_MIN_SLOT_TOKENS,
+  } = {}
+) {
+  const rawList = Array.isArray(rawPostMessages) ? rawPostMessages : [];
+  const keptIndices = Array.isArray(postPart?.keptOriginalIndices)
+    ? postPart.keptOriginalIndices
+    : rawList.map((_, idx) => idx);
+  const keptEstimatedTokens = Number(postPart?.keptEstimatedTokens || 0);
+
+  if (
+    rawList.length === 0 ||
+    keptIndices.length === 0 ||
+    keptEstimatedTokens <= deadzoneBudgetTokens
+  ) {
+    return {
+      changed: false,
+      nextTailPlan: activeTailPlan,
+      nextFrozenTailSlots: activeFrozenTailSlots,
+      newlyFrozenSlots: [],
+      appendedMessages: [],
+      dynamicSealedCount: 0,
+      keptPostMessages: Array.isArray(postPart?.keptPostMessages)
+        ? postPart.keptPostMessages
+        : cloneMessages(rawList),
+      keptOriginalIndices: keptIndices,
+      keptEstimatedTokens,
+    };
+  }
+
+  // Identify slots that Call #1 explicitly decided to keep at tail (so we respect explicit Call #1
+  // `keep_at_tail` decisions unless the card later ballooned by >= 3x and >= 1,200 tokens).
+  const explicitKeepSlots = Array.isArray(activeTailPlan?.slots)
+    ? activeTailPlan.slots.filter((s) => s && s.action === 'keep_at_tail')
+    : [];
+
+  const matchesExplicitKeepWithoutBalloon = (rawMsg, kIdx, tok) => {
+    if (explicitKeepSlots.length === 0) return false;
+    const currChars = typeof rawMsg?.content === 'string' ? rawMsg.content.length : 0;
+    const rawNeg = rawList.length - kIdx;
+    for (const ks of explicitKeepSlots) {
+      if (ks.role && rawMsg.role !== ks.role) continue;
+      let matched = false;
+      if (ks.signature?.headText) {
+        if (scoreTailSlotSignature(ks.signature, rawMsg) >= 0.45) matched = true;
+      } else if (rawList.length === activeTailPlan?.postCount && ks.negOffset === rawNeg) {
+        matched = true;
+      }
+      if (!matched) continue;
+      const plannedChars = Number(ks.signature?.chars || 0);
+      const ballooned = plannedChars > 0 && tok >= 1200 && currChars >= plannedChars * 3;
+      if (!ballooned) return true;
+    }
+    return false;
+  };
+
+  const candidates = [];
+  for (let pos = 0; pos < keptIndices.length; pos++) {
+    const kIdx = keptIndices[pos];
+    const rawMsg = rawList[kIdx];
+    if (!rawMsg) continue;
+    const content = typeof rawMsg.content === 'string' ? rawMsg.content : '';
+    const tok = estimateTokens(content);
+    if (tok < minSlotTokens) continue;
+    if (kIdx === activeTurnIndexInPost) continue;
+    if (rawMsg.removable === true) continue;
+    if (typeof rawMsg.memo === 'string' && chatMessageIds && chatMessageIds.has(rawMsg.memo)) {
+      continue;
+    }
+    if (
+      hasMultimodal(rawMsg) ||
+      isContinueMessage(rawMsg) ||
+      isNewChatMarker(rawMsg) ||
+      isDeltaMessage(rawMsg)
+    ) {
+      continue;
+    }
+    if (matchesExplicitKeepWithoutBalloon(rawMsg, kIdx, tok)) continue;
+    candidates.push({ pos, kIdx, rawMsg, tok });
+  }
+
+  if (candidates.length === 0) {
+    return {
+      changed: false,
+      nextTailPlan: activeTailPlan,
+      nextFrozenTailSlots: activeFrozenTailSlots,
+      newlyFrozenSlots: [],
+      appendedMessages: [],
+      dynamicSealedCount: 0,
+      keptPostMessages: postPart.keptPostMessages,
+      keptOriginalIndices: keptIndices,
+      keptEstimatedTokens,
+    };
+  }
+
+  // Greedily freeze largest deadzone-busting cards first until kept tail fits safely under budget.
+  candidates.sort((a, b) => b.tok - a.tok || a.kIdx - b.kIdx);
+  const hadNonSystemInKept = keptIndices.some((idx) => rawList[idx] && rawList[idx].role !== 'system');
+  let remainingNonSystemCount = keptIndices.filter(
+    (idx) => rawList[idx] && rawList[idx].role !== 'system'
+  ).length;
+  let remainingTokens = keptEstimatedTokens;
+  const chosen = [];
+
+  for (const cand of candidates) {
+    if (remainingTokens <= deadzoneBudgetTokens) break;
+    const isNonSys = cand.rawMsg.role !== 'system';
+    if (!hasPriorNonSystem && hadNonSystemInKept && isNonSys && remainingNonSystemCount <= 1) {
+      continue;
+    }
+    chosen.push(cand);
+    remainingTokens = Math.max(0, remainingTokens - cand.tok);
+    if (isNonSys) remainingNonSystemCount -= 1;
+  }
+
+  if (chosen.length === 0) {
+    return {
+      changed: false,
+      nextTailPlan: activeTailPlan,
+      nextFrozenTailSlots: activeFrozenTailSlots,
+      newlyFrozenSlots: [],
+      appendedMessages: [],
+      dynamicSealedCount: 0,
+      keptPostMessages: postPart.keptPostMessages,
+      keptOriginalIndices: keptIndices,
+      keptEstimatedTokens,
+    };
+  }
+
+  // Restore original chronological tail order when appending into frozenSentPrefix.
+  chosen.sort((a, b) => a.kIdx - b.kIdx);
+  const chosenRawIdxSet = new Set(chosen.map((c) => c.kIdx));
+
+  const nextTailPlan = activeTailPlan
+    ? JSON.parse(JSON.stringify(activeTailPlan))
+    : {
+        version: TAIL_PLAN_VERSION,
+        source: 'dynamic_tail',
+        postCount: rawList.length,
+        activeTurnNegOffset:
+          activeTurnIndexInPost >= 0 ? rawList.length - activeTurnIndexInPost : null,
+        createdAtMs: nowMs,
+        slots: [],
+      };
+  const nextFrozenTailSlots = Array.isArray(activeFrozenTailSlots)
+    ? JSON.parse(JSON.stringify(activeFrozenTailSlots))
+    : [];
+
+  let maxSlotId = 100;
+  for (const s of nextTailPlan.slots || []) {
+    if (Number.isInteger(s?.negOffset) && s.negOffset > maxSlotId) maxSlotId = s.negOffset;
+  }
+  for (const s of nextFrozenTailSlots) {
+    if (Number.isInteger(s?.negOffset) && s.negOffset > maxSlotId) maxSlotId = s.negOffset;
+  }
+
+  const newlyFrozenSlots = [];
+  const rawToAppend = [];
+
+  for (const cand of chosen) {
+    maxSlotId += 1;
+    const slotNeg = maxSlotId;
+    const preferredNegOffset = rawList.length - cand.kIdx;
+    const signature = extractTailSlotSignature(cand.rawMsg);
+    const hoistRole = cand.rawMsg.role === 'system' ? 'system' : 'keep_role';
+    const planSlot = {
+      slotIdx: nextTailPlan.slots.length,
+      negOffset: slotNeg,
+      preferredNegOffset,
+      role: cand.rawMsg.role || 'user',
+      isStatic: false,
+      action: 'freeze_base_and_diff',
+      hoistRole,
+      dynamicAppend: true,
+      signature,
+      actionConfidence: 1,
+      recencyProb: 0.2,
+    };
+    const frozenSlot = {
+      slotIdx: planSlot.slotIdx,
+      negOffset: slotNeg,
+      preferredNegOffset,
+      role: planSlot.role,
+      action: 'freeze_base_and_diff',
+      hoistRole,
+      dynamicAppend: true,
+      signature,
+      baseMessage: cloneMessage(cand.rawMsg),
+    };
+    nextTailPlan.slots.push(planSlot);
+    nextFrozenTailSlots.push(frozenSlot);
+    newlyFrozenSlots.push(frozenSlot);
+    rawToAppend.push(cloneMessage(cand.rawMsg));
+  }
+
+  // Seal appended baseline copies as `role: 'user'` when `hoistToTop` is active so Gemini
+  // `systemInstruction` stays 100% byte-identical across the entire Epoch!
+  const sealedAppended = sealPostPreChatSystemRoles(rawToAppend, hoistToTop);
+
+  const nextKeptOriginalIndices = [];
+  const nextKeptRaw = [];
+  for (const kIdx of keptIndices) {
+    if (!chosenRawIdxSet.has(kIdx)) {
+      nextKeptOriginalIndices.push(kIdx);
+      nextKeptRaw.push(cloneMessage(rawList[kIdx]));
+    }
+  }
+  const sealedKept = sealPostPreChatSystemRoles(nextKeptRaw, hoistToTop);
+  const nextKeptEstimatedTokens = sealedKept.messages.reduce(
+    (sum, m) => sum + estimateTokens(typeof m?.content === 'string' ? m.content : ''),
+    0
+  );
+
+  return {
+    changed: true,
+    nextTailPlan,
+    nextFrozenTailSlots,
+    newlyFrozenSlots,
+    appendedMessages: sealedAppended.messages,
+    dynamicSealedCount: sealedAppended.demotedCount,
+    keptPostMessages: sealedKept.messages,
+    keptOriginalIndices: nextKeptOriginalIndices,
+    keptEstimatedTokens: nextKeptEstimatedTokens,
+    sealedPostCount: sealedKept.demotedCount,
+  };
+}
+
+/**
  * Verify whether an existing `tailPlan` still structurally matches `currRawMessages` and `postCount`.
  * Supports signature-based matching when transient cards shift `postCount` by +/-1..2 slots, while
  * strictly preserving exact-offset validation for legacy plans without signatures.
+ * Transient `dynamicAppend` slots disappearing later never invalidate a valid baseline `tailPlan`.
  */
 export function validateTailPlan(tailPlan, currRawMessages, postCount) {
   if (
@@ -1316,14 +1688,27 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount) {
 
   const postSlice = curr.slice(-postCount);
   const matchInfo = matchTailSlotsInPostMessages(tailPlan, postSlice);
-  if (matchInfo.matchedCount === 0) return false;
-  if (matchInfo.matchedCount === matchInfo.activeCount) return true;
+
+  // Judge structural validity primarily against baseline (non-dynamic) slots when any exist, so
+  // a transient mid-Epoch card dynamically frozen on Turn T and absent on Turn T+2 never invalidates
+  // the baseline tailPlan!
+  const checkActive =
+    matchInfo.baselineActiveCount > 0 ? matchInfo.baselineActiveCount : matchInfo.activeCount;
+  const checkMatched =
+    matchInfo.baselineActiveCount > 0 ? matchInfo.baselineMatchedCount : matchInfo.matchedCount;
+  const checkMatchedWeight =
+    matchInfo.baselineActiveCount > 0 ? matchInfo.baselineMatchedWeight : matchInfo.matchedWeight;
+  const checkTotalWeight =
+    matchInfo.baselineActiveCount > 0 ? matchInfo.baselineTotalWeight : matchInfo.totalWeight;
+
+  if (checkMatched === 0) return false;
+  if (checkMatched === checkActive) return true;
   // Allow 1-2 transient cards (e.g. conditional lorebook) to disappear without invalidating the
   // entire Epoch tailPlan as long as the majority of frozen slots (>= 50% count AND >= 60% weight)
   // still match cleanly inside `postSlice`.
   return (
-    matchInfo.matchedCount >= Math.ceil(matchInfo.activeCount * 0.5) &&
-    matchInfo.matchedWeight >= matchInfo.totalWeight * 0.6
+    checkMatched >= Math.ceil(checkActive * 0.5) &&
+    checkMatchedWeight >= checkTotalWeight * 0.6
   );
 }
 

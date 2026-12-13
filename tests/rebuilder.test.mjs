@@ -3924,6 +3924,321 @@ test('v0.3.9: sealPostPreChatSystemRoles keeps OpenAI-to-Gemini proxy systemInst
   assert.ok(rOff.messages.slice(-4).some((m) => m.role === 'system' && m.content.includes('JevNameLine')));
 });
 
+test('v0.3.10: mid-Epoch newly appeared heavy tail cards (8k + 2k tok) are dynamically append-frozen beneath the 2,049-tok deadzone, matched across rewritten opening lines, survive transient disappearance, and promote into #1 system on rebase', async () => {
+  const extractProxySystemInstruction = (msgs) =>
+    msgs
+      .filter((m) => m && m.role === 'system')
+      .map((m) => String(m.content || ''))
+      .join('\n\n');
+
+  const mkPrimaryMem = (extra = '') =>
+    `<PrimaryMem>\n${Array.from(
+      { length: 44 },
+      (_, i) => `- [Archive #${i}] Detailed static chronicle note ${i} about the northern guild and harbor watch.`
+    ).join('\n')}${extra ? `\n${extra}` : ''}\n</PrimaryMem>`;
+
+  const mkDynamic8kCard = ({ opening, uniqueEvent }) =>
+    `${opening}\n${Array.from(
+      { length: 72 },
+      (_, i) => `- [Dynamic Lore ${i}] Extended world simulation context entry ${i} covering factions, trade routes, and ongoing intrigue.`
+    ).join('\n')}\n- [Event] ${uniqueEvent}\n</DynamicLore>`;
+
+  const mkTransient2kCard = (turnTag) =>
+    `<TransientGuide>\n${Array.from(
+      { length: 75 },
+      (_, i) => `- [Guide Rule ${i}] Stylistic pacing guideline ${i} for scene choreography and dialogue cadence.`
+    ).join('\n')}\n- Turn tag: ${turnTag}\n</TransientGuide>`;
+
+  const chatIds = new Set(['t0', 't1a', 't1u', 't2a', 't2u', 't3a', 't3u', 't4a', 't4u', 't5a', 't5u']);
+
+  const makePrompt = ({ turns, primaryExtra = '', dynCard = null, transientCard = null }) => [
+    { role: 'system', content: '<policy>Platform Safety</policy>\n' + 'Rule. '.repeat(120) },
+    { role: 'user', content: '[OOC] Ready?' },
+    { role: 'assistant', content: 'Ready.' },
+    ...turns,
+    { role: 'user', content: 'Small card 138 tok. '.repeat(12) },
+    { role: 'system', content: '<JevNameLine>Names</JevNameLine>' },
+    { role: 'user', content: 'Small user card 185 tok. '.repeat(14) },
+    { role: 'system', content: mkPrimaryMem(primaryExtra) },
+    { role: 'system', content: '[Image Tag Check] Verify image tags cleanly. '.repeat(8) },
+    { role: 'system', content: 'Counter: 14' },
+    ...(dynCard ? [{ role: 'system', content: dynCard }] : []),
+    { role: 'user', content: 'Tiny post directive' },
+    ...(transientCard ? [{ role: 'system', content: transientCard }] : []),
+  ];
+
+  let layoutCalls = 0;
+  const mockLayout = async ({ candidateSlots }) => {
+    layoutCalls += 1;
+    return {
+      ok: true,
+      resolvedModel: 'typesafe/jev-1.14',
+      callCount: 1,
+      usage: { inputTokens: 400, costUsd: 0.00002 },
+      decisions: candidateSlots.map((s) => ({
+        negOffset: s.negOffset,
+        action: s.estimatedTokens >= 900 ? 'freeze_base_and_diff' : 'keep_at_tail',
+        hoistRole: s.estimatedTokens >= 900 ? 'system' : 'keep_role',
+        actionConfidence: 0.9,
+        recencyProb: 0.25,
+      })),
+    };
+  };
+  const mockDiff = async ({ hunks }) => ({
+    ok: true,
+    resolvedModel: 'typesafe/jev-1.14',
+    callCount: 1,
+    usage: { inputTokens: 300, costUsd: 0.000015 },
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.9,
+      boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+      sourceCategory: 'memory_summary',
+      contradictionProb: 0.3,
+      priorityScore: 1,
+    })),
+  });
+
+  // Turn 0 (Baseline): only PrimaryMem exists -> Call #1 freezes PrimaryMem -> keptTailTokens <= 1,200
+  const turns0 = [{ role: 'user', memo: 't0', content: 'Start story.' }];
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v0310_dynamic_tail',
+    currRawMessages: makePrompt({ turns: turns0 }),
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+  assert.equal(layoutCalls, 1);
+  assert.equal(r0.diag.frozenMemorySlots, 1);
+  assert.ok(r0.diag.keptTailTokens <= 1200, `Baseline keptTailTokens should be <= 1200, got ${r0.diag.keptTailTokens}`);
+  const sys0 = extractProxySystemInstruction(r0.messages);
+
+  // Turn 1: Brand-new heavy 8k-scale card (`dynCard`) suddenly appears mid-Epoch!
+  const turns1 = [
+    ...turns0,
+    { role: 'assistant', memo: 't1a', content: 'Chapter 1 begins.' },
+    { role: 'user', memo: 't1u', content: 'Continue chapter 1.' },
+  ];
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v0310_dynamic_tail',
+    currRawMessages: makePrompt({
+      turns: turns1,
+      primaryExtra: '- [Archive #101] Turn 1 update.',
+      dynCard: mkDynamic8kCard({ opening: 'Initial opening paragraph version A.', uniqueEvent: 'Storm hits harbor' }),
+    }),
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(r1.prefixPreserved, true);
+  assert.equal(layoutCalls, 1, 'Dynamic freezing must require ZERO extra Call #1 layout calls');
+  assert.equal(r1.diag.newlyDynamicFrozen, 1);
+  assert.equal(r1.diag.dynamicFrozenSlots, 1);
+  assert.ok(r1.diag.keptTailTokens <= 1200, `Turn 1 keptTailTokens must stay <= 1200, got ${r1.diag.keptTailTokens}`);
+  assert.equal(extractProxySystemInstruction(r1.messages), sys0, 'Turn 1 systemInstruction must stay 100% identical');
+  const kept0 = r0.nextScopeState.lastPostMessages.length;
+  assert.equal(findCommonPrefix(r0.messages.slice(0, -kept0), r1.messages).preserved, true);
+
+  // Turn 2: `dynCard` opening paragraph is COMPLETELY rewritten by auxiliary LLM + new unique event!
+  // Must match slot 101 via closing tag / Pass 2.5 scale matching (NOT re-freeze as a 2nd slot!).
+  const turns2 = [
+    ...turns1,
+    { role: 'assistant', memo: 't2a', content: 'Chapter 2 unfolds.' },
+    { role: 'user', memo: 't2u', content: 'Continue chapter 2.' },
+  ];
+  const r2 = await processRequestTurn({
+    scopeKey: 's_v0310_dynamic_tail',
+    currRawMessages: makePrompt({
+      turns: turns2,
+      primaryExtra: '- [Archive #101] Turn 1 update.\n- [Archive #102] Turn 2 update.',
+      dynCard: mkDynamic8kCard({ opening: 'Completely different opening prose version B without shared words!', uniqueEvent: 'Beacon lit at dawn' }),
+    }),
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(r2.prefixPreserved, true);
+  assert.equal(r2.diag.newlyDynamicFrozen, undefined, 'Existing dynamic slot must match & diff, NOT re-freeze');
+  assert.equal(r2.diag.dynamicFrozenSlots, 1);
+  assert.ok(r2.diag.keptTailTokens <= 1200, `Turn 2 keptTailTokens must stay <= 1200, got ${r2.diag.keptTailTokens}`);
+  assert.equal(extractProxySystemInstruction(r2.messages), sys0, 'Turn 2 systemInstruction must stay 100% identical');
+  const kept1 = r1.nextScopeState.lastPostMessages.length;
+  assert.equal(findCommonPrefix(r1.messages.slice(0, -kept1), r2.messages).preserved, true);
+  const deltaMsg2 = r2.messages.find((m) => m.content.includes('Beacon lit at dawn'));
+  assert.ok(deltaMsg2, 'Incremental diff of dynamically frozen 8k slot must appear in Turn 2 delta');
+  assert.equal(
+    r2.nextScopeState.lastPostMessages.some((m) => m.content.includes('Extended world simulation context')),
+    false,
+    'Full 8k dynamic card must be stripped from keptPostMessages'
+  );
+
+  // Turn 3: A SECOND heavy card (`transientCard`, ~1k+ tok) appears at the very end (`negOffset: 1`)!
+  const turns3 = [
+    ...turns2,
+    { role: 'assistant', memo: 't3a', content: 'Chapter 3 progresses.' },
+    { role: 'user', memo: 't3u', content: 'Continue chapter 3.' },
+  ];
+  const r3 = await processRequestTurn({
+    scopeKey: 's_v0310_dynamic_tail',
+    currRawMessages: makePrompt({
+      turns: turns3,
+      primaryExtra: '- [Archive #101] Turn 1 update.\n- [Archive #102] Turn 2 update.',
+      dynCard: mkDynamic8kCard({ opening: 'Completely different opening prose version B without shared words!', uniqueEvent: 'Beacon lit at dawn' }),
+      transientCard: mkTransient2kCard('T3'),
+    }),
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 4000,
+  });
+  assert.equal(r3.prefixPreserved, true);
+  assert.equal(r3.diag.newlyDynamicFrozen, 1);
+  assert.equal(r3.diag.dynamicFrozenSlots, 2);
+  assert.ok(r3.diag.keptTailTokens <= 1200, `Turn 3 keptTailTokens must stay <= 1200, got ${r3.diag.keptTailTokens}`);
+  assert.equal(extractProxySystemInstruction(r3.messages), sys0, 'Turn 3 systemInstruction must stay 100% identical');
+  const kept2 = r2.nextScopeState.lastPostMessages.length;
+  assert.equal(findCommonPrefix(r2.messages.slice(0, -kept2), r3.messages).preserved, true);
+
+  // Turn 4: Transient card (`neg: 102`) disappears completely -> baseline tailPlan stays 100% valid!
+  const turns4 = [
+    ...turns3,
+    { role: 'assistant', memo: 't4a', content: 'Chapter 4.' },
+    { role: 'user', memo: 't4u', content: 'Continue chapter 4.' },
+  ];
+  const r4 = await processRequestTurn({
+    scopeKey: 's_v0310_dynamic_tail',
+    currRawMessages: makePrompt({
+      turns: turns4,
+      primaryExtra: '- [Archive #101] Turn 1 update.\n- [Archive #102] Turn 2 update.',
+      dynCard: mkDynamic8kCard({ opening: 'Completely different opening prose version B without shared words!', uniqueEvent: 'Beacon lit at dawn' }),
+      transientCard: null,
+    }),
+    prevScopeState: r3.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 5000,
+  });
+  assert.equal(r4.prefixPreserved, true);
+  assert.ok(r4.diag.keptTailTokens <= 1200);
+  assert.equal(extractProxySystemInstruction(r4.messages), sys0, 'Turn 4 systemInstruction must stay 100% identical');
+  const kept3 = r3.nextScopeState.lastPostMessages.length;
+  assert.equal(findCommonPrefix(r3.messages.slice(0, -kept3), r4.messages).preserved, true);
+
+  // Turn 5: Idle TTL triggers `auto_rebase` -> carried tailPlan promotes BOTH PrimaryMem AND Dynamic8kCard
+  // straight into `#1 system` (dynamicAppend === false) on Epoch 2 Turn 0 with ZERO extra Call #1!
+  const turns5 = [
+    ...turns4,
+    { role: 'assistant', memo: 't5a', content: 'Chapter 5.' },
+    { role: 'user', memo: 't5u', content: 'Continue chapter 5.' },
+  ];
+  const r5 = await processRequestTurn({
+    scopeKey: 's_v0310_dynamic_tail',
+    currRawMessages: makePrompt({
+      turns: turns5,
+      primaryExtra: '- [Archive #101] Turn 1 update.\n- [Archive #102] Turn 2 update.',
+      dynCard: mkDynamic8kCard({ opening: 'Completely different opening prose version B without shared words!', uniqueEvent: 'Beacon lit at dawn' }),
+      transientCard: null,
+    }),
+    prevScopeState: r4.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 5000 + (DEFAULT_SETTINGS.implicitTtlSeconds + 60) * 1000,
+  });
+  assert.equal(r5.outcome, 'auto_rebase');
+  assert.equal(r5.reason, 'implicit_ttl_expired');
+  assert.equal(layoutCalls, 1, 'Carried tailPlan must promote both cards on rebase with ZERO extra Call #1');
+  assert.equal(r5.diag.frozenMemorySlots, 2);
+  assert.equal(
+    r5.nextScopeState.frozenTailSlots.every((s) => s.dynamicAppend === false),
+    true,
+    'All carried dynamic slots matched on rebase must become first-class baseline slots'
+  );
+  const sys5 = extractProxySystemInstruction(r5.messages);
+  assert.ok(sys5.includes('Extended world simulation context'), 'Epoch 2 #1 system must include carried 8k card');
+});
+
+test('v0.3.10: fast_path dynamically append-freezes a newly appeared heavy card in postMessages with 0 Jev calls', async () => {
+  const chatIds = new Set(['f0', 'f1a', 'f1u']);
+  const heavyCard = `<SuddenLore>\n${Array.from(
+    { length: 75 },
+    (_, i) => `- [Sudden Entry ${i}] Fresh worldbook details ${i} injected into postMessages mid-session.`
+  ).join('\n')}\n</SuddenLore>`;
+
+  const raw0 = [
+    { role: 'system', content: 'Static system rules. '.repeat(80) },
+    { role: 'user', memo: 'f0', content: 'Hello.' },
+    { role: 'user', content: 'Tiny post directive' },
+  ];
+  const dummyLayout = async () => ({ ok: true, decisions: [] });
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v0310_fast_dynamic',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('Should not call Jev on fast_path');
+    },
+    evaluateTailLayoutFn: dummyLayout,
+    nowMs: 1000,
+  });
+
+  const raw1 = [
+    { role: 'system', content: 'Static system rules. '.repeat(80) },
+    { role: 'user', memo: 'f0', content: 'Hello.' },
+    { role: 'assistant', memo: 'f1a', content: 'Hi there.' },
+    { role: 'user', memo: 'f1u', content: 'Next turn.' },
+    { role: 'system', content: heavyCard },
+    { role: 'user', content: 'Tiny post directive' },
+  ];
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v0310_fast_dynamic',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('Should not call Jev on fast_path dynamic freeze');
+    },
+    evaluateTailLayoutFn: dummyLayout,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'fast_path');
+  assert.equal(r1.reason, 'dynamic_tail_frozen');
+  assert.equal(r1.prefixPreserved, true);
+  assert.equal(r1.diag.jevCallsUsed, 0);
+  assert.equal(r1.diag.newlyDynamicFrozen, 1);
+  assert.ok(r1.diag.keptTailTokens <= 100, `Expected tiny kept tail after dynamic freeze, got ${r1.diag.keptTailTokens}`);
+  assert.equal(r1.messages.slice(1).some((m) => m.role === 'system'), false, 'Dynamic frozen card must be sealed as role:user');
+});
+
 
 
 

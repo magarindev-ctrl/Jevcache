@@ -26,7 +26,9 @@ import {
   analyzeShiftedTailSlots,
   analyzeSingleTurnTailSlots,
   insertFrozenTailSlotsIntoPreChat,
+  countPreChatInsertedTailSlots,
   partitionPostMessagesByTailPlan,
+  freezeHeavyKeptTailSlots,
   validateTailPlan,
   detectReroll,
   detectRewrittenHistory,
@@ -707,12 +709,17 @@ function buildFrozenTailSlotsFromPlan(
         ? rawPost[matchedPostIdx]
         : list[list.length - s.negOffset];
     if (!baseMessage) continue;
+    // When promoted directly into `frozenPreChat` on a fresh baseline, clear `dynamicAppend`
+    // so the slot acts as a full first-class baseline frozen slot in the new Epoch.
+    if (s.dynamicAppend) s.dynamicAppend = false;
     frozenTailSlots.push({
       slotIdx: s.slotIdx,
       negOffset: s.negOffset,
+      ...(Number.isInteger(s.preferredNegOffset) ? { preferredNegOffset: s.preferredNegOffset } : {}),
       role: s.role,
       action: s.action,
       hoistRole: s.hoistRole || 'keep_role',
+      dynamicAppend: false,
       signature: s.signature || null,
       baseMessage: cloneMessage(baseMessage),
     });
@@ -728,11 +735,24 @@ function buildFrozenTailSlotsFromPlan(
 function countTailSlotKinds(frozenTailSlots) {
   let hoistedTailSlots = 0;
   let frozenMemorySlots = 0;
+  let dynamicFrozenSlots = 0;
   for (const s of Array.isArray(frozenTailSlots) ? frozenTailSlots : []) {
     if (s?.action === 'hoist_static_to_prefix') hoistedTailSlots += 1;
     else if (s?.action === 'freeze_base_and_diff') frozenMemorySlots += 1;
+    if (s?.dynamicAppend) dynamicFrozenSlots += 1;
   }
-  return { hoistedTailSlots, frozenMemorySlots };
+  return { hoistedTailSlots, frozenMemorySlots, dynamicFrozenSlots };
+}
+
+function collectPinnedDynamicTailMessages(frozenTailSlots, hoistToTop, excludeNegOffsets = null) {
+  const raw = [];
+  for (const s of Array.isArray(frozenTailSlots) ? frozenTailSlots : []) {
+    if (!s || !s.dynamicAppend || !s.baseMessage) continue;
+    if (excludeNegOffsets && excludeNegOffsets.has(s.negOffset)) continue;
+    raw.push(cloneMessage(s.baseMessage));
+  }
+  if (raw.length === 0) return { messages: [], demotedCount: 0 };
+  return sealPostPreChatSystemRoles(raw, hoistToTop);
 }
 
 function createJevTracker() {
@@ -1548,9 +1568,7 @@ export async function processRequestTurn({
       let basePrefix = fast.slidingWindow
         ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
         : cloneMessages(prevScopeState.frozenSentPrefix);
-      const contInsertedTailCount = Array.isArray(prevScopeState.frozenTailSlots)
-        ? prevScopeState.frozenTailSlots.length
-        : 0;
+      const contInsertedTailCount = countPreChatInsertedTailSlots(prevScopeState.frozenTailSlots);
       const contFrozenSplitIdx = Number.isInteger(contHistory.firstTrimmedPrevIdx)
         ? contHistory.firstTrimmedPrevIdx + contInsertedTailCount
         : -1;
@@ -1577,6 +1595,9 @@ export async function processRequestTurn({
       }).keptPostMessages;
       const contTailSealed = sealPostPreChatSystemRoles(fast.newTailMessages, hoistToTop).messages;
       const contPost = sealPostPreChatSystemRoles(rawContPost, hoistToTop).messages;
+      const pinnedContDyn = fast.slidingWindow
+        ? collectPinnedDynamicTailMessages(prevScopeState.frozenTailSlots, hoistToTop).messages
+        : [];
       const pinnedContDeltas = fast.slidingWindow
         ? (prevScopeState.ledger?.turns || [])
             .filter((t) => t && t.pinnedToPrefix && t.text)
@@ -1584,6 +1605,7 @@ export async function processRequestTurn({
         : [];
       const out = [
         ...basePrefix,
+        ...pinnedContDyn,
         ...pinnedContDeltas,
         ...contTailSealed,
         ...contPost,
@@ -1816,9 +1838,7 @@ export async function processRequestTurn({
   // upgrade workingFrozenPreChat to include everything up to the first trimmed sliding-window message
   // so all pinned segments stay byte-exact frozen! Offset by `frozenTailSlots.length` because frozen
   // tail slots were inserted ahead of the chat boundary inside `frozenSentPrefix`.
-  const prevInsertedTailCount = Array.isArray(workingPrev.frozenTailSlots)
-    ? workingPrev.frozenTailSlots.length
-    : 0;
+  const prevInsertedTailCount = countPreChatInsertedTailSlots(workingPrev.frozenTailSlots);
   const frozenSplitIdx = Number.isInteger(rewrittenHistory.firstTrimmedPrevIdx)
     ? rewrittenHistory.firstTrimmedPrevIdx + prevInsertedTailCount
     : -1;
@@ -2003,15 +2023,57 @@ export async function processRequestTurn({
     }
   }
 
-  const partitionOutPost = (rawPost) => {
+  let newlyDynamicFrozenCount = 0;
+
+  const partitionOutPost = (rawPost, { allowDynamicFreeze = false } = {}) => {
     const parted = partitionPostMessagesByTailPlan(rawPost, activeTailPlan, {
       hasPriorNonSystem: hasPriorNonSystemChat,
     });
+    const postStartInRaw = rawList.length - (Array.isArray(rawPost) ? rawPost.length : 0);
+    const activeIdxInPost =
+      Number.isInteger(activeUser?.index) && activeUser.index >= postStartInRaw
+        ? activeUser.index - postStartInRaw
+        : -1;
+    const canDynamicFreeze =
+      allowDynamicFreeze &&
+      tailOptEnabled &&
+      Boolean(activeTailPlan || (apiKey && typeof evaluateTailLayoutFn === 'function'));
+
+    if (canDynamicFreeze) {
+      const dyn = freezeHeavyKeptTailSlots(rawPost, parted, {
+        activeTailPlan,
+        activeFrozenTailSlots,
+        hasPriorNonSystem: hasPriorNonSystemChat,
+        chatMessageIds,
+        activeTurnIndexInPost: activeIdxInPost,
+        hoistToTop,
+        nowMs,
+      });
+      if (dyn.changed) {
+        activeTailPlan = dyn.nextTailPlan;
+        activeFrozenTailSlots = dyn.nextFrozenTailSlots;
+        newlyDynamicFrozenCount = dyn.newlyFrozenSlots.length;
+        return {
+          ...parted,
+          keptPostMessages: dyn.keptPostMessages,
+          keptOriginalIndices: dyn.keptOriginalIndices,
+          keptEstimatedTokens: dyn.keptEstimatedTokens,
+          sealedPostCount: dyn.sealedPostCount,
+          dynamicAppendedMessages: dyn.appendedMessages,
+          dynamicSealedCount: dyn.dynamicSealedCount,
+          newlyDynamicNegOffsets: new Set(dyn.newlyFrozenSlots.map((s) => s.negOffset)),
+        };
+      }
+    }
+
     const sealed = sealPostPreChatSystemRoles(parted.keptPostMessages, hoistToTop);
     return {
       ...parted,
       keptPostMessages: sealed.messages,
       sealedPostCount: sealed.demotedCount,
+      dynamicAppendedMessages: [],
+      dynamicSealedCount: 0,
+      newlyDynamicNegOffsets: null,
     };
   };
 
@@ -2021,8 +2083,12 @@ export async function processRequestTurn({
       : workingPrev;
 
   const buildDiag = (diffSum = null, extraPostPart = null, pinnedCount = 0, sealedTailCount = 0) => {
-    const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(activeFrozenTailSlots);
-    const totalSealedSystem = (extraPostPart?.sealedPostCount || 0) + Number(sealedTailCount || 0);
+    const { hoistedTailSlots, frozenMemorySlots, dynamicFrozenSlots } =
+      countTailSlotKinds(activeFrozenTailSlots);
+    const totalSealedSystem =
+      (extraPostPart?.sealedPostCount || 0) +
+      (extraPostPart?.dynamicSealedCount || 0) +
+      Number(sealedTailCount || 0);
     return {
       totalMsgs: rawList.length,
       preChatCount: workingFrozenPreChat.length,
@@ -2044,6 +2110,8 @@ export async function processRequestTurn({
       topSystemChars: workingTopSystemChars,
       hoistedTailSlots,
       frozenMemorySlots,
+      ...(dynamicFrozenSlots > 0 ? { dynamicFrozenSlots } : {}),
+      ...(newlyDynamicFrozenCount > 0 ? { newlyDynamicFrozen: newlyDynamicFrozenCount } : {}),
       pinnedSlidingTurns: pinnedCount,
       ...(extraPostPart ? { keptTailTokens: extraPostPart.keptEstimatedTokens } : {}),
       jevCallsUsed,
@@ -2147,6 +2215,7 @@ export async function processRequestTurn({
     ) {
       nextLedger.firstChatId = currZone.part.firstChatId;
     }
+    const postPart = partitionOutPost(fastPath.postMessages, { allowDynamicFreeze: true });
     let nextFrozenPrefix;
     let verify;
     let pinnedCount = 0;
@@ -2170,9 +2239,19 @@ export async function processRequestTurn({
         '',
         settings?.insertPosition || 'before_last_user'
       );
+      const pinnedDyn = collectPinnedDynamicTailMessages(
+        activeFrozenTailSlots,
+        hoistToTop,
+        postPart.newlyDynamicNegOffsets
+      );
       const sealedSliding = sealPostPreChatSystemRoles(slidingChat, hoistToTop);
-      fastSealedTailCount = sealedSliding.demotedCount;
-      nextFrozenPrefix = [...workingFrozenPreChat, ...sealedSliding.messages];
+      fastSealedTailCount = sealedSliding.demotedCount + pinnedDyn.demotedCount;
+      nextFrozenPrefix = [
+        ...workingFrozenPreChat,
+        ...pinnedDyn.messages,
+        ...sealedSliding.messages,
+        ...postPart.dynamicAppendedMessages,
+      ];
       verify = findCommonPrefix(workingFrozenPreChat, nextFrozenPrefix);
     } else {
       const sealedNewTail = sealPostPreChatSystemRoles(fastPath.newTailMessages, hoistToTop);
@@ -2180,6 +2259,7 @@ export async function processRequestTurn({
       nextFrozenPrefix = [
         ...cloneMessages(workingFrozenSentPrefix),
         ...sealedNewTail.messages,
+        ...postPart.dynamicAppendedMessages,
       ];
       verify = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
     }
@@ -2202,21 +2282,23 @@ export async function processRequestTurn({
       })
     );
 
-    const postPart = partitionOutPost(fastPath.postMessages);
     const outMessages = [...nextFrozenPrefix, ...postPart.keptPostMessages];
     const finalizedJev = finalizeJevTracker(jevTracker);
     const tailOptimizedNow = tailPlanJustCreated && activeFrozenTailSlots.length > 0;
-    const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(activeFrozenTailSlots);
+    const { hoistedTailSlots, frozenMemorySlots, dynamicFrozenSlots } =
+      countTailSlotKinds(activeFrozenTailSlots);
 
     return {
       outcome: tailOptimizedNow ? 'relocated' : 'fast_path',
       reason: tailOptimizedNow
         ? 'tail_layout_optimized'
-        : reroll.isReroll
-          ? 'reroll_fast_path'
-          : fastPath.slidingWindow
-            ? 'sliding_window_prechat_match'
-            : 'exact_prefix_match',
+        : newlyDynamicFrozenCount > 0
+          ? 'dynamic_tail_frozen'
+          : reroll.isReroll
+            ? 'reroll_fast_path'
+            : fastPath.slidingWindow
+              ? 'sliding_window_prechat_match'
+              : 'exact_prefix_match',
       messages: outMessages,
       nextScopeState: {
         ...workingPrev,
@@ -2258,6 +2340,8 @@ export async function processRequestTurn({
               blueprintSlotCount: Object.keys(workingPrev.blueprint?.slots || {}).length,
               hoistedTailSlots,
               frozenMemorySlots,
+              ...(dynamicFrozenSlots > 0 ? { dynamicFrozenSlots } : {}),
+              ...(newlyDynamicFrozenCount > 0 ? { newlyDynamicFrozen: newlyDynamicFrozenCount } : {}),
               keptTailTokens: postPart.keptEstimatedTokens,
               refinedTightenedCount: 0,
               refinedDroppedCount: 0,
@@ -2389,6 +2473,7 @@ export async function processRequestTurn({
     ) {
       nextLedger.firstChatId = currZone.part.firstChatId;
     }
+    const postPart = partitionOutPost(diffSummary.postMessages, { allowDynamicFreeze: true });
     let nextFrozenPrefix;
     let verify;
     let pinnedCount = 0;
@@ -2410,9 +2495,19 @@ export async function processRequestTurn({
         '',
         settings?.insertPosition || 'before_last_user'
       );
+      const pinnedDyn = collectPinnedDynamicTailMessages(
+        activeFrozenTailSlots,
+        hoistToTop,
+        postPart.newlyDynamicNegOffsets
+      );
       const sealedSliding = sealPostPreChatSystemRoles(slidingChat, hoistToTop);
-      zeroHunkSealedTailCount = sealedSliding.demotedCount;
-      nextFrozenPrefix = [...workingFrozenPreChat, ...sealedSliding.messages];
+      zeroHunkSealedTailCount = sealedSliding.demotedCount + pinnedDyn.demotedCount;
+      nextFrozenPrefix = [
+        ...workingFrozenPreChat,
+        ...pinnedDyn.messages,
+        ...sealedSliding.messages,
+        ...postPart.dynamicAppendedMessages,
+      ];
       verify = findCommonPrefix(workingFrozenPreChat, nextFrozenPrefix);
     } else {
       const sealedNewTail = sealPostPreChatSystemRoles(diffSummary.newTailMessages, hoistToTop);
@@ -2420,6 +2515,7 @@ export async function processRequestTurn({
       nextFrozenPrefix = [
         ...cloneMessages(workingFrozenSentPrefix),
         ...sealedNewTail.messages,
+        ...postPart.dynamicAppendedMessages,
       ];
       verify = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
     }
@@ -2436,12 +2532,15 @@ export async function processRequestTurn({
         nowMs,
       })
     );
-    const postPart = partitionOutPost(diffSummary.postMessages);
     const outMessages = [...nextFrozenPrefix, ...postPart.keptPostMessages];
     const tailOptimizedNow = tailPlanJustCreated && activeFrozenTailSlots.length > 0;
     return {
       outcome: tailOptimizedNow ? 'relocated' : 'fast_path',
-      reason: tailOptimizedNow ? 'tail_layout_optimized' : 'post_chat_only_change',
+      reason: tailOptimizedNow
+        ? 'tail_layout_optimized'
+        : newlyDynamicFrozenCount > 0
+          ? 'dynamic_tail_frozen'
+          : 'post_chat_only_change',
       messages: outMessages,
       nextScopeState: {
         ...workingPrev,
@@ -2715,7 +2814,7 @@ export async function processRequestTurn({
     return a.origOrder - b.origOrder;
   });
 
-  const postPart = partitionOutPost(diffSummary.postMessages);
+  const postPart = partitionOutPost(diffSummary.postMessages, { allowDynamicFreeze: true });
   const keptPostTokens = postPart.keptEstimatedTokens;
 
   let builtDelta = buildTurnItemsFromResolvedEntries(
@@ -2873,9 +2972,19 @@ export async function processRequestTurn({
       deltaText,
       settings?.insertPosition || 'before_last_user'
     );
+    const pinnedDyn = collectPinnedDynamicTailMessages(
+      activeFrozenTailSlots,
+      hoistToTop,
+      postPart.newlyDynamicNegOffsets
+    );
     const sealedSliding = sealPostPreChatSystemRoles(slidingChat, hoistToTop);
-    relocatedSealedTailCount = sealedSliding.demotedCount;
-    nextFrozenPrefix = [...workingFrozenPreChat, ...sealedSliding.messages];
+    relocatedSealedTailCount = sealedSliding.demotedCount + pinnedDyn.demotedCount;
+    nextFrozenPrefix = [
+      ...workingFrozenPreChat,
+      ...pinnedDyn.messages,
+      ...sealedSliding.messages,
+      ...postPart.dynamicAppendedMessages,
+    ];
     prefixCheck = findCommonPrefix(workingFrozenPreChat, nextFrozenPrefix);
   } else {
     const tailWithDelta = assembleTailWithDelta(
@@ -2886,7 +2995,11 @@ export async function processRequestTurn({
     );
     const sealedTail = sealPostPreChatSystemRoles(tailWithDelta, hoistToTop);
     relocatedSealedTailCount = sealedTail.demotedCount;
-    nextFrozenPrefix = [...cloneMessages(workingFrozenSentPrefix), ...sealedTail.messages];
+    nextFrozenPrefix = [
+      ...cloneMessages(workingFrozenSentPrefix),
+      ...sealedTail.messages,
+      ...postPart.dynamicAppendedMessages,
+    ];
     prefixCheck = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
   }
 
@@ -2909,7 +3022,8 @@ export async function processRequestTurn({
   const refCount = turnItems.filter((it) => it.mode === 'ref' || it.mode === 'baseline_ref').length;
   const relocatedCount = turnItems.filter((it) => it.mode !== 'ref' && it.mode !== 'baseline_ref').length;
   const pureBlueprintHit = reusedDecisionsByIndex.size > 0 && hunksNeedingJev.length === 0;
-  const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(activeFrozenTailSlots);
+  const { hoistedTailSlots, frozenMemorySlots, dynamicFrozenSlots } =
+    countTailSlotKinds(activeFrozenTailSlots);
 
   const reason =
     relocatedCount > 0
@@ -2971,6 +3085,8 @@ export async function processRequestTurn({
       blueprintSlotCount: Object.keys(nextBlueprint.slots || {}).length,
       hoistedTailSlots,
       frozenMemorySlots,
+      ...(dynamicFrozenSlots > 0 ? { dynamicFrozenSlots } : {}),
+      ...(newlyDynamicFrozenCount > 0 ? { newlyDynamicFrozen: newlyDynamicFrozenCount } : {}),
       keptTailTokens: postPart.keptEstimatedTokens,
       refinedTightenedCount,
       refinedDroppedCount,

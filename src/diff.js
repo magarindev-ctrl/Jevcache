@@ -1476,7 +1476,7 @@ function resolveFrozenTailSlotPair(slot, prev, curr, prevPost, currPost, prevMat
       prevPresent = true;
       pm = prevPost[prevMatch.get(neg)] || null;
     }
-  } else if (prev.length >= neg) {
+  } else if (!slot?.dynamicAppend && prev.length >= neg) {
     prevPresent = true;
     pm = prev[prev.length - neg] || null;
   }
@@ -1488,7 +1488,7 @@ function resolveFrozenTailSlotPair(slot, prev, curr, prevPost, currPost, prevMat
       currPresent = true;
       cm = currPost[currMatch.get(neg)] || null;
     }
-  } else if (curr.length >= neg) {
+  } else if (!slot?.dynamicAppend && curr.length >= neg) {
     currPresent = true;
     cm = curr[curr.length - neg] || null;
   }
