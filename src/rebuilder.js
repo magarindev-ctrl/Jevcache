@@ -85,7 +85,7 @@ export function validateLedgerIntegrity(ledger, activeChatIds) {
     const availableLabels = new Set();
     for (const turn of survivingTurns) {
       for (const item of turn.items || []) {
-        if (item.mode !== 'ref') availableLabels.add(item.contentLabel);
+        if (item.mode !== 'ref' && item.mode !== 'baseline_ref') availableLabels.add(item.contentLabel);
       }
     }
     for (const turn of survivingTurns) {
@@ -106,6 +106,7 @@ export function validateLedgerIntegrity(ledger, activeChatIds) {
   const definedLabels = new Set();
   for (const turn of ledger.turns) {
     for (const item of turn.items || []) {
+      if (item.mode === 'baseline_ref') continue;
       if (item.mode === 'ref' && !definedLabels.has(item.contentLabel)) {
         return { valid: false, reason: 'ledger_dangling_ref' };
       }
@@ -188,17 +189,18 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
   const heading = selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
   const lore = hunk.hints?.matchedLorebook || '';
   const anchor = lore || tag || heading || hunk.hints?.stableKeySeed || hunk.id;
-  // Purely appended lines/paragraphs inside a frozen rolling tail slot (e.g. growing long-term
-  // memory under one shared heading/tag) are additive chronological entries and must NOT
-  // supersede earlier appended entries.
+  // Additive chronological entries and distinct RAG memory episodes inside a frozen rolling tail
+  // slot must NOT overwrite/supersede each other merely because they landed at the same line index;
+  // key them by content-prefix hash so each episode keeps its own identity and hits `mode: 'ref'`
+  // when re-retrieved at any line position!
   if (
     hunk.isFrozenTailSlot &&
-    hunk.changeKind === 'added' &&
+    (hunk.changeKind === 'added' || decision.sourceCategory === 'memory_summary') &&
     selectedCandidate &&
     (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph')
   ) {
-    const lineTag = Number.isInteger(hunk.bLineStart) ? `line${hunk.bLineStart}` : 'add';
-    return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${anchor}:${lineTag}:${hashText(selectedCandidate.text.slice(0, 64))}`;
+    const stableAnchor = lore || tag || heading || 'mem';
+    return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`;
   }
   return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${anchor}`;
 }
@@ -207,8 +209,8 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
  * Format the structured XML + Markdown tail block for the current turn's relocated items.
  */
 export function formatDeltaMarkdown(turnLabel, items) {
-  const activeItems = items.filter((it) => it.mode !== 'ref');
-  const refItems = items.filter((it) => it.mode === 'ref');
+  const activeItems = items.filter((it) => it.mode !== 'ref' && it.mode !== 'baseline_ref');
+  const refItems = items.filter((it) => it.mode === 'ref' || it.mode === 'baseline_ref');
 
   if (activeItems.length === 0 && refItems.length === 0) {
     return '';
@@ -868,14 +870,19 @@ function findSmallestStrictCandidate(hunk, selectedCandidate) {
   return best;
 }
 
+const MIN_EPOCH_CONTENT_REF_CHARS = 160;
+
 function buildTurnItemsFromResolvedEntries(
   resolvedEntries,
   priorLatestByKey,
   carriedEvictedItems,
-  turnLabel
+  turnLabel,
+  priorActiveByContentHash = null,
+  baselineRefs = []
 ) {
   const selectedSpansByMsg = new Map();
   const seenKeysThisTurn = new Set();
+  const seenRefLabelsThisTurn = new Set();
   const turnItems = [];
   const activeEntryIndices = [];
   let seq = 0;
@@ -904,20 +911,45 @@ function buildTurnItemsFromResolvedEntries(
     const contentHash = hashText(blockText);
     const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(hunk, decision);
     const prior = priorLatestByKey.get(blockKey);
+    const activeByHash =
+      !prior && blockText.length >= MIN_EPOCH_CONTENT_REF_CHARS && priorActiveByContentHash
+        ? priorActiveByContentHash.get(contentHash)
+        : null;
 
     if (prior && prior.hash === contentHash) {
-      turnItems.push({
-        key: blockKey,
-        hash: contentHash,
-        mode: 'ref',
-        contentLabel: prior.contentLabel,
-        sourceCategory: decision.sourceCategory,
-        sourceLabel: fullLabel,
-        shortLabel: prior.shortLabel || shortLabel,
-        plainOrigin,
-        priority: decision.priorityScore,
-        strongOverrideWarning: false,
-      });
+      if (!seenRefLabelsThisTurn.has(prior.contentLabel)) {
+        seenRefLabelsThisTurn.add(prior.contentLabel);
+        turnItems.push({
+          key: blockKey,
+          hash: contentHash,
+          textLen: prior.textLen || blockText.length,
+          mode: 'ref',
+          contentLabel: prior.contentLabel,
+          sourceCategory: decision.sourceCategory,
+          sourceLabel: fullLabel,
+          shortLabel: prior.shortLabel || shortLabel,
+          plainOrigin,
+          priority: decision.priorityScore,
+          strongOverrideWarning: false,
+        });
+      }
+    } else if (activeByHash) {
+      if (!seenRefLabelsThisTurn.has(activeByHash.contentLabel)) {
+        seenRefLabelsThisTurn.add(activeByHash.contentLabel);
+        turnItems.push({
+          key: activeByHash.key || blockKey,
+          hash: contentHash,
+          textLen: activeByHash.textLen || blockText.length,
+          mode: 'ref',
+          contentLabel: activeByHash.contentLabel,
+          sourceCategory: decision.sourceCategory,
+          sourceLabel: fullLabel,
+          shortLabel: activeByHash.shortLabel || shortLabel,
+          plainOrigin,
+          priority: decision.priorityScore,
+          strongOverrideWarning: false,
+        });
+      }
     } else {
       seq += 1;
       const contentLabel = `T${turnLabel}-${seq}`;
@@ -925,6 +957,7 @@ function buildTurnItemsFromResolvedEntries(
       turnItems.push({
         key: blockKey,
         hash: contentHash,
+        textLen: blockText.length,
         mode: prior ? 'update' : 'full',
         contentLabel,
         ...(prior ? { replaces: prior.contentLabel } : {}),
@@ -949,6 +982,29 @@ function buildTurnItemsFromResolvedEntries(
       mode: 'full',
       contentLabel: `T${turnLabel}-${seq}`,
       replaces: undefined,
+    });
+  }
+
+  // Emit compact baseline reference pointers for verbatim >= 200-char narrative blocks already
+  // frozen inside `#1 system` that rotated back into Top-K memory retrieval.
+  for (const bref of Array.isArray(baselineRefs) ? baselineRefs : []) {
+    if (!bref || !bref.hash) continue;
+    const bKey = `baseline_ref:${bref.slotNeg}:${bref.hash}`;
+    if (seenKeysThisTurn.has(bKey)) continue;
+    seenKeysThisTurn.add(bKey);
+    const label = `Baseline-Slot-${bref.slotNeg}`;
+    turnItems.push({
+      key: bKey,
+      hash: bref.hash,
+      textLen: Number(bref.chars || 0),
+      mode: 'baseline_ref',
+      contentLabel: label,
+      sourceCategory: 'memory_summary',
+      sourceLabel: `기억·요약 · 출처: Post-Slot -${bref.slotNeg}`,
+      shortLabel: `"${String(bref.snippet || '').trim()}…"`,
+      plainOrigin: `Post-Slot -${bref.slotNeg}`,
+      priority: 1,
+      strongOverrideWarning: false,
     });
   }
 
@@ -1967,6 +2023,12 @@ export async function processRequestTurn({
         ? {
             hunkCount: diffSum.hunks.length,
             changeRatio: Number((diffSum.changeRatio || 0).toFixed(4)),
+            ...(diffSum.shiftedTailInPrefix > 0
+              ? { shiftedTailInPrefix: diffSum.shiftedTailInPrefix }
+              : {}),
+            ...(Array.isArray(diffSum.tailSlotStats) && diffSum.tailSlotStats.length > 0
+              ? { tailSlotDiff: diffSum.tailSlotStats }
+              : {}),
           }
         : {}),
     };
@@ -2203,6 +2265,12 @@ export async function processRequestTurn({
       diffSummary.totalPrevChars = combinedPrevChars;
       diffSummary.changeRatio = diffSummary.changedChars / combinedPrevChars;
     }
+    if (Array.isArray(tailSlotDiff.baselineRefs) && tailSlotDiff.baselineRefs.length > 0) {
+      diffSummary.baselineRefs = tailSlotDiff.baselineRefs;
+    }
+    if (Array.isArray(tailSlotDiff.slotStats) && tailSlotDiff.slotStats.length > 0) {
+      diffSummary.tailSlotStats = tailSlotDiff.slotStats;
+    }
   }
 
   // 7. Pre-Jev automatic Epoch Reset check (saves Call #2 when reset is already required!)
@@ -2273,8 +2341,9 @@ export async function processRequestTurn({
     };
   }
 
-  // If diff yielded zero hunks (e.g., only trailing post-chat instruction changed while prefix stayed identical)
-  if (diffSummary.hunks.length === 0) {
+  // If diff yielded zero hunks and zero baseline re-activation refs (e.g., only RAG re-ranking
+  // or trailing post-chat instruction changed while semantic prefix stayed identical)
+  if (diffSummary.hunks.length === 0 && !(diffSummary.baselineRefs?.length > 0)) {
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
     if (
       ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
@@ -2531,13 +2600,22 @@ export async function processRequestTurn({
   const priorLatestByKey = new Map();
   for (const turn of nextLedger.turns) {
     for (const item of turn.items || []) {
+      if (item.mode === 'baseline_ref') continue;
       priorLatestByKey.set(item.key, {
         hash: item.hash,
         contentLabel: item.contentLabel,
         shortLabel: item.shortLabel,
+        textLen: typeof item.text === 'string' ? item.text.length : Number(item.textLen || 0),
       });
     }
   }
+  const priorActiveByContentHash = new Map();
+  for (const [key, info] of priorLatestByKey.entries()) {
+    if (info.hash && info.textLen >= MIN_EPOCH_CONTENT_REF_CHARS && !priorActiveByContentHash.has(info.hash)) {
+      priorActiveByContentHash.set(info.hash, { ...info, key });
+    }
+  }
+  const tailBaselineRefs = Array.isArray(diffSummary.baselineRefs) ? diffSummary.baselineRefs : [];
 
   const turnLabel =
     nextLedger.turns.reduce((max, t) => Math.max(max, Number(t.label) || 0), 0) + 1;
@@ -2592,7 +2670,9 @@ export async function processRequestTurn({
     resolvedEntries,
     priorLatestByKey,
     carriedEvictedItems,
-    turnLabel
+    turnLabel,
+    priorActiveByContentHash,
+    tailBaselineRefs
   );
 
   // ============================================================================
@@ -2674,7 +2754,9 @@ export async function processRequestTurn({
             resolvedEntries,
             priorLatestByKey,
             carriedEvictedItems,
-            turnLabel
+            turnLabel,
+            priorActiveByContentHash,
+            tailBaselineRefs
           );
         }
       }
@@ -2766,8 +2848,8 @@ export async function processRequestTurn({
   }
   nextLedger.frozenTurnCount += 1;
 
-  const refCount = turnItems.filter((it) => it.mode === 'ref').length;
-  const relocatedCount = turnItems.filter((it) => it.mode !== 'ref').length;
+  const refCount = turnItems.filter((it) => it.mode === 'ref' || it.mode === 'baseline_ref').length;
+  const relocatedCount = turnItems.filter((it) => it.mode !== 'ref' && it.mode !== 'baseline_ref').length;
   const pureBlueprintHit = reusedDecisionsByIndex.size > 0 && hunksNeedingJev.length === 0;
   const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(activeFrozenTailSlots);
 

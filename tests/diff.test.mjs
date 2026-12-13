@@ -7,6 +7,8 @@ import {
   buildCandidateBoundaries,
   extractPrefixDiff,
   extractFrozenTailSlotDiffs,
+  filterReorderedFrozenTailHunks,
+  detectInsertedSliceBeforeShiftedTail,
 } from '../src/diff.js';
 import { detectShiftedPostSuffix } from '../src/scope.js';
 
@@ -292,5 +294,104 @@ test('v0.3.6: extractFrozenTailSlotDiffs losslessly coalesces 24 scattered edits
     );
   }
 });
+
+test('v0.3.8: diffTextHunks Patience-Diff splits 500-line (>120k LCS cells) documents into exact 2 tiny hunks', () => {
+  const baseLines = Array.from(
+    { length: 500 },
+    (_, i) => `Line ${i}: Unique immutable archival chronicle entry #${i} describing historical event ${i * 7}.`
+  );
+  const nextLines = [...baseLines];
+  nextLines[4] = 'Line 4: UPDATED_TOP_ENTRY with revised witness account.';
+  nextLines[494] = 'Line 494: UPDATED_BOTTOM_ENTRY with newly unlocked secret.';
+
+  const hunks = diffTextHunks(baseLines.join('\n'), nextLines.join('\n'));
+  assert.equal(hunks.length, 2, `Expected 2 exact hunks via Patience-Diff, got ${hunks.length}`);
+  assert.ok(hunks[0].afterText.includes('UPDATED_TOP_ENTRY'));
+  assert.ok(hunks[1].afterText.includes('UPDATED_BOTTOM_ENTRY'));
+  assert.ok(hunks[0].afterText.length < 200 && hunks[1].afterText.length < 200);
+});
+
+test('v0.3.8: filterReorderedFrozenTailHunks eliminates RAG re-ranking churn, extracts baseline refs, suppresses removed fragments, and preserves status reverts', () => {
+  const mkChunk = (id) =>
+    `[Memory Episode #${id}] On the evening of the autumn festival, Elena met Marcus near the clocktower bridge and exchanged the sealed bronze dossier containing details about vault sector ${id} and the northern rail timetable.`;
+
+  const baseDoc = [mkChunk(1), mkChunk(2), mkChunk(3), mkChunk(4), mkChunk(5), mkChunk(6)].join('\n\n');
+  // Turn 1: Chunk 6 dropped out, Chunk 7 added, and remaining chunks re-ranked heavily!
+  const prevDoc = [
+    mkChunk(5),
+    mkChunk(2),
+    '- Current Withdrawal Status: Lv.1 (10/100) - [Strict Conservative Pacing Rule]: active',
+    mkChunk(7),
+    mkChunk(1),
+    mkChunk(4),
+    mkChunk(3),
+  ].join('\n\n');
+  // Turn 2: Heavy re-ranking again + Chunk 6 (from Turn 0 baseline!) rotated back in +
+  // brand-new Chunk 8 added + status REVERTED back to Lv.0 (0/100)!
+  const currDoc = [
+    mkChunk(3),
+    mkChunk(6),
+    '- Current Withdrawal Status: Lv.0 (0/100) - [Strict Conservative Pacing Rule]: active',
+    mkChunk(1),
+    mkChunk(8),
+    mkChunk(5),
+    mkChunk(4),
+    mkChunk(2),
+  ].join('\n\n');
+
+  const rawHunks = diffTextHunks(prevDoc, currDoc);
+  const filtered = filterReorderedFrozenTailHunks(rawHunks, currDoc, {
+    baseText: baseDoc,
+    slotNeg: 6,
+    suppressRemovedFragments: true,
+  });
+
+  // Reordered chunks 1..5 MUST be stripped (large move savings!)
+  assert.ok(filtered.reorderedSavedChars >= 500, `Expected >=500 moved chars saved, got ${filtered.reorderedSavedChars}`);
+  // Chunk 6 (verbatim in Turn 0 baseline `#1 system`!) MUST become a compact baselineRef, not full text!
+  assert.equal(filtered.baselineRefs.length, 1);
+  assert.equal(filtered.baselineRefs[0].slotNeg, 6);
+  assert.ok(filtered.baselineRefs[0].snippet.includes('Memory Episode #6'));
+  assert.ok(filtered.baselineRefSavedChars >= 200);
+  // Zero pure `removed` fragment stubs!
+  assert.equal(filtered.hunks.some((h) => h.changeKind === 'removed'), false);
+
+  const combinedAfter = filtered.hunks.map((h) => h.afterText).join('\n');
+  // Brand-new Chunk 8 MUST survive 100% verbatim!
+  assert.ok(combinedAfter.includes('Memory Episode #8'), 'New memory chunk #8 must survive');
+  // Reverted status line MUST survive 100% verbatim!
+  assert.ok(combinedAfter.includes('Lv.0 (0/100)'), 'Reverted status line must never be suppressed');
+  // Re-ranked Chunk 1, 2, 3, 4, 5 and baseline Chunk 6 MUST NOT be re-emitted in full!
+  assert.equal(combinedAfter.includes('Memory Episode #6'), false);
+  assert.equal(combinedAfter.includes('Memory Episode #1'), false);
+  assert.equal(combinedAfter.includes('Memory Episode #5'), false);
+
+  // Also verify detectInsertedSliceBeforeShiftedTail detects +2 inserted turns before 4 shifted cards
+  const prevPref = [
+    { role: 'system', content: 'Rule 0' },
+    { role: 'system', content: 'Rule 1' },
+    { role: 'system', content: 'Past Turn 0' },
+    { role: 'system', content: 'Past Turn 1' },
+    { role: 'system', content: 'Shifted Card A: static depth rule '.repeat(4) },
+    { role: 'system', content: 'Shifted Card B: static formatting rule '.repeat(4) },
+    { role: 'user', content: 'Shifted Card C: dynamic tracker v1' },
+    { role: 'user', removable: true, content: '[Memory]\nOld memory block v1' },
+  ];
+  const currPref = [
+    ...prevPref.slice(0, 4),
+    { role: 'assistant', content: 'New Assistant Reply Turn 2' },
+    { role: 'user', content: 'New User Input Turn 2' },
+    prevPref[4],
+    prevPref[5],
+    { role: 'user', content: 'Shifted Card C: dynamic tracker v2' },
+    { role: 'user', removable: true, content: '[Memory]\nUpdated memory block v2' },
+  ];
+  const detected = detectInsertedSliceBeforeShiftedTail(prevPref, currPref, new Set());
+  assert.ok(detected);
+  assert.equal(detected.insertStart, 4);
+  assert.equal(detected.insertEnd, 6);
+  assert.equal(detected.tailLen, 4);
+});
+
 
 

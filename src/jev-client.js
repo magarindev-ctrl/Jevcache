@@ -370,7 +370,13 @@ export function interpretHunkDecision(hunk, answers, index, settings) {
 
   if (actionConfidence < actionThreshold) {
     lowActionConfidenceFallback = true;
-    action = (hunk.prefixShare || 0) >= maxChangeRatio * 0.7 ? 'rebase_reset' : 'relocate_to_tail';
+    if ((hunk.prefixShare || 0) >= maxChangeRatio * 0.7) {
+      action = 'rebase_reset';
+    } else if (hunk.changeKind === 'removed') {
+      action = 'ignore_keep_frozen';
+    } else {
+      action = 'relocate_to_tail';
+    }
   }
 
   let boundaryLevel =

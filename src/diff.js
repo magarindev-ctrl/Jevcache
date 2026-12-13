@@ -1,4 +1,4 @@
-import { hashText } from './config.js';
+import { estimateTokens, hashText } from './config.js';
 import {
   messageFingerprint,
   multimodalFingerprint,
@@ -441,67 +441,145 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
   return [...bySpan.values()].sort((a, b) => a.text.length - b.text.length);
 }
 
-/**
- * Compute line-level diff hunks between `beforeText` and `afterText` using LCS on lines,
- * with a fast prefix/suffix trim for large texts to guarantee O(N) performance on long prompts.
- */
-export function diffTextHunks(beforeText, afterText) {
-  const aStr = typeof beforeText === 'string' ? beforeText : '';
-  const bStr = typeof afterText === 'string' ? afterText : '';
-  if (aStr === bStr) return [];
+const MAX_LCS_CELLS = 120_000;
 
-  const aLines = aStr ? aStr.split('\n') : [];
-  const bLines = bStr ? bStr.split('\n') : [];
-
-  // Precompute character start offsets for each line in bStr
-  const bOffsets = [];
-  let off = 0;
-  for (const l of bLines) {
-    bOffsets.push({ start: off, end: off + l.length });
-    off += l.length + 1;
+function computeUniqueLineAnchors(aLines, bLines, aStart, aEnd, bStart, bEnd) {
+  const aCounts = new Map();
+  for (let i = aStart; i < aEnd; i++) {
+    const line = aLines[i];
+    if (!line.trim()) continue;
+    aCounts.set(line, (aCounts.get(line) || 0) + 1);
+  }
+  const bUniquePos = new Map();
+  const bCounts = new Map();
+  for (let j = bStart; j < bEnd; j++) {
+    const line = bLines[j];
+    if (!line.trim()) continue;
+    const next = (bCounts.get(line) || 0) + 1;
+    bCounts.set(line, next);
+    if (next === 1) bUniquePos.set(line, j);
+    else bUniquePos.delete(line);
   }
 
-  // Trim identical leading and trailing lines first
-  let lead = 0;
-  while (lead < aLines.length && lead < bLines.length && aLines[lead] === bLines[lead]) {
-    lead += 1;
+  const pairs = [];
+  for (let i = aStart; i < aEnd; i++) {
+    const line = aLines[i];
+    if (aCounts.get(line) === 1 && bUniquePos.has(line)) {
+      pairs.push({ aIdx: i, bIdx: bUniquePos.get(line) });
+    }
   }
-  let aEnd = aLines.length;
-  let bEnd = bLines.length;
-  while (aEnd > lead && bEnd > lead && aLines[aEnd - 1] === bLines[bEnd - 1]) {
-    aEnd -= 1;
-    bEnd -= 1;
+  if (pairs.length === 0) return [];
+
+  // Longest Increasing Subsequence on bIdx in O(k log k)
+  const tails = [];
+  const prevIdx = new Int32Array(pairs.length).fill(-1);
+  for (let i = 0; i < pairs.length; i++) {
+    const val = pairs[i].bIdx;
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pairs[tails[mid]].bIdx < val) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) prevIdx[i] = tails[lo - 1];
+    tails[lo] = i;
   }
 
-  const aMid = aLines.slice(lead, aEnd);
-  const bMid = bLines.slice(lead, bEnd);
+  const anchors = [];
+  let cur = tails.length > 0 ? tails[tails.length - 1] : -1;
+  while (cur >= 0) {
+    anchors.push(pairs[cur]);
+    cur = prevIdx[cur];
+  }
+  anchors.reverse();
+  return anchors;
+}
 
-  // If the middle slice is small enough, run exact LCS to separate multiple independent hunks;
-  // otherwise emit one combined hunk for the bounded changed region.
-  const MAX_LCS_CELLS = 120_000;
-  if (aMid.length === 0 || bMid.length === 0 || aMid.length * bMid.length > MAX_LCS_CELLS) {
-    const startOff = bMid.length > 0 ? bOffsets[lead].start : lead < bOffsets.length ? bOffsets[lead].start : bStr.length;
-    const endOff = bMid.length > 0 ? bOffsets[bEnd - 1].end : startOff;
+function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, bEnd, depth = 0) {
+  // Trim identical leading and trailing lines within this range
+  let sA = aStart;
+  let sB = bStart;
+  while (sA < aEnd && sB < bEnd && aLines[sA] === bLines[sB]) {
+    sA += 1;
+    sB += 1;
+  }
+  let eA = aEnd;
+  let eB = bEnd;
+  while (eA > sA && eB > sB && aLines[eA - 1] === bLines[eB - 1]) {
+    eA -= 1;
+    eB -= 1;
+  }
+
+  const m = eA - sA;
+  const n = eB - sB;
+  if (m === 0 && n === 0) return [];
+
+  if (m === 0 || n === 0) {
+    const startOff =
+      n > 0
+        ? bOffsets[sB].start
+        : sB < bOffsets.length
+          ? bOffsets[sB].start
+          : bStrLen;
+    const endOff = n > 0 ? bOffsets[eB - 1].end : startOff;
     return [
       {
-        changeKind: aMid.length === 0 ? 'added' : bMid.length === 0 ? 'removed' : 'modified',
-        beforeText: aMid.join('\n'),
-        afterText: bMid.join('\n'),
+        changeKind: m === 0 ? 'added' : 'removed',
+        beforeText: aLines.slice(sA, eA).join('\n'),
+        afterText: bLines.slice(sB, eB).join('\n'),
         afterStart: startOff,
         afterEnd: endOff,
-        bLineStart: lead,
-        bLineEnd: bEnd,
+        bLineStart: sB,
+        bLineEnd: eB,
       },
     ];
   }
 
-  // Exact DP LCS on aMid vs bMid
-  const m = aMid.length;
-  const n = bMid.length;
+  if (m * n > MAX_LCS_CELLS) {
+    if (depth < 3) {
+      const anchors = computeUniqueLineAnchors(aLines, bLines, sA, eA, sB, eB);
+      if (anchors.length > 0) {
+        const splitHunks = [];
+        let curA = sA;
+        let curB = sB;
+        for (const anc of anchors) {
+          if (anc.aIdx > curA || anc.bIdx > curB) {
+            splitHunks.push(
+              ...diffLineRange(aLines, bLines, bOffsets, bStrLen, curA, anc.aIdx, curB, anc.bIdx, depth + 1)
+            );
+          }
+          curA = anc.aIdx + 1;
+          curB = anc.bIdx + 1;
+        }
+        if (eA > curA || eB > curB) {
+          splitHunks.push(
+            ...diffLineRange(aLines, bLines, bOffsets, bStrLen, curA, eA, curB, eB, depth + 1)
+          );
+        }
+        return splitHunks;
+      }
+    }
+    const startOff = bOffsets[sB].start;
+    const endOff = bOffsets[eB - 1].end;
+    return [
+      {
+        changeKind: 'modified',
+        beforeText: aLines.slice(sA, eA).join('\n'),
+        afterText: bLines.slice(sB, eB).join('\n'),
+        afterStart: startOff,
+        afterEnd: endOff,
+        bLineStart: sB,
+        bLineEnd: eB,
+      },
+    ];
+  }
+
+  // Exact DP LCS on aLines[sA..eA) vs bLines[sB..eB)
   const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
   for (let i = m - 1; i >= 0; i--) {
     for (let j = n - 1; j >= 0; j--) {
-      if (aMid[i] === bMid[j]) {
+      if (aLines[sA + i] === bLines[sB + j]) {
         dp[i][j] = dp[i + 1][j + 1] + 1;
       } else {
         dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
@@ -509,29 +587,28 @@ export function diffTextHunks(beforeText, afterText) {
     }
   }
 
-  // Walk DP table to collect raw operations
   const ops = [];
   let i = 0;
   let j = 0;
   while (i < m && j < n) {
-    if (aMid[i] === bMid[j]) {
-      ops.push({ type: 'eq', aIdx: lead + i, bIdx: lead + j });
+    if (aLines[sA + i] === bLines[sB + j]) {
+      ops.push({ type: 'eq', aIdx: sA + i, bIdx: sB + j });
       i += 1;
       j += 1;
     } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      ops.push({ type: 'del', aIdx: lead + i });
+      ops.push({ type: 'del', aIdx: sA + i });
       i += 1;
     } else {
-      ops.push({ type: 'ins', bIdx: lead + j });
+      ops.push({ type: 'ins', bIdx: sB + j });
       j += 1;
     }
   }
   while (i < m) {
-    ops.push({ type: 'del', aIdx: lead + i });
+    ops.push({ type: 'del', aIdx: sA + i });
     i += 1;
   }
   while (j < n) {
-    ops.push({ type: 'ins', bIdx: lead + j });
+    ops.push({ type: 'ins', bIdx: sB + j });
     j += 1;
   }
 
@@ -566,9 +643,14 @@ export function diffTextHunks(beforeText, afterText) {
       }
     }
 
-    const bStartLine = insIndices.length > 0 ? insIndices[0] : Math.min(bLines.length, lead);
+    const bStartLine = insIndices.length > 0 ? insIndices[0] : Math.min(bLines.length, sB);
     const bEndLine = insIndices.length > 0 ? insIndices[insIndices.length - 1] + 1 : bStartLine;
-    const afterStart = insIndices.length > 0 ? bOffsets[bStartLine].start : bStartLine < bOffsets.length ? bOffsets[bStartLine].start : bStr.length;
+    const afterStart =
+      insIndices.length > 0
+        ? bOffsets[bStartLine].start
+        : bStartLine < bOffsets.length
+          ? bOffsets[bStartLine].start
+          : bStrLen;
     const afterEnd = insIndices.length > 0 ? bOffsets[bEndLine - 1].end : afterStart;
 
     hunks.push({
@@ -583,6 +665,28 @@ export function diffTextHunks(beforeText, afterText) {
   }
 
   return hunks;
+}
+
+/**
+ * Compute line-level diff hunks between `beforeText` and `afterText` using exact DP LCS on lines,
+ * with leading/trailing trim and Patience-Diff unique-line LIS anchor splitting for large texts.
+ */
+export function diffTextHunks(beforeText, afterText) {
+  const aStr = typeof beforeText === 'string' ? beforeText : '';
+  const bStr = typeof afterText === 'string' ? afterText : '';
+  if (aStr === bStr) return [];
+
+  const aLines = aStr ? aStr.split('\n') : [];
+  const bLines = bStr ? bStr.split('\n') : [];
+
+  const bOffsets = [];
+  let off = 0;
+  for (const l of bLines) {
+    bOffsets.push({ start: off, end: off + l.length });
+    off += l.length + 1;
+  }
+
+  return diffLineRange(aLines, bLines, bOffsets, bStr.length, 0, aLines.length, 0, bLines.length, 0);
 }
 
 function matchLorebookHint(text, lorebookHints) {
@@ -655,6 +759,296 @@ function alignPrefixMessages(prevPrefix, currPrefix) {
   return pairs;
 }
 
+function hasDistinctLiveChatUuids(pm, cm, chatMessageIds) {
+  if (!chatMessageIds || chatMessageIds.size === 0) return false;
+  const pMemo = typeof pm?.memo === 'string' && chatMessageIds.has(pm.memo) ? pm.memo : '';
+  const cMemo = typeof cm?.memo === 'string' && chatMessageIds.has(cm.memo) ? cm.memo : '';
+  if (pMemo && cMemo && pMemo !== cMemo) return true;
+  if (pMemo && !cMemo) return true;
+  if (!pMemo && cMemo) return true;
+  return false;
+}
+
+/**
+ * Detect when new chat turn messages (`delta = 1..6`) were inserted immediately BEFORE a
+ * trailing block of shifted non-chat/memory cards inside `prefixMessages` (e.g. when a `[Memory]`
+ * card carries `removable: true` and sits after 2-3 Depth cards right ahead of `postMessages`).
+ *
+ * Returns `{ insertStart, insertEnd, tailLen, exactMatches }` or `null` when normal append-only
+ * alignment applies.
+ */
+export function detectInsertedSliceBeforeShiftedTail(prevPrefix, currPrefix, chatMessageIds = null) {
+  const prev = Array.isArray(prevPrefix) ? prevPrefix : [];
+  const curr = Array.isArray(currPrefix) ? currPrefix : [];
+  const m = prev.length;
+  const n = curr.length;
+  const delta = n - m;
+  if (delta < 1 || delta > 6 || m < 6) return null;
+
+  // If the final message of prev stayed put at the exact same unshifted index in curr,
+  // new turns were appended cleanly at the end — never a shifted interior insertion.
+  if (messageFingerprint(prev[m - 1]) === messageFingerprint(curr[m - 1])) {
+    return null;
+  }
+
+  const maxTail = Math.min(8, m - 2);
+  for (let tailLen = maxTail; tailLen >= 2; tailLen--) {
+    const start = m - tailLen;
+    const pmStart = prev[start];
+    const cmShiftedStart = curr[start + delta];
+    if (!pmStart || !cmShiftedStart) continue;
+    if (hasDistinctLiveChatUuids(pmStart, cmShiftedStart, chatMessageIds)) continue;
+
+    const startPrevFp = messageFingerprint(pmStart);
+    if (startPrevFp !== messageFingerprint(cmShiftedStart)) continue;
+    if (curr[start] && startPrevFp === messageFingerprint(curr[start])) continue;
+
+    let valid = true;
+    let exactMatches = 0;
+    let unshiftedMatches = 0;
+    let totalExactChars = 0;
+    let hasSystem = false;
+
+    for (let k = 0; k < tailLen; k++) {
+      const pm = prev[start + k];
+      const cm = curr[start + delta + k];
+      if (!pm || !cm || pm.role !== cm.role) {
+        valid = false;
+        break;
+      }
+      if (hasDistinctLiveChatUuids(pm, cm, chatMessageIds)) {
+        valid = false;
+        break;
+      }
+      const pmFp = messageFingerprint(pm);
+      const cmFp = messageFingerprint(cm);
+      if (curr[start + k] && pmFp === messageFingerprint(curr[start + k])) {
+        unshiftedMatches += 1;
+      }
+      if (pmFp === cmFp) {
+        exactMatches += 1;
+        totalExactChars += String(pm.content || '').trim().length;
+        if (pm.role === 'system') hasSystem = true;
+      }
+    }
+
+    if (
+      valid &&
+      unshiftedMatches === 0 &&
+      exactMatches >= 2 &&
+      exactMatches >= Math.ceil(tailLen * 0.5) &&
+      (hasSystem || totalExactChars >= 80)
+    ) {
+      return {
+        insertStart: start,
+        insertEnd: start + delta,
+        tailLen,
+        exactMatches,
+      };
+    }
+  }
+
+  return null;
+}
+
+const MUTABLE_STATUS_LINE_RE =
+  /(?:^|\n)\s*(?:[-*•]\s*)?(?:Current\s+[\w\s]+Status|Status|State|HP|MP|SP|Mood|Location|Date|Time|Day|Turn)\s*[:=]|Lv\.\s*\d+\s*\(\s*\d+\s*\/\s*\d+\s*\)/i;
+
+const MIN_REORDER_BLOCK_CHARS = 60;
+const MIN_BASELINE_REF_BLOCK_CHARS = 200;
+
+function splitParagraphsPreserveTrim(text) {
+  return String(text || '')
+    .split(/\n\s*\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Filter order-invariant re-ranked RAG/memory chunks and verbatim baseline re-activations out of
+ * raw line-diff hunks for a frozen rolling memory slot:
+ * 1. Any paragraph (>= 60 chars) or line (>= 60 chars) appearing verbatim in BOTH deleted
+ *    (`beforeText`) and inserted (`afterText`) hunks of the same slot is a pure reorder (zero
+ *    factual change, zero status-revert risk) -> strip 1-for-1.
+ * 2. When `suppressRemovedFragments` is true (still-present `freeze_base_and_diff` slot), skip
+ *    pure `removed`-only line fragments so generic "disabled" stubs never mislead the LLM.
+ * 3. When `baseText` (the slot's frozen `#1 system` baseline) is provided, any surviving
+ *    >= 200-char non-status narrative block verbatim in `baseText` is emitted as a compact
+ *    `baselineRef` pointer instead of re-sending hundreds of duplicate tokens.
+ */
+export function filterReorderedFrozenTailHunks(
+  rawHunks,
+  currText,
+  { baseText = '', slotNeg = 0, suppressRemovedFragments = false } = {}
+) {
+  const list = Array.isArray(rawHunks) ? rawHunks : [];
+  if (list.length === 0) {
+    return {
+      hunks: [],
+      baselineRefs: [],
+      reorderedSavedChars: 0,
+      baselineRefSavedChars: 0,
+      removedFragmentChars: 0,
+    };
+  }
+
+  // Pass 1: Build multiset of deleted paragraphs & long lines from `beforeText`
+  const delParaCounts = new Map();
+  const delLineCounts = new Map();
+  for (const h of list) {
+    const before = String(h?.beforeText || '');
+    if (!before) continue;
+    for (const para of splitParagraphsPreserveTrim(before)) {
+      if (para.length >= MIN_REORDER_BLOCK_CHARS) {
+        delParaCounts.set(para, (delParaCounts.get(para) || 0) + 1);
+      }
+    }
+    for (const rawLine of before.split('\n')) {
+      const line = rawLine.trim();
+      if (line.length >= MIN_REORDER_BLOCK_CHARS) {
+        delLineCounts.set(line, (delLineCounts.get(line) || 0) + 1);
+      }
+    }
+  }
+
+  // Build baseline verbatim lookup sets (>= 200-char non-status narrative chunks in `#1 system`)
+  const baseLongParas = new Set();
+  const baseLongLines = new Set();
+  if (typeof baseText === 'string' && baseText.length >= MIN_BASELINE_REF_BLOCK_CHARS) {
+    for (const para of splitParagraphsPreserveTrim(baseText)) {
+      if (para.length >= MIN_BASELINE_REF_BLOCK_CHARS && !MUTABLE_STATUS_LINE_RE.test(para)) {
+        baseLongParas.add(para);
+      }
+    }
+    for (const rawLine of baseText.split('\n')) {
+      const line = rawLine.trim();
+      if (line.length >= MIN_BASELINE_REF_BLOCK_CHARS && !MUTABLE_STATUS_LINE_RE.test(line)) {
+        baseLongLines.add(line);
+      }
+    }
+  }
+
+  const filtered = [];
+  const baselineRefs = [];
+  const seenBaselineHashes = new Set();
+  let reorderedSavedChars = 0;
+  let baselineRefSavedChars = 0;
+  let removedFragmentChars = 0;
+
+  const consumeParaFromDel = (para) => {
+    const c = delParaCounts.get(para) || 0;
+    if (c <= 0) return false;
+    delParaCounts.set(para, c - 1);
+    for (const rawLine of para.split('\n')) {
+      const line = rawLine.trim();
+      if (line.length >= MIN_REORDER_BLOCK_CHARS) {
+        const lc = delLineCounts.get(line) || 0;
+        if (lc > 0) delLineCounts.set(line, lc - 1);
+      }
+    }
+    return true;
+  };
+
+  const recordBaselineRef = (block) => {
+    const h = hashText(block);
+    if (!seenBaselineHashes.has(h)) {
+      seenBaselineHashes.add(h);
+      baselineRefs.push({
+        slotNeg,
+        hash: h,
+        snippet: block.replace(/\s+/g, ' ').slice(0, 76),
+        chars: block.length,
+      });
+    }
+    baselineRefSavedChars += block.length;
+  };
+
+  for (const h of list) {
+    if (h.changeKind === 'removed') {
+      if (suppressRemovedFragments) {
+        removedFragmentChars += String(h.beforeText || '').length;
+        continue;
+      }
+      filtered.push(h);
+      continue;
+    }
+
+    const after = String(h.afterText || '');
+    if (!after.trim()) continue;
+
+    const paras = splitParagraphsPreserveTrim(after);
+    const keptParas = [];
+    let strippedAny = false;
+
+    for (const para of paras) {
+      if (para.length >= MIN_REORDER_BLOCK_CHARS && consumeParaFromDel(para)) {
+        reorderedSavedChars += para.length;
+        strippedAny = true;
+        continue;
+      }
+      if (para.length >= MIN_BASELINE_REF_BLOCK_CHARS && baseLongParas.has(para)) {
+        recordBaselineRef(para);
+        strippedAny = true;
+        continue;
+      }
+
+      // Check individual lines inside this paragraph
+      const lines = para.split('\n');
+      const keptLines = [];
+      let strippedLineInPara = false;
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (line.length >= MIN_REORDER_BLOCK_CHARS && (delLineCounts.get(line) || 0) > 0) {
+          delLineCounts.set(line, delLineCounts.get(line) - 1);
+          reorderedSavedChars += line.length;
+          strippedLineInPara = true;
+          strippedAny = true;
+          continue;
+        }
+        if (line.length >= MIN_BASELINE_REF_BLOCK_CHARS && baseLongLines.has(line)) {
+          recordBaselineRef(line);
+          strippedLineInPara = true;
+          strippedAny = true;
+          continue;
+        }
+        keptLines.push(rawLine);
+      }
+
+      if (strippedLineInPara) {
+        const joined = keptLines.join('\n').trim();
+        if (joined) keptParas.push(joined);
+      } else {
+        keptParas.push(para);
+      }
+    }
+
+    if (!strippedAny) {
+      filtered.push(h);
+      continue;
+    }
+
+    const nextAfter = keptParas.join('\n\n').trim();
+    if (!nextAfter) continue;
+
+    filtered.push({
+      ...h,
+      afterText: nextAfter,
+      // When reordered/baseline text was stripped, clear redundant moved beforeText so
+      // `changedChars` reflects only the genuinely new/changed text!
+      beforeText: h.changeKind === 'added' ? '' : String(h.beforeText || '').slice(0, nextAfter.length),
+      compactCombined: true,
+    });
+  }
+
+  return {
+    hunks: filtered,
+    baselineRefs,
+    reorderedSavedChars,
+    baselineRefSavedChars,
+    removedFragmentChars,
+  };
+}
+
 /**
  * Extract all prefix diff hunks between previous raw messages and current raw messages,
  * with L0..L4 candidate boundaries and zero-cost structural source hints.
@@ -688,6 +1082,8 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
   let newTailMessages;
   let prevCompareEntries;
   let currCompareEntries;
+  let shiftedTailPairs = [];
+  let shiftedTailInPrefix = 0;
 
   if (isSlidingWindow && prevZone.preChatMessages.length > 0) {
     // In sliding-window mode, ONLY `preChat` is frozen across turns; `currZone.chatMessages`
@@ -736,27 +1132,70 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       }
     }
 
-    currOverlapPrefix = currZone.prefixMessages.slice(0, currOverlapEnd);
-    newTailMessages = currZone.prefixMessages.slice(currOverlapEnd);
+    // Check whether new chat turns were inserted right before a shifted trailing card/memory block
+    // (e.g. [cardA, cardB, cardC, [Memory]] shifting +2 every turn because `[Memory]` was marked
+    // removable). When detected, route the inserted turns cleanly to `newTailMessages` and compare
+    // the shifted trailing cards pairwise instead of emitting fake added/removed hunks + duplicates!
+    const shiftedInsert =
+      !isSlidingWindow && !hasUniquePrevLastChatId && currZone.prefixMessages.length > prevPrefixEnd
+        ? detectInsertedSliceBeforeShiftedTail(
+            prevZone.prefixMessages,
+            currZone.prefixMessages,
+            chatMessageIds
+          )
+        : null;
 
-    prevCompareEntries = [];
-    for (let idx = 0; idx < prevZone.prefixMessages.length; idx++) {
-      const m = prevZone.prefixMessages[idx];
-      if (isSlidingWindow) {
-        const id = getTurnMessageId(m, idx);
-        if (frontTrimmedIds.has(id)) continue;
+    if (shiftedInsert) {
+      shiftedTailInPrefix = shiftedInsert.tailLen;
+      const headEnd = shiftedInsert.insertStart;
+      const tailStartCurr = shiftedInsert.insertEnd;
+      currOverlapPrefix = [
+        ...currZone.prefixMessages.slice(0, headEnd),
+        ...currZone.prefixMessages.slice(tailStartCurr),
+      ];
+      newTailMessages = currZone.prefixMessages.slice(headEnd, tailStartCurr);
+      prevCompareEntries = prevZone.prefixMessages
+        .slice(0, headEnd)
+        .map((m, idx) => ({ origIdx: idx, msg: m }));
+      currCompareEntries = currZone.prefixMessages
+        .slice(0, headEnd)
+        .map((m, idx) => ({ origIdx: idx, msg: m }));
+      for (let k = 0; k < shiftedInsert.tailLen; k++) {
+        shiftedTailPairs.push({
+          prevIdx: headEnd + k,
+          currIdx: tailStartCurr + k,
+          prevMsg: prevZone.prefixMessages[headEnd + k],
+          currMsg: currZone.prefixMessages[tailStartCurr + k],
+          shiftedTailOffset: shiftedInsert.tailLen - k,
+        });
       }
-      prevCompareEntries.push({ origIdx: idx, msg: m });
+    } else {
+      currOverlapPrefix = currZone.prefixMessages.slice(0, currOverlapEnd);
+      newTailMessages = currZone.prefixMessages.slice(currOverlapEnd);
+
+      prevCompareEntries = [];
+      for (let idx = 0; idx < prevZone.prefixMessages.length; idx++) {
+        const m = prevZone.prefixMessages[idx];
+        if (isSlidingWindow) {
+          const id = getTurnMessageId(m, idx);
+          if (frontTrimmedIds.has(id)) continue;
+        }
+        prevCompareEntries.push({ origIdx: idx, msg: m });
+      }
+      currCompareEntries = currOverlapPrefix.map((m, idx) => ({ origIdx: idx, msg: m }));
     }
-    currCompareEntries = currOverlapPrefix.map((m, idx) => ({ origIdx: idx, msg: m }));
   }
 
   const prevCompareMsgs = prevCompareEntries.map((e) => e.msg);
   const currCompareMsgs = currCompareEntries.map((e) => e.msg);
 
+  const shiftedPrevChars = shiftedTailPairs.reduce(
+    (sum, p) => sum + String(p.prevMsg?.content || '').length,
+    0
+  );
   const totalPrevChars = Math.max(
     1,
-    prevCompareMsgs.reduce((sum, m) => sum + String(m?.content || '').length, 0)
+    prevCompareMsgs.reduce((sum, m) => sum + String(m?.content || '').length, 0) + shiftedPrevChars
   );
 
   const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs);
@@ -910,12 +1349,99 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     }
   }
 
+  // Pairwise diff any shifted trailing cards/memory blocks right after the inserted chat turns
+  for (const sp of shiftedTailPairs) {
+    if (messageFingerprint(sp.prevMsg) === messageFingerprint(sp.currMsg)) continue;
+    const prevText = String(sp.prevMsg?.content || '');
+    const currText = String(sp.currMsg?.content || '');
+    if (prevText === currText) {
+      if (multimodalFingerprint(sp.prevMsg) !== multimodalFingerprint(sp.currMsg)) {
+        changedChars += Math.ceil(totalPrevChars * 0.4);
+      }
+      continue;
+    }
+
+    const isLargeRolling = currText.length > 2400;
+    const rawTextHunks = diffTextHunks(prevText, currText);
+    let textHunks = rawTextHunks;
+    if (isLargeRolling) {
+      const filtered = filterReorderedFrozenTailHunks(rawTextHunks, currText, {
+        suppressRemovedFragments: true,
+      });
+      textHunks = coalesceFrozenTailTextHunks(filtered.hunks, currText, 8);
+    }
+
+    for (const th of textHunks) {
+      const deltaLen = th.compactCombined
+        ? Math.max(1, String(th.afterText || '').length)
+        : Math.max(th.beforeText.length, th.afterText.length);
+      changedChars += deltaLen;
+      const candidates =
+        th.changeKind === 'removed'
+          ? []
+          : th.compactCombined
+            ? [
+                {
+                  level: 'L0_line',
+                  start: th.afterStart,
+                  end: th.afterEnd,
+                  text: String(th.afterText || '').trim(),
+                  description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
+                  enclosingTag: null,
+                  enclosingHeading: null,
+                },
+              ].filter((c) => Boolean(c.text))
+            : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
+                forFrozenTailSlot: isLargeRolling,
+              });
+
+      const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
+      const enclosingTag = sectionCand?.enclosingTag || null;
+      const enclosingHeading = sectionCand?.enclosingHeading || null;
+      const matchedLorebook = matchLorebookHint(
+        sectionCand?.text || th.afterText || th.beforeText,
+        lorebookHints
+      );
+      const ctxBefore = currText.slice(Math.max(0, th.afterStart - 220), th.afterStart);
+      const ctxAfter = currText.slice(th.afterEnd, Math.min(currText.length, th.afterEnd + 220));
+
+      hunks.push({
+        id: `shifted_tail_${sp.shiftedTailOffset}_hunk_${hunks.length}`,
+        changeKind: th.changeKind,
+        messageIndex: sp.currIdx,
+        prevMessageIndex: sp.prevIdx,
+        inPreChat: false,
+        isFrozenTailSlot: isLargeRolling,
+        shiftedPrefixTailOffset: sp.shiftedTailOffset,
+        bLineStart: th.bLineStart,
+        role: sp.currMsg.role || 'user',
+        memo: sp.currMsg.memo || null,
+        beforeText: th.beforeText,
+        afterText: th.afterText,
+        afterStart: th.afterStart,
+        afterEnd: th.afterEnd,
+        contextBefore: ctxBefore,
+        contextAfter: ctxAfter,
+        prefixShare: deltaLen / totalPrevChars,
+        candidates,
+        hints: {
+          enclosingTag,
+          enclosingHeading,
+          matchedLorebook,
+          positionLabel: `Trailing-Slot -${sp.shiftedTailOffset} (${capitalizeRole(sp.currMsg.role)})`,
+          stableKeySeed: `shifted_tail:${sp.shiftedTailOffset}:${sp.currMsg.role || 'user'}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
+        },
+      });
+    }
+  }
+
   return {
     hunks,
     changedChars,
     totalPrevChars,
     changeRatio: changedChars / totalPrevChars,
     slidingWindow: isSlidingWindow,
+    shiftedTailInPrefix,
     prevPrefixLength: prevZone.prefixMessages.length,
     currOverlapPrefix,
     currChatMessages: currZone.chatMessages,
@@ -1027,10 +1553,12 @@ export function extractFrozenTailSlotDiffs(
   const slots = Array.isArray(frozenTailSlots) ? frozenTailSlots : [];
   const denom = Math.max(1, Number(totalPrevChars) || 1);
   const hunks = [];
+  const baselineRefs = [];
+  const slotStats = [];
   let changedChars = 0;
 
   if (slots.length === 0) {
-    return { hunks, changedChars };
+    return { hunks, changedChars, baselineRefs, slotStats };
   }
 
   const prevMatch =
@@ -1100,11 +1628,31 @@ export function extractFrozenTailSlotDiffs(
     const currText = String(cm.content || '');
     if (prevText === currText) continue;
 
+    const isRollingMemory = (slot.action || 'freeze_base_and_diff') === 'freeze_base_and_diff';
+    const baseText =
+      isRollingMemory && typeof slot?.baseMessage?.content === 'string' && slot.baseMessage.content !== prevText
+        ? slot.baseMessage.content
+        : '';
+
     const rawTextHunks = diffTextHunks(prevText, currText);
-    const textHunks = coalesceFrozenTailTextHunks(rawTextHunks, currText, 8);
+    const filtered = filterReorderedFrozenTailHunks(rawTextHunks, currText, {
+      baseText,
+      slotNeg: neg,
+      suppressRemovedFragments: isRollingMemory,
+    });
+    if (filtered.baselineRefs.length > 0) {
+      baselineRefs.push(...filtered.baselineRefs);
+    }
+
+    const textHunks = coalesceFrozenTailTextHunks(filtered.hunks, currText, 8);
+    let slotNetChars = 0;
+
     for (const th of textHunks) {
-      const deltaLen = Math.max(th.beforeText.length, th.afterText.length);
+      const deltaLen = th.compactCombined
+        ? Math.max(1, String(th.afterText || '').length)
+        : Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
+      slotNetChars += String(th.afterText || '').length;
       const candidates =
         th.changeKind === 'removed'
           ? []
@@ -1164,9 +1712,18 @@ export function extractFrozenTailSlotDiffs(
         },
       });
     }
+
+    slotStats.push({
+      neg,
+      rawTok: estimateTokens(currText),
+      diffTok: estimateTokens('x'.repeat(slotNetChars)),
+      moveSavedTok: estimateTokens('x'.repeat(filtered.reorderedSavedChars)),
+      baseRefSavedTok: estimateTokens('x'.repeat(filtered.baselineRefSavedChars)),
+      hunks: textHunks.length,
+    });
   }
 
-  return { hunks, changedChars };
+  return { hunks, changedChars, baselineRefs, slotStats };
 }
 
 /**
@@ -1182,11 +1739,14 @@ function coalesceFrozenTailTextHunks(textHunks, currText, maxHunks = 8) {
   if (list.length <= 1) return list;
 
   // Pass 1: merge nearby non-removed hunks cleanly along original text boundaries
+  // (never merge `compactCombined` hunks via raw `currText.slice` or stripped moved lines return!)
   const merged = [];
   for (const h of list) {
     const prev = merged[merged.length - 1];
     if (
       prev &&
+      !prev.compactCombined &&
+      !h.compactCombined &&
       prev.changeKind !== 'removed' &&
       h.changeKind !== 'removed' &&
       Number.isInteger(h.bLineStart) &&

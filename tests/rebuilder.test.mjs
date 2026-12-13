@@ -3315,6 +3315,366 @@ test('v0.3.7: partial detectShiftedPostSuffix match (shiftedPost=2 on static las
   assert.equal(findCommonPrefix(r1.messages.slice(0, -keptCount1), r2.messages).preserved, true);
 });
 
+test('v0.3.8: re-ranked RAG frozen tail slots slash deltaTokens via order-invariant move dedup, Baseline-Slot refs, and Epoch content-hash mode:ref across 4 turns without auto_rebase', async () => {
+  const mkRagChunk = (id) =>
+    `[RAG Archive Chunk #${id}] In district ${id}, Clara inspected the weathered brass ledger left behind at the harbour warehouse, cross-referencing the courier manifest with the midnight ferry schedule and noting every discrepancy for the investigation.`;
+
+  const makePrompt = ({ turns, ragA, ragB }) => [
+    { role: 'system', content: '<policy>Static system instructions</policy>\n' + 'Core rule. '.repeat(120) },
+    ...turns,
+    { role: 'user', content: 'Tiny kept tail card A (140 tok). '.repeat(15) },
+    { role: 'system', content: `<RAG_A>\n${ragA.join('\n\n')}\n</RAG_A>` },
+    { role: 'system', content: 'Tiny kept tail card B (120 tok). '.repeat(12) },
+    { role: 'system', content: `<RAG_B>\n${ragB.join('\n\n')}\n</RAG_B>` },
+    { role: 'user', content: 'Tiny tail directive' },
+  ];
+
+  const mockLayout = async ({ candidateSlots }) => ({
+    ok: true,
+    resolvedModel: 'typesafe/jev-1.14',
+    callCount: 1,
+    usage: { inputTokens: 600, costUsd: 0.00003 },
+    decisions: candidateSlots.map((s) => ({
+      negOffset: s.negOffset,
+      action: s.estimatedTokens >= 800 ? 'freeze_base_and_diff' : 'keep_at_tail',
+      hoistRole: s.estimatedTokens >= 800 ? 'system' : 'keep_role',
+      actionConfidence: 0.92,
+      recencyProb: 0.3,
+    })),
+  });
+
+  const mockDiff = async ({ hunks }) => ({
+    ok: true,
+    resolvedModel: 'typesafe/jev-1.14',
+    callCount: 1,
+    usage: { inputTokens: 400, costUsd: 0.00002 },
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.9,
+      boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+      sourceCategory: 'memory_summary',
+      contradictionProb: 0.3,
+      priorityScore: 1,
+    })),
+  });
+
+  const baseA = Array.from({ length: 14 }, (_, i) => mkRagChunk(i + 1));
+  const baseB = Array.from({ length: 14 }, (_, i) => mkRagChunk(100 + i + 1));
+
+  // Turn 0: Baseline (immediate Call #1 freezes both ~1.2k+ tok RAG slots into #1 system)
+  const raw0 = makePrompt({
+    turns: [{ role: 'user', memo: 'u0', removable: true, content: 'Turn 0 input' }],
+    ragA: baseA,
+    ragB: baseB,
+  });
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v038_rag_rerank_epoch_ref',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: new Set(['u0', 'a0', 'u1', 'a1', 'u2', 'a2', 'u3']),
+    settings: { ...DEFAULT_SETTINGS, maxDeltaTokens: 5000 },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+  assert.equal(r0.diag.frozenMemorySlots, 2);
+
+  // Turn 1: Heavily re-rank ALL 14 chunks in both slots + drop chunk #1 & #101 + add ONLY #50 & #150!
+  const raw1 = makePrompt({
+    turns: [
+      { role: 'user', memo: 'u0', removable: true, content: 'Turn 0 input' },
+      { role: 'assistant', memo: 'a0', removable: true, content: 'Turn 0 reply' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Turn 1 input' },
+    ],
+    ragA: [...baseA.slice(1).reverse(), mkRagChunk(50)],
+    ragB: [...baseB.slice(1).reverse(), mkRagChunk(150)],
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v038_rag_rerank_epoch_ref',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: new Set(['u0', 'a0', 'u1', 'a1', 'u2', 'a2', 'u3']),
+    settings: { ...DEFAULT_SETTINGS, maxDeltaTokens: 5000 },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.ok(r1.summary.deltaTokens < 500, `Re-ranked RAG delta must stay <500 tok, got ${r1.summary.deltaTokens}`);
+  assert.ok(Array.isArray(r1.diag.tailSlotDiff) && r1.diag.tailSlotDiff.length === 2);
+  assert.ok(r1.diag.tailSlotDiff[0].moveSavedTok > 200, 'Diagnostics must report moveSavedTok');
+  const r1Text = r1.messages.map((m) => m.content).join('\n');
+  assert.ok(r1Text.includes('RAG Archive Chunk #50') && r1Text.includes('RAG Archive Chunk #150'));
+
+  // Turn 2: Re-rank again + drop #50 + rotate baseline Chunk #1 (already in #1 system!) back in + add #51!
+  const raw2 = makePrompt({
+    turns: [
+      ...raw1.slice(1, 4),
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Turn 1 reply' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Turn 2 input' },
+    ],
+    ragA: [mkRagChunk(1), ...baseA.slice(2), mkRagChunk(51)],
+    ragB: [...baseB.slice(2), mkRagChunk(150)],
+  });
+  const r2 = await processRequestTurn({
+    scopeKey: 's_v038_rag_rerank_epoch_ref',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: new Set(['u0', 'a0', 'u1', 'a1', 'u2', 'a2', 'u3']),
+    settings: { ...DEFAULT_SETTINGS, maxDeltaTokens: 5000 },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.ok(r2.summary.refCount >= 1, `Expected Baseline-Slot ref on Turn 2, got refCount=${r2.summary.refCount}`);
+  assert.ok(r2.summary.deltaTokens < 450, `Turn 2 delta must stay <450 tok, got ${r2.summary.deltaTokens}`);
+  const r2Delta = r2.messages.find((m) => m.name === '__jevcache_delta__' && m.content.includes('turn="2"'));
+  assert.ok(r2Delta && r2Delta.content.includes('Baseline-Slot-4'));
+  assert.ok(r2Delta.content.includes('RAG Archive Chunk #51'));
+
+  // Turn 3: Chunk #50 (emitted in Turn 1 as T1-1!) rotates back into RAG_A at a brand-new line position!
+  // Epoch content-hash `mode: 'ref'` MUST reference T1-1 instead of re-emitting #50 verbatim!
+  const raw3 = makePrompt({
+    turns: [
+      ...raw2.slice(1, 6),
+      { role: 'assistant', memo: 'a2', removable: true, content: 'Turn 2 reply' },
+      { role: 'user', memo: 'u3', removable: true, content: 'Turn 3 input' },
+    ],
+    ragA: [mkRagChunk(50), ...baseA.slice(2), mkRagChunk(51)],
+    ragB: [...baseB.slice(2), mkRagChunk(150)],
+  });
+  const r3 = await processRequestTurn({
+    scopeKey: 's_v038_rag_rerank_epoch_ref',
+    currRawMessages: raw3,
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: new Set(['u0', 'a0', 'u1', 'a1', 'u2', 'a2', 'u3']),
+    settings: { ...DEFAULT_SETTINGS, maxDeltaTokens: 5000 },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 4000,
+  });
+  assert.equal(r3.outcome, 'relocated');
+  assert.ok(
+    r3.reason === 'jev_ref_only' || r3.reason === 'blueprint_reused_ref_only',
+    `Re-activated Turn-1 chunk must resolve via Epoch ref, got ${r3.reason}`
+  );
+  assert.equal(r3.summary.refCount, 1);
+  assert.equal(r3.summary.relocatedCount, 0);
+  assert.ok(r3.summary.deltaTokens < 160, `Ref-only delta must be tiny, got ${r3.summary.deltaTokens}`);
+  const keptCount2 = r2.nextScopeState.lastPostMessages.length;
+  assert.equal(findCommonPrefix(r2.messages.slice(0, -keptCount2), r3.messages).preserved, true);
+});
+
+test('v0.3.8: growing chat inserting +2 turns before shifted [cardA, cardB, cardC, [Memory](removable)] emits zero fake added/removed hunks and never duplicates [Memory]', async () => {
+  const mkMemory = (items) =>
+    `[Memory]\n${items.map((x) => `- [Episode ${x}] Detailed summary of scene ${x} with full cast and location details.`).join('\n')}`;
+
+  const makePrompt = ({ pastTurns, memItems, tailMem }) => [
+    { role: 'system', content: '<policy>Platform rules</policy>\n' + 'Rule. '.repeat(120) },
+    { role: 'system', content: 'Worldbook lore block\n' + 'Lore. '.repeat(80) },
+    ...pastTurns,
+    { role: 'system', content: '[Depth Card A] Static narrative pacing guidance '.repeat(5) },
+    { role: 'system', content: '[Depth Card B] Static formatting checklist '.repeat(5) },
+    { role: 'user', content: '[Depth Card C] Scene anchor note' },
+    { role: 'user', removable: true, content: mkMemory(memItems) },
+    { role: 'user', content: 'Post card 1 (138 tok). '.repeat(14) },
+    { role: 'system', content: '<JevNameLine>Names</JevNameLine>' },
+    { role: 'system', content: `<RollingTail>\n${tailMem.join('\n\n')}\n</RollingTail>` },
+    { role: 'user', content: 'Tiny post directive' },
+  ];
+
+  const seenHunkIds = [];
+  const mockLayout = async ({ candidateSlots }) => ({
+    ok: true,
+    resolvedModel: 'typesafe/jev-1.14',
+    callCount: 1,
+    usage: { inputTokens: 400, costUsd: 0.00002 },
+    decisions: candidateSlots.map((s) => ({
+      negOffset: s.negOffset,
+      action: s.estimatedTokens >= 800 ? 'freeze_base_and_diff' : 'keep_at_tail',
+      hoistRole: s.estimatedTokens >= 800 ? 'system' : 'keep_role',
+      actionConfidence: 0.9,
+      recencyProb: 0.3,
+    })),
+  });
+  const mockDiff = async ({ hunks }) => {
+    seenHunkIds.push(hunks.map((h) => h.id));
+    return {
+      ok: true,
+      resolvedModel: 'typesafe/jev-1.14',
+      callCount: 1,
+      usage: { inputTokens: 300, costUsd: 0.000015 },
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.9,
+        boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+        sourceCategory: 'memory_summary',
+        contradictionProb: 0.3,
+        priorityScore: 1,
+      })),
+    };
+  };
+
+  const baseTailMem = Array.from(
+    { length: 28 },
+    (_, i) => `[Long Memory #${i}] Archival chronicle record ${i} with immutable background context for character motivation, district alliances, and plot history across the northern border.`
+  );
+  const baseMemItems = Array.from({ length: 30 }, (_, i) => i + 1);
+
+  const raw0 = makePrompt({
+    pastTurns: [
+      { role: 'system', content: 'user: Turn 0 opening' },
+      { role: 'system', content: 'assistant: Turn 0 reply' },
+    ],
+    memItems: baseMemItems,
+    tailMem: baseTailMem,
+  });
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v038_shifted_prefix_tail',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+
+  // Turn 1: +2 new turns inserted right BEFORE [Depth Card A, B, C, [Memory]]!
+  const raw1 = makePrompt({
+    pastTurns: [
+      { role: 'system', content: 'user: Turn 0 opening' },
+      { role: 'system', content: 'assistant: Turn 0 reply' },
+      { role: 'system', content: 'assistant: BRAND_NEW_REPLY_TURN_1' },
+      { role: 'user', content: 'BRAND_NEW_USER_TURN_1' },
+    ],
+    memItems: [...baseMemItems, 31],
+    tailMem: [...baseTailMem, '[Long Memory #99] Brand new archival entry from turn 1.'],
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v038_shifted_prefix_tail',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(r1.diag.shiftedTailInPrefix, 4, 'Must detect the 4 shifted trailing cards before nativePost');
+  // ZERO fake msg_*_added or msg_*_removed hunks!
+  assert.equal(
+    seenHunkIds[0].some((id) => id.includes('_added_') || id.includes('_removed_')),
+    false,
+    `Unexpected fake added/removed hunks: ${JSON.stringify(seenHunkIds[0])}`
+  );
+  // New turns must appear cleanly in outMessages, and `[Memory]` MUST NOT be duplicated!
+  const r1Contents = r1.messages.map((m) => m.content);
+  assert.ok(r1Contents.some((c) => c.includes('BRAND_NEW_REPLY_TURN_1')));
+  assert.ok(r1Contents.some((c) => c.includes('BRAND_NEW_USER_TURN_1')));
+  assert.equal(
+    r1Contents.filter((c) => c.startsWith('[Memory]\n')).length,
+    1,
+    'Frozen [Memory] must NOT be duplicated at the tail!'
+  );
+  assert.ok(r1Contents.some((c) => c.includes('Episode 31')));
+  const keptCount0 = r0.nextScopeState.lastPostMessages.length;
+  assert.equal(findCommonPrefix(r0.messages.slice(0, -keptCount0), r1.messages).preserved, true);
+
+  // Turn 2: +2 more turns inserted right BEFORE [Depth Card A, B, C, [Memory]]!
+  const raw2 = makePrompt({
+    pastTurns: [
+      { role: 'system', content: 'user: Turn 0 opening' },
+      { role: 'system', content: 'assistant: Turn 0 reply' },
+      { role: 'system', content: 'assistant: BRAND_NEW_REPLY_TURN_1' },
+      { role: 'user', content: 'BRAND_NEW_USER_TURN_1' },
+      { role: 'system', content: 'assistant: BRAND_NEW_REPLY_TURN_2' },
+      { role: 'user', content: 'BRAND_NEW_USER_TURN_2' },
+    ],
+    memItems: [...baseMemItems, 31, 32],
+    tailMem: [
+      ...baseTailMem,
+      '[Long Memory #99] Brand new archival entry from turn 1.',
+      '[Long Memory #100] Brand new archival entry from turn 2.',
+    ],
+  });
+  const r2 = await processRequestTurn({
+    scopeKey: 's_v038_shifted_prefix_tail',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(r2.diag.shiftedTailInPrefix, 4);
+  assert.equal(
+    seenHunkIds[1].some((id) => id.includes('_added_') || id.includes('_removed_')),
+    false
+  );
+  assert.equal(
+    r2.messages.filter((m) => String(m.content || '').startsWith('[Memory]\n')).length,
+    1
+  );
+  const keptCount1 = r1.nextScopeState.lastPostMessages.length;
+  assert.equal(findCommonPrefix(r1.messages.slice(0, -keptCount1), r2.messages).preserved, true);
+});
+
+test('v0.3.8: low-confidence removed hunks (e.g. summarized old turns scrolling out of preChat) default to ignore_keep_frozen instead of vague removal stubs', async () => {
+  const { interpretHunkDecision } = await import('../src/jev-client.js');
+  const removedHunk = {
+    id: 'msg_23_removed_4',
+    changeKind: 'removed',
+    prefixShare: 0.01,
+    candidates: [],
+    hints: { matchedLorebook: null },
+  };
+  const decLow = interpretHunkDecision(
+    removedHunk,
+    {
+      h0_action: { choice: 'relocate_to_tail', confidence: 0.32 },
+      h0_source: { choice: 'chat_correction', confidence: 0.7 },
+      h0_contradiction: { noul: 0.35 },
+      h0_priority: { score: 0.5 },
+    },
+    0,
+    DEFAULT_SETTINGS
+  );
+  assert.equal(decLow.action, 'ignore_keep_frozen');
+  assert.equal(decLow.lowActionConfidenceFallback, true);
+
+  // High-confidence explicit removal STILL relocates when Jev is confident (>= threshold)!
+  const decHigh = interpretHunkDecision(
+    removedHunk,
+    {
+      h0_action: { choice: 'relocate_to_tail', confidence: 0.88 },
+      h0_source: { choice: 'status_tracker', confidence: 0.9 },
+      h0_contradiction: { noul: 0.65 },
+      h0_priority: { score: 1.5 },
+    },
+    0,
+    DEFAULT_SETTINGS
+  );
+  assert.equal(decHigh.action, 'relocate_to_tail');
+  assert.equal(decHigh.lowActionConfidenceFallback, false);
+});
+
+
 
 
 
