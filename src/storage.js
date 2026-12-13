@@ -7,7 +7,7 @@ import {
 } from './config.js';
 
 const SENSITIVE_KEY_RE =
-  /^(authorization|api[-_]?key|openrouter[-_]?api[-_]?key|typesafe[-_]?api[-_]?key|token|secret|password|private[-_]?key|cookie)$/i;
+  /^(authorization|api[-_]?key|x[-_]?api[-_]?key|openrouter[-_]?api[-_]?key|typesafe[-_]?api[-_]?key|custom[-_]?api[-_]?key|ollama[-_]?api[-_]?key|token|secret|password|private[-_]?key|cookie)$/i;
 
 export function redactString(input) {
   if (typeof input !== 'string') return input;
@@ -15,6 +15,7 @@ export function redactString(input) {
     .replace(/\bsk-or-[A-Za-z0-9_-]{8,}\b/gi, 'sk-or-[REDACTED]')
     .replace(/\b(?:sk|ts)[-_](?:live|test|proj|key|v\d+)?[-_]?[A-Za-z0-9_-]{14,}\b/gi, 'sk-[REDACTED]')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
+    .replace(/(https?:\/\/)([^\s/@<>"]+:[^\s/@<>"]+)@/gi, '$1[REDACTED]@')
     .replace(
       /(https?:\/\/[^\s<>"'?#]+)\?([^\s<>"'#]+)/gi,
       '$1?[REDACTED]'
@@ -186,7 +187,11 @@ export function createStorage(api) {
     // --- Provider API Keys (strictly device-local, never synced to pluginStorage) ---
     async getApiKey(provider = 'openrouter') {
       const storageKey =
-        provider === 'typesafe' ? STORAGE_KEYS.localTypesafeApiKey : STORAGE_KEYS.localApiKey;
+        provider === 'typesafe'
+          ? STORAGE_KEYS.localTypesafeApiKey
+          : provider === 'custom'
+            ? STORAGE_KEYS.localCustomApiKey
+            : STORAGE_KEYS.localApiKey;
       const { driver } = await getLocalDriver();
       const raw = await driver.getItem(storageKey);
       if (typeof raw === 'string') return raw.trim();
@@ -196,7 +201,11 @@ export function createStorage(api) {
 
     async setApiKey(apiKey, provider = 'openrouter') {
       const storageKey =
-        provider === 'typesafe' ? STORAGE_KEYS.localTypesafeApiKey : STORAGE_KEYS.localApiKey;
+        provider === 'typesafe'
+          ? STORAGE_KEYS.localTypesafeApiKey
+          : provider === 'custom'
+            ? STORAGE_KEYS.localCustomApiKey
+            : STORAGE_KEYS.localApiKey;
       const trimmed = typeof apiKey === 'string' ? apiKey.trim() : '';
       return enqueue(async () => {
         if (!trimmed) {

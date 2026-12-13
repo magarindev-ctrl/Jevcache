@@ -320,7 +320,7 @@ test('resolveChatScope prefers getChatFromIndex over PocketRisu _placeholder stu
 
   const logs = await ctrl.getLogs();
   assert.equal(logs[0].event, 'request.baseline_created');
-  assert.equal(logs[0].details.v, '0.3.11');
+  assert.equal(logs[0].details.v, '0.3.12');
   assert.equal(logs[0].details.scopeKey, 'char:char-pocket:chat:chat-pocket-1');
   assert.equal(logs[0].details.diag.storeChatIds, 4);
   assert.equal(logs[0].details.diag.preChatCount, 1);
@@ -670,4 +670,140 @@ test('v0.3.11: End-to-end controller supports TypeSafe Direct API with isolated 
   assert.equal(logs[0].details.jev.provider, 'typesafe');
   assert.equal(logs[0].details.jev.model, 'jev-1.14.0');
 });
+
+test('v0.3.12: End-to-end controller supports keyless local Ollama Clef pipeline, 3-provider key isolation, and custom config fail-open', async () => {
+  const seenCalls = [];
+
+  const mockFetch = async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    seenCalls.push({ url, headers: opts.headers, body });
+
+    if (body.questions?.ready) {
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            model: body.model,
+            answers: { ready: { type: 'noul', noul: 0.99 } },
+            usage: { input_tokens: 120, output_tokens: 8 },
+          });
+        },
+      };
+    }
+
+    const answers = {};
+    for (let i = 0; i < (body.state.hunks || []).length; i++) {
+      answers[`h${i}_action`] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.94 };
+      answers[`h${i}_boundary`] = { type: 'choice', choice: 'L0_line', confidence: 0.91 };
+      answers[`h${i}_source`] = { type: 'choice', choice: 'status_tracker', confidence: 0.93 };
+      answers[`h${i}_contradiction`] = { type: 'noul', noul: 0.12 };
+      answers[`h${i}_priority`] = { type: 'score', score: 1.7 };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          model: body.model,
+          answers,
+          usage: { input_tokens: 480, output_tokens: 18 },
+        });
+      },
+    };
+  };
+
+  const api = createMockRisuApi({ nativeFetch: mockFetch });
+  let clock = 700_000;
+  const ctrl = createJevcacheController(api, { nowFn: () => clock });
+
+  // Verify 3-provider device-local key isolation (never synced to pluginStore)
+  await ctrl.saveApiKey('sk-or-v1-or-secret-11111111', 'openrouter');
+  await ctrl.saveApiKey('sk-ts-direct-secret-22222222', 'typesafe');
+  await ctrl.saveApiKey('ollama-cloud-secret-33333333', 'custom');
+  assert.equal(await ctrl.getApiKey('openrouter'), 'sk-or-v1-or-secret-11111111');
+  assert.equal(await ctrl.getApiKey('typesafe'), 'sk-ts-direct-secret-22222222');
+  assert.equal(await ctrl.getApiKey('custom'), 'ollama-cloud-secret-33333333');
+
+  const syncedDump = JSON.stringify([...api._debug.pluginStore.entries()]);
+  assert.equal(syncedDump.includes('33333333'), false, 'Custom API key must never enter synced pluginStore');
+
+  // Test keyless local Ollama Clef even while a custom key is stored (explicit '' override)
+  const localTestRes = await ctrl.testConnection('', {
+    apiProvider: 'custom',
+    customApiUrl: 'http://localhost:11434',
+    customModel: 'clef-flash',
+  });
+  assert.equal(localTestRes.ok, true);
+  assert.equal(localTestRes.resolvedModel, 'clef-flash');
+  assert.equal(localTestRes.usage.costUsd, 0);
+  assert.equal(seenCalls[0].url, 'http://localhost:11434/v1/systemone');
+  assert.equal(seenCalls[0].headers.Authorization, undefined, 'Local keyless Ollama must not send Authorization');
+  assert.equal(seenCalls[0].body.model, 'clef-flash');
+
+  // Clear custom key and switch active provider to local Ollama clef-flash
+  await ctrl.saveApiKey('', 'custom');
+  await ctrl.saveSettings({
+    ...(await ctrl.getSettings()),
+    apiProvider: 'custom',
+    customApiUrl: 'http://localhost:11434',
+    customModel: 'clef-flash',
+  });
+
+  const baseSys = 'World bible rules.\n'.repeat(18);
+  await ctrl.handleBeforeRequest(
+    [
+      { role: 'system', content: `${baseSys}HP: 100/100` },
+      { role: 'user', memo: 'm1', removable: true, content: '첫 턴' },
+    ],
+    'model'
+  );
+
+  clock += 4000;
+  const out1 = await ctrl.handleBeforeRequest(
+    [
+      { role: 'system', content: `${baseSys}HP: 55/100` },
+      { role: 'user', memo: 'm1', removable: true, content: '첫 턴' },
+      { role: 'assistant', memo: 'm2', removable: true, content: '첫 응답' },
+      { role: 'user', memo: 'm3', removable: true, content: '둘째 턴' },
+    ],
+    'model'
+  );
+
+  assert.equal(seenCalls.length, 2);
+  assert.equal(seenCalls[1].url, 'http://localhost:11434/v1/systemone');
+  assert.equal(seenCalls[1].headers.Authorization, undefined);
+  assert.equal(seenCalls[1].body.model, 'clef-flash');
+  assert.equal(out1[0].content, `${baseSys}HP: 100/100`, 'Prefix must stay frozen on keyless Ollama Clef');
+  assert.ok(out1.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 55/100')));
+
+  const logsAfterReloc = await ctrl.getLogs();
+  assert.equal(logsAfterReloc[0].event, 'request.relocated');
+  assert.equal(logsAfterReloc[0].details.jev.provider, 'custom');
+  assert.equal(logsAfterReloc[0].details.jev.model, 'clef-flash');
+  assert.equal(logsAfterReloc[0].details.jev.costUsd, 0);
+
+  // Incomplete custom config (missing model) must fail-open cleanly with missing_custom_config
+  await ctrl.saveSettings({
+    ...(await ctrl.getSettings()),
+    apiProvider: 'custom',
+    customApiUrl: 'http://localhost:11434',
+    customModel: '',
+  });
+  clock += 4000;
+  const rawTurn2 = [
+    { role: 'system', content: `${baseSys}HP: 30/100` },
+    { role: 'user', memo: 'm1', removable: true, content: '첫 턴' },
+    { role: 'assistant', memo: 'm2', removable: true, content: '첫 응답' },
+    { role: 'user', memo: 'm3', removable: true, content: '둘째 턴' },
+    { role: 'assistant', memo: 'm4', removable: true, content: '둘째 응답' },
+    { role: 'user', memo: 'm5', removable: true, content: '셋째 턴' },
+  ];
+  const out2 = await ctrl.handleBeforeRequest(rawTurn2, 'model');
+  assert.equal(out2[0].content, `${baseSys}HP: 30/100`, 'Missing custom model must fail-open');
+  const logsAfterFailOpen = await ctrl.getLogs();
+  assert.equal(logsAfterFailOpen[0].event, 'request.fail_open');
+  assert.equal(logsAfterFailOpen[0].details.reason, 'missing_custom_config');
+});
+
 

@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.3.11
+//@display-name Jevcache v0.3.12
 //@api 3.0
-//@version 0.3.11
+//@version 0.3.12
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,16 +9,39 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.3.11';
+const VERSION = '0.3.12';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
-const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe']);
+const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
 const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
 const TYPESAFE_SYSTEMONE_URL = 'https://api.typesafe.ai/v1/systemone';
 const DEFAULT_OPENROUTER_MODEL = '~typesafe/jev-latest';
 const DEFAULT_TYPESAFE_MODEL = 'jev-latest';
 const DEFAULT_JEV_MODEL = DEFAULT_OPENROUTER_MODEL;
 const LEDGER_VERSION = 1;
+const CUSTOM_PROVIDER_PRESETS = Object.freeze([
+  Object.freeze({
+    id: 'ollama_local_clef_flash',
+    label: 'Ollama 로컬 (clef-flash)',
+    url: 'http://localhost:11434/v1/systemone',
+    model: 'clef-flash',
+    requiresKey: false,
+  }),
+  Object.freeze({
+    id: 'ollama_local_clef',
+    label: 'Ollama 로컬 (clef)',
+    url: 'http://localhost:11434/v1/systemone',
+    model: 'clef',
+    requiresKey: false,
+  }),
+  Object.freeze({
+    id: 'ollama_cloud_clef',
+    label: 'Ollama 클라우드 (clef)',
+    url: 'https://ollama.com/v1/systemone',
+    model: 'clef',
+    requiresKey: true,
+  }),
+]);
 const STORAGE_KEYS = Object.freeze({
   // Synced plugin storage (never stores API keys or heavy snapshots)
   settings: 'jevcache:settings',
@@ -27,6 +50,7 @@ const STORAGE_KEYS = Object.freeze({
   // Device-local storage (API keys & per-chat snapshots/ledgers)
   localApiKey: 'jevcache:local:openrouter-api-key',
   localTypesafeApiKey: 'jevcache:local:typesafe-api-key',
+  localCustomApiKey: 'jevcache:local:custom-api-key',
   localScopeIndex: 'jevcache:local:scope-index',
   localScopePrefix: 'jevcache:local:scope:',
 });
@@ -62,6 +86,8 @@ const DEFAULT_SETTINGS = Object.freeze({
   apiProvider: 'openrouter',
   model: DEFAULT_JEV_MODEL,
   pinnedModel: '',
+  customApiUrl: '',
+  customModel: '',
   timeoutMs: 4000,
   insertPosition: 'before_last_user',
   preChatSystemPromotion: 'smart',
@@ -90,16 +116,44 @@ function clampNumber(value, fallback, min, max, integer = false) {
   const clamped = Math.min(max, Math.max(min, n));
   return integer ? Math.trunc(clamped) : clamped;
 }
+function normalizeCustomApiUrl(rawUrl) {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) return '';
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return '';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+  if (!parsed.hostname) return '';
+
+  const rawPath = parsed.pathname || '';
+  const cleanPath = rawPath.replace(/\/+$/, '');
+  if (!cleanPath || cleanPath === '/') {
+    parsed.pathname = '/v1/systemone';
+  } else if (cleanPath === '/v1') {
+    parsed.pathname = '/v1/systemone';
+  } else {
+    parsed.pathname = cleanPath;
+  }
+  return parsed.toString();
+}
 function resolveApiProvider(settings) {
-  return settings?.apiProvider === 'typesafe' ? 'typesafe' : 'openrouter';
+  if (settings?.apiProvider === 'typesafe') return 'typesafe';
+  if (settings?.apiProvider === 'custom') return 'custom';
+  return 'openrouter';
 }
 function getDefaultModelForProvider(provider) {
-  return provider === 'typesafe' ? DEFAULT_TYPESAFE_MODEL : DEFAULT_OPENROUTER_MODEL;
+  if (provider === 'typesafe') return DEFAULT_TYPESAFE_MODEL;
+  if (provider === 'custom') return '';
+  return DEFAULT_OPENROUTER_MODEL;
 }
 function resolveApiEndpoint(settings) {
-  return resolveApiProvider(settings) === 'typesafe'
-    ? TYPESAFE_SYSTEMONE_URL
-    : OPENROUTER_DECISIONS_URL;
+  const provider = resolveApiProvider(settings);
+  if (provider === 'typesafe') return TYPESAFE_SYSTEMONE_URL;
+  if (provider === 'custom') return normalizeCustomApiUrl(settings?.customApiUrl);
+  return OPENROUTER_DECISIONS_URL;
 }
 function normalizeSettings(raw) {
   const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
@@ -107,6 +161,8 @@ function normalizeSettings(raw) {
     ? input.apiProvider
     : DEFAULT_SETTINGS.apiProvider;
   const pinnedModel = typeof input.pinnedModel === 'string' ? input.pinnedModel.trim() : '';
+  const customApiUrl = typeof input.customApiUrl === 'string' ? input.customApiUrl.trim() : '';
+  const customModel = typeof input.customModel === 'string' ? input.customModel.trim() : '';
   const insertPosition = INSERT_POSITIONS.includes(input.insertPosition)
     ? input.insertPosition
     : DEFAULT_SETTINGS.insertPosition;
@@ -117,8 +173,10 @@ function normalizeSettings(raw) {
   return {
     enabled: input.enabled !== false,
     apiProvider,
-    model: getDefaultModelForProvider(apiProvider),
+    model: apiProvider === 'custom' ? customModel : getDefaultModelForProvider(apiProvider),
     pinnedModel,
+    customApiUrl,
+    customModel,
     timeoutMs: clampNumber(input.timeoutMs, DEFAULT_SETTINGS.timeoutMs, 1000, 30000, true),
     insertPosition,
     preChatSystemPromotion,
@@ -199,6 +257,9 @@ function normalizeSettings(raw) {
 }
 function resolveModelSlug(settings) {
   const provider = resolveApiProvider(settings);
+  if (provider === 'custom') {
+    return settings && typeof settings.customModel === 'string' ? settings.customModel.trim() : '';
+  }
   const pinned =
     settings && typeof settings.pinnedModel === 'string' ? settings.pinnedModel.trim() : '';
   if (!pinned) {
@@ -209,6 +270,13 @@ function resolveModelSlug(settings) {
     return stripped || DEFAULT_TYPESAFE_MODEL;
   }
   return pinned;
+}
+function hasUsableProviderConfig(settings, apiKey) {
+  const provider = resolveApiProvider(settings);
+  if (provider === 'custom') {
+    return Boolean(resolveApiEndpoint(settings) && resolveModelSlug(settings));
+  }
+  return Boolean(typeof apiKey === 'string' && apiKey.trim());
 }
 
 /**
@@ -261,13 +329,14 @@ function utf8ByteLength(text) {
 
   // ===== src/storage.js =====
 const SENSITIVE_KEY_RE =
-  /^(authorization|api[-_]?key|openrouter[-_]?api[-_]?key|typesafe[-_]?api[-_]?key|token|secret|password|private[-_]?key|cookie)$/i;
+  /^(authorization|api[-_]?key|x[-_]?api[-_]?key|openrouter[-_]?api[-_]?key|typesafe[-_]?api[-_]?key|custom[-_]?api[-_]?key|ollama[-_]?api[-_]?key|token|secret|password|private[-_]?key|cookie)$/i;
 function redactString(input) {
   if (typeof input !== 'string') return input;
   return input
     .replace(/\bsk-or-[A-Za-z0-9_-]{8,}\b/gi, 'sk-or-[REDACTED]')
     .replace(/\b(?:sk|ts)[-_](?:live|test|proj|key|v\d+)?[-_]?[A-Za-z0-9_-]{14,}\b/gi, 'sk-[REDACTED]')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
+    .replace(/(https?:\/\/)([^\s/@<>"]+:[^\s/@<>"]+)@/gi, '$1[REDACTED]@')
     .replace(
       /(https?:\/\/[^\s<>"'?#]+)\?([^\s<>"'#]+)/gi,
       '$1?[REDACTED]'
@@ -435,7 +504,11 @@ function createStorage(api) {
     // --- Provider API Keys (strictly device-local, never synced to pluginStorage) ---
     async getApiKey(provider = 'openrouter') {
       const storageKey =
-        provider === 'typesafe' ? STORAGE_KEYS.localTypesafeApiKey : STORAGE_KEYS.localApiKey;
+        provider === 'typesafe'
+          ? STORAGE_KEYS.localTypesafeApiKey
+          : provider === 'custom'
+            ? STORAGE_KEYS.localCustomApiKey
+            : STORAGE_KEYS.localApiKey;
       const { driver } = await getLocalDriver();
       const raw = await driver.getItem(storageKey);
       if (typeof raw === 'string') return raw.trim();
@@ -445,7 +518,11 @@ function createStorage(api) {
 
     async setApiKey(apiKey, provider = 'openrouter') {
       const storageKey =
-        provider === 'typesafe' ? STORAGE_KEYS.localTypesafeApiKey : STORAGE_KEYS.localApiKey;
+        provider === 'typesafe'
+          ? STORAGE_KEYS.localTypesafeApiKey
+          : provider === 'custom'
+            ? STORAGE_KEYS.localCustomApiKey
+            : STORAGE_KEYS.localApiKey;
       const trimmed = typeof apiKey === 'string' ? apiKey.trim() : '';
       return enqueue(async () => {
         if (!trimmed) {
@@ -763,12 +840,14 @@ function chunkHunksForJev(hunks, settings, maxBatches = 4) {
   const list = Array.isArray(hunks) ? hunks : [];
   if (list.length === 0) return [];
   const capBatches = Math.max(1, Math.trunc(Number(maxBatches) || 4));
-  const configuredSize = Math.max(1, settings?.maxHunksPerBatch || 8);
-  // If hunk count exceeds `capBatches * configuredSize`, widen batch size up to 16 so every hunk
-  // stays inside the strict per-turn Jev call cap (byte-budget loop shrinks previews automatically).
+  // Ollama Cloud caps System One requests at 64 questions; 12 hunks * 5 questions = 60 <= 64.
+  const maxPerBatch = resolveApiProvider(settings) === 'custom' ? 12 : 16;
+  const configuredSize = Math.min(maxPerBatch, Math.max(1, settings?.maxHunksPerBatch || 8));
+  // If hunk count exceeds `capBatches * configuredSize`, widen batch size up to `maxPerBatch`
+  // so every hunk stays inside the strict per-turn call cap (byte-budget loop shrinks previews automatically).
   const effectiveBatchSize =
     list.length > capBatches * configuredSize
-      ? Math.min(16, Math.ceil(list.length / capBatches))
+      ? Math.min(maxPerBatch, Math.ceil(list.length / capBatches))
       : configuredSize;
   const batches = [];
   for (let i = 0; i < list.length; i += effectiveBatchSize) {
@@ -789,6 +868,7 @@ function getDefaultFetch(api) {
 async function callJevDecisions({
   apiKey,
   provider = 'openrouter',
+  endpointUrl = '',
   model,
   state,
   questions,
@@ -796,13 +876,42 @@ async function callJevDecisions({
   fetchFn = null,
   api = null,
 }) {
-  const resolvedProvider = provider === 'typesafe' ? 'typesafe' : 'openrouter';
+  const resolvedProvider =
+    provider === 'typesafe' ? 'typesafe' : provider === 'custom' ? 'custom' : 'openrouter';
   const endpoint =
-    resolvedProvider === 'typesafe' ? TYPESAFE_SYSTEMONE_URL : OPENROUTER_DECISIONS_URL;
-  const providerLabel = resolvedProvider === 'typesafe' ? 'TypeSafe API' : 'OpenRouter';
+    resolvedProvider === 'typesafe'
+      ? TYPESAFE_SYSTEMONE_URL
+      : resolvedProvider === 'custom'
+        ? normalizeCustomApiUrl(endpointUrl)
+        : OPENROUTER_DECISIONS_URL;
+  const providerLabel =
+    resolvedProvider === 'typesafe'
+      ? 'TypeSafe API'
+      : resolvedProvider === 'custom'
+        ? '커스텀 API'
+        : 'OpenRouter';
+
+  if (resolvedProvider === 'custom' && !endpoint) {
+    return {
+      ok: false,
+      reason: 'missing_endpoint',
+      error: '커스텀 API URL이 비어 있거나 올바르지 않습니다. (http:// 또는 https://)',
+      latencyMs: 0,
+    };
+  }
+
+  const resolvedModelName = typeof model === 'string' ? model.trim() : '';
+  if (!resolvedModelName) {
+    return {
+      ok: false,
+      reason: 'missing_model',
+      error: `${providerLabel} 모델명이 입력되지 않았습니다.`,
+      latencyMs: 0,
+    };
+  }
 
   const key = typeof apiKey === 'string' ? apiKey.trim() : '';
-  if (!key) {
+  if (resolvedProvider !== 'custom' && !key) {
     return {
       ok: false,
       reason: 'missing_api_key',
@@ -833,23 +942,28 @@ async function callJevDecisions({
   }
 
   const headers =
-    resolvedProvider === 'typesafe'
+    resolvedProvider === 'openrouter'
       ? {
-          Authorization: `Bearer ${key}`,
-          'Content-Type': 'application/json',
-        }
-      : {
           Authorization: `Bearer ${key}`,
           'Content-Type': 'application/json',
           'HTTP-Referer': 'https://github.com/magarindev-ctrl/Jevcache',
           'X-Title': 'Jevcache',
-        };
+        }
+      : resolvedProvider === 'typesafe'
+        ? {
+            Authorization: `Bearer ${key}`,
+            'Content-Type': 'application/json',
+          }
+        : {
+            'Content-Type': 'application/json',
+            ...(key ? { Authorization: `Bearer ${key}` } : {}),
+          };
 
   try {
     const response = await fetcher(endpoint, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ model, state, questions }),
+      body: JSON.stringify({ model: resolvedModelName, state, questions }),
       ...(controller ? { signal: controller.signal } : {}),
     });
 
@@ -920,20 +1034,29 @@ async function callJevDecisions({
     const hasExactCost = usage.cost !== undefined && usage.cost !== null && Number.isFinite(rawCost) && rawCost >= 0;
     const costUsd = hasExactCost
       ? rawCost
-      : inputTokens * JEV_INPUT_PRICE_PER_TOKEN;
+      : resolvedProvider === 'custom'
+        ? 0
+        : inputTokens * JEV_INPUT_PRICE_PER_TOKEN;
+    const costEstimated = !hasExactCost && resolvedProvider !== 'custom';
 
     return {
       ok: true,
       id: data.id || null,
       apiProvider: resolvedProvider,
-      resolvedModel: String(data.model || model),
-      provider: data.provider || (resolvedProvider === 'typesafe' ? 'TypeSafe Direct' : 'TypeSafe'),
+      resolvedModel: String(data.model || resolvedModelName),
+      provider:
+        data.provider ||
+        (resolvedProvider === 'typesafe'
+          ? 'TypeSafe Direct'
+          : resolvedProvider === 'custom'
+            ? 'Custom'
+            : 'TypeSafe'),
       answers: data.answers,
       usage: {
         inputTokens,
         outputTokens,
         costUsd,
-        costEstimated: !hasExactCost,
+        costEstimated,
       },
       latencyMs,
     };
@@ -943,7 +1066,7 @@ async function callJevDecisions({
     return {
       ok: false,
       reason: isAbort ? 'timeout' : 'network_error',
-      error: redactString(isAbort ? `Jev 요청 시간 초과 (${timeoutMs}ms)` : err?.message || String(err)),
+      error: redactString(isAbort ? `${providerLabel} 요청 시간 초과 (${timeoutMs}ms)` : err?.message || String(err)),
       latencyMs,
     };
   } finally {
@@ -1090,12 +1213,14 @@ async function evaluateHunksWithJev({
   }
 
   const provider = resolveApiProvider(settings);
+  const endpointUrl = resolveApiEndpoint(settings);
   const results = await Promise.all(
     batches.map((batch) => {
       const payload = buildDecisionBatchPayload(batch, settings, threeTurnProfile);
       return callJevDecisions({
         apiKey,
         provider,
+        endpointUrl,
         model: payload.model,
         state: payload.state,
         questions: payload.questions,
@@ -1362,6 +1487,7 @@ async function evaluateTailLayoutWithJev({
   const res = await callJevDecisions({
     apiKey,
     provider: resolveApiProvider(settings),
+    endpointUrl: resolveApiEndpoint(settings),
     model: payload.model,
     state: payload.state,
     questions: payload.questions,
@@ -1566,6 +1692,7 @@ async function evaluateTailRefinementWithJev({
   const res = await callJevDecisions({
     apiKey,
     provider: resolveApiProvider(settings),
+    endpointUrl: resolveApiEndpoint(settings),
     model: payload.model,
     state: payload.state,
     questions: payload.questions,
@@ -1604,14 +1731,22 @@ async function evaluateTailRefinementWithJev({
 }
 async function testJevConnection({ apiKey, settings, fetchFn = null, api = null }) {
   const provider = resolveApiProvider(settings);
+  const endpointUrl = resolveApiEndpoint(settings);
   const model = resolveModelSlug(settings);
   const pingLabel =
     provider === 'typesafe'
       ? 'Jevcache TypeSafe API connectivity check'
-      : 'Jevcache OpenRouter connectivity check';
+      : provider === 'custom'
+        ? 'Jevcache Custom System One API connectivity check'
+        : 'Jevcache OpenRouter connectivity check';
+  const defaultTimeout =
+    provider === 'custom'
+      ? Math.min(15000, Math.max(5000, settings?.timeoutMs || 4000))
+      : Math.min(8000, Math.max(3000, settings?.timeoutMs || 4000));
   return callJevDecisions({
     apiKey,
     provider,
+    endpointUrl,
     model,
     state: { ping: pingLabel, status: 'ok' },
     questions: {
@@ -1624,7 +1759,7 @@ async function testJevConnection({ apiKey, settings, fetchFn = null, api = null 
         },
       },
     },
-    timeoutMs: Math.min(8000, Math.max(3000, settings?.timeoutMs || 4000)),
+    timeoutMs: defaultTimeout,
     fetchFn,
     api,
   });
@@ -7290,7 +7425,7 @@ async function applyBaselineTailLayoutIfHeavy({
     !baselineState ||
     baselineState.tailPlan ||
     !tailOptEnabled ||
-    !apiKey ||
+    !hasUsableProviderConfig(settings, apiKey) ||
     typeof evaluateTailLayoutFn !== 'function' ||
     jevCallsUsed >= maxJevCalls ||
     !Array.isArray(baselineState.lastPostMessages) ||
@@ -7990,7 +8125,7 @@ async function processRequestTurn({
       tailPlanPostCount > 0 &&
       workingPrev.ledger.turns.length === 0 &&
       prevInsertedTailCount === 0 &&
-      Boolean(apiKey) &&
+      hasUsableProviderConfig(settings, apiKey) &&
       typeof evaluateTailLayoutFn === 'function' &&
       jevCallsUsed < maxJevCalls &&
       (maxJevCalls >= 2 || fastPath.isFastPath)
@@ -8073,7 +8208,10 @@ async function processRequestTurn({
     const canDynamicFreeze =
       allowDynamicFreeze &&
       tailOptEnabled &&
-      Boolean(activeTailPlan || (apiKey && typeof evaluateTailLayoutFn === 'function'));
+      Boolean(
+        activeTailPlan ||
+          (hasUsableProviderConfig(settings, apiKey) && typeof evaluateTailLayoutFn === 'function')
+      );
 
     if (canDynamicFreeze) {
       const dyn = freezeHeavyKeptTailSlots(rawPost, parted, {
@@ -8629,8 +8767,8 @@ async function processRequestTurn({
   }
 
   if (hunksNeedingJev.length > 0) {
-    // Call #2: OpenRouter Jev (~typesafe/jev-latest) for unconfirmed/new/anomalous hunks — Fail-Open on error
-    if (!apiKey || typeof evaluateJevFn !== 'function') {
+    // Call #2: System One decision model for unconfirmed/new/anomalous hunks — Fail-Open on error
+    if (!hasUsableProviderConfig(settings, apiKey) || typeof evaluateJevFn !== 'function') {
       const fresh = buildBaselineState(
         scopeKey,
         rawList,
@@ -8647,7 +8785,7 @@ async function processRequestTurn({
       );
       return {
         outcome: 'fail_open',
-        reason: 'missing_api_key',
+        reason: resolveApiProvider(settings) === 'custom' ? 'missing_custom_config' : 'missing_api_key',
         messages: cloneMessages(rawList),
         nextScopeState: fresh,
         prefixPreserved: false,
@@ -8657,11 +8795,12 @@ async function processRequestTurn({
     }
 
     const remainingCallsBeforeCall2 = Math.max(1, maxJevCalls - jevCallsUsed);
+    const maxHunksPerWidenedBatch = resolveApiProvider(settings) === 'custom' ? 12 : 16;
     const shouldReserveForCall3 =
       settings?.adaptiveTailRefinement !== false &&
       typeof evaluateTailRefinementFn === 'function' &&
       remainingCallsBeforeCall2 >= 2 &&
-      hunksNeedingJev.length <= (remainingCallsBeforeCall2 - 1) * 16;
+      hunksNeedingJev.length <= (remainingCallsBeforeCall2 - 1) * maxHunksPerWidenedBatch;
     const remainingBatchesForCall2 = shouldReserveForCall3
       ? remainingCallsBeforeCall2 - 1
       : remainingCallsBeforeCall2;
@@ -8871,7 +9010,7 @@ async function processRequestTurn({
   if (
     settings?.adaptiveTailRefinement !== false &&
     typeof evaluateTailRefinementFn === 'function' &&
-    Boolean(apiKey) &&
+    hasUsableProviderConfig(settings, apiKey) &&
     jevCallsUsed < maxJevCalls &&
     (builtDelta.deltaTokens >= 900 ||
       (builtDelta.deltaTokens + keptPostTokens > 1800 && builtDelta.deltaTokens >= 400))
@@ -9163,7 +9302,7 @@ html, body {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 14px 18px; border-bottom: 1px solid var(--jc-border); background: var(--jc-surface);
 }
-.jc-title-wrap { display: flex; align-items: center; gap: 10px; }
+.jc-title-wrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .jc-title { font-size: 16px; font-weight: 700; margin: 0; }
 .jc-badge {
   font-size: 11px; padding: 2px 8px; border-radius: 999px;
@@ -9171,7 +9310,7 @@ html, body {
 }
 .jc-badge.on { border-color: rgba(52,211,153,.4); color: var(--jc-ok); }
 .jc-badge.off { border-color: rgba(248,113,113,.4); color: var(--jc-err); }
-.jc-header-actions { display: flex; align-items: center; gap: 8px; }
+.jc-header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .jc-tabs {
   display: flex; gap: 4px; padding: 10px 18px 0;
   border-bottom: 1px solid var(--jc-border); background: var(--jc-surface);
@@ -9189,7 +9328,11 @@ html, body {
 }
 .jc-card h2 { font-size: 14px; margin: 0; font-weight: 700; }
 .jc-help { font-size: 12px; color: var(--jc-muted); margin: 0; }
+.jc-help.warn { color: var(--jc-warn); }
+.jc-help.ok { color: var(--jc-ok); }
 .jc-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.jc-preset-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.jc-preset-label { font-size: 11.5px; color: var(--jc-muted); font-weight: 600; }
 .jc-field { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 180px; }
 .jc-field label { font-size: 12px; font-weight: 600; color: var(--jc-muted); }
 .jc-input, .jc-select {
@@ -9198,10 +9341,12 @@ html, body {
 }
 .jc-input:focus, .jc-select:focus { outline: none; border-color: var(--jc-accent); }
 .jc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+.jc-hidden { display: none !important; }
 .jc-btn {
   border: 1px solid var(--jc-border); background: var(--jc-surface-2); color: var(--jc-text);
   border-radius: 7px; padding: 7px 12px; font-size: 13px; font-weight: 600; cursor: pointer;
 }
+.jc-btn.small { padding: 4px 9px; font-size: 11.5px; border-radius: 6px; }
 .jc-btn:hover { border-color: var(--jc-accent); }
 .jc-btn.primary { background: var(--jc-accent); border-color: var(--jc-accent); color: #fff; }
 .jc-btn.primary:hover { background: var(--jc-accent-hover); }
@@ -9273,6 +9418,8 @@ function createSettingsUI(controller) {
   let testingConnection = false;
   let showKey = false;
   let uiProvider = null;
+  let uiCustomUrlDraft = null;
+  let uiCustomModelDraft = null;
   const uiKeyDrafts = {};
 
   function ensureStyles() {
@@ -9297,6 +9444,7 @@ function createSettingsUI(controller) {
       settings,
       openrouterApiKey,
       typesafeApiKey,
+      customApiKey,
       storageKind,
       stats,
       logs,
@@ -9305,6 +9453,7 @@ function createSettingsUI(controller) {
       controller.getSettings(),
       controller.getApiKey('openrouter'),
       controller.getApiKey('typesafe'),
+      controller.getApiKey('custom'),
       controller.getLocalStorageKind(),
       controller.getStats(),
       controller.getLogs(),
@@ -9313,9 +9462,16 @@ function createSettingsUI(controller) {
     const apiKeys = {
       openrouter: openrouterApiKey,
       typesafe: typesafeApiKey,
+      custom: customApiKey,
     };
     const activeProvider = resolveApiProvider(settings);
-    const activeProviderBadge = activeProvider === 'typesafe' ? 'TypeSafe' : 'OpenRouter';
+    const activeProviderBadge =
+      activeProvider === 'typesafe'
+        ? 'TypeSafe'
+        : activeProvider === 'custom'
+          ? 'Custom'
+          : 'OpenRouter';
+    const activeModelBadge = resolveModelSlug(settings) || '모델 미설정';
 
     document.body.textContent = '';
 
@@ -9331,7 +9487,7 @@ function createSettingsUI(controller) {
         }),
         el('span', {
           className: 'jc-badge',
-          text: `${activeProviderBadge} · ${resolveModelSlug(settings)}`,
+          text: `${activeProviderBadge} · ${activeModelBadge}`,
         }),
       ]),
       el('div', { className: 'jc-header-actions' }, [
@@ -9421,6 +9577,18 @@ function createSettingsUI(controller) {
         endpoint: TYPESAFE_SYSTEMONE_URL,
         defaultModel: getDefaultModelForProvider('typesafe'),
         pinnedPlaceholder: '예: jev-1.14.0 또는 jev-preview (비워두면 jev-latest)',
+        saveButtonText: '키 저장',
+      };
+    }
+    if (provider === 'custom') {
+      return {
+        label: '커스텀 API',
+        keyLabel: 'API Key (선택 · 로컬 Ollama는 비워도 됨)',
+        keyPlaceholder: 'Ollama Cloud 키 또는 Bearer 토큰 (로컬은 비움)',
+        endpoint: '',
+        defaultModel: '',
+        pinnedPlaceholder: '',
+        saveButtonText: '연결·키 저장',
       };
     }
     return {
@@ -9430,13 +9598,19 @@ function createSettingsUI(controller) {
       endpoint: OPENROUTER_DECISIONS_URL,
       defaultModel: getDefaultModelForProvider('openrouter'),
       pinnedPlaceholder: '예: typesafe/jev-1.14 (비워두면 ~typesafe/jev-latest)',
+      saveButtonText: '키 저장',
     };
   }
 
   function buildSettingsTab(settings, apiKeys, storageKind, currentScopeInfo) {
     const frag = document.createDocumentFragment();
     const selectedProvider = uiProvider || resolveApiProvider(settings);
-    const draft = { ...settings, apiProvider: selectedProvider };
+    const draft = {
+      ...settings,
+      apiProvider: selectedProvider,
+      customApiUrl: uiCustomUrlDraft !== null ? uiCustomUrlDraft : settings.customApiUrl || '',
+      customModel: uiCustomModelDraft !== null ? uiCustomModelDraft : settings.customModel || '',
+    };
     const getKeyValue = (provider) =>
       Object.prototype.hasOwnProperty.call(uiKeyDrafts, provider)
         ? uiKeyDrafts[provider]
@@ -9445,11 +9619,34 @@ function createSettingsUI(controller) {
     const initialMeta = getProviderMeta(draft.apiProvider);
 
     const formatKeyHelp = (provider) => {
+      const keySummary = `OpenRouter(${maskApiKeyPreview(apiKeys?.openrouter)}) / TypeSafe(${maskApiKeyPreview(apiKeys?.typesafe)}) / Custom(${maskApiKeyPreview(apiKeys?.custom)})`;
+      if (provider === 'custom') {
+        return `System One 호환 엔드포인트(POST /v1/systemone)를 직접 연결합니다. Ollama 로컬(clef / clef-flash)은 API 키 없이 동작하며, Ollama 클라우드(ollama.com)나 사설 게이트웨이는 필요 시 키를 입력하세요. 키는 기기 로컬 저장소(${storageKind})에만 저장됩니다. · 등록 상태: ${keySummary}`;
+      }
       const meta = getProviderMeta(provider);
-      return `API 키는 공급자별로 기기 로컬 저장소(${storageKind})에만 분리 저장되며 세이브/동기화에 포함되지 않고 로그에서 자동 마스킹됩니다. 엔드포인트: ${meta.endpoint} · 등록 상태: OpenRouter(${maskApiKeyPreview(apiKeys?.openrouter)}) / TypeSafe(${maskApiKeyPreview(apiKeys?.typesafe)})`;
+      return `API 키는 공급자별로 기기 로컬 저장소(${storageKind})에만 분리 저장되며 세이브/동기화에 포함되지 않고 로그에서 자동 마스킹됩니다. 엔드포인트: ${meta.endpoint} · 등록 상태: ${keySummary}`;
     };
 
-    // 1. API Provider, Key & Jev Model
+    const updateResolvedUrlHint = (rawUrl, hintNode) => {
+      const trimmed = String(rawUrl || '').trim();
+      if (!trimmed) {
+        hintNode.className = 'jc-help';
+        hintNode.textContent =
+          '호스트만 입력해도 /v1/systemone 경로가 자동 보완됩니다. 예: http://localhost:11434 또는 https://ollama.com';
+        return;
+      }
+      const normalized = normalizeCustomApiUrl(trimmed);
+      if (!normalized) {
+        hintNode.className = 'jc-help warn';
+        hintNode.textContent =
+          '유효한 http:// 또는 https:// URL을 입력하세요. (예: http://localhost:11434/v1/systemone)';
+      } else {
+        hintNode.className = 'jc-help ok';
+        hintNode.textContent = `실제 요청 URL: ${normalized}`;
+      }
+    };
+
+    // 1. API Provider, Key & Decision Model
     const keyHelp = el('p', {
       className: 'jc-help',
       text: formatKeyHelp(draft.apiProvider),
@@ -9465,6 +9662,76 @@ function createSettingsUI(controller) {
         uiKeyDrafts[draft.apiProvider] = e.target.value;
       },
     });
+
+    const resolvedUrlHint = el('p', { className: 'jc-help' });
+    updateResolvedUrlHint(draft.customApiUrl, resolvedUrlHint);
+
+    const customUrlInput = el('input', {
+      className: 'jc-input',
+      type: 'text',
+      value: draft.customApiUrl,
+      placeholder: 'http://localhost:11434/v1/systemone 또는 https://ollama.com/v1/systemone',
+      onInput: (e) => {
+        draft.customApiUrl = e.target.value;
+        uiCustomUrlDraft = e.target.value;
+        updateResolvedUrlHint(e.target.value, resolvedUrlHint);
+      },
+    });
+
+    const customModelInput = el('input', {
+      className: 'jc-input',
+      type: 'text',
+      value: draft.customModel,
+      placeholder: '예: clef-flash, clef, clef:cloud, nimble, tev1',
+      onInput: (e) => {
+        draft.customModel = e.target.value;
+        uiCustomModelDraft = e.target.value;
+      },
+    });
+
+    const customSection = el(
+      'div',
+      {
+        className: draft.apiProvider === 'custom' ? '' : 'jc-hidden',
+        style: 'display: flex; flex-direction: column; gap: 10px;',
+      },
+      [
+        el('div', { className: 'jc-preset-row' }, [
+          el('span', { className: 'jc-preset-label', text: '빠른 프리셋:' }),
+          ...CUSTOM_PROVIDER_PRESETS.map((preset) =>
+            el('button', {
+              className: 'jc-btn small',
+              type: 'button',
+              text: preset.label,
+              onClick: () => {
+                draft.customApiUrl = preset.url;
+                draft.customModel = preset.model;
+                uiCustomUrlDraft = preset.url;
+                uiCustomModelDraft = preset.model;
+                customUrlInput.value = preset.url;
+                customModelInput.value = preset.model;
+                if (!preset.requiresKey) {
+                  uiKeyDrafts.custom = '';
+                  keyInput.value = '';
+                }
+                updateResolvedUrlHint(preset.url, resolvedUrlHint);
+              },
+            })
+          ),
+        ]),
+        el('div', { className: 'jc-grid' }, [
+          el('div', { className: 'jc-field' }, [
+            el('label', { text: '커스텀 엔드포인트 URL (System One 호환)' }),
+            customUrlInput,
+          ]),
+          el('div', { className: 'jc-field' }, [
+            el('label', { text: '판단 모델명 (필수)' }),
+            customModelInput,
+          ]),
+        ]),
+        resolvedUrlHint,
+      ]
+    );
 
     const defaultModelInput = el('input', {
       className: 'jc-input',
@@ -9483,21 +9750,98 @@ function createSettingsUI(controller) {
       },
     });
 
+    const standardModelSection = el(
+      'div',
+      { className: `jc-grid ${draft.apiProvider === 'custom' ? 'jc-hidden' : ''}` },
+      [
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '자동 등록 기본 모델 (읽기 전용)' }),
+          defaultModelInput,
+        ]),
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '모델 버전 고정 (선택 · 비우면 최신 자동 추적)' }),
+          pinnedModelInput,
+        ]),
+      ]
+    );
+
+    const saveKeyBtn = el('button', {
+      className: 'jc-btn primary',
+      type: 'button',
+      text: initialMeta.saveButtonText,
+      onClick: async () => {
+        const targetProvider = draft.apiProvider;
+        const meta = getProviderMeta(targetProvider);
+        if (targetProvider === 'custom') {
+          const normalizedUrl = normalizeCustomApiUrl(draft.customApiUrl);
+          if (!normalizedUrl) {
+            setStatus('err', '커스텀 API URL이 비어 있거나 올바르지 않습니다. (http:// 또는 https://)');
+            await render();
+            return;
+          }
+          if (!String(draft.customModel || '').trim()) {
+            setStatus('err', '커스텀 판단 모델명을 입력해 주세요. (예: clef-flash 또는 clef)');
+            await render();
+            return;
+          }
+        }
+        await controller.saveApiKey(keyInput.value, targetProvider);
+        delete uiKeyDrafts[targetProvider];
+        uiProvider = targetProvider;
+        if (targetProvider === 'custom') {
+          await controller.saveSettings({
+            ...settings,
+            apiProvider: 'custom',
+            customApiUrl: draft.customApiUrl.trim(),
+            customModel: draft.customModel.trim(),
+          });
+          uiCustomUrlDraft = null;
+          uiCustomModelDraft = null;
+          setStatus(
+            'ok',
+            `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
+          );
+        } else {
+          if (targetProvider !== resolveApiProvider(settings)) {
+            await controller.saveSettings({ ...settings, apiProvider: targetProvider });
+          }
+          setStatus(
+            'ok',
+            keyInput.value.trim()
+              ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
+              : `저장된 ${meta.label} 키를 삭제했습니다.`
+          );
+        }
+        await render();
+      },
+    });
+
     const providerSelect = el(
       'select',
       {
         className: 'jc-select',
         onChange: (e) => {
           uiKeyDrafts[draft.apiProvider] = keyInput.value;
-          draft.apiProvider = e.target.value === 'typesafe' ? 'typesafe' : 'openrouter';
+          const nextVal = e.target.value;
+          draft.apiProvider =
+            nextVal === 'typesafe' ? 'typesafe' : nextVal === 'custom' ? 'custom' : 'openrouter';
           uiProvider = draft.apiProvider;
           const meta = getProviderMeta(draft.apiProvider);
           keyLabel.textContent = meta.keyLabel;
           keyInput.placeholder = meta.keyPlaceholder;
           keyInput.value = getKeyValue(draft.apiProvider);
           keyHelp.textContent = formatKeyHelp(draft.apiProvider);
-          defaultModelInput.value = meta.defaultModel;
-          pinnedModelInput.placeholder = meta.pinnedPlaceholder;
+          saveKeyBtn.textContent = meta.saveButtonText;
+          if (draft.apiProvider === 'custom') {
+            customSection.classList.remove('jc-hidden');
+            standardModelSection.classList.add('jc-hidden');
+            updateResolvedUrlHint(draft.customApiUrl, resolvedUrlHint);
+          } else {
+            customSection.classList.add('jc-hidden');
+            standardModelSection.classList.remove('jc-hidden');
+            defaultModelInput.value = meta.defaultModel;
+            pinnedModelInput.placeholder = meta.pinnedPlaceholder;
+          }
         },
       },
       [
@@ -9509,44 +9853,28 @@ function createSettingsUI(controller) {
           value: 'typesafe',
           text: `TypeSafe 공식 API (${TYPESAFE_SYSTEMONE_URL})`,
         }),
+        el('option', {
+          value: 'custom',
+          text: '커스텀 API (Ollama Clef 등 System One 호환)',
+        }),
       ]
     );
     providerSelect.value = draft.apiProvider;
 
     const apiCard = el('section', { className: 'jc-card' }, [
-      el('h2', { text: '1. API 공급자 · 키 & Jev AI 모델' }),
+      el('h2', { text: '1. API 공급자 · 키 & 판단 모델' }),
       keyHelp,
       el('div', { className: 'jc-grid' }, [
         el('div', { className: 'jc-field' }, [
-          el('label', { text: 'Jev API 공급자' }),
+          el('label', { text: '판단 API 공급자' }),
           providerSelect,
         ]),
         el('div', { className: 'jc-field' }, [keyLabel, keyInput]),
       ]),
+      customSection,
       el('div', { className: 'jc-row' }, [
         el('div', { className: 'jc-header-actions' }, [
-          el('button', {
-            className: 'jc-btn primary',
-            type: 'button',
-            text: '키 저장',
-            onClick: async () => {
-              const targetProvider = draft.apiProvider;
-              const meta = getProviderMeta(targetProvider);
-              await controller.saveApiKey(keyInput.value, targetProvider);
-              delete uiKeyDrafts[targetProvider];
-              uiProvider = targetProvider;
-              if (targetProvider !== resolveApiProvider(settings)) {
-                await controller.saveSettings({ ...settings, apiProvider: targetProvider });
-              }
-              setStatus(
-                'ok',
-                keyInput.value.trim()
-                  ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
-                  : `저장된 ${meta.label} 키를 삭제했습니다.`
-              );
-              await render();
-            },
-          }),
+          saveKeyBtn,
           el('button', {
             className: 'jc-btn',
             type: 'button',
@@ -9568,19 +9896,32 @@ function createSettingsUI(controller) {
               const meta = getProviderMeta(targetProvider);
               uiKeyDrafts[targetProvider] = keyInput.value;
               uiProvider = targetProvider;
+              if (targetProvider === 'custom') {
+                uiCustomUrlDraft = draft.customApiUrl;
+                uiCustomModelDraft = draft.customModel;
+              }
               testingConnection = true;
-              setStatus('', `${meta.label} Jev 연결을 확인하고 있습니다…`);
+              setStatus('', `${meta.label} 연결을 확인하고 있습니다…`);
               await render();
               try {
-                const keyToTest = keyInput.value.trim() || apiKeys?.[targetProvider] || '';
+                const keyToTest =
+                  targetProvider === 'custom'
+                    ? keyInput.value.trim()
+                    : keyInput.value.trim() || apiKeys?.[targetProvider] || '';
                 const res = await controller.testConnection(keyToTest, {
                   apiProvider: targetProvider,
                   pinnedModel: draft.pinnedModel,
+                  customApiUrl: draft.customApiUrl,
+                  customModel: draft.customModel,
                 });
                 if (res.ok) {
+                  const costOrTok =
+                    targetProvider === 'custom' && !(res.usage?.costUsd > 0)
+                      ? `입력 ${res.usage?.inputTokens || 0} tok`
+                      : `비용: ${formatUsd(res.usage?.costUsd)}`;
                   setStatus(
                     'ok',
-                    `${meta.label} 연결 성공 · 해석 모델: ${res.resolvedModel} · 지연: ${res.latencyMs}ms · 비용: ${formatUsd(res.usage?.costUsd)}`
+                    `${meta.label} 연결 성공 · 모델: ${res.resolvedModel} · 지연: ${res.latencyMs}ms · ${costOrTok}`
                   );
                 } else {
                   setStatus('err', `${meta.label} 연결 실패 (${res.reason}): ${res.error}`);
@@ -9593,16 +9934,7 @@ function createSettingsUI(controller) {
           }),
         ]),
       ]),
-      el('div', { className: 'jc-grid' }, [
-        el('div', { className: 'jc-field' }, [
-          el('label', { text: '자동 등록 기본 모델 (읽기 전용)' }),
-          defaultModelInput,
-        ]),
-        el('div', { className: 'jc-field' }, [
-          el('label', { text: '모델 버전 고정 (선택 · 비우면 최신 자동 추적)' }),
-          pinnedModelInput,
-        ]),
-      ]),
+      standardModelSection,
     ]);
     frag.appendChild(apiCard);
 
@@ -9845,10 +10177,10 @@ function createSettingsUI(controller) {
         ]),
       ]),
       el('details', { className: 'jc-details' }, [
-        el('summary', { text: '고급 설정 (Jev 타임아웃 및 신뢰도 임계값)' }),
+        el('summary', { text: '고급 설정 (판단 모델 타임아웃 및 신뢰도 임계값)' }),
         el('div', { className: 'jc-grid', style: 'margin-top: 10px;' }, [
           el('div', { className: 'jc-field' }, [
-            el('label', { text: 'Jev 요청 타임아웃 (ms · 초과 시 Fail-Open)' }),
+            el('label', { text: '요청 타임아웃 (ms · 로컬 Ollama는 6000~10000 권장)' }),
             el('input', {
               className: 'jc-input',
               type: 'number',
@@ -9912,8 +10244,22 @@ function createSettingsUI(controller) {
             type: 'button',
             text: '설정 저장',
             onClick: async () => {
+              if (draft.apiProvider === 'custom') {
+                if (!normalizeCustomApiUrl(draft.customApiUrl)) {
+                  setStatus('err', '커스텀 API URL이 비어 있거나 올바르지 않습니다. (http:// 또는 https://)');
+                  await render();
+                  return;
+                }
+                if (!String(draft.customModel || '').trim()) {
+                  setStatus('err', '커스텀 판단 모델명을 입력해 주세요. (예: clef-flash 또는 clef)');
+                  await render();
+                  return;
+                }
+              }
               await controller.saveSettings(draft);
               uiProvider = resolveApiProvider(draft);
+              uiCustomUrlDraft = null;
+              uiCustomModelDraft = null;
               setStatus('ok', '설정을 저장했습니다.');
               await render();
             },
@@ -9925,6 +10271,8 @@ function createSettingsUI(controller) {
             onClick: async () => {
               await controller.saveSettings(DEFAULT_SETTINGS);
               uiProvider = DEFAULT_SETTINGS.apiProvider;
+              uiCustomUrlDraft = null;
+              uiCustomModelDraft = null;
               setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
               await render();
             },
@@ -10144,9 +10492,13 @@ function createJevcacheController(api, options = {}) {
       }
 
       const provider = resolveApiProvider(settings);
+      const providerSig =
+        provider === 'custom'
+          ? `${provider}:${resolveApiEndpoint(settings)}:${resolveModelSlug(settings)}`
+          : `${provider}:${resolveModelSlug(settings)}`;
       const scope = await resolveChatScope(api, messages, settings);
       const rawHash = rawMessagesHash(messages);
-      const cacheKey = `${scope.scopeKey}:${provider}:${settings.preChatSystemPromotion || 'smart'}:${settings.hoistSystemPreChat !== false ? '1' : '0'}:${settings.tailOptimizationEnabled !== false ? '1' : '0'}:${settings.adaptiveTailRefinement !== false ? '1' : '0'}:${settings.maxJevCallsPerTurn || 3}:${rawHash}`;
+      const cacheKey = `${scope.scopeKey}:${providerSig}:${settings.preChatSystemPromotion || 'smart'}:${settings.hoistSystemPreChat !== false ? '1' : '0'}:${settings.tailOptimizationEnabled !== false ? '1' : '0'}:${settings.adaptiveTailRefinement !== false ? '1' : '0'}:${settings.maxJevCallsPerTurn || 3}:${rawHash}`;
 
       pruneRecentCache(nowMs);
       const recent = recentRawCache.get(cacheKey);
@@ -10408,7 +10760,15 @@ function createJevcacheController(api, options = {}) {
       const provider = resolveApiProvider(effectiveSettings);
       const savedKey = await storage.getApiKey(provider);
       const key =
-        typeof keyOverride === 'string' && keyOverride.trim() ? keyOverride.trim() : savedKey;
+        provider === 'custom'
+          ? typeof keyOverride === 'string'
+            ? keyOverride.trim()
+            : savedKey
+          : typeof keyOverride === 'string' && keyOverride.trim()
+            ? keyOverride.trim()
+            : savedKey;
+      const customEndpoint =
+        provider === 'custom' ? redactString(resolveApiEndpoint(effectiveSettings)) : null;
       const res = await testJevConnection({
         apiKey: key,
         settings: effectiveSettings,
@@ -10425,6 +10785,7 @@ function createJevcacheController(api, options = {}) {
         });
         await storage.appendLog('info', 'connection.test_ok', {
           provider,
+          ...(customEndpoint ? { endpoint: customEndpoint } : {}),
           model: res.resolvedModel,
           latencyMs: res.latencyMs,
           costUsd: res.usage?.costUsd || 0,
@@ -10432,6 +10793,7 @@ function createJevcacheController(api, options = {}) {
       } else {
         await storage.appendLog('error', 'connection.test_failed', {
           provider,
+          ...(customEndpoint ? { endpoint: customEndpoint } : {}),
           reason: res.reason,
           httpStatus: res.httpStatus || null,
           error: res.error,

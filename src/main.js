@@ -3,7 +3,9 @@ import {
   DISPLAY_NAME,
   RECENT_REQUEST_TTL_MS,
   normalizeSettings,
+  resolveApiEndpoint,
   resolveApiProvider,
+  resolveModelSlug,
   estimateTokens,
 } from './config.js';
 import { createStorage, redactString } from './storage.js';
@@ -84,9 +86,13 @@ export function createJevcacheController(api, options = {}) {
       }
 
       const provider = resolveApiProvider(settings);
+      const providerSig =
+        provider === 'custom'
+          ? `${provider}:${resolveApiEndpoint(settings)}:${resolveModelSlug(settings)}`
+          : `${provider}:${resolveModelSlug(settings)}`;
       const scope = await resolveChatScope(api, messages, settings);
       const rawHash = rawMessagesHash(messages);
-      const cacheKey = `${scope.scopeKey}:${provider}:${settings.preChatSystemPromotion || 'smart'}:${settings.hoistSystemPreChat !== false ? '1' : '0'}:${settings.tailOptimizationEnabled !== false ? '1' : '0'}:${settings.adaptiveTailRefinement !== false ? '1' : '0'}:${settings.maxJevCallsPerTurn || 3}:${rawHash}`;
+      const cacheKey = `${scope.scopeKey}:${providerSig}:${settings.preChatSystemPromotion || 'smart'}:${settings.hoistSystemPreChat !== false ? '1' : '0'}:${settings.tailOptimizationEnabled !== false ? '1' : '0'}:${settings.adaptiveTailRefinement !== false ? '1' : '0'}:${settings.maxJevCallsPerTurn || 3}:${rawHash}`;
 
       pruneRecentCache(nowMs);
       const recent = recentRawCache.get(cacheKey);
@@ -348,7 +354,15 @@ export function createJevcacheController(api, options = {}) {
       const provider = resolveApiProvider(effectiveSettings);
       const savedKey = await storage.getApiKey(provider);
       const key =
-        typeof keyOverride === 'string' && keyOverride.trim() ? keyOverride.trim() : savedKey;
+        provider === 'custom'
+          ? typeof keyOverride === 'string'
+            ? keyOverride.trim()
+            : savedKey
+          : typeof keyOverride === 'string' && keyOverride.trim()
+            ? keyOverride.trim()
+            : savedKey;
+      const customEndpoint =
+        provider === 'custom' ? redactString(resolveApiEndpoint(effectiveSettings)) : null;
       const res = await testJevConnection({
         apiKey: key,
         settings: effectiveSettings,
@@ -365,6 +379,7 @@ export function createJevcacheController(api, options = {}) {
         });
         await storage.appendLog('info', 'connection.test_ok', {
           provider,
+          ...(customEndpoint ? { endpoint: customEndpoint } : {}),
           model: res.resolvedModel,
           latencyMs: res.latencyMs,
           costUsd: res.usage?.costUsd || 0,
@@ -372,6 +387,7 @@ export function createJevcacheController(api, options = {}) {
       } else {
         await storage.appendLog('error', 'connection.test_failed', {
           provider,
+          ...(customEndpoint ? { endpoint: customEndpoint } : {}),
           reason: res.reason,
           httpStatus: res.httpStatus || null,
           error: res.error,

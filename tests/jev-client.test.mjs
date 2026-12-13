@@ -5,6 +5,9 @@ import {
   DEFAULT_JEV_MODEL,
   DEFAULT_TYPESAFE_MODEL,
   TYPESAFE_SYSTEMONE_URL,
+  hasUsableProviderConfig,
+  normalizeCustomApiUrl,
+  resolveApiEndpoint,
   resolveModelSlug,
   utf8ByteLength,
 } from '../src/config.js';
@@ -730,5 +733,144 @@ test('v0.3.11: TypeSafe Direct API calls /v1/systemone with Bearer auth, jev-lat
   assert.equal(redactedObj.typesafe_api_key, '[REDACTED]');
   assert.equal(redactedObj.ok, true);
 });
+
+test('v0.3.12: Custom System One provider supports Ollama Clef keyless local mode, Ollama Cloud Bearer auth, URL normalization, cost=0 default, and 12-hunk batch cap', async () => {
+  // Smart URL normalization (bare origin & /v1 auto-append /v1/systemone; custom paths preserved verbatim)
+  assert.equal(normalizeCustomApiUrl('http://localhost:11434'), 'http://localhost:11434/v1/systemone');
+  assert.equal(normalizeCustomApiUrl('http://localhost:11434/'), 'http://localhost:11434/v1/systemone');
+  assert.equal(normalizeCustomApiUrl('http://localhost:11434/v1'), 'http://localhost:11434/v1/systemone');
+  assert.equal(normalizeCustomApiUrl('https://ollama.com'), 'https://ollama.com/v1/systemone');
+  assert.equal(normalizeCustomApiUrl('https://ollama.com/v1/systemone/'), 'https://ollama.com/v1/systemone');
+  assert.equal(
+    normalizeCustomApiUrl('https://gateway.example.com/api/custom/decide'),
+    'https://gateway.example.com/api/custom/decide'
+  );
+  assert.equal(normalizeCustomApiUrl('javascript:alert(1)'), '');
+  assert.equal(normalizeCustomApiUrl('localhost:11434'), '');
+  assert.equal(normalizeCustomApiUrl(''), '');
+
+  const localOllamaSettings = {
+    ...DEFAULT_SETTINGS,
+    apiProvider: 'custom',
+    customApiUrl: 'http://localhost:11434',
+    customModel: 'clef-flash',
+  };
+  assert.equal(resolveApiEndpoint(localOllamaSettings), 'http://localhost:11434/v1/systemone');
+  assert.equal(resolveModelSlug(localOllamaSettings), 'clef-flash');
+  assert.equal(hasUsableProviderConfig(localOllamaSettings, ''), true, 'Local custom endpoint needs no API key');
+  assert.equal(hasUsableProviderConfig({ ...localOllamaSettings, customModel: '' }, ''), false);
+  assert.equal(hasUsableProviderConfig({ ...localOllamaSettings, customApiUrl: '' }, ''), false);
+  assert.equal(hasUsableProviderConfig(DEFAULT_SETTINGS, ''), false);
+
+  // 12-hunk batch cap (12 * 5 = 60 <= 64 Ollama Cloud question limit)
+  const manyHunks = Array.from({ length: 15 }, (_, i) => ({ id: `h_${i}` }));
+  const customSingleBatch = chunkHunksForJev(manyHunks, localOllamaSettings, 1);
+  assert.equal(customSingleBatch.length, 1);
+  assert.equal(customSingleBatch[0].length, 12, 'Custom provider must cap single widened batch at 12 hunks (<= 60 questions)');
+
+  const customTwoBatches = chunkHunksForJev(Array.from({ length: 20 }, (_, i) => ({ id: `h_${i}` })), localOllamaSettings, 2);
+  assert.equal(customTwoBatches.length, 2);
+  assert.equal(customTwoBatches[0].length, 10);
+  assert.equal(customTwoBatches[1].length, 10);
+
+  // Local Ollama keyless connectivity test: no Authorization header, costUsd = 0, costEstimated = false
+  const seenCalls = [];
+  const mockFetch = async (url, opts) => {
+    seenCalls.push({ url, headers: opts.headers, body: JSON.parse(opts.body) });
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          model: JSON.parse(opts.body).model,
+          answers: { ready: { type: 'noul', noul: 0.97 } },
+          usage: { input_tokens: 240, output_tokens: 11 },
+        });
+      },
+    };
+  };
+
+  const localRes = await testJevConnection({
+    apiKey: '',
+    settings: localOllamaSettings,
+    fetchFn: mockFetch,
+  });
+  assert.equal(localRes.ok, true);
+  assert.equal(localRes.apiProvider, 'custom');
+  assert.equal(localRes.resolvedModel, 'clef-flash');
+  assert.equal(localRes.provider, 'Custom');
+  assert.equal(localRes.usage.costUsd, 0);
+  assert.equal(localRes.usage.costEstimated, false);
+  assert.equal(seenCalls[0].url, 'http://localhost:11434/v1/systemone');
+  assert.equal(seenCalls[0].headers.Authorization, undefined, 'Keyless custom endpoint must omit Authorization');
+  assert.equal(seenCalls[0].headers['HTTP-Referer'], undefined);
+  assert.equal(seenCalls[0].body.model, 'clef-flash');
+
+  // Ollama Cloud call with optional Bearer key & explicit usage.cost support
+  const cloudRes = await callJevDecisions({
+    apiKey: 'ollama-cloud-token-999999',
+    provider: 'custom',
+    endpointUrl: 'https://ollama.com',
+    model: 'clef',
+    state: { check: true },
+    questions: { q: { type: 'noul', instructions: 'ok?' } },
+    fetchFn: async (url, opts) => {
+      seenCalls.push({ url, headers: opts.headers, body: JSON.parse(opts.body) });
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            model: 'clef',
+            answers: { q: { type: 'noul', noul: 0.9 } },
+            usage: { input_tokens: 500, output_tokens: 12, cost: 0.00012 },
+          });
+        },
+      };
+    },
+  });
+  assert.equal(cloudRes.ok, true);
+  assert.equal(cloudRes.usage.costUsd, 0.00012);
+  assert.equal(cloudRes.usage.costEstimated, false);
+  assert.equal(seenCalls[1].url, 'https://ollama.com/v1/systemone');
+  assert.equal(seenCalls[1].headers.Authorization, 'Bearer ollama-cloud-token-999999');
+
+  // Missing endpoint / missing model validation errors
+  const missingEndpoint = await callJevDecisions({
+    apiKey: '',
+    provider: 'custom',
+    endpointUrl: 'invalid-url',
+    model: 'clef',
+    state: {},
+    questions: {},
+    fetchFn: mockFetch,
+  });
+  assert.equal(missingEndpoint.ok, false);
+  assert.equal(missingEndpoint.reason, 'missing_endpoint');
+
+  const missingModel = await callJevDecisions({
+    apiKey: '',
+    provider: 'custom',
+    endpointUrl: 'http://localhost:11434',
+    model: '',
+    state: {},
+    questions: {},
+    fetchFn: mockFetch,
+  });
+  assert.equal(missingModel.ok, false);
+  assert.equal(missingModel.reason, 'missing_model');
+
+  // Redaction of custom_api_key, ollama_api_key, and URL credentials
+  const redactedObj = redactObject({
+    custom_api_key: 'my-secret-custom-key',
+    ollama_api_key: 'my-secret-ollama-key',
+    endpoint: 'https://admin:superpass@ollama.internal/v1/systemone?token=abc',
+  });
+  assert.equal(redactedObj.custom_api_key, '[REDACTED]');
+  assert.equal(redactedObj.ollama_api_key, '[REDACTED]');
+  assert.equal(redactedObj.endpoint.includes('superpass'), false);
+  assert.equal(redactedObj.endpoint.includes('token=abc'), false);
+});
+
 
 

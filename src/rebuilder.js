@@ -4,7 +4,9 @@ import {
   DELTA_TAGS,
   SOURCE_CATEGORY_LABELS,
   estimateTokens,
+  hasUsableProviderConfig,
   hashText,
+  resolveApiProvider,
 } from './config.js';
 import {
   DELTA_MSG_NAME,
@@ -1254,7 +1256,7 @@ async function applyBaselineTailLayoutIfHeavy({
     !baselineState ||
     baselineState.tailPlan ||
     !tailOptEnabled ||
-    !apiKey ||
+    !hasUsableProviderConfig(settings, apiKey) ||
     typeof evaluateTailLayoutFn !== 'function' ||
     jevCallsUsed >= maxJevCalls ||
     !Array.isArray(baselineState.lastPostMessages) ||
@@ -1954,7 +1956,7 @@ export async function processRequestTurn({
       tailPlanPostCount > 0 &&
       workingPrev.ledger.turns.length === 0 &&
       prevInsertedTailCount === 0 &&
-      Boolean(apiKey) &&
+      hasUsableProviderConfig(settings, apiKey) &&
       typeof evaluateTailLayoutFn === 'function' &&
       jevCallsUsed < maxJevCalls &&
       (maxJevCalls >= 2 || fastPath.isFastPath)
@@ -2037,7 +2039,10 @@ export async function processRequestTurn({
     const canDynamicFreeze =
       allowDynamicFreeze &&
       tailOptEnabled &&
-      Boolean(activeTailPlan || (apiKey && typeof evaluateTailLayoutFn === 'function'));
+      Boolean(
+        activeTailPlan ||
+          (hasUsableProviderConfig(settings, apiKey) && typeof evaluateTailLayoutFn === 'function')
+      );
 
     if (canDynamicFreeze) {
       const dyn = freezeHeavyKeptTailSlots(rawPost, parted, {
@@ -2593,8 +2598,8 @@ export async function processRequestTurn({
   }
 
   if (hunksNeedingJev.length > 0) {
-    // Call #2: OpenRouter Jev (~typesafe/jev-latest) for unconfirmed/new/anomalous hunks — Fail-Open on error
-    if (!apiKey || typeof evaluateJevFn !== 'function') {
+    // Call #2: System One decision model for unconfirmed/new/anomalous hunks — Fail-Open on error
+    if (!hasUsableProviderConfig(settings, apiKey) || typeof evaluateJevFn !== 'function') {
       const fresh = buildBaselineState(
         scopeKey,
         rawList,
@@ -2611,7 +2616,7 @@ export async function processRequestTurn({
       );
       return {
         outcome: 'fail_open',
-        reason: 'missing_api_key',
+        reason: resolveApiProvider(settings) === 'custom' ? 'missing_custom_config' : 'missing_api_key',
         messages: cloneMessages(rawList),
         nextScopeState: fresh,
         prefixPreserved: false,
@@ -2621,11 +2626,12 @@ export async function processRequestTurn({
     }
 
     const remainingCallsBeforeCall2 = Math.max(1, maxJevCalls - jevCallsUsed);
+    const maxHunksPerWidenedBatch = resolveApiProvider(settings) === 'custom' ? 12 : 16;
     const shouldReserveForCall3 =
       settings?.adaptiveTailRefinement !== false &&
       typeof evaluateTailRefinementFn === 'function' &&
       remainingCallsBeforeCall2 >= 2 &&
-      hunksNeedingJev.length <= (remainingCallsBeforeCall2 - 1) * 16;
+      hunksNeedingJev.length <= (remainingCallsBeforeCall2 - 1) * maxHunksPerWidenedBatch;
     const remainingBatchesForCall2 = shouldReserveForCall3
       ? remainingCallsBeforeCall2 - 1
       : remainingCallsBeforeCall2;
@@ -2835,7 +2841,7 @@ export async function processRequestTurn({
   if (
     settings?.adaptiveTailRefinement !== false &&
     typeof evaluateTailRefinementFn === 'function' &&
-    Boolean(apiKey) &&
+    hasUsableProviderConfig(settings, apiKey) &&
     jevCallsUsed < maxJevCalls &&
     (builtDelta.deltaTokens >= 900 ||
       (builtDelta.deltaTokens + keptPostTokens > 1800 && builtDelta.deltaTokens >= 400))

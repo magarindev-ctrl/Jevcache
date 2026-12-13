@@ -1,6 +1,8 @@
 import {
   OPENROUTER_DECISIONS_URL,
   TYPESAFE_SYSTEMONE_URL,
+  normalizeCustomApiUrl,
+  resolveApiEndpoint,
   resolveApiProvider,
   resolveModelSlug,
   utf8ByteLength,
@@ -182,12 +184,14 @@ export function chunkHunksForJev(hunks, settings, maxBatches = 4) {
   const list = Array.isArray(hunks) ? hunks : [];
   if (list.length === 0) return [];
   const capBatches = Math.max(1, Math.trunc(Number(maxBatches) || 4));
-  const configuredSize = Math.max(1, settings?.maxHunksPerBatch || 8);
-  // If hunk count exceeds `capBatches * configuredSize`, widen batch size up to 16 so every hunk
-  // stays inside the strict per-turn Jev call cap (byte-budget loop shrinks previews automatically).
+  // Ollama Cloud caps System One requests at 64 questions; 12 hunks * 5 questions = 60 <= 64.
+  const maxPerBatch = resolveApiProvider(settings) === 'custom' ? 12 : 16;
+  const configuredSize = Math.min(maxPerBatch, Math.max(1, settings?.maxHunksPerBatch || 8));
+  // If hunk count exceeds `capBatches * configuredSize`, widen batch size up to `maxPerBatch`
+  // so every hunk stays inside the strict per-turn call cap (byte-budget loop shrinks previews automatically).
   const effectiveBatchSize =
     list.length > capBatches * configuredSize
-      ? Math.min(16, Math.ceil(list.length / capBatches))
+      ? Math.min(maxPerBatch, Math.ceil(list.length / capBatches))
       : configuredSize;
   const batches = [];
   for (let i = 0; i < list.length; i += effectiveBatchSize) {
@@ -209,6 +213,7 @@ function getDefaultFetch(api) {
 export async function callJevDecisions({
   apiKey,
   provider = 'openrouter',
+  endpointUrl = '',
   model,
   state,
   questions,
@@ -216,13 +221,42 @@ export async function callJevDecisions({
   fetchFn = null,
   api = null,
 }) {
-  const resolvedProvider = provider === 'typesafe' ? 'typesafe' : 'openrouter';
+  const resolvedProvider =
+    provider === 'typesafe' ? 'typesafe' : provider === 'custom' ? 'custom' : 'openrouter';
   const endpoint =
-    resolvedProvider === 'typesafe' ? TYPESAFE_SYSTEMONE_URL : OPENROUTER_DECISIONS_URL;
-  const providerLabel = resolvedProvider === 'typesafe' ? 'TypeSafe API' : 'OpenRouter';
+    resolvedProvider === 'typesafe'
+      ? TYPESAFE_SYSTEMONE_URL
+      : resolvedProvider === 'custom'
+        ? normalizeCustomApiUrl(endpointUrl)
+        : OPENROUTER_DECISIONS_URL;
+  const providerLabel =
+    resolvedProvider === 'typesafe'
+      ? 'TypeSafe API'
+      : resolvedProvider === 'custom'
+        ? '커스텀 API'
+        : 'OpenRouter';
+
+  if (resolvedProvider === 'custom' && !endpoint) {
+    return {
+      ok: false,
+      reason: 'missing_endpoint',
+      error: '커스텀 API URL이 비어 있거나 올바르지 않습니다. (http:// 또는 https://)',
+      latencyMs: 0,
+    };
+  }
+
+  const resolvedModelName = typeof model === 'string' ? model.trim() : '';
+  if (!resolvedModelName) {
+    return {
+      ok: false,
+      reason: 'missing_model',
+      error: `${providerLabel} 모델명이 입력되지 않았습니다.`,
+      latencyMs: 0,
+    };
+  }
 
   const key = typeof apiKey === 'string' ? apiKey.trim() : '';
-  if (!key) {
+  if (resolvedProvider !== 'custom' && !key) {
     return {
       ok: false,
       reason: 'missing_api_key',
@@ -253,23 +287,28 @@ export async function callJevDecisions({
   }
 
   const headers =
-    resolvedProvider === 'typesafe'
+    resolvedProvider === 'openrouter'
       ? {
-          Authorization: `Bearer ${key}`,
-          'Content-Type': 'application/json',
-        }
-      : {
           Authorization: `Bearer ${key}`,
           'Content-Type': 'application/json',
           'HTTP-Referer': 'https://github.com/magarindev-ctrl/Jevcache',
           'X-Title': 'Jevcache',
-        };
+        }
+      : resolvedProvider === 'typesafe'
+        ? {
+            Authorization: `Bearer ${key}`,
+            'Content-Type': 'application/json',
+          }
+        : {
+            'Content-Type': 'application/json',
+            ...(key ? { Authorization: `Bearer ${key}` } : {}),
+          };
 
   try {
     const response = await fetcher(endpoint, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ model, state, questions }),
+      body: JSON.stringify({ model: resolvedModelName, state, questions }),
       ...(controller ? { signal: controller.signal } : {}),
     });
 
@@ -340,20 +379,29 @@ export async function callJevDecisions({
     const hasExactCost = usage.cost !== undefined && usage.cost !== null && Number.isFinite(rawCost) && rawCost >= 0;
     const costUsd = hasExactCost
       ? rawCost
-      : inputTokens * JEV_INPUT_PRICE_PER_TOKEN;
+      : resolvedProvider === 'custom'
+        ? 0
+        : inputTokens * JEV_INPUT_PRICE_PER_TOKEN;
+    const costEstimated = !hasExactCost && resolvedProvider !== 'custom';
 
     return {
       ok: true,
       id: data.id || null,
       apiProvider: resolvedProvider,
-      resolvedModel: String(data.model || model),
-      provider: data.provider || (resolvedProvider === 'typesafe' ? 'TypeSafe Direct' : 'TypeSafe'),
+      resolvedModel: String(data.model || resolvedModelName),
+      provider:
+        data.provider ||
+        (resolvedProvider === 'typesafe'
+          ? 'TypeSafe Direct'
+          : resolvedProvider === 'custom'
+            ? 'Custom'
+            : 'TypeSafe'),
       answers: data.answers,
       usage: {
         inputTokens,
         outputTokens,
         costUsd,
-        costEstimated: !hasExactCost,
+        costEstimated,
       },
       latencyMs,
     };
@@ -363,7 +411,7 @@ export async function callJevDecisions({
     return {
       ok: false,
       reason: isAbort ? 'timeout' : 'network_error',
-      error: redactString(isAbort ? `Jev 요청 시간 초과 (${timeoutMs}ms)` : err?.message || String(err)),
+      error: redactString(isAbort ? `${providerLabel} 요청 시간 초과 (${timeoutMs}ms)` : err?.message || String(err)),
       latencyMs,
     };
   } finally {
@@ -512,12 +560,14 @@ export async function evaluateHunksWithJev({
   }
 
   const provider = resolveApiProvider(settings);
+  const endpointUrl = resolveApiEndpoint(settings);
   const results = await Promise.all(
     batches.map((batch) => {
       const payload = buildDecisionBatchPayload(batch, settings, threeTurnProfile);
       return callJevDecisions({
         apiKey,
         provider,
+        endpointUrl,
         model: payload.model,
         state: payload.state,
         questions: payload.questions,
@@ -787,6 +837,7 @@ export async function evaluateTailLayoutWithJev({
   const res = await callJevDecisions({
     apiKey,
     provider: resolveApiProvider(settings),
+    endpointUrl: resolveApiEndpoint(settings),
     model: payload.model,
     state: payload.state,
     questions: payload.questions,
@@ -995,6 +1046,7 @@ export async function evaluateTailRefinementWithJev({
   const res = await callJevDecisions({
     apiKey,
     provider: resolveApiProvider(settings),
+    endpointUrl: resolveApiEndpoint(settings),
     model: payload.model,
     state: payload.state,
     questions: payload.questions,
@@ -1034,14 +1086,22 @@ export async function evaluateTailRefinementWithJev({
 
 export async function testJevConnection({ apiKey, settings, fetchFn = null, api = null }) {
   const provider = resolveApiProvider(settings);
+  const endpointUrl = resolveApiEndpoint(settings);
   const model = resolveModelSlug(settings);
   const pingLabel =
     provider === 'typesafe'
       ? 'Jevcache TypeSafe API connectivity check'
-      : 'Jevcache OpenRouter connectivity check';
+      : provider === 'custom'
+        ? 'Jevcache Custom System One API connectivity check'
+        : 'Jevcache OpenRouter connectivity check';
+  const defaultTimeout =
+    provider === 'custom'
+      ? Math.min(15000, Math.max(5000, settings?.timeoutMs || 4000))
+      : Math.min(8000, Math.max(3000, settings?.timeoutMs || 4000));
   return callJevDecisions({
     apiKey,
     provider,
+    endpointUrl,
     model,
     state: { ping: pingLabel, status: 'ok' },
     questions: {
@@ -1054,7 +1114,7 @@ export async function testJevConnection({ apiKey, settings, fetchFn = null, api 
         },
       },
     },
-    timeoutMs: Math.min(8000, Math.max(3000, settings?.timeoutMs || 4000)),
+    timeoutMs: defaultTimeout,
     fetchFn,
     api,
   });

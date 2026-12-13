@@ -1,16 +1,18 @@
 # Jevcache
 
-TypeSafe 결정(Decision) 모델 **Jev**(**OpenRouter `~typesafe/jev-latest`** 또는 **TypeSafe 공식 API `jev-latest`**)를 활용해 RisuAI 메인 모델 송신 전문을 프롬프트 캐싱에 최적화하도록 재구성하는 **RisuAI API v3.0 플러그인**입니다.
+System One 호환 결정(Decision) 모델(**OpenRouter `~typesafe/jev-latest`**, **TypeSafe 공식 API `jev-latest`**, **커스텀 API — Ollama `clef` / `clef-flash` 등**)을 활용해 RisuAI 메인 모델 송신 전문을 프롬프트 캐싱에 최적화하도록 재구성하는 **RisuAI API v3.0 플러그인**입니다.
 
 ## 핵심 동작
 
-1. **OpenRouter & TypeSafe 공식 API 지원 · 모델 자동 등록**:
-   - **OpenRouter** (`POST https://openrouter.ai/api/alpha/decisions`, 기본 모델 `~typesafe/jev-latest`)와 **TypeSafe 공식 API** (`POST https://api.typesafe.ai/v1/systemone`, 기본 모델 `jev-latest`)를 설정에서 자유롭게 선택할 수 있습니다.
-   - 두 공급자의 API 키는 기기 로컬 저장소(`getLocalPluginStorage`)에 각각 독립 분리 저장되어 세이브/동기화에 포함되지 않으며, 진단 로그에서도 자동 마스킹됩니다.
-2. **메인 모델 송신 전문 저장 & 계층적 비교**: `addRisuReplacer('beforeRequest')`로 RisuAI 메인 모델 요청만 선별해 직전 턴과 비교합니다. 앞쪽 프리픽스(또는 maxContext 슬라이딩 윈도우 환경의 `preChat` 영역)가 동일하면 **Fast Path(Jev 호출 0회 · 0ms)** 로 통과합니다.
-3. **최대 3단계 Jev 파이프라인 & 3턴 블루프린트 재사용**:
+1. **멀티 공급자 지원 (OpenRouter · TypeSafe 공식 API · 커스텀 / Ollama Clef)**:
+   - **OpenRouter**: `POST https://openrouter.ai/api/alpha/decisions` (기본 모델 `~typesafe/jev-latest`)
+   - **TypeSafe 공식 API**: `POST https://api.typesafe.ai/v1/systemone` (기본 모델 `jev-latest`)
+   - **커스텀 API (System One 호환)**: 커스텀 엔드포인트 URL·모델명·선택형 API 키를 직접 입력할 수 있습니다. 로컬 Ollama (`http://localhost:11434/v1/systemone`, `clef-flash` / `clef`, API 키 생략 가능)와 Ollama 클라우드 (`https://ollama.com/v1/systemone`, Bearer 키 지원, 64문항 배치 상한 자동 준수), 사설 System One 게이트웨이를 빠른 프리셋과 함께 지원합니다.
+   - 각 공급자의 API 키는 기기 로컬 저장소(`getLocalPluginStorage`)에 각각 독립 분리 저장되어 세이브/동기화에 포함되지 않으며, 진단 로그에서도 자동 마스킹됩니다.
+2. **메인 모델 송신 전문 저장 & 계층적 비교**: `addRisuReplacer('beforeRequest')`로 RisuAI 메인 모델 요청만 선별해 직전 턴과 비교합니다. 앞쪽 프리픽스(또는 maxContext 슬라이딩 윈도우 환경의 `preChat` 영역)가 동일하면 **Fast Path(호출 0회 · 0ms)** 로 통과합니다.
+3. **최대 3단계 지능형 파이프라인 & 3턴 블루프린트 재사용**:
    - **Call #1 꼬리 레이아웃 배치** + **Append-in-Place 동적 꼬리 동결**: 대형 정적/롤링 꼬리 카드를 앞단 또는 프리픽스 말미에 동결해 `2,049` 토큰 데드존 초과를 방지합니다.
-   - **Call #2 경계 판정 & 3턴 청사진**: 최근 3턴 변동 프로파일(`promptStability3Turns`)로 확정된 상습 변동 슬롯은 이후 **Jev 호출 0회(0ms · $0)** 로 즉시 재사용합니다.
+   - **Call #2 경계 판정 & 3턴 청사진**: 최근 3턴 변동 프로파일(`promptStability3Turns`)로 확정된 상습 변동 슬롯은 이후 **호출 0회(0ms · $0)** 로 즉시 재사용합니다.
    - **Call #3 적응형 꼬리 다듬기**: 장기기억(`memory_summary`)은 삭제 방지 하드 가드로 보호하면서 불필요한 델타 노이즈만 축소합니다.
 4. **프리픽스 바이트 동결 & 말미 구조화 정리**: 상단 `system` 승격 + 후단 `role: 'system'` 자동 봉인으로 프록시 `systemInstruction`을 100% 바이트 동일하게 유지하고, 달라진 블럭만 말미 `<turn_context_updates>` / `<update_entry>` XML+마크다운 구조로 출처·참조(`full` / `update` / `ref` · `supersedes`)와 함께 정리합니다.
 5. **실전 캐싱 안정성**: 첫 요청 보호, 리롤 중복 누적 방지, 이어쓰기(`Continue`) 임시 처리, maxContext 슬라이딩 윈도우 대응, 멀티모달 이미지 보존, 손익분기·TTL 자동 리베이스 + 수동 초기화, `usage.cost` 비용 통계, 민감정보 마스킹 로그 및 Fail-Open 안전 통과를 지원합니다.
@@ -18,7 +20,7 @@ TypeSafe 결정(Decision) 모델 **Jev**(**OpenRouter `~typesafe/jev-latest`** �
 ## 설치 방법
 
 1. `dist/jevcache.js` 파일을 RisuAI **설정 → 플러그인 → 플러그인 불러오기(Import Plugin)** 로 임포트합니다.
-2. **설정 → Jevcache** (또는 채팅 메뉴의 `⚡ Jevcache 설정`)에서 **API 공급자(OpenRouter 또는 TypeSafe 공식 API)** 를 선택하고 API 키를 저장한 뒤 **연결 테스트**로 확인합니다.
+2. **설정 → Jevcache** (또는 채팅 메뉴의 `⚡ Jevcache 설정`)에서 **API 공급자(OpenRouter · TypeSafe 공식 API · 커스텀 API / Ollama)** 를 선택하고 필요한 연결 정보(URL·모델명·API 키)를 저장한 뒤 **연결 테스트**로 확인합니다.
 
 ## 개발 및 검증
 

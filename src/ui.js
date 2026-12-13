@@ -3,8 +3,10 @@ import {
   DISPLAY_NAME,
   OPENROUTER_DECISIONS_URL,
   TYPESAFE_SYSTEMONE_URL,
+  CUSTOM_PROVIDER_PRESETS,
   DEFAULT_SETTINGS,
   getDefaultModelForProvider,
+  normalizeCustomApiUrl,
   resolveApiProvider,
   resolveModelSlug,
 } from './config.js';
@@ -41,7 +43,7 @@ html, body {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 14px 18px; border-bottom: 1px solid var(--jc-border); background: var(--jc-surface);
 }
-.jc-title-wrap { display: flex; align-items: center; gap: 10px; }
+.jc-title-wrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .jc-title { font-size: 16px; font-weight: 700; margin: 0; }
 .jc-badge {
   font-size: 11px; padding: 2px 8px; border-radius: 999px;
@@ -49,7 +51,7 @@ html, body {
 }
 .jc-badge.on { border-color: rgba(52,211,153,.4); color: var(--jc-ok); }
 .jc-badge.off { border-color: rgba(248,113,113,.4); color: var(--jc-err); }
-.jc-header-actions { display: flex; align-items: center; gap: 8px; }
+.jc-header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .jc-tabs {
   display: flex; gap: 4px; padding: 10px 18px 0;
   border-bottom: 1px solid var(--jc-border); background: var(--jc-surface);
@@ -67,7 +69,11 @@ html, body {
 }
 .jc-card h2 { font-size: 14px; margin: 0; font-weight: 700; }
 .jc-help { font-size: 12px; color: var(--jc-muted); margin: 0; }
+.jc-help.warn { color: var(--jc-warn); }
+.jc-help.ok { color: var(--jc-ok); }
 .jc-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.jc-preset-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.jc-preset-label { font-size: 11.5px; color: var(--jc-muted); font-weight: 600; }
 .jc-field { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 180px; }
 .jc-field label { font-size: 12px; font-weight: 600; color: var(--jc-muted); }
 .jc-input, .jc-select {
@@ -76,10 +82,12 @@ html, body {
 }
 .jc-input:focus, .jc-select:focus { outline: none; border-color: var(--jc-accent); }
 .jc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+.jc-hidden { display: none !important; }
 .jc-btn {
   border: 1px solid var(--jc-border); background: var(--jc-surface-2); color: var(--jc-text);
   border-radius: 7px; padding: 7px 12px; font-size: 13px; font-weight: 600; cursor: pointer;
 }
+.jc-btn.small { padding: 4px 9px; font-size: 11.5px; border-radius: 6px; }
 .jc-btn:hover { border-color: var(--jc-accent); }
 .jc-btn.primary { background: var(--jc-accent); border-color: var(--jc-accent); color: #fff; }
 .jc-btn.primary:hover { background: var(--jc-accent-hover); }
@@ -152,6 +160,8 @@ export function createSettingsUI(controller) {
   let testingConnection = false;
   let showKey = false;
   let uiProvider = null;
+  let uiCustomUrlDraft = null;
+  let uiCustomModelDraft = null;
   const uiKeyDrafts = {};
 
   function ensureStyles() {
@@ -176,6 +186,7 @@ export function createSettingsUI(controller) {
       settings,
       openrouterApiKey,
       typesafeApiKey,
+      customApiKey,
       storageKind,
       stats,
       logs,
@@ -184,6 +195,7 @@ export function createSettingsUI(controller) {
       controller.getSettings(),
       controller.getApiKey('openrouter'),
       controller.getApiKey('typesafe'),
+      controller.getApiKey('custom'),
       controller.getLocalStorageKind(),
       controller.getStats(),
       controller.getLogs(),
@@ -192,9 +204,16 @@ export function createSettingsUI(controller) {
     const apiKeys = {
       openrouter: openrouterApiKey,
       typesafe: typesafeApiKey,
+      custom: customApiKey,
     };
     const activeProvider = resolveApiProvider(settings);
-    const activeProviderBadge = activeProvider === 'typesafe' ? 'TypeSafe' : 'OpenRouter';
+    const activeProviderBadge =
+      activeProvider === 'typesafe'
+        ? 'TypeSafe'
+        : activeProvider === 'custom'
+          ? 'Custom'
+          : 'OpenRouter';
+    const activeModelBadge = resolveModelSlug(settings) || '모델 미설정';
 
     document.body.textContent = '';
 
@@ -210,7 +229,7 @@ export function createSettingsUI(controller) {
         }),
         el('span', {
           className: 'jc-badge',
-          text: `${activeProviderBadge} · ${resolveModelSlug(settings)}`,
+          text: `${activeProviderBadge} · ${activeModelBadge}`,
         }),
       ]),
       el('div', { className: 'jc-header-actions' }, [
@@ -300,6 +319,18 @@ export function createSettingsUI(controller) {
         endpoint: TYPESAFE_SYSTEMONE_URL,
         defaultModel: getDefaultModelForProvider('typesafe'),
         pinnedPlaceholder: '예: jev-1.14.0 또는 jev-preview (비워두면 jev-latest)',
+        saveButtonText: '키 저장',
+      };
+    }
+    if (provider === 'custom') {
+      return {
+        label: '커스텀 API',
+        keyLabel: 'API Key (선택 · 로컬 Ollama는 비워도 됨)',
+        keyPlaceholder: 'Ollama Cloud 키 또는 Bearer 토큰 (로컬은 비움)',
+        endpoint: '',
+        defaultModel: '',
+        pinnedPlaceholder: '',
+        saveButtonText: '연결·키 저장',
       };
     }
     return {
@@ -309,13 +340,19 @@ export function createSettingsUI(controller) {
       endpoint: OPENROUTER_DECISIONS_URL,
       defaultModel: getDefaultModelForProvider('openrouter'),
       pinnedPlaceholder: '예: typesafe/jev-1.14 (비워두면 ~typesafe/jev-latest)',
+      saveButtonText: '키 저장',
     };
   }
 
   function buildSettingsTab(settings, apiKeys, storageKind, currentScopeInfo) {
     const frag = document.createDocumentFragment();
     const selectedProvider = uiProvider || resolveApiProvider(settings);
-    const draft = { ...settings, apiProvider: selectedProvider };
+    const draft = {
+      ...settings,
+      apiProvider: selectedProvider,
+      customApiUrl: uiCustomUrlDraft !== null ? uiCustomUrlDraft : settings.customApiUrl || '',
+      customModel: uiCustomModelDraft !== null ? uiCustomModelDraft : settings.customModel || '',
+    };
     const getKeyValue = (provider) =>
       Object.prototype.hasOwnProperty.call(uiKeyDrafts, provider)
         ? uiKeyDrafts[provider]
@@ -324,11 +361,34 @@ export function createSettingsUI(controller) {
     const initialMeta = getProviderMeta(draft.apiProvider);
 
     const formatKeyHelp = (provider) => {
+      const keySummary = `OpenRouter(${maskApiKeyPreview(apiKeys?.openrouter)}) / TypeSafe(${maskApiKeyPreview(apiKeys?.typesafe)}) / Custom(${maskApiKeyPreview(apiKeys?.custom)})`;
+      if (provider === 'custom') {
+        return `System One 호환 엔드포인트(POST /v1/systemone)를 직접 연결합니다. Ollama 로컬(clef / clef-flash)은 API 키 없이 동작하며, Ollama 클라우드(ollama.com)나 사설 게이트웨이는 필요 시 키를 입력하세요. 키는 기기 로컬 저장소(${storageKind})에만 저장됩니다. · 등록 상태: ${keySummary}`;
+      }
       const meta = getProviderMeta(provider);
-      return `API 키는 공급자별로 기기 로컬 저장소(${storageKind})에만 분리 저장되며 세이브/동기화에 포함되지 않고 로그에서 자동 마스킹됩니다. 엔드포인트: ${meta.endpoint} · 등록 상태: OpenRouter(${maskApiKeyPreview(apiKeys?.openrouter)}) / TypeSafe(${maskApiKeyPreview(apiKeys?.typesafe)})`;
+      return `API 키는 공급자별로 기기 로컬 저장소(${storageKind})에만 분리 저장되며 세이브/동기화에 포함되지 않고 로그에서 자동 마스킹됩니다. 엔드포인트: ${meta.endpoint} · 등록 상태: ${keySummary}`;
     };
 
-    // 1. API Provider, Key & Jev Model
+    const updateResolvedUrlHint = (rawUrl, hintNode) => {
+      const trimmed = String(rawUrl || '').trim();
+      if (!trimmed) {
+        hintNode.className = 'jc-help';
+        hintNode.textContent =
+          '호스트만 입력해도 /v1/systemone 경로가 자동 보완됩니다. 예: http://localhost:11434 또는 https://ollama.com';
+        return;
+      }
+      const normalized = normalizeCustomApiUrl(trimmed);
+      if (!normalized) {
+        hintNode.className = 'jc-help warn';
+        hintNode.textContent =
+          '유효한 http:// 또는 https:// URL을 입력하세요. (예: http://localhost:11434/v1/systemone)';
+      } else {
+        hintNode.className = 'jc-help ok';
+        hintNode.textContent = `실제 요청 URL: ${normalized}`;
+      }
+    };
+
+    // 1. API Provider, Key & Decision Model
     const keyHelp = el('p', {
       className: 'jc-help',
       text: formatKeyHelp(draft.apiProvider),
@@ -344,6 +404,76 @@ export function createSettingsUI(controller) {
         uiKeyDrafts[draft.apiProvider] = e.target.value;
       },
     });
+
+    const resolvedUrlHint = el('p', { className: 'jc-help' });
+    updateResolvedUrlHint(draft.customApiUrl, resolvedUrlHint);
+
+    const customUrlInput = el('input', {
+      className: 'jc-input',
+      type: 'text',
+      value: draft.customApiUrl,
+      placeholder: 'http://localhost:11434/v1/systemone 또는 https://ollama.com/v1/systemone',
+      onInput: (e) => {
+        draft.customApiUrl = e.target.value;
+        uiCustomUrlDraft = e.target.value;
+        updateResolvedUrlHint(e.target.value, resolvedUrlHint);
+      },
+    });
+
+    const customModelInput = el('input', {
+      className: 'jc-input',
+      type: 'text',
+      value: draft.customModel,
+      placeholder: '예: clef-flash, clef, clef:cloud, nimble, tev1',
+      onInput: (e) => {
+        draft.customModel = e.target.value;
+        uiCustomModelDraft = e.target.value;
+      },
+    });
+
+    const customSection = el(
+      'div',
+      {
+        className: draft.apiProvider === 'custom' ? '' : 'jc-hidden',
+        style: 'display: flex; flex-direction: column; gap: 10px;',
+      },
+      [
+        el('div', { className: 'jc-preset-row' }, [
+          el('span', { className: 'jc-preset-label', text: '빠른 프리셋:' }),
+          ...CUSTOM_PROVIDER_PRESETS.map((preset) =>
+            el('button', {
+              className: 'jc-btn small',
+              type: 'button',
+              text: preset.label,
+              onClick: () => {
+                draft.customApiUrl = preset.url;
+                draft.customModel = preset.model;
+                uiCustomUrlDraft = preset.url;
+                uiCustomModelDraft = preset.model;
+                customUrlInput.value = preset.url;
+                customModelInput.value = preset.model;
+                if (!preset.requiresKey) {
+                  uiKeyDrafts.custom = '';
+                  keyInput.value = '';
+                }
+                updateResolvedUrlHint(preset.url, resolvedUrlHint);
+              },
+            })
+          ),
+        ]),
+        el('div', { className: 'jc-grid' }, [
+          el('div', { className: 'jc-field' }, [
+            el('label', { text: '커스텀 엔드포인트 URL (System One 호환)' }),
+            customUrlInput,
+          ]),
+          el('div', { className: 'jc-field' }, [
+            el('label', { text: '판단 모델명 (필수)' }),
+            customModelInput,
+          ]),
+        ]),
+        resolvedUrlHint,
+      ]
+    );
 
     const defaultModelInput = el('input', {
       className: 'jc-input',
@@ -362,21 +492,98 @@ export function createSettingsUI(controller) {
       },
     });
 
+    const standardModelSection = el(
+      'div',
+      { className: `jc-grid ${draft.apiProvider === 'custom' ? 'jc-hidden' : ''}` },
+      [
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '자동 등록 기본 모델 (읽기 전용)' }),
+          defaultModelInput,
+        ]),
+        el('div', { className: 'jc-field' }, [
+          el('label', { text: '모델 버전 고정 (선택 · 비우면 최신 자동 추적)' }),
+          pinnedModelInput,
+        ]),
+      ]
+    );
+
+    const saveKeyBtn = el('button', {
+      className: 'jc-btn primary',
+      type: 'button',
+      text: initialMeta.saveButtonText,
+      onClick: async () => {
+        const targetProvider = draft.apiProvider;
+        const meta = getProviderMeta(targetProvider);
+        if (targetProvider === 'custom') {
+          const normalizedUrl = normalizeCustomApiUrl(draft.customApiUrl);
+          if (!normalizedUrl) {
+            setStatus('err', '커스텀 API URL이 비어 있거나 올바르지 않습니다. (http:// 또는 https://)');
+            await render();
+            return;
+          }
+          if (!String(draft.customModel || '').trim()) {
+            setStatus('err', '커스텀 판단 모델명을 입력해 주세요. (예: clef-flash 또는 clef)');
+            await render();
+            return;
+          }
+        }
+        await controller.saveApiKey(keyInput.value, targetProvider);
+        delete uiKeyDrafts[targetProvider];
+        uiProvider = targetProvider;
+        if (targetProvider === 'custom') {
+          await controller.saveSettings({
+            ...settings,
+            apiProvider: 'custom',
+            customApiUrl: draft.customApiUrl.trim(),
+            customModel: draft.customModel.trim(),
+          });
+          uiCustomUrlDraft = null;
+          uiCustomModelDraft = null;
+          setStatus(
+            'ok',
+            `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
+          );
+        } else {
+          if (targetProvider !== resolveApiProvider(settings)) {
+            await controller.saveSettings({ ...settings, apiProvider: targetProvider });
+          }
+          setStatus(
+            'ok',
+            keyInput.value.trim()
+              ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
+              : `저장된 ${meta.label} 키를 삭제했습니다.`
+          );
+        }
+        await render();
+      },
+    });
+
     const providerSelect = el(
       'select',
       {
         className: 'jc-select',
         onChange: (e) => {
           uiKeyDrafts[draft.apiProvider] = keyInput.value;
-          draft.apiProvider = e.target.value === 'typesafe' ? 'typesafe' : 'openrouter';
+          const nextVal = e.target.value;
+          draft.apiProvider =
+            nextVal === 'typesafe' ? 'typesafe' : nextVal === 'custom' ? 'custom' : 'openrouter';
           uiProvider = draft.apiProvider;
           const meta = getProviderMeta(draft.apiProvider);
           keyLabel.textContent = meta.keyLabel;
           keyInput.placeholder = meta.keyPlaceholder;
           keyInput.value = getKeyValue(draft.apiProvider);
           keyHelp.textContent = formatKeyHelp(draft.apiProvider);
-          defaultModelInput.value = meta.defaultModel;
-          pinnedModelInput.placeholder = meta.pinnedPlaceholder;
+          saveKeyBtn.textContent = meta.saveButtonText;
+          if (draft.apiProvider === 'custom') {
+            customSection.classList.remove('jc-hidden');
+            standardModelSection.classList.add('jc-hidden');
+            updateResolvedUrlHint(draft.customApiUrl, resolvedUrlHint);
+          } else {
+            customSection.classList.add('jc-hidden');
+            standardModelSection.classList.remove('jc-hidden');
+            defaultModelInput.value = meta.defaultModel;
+            pinnedModelInput.placeholder = meta.pinnedPlaceholder;
+          }
         },
       },
       [
@@ -388,44 +595,28 @@ export function createSettingsUI(controller) {
           value: 'typesafe',
           text: `TypeSafe 공식 API (${TYPESAFE_SYSTEMONE_URL})`,
         }),
+        el('option', {
+          value: 'custom',
+          text: '커스텀 API (Ollama Clef 등 System One 호환)',
+        }),
       ]
     );
     providerSelect.value = draft.apiProvider;
 
     const apiCard = el('section', { className: 'jc-card' }, [
-      el('h2', { text: '1. API 공급자 · 키 & Jev AI 모델' }),
+      el('h2', { text: '1. API 공급자 · 키 & 판단 모델' }),
       keyHelp,
       el('div', { className: 'jc-grid' }, [
         el('div', { className: 'jc-field' }, [
-          el('label', { text: 'Jev API 공급자' }),
+          el('label', { text: '판단 API 공급자' }),
           providerSelect,
         ]),
         el('div', { className: 'jc-field' }, [keyLabel, keyInput]),
       ]),
+      customSection,
       el('div', { className: 'jc-row' }, [
         el('div', { className: 'jc-header-actions' }, [
-          el('button', {
-            className: 'jc-btn primary',
-            type: 'button',
-            text: '키 저장',
-            onClick: async () => {
-              const targetProvider = draft.apiProvider;
-              const meta = getProviderMeta(targetProvider);
-              await controller.saveApiKey(keyInput.value, targetProvider);
-              delete uiKeyDrafts[targetProvider];
-              uiProvider = targetProvider;
-              if (targetProvider !== resolveApiProvider(settings)) {
-                await controller.saveSettings({ ...settings, apiProvider: targetProvider });
-              }
-              setStatus(
-                'ok',
-                keyInput.value.trim()
-                  ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
-                  : `저장된 ${meta.label} 키를 삭제했습니다.`
-              );
-              await render();
-            },
-          }),
+          saveKeyBtn,
           el('button', {
             className: 'jc-btn',
             type: 'button',
@@ -447,19 +638,32 @@ export function createSettingsUI(controller) {
               const meta = getProviderMeta(targetProvider);
               uiKeyDrafts[targetProvider] = keyInput.value;
               uiProvider = targetProvider;
+              if (targetProvider === 'custom') {
+                uiCustomUrlDraft = draft.customApiUrl;
+                uiCustomModelDraft = draft.customModel;
+              }
               testingConnection = true;
-              setStatus('', `${meta.label} Jev 연결을 확인하고 있습니다…`);
+              setStatus('', `${meta.label} 연결을 확인하고 있습니다…`);
               await render();
               try {
-                const keyToTest = keyInput.value.trim() || apiKeys?.[targetProvider] || '';
+                const keyToTest =
+                  targetProvider === 'custom'
+                    ? keyInput.value.trim()
+                    : keyInput.value.trim() || apiKeys?.[targetProvider] || '';
                 const res = await controller.testConnection(keyToTest, {
                   apiProvider: targetProvider,
                   pinnedModel: draft.pinnedModel,
+                  customApiUrl: draft.customApiUrl,
+                  customModel: draft.customModel,
                 });
                 if (res.ok) {
+                  const costOrTok =
+                    targetProvider === 'custom' && !(res.usage?.costUsd > 0)
+                      ? `입력 ${res.usage?.inputTokens || 0} tok`
+                      : `비용: ${formatUsd(res.usage?.costUsd)}`;
                   setStatus(
                     'ok',
-                    `${meta.label} 연결 성공 · 해석 모델: ${res.resolvedModel} · 지연: ${res.latencyMs}ms · 비용: ${formatUsd(res.usage?.costUsd)}`
+                    `${meta.label} 연결 성공 · 모델: ${res.resolvedModel} · 지연: ${res.latencyMs}ms · ${costOrTok}`
                   );
                 } else {
                   setStatus('err', `${meta.label} 연결 실패 (${res.reason}): ${res.error}`);
@@ -472,16 +676,7 @@ export function createSettingsUI(controller) {
           }),
         ]),
       ]),
-      el('div', { className: 'jc-grid' }, [
-        el('div', { className: 'jc-field' }, [
-          el('label', { text: '자동 등록 기본 모델 (읽기 전용)' }),
-          defaultModelInput,
-        ]),
-        el('div', { className: 'jc-field' }, [
-          el('label', { text: '모델 버전 고정 (선택 · 비우면 최신 자동 추적)' }),
-          pinnedModelInput,
-        ]),
-      ]),
+      standardModelSection,
     ]);
     frag.appendChild(apiCard);
 
@@ -724,10 +919,10 @@ export function createSettingsUI(controller) {
         ]),
       ]),
       el('details', { className: 'jc-details' }, [
-        el('summary', { text: '고급 설정 (Jev 타임아웃 및 신뢰도 임계값)' }),
+        el('summary', { text: '고급 설정 (판단 모델 타임아웃 및 신뢰도 임계값)' }),
         el('div', { className: 'jc-grid', style: 'margin-top: 10px;' }, [
           el('div', { className: 'jc-field' }, [
-            el('label', { text: 'Jev 요청 타임아웃 (ms · 초과 시 Fail-Open)' }),
+            el('label', { text: '요청 타임아웃 (ms · 로컬 Ollama는 6000~10000 권장)' }),
             el('input', {
               className: 'jc-input',
               type: 'number',
@@ -791,8 +986,22 @@ export function createSettingsUI(controller) {
             type: 'button',
             text: '설정 저장',
             onClick: async () => {
+              if (draft.apiProvider === 'custom') {
+                if (!normalizeCustomApiUrl(draft.customApiUrl)) {
+                  setStatus('err', '커스텀 API URL이 비어 있거나 올바르지 않습니다. (http:// 또는 https://)');
+                  await render();
+                  return;
+                }
+                if (!String(draft.customModel || '').trim()) {
+                  setStatus('err', '커스텀 판단 모델명을 입력해 주세요. (예: clef-flash 또는 clef)');
+                  await render();
+                  return;
+                }
+              }
               await controller.saveSettings(draft);
               uiProvider = resolveApiProvider(draft);
+              uiCustomUrlDraft = null;
+              uiCustomModelDraft = null;
               setStatus('ok', '설정을 저장했습니다.');
               await render();
             },
@@ -804,6 +1013,8 @@ export function createSettingsUI(controller) {
             onClick: async () => {
               await controller.saveSettings(DEFAULT_SETTINGS);
               uiProvider = DEFAULT_SETTINGS.apiProvider;
+              uiCustomUrlDraft = null;
+              uiCustomModelDraft = null;
               setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
               await render();
             },

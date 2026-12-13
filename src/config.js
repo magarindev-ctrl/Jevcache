@@ -1,14 +1,38 @@
-export const VERSION = '0.3.11';
+export const VERSION = '0.3.12';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
-export const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe']);
+export const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
 export const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
 export const TYPESAFE_SYSTEMONE_URL = 'https://api.typesafe.ai/v1/systemone';
 export const DEFAULT_OPENROUTER_MODEL = '~typesafe/jev-latest';
 export const DEFAULT_TYPESAFE_MODEL = 'jev-latest';
 export const DEFAULT_JEV_MODEL = DEFAULT_OPENROUTER_MODEL;
 export const LEDGER_VERSION = 1;
+
+export const CUSTOM_PROVIDER_PRESETS = Object.freeze([
+  Object.freeze({
+    id: 'ollama_local_clef_flash',
+    label: 'Ollama 로컬 (clef-flash)',
+    url: 'http://localhost:11434/v1/systemone',
+    model: 'clef-flash',
+    requiresKey: false,
+  }),
+  Object.freeze({
+    id: 'ollama_local_clef',
+    label: 'Ollama 로컬 (clef)',
+    url: 'http://localhost:11434/v1/systemone',
+    model: 'clef',
+    requiresKey: false,
+  }),
+  Object.freeze({
+    id: 'ollama_cloud_clef',
+    label: 'Ollama 클라우드 (clef)',
+    url: 'https://ollama.com/v1/systemone',
+    model: 'clef',
+    requiresKey: true,
+  }),
+]);
 
 export const STORAGE_KEYS = Object.freeze({
   // Synced plugin storage (never stores API keys or heavy snapshots)
@@ -18,6 +42,7 @@ export const STORAGE_KEYS = Object.freeze({
   // Device-local storage (API keys & per-chat snapshots/ledgers)
   localApiKey: 'jevcache:local:openrouter-api-key',
   localTypesafeApiKey: 'jevcache:local:typesafe-api-key',
+  localCustomApiKey: 'jevcache:local:custom-api-key',
   localScopeIndex: 'jevcache:local:scope-index',
   localScopePrefix: 'jevcache:local:scope:',
 });
@@ -59,6 +84,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   apiProvider: 'openrouter',
   model: DEFAULT_JEV_MODEL,
   pinnedModel: '',
+  customApiUrl: '',
+  customModel: '',
   timeoutMs: 4000,
   insertPosition: 'before_last_user',
   preChatSystemPromotion: 'smart',
@@ -88,18 +115,47 @@ function clampNumber(value, fallback, min, max, integer = false) {
   return integer ? Math.trunc(clamped) : clamped;
 }
 
+export function normalizeCustomApiUrl(rawUrl) {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) return '';
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return '';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+  if (!parsed.hostname) return '';
+
+  const rawPath = parsed.pathname || '';
+  const cleanPath = rawPath.replace(/\/+$/, '');
+  if (!cleanPath || cleanPath === '/') {
+    parsed.pathname = '/v1/systemone';
+  } else if (cleanPath === '/v1') {
+    parsed.pathname = '/v1/systemone';
+  } else {
+    parsed.pathname = cleanPath;
+  }
+  return parsed.toString();
+}
+
 export function resolveApiProvider(settings) {
-  return settings?.apiProvider === 'typesafe' ? 'typesafe' : 'openrouter';
+  if (settings?.apiProvider === 'typesafe') return 'typesafe';
+  if (settings?.apiProvider === 'custom') return 'custom';
+  return 'openrouter';
 }
 
 export function getDefaultModelForProvider(provider) {
-  return provider === 'typesafe' ? DEFAULT_TYPESAFE_MODEL : DEFAULT_OPENROUTER_MODEL;
+  if (provider === 'typesafe') return DEFAULT_TYPESAFE_MODEL;
+  if (provider === 'custom') return '';
+  return DEFAULT_OPENROUTER_MODEL;
 }
 
 export function resolveApiEndpoint(settings) {
-  return resolveApiProvider(settings) === 'typesafe'
-    ? TYPESAFE_SYSTEMONE_URL
-    : OPENROUTER_DECISIONS_URL;
+  const provider = resolveApiProvider(settings);
+  if (provider === 'typesafe') return TYPESAFE_SYSTEMONE_URL;
+  if (provider === 'custom') return normalizeCustomApiUrl(settings?.customApiUrl);
+  return OPENROUTER_DECISIONS_URL;
 }
 
 export function normalizeSettings(raw) {
@@ -108,6 +164,8 @@ export function normalizeSettings(raw) {
     ? input.apiProvider
     : DEFAULT_SETTINGS.apiProvider;
   const pinnedModel = typeof input.pinnedModel === 'string' ? input.pinnedModel.trim() : '';
+  const customApiUrl = typeof input.customApiUrl === 'string' ? input.customApiUrl.trim() : '';
+  const customModel = typeof input.customModel === 'string' ? input.customModel.trim() : '';
   const insertPosition = INSERT_POSITIONS.includes(input.insertPosition)
     ? input.insertPosition
     : DEFAULT_SETTINGS.insertPosition;
@@ -118,8 +176,10 @@ export function normalizeSettings(raw) {
   return {
     enabled: input.enabled !== false,
     apiProvider,
-    model: getDefaultModelForProvider(apiProvider),
+    model: apiProvider === 'custom' ? customModel : getDefaultModelForProvider(apiProvider),
     pinnedModel,
+    customApiUrl,
+    customModel,
     timeoutMs: clampNumber(input.timeoutMs, DEFAULT_SETTINGS.timeoutMs, 1000, 30000, true),
     insertPosition,
     preChatSystemPromotion,
@@ -201,6 +261,9 @@ export function normalizeSettings(raw) {
 
 export function resolveModelSlug(settings) {
   const provider = resolveApiProvider(settings);
+  if (provider === 'custom') {
+    return settings && typeof settings.customModel === 'string' ? settings.customModel.trim() : '';
+  }
   const pinned =
     settings && typeof settings.pinnedModel === 'string' ? settings.pinnedModel.trim() : '';
   if (!pinned) {
@@ -211,6 +274,14 @@ export function resolveModelSlug(settings) {
     return stripped || DEFAULT_TYPESAFE_MODEL;
   }
   return pinned;
+}
+
+export function hasUsableProviderConfig(settings, apiKey) {
+  const provider = resolveApiProvider(settings);
+  if (provider === 'custom') {
+    return Boolean(resolveApiEndpoint(settings) && resolveModelSlug(settings));
+  }
+  return Boolean(typeof apiKey === 'string' && apiKey.trim());
 }
 
 /**
