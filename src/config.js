@@ -1,9 +1,13 @@
-export const VERSION = '0.3.10';
+export const VERSION = '0.3.11';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
+export const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe']);
 export const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
-export const DEFAULT_JEV_MODEL = '~typesafe/jev-latest';
+export const TYPESAFE_SYSTEMONE_URL = 'https://api.typesafe.ai/v1/systemone';
+export const DEFAULT_OPENROUTER_MODEL = '~typesafe/jev-latest';
+export const DEFAULT_TYPESAFE_MODEL = 'jev-latest';
+export const DEFAULT_JEV_MODEL = DEFAULT_OPENROUTER_MODEL;
 export const LEDGER_VERSION = 1;
 
 export const STORAGE_KEYS = Object.freeze({
@@ -11,8 +15,9 @@ export const STORAGE_KEYS = Object.freeze({
   settings: 'jevcache:settings',
   stats: 'jevcache:stats',
   logs: 'jevcache:logs',
-  // Device-local storage (API key & per-chat snapshots/ledgers)
+  // Device-local storage (API keys & per-chat snapshots/ledgers)
   localApiKey: 'jevcache:local:openrouter-api-key',
+  localTypesafeApiKey: 'jevcache:local:typesafe-api-key',
   localScopeIndex: 'jevcache:local:scope-index',
   localScopePrefix: 'jevcache:local:scope:',
 });
@@ -51,6 +56,7 @@ export const SOURCE_CATEGORY_LABELS = Object.freeze({
 
 export const DEFAULT_SETTINGS = Object.freeze({
   enabled: true,
+  apiProvider: 'openrouter',
   model: DEFAULT_JEV_MODEL,
   pinnedModel: '',
   timeoutMs: 4000,
@@ -82,8 +88,25 @@ function clampNumber(value, fallback, min, max, integer = false) {
   return integer ? Math.trunc(clamped) : clamped;
 }
 
+export function resolveApiProvider(settings) {
+  return settings?.apiProvider === 'typesafe' ? 'typesafe' : 'openrouter';
+}
+
+export function getDefaultModelForProvider(provider) {
+  return provider === 'typesafe' ? DEFAULT_TYPESAFE_MODEL : DEFAULT_OPENROUTER_MODEL;
+}
+
+export function resolveApiEndpoint(settings) {
+  return resolveApiProvider(settings) === 'typesafe'
+    ? TYPESAFE_SYSTEMONE_URL
+    : OPENROUTER_DECISIONS_URL;
+}
+
 export function normalizeSettings(raw) {
   const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const apiProvider = API_PROVIDERS.includes(input.apiProvider)
+    ? input.apiProvider
+    : DEFAULT_SETTINGS.apiProvider;
   const pinnedModel = typeof input.pinnedModel === 'string' ? input.pinnedModel.trim() : '';
   const insertPosition = INSERT_POSITIONS.includes(input.insertPosition)
     ? input.insertPosition
@@ -94,7 +117,8 @@ export function normalizeSettings(raw) {
 
   return {
     enabled: input.enabled !== false,
-    model: DEFAULT_JEV_MODEL,
+    apiProvider,
+    model: getDefaultModelForProvider(apiProvider),
     pinnedModel,
     timeoutMs: clampNumber(input.timeoutMs, DEFAULT_SETTINGS.timeoutMs, 1000, 30000, true),
     insertPosition,
@@ -176,10 +200,17 @@ export function normalizeSettings(raw) {
 }
 
 export function resolveModelSlug(settings) {
-  const pinned = settings && typeof settings.pinnedModel === 'string'
-    ? settings.pinnedModel.trim()
-    : '';
-  return pinned || DEFAULT_JEV_MODEL;
+  const provider = resolveApiProvider(settings);
+  const pinned =
+    settings && typeof settings.pinnedModel === 'string' ? settings.pinnedModel.trim() : '';
+  if (!pinned) {
+    return getDefaultModelForProvider(provider);
+  }
+  if (provider === 'typesafe') {
+    const stripped = pinned.replace(/^~?typesafe\//i, '').trim();
+    return stripped || DEFAULT_TYPESAFE_MODEL;
+  }
+  return pinned;
 }
 
 /**

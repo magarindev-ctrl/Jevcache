@@ -1,8 +1,11 @@
 import {
   VERSION,
   DISPLAY_NAME,
-  DEFAULT_JEV_MODEL,
+  OPENROUTER_DECISIONS_URL,
+  TYPESAFE_SYSTEMONE_URL,
   DEFAULT_SETTINGS,
+  getDefaultModelForProvider,
+  resolveApiProvider,
   resolveModelSlug,
 } from './config.js';
 import { maskApiKeyPreview } from './storage.js';
@@ -148,6 +151,8 @@ export function createSettingsUI(controller) {
   let statusBanner = null; // { tone: 'ok'|'err'|'warn'|'', text: string }
   let testingConnection = false;
   let showKey = false;
+  let uiProvider = null;
+  const uiKeyDrafts = {};
 
   function ensureStyles() {
     if (typeof document === 'undefined') return;
@@ -167,14 +172,29 @@ export function createSettingsUI(controller) {
     if (typeof document === 'undefined' || !document.body) return;
     ensureStyles();
 
-    const [settings, apiKey, storageKind, stats, logs, currentScopeInfo] = await Promise.all([
+    const [
+      settings,
+      openrouterApiKey,
+      typesafeApiKey,
+      storageKind,
+      stats,
+      logs,
+      currentScopeInfo,
+    ] = await Promise.all([
       controller.getSettings(),
-      controller.getApiKey(),
+      controller.getApiKey('openrouter'),
+      controller.getApiKey('typesafe'),
       controller.getLocalStorageKind(),
       controller.getStats(),
       controller.getLogs(),
       controller.getCurrentScopeSummary(),
     ]);
+    const apiKeys = {
+      openrouter: openrouterApiKey,
+      typesafe: typesafeApiKey,
+    };
+    const activeProvider = resolveApiProvider(settings);
+    const activeProviderBadge = activeProvider === 'typesafe' ? 'TypeSafe' : 'OpenRouter';
 
     document.body.textContent = '';
 
@@ -188,7 +208,10 @@ export function createSettingsUI(controller) {
           className: `jc-badge ${settings.enabled ? 'on' : 'off'}`,
           text: settings.enabled ? '활성' : '비활성',
         }),
-        el('span', { className: 'jc-badge', text: resolveModelSlug(settings) }),
+        el('span', {
+          className: 'jc-badge',
+          text: `${activeProviderBadge} · ${resolveModelSlug(settings)}`,
+        }),
       ]),
       el('div', { className: 'jc-header-actions' }, [
         el('button', {
@@ -257,7 +280,7 @@ export function createSettingsUI(controller) {
     }
 
     if (activeTab === 'settings') {
-      body.appendChild(buildSettingsTab(settings, apiKey, storageKind, currentScopeInfo));
+      body.appendChild(buildSettingsTab(settings, apiKeys, storageKind, currentScopeInfo));
     } else if (activeTab === 'stats') {
       body.appendChild(buildStatsTab(stats));
     } else {
@@ -268,29 +291,116 @@ export function createSettingsUI(controller) {
     document.body.appendChild(shell);
   }
 
-  function buildSettingsTab(settings, apiKey, storageKind, currentScopeInfo) {
-    const frag = document.createDocumentFragment();
-    const draft = { ...settings };
+  function getProviderMeta(provider) {
+    if (provider === 'typesafe') {
+      return {
+        label: 'TypeSafe 공식 API',
+        keyLabel: 'TypeSafe API Key',
+        keyPlaceholder: 'sk-... (TypeSafe Console API Key)',
+        endpoint: TYPESAFE_SYSTEMONE_URL,
+        defaultModel: getDefaultModelForProvider('typesafe'),
+        pinnedPlaceholder: '예: jev-1.14.0 또는 jev-preview (비워두면 jev-latest)',
+      };
+    }
+    return {
+      label: 'OpenRouter',
+      keyLabel: 'OpenRouter API Key',
+      keyPlaceholder: 'sk-or-v1-...',
+      endpoint: OPENROUTER_DECISIONS_URL,
+      defaultModel: getDefaultModelForProvider('openrouter'),
+      pinnedPlaceholder: '예: typesafe/jev-1.14 (비워두면 ~typesafe/jev-latest)',
+    };
+  }
 
-    // 1. OpenRouter API Key & Jev Model
+  function buildSettingsTab(settings, apiKeys, storageKind, currentScopeInfo) {
+    const frag = document.createDocumentFragment();
+    const selectedProvider = uiProvider || resolveApiProvider(settings);
+    const draft = { ...settings, apiProvider: selectedProvider };
+    const getKeyValue = (provider) =>
+      Object.prototype.hasOwnProperty.call(uiKeyDrafts, provider)
+        ? uiKeyDrafts[provider]
+        : apiKeys?.[provider] || '';
+
+    const initialMeta = getProviderMeta(draft.apiProvider);
+
+    const formatKeyHelp = (provider) => {
+      const meta = getProviderMeta(provider);
+      return `API 키는 공급자별로 기기 로컬 저장소(${storageKind})에만 분리 저장되며 세이브/동기화에 포함되지 않고 로그에서 자동 마스킹됩니다. 엔드포인트: ${meta.endpoint} · 등록 상태: OpenRouter(${maskApiKeyPreview(apiKeys?.openrouter)}) / TypeSafe(${maskApiKeyPreview(apiKeys?.typesafe)})`;
+    };
+
+    // 1. API Provider, Key & Jev Model
+    const keyHelp = el('p', {
+      className: 'jc-help',
+      text: formatKeyHelp(draft.apiProvider),
+    });
+
+    const keyLabel = el('label', { text: initialMeta.keyLabel });
     const keyInput = el('input', {
       className: 'jc-input',
       type: showKey ? 'text' : 'password',
-      value: apiKey,
-      placeholder: 'sk-or-v1-...',
+      value: getKeyValue(draft.apiProvider),
+      placeholder: initialMeta.keyPlaceholder,
+      onInput: (e) => {
+        uiKeyDrafts[draft.apiProvider] = e.target.value;
+      },
     });
 
+    const defaultModelInput = el('input', {
+      className: 'jc-input',
+      type: 'text',
+      value: initialMeta.defaultModel,
+      disabled: true,
+    });
+
+    const pinnedModelInput = el('input', {
+      className: 'jc-input',
+      type: 'text',
+      value: draft.pinnedModel,
+      placeholder: initialMeta.pinnedPlaceholder,
+      onInput: (e) => {
+        draft.pinnedModel = e.target.value;
+      },
+    });
+
+    const providerSelect = el(
+      'select',
+      {
+        className: 'jc-select',
+        onChange: (e) => {
+          uiKeyDrafts[draft.apiProvider] = keyInput.value;
+          draft.apiProvider = e.target.value === 'typesafe' ? 'typesafe' : 'openrouter';
+          uiProvider = draft.apiProvider;
+          const meta = getProviderMeta(draft.apiProvider);
+          keyLabel.textContent = meta.keyLabel;
+          keyInput.placeholder = meta.keyPlaceholder;
+          keyInput.value = getKeyValue(draft.apiProvider);
+          keyHelp.textContent = formatKeyHelp(draft.apiProvider);
+          defaultModelInput.value = meta.defaultModel;
+          pinnedModelInput.placeholder = meta.pinnedPlaceholder;
+        },
+      },
+      [
+        el('option', {
+          value: 'openrouter',
+          text: `OpenRouter (${OPENROUTER_DECISIONS_URL})`,
+        }),
+        el('option', {
+          value: 'typesafe',
+          text: `TypeSafe 공식 API (${TYPESAFE_SYSTEMONE_URL})`,
+        }),
+      ]
+    );
+    providerSelect.value = draft.apiProvider;
+
     const apiCard = el('section', { className: 'jc-card' }, [
-      el('h2', { text: '1. OpenRouter 키 & Jev AI 모델' }),
-      el('p', {
-        className: 'jc-help',
-        text: `API 키는 세이브 파일과 분리된 기기 로컬 저장소(${storageKind})에만 저장되며, 로그에서는 자동 마스킹됩니다. 현재 등록 상태: ${maskApiKeyPreview(apiKey)}`,
-      }),
-      el('div', { className: 'jc-row' }, [
+      el('h2', { text: '1. API 공급자 · 키 & Jev AI 모델' }),
+      keyHelp,
+      el('div', { className: 'jc-grid' }, [
         el('div', { className: 'jc-field' }, [
-          el('label', { text: 'OpenRouter API Key' }),
-          keyInput,
+          el('label', { text: 'Jev API 공급자' }),
+          providerSelect,
         ]),
+        el('div', { className: 'jc-field' }, [keyLabel, keyInput]),
       ]),
       el('div', { className: 'jc-row' }, [
         el('div', { className: 'jc-header-actions' }, [
@@ -299,8 +409,20 @@ export function createSettingsUI(controller) {
             type: 'button',
             text: '키 저장',
             onClick: async () => {
-              await controller.saveApiKey(keyInput.value);
-              setStatus('ok', keyInput.value.trim() ? 'OpenRouter API 키를 기기 로컬 저장소에 저장했습니다.' : '저장된 API 키를 삭제했습니다.');
+              const targetProvider = draft.apiProvider;
+              const meta = getProviderMeta(targetProvider);
+              await controller.saveApiKey(keyInput.value, targetProvider);
+              delete uiKeyDrafts[targetProvider];
+              uiProvider = targetProvider;
+              if (targetProvider !== resolveApiProvider(settings)) {
+                await controller.saveSettings({ ...settings, apiProvider: targetProvider });
+              }
+              setStatus(
+                'ok',
+                keyInput.value.trim()
+                  ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
+                  : `저장된 ${meta.label} 키를 삭제했습니다.`
+              );
               await render();
             },
           }),
@@ -309,6 +431,8 @@ export function createSettingsUI(controller) {
             type: 'button',
             text: showKey ? '숨기기' : '보기',
             onClick: async () => {
+              uiKeyDrafts[draft.apiProvider] = keyInput.value;
+              uiProvider = draft.apiProvider;
               showKey = !showKey;
               await render();
             },
@@ -319,19 +443,26 @@ export function createSettingsUI(controller) {
             disabled: testingConnection,
             text: testingConnection ? '테스트 중…' : '연결 테스트',
             onClick: async () => {
+              const targetProvider = draft.apiProvider;
+              const meta = getProviderMeta(targetProvider);
+              uiKeyDrafts[targetProvider] = keyInput.value;
+              uiProvider = targetProvider;
               testingConnection = true;
-              setStatus('', 'OpenRouter Jev Decisions API 연결을 확인하고 있습니다…');
+              setStatus('', `${meta.label} Jev 연결을 확인하고 있습니다…`);
               await render();
               try {
-                const keyToTest = keyInput.value.trim() || apiKey;
-                const res = await controller.testConnection(keyToTest);
+                const keyToTest = keyInput.value.trim() || apiKeys?.[targetProvider] || '';
+                const res = await controller.testConnection(keyToTest, {
+                  apiProvider: targetProvider,
+                  pinnedModel: draft.pinnedModel,
+                });
                 if (res.ok) {
                   setStatus(
                     'ok',
-                    `연결 성공 · 해석 모델: ${res.resolvedModel} · 지연: ${res.latencyMs}ms · 비용: ${formatUsd(res.usage?.costUsd)}`
+                    `${meta.label} 연결 성공 · 해석 모델: ${res.resolvedModel} · 지연: ${res.latencyMs}ms · 비용: ${formatUsd(res.usage?.costUsd)}`
                   );
                 } else {
-                  setStatus('err', `연결 실패 (${res.reason}): ${res.error}`);
+                  setStatus('err', `${meta.label} 연결 실패 (${res.reason}): ${res.error}`);
                 }
               } finally {
                 testingConnection = false;
@@ -344,24 +475,11 @@ export function createSettingsUI(controller) {
       el('div', { className: 'jc-grid' }, [
         el('div', { className: 'jc-field' }, [
           el('label', { text: '자동 등록 기본 모델 (읽기 전용)' }),
-          el('input', {
-            className: 'jc-input',
-            type: 'text',
-            value: DEFAULT_JEV_MODEL,
-            disabled: true,
-          }),
+          defaultModelInput,
         ]),
         el('div', { className: 'jc-field' }, [
           el('label', { text: '모델 버전 고정 (선택 · 비우면 최신 자동 추적)' }),
-          el('input', {
-            className: 'jc-input',
-            type: 'text',
-            value: draft.pinnedModel,
-            placeholder: '예: typesafe/jev-1.14 (비워두면 ~typesafe/jev-latest)',
-            onInput: (e) => {
-              draft.pinnedModel = e.target.value;
-            },
-          }),
+          pinnedModelInput,
         ]),
       ]),
     ]);
@@ -674,6 +792,7 @@ export function createSettingsUI(controller) {
             text: '설정 저장',
             onClick: async () => {
               await controller.saveSettings(draft);
+              uiProvider = resolveApiProvider(draft);
               setStatus('ok', '설정을 저장했습니다.');
               await render();
             },
@@ -684,6 +803,7 @@ export function createSettingsUI(controller) {
             text: '기본값 복원',
             onClick: async () => {
               await controller.saveSettings(DEFAULT_SETTINGS);
+              uiProvider = DEFAULT_SETTINGS.apiProvider;
               setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
               await render();
             },

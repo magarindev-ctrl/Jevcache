@@ -1,7 +1,7 @@
 {
   "name": "jevcache",
-  "version": "0.3.10",
-  "description": "RisuAI prompt caching optimizer powered by OpenRouter TypeSafe Jev (~typesafe/jev-latest)",
+  "version": "0.3.11",
+  "description": "RisuAI prompt caching optimizer powered by TypeSafe Jev (OpenRouter & TypeSafe Direct API)",
   "type": "module",
   "private": true,
   "scripts": {

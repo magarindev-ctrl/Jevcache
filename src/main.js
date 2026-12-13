@@ -2,6 +2,8 @@ import {
   VERSION,
   DISPLAY_NAME,
   RECENT_REQUEST_TTL_MS,
+  normalizeSettings,
+  resolveApiProvider,
   estimateTokens,
 } from './config.js';
 import { createStorage, redactString } from './storage.js';
@@ -81,9 +83,10 @@ export function createJevcacheController(api, options = {}) {
         return messages;
       }
 
+      const provider = resolveApiProvider(settings);
       const scope = await resolveChatScope(api, messages, settings);
       const rawHash = rawMessagesHash(messages);
-      const cacheKey = `${scope.scopeKey}:${settings.preChatSystemPromotion || 'smart'}:${settings.hoistSystemPreChat !== false ? '1' : '0'}:${settings.tailOptimizationEnabled !== false ? '1' : '0'}:${settings.adaptiveTailRefinement !== false ? '1' : '0'}:${settings.maxJevCallsPerTurn || 3}:${rawHash}`;
+      const cacheKey = `${scope.scopeKey}:${provider}:${settings.preChatSystemPromotion || 'smart'}:${settings.hoistSystemPreChat !== false ? '1' : '0'}:${settings.tailOptimizationEnabled !== false ? '1' : '0'}:${settings.adaptiveTailRefinement !== false ? '1' : '0'}:${settings.maxJevCallsPerTurn || 3}:${rawHash}`;
 
       pruneRecentCache(nowMs);
       const recent = recentRawCache.get(cacheKey);
@@ -93,7 +96,7 @@ export function createJevcacheController(api, options = {}) {
 
       const [prevScopeState, apiKey] = await Promise.all([
         storage.getScopeState(scope.scopeKey),
-        storage.getApiKey(),
+        storage.getApiKey(provider),
       ]);
 
       const result = await processRequestTurn({
@@ -203,6 +206,7 @@ export function createJevcacheController(api, options = {}) {
           jev: result.jevResult
             ? {
                 ok: result.jevResult.ok,
+                provider,
                 model: result.jevResult.resolvedModel || null,
                 calls: result.jevResult.callCount || 0,
                 stages: result.jevResult.stages || [],
@@ -323,8 +327,8 @@ export function createJevcacheController(api, options = {}) {
     getCurrentScopeSummary,
     getSettings: () => storage.getSettings(),
     saveSettings: (next) => storage.saveSettings(next),
-    getApiKey: () => storage.getApiKey(),
-    saveApiKey: (key) => storage.setApiKey(key),
+    getApiKey: (provider = 'openrouter') => storage.getApiKey(provider),
+    saveApiKey: (key, provider = 'openrouter') => storage.setApiKey(key, provider),
     getLocalStorageKind: () => storage.getLocalStorageKind(),
     getStats: () => storage.getStats(),
     resetStats: () => storage.resetStats(),
@@ -335,13 +339,22 @@ export function createJevcacheController(api, options = {}) {
       recentRawCache.clear();
       await storage.appendLog('warn', 'scope.clear_all', {});
     },
-    async testConnection(keyOverride) {
-      const [settings, savedKey] = await Promise.all([
-        storage.getSettings(),
-        storage.getApiKey(),
-      ]);
-      const key = typeof keyOverride === 'string' && keyOverride.trim() ? keyOverride.trim() : savedKey;
-      const res = await testJevConnection({ apiKey: key, settings, fetchFn, api });
+    async testConnection(keyOverride, settingsOverride = null) {
+      const savedSettings = await storage.getSettings();
+      const effectiveSettings =
+        settingsOverride && typeof settingsOverride === 'object'
+          ? normalizeSettings({ ...savedSettings, ...settingsOverride })
+          : savedSettings;
+      const provider = resolveApiProvider(effectiveSettings);
+      const savedKey = await storage.getApiKey(provider);
+      const key =
+        typeof keyOverride === 'string' && keyOverride.trim() ? keyOverride.trim() : savedKey;
+      const res = await testJevConnection({
+        apiKey: key,
+        settings: effectiveSettings,
+        fetchFn,
+        api,
+      });
       if (res.ok) {
         await storage.updateStats((st) => {
           st.jevCalls += 1;
@@ -351,12 +364,14 @@ export function createJevcacheController(api, options = {}) {
           st.lastResolvedModel = res.resolvedModel || st.lastResolvedModel;
         });
         await storage.appendLog('info', 'connection.test_ok', {
+          provider,
           model: res.resolvedModel,
           latencyMs: res.latencyMs,
           costUsd: res.usage?.costUsd || 0,
         });
       } else {
         await storage.appendLog('error', 'connection.test_failed', {
+          provider,
           reason: res.reason,
           httpStatus: res.httpStatus || null,
           error: res.error,

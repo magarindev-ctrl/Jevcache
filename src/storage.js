@@ -7,12 +7,13 @@ import {
 } from './config.js';
 
 const SENSITIVE_KEY_RE =
-  /^(authorization|api[-_]?key|openrouter[-_]?api[-_]?key|token|secret|password|private[-_]?key|cookie)$/i;
+  /^(authorization|api[-_]?key|openrouter[-_]?api[-_]?key|typesafe[-_]?api[-_]?key|token|secret|password|private[-_]?key|cookie)$/i;
 
 export function redactString(input) {
   if (typeof input !== 'string') return input;
   return input
     .replace(/\bsk-or-[A-Za-z0-9_-]{8,}\b/gi, 'sk-or-[REDACTED]')
+    .replace(/\b(?:sk|ts)[-_](?:live|test|proj|key|v\d+)?[-_]?[A-Za-z0-9_-]{14,}\b/gi, 'sk-[REDACTED]')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
     .replace(
       /(https?:\/\/[^\s<>"'?#]+)\?([^\s<>"'#]+)/gi,
@@ -182,24 +183,28 @@ export function createStorage(api) {
       return info.kind;
     },
 
-    // --- OpenRouter API Key (strictly device-local, never synced to pluginStorage) ---
-    async getApiKey() {
+    // --- Provider API Keys (strictly device-local, never synced to pluginStorage) ---
+    async getApiKey(provider = 'openrouter') {
+      const storageKey =
+        provider === 'typesafe' ? STORAGE_KEYS.localTypesafeApiKey : STORAGE_KEYS.localApiKey;
       const { driver } = await getLocalDriver();
-      const raw = await driver.getItem(STORAGE_KEYS.localApiKey);
+      const raw = await driver.getItem(storageKey);
       if (typeof raw === 'string') return raw.trim();
       if (raw && typeof raw === 'object' && typeof raw.key === 'string') return raw.key.trim();
       return '';
     },
 
-    async setApiKey(apiKey) {
+    async setApiKey(apiKey, provider = 'openrouter') {
+      const storageKey =
+        provider === 'typesafe' ? STORAGE_KEYS.localTypesafeApiKey : STORAGE_KEYS.localApiKey;
       const trimmed = typeof apiKey === 'string' ? apiKey.trim() : '';
       return enqueue(async () => {
         if (!trimmed) {
-          await removeLocalKey(STORAGE_KEYS.localApiKey);
+          await removeLocalKey(storageKey);
           return '';
         }
         const { driver, structured } = await getLocalDriver();
-        await driver.setItem(STORAGE_KEYS.localApiKey, structured ? { key: trimmed } : trimmed);
+        await driver.setItem(storageKey, structured ? { key: trimmed } : trimmed);
         return trimmed;
       });
     },

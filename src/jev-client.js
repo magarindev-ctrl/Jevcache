@@ -1,5 +1,7 @@
 import {
   OPENROUTER_DECISIONS_URL,
+  TYPESAFE_SYSTEMONE_URL,
+  resolveApiProvider,
   resolveModelSlug,
   utf8ByteLength,
 } from './config.js';
@@ -206,6 +208,7 @@ function getDefaultFetch(api) {
 
 export async function callJevDecisions({
   apiKey,
+  provider = 'openrouter',
   model,
   state,
   questions,
@@ -213,9 +216,19 @@ export async function callJevDecisions({
   fetchFn = null,
   api = null,
 }) {
+  const resolvedProvider = provider === 'typesafe' ? 'typesafe' : 'openrouter';
+  const endpoint =
+    resolvedProvider === 'typesafe' ? TYPESAFE_SYSTEMONE_URL : OPENROUTER_DECISIONS_URL;
+  const providerLabel = resolvedProvider === 'typesafe' ? 'TypeSafe API' : 'OpenRouter';
+
   const key = typeof apiKey === 'string' ? apiKey.trim() : '';
   if (!key) {
-    return { ok: false, reason: 'missing_api_key', error: 'OpenRouter API 키가 등록되지 않았습니다.', latencyMs: 0 };
+    return {
+      ok: false,
+      reason: 'missing_api_key',
+      error: `${providerLabel} 키가 등록되지 않았습니다.`,
+      latencyMs: 0,
+    };
   }
 
   const fetcher = fetchFn || getDefaultFetch(api);
@@ -239,15 +252,23 @@ export async function callJevDecisions({
     }, timeoutMs);
   }
 
+  const headers =
+    resolvedProvider === 'typesafe'
+      ? {
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+        }
+      : {
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': 'https://github.com/magarindev-ctrl/Jevcache',
+          'X-Title': 'Jevcache',
+        };
+
   try {
-    const response = await fetcher(OPENROUTER_DECISIONS_URL, {
+    const response = await fetcher(endpoint, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${key}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': 'https://github.com/magarindev-ctrl/Jevcache',
-        'X-Title': 'Jevcache',
-      },
+      headers,
       body: JSON.stringify({ model, state, questions }),
       ...(controller ? { signal: controller.signal } : {}),
     });
@@ -269,14 +290,33 @@ export async function callJevDecisions({
     }
 
     if (!response?.ok) {
+      const detailMsg = Array.isArray(data?.detail)
+        ? data.detail
+            .map((d) => (typeof d === 'string' ? d : d?.msg || d?.message || JSON.stringify(d)))
+            .join('; ')
+        : typeof data?.detail === 'string'
+          ? data.detail
+          : '';
       const apiMsg =
         data?.error?.message ||
         (typeof data?.error === 'string' ? data.error : '') ||
+        detailMsg ||
+        (typeof data?.message === 'string' ? data.message : '') ||
         rawText.slice(0, 200) ||
         `HTTP ${status}`;
+      const reason =
+        status === 401 || status === 403
+          ? 'auth_error'
+          : status === 429
+            ? 'rate_limited'
+            : status === 529
+              ? 'overloaded'
+              : status === 422
+                ? 'validation_error'
+                : 'http_error';
       return {
         ok: false,
-        reason: status === 401 || status === 403 ? 'auth_error' : status === 429 ? 'rate_limited' : 'http_error',
+        reason,
         httpStatus: status,
         error: redactString(String(apiMsg)),
         latencyMs,
@@ -288,7 +328,7 @@ export async function callJevDecisions({
         ok: false,
         reason: 'invalid_response',
         httpStatus: status,
-        error: 'OpenRouter Decisions 응답에 answers 필드가 없습니다.',
+        error: `${providerLabel} 응답에 answers 필드가 없습니다.`,
         latencyMs,
       };
     }
@@ -297,21 +337,23 @@ export async function callJevDecisions({
     const inputTokens = Number.isFinite(Number(usage.input_tokens)) ? Math.max(0, Math.trunc(Number(usage.input_tokens))) : 0;
     const outputTokens = Number.isFinite(Number(usage.output_tokens)) ? Math.max(0, Math.trunc(Number(usage.output_tokens))) : 0;
     const rawCost = Number(usage.cost);
-    const costUsd = Number.isFinite(rawCost) && rawCost >= 0
+    const hasExactCost = usage.cost !== undefined && usage.cost !== null && Number.isFinite(rawCost) && rawCost >= 0;
+    const costUsd = hasExactCost
       ? rawCost
       : inputTokens * JEV_INPUT_PRICE_PER_TOKEN;
 
     return {
       ok: true,
       id: data.id || null,
+      apiProvider: resolvedProvider,
       resolvedModel: String(data.model || model),
-      provider: data.provider || 'TypeSafe',
+      provider: data.provider || (resolvedProvider === 'typesafe' ? 'TypeSafe Direct' : 'TypeSafe'),
       answers: data.answers,
       usage: {
         inputTokens,
         outputTokens,
         costUsd,
-        costEstimated: !(Number.isFinite(rawCost) && rawCost >= 0),
+        costEstimated: !hasExactCost,
       },
       latencyMs,
     };
@@ -469,11 +511,13 @@ export async function evaluateHunksWithJev({
     };
   }
 
+  const provider = resolveApiProvider(settings);
   const results = await Promise.all(
     batches.map((batch) => {
       const payload = buildDecisionBatchPayload(batch, settings, threeTurnProfile);
       return callJevDecisions({
         apiKey,
+        provider,
         model: payload.model,
         state: payload.state,
         questions: payload.questions,
@@ -742,6 +786,7 @@ export async function evaluateTailLayoutWithJev({
   const payload = buildTailLayoutPayload(list, contextInfo, settings);
   const res = await callJevDecisions({
     apiKey,
+    provider: resolveApiProvider(settings),
     model: payload.model,
     state: payload.state,
     questions: payload.questions,
@@ -949,6 +994,7 @@ export async function evaluateTailRefinementWithJev({
   const payload = buildTailRefinementPayload(list, tailContext, settings);
   const res = await callJevDecisions({
     apiKey,
+    provider: resolveApiProvider(settings),
     model: payload.model,
     state: payload.state,
     questions: payload.questions,
@@ -987,11 +1033,17 @@ export async function evaluateTailRefinementWithJev({
 }
 
 export async function testJevConnection({ apiKey, settings, fetchFn = null, api = null }) {
+  const provider = resolveApiProvider(settings);
   const model = resolveModelSlug(settings);
+  const pingLabel =
+    provider === 'typesafe'
+      ? 'Jevcache TypeSafe API connectivity check'
+      : 'Jevcache OpenRouter connectivity check';
   return callJevDecisions({
     apiKey,
+    provider,
     model,
-    state: { ping: 'Jevcache OpenRouter connectivity check', status: 'ok' },
+    state: { ping: pingLabel, status: 'ok' },
     questions: {
       ready: {
         type: 'noul',

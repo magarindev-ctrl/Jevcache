@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_SETTINGS, DEFAULT_JEV_MODEL, utf8ByteLength } from '../src/config.js';
+import {
+  DEFAULT_SETTINGS,
+  DEFAULT_JEV_MODEL,
+  DEFAULT_TYPESAFE_MODEL,
+  TYPESAFE_SYSTEMONE_URL,
+  resolveModelSlug,
+  utf8ByteLength,
+} from '../src/config.js';
 import { redactString, redactObject } from '../src/storage.js';
 import {
   buildDecisionBatchPayload,
@@ -15,6 +22,7 @@ import {
   buildTailRefinementPayload,
   interpretTailRefinementDecision,
   evaluateTailRefinementWithJev,
+  testJevConnection,
 } from '../src/jev-client.js';
 
 test('buildDecisionBatchPayload defaults to ~typesafe/jev-latest and respects 32KB budget', () => {
@@ -629,6 +637,98 @@ test('v0.3.6: interpretTailLayoutDecision hoists large (>=1000 tok) low-recency 
     0
   );
   assert.equal(keptHighRecency.action, 'keep_at_tail');
+});
+
+test('v0.3.11: TypeSafe Direct API calls /v1/systemone with Bearer auth, jev-latest normalization, cost estimation, and 422/529 handling', async () => {
+  const tsSettings = { ...DEFAULT_SETTINGS, apiProvider: 'typesafe', pinnedModel: '' };
+  assert.equal(resolveModelSlug(tsSettings), DEFAULT_TYPESAFE_MODEL);
+  assert.equal(resolveModelSlug({ ...tsSettings, pinnedModel: '~typesafe/jev-latest' }), 'jev-latest');
+  assert.equal(resolveModelSlug({ ...tsSettings, pinnedModel: 'typesafe/jev-1.14.0' }), 'jev-1.14.0');
+  assert.equal(resolveModelSlug({ ...tsSettings, pinnedModel: 'jev-preview' }), 'jev-preview');
+
+  const seenCalls = [];
+  const mockFetch = async (url, opts) => {
+    seenCalls.push({ url, headers: opts.headers, body: JSON.parse(opts.body) });
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          model: 'jev-1.14.0',
+          answers: {
+            ready: { type: 'noul', noul: 0.99 },
+          },
+          usage: { input_tokens: 1000, output_tokens: 14 },
+        });
+      },
+    };
+  };
+
+  const res = await testJevConnection({
+    apiKey: 'sk-ts-direct-secret-9876543210',
+    settings: tsSettings,
+    fetchFn: mockFetch,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.apiProvider, 'typesafe');
+  assert.equal(res.resolvedModel, 'jev-1.14.0');
+  assert.equal(res.provider, 'TypeSafe Direct');
+  assert.equal(res.usage.inputTokens, 1000);
+  assert.equal(res.usage.outputTokens, 14);
+  assert.equal(res.usage.costEstimated, true);
+  assert.ok(Math.abs(res.usage.costUsd - 0.000042) < 1e-12);
+
+  assert.equal(seenCalls.length, 1);
+  assert.equal(seenCalls[0].url, TYPESAFE_SYSTEMONE_URL);
+  assert.equal(seenCalls[0].headers.Authorization, 'Bearer sk-ts-direct-secret-9876543210');
+  assert.equal(seenCalls[0].headers['HTTP-Referer'], undefined, 'TypeSafe Direct API must not send OpenRouter headers');
+  assert.equal(seenCalls[0].headers['X-Title'], undefined);
+  assert.equal(seenCalls[0].body.model, 'jev-latest');
+
+  // Verify 422 validation error (detail array) and 529 overloaded status handling
+  const res422 = await callJevDecisions({
+    apiKey: 'sk-ts-direct-secret-9876543210',
+    provider: 'typesafe',
+    model: 'jev-latest',
+    state: 'bad',
+    questions: {},
+    fetchFn: async () => ({
+      ok: false,
+      status: 422,
+      async text() {
+        return JSON.stringify({ detail: [{ msg: 'questions must not be empty' }] });
+      },
+    }),
+  });
+  assert.equal(res422.ok, false);
+  assert.equal(res422.reason, 'validation_error');
+  assert.ok(res422.error.includes('questions must not be empty'));
+
+  const res529 = await callJevDecisions({
+    apiKey: 'sk-ts-direct-secret-9876543210',
+    provider: 'typesafe',
+    model: 'jev-latest',
+    state: 'ping',
+    questions: { q: { type: 'noul', instructions: 'ok?' } },
+    fetchFn: async () => ({
+      ok: false,
+      status: 529,
+      async text() {
+        return JSON.stringify({ message: 'Service temporarily overloaded' });
+      },
+    }),
+  });
+  assert.equal(res529.ok, false);
+  assert.equal(res529.reason, 'overloaded');
+
+  // Verify TypeSafe API key redaction in strings and objects
+  const redactedStr = redactString('Auth failed for sk-live-abcdef1234567890 and ts_live_9876543210abcdef');
+  assert.equal(redactedStr.includes('abcdef1234567890'), false);
+  assert.equal(redactedStr.includes('9876543210abcdef'), false);
+  const redactedObj = redactObject({ typesafe_api_key: 'sk-live-secret99999999999', ok: true });
+  assert.equal(redactedObj.typesafe_api_key, '[REDACTED]');
+  assert.equal(redactedObj.ok, true);
 });
 
 

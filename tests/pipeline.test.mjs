@@ -320,7 +320,7 @@ test('resolveChatScope prefers getChatFromIndex over PocketRisu _placeholder stu
 
   const logs = await ctrl.getLogs();
   assert.equal(logs[0].event, 'request.baseline_created');
-  assert.equal(logs[0].details.v, '0.3.10');
+  assert.equal(logs[0].details.v, '0.3.11');
   assert.equal(logs[0].details.scopeKey, 'char:char-pocket:chat:chat-pocket-1');
   assert.equal(logs[0].details.diag.storeChatIds, 4);
   assert.equal(logs[0].details.diag.preChatCount, 1);
@@ -564,5 +564,110 @@ test('initJevcachePlugin rebinds beforeRequest behind slower sibling plugins wit
   await api._debug.unloadHooks[0]();
   const finalOrder = [...api._debug.replacers.get('beforeRequest')];
   assert.deepEqual(finalOrder, [siblingFormatter]);
+});
+
+test('v0.3.11: End-to-end controller supports TypeSafe Direct API with isolated dual-provider local keys and live provider switching', async () => {
+  const seenUrls = [];
+  const seenAuth = [];
+  const seenModels = [];
+
+  const mockFetch = async (url, opts) => {
+    seenUrls.push(url);
+    seenAuth.push(opts.headers.Authorization);
+    const body = JSON.parse(opts.body);
+    seenModels.push(body.model);
+
+    if (body.questions?.ready) {
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            model: 'jev-1.14.0',
+            answers: { ready: { type: 'noul', noul: 0.98 } },
+            usage: { input_tokens: 180, output_tokens: 10 },
+          });
+        },
+      };
+    }
+
+    const answers = {};
+    for (let i = 0; i < (body.state.hunks || []).length; i++) {
+      answers[`h${i}_action`] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 };
+      answers[`h${i}_boundary`] = { type: 'choice', choice: 'L0_line', confidence: 0.92 };
+      answers[`h${i}_source`] = { type: 'choice', choice: 'status_tracker', confidence: 0.94 };
+      answers[`h${i}_contradiction`] = { type: 'noul', noul: 0.15 };
+      answers[`h${i}_priority`] = { type: 'score', score: 1.8 };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          model: 'jev-1.14.0',
+          answers,
+          usage: { input_tokens: 650, output_tokens: 24 },
+        });
+      },
+    };
+  };
+
+  const api = createMockRisuApi({ nativeFetch: mockFetch });
+  let clock = 500_000;
+  const ctrl = createJevcacheController(api, { nowFn: () => clock });
+
+  // Store BOTH OpenRouter and TypeSafe keys independently in device-local storage
+  await ctrl.saveApiKey('sk-or-v1-openrouter-key-11111111', 'openrouter');
+  await ctrl.saveApiKey('sk-ts-direct-key-22222222222222', 'typesafe');
+  assert.equal(await ctrl.getApiKey('openrouter'), 'sk-or-v1-openrouter-key-11111111');
+  assert.equal(await ctrl.getApiKey('typesafe'), 'sk-ts-direct-key-22222222222222');
+
+  // Neither key may ever touch synced pluginStorage!
+  const syncedDump = JSON.stringify([...api._debug.pluginStore.entries()]);
+  assert.equal(syncedDump.includes('openrouter-key-11111111'), false);
+  assert.equal(syncedDump.includes('direct-key-22222222222222'), false);
+
+  // Live connection test against TypeSafe BEFORE saving apiProvider setting
+  const testRes = await ctrl.testConnection('', { apiProvider: 'typesafe' });
+  assert.equal(testRes.ok, true);
+  assert.equal(testRes.resolvedModel, 'jev-1.14.0');
+  assert.equal(seenUrls[0], 'https://api.typesafe.ai/v1/systemone');
+  assert.equal(seenAuth[0], 'Bearer sk-ts-direct-key-22222222222222');
+  assert.equal(seenModels[0], 'jev-latest');
+
+  // Switch active provider to TypeSafe Direct API and run 2 turns
+  await ctrl.saveSettings({ ...(await ctrl.getSettings()), apiProvider: 'typesafe' });
+
+  const baseSys = 'System rules.\n'.repeat(18);
+  await ctrl.handleBeforeRequest(
+    [
+      { role: 'system', content: `${baseSys}HP: 100/100` },
+      { role: 'user', memo: 'm1', removable: true, content: '첫 턴' },
+    ],
+    'model'
+  );
+
+  clock += 4000;
+  const out1 = await ctrl.handleBeforeRequest(
+    [
+      { role: 'system', content: `${baseSys}HP: 65/100` },
+      { role: 'user', memo: 'm1', removable: true, content: '첫 턴' },
+      { role: 'assistant', memo: 'm2', removable: true, content: '첫 응답' },
+      { role: 'user', memo: 'm3', removable: true, content: '둘째 턴' },
+    ],
+    'model'
+  );
+
+  assert.equal(seenUrls.length, 2);
+  assert.equal(seenUrls[1], 'https://api.typesafe.ai/v1/systemone');
+  assert.equal(seenAuth[1], 'Bearer sk-ts-direct-key-22222222222222');
+  assert.equal(seenModels[1], 'jev-latest');
+  assert.equal(out1[0].content, `${baseSys}HP: 100/100`, 'Prefix must stay frozen');
+  assert.ok(out1.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 65/100')));
+
+  const logs = await ctrl.getLogs();
+  assert.equal(logs[0].event, 'request.relocated');
+  assert.equal(logs[0].details.jev.provider, 'typesafe');
+  assert.equal(logs[0].details.jev.model, 'jev-1.14.0');
 });
 
