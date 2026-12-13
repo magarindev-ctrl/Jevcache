@@ -663,6 +663,33 @@ export function promotePreChatMessages(
   };
 }
 
+/**
+ * Demote any `role: 'system'` message placed AFTER the sealed leading `frozenPreChat` zone
+ * (inside appended chat turns, sliding chat, or kept trailing post-chat cards) to `role: 'user'`.
+ *
+ * OpenAI-to-Gemini proxies extract EVERY `role: 'system'` message across the entire `messages[]`
+ * array into `systemInstruction`. Leaving a newly appended turn (formatted as `role: 'system'`
+ * by a preset/module) or a mutating tail card as `role: 'system'` mutates `systemInstruction` on
+ * every turn, breaking Checkpoint #1 AND shifting all of `contents[]` (0.0% server cache hit even
+ * at 98.5% OpenAI prefix match!). Demoting them to `role: 'user'` seals `systemInstruction`
+ * byte-exact across the entire Epoch while keeping trailing instructions at their true tail position.
+ */
+export function sealPostPreChatSystemRoles(messages, enabled = true) {
+  const list = cloneMessages(messages);
+  if (!enabled || list.length === 0) {
+    return { messages: list, demotedCount: 0 };
+  }
+  let demotedCount = 0;
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (m && m.role === 'system' && !isNewChatMarker(m)) {
+      list[i] = { ...m, role: 'user' };
+      demotedCount += 1;
+    }
+  }
+  return { messages: list, demotedCount };
+}
+
 export const TAIL_PLAN_VERSION = 1;
 const MIN_TAIL_OPTIMIZE_CHARS = 160;
 export const BASELINE_TAIL_OPT_MIN_TOKENS = 1200;

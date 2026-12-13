@@ -805,9 +805,11 @@ test('Split-range template (pinned early turns + summaries + sliding tail) freez
   assert.equal(r2.outcome, 'relocated');
   assert.equal(r2.reason, 'jev_relocated_sliding_window');
   assert.equal(r2.prefixPreserved, true);
-  // All 7 pre-sliding segments (policy, TurnMeta, NewChat, p1, p2, systemized, [System]) MUST stay byte-exact frozen!
+  // All 7 pre-sliding segments (policy, TurnMeta, NewChat, p1, p2, systemized->user, [System]) MUST stay byte-exact frozen!
   assert.equal(r2.nextScopeState.frozenPreChat.length, 7);
-  assert.equal(findCommonPrefix(raw1.slice(0, 7), r2.messages).preserved, true);
+  assert.equal(r1.messages[5].role, 'user');
+  assert.equal(r2.messages[5].role, 'user');
+  assert.equal(findCommonPrefix(r1.messages.slice(0, 7), r2.messages).preserved, true);
   assert.equal(r2.diag.midDeleted, 0);
   assert.equal(r2.diag.frontTrimmed, 2);
 
@@ -3673,6 +3675,255 @@ test('v0.3.8: low-confidence removed hunks (e.g. summarized old turns scrolling 
   assert.equal(decHigh.action, 'relocate_to_tail');
   assert.equal(decHigh.lowActionConfidenceFallback, false);
 });
+
+test('v0.3.9: sealPostPreChatSystemRoles keeps OpenAI-to-Gemini proxy systemInstruction 100% byte-identical across 4 turns even when appended turns and mutating tail cards arrive as role:system', async () => {
+  // Simulate an OpenAI-to-Gemini proxy that extracts ALL `role === "system"` messages anywhere in
+  // `messages[]` into `systemInstruction` and places the rest into `contents[]`.
+  const extractProxySystemInstruction = (msgs) =>
+    msgs
+      .filter((m) => m && m.role === 'system')
+      .map((m) => String(m.content || ''))
+      .join('\n\n');
+
+  const mkMemory = (items) =>
+    `[Memory]\n${items.map((x) => `- [Episode ${x}] Detailed summary of scene ${x} with cast and location notes.`).join('\n')}`;
+
+  const makePrompt = ({ pastTurns, memItems, tailMem, tinyCounter }) => [
+    { role: 'system', content: '<policy>Platform Safety Instructions</policy>\n' + 'Rule. '.repeat(120) },
+    { role: 'user', content: '[OOC] Ready?' },
+    { role: 'assistant', content: 'Ready.' },
+    ...pastTurns,
+    { role: 'system', content: '[Depth Card A] Static pacing rule '.repeat(5) },
+    { role: 'system', content: '[Depth Card B] Static style rule '.repeat(5) },
+    { role: 'user', content: '[Depth Card C] Anchor note' },
+    { role: 'user', removable: true, content: mkMemory(memItems) },
+    { role: 'user', content: 'Post card 1 (138 tok). '.repeat(14) },
+    { role: 'system', content: '<JevNameLine>Character Names</JevNameLine>' },
+    { role: 'system', content: `<RollingTail>\n${tailMem.join('\n\n')}\n</RollingTail>` },
+    { role: 'system', content: `[Image Tag Check] Verify tags on turn ${tinyCounter}` },
+    { role: 'user', content: 'Tiny post directive' },
+  ];
+
+  const mockLayout = async ({ candidateSlots }) => ({
+    ok: true,
+    resolvedModel: 'typesafe/jev-1.14',
+    callCount: 1,
+    usage: { inputTokens: 400, costUsd: 0.00002 },
+    decisions: candidateSlots.map((s) => ({
+      negOffset: s.negOffset,
+      action: s.estimatedTokens >= 800 ? 'freeze_base_and_diff' : 'keep_at_tail',
+      hoistRole: s.estimatedTokens >= 800 ? 'system' : 'keep_role',
+      actionConfidence: 0.9,
+      recencyProb: 0.3,
+    })),
+  });
+  const mockDiff = async ({ hunks }) => ({
+    ok: true,
+    resolvedModel: 'typesafe/jev-1.14',
+    callCount: 1,
+    usage: { inputTokens: 300, costUsd: 0.000015 },
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.9,
+      boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+      sourceCategory: 'memory_summary',
+      contradictionProb: 0.3,
+      priorityScore: 1,
+    })),
+  });
+
+  const baseTailMem = Array.from(
+    { length: 42 },
+    (_, i) => `[Long Memory #${i}] Archival chronicle record ${i} with immutable background context for character motivation and plot history.`
+  );
+  const baseMemItems = Array.from({ length: 24 }, (_, i) => i + 1);
+
+  // Part A: Real RisuAI layout where `chatMessageIds` identifies pastTurns on Turn 0 ->
+  // Call #1 warms `tailPlan` on Turn 0, so `systemInstruction` stays 100% byte-identical from Turn 0 -> 1 -> 2!
+  const chatIdsA = new Set(['turn-0', 'turn-1a', 'turn-1u', 'turn-2a', 'turn-2u']);
+  const rawA0 = makePrompt({
+    pastTurns: [{ role: 'system', memo: 'turn-0', content: 'user: Opening turn 0' }],
+    memItems: baseMemItems,
+    tailMem: baseTailMem,
+    tinyCounter: 1,
+  });
+  const rA0 = await processRequestTurn({
+    scopeKey: 's_v039_seal_native_post',
+    currRawMessages: rawA0,
+    prevScopeState: null,
+    chatMessageIds: chatIdsA,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  assert.equal(rA0.outcome, 'baseline_created');
+  assert.equal(rA0.diag.frozenMemorySlots, 1);
+  assert.ok(rA0.diag.sealedTailSystem >= 2, `Expected kept system tail cards sealed on Turn 0, got ${rA0.diag.sealedTailSystem}`);
+  const sysA0 = extractProxySystemInstruction(rA0.messages);
+
+  const rawA1 = makePrompt({
+    pastTurns: [
+      { role: 'system', memo: 'turn-0', content: 'user: Opening turn 0' },
+      { role: 'system', memo: 'turn-1a', content: 'assistant: Reply turn 0 (formatted as system!)' },
+      { role: 'system', memo: 'turn-1u', content: 'user: 이어서 계속 (formatted as system!)' },
+    ],
+    memItems: [...baseMemItems, 25],
+    tailMem: [...baseTailMem, '[Long Memory #99] Turn 1 new memory.'],
+    tinyCounter: 2,
+  });
+  const rA1 = await processRequestTurn({
+    scopeKey: 's_v039_seal_native_post',
+    currRawMessages: rawA1,
+    prevScopeState: rA0.nextScopeState,
+    chatMessageIds: chatIdsA,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(rA1.outcome, 'relocated');
+  assert.equal(
+    extractProxySystemInstruction(rA1.messages),
+    sysA0,
+    'OpenAI-to-Gemini proxy systemInstruction MUST stay 100% byte-identical on Turn 1 (nativePost)!'
+  );
+  assert.ok(rA1.diag.sealedTailSystem >= 4, `Expected >=4 sealed tail system msgs on Turn 1, got ${rA1.diag.sealedTailSystem}`);
+
+  const rawA2 = makePrompt({
+    pastTurns: [
+      { role: 'system', memo: 'turn-0', content: 'user: Opening turn 0' },
+      { role: 'system', memo: 'turn-1a', content: 'assistant: Reply turn 0 (formatted as system!)' },
+      { role: 'system', memo: 'turn-1u', content: 'user: 이어서 계속 (formatted as system!)' },
+      { role: 'system', memo: 'turn-2a', content: 'assistant: Reply turn 1 (formatted as system!)' },
+      { role: 'system', memo: 'turn-2u', content: 'user: 다음이야기 (formatted as system!)' },
+    ],
+    memItems: [...baseMemItems, 25, 26],
+    tailMem: [...baseTailMem, '[Long Memory #99] Turn 1 new memory.', '[Long Memory #100] Turn 2 new memory.'],
+    tinyCounter: 3,
+  });
+  const rA2 = await processRequestTurn({
+    scopeKey: 's_v039_seal_native_post',
+    currRawMessages: rawA2,
+    prevScopeState: rA1.nextScopeState,
+    chatMessageIds: chatIdsA,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 3000,
+  });
+  assert.equal(rA2.outcome, 'relocated');
+  assert.equal(
+    extractProxySystemInstruction(rA2.messages),
+    sysA0,
+    'OpenAI-to-Gemini proxy systemInstruction MUST stay 100% byte-identical on Turn 2 (nativePost)!'
+  );
+  const firstNonSysA2 = rA2.messages.findIndex((m) => m.role !== 'system');
+  assert.ok(firstNonSysA2 > 0);
+  assert.equal(
+    rA2.messages.slice(firstNonSysA2).some((m) => m.role === 'system'),
+    false,
+    'Zero role:system messages may leak after frozen leading system zone!'
+  );
+  const keptCountA1 = rA1.nextScopeState.lastPostMessages.length;
+  assert.equal(findCommonPrefix(rA1.messages.slice(0, -keptCountA1), rA2.messages).preserved, true);
+
+  // Part B: Pure anonymous turns (shiftedPost first discovered on Turn 1) ->
+  // Turn 1 builds tailPlan (final sys1), and Turn 2 -> Turn 3 keep `systemInstruction` 100% identical!
+  const rawB0 = makePrompt({
+    pastTurns: [{ role: 'system', content: 'user: Opening turn 0' }],
+    memItems: baseMemItems,
+    tailMem: baseTailMem,
+    tinyCounter: 1,
+  });
+  const rB0 = await processRequestTurn({
+    scopeKey: 's_v039_seal_shifted_post',
+    currRawMessages: rawB0,
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  const rawB1 = makePrompt({
+    pastTurns: [
+      { role: 'system', content: 'user: Opening turn 0' },
+      { role: 'system', content: 'assistant: Reply turn 0 (formatted as system!)' },
+      { role: 'system', content: 'user: 이어서 계속 (formatted as system!)' },
+    ],
+    memItems: [...baseMemItems, 25],
+    tailMem: [...baseTailMem, '[Long Memory #99] Turn 1 new memory.'],
+    tinyCounter: 2,
+  });
+  const rB1 = await processRequestTurn({
+    scopeKey: 's_v039_seal_shifted_post',
+    currRawMessages: rawB1,
+    prevScopeState: rB0.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(rB1.outcome, 'relocated');
+  assert.equal(rB1.diag.frozenMemorySlots, 1);
+  const sysB1 = extractProxySystemInstruction(rB1.messages);
+
+  const rawB2 = makePrompt({
+    pastTurns: [
+      { role: 'system', content: 'user: Opening turn 0' },
+      { role: 'system', content: 'assistant: Reply turn 0 (formatted as system!)' },
+      { role: 'system', content: 'user: 이어서 계속 (formatted as system!)' },
+      { role: 'system', content: 'assistant: Reply turn 1 (formatted as system!)' },
+      { role: 'system', content: 'user: 다음이야기 (formatted as system!)' },
+    ],
+    memItems: [...baseMemItems, 25, 26],
+    tailMem: [...baseTailMem, '[Long Memory #99] Turn 1 new memory.', '[Long Memory #100] Turn 2 new memory.'],
+    tinyCounter: 3,
+  });
+  const rB2 = await processRequestTurn({
+    scopeKey: 's_v039_seal_shifted_post',
+    currRawMessages: rawB2,
+    prevScopeState: rB1.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 3000,
+  });
+  assert.equal(rB2.outcome, 'relocated');
+  assert.equal(
+    extractProxySystemInstruction(rB2.messages),
+    sysB1,
+    'OpenAI-to-Gemini proxy systemInstruction MUST stay 100% byte-identical on Turn 2 (shiftedPost)!'
+  );
+  const firstNonSysB2 = rB2.messages.findIndex((m) => m.role !== 'system');
+  assert.equal(rB2.messages.slice(firstNonSysB2).some((m) => m.role === 'system'), false);
+
+  // Part C: Verify opt-out: when hoistSystemPreChat is false, post-preChat system roles stay untouched!
+  const rOff = await processRequestTurn({
+    scopeKey: 's_v039_seal_opt_out',
+    currRawMessages: rawA0,
+    prevScopeState: null,
+    chatMessageIds: chatIdsA,
+    settings: { ...DEFAULT_SETTINGS, hoistSystemPreChat: false },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: mockDiff,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  assert.equal(rOff.diag.sealedTailSystem, undefined);
+  assert.ok(rOff.messages.slice(-4).some((m) => m.role === 'system' && m.content.includes('JevNameLine')));
+});
+
 
 
 

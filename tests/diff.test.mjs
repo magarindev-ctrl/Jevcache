@@ -393,5 +393,46 @@ test('v0.3.8: filterReorderedFrozenTailHunks eliminates RAG re-ranking churn, ex
   assert.equal(detected.tailLen, 4);
 });
 
+test('v0.3.9: CJK/Korean token-based thresholds deduplicate re-ranked 30-char Korean memory bullets and 95-char baseline paragraphs while keeping true token metrics', () => {
+  const koBasePara =
+    '가을 축제 저녁 시계탑 다리에서 엘레나가 마르쿠스에게 봉인된 청동 서류 가방을 건네며 북부 철도 시간표와 금고 구역 비밀을 공유했던 핵심 기록이다.';
+  const koLineA = '- 앨리스가 항구 창고에서 오래된 황동 장부를 발견했다.';
+  const koLineB = '- 마르쿠스가 자정 연락선 승객 명단을 몰래 복사해 두었다.';
+  const koNew = '- [신규 기억] 클라라가 지하 서고의 숨겨진 통로 열쇠를 손에 넣었다.';
+
+  const baseDoc = [koBasePara, koLineA, koLineB].join('\n\n');
+  const prevDoc = [
+    koLineB,
+    '- Current Withdrawal Status: Lv.1 (10/100) - [Strict Conservative Pacing Rule]: active',
+    koLineA,
+  ].join('\n\n');
+  const currDoc = [
+    koLineA,
+    koBasePara,
+    '- Current Withdrawal Status: Lv.0 (0/100) - [Strict Conservative Pacing Rule]: active',
+    koNew,
+    koLineB,
+  ].join('\n\n');
+
+  const rawHunks = diffTextHunks(prevDoc, currDoc);
+  const filtered = filterReorderedFrozenTailHunks(rawHunks, currDoc, {
+    baseText: baseDoc,
+    slotNeg: 6,
+    suppressRemovedFragments: true,
+  });
+
+  // Short 30-char Korean memory bullets (>= 18 tok!) must be stripped as pure reorders!
+  assert.ok(filtered.reorderedSavedTokens >= 18, `Expected Korean move savings >= 18 tok, got ${filtered.reorderedSavedTokens}`);
+  // 85-char Korean baseline paragraph (>= 55 tok!) must become a compact baselineRef!
+  assert.equal(filtered.baselineRefs.length, 1);
+  assert.ok(filtered.baselineRefSavedTokens >= 40);
+
+  const combined = filtered.hunks.map((h) => h.afterText).join('\n');
+  assert.ok(combined.includes('신규 기억'));
+  assert.ok(combined.includes('Lv.0 (0/100)'));
+  assert.equal(combined.includes('가을 축제 저녁 시계탑'), false);
+});
+
+
 
 

@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.3.8
+//@display-name Jevcache v0.3.9
 //@api 3.0
-//@version 0.3.8
+//@version 0.3.9
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.3.8';
+const VERSION = '0.3.9';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
@@ -2197,6 +2197,33 @@ function promotePreChatMessages(
     topSystemChars: measureTopSystemChars(list),
   };
 }
+
+/**
+ * Demote any `role: 'system'` message placed AFTER the sealed leading `frozenPreChat` zone
+ * (inside appended chat turns, sliding chat, or kept trailing post-chat cards) to `role: 'user'`.
+ *
+ * OpenAI-to-Gemini proxies extract EVERY `role: 'system'` message across the entire `messages[]`
+ * array into `systemInstruction`. Leaving a newly appended turn (formatted as `role: 'system'`
+ * by a preset/module) or a mutating tail card as `role: 'system'` mutates `systemInstruction` on
+ * every turn, breaking Checkpoint #1 AND shifting all of `contents[]` (0.0% server cache hit even
+ * at 98.5% OpenAI prefix match!). Demoting them to `role: 'user'` seals `systemInstruction`
+ * byte-exact across the entire Epoch while keeping trailing instructions at their true tail position.
+ */
+function sealPostPreChatSystemRoles(messages, enabled = true) {
+  const list = cloneMessages(messages);
+  if (!enabled || list.length === 0) {
+    return { messages: list, demotedCount: 0 };
+  }
+  let demotedCount = 0;
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (m && m.role === 'system' && !isNewChatMarker(m)) {
+      list[i] = { ...m, role: 'user' };
+      demotedCount += 1;
+    }
+  }
+  return { messages: list, demotedCount };
+}
 const TAIL_PLAN_VERSION = 1;
 const MIN_TAIL_OPTIMIZE_CHARS = 160;
 const BASELINE_TAIL_OPT_MIN_TOKENS = 1200;
@@ -4192,8 +4219,10 @@ function detectInsertedSliceBeforeShiftedTail(prevPrefix, currPrefix, chatMessag
 const MUTABLE_STATUS_LINE_RE =
   /(?:^|\n)\s*(?:[-*•]\s*)?(?:Current\s+[\w\s]+Status|Status|State|HP|MP|SP|Mood|Location|Date|Time|Day|Turn)\s*[:=]|Lv\.\s*\d+\s*\(\s*\d+\s*\/\s*\d+\s*\)/i;
 
-const MIN_REORDER_BLOCK_CHARS = 60;
-const MIN_BASELINE_REF_BLOCK_CHARS = 200;
+// Token-based thresholds (CJK/Korean-aware): ~18 tok ≈ 28-32 Korean chars / ~70 English chars;
+// ~45 tok ≈ 75-85 Korean chars / ~175 English chars (while guarding mutable status lines).
+const MIN_REORDER_BLOCK_TOKENS = 18;
+const MIN_BASELINE_REF_BLOCK_TOKENS = 45;
 
 function splitParagraphsPreserveTrim(text) {
   return String(text || '')
@@ -4205,13 +4234,13 @@ function splitParagraphsPreserveTrim(text) {
 /**
  * Filter order-invariant re-ranked RAG/memory chunks and verbatim baseline re-activations out of
  * raw line-diff hunks for a frozen rolling memory slot:
- * 1. Any paragraph (>= 60 chars) or line (>= 60 chars) appearing verbatim in BOTH deleted
+ * 1. Any paragraph (>= 18 tok) or line (>= 18 tok) appearing verbatim in BOTH deleted
  *    (`beforeText`) and inserted (`afterText`) hunks of the same slot is a pure reorder (zero
  *    factual change, zero status-revert risk) -> strip 1-for-1.
  * 2. When `suppressRemovedFragments` is true (still-present `freeze_base_and_diff` slot), skip
  *    pure `removed`-only line fragments so generic "disabled" stubs never mislead the LLM.
  * 3. When `baseText` (the slot's frozen `#1 system` baseline) is provided, any surviving
- *    >= 200-char non-status narrative block verbatim in `baseText` is emitted as a compact
+ *    >= 45-tok non-status narrative block verbatim in `baseText` is emitted as a compact
  *    `baselineRef` pointer instead of re-sending hundreds of duplicate tokens.
  */
 function filterReorderedFrozenTailHunks(
@@ -4225,7 +4254,9 @@ function filterReorderedFrozenTailHunks(
       hunks: [],
       baselineRefs: [],
       reorderedSavedChars: 0,
+      reorderedSavedTokens: 0,
       baselineRefSavedChars: 0,
+      baselineRefSavedTokens: 0,
       removedFragmentChars: 0,
     };
   }
@@ -4237,30 +4268,30 @@ function filterReorderedFrozenTailHunks(
     const before = String(h?.beforeText || '');
     if (!before) continue;
     for (const para of splitParagraphsPreserveTrim(before)) {
-      if (para.length >= MIN_REORDER_BLOCK_CHARS) {
+      if (estimateTokens(para) >= MIN_REORDER_BLOCK_TOKENS) {
         delParaCounts.set(para, (delParaCounts.get(para) || 0) + 1);
       }
     }
     for (const rawLine of before.split('\n')) {
       const line = rawLine.trim();
-      if (line.length >= MIN_REORDER_BLOCK_CHARS) {
+      if (estimateTokens(line) >= MIN_REORDER_BLOCK_TOKENS) {
         delLineCounts.set(line, (delLineCounts.get(line) || 0) + 1);
       }
     }
   }
 
-  // Build baseline verbatim lookup sets (>= 200-char non-status narrative chunks in `#1 system`)
+  // Build baseline verbatim lookup sets (>= 55-tok non-status narrative chunks in `#1 system`)
   const baseLongParas = new Set();
   const baseLongLines = new Set();
-  if (typeof baseText === 'string' && baseText.length >= MIN_BASELINE_REF_BLOCK_CHARS) {
+  if (typeof baseText === 'string' && estimateTokens(baseText) >= MIN_BASELINE_REF_BLOCK_TOKENS) {
     for (const para of splitParagraphsPreserveTrim(baseText)) {
-      if (para.length >= MIN_BASELINE_REF_BLOCK_CHARS && !MUTABLE_STATUS_LINE_RE.test(para)) {
+      if (estimateTokens(para) >= MIN_BASELINE_REF_BLOCK_TOKENS && !MUTABLE_STATUS_LINE_RE.test(para)) {
         baseLongParas.add(para);
       }
     }
     for (const rawLine of baseText.split('\n')) {
       const line = rawLine.trim();
-      if (line.length >= MIN_BASELINE_REF_BLOCK_CHARS && !MUTABLE_STATUS_LINE_RE.test(line)) {
+      if (estimateTokens(line) >= MIN_BASELINE_REF_BLOCK_TOKENS && !MUTABLE_STATUS_LINE_RE.test(line)) {
         baseLongLines.add(line);
       }
     }
@@ -4270,7 +4301,9 @@ function filterReorderedFrozenTailHunks(
   const baselineRefs = [];
   const seenBaselineHashes = new Set();
   let reorderedSavedChars = 0;
+  let reorderedSavedTokens = 0;
   let baselineRefSavedChars = 0;
+  let baselineRefSavedTokens = 0;
   let removedFragmentChars = 0;
 
   const consumeParaFromDel = (para) => {
@@ -4279,7 +4312,7 @@ function filterReorderedFrozenTailHunks(
     delParaCounts.set(para, c - 1);
     for (const rawLine of para.split('\n')) {
       const line = rawLine.trim();
-      if (line.length >= MIN_REORDER_BLOCK_CHARS) {
+      if (estimateTokens(line) >= MIN_REORDER_BLOCK_TOKENS) {
         const lc = delLineCounts.get(line) || 0;
         if (lc > 0) delLineCounts.set(line, lc - 1);
       }
@@ -4289,6 +4322,7 @@ function filterReorderedFrozenTailHunks(
 
   const recordBaselineRef = (block) => {
     const h = hashText(block);
+    const tok = estimateTokens(block);
     if (!seenBaselineHashes.has(h)) {
       seenBaselineHashes.add(h);
       baselineRefs.push({
@@ -4296,9 +4330,11 @@ function filterReorderedFrozenTailHunks(
         hash: h,
         snippet: block.replace(/\s+/g, ' ').slice(0, 76),
         chars: block.length,
+        tokens: tok,
       });
     }
     baselineRefSavedChars += block.length;
+    baselineRefSavedTokens += tok;
   };
 
   for (const h of list) {
@@ -4319,12 +4355,14 @@ function filterReorderedFrozenTailHunks(
     let strippedAny = false;
 
     for (const para of paras) {
-      if (para.length >= MIN_REORDER_BLOCK_CHARS && consumeParaFromDel(para)) {
+      const paraTok = estimateTokens(para);
+      if (paraTok >= MIN_REORDER_BLOCK_TOKENS && consumeParaFromDel(para)) {
         reorderedSavedChars += para.length;
+        reorderedSavedTokens += paraTok;
         strippedAny = true;
         continue;
       }
-      if (para.length >= MIN_BASELINE_REF_BLOCK_CHARS && baseLongParas.has(para)) {
+      if (paraTok >= MIN_BASELINE_REF_BLOCK_TOKENS && baseLongParas.has(para)) {
         recordBaselineRef(para);
         strippedAny = true;
         continue;
@@ -4336,14 +4374,16 @@ function filterReorderedFrozenTailHunks(
       let strippedLineInPara = false;
       for (const rawLine of lines) {
         const line = rawLine.trim();
-        if (line.length >= MIN_REORDER_BLOCK_CHARS && (delLineCounts.get(line) || 0) > 0) {
+        const lineTok = estimateTokens(line);
+        if (lineTok >= MIN_REORDER_BLOCK_TOKENS && (delLineCounts.get(line) || 0) > 0) {
           delLineCounts.set(line, delLineCounts.get(line) - 1);
           reorderedSavedChars += line.length;
+          reorderedSavedTokens += lineTok;
           strippedLineInPara = true;
           strippedAny = true;
           continue;
         }
-        if (line.length >= MIN_BASELINE_REF_BLOCK_CHARS && baseLongLines.has(line)) {
+        if (lineTok >= MIN_BASELINE_REF_BLOCK_TOKENS && baseLongLines.has(line)) {
           recordBaselineRef(line);
           strippedLineInPara = true;
           strippedAny = true;
@@ -4382,7 +4422,9 @@ function filterReorderedFrozenTailHunks(
     hunks: filtered,
     baselineRefs,
     reorderedSavedChars,
+    reorderedSavedTokens,
     baselineRefSavedChars,
+    baselineRefSavedTokens,
     removedFragmentChars,
   };
 }
@@ -4983,14 +5025,14 @@ function extractFrozenTailSlotDiffs(
     }
 
     const textHunks = coalesceFrozenTailTextHunks(filtered.hunks, currText, 8);
-    let slotNetChars = 0;
+    let slotNetTokens = 0;
 
     for (const th of textHunks) {
       const deltaLen = th.compactCombined
         ? Math.max(1, String(th.afterText || '').length)
         : Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
-      slotNetChars += String(th.afterText || '').length;
+      slotNetTokens += estimateTokens(String(th.afterText || ''));
       const candidates =
         th.changeKind === 'removed'
           ? []
@@ -5054,9 +5096,9 @@ function extractFrozenTailSlotDiffs(
     slotStats.push({
       neg,
       rawTok: estimateTokens(currText),
-      diffTok: estimateTokens('x'.repeat(slotNetChars)),
-      moveSavedTok: estimateTokens('x'.repeat(filtered.reorderedSavedChars)),
-      baseRefSavedTok: estimateTokens('x'.repeat(filtered.baselineRefSavedChars)),
+      diffTok: slotNetTokens,
+      moveSavedTok: filtered.reorderedSavedTokens,
+      baseRefSavedTok: filtered.baselineRefSavedTokens,
       hunks: textHunks.length,
     });
   }
@@ -6399,7 +6441,7 @@ function findSmallestStrictCandidate(hunk, selectedCandidate) {
   return best;
 }
 
-const MIN_EPOCH_CONTENT_REF_CHARS = 160;
+const MIN_EPOCH_CONTENT_REF_TOKENS = 42;
 
 function buildTurnItemsFromResolvedEntries(
   resolvedEntries,
@@ -6438,10 +6480,11 @@ function buildTurnItemsFromResolvedEntries(
     seenKeysThisTurn.add(blockKey);
 
     const contentHash = hashText(blockText);
+    const blockTokens = estimateTokens(blockText);
     const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(hunk, decision);
     const prior = priorLatestByKey.get(blockKey);
     const activeByHash =
-      !prior && blockText.length >= MIN_EPOCH_CONTENT_REF_CHARS && priorActiveByContentHash
+      !prior && blockTokens >= MIN_EPOCH_CONTENT_REF_TOKENS && priorActiveByContentHash
         ? priorActiveByContentHash.get(contentHash)
         : null;
 
@@ -6452,6 +6495,7 @@ function buildTurnItemsFromResolvedEntries(
           key: blockKey,
           hash: contentHash,
           textLen: prior.textLen || blockText.length,
+          textTokens: prior.textTokens || blockTokens,
           mode: 'ref',
           contentLabel: prior.contentLabel,
           sourceCategory: decision.sourceCategory,
@@ -6469,6 +6513,7 @@ function buildTurnItemsFromResolvedEntries(
           key: activeByHash.key || blockKey,
           hash: contentHash,
           textLen: activeByHash.textLen || blockText.length,
+          textTokens: activeByHash.textTokens || blockTokens,
           mode: 'ref',
           contentLabel: activeByHash.contentLabel,
           sourceCategory: decision.sourceCategory,
@@ -6487,6 +6532,7 @@ function buildTurnItemsFromResolvedEntries(
         key: blockKey,
         hash: contentHash,
         textLen: blockText.length,
+        textTokens: blockTokens,
         mode: prior ? 'update' : 'full',
         contentLabel,
         ...(prior ? { replaces: prior.contentLabel } : {}),
@@ -6615,7 +6661,12 @@ function buildBaselineState(
     }
   }
 
-  const frozenSentPrefix = [...cloneMessages(frozenPreChat), ...cloneMessages(zone.chatMessages)];
+  const sealedChat = sealPostPreChatSystemRoles(zone.chatMessages, effectiveHoist);
+  const sealedPost = sealPostPreChatSystemRoles(outPostMessages, effectiveHoist);
+  outPostMessages = sealedPost.messages;
+  const sealedTailSystemCount = sealedChat.demotedCount + sealedPost.demotedCount;
+
+  const frozenSentPrefix = [...cloneMessages(frozenPreChat), ...sealedChat.messages];
   const staticHash = hashText(frozenPreChat.map(messageFingerprint).join('|'));
   const epochId = createEpochId(nowMs);
   const baseHistory = Array.isArray(prevTurnHistory) ? prevTurnHistory : [];
@@ -6644,6 +6695,8 @@ function buildBaselineState(
     frozenTailSlots,
     promotedSystemCount: promoted.promotedCount,
     hoistedSystemCount: promoted.hoistedCount,
+    sealedChatSystemCount: sealedChat.demotedCount,
+    sealedTailSystemCount,
     topSystemChars,
     detectedPostCount: postOverride || 0,
     lastRawMessages: cloneMessages(currRawMessages),
@@ -6803,10 +6856,16 @@ async function applyBaselineTailLayoutIfHeavy({
   const preLen = baselineState.frozenPreChat.length;
   const chatPortion = baselineState.frozenSentPrefix.slice(preLen);
   const hasPriorNonSystem = chatPortion.some((m) => m && m.role !== 'system');
+  // Use untouched `rawList.slice(-postCount)` so original `role: 'system'` slots match `tailPlan`!
+  const rawPostSlice = rawList.slice(-postCount);
   const built = buildFrozenTailSlotsFromPlan(planned, rawList, {
-    rawPostMessages: baselineState.lastPostMessages,
+    rawPostMessages: rawPostSlice,
     hasPriorNonSystem,
   });
+  const sealedKeptPost = sealPostPreChatSystemRoles(
+    built.keptPostMessages,
+    Boolean(baselineState.hoistSystemPreChat)
+  );
 
   let nextFrozenPreChat = baselineState.frozenPreChat;
   let nextTopSystemChars = baselineState.topSystemChars;
@@ -6827,9 +6886,10 @@ async function applyBaselineTailLayoutIfHeavy({
     frozenPreChat: nextFrozenPreChat,
     frozenSentPrefix: nextFrozenSentPrefix,
     topSystemChars: nextTopSystemChars,
+    sealedTailSystemCount: (baselineState.sealedChatSystemCount || 0) + sealedKeptPost.demotedCount,
     tailPlan: planned,
     frozenTailSlots: built.frozenTailSlots,
-    lastPostMessages: built.keptPostMessages,
+    lastPostMessages: sealedKeptPost.messages,
     ledger: {
       ...baselineState.ledger,
       staticHash: nextStaticHash,
@@ -6942,6 +7002,7 @@ async function processRequestTurn({
         activeRole: activeUser?.role || null,
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
+        ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
         topSystemChars: fresh.topSystemChars || 0,
         hoistedTailSlots,
         frozenMemorySlots,
@@ -7081,9 +7142,11 @@ async function processRequestTurn({
           ? prevScopeState.tailPlan
           : null;
       const contHasPriorNonSystem = fast.newTailMessages.some((m) => m && m.role !== 'system');
-      const contPost = partitionPostMessagesByTailPlan(fast.postMessages, contPlan, {
+      const rawContPost = partitionPostMessagesByTailPlan(fast.postMessages, contPlan, {
         hasPriorNonSystem: contHasPriorNonSystem,
       }).keptPostMessages;
+      const contTailSealed = sealPostPreChatSystemRoles(fast.newTailMessages, hoistToTop).messages;
+      const contPost = sealPostPreChatSystemRoles(rawContPost, hoistToTop).messages;
       const pinnedContDeltas = fast.slidingWindow
         ? (prevScopeState.ledger?.turns || [])
             .filter((t) => t && t.pinnedToPrefix && t.text)
@@ -7092,7 +7155,7 @@ async function processRequestTurn({
       const out = [
         ...basePrefix,
         ...pinnedContDeltas,
-        ...cloneMessages(fast.newTailMessages),
+        ...contTailSealed,
         ...contPost,
       ];
       return {
@@ -7510,18 +7573,26 @@ async function processRequestTurn({
     }
   }
 
-  const partitionOutPost = (rawPost) =>
-    partitionPostMessagesByTailPlan(rawPost, activeTailPlan, {
+  const partitionOutPost = (rawPost) => {
+    const parted = partitionPostMessagesByTailPlan(rawPost, activeTailPlan, {
       hasPriorNonSystem: hasPriorNonSystemChat,
     });
+    const sealed = sealPostPreChatSystemRoles(parted.keptPostMessages, hoistToTop);
+    return {
+      ...parted,
+      keptPostMessages: sealed.messages,
+      sealedPostCount: sealed.demotedCount,
+    };
+  };
 
   const effectivePrevForReset =
     workingFrozenPreChat.length !== (workingPrev.frozenPreChat?.length || 0)
       ? { ...workingPrev, frozenPreChat: workingFrozenPreChat }
       : workingPrev;
 
-  const buildDiag = (diffSum = null, extraPostPart = null, pinnedCount = 0) => {
+  const buildDiag = (diffSum = null, extraPostPart = null, pinnedCount = 0, sealedTailCount = 0) => {
     const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(activeFrozenTailSlots);
+    const totalSealedSystem = (extraPostPart?.sealedPostCount || 0) + Number(sealedTailCount || 0);
     return {
       totalMsgs: rawList.length,
       preChatCount: workingFrozenPreChat.length,
@@ -7539,6 +7610,7 @@ async function processRequestTurn({
       ...(rewrittenHistory.growingMarkerShift ? { growingMarkerShift: true } : {}),
       promotedSystem: Number(workingPrev.promotedSystemCount || 0),
       hoistedSystem: Number(workingPrev.hoistedSystemCount || 0),
+      ...(totalSealedSystem > 0 ? { sealedTailSystem: totalSealedSystem } : {}),
       topSystemChars: workingTopSystemChars,
       hoistedTailSlots,
       frozenMemorySlots,
@@ -7628,6 +7700,7 @@ async function processRequestTurn({
           ...buildDiag(),
           promotedSystem: fresh.promotedSystemCount || 0,
           hoistedSystem: fresh.hoistedSystemCount || 0,
+          ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
           topSystemChars: fresh.topSystemChars || 0,
           hoistedTailSlots: freshTailKinds.hoistedTailSlots,
           frozenMemorySlots: freshTailKinds.frozenMemorySlots,
@@ -7647,6 +7720,7 @@ async function processRequestTurn({
     let nextFrozenPrefix;
     let verify;
     let pinnedCount = 0;
+    let fastSealedTailCount = 0;
 
     if (fastPath.slidingWindow) {
       const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
@@ -7666,12 +7740,16 @@ async function processRequestTurn({
         '',
         settings?.insertPosition || 'before_last_user'
       );
-      nextFrozenPrefix = [...workingFrozenPreChat, ...slidingChat];
+      const sealedSliding = sealPostPreChatSystemRoles(slidingChat, hoistToTop);
+      fastSealedTailCount = sealedSliding.demotedCount;
+      nextFrozenPrefix = [...workingFrozenPreChat, ...sealedSliding.messages];
       verify = findCommonPrefix(workingFrozenPreChat, nextFrozenPrefix);
     } else {
+      const sealedNewTail = sealPostPreChatSystemRoles(fastPath.newTailMessages, hoistToTop);
+      fastSealedTailCount = sealedNewTail.demotedCount;
       nextFrozenPrefix = [
         ...cloneMessages(workingFrozenSentPrefix),
-        ...cloneMessages(fastPath.newTailMessages),
+        ...sealedNewTail.messages,
       ];
       verify = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
     }
@@ -7733,7 +7811,7 @@ async function processRequestTurn({
       },
       prefixPreserved: verify.preserved,
       jevResult: finalizedJev,
-      diag: buildDiag(null, postPart, pinnedCount),
+      diag: buildDiag(null, postPart, pinnedCount, fastSealedTailCount),
       ...(tailOptimizedNow
         ? {
             summary: {
@@ -7884,6 +7962,7 @@ async function processRequestTurn({
     let nextFrozenPrefix;
     let verify;
     let pinnedCount = 0;
+    let zeroHunkSealedTailCount = 0;
     if (isSlidingWindow) {
       const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
         nextLedger,
@@ -7901,12 +7980,16 @@ async function processRequestTurn({
         '',
         settings?.insertPosition || 'before_last_user'
       );
-      nextFrozenPrefix = [...workingFrozenPreChat, ...slidingChat];
+      const sealedSliding = sealPostPreChatSystemRoles(slidingChat, hoistToTop);
+      zeroHunkSealedTailCount = sealedSliding.demotedCount;
+      nextFrozenPrefix = [...workingFrozenPreChat, ...sealedSliding.messages];
       verify = findCommonPrefix(workingFrozenPreChat, nextFrozenPrefix);
     } else {
+      const sealedNewTail = sealPostPreChatSystemRoles(diffSummary.newTailMessages, hoistToTop);
+      zeroHunkSealedTailCount = sealedNewTail.demotedCount;
       nextFrozenPrefix = [
         ...cloneMessages(workingFrozenSentPrefix),
-        ...cloneMessages(diffSummary.newTailMessages),
+        ...sealedNewTail.messages,
       ];
       verify = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
     }
@@ -7953,7 +8036,7 @@ async function processRequestTurn({
       },
       prefixPreserved: verify.preserved,
       jevResult: finalizeJevTracker(jevTracker),
-      diag: buildDiag(diffSummary, postPart, pinnedCount),
+      diag: buildDiag(diffSummary, postPart, pinnedCount, zeroHunkSealedTailCount),
     };
   }
 
@@ -8130,17 +8213,27 @@ async function processRequestTurn({
   for (const turn of nextLedger.turns) {
     for (const item of turn.items || []) {
       if (item.mode === 'baseline_ref') continue;
+      const textLen = typeof item.text === 'string' ? item.text.length : Number(item.textLen || 0);
+      const textTokens =
+        typeof item.text === 'string'
+          ? estimateTokens(item.text)
+          : Number(item.textTokens || Math.ceil(textLen / 4));
       priorLatestByKey.set(item.key, {
         hash: item.hash,
         contentLabel: item.contentLabel,
         shortLabel: item.shortLabel,
-        textLen: typeof item.text === 'string' ? item.text.length : Number(item.textLen || 0),
+        textLen,
+        textTokens,
       });
     }
   }
   const priorActiveByContentHash = new Map();
   for (const [key, info] of priorLatestByKey.entries()) {
-    if (info.hash && info.textLen >= MIN_EPOCH_CONTENT_REF_CHARS && !priorActiveByContentHash.has(info.hash)) {
+    if (
+      info.hash &&
+      info.textTokens >= MIN_EPOCH_CONTENT_REF_TOKENS &&
+      !priorActiveByContentHash.has(info.hash)
+    ) {
       priorActiveByContentHash.set(info.hash, { ...info, key });
     }
   }
@@ -8328,6 +8421,7 @@ async function processRequestTurn({
         ...buildDiag(diffSummary, postPart, slidingPinnedTurns.length),
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
+        ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
         topSystemChars: fresh.topSystemChars || 0,
         hoistedTailSlots: freshTailKinds.hoistedTailSlots,
         frozenMemorySlots: freshTailKinds.frozenMemorySlots,
@@ -8337,6 +8431,7 @@ async function processRequestTurn({
 
   let nextFrozenPrefix;
   let prefixCheck;
+  let relocatedSealedTailCount = 0;
 
   if (isSlidingWindow) {
     const slidingChat = assembleSlidingChatWithDeltas(
@@ -8348,7 +8443,9 @@ async function processRequestTurn({
       deltaText,
       settings?.insertPosition || 'before_last_user'
     );
-    nextFrozenPrefix = [...workingFrozenPreChat, ...slidingChat];
+    const sealedSliding = sealPostPreChatSystemRoles(slidingChat, hoistToTop);
+    relocatedSealedTailCount = sealedSliding.demotedCount;
+    nextFrozenPrefix = [...workingFrozenPreChat, ...sealedSliding.messages];
     prefixCheck = findCommonPrefix(workingFrozenPreChat, nextFrozenPrefix);
   } else {
     const tailWithDelta = assembleTailWithDelta(
@@ -8357,7 +8454,9 @@ async function processRequestTurn({
       settings?.insertPosition || 'before_last_user',
       detectedShiftedPostCount > 0
     );
-    nextFrozenPrefix = [...cloneMessages(workingFrozenSentPrefix), ...tailWithDelta];
+    const sealedTail = sealPostPreChatSystemRoles(tailWithDelta, hoistToTop);
+    relocatedSealedTailCount = sealedTail.demotedCount;
+    nextFrozenPrefix = [...cloneMessages(workingFrozenSentPrefix), ...sealedTail.messages];
     prefixCheck = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
   }
 
@@ -8426,7 +8525,7 @@ async function processRequestTurn({
     },
     prefixPreserved: prefixCheck.preserved,
     jevResult: finalizedJev,
-    diag: buildDiag(diffSummary, postPart, slidingPinnedTurns.length),
+    diag: buildDiag(diffSummary, postPart, slidingPinnedTurns.length, relocatedSealedTailCount),
     summary: {
       turnLabel: deltaText ? turnLabel : null,
       slidingWindow: isSlidingWindow,

@@ -854,8 +854,10 @@ export function detectInsertedSliceBeforeShiftedTail(prevPrefix, currPrefix, cha
 const MUTABLE_STATUS_LINE_RE =
   /(?:^|\n)\s*(?:[-*•]\s*)?(?:Current\s+[\w\s]+Status|Status|State|HP|MP|SP|Mood|Location|Date|Time|Day|Turn)\s*[:=]|Lv\.\s*\d+\s*\(\s*\d+\s*\/\s*\d+\s*\)/i;
 
-const MIN_REORDER_BLOCK_CHARS = 60;
-const MIN_BASELINE_REF_BLOCK_CHARS = 200;
+// Token-based thresholds (CJK/Korean-aware): ~18 tok ≈ 28-32 Korean chars / ~70 English chars;
+// ~45 tok ≈ 75-85 Korean chars / ~175 English chars (while guarding mutable status lines).
+const MIN_REORDER_BLOCK_TOKENS = 18;
+const MIN_BASELINE_REF_BLOCK_TOKENS = 45;
 
 function splitParagraphsPreserveTrim(text) {
   return String(text || '')
@@ -867,13 +869,13 @@ function splitParagraphsPreserveTrim(text) {
 /**
  * Filter order-invariant re-ranked RAG/memory chunks and verbatim baseline re-activations out of
  * raw line-diff hunks for a frozen rolling memory slot:
- * 1. Any paragraph (>= 60 chars) or line (>= 60 chars) appearing verbatim in BOTH deleted
+ * 1. Any paragraph (>= 18 tok) or line (>= 18 tok) appearing verbatim in BOTH deleted
  *    (`beforeText`) and inserted (`afterText`) hunks of the same slot is a pure reorder (zero
  *    factual change, zero status-revert risk) -> strip 1-for-1.
  * 2. When `suppressRemovedFragments` is true (still-present `freeze_base_and_diff` slot), skip
  *    pure `removed`-only line fragments so generic "disabled" stubs never mislead the LLM.
  * 3. When `baseText` (the slot's frozen `#1 system` baseline) is provided, any surviving
- *    >= 200-char non-status narrative block verbatim in `baseText` is emitted as a compact
+ *    >= 45-tok non-status narrative block verbatim in `baseText` is emitted as a compact
  *    `baselineRef` pointer instead of re-sending hundreds of duplicate tokens.
  */
 export function filterReorderedFrozenTailHunks(
@@ -887,7 +889,9 @@ export function filterReorderedFrozenTailHunks(
       hunks: [],
       baselineRefs: [],
       reorderedSavedChars: 0,
+      reorderedSavedTokens: 0,
       baselineRefSavedChars: 0,
+      baselineRefSavedTokens: 0,
       removedFragmentChars: 0,
     };
   }
@@ -899,30 +903,30 @@ export function filterReorderedFrozenTailHunks(
     const before = String(h?.beforeText || '');
     if (!before) continue;
     for (const para of splitParagraphsPreserveTrim(before)) {
-      if (para.length >= MIN_REORDER_BLOCK_CHARS) {
+      if (estimateTokens(para) >= MIN_REORDER_BLOCK_TOKENS) {
         delParaCounts.set(para, (delParaCounts.get(para) || 0) + 1);
       }
     }
     for (const rawLine of before.split('\n')) {
       const line = rawLine.trim();
-      if (line.length >= MIN_REORDER_BLOCK_CHARS) {
+      if (estimateTokens(line) >= MIN_REORDER_BLOCK_TOKENS) {
         delLineCounts.set(line, (delLineCounts.get(line) || 0) + 1);
       }
     }
   }
 
-  // Build baseline verbatim lookup sets (>= 200-char non-status narrative chunks in `#1 system`)
+  // Build baseline verbatim lookup sets (>= 55-tok non-status narrative chunks in `#1 system`)
   const baseLongParas = new Set();
   const baseLongLines = new Set();
-  if (typeof baseText === 'string' && baseText.length >= MIN_BASELINE_REF_BLOCK_CHARS) {
+  if (typeof baseText === 'string' && estimateTokens(baseText) >= MIN_BASELINE_REF_BLOCK_TOKENS) {
     for (const para of splitParagraphsPreserveTrim(baseText)) {
-      if (para.length >= MIN_BASELINE_REF_BLOCK_CHARS && !MUTABLE_STATUS_LINE_RE.test(para)) {
+      if (estimateTokens(para) >= MIN_BASELINE_REF_BLOCK_TOKENS && !MUTABLE_STATUS_LINE_RE.test(para)) {
         baseLongParas.add(para);
       }
     }
     for (const rawLine of baseText.split('\n')) {
       const line = rawLine.trim();
-      if (line.length >= MIN_BASELINE_REF_BLOCK_CHARS && !MUTABLE_STATUS_LINE_RE.test(line)) {
+      if (estimateTokens(line) >= MIN_BASELINE_REF_BLOCK_TOKENS && !MUTABLE_STATUS_LINE_RE.test(line)) {
         baseLongLines.add(line);
       }
     }
@@ -932,7 +936,9 @@ export function filterReorderedFrozenTailHunks(
   const baselineRefs = [];
   const seenBaselineHashes = new Set();
   let reorderedSavedChars = 0;
+  let reorderedSavedTokens = 0;
   let baselineRefSavedChars = 0;
+  let baselineRefSavedTokens = 0;
   let removedFragmentChars = 0;
 
   const consumeParaFromDel = (para) => {
@@ -941,7 +947,7 @@ export function filterReorderedFrozenTailHunks(
     delParaCounts.set(para, c - 1);
     for (const rawLine of para.split('\n')) {
       const line = rawLine.trim();
-      if (line.length >= MIN_REORDER_BLOCK_CHARS) {
+      if (estimateTokens(line) >= MIN_REORDER_BLOCK_TOKENS) {
         const lc = delLineCounts.get(line) || 0;
         if (lc > 0) delLineCounts.set(line, lc - 1);
       }
@@ -951,6 +957,7 @@ export function filterReorderedFrozenTailHunks(
 
   const recordBaselineRef = (block) => {
     const h = hashText(block);
+    const tok = estimateTokens(block);
     if (!seenBaselineHashes.has(h)) {
       seenBaselineHashes.add(h);
       baselineRefs.push({
@@ -958,9 +965,11 @@ export function filterReorderedFrozenTailHunks(
         hash: h,
         snippet: block.replace(/\s+/g, ' ').slice(0, 76),
         chars: block.length,
+        tokens: tok,
       });
     }
     baselineRefSavedChars += block.length;
+    baselineRefSavedTokens += tok;
   };
 
   for (const h of list) {
@@ -981,12 +990,14 @@ export function filterReorderedFrozenTailHunks(
     let strippedAny = false;
 
     for (const para of paras) {
-      if (para.length >= MIN_REORDER_BLOCK_CHARS && consumeParaFromDel(para)) {
+      const paraTok = estimateTokens(para);
+      if (paraTok >= MIN_REORDER_BLOCK_TOKENS && consumeParaFromDel(para)) {
         reorderedSavedChars += para.length;
+        reorderedSavedTokens += paraTok;
         strippedAny = true;
         continue;
       }
-      if (para.length >= MIN_BASELINE_REF_BLOCK_CHARS && baseLongParas.has(para)) {
+      if (paraTok >= MIN_BASELINE_REF_BLOCK_TOKENS && baseLongParas.has(para)) {
         recordBaselineRef(para);
         strippedAny = true;
         continue;
@@ -998,14 +1009,16 @@ export function filterReorderedFrozenTailHunks(
       let strippedLineInPara = false;
       for (const rawLine of lines) {
         const line = rawLine.trim();
-        if (line.length >= MIN_REORDER_BLOCK_CHARS && (delLineCounts.get(line) || 0) > 0) {
+        const lineTok = estimateTokens(line);
+        if (lineTok >= MIN_REORDER_BLOCK_TOKENS && (delLineCounts.get(line) || 0) > 0) {
           delLineCounts.set(line, delLineCounts.get(line) - 1);
           reorderedSavedChars += line.length;
+          reorderedSavedTokens += lineTok;
           strippedLineInPara = true;
           strippedAny = true;
           continue;
         }
-        if (line.length >= MIN_BASELINE_REF_BLOCK_CHARS && baseLongLines.has(line)) {
+        if (lineTok >= MIN_BASELINE_REF_BLOCK_TOKENS && baseLongLines.has(line)) {
           recordBaselineRef(line);
           strippedLineInPara = true;
           strippedAny = true;
@@ -1044,7 +1057,9 @@ export function filterReorderedFrozenTailHunks(
     hunks: filtered,
     baselineRefs,
     reorderedSavedChars,
+    reorderedSavedTokens,
     baselineRefSavedChars,
+    baselineRefSavedTokens,
     removedFragmentChars,
   };
 }
@@ -1645,14 +1660,14 @@ export function extractFrozenTailSlotDiffs(
     }
 
     const textHunks = coalesceFrozenTailTextHunks(filtered.hunks, currText, 8);
-    let slotNetChars = 0;
+    let slotNetTokens = 0;
 
     for (const th of textHunks) {
       const deltaLen = th.compactCombined
         ? Math.max(1, String(th.afterText || '').length)
         : Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
-      slotNetChars += String(th.afterText || '').length;
+      slotNetTokens += estimateTokens(String(th.afterText || ''));
       const candidates =
         th.changeKind === 'removed'
           ? []
@@ -1716,9 +1731,9 @@ export function extractFrozenTailSlotDiffs(
     slotStats.push({
       neg,
       rawTok: estimateTokens(currText),
-      diffTok: estimateTokens('x'.repeat(slotNetChars)),
-      moveSavedTok: estimateTokens('x'.repeat(filtered.reorderedSavedChars)),
-      baseRefSavedTok: estimateTokens('x'.repeat(filtered.baselineRefSavedChars)),
+      diffTok: slotNetTokens,
+      moveSavedTok: filtered.reorderedSavedTokens,
+      baseRefSavedTok: filtered.baselineRefSavedTokens,
       hunks: textHunks.length,
     });
   }
