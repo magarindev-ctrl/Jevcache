@@ -838,9 +838,22 @@ export function evaluatePreJevEpochReset({
   const currZone = extractPrefixZone(currRawMessages, chatMessageIds, null, chatMeta, postCountOverride);
   const frozenPreChat = getFrozenPreChat(prevScopeState, chatMessageIds);
 
-  // Genuine mid-chat deletion or chat clear always triggers reset.
-  if (rewrittenHistory && (rewrittenHistory.midDeletedCount > 0 || rewrittenHistory.chatCleared)) {
-    return { shouldReset: true, reason: 'past_chat_deleted' };
+  // Genuine mid-chat deletion, chat clear, or edited/deleted anonymous assistant dialogue always
+  // triggers a clean rebase so stale/edited assistant replies never survive in frozenSentPrefix or
+  // get relocated into user-role deltas (H6-R30, H6-R34).
+  if (
+    rewrittenHistory &&
+    (rewrittenHistory.midDeletedCount > 0 ||
+      rewrittenHistory.chatCleared ||
+      rewrittenHistory.anonAssistantHistoryMutated)
+  ) {
+    return {
+      shouldReset: true,
+      reason:
+        rewrittenHistory.midDeletedCount > 0 || rewrittenHistory.chatCleared
+          ? 'past_chat_deleted'
+          : 'past_chat_rewritten',
+    };
   }
 
   const isSlidingWindow = Boolean(

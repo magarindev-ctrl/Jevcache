@@ -2648,6 +2648,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
   const rewrittenIndexSet = new Set();
   let rewrittenCount = 0;
   let midDeletedCount = 0;
+  let anonAssistantHistoryMutated = false;
   let chatCleared = false;
   let growingMarkerShift = false;
   let firstTrimmedPrevIdx = -1;
@@ -2882,9 +2883,35 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
         if (pe.id.startsWith('idx:')) {
           markTrimmed(pe);
         } else if (pe.id.startsWith('anon:')) {
-          if (p > lastSurvivingPos && isGrowingChat) {
-            // Trailing `anon:` message AFTER `lastSurvivingPos` mutated in place while the chat
-            // grew (e.g. previous active turn reformatted by a sibling plugin). It is NOT a
+          // Distinguish genuine anonymous assistant-history edits/deletions from harmless marker
+          // changes (where the same assistant text survives in `currEntries` or the live store, H6-R34).
+          const isAnonAssistant = pe.msg?.role === 'assistant';
+          const currHasSameFp = isAnonAssistant && currEntries.some((ce) => ce.fp === pe.fp);
+          const storeFps = chatMeta?.storeTurnFingerprints;
+          const peTrimmed =
+            isAnonAssistant && typeof pe.msg?.content === 'string' ? pe.msg.content.trim() : '';
+          const stillInLiveStore = Boolean(
+            isAnonAssistant &&
+              peTrimmed &&
+              storeFps &&
+              storeFps.size > 0 &&
+              storeFps.has(`assistant\0${peTrimmed}`)
+          );
+          const isGenuineAnonAssistantLoss = isAnonAssistant && !currHasSameFp && !stillInLiveStore;
+
+          if (p > lastSurvivingPos && isGenuineAnonAssistantLoss) {
+            anonAssistantHistoryMutated = true;
+            const offset = p - lastSurvivingPos;
+            const candidateCurr =
+              lastSurvivingCurrPos >= 0 ? currEntries[lastSurvivingCurrPos + offset] : null;
+            if (candidateCurr?.msg?.role === 'assistant') {
+              markRewritten(candidateCurr.index);
+            } else {
+              midDeletedCount += 1;
+            }
+          } else if (p > lastSurvivingPos && isGrowingChat) {
+            // Trailing `anon:` user turn AFTER `lastSurvivingPos` mutated in place while the chat
+            // grew (e.g. previous active user turn reformatted by a sibling plugin). It is NOT a
             // sliding-window front trim and NOT a deletion — let normal append-only diff handle it!
           } else if (p < lastSurvivingPos) {
             // Classify each missing anonymous entry relative to its IMMEDIATE surrounding surviving
@@ -2906,6 +2933,9 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
               const approxCurrPos =
                 rightC > leftC ? Math.min(rightC - 1, leftC + (p - leftP)) : leftC;
               markRewritten(currEntries[approxCurrPos]?.index);
+              if (isGenuineAnonAssistantLoss) {
+                anonAssistantHistoryMutated = true;
+              }
             } else if (isContiguousSplitSlide && currGap === 0) {
               markTrimmed(pe);
             } else {
@@ -3010,6 +3040,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     rewrittenCount,
     deletedCount: midDeletedCount,
     midDeletedCount,
+    anonAssistantHistoryMutated,
     frontTrimmedCount: frontTrimmedIds.size,
     frontTrimmedIds,
     survivingChatIds,

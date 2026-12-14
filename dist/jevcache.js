@@ -4454,6 +4454,7 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
   const rewrittenIndexSet = new Set();
   let rewrittenCount = 0;
   let midDeletedCount = 0;
+  let anonAssistantHistoryMutated = false;
   let chatCleared = false;
   let growingMarkerShift = false;
   let firstTrimmedPrevIdx = -1;
@@ -4688,9 +4689,35 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
         if (pe.id.startsWith('idx:')) {
           markTrimmed(pe);
         } else if (pe.id.startsWith('anon:')) {
-          if (p > lastSurvivingPos && isGrowingChat) {
-            // Trailing `anon:` message AFTER `lastSurvivingPos` mutated in place while the chat
-            // grew (e.g. previous active turn reformatted by a sibling plugin). It is NOT a
+          // Distinguish genuine anonymous assistant-history edits/deletions from harmless marker
+          // changes (where the same assistant text survives in `currEntries` or the live store, H6-R34).
+          const isAnonAssistant = pe.msg?.role === 'assistant';
+          const currHasSameFp = isAnonAssistant && currEntries.some((ce) => ce.fp === pe.fp);
+          const storeFps = chatMeta?.storeTurnFingerprints;
+          const peTrimmed =
+            isAnonAssistant && typeof pe.msg?.content === 'string' ? pe.msg.content.trim() : '';
+          const stillInLiveStore = Boolean(
+            isAnonAssistant &&
+              peTrimmed &&
+              storeFps &&
+              storeFps.size > 0 &&
+              storeFps.has(`assistant\0${peTrimmed}`)
+          );
+          const isGenuineAnonAssistantLoss = isAnonAssistant && !currHasSameFp && !stillInLiveStore;
+
+          if (p > lastSurvivingPos && isGenuineAnonAssistantLoss) {
+            anonAssistantHistoryMutated = true;
+            const offset = p - lastSurvivingPos;
+            const candidateCurr =
+              lastSurvivingCurrPos >= 0 ? currEntries[lastSurvivingCurrPos + offset] : null;
+            if (candidateCurr?.msg?.role === 'assistant') {
+              markRewritten(candidateCurr.index);
+            } else {
+              midDeletedCount += 1;
+            }
+          } else if (p > lastSurvivingPos && isGrowingChat) {
+            // Trailing `anon:` user turn AFTER `lastSurvivingPos` mutated in place while the chat
+            // grew (e.g. previous active user turn reformatted by a sibling plugin). It is NOT a
             // sliding-window front trim and NOT a deletion — let normal append-only diff handle it!
           } else if (p < lastSurvivingPos) {
             // Classify each missing anonymous entry relative to its IMMEDIATE surrounding surviving
@@ -4712,6 +4739,9 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
               const approxCurrPos =
                 rightC > leftC ? Math.min(rightC - 1, leftC + (p - leftP)) : leftC;
               markRewritten(currEntries[approxCurrPos]?.index);
+              if (isGenuineAnonAssistantLoss) {
+                anonAssistantHistoryMutated = true;
+              }
             } else if (isContiguousSplitSlide && currGap === 0) {
               markTrimmed(pe);
             } else {
@@ -4816,6 +4846,7 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
     rewrittenCount,
     deletedCount: midDeletedCount,
     midDeletedCount,
+    anonAssistantHistoryMutated,
     frontTrimmedCount: frontTrimmedIds.size,
     frontTrimmedIds,
     survivingChatIds,
@@ -12192,9 +12223,22 @@ function evaluatePreJevEpochReset({
   const currZone = extractPrefixZone(currRawMessages, chatMessageIds, null, chatMeta, postCountOverride);
   const frozenPreChat = getFrozenPreChat(prevScopeState, chatMessageIds);
 
-  // Genuine mid-chat deletion or chat clear always triggers reset.
-  if (rewrittenHistory && (rewrittenHistory.midDeletedCount > 0 || rewrittenHistory.chatCleared)) {
-    return { shouldReset: true, reason: 'past_chat_deleted' };
+  // Genuine mid-chat deletion, chat clear, or edited/deleted anonymous assistant dialogue always
+  // triggers a clean rebase so stale/edited assistant replies never survive in frozenSentPrefix or
+  // get relocated into user-role deltas (H6-R30, H6-R34).
+  if (
+    rewrittenHistory &&
+    (rewrittenHistory.midDeletedCount > 0 ||
+      rewrittenHistory.chatCleared ||
+      rewrittenHistory.anonAssistantHistoryMutated)
+  ) {
+    return {
+      shouldReset: true,
+      reason:
+        rewrittenHistory.midDeletedCount > 0 || rewrittenHistory.chatCleared
+          ? 'past_chat_deleted'
+          : 'past_chat_rewritten',
+    };
   }
 
   const isSlidingWindow = Boolean(
@@ -19324,8 +19368,59 @@ function createJevcacheController(api, options = {}) {
     };
 
     const isMultiTurnOrAssistant = strictTurns.length >= 2 || strictTurns.some((t) => t.role === 'assistant');
+    const storeEndsOnAssistant = seq.length > 0 && seq[seq.length - 1]?.role === 'assistant';
     if (!isMultiTurnOrAssistant) {
-      return !matchesSingleUserTurn(strictTurns[0]);
+      if (!matchesSingleUserTurn(strictTurns[0])) {
+        return true;
+      }
+      // Even when only a single marked user turn exists in `strictTurns` (e.g. rescue layout
+      // `[u1(id), a1-A(none)]`), still verify that any unmarked trailing assistant turn matches
+      // the live store or a confirmed recurring prefill (H6-R33).
+      if (
+        (strictTurns[0].hasMemo || strictTurns[0].removable) &&
+        storeEndsOnAssistant &&
+        Array.isArray(rawMessages) &&
+        rawMessages.length > 0
+      ) {
+        let lastMarkedIdx = -1;
+        for (let i = 0; i < rawMessages.length; i++) {
+          const m = rawMessages[i];
+          if (
+            m &&
+            (m.role === 'user' || m.role === 'assistant') &&
+            m.removable !== false &&
+            m.name !== DELTA_MSG_NAME &&
+            !(typeof m.name === 'string' && m.name.startsWith('example_')) &&
+            !(typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) &&
+            (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0))
+          ) {
+            lastMarkedIdx = i;
+          }
+        }
+        if (lastMarkedIdx >= 0) {
+          const hasContinueSentinel = rawMessages.some(
+            (m) => m && typeof m.content === 'string' && m.content.trim() === CONTINUE_SENTINEL
+          );
+          if (!hasContinueSentinel) {
+            const latestStoreAssistFp = seq[seq.length - 1]?.fp || '';
+            for (let i = lastMarkedIdx + 1; i < rawMessages.length; i++) {
+              const m = rawMessages[i];
+              if (!m || m.role !== 'assistant') continue;
+              if (m.removable === false || m.name === DELTA_MSG_NAME) continue;
+              if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
+              if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
+              const txt = extractMessageTextForScope(m);
+              if (txt === CONTINUE_SENTINEL) continue;
+              if (!txt && !hasUsableStructuredPayload(m)) continue;
+              const fp = txt ? `assistant\0${txt}` : '';
+              if (!(fp && (fp === latestStoreAssistFp || confirmedPostFps.has(fp)))) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+      return false;
     }
 
     // Unified per-turn store correspondence for multi-turn / assistant-bearing requests (covers
@@ -19351,12 +19446,15 @@ function createJevcacheController(api, options = {}) {
     const isFallbackOnly = strictTurns.every((t) => t.fallbackTurn);
     if (isFallbackOnly) {
       const hasAnyAssistant = strictTurns.some((t) => t.role === 'assistant');
-      // Single unmarked user + trailing unmatched assistant prefill -> validate sole user turn strictly (H6-R18, H6-R20, H6-R23).
+      // Single unmarked user + trailing unmatched assistant prefill -> validate sole user turn strictly
+      // ONLY when the live store does NOT end on an assistant turn OR the trailing assistant is a
+      // confirmed recurring prefill of this chat (so divergent `[u1, a1-A]` vs `[u1, a1-B]` is rejected, H6-R33).
       if (
         strictTurns.length === 2 &&
         strictTurns[0].role === 'user' &&
         strictTurns[1].role === 'assistant' &&
-        turnMatchesScopeStore(strictTurns[1], scope) === false
+        turnMatchesScopeStore(strictTurns[1], scope) === false &&
+        (!storeEndsOnAssistant || Boolean(strictTurns[1].fp && confirmedPostFps.has(strictTurns[1].fp)))
       ) {
         return !matchesSingleUserTurn(strictTurns[0]);
       }
@@ -19370,8 +19468,12 @@ function createJevcacheController(api, options = {}) {
         const lastIsUnmatchedAssist =
           strictTurns[strictTurns.length - 1].role === 'assistant' &&
           turnMatchesScopeStore(strictTurns[strictTurns.length - 1], scope) === false;
-        const storeEndsOnAssistant = seq.length > 0 && seq[seq.length - 1]?.role === 'assistant';
-        if (!nonTrailingAssist && lastIsUnmatchedAssist && !storeEndsOnAssistant) {
+        if (
+          !nonTrailingAssist &&
+          lastIsUnmatchedAssist &&
+          (!storeEndsOnAssistant ||
+            Boolean(strictTurns[strictTurns.length - 1].fp && confirmedPostFps.has(strictTurns[strictTurns.length - 1].fp)))
+        ) {
           const userTurns = strictTurns.slice(0, -1).filter((t) => t.role === 'user');
           return !userTurns.some((t) => matchesSingleUserTurn(t));
         }
@@ -19510,19 +19612,17 @@ function createJevcacheController(api, options = {}) {
           if (!matchedTrailingUser) {
             return true;
           }
-        } else if (
-          storeEndsOnAssistant &&
-          rawMessages[lastMarkedIdx]?.role === 'assistant' &&
-          !hasContinueSentinel
-        ) {
-          const latestStoreAssistFp =
-            storeEndsOnAssistant && seq.length > 0 ? seq[seq.length - 1]?.fp || '' : '';
-          const hasUnconfirmedUser = trailingUnmarkedUsers.some(
-            ({ fp }) => !(fp && confirmedPostFps.has(fp))
-          );
-          const hasUnconfirmedAssist = trailingUnmarkedAssists.some(
-            ({ fp }) => !(fp && (fp === latestStoreAssistFp || confirmedPostFps.has(fp)))
-          );
+        } else if (storeEndsOnAssistant && !hasContinueSentinel) {
+          const latestStoreAssistFp = seq.length > 0 ? seq[seq.length - 1]?.fp || '' : '';
+          const lastMarkedRole = rawMessages[lastMarkedIdx]?.role;
+          const hasUnconfirmedUser =
+            lastMarkedRole === 'assistant' &&
+            trailingUnmarkedUsers.some(({ fp }) => !(fp && confirmedPostFps.has(fp)));
+          const hasUnconfirmedAssist =
+            (lastMarkedRole === 'assistant' || lastMarkedRole === 'user') &&
+            trailingUnmarkedAssists.some(
+              ({ fp }) => !(fp && (fp === latestStoreAssistFp || confirmedPostFps.has(fp)))
+            );
           if (hasUnconfirmedUser || hasUnconfirmedAssist) {
             return true;
           }

@@ -647,8 +647,59 @@ export function createJevcacheController(api, options = {}) {
     };
 
     const isMultiTurnOrAssistant = strictTurns.length >= 2 || strictTurns.some((t) => t.role === 'assistant');
+    const storeEndsOnAssistant = seq.length > 0 && seq[seq.length - 1]?.role === 'assistant';
     if (!isMultiTurnOrAssistant) {
-      return !matchesSingleUserTurn(strictTurns[0]);
+      if (!matchesSingleUserTurn(strictTurns[0])) {
+        return true;
+      }
+      // Even when only a single marked user turn exists in `strictTurns` (e.g. rescue layout
+      // `[u1(id), a1-A(none)]`), still verify that any unmarked trailing assistant turn matches
+      // the live store or a confirmed recurring prefill (H6-R33).
+      if (
+        (strictTurns[0].hasMemo || strictTurns[0].removable) &&
+        storeEndsOnAssistant &&
+        Array.isArray(rawMessages) &&
+        rawMessages.length > 0
+      ) {
+        let lastMarkedIdx = -1;
+        for (let i = 0; i < rawMessages.length; i++) {
+          const m = rawMessages[i];
+          if (
+            m &&
+            (m.role === 'user' || m.role === 'assistant') &&
+            m.removable !== false &&
+            m.name !== DELTA_MSG_NAME &&
+            !(typeof m.name === 'string' && m.name.startsWith('example_')) &&
+            !(typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) &&
+            (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0))
+          ) {
+            lastMarkedIdx = i;
+          }
+        }
+        if (lastMarkedIdx >= 0) {
+          const hasContinueSentinel = rawMessages.some(
+            (m) => m && typeof m.content === 'string' && m.content.trim() === CONTINUE_SENTINEL
+          );
+          if (!hasContinueSentinel) {
+            const latestStoreAssistFp = seq[seq.length - 1]?.fp || '';
+            for (let i = lastMarkedIdx + 1; i < rawMessages.length; i++) {
+              const m = rawMessages[i];
+              if (!m || m.role !== 'assistant') continue;
+              if (m.removable === false || m.name === DELTA_MSG_NAME) continue;
+              if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
+              if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
+              const txt = extractMessageTextForScope(m);
+              if (txt === CONTINUE_SENTINEL) continue;
+              if (!txt && !hasUsableStructuredPayload(m)) continue;
+              const fp = txt ? `assistant\0${txt}` : '';
+              if (!(fp && (fp === latestStoreAssistFp || confirmedPostFps.has(fp)))) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+      return false;
     }
 
     // Unified per-turn store correspondence for multi-turn / assistant-bearing requests (covers
@@ -674,12 +725,15 @@ export function createJevcacheController(api, options = {}) {
     const isFallbackOnly = strictTurns.every((t) => t.fallbackTurn);
     if (isFallbackOnly) {
       const hasAnyAssistant = strictTurns.some((t) => t.role === 'assistant');
-      // Single unmarked user + trailing unmatched assistant prefill -> validate sole user turn strictly (H6-R18, H6-R20, H6-R23).
+      // Single unmarked user + trailing unmatched assistant prefill -> validate sole user turn strictly
+      // ONLY when the live store does NOT end on an assistant turn OR the trailing assistant is a
+      // confirmed recurring prefill of this chat (so divergent `[u1, a1-A]` vs `[u1, a1-B]` is rejected, H6-R33).
       if (
         strictTurns.length === 2 &&
         strictTurns[0].role === 'user' &&
         strictTurns[1].role === 'assistant' &&
-        turnMatchesScopeStore(strictTurns[1], scope) === false
+        turnMatchesScopeStore(strictTurns[1], scope) === false &&
+        (!storeEndsOnAssistant || Boolean(strictTurns[1].fp && confirmedPostFps.has(strictTurns[1].fp)))
       ) {
         return !matchesSingleUserTurn(strictTurns[0]);
       }
@@ -693,8 +747,12 @@ export function createJevcacheController(api, options = {}) {
         const lastIsUnmatchedAssist =
           strictTurns[strictTurns.length - 1].role === 'assistant' &&
           turnMatchesScopeStore(strictTurns[strictTurns.length - 1], scope) === false;
-        const storeEndsOnAssistant = seq.length > 0 && seq[seq.length - 1]?.role === 'assistant';
-        if (!nonTrailingAssist && lastIsUnmatchedAssist && !storeEndsOnAssistant) {
+        if (
+          !nonTrailingAssist &&
+          lastIsUnmatchedAssist &&
+          (!storeEndsOnAssistant ||
+            Boolean(strictTurns[strictTurns.length - 1].fp && confirmedPostFps.has(strictTurns[strictTurns.length - 1].fp)))
+        ) {
           const userTurns = strictTurns.slice(0, -1).filter((t) => t.role === 'user');
           return !userTurns.some((t) => matchesSingleUserTurn(t));
         }
@@ -833,19 +891,17 @@ export function createJevcacheController(api, options = {}) {
           if (!matchedTrailingUser) {
             return true;
           }
-        } else if (
-          storeEndsOnAssistant &&
-          rawMessages[lastMarkedIdx]?.role === 'assistant' &&
-          !hasContinueSentinel
-        ) {
-          const latestStoreAssistFp =
-            storeEndsOnAssistant && seq.length > 0 ? seq[seq.length - 1]?.fp || '' : '';
-          const hasUnconfirmedUser = trailingUnmarkedUsers.some(
-            ({ fp }) => !(fp && confirmedPostFps.has(fp))
-          );
-          const hasUnconfirmedAssist = trailingUnmarkedAssists.some(
-            ({ fp }) => !(fp && (fp === latestStoreAssistFp || confirmedPostFps.has(fp)))
-          );
+        } else if (storeEndsOnAssistant && !hasContinueSentinel) {
+          const latestStoreAssistFp = seq.length > 0 ? seq[seq.length - 1]?.fp || '' : '';
+          const lastMarkedRole = rawMessages[lastMarkedIdx]?.role;
+          const hasUnconfirmedUser =
+            lastMarkedRole === 'assistant' &&
+            trailingUnmarkedUsers.some(({ fp }) => !(fp && confirmedPostFps.has(fp)));
+          const hasUnconfirmedAssist =
+            (lastMarkedRole === 'assistant' || lastMarkedRole === 'user') &&
+            trailingUnmarkedAssists.some(
+              ({ fp }) => !(fp && (fp === latestStoreAssistFp || confirmedPostFps.has(fp)))
+            );
           if (hasUnconfirmedUser || hasUnconfirmedAssist) {
             return true;
           }
