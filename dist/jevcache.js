@@ -18985,11 +18985,15 @@ function createJevcacheController(api, options = {}) {
     return false;
   }
 
+  const PREFILL_LABEL_KEYWORD_RE =
+    /\b(?:prefill|narrator|narration|assistant|response|reply|output|thought|thinking|ooc|draft|answer)\b|(?:프리필|서술|응답|답변)/i;
+
   /**
    * Whole-string structural matcher for unconfirmed assistant prefill stubs (e.g. `Narrator prefill:`,
-   * `<thought>`, `### Response:`, `[Narration]`, ```` ``` ````). Strictly rejects ordinary quoted
-   * dialogue (`"Who goes there?"`), prose ending in ellipses (`A voice whispers from the dark…`),
-   * and completed sentences so foreign assistant dialogue is never misclassified as a prefill (H6-R38, H6-R39).
+   * `<thought>`, `### Response:`, `[Narration]`, ```` ``` ````). Strictly rejects ordinary dialogue,
+   * quoted speech, ellipsis prose, and bracketed RPG narration (`[The gate creaks open]`,
+   * `[Quest complete: Find the crown]`) so foreign assistant replies never qualify as unconfirmed
+   * prefills (H6-R38, H6-R39, H6-R42).
    */
   function looksLikeAssistantPrefillStub(text) {
     const t = typeof text === 'string' ? text.trim() : '';
@@ -19002,21 +19006,30 @@ function createJevcacheController(api, options = {}) {
     if (/^```[A-Za-z0-9_-]{0,16}$/.test(t)) {
       return true;
     }
-    // Reject any quote or terminal sentence punctuation in label/heading/bracket stubs
+    // Reject any quote or sentence punctuation in label/heading/bracket stubs
     if (/[.!?。！？"'“”‘’「」『』…]/.test(t)) {
       return false;
     }
-    // Short single-line label ending in `:` (e.g. `Narrator prefill:`, `Assistant:`, `### Response:`, `[OOC]:`)
+    // Short 1–2 word structural colon label containing a prefill/role keyword (e.g. `Narrator prefill:`,
+    // `Assistant:`, `### Response:`, `OOC:`)
     if (
       t.length <= 48 &&
-      /^(?:#{1,6}\s+)?(?:\[[^\]\n]{1,32}\]|[A-Za-z0-9_\uAC00-\uD7A3\u3040-\u30FF\u4E00-\u9FFF][A-Za-z0-9_\s\-/\uAC00-\uD7A3\u3040-\u30FF\u4E00-\u9FFF]{0,36}):$/.test(
+      /^(?:#{1,6}\s+)?[A-Za-z\uAC00-\uD7A3][A-Za-z0-9_\-\uAC00-\uD7A3]{0,19}(?:\s+[A-Za-z0-9_\-\uAC00-\uD7A3]{1,19})?:$/.test(
         t
-      )
+      ) &&
+      PREFILL_LABEL_KEYWORD_RE.test(t)
     ) {
       return true;
     }
-    // Standalone bracket tag or markdown heading stub (e.g. `[Narration]`, `### Response`)
-    if (t.length <= 48 && (/^\[[^\]\n]{1,36}\]$/.test(t) || /^#{1,6}\s+[^\n]{1,36}$/.test(t))) {
+    // Standalone structural bracket label or markdown heading with an explicit prefill/role keyword
+    // (e.g. `[Narration]`, `[Response]`, `[OOC]`, `### Response`)
+    if (
+      t.length <= 36 &&
+      (/^\[[A-Za-z\uAC00-\uD7A3][A-Za-z0-9_\-\s\uAC00-\uD7A3]{0,20}\]$/.test(t) ||
+        /^#{1,6}\s+[A-Za-z\uAC00-\uD7A3][A-Za-z0-9_\-\s\uAC00-\uD7A3]{0,20}$/.test(t)) &&
+      PREFILL_LABEL_KEYWORD_RE.test(t) &&
+      t.replace(/^#+\s*/, '').replace(/^\[|\]$/g, '').trim().split(/\s+/).length <= 2
+    ) {
       return true;
     }
     return false;
@@ -19469,18 +19482,34 @@ function createJevcacheController(api, options = {}) {
       Array.isArray(rawMessages) &&
         rawMessages.some((m) => m && typeof m.content === 'string' && m.content.trim() === CONTINUE_SENTINEL)
     );
-    const prevHasLatestLiveUser = Boolean(
-      hasPrev &&
-        prevMatchedStore &&
-        latestStoreUser &&
-        prevTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp))
+    const prevStoreCount = Number(prevScopeState?.lastStoreMessageCount || 0);
+    const currStoreCount = Number(scope?.chatMeta?.storeMessageCount || seq.length || 0);
+    const prevSavedActiveIds = new Set(
+      [
+        prevScopeState?.lastActiveUserId,
+        prevScopeState?.lastRescuedChatMeta?.lastActiveUserChatId,
+      ].filter((v) => typeof v === 'string' && v.trim().length > 0)
     );
-    const hasFreshLiveUserAdvance = Boolean(
-      hasPrev &&
-        prevMatchedStore &&
-        !storeEndsOnAssistant &&
-        latestStoreUser &&
-        !prevHasLatestLiveUser &&
+    // Consult persisted canonical AND rescued active-user identities so an unchanged rescued user
+    // turn never masquerades as fresh store advancement (H6-R41), while verified chronological
+    // store growth (`currStoreCount > prevStoreCount` with a new store ID) still recovers mid-chat
+    // prefill switches even when anonymous user text repeats like `"Keep going."` (H6-R43).
+    const prevAlreadyHadLatestId = Boolean(
+      latestStoreUser?.id &&
+        (prevSavedActiveIds.has(latestStoreUser.id) ||
+          prevTurns.some((t) => t.hasMemo && t.memo === latestStoreUser.id))
+    );
+    const storeGrewChronologically = Boolean(
+      prevStoreCount > 0 && currStoreCount > prevStoreCount && !prevAlreadyHadLatestId
+    );
+    const prevHadLatestFp = Boolean(
+      latestStoreUser?.fp &&
+        (prevTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp)) ||
+          (prevScopeState?.lastRescuedChatMeta?.lastActiveUserData &&
+            `user\0${prevScopeState.lastRescuedChatMeta.lastActiveUserData.trim()}` === latestStoreUser.fp))
+    );
+    const currMatchesLatestUser = Boolean(
+      latestStoreUser &&
         (strictTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp)) ||
           (latestStoreUser.fp &&
             latestStoreUser.fp.startsWith('user\0') &&
@@ -19491,6 +19520,15 @@ function createJevcacheController(api, options = {}) {
                 m.role === 'user' &&
                 unmarkedUserMatchesLiveTarget(m, latestStoreUser.fp.slice('user\0'.length))
             )))
+    );
+    const hasFreshLiveUserAdvance = Boolean(
+      hasPrev &&
+        prevMatchedStore &&
+        !storeEndsOnAssistant &&
+        latestStoreUser &&
+        !prevAlreadyHadLatestId &&
+        currMatchesLatestUser &&
+        (storeGrewChronologically || (prevStoreCount === 0 && !prevHadLatestFp))
     );
     const prefillCtx = {
       hasContinueSentinel: requestHasContinueSentinel,
