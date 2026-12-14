@@ -816,6 +816,36 @@ function partitionSlidingLedgerTurns(
   return { pinnedTurns, anchoredTurns };
 }
 
+function evaluateCommonEpochPolicyReset(prevScopeState, settings, nowMs) {
+  const ledger = prevScopeState?.ledger;
+  if (!ledger) return { shouldReset: false, reason: null };
+  const hasAccumulatedTurns = Array.isArray(ledger.turns) && ledger.turns.length > 0;
+
+  // Inactivity TTL expired AND accumulated delta exists (implicit cache already expired on server)
+  const ttlMs = Math.max(0, Number(settings?.implicitTtlSeconds || 0)) * 1000;
+  if (
+    ttlMs > 0 &&
+    hasAccumulatedTurns &&
+    Number.isFinite(prevScopeState.lastRequestAtMs) &&
+    nowMs - prevScopeState.lastRequestAtMs >= ttlMs
+  ) {
+    return { shouldReset: true, reason: 'implicit_ttl_expired' };
+  }
+
+  // Break-even thresholds: accumulated delta tokens or consecutive frozen turns exceeded
+  const maxDeltaTokens = settings?.maxDeltaTokens ?? 16000;
+  if (hasAccumulatedTurns && ledger.totalDeltaTokens >= maxDeltaTokens) {
+    return { shouldReset: true, reason: 'delta_tokens_limit' };
+  }
+
+  const maxFrozenTurns = settings?.maxFrozenTurns ?? 12;
+  if (hasAccumulatedTurns && ledger.frozenTurnCount >= maxFrozenTurns) {
+    return { shouldReset: true, reason: 'frozen_turns_limit' };
+  }
+
+  return { shouldReset: false, reason: null };
+}
+
 /**
  * Check automatic Epoch Reset (break-even / TTL / integrity / rewrite) conditions BEFORE calling Jev.
  */
@@ -924,26 +954,10 @@ export function evaluatePreJevEpochReset({
     }
   }
 
-  // 2. Inactivity TTL expired AND accumulated delta exists (implicit cache already expired on server)
-  const ttlMs = Math.max(0, Number(settings?.implicitTtlSeconds || 0)) * 1000;
-  if (
-    ttlMs > 0 &&
-    ledger.turns.length > 0 &&
-    Number.isFinite(prevScopeState.lastRequestAtMs) &&
-    nowMs - prevScopeState.lastRequestAtMs >= ttlMs
-  ) {
-    return { shouldReset: true, reason: 'implicit_ttl_expired' };
-  }
-
-  // 3. Break-even thresholds: accumulated delta tokens or consecutive frozen turns exceeded
-  const maxDeltaTokens = settings?.maxDeltaTokens ?? 16000;
-  if (ledger.totalDeltaTokens >= maxDeltaTokens && ledger.turns.length > 0) {
-    return { shouldReset: true, reason: 'delta_tokens_limit' };
-  }
-
-  const maxFrozenTurns = settings?.maxFrozenTurns ?? 12;
-  if (ledger.frozenTurnCount >= maxFrozenTurns && ledger.turns.length > 0) {
-    return { shouldReset: true, reason: 'frozen_turns_limit' };
+  // 2 & 3. Common Epoch policy checks (inactivity TTL, accumulated delta tokens, consecutive frozen turns)
+  const policyReset = evaluateCommonEpochPolicyReset(prevScopeState, settings, nowMs);
+  if (policyReset.shouldReset) {
+    return policyReset;
   }
 
   // 4. Multimodal attachment mutation forces clean rebase (cannot be faithfully represented as text delta, H4)
@@ -2208,9 +2222,14 @@ function createJevTracker() {
   return {
     stages: [],
     callCount: 0,
+    succeededCallCount: 0,
+    failedCallCount: 0,
     inputTokens: 0,
     outputTokens: 0,
     costUsd: 0,
+    exactCostUsd: 0,
+    estimatedCostUsd: 0,
+    hasEstimatedCost: false,
     latencyMs: 0,
     resolvedModel: null,
     decisions: [],
@@ -2222,19 +2241,54 @@ function createJevTracker() {
 
 function recordJevStage(tracker, stageName, res, { fatal = false } = {}) {
   if (!res) return;
-  const calls = Number(res.callCount || (res.ok ? 1 : 0));
+  const calls = Number.isFinite(Number(res.callCount))
+    ? Math.max(0, Math.trunc(Number(res.callCount)))
+    : res.ok
+      ? 1
+      : 0;
   const lat = Number(res.latencyMs || 0);
   const inTok = Number(res.usage?.inputTokens || 0);
   const outTok = Number(res.usage?.outputTokens || 0);
   const cost = Number(res.usage?.costUsd || 0);
+  const costEstimated = Boolean(res.usage?.costEstimated);
+  const exactCost = Number.isFinite(Number(res.usage?.exactCostUsd))
+    ? Number(res.usage.exactCostUsd)
+    : costEstimated
+      ? 0
+      : cost;
+  const estimatedCost = Number.isFinite(Number(res.usage?.estimatedCostUsd))
+    ? Number(res.usage.estimatedCostUsd)
+    : costEstimated
+      ? cost
+      : 0;
+  const succeededCalls = Number.isFinite(Number(res.succeededCallCount))
+    ? Math.max(0, Math.trunc(Number(res.succeededCallCount)))
+    : res.ok
+      ? calls
+      : 0;
+  const failedCalls = Number.isFinite(Number(res.failedCallCount))
+    ? Math.max(0, Math.trunc(Number(res.failedCallCount)))
+    : res.ok
+      ? 0
+      : Math.max(1, calls - succeededCalls);
 
   tracker.callCount += calls;
+  tracker.succeededCallCount += succeededCalls;
+  tracker.failedCallCount += failedCalls;
   tracker.latencyMs += lat;
+
+  // Always accumulate already-billed usage/tokens/cost even on partial batch failure (M6).
+  tracker.inputTokens += inTok;
+  tracker.outputTokens += outTok;
+  tracker.costUsd += cost;
+  tracker.exactCostUsd += exactCost;
+  tracker.estimatedCostUsd += estimatedCost;
+  if (costEstimated || estimatedCost > 0) {
+    tracker.hasEstimatedCost = true;
+  }
+  if (res.resolvedModel) tracker.resolvedModel = res.resolvedModel;
+
   if (res.ok) {
-    tracker.inputTokens += inTok;
-    tracker.outputTokens += outTok;
-    tracker.costUsd += cost;
-    if (res.resolvedModel) tracker.resolvedModel = res.resolvedModel;
     if (stageName === 'diff_decisions' && Array.isArray(res.decisions)) {
       tracker.decisions = res.decisions;
     } else if (stageName === 'tail_layout' && Array.isArray(res.decisions)) {
@@ -2254,15 +2308,26 @@ function recordJevStage(tracker, stageName, res, { fatal = false } = {}) {
     stage: stageName,
     ok: Boolean(res.ok),
     calls,
+    succeededCalls,
+    failedCalls,
     latencyMs: lat,
     inputTokens: inTok,
     costUsd: cost,
+    costEstimated,
     ...(res.ok ? {} : { reason: res.reason || 'jev_error' }),
   });
 }
 
 function finalizeJevTracker(tracker) {
   if (!tracker || tracker.stages.length === 0) return null;
+  const usage = {
+    inputTokens: tracker.inputTokens,
+    outputTokens: tracker.outputTokens,
+    costUsd: tracker.costUsd,
+    exactCostUsd: tracker.exactCostUsd,
+    estimatedCostUsd: tracker.estimatedCostUsd,
+    costEstimated: tracker.hasEstimatedCost,
+  };
   if (tracker.fatalError) {
     return {
       ok: false,
@@ -2272,11 +2337,9 @@ function finalizeJevTracker(tracker) {
       resolvedModel: tracker.resolvedModel,
       latencyMs: tracker.latencyMs,
       callCount: tracker.callCount,
-      usage: {
-        inputTokens: tracker.inputTokens,
-        outputTokens: tracker.outputTokens,
-        costUsd: tracker.costUsd,
-      },
+      succeededCallCount: tracker.succeededCallCount,
+      failedCallCount: tracker.failedCallCount,
+      usage,
       stages: tracker.stages,
       decisions: tracker.decisions,
       tailLayoutDecisions: tracker.tailLayoutDecisions,
@@ -2288,11 +2351,9 @@ function finalizeJevTracker(tracker) {
     resolvedModel: tracker.resolvedModel,
     latencyMs: tracker.latencyMs,
     callCount: tracker.callCount,
-    usage: {
-      inputTokens: tracker.inputTokens,
-      outputTokens: tracker.outputTokens,
-      costUsd: tracker.costUsd,
-    },
+    succeededCallCount: tracker.succeededCallCount,
+    failedCallCount: tracker.failedCallCount,
+    usage,
     stages: tracker.stages,
     decisions: tracker.decisions,
     tailLayoutDecisions: tracker.tailLayoutDecisions,
@@ -2309,7 +2370,7 @@ function makeOverflowFallbackDecision(hunk) {
       : levels[0] || 'L4_message';
   return {
     hunkId: hunk?.id || 'overflow',
-    action: 'relocate_to_tail',
+    action: hunk?.changeKind === 'removed' ? 'ignore_keep_frozen' : 'relocate_to_tail',
     actionConfidence: 0.5,
     lowActionConfidenceFallback: true,
     boundaryLevel,
@@ -3015,9 +3076,17 @@ export async function processRequestTurn({
     };
   }
 
-  const promotionMode = resolvePromotionMode(settings);
-  const hoistToTop = promotionMode !== 'off' && resolveHoistToTop(settings);
-  const tailOptEnabled = resolveTailOptEnabled(settings);
+  // M7: Never mutate roles (system promotion/hoisting/tail optimization) on first request or while
+  // staying unconfigured; if a previously configured scope loses its provider config, preserve
+  // `layoutSettingChanged = false` so Step 8 cleanly reaches `fail_open` (`missing_api_key` /
+  // `missing_custom_config`) rather than silently auto-rebasing.
+  const providerReady = hasUsableProviderConfig(settings, apiKey);
+  const preserveUnconfiguredLayout =
+    !providerReady && (!prevScopeState || prevScopeState.preChatPromotionMode === 'off');
+  const promotionMode = preserveUnconfiguredLayout ? 'off' : resolvePromotionMode(settings);
+  const hoistToTop =
+    !preserveUnconfiguredLayout && promotionMode !== 'off' && resolveHoistToTop(settings);
+  const tailOptEnabled = !preserveUnconfiguredLayout && resolveTailOptEnabled(settings);
   const insertPosition = resolveInsertPosition(settings);
   const maxJevCalls = resolveMaxJevCalls(settings);
   const currRawHash = rawMessagesHash(rawList);
@@ -3058,26 +3127,27 @@ export async function processRequestTurn({
       null,
       insertPosition
     );
-    const opt = activeUser
-      ? await applyBaselineTailLayoutIfHeavy({
-          baselineState: baseFresh,
-          rawList,
-          chatMessageIds,
-          activeUser,
-          tailOptEnabled,
-          apiKey,
-          settings,
-          evaluateTailLayoutFn,
-          maxJevCalls,
-          nowMs,
-        })
-      : { state: baseFresh, jevTracker: null, jevCallsUsed: 0, keptTailTokens: null };
+    const opt =
+      providerReady && activeUser
+        ? await applyBaselineTailLayoutIfHeavy({
+            baselineState: baseFresh,
+            rawList,
+            chatMessageIds,
+            activeUser,
+            tailOptEnabled,
+            apiKey,
+            settings,
+            evaluateTailLayoutFn,
+            maxJevCalls,
+            nowMs,
+          })
+        : { state: baseFresh, jevTracker: null, jevCallsUsed: 0, keptTailTokens: null };
     const fresh = opt.state;
     const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(fresh.frozenTailSlots);
     return {
       outcome: 'baseline_created',
       reason: prevScopeState ? 'first_request_blank' : 'no_previous_baseline',
-      messages: assembleBaselineMessages(fresh),
+      messages: providerReady ? assembleBaselineMessages(fresh) : cloneMessages(rawList),
       nextScopeState: fresh,
       prefixPreserved: false,
       jevResult: finalizeJevTracker(opt.jevTracker),
@@ -3122,9 +3192,65 @@ export async function processRequestTurn({
     prevTailOptEnabled !== tailOptEnabled ||
     prevInsertPosition !== insertPosition;
 
-  // 2. Identical raw retry / exact reroll (when layout settings are unchanged) -> return exact
-  //    same transformed output, 0 Jev calls
+  // 2. Identical raw retry / exact reroll (when layout settings are unchanged) -> enforce common
+  //    Epoch policy (TTL / maxDeltaTokens / maxFrozenTurns, M1) before returning exact replay.
   if (!layoutSettingChanged && prevScopeState.lastRawHash && prevScopeState.lastRawHash === currRawHash) {
+    const replayPolicy = evaluateCommonEpochPolicyReset(prevScopeState, settings, nowMs);
+    if (replayPolicy.shouldReset) {
+      const baseFresh = buildResetState(
+        scopeKey,
+        rawList,
+        chatMessageIds,
+        nowMs,
+        replayPolicy.reason,
+        prevScopeState,
+        null,
+        chatMeta,
+        prevScopeState.detectedPostCount || 0,
+        promotionMode,
+        hoistToTop,
+        tailOptEnabled,
+        prevScopeState.tailPlan || null,
+        insertPosition
+      );
+      const opt = await applyBaselineTailLayoutIfHeavy({
+        baselineState: baseFresh,
+        rawList,
+        chatMessageIds,
+        activeUser,
+        tailOptEnabled,
+        apiKey,
+        settings,
+        evaluateTailLayoutFn,
+        maxJevCalls,
+        nowMs,
+      });
+      const fresh = opt.state;
+      const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
+      return {
+        outcome: 'auto_rebase',
+        reason: replayPolicy.reason,
+        messages: assembleBaselineMessages(fresh),
+        nextScopeState: fresh,
+        prefixPreserved: false,
+        jevResult: finalizeJevTracker(opt.jevTracker),
+        diag: {
+          totalMsgs: rawList.length,
+          preChatCount: fresh.frozenPreChat.length,
+          storeChatIds: storeChatIdsCount,
+          activeIdKind: describeIdKind(activeUser?.id),
+          activeRole: activeUser?.role || null,
+          shiftedPost: fresh.detectedPostCount || 0,
+          promotedSystem: fresh.promotedSystemCount || 0,
+          hoistedSystem: fresh.hoistedSystemCount || 0,
+          ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
+          topSystemChars: fresh.topSystemChars || 0,
+          hoistedTailSlots: freshTailKinds.hoistedTailSlots,
+          frozenMemorySlots: freshTailKinds.frozenMemorySlots,
+          jevCallsUsed: opt.jevCallsUsed,
+        },
+      };
+    }
     const replayed = [
       ...cloneMessages(prevScopeState.frozenSentPrefix),
       ...cloneMessages(prevScopeState.lastPostMessages || []),
@@ -3404,6 +3530,72 @@ export async function processRequestTurn({
     };
   }
 
+  // 3.5. Enforce inactivity TTL even if the incoming non-Continue turn would otherwise be a reroll (M1).
+  {
+    const ttlMs = Math.max(0, Number(settings?.implicitTtlSeconds || 0)) * 1000;
+    if (
+      ttlMs > 0 &&
+      Array.isArray(prevScopeState.ledger?.turns) &&
+      prevScopeState.ledger.turns.length > 0 &&
+      Number.isFinite(prevScopeState.lastRequestAtMs) &&
+      nowMs - prevScopeState.lastRequestAtMs >= ttlMs
+    ) {
+      const baseFresh = buildResetState(
+        scopeKey,
+        rawList,
+        chatMessageIds,
+        nowMs,
+        'implicit_ttl_expired',
+        prevScopeState,
+        null,
+        chatMeta,
+        prevScopeState.detectedPostCount || 0,
+        promotionMode,
+        hoistToTop,
+        tailOptEnabled,
+        prevScopeState.tailPlan || null,
+        insertPosition
+      );
+      const opt = await applyBaselineTailLayoutIfHeavy({
+        baselineState: baseFresh,
+        rawList,
+        chatMessageIds,
+        activeUser,
+        tailOptEnabled,
+        apiKey,
+        settings,
+        evaluateTailLayoutFn,
+        maxJevCalls,
+        nowMs,
+      });
+      const fresh = opt.state;
+      const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
+      return {
+        outcome: 'auto_rebase',
+        reason: 'implicit_ttl_expired',
+        messages: assembleBaselineMessages(fresh),
+        nextScopeState: fresh,
+        prefixPreserved: false,
+        jevResult: finalizeJevTracker(opt.jevTracker),
+        diag: {
+          totalMsgs: rawList.length,
+          preChatCount: fresh.frozenPreChat.length,
+          storeChatIds: storeChatIdsCount,
+          activeIdKind: describeIdKind(activeUser?.id),
+          activeRole: activeUser?.role || null,
+          shiftedPost: fresh.detectedPostCount || 0,
+          promotedSystem: fresh.promotedSystemCount || 0,
+          hoistedSystem: fresh.hoistedSystemCount || 0,
+          ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
+          topSystemChars: fresh.topSystemChars || 0,
+          hoistedTailSlots: freshTailKinds.hoistedTailSlots,
+          frozenMemorySlots: freshTailKinds.frozenMemorySlots,
+          jevCallsUsed: opt.jevCallsUsed,
+        },
+      };
+    }
+  }
+
   // 4. Reroll detection (same active turn ID with no new turn / DB growth / window advance)
   let workingPrev = prevScopeState;
   const reroll = detectReroll(rawList, prevScopeState, chatMessageIds, chatMeta);
@@ -3478,6 +3670,7 @@ export async function processRequestTurn({
         typeof prevScopeState.beforeLastTurn.tailOptimizationEnabled === 'boolean'
           ? prevScopeState.beforeLastTurn.tailOptimizationEnabled
           : tailOptEnabled,
+      insertPosition: prevScopeState.beforeLastTurn.insertPosition || insertPosition,
       tailPlan: prevScopeState.beforeLastTurn.tailPlan
         ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.tailPlan))
         : null,
@@ -3527,6 +3720,7 @@ export async function processRequestTurn({
       typeof workingPrev.tailOptimizationEnabled === 'boolean'
         ? workingPrev.tailOptimizationEnabled
         : tailOptEnabled,
+    insertPosition: workingPrev.insertPosition || insertPosition,
     tailPlan: workingPrev.tailPlan ? JSON.parse(JSON.stringify(workingPrev.tailPlan)) : null,
     frozenTailSlots: Array.isArray(workingPrev.frozenTailSlots)
       ? JSON.parse(JSON.stringify(workingPrev.frozenTailSlots))
@@ -3980,7 +4174,9 @@ export async function processRequestTurn({
           apiKey,
           settings,
         });
-        jevCallsUsed += layoutRes?.callCount || 1;
+        jevCallsUsed += Number.isFinite(Number(layoutRes?.callCount))
+          ? Number(layoutRes.callCount)
+          : 1;
         recordJevStage(jevTracker, 'tail_layout', layoutRes, { fatal: false });
 
         if (layoutRes && layoutRes.ok) {
@@ -4547,6 +4743,9 @@ export async function processRequestTurn({
       ];
       verify = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
     }
+    if (nextLedger.turns.length > 0 && !reroll.isReroll) {
+      nextLedger.frozenTurnCount += 1;
+    }
     const nextTurnHistory = appendTurnHistory(
       workingPrev.turnHistory,
       createTurnHistoryEntry({
@@ -4673,7 +4872,65 @@ export async function processRequestTurn({
       threeTurnProfile,
       maxBatches: remainingBatchesForCall2,
     });
-    jevCallsUsed += diffJevRes?.callCount || 1;
+    if (diffJevRes && !diffJevRes.ok && diffJevRes.reason === 'batch_capacity_exceeded') {
+      // Hunks exceeded the strict per-turn batch / UTF-8 byte budget: cleanly rebase instead of
+      // silently dropping overflow hunks or burning wasted API calls (M2).
+      const baseFresh = buildResetState(
+        scopeKey,
+        rawList,
+        chatMessageIds,
+        nowMs,
+        'jev_batch_capacity_exceeded',
+        workingPrev,
+        null,
+        chatMeta,
+        detectedShiftedPostCount,
+        promotionMode,
+        hoistToTop,
+        tailOptEnabled,
+        null,
+        insertPosition
+      );
+      const opt = await applyBaselineTailLayoutIfHeavy({
+        baselineState: baseFresh,
+        rawList,
+        chatMessageIds,
+        activeUser,
+        tailOptEnabled,
+        apiKey,
+        settings,
+        evaluateTailLayoutFn,
+        maxJevCalls,
+        jevTracker,
+        jevCallsUsed,
+        nowMs,
+      });
+      const fresh = opt.state;
+      jevCallsUsed = opt.jevCallsUsed;
+      const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
+      return {
+        outcome: 'auto_rebase',
+        reason: 'jev_batch_capacity_exceeded',
+        messages: assembleBaselineMessages(fresh),
+        nextScopeState: fresh,
+        prefixPreserved: false,
+        jevResult: finalizeJevTracker(opt.jevTracker || jevTracker),
+        diag: {
+          ...buildDiag(diffSummary),
+          overflowCount: Number(diffJevRes.overflowCount || 0),
+          promotedSystem: fresh.promotedSystemCount || 0,
+          hoistedSystem: fresh.hoistedSystemCount || 0,
+          ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
+          topSystemChars: fresh.topSystemChars || 0,
+          hoistedTailSlots: freshTailKinds.hoistedTailSlots,
+          frozenMemorySlots: freshTailKinds.frozenMemorySlots,
+          jevCallsUsed,
+        },
+      };
+    }
+    jevCallsUsed += Number.isFinite(Number(diffJevRes?.callCount))
+      ? Number(diffJevRes.callCount)
+      : 1;
     recordJevStage(jevTracker, 'diff_decisions', diffJevRes, { fatal: true });
 
     if (!diffJevRes || !diffJevRes.ok) {
@@ -5785,7 +6042,9 @@ export async function processRequestTurn({
         apiKey,
         settings,
       });
-      jevCallsUsed += refRes?.callCount || 1;
+      jevCallsUsed += Number.isFinite(Number(refRes?.callCount))
+        ? Number(refRes.callCount)
+        : 1;
       recordJevStage(jevTracker, 'tail_refinement', refRes, { fatal: false });
 
       if (refRes && refRes.ok && Array.isArray(refRes.decisions)) {
@@ -5834,10 +6093,9 @@ export async function processRequestTurn({
   const { turnItems, deltaText, deltaTokens } = builtDelta;
   const finalizedJev = finalizeJevTracker(jevTracker);
 
-  // Check if adding this delta would cross the break-even token ceiling right now.
+  // Check if adding this delta would cross the break-even token ceiling right now (including first delta, M1).
   if (
     deltaText &&
-    nextLedger.turns.length > 0 &&
     nextLedger.totalDeltaTokens + deltaTokens > (settings?.maxDeltaTokens ?? 16000)
   ) {
     const fresh = buildResetState(

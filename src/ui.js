@@ -289,6 +289,15 @@ export function createSettingsUI(controller) {
 
     const body = el('main', { className: 'jc-body' });
 
+    if (storageKind === 'memory') {
+      body.appendChild(
+        el('div', {
+          className: 'jc-status warn',
+          text: '주의: 영구 로컬 저장소(getLocalPluginStorage / safeLocalStorage)를 사용할 수 없어 메모리 임시 저장소로 동작 중입니다. API 키와 채팅 캐시 스냅샷은 페이지 새로고침 또는 RisuAI 재시작 시 초기화됩니다.',
+        })
+      );
+    }
+
     if (statusBanner) {
       body.appendChild(
         el('div', {
@@ -603,9 +612,25 @@ export function createSettingsUI(controller) {
     );
     providerSelect.value = draft.apiProvider;
 
+    const privacyNotice = el('div', { className: 'jc-status' }, [
+      el('div', {
+        style: 'font-weight: 700; margin-bottom: 4px;',
+        text: '데이터 전송 및 로컬 저장 안내',
+      }),
+      el('p', {
+        className: 'jc-help',
+        text: '• 외부 전송 범위: 변경이 감지된 프리픽스 diff 발췌(앞뒤 소량 문맥 포함)와 후미 레이아웃/다듬기 대상 카드 미리보기(maxStateBytes 한도 내)가 선택한 판정 공급자(OpenRouter · TypeSafe · 커스텀 API)로 전송됩니다. 멀티모달 이미지는 전송되지 않습니다.',
+      }),
+      el('p', {
+        className: 'jc-help',
+        text: '• 로컬 저장 및 보존: API 키와 채팅별 스냅샷(최근 30개 채팅 LRU)은 기기 로컬 저장소에만 보관되며 세이브 동기화에 포함되지 않습니다. 진단 로그(최근 80건, 민감정보 자동 마스킹)는 설정에서 비활성화하거나 진단 로그 탭에서 즉시 삭제할 수 있습니다.',
+      }),
+    ]);
+
     const apiCard = el('section', { className: 'jc-card' }, [
       el('h2', { text: '1. API 공급자 · 키 & 판단 모델' }),
       keyHelp,
+      privacyNotice,
       el('div', { className: 'jc-grid' }, [
         el('div', { className: 'jc-field' }, [
           el('label', { text: '판단 API 공급자' }),
@@ -1044,6 +1069,15 @@ export function createSettingsUI(controller) {
       stats.totalRequests > 0
         ? Math.round((stats.fastPathSkips / stats.totalRequests) * 100)
         : 0;
+    const exactCostUsd = Number(stats.jevExactCostUsd || 0);
+    const estimatedCostUsd = Number(stats.jevEstimatedCostUsd || 0);
+    const hasSplitCost = exactCostUsd > 0 || estimatedCostUsd > 0;
+    const costBreakdown =
+      estimatedCostUsd > 0
+        ? `실제 ${formatUsd(exactCostUsd)} · 추정 ${formatUsd(estimatedCostUsd)} · 입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok`
+        : hasSplitCost
+          ? `실제 청구액 기준 · 입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok · 출력 무료`
+          : `입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok · 출력 무료`;
 
     return el('section', { className: 'jc-card' }, [
       el('div', { className: 'jc-row' }, [
@@ -1065,7 +1099,7 @@ export function createSettingsUI(controller) {
           el('span', { className: 'jc-kpi-val', text: formatUsd(stats.jevCostUsd) }),
           el('span', {
             className: 'jc-kpi-sub',
-            text: `입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok · 출력 무료`,
+            text: costBreakdown,
           }),
         ]),
         el('div', { className: 'jc-kpi' }, [
@@ -1161,6 +1195,10 @@ export function createSettingsUI(controller) {
           }),
         ]),
       ]),
+      el('p', {
+        className: 'jc-help',
+        text: '진단 로그는 요청 메타데이터·판정 요약만 기록하며 API 키와 Authorization 헤더를 자동 마스킹합니다. 원치 않으면 설정 탭의 진단 로그 옵션을 끌 수 있습니다.',
+      }),
       list,
     ]);
   }

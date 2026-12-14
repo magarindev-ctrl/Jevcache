@@ -55,6 +55,8 @@ export function createDefaultStats() {
     jevErrors: 0,
     jevInputTokens: 0,
     jevCostUsd: 0,
+    jevExactCostUsd: 0,
+    jevEstimatedCostUsd: 0,
     jevTotalLatencyMs: 0,
     prefixKeptCount: 0,
     autoRebaseCount: 0,

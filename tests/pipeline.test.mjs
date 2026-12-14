@@ -5,6 +5,7 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
+import { VERSION } from '../src/config.js';
 import { DELTA_MSG_NAME } from '../src/scope.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -338,7 +339,7 @@ test('resolveChatScope prefers getChatFromIndex over PocketRisu _placeholder stu
 
   const logs = await ctrl.getLogs();
   assert.equal(logs[0].event, 'request.baseline_created');
-  assert.equal(logs[0].details.v, '0.3.12');
+  assert.equal(logs[0].details.v, VERSION);
   assert.equal(logs[0].details.scopeKey, 'char:char-pocket:chat:chat-pocket-1');
   assert.equal(logs[0].details.diag.storeChatIds, 4);
   assert.equal(logs[0].details.diag.preChatCount, 1);

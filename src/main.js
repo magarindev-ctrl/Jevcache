@@ -257,6 +257,7 @@ export function createJevcacheController(api, options = {}) {
     'narrator prefill',
     'assistant',
     'assistant prefill',
+    'assistant reply',
     'assistant response',
     'response',
     'reply',
@@ -1117,12 +1118,37 @@ export function createJevcacheController(api, options = {}) {
       settings.tailOptimizationEnabled !== false ? '1' : '0',
       settings.adaptiveTailRefinement !== false ? '1' : '0',
       settings.blueprintReuseEnabled !== false ? '1' : '0',
+      settings.useLorebookHints !== false ? '1' : '0',
       settings.maxJevCallsPerTurn || 3,
+      settings.actionConfidenceThreshold ?? 0.6,
+      settings.boundaryConfidenceThreshold ?? 0.55,
+      settings.contradictionWarningThreshold ?? 0.75,
+      settings.contradictionRebaseThreshold ?? 0.9,
       settings.maxChangeRatio ?? 0.3,
       settings.maxDeltaTokens ?? 16000,
       settings.maxFrozenTurns ?? 12,
       settings.implicitTtlSeconds ?? 600,
+      settings.maxStateBytes ?? 24000,
+      settings.maxHunksPerBatch ?? 8,
     ].join(':');
+  }
+
+  function addUsageCostToStats(st, usage) {
+    if (!usage) return;
+    const total = Number(usage.costUsd || 0);
+    const exact = Number.isFinite(Number(usage.exactCostUsd))
+      ? Number(usage.exactCostUsd)
+      : usage.costEstimated
+        ? 0
+        : total;
+    const estimated = Number.isFinite(Number(usage.estimatedCostUsd))
+      ? Number(usage.estimatedCostUsd)
+      : usage.costEstimated
+        ? total
+        : 0;
+    st.jevCostUsd = (st.jevCostUsd || 0) + total;
+    st.jevExactCostUsd = (st.jevExactCostUsd || 0) + exact;
+    st.jevEstimatedCostUsd = (st.jevEstimatedCostUsd || 0) + estimated;
   }
 
   function enqueueAdmission(fn) {
@@ -1185,8 +1211,8 @@ export function createJevcacheController(api, options = {}) {
   }
 
   async function handleBeforeRequest(messages, modelMode) {
-    // Only optimize RisuAI main model requests; pass through submodel/memory/emotion/translate/otherAx.
-    if (modelMode && modelMode !== 'model') {
+    // Only optimize RisuAI main model requests; pass through submodel/memory/emotion/translate/otherAx/empty.
+    if (modelMode !== 'model') {
       return messages;
     }
     if (!Array.isArray(messages) || messages.length === 0) {
@@ -1231,12 +1257,16 @@ export function createJevcacheController(api, options = {}) {
         }
         const rawHash = rawMessagesHash(messages);
         const cacheKey = `${scope.scopeKey}:${buildSettingsCacheSig(settings, providerSig)}:${rawHash}`;
+        const effectiveRecentTtlMs =
+          Number(settings.implicitTtlSeconds || 0) > 0
+            ? Math.min(RECENT_REQUEST_TTL_MS, Number(settings.implicitTtlSeconds) * 1000)
+            : RECENT_REQUEST_TTL_MS;
 
         pruneRecentCache(nowFn());
         const recent = recentRawCache.get(cacheKey);
         if (
           recent &&
-          nowFn() - recent.at <= RECENT_REQUEST_TTL_MS &&
+          nowFn() - recent.at < effectiveRecentTtlMs &&
           !storage.isGenerationStale(scope.scopeKey, recent.gen)
         ) {
           return { cachedMessages: cloneMessages(recent.messages) };
@@ -1262,7 +1292,7 @@ export function createJevcacheController(api, options = {}) {
           const queuedHit = recentRawCache.get(cacheKey);
           if (
             queuedHit &&
-            execNowMs - queuedHit.at <= RECENT_REQUEST_TTL_MS &&
+            execNowMs - queuedHit.at < effectiveRecentTtlMs &&
             !storage.isGenerationStale(scope.scopeKey, queuedHit.gen)
           ) {
             return cloneMessages(queuedHit.messages);
@@ -1342,104 +1372,156 @@ export function createJevcacheController(api, options = {}) {
               gen: entryGen,
               messages: cloneMessages(result.messages),
             });
+            // Keep retry cache strictly bounded at <= 16 entries (Low #1).
+            pruneRecentCache(execNowMs);
           }
 
-          // Update usage.cost and cache stats
-          await storage.updateStats((st) => {
-            st.totalRequests += 1;
-            if (
-              result.outcome === 'fast_path' ||
-              result.outcome === 'fast_path_replay' ||
-              (result.outcome === 'continue_transient' && result.prefixPreserved)
-            ) {
-              st.fastPathSkips += 1;
-            }
-            if (result.summary?.blueprintReusedCount > 0 && result.summary?.jevEvaluatedCount === 0) {
-              st.blueprintReuseHits = (st.blueprintReuseHits || 0) + 1;
-            }
-            if (result.prefixPreserved) {
-              st.prefixKeptCount += 1;
-            }
-            if (result.outcome === 'auto_rebase') {
-              st.autoRebaseCount += 1;
-            }
-            if (result.summary) {
-              st.relocatedBlocksCount += result.summary.relocatedCount || 0;
-              st.refDeduplicatedCount += result.summary.refCount || 0;
-            }
-            if (result.jevResult) {
-              if (result.jevResult.ok) {
-                st.jevCalls += result.jevResult.callCount || 1;
-                st.jevInputTokens += result.jevResult.usage?.inputTokens || 0;
-                st.jevCostUsd += result.jevResult.usage?.costUsd || 0;
-                st.jevTotalLatencyMs += result.jevResult.latencyMs || 0;
-                if (result.jevResult.resolvedModel) {
-                  st.lastResolvedModel = result.jevResult.resolvedModel;
-                }
-              } else {
-                st.jevErrors += 1;
+          // Update usage.cost and cache stats in an isolated try/catch so post-commit telemetry
+          // errors NEVER abort or fail-open already-committed result.messages (M4).
+          try {
+            await storage.updateStats((st) => {
+              const madeJevCalls = Number(result.jevResult?.callCount || 0) > 0;
+              st.totalRequests += 1;
+              if (
+                !madeJevCalls &&
+                (result.outcome === 'fast_path' ||
+                  result.outcome === 'fast_path_replay' ||
+                  (result.outcome === 'continue_transient' && result.prefixPreserved))
+              ) {
+                st.fastPathSkips += 1;
               }
-            }
-          });
+              if (
+                !madeJevCalls &&
+                result.summary?.blueprintReusedCount > 0 &&
+                result.summary?.jevEvaluatedCount === 0
+              ) {
+                st.blueprintReuseHits = (st.blueprintReuseHits || 0) + 1;
+              }
+              if (result.prefixPreserved) {
+                st.prefixKeptCount += 1;
+              }
+              if (result.outcome === 'auto_rebase') {
+                st.autoRebaseCount += 1;
+              }
+              if (result.summary) {
+                st.relocatedBlocksCount += result.summary.relocatedCount || 0;
+                st.refDeduplicatedCount += result.summary.refCount || 0;
+              }
+              if (result.jevResult) {
+                const succeededCalls = Number.isFinite(Number(result.jevResult.succeededCallCount))
+                  ? Math.max(0, Math.trunc(Number(result.jevResult.succeededCallCount)))
+                  : result.jevResult.ok
+                    ? Number.isFinite(Number(result.jevResult.callCount))
+                      ? Math.max(0, Math.trunc(Number(result.jevResult.callCount)))
+                      : 1
+                    : 0;
+                const failedCalls = Number.isFinite(Number(result.jevResult.failedCallCount))
+                  ? Math.max(0, Math.trunc(Number(result.jevResult.failedCallCount)))
+                  : result.jevResult.ok
+                    ? 0
+                    : 1;
+                if (result.jevResult.ok) {
+                  st.jevCalls += succeededCalls;
+                  if (failedCalls > 0) {
+                    st.jevErrors += failedCalls;
+                  }
+                  st.jevInputTokens += result.jevResult.usage?.inputTokens || 0;
+                  addUsageCostToStats(st, result.jevResult.usage);
+                  st.jevTotalLatencyMs += result.jevResult.latencyMs || 0;
+                  if (result.jevResult.resolvedModel) {
+                    st.lastResolvedModel = result.jevResult.resolvedModel;
+                  }
+                } else {
+                  st.jevErrors += Math.max(1, failedCalls);
+                  // Preserve usage/tokens/cost from any succeeded batches in a partial failure (M6).
+                  const partialTokens = Number(result.jevResult.usage?.inputTokens || 0);
+                  const partialCost = Number(result.jevResult.usage?.costUsd || 0);
+                  if (succeededCalls > 0 || partialTokens > 0 || partialCost > 0) {
+                    st.jevCalls += succeededCalls > 0 ? succeededCalls : 1;
+                    st.jevInputTokens += partialTokens;
+                    addUsageCostToStats(st, result.jevResult.usage);
+                    st.jevTotalLatencyMs += result.jevResult.latencyMs || 0;
+                    if (result.jevResult.resolvedModel) {
+                      st.lastResolvedModel = result.jevResult.resolvedModel;
+                    }
+                  }
+                }
+              }
+            });
+          } catch {
+            // Isolate post-commit stats storage failures from main request output (M4).
+          }
 
           if (settings.debugLogging) {
-            const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
-            const diagPayload = {
-              ...(result.diag || {}),
-              ...(getHookOrder ? { hookOrder: getHookOrder() } : {}),
-              rawShape: summarizeMessageShape(messages),
-              outShape: summarizeMessageShape(result.messages),
-            };
-            await storage.appendLog(severity, `request.${result.outcome}`, {
-              v: VERSION,
-              scopeKey: scope.scopeKey,
-              reason: result.reason || null,
-              prefixPreserved: result.prefixPreserved,
-              error: result.error || null,
-              summary: result.summary || null,
-              diag: diagPayload,
-              jev: result.jevResult
-                ? {
-                    ok: result.jevResult.ok,
-                    provider,
-                    model: result.jevResult.resolvedModel || null,
-                    calls: result.jevResult.callCount || 0,
-                    stages: result.jevResult.stages || [],
-                    latencyMs: result.jevResult.latencyMs || 0,
-                    inputTokens: result.jevResult.usage?.inputTokens || 0,
-                    costUsd: result.jevResult.usage?.costUsd || 0,
-                    ...(result.jevResult.tailLayoutDecisions?.length
-                      ? {
-                          tailLayout: result.jevResult.tailLayoutDecisions.map((d) => ({
-                            negOffset: d.negOffset,
-                            action: d.action,
-                            role: d.hoistRole,
-                            conf: Number((d.actionConfidence || 0).toFixed(2)),
-                            recency: Number((d.recencyProb || 0).toFixed(2)),
-                          })),
-                        }
-                      : {}),
-                    decisions: (result.jevResult.decisions || []).map((d) => ({
-                      id: d.hunkId,
-                      action: d.action,
-                      actionConf: Number((d.actionConfidence || 0).toFixed(2)),
-                      boundary: d.boundaryLevel,
-                      source: d.sourceCategory,
-                      contradiction: Number((d.contradictionProb || 0).toFixed(2)),
-                    })),
-                    ...(result.jevResult.refinementDecisions?.length
-                      ? {
-                          refinement: result.jevResult.refinementDecisions.map((d) => ({
-                            id: d.hunkId,
-                            source: d.sourceCategory,
-                            action: d.action,
-                            conf: Number((d.confidence || 0).toFixed(2)),
-                          })),
-                        }
-                      : {}),
-                  }
-                : null,
-            });
+            try {
+              const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
+              const diagPayload = {
+                ...(result.diag || {}),
+                ...(getHookOrder ? { hookOrder: getHookOrder() } : {}),
+                rawShape: summarizeMessageShape(messages),
+                outShape: summarizeMessageShape(result.messages),
+              };
+              await storage.appendLog(severity, `request.${result.outcome}`, {
+                v: VERSION,
+                scopeKey: scope.scopeKey,
+                reason: result.reason || null,
+                prefixPreserved: result.prefixPreserved,
+                error: result.error || null,
+                summary: result.summary || null,
+                diag: diagPayload,
+                jev: result.jevResult
+                  ? {
+                      ok: result.jevResult.ok,
+                      provider,
+                      model: result.jevResult.resolvedModel || null,
+                      calls: result.jevResult.callCount || 0,
+                      ...(Number.isInteger(result.jevResult.succeededCallCount)
+                        ? { succeededCalls: result.jevResult.succeededCallCount }
+                        : {}),
+                      ...(Number.isInteger(result.jevResult.failedCallCount) &&
+                      result.jevResult.failedCallCount > 0
+                        ? { failedCalls: result.jevResult.failedCallCount }
+                        : {}),
+                      stages: result.jevResult.stages || [],
+                      latencyMs: result.jevResult.latencyMs || 0,
+                      inputTokens: result.jevResult.usage?.inputTokens || 0,
+                      costUsd: result.jevResult.usage?.costUsd || 0,
+                      costEstimated: Boolean(result.jevResult.usage?.costEstimated),
+                      ...(result.jevResult.tailLayoutDecisions?.length
+                        ? {
+                            tailLayout: result.jevResult.tailLayoutDecisions.map((d) => ({
+                              negOffset: d.negOffset,
+                              action: d.action,
+                              role: d.hoistRole,
+                              conf: Number((d.actionConfidence || 0).toFixed(2)),
+                              recency: Number((d.recencyProb || 0).toFixed(2)),
+                            })),
+                          }
+                        : {}),
+                      decisions: (result.jevResult.decisions || []).map((d) => ({
+                        id: d.hunkId,
+                        action: d.action,
+                        actionConf: Number((d.actionConfidence || 0).toFixed(2)),
+                        boundary: d.boundaryLevel,
+                        source: d.sourceCategory,
+                        contradiction: Number((d.contradictionProb || 0).toFixed(2)),
+                      })),
+                      ...(result.jevResult.refinementDecisions?.length
+                        ? {
+                            refinement: result.jevResult.refinementDecisions.map((d) => ({
+                              id: d.hunkId,
+                              source: d.sourceCategory,
+                              action: d.action,
+                              conf: Number((d.confidence || 0).toFixed(2)),
+                            })),
+                          }
+                        : {}),
+                    }
+                  : null,
+              });
+            } catch {
+              // Isolate post-commit debug log storage failures from main request output (M4).
+            }
           }
 
           if (onRequestCompleted) {
@@ -1503,10 +1585,18 @@ export function createJevcacheController(api, options = {}) {
         // Ignore hook rebind errors during manual reset
       }
     }
-    await storage.updateStats((st) => {
-      st.manualRebaseCount += 1;
-    });
-    await storage.appendLog('info', 'scope.manual_reset', { scopeKey: scope.scopeKey });
+    try {
+      await storage.updateStats((st) => {
+        st.manualRebaseCount += 1;
+      });
+    } catch {
+      // Ignore secondary stats errors on manual reset
+    }
+    try {
+      await storage.appendLog('info', 'scope.manual_reset', { scopeKey: scope.scopeKey });
+    } catch {
+      // Ignore secondary log errors on manual reset
+    }
     return scope;
   }
 
@@ -1550,7 +1640,11 @@ export function createJevcacheController(api, options = {}) {
       return saved;
     },
     getApiKey: (provider = 'openrouter') => storage.getApiKey(provider),
-    saveApiKey: (key, provider = 'openrouter') => storage.setApiKey(key, provider),
+    saveApiKey: async (key, provider = 'openrouter') => {
+      const saved = await storage.setApiKey(key, provider);
+      invalidateScopeCaches(null);
+      return saved;
+    },
     getLocalStorageKind: () => storage.getLocalStorageKind(),
     getStats: () => storage.getStats(),
     resetStats: () => storage.resetStats(),
@@ -1560,7 +1654,11 @@ export function createJevcacheController(api, options = {}) {
       storage.bumpGlobalGeneration();
       invalidateScopeCaches(null);
       await storage.clearAllScopes();
-      await storage.appendLog('warn', 'scope.clear_all', {});
+      try {
+        await storage.appendLog('warn', 'scope.clear_all', {});
+      } catch {
+        // Ignore secondary log errors on clearAllScopes
+      }
     },
     async testConnection(keyOverride, settingsOverride = null) {
       const savedSettings = await storage.getSettings();
@@ -1587,28 +1685,41 @@ export function createJevcacheController(api, options = {}) {
         api,
       });
       if (res.ok) {
-        await storage.updateStats((st) => {
-          st.jevCalls += 1;
-          st.jevInputTokens += res.usage?.inputTokens || 0;
-          st.jevCostUsd += res.usage?.costUsd || 0;
-          st.jevTotalLatencyMs += res.latencyMs || 0;
-          st.lastResolvedModel = res.resolvedModel || st.lastResolvedModel;
-        });
-        await storage.appendLog('info', 'connection.test_ok', {
-          provider,
-          ...(customEndpoint ? { endpoint: customEndpoint } : {}),
-          model: res.resolvedModel,
-          latencyMs: res.latencyMs,
-          costUsd: res.usage?.costUsd || 0,
-        });
+        try {
+          await storage.updateStats((st) => {
+            st.jevCalls += 1;
+            st.jevInputTokens += res.usage?.inputTokens || 0;
+            addUsageCostToStats(st, res.usage);
+            st.jevTotalLatencyMs += res.latencyMs || 0;
+            st.lastResolvedModel = res.resolvedModel || st.lastResolvedModel;
+          });
+        } catch {
+          // Ignore secondary stats errors on connection test
+        }
+        try {
+          await storage.appendLog('info', 'connection.test_ok', {
+            provider,
+            ...(customEndpoint ? { endpoint: customEndpoint } : {}),
+            model: res.resolvedModel,
+            latencyMs: res.latencyMs,
+            costUsd: res.usage?.costUsd || 0,
+            costEstimated: Boolean(res.usage?.costEstimated),
+          });
+        } catch {
+          // Ignore secondary log errors on connection test
+        }
       } else {
-        await storage.appendLog('error', 'connection.test_failed', {
-          provider,
-          ...(customEndpoint ? { endpoint: customEndpoint } : {}),
-          reason: res.reason,
-          httpStatus: res.httpStatus || null,
-          error: res.error,
-        });
+        try {
+          await storage.appendLog('error', 'connection.test_failed', {
+            provider,
+            ...(customEndpoint ? { endpoint: customEndpoint } : {}),
+            reason: res.reason,
+            httpStatus: res.httpStatus || null,
+            error: res.error,
+          });
+        } catch {
+          // Ignore secondary log errors on connection test
+        }
       }
       return res;
     },

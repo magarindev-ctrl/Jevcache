@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main, fix/*]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Build bundle and syntax check
+        run: |
+          node tools/build.mjs
+          node --check dist/jevcache.js
+      - name: Run unit and audit test suite
+        run: node --test tests/*.test.mjs
+      - name: Verify committed bundle parity and git diff cleanliness
+        run: |
+          git diff --exit-code dist/jevcache.js
+          git diff --check
+      - name: Verify Windows CRLF source build produces byte-identical bundle SHA-256
+        run: |
+          node --input-type=module -e "
+            import { mkdtemp, cp, readdir, readFile, writeFile, rm } from 'node:fs/promises';
+            import { tmpdir } from 'node:os';
+            import { join } from 'node:path';
+            import { execFileSync } from 'node:child_process';
+            import { createHash } from 'node:crypto';
+            const origHash = createHash('sha256').update(await readFile('dist/jevcache.js')).digest('hex');
+            const dir = await mkdtemp(join(tmpdir(), 'jevcache-crlf-'));
+            try {
+              await cp('package.json', join(dir, 'package.json'));
+              await cp('src', join(dir, 'src'), { recursive: true });
+              await cp('tools', join(dir, 'tools'), { recursive: true });
+              for (const name of await readdir(join(dir, 'src'))) {
+                const p = join(dir, 'src', name);
+                const raw = await readFile(p, 'utf8');
+                await writeFile(p, raw.replace(/\r?\n/g, '\r\n'), 'utf8');
+              }
+              execFileSync(process.execPath, ['tools/build.mjs'], { cwd: dir, stdio: 'pipe' });
+              const crlfBuf = await readFile(join(dir, 'dist/jevcache.js'));
+              if (crlfBuf.includes(0x0d)) throw new Error('CR byte leaked into dist/jevcache.js');
+              const crlfHash = createHash('sha256').update(crlfBuf).digest('hex');
+              if (crlfHash !== origHash) throw new Error('CRLF bundle SHA-256 mismatch: ' + crlfHash + ' !== ' + origHash);
+              console.log('CRLF build parity verified:', crlfHash);
+            } finally {
+              await rm(dir, { recursive: true, force: true });
+            }
+          "

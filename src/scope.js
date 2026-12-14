@@ -754,25 +754,6 @@ export function getTurnMessageId(msg, fallbackIndex) {
   return `idx:${fallbackIndex}`;
 }
 
-export function findActiveUserTurn(messages, chatMessageIds, chatMeta = null) {
-  const list = Array.isArray(messages) ? messages : [];
-  const part = partitionMessages(list, chatMessageIds, chatMeta);
-  for (let i = part.chatIndices.length - 1; i >= 0; i--) {
-    const idx = part.chatIndices[i];
-    const m = list[idx];
-    if (m && m.role === 'user' && !isContinueMessage(m)) {
-      return {
-        index: idx,
-        id: part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx),
-        role: 'user',
-        message: m,
-        messageHash: messageFingerprint(m),
-      };
-    }
-  }
-  return null;
-}
-
 /**
  * Find the active turn anchor for the current request:
  * - Prefers the trailing non-continue chat message (whether `user` in normal chat,
