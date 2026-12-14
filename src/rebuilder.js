@@ -631,10 +631,18 @@ export function formatDeltaMarkdown(turnLabel, items) {
   }
 
   if (refItems.length > 0) {
-    const refs = refItems.map((r) => `\`${r.contentLabel}\` (${r.shortLabel})`).join(', ');
+    const retainedRefs = refItems.filter((r) => !r.modifiedReappearance);
+    const reactivatedRefs = refItems.filter((r) => r.modifiedReappearance);
     lines.push('');
     lines.push(`<${DELTA_TAGS.retained}>`);
-    lines.push(`Still active from earlier updates without change (do not discard): ${refs}`);
+    if (retainedRefs.length > 0) {
+      const refs = retainedRefs.map((r) => `\`${r.contentLabel}\` (${r.shortLabel})`).join(', ');
+      lines.push(`Still active from earlier updates without change (do not discard): ${refs}`);
+    }
+    if (reactivatedRefs.length > 0) {
+      const refs = reactivatedRefs.map((r) => `\`${r.contentLabel}\` (${r.shortLabel})`).join(', ');
+      lines.push(`Reactivated from baseline with the updates above applied (do not treat as removed): ${refs}`);
+    }
     lines.push(`</${DELTA_TAGS.retained}>`);
   }
 
@@ -817,6 +825,7 @@ export function evaluatePreJevEpochReset({
   diffSummary,
   rewrittenHistory,
   chatMessageIds,
+  chatMeta = null,
   settings,
   postCountOverride = null,
   nowMs = Date.now(),
@@ -826,7 +835,7 @@ export function evaluatePreJevEpochReset({
   }
 
   const ledger = prevScopeState.ledger;
-  const currZone = extractPrefixZone(currRawMessages, chatMessageIds, null, null, postCountOverride);
+  const currZone = extractPrefixZone(currRawMessages, chatMessageIds, null, chatMeta, postCountOverride);
   const frozenPreChat = getFrozenPreChat(prevScopeState, chatMessageIds);
 
   // Genuine mid-chat deletion or chat clear always triggers reset.
@@ -843,7 +852,9 @@ export function evaluatePreJevEpochReset({
   );
 
   const activeTurnIds = new Set(
-    currZone.part.chatIndices.map((idx) => getTurnMessageId(currRawMessages[idx], idx))
+    currZone.part.chatIndices.map(
+      (idx) => currZone.part.rescuedAnchors?.get(idx) || getTurnMessageId(currRawMessages[idx], idx)
+    )
   );
 
   // In append-only mode with stripped `memo` (`anon:` content-hash IDs), a sibling plugin may
@@ -1015,14 +1026,65 @@ function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasSh
 }
 
 /**
+ * Project a canonical full-request `partitionMessages` result onto a `[startOffset, endOffset)`
+ * chat slice so rescued active-user anchors and chat membership remain 100% consistent across
+ * diffing, ordinal computation, sliding alignment, and assembly (H3-R14).
+ */
+function slicePartitionForChatRange(fullPart, startOffset, endOffset) {
+  if (!fullPart || !Array.isArray(fullPart.chatIndices)) return null;
+  const chatIndices = [];
+  const rescuedAnchors = new Map();
+  for (const idx of fullPart.chatIndices) {
+    if (idx >= startOffset && idx < endOffset) {
+      const rel = idx - startOffset;
+      chatIndices.push(rel);
+      if (fullPart.rescuedAnchors?.has(idx)) {
+        rescuedAnchors.set(rel, fullPart.rescuedAnchors.get(idx));
+      }
+    }
+  }
+  return { chatIndices, rescuedAnchors };
+}
+
+function buildSavedRescuedChatMeta(rawList, part, chatMessageIds, chatMeta) {
+  const data = typeof chatMeta?.lastActiveUserData === 'string' ? chatMeta.lastActiveUserData.trim() : '';
+  if (!data || !part) return null;
+  const lastIdx = part.chatEnd;
+  const lastMsg = lastIdx >= 0 ? rawList[lastIdx] : null;
+  const lastMemo = typeof lastMsg?.memo === 'string' ? lastMsg.memo.trim() : '';
+  const wasRescued =
+    Boolean(part.rescuedAnchors?.size > 0) ||
+    Boolean(
+      part.hasExplicitMarkers &&
+        lastMsg &&
+        lastMsg.role === 'user' &&
+        lastMsg.removable !== true &&
+        !(lastMemo && chatMessageIds && chatMessageIds.has(lastMemo))
+    );
+  if (!wasRescued) return null;
+  return {
+    lastActiveUserData: data,
+    lastActiveUserChatId:
+      typeof chatMeta?.lastActiveUserChatId === 'string' ? chatMeta.lastActiveUserChatId.trim() : '',
+  };
+}
+
+/**
  * Compute the 0-based same-ID occurrence ordinal of the latest message matching `targetTurnId`
  * inside `chatMessages`, so duplicate resolved turn IDs (e.g. repeated anonymous `"Continue"` turns)
- * stay pinned to their exact original occurrence across subsequent sliding turns & Continue (H3-R3).
+ * stay pinned to their exact original occurrence across subsequent sliding turns & Continue (H3-R3, H3-R14).
  */
-function computeAnchorSameIdOrdinal(chatMessages, chatStartOffset, targetTurnId, chatMessageIds = null) {
+function computeAnchorSameIdOrdinal(
+  chatMessages,
+  chatStartOffset,
+  targetTurnId,
+  chatMessageIds = null,
+  chatMeta = null,
+  canonicalPart = null
+) {
   const baseTargetId = normalizeTurnBaseId(targetTurnId);
   if (!baseTargetId || !Array.isArray(chatMessages) || chatMessages.length === 0) return null;
-  const part = partitionMessages(chatMessages, chatMessageIds);
+  const part = canonicalPart || partitionMessages(chatMessages, chatMessageIds, chatMeta);
   const indices = part.chatIndices.length > 0 ? part.chatIndices : null;
   let lastIdx = -1;
   let count = 0;
@@ -1063,7 +1125,9 @@ function assembleSlidingChatWithDeltas(
   activeUserId,
   currentDeltaText,
   insertPosition,
-  chatMessageIds = null
+  chatMessageIds = null,
+  chatMeta = null,
+  canonicalPart = null
 ) {
   const out = [];
 
@@ -1077,7 +1141,7 @@ function assembleSlidingChatWithDeltas(
     }
   }
 
-  const part = partitionMessages(currChatMessages, chatMessageIds);
+  const part = canonicalPart || partitionMessages(currChatMessages, chatMessageIds, chatMeta);
   const chatTurnIndices = part.chatIndices.length > 0 ? part.chatIndices : null;
   const indicesById = new Map();
   if (chatTurnIndices) {
@@ -1209,10 +1273,16 @@ function assembleSlidingChatWithDeltas(
   return out;
 }
 
-function buildSlidingActiveTurnIds(currChatMessages, chatStartOffset, chatMessageIds = null) {
+function buildSlidingActiveTurnIds(
+  currChatMessages,
+  chatStartOffset,
+  chatMessageIds = null,
+  chatMeta = null,
+  canonicalPart = null
+) {
   const ids = new Set();
   const list = Array.isArray(currChatMessages) ? currChatMessages : [];
-  const part = partitionMessages(list, chatMessageIds);
+  const part = canonicalPart || partitionMessages(list, chatMessageIds, chatMeta);
   if (part.chatIndices.length > 0) {
     for (const i of part.chatIndices) {
       const m = list[i];
@@ -1258,7 +1328,14 @@ function resolveNextChatWindowStartIdx(workingPrev, rawList, currZone, isSliding
  * Verify that `frozenPreChat` and the reconstructed sliding `currChatMessages` represent disjoint
  * conversation ranges before assembly so retained early turns can never be emitted twice (H3-R9).
  */
-function hasFrozenPreChatOverlap(frozenPreChat, currChatMessages, chatMessageIds, splitDisjointOk = true) {
+function hasFrozenPreChatOverlap(
+  frozenPreChat,
+  currChatMessages,
+  chatMessageIds,
+  splitDisjointOk = true,
+  chatMeta = null,
+  currChatPart = null
+) {
   if (!splitDisjointOk) return true;
   if (!Array.isArray(frozenPreChat) || frozenPreChat.length === 0) return false;
   if (!Array.isArray(currChatMessages) || currChatMessages.length === 0) return false;
@@ -1274,7 +1351,7 @@ function hasFrozenPreChatOverlap(frozenPreChat, currChatMessages, chatMessageIds
     }
   }
   if (bakedExplicitIds.size === 0) return false;
-  const currPart = partitionMessages(currChatMessages, chatMessageIds);
+  const currPart = currChatPart || partitionMessages(currChatMessages, chatMessageIds, chatMeta);
   for (const idx of currPart.chatIndices) {
     const m = currChatMessages[idx];
     if (!m || isDeltaMessage(m)) continue;
@@ -1282,6 +1359,90 @@ function hasFrozenPreChatOverlap(frozenPreChat, currChatMessages, chatMessageIds
     if (bakedExplicitIds.has(id)) return true;
   }
   return false;
+}
+
+/**
+ * Verify BOTH disjointness (H3-R9) AND exact retained-range correspondence (H3-R12) whenever
+ * `frozenPreChat` carries baked early chat turns: if any previously baked turn was evicted or
+ * mutated in `currRawMessages`, refuse to reuse stale baked dialogue so normal turns rebase
+ * cleanly and Continue falls back to immutable passthrough.
+ */
+function checkFrozenPreChatRangeValidity({
+  prevState,
+  frozenPreChat,
+  currRawMessages,
+  currZone,
+  chatMessageIds,
+  splitPreRes,
+  postCountOverride = null,
+  chatMeta = null,
+  prevChatMeta = null,
+}) {
+  const currChatPart = slicePartitionForChatRange(
+    currZone.part,
+    currZone.preChatMessages.length,
+    currZone.prefixMessages.length
+  );
+  if (
+    hasFrozenPreChatOverlap(
+      frozenPreChat,
+      currZone.chatMessages,
+      chatMessageIds,
+      splitPreRes?.disjointOk !== false,
+      chatMeta,
+      currChatPart
+    )
+  ) {
+    return { valid: false, reason: 'split_range_overlap_rebase' };
+  }
+  if (!prevState || !Array.isArray(prevState.lastRawMessages)) {
+    return { valid: true, reason: null };
+  }
+  const prevFullZone = extractPrefixZone(
+    prevState.lastRawMessages,
+    chatMessageIds,
+    null,
+    prevChatMeta,
+    prevState.detectedPostCount || postCountOverride || null
+  );
+  const baseRawPreLen = prevFullZone.preChatMessages.length;
+  const prevWindowStart = Number.isInteger(prevState.lastChatWindowStartIdx)
+    ? prevState.lastChatWindowStartIdx
+    : baseRawPreLen;
+  const effectiveBakedRawEnd = Number.isInteger(splitPreRes?.bakedRawEnd)
+    ? splitPreRes.bakedRawEnd
+    : prevWindowStart;
+
+  if (effectiveBakedRawEnd <= baseRawPreLen) {
+    return { valid: true, reason: null };
+  }
+
+  const expectedBakedTurns = [];
+  for (const idx of prevFullZone.part.chatIndices) {
+    if (idx < effectiveBakedRawEnd) {
+      expectedBakedTurns.push(prevState.lastRawMessages[idx]);
+    }
+  }
+  if (expectedBakedTurns.length === 0) {
+    return { valid: true, reason: null };
+  }
+
+  const currPreEnd = currZone.preChatMessages.length;
+  const currPreTurns = [];
+  for (const idx of currZone.part.chatIndices) {
+    if (idx < currPreEnd) {
+      currPreTurns.push(currRawMessages[idx]);
+    }
+  }
+  if (currPreTurns.length !== expectedBakedTurns.length) {
+    return { valid: false, reason: 'split_range_baked_evicted_rebase' };
+  }
+  for (let i = 0; i < expectedBakedTurns.length; i++) {
+    if (messageFingerprint(currPreTurns[i]) !== messageFingerprint(expectedBakedTurns[i])) {
+      return { valid: false, reason: 'split_range_baked_evicted_rebase' };
+    }
+  }
+  return { valid: true, reason: null };
 }
 
 /**
@@ -1305,6 +1466,7 @@ function resolveSplitRangeFrozenPreChat({
   basePreChat,
   chatMessageIds,
   postCountOverride = null,
+  prevChatMeta = null,
 }) {
   const defaultCurrSplit =
     Number.isInteger(historyInfo?.currSlidingStartIdx) && historyInfo.currSlidingStartIdx >= 0
@@ -1326,6 +1488,7 @@ function resolveSplitRangeFrozenPreChat({
       currSplitIdx: defaultCurrSplit,
       bakedDeltaTexts: emptyBaked,
       disjointOk: true,
+      bakedRawEnd: prevState?.lastChatWindowStartIdx ?? null,
     };
   }
 
@@ -1333,7 +1496,7 @@ function resolveSplitRangeFrozenPreChat({
     prevState.lastRawMessages,
     chatMessageIds,
     null,
-    null,
+    prevChatMeta,
     prevState.detectedPostCount || postCountOverride || null
   ).preChatMessages.length;
   const prevWindowStart = Number.isInteger(prevState.lastChatWindowStartIdx)
@@ -1348,6 +1511,7 @@ function resolveSplitRangeFrozenPreChat({
       currSplitIdx: defaultCurrSplit,
       bakedDeltaTexts: emptyBaked,
       disjointOk: true,
+      bakedRawEnd: prevWindowStart,
     };
   }
 
@@ -1358,6 +1522,7 @@ function resolveSplitRangeFrozenPreChat({
       currSplitIdx: defaultCurrSplit,
       bakedDeltaTexts: emptyBaked,
       disjointOk: true,
+      bakedRawEnd: prevWindowStart,
     };
   }
 
@@ -1433,6 +1598,7 @@ function resolveSplitRangeFrozenPreChat({
       currSplitIdx: defaultCurrSplit,
       bakedDeltaTexts,
       disjointOk: true,
+      bakedRawEnd: historyInfo.firstTrimmedPrevIdx,
     };
   }
 
@@ -1444,6 +1610,7 @@ function resolveSplitRangeFrozenPreChat({
     currSplitIdx: null,
     bakedDeltaTexts: emptyBaked,
     disjointOk: prevWindowStart <= baseRawPreLen,
+    bakedRawEnd: prevWindowStart,
   };
 }
 
@@ -1451,9 +1618,13 @@ function assembleSlidingWindowPrefix({
   basePreChat,
   prevChatMessages = null,
   prevChatStartOffset = 0,
+  prevChatPart = null,
   currChatMessages,
   chatStartOffset,
+  currChatPart = null,
   chatMessageIds = null,
+  chatMeta = null,
+  prevChatMeta = null,
   bakedDeltaTexts = null,
   ledger = null,
   pinnedTurns = null,
@@ -1473,19 +1644,38 @@ function assembleSlidingWindowPrefix({
     const workingLedger = cloneLedger
       ? JSON.parse(JSON.stringify(ledger || { turns: [] }))
       : ledger;
-    const slidingIds = buildSlidingActiveTurnIds(currChatMessages, chatStartOffset, chatMessageIds);
+    const slidingIds = buildSlidingActiveTurnIds(
+      currChatMessages,
+      chatStartOffset,
+      chatMessageIds,
+      chatMeta,
+      currChatPart
+    );
     const occMapById = Array.isArray(prevChatMessages)
       ? alignSlidingChatCorrespondence(
           prevChatMessages,
           prevChatStartOffset,
           currChatMessages,
           chatStartOffset,
-          chatMessageIds
+          chatMessageIds,
+          chatMeta,
+          {
+            prevChatMeta,
+            prevCanonicalPart: prevChatPart,
+            currCanonicalPart: currChatPart,
+          }
         ).occMapById
       : null;
     const activeIdForDelta = currentDeltaText ? currentActiveUserId : null;
     const currentActiveOrdinal = activeIdForDelta
-      ? computeAnchorSameIdOrdinal(currChatMessages, chatStartOffset, activeIdForDelta, chatMessageIds)
+      ? computeAnchorSameIdOrdinal(
+          currChatMessages,
+          chatStartOffset,
+          activeIdForDelta,
+          chatMessageIds,
+          chatMeta,
+          currChatPart
+        )
       : null;
     const parted = partitionSlidingLedgerTurns(workingLedger, slidingIds, activeIdForDelta, {
       occMapById,
@@ -1503,7 +1693,9 @@ function assembleSlidingWindowPrefix({
     currentDeltaText ? currentActiveUserId : null,
     currentDeltaText,
     insertPosition,
-    chatMessageIds
+    chatMessageIds,
+    chatMeta,
+    currChatPart
   );
   const pinnedDyn = collectPinnedDynamicTailMessages(
     frozenTailSlots,
@@ -2058,6 +2250,7 @@ function buildTurnItemsFromResolvedEntries(
       hash: bref.hash,
       textLen: Number(bref.chars || 0),
       mode: 'baseline_ref',
+      ...(bref.modifiedReappearance ? { modifiedReappearance: true } : {}),
       contentLabel: label,
       sourceCategory: 'memory_summary',
       sourceLabel: `기억·요약 · 출처: Post-Slot -${bref.slotNeg}`,
@@ -2161,6 +2354,7 @@ function buildBaselineState(
     chatMessageIds,
     diffSummary: null,
     slidingWindow: false,
+    chatMeta,
     postCountOverride: postOverride,
     turnSeq: nextTurnSeq(baseHistory),
     nowMs,
@@ -2172,6 +2366,7 @@ function buildBaselineState(
   const initLedger = createEmptyLedger(zone.part.firstChatId, staticHash, epochId);
   initLedger.prefixMessageIds = zone.prefixMessages.map((_, idx) => `m${idx}`);
   initLedger.nextMessageSeq = zone.prefixMessages.length;
+  const savedRescuedMeta = buildSavedRescuedChatMeta(currRawMessages, zone.part, chatMessageIds, chatMeta);
 
   return {
     scopeKey,
@@ -2197,6 +2392,7 @@ function buildBaselineState(
     lastActiveUserHash: activeTurn?.messageHash || null,
     lastStoreMessageCount: Number(chatMeta?.storeMessageCount || 0),
     lastChatWindowStartIdx: zone.preChatMessages.length,
+    ...(savedRescuedMeta ? { lastRescuedChatMeta: savedRescuedMeta } : {}),
     lastRequestAtMs: nowMs,
     beforeLastTurn: null,
     turnHistory: appendTurnHistory(baseHistory, entry),
@@ -2563,44 +2759,57 @@ export async function processRequestTurn({
         prevScopeState.detectedPostCount || 0,
         chatMessageIds
       );
+      const contPrevMeta = prevScopeState.lastRescuedChatMeta || null;
       const contHistory = detectRewrittenHistory(
         prevScopeState.lastRawMessages,
         rawList,
         chatMessageIds,
-        { liveChatMessageIds, chatMeta, postCountOverride: contPostCount || null }
+        {
+          liveChatMessageIds,
+          chatMeta,
+          prevChatMeta: contPrevMeta,
+          postCountOverride: contPostCount || null,
+        }
       );
       const fast = checkFastPath(
         prevScopeState.lastRawMessages,
         rawList,
         chatMessageIds,
         contHistory,
-        contPostCount || null
+        contPostCount || null,
+        chatMeta,
+        contPrevMeta
       );
       if (fast.isFastPath) {
         let basePrefix = fast.slidingWindow
           ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
           : cloneMessages(prevScopeState.frozenSentPrefix);
         let contBakedDeltaTexts = new Set();
-        let contSplitDisjointOk = true;
-        let contCurrSplitIdx =
-          fast.slidingWindow &&
-          Number.isInteger(contHistory.currSlidingStartIdx) &&
-          contHistory.currSlidingStartIdx >= 0
-            ? contHistory.currSlidingStartIdx
-            : null;
+        let contSplitRes = {
+          frozenPreChat: basePrefix,
+          currSplitIdx:
+            fast.slidingWindow &&
+            Number.isInteger(contHistory.currSlidingStartIdx) &&
+            contHistory.currSlidingStartIdx >= 0
+              ? contHistory.currSlidingStartIdx
+              : null,
+          bakedDeltaTexts: contBakedDeltaTexts,
+          disjointOk: true,
+          bakedRawEnd: prevScopeState.lastChatWindowStartIdx ?? null,
+        };
         if (fast.slidingWindow) {
-          const splitRes = resolveSplitRangeFrozenPreChat({
+          contSplitRes = resolveSplitRangeFrozenPreChat({
             prevState: prevScopeState,
             historyInfo: contHistory,
             basePreChat: basePrefix,
             chatMessageIds,
             postCountOverride: contPostCount || null,
+            prevChatMeta: contPrevMeta,
           });
-          basePrefix = splitRes.frozenPreChat;
-          contCurrSplitIdx = splitRes.currSplitIdx;
-          contBakedDeltaTexts = splitRes.bakedDeltaTexts;
-          contSplitDisjointOk = splitRes.disjointOk !== false;
+          basePrefix = contSplitRes.frozenPreChat;
+          contBakedDeltaTexts = contSplitRes.bakedDeltaTexts;
         }
+        const contCurrSplitIdx = contSplitRes.currSplitIdx;
         const contPrevSplitIdx =
           fast.slidingWindow && Number.isInteger(contHistory.firstTrimmedPrevIdx)
             ? contHistory.firstTrimmedPrevIdx
@@ -2609,7 +2818,7 @@ export async function processRequestTurn({
           prevScopeState.lastRawMessages,
           chatMessageIds,
           contPrevSplitIdx,
-          null,
+          contPrevMeta,
           contPostCount || null
         );
         const contCurrZone = extractPrefixZone(
@@ -2644,14 +2853,24 @@ export async function processRequestTurn({
             }
           );
 
-        const contHasBakedOverlap =
-          fast.slidingWindow &&
-          hasFrozenPreChatOverlap(basePrefix, contCurrZone.chatMessages, chatMessageIds, contSplitDisjointOk);
+        const contRangeCheck = fast.slidingWindow
+          ? checkFrozenPreChatRangeValidity({
+              prevState: prevScopeState,
+              frozenPreChat: basePrefix,
+              currRawMessages: rawList,
+              currZone: contCurrZone,
+              chatMessageIds,
+              splitPreRes: contSplitRes,
+              postCountOverride: contPostCount || null,
+              chatMeta,
+              prevChatMeta: contPrevMeta,
+            })
+          : { valid: true, reason: null };
 
         const canServeFastContinue =
           !contTailLost &&
           !contTailChanged &&
-          !contHasBakedOverlap &&
+          contRangeCheck.valid &&
           (!fast.slidingWindow || (!contHistory.chatCleared && basePrefix.length > 0));
 
         if (canServeFastContinue) {
@@ -2671,16 +2890,30 @@ export async function processRequestTurn({
               Number.isInteger(prevScopeState.lastChatWindowStartIdx)
                 ? prevScopeState.lastChatWindowStartIdx
                 : null,
-              null,
+              contPrevMeta,
               prevScopeState.detectedPostCount || contPostCount || null
+            );
+            const contPrevChatPart = slicePartitionForChatRange(
+              contPrevOrdZone.part,
+              contPrevOrdZone.preChatMessages.length,
+              contPrevOrdZone.prefixMessages.length
+            );
+            const contCurrChatPart = slicePartitionForChatRange(
+              contCurrZone.part,
+              contCurrZone.preChatMessages.length,
+              contCurrZone.prefixMessages.length
             );
             const assembled = assembleSlidingWindowPrefix({
               basePreChat: basePrefix,
               prevChatMessages: contPrevOrdZone.chatMessages,
               prevChatStartOffset: contPrevOrdZone.preChatMessages.length,
+              prevChatPart: contPrevChatPart,
               currChatMessages: contCurrZone.chatMessages,
               chatStartOffset: contCurrZone.preChatMessages.length,
+              currChatPart: contCurrChatPart,
               chatMessageIds,
+              chatMeta,
+              prevChatMeta: contPrevMeta,
               bakedDeltaTexts: contBakedDeltaTexts,
               ledger: prevScopeState.ledger,
               currentActiveUserId: null,
@@ -2862,6 +3095,9 @@ export async function processRequestTurn({
       ...(Number.isInteger(prevScopeState.beforeLastTurn.lastChatWindowStartIdx)
         ? { lastChatWindowStartIdx: prevScopeState.beforeLastTurn.lastChatWindowStartIdx }
         : {}),
+      ...(prevScopeState.beforeLastTurn.lastRescuedChatMeta
+        ? { lastRescuedChatMeta: prevScopeState.beforeLastTurn.lastRescuedChatMeta }
+        : { lastRescuedChatMeta: null }),
       turnHistory: Array.isArray(prevScopeState.beforeLastTurn.turnHistory)
         ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.turnHistory))
         : [],
@@ -2899,6 +3135,9 @@ export async function processRequestTurn({
     lastStoreMessageCount: Number(workingPrev.lastStoreMessageCount || 0),
     ...(Number.isInteger(workingPrev.lastChatWindowStartIdx)
       ? { lastChatWindowStartIdx: workingPrev.lastChatWindowStartIdx }
+      : {}),
+    ...(workingPrev.lastRescuedChatMeta
+      ? { lastRescuedChatMeta: workingPrev.lastRescuedChatMeta }
       : {}),
     turnHistory: Array.isArray(workingPrev.turnHistory)
       ? JSON.parse(JSON.stringify(workingPrev.turnHistory))
@@ -2981,12 +3220,14 @@ export async function processRequestTurn({
   const effectivePostCount = Math.max(detectedShiftedPostCount, lockedTailPlanPostCount);
   const postCountOverride = effectivePostCount > 0 ? effectivePostCount : null;
 
+  const prevRescuedChatMeta = workingPrev.lastRescuedChatMeta || null;
+
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
   const rewrittenHistory = detectRewrittenHistory(
     workingPrev.lastRawMessages,
     rawList,
     chatMessageIds,
-    { liveChatMessageIds, chatMeta, postCountOverride }
+    { liveChatMessageIds, chatMeta, prevChatMeta: prevRescuedChatMeta, postCountOverride }
   );
 
   // In split-range templates (pinned early chat turns + non-chat summaries + sliding recent window),
@@ -2999,6 +3240,7 @@ export async function processRequestTurn({
     basePreChat: workingFrozenPreChat,
     chatMessageIds,
     postCountOverride,
+    prevChatMeta: prevRescuedChatMeta,
   });
   workingFrozenPreChat = splitPreRes.frozenPreChat;
   const splitBakedDeltaTexts = splitPreRes.bakedDeltaTexts;
@@ -3038,7 +3280,7 @@ export async function processRequestTurn({
     isSlidingWindow && Number.isInteger(rewrittenHistory.firstTrimmedPrevIdx)
       ? rewrittenHistory.firstTrimmedPrevIdx
       : null,
-    null,
+    prevRescuedChatMeta,
     postCountOverride
   );
   const prevOrdinalChatZone = extractPrefixZone(
@@ -3047,7 +3289,7 @@ export async function processRequestTurn({
     Number.isInteger(workingPrev.lastChatWindowStartIdx)
       ? workingPrev.lastChatWindowStartIdx
       : null,
-    null,
+    prevRescuedChatMeta,
     workingPrev.detectedPostCount || postCountOverride || null
   );
   const currZone = extractPrefixZone(
@@ -3057,8 +3299,26 @@ export async function processRequestTurn({
     chatMeta,
     postCountOverride
   );
+  const currSavedRescuedMeta = buildSavedRescuedChatMeta(
+    rawList,
+    currZone.part,
+    chatMessageIds,
+    chatMeta
+  );
+  const prevOrdinalChatPart = slicePartitionForChatRange(
+    prevOrdinalChatZone.part,
+    prevOrdinalChatZone.preChatMessages.length,
+    prevOrdinalChatZone.prefixMessages.length
+  );
+  const currChatPart = slicePartitionForChatRange(
+    currZone.part,
+    currZone.preChatMessages.length,
+    currZone.prefixMessages.length
+  );
   const activeTurnIds = new Set(
-    currZone.part.chatIndices.map((idx) => getTurnMessageId(rawList[idx], idx))
+    currZone.part.chatIndices.map(
+      (idx) => currZone.part.rescuedAnchors?.get(idx) || getTurnMessageId(rawList[idx], idx)
+    )
   );
   const nextChatWindowStartIdx = resolveNextChatWindowStartIdx(
     workingPrev,
@@ -3067,23 +3327,33 @@ export async function processRequestTurn({
     isSlidingWindow
   );
 
-  // Disjointness guard (H3-R9): if `workingFrozenPreChat` and the sliding `currZone.chatMessages`
-  // would overlap on already-baked retained turns, cleanly rebase instead of duplicating history.
-  if (
-    isSlidingWindow &&
-    hasFrozenPreChatOverlap(
-      workingFrozenPreChat,
-      currZone.chatMessages,
-      chatMessageIds,
-      splitPreRes.disjointOk !== false
-    )
-  ) {
+  const jevTracker = createJevTracker();
+  let jevCallsUsed = 0;
+
+  // Disjointness & retained-range guard (H3-R9, H3-R12): if `workingFrozenPreChat` and the sliding
+  // `currZone.chatMessages` overlap on already-baked retained turns OR previously baked turns were
+  // evicted/shrunk out of `rawList`, cleanly rebase instead of duplicating or retaining obsolete history.
+  const bakedRangeCheck = isSlidingWindow
+    ? checkFrozenPreChatRangeValidity({
+        prevState: workingPrev,
+        frozenPreChat: workingFrozenPreChat,
+        currRawMessages: rawList,
+        currZone,
+        chatMessageIds,
+        splitPreRes,
+        postCountOverride,
+        chatMeta,
+        prevChatMeta: prevRescuedChatMeta,
+      })
+    : { valid: true, reason: null };
+  if (isSlidingWindow && !bakedRangeCheck.valid) {
+    const rebaseReason = bakedRangeCheck.reason || 'split_range_overlap_rebase';
     const fresh = buildResetState(
       scopeKey,
       rawList,
       chatMessageIds,
       nowMs,
-      'split_range_overlap_rebase',
+      rebaseReason,
       workingPrev,
       workingPrev.blueprint || null,
       chatMeta,
@@ -3097,7 +3367,7 @@ export async function processRequestTurn({
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
     return {
       outcome: 'auto_rebase',
-      reason: 'split_range_overlap_rebase',
+      reason: rebaseReason,
       messages: assembleBaselineMessages(fresh),
       nextScopeState: fresh,
       prefixPreserved: false,
@@ -3142,15 +3412,15 @@ export async function processRequestTurn({
     rawList,
     chatMessageIds,
     rewrittenHistory,
-    postCountOverride
+    postCountOverride,
+    chatMeta,
+    prevRescuedChatMeta
   );
 
   // ============================================================================
   // Step 4.5 — Call #1: Epoch Tail Layout Planner (cached in scopeState.tailPlan)
   //            Runs on BOTH shifted post-suffixes AND native postMessages (even in sliding window!)
   // ============================================================================
-  const jevTracker = createJevTracker();
-  let jevCallsUsed = 0;
   let activeTailPlan = null;
   let activeFrozenTailSlots = [];
   let tailPlanJustCreated = false;
@@ -3444,6 +3714,7 @@ export async function processRequestTurn({
       diffSummary: null,
       rewrittenHistory,
       chatMessageIds,
+      chatMeta,
       settings,
       postCountOverride,
       nowMs,
@@ -3537,9 +3808,13 @@ export async function processRequestTurn({
         basePreChat: workingFrozenPreChat,
         prevChatMessages: prevOrdinalChatZone.chatMessages,
         prevChatStartOffset: prevOrdinalChatZone.preChatMessages.length,
+        prevChatPart: prevOrdinalChatPart,
         currChatMessages: currZone.chatMessages,
         chatStartOffset: currZone.preChatMessages.length,
+        currChatPart,
         chatMessageIds,
+        chatMeta,
+        prevChatMeta: prevRescuedChatMeta,
         bakedDeltaTexts: splitBakedDeltaTexts,
         ledger: nextLedger,
         currentActiveUserId: null,
@@ -3579,6 +3854,7 @@ export async function processRequestTurn({
         diffSummary: null,
         slidingWindow: Boolean(fastPath.slidingWindow),
         preChatSplitIdx: currPreChatSplitIdx,
+        chatMeta,
         postCountOverride,
         turnSeq: nextTurnSeq(workingPrev.turnHistory),
         nowMs,
@@ -3620,6 +3896,7 @@ export async function processRequestTurn({
         lastActiveUserHash: activeUser.messageHash,
         lastStoreMessageCount: currStoreCount,
         lastChatWindowStartIdx: nextChatWindowStartIdx,
+        lastRescuedChatMeta: currSavedRescuedMeta,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
         turnHistory: nextTurnHistory,
@@ -3660,6 +3937,8 @@ export async function processRequestTurn({
   // 6. Hierarchical prefix diff + frozen rolling tail-slot diff
   const diffSummary = extractPrefixDiff(workingPrev.lastRawMessages, rawList, {
     chatMessageIds,
+    chatMeta,
+    prevChatMeta: prevRescuedChatMeta,
     lorebookHints,
     frontTrimmedIds: isSlidingWindow ? rewrittenHistory.frontTrimmedIds : new Set(),
     prevPreChatSplitIdx: isSlidingWindow ? rewrittenHistory.firstTrimmedPrevIdx : null,
@@ -3708,6 +3987,7 @@ export async function processRequestTurn({
     diffSummary,
     rewrittenHistory,
     chatMessageIds,
+    chatMeta,
     settings,
     postCountOverride,
     nowMs,
@@ -3797,9 +4077,13 @@ export async function processRequestTurn({
         basePreChat: workingFrozenPreChat,
         prevChatMessages: prevOrdinalChatZone.chatMessages,
         prevChatStartOffset: prevOrdinalChatZone.preChatMessages.length,
+        prevChatPart: prevOrdinalChatPart,
         currChatMessages: currZone.chatMessages,
         chatStartOffset: currZone.preChatMessages.length,
+        currChatPart,
         chatMessageIds,
+        chatMeta,
+        prevChatMeta: prevRescuedChatMeta,
         bakedDeltaTexts: splitBakedDeltaTexts,
         ledger: nextLedger,
         currentActiveUserId: null,
@@ -3834,6 +4118,7 @@ export async function processRequestTurn({
         diffSummary: null,
         slidingWindow: isSlidingWindow,
         preChatSplitIdx: currPreChatSplitIdx,
+        chatMeta,
         postCountOverride,
         turnSeq: nextTurnSeq(workingPrev.turnHistory),
         nowMs,
@@ -3866,6 +4151,7 @@ export async function processRequestTurn({
         lastActiveUserHash: activeUser.messageHash,
         lastStoreMessageCount: currStoreCount,
         lastChatWindowStartIdx: nextChatWindowStartIdx,
+        lastRescuedChatMeta: currSavedRescuedMeta,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
         turnHistory: nextTurnHistory,
@@ -3886,6 +4172,7 @@ export async function processRequestTurn({
     diffSummary,
     slidingWindow: isSlidingWindow,
     preChatSplitIdx: currPreChatSplitIdx,
+    chatMeta,
     postCountOverride,
     nowMs,
   });
@@ -4053,20 +4340,30 @@ export async function processRequestTurn({
     const slidingIds = buildSlidingActiveTurnIds(
       currZone.chatMessages,
       currZone.preChatMessages.length,
-      chatMessageIds
+      chatMessageIds,
+      chatMeta,
+      currChatPart
     );
     const { occMapById } = alignSlidingChatCorrespondence(
       prevOrdinalChatZone.chatMessages,
       prevOrdinalChatZone.preChatMessages.length,
       currZone.chatMessages,
       currZone.preChatMessages.length,
-      chatMessageIds
+      chatMessageIds,
+      chatMeta,
+      {
+        prevChatMeta: prevRescuedChatMeta,
+        prevCanonicalPart: prevOrdinalChatPart,
+        currCanonicalPart: currChatPart,
+      }
     );
     const currentActiveOrdinal = computeAnchorSameIdOrdinal(
       currZone.chatMessages,
       currZone.preChatMessages.length,
       activeUser.id,
-      chatMessageIds
+      chatMessageIds,
+      chatMeta,
+      currChatPart
     );
     const parted = partitionSlidingLedgerTurns(nextLedger, slidingIds, activeUser.id, {
       occMapById,
@@ -4182,6 +4479,17 @@ export async function processRequestTurn({
                 }
               }
             }
+          }
+        }
+      }
+    }
+    if (Array.isArray(turn.wholeMessageInvalidatedScopes)) {
+      for (const scopeBase of turn.wholeMessageInvalidatedScopes) {
+        if (typeof scopeBase !== 'string' || !scopeBase) continue;
+        const msgPrefix = `${scopeBase}:`;
+        for (const existingKey of priorLatestByKey.keys()) {
+          if (existingKey.startsWith(msgPrefix)) {
+            invalidatePriorKey(existingKey, null);
           }
         }
       }
@@ -4581,7 +4889,7 @@ export async function processRequestTurn({
         }
       }
       for (let sIdx = 0; sIdx < uncoveredScopes.length; sIdx++) {
-        const scopeRm = uncoveredScopes[sIdx];
+        const { extraScopes: _dropExtra, ...scopeRm } = uncoveredScopes[sIdx];
         const syntheticHunk = {
           ...entry.hunk,
           id: `${entry.hunk.id}:removed_fields_${sIdx}`,
@@ -4695,7 +5003,10 @@ export async function processRequestTurn({
         }
         continue;
       }
-      const singleScope = activeRmScopes[0] || hunk.removedMeta || null;
+      const rawSingleScope = activeRmScopes[0] || hunk.removedMeta || null;
+      const singleScope = rawSingleScope
+        ? (({ extraScopes: _dropExtra, ...rest }) => rest)(rawSingleScope)
+        : null;
       const singleHunk = singleScope
         ? {
             ...hunk,
@@ -4934,7 +5245,10 @@ export async function processRequestTurn({
       basePreChat: workingFrozenPreChat,
       currChatMessages: currZone.chatMessages,
       chatStartOffset: currZone.preChatMessages.length,
+      currChatPart,
       chatMessageIds,
+      chatMeta,
+      prevChatMeta: prevRescuedChatMeta,
       pinnedTurns: slidingPinnedTurns,
       anchoredTurns: slidingAnchoredTurns,
       currentActiveUserId: activeUser.id,
@@ -4974,6 +5288,7 @@ export async function processRequestTurn({
   const turnScopeSnapshots = {};
   const turnInvalidatedKeySet = new Set();
   const turnInvalidatedSelfOnlyKeySet = new Set();
+  const turnWholeScopeInvalidatedSet = new Set();
   const mergeScopeSnap = (scopeContainer, snap) => {
     if (!scopeContainer || !snap) return;
     let cur = turnScopeSnapshots[scopeContainer];
@@ -5106,6 +5421,7 @@ export async function processRequestTurn({
     if (hunk.changeKind === 'removed') {
       if (hunk.isWholeMessageRemoved) {
         turnInvalidatedKeySet.add(wholeMessageKey);
+        turnWholeScopeInvalidatedSet.add(baseScope);
         continue;
       }
       recordRemovedMetaInvalidation(hunk.removedMeta);
@@ -5130,19 +5446,39 @@ export async function processRequestTurn({
   const turnInvalidatedKeys = turnInvalidatedKeySet.size > 0 ? [...turnInvalidatedKeySet] : null;
   const turnInvalidatedSelfOnlyKeys =
     turnInvalidatedSelfOnlyKeySet.size > 0 ? [...turnInvalidatedSelfOnlyKeySet] : null;
+  const turnWholeScopeInvalidated =
+    turnWholeScopeInvalidatedSet.size > 0 ? [...turnWholeScopeInvalidatedSet] : null;
 
-  const anchorWindowChatSlice =
+  const anchorWindowEnd = rawList.length - currZone.postMessages.length;
+  const anchorWindowStart =
     !isSlidingWindow && nextChatWindowStartIdx > currZone.preChatMessages.length
-      ? rawList.slice(nextChatWindowStartIdx, rawList.length - currZone.postMessages.length)
+      ? nextChatWindowStartIdx
+      : currZone.preChatMessages.length;
+  const anchorWindowChatSlice =
+    anchorWindowStart > currZone.preChatMessages.length
+      ? rawList.slice(anchorWindowStart, anchorWindowEnd)
       : currZone.chatMessages;
+  const anchorWindowChatPart = slicePartitionForChatRange(
+    currZone.part,
+    anchorWindowStart,
+    anchorWindowEnd
+  );
   const anchorSameIdOrdinal = computeAnchorSameIdOrdinal(
     anchorWindowChatSlice,
-    nextChatWindowStartIdx,
+    anchorWindowStart,
     activeUser.id,
-    chatMessageIds
+    chatMessageIds,
+    chatMeta,
+    anchorWindowChatPart
   );
 
-  if (deltaText || hasScopeSnapshots || turnInvalidatedKeys || turnInvalidatedSelfOnlyKeys) {
+  if (
+    deltaText ||
+    hasScopeSnapshots ||
+    turnInvalidatedKeys ||
+    turnInvalidatedSelfOnlyKeys ||
+    turnWholeScopeInvalidated
+  ) {
     nextLedger.turns.push({
       id: activeUser.id,
       ...(Number.isInteger(anchorSameIdOrdinal) ? { anchorSameIdOrdinal } : {}),
@@ -5154,6 +5490,7 @@ export async function processRequestTurn({
       ...(hasScopeSnapshots ? { scopeSnapshots: turnScopeSnapshots } : {}),
       ...(turnInvalidatedKeys ? { invalidatedKeys: turnInvalidatedKeys } : {}),
       ...(turnInvalidatedSelfOnlyKeys ? { invalidatedSelfOnlyKeys: turnInvalidatedSelfOnlyKeys } : {}),
+      ...(turnWholeScopeInvalidated ? { wholeMessageInvalidatedScopes: turnWholeScopeInvalidated } : {}),
       pinnedToPrefix: false,
     });
     if (deltaText) nextLedger.totalDeltaTokens += deltaTokens;
@@ -5204,6 +5541,7 @@ export async function processRequestTurn({
       lastActiveUserHash: activeUser.messageHash,
       lastStoreMessageCount: currStoreCount,
       lastChatWindowStartIdx: nextChatWindowStartIdx,
+      lastRescuedChatMeta: currSavedRescuedMeta,
       lastRequestAtMs: nowMs,
       beforeLastTurn: snapshotBeforeThisTurn,
       turnHistory: threeTurnProfile.nextTurnHistory,

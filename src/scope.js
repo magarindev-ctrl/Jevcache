@@ -1980,9 +1980,15 @@ function alignChatEntrySequences(prevList, currList) {
  * chats, and removable system cards, while preserving each turn's 0-based same-ID occurrence
  * ordinal across the slice (H3-R5, H3-R11).
  */
-function extractFilteredChatAlignEntries(chatMessages, startOffset, chatMessageIds = null, chatMeta = null) {
+function extractFilteredChatAlignEntries(
+  chatMessages,
+  startOffset,
+  chatMessageIds = null,
+  chatMeta = null,
+  canonicalPart = null
+) {
   const arr = Array.isArray(chatMessages) ? chatMessages : [];
-  const part = partitionMessages(arr, chatMessageIds, chatMeta);
+  const part = canonicalPart || partitionMessages(arr, chatMessageIds, chatMeta);
   const occByPos = [];
   const idCounts = new Map();
   const entries = [];
@@ -2001,7 +2007,7 @@ function extractFilteredChatAlignEntries(chatMessages, startOffset, chatMessageI
 /**
  * Compute exact order-preserving previous-to-current occurrence correspondence between two
  * chat windows (`prevChatMessages` -> `currChatMessages`), using canonical partitioned chat
- * membership so changed inline cards never trigger false evictions (H3-R4, H3-R5, H3-R11).
+ * membership so changed inline cards never trigger false evictions (H3-R4, H3-R5, H3-R11, H3-R14).
  */
 export function alignSlidingChatCorrespondence(
   prevChatMessages,
@@ -2009,10 +2015,24 @@ export function alignSlidingChatCorrespondence(
   currChatMessages,
   currStartOffset,
   chatMessageIds = null,
-  chatMeta = null
+  chatMeta = null,
+  { prevChatMeta = undefined, prevCanonicalPart = null, currCanonicalPart = null } = {}
 ) {
-  const prevFiltered = extractFilteredChatAlignEntries(prevChatMessages, prevStartOffset, chatMessageIds, chatMeta);
-  const currFiltered = extractFilteredChatAlignEntries(currChatMessages, currStartOffset, chatMessageIds, chatMeta);
+  const effectivePrevMeta = prevChatMeta !== undefined ? prevChatMeta : chatMeta;
+  const prevFiltered = extractFilteredChatAlignEntries(
+    prevChatMessages,
+    prevStartOffset,
+    chatMessageIds,
+    effectivePrevMeta,
+    prevCanonicalPart
+  );
+  const currFiltered = extractFilteredChatAlignEntries(
+    currChatMessages,
+    currStartOffset,
+    chatMessageIds,
+    chatMeta,
+    currCanonicalPart
+  );
 
   const aligned = alignChatEntrySequences(prevFiltered.entries, currFiltered.entries);
   const occMapById = new Map();
@@ -2053,6 +2073,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
   }
 
   const chatMeta = options?.chatMeta || null;
+  const prevChatMeta = options?.prevChatMeta !== undefined ? options.prevChatMeta : chatMeta;
   const allStoreIds = chatMeta?.allChatIds || options?.liveChatMessageIds || null;
   const disabledStoreIds = chatMeta?.disabledChatIds || null;
   const chatIdToIndex = chatMeta?.chatIdToIndex || null;
@@ -2082,7 +2103,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
   };
 
   const prevPart = trimPostFromPart(
-    partitionMessages(prevRawMessages, chatMessageIds, chatMeta),
+    partitionMessages(prevRawMessages, chatMessageIds, prevChatMeta),
     prevRawMessages.length
   );
   const currPart = trimPostFromPart(
@@ -2264,6 +2285,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     const survivingTailShiftedLeft =
       lastSurvivingPos >= 0 && lastSurvivingCurrPos >= 0 && lastSurvivingCurrPos < lastSurvivingPos;
     const isContiguousSplitSlide =
+      firstSurvivingPos === 0 &&
       hasNewTailTurns &&
       survivingTailShiftedLeft &&
       missingAfterPositions.length > 0 &&
@@ -2285,11 +2307,34 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
             // Trailing `anon:` message AFTER `lastSurvivingPos` mutated in place while the chat
             // grew (e.g. previous active turn reformatted by a sibling plugin). It is NOT a
             // sliding-window front trim and NOT a deletion — let normal append-only diff handle it!
-          } else if (p < lastSurvivingPos && !survivingTailShiftedLeft && currEntries[p]) {
-            // An `anon:` turn strictly between surviving turns that did NOT shift left was edited
-            // in place (changing its content hash), NOT front-trimmed (H3-R10).
-            rewrittenCount += 1;
-            rewrittenIndices.push(currEntries[p].index);
+          } else if (p < lastSurvivingPos) {
+            // Classify each missing anonymous entry relative to its IMMEDIATE surrounding surviving
+            // anchors `(leftP -> leftC, rightP -> rightC)` so a genuine front trim (`U1 A1` slid out)
+            // NEVER masks an in-place edit (`Reply2 -> Reply2-edited` between surviving `U2` and `U3`)
+            // or a mid-chat deletion as another eviction (H3-R10, H3-R13).
+            let leftP = p - 1;
+            while (leftP >= firstSurvivingPos && !currPosById.has(prevEntries[leftP].id)) {
+              leftP -= 1;
+            }
+            let rightP = p + 1;
+            while (rightP <= lastSurvivingPos && !currPosById.has(prevEntries[rightP].id)) {
+              rightP += 1;
+            }
+            const leftC = leftP >= firstSurvivingPos ? currPosById.get(prevEntries[leftP].id) : -1;
+            const rightC = rightP <= lastSurvivingPos ? currPosById.get(prevEntries[rightP].id) : -1;
+            const currGap = leftC >= 0 && rightC >= 0 ? rightC - leftC - 1 : -1;
+            if (leftC >= 0 && rightC >= 0 && (rightC <= leftC || currGap > 0)) {
+              rewrittenCount += 1;
+              const approxCurrPos =
+                rightC > leftC ? Math.min(rightC - 1, leftC + (p - leftP)) : leftC;
+              if (currEntries[approxCurrPos]) {
+                rewrittenIndices.push(currEntries[approxCurrPos].index);
+              }
+            } else if (isContiguousSplitSlide && currGap === 0) {
+              markTrimmed(pe);
+            } else {
+              midDeletedCount += 1;
+            }
           } else if (hasNewTailTurns || isContiguousSplitSlide) {
             markTrimmed(pe);
           } else {

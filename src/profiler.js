@@ -43,6 +43,7 @@ export function createTurnHistoryEntry({
   diffSummary = null,
   slidingWindow = false,
   preChatSplitIdx = null,
+  chatMeta = null,
   postCountOverride = null,
   turnSeq = 1,
   nowMs = Date.now(),
@@ -51,7 +52,7 @@ export function createTurnHistoryEntry({
     currRawMessages,
     chatMessageIds,
     preChatSplitIdx,
-    null,
+    chatMeta,
     postCountOverride
   );
   const preChatSigs = zone.preChatMessages.map((m, idx) => {
@@ -120,6 +121,7 @@ export function buildThreeTurnProfile({
   diffSummary,
   slidingWindow = false,
   preChatSplitIdx = null,
+  chatMeta = null,
   postCountOverride = null,
   nowMs = Date.now(),
 }) {
@@ -129,6 +131,7 @@ export function buildThreeTurnProfile({
     diffSummary,
     slidingWindow,
     preChatSplitIdx,
+    chatMeta,
     postCountOverride,
     turnSeq: nextTurnSeq(prevTurnHistory),
     nowMs,
