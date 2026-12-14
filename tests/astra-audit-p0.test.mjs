@@ -2844,3 +2844,285 @@ test('H1al: Sub-paragraph insertion before Equipment shifts At home->At work->At
     assert.ok(d4?.content.includes('At home') && d4?.content.includes('HP: 85'));
   }
 });
+
+test('H1am: >64 owners (65 and 64->65->64) and >64 sub-scopes conservatively invalidate via overflow scopeSnapshots, and 64-owner ledger stays compact (H1-R29 & Medium)', async () => {
+  const jevL0 = makeL0Jev('status_tracker');
+  const jevL1 = async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.95,
+      boundaryLevel: h.candidates.some((c) => c.level === 'L1_paragraph') ? 'L1_paragraph' : h.candidates[0]?.level || 'L0_line',
+      boundaryConfidence: 0.95,
+      sourceCategory: 'status_tracker',
+      sourceConfidence: 0.97,
+      contradictionProb: 0.1,
+      strongOverrideWarning: false,
+      severeContradiction: false,
+      priorityScore: 1.8,
+    })),
+  });
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+
+  // 1) 65 owners AND 64->65->64 owners: Alice -> Alice II -> Alice must NEVER resurrect stale ref T1-1
+  const mkOwners = (name, hp, extraCount) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\n<Member id="m1">\nName: ${name}\nMP: 30\nHP: ${hp}${Array.from({ length: extraCount }, (_, i) => `\nName: Extra${i}\nMP: 0`).join('')}\n</Member>\n</Party>`;
+
+  for (const [label, extraSeq] of [
+    ['65_owners', [64, 64, 64, 64]],
+    ['64_65_64_owners', [63, 63, 64, 63]],
+  ]) {
+    for (const bp of [false, true]) {
+      let state = null;
+      let lastRes = null;
+      const seq = [
+        ['Alice', 100],
+        ['Alice', 85],
+        ['Alice II', 65],
+        ['Alice', 85],
+      ];
+      for (let i = 0; i < seq.length; i++) {
+        const turnNum = i + 1;
+        const chat = [];
+        for (let t = 1; t <= turnNum; t++) {
+          chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+          if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+        }
+        const r = await processRequestTurn({
+          scopeKey: `h1am_${label}_${bp}`,
+          currRawMessages: [{ role: 'system', content: mkOwners(seq[i][0], seq[i][1], extraSeq[i]) }, ...chat],
+          prevScopeState: state,
+          chatMessageIds: chatIds,
+          settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: bp },
+          apiKey: 'sk-or-v1-test1234',
+          evaluateJevFn: jevL0,
+          nowMs: turnNum * 1000,
+        });
+        state = r.nextScopeState;
+        lastRes = r;
+      }
+      assert.equal(lastRes.summary.refCount, 0, `${label} bp=${bp}: T4 must emit full HP: 85, NEVER stale ref`);
+      const d4 = lastRes.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+      assert.ok(d4?.content.includes('HP: 85'), `${label} bp=${bp}: T4 delta must carry HP: 85 body`);
+    }
+  }
+
+  // 2) >64 sub-scopes (65+): shifted At home -> At work -> At home must NEVER resurrect stale ref
+  const mkSubs = (withInv, loc, hp, extraUnits) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\n\n[Alice]\nRole: Knight\n\n${withInv ? 'Inventory\nGold: 50\nKeys: 1\n\n' : ''}Equipment\nBoots: Low\nGloves: High\n\n${loc}\nMP: 30\nHP: ${hp}\n\n${Array.from({ length: extraUnits }, (_, i) => `Unit${i}\nTest: 1\n\n`).join('')}[Bob]\nHP: 90\n\n</Party>`;
+
+  for (const extraUnits of [61, 63]) {
+    let state = null;
+    let lastRes = null;
+    const seq = [
+      [false, 'In town', 100],
+      [false, 'At home', 85],
+      [true, 'At work', 65],
+      [true, 'At home', 85],
+    ];
+    for (let i = 0; i < seq.length; i++) {
+      const turnNum = i + 1;
+      const chat = [];
+      for (let t = 1; t <= turnNum; t++) {
+        chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+        if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+      }
+      const r = await processRequestTurn({
+        scopeKey: `h1am_sub_${extraUnits}`,
+        currRawMessages: [{ role: 'system', content: mkSubs(seq[i][0], seq[i][1], seq[i][2], extraUnits) }, ...chat],
+        prevScopeState: state,
+        chatMessageIds: chatIds,
+        settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false },
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: jevL1,
+        nowMs: turnNum * 1000,
+      });
+      state = r.nextScopeState;
+      lastRes = r;
+    }
+    assert.equal(lastRes.summary.refCount, 0, `extraUnits=${extraUnits}: T4 must emit full At home + HP: 85, NEVER stale ref`);
+    const d4 = lastRes.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+    assert.ok(d4?.content.includes('At home') && d4?.content.includes('HP: 85'));
+  }
+
+  // 3) Compactness check (Medium): 64 owners updating simultaneously store activeOwners ONCE per turn (not 64x!)
+  const mk64 = (hpVal) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\n${Array.from({ length: 64 }, (_, i) => `Name: Hero${i}\nHP: ${hpVal}\nMP: 10`).join('\n\n')}\n</Party>`;
+  const base64 = await processRequestTurn({
+    scopeKey: 'h1am_compact64',
+    currRawMessages: [{ role: 'system', content: mk64(100) }, { role: 'user', memo: 'u1', content: 't1' }],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false, maxChangeRatio: 0.99 },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL0,
+    nowMs: 1000,
+  });
+  const upd64 = await processRequestTurn({
+    scopeKey: 'h1am_compact64',
+    currRawMessages: [
+      { role: 'system', content: mk64(85) },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+    ],
+    prevScopeState: base64.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false, maxChangeRatio: 0.99 },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL0,
+    nowMs: 2000,
+  });
+  const turn64 = upd64.nextScopeState.ledger.turns[0];
+  assert.ok(turn64.scopeSnapshots && Object.keys(turn64.scopeSnapshots).length === 1);
+  assert.ok(turn64.items.every((it) => it.activeContainerOwners === undefined && it.activeOwnerSubScopes === undefined));
+  const serializedLen = JSON.stringify(turn64).length;
+  assert.ok(serializedLen < 75000, `64-owner ledger turn must avoid per-item activeOwners bloat (<75KB), got ${serializedLen}`);
+});
+
+test('H1an: Deleting an entire owner paragraph (Alice) identifies [Alice] in removal notice and invalidates T1-1 across both relocate and ignore (H1-R30)', async () => {
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const mk = (withAlice) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\nName: Bob\nMP: 30\nRole: Scout\n\n${withAlice ? 'Name: Alice\nHP: 85\nRole: Mage\n\n' : ''}Name: Carol\nSP: 40\nRole: Knight\n</Party>`;
+
+  for (const [removeAction, bp] of [
+    ['relocate_to_tail', false],
+    ['relocate_to_tail', true],
+    ['ignore_keep_frozen', false],
+  ]) {
+    let state = null;
+    let t3Res = null;
+    let t4Res = null;
+    const seq = [false, true, false, true];
+    for (let i = 0; i < seq.length; i++) {
+      const turnNum = i + 1;
+      const chat = [];
+      for (let t = 1; t <= turnNum; t++) {
+        chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+        if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+      }
+      const r = await processRequestTurn({
+        scopeKey: `h1an_${removeAction}_${bp}`,
+        currRawMessages: [{ role: 'system', content: mk(seq[i]) }, ...chat],
+        prevScopeState: state,
+        chatMessageIds: chatIds,
+        settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: bp },
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: async ({ hunks }) => ({
+          ok: true,
+          callCount: 1,
+          decisions: hunks.map((h) => ({
+            hunkId: h.id,
+            action: h.changeKind === 'removed' ? removeAction : 'relocate_to_tail',
+            actionConfidence: 0.95,
+            boundaryLevel: h.candidates[0]?.level || 'L0_line',
+            boundaryConfidence: 0.95,
+            sourceCategory: 'status_tracker',
+            sourceConfidence: 0.97,
+            contradictionProb: 0.1,
+            strongOverrideWarning: false,
+            severeContradiction: false,
+            priorityScore: 1.8,
+          })),
+        }),
+        nowMs: turnNum * 1000,
+      });
+      state = r.nextScopeState;
+      if (turnNum === 3) t3Res = r;
+      if (turnNum === 4) t4Res = r;
+    }
+    if (removeAction === 'relocate_to_tail') {
+      const d3 = t3Res.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+      assert.ok(d3?.content.includes('[Alice]'), `T3 removal delta must identify [Alice], got:\n${d3?.content}`);
+    }
+    assert.equal(t4Res.summary.refCount, 0, `action=${removeAction} bp=${bp}: T4 re-inserted Alice must emit full body, NEVER stale ref T1-1`);
+    const d4 = t4Res.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+    assert.ok(d4?.content.includes('Name: Alice') && d4?.content.includes('HP: 85'));
+  }
+});
+
+test('H1ao: Dynamic lorebook insertion shifting <Status> index (2->3->2, with & without separator) and Jev sourceCategory flip preserve continuous identity (H1-R31)', async () => {
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const jevL0 = makeL0Jev('status_tracker');
+  const rulesMsg = { role: 'system', content: `${STATIC_SYSTEM_PREFIX}\nStatic world rules.` };
+  const sepMsg = { role: 'system', content: '--- Section Separator ---' };
+  const loreX = { role: 'system', content: 'Dynamic Keyword Lorebook X: Ancient Castle History and Traps.' };
+  const mkStatus = (hp) => ({ role: 'system', content: `<Status>\n[Alice]\nHP: ${hp}\nMP: 30\n</Status>` });
+
+  // 1) Message index shift (with separator AND without separator) across Blueprint OFF & ON
+  for (const withSep of [true, false]) {
+    for (const bp of [false, true]) {
+      let state = null;
+      let lastRes = null;
+      const turns = [
+        [rulesMsg, ...(withSep ? [sepMsg] : []), mkStatus(100)],
+        [rulesMsg, ...(withSep ? [sepMsg] : []), mkStatus(85)],
+        [rulesMsg, loreX, ...(withSep ? [sepMsg] : []), mkStatus(65)],
+        [rulesMsg, ...(withSep ? [sepMsg] : []), mkStatus(85)],
+      ];
+      for (let i = 0; i < turns.length; i++) {
+        const turnNum = i + 1;
+        const chat = [];
+        for (let t = 1; t <= turnNum; t++) {
+          chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+          if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+        }
+        const r = await processRequestTurn({
+          scopeKey: `h1ao_shift_${withSep}_${bp}`,
+          currRawMessages: [...turns[i], ...chat],
+          prevScopeState: state,
+          chatMessageIds: chatIds,
+          settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: bp },
+          apiKey: 'sk-or-v1-test1234',
+          evaluateJevFn: jevL0,
+          nowMs: turnNum * 1000,
+        });
+        state = r.nextScopeState;
+        lastRes = r;
+      }
+      assert.equal(lastRes.summary.refCount, 0, `withSep=${withSep} bp=${bp}: T4 HP=85 must emit full update, NEVER stale ref T1-1`);
+      const d4 = lastRes.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+      assert.ok(d4?.content.includes('HP: 85'), `withSep=${withSep} bp=${bp}: T4 delta must carry HP: 85`);
+      const t4Hp = state.ledger.turns.at(-1).items.find((it) => it.text === 'HP: 85');
+      assert.equal(t4Hp?.mode, 'update', `withSep=${withSep} bp=${bp}: T4 HP=85 must supersede T3 HP=65`);
+    }
+  }
+
+  // 2) Jev sourceCategory flip (status_tracker -> persona_character -> status_tracker) keeps identical persistent key
+  {
+    let state = null;
+    let lastRes = null;
+    const seq = [
+      [100, 'status_tracker'],
+      [85, 'status_tracker'],
+      [65, 'persona_character'],
+      [85, 'status_tracker'],
+    ];
+    for (let i = 0; i < seq.length; i++) {
+      const turnNum = i + 1;
+      const chat = [];
+      for (let t = 1; t <= turnNum; t++) {
+        chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+        if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+      }
+      const r = await processRequestTurn({
+        scopeKey: 'h1ao_cat_flip',
+        currRawMessages: [rulesMsg, mkStatus(seq[i][0]), ...chat],
+        prevScopeState: state,
+        chatMessageIds: chatIds,
+        settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false },
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: makeL0Jev(seq[i][1]),
+        nowMs: turnNum * 1000,
+      });
+      state = r.nextScopeState;
+      lastRes = r;
+    }
+    assert.equal(lastRes.summary.refCount, 0, 'Category flip status_tracker->persona_character->status_tracker must NEVER resurrect stale ref T1-1');
+    const t4Hp = state.ledger.turns.at(-1).items.find((it) => it.text === 'HP: 85');
+    assert.equal(t4Hp?.mode, 'update');
+    assert.equal(t4Hp?.replaces, 'T2-1', 'T4 HP=85 must supersede T3 HP=65 (T2-1)');
+  }
+});

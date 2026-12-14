@@ -179,8 +179,15 @@ function buildSourceLabel(hunk, decision, selectedCandidate = null) {
     mdParts.push(`\`${structDisplay}\``);
     plainParts.push(structDisplay);
   }
-  const ownerDisplay = selectedCandidate?.ownerDisplayLabel || selectedCandidate?.ownerLabel || '';
-  const subSectionDisplay = selectedCandidate?.subSectionDisplayLabel || '';
+  const ownerDisplay =
+    selectedCandidate?.ownerDisplayLabel ||
+    selectedCandidate?.ownerLabel ||
+    hunk.hints?.ownerDisplayLabel ||
+    '';
+  const subSectionDisplay =
+    selectedCandidate?.subSectionDisplayLabel ||
+    hunk.hints?.subSectionDisplayLabel ||
+    '';
   if (ownerDisplay && !structDisplay.toLowerCase().includes(ownerDisplay.toLowerCase())) {
     const labelWithSub = subSectionDisplay ? `${ownerDisplay} > ${subSectionDisplay}` : ownerDisplay;
     mdParts.push(`[${labelWithSub}]`);
@@ -229,7 +236,13 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         : `lore:${encodeFieldToken(lore)}:${structAnchor}`
       : lore || structAnchor;
   const anchor = containerAnchor || hunk.hints?.stableKeySeed || hunk.id;
-  const baseScope = `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}`;
+  // Persistent identity uses Epoch-stable message identity (`stableMessageId`) and excludes volatile
+  // Jev `sourceCategory` so dynamic lorebook insertion shifts (`2 -> 3 -> 2`) and Jev category flips
+  // (`status_tracker -> persona_character -> status_tracker`) keep continuous history (H1-R31).
+  const stableMsgId =
+    hunk.stableMessageId ||
+    (hunk.isFrozenTailSlot ? `slot${Math.abs(hunk.messageIndex)}` : `idx${hunk.messageIndex}`);
+  const baseScope = `msg:${hunk.role}:${stableMsgId}`;
   const wholeMessageKey = `${baseScope}:__msg__`;
   const scopePrefix = containerAnchor ? `${baseScope}:${containerAnchor}` : baseScope;
   const containerKey = containerAnchor ? scopePrefix : null;
@@ -336,12 +349,6 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
           ? `line${hunk.bLineStart}`
           : null;
     const coverageIncomplete = selectedCandidate.coverageComplete === false;
-    const activeContainerOwners = Array.isArray(selectedCandidate.activeContainerOwners)
-      ? selectedCandidate.activeContainerOwners
-      : null;
-    const activeOwnerSubScopes = Array.isArray(selectedCandidate.activeOwnerSubScopes)
-      ? selectedCandidate.activeOwnerSubScopes
-      : null;
 
     if (canonicalSuffixes && canonicalSuffixes.length > 0) {
       const uniqueness = selectedCandidate.fieldUniqueness || 'unique';
@@ -360,8 +367,6 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
           ? selectedCandidate.ownerSubParaOrdinal
           : null,
-        activeContainerOwners,
-        activeOwnerSubScopes,
         ambiguousFieldKey: uniqueness === 'unknown',
         allowCrossKeyContentRef: false,
       };
@@ -403,8 +408,6 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
           ? selectedCandidate.ownerSubParaOrdinal
           : null,
-        activeContainerOwners,
-        activeOwnerSubScopes,
         ambiguousFieldKey: uniqueness === 'unknown',
         allowCrossKeyContentRef: false,
       };
@@ -442,8 +445,6 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
           ? selectedCandidate.ownerSubParaOrdinal
           : null,
-        activeContainerOwners,
-        activeOwnerSubScopes,
         allowCrossKeyContentRef: false,
       };
     }
@@ -462,8 +463,6 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
           ? selectedCandidate.ownerSubParaOrdinal
           : null,
-        activeContainerOwners,
-        activeOwnerSubScopes,
         containerLineCount: Number.isInteger(selectedCandidate.containerLineCount)
           ? selectedCandidate.containerLineCount
           : null,
@@ -1299,8 +1298,6 @@ function buildTurnItemsFromResolvedEntries(
           ...(blockId.ownerLabel ? { ownerLabel: blockId.ownerLabel } : {}),
           ...(blockId.subParaScope ? { subParaScope: blockId.subParaScope } : {}),
           ...(Number.isInteger(blockId.ownerSubParaOrdinal) ? { ownerSubParaOrdinal: blockId.ownerSubParaOrdinal } : {}),
-          ...(Array.isArray(blockId.activeContainerOwners) ? { activeContainerOwners: blockId.activeContainerOwners } : {}),
-          ...(Array.isArray(blockId.activeOwnerSubScopes) ? { activeOwnerSubScopes: blockId.activeOwnerSubScopes } : {}),
           ...(Number.isInteger(blockId.containerLineCount) ? { containerLineCount: blockId.containerLineCount } : {}),
           ...(blockId.allowCrossKeyContentRef ? { allowCrossKeyContentRef: true } : {}),
         });
@@ -1358,8 +1355,6 @@ function buildTurnItemsFromResolvedEntries(
         ...(blockId.ownerLabel ? { ownerLabel: blockId.ownerLabel } : {}),
         ...(blockId.subParaScope ? { subParaScope: blockId.subParaScope } : {}),
         ...(Number.isInteger(blockId.ownerSubParaOrdinal) ? { ownerSubParaOrdinal: blockId.ownerSubParaOrdinal } : {}),
-        ...(Array.isArray(blockId.activeContainerOwners) ? { activeContainerOwners: blockId.activeContainerOwners } : {}),
-        ...(Array.isArray(blockId.activeOwnerSubScopes) ? { activeOwnerSubScopes: blockId.activeOwnerSubScopes } : {}),
         ...(blockId.allowCrossKeyContentRef ? { allowCrossKeyContentRef: true } : {}),
         ...(blockId.positionalFallback
           ? {
@@ -1507,6 +1502,10 @@ function buildBaselineState(
     ? { ...JSON.parse(JSON.stringify(preservedBlueprint)), epochId }
     : createEmptyBlueprint(epochId);
 
+  const initLedger = createEmptyLedger(zone.part.firstChatId, staticHash, epochId);
+  initLedger.prefixMessageIds = zone.prefixMessages.map((_, idx) => `m${idx}`);
+  initLedger.nextMessageSeq = zone.prefixMessages.length;
+
   return {
     scopeKey,
     epochId,
@@ -1533,7 +1532,7 @@ function buildBaselineState(
     beforeLastTurn: null,
     turnHistory: appendTurnHistory(baseHistory, entry),
     blueprint,
-    ledger: createEmptyLedger(zone.part.firstChatId, staticHash, epochId),
+    ledger: initLedger,
   };
 }
 
@@ -2585,6 +2584,22 @@ export async function processRequestTurn({
     }
 
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+    {
+      const prevIds = Array.isArray(nextLedger.prefixMessageIds)
+        ? nextLedger.prefixMessageIds
+        : [];
+      const targetLen = currZone.prefixMessages.length;
+      let seq = Number.isInteger(nextLedger.nextMessageSeq)
+        ? nextLedger.nextMessageSeq
+        : prevIds.length;
+      const keepLen = fastPath.slidingWindow
+        ? Math.min(prevIds.length, currZone.preChatMessages.length)
+        : Math.min(prevIds.length, targetLen);
+      const nextIds = prevIds.slice(0, keepLen);
+      while (nextIds.length < targetLen) nextIds.push(`m${seq++}`);
+      nextLedger.prefixMessageIds = nextIds;
+      nextLedger.nextMessageSeq = seq;
+    }
     if (
       ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
         rewrittenHistory.growingMarkerShift) &&
@@ -2737,6 +2752,8 @@ export async function processRequestTurn({
     prevPreChatSplitIdx: isSlidingWindow ? rewrittenHistory.firstTrimmedPrevIdx : null,
     currPreChatSplitIdx,
     postCountOverride,
+    prevPrefixMessageIds: workingPrev.ledger?.prefixMessageIds || null,
+    nextMessageSeq: workingPrev.ledger?.nextMessageSeq ?? null,
   });
 
   if (!tailPlanJustCreated && activeFrozenTailSlots.length > 0) {
@@ -2843,6 +2860,12 @@ export async function processRequestTurn({
   // or trailing post-chat instruction changed while semantic prefix stayed identical)
   if (diffSummary.hunks.length === 0 && !(diffSummary.baselineRefs?.length > 0)) {
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+  if (Array.isArray(diffSummary.nextPrefixMessageIds)) {
+    nextLedger.prefixMessageIds = diffSummary.nextPrefixMessageIds;
+  }
+  if (Number.isInteger(diffSummary.nextMessageSeq)) {
+    nextLedger.nextMessageSeq = diffSummary.nextMessageSeq;
+  }
     if (
       ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
         rewrittenHistory.growingMarkerShift) &&
@@ -3099,6 +3122,12 @@ export async function processRequestTurn({
   });
 
   const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+  if (Array.isArray(diffSummary.nextPrefixMessageIds)) {
+    nextLedger.prefixMessageIds = diffSummary.nextPrefixMessageIds;
+  }
+  if (Number.isInteger(diffSummary.nextMessageSeq)) {
+    nextLedger.nextMessageSeq = diffSummary.nextMessageSeq;
+  }
   if (
     ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
       rewrittenHistory.growingMarkerShift) &&
@@ -3166,7 +3195,74 @@ export async function processRequestTurn({
       s.add(k);
     }
   };
+  const invalidateItemWithCovered = (pKey, pInfo, selfKey = null) => {
+    invalidateKeyAndHolders(pKey, selfKey);
+    if (Array.isArray(pInfo?.coveredFieldKeys)) {
+      for (const fk of pInfo.coveredFieldKeys) {
+        invalidateKeyAndHolders(fk, selfKey);
+      }
+    }
+  };
   for (const turn of nextLedger.turns) {
+    // Step 1 (turn-level structural invalidations BEFORE replaying this turn's emitted items):
+    // Apply deduplicated `scopeSnapshots` (`complete` exact-set vs `overflow`/`unknown` conservative
+    // invalidation, H1-R29) and explicit `invalidatedKeys` from deleted owners/fields/messages (H1-R30).
+    if (turn.scopeSnapshots && typeof turn.scopeSnapshots === 'object') {
+      for (const [snapScope, snap] of Object.entries(turn.scopeSnapshots)) {
+        if (!snap || typeof snap !== 'object') continue;
+        const prevInContainer = itemsByContainer.get(snapScope);
+        if (prevInContainer) {
+          if (snap.ownerCoverage === 'overflow' || snap.ownerCoverage === 'unknown') {
+            for (const [pKey, pInfo] of prevInContainer.entries()) {
+              invalidateItemWithCovered(pKey, pInfo, null);
+            }
+          } else if (snap.ownerCoverage === 'complete' && Array.isArray(snap.activeOwners)) {
+            const activeOwners = new Set(snap.activeOwners);
+            for (const [pKey, pInfo] of prevInContainer.entries()) {
+              if (pInfo.ownerLabel && !activeOwners.has(pInfo.ownerLabel)) {
+                invalidateItemWithCovered(pKey, pInfo, null);
+              }
+            }
+          }
+        }
+        if (snap.subScopesByOwner && typeof snap.subScopesByOwner === 'object') {
+          for (const [ow, subSnap] of Object.entries(snap.subScopesByOwner)) {
+            if (!subSnap || typeof subSnap !== 'object') continue;
+            const prevForOwner = itemsByContainerOwner.get(`${snapScope}\0${ow}`);
+            if (!prevForOwner) continue;
+            if (subSnap.coverage === 'overflow' || subSnap.coverage === 'unknown') {
+              for (const [pKey, pInfo] of prevForOwner.entries()) {
+                if (pInfo.subParaScope && pInfo.subParaScope !== 'main') {
+                  invalidateItemWithCovered(pKey, pInfo, null);
+                }
+              }
+            } else if (subSnap.coverage === 'complete' && Array.isArray(subSnap.activeSubScopes)) {
+              const activeSubs = new Set(subSnap.activeSubScopes);
+              for (const [pKey, pInfo] of prevForOwner.entries()) {
+                if (
+                  pInfo.subParaScope &&
+                  pInfo.subParaScope !== 'main' &&
+                  !activeSubs.has(pInfo.subParaScope)
+                ) {
+                  invalidateItemWithCovered(pKey, pInfo, null);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (Array.isArray(turn.invalidatedKeys)) {
+      for (const invKey of turn.invalidatedKeys) {
+        invalidateKeyAndHolders(invKey, null);
+        const containerChildren = childrenByContainer.get(invKey);
+        if (containerChildren) {
+          for (const childKey of containerChildren) {
+            invalidatePriorKey(childKey, null);
+          }
+        }
+      }
+    }
     for (const item of turn.items || []) {
       if (item.mode === 'baseline_ref') continue;
       const textLen = typeof item.text === 'string' ? item.text.length : Number(item.textLen || 0);
@@ -3681,17 +3777,121 @@ export async function processRequestTurn({
 
   const outMessages = [...nextFrozenPrefix, ...postPart.keptPostMessages];
 
-  if (deltaText) {
+  // Build deduplicated turn-level `scopeSnapshots` and `invalidatedKeys` across ALL diff hunks
+  // (including deleted owners/fields/messages and ignored hunks) so structural consistency stays
+  // independent of Jev action choices and avoids repeating active-owner arrays on every item (H1-R29, H1-R30).
+  const turnScopeSnapshots = {};
+  const turnInvalidatedKeySet = new Set();
+  const mergeScopeSnap = (scopeContainer, snap) => {
+    if (!scopeContainer || !snap) return;
+    let cur = turnScopeSnapshots[scopeContainer];
+    if (!cur) {
+      cur = {
+        ownerCoverage: snap.ownerCoverage || 'unknown',
+        ...(snap.ownerCoverage === 'complete' && Array.isArray(snap.activeOwners)
+          ? { activeOwners: snap.activeOwners }
+          : {}),
+      };
+      turnScopeSnapshots[scopeContainer] = cur;
+    } else if (snap.ownerCoverage === 'unknown' || snap.ownerCoverage === 'overflow') {
+      if (cur.ownerCoverage !== 'unknown') {
+        cur.ownerCoverage = snap.ownerCoverage;
+        delete cur.activeOwners;
+      }
+    }
+    const mergeSub = (ow, cov, list) => {
+      if (!ow || !cov) return;
+      if (!cur.subScopesByOwner) cur.subScopesByOwner = {};
+      const prevSub = cur.subScopesByOwner[ow];
+      if (!prevSub) {
+        cur.subScopesByOwner[ow] = {
+          coverage: cov,
+          ...(cov === 'complete' && Array.isArray(list) ? { activeSubScopes: list } : {}),
+        };
+      } else if (cov === 'unknown' || cov === 'overflow') {
+        if (prevSub.coverage !== 'unknown') {
+          prevSub.coverage = cov;
+          delete prevSub.activeSubScopes;
+        }
+      }
+    };
+    if (snap.ownerLabel && snap.subScopeCoverage) {
+      mergeSub(snap.ownerLabel, snap.subScopeCoverage, snap.activeOwnerSubScopes);
+    }
+    if (snap.subScopesByOwner && typeof snap.subScopesByOwner === 'object') {
+      for (const [ow, subObj] of Object.entries(snap.subScopesByOwner)) {
+        if (subObj) mergeSub(ow, subObj.coverage, subObj.activeSubScopes);
+      }
+    }
+  };
+
+  for (let i = 0; i < diffSummary.hunks.length; i++) {
+    const hunk = diffSummary.hunks[i];
+    if (!hunk) continue;
+    const stableMsgId =
+      hunk.stableMessageId ||
+      (hunk.isFrozenTailSlot ? `slot${Math.abs(hunk.messageIndex)}` : `idx${hunk.messageIndex}`);
+    const baseScope = `msg:${hunk.role}:${stableMsgId}`;
+    const wholeMessageKey = `${baseScope}:__msg__`;
+    const lore = hunk.hints?.matchedLorebook || '';
+    const resolveScopeContainer = (instId) => {
+      const structAnchor = instId || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading || '';
+      const containerAnchor =
+        lore && structAnchor
+          ? lore === structAnchor
+            ? structAnchor
+            : `lore:${encodeFieldToken(lore)}:${structAnchor}`
+          : lore || structAnchor;
+      return containerAnchor ? `${baseScope}:${containerAnchor}` : wholeMessageKey;
+    };
+
+    if (hunk.changeKind === 'removed') {
+      if (hunk.isWholeMessageRemoved) {
+        turnInvalidatedKeySet.add(wholeMessageKey);
+        continue;
+      }
+      const rm = hunk.removedMeta;
+      if (rm) {
+        const sc = resolveScopeContainer(rm.containerInstanceId);
+        if (rm.scopeSnapshot) {
+          mergeScopeSnap(sc, rm.scopeSnapshot);
+        }
+        if (Array.isArray(rm.removedFieldSpecs)) {
+          const scopePrefix = sc === wholeMessageKey ? baseScope : sc;
+          for (const spec of rm.removedFieldSpecs) {
+            turnInvalidatedKeySet.add(`${scopePrefix}:${spec}`);
+          }
+        }
+      }
+      continue;
+    }
+
+    const subCand =
+      (hunk.candidates || []).find((c) => c && c.scopeSnapshot && c.level === 'L0_line') ||
+      (hunk.candidates || []).find((c) => c && c.scopeSnapshot) ||
+      null;
+    if (subCand?.scopeSnapshot) {
+      const sc = resolveScopeContainer(subCand.scopeSnapshot.containerInstanceId || subCand.containerInstanceId);
+      mergeScopeSnap(sc, subCand.scopeSnapshot);
+    }
+  }
+
+  const hasScopeSnapshots = Object.keys(turnScopeSnapshots).length > 0;
+  const turnInvalidatedKeys = turnInvalidatedKeySet.size > 0 ? [...turnInvalidatedKeySet] : null;
+
+  if (deltaText || hasScopeSnapshots || turnInvalidatedKeys) {
     nextLedger.turns.push({
       id: activeUser.id,
       label: turnLabel,
       messageHash: activeUser.messageHash,
-      text: deltaText,
-      tokens: deltaTokens,
-      items: turnItems,
+      text: deltaText || '',
+      tokens: deltaText ? deltaTokens : 0,
+      items: deltaText ? turnItems : [],
+      ...(hasScopeSnapshots ? { scopeSnapshots: turnScopeSnapshots } : {}),
+      ...(turnInvalidatedKeys ? { invalidatedKeys: turnInvalidatedKeys } : {}),
       pinnedToPrefix: false,
     });
-    nextLedger.totalDeltaTokens += deltaTokens;
+    if (deltaText) nextLedger.totalDeltaTokens += deltaTokens;
   }
   nextLedger.frozenTurnCount += 1;
 

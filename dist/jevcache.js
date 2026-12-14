@@ -4524,6 +4524,11 @@ function createTextStructureIndex(text) {
         sawBlankSinceHeader = true;
         continue;
       }
+      // Skip pure opening/closing container XML tags (`<Party>`, `</Party>`, `<Member id="Alice">`)
+      // so a closing tag after a blank line never gets counted as a phantom owner sub-paragraph (H1-R29).
+      if (/^<\/?[A-Za-z가-힣_][A-Za-z0-9가-힣_:-]*(?:\s[^<>]*)?\/?>$/.test(trimmed)) {
+        continue;
+      }
       const ownerHdr = extractOwnerHeaderInfo(trimmed);
       let switchedOwner = false;
       if (ownerHdr) {
@@ -5207,15 +5212,41 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
       if (covSpecs.size > 0) coveredFieldSpecs = [...covSpecs];
     }
 
-    const activeContainerOwners =
-      isSubContainer && containerStats.status === 'indexed' && containerStats.ownerDisplayByKey.size <= 64
-        ? [...containerStats.ownerDisplayByKey.keys()]
-        : null;
-    let activeOwnerSubScopes = null;
-    if (isSubContainer && ownerLabel && containerStats.status === 'indexed') {
-      const subSet = containerStats.ownerActiveSubScopes?.get(ownerLabel);
-      if (!subSet) activeOwnerSubScopes = [];
-      else if (subSet.size <= 64) activeOwnerSubScopes = [...subSet];
+    let scopeSnapshot = null;
+    if (isSubContainer) {
+      if (containerStats.status !== 'indexed') {
+        scopeSnapshot = {
+          containerInstanceId: innerContainer?.instanceId || null,
+          ownerCoverage: 'unknown',
+          activeOwners: null,
+          ...(ownerLabel ? { ownerLabel, subScopeCoverage: 'unknown', activeOwnerSubScopes: null } : {}),
+        };
+      } else {
+        const ownerCoverage = containerStats.ownerDisplayByKey.size <= 64 ? 'complete' : 'overflow';
+        const activeOwners =
+          ownerCoverage === 'complete' ? [...containerStats.ownerDisplayByKey.keys()] : null;
+        let subScopeCoverage = null;
+        let activeOwnerSubScopes = null;
+        if (ownerLabel) {
+          const subSet = containerStats.ownerActiveSubScopes?.get(ownerLabel);
+          if (!subSet) {
+            subScopeCoverage = 'complete';
+            activeOwnerSubScopes = [];
+          } else if (subSet.size <= 64) {
+            subScopeCoverage = 'complete';
+            activeOwnerSubScopes = [...subSet];
+          } else {
+            subScopeCoverage = 'overflow';
+            activeOwnerSubScopes = null;
+          }
+        }
+        scopeSnapshot = {
+          containerInstanceId: innerContainer?.instanceId || null,
+          ownerCoverage,
+          activeOwners,
+          ...(ownerLabel ? { ownerLabel, subScopeCoverage, activeOwnerSubScopes } : {}),
+        };
+      }
     }
 
     const candidate = {
@@ -5236,7 +5267,7 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
       ...(fieldCanonicalSuffixes ? { fieldCanonicalSuffixes } : {}),
       ...(fieldUniqueness ? { fieldUniqueness } : {}),
       ...(fieldUniqueness === 'duplicate' ? { fieldDuplicateInContainer: true } : {}),
-      ...(activeContainerOwners ? { activeContainerOwners } : {}),
+      ...(scopeSnapshot ? { scopeSnapshot } : {}),
       ...(ownerLabel
         ? {
             ownerLabel,
@@ -5247,7 +5278,6 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
             ...(ownerSubParaOrdinal !== null ? { ownerSubParaOrdinal } : {}),
             ...(subParaScope ? { subParaScope } : {}),
             ...(subSectionDisplayLabel ? { subSectionDisplayLabel } : {}),
-            ...(activeOwnerSubScopes ? { activeOwnerSubScopes } : {}),
           }
         : {}),
       ...(fieldOccurrenceOrdinal !== null ? { fieldOccurrenceOrdinal } : {}),
@@ -5369,6 +5399,8 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
         afterText: bLines.slice(sB, eB).join('\n'),
         afterStart: startOff,
         afterEnd: endOff,
+        aLineStart: sA,
+        aLineEnd: eA,
         bLineStart: sB,
         bLineEnd: eB,
       },
@@ -5408,6 +5440,8 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
         afterText: bLines.slice(sB, eB).join('\n'),
         afterStart: startOff,
         afterEnd: endOff,
+        aLineStart: sA,
+        aLineEnd: eA,
         bLineStart: sB,
         bLineEnd: eB,
       },
@@ -5460,10 +5494,12 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
       continue;
     }
     const delLines = [];
+    const delIndices = [];
     const insIndices = [];
     while (k < ops.length) {
       if (ops[k].type === 'del') {
         delLines.push(aLines[ops[k].aIdx]);
+        delIndices.push(ops[k].aIdx);
         k += 1;
       } else if (ops[k].type === 'ins') {
         insIndices.push(ops[k].bIdx);
@@ -5475,6 +5511,7 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
       ) {
         // Bridge single blank line between adjacent changes
         delLines.push(aLines[ops[k].aIdx]);
+        delIndices.push(ops[k].aIdx);
         insIndices.push(ops[k].bIdx);
         k += 1;
       } else {
@@ -5482,6 +5519,8 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
       }
     }
 
+    const aStartLine = delIndices.length > 0 ? delIndices[0] : Math.min(aLines.length, sA);
+    const aEndLine = delIndices.length > 0 ? delIndices[delIndices.length - 1] + 1 : aStartLine;
     const bStartLine = insIndices.length > 0 ? insIndices[0] : Math.min(bLines.length, sB);
     const bEndLine = insIndices.length > 0 ? insIndices[insIndices.length - 1] + 1 : bStartLine;
     const afterStart =
@@ -5498,6 +5537,8 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
       afterText: insIndices.map((idx) => bLines[idx]).join('\n'),
       afterStart,
       afterEnd,
+      aLineStart: aStartLine,
+      aLineEnd: aEndLine,
       bLineStart: bStartLine,
       bLineEnd: bEndLine,
     });
@@ -5540,6 +5581,154 @@ function matchLorebookHint(text, lorebookHints) {
   return null;
 }
 
+function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructureIndex, th) {
+  if (!prevStructureIndex || !currStructureIndex) return null;
+  const aStartLine = Number.isInteger(th.aLineStart) ? Math.max(0, th.aLineStart) : 0;
+  const aEndLineExcl = Number.isInteger(th.aLineEnd) ? Math.max(aStartLine + 1, th.aLineEnd) : aStartLine + 1;
+  const aEndLine = Math.min(prevStructureIndex.lines.length - 1, aEndLineExcl - 1);
+  if (aStartLine > aEndLine || prevStructureIndex.lines.length === 0) return null;
+
+  const prevSpanStart = prevStructureIndex.lineStarts[aStartLine] ?? 0;
+  const prevSpanEnd =
+    (prevStructureIndex.lineStarts[aEndLine] ?? prevSpanStart) +
+    String(prevStructureIndex.lines[aEndLine] || '').length;
+
+  const findInnermostContainer = (text, idx, startOff, endOff) => {
+    const xmls = findEnclosingXmlBlocks(text, startOff, endOff, idx);
+    const mds = findEnclosingMarkdownSections(text, startOff, endOff, idx);
+    const list = [
+      ...xmls.map((b) => ({
+        start: b.start,
+        end: b.end,
+        startLine: b.startLine,
+        endLine: b.endLine,
+        enclosingTag: b.tag,
+        enclosingHeading: null,
+        instanceId: b.instanceId || b.tag,
+        ancestorInstanceIds: b.ancestorInstanceIds || [b.instanceId || b.tag],
+        displayPath: b.displayPath || `<${b.tag}>`,
+      })),
+      ...mds.map((s) => ({
+        start: s.start,
+        end: s.end,
+        startLine: s.startLine,
+        endLine: s.endLine,
+        enclosingTag: null,
+        enclosingHeading: s.heading,
+        instanceId: s.instanceId || s.heading,
+        ancestorInstanceIds: [s.instanceId || s.heading],
+        displayPath: s.heading,
+      })),
+    ].sort((a, b) => (a.end - a.start) - (b.end - b.start));
+    return list[0] || null;
+  };
+
+  const prevContainer = findInnermostContainer(prevText, prevStructureIndex, prevSpanStart, prevSpanEnd);
+  const pStartLine = prevContainer ? prevContainer.startLine : 0;
+  const pEndLine = prevContainer ? prevContainer.endLine : prevStructureIndex.lines.length - 1;
+  const pEncTag = prevContainer?.enclosingTag || '';
+  const prevStats = prevStructureIndex.getContainerStats(pStartLine, pEndLine, pEncTag);
+
+  const removedOwnersMap = new Map();
+  const removedSubLabels = new Set();
+  const removedFieldSpecs = new Set();
+  if (prevStats.status === 'indexed') {
+    for (let li = aStartLine; li <= aEndLine; li++) {
+      const trimmed = String(prevStructureIndex.lines[li] || '').trim();
+      if (!trimmed) continue;
+      const ow = prevStats.lineOwner.get(li);
+      if (ow && !removedOwnersMap.has(ow)) {
+        removedOwnersMap.set(ow, prevStats.ownerDisplayByKey.get(ow) || ow);
+      }
+      const subObj = prevStats.lineSubSection.get(li);
+      if (subObj?.display) removedSubLabels.add(subObj.display);
+      const fid = prevStructureIndex.getLineFieldId(li, pEncTag);
+      if (fid) {
+        const spec = describeFieldAtLine(li, fid, prevStats, pStartLine).canonicalSuffix;
+        if (removedFieldSpecs.size < 64) removedFieldSpecs.add(spec);
+      }
+    }
+  }
+
+  const currPos = Math.max(0, Math.min(currText.length, Number(th.afterStart) || 0));
+  const currContainer = findInnermostContainer(currText, currStructureIndex, currPos, currPos);
+  const cStartLine = currContainer ? currContainer.startLine : 0;
+  const cEndLine = currContainer ? currContainer.endLine : Math.max(0, currStructureIndex.lines.length - 1);
+  const cEncTag = currContainer?.enclosingTag || '';
+  const currStats = currStructureIndex.getContainerStats(cStartLine, cEndLine, cEncTag);
+
+  let scopeSnapshot = null;
+  const snapContainerId = currContainer?.instanceId || prevContainer?.instanceId || null;
+  if (currStats.status !== 'indexed') {
+    scopeSnapshot = {
+      containerInstanceId: snapContainerId,
+      ownerCoverage: 'unknown',
+      activeOwners: null,
+    };
+  } else {
+    const ownerCoverage = currStats.ownerDisplayByKey.size <= 64 ? 'complete' : 'overflow';
+    const activeOwners =
+      ownerCoverage === 'complete' ? [...currStats.ownerDisplayByKey.keys()] : null;
+    const subScopesByOwner = {};
+    for (const ow of removedOwnersMap.keys()) {
+      const subSet = currStats.ownerActiveSubScopes?.get(ow);
+      if (!subSet) {
+        subScopesByOwner[ow] = { coverage: 'complete', activeSubScopes: [] };
+      } else if (subSet.size <= 64) {
+        subScopesByOwner[ow] = { coverage: 'complete', activeSubScopes: [...subSet] };
+      } else {
+        subScopesByOwner[ow] = { coverage: 'overflow', activeSubScopes: null };
+      }
+    }
+    scopeSnapshot = {
+      containerInstanceId: snapContainerId,
+      ownerCoverage,
+      activeOwners,
+      ...(Object.keys(subScopesByOwner).length > 0 ? { subScopesByOwner } : {}),
+    };
+  }
+
+  const removedOwners = [...removedOwnersMap.entries()].map(([key, display]) => ({ key, display }));
+  const ownerDisplayLabel =
+    removedOwners.length === 1
+      ? removedOwners[0].display
+      : removedOwners.length > 1
+        ? removedOwners.map((o) => o.display).slice(0, 3).join(', ')
+        : null;
+  const subSectionDisplayLabel = removedSubLabels.size === 1 ? [...removedSubLabels][0] : null;
+
+  return {
+    enclosingTag: prevContainer?.enclosingTag || currContainer?.enclosingTag || null,
+    enclosingHeading: prevContainer?.enclosingHeading || currContainer?.enclosingHeading || null,
+    containerInstanceId: prevContainer?.instanceId || currContainer?.instanceId || null,
+    ancestorContainerIds: prevContainer?.ancestorInstanceIds || currContainer?.ancestorInstanceIds || null,
+    containerDisplayPath: prevContainer?.displayPath || currContainer?.displayPath || null,
+    ownerDisplayLabel,
+    subSectionDisplayLabel,
+    removedOwners,
+    removedFieldSpecs: removedFieldSpecs.size > 0 ? [...removedFieldSpecs] : null,
+    scopeSnapshot,
+  };
+}
+
+function quickMsgSimilarity(pm, cm) {
+  if (!pm || !cm || pm.role !== cm.role) return -1;
+  if (pm.memo && cm.memo && pm.memo === cm.memo) return 1;
+  const aText = String(pm.content || '').trim();
+  const bText = String(cm.content || '').trim();
+  if (!aText && !bText) return 1;
+  if (!aText || !bText) return 0;
+  const aLines = aText.split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 80);
+  const bLines = bText.split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 80);
+  if (aLines.length === 0 || bLines.length === 0) return 0;
+  const bSet = new Set(bLines);
+  let shared = 0;
+  for (const l of aLines) {
+    if (bSet.has(l)) shared += 1;
+  }
+  return (2 * shared) / (aLines.length + bLines.length);
+}
+
 /**
  * Align two prefix message lists using message fingerprints & memos so inserted/removed
  * system or lorebook messages don't cascade into false mismatches on every subsequent message.
@@ -5571,20 +5760,52 @@ function alignPrefixMessages(prevPrefix, currPrefix) {
       pairs.push({ kind: 'same', prevIdx: i, currIdx: j });
       i += 1;
       j += 1;
-    } else if (
-      prevPrefix[i]?.role === currPrefix[j]?.role &&
-      ((prevPrefix[i]?.memo && prevPrefix[i].memo === currPrefix[j]?.memo) ||
-        dp[i + 1][j + 1] >= Math.max(dp[i + 1][j], dp[i][j + 1]))
-    ) {
-      pairs.push({ kind: 'modified', prevIdx: i, currIdx: j });
-      i += 1;
-      j += 1;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      pairs.push({ kind: 'removed', prevIdx: i, currIdx: null });
-      i += 1;
     } else {
-      pairs.push({ kind: 'added', prevIdx: null, currIdx: j });
-      j += 1;
+      const diag = dp[i + 1][j + 1];
+      const skipPrev = dp[i + 1][j];
+      const skipCurr = dp[i][j + 1];
+      const sameMemo = Boolean(prevPrefix[i]?.memo && prevPrefix[i].memo === currPrefix[j]?.memo);
+      const canModify =
+        prevPrefix[i]?.role === currPrefix[j]?.role &&
+        (sameMemo || diag >= Math.max(skipPrev, skipCurr));
+
+      // When DP ties on an unmatched gap with unequal lengths (e.g. a dynamic lorebook inserted
+      // immediately before a modified <Status> message with no separator in between, H1-R31),
+      // use fast line-overlap similarity to prefer aligning <Status> to <Status> instead of
+      // mis-pairing <Status> with the inserted lorebook!
+      let preferAdded = false;
+      let preferRemoved = false;
+      if (canModify && !sameMemo && diag === skipPrev && diag === skipCurr) {
+        const remPrev = m - i;
+        const remCurr = n - j;
+        if (remPrev < remCurr && j + 1 < n) {
+          const directSim = quickMsgSimilarity(prevPrefix[i], currPrefix[j]);
+          const nextSim = quickMsgSimilarity(prevPrefix[i], currPrefix[j + 1]);
+          if (nextSim > directSim + 0.15) preferAdded = true;
+        } else if (remPrev > remCurr && i + 1 < m) {
+          const directSim = quickMsgSimilarity(prevPrefix[i], currPrefix[j]);
+          const nextSim = quickMsgSimilarity(prevPrefix[i + 1], currPrefix[j]);
+          if (nextSim > directSim + 0.15) preferRemoved = true;
+        }
+      }
+
+      if (preferAdded) {
+        pairs.push({ kind: 'added', prevIdx: null, currIdx: j });
+        j += 1;
+      } else if (preferRemoved) {
+        pairs.push({ kind: 'removed', prevIdx: i, currIdx: null });
+        i += 1;
+      } else if (canModify) {
+        pairs.push({ kind: 'modified', prevIdx: i, currIdx: j });
+        i += 1;
+        j += 1;
+      } else if (skipPrev >= skipCurr) {
+        pairs.push({ kind: 'removed', prevIdx: i, currIdx: null });
+        i += 1;
+      } else {
+        pairs.push({ kind: 'added', prevIdx: null, currIdx: j });
+        j += 1;
+      }
     }
   }
   while (i < m) {
@@ -6052,17 +6273,35 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     prevCompareMsgs.reduce((sum, m) => sum + String(m?.content || '').length, 0) + shiftedPrevChars
   );
 
+  const prevPrefixMessageIds = Array.isArray(options.prevPrefixMessageIds)
+    ? options.prevPrefixMessageIds
+    : null;
+  let msgSeq = Number.isInteger(options.nextMessageSeq)
+    ? Math.max(options.nextMessageSeq, prevZone.prefixMessages.length)
+    : prevZone.prefixMessages.length;
+  const getPrevStableMsgId = (origPrevIdx) =>
+    (prevPrefixMessageIds && typeof prevPrefixMessageIds[origPrevIdx] === 'string' && prevPrefixMessageIds[origPrevIdx]) ||
+    `m${origPrevIdx}`;
+  const nextPrefixMessageIds = new Array(currZone.prefixMessages.length).fill(null);
+
   const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs);
   const hunks = [];
   let changedChars = 0;
 
   for (const pair of alignments) {
-    if (pair.kind === 'same') continue;
+    if (pair.kind === 'same') {
+      const pOrig = prevCompareEntries[pair.prevIdx].origIdx;
+      const cOrig = currCompareEntries[pair.currIdx].origIdx;
+      nextPrefixMessageIds[cOrig] = getPrevStableMsgId(pOrig);
+      continue;
+    }
 
     if (pair.kind === 'added') {
       const entry = currCompareEntries[pair.currIdx];
       const msg = entry.msg;
       const origCurrIdx = entry.origIdx;
+      const stableMessageId = `m${msgSeq++}`;
+      nextPrefixMessageIds[origCurrIdx] = stableMessageId;
       const text = String(msg?.content || '');
       if (!text.trim()) continue;
       changedChars += text.length;
@@ -6077,6 +6316,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         id: hunkId,
         changeKind: 'added',
         messageIndex: origCurrIdx,
+        stableMessageId,
         inPreChat: origCurrIdx < currZone.preChatMessages.length,
         role: msg.role || 'system',
         memo: msg.memo || null,
@@ -6101,7 +6341,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           enclosingHeading,
           matchedLorebook,
           positionLabel: `${capitalizeRole(msg.role)} #${origCurrIdx + 1}`,
-          stableKeySeed: `${msg.role || 'system'}:${origCurrIdx}:${enclosingTag || enclosingHeading || matchedLorebook || hashText(text.slice(0, 64))}`,
+          stableKeySeed: `${msg.role || 'system'}:${stableMessageId}:${enclosingTag || enclosingHeading || matchedLorebook || hashText(text.slice(0, 64))}`,
         },
       });
       continue;
@@ -6111,6 +6351,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       const entry = prevCompareEntries[pair.prevIdx];
       const msg = entry.msg;
       const origPrevIdx = entry.origIdx;
+      const stableMessageId = getPrevStableMsgId(origPrevIdx);
       const text = String(msg?.content || '');
       if (!text.trim()) continue;
       changedChars += text.length;
@@ -6118,7 +6359,10 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       hunks.push({
         id: `msg_${origPrevIdx}_removed_${hunks.length}`,
         changeKind: 'removed',
+        isWholeMessageRemoved: true,
         messageIndex: origPrevIdx,
+        prevMessageIndex: origPrevIdx,
+        stableMessageId,
         inPreChat: origPrevIdx < prevZone.preChatMessages.length,
         role: msg.role || 'system',
         memo: msg.memo || null,
@@ -6133,7 +6377,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           enclosingHeading: null,
           matchedLorebook,
           positionLabel: `${capitalizeRole(msg.role)} #${origPrevIdx + 1}`,
-          stableKeySeed: `${msg.role || 'system'}:${origPrevIdx}:${matchedLorebook || hashText(text.slice(0, 64))}`,
+          stableKeySeed: `${msg.role || 'system'}:${stableMessageId}:${matchedLorebook || hashText(text.slice(0, 64))}`,
         },
       });
       continue;
@@ -6146,6 +6390,8 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     const currMsg = currEntry.msg;
     const origPrevIdx = prevEntry.origIdx;
     const origCurrIdx = currEntry.origIdx;
+    const stableMessageId = getPrevStableMsgId(origPrevIdx);
+    nextPrefixMessageIds[origCurrIdx] = stableMessageId;
 
     // If only multimodal attachment changed while text is identical, skip text slicing
     // and let prefix change ratio account for it safely.
@@ -6157,24 +6403,28 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     }
 
     const textHunks = diffTextHunks(prevText, currText);
-    const msgStructureIndex = textHunks.some((th) => th.changeKind !== 'removed')
-      ? createTextStructureIndex(currText)
+    const msgStructureIndex = textHunks.length > 0 ? createTextStructureIndex(currText) : null;
+    const prevStructureIndex = textHunks.some((th) => th.changeKind === 'removed')
+      ? createTextStructureIndex(prevText)
       : null;
     for (const th of textHunks) {
       const deltaLen = Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
-      const candidates =
-        th.changeKind === 'removed'
-          ? []
-          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
-              structureIndex: msgStructureIndex,
-            });
+      const isRemoved = th.changeKind === 'removed';
+      const candidates = isRemoved
+        ? []
+        : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
+            structureIndex: msgStructureIndex,
+          });
+      const removedMeta = isRemoved
+        ? inspectRemovedSpan(prevText, prevStructureIndex, currText, msgStructureIndex, th)
+        : null;
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
-      const enclosingTag = sectionCand?.enclosingTag || null;
-      const enclosingHeading = sectionCand?.enclosingHeading || null;
-      const containerInstanceId = sectionCand?.containerInstanceId || null;
-      const containerDisplayPath = sectionCand?.containerDisplayPath || null;
+      const enclosingTag = sectionCand?.enclosingTag || removedMeta?.enclosingTag || null;
+      const enclosingHeading = sectionCand?.enclosingHeading || removedMeta?.enclosingHeading || null;
+      const containerInstanceId = sectionCand?.containerInstanceId || removedMeta?.containerInstanceId || null;
+      const containerDisplayPath = sectionCand?.containerDisplayPath || removedMeta?.containerDisplayPath || null;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -6188,6 +6438,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         changeKind: th.changeKind,
         messageIndex: origCurrIdx,
         prevMessageIndex: origPrevIdx,
+        stableMessageId,
         inPreChat: origCurrIdx < currZone.preChatMessages.length,
         bLineStart: th.bLineStart,
         role: currMsg.role || 'system',
@@ -6200,14 +6451,17 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         contextAfter: ctxAfter,
         prefixShare: deltaLen / totalPrevChars,
         candidates,
+        ...(removedMeta ? { removedMeta } : {}),
         hints: {
           enclosingTag,
           enclosingHeading,
           containerInstanceId,
           containerDisplayPath,
+          ...(removedMeta?.ownerDisplayLabel ? { ownerDisplayLabel: removedMeta.ownerDisplayLabel } : {}),
+          ...(removedMeta?.subSectionDisplayLabel ? { subSectionDisplayLabel: removedMeta.subSectionDisplayLabel } : {}),
           matchedLorebook,
           positionLabel: `${capitalizeRole(currMsg.role)} #${origCurrIdx + 1}`,
-          stableKeySeed: `${currMsg.role || 'system'}:${origCurrIdx}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
+          stableKeySeed: `${currMsg.role || 'system'}:${stableMessageId}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
         },
       });
     }
@@ -6215,6 +6469,8 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
 
   // Pairwise diff any shifted trailing cards/memory blocks right after the inserted chat turns
   for (const sp of shiftedTailPairs) {
+    const stableMessageId = getPrevStableMsgId(sp.prevIdx);
+    nextPrefixMessageIds[sp.currIdx] = stableMessageId;
     if (messageFingerprint(sp.prevMsg) === messageFingerprint(sp.currMsg)) continue;
     const prevText = String(sp.prevMsg?.content || '');
     const currText = String(sp.currMsg?.content || '');
@@ -6235,40 +6491,47 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       textHunks = coalesceFrozenTailTextHunks(filtered.hunks, currText, 8);
     }
 
-    const shiftedStructureIndex = textHunks.some((th) => th.changeKind !== 'removed' && !th.compactCombined)
+    const shiftedStructureIndex = textHunks.some((th) => !th.compactCombined)
       ? createTextStructureIndex(currText)
+      : null;
+    const shiftedPrevStructureIndex = textHunks.some((th) => th.changeKind === 'removed' && !th.compactCombined)
+      ? createTextStructureIndex(prevText)
       : null;
     for (const th of textHunks) {
       const deltaLen = th.compactCombined
         ? Math.max(1, String(th.afterText || '').length)
         : Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
-      const candidates =
-        th.changeKind === 'removed'
-          ? []
-          : th.compactCombined
-            ? [
-                {
-                  level: 'L0_line',
-                  start: th.afterStart,
-                  end: th.afterEnd,
-                  text: String(th.afterText || '').trim(),
-                  description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
-                  enclosingTag: null,
-                  enclosingHeading: null,
-                  lineStart: th.bLineStart,
-                },
-              ].filter((c) => Boolean(c.text))
-            : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
-                forFrozenTailSlot: isLargeRolling,
-                structureIndex: shiftedStructureIndex,
-              });
+      const isRemoved = th.changeKind === 'removed';
+      const candidates = isRemoved
+        ? []
+        : th.compactCombined
+          ? [
+              {
+                level: 'L0_line',
+                start: th.afterStart,
+                end: th.afterEnd,
+                text: String(th.afterText || '').trim(),
+                description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
+                enclosingTag: null,
+                enclosingHeading: null,
+                lineStart: th.bLineStart,
+              },
+            ].filter((c) => Boolean(c.text))
+          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
+              forFrozenTailSlot: isLargeRolling,
+              structureIndex: shiftedStructureIndex,
+            });
+      const removedMeta =
+        isRemoved && !th.compactCombined
+          ? inspectRemovedSpan(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th)
+          : null;
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
-      const enclosingTag = sectionCand?.enclosingTag || null;
-      const enclosingHeading = sectionCand?.enclosingHeading || null;
-      const containerInstanceId = sectionCand?.containerInstanceId || null;
-      const containerDisplayPath = sectionCand?.containerDisplayPath || null;
+      const enclosingTag = sectionCand?.enclosingTag || removedMeta?.enclosingTag || null;
+      const enclosingHeading = sectionCand?.enclosingHeading || removedMeta?.enclosingHeading || null;
+      const containerInstanceId = sectionCand?.containerInstanceId || removedMeta?.containerInstanceId || null;
+      const containerDisplayPath = sectionCand?.containerDisplayPath || removedMeta?.containerDisplayPath || null;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -6281,6 +6544,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         changeKind: th.changeKind,
         messageIndex: sp.currIdx,
         prevMessageIndex: sp.prevIdx,
+        stableMessageId,
         inPreChat: false,
         isFrozenTailSlot: isLargeRolling,
         shiftedPrefixTailOffset: sp.shiftedTailOffset,
@@ -6295,16 +6559,26 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         contextAfter: ctxAfter,
         prefixShare: deltaLen / totalPrevChars,
         candidates,
+        ...(removedMeta ? { removedMeta } : {}),
         hints: {
           enclosingTag,
           enclosingHeading,
           containerInstanceId,
           containerDisplayPath,
+          ...(removedMeta?.ownerDisplayLabel ? { ownerDisplayLabel: removedMeta.ownerDisplayLabel } : {}),
+          ...(removedMeta?.subSectionDisplayLabel ? { subSectionDisplayLabel: removedMeta.subSectionDisplayLabel } : {}),
           matchedLorebook,
           positionLabel: `Trailing-Slot -${sp.shiftedTailOffset} (${capitalizeRole(sp.currMsg.role)})`,
           stableKeySeed: `shifted_tail:${sp.shiftedTailOffset}:${sp.currMsg.role || 'user'}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
         },
       });
+    }
+  }
+
+  // Assign fresh stable IDs to newly appended tail messages so future turns track them consistently
+  for (let idx = 0; idx < nextPrefixMessageIds.length; idx++) {
+    if (!nextPrefixMessageIds[idx]) {
+      nextPrefixMessageIds[idx] = `m${msgSeq++}`;
     }
   }
 
@@ -6320,6 +6594,8 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     currChatMessages: currZone.chatMessages,
     newTailMessages,
     postMessages: currZone.postMessages,
+    nextPrefixMessageIds,
+    nextMessageSeq: msgSeq,
   };
 }
 
@@ -6568,6 +6844,7 @@ function extractFrozenTailSlotDiffs(
         changeKind: th.changeKind,
         messageIndex: -neg,
         prevMessageIndex: -neg,
+        stableMessageId: `slot${neg}`,
         inPreChat: false,
         isFrozenTailSlot: true,
         tailNegOffset: neg,
@@ -7245,8 +7522,15 @@ function buildSourceLabel(hunk, decision, selectedCandidate = null) {
     mdParts.push(`\`${structDisplay}\``);
     plainParts.push(structDisplay);
   }
-  const ownerDisplay = selectedCandidate?.ownerDisplayLabel || selectedCandidate?.ownerLabel || '';
-  const subSectionDisplay = selectedCandidate?.subSectionDisplayLabel || '';
+  const ownerDisplay =
+    selectedCandidate?.ownerDisplayLabel ||
+    selectedCandidate?.ownerLabel ||
+    hunk.hints?.ownerDisplayLabel ||
+    '';
+  const subSectionDisplay =
+    selectedCandidate?.subSectionDisplayLabel ||
+    hunk.hints?.subSectionDisplayLabel ||
+    '';
   if (ownerDisplay && !structDisplay.toLowerCase().includes(ownerDisplay.toLowerCase())) {
     const labelWithSub = subSectionDisplay ? `${ownerDisplay} > ${subSectionDisplay}` : ownerDisplay;
     mdParts.push(`[${labelWithSub}]`);
@@ -7295,7 +7579,13 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         : `lore:${encodeFieldToken(lore)}:${structAnchor}`
       : lore || structAnchor;
   const anchor = containerAnchor || hunk.hints?.stableKeySeed || hunk.id;
-  const baseScope = `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}`;
+  // Persistent identity uses Epoch-stable message identity (`stableMessageId`) and excludes volatile
+  // Jev `sourceCategory` so dynamic lorebook insertion shifts (`2 -> 3 -> 2`) and Jev category flips
+  // (`status_tracker -> persona_character -> status_tracker`) keep continuous history (H1-R31).
+  const stableMsgId =
+    hunk.stableMessageId ||
+    (hunk.isFrozenTailSlot ? `slot${Math.abs(hunk.messageIndex)}` : `idx${hunk.messageIndex}`);
+  const baseScope = `msg:${hunk.role}:${stableMsgId}`;
   const wholeMessageKey = `${baseScope}:__msg__`;
   const scopePrefix = containerAnchor ? `${baseScope}:${containerAnchor}` : baseScope;
   const containerKey = containerAnchor ? scopePrefix : null;
@@ -7402,12 +7692,6 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
           ? `line${hunk.bLineStart}`
           : null;
     const coverageIncomplete = selectedCandidate.coverageComplete === false;
-    const activeContainerOwners = Array.isArray(selectedCandidate.activeContainerOwners)
-      ? selectedCandidate.activeContainerOwners
-      : null;
-    const activeOwnerSubScopes = Array.isArray(selectedCandidate.activeOwnerSubScopes)
-      ? selectedCandidate.activeOwnerSubScopes
-      : null;
 
     if (canonicalSuffixes && canonicalSuffixes.length > 0) {
       const uniqueness = selectedCandidate.fieldUniqueness || 'unique';
@@ -7426,8 +7710,6 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
           ? selectedCandidate.ownerSubParaOrdinal
           : null,
-        activeContainerOwners,
-        activeOwnerSubScopes,
         ambiguousFieldKey: uniqueness === 'unknown',
         allowCrossKeyContentRef: false,
       };
@@ -7469,8 +7751,6 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
           ? selectedCandidate.ownerSubParaOrdinal
           : null,
-        activeContainerOwners,
-        activeOwnerSubScopes,
         ambiguousFieldKey: uniqueness === 'unknown',
         allowCrossKeyContentRef: false,
       };
@@ -7508,8 +7788,6 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
           ? selectedCandidate.ownerSubParaOrdinal
           : null,
-        activeContainerOwners,
-        activeOwnerSubScopes,
         allowCrossKeyContentRef: false,
       };
     }
@@ -7528,8 +7806,6 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
           ? selectedCandidate.ownerSubParaOrdinal
           : null,
-        activeContainerOwners,
-        activeOwnerSubScopes,
         containerLineCount: Number.isInteger(selectedCandidate.containerLineCount)
           ? selectedCandidate.containerLineCount
           : null,
@@ -8365,8 +8641,6 @@ function buildTurnItemsFromResolvedEntries(
           ...(blockId.ownerLabel ? { ownerLabel: blockId.ownerLabel } : {}),
           ...(blockId.subParaScope ? { subParaScope: blockId.subParaScope } : {}),
           ...(Number.isInteger(blockId.ownerSubParaOrdinal) ? { ownerSubParaOrdinal: blockId.ownerSubParaOrdinal } : {}),
-          ...(Array.isArray(blockId.activeContainerOwners) ? { activeContainerOwners: blockId.activeContainerOwners } : {}),
-          ...(Array.isArray(blockId.activeOwnerSubScopes) ? { activeOwnerSubScopes: blockId.activeOwnerSubScopes } : {}),
           ...(Number.isInteger(blockId.containerLineCount) ? { containerLineCount: blockId.containerLineCount } : {}),
           ...(blockId.allowCrossKeyContentRef ? { allowCrossKeyContentRef: true } : {}),
         });
@@ -8424,8 +8698,6 @@ function buildTurnItemsFromResolvedEntries(
         ...(blockId.ownerLabel ? { ownerLabel: blockId.ownerLabel } : {}),
         ...(blockId.subParaScope ? { subParaScope: blockId.subParaScope } : {}),
         ...(Number.isInteger(blockId.ownerSubParaOrdinal) ? { ownerSubParaOrdinal: blockId.ownerSubParaOrdinal } : {}),
-        ...(Array.isArray(blockId.activeContainerOwners) ? { activeContainerOwners: blockId.activeContainerOwners } : {}),
-        ...(Array.isArray(blockId.activeOwnerSubScopes) ? { activeOwnerSubScopes: blockId.activeOwnerSubScopes } : {}),
         ...(blockId.allowCrossKeyContentRef ? { allowCrossKeyContentRef: true } : {}),
         ...(blockId.positionalFallback
           ? {
@@ -8573,6 +8845,10 @@ function buildBaselineState(
     ? { ...JSON.parse(JSON.stringify(preservedBlueprint)), epochId }
     : createEmptyBlueprint(epochId);
 
+  const initLedger = createEmptyLedger(zone.part.firstChatId, staticHash, epochId);
+  initLedger.prefixMessageIds = zone.prefixMessages.map((_, idx) => `m${idx}`);
+  initLedger.nextMessageSeq = zone.prefixMessages.length;
+
   return {
     scopeKey,
     epochId,
@@ -8599,7 +8875,7 @@ function buildBaselineState(
     beforeLastTurn: null,
     turnHistory: appendTurnHistory(baseHistory, entry),
     blueprint,
-    ledger: createEmptyLedger(zone.part.firstChatId, staticHash, epochId),
+    ledger: initLedger,
   };
 }
 
@@ -9651,6 +9927,22 @@ async function processRequestTurn({
     }
 
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+    {
+      const prevIds = Array.isArray(nextLedger.prefixMessageIds)
+        ? nextLedger.prefixMessageIds
+        : [];
+      const targetLen = currZone.prefixMessages.length;
+      let seq = Number.isInteger(nextLedger.nextMessageSeq)
+        ? nextLedger.nextMessageSeq
+        : prevIds.length;
+      const keepLen = fastPath.slidingWindow
+        ? Math.min(prevIds.length, currZone.preChatMessages.length)
+        : Math.min(prevIds.length, targetLen);
+      const nextIds = prevIds.slice(0, keepLen);
+      while (nextIds.length < targetLen) nextIds.push(`m${seq++}`);
+      nextLedger.prefixMessageIds = nextIds;
+      nextLedger.nextMessageSeq = seq;
+    }
     if (
       ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
         rewrittenHistory.growingMarkerShift) &&
@@ -9803,6 +10095,8 @@ async function processRequestTurn({
     prevPreChatSplitIdx: isSlidingWindow ? rewrittenHistory.firstTrimmedPrevIdx : null,
     currPreChatSplitIdx,
     postCountOverride,
+    prevPrefixMessageIds: workingPrev.ledger?.prefixMessageIds || null,
+    nextMessageSeq: workingPrev.ledger?.nextMessageSeq ?? null,
   });
 
   if (!tailPlanJustCreated && activeFrozenTailSlots.length > 0) {
@@ -9909,6 +10203,12 @@ async function processRequestTurn({
   // or trailing post-chat instruction changed while semantic prefix stayed identical)
   if (diffSummary.hunks.length === 0 && !(diffSummary.baselineRefs?.length > 0)) {
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+  if (Array.isArray(diffSummary.nextPrefixMessageIds)) {
+    nextLedger.prefixMessageIds = diffSummary.nextPrefixMessageIds;
+  }
+  if (Number.isInteger(diffSummary.nextMessageSeq)) {
+    nextLedger.nextMessageSeq = diffSummary.nextMessageSeq;
+  }
     if (
       ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
         rewrittenHistory.growingMarkerShift) &&
@@ -10165,6 +10465,12 @@ async function processRequestTurn({
   });
 
   const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+  if (Array.isArray(diffSummary.nextPrefixMessageIds)) {
+    nextLedger.prefixMessageIds = diffSummary.nextPrefixMessageIds;
+  }
+  if (Number.isInteger(diffSummary.nextMessageSeq)) {
+    nextLedger.nextMessageSeq = diffSummary.nextMessageSeq;
+  }
   if (
     ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
       rewrittenHistory.growingMarkerShift) &&
@@ -10232,7 +10538,74 @@ async function processRequestTurn({
       s.add(k);
     }
   };
+  const invalidateItemWithCovered = (pKey, pInfo, selfKey = null) => {
+    invalidateKeyAndHolders(pKey, selfKey);
+    if (Array.isArray(pInfo?.coveredFieldKeys)) {
+      for (const fk of pInfo.coveredFieldKeys) {
+        invalidateKeyAndHolders(fk, selfKey);
+      }
+    }
+  };
   for (const turn of nextLedger.turns) {
+    // Step 1 (turn-level structural invalidations BEFORE replaying this turn's emitted items):
+    // Apply deduplicated `scopeSnapshots` (`complete` exact-set vs `overflow`/`unknown` conservative
+    // invalidation, H1-R29) and explicit `invalidatedKeys` from deleted owners/fields/messages (H1-R30).
+    if (turn.scopeSnapshots && typeof turn.scopeSnapshots === 'object') {
+      for (const [snapScope, snap] of Object.entries(turn.scopeSnapshots)) {
+        if (!snap || typeof snap !== 'object') continue;
+        const prevInContainer = itemsByContainer.get(snapScope);
+        if (prevInContainer) {
+          if (snap.ownerCoverage === 'overflow' || snap.ownerCoverage === 'unknown') {
+            for (const [pKey, pInfo] of prevInContainer.entries()) {
+              invalidateItemWithCovered(pKey, pInfo, null);
+            }
+          } else if (snap.ownerCoverage === 'complete' && Array.isArray(snap.activeOwners)) {
+            const activeOwners = new Set(snap.activeOwners);
+            for (const [pKey, pInfo] of prevInContainer.entries()) {
+              if (pInfo.ownerLabel && !activeOwners.has(pInfo.ownerLabel)) {
+                invalidateItemWithCovered(pKey, pInfo, null);
+              }
+            }
+          }
+        }
+        if (snap.subScopesByOwner && typeof snap.subScopesByOwner === 'object') {
+          for (const [ow, subSnap] of Object.entries(snap.subScopesByOwner)) {
+            if (!subSnap || typeof subSnap !== 'object') continue;
+            const prevForOwner = itemsByContainerOwner.get(`${snapScope}\0${ow}`);
+            if (!prevForOwner) continue;
+            if (subSnap.coverage === 'overflow' || subSnap.coverage === 'unknown') {
+              for (const [pKey, pInfo] of prevForOwner.entries()) {
+                if (pInfo.subParaScope && pInfo.subParaScope !== 'main') {
+                  invalidateItemWithCovered(pKey, pInfo, null);
+                }
+              }
+            } else if (subSnap.coverage === 'complete' && Array.isArray(subSnap.activeSubScopes)) {
+              const activeSubs = new Set(subSnap.activeSubScopes);
+              for (const [pKey, pInfo] of prevForOwner.entries()) {
+                if (
+                  pInfo.subParaScope &&
+                  pInfo.subParaScope !== 'main' &&
+                  !activeSubs.has(pInfo.subParaScope)
+                ) {
+                  invalidateItemWithCovered(pKey, pInfo, null);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (Array.isArray(turn.invalidatedKeys)) {
+      for (const invKey of turn.invalidatedKeys) {
+        invalidateKeyAndHolders(invKey, null);
+        const containerChildren = childrenByContainer.get(invKey);
+        if (containerChildren) {
+          for (const childKey of containerChildren) {
+            invalidatePriorKey(childKey, null);
+          }
+        }
+      }
+    }
     for (const item of turn.items || []) {
       if (item.mode === 'baseline_ref') continue;
       const textLen = typeof item.text === 'string' ? item.text.length : Number(item.textLen || 0);
@@ -10747,17 +11120,121 @@ async function processRequestTurn({
 
   const outMessages = [...nextFrozenPrefix, ...postPart.keptPostMessages];
 
-  if (deltaText) {
+  // Build deduplicated turn-level `scopeSnapshots` and `invalidatedKeys` across ALL diff hunks
+  // (including deleted owners/fields/messages and ignored hunks) so structural consistency stays
+  // independent of Jev action choices and avoids repeating active-owner arrays on every item (H1-R29, H1-R30).
+  const turnScopeSnapshots = {};
+  const turnInvalidatedKeySet = new Set();
+  const mergeScopeSnap = (scopeContainer, snap) => {
+    if (!scopeContainer || !snap) return;
+    let cur = turnScopeSnapshots[scopeContainer];
+    if (!cur) {
+      cur = {
+        ownerCoverage: snap.ownerCoverage || 'unknown',
+        ...(snap.ownerCoverage === 'complete' && Array.isArray(snap.activeOwners)
+          ? { activeOwners: snap.activeOwners }
+          : {}),
+      };
+      turnScopeSnapshots[scopeContainer] = cur;
+    } else if (snap.ownerCoverage === 'unknown' || snap.ownerCoverage === 'overflow') {
+      if (cur.ownerCoverage !== 'unknown') {
+        cur.ownerCoverage = snap.ownerCoverage;
+        delete cur.activeOwners;
+      }
+    }
+    const mergeSub = (ow, cov, list) => {
+      if (!ow || !cov) return;
+      if (!cur.subScopesByOwner) cur.subScopesByOwner = {};
+      const prevSub = cur.subScopesByOwner[ow];
+      if (!prevSub) {
+        cur.subScopesByOwner[ow] = {
+          coverage: cov,
+          ...(cov === 'complete' && Array.isArray(list) ? { activeSubScopes: list } : {}),
+        };
+      } else if (cov === 'unknown' || cov === 'overflow') {
+        if (prevSub.coverage !== 'unknown') {
+          prevSub.coverage = cov;
+          delete prevSub.activeSubScopes;
+        }
+      }
+    };
+    if (snap.ownerLabel && snap.subScopeCoverage) {
+      mergeSub(snap.ownerLabel, snap.subScopeCoverage, snap.activeOwnerSubScopes);
+    }
+    if (snap.subScopesByOwner && typeof snap.subScopesByOwner === 'object') {
+      for (const [ow, subObj] of Object.entries(snap.subScopesByOwner)) {
+        if (subObj) mergeSub(ow, subObj.coverage, subObj.activeSubScopes);
+      }
+    }
+  };
+
+  for (let i = 0; i < diffSummary.hunks.length; i++) {
+    const hunk = diffSummary.hunks[i];
+    if (!hunk) continue;
+    const stableMsgId =
+      hunk.stableMessageId ||
+      (hunk.isFrozenTailSlot ? `slot${Math.abs(hunk.messageIndex)}` : `idx${hunk.messageIndex}`);
+    const baseScope = `msg:${hunk.role}:${stableMsgId}`;
+    const wholeMessageKey = `${baseScope}:__msg__`;
+    const lore = hunk.hints?.matchedLorebook || '';
+    const resolveScopeContainer = (instId) => {
+      const structAnchor = instId || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading || '';
+      const containerAnchor =
+        lore && structAnchor
+          ? lore === structAnchor
+            ? structAnchor
+            : `lore:${encodeFieldToken(lore)}:${structAnchor}`
+          : lore || structAnchor;
+      return containerAnchor ? `${baseScope}:${containerAnchor}` : wholeMessageKey;
+    };
+
+    if (hunk.changeKind === 'removed') {
+      if (hunk.isWholeMessageRemoved) {
+        turnInvalidatedKeySet.add(wholeMessageKey);
+        continue;
+      }
+      const rm = hunk.removedMeta;
+      if (rm) {
+        const sc = resolveScopeContainer(rm.containerInstanceId);
+        if (rm.scopeSnapshot) {
+          mergeScopeSnap(sc, rm.scopeSnapshot);
+        }
+        if (Array.isArray(rm.removedFieldSpecs)) {
+          const scopePrefix = sc === wholeMessageKey ? baseScope : sc;
+          for (const spec of rm.removedFieldSpecs) {
+            turnInvalidatedKeySet.add(`${scopePrefix}:${spec}`);
+          }
+        }
+      }
+      continue;
+    }
+
+    const subCand =
+      (hunk.candidates || []).find((c) => c && c.scopeSnapshot && c.level === 'L0_line') ||
+      (hunk.candidates || []).find((c) => c && c.scopeSnapshot) ||
+      null;
+    if (subCand?.scopeSnapshot) {
+      const sc = resolveScopeContainer(subCand.scopeSnapshot.containerInstanceId || subCand.containerInstanceId);
+      mergeScopeSnap(sc, subCand.scopeSnapshot);
+    }
+  }
+
+  const hasScopeSnapshots = Object.keys(turnScopeSnapshots).length > 0;
+  const turnInvalidatedKeys = turnInvalidatedKeySet.size > 0 ? [...turnInvalidatedKeySet] : null;
+
+  if (deltaText || hasScopeSnapshots || turnInvalidatedKeys) {
     nextLedger.turns.push({
       id: activeUser.id,
       label: turnLabel,
       messageHash: activeUser.messageHash,
-      text: deltaText,
-      tokens: deltaTokens,
-      items: turnItems,
+      text: deltaText || '',
+      tokens: deltaText ? deltaTokens : 0,
+      items: deltaText ? turnItems : [],
+      ...(hasScopeSnapshots ? { scopeSnapshots: turnScopeSnapshots } : {}),
+      ...(turnInvalidatedKeys ? { invalidatedKeys: turnInvalidatedKeys } : {}),
       pinnedToPrefix: false,
     });
-    nextLedger.totalDeltaTokens += deltaTokens;
+    if (deltaText) nextLedger.totalDeltaTokens += deltaTokens;
   }
   nextLedger.frozenTurnCount += 1;
 
