@@ -180,9 +180,14 @@ function buildSourceLabel(hunk, decision, selectedCandidate = null) {
     plainParts.push(structDisplay);
   }
   const ownerDisplay = selectedCandidate?.ownerDisplayLabel || selectedCandidate?.ownerLabel || '';
+  const subSectionDisplay = selectedCandidate?.subSectionDisplayLabel || '';
   if (ownerDisplay && !structDisplay.toLowerCase().includes(ownerDisplay.toLowerCase())) {
-    mdParts.push(`[${ownerDisplay}]`);
-    plainParts.push(`[${ownerDisplay}]`);
+    const labelWithSub = subSectionDisplay ? `${ownerDisplay} > ${subSectionDisplay}` : ownerDisplay;
+    mdParts.push(`[${labelWithSub}]`);
+    plainParts.push(`[${labelWithSub}]`);
+  } else if (subSectionDisplay && !structDisplay.toLowerCase().includes(subSectionDisplay.toLowerCase())) {
+    mdParts.push(`[${subSectionDisplay}]`);
+    plainParts.push(`[${subSectionDisplay}]`);
   }
   if (hunk.hints?.positionLabel) {
     mdParts.push(hunk.hints.positionLabel);
@@ -345,6 +350,7 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs || canonicalSuffixes),
         coverageIncomplete,
         ownerLabel: selectedCandidate.ownerLabel || null,
+        subParaScope: selectedCandidate.subParaScope || null,
         ambiguousFieldKey: uniqueness === 'unknown',
         allowCrossKeyContentRef: false,
       };
@@ -382,6 +388,7 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
           buildLegacyCoveredKeys(rawCovered || fieldIds, ownerPrefix, occSuffix),
         coverageIncomplete,
         ownerLabel: selectedCandidate.ownerLabel || null,
+        subParaScope: selectedCandidate.subParaScope || null,
         ambiguousFieldKey: uniqueness === 'unknown',
         allowCrossKeyContentRef: false,
       };
@@ -389,22 +396,22 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
 
     // Owner-scoped L1 paragraph: distinguish the owner's primary header paragraph
     // (`[Alice]\nHP: 85\nRole: Knight` -> `para:owner:alice`) from independent subsequent
-    // inherited-owner paragraphs (`Inventory\nGold: 40\nKeys: 2` -> `para:owner:alice:subfields:...`,
-    // or unlabeled prose -> `para:owner:alice:sub<N>`) so sibling paragraphs under the same owner
-    // NEVER overwrite or supersede each other (H1-R9)!
+    // sub-paragraphs using their structural sub-scope (`sub:inventory`, `sub:bank`, `sub#1`, etc.)
+    // so sibling paragraphs with identical field shapes NEVER overwrite or supersede each other (H1-R9, H1-R16)!
     if (
       selectedCandidate.level === 'L1_paragraph' &&
       selectedCandidate.ownerLabel &&
       selectedCandidate.ownerUniqueInContainer
     ) {
       const encOwner = encodeFieldToken(selectedCandidate.ownerLabel);
+      const subScope = selectedCandidate.subParaScope || null;
       let paraKey;
-      if (selectedCandidate.ownerHeaderInSpan !== false) {
+      if (selectedCandidate.ownerHeaderInSpan !== false || subScope === 'main') {
         paraKey = `${scopePrefix}:para:owner:${encOwner}`;
-      } else if (Array.isArray(rawCovered) && rawCovered.length > 0 && !coverageIncomplete) {
-        paraKey = `${scopePrefix}:para:owner:${encOwner}:subfields:${rawCovered.map(encodeFieldToken).join(',')}`;
+      } else if (subScope) {
+        paraKey = `${scopePrefix}:para:owner:${encOwner}:${subScope}`;
       } else if (Number.isInteger(selectedCandidate.ownerSubParaOrdinal)) {
-        paraKey = `${scopePrefix}:para:owner:${encOwner}:sub${selectedCandidate.ownerSubParaOrdinal}`;
+        paraKey = `${scopePrefix}:para:owner:${encOwner}:sub#${selectedCandidate.ownerSubParaOrdinal}`;
       } else {
         paraKey = `${scopePrefix}:para:owner:${encOwner}:${relPos || hunk.id}`;
       }
@@ -415,6 +422,7 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs),
         coverageIncomplete,
         ownerLabel: selectedCandidate.ownerLabel,
+        subParaScope: subScope || (selectedCandidate.ownerHeaderInSpan !== false ? 'main' : null),
         allowCrossKeyContentRef: false,
       };
     }
@@ -429,6 +437,7 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         coverageIncomplete,
         positionalFallback: true,
         ownerLabel: selectedCandidate.ownerLabel || null,
+        subParaScope: selectedCandidate.subParaScope || null,
         containerLineCount: Number.isInteger(selectedCandidate.containerLineCount)
           ? selectedCandidate.containerLineCount
           : null,
@@ -1310,6 +1319,7 @@ function buildTurnItemsFromResolvedEntries(
         ...(blockId.coveredFieldKeys ? { coveredFieldKeys: blockId.coveredFieldKeys } : {}),
         ...(blockId.coverageIncomplete ? { coverageIncomplete: true } : {}),
         ...(blockId.ownerLabel ? { ownerLabel: blockId.ownerLabel } : {}),
+        ...(blockId.subParaScope ? { subParaScope: blockId.subParaScope } : {}),
         ...(blockId.allowCrossKeyContentRef ? { allowCrossKeyContentRef: true } : {}),
         ...(blockId.positionalFallback
           ? {
@@ -3069,13 +3079,20 @@ export async function processRequestTurn({
   const priorLatestByKey = new Map();
   const keysCoveringField = new Map(); // coveredFieldKey -> Set<itemKey>
   const childrenByContainer = new Map(); // ancestorContainerKey -> Set<itemKey>
-  const incompleteParentsByContainer = new Map(); // containerKey -> Map<itemKey, ownerLabel|null>
+  const incompleteParentsByContainer = new Map(); // containerKey -> Map<itemKey, { ownerLabel, subParaScope }>
+  const occKeysByFieldBase = new Map(); // baseFieldKey (without :occN) -> Set<occItemKey>
   const wholeMessageKeysByScope = new Map(); // wholeMessageKey -> Set<itemKey>
   const ownerMatchesKey = (ownerLabel, targetKey) => {
     if (!ownerLabel) return true;
     const ownerTag = `:owner:${encodeFieldToken(ownerLabel)}`;
     if (!targetKey.includes(':owner:')) return true;
     return targetKey.endsWith(ownerTag) || targetKey.includes(`${ownerTag}:`);
+  };
+  const subScopeCompatible = (aOwner, aSub, bOwner, bSub, bKey) => {
+    if (aOwner && bOwner && aOwner !== bOwner) return false;
+    if (aOwner && !bOwner && bKey && !ownerMatchesKey(aOwner, bKey)) return false;
+    if (aSub && bSub && aSub !== bSub) return false;
+    return true;
   };
   const invalidatePriorKey = (k, selfKey) => {
     if (!k || k === selfKey) return;
@@ -3099,6 +3116,11 @@ export async function processRequestTurn({
         : item.containerKey
           ? [item.containerKey]
           : null;
+      const scopeContainer =
+        item.containerKey ||
+        item.wholeMessageKey ||
+        (Array.isArray(ancestors) ? ancestors[0] : null) ||
+        null;
       // Cross-granularity & nested container bidirectional invalidation:
       // 1. An outer container (L2 / L3 / L4) update invalidates every descendant field/child ref.
       // 2. A child/field/compound update invalidates every overlapping field/compound ref AND
@@ -3118,19 +3140,46 @@ export async function processRequestTurn({
             }
           }
         }
-        if (item.coverageIncomplete) {
-          const scopeContainer = item.containerKey || item.wholeMessageKey || null;
-          const scopeChildren = scopeContainer ? childrenByContainer.get(scopeContainer) : null;
+        if (item.coverageIncomplete && scopeContainer) {
+          const scopeChildren = childrenByContainer.get(scopeContainer);
           if (scopeChildren) {
             for (const childKey of scopeChildren) {
-              if (!ownerMatchesKey(item.ownerLabel, childKey)) continue;
+              const childMeta = priorLatestByKey.get(childKey);
+              if (
+                !subScopeCompatible(
+                  item.ownerLabel || null,
+                  item.subParaScope || null,
+                  childMeta?.ownerLabel || null,
+                  childMeta?.subParaScope || null,
+                  childKey
+                )
+              ) {
+                continue;
+              }
               invalidatePriorKey(childKey, item.key);
             }
           }
         }
+        // Invalidate across bare <-> :occN multiplicity flips for the exact same scoped field base (H1-R17)
+        const invalidateFieldMultiplicity = (fk) => {
+          if (typeof fk !== 'string') return;
+          const m = fk.match(/^(.*:field:[^:]+)(:occ\d+)?$/);
+          if (!m) return;
+          const baseFieldKey = m[1];
+          if (m[2]) {
+            invalidatePriorKey(baseFieldKey, item.key);
+          } else {
+            const prevOccs = occKeysByFieldBase.get(baseFieldKey);
+            if (prevOccs) {
+              for (const ok of prevOccs) invalidatePriorKey(ok, item.key);
+            }
+          }
+        };
+        invalidateFieldMultiplicity(item.key);
         if (covered) {
           for (const fk of covered) {
             invalidatePriorKey(fk, item.key);
+            invalidateFieldMultiplicity(fk);
             const holders = keysCoveringField.get(fk);
             if (holders) {
               for (const hKey of holders) {
@@ -3144,9 +3193,18 @@ export async function processRequestTurn({
             invalidatePriorKey(ancKey, item.key);
             const incompleteParents = incompleteParentsByContainer.get(ancKey);
             if (incompleteParents) {
-              for (const [pKey, pOwner] of incompleteParents.entries()) {
-                if (pOwner && item.ownerLabel && pOwner !== item.ownerLabel) continue;
-                if (pOwner && !item.ownerLabel && !ownerMatchesKey(pOwner, item.key)) continue;
+              for (const [pKey, pMeta] of incompleteParents.entries()) {
+                if (
+                  !subScopeCompatible(
+                    pMeta?.ownerLabel || null,
+                    pMeta?.subParaScope || null,
+                    item.ownerLabel || null,
+                    item.subParaScope || null,
+                    item.key
+                  )
+                ) {
+                  continue;
+                }
                 invalidatePriorKey(pKey, item.key);
               }
             }
@@ -3168,18 +3226,30 @@ export async function processRequestTurn({
         refInvalidated: false,
         allowCrossKeyContentRef: Boolean(item.allowCrossKeyContentRef),
         ownerLabel: item.ownerLabel ?? null,
+        subParaScope: item.subParaScope ?? null,
         containerLineCount: Number.isInteger(item.containerLineCount) ? item.containerLineCount : null,
       });
-      if (item.coverageIncomplete) {
-        const scopeContainer = item.containerKey || item.wholeMessageKey || null;
-        if (scopeContainer) {
-          let ip = incompleteParentsByContainer.get(scopeContainer);
-          if (!ip) {
-            ip = new Map();
-            incompleteParentsByContainer.set(scopeContainer, ip);
+      if (typeof item.key === 'string') {
+        const occReg = item.key.match(/^(.*:field:[^:]+):occ\d+$/);
+        if (occReg) {
+          let s = occKeysByFieldBase.get(occReg[1]);
+          if (!s) {
+            s = new Set();
+            occKeysByFieldBase.set(occReg[1], s);
           }
-          ip.set(item.key, item.ownerLabel || null);
+          s.add(item.key);
         }
+      }
+      if (item.coverageIncomplete && scopeContainer) {
+        let ip = incompleteParentsByContainer.get(scopeContainer);
+        if (!ip) {
+          ip = new Map();
+          incompleteParentsByContainer.set(scopeContainer, ip);
+        }
+        ip.set(item.key, {
+          ownerLabel: item.ownerLabel || null,
+          subParaScope: item.subParaScope || null,
+        });
       }
       if (ancestors) {
         for (const ancKey of ancestors) {
