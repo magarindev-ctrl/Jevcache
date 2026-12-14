@@ -793,6 +793,14 @@ export function createSettingsUI(controller) {
       },
     });
 
+    const debugLoggingCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.debugLogging !== false,
+      onChange: (e) => {
+        draft.debugLogging = e.target.checked;
+      },
+    });
+
     const maxCallsSelect = el(
       'select',
       {
@@ -817,6 +825,10 @@ export function createSettingsUI(controller) {
         '3턴 변동 청사진 학습·재사용 (확정된 상습 변동 슬롯은 Jev 호출 0회)',
       ]),
       el('label', { className: 'jc-check' }, [loreHintCheck, '활성 로어북 이름 힌트 수집 (출처 라벨 정확도 향상)']),
+      el('label', { className: 'jc-check' }, [
+        debugLoggingCheck,
+        '진단 로그 기록 (최근 80건 마스킹 저장 · 끄면 요청/초기화/연결 테스트 로그 미기록)',
+      ]),
       el('div', { className: 'jc-field' }, [
         el('label', { text: '변경 자료 블럭 삽입 위치' }),
         insertSelect,
@@ -1069,15 +1081,27 @@ export function createSettingsUI(controller) {
       stats.totalRequests > 0
         ? Math.round((stats.fastPathSkips / stats.totalRequests) * 100)
         : 0;
+    const totalCostUsd = Number(stats.jevCostUsd || 0);
     const exactCostUsd = Number(stats.jevExactCostUsd || 0);
     const estimatedCostUsd = Number(stats.jevEstimatedCostUsd || 0);
-    const hasSplitCost = exactCostUsd > 0 || estimatedCostUsd > 0;
-    const costBreakdown =
-      estimatedCostUsd > 0
-        ? `실제 ${formatUsd(exactCostUsd)} · 추정 ${formatUsd(estimatedCostUsd)} · 입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok`
-        : hasSplitCost
-          ? `실제 청구액 기준 · 입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok · 출력 무료`
-          : `입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok · 출력 무료`;
+    const unclassifiedCostUsd = Math.max(0, totalCostUsd - exactCostUsd - estimatedCostUsd);
+    const hasUnclassified = unclassifiedCostUsd > 1e-9;
+    const tokSummary = `입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok`;
+    let costBreakdown;
+    if (hasUnclassified) {
+      const parts = [];
+      if (exactCostUsd > 0) parts.push(`실제 ${formatUsd(exactCostUsd)}`);
+      if (estimatedCostUsd > 0) parts.push(`추정 ${formatUsd(estimatedCostUsd)}`);
+      parts.push(`기존 미분류 ${formatUsd(unclassifiedCostUsd)}`);
+      parts.push(tokSummary);
+      costBreakdown = parts.join(' · ');
+    } else if (estimatedCostUsd > 0) {
+      costBreakdown = `실제 ${formatUsd(exactCostUsd)} · 추정 ${formatUsd(estimatedCostUsd)} · ${tokSummary}`;
+    } else if (exactCostUsd > 0) {
+      costBreakdown = `실제 청구액 기준 · ${tokSummary} · 출력 무료`;
+    } else {
+      costBreakdown = `${tokSummary} · 출력 무료`;
+    }
 
     return el('section', { className: 'jc-card' }, [
       el('div', { className: 'jc-row' }, [

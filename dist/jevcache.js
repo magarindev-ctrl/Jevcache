@@ -923,6 +923,8 @@ function serializeHunkForState(
   };
 }
 
+// Minimum preview floor ensures every non-empty changed hunk retains real text evidence
+// (before/after + candidate previews) instead of ever being compressed to empty strings (M2-R1).
 const DECISION_PAYLOAD_PROFILES = Object.freeze([
   { previewBytes: 680, candRatio: 0.8, ctxRatio: 0.4, includeCtx: true, includeHist: true, profileCap: 24, compactQ: false, includeCandPreview: true },
   { previewBytes: 360, candRatio: 0.75, ctxRatio: 0.35, includeCtx: true, includeHist: true, profileCap: 16, compactQ: false, includeCandPreview: true },
@@ -930,10 +932,31 @@ const DECISION_PAYLOAD_PROFILES = Object.freeze([
   { previewBytes: 96, candRatio: 0.6, ctxRatio: 0, includeCtx: false, includeHist: true, profileCap: 6, compactQ: false, includeCandPreview: true },
   { previewBytes: 180, candRatio: 0.65, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: true },
   { previewBytes: 96, candRatio: 0.55, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: true },
-  { previewBytes: 48, candRatio: 0.5, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: true },
-  { previewBytes: 32, candRatio: 0, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: false },
-  { previewBytes: 0, candRatio: 0, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: false },
+  { previewBytes: 64, candRatio: 0.5, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: true },
 ]);
+
+function payloadHasDecisionEvidence(hunks, payload) {
+  const stateHunks = payload?.state?.hunks;
+  if (!Array.isArray(stateHunks) || stateHunks.length !== hunks.length) return false;
+  for (let i = 0; i < hunks.length; i++) {
+    const raw = hunks[i];
+    const ser = stateHunks[i];
+    if (!ser) return false;
+    const hasBefore = typeof raw?.beforeText === 'string' && raw.beforeText.trim().length > 0;
+    const hasAfter = typeof raw?.afterText === 'string' && raw.afterText.trim().length > 0;
+    if (hasBefore && (!ser.before || !ser.before.trim())) return false;
+    if (hasAfter && (!ser.after || !ser.after.trim())) return false;
+    if (Array.isArray(raw?.candidates) && raw.candidates.length > 1 && raw?.changeKind !== 'removed') {
+      for (const c of raw.candidates) {
+        const hasText = typeof c?.text === 'string' && c.text.trim().length > 0;
+        if (hasText && (!ser.candidates?.[c.level]?.preview || !ser.candidates[c.level].preview.trim())) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
 function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = null) {
   const model = resolveModelSlug(settings);
   const maxBytes = Math.max(1000, Math.trunc(Number(settings?.maxStateBytes) || 24000));
@@ -1082,7 +1105,11 @@ function planHunkBatchesForJev(hunks, settings, threeTurnProfile = null, maxBatc
     const initialPayloads = initialBatches.map((b) =>
       buildDecisionBatchPayload(b, settings, threeTurnProfile)
     );
-    const allFit = initialPayloads.every((p) => utf8ByteLength(JSON.stringify(p)) <= maxBytes);
+    const allFit = initialPayloads.every(
+      (p, idx) =>
+        utf8ByteLength(JSON.stringify(p)) <= maxBytes &&
+        payloadHasDecisionEvidence(initialBatches[idx], p)
+    );
     if (allFit) {
       return {
         batches: initialBatches,
@@ -1095,7 +1122,7 @@ function planHunkBatchesForJev(hunks, settings, threeTurnProfile = null, maxBatc
   }
 
   // Dynamic UTF-8 byte-aware greedy packing (up to `capBatches` batches, `<= maxPerBatch` hunks,
-  // and strictly `<= maxBytes` serialized UTF-8 bytes per batch).
+  // strictly `<= maxBytes` serialized UTF-8 bytes per batch, AND non-empty decision evidence, M2-R1).
   const batches = [];
   const payloads = [];
   let cursor = 0;
@@ -1112,7 +1139,7 @@ function planHunkBatchesForJev(hunks, settings, threeTurnProfile = null, maxBatc
       const slice = list.slice(cursor, cursor + mid);
       const payload = buildDecisionBatchPayload(slice, settings, threeTurnProfile);
       const bytes = utf8ByteLength(JSON.stringify(payload));
-      if (bytes <= maxBytes) {
+      if (bytes <= maxBytes && payloadHasDecisionEvidence(slice, payload)) {
         bestCount = mid;
         bestPayload = payload;
         lo = mid + 1;
@@ -1735,10 +1762,9 @@ const TAIL_LAYOUT_PROFILES = Object.freeze([
   { previewBytes: 760, prevRatio: 0.5, compactQ: false },
   { previewBytes: 380, prevRatio: 0.45, compactQ: false },
   { previewBytes: 180, prevRatio: 0.4, compactQ: false },
-  { previewBytes: 96, prevRatio: 0, compactQ: false },
-  { previewBytes: 120, prevRatio: 0, compactQ: true },
-  { previewBytes: 48, prevRatio: 0, compactQ: true },
-  { previewBytes: 0, prevRatio: 0, compactQ: true },
+  { previewBytes: 96, prevRatio: 0.4, compactQ: false },
+  { previewBytes: 120, prevRatio: 0.4, compactQ: true },
+  { previewBytes: 64, prevRatio: 0.4, compactQ: true },
 ]);
 function buildTailLayoutPayload(candidateSlots, contextInfo = {}, settings = null) {
   const model = resolveModelSlug(settings);
@@ -1844,6 +1870,15 @@ function buildTailLayoutPayload(candidateSlots, contextInfo = {}, settings = nul
     }
   }
 
+  // If even 1 slot with minimum non-empty evidence cannot fit maxBytes, emit empty evaluatedSlots
+  // so evaluateTailLayoutWithJev conservatively keeps all tail slots with 0 API calls (M2-R1).
+  if (!fitted) {
+    list = [];
+    const built = buildForList(list, TAIL_LAYOUT_PROFILES[TAIL_LAYOUT_PROFILES.length - 1]);
+    state = built.state;
+    questions = built.questions;
+  }
+
   return { model, state, questions, evaluatedSlots: list };
 }
 function interpretTailLayoutDecision(slot, answers, index) {
@@ -1946,6 +1981,25 @@ async function evaluateTailLayoutWithJev({
   }
 
   const payload = buildTailLayoutPayload(list, contextInfo, settings);
+  if (payload.evaluatedSlots.length === 0) {
+    return {
+      ok: true,
+      decisions: [],
+      resolvedModel: payload.model,
+      usage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        exactCostUsd: 0,
+        estimatedCostUsd: 0,
+        costEstimated: false,
+      },
+      latencyMs: 0,
+      callCount: 0,
+      succeededCallCount: 0,
+      failedCallCount: 0,
+    };
+  }
   const res = await callJevDecisions({
     apiKey,
     provider: resolveApiProvider(settings),
@@ -2029,10 +2083,9 @@ const TAIL_REFINEMENT_PROFILES = Object.freeze([
   { previewBytes: 560, minRatio: 0.6, compactQ: false },
   { previewBytes: 300, minRatio: 0.55, compactQ: false },
   { previewBytes: 160, minRatio: 0.5, compactQ: false },
-  { previewBytes: 80, minRatio: 0.4, compactQ: false },
+  { previewBytes: 80, minRatio: 0.45, compactQ: false },
   { previewBytes: 120, minRatio: 0.5, compactQ: true },
-  { previewBytes: 48, minRatio: 0, compactQ: true },
-  { previewBytes: 0, minRatio: 0, compactQ: true },
+  { previewBytes: 64, minRatio: 0.5, compactQ: true },
 ]);
 function buildTailRefinementPayload(candidates, tailContext = {}, settings = null) {
   const model = resolveModelSlug(settings);
@@ -2141,6 +2194,15 @@ function buildTailRefinementPayload(candidates, tailContext = {}, settings = nul
     }
   }
 
+  // If even 1 candidate with minimum non-empty evidence cannot fit maxBytes, emit empty evaluatedCandidates
+  // so evaluateTailRefinementWithJev conservatively keeps all delta items with 0 API calls (M2-R1).
+  if (!fitted) {
+    list = [];
+    const built = buildForList(list, TAIL_REFINEMENT_PROFILES[TAIL_REFINEMENT_PROFILES.length - 1]);
+    state = built.state;
+    questions = built.questions;
+  }
+
   return { model, state, questions, evaluatedCandidates: list };
 }
 function interpretTailRefinementDecision(candidate, answers, index) {
@@ -2218,6 +2280,25 @@ async function evaluateTailRefinementWithJev({
   }
 
   const payload = buildTailRefinementPayload(list, tailContext, settings);
+  if (payload.evaluatedCandidates.length === 0) {
+    return {
+      ok: true,
+      decisions: [],
+      resolvedModel: payload.model,
+      usage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        exactCostUsd: 0,
+        estimatedCostUsd: 0,
+        costEstimated: false,
+      },
+      latencyMs: 0,
+      callCount: 0,
+      succeededCallCount: 0,
+      failedCallCount: 0,
+    };
+  }
   const res = await callJevDecisions({
     apiKey,
     provider: resolveApiProvider(settings),
@@ -15026,6 +15107,76 @@ async function processRequestTurn({
     };
   }
 
+  // 1.25. Unavailable provider config after an existing scope was created (M7-R1):
+  //       Never serve transformed messages (replayed deltas, converted roles, frozen tail slots, or
+  //       blueprint reuse) once the API key / custom provider config is removed or invalidated.
+  //       Preserve cold/transient Continue semantics without mutating persistent state.
+  if (!providerReady) {
+    const unconfPrevMeta = withHistoricalRescuedAnchors(
+      prevScopeState.lastRescuedChatMeta,
+      prevScopeState.historicalRescuedAnchors,
+      { historical: true }
+    );
+    if (
+      detectContinueRequest(
+        rawList,
+        prevScopeState.lastRawMessages,
+        chatMessageIds,
+        initialChatMeta,
+        unconfPrevMeta
+      )
+    ) {
+      return {
+        outcome: 'continue_transient',
+        reason: 'continue_passthrough_unchanged_state',
+        messages: cloneMessages(rawList),
+        nextScopeState: prevScopeState,
+        prefixPreserved: false,
+        jevResult: null,
+      };
+    }
+
+    const prevWasTransformed =
+      (prevScopeState.preChatPromotionMode || 'off') !== 'off' ||
+      Boolean(prevScopeState.hoistSystemPreChat) ||
+      Boolean(prevScopeState.tailOptimizationEnabled) ||
+      (Array.isArray(prevScopeState.ledger?.turns) && prevScopeState.ledger.turns.length > 0) ||
+      (Array.isArray(prevScopeState.frozenTailSlots) && prevScopeState.frozenTailSlots.length > 0);
+    if (prevWasTransformed) {
+      const fresh = buildBaselineState(
+        scopeKey,
+        rawList,
+        chatMessageIds,
+        nowMs,
+        prevScopeState.blueprint || null,
+        prevScopeState.turnHistory || [],
+        chatMeta,
+        0,
+        'off',
+        false,
+        false,
+        null,
+        insertPosition
+      );
+      return {
+        outcome: 'fail_open',
+        reason: resolveApiProvider(settings) === 'custom' ? 'missing_custom_config' : 'missing_api_key',
+        messages: cloneMessages(rawList),
+        nextScopeState: fresh,
+        prefixPreserved: false,
+        jevResult: null,
+        diag: {
+          totalMsgs: rawList.length,
+          preChatCount: fresh.frozenPreChat.length,
+          storeChatIds: storeChatIdsCount,
+          activeIdKind: describeIdKind(activeUser?.id),
+          activeRole: activeUser?.role || null,
+          jevCallsUsed: 0,
+        },
+      };
+    }
+  }
+
   // 1.5. Role-promotion, top-hoisting, or tail-optimization setting changed (or upgraded from an
   //      older snapshot with a shifted post suffix): perform a clean routine rebase preserving the
   //      learned blueprint and shifted post count so the new layout warms immediately.
@@ -16324,7 +16475,9 @@ async function processRequestTurn({
       verify = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
     }
 
-    if (nextLedger.turns.length > 0 && !reroll.isReroll) {
+    // On a reroll, workingPrev already restored beforeLastTurn (pre-turn count), so adding +1
+    // preserves exactly one contribution from this turn instead of decrementing the count (M1-R2).
+    if (nextLedger.turns.length > 0) {
       nextLedger.frozenTurnCount += 1;
     }
 
@@ -16597,7 +16750,7 @@ async function processRequestTurn({
       ];
       verify = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
     }
-    if (nextLedger.turns.length > 0 && !reroll.isReroll) {
+    if (nextLedger.turns.length > 0) {
       nextLedger.frozenTurnCount += 1;
     }
     const nextTurnHistory = appendTurnHistory(
@@ -16657,6 +16810,34 @@ async function processRequestTurn({
   }
 
   // 8. Build 3-turn volatility profile & match against confirmed caching blueprint before Call #2
+  // M7-R1: Never apply learned blueprint reuse or emit relocated deltas when provider config is missing.
+  if (!providerReady) {
+    const fresh = buildBaselineState(
+      scopeKey,
+      rawList,
+      chatMessageIds,
+      nowMs,
+      workingPrev.blueprint || null,
+      workingPrev.turnHistory || [],
+      chatMeta,
+      0,
+      'off',
+      false,
+      false,
+      null,
+      insertPosition
+    );
+    return {
+      outcome: 'fail_open',
+      reason: resolveApiProvider(settings) === 'custom' ? 'missing_custom_config' : 'missing_api_key',
+      messages: cloneMessages(rawList),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult: finalizeJevTracker(jevTracker),
+      diag: buildDiag(diffSummary),
+    };
+  }
+
   const threeTurnProfile = buildThreeTurnProfile({
     prevTurnHistory: workingPrev.turnHistory,
     currRawMessages: rawList,
@@ -16719,13 +16900,29 @@ async function processRequestTurn({
     const remainingBatchesForCall2 = shouldReserveForCall3
       ? remainingCallsBeforeCall2 - 1
       : remainingCallsBeforeCall2;
-    const diffJevRes = await evaluateJevFn({
+    let diffJevRes = await evaluateJevFn({
       hunks: hunksNeedingJev.map((x) => x.hunk),
       apiKey,
       settings,
       threeTurnProfile,
       maxBatches: remainingBatchesForCall2,
     });
+    // M2-R2: If Call #3 reservation left too few batches for actual UTF-8 byte packing,
+    // release the optional refinement reservation (0 HTTP calls spent) and retry with full budget.
+    if (
+      diffJevRes &&
+      !diffJevRes.ok &&
+      diffJevRes.reason === 'batch_capacity_exceeded' &&
+      remainingBatchesForCall2 < remainingCallsBeforeCall2
+    ) {
+      diffJevRes = await evaluateJevFn({
+        hunks: hunksNeedingJev.map((x) => x.hunk),
+        apiKey,
+        settings,
+        threeTurnProfile,
+        maxBatches: remainingCallsBeforeCall2,
+      });
+    }
     if (diffJevRes && !diffJevRes.ok && diffJevRes.reason === 'batch_capacity_exceeded') {
       // Hunks exceeded the strict per-turn batch / UTF-8 byte budget: cleanly rebase instead of
       // silently dropping overflow hunks or burning wasted API calls (M2).
@@ -19111,6 +19308,14 @@ function createSettingsUI(controller) {
       },
     });
 
+    const debugLoggingCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.debugLogging !== false,
+      onChange: (e) => {
+        draft.debugLogging = e.target.checked;
+      },
+    });
+
     const maxCallsSelect = el(
       'select',
       {
@@ -19135,6 +19340,10 @@ function createSettingsUI(controller) {
         '3턴 변동 청사진 학습·재사용 (확정된 상습 변동 슬롯은 Jev 호출 0회)',
       ]),
       el('label', { className: 'jc-check' }, [loreHintCheck, '활성 로어북 이름 힌트 수집 (출처 라벨 정확도 향상)']),
+      el('label', { className: 'jc-check' }, [
+        debugLoggingCheck,
+        '진단 로그 기록 (최근 80건 마스킹 저장 · 끄면 요청/초기화/연결 테스트 로그 미기록)',
+      ]),
       el('div', { className: 'jc-field' }, [
         el('label', { text: '변경 자료 블럭 삽입 위치' }),
         insertSelect,
@@ -19387,15 +19596,27 @@ function createSettingsUI(controller) {
       stats.totalRequests > 0
         ? Math.round((stats.fastPathSkips / stats.totalRequests) * 100)
         : 0;
+    const totalCostUsd = Number(stats.jevCostUsd || 0);
     const exactCostUsd = Number(stats.jevExactCostUsd || 0);
     const estimatedCostUsd = Number(stats.jevEstimatedCostUsd || 0);
-    const hasSplitCost = exactCostUsd > 0 || estimatedCostUsd > 0;
-    const costBreakdown =
-      estimatedCostUsd > 0
-        ? `실제 ${formatUsd(exactCostUsd)} · 추정 ${formatUsd(estimatedCostUsd)} · 입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok`
-        : hasSplitCost
-          ? `실제 청구액 기준 · 입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok · 출력 무료`
-          : `입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok · 출력 무료`;
+    const unclassifiedCostUsd = Math.max(0, totalCostUsd - exactCostUsd - estimatedCostUsd);
+    const hasUnclassified = unclassifiedCostUsd > 1e-9;
+    const tokSummary = `입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok`;
+    let costBreakdown;
+    if (hasUnclassified) {
+      const parts = [];
+      if (exactCostUsd > 0) parts.push(`실제 ${formatUsd(exactCostUsd)}`);
+      if (estimatedCostUsd > 0) parts.push(`추정 ${formatUsd(estimatedCostUsd)}`);
+      parts.push(`기존 미분류 ${formatUsd(unclassifiedCostUsd)}`);
+      parts.push(tokSummary);
+      costBreakdown = parts.join(' · ');
+    } else if (estimatedCostUsd > 0) {
+      costBreakdown = `실제 ${formatUsd(exactCostUsd)} · 추정 ${formatUsd(estimatedCostUsd)} · ${tokSummary}`;
+    } else if (exactCostUsd > 0) {
+      costBreakdown = `실제 청구액 기준 · ${tokSummary} · 출력 무료`;
+    } else {
+      costBreakdown = `${tokSummary} · 출력 무료`;
+    }
 
     return el('section', { className: 'jc-card' }, [
       el('div', { className: 'jc-row' }, [
@@ -19569,6 +19790,7 @@ function createJevcacheController(api, options = {}) {
   const knownScopeTurnFps = new Map();
   let admissionChain = Promise.resolve();
   let nextArrivalSeq = 0;
+  let configRevision = 0;
 
   const NON_CHAT_MEMOS_SET = new Set([
     'NewChat',
@@ -20651,6 +20873,22 @@ function createJevcacheController(api, options = {}) {
     st.jevEstimatedCostUsd = (st.jevEstimatedCostUsd || 0) + estimated;
   }
 
+  function hasReachedEpochPolicyLimit(scopeState, settings) {
+    const ledger = scopeState?.ledger;
+    if (!ledger || !Array.isArray(ledger.turns) || ledger.turns.length === 0) {
+      return false;
+    }
+    const maxDeltaTokens = settings?.maxDeltaTokens ?? 16000;
+    if (ledger.totalDeltaTokens >= maxDeltaTokens) {
+      return true;
+    }
+    const maxFrozenTurns = settings?.maxFrozenTurns ?? 12;
+    if (ledger.frozenTurnCount >= maxFrozenTurns) {
+      return true;
+    }
+    return false;
+  }
+
   function enqueueAdmission(fn) {
     const p = admissionChain.then(fn, fn);
     admissionChain = p.catch(() => {});
@@ -20720,15 +20958,21 @@ function createJevcacheController(api, options = {}) {
     }
 
     const nowMs = nowFn();
-    // Capture arrival sequence, generation snapshot, and start chat-scope lookup IMMEDIATELY upon
-    // hook invocation (before awaiting admission order) so switching chats while an earlier lookup
-    // is delayed can never bind a request to the wrong chat (H6-R1..R3, H6-R5).
+    // Capture arrival sequence, generation snapshot, provider config revision, and start chat-scope
+    // lookup IMMEDIATELY upon hook invocation (before awaiting admission order) so switching chats
+    // or updating API keys/settings while earlier requests are pending can never bind to the wrong
+    // chat or republish stale cache entries (H6-R1..R3, H6-R5, M5-R1).
     const arrivalSeq = ++nextArrivalSeq;
+    const entryConfigRev = configRevision;
     const arrivalGenSnap = storage.captureGenerationSnapshot();
     const settingsPromise = storage.getSettings();
-    const scopePromise = settingsPromise.then((s) =>
-      s && s.enabled ? resolveChatScope(api, messages, s) : null
-    );
+    let debugLoggingEnabled = true;
+    const scopePromise = settingsPromise.then((s) => {
+      if (s && typeof s.debugLogging === 'boolean') {
+        debugLoggingEnabled = s.debugLogging;
+      }
+      return s && s.enabled ? resolveChatScope(api, messages, s) : null;
+    });
     // Attach no-op rejection handlers so queued requests never emit UnhandledPromiseRejection before awaiting.
     settingsPromise.catch(() => {});
     scopePromise.catch(() => {});
@@ -20738,7 +20982,11 @@ function createJevcacheController(api, options = {}) {
     try {
       const admitted = await enqueueAdmission(async () => {
         const settings = await settingsPromise;
+        debugLoggingEnabled = settings.debugLogging !== false;
         if (!settings.enabled) {
+          return { passthrough: true };
+        }
+        if (entryConfigRev !== configRevision) {
           return { passthrough: true };
         }
         const provider = resolveApiProvider(settings);
@@ -20752,7 +21000,7 @@ function createJevcacheController(api, options = {}) {
         }
         recordKnownScopeSnapshot(scope);
         const entryGen = storage.resolveGenerationFromSnapshot(arrivalGenSnap, scope.scopeKey);
-        if (storage.isGenerationStale(scope.scopeKey, entryGen)) {
+        if (storage.isGenerationStale(scope.scopeKey, entryGen) || entryConfigRev !== configRevision) {
           return { passthrough: true };
         }
         const rawHash = rawMessagesHash(messages);
@@ -20766,6 +21014,7 @@ function createJevcacheController(api, options = {}) {
         const recent = recentRawCache.get(cacheKey);
         if (
           recent &&
+          recent.configRev === configRevision &&
           nowFn() - recent.at < effectiveRecentTtlMs &&
           !storage.isGenerationStale(scope.scopeKey, recent.gen)
         ) {
@@ -20773,13 +21022,17 @@ function createJevcacheController(api, options = {}) {
         }
 
         const existingInFlight = inFlightByCacheKey.get(cacheKey);
-        if (existingInFlight && !storage.isGenerationStale(scope.scopeKey, existingInFlight.gen)) {
+        if (
+          existingInFlight &&
+          existingInFlight.configRev === configRevision &&
+          !storage.isGenerationStale(scope.scopeKey, existingInFlight.gen)
+        ) {
           return { sharedPromise: existingInFlight.promise };
         }
 
         const workPromise = enqueueScopeTask(scope.scopeKey, async () => {
-          // Reject stale queued requests BEFORE reading state or calling Jev (H6-R1, H6-R3).
-          if (storage.isGenerationStale(scope.scopeKey, entryGen)) {
+          // Reject stale queued requests BEFORE reading state or calling Jev (H6-R1, H6-R3, M5-R1).
+          if (storage.isGenerationStale(scope.scopeKey, entryGen) || entryConfigRev !== configRevision) {
             return cloneMessages(messages);
           }
           const lastSeq = lastCommittedSeqByScope.get(scope.scopeKey) || 0;
@@ -20792,6 +21045,7 @@ function createJevcacheController(api, options = {}) {
           const queuedHit = recentRawCache.get(cacheKey);
           if (
             queuedHit &&
+            queuedHit.configRev === configRevision &&
             execNowMs - queuedHit.at < effectiveRecentTtlMs &&
             !storage.isGenerationStale(scope.scopeKey, queuedHit.gen)
           ) {
@@ -20802,10 +21056,11 @@ function createJevcacheController(api, options = {}) {
             storage.getScopeState(scope.scopeKey),
             storage.getApiKey(provider),
           ]);
-          // Re-verify generation after waiting on storage reset barriers (H6-R2), and guard against
-          // cross-chat scope mismatch via unified per-turn store correspondence (H6-R5..R25).
+          // Re-verify generation & config revision after waiting on storage reset barriers (H6-R2, M5-R1),
+          // and guard against cross-chat scope mismatch via unified per-turn store correspondence (H6-R5..R25).
           if (
             storage.isGenerationStale(scope.scopeKey, entryGen) ||
+            entryConfigRev !== configRevision ||
             hasScopeStoreCorrespondenceMismatch(incomingTurns, scope, prevScopeState, messages)
           ) {
             return cloneMessages(messages);
@@ -20855,6 +21110,7 @@ function createJevcacheController(api, options = {}) {
 
           const isStale =
             storage.isGenerationStale(scope.scopeKey, entryGen) ||
+            entryConfigRev !== configRevision ||
             arrivalSeq < (lastCommittedSeqByScope.get(scope.scopeKey) || 0);
           if (result.nextScopeState && !isStale) {
             const saved = await storage.saveScopeState(scope.scopeKey, result.nextScopeState, entryGen);
@@ -20866,14 +21122,33 @@ function createJevcacheController(api, options = {}) {
             }
           }
 
-          if (!isStale && !storage.isGenerationStale(scope.scopeKey, entryGen)) {
+          // Never populate recentRawCache if config/generation changed in-flight (M5-R1), if the turn
+          // failed open, or if the committed ledger already reached an Epoch policy limit (M1-R1).
+          const reachedPolicyLimit = hasReachedEpochPolicyLimit(result.nextScopeState, settings);
+          if (
+            !isStale &&
+            !storage.isGenerationStale(scope.scopeKey, entryGen) &&
+            entryConfigRev === configRevision &&
+            result.outcome !== 'fail_open' &&
+            !reachedPolicyLimit
+          ) {
             recentRawCache.set(cacheKey, {
               at: execNowMs,
               gen: entryGen,
+              configRev: entryConfigRev,
               messages: cloneMessages(result.messages),
             });
             // Keep retry cache strictly bounded at <= 16 entries (Low #1).
             pruneRecentCache(execNowMs);
+          } else if (entryConfigRev === configRevision) {
+            if (reachedPolicyLimit) {
+              const scopePrefix = `${scope.scopeKey}:`;
+              for (const k of [...recentRawCache.keys()]) {
+                if (k.startsWith(scopePrefix)) recentRawCache.delete(k);
+              }
+            } else {
+              recentRawCache.delete(cacheKey);
+            }
           }
 
           // Update usage.cost and cache stats in an isolated try/catch so post-commit telemetry
@@ -21035,7 +21310,12 @@ function createJevcacheController(api, options = {}) {
           return result.messages;
         });
 
-        const inFlightEntry = { promise: workPromise, gen: entryGen, scopeKey: scope.scopeKey };
+        const inFlightEntry = {
+          promise: workPromise,
+          gen: entryGen,
+          configRev: entryConfigRev,
+          scopeKey: scope.scopeKey,
+        };
         inFlightByCacheKey.set(cacheKey, inFlightEntry);
         return { workPromise, cacheKey, inFlightEntry };
       });
@@ -21062,9 +21342,11 @@ function createJevcacheController(api, options = {}) {
           st.totalRequests += 1;
           st.jevErrors += 1;
         });
-        await storage.appendLog('error', 'request.unhandled_fail_open', {
-          error: redactString(err?.message || String(err)),
-        });
+        if (debugLoggingEnabled) {
+          await storage.appendLog('error', 'request.unhandled_fail_open', {
+            error: redactString(err?.message || String(err)),
+          });
+        }
       } catch {
         // Ignore secondary logging failures
       }
@@ -21092,10 +21374,12 @@ function createJevcacheController(api, options = {}) {
     } catch {
       // Ignore secondary stats errors on manual reset
     }
-    try {
-      await storage.appendLog('info', 'scope.manual_reset', { scopeKey: scope.scopeKey });
-    } catch {
-      // Ignore secondary log errors on manual reset
+    if (settings.debugLogging) {
+      try {
+        await storage.appendLog('info', 'scope.manual_reset', { scopeKey: scope.scopeKey });
+      } catch {
+        // Ignore secondary log errors on manual reset
+      }
     }
     return scope;
   }
@@ -21135,13 +21419,17 @@ function createJevcacheController(api, options = {}) {
     getCurrentScopeSummary,
     getSettings: () => storage.getSettings(),
     saveSettings: async (next) => {
+      configRevision += 1;
       const saved = await storage.saveSettings(next);
+      configRevision += 1;
       invalidateScopeCaches(null);
       return saved;
     },
     getApiKey: (provider = 'openrouter') => storage.getApiKey(provider),
     saveApiKey: async (key, provider = 'openrouter') => {
+      configRevision += 1;
       const saved = await storage.setApiKey(key, provider);
+      configRevision += 1;
       invalidateScopeCaches(null);
       return saved;
     },
@@ -21155,7 +21443,10 @@ function createJevcacheController(api, options = {}) {
       invalidateScopeCaches(null);
       await storage.clearAllScopes();
       try {
-        await storage.appendLog('warn', 'scope.clear_all', {});
+        const settings = await storage.getSettings();
+        if (settings.debugLogging) {
+          await storage.appendLog('warn', 'scope.clear_all', {});
+        }
       } catch {
         // Ignore secondary log errors on clearAllScopes
       }
@@ -21196,19 +21487,21 @@ function createJevcacheController(api, options = {}) {
         } catch {
           // Ignore secondary stats errors on connection test
         }
-        try {
-          await storage.appendLog('info', 'connection.test_ok', {
-            provider,
-            ...(customEndpoint ? { endpoint: customEndpoint } : {}),
-            model: res.resolvedModel,
-            latencyMs: res.latencyMs,
-            costUsd: res.usage?.costUsd || 0,
-            costEstimated: Boolean(res.usage?.costEstimated),
-          });
-        } catch {
-          // Ignore secondary log errors on connection test
+        if (effectiveSettings.debugLogging) {
+          try {
+            await storage.appendLog('info', 'connection.test_ok', {
+              provider,
+              ...(customEndpoint ? { endpoint: customEndpoint } : {}),
+              model: res.resolvedModel,
+              latencyMs: res.latencyMs,
+              costUsd: res.usage?.costUsd || 0,
+              costEstimated: Boolean(res.usage?.costEstimated),
+            });
+          } catch {
+            // Ignore secondary log errors on connection test
+          }
         }
-      } else {
+      } else if (effectiveSettings.debugLogging) {
         try {
           await storage.appendLog('error', 'connection.test_failed', {
             provider,

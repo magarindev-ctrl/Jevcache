@@ -3172,6 +3172,76 @@ export async function processRequestTurn({
     };
   }
 
+  // 1.25. Unavailable provider config after an existing scope was created (M7-R1):
+  //       Never serve transformed messages (replayed deltas, converted roles, frozen tail slots, or
+  //       blueprint reuse) once the API key / custom provider config is removed or invalidated.
+  //       Preserve cold/transient Continue semantics without mutating persistent state.
+  if (!providerReady) {
+    const unconfPrevMeta = withHistoricalRescuedAnchors(
+      prevScopeState.lastRescuedChatMeta,
+      prevScopeState.historicalRescuedAnchors,
+      { historical: true }
+    );
+    if (
+      detectContinueRequest(
+        rawList,
+        prevScopeState.lastRawMessages,
+        chatMessageIds,
+        initialChatMeta,
+        unconfPrevMeta
+      )
+    ) {
+      return {
+        outcome: 'continue_transient',
+        reason: 'continue_passthrough_unchanged_state',
+        messages: cloneMessages(rawList),
+        nextScopeState: prevScopeState,
+        prefixPreserved: false,
+        jevResult: null,
+      };
+    }
+
+    const prevWasTransformed =
+      (prevScopeState.preChatPromotionMode || 'off') !== 'off' ||
+      Boolean(prevScopeState.hoistSystemPreChat) ||
+      Boolean(prevScopeState.tailOptimizationEnabled) ||
+      (Array.isArray(prevScopeState.ledger?.turns) && prevScopeState.ledger.turns.length > 0) ||
+      (Array.isArray(prevScopeState.frozenTailSlots) && prevScopeState.frozenTailSlots.length > 0);
+    if (prevWasTransformed) {
+      const fresh = buildBaselineState(
+        scopeKey,
+        rawList,
+        chatMessageIds,
+        nowMs,
+        prevScopeState.blueprint || null,
+        prevScopeState.turnHistory || [],
+        chatMeta,
+        0,
+        'off',
+        false,
+        false,
+        null,
+        insertPosition
+      );
+      return {
+        outcome: 'fail_open',
+        reason: resolveApiProvider(settings) === 'custom' ? 'missing_custom_config' : 'missing_api_key',
+        messages: cloneMessages(rawList),
+        nextScopeState: fresh,
+        prefixPreserved: false,
+        jevResult: null,
+        diag: {
+          totalMsgs: rawList.length,
+          preChatCount: fresh.frozenPreChat.length,
+          storeChatIds: storeChatIdsCount,
+          activeIdKind: describeIdKind(activeUser?.id),
+          activeRole: activeUser?.role || null,
+          jevCallsUsed: 0,
+        },
+      };
+    }
+  }
+
   // 1.5. Role-promotion, top-hoisting, or tail-optimization setting changed (or upgraded from an
   //      older snapshot with a shifted post suffix): perform a clean routine rebase preserving the
   //      learned blueprint and shifted post count so the new layout warms immediately.
@@ -4470,7 +4540,9 @@ export async function processRequestTurn({
       verify = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
     }
 
-    if (nextLedger.turns.length > 0 && !reroll.isReroll) {
+    // On a reroll, workingPrev already restored beforeLastTurn (pre-turn count), so adding +1
+    // preserves exactly one contribution from this turn instead of decrementing the count (M1-R2).
+    if (nextLedger.turns.length > 0) {
       nextLedger.frozenTurnCount += 1;
     }
 
@@ -4743,7 +4815,7 @@ export async function processRequestTurn({
       ];
       verify = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
     }
-    if (nextLedger.turns.length > 0 && !reroll.isReroll) {
+    if (nextLedger.turns.length > 0) {
       nextLedger.frozenTurnCount += 1;
     }
     const nextTurnHistory = appendTurnHistory(
@@ -4803,6 +4875,34 @@ export async function processRequestTurn({
   }
 
   // 8. Build 3-turn volatility profile & match against confirmed caching blueprint before Call #2
+  // M7-R1: Never apply learned blueprint reuse or emit relocated deltas when provider config is missing.
+  if (!providerReady) {
+    const fresh = buildBaselineState(
+      scopeKey,
+      rawList,
+      chatMessageIds,
+      nowMs,
+      workingPrev.blueprint || null,
+      workingPrev.turnHistory || [],
+      chatMeta,
+      0,
+      'off',
+      false,
+      false,
+      null,
+      insertPosition
+    );
+    return {
+      outcome: 'fail_open',
+      reason: resolveApiProvider(settings) === 'custom' ? 'missing_custom_config' : 'missing_api_key',
+      messages: cloneMessages(rawList),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult: finalizeJevTracker(jevTracker),
+      diag: buildDiag(diffSummary),
+    };
+  }
+
   const threeTurnProfile = buildThreeTurnProfile({
     prevTurnHistory: workingPrev.turnHistory,
     currRawMessages: rawList,
@@ -4865,13 +4965,29 @@ export async function processRequestTurn({
     const remainingBatchesForCall2 = shouldReserveForCall3
       ? remainingCallsBeforeCall2 - 1
       : remainingCallsBeforeCall2;
-    const diffJevRes = await evaluateJevFn({
+    let diffJevRes = await evaluateJevFn({
       hunks: hunksNeedingJev.map((x) => x.hunk),
       apiKey,
       settings,
       threeTurnProfile,
       maxBatches: remainingBatchesForCall2,
     });
+    // M2-R2: If Call #3 reservation left too few batches for actual UTF-8 byte packing,
+    // release the optional refinement reservation (0 HTTP calls spent) and retry with full budget.
+    if (
+      diffJevRes &&
+      !diffJevRes.ok &&
+      diffJevRes.reason === 'batch_capacity_exceeded' &&
+      remainingBatchesForCall2 < remainingCallsBeforeCall2
+    ) {
+      diffJevRes = await evaluateJevFn({
+        hunks: hunksNeedingJev.map((x) => x.hunk),
+        apiKey,
+        settings,
+        threeTurnProfile,
+        maxBatches: remainingCallsBeforeCall2,
+      });
+    }
     if (diffJevRes && !diffJevRes.ok && diffJevRes.reason === 'batch_capacity_exceeded') {
       // Hunks exceeded the strict per-turn batch / UTF-8 byte budget: cleanly rebase instead of
       // silently dropping overflow hunks or burning wasted API calls (M2).

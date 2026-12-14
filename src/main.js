@@ -69,6 +69,7 @@ export function createJevcacheController(api, options = {}) {
   const knownScopeTurnFps = new Map();
   let admissionChain = Promise.resolve();
   let nextArrivalSeq = 0;
+  let configRevision = 0;
 
   const NON_CHAT_MEMOS_SET = new Set([
     'NewChat',
@@ -1151,6 +1152,22 @@ export function createJevcacheController(api, options = {}) {
     st.jevEstimatedCostUsd = (st.jevEstimatedCostUsd || 0) + estimated;
   }
 
+  function hasReachedEpochPolicyLimit(scopeState, settings) {
+    const ledger = scopeState?.ledger;
+    if (!ledger || !Array.isArray(ledger.turns) || ledger.turns.length === 0) {
+      return false;
+    }
+    const maxDeltaTokens = settings?.maxDeltaTokens ?? 16000;
+    if (ledger.totalDeltaTokens >= maxDeltaTokens) {
+      return true;
+    }
+    const maxFrozenTurns = settings?.maxFrozenTurns ?? 12;
+    if (ledger.frozenTurnCount >= maxFrozenTurns) {
+      return true;
+    }
+    return false;
+  }
+
   function enqueueAdmission(fn) {
     const p = admissionChain.then(fn, fn);
     admissionChain = p.catch(() => {});
@@ -1220,15 +1237,21 @@ export function createJevcacheController(api, options = {}) {
     }
 
     const nowMs = nowFn();
-    // Capture arrival sequence, generation snapshot, and start chat-scope lookup IMMEDIATELY upon
-    // hook invocation (before awaiting admission order) so switching chats while an earlier lookup
-    // is delayed can never bind a request to the wrong chat (H6-R1..R3, H6-R5).
+    // Capture arrival sequence, generation snapshot, provider config revision, and start chat-scope
+    // lookup IMMEDIATELY upon hook invocation (before awaiting admission order) so switching chats
+    // or updating API keys/settings while earlier requests are pending can never bind to the wrong
+    // chat or republish stale cache entries (H6-R1..R3, H6-R5, M5-R1).
     const arrivalSeq = ++nextArrivalSeq;
+    const entryConfigRev = configRevision;
     const arrivalGenSnap = storage.captureGenerationSnapshot();
     const settingsPromise = storage.getSettings();
-    const scopePromise = settingsPromise.then((s) =>
-      s && s.enabled ? resolveChatScope(api, messages, s) : null
-    );
+    let debugLoggingEnabled = true;
+    const scopePromise = settingsPromise.then((s) => {
+      if (s && typeof s.debugLogging === 'boolean') {
+        debugLoggingEnabled = s.debugLogging;
+      }
+      return s && s.enabled ? resolveChatScope(api, messages, s) : null;
+    });
     // Attach no-op rejection handlers so queued requests never emit UnhandledPromiseRejection before awaiting.
     settingsPromise.catch(() => {});
     scopePromise.catch(() => {});
@@ -1238,7 +1261,11 @@ export function createJevcacheController(api, options = {}) {
     try {
       const admitted = await enqueueAdmission(async () => {
         const settings = await settingsPromise;
+        debugLoggingEnabled = settings.debugLogging !== false;
         if (!settings.enabled) {
+          return { passthrough: true };
+        }
+        if (entryConfigRev !== configRevision) {
           return { passthrough: true };
         }
         const provider = resolveApiProvider(settings);
@@ -1252,7 +1279,7 @@ export function createJevcacheController(api, options = {}) {
         }
         recordKnownScopeSnapshot(scope);
         const entryGen = storage.resolveGenerationFromSnapshot(arrivalGenSnap, scope.scopeKey);
-        if (storage.isGenerationStale(scope.scopeKey, entryGen)) {
+        if (storage.isGenerationStale(scope.scopeKey, entryGen) || entryConfigRev !== configRevision) {
           return { passthrough: true };
         }
         const rawHash = rawMessagesHash(messages);
@@ -1266,6 +1293,7 @@ export function createJevcacheController(api, options = {}) {
         const recent = recentRawCache.get(cacheKey);
         if (
           recent &&
+          recent.configRev === configRevision &&
           nowFn() - recent.at < effectiveRecentTtlMs &&
           !storage.isGenerationStale(scope.scopeKey, recent.gen)
         ) {
@@ -1273,13 +1301,17 @@ export function createJevcacheController(api, options = {}) {
         }
 
         const existingInFlight = inFlightByCacheKey.get(cacheKey);
-        if (existingInFlight && !storage.isGenerationStale(scope.scopeKey, existingInFlight.gen)) {
+        if (
+          existingInFlight &&
+          existingInFlight.configRev === configRevision &&
+          !storage.isGenerationStale(scope.scopeKey, existingInFlight.gen)
+        ) {
           return { sharedPromise: existingInFlight.promise };
         }
 
         const workPromise = enqueueScopeTask(scope.scopeKey, async () => {
-          // Reject stale queued requests BEFORE reading state or calling Jev (H6-R1, H6-R3).
-          if (storage.isGenerationStale(scope.scopeKey, entryGen)) {
+          // Reject stale queued requests BEFORE reading state or calling Jev (H6-R1, H6-R3, M5-R1).
+          if (storage.isGenerationStale(scope.scopeKey, entryGen) || entryConfigRev !== configRevision) {
             return cloneMessages(messages);
           }
           const lastSeq = lastCommittedSeqByScope.get(scope.scopeKey) || 0;
@@ -1292,6 +1324,7 @@ export function createJevcacheController(api, options = {}) {
           const queuedHit = recentRawCache.get(cacheKey);
           if (
             queuedHit &&
+            queuedHit.configRev === configRevision &&
             execNowMs - queuedHit.at < effectiveRecentTtlMs &&
             !storage.isGenerationStale(scope.scopeKey, queuedHit.gen)
           ) {
@@ -1302,10 +1335,11 @@ export function createJevcacheController(api, options = {}) {
             storage.getScopeState(scope.scopeKey),
             storage.getApiKey(provider),
           ]);
-          // Re-verify generation after waiting on storage reset barriers (H6-R2), and guard against
-          // cross-chat scope mismatch via unified per-turn store correspondence (H6-R5..R25).
+          // Re-verify generation & config revision after waiting on storage reset barriers (H6-R2, M5-R1),
+          // and guard against cross-chat scope mismatch via unified per-turn store correspondence (H6-R5..R25).
           if (
             storage.isGenerationStale(scope.scopeKey, entryGen) ||
+            entryConfigRev !== configRevision ||
             hasScopeStoreCorrespondenceMismatch(incomingTurns, scope, prevScopeState, messages)
           ) {
             return cloneMessages(messages);
@@ -1355,6 +1389,7 @@ export function createJevcacheController(api, options = {}) {
 
           const isStale =
             storage.isGenerationStale(scope.scopeKey, entryGen) ||
+            entryConfigRev !== configRevision ||
             arrivalSeq < (lastCommittedSeqByScope.get(scope.scopeKey) || 0);
           if (result.nextScopeState && !isStale) {
             const saved = await storage.saveScopeState(scope.scopeKey, result.nextScopeState, entryGen);
@@ -1366,14 +1401,33 @@ export function createJevcacheController(api, options = {}) {
             }
           }
 
-          if (!isStale && !storage.isGenerationStale(scope.scopeKey, entryGen)) {
+          // Never populate recentRawCache if config/generation changed in-flight (M5-R1), if the turn
+          // failed open, or if the committed ledger already reached an Epoch policy limit (M1-R1).
+          const reachedPolicyLimit = hasReachedEpochPolicyLimit(result.nextScopeState, settings);
+          if (
+            !isStale &&
+            !storage.isGenerationStale(scope.scopeKey, entryGen) &&
+            entryConfigRev === configRevision &&
+            result.outcome !== 'fail_open' &&
+            !reachedPolicyLimit
+          ) {
             recentRawCache.set(cacheKey, {
               at: execNowMs,
               gen: entryGen,
+              configRev: entryConfigRev,
               messages: cloneMessages(result.messages),
             });
             // Keep retry cache strictly bounded at <= 16 entries (Low #1).
             pruneRecentCache(execNowMs);
+          } else if (entryConfigRev === configRevision) {
+            if (reachedPolicyLimit) {
+              const scopePrefix = `${scope.scopeKey}:`;
+              for (const k of [...recentRawCache.keys()]) {
+                if (k.startsWith(scopePrefix)) recentRawCache.delete(k);
+              }
+            } else {
+              recentRawCache.delete(cacheKey);
+            }
           }
 
           // Update usage.cost and cache stats in an isolated try/catch so post-commit telemetry
@@ -1535,7 +1589,12 @@ export function createJevcacheController(api, options = {}) {
           return result.messages;
         });
 
-        const inFlightEntry = { promise: workPromise, gen: entryGen, scopeKey: scope.scopeKey };
+        const inFlightEntry = {
+          promise: workPromise,
+          gen: entryGen,
+          configRev: entryConfigRev,
+          scopeKey: scope.scopeKey,
+        };
         inFlightByCacheKey.set(cacheKey, inFlightEntry);
         return { workPromise, cacheKey, inFlightEntry };
       });
@@ -1562,9 +1621,11 @@ export function createJevcacheController(api, options = {}) {
           st.totalRequests += 1;
           st.jevErrors += 1;
         });
-        await storage.appendLog('error', 'request.unhandled_fail_open', {
-          error: redactString(err?.message || String(err)),
-        });
+        if (debugLoggingEnabled) {
+          await storage.appendLog('error', 'request.unhandled_fail_open', {
+            error: redactString(err?.message || String(err)),
+          });
+        }
       } catch {
         // Ignore secondary logging failures
       }
@@ -1592,10 +1653,12 @@ export function createJevcacheController(api, options = {}) {
     } catch {
       // Ignore secondary stats errors on manual reset
     }
-    try {
-      await storage.appendLog('info', 'scope.manual_reset', { scopeKey: scope.scopeKey });
-    } catch {
-      // Ignore secondary log errors on manual reset
+    if (settings.debugLogging) {
+      try {
+        await storage.appendLog('info', 'scope.manual_reset', { scopeKey: scope.scopeKey });
+      } catch {
+        // Ignore secondary log errors on manual reset
+      }
     }
     return scope;
   }
@@ -1635,13 +1698,17 @@ export function createJevcacheController(api, options = {}) {
     getCurrentScopeSummary,
     getSettings: () => storage.getSettings(),
     saveSettings: async (next) => {
+      configRevision += 1;
       const saved = await storage.saveSettings(next);
+      configRevision += 1;
       invalidateScopeCaches(null);
       return saved;
     },
     getApiKey: (provider = 'openrouter') => storage.getApiKey(provider),
     saveApiKey: async (key, provider = 'openrouter') => {
+      configRevision += 1;
       const saved = await storage.setApiKey(key, provider);
+      configRevision += 1;
       invalidateScopeCaches(null);
       return saved;
     },
@@ -1655,7 +1722,10 @@ export function createJevcacheController(api, options = {}) {
       invalidateScopeCaches(null);
       await storage.clearAllScopes();
       try {
-        await storage.appendLog('warn', 'scope.clear_all', {});
+        const settings = await storage.getSettings();
+        if (settings.debugLogging) {
+          await storage.appendLog('warn', 'scope.clear_all', {});
+        }
       } catch {
         // Ignore secondary log errors on clearAllScopes
       }
@@ -1696,19 +1766,21 @@ export function createJevcacheController(api, options = {}) {
         } catch {
           // Ignore secondary stats errors on connection test
         }
-        try {
-          await storage.appendLog('info', 'connection.test_ok', {
-            provider,
-            ...(customEndpoint ? { endpoint: customEndpoint } : {}),
-            model: res.resolvedModel,
-            latencyMs: res.latencyMs,
-            costUsd: res.usage?.costUsd || 0,
-            costEstimated: Boolean(res.usage?.costEstimated),
-          });
-        } catch {
-          // Ignore secondary log errors on connection test
+        if (effectiveSettings.debugLogging) {
+          try {
+            await storage.appendLog('info', 'connection.test_ok', {
+              provider,
+              ...(customEndpoint ? { endpoint: customEndpoint } : {}),
+              model: res.resolvedModel,
+              latencyMs: res.latencyMs,
+              costUsd: res.usage?.costUsd || 0,
+              costEstimated: Boolean(res.usage?.costEstimated),
+            });
+          } catch {
+            // Ignore secondary log errors on connection test
+          }
         }
-      } else {
+      } else if (effectiveSettings.debugLogging) {
         try {
           await storage.appendLog('error', 'connection.test_failed', {
             provider,

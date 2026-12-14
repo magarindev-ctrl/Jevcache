@@ -204,6 +204,8 @@ function serializeHunkForState(
   };
 }
 
+// Minimum preview floor ensures every non-empty changed hunk retains real text evidence
+// (before/after + candidate previews) instead of ever being compressed to empty strings (M2-R1).
 const DECISION_PAYLOAD_PROFILES = Object.freeze([
   { previewBytes: 680, candRatio: 0.8, ctxRatio: 0.4, includeCtx: true, includeHist: true, profileCap: 24, compactQ: false, includeCandPreview: true },
   { previewBytes: 360, candRatio: 0.75, ctxRatio: 0.35, includeCtx: true, includeHist: true, profileCap: 16, compactQ: false, includeCandPreview: true },
@@ -211,10 +213,31 @@ const DECISION_PAYLOAD_PROFILES = Object.freeze([
   { previewBytes: 96, candRatio: 0.6, ctxRatio: 0, includeCtx: false, includeHist: true, profileCap: 6, compactQ: false, includeCandPreview: true },
   { previewBytes: 180, candRatio: 0.65, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: true },
   { previewBytes: 96, candRatio: 0.55, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: true },
-  { previewBytes: 48, candRatio: 0.5, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: true },
-  { previewBytes: 32, candRatio: 0, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: false },
-  { previewBytes: 0, candRatio: 0, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: false },
+  { previewBytes: 64, candRatio: 0.5, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: true },
 ]);
+
+function payloadHasDecisionEvidence(hunks, payload) {
+  const stateHunks = payload?.state?.hunks;
+  if (!Array.isArray(stateHunks) || stateHunks.length !== hunks.length) return false;
+  for (let i = 0; i < hunks.length; i++) {
+    const raw = hunks[i];
+    const ser = stateHunks[i];
+    if (!ser) return false;
+    const hasBefore = typeof raw?.beforeText === 'string' && raw.beforeText.trim().length > 0;
+    const hasAfter = typeof raw?.afterText === 'string' && raw.afterText.trim().length > 0;
+    if (hasBefore && (!ser.before || !ser.before.trim())) return false;
+    if (hasAfter && (!ser.after || !ser.after.trim())) return false;
+    if (Array.isArray(raw?.candidates) && raw.candidates.length > 1 && raw?.changeKind !== 'removed') {
+      for (const c of raw.candidates) {
+        const hasText = typeof c?.text === 'string' && c.text.trim().length > 0;
+        if (hasText && (!ser.candidates?.[c.level]?.preview || !ser.candidates[c.level].preview.trim())) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
 
 export function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = null) {
   const model = resolveModelSlug(settings);
@@ -365,7 +388,11 @@ export function planHunkBatchesForJev(hunks, settings, threeTurnProfile = null, 
     const initialPayloads = initialBatches.map((b) =>
       buildDecisionBatchPayload(b, settings, threeTurnProfile)
     );
-    const allFit = initialPayloads.every((p) => utf8ByteLength(JSON.stringify(p)) <= maxBytes);
+    const allFit = initialPayloads.every(
+      (p, idx) =>
+        utf8ByteLength(JSON.stringify(p)) <= maxBytes &&
+        payloadHasDecisionEvidence(initialBatches[idx], p)
+    );
     if (allFit) {
       return {
         batches: initialBatches,
@@ -378,7 +405,7 @@ export function planHunkBatchesForJev(hunks, settings, threeTurnProfile = null, 
   }
 
   // Dynamic UTF-8 byte-aware greedy packing (up to `capBatches` batches, `<= maxPerBatch` hunks,
-  // and strictly `<= maxBytes` serialized UTF-8 bytes per batch).
+  // strictly `<= maxBytes` serialized UTF-8 bytes per batch, AND non-empty decision evidence, M2-R1).
   const batches = [];
   const payloads = [];
   let cursor = 0;
@@ -395,7 +422,7 @@ export function planHunkBatchesForJev(hunks, settings, threeTurnProfile = null, 
       const slice = list.slice(cursor, cursor + mid);
       const payload = buildDecisionBatchPayload(slice, settings, threeTurnProfile);
       const bytes = utf8ByteLength(JSON.stringify(payload));
-      if (bytes <= maxBytes) {
+      if (bytes <= maxBytes && payloadHasDecisionEvidence(slice, payload)) {
         bestCount = mid;
         bestPayload = payload;
         lo = mid + 1;
@@ -1021,10 +1048,9 @@ const TAIL_LAYOUT_PROFILES = Object.freeze([
   { previewBytes: 760, prevRatio: 0.5, compactQ: false },
   { previewBytes: 380, prevRatio: 0.45, compactQ: false },
   { previewBytes: 180, prevRatio: 0.4, compactQ: false },
-  { previewBytes: 96, prevRatio: 0, compactQ: false },
-  { previewBytes: 120, prevRatio: 0, compactQ: true },
-  { previewBytes: 48, prevRatio: 0, compactQ: true },
-  { previewBytes: 0, prevRatio: 0, compactQ: true },
+  { previewBytes: 96, prevRatio: 0.4, compactQ: false },
+  { previewBytes: 120, prevRatio: 0.4, compactQ: true },
+  { previewBytes: 64, prevRatio: 0.4, compactQ: true },
 ]);
 
 export function buildTailLayoutPayload(candidateSlots, contextInfo = {}, settings = null) {
@@ -1131,6 +1157,15 @@ export function buildTailLayoutPayload(candidateSlots, contextInfo = {}, setting
     }
   }
 
+  // If even 1 slot with minimum non-empty evidence cannot fit maxBytes, emit empty evaluatedSlots
+  // so evaluateTailLayoutWithJev conservatively keeps all tail slots with 0 API calls (M2-R1).
+  if (!fitted) {
+    list = [];
+    const built = buildForList(list, TAIL_LAYOUT_PROFILES[TAIL_LAYOUT_PROFILES.length - 1]);
+    state = built.state;
+    questions = built.questions;
+  }
+
   return { model, state, questions, evaluatedSlots: list };
 }
 
@@ -1235,6 +1270,25 @@ export async function evaluateTailLayoutWithJev({
   }
 
   const payload = buildTailLayoutPayload(list, contextInfo, settings);
+  if (payload.evaluatedSlots.length === 0) {
+    return {
+      ok: true,
+      decisions: [],
+      resolvedModel: payload.model,
+      usage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        exactCostUsd: 0,
+        estimatedCostUsd: 0,
+        costEstimated: false,
+      },
+      latencyMs: 0,
+      callCount: 0,
+      succeededCallCount: 0,
+      failedCallCount: 0,
+    };
+  }
   const res = await callJevDecisions({
     apiKey,
     provider: resolveApiProvider(settings),
@@ -1319,10 +1373,9 @@ const TAIL_REFINEMENT_PROFILES = Object.freeze([
   { previewBytes: 560, minRatio: 0.6, compactQ: false },
   { previewBytes: 300, minRatio: 0.55, compactQ: false },
   { previewBytes: 160, minRatio: 0.5, compactQ: false },
-  { previewBytes: 80, minRatio: 0.4, compactQ: false },
+  { previewBytes: 80, minRatio: 0.45, compactQ: false },
   { previewBytes: 120, minRatio: 0.5, compactQ: true },
-  { previewBytes: 48, minRatio: 0, compactQ: true },
-  { previewBytes: 0, minRatio: 0, compactQ: true },
+  { previewBytes: 64, minRatio: 0.5, compactQ: true },
 ]);
 
 export function buildTailRefinementPayload(candidates, tailContext = {}, settings = null) {
@@ -1432,6 +1485,15 @@ export function buildTailRefinementPayload(candidates, tailContext = {}, setting
     }
   }
 
+  // If even 1 candidate with minimum non-empty evidence cannot fit maxBytes, emit empty evaluatedCandidates
+  // so evaluateTailRefinementWithJev conservatively keeps all delta items with 0 API calls (M2-R1).
+  if (!fitted) {
+    list = [];
+    const built = buildForList(list, TAIL_REFINEMENT_PROFILES[TAIL_REFINEMENT_PROFILES.length - 1]);
+    state = built.state;
+    questions = built.questions;
+  }
+
   return { model, state, questions, evaluatedCandidates: list };
 }
 
@@ -1511,6 +1573,25 @@ export async function evaluateTailRefinementWithJev({
   }
 
   const payload = buildTailRefinementPayload(list, tailContext, settings);
+  if (payload.evaluatedCandidates.length === 0) {
+    return {
+      ok: true,
+      decisions: [],
+      resolvedModel: payload.model,
+      usage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        exactCostUsd: 0,
+        estimatedCostUsd: 0,
+        costEstimated: false,
+      },
+      latencyMs: 0,
+      callCount: 0,
+      succeededCallCount: 0,
+      failedCallCount: 0,
+    };
+  }
   const res = await callJevDecisions({
     apiKey,
     provider: resolveApiProvider(settings),

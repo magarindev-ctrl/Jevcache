@@ -1,10 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, cp, readdir, readFile, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve, dirname } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { DEFAULT_SETTINGS, utf8ByteLength } from '../src/config.js';
 import {
@@ -19,6 +17,7 @@ import { processRequestTurn } from '../src/rebuilder.js';
 import { createJevcacheController } from '../src/main.js';
 import * as scopeMod from '../src/scope.js';
 import { createSettingsUI } from '../src/ui.js';
+import { buildBundleInMemory } from '../tools/build.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, '..');
@@ -1209,29 +1208,697 @@ test('Low #1-#3 & Review #34: Empty modelMode passthrough, findActiveUserTurn re
   );
 });
 
-test('Low #5: Building with Windows CRLF sources produces zero-CR dist/jevcache.js with identical SHA-256', async () => {
+test('Low #5: Building with LF and Windows CRLF sources produces zero-CR dist/jevcache.js with identical SHA-256 (sandbox-safe)', async () => {
   const origBuf = await readFile(resolve(rootDir, 'dist/jevcache.js'));
   assert.equal(origBuf.includes(0x0d), false, 'dist/jevcache.js must not contain raw CR bytes');
   const origHash = createHash('sha256').update(origBuf).digest('hex');
 
-  const tempDir = await mkdtemp(join(tmpdir(), 'jevcache-p1-crlf-'));
-  try {
-    await cp(resolve(rootDir, 'package.json'), join(tempDir, 'package.json'));
-    await cp(resolve(rootDir, 'src'), join(tempDir, 'src'), { recursive: true });
-    await cp(resolve(rootDir, 'tools'), join(tempDir, 'tools'), { recursive: true });
+  const lfBuild = await buildBundleInMemory({ lineEnding: 'LF' });
+  const crlfBuild = await buildBundleInMemory({ lineEnding: 'CRLF' });
 
-    for (const fileName of await readdir(join(tempDir, 'src'))) {
-      const fullPath = join(tempDir, 'src', fileName);
-      const raw = await readFile(fullPath, 'utf8');
-      await writeFile(fullPath, raw.replace(/\r?\n/g, '\r\n'), 'utf8');
+  assert.equal(Buffer.from(lfBuild.bundle, 'utf8').includes(0x0d), false);
+  assert.equal(Buffer.from(crlfBuild.bundle, 'utf8').includes(0x0d), false);
+  assert.equal(lfBuild.sha256, origHash, 'In-memory LF build must match committed dist/jevcache.js');
+  assert.equal(crlfBuild.sha256, origHash, 'In-memory CRLF build must produce byte-identical SHA-256');
+});
+
+// ============================================================================
+// P1 Review #1 Regression Tests (M7-R1, M2-R1, M2-R2, M1-R1, M1-R2, M5-R1, M8-R1, M6-R1)
+// ============================================================================
+
+test('M7-R1: Removing API key immediately stops fast_path_replay, fast_path growth, and learned blueprint reuse across consecutive turns', async () => {
+  let clock = 10_000;
+  let jevCalls = 0;
+  const api = makeMockApi({
+    chatMessages: [{ chatId: 'u1', role: 'user', data: 't1' }],
+    nativeFetch: async () => {
+      jevCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            model: 'typesafe/jev-1.14',
+            answers: {
+              h0_action: { type: 'choice', choice: 'relocate_to_tail', confidence: 0.96 },
+              h0_boundary: { type: 'choice', choice: 'L2_section', confidence: 0.96 },
+              h0_source: { type: 'choice', choice: 'status_tracker', confidence: 0.96 },
+              h0_contradiction: { type: 'noul', noul: 0.05 },
+              h0_priority: { type: 'score', score: 2 },
+            },
+            usage: { input_tokens: 300, output_tokens: 10, cost: 0.000012 },
+          });
+        },
+      };
+    },
+  });
+  const ctrl = createJevcacheController(api, { nowFn: () => clock });
+  await ctrl.saveApiKey('sk-or-v1-activekey1234');
+  await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false });
+
+  const sysBase = 'Static world lore.\n'.repeat(20);
+  const postDirective = { role: 'system', content: 'Trailing system directive.' };
+  const mkTurns = (n, hp) => {
+    const msgs = [{ role: 'system', content: `${sysBase}<Status>\nHP: ${hp}\n</Status>` }];
+    const store = [];
+    for (let i = 1; i <= n; i++) {
+      msgs.push({ role: 'user', memo: `u${i}`, removable: true, content: `user_${i}` });
+      store.push({ chatId: `u${i}`, role: 'user', data: `user_${i}` });
+      if (i < n) {
+        msgs.push({ role: 'assistant', memo: `a${i}`, removable: true, content: `reply_${i}` });
+        store.push({ chatId: `a${i}`, role: 'char', data: `reply_${i}` });
+      }
     }
+    msgs.push(postDirective);
+    api._state.chatMessages = store;
+    return msgs;
+  };
 
-    execFileSync(process.execPath, ['tools/build.mjs'], { cwd: tempDir, stdio: 'pipe' });
-    const crlfBuf = await readFile(join(tempDir, 'dist/jevcache.js'));
-    assert.equal(crlfBuf.includes(0x0d), false, 'CRLF-built dist/jevcache.js must not contain raw CR bytes');
-    const crlfHash = createHash('sha256').update(crlfBuf).digest('hex');
-    assert.equal(crlfHash, origHash, 'CRLF and LF source builds must produce byte-identical SHA-256');
+  // Turns 1..4 learn the <Status> slot blueprint (3 independent observations on T2, T3, T4)
+  await ctrl.handleBeforeRequest(mkTurns(1, 100), 'model');
+  clock += 1000;
+  await ctrl.handleBeforeRequest(mkTurns(2, 90), 'model');
+  clock += 1000;
+  await ctrl.handleBeforeRequest(mkTurns(3, 80), 'model');
+  clock += 1000;
+  const outT4 = await ctrl.handleBeforeRequest(mkTurns(4, 70), 'model');
+  assert.ok(outT4.some((m) => m.name === scopeMod.DELTA_MSG_NAME));
+  assert.equal(outT4[outT4.length - 1].role, 'user', 'While configured, trailing system directive is sealed');
+  assert.equal((await ctrl.getLogs())[0].details.reason, 'blueprint_reused_to_tail', 'Turn 4 proves blueprint reuse is active before key removal');
+  assert.equal(jevCalls, 2);
+
+  // Now remove API key!
+  await ctrl.saveApiKey('');
+
+  // 1) Identical retry after key removal -> MUST fail open with raw roles & zero deltas (NO fast_path_replay)
+  clock += 1000;
+  const rawRetry = mkTurns(4, 70);
+  const outRetry = await ctrl.handleBeforeRequest(rawRetry, 'model');
+  assert.deepEqual(outRetry, rawRetry, 'Identical retry after key removal must return raw messages verbatim');
+  assert.equal((await ctrl.getLogs())[0].event, 'request.fail_open');
+
+  // 2) Append-only growth after key removal -> MUST preserve raw roles & zero deltas
+  clock += 1000;
+  const rawGrowth = mkTurns(5, 70);
+  const outGrowth = await ctrl.handleBeforeRequest(rawGrowth, 'model');
+  assert.deepEqual(outGrowth, rawGrowth, 'Growth after key removal must return raw messages verbatim');
+
+  // 3) Learned HP update on consecutive turns after key removal -> MUST NEVER invoke blueprint_reused_to_tail
+  clock += 1000;
+  const rawBp1 = mkTurns(6, 60);
+  const outBp1 = await ctrl.handleBeforeRequest(rawBp1, 'model');
+  assert.deepEqual(outBp1, rawBp1, 'First learned HP change after key removal must fail open raw');
+  assert.equal((await ctrl.getLogs())[0].event, 'request.fail_open');
+
+  clock += 1000;
+  const rawBp2 = mkTurns(7, 50);
+  const outBp2 = await ctrl.handleBeforeRequest(rawBp2, 'model');
+  assert.deepEqual(outBp2, rawBp2, 'Second consecutive learned HP change after key removal must also fail open raw');
+  assert.equal((await ctrl.getLogs())[0].event, 'request.fail_open');
+  assert.equal(jevCalls, 2, 'No Jev calls should be made after key removal');
+});
+
+test('M2-R1 & M2-R2: Never emit empty before/after/candidate previews; release optional Call #3 reservation instead of unnecessary rebase', async () => {
+  const sysPad = 'Static lore prefix.\n'.repeat(120);
+  const mkNpcPrompt = (count, delta) =>
+    sysPad +
+    Array.from(
+      { length: count },
+      (_, i) =>
+        `<NPC id="${i}">\nStatus: The party is moving north. Health points remaining: ${90 + i - delta}\n</NPC>`
+    ).join('\n\nStable divider line.\n\n');
+
+  const ids = new Set(['u1', 'a1', 'u2']);
+
+  // 1) 15 NPC hunks with maxJevCallsPerTurn=2 -> releases Call #3 reservation to 2 batches with non-empty evidence!
+  const sentBatches15 = [];
+  const makeRealEval = (capture) => (params) =>
+    evaluateHunksWithJev({
+      ...params,
+      fetchFn: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        capture.push({ bytes: utf8ByteLength(opts.body), hunks: body.state.hunks });
+        const answers = {};
+        for (let i = 0; i < body.state.hunks.length; i++) {
+          answers[`h${i}_action`] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.94 };
+          answers[`h${i}_boundary`] = { type: 'choice', choice: 'L2_section', confidence: 0.92 };
+          answers[`h${i}_source`] = { type: 'choice', choice: 'status_tracker', confidence: 0.94 };
+          answers[`h${i}_contradiction`] = { type: 'noul', noul: 0.1 };
+          answers[`h${i}_priority`] = { type: 'score', score: 2 };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              model: 'typesafe/jev-1.14',
+              answers,
+              usage: { input_tokens: 400, output_tokens: 15, cost: 0.000017 },
+            });
+          },
+        };
+      },
+    });
+
+  const r15Base = await processRequestTurn({
+    scopeKey: 'm2-r1-15',
+    currRawMessages: [
+      { role: 'system', content: mkNpcPrompt(15, 0) },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: ids,
+    settings: { ...DEFAULT_SETTINGS, maxJevCallsPerTurn: 2, maxChangeRatio: 0.8 },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: makeRealEval(sentBatches15),
+    evaluateTailRefinementFn: async () => ({ ok: true, decisions: [] }),
+    nowMs: 1000,
+  });
+  const r15Turn2 = await processRequestTurn({
+    scopeKey: 'm2-r1-15',
+    currRawMessages: [
+      { role: 'system', content: mkNpcPrompt(15, 20) },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'r1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+    ],
+    prevScopeState: r15Base.nextScopeState,
+    chatMessageIds: ids,
+    settings: { ...DEFAULT_SETTINGS, maxJevCallsPerTurn: 2, maxChangeRatio: 0.8 },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: makeRealEval(sentBatches15),
+    evaluateTailRefinementFn: async () => ({ ok: true, decisions: [] }),
+    nowMs: 2000,
+  });
+  assert.equal(r15Turn2.outcome, 'relocated', '15 NPC hunks with 2 calls must release Call #3 reservation and relocate');
+  assert.equal(sentBatches15.length, 2, '15 NPC hunks must split into 2 rich batches instead of 1 empty-evidence batch');
+  for (const b of sentBatches15) {
+    assert.ok(b.bytes <= 24000, `Batch exceeded 24KB: ${b.bytes}B`);
+    for (const h of b.hunks) {
+      assert.ok(h.before.length > 0 && h.after.length > 0, `Hunk ${h.id} must retain non-empty before/after evidence`);
+      for (const c of Object.values(h.candidates)) {
+        assert.ok(typeof c.preview === 'string' && c.preview.length > 0, `Hunk ${h.id} candidate must retain non-empty preview`);
+      }
+    }
+  }
+
+  // 2) 31 NPC hunks with maxJevCallsPerTurn=3 -> releases Call #3 reservation to 3 batches cleanly!
+  const sentBatches31 = [];
+  const r31Base = await processRequestTurn({
+    scopeKey: 'm2-r2-31',
+    currRawMessages: [
+      { role: 'system', content: mkNpcPrompt(31, 0) },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: ids,
+    settings: { ...DEFAULT_SETTINGS, maxJevCallsPerTurn: 3, maxChangeRatio: 0.8 },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: makeRealEval(sentBatches31),
+    evaluateTailRefinementFn: async () => ({ ok: true, decisions: [] }),
+    nowMs: 1000,
+  });
+  const r31Turn2 = await processRequestTurn({
+    scopeKey: 'm2-r2-31',
+    currRawMessages: [
+      { role: 'system', content: mkNpcPrompt(31, 20) },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'r1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+    ],
+    prevScopeState: r31Base.nextScopeState,
+    chatMessageIds: ids,
+    settings: { ...DEFAULT_SETTINGS, maxJevCallsPerTurn: 3, maxChangeRatio: 0.8 },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: makeRealEval(sentBatches31),
+    evaluateTailRefinementFn: async () => ({ ok: true, decisions: [] }),
+    nowMs: 2000,
+  });
+  assert.equal(r31Turn2.outcome, 'relocated', '31 NPC hunks with 3 calls must release Call #3 reservation and relocate');
+  assert.equal(sentBatches31.length, 3);
+  for (const b of sentBatches31) {
+    assert.ok(b.bytes <= 24000);
+    for (const h of b.hunks) {
+      assert.ok(h.before.length > 0 && h.after.length > 0);
+    }
+  }
+
+  // 3) Tail layout & tail refinement at 4,000B minimum budget must never emit empty previews
+  const kr = '장기기억 한국어 요약 문단 내용입니다. '.repeat(50);
+  const layout4k = buildTailLayoutPayload(
+    Array.from({ length: 8 }, (_, i) => ({
+      slotIdx: i,
+      negOffset: 8 - i,
+      role: 'user',
+      chars: kr.length,
+      estimatedTokens: 1500 - i * 50,
+      isStatic: i % 2 === 0,
+      currContent: kr,
+      prevContent: kr,
+    })),
+    { totalMessages: 12, postCount: 8, estimatedPostTokens: 10000 },
+    { ...DEFAULT_SETTINGS, maxStateBytes: 4000 }
+  );
+  assert.ok(utf8ByteLength(JSON.stringify({ model: layout4k.model, state: layout4k.state, questions: layout4k.questions })) <= 4000);
+  for (const slot of layout4k.state.slots) {
+    assert.ok(slot.preview.length > 0, 'Tail layout slot preview must never be empty at 4KB');
+  }
+
+  const refine4k = buildTailRefinementPayload(
+    Array.from({ length: 8 }, (_, i) => ({
+      entryId: i,
+      hunkId: `ref_${i}`,
+      sourceCategory: i === 0 ? 'memory_summary' : 'lorebook',
+      positionLabel: `System #${i}`,
+      selectedLevel: 'L2_section',
+      selectedText: kr,
+      selectedTokens: 1200,
+      minimalLevel: 'L0_line',
+      minimalText: kr.slice(0, 200),
+      minimalTokens: 200,
+    })),
+    { preliminaryDeltaTokens: 3000, keptPostTokens: 800 },
+    { ...DEFAULT_SETTINGS, maxStateBytes: 4000 }
+  );
+  assert.ok(utf8ByteLength(JSON.stringify({ model: refine4k.model, state: refine4k.state, questions: refine4k.questions })) <= 4000);
+  for (const cand of refine4k.state.candidates) {
+    assert.ok(cand.selectedPreview.length > 0, 'Tail refinement selectedPreview must never be empty at 4KB');
+  }
+});
+
+test('M1-R1: Immediate retry (1s later) enforces maxFrozenTurns=1 auto_rebase instead of returning recentRawCache', async () => {
+  let clock = 10_000;
+  const api = makeMockApi({
+    chatMessages: [{ chatId: 'u1', role: 'user', data: '안녕' }],
+    nativeFetch: async () => ({
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          model: 'typesafe/jev-1.14',
+          answers: {
+            h0_action: { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 },
+            h0_boundary: { type: 'choice', choice: 'L2_section', confidence: 0.95 },
+            h0_source: { type: 'choice', choice: 'status_tracker', confidence: 0.95 },
+            h0_contradiction: { type: 'noul', noul: 0.1 },
+            h0_priority: { type: 'score', score: 2 },
+          },
+          usage: { input_tokens: 300, output_tokens: 10, cost: 0.000012 },
+        });
+      },
+    }),
+  });
+  const ctrl = createJevcacheController(api, { nowFn: () => clock });
+  await ctrl.saveApiKey('sk-or-v1-test1234');
+  await ctrl.saveSettings({ ...DEFAULT_SETTINGS, maxFrozenTurns: 1 });
+
+  const sysBase = 'You are Aria.\n'.repeat(15);
+  const t1 = [
+    { role: 'system', content: `${sysBase}<Status>\nHP: 100\n</Status>` },
+    { role: 'user', memo: 'u1', removable: true, content: '안녕' },
+  ];
+  const t2 = [
+    { role: 'system', content: `${sysBase}<Status>\nHP: 70\n</Status>` },
+    { role: 'user', memo: 'u1', removable: true, content: '안녕' },
+    { role: 'assistant', memo: 'a1', removable: true, content: '반가워' },
+    { role: 'user', memo: 'u2', removable: true, content: '상태 확인' },
+  ];
+
+  await ctrl.handleBeforeRequest(t1, 'model');
+  api._state.chatMessages = [
+    { chatId: 'u1', role: 'user', data: '안녕' },
+    { chatId: 'a1', role: 'char', data: '반가워' },
+    { chatId: 'u2', role: 'user', data: '상태 확인' },
+  ];
+  clock += 1000;
+  const out2 = await ctrl.handleBeforeRequest(t2, 'model');
+  assert.ok(out2.some((m) => m.name === scopeMod.DELTA_MSG_NAME));
+  assert.equal((await ctrl.getCurrentScopeSummary()).frozenTurnCount, 1);
+
+  // Immediate retry 1s later (< 30s recent cache window): MUST trigger auto_rebase / frozen_turns_limit!
+  clock += 1000;
+  const outRetry1s = await ctrl.handleBeforeRequest(t2, 'model');
+  assert.ok(!outRetry1s.some((m) => m.name === scopeMod.DELTA_MSG_NAME), '1s retry at maxFrozenTurns=1 must rebase');
+  assert.ok(outRetry1s[0].content.includes('HP: 70'));
+  const latestLog = (await ctrl.getLogs())[0];
+  assert.equal(latestLog.event, 'request.auto_rebase');
+  assert.equal(latestLog.details.reason, 'frozen_turns_limit');
+});
+
+test('M1-R2: Rerolling a post-only turn preserves frozenTurnCount=2 so Turn 4 rebases at maxFrozenTurns=2', async () => {
+  const sysBase = 'Static world rules.\n'.repeat(15);
+  const settings = { ...DEFAULT_SETTINGS, maxFrozenTurns: 2, tailOptimizationEnabled: false };
+  const ids = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+
+  const r1 = await processRequestTurn({
+    scopeKey: 'm1-r2-reroll',
+    currRawMessages: [
+      { role: 'system', content: `${sysBase}<Status>\nHP: 100\n</Status>` },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'user', content: '[Post v1]' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: ids,
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: makeRelocateMock(),
+    nowMs: 1000,
+  });
+
+  // Turn 2: relocated -> frozenTurnCount = 1
+  const r2 = await processRequestTurn({
+    scopeKey: 'm1-r2-reroll',
+    currRawMessages: [
+      { role: 'system', content: `${sysBase}<Status>\nHP: 80\n</Status>` },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'r1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+      { role: 'user', content: '[Post v1]' },
+    ],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: ids,
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: makeRelocateMock(),
+    nowMs: 2000,
+  });
+  assert.equal(r2.nextScopeState.ledger.frozenTurnCount, 1);
+
+  // Turn 3: post-only change -> frozenTurnCount = 2
+  const r3 = await processRequestTurn({
+    scopeKey: 'm1-r2-reroll',
+    currRawMessages: [
+      { role: 'system', content: `${sysBase}<Status>\nHP: 80\n</Status>` },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'r1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'r2' },
+      { role: 'user', memo: 'u3', removable: true, content: 't3' },
+      { role: 'user', content: '[Post v2]' },
+    ],
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: ids,
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: makeRelocateMock(),
+    nowMs: 3000,
+  });
+  assert.equal(r3.nextScopeState.ledger.frozenTurnCount, 2);
+
+  // Turn 3 reroll with changed post instruction -> MUST stay 2 (never decrement to 1!)
+  const r3Reroll = await processRequestTurn({
+    scopeKey: 'm1-r2-reroll',
+    currRawMessages: [
+      { role: 'system', content: `${sysBase}<Status>\nHP: 80\n</Status>` },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'r1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'r2' },
+      { role: 'user', memo: 'u3', removable: true, content: 't3' },
+      { role: 'user', content: '[Post v2 rerolled]' },
+    ],
+    prevScopeState: r3.nextScopeState,
+    chatMessageIds: ids,
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: makeRelocateMock(),
+    nowMs: 3500,
+  });
+  assert.equal(r3Reroll.nextScopeState.ledger.frozenTurnCount, 2, 'Post-only reroll must preserve frozenTurnCount=2');
+
+  // Turn 4 ordinary growth -> MUST auto_rebase / frozen_turns_limit!
+  const r4 = await processRequestTurn({
+    scopeKey: 'm1-r2-reroll',
+    currRawMessages: [
+      { role: 'system', content: `${sysBase}<Status>\nHP: 80\n</Status>` },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'r1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'r2' },
+      { role: 'user', memo: 'u3', removable: true, content: 't3' },
+      { role: 'assistant', memo: 'a3', removable: true, content: 'r3' },
+      { role: 'user', memo: 'u4', removable: true, content: 't4' },
+      { role: 'user', content: '[Post v2 rerolled]' },
+    ],
+    prevScopeState: r3Reroll.nextScopeState,
+    chatMessageIds: ids,
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: makeRelocateMock(),
+    nowMs: 4000,
+  });
+  assert.equal(r4.outcome, 'auto_rebase');
+  assert.equal(r4.reason, 'frozen_turns_limit');
+});
+
+test('M5-R1: Delayed HTTP 401 from old API key never repopulates recentRawCache or poisons queued retry after saveApiKey', async () => {
+  let releaseOld401;
+  let old401StartedResolve;
+  const old401Started = new Promise((r) => {
+    old401StartedResolve = r;
+  });
+  const seenAuthHeaders = [];
+
+  const api = makeMockApi({
+    chatMessages: [
+      { chatId: 'u1', role: 'user', data: 't1' },
+      { chatId: 'a1', role: 'char', data: 'r1' },
+      { chatId: 'u2', role: 'user', data: 't2' },
+    ],
+    nativeFetch: async (_url, opts) => {
+      const auth = opts.headers.Authorization;
+      seenAuthHeaders.push(auth);
+      if (auth.includes('old-bad-key')) {
+        old401StartedResolve();
+        await new Promise((r) => {
+          releaseOld401 = r;
+        });
+        return {
+          ok: false,
+          status: 401,
+          async text() {
+            return JSON.stringify({ error: { message: 'Invalid key' } });
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            model: 'typesafe/jev-1.14',
+            answers: {
+              h0_action: { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 },
+              h0_boundary: { type: 'choice', choice: 'L2_section', confidence: 0.95 },
+              h0_source: { type: 'choice', choice: 'status_tracker', confidence: 0.95 },
+              h0_contradiction: { type: 'noul', noul: 0.05 },
+              h0_priority: { type: 'score', score: 2 },
+            },
+            usage: { input_tokens: 300, output_tokens: 10, cost: 0.000012 },
+          });
+        },
+      };
+    },
+  });
+
+  const ctrl = createJevcacheController(api, { nowFn: () => 5000 });
+  await ctrl.saveApiKey('sk-or-v1-old-bad-key-1234');
+  await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false });
+
+  const sysBase = 'World lore.\n'.repeat(20);
+  const t1 = [
+    { role: 'system', content: `${sysBase}<Status>\nHP: 100\n</Status>` },
+    { role: 'user', memo: 'u1', removable: true, content: 't1' },
+  ];
+  const t2 = [
+    { role: 'system', content: `${sysBase}<Status>\nHP: 70\n</Status>` },
+    { role: 'user', memo: 'u1', removable: true, content: 't1' },
+    { role: 'assistant', memo: 'a1', removable: true, content: 'r1' },
+    { role: 'user', memo: 'u2', removable: true, content: 't2' },
+  ];
+
+  await ctrl.handleBeforeRequest(t1, 'model');
+
+  // 1) Start Turn 2 with old bad key (blocks on delayed HTTP 401)
+  const pOld = ctrl.handleBeforeRequest(t2, 'model');
+  await old401Started;
+
+  // 2) Replace API key while pOld is still in-flight
+  await ctrl.saveApiKey('sk-or-v1-good-new-key-9999');
+
+  // 3) Submit identical Turn 2 while pOld is still running
+  const pNew = ctrl.handleBeforeRequest(t2, 'model');
+
+  // 4) Release old 401
+  releaseOld401();
+  const [outOld, outNew] = await Promise.all([pOld, pNew]);
+
+  assert.equal(outOld[0].content.includes('HP: 70'), true, 'Old 401 request fails open raw');
+  assert.ok(outNew[0].content.includes('HP: 100'), 'Queued retry after saveApiKey must freeze Turn 1 prefix cleanly');
+  assert.ok(
+    outNew.some((m) => m.name === scopeMod.DELTA_MSG_NAME && m.content.includes('HP: 70')),
+    'Queued retry must execute with replacement key instead of consuming stale 401 cache'
+  );
+  assert.equal(seenAuthHeaders.length, 2);
+  assert.ok(seenAuthHeaders[1].includes('good-new-key'));
+});
+
+test('M8-R1 & M6-R1: Settings UI exposes working debugLogging opt-out (silencing all logs) and preserves historical unclassified cost', async () => {
+  const makeNode = (tag) => {
+    const node = {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      className: '',
+      textContent: '',
+      value: '',
+      type: '',
+      placeholder: '',
+      checked: false,
+      children: [],
+      listeners: {},
+      style: {},
+      classList: { add() {}, remove() {} },
+      setAttribute(k, v) {
+        node[k] = v;
+      },
+      addEventListener(evt, fn) {
+        node.listeners[evt] = fn;
+      },
+      appendChild(child) {
+        if (child && child.isFragment) {
+          for (const c of child.children) node.children.push(c);
+        } else if (child) {
+          node.children.push(child);
+        }
+        return child;
+      },
+    };
+    return node;
+  };
+  const walk = (n, fn) => {
+    if (!n) return;
+    fn(n);
+    for (const c of n.children || []) walk(c, fn);
+  };
+
+  const prevDoc = globalThis.document;
+  const mockBody = makeNode('body');
+  globalThis.document = {
+    head: makeNode('head'),
+    body: mockBody,
+    getElementById: () => null,
+    createElement: (t) => makeNode(t),
+    createTextNode: (t) => ({ tagName: '#TEXT', textContent: String(t) }),
+    createDocumentFragment: () => ({ isFragment: true, children: [], appendChild(c) { this.children.push(c); } }),
+  };
+
+  try {
+    const api = makeMockApi({
+      chatMessages: [{ chatId: 'u1', role: 'user', data: 'hello' }],
+      nativeFetch: async () => ({
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            model: 'typesafe/jev-1.14',
+            answers: { ready: { type: 'noul', noul: 0.99 } },
+            usage: { input_tokens: 100, output_tokens: 5, cost: 0.000012 },
+          });
+        },
+      }),
+    });
+    // Seed pre-v0.3.13 historical stats ($0.15 unclassified) for M6-R1 verification
+    await api.pluginStorage.setItem(
+      'jevcache:stats',
+      JSON.stringify({
+        schemaVersion: 1,
+        totalRequests: 10,
+        fastPathSkips: 4,
+        blueprintReuseHits: 1,
+        jevCalls: 5,
+        jevErrors: 0,
+        jevInputTokens: 20000,
+        jevCostUsd: 0.15,
+        jevTotalLatencyMs: 500,
+        prefixKeptCount: 9,
+        autoRebaseCount: 0,
+        manualRebaseCount: 0,
+        relocatedBlocksCount: 5,
+        refDeduplicatedCount: 2,
+        lastResolvedModel: 'typesafe/jev-1.14',
+      })
+    );
+
+    const ctrl = createJevcacheController(api, { nowFn: () => 5000 });
+    await ctrl.saveApiKey('sk-or-v1-test1234');
+
+    // Render real Settings UI backed by real controller
+    const ui = createSettingsUI(ctrl);
+    await ui.render();
+
+    // Find the debugLogging checkbox via its label text and disable it
+    let debugCheckbox = null;
+    let saveBtn = null;
+    walk(mockBody, (n) => {
+      if (n.tagName === 'LABEL') {
+        const texts = [];
+        walk(n, (c) => {
+          if (c.textContent) texts.push(c.textContent);
+        });
+        if (texts.join('').includes('진단 로그 기록')) {
+          debugCheckbox = n.children.find((c) => c.tagName === 'INPUT' && c.type === 'checkbox');
+        }
+      }
+      if (n.tagName === 'BUTTON' && n.textContent === '설정 저장') {
+        saveBtn = n;
+      }
+    });
+    assert.ok(debugCheckbox, 'Settings UI must expose a debugLogging checkbox');
+    assert.equal(debugCheckbox.checked, true);
+    assert.ok(saveBtn, 'Settings UI must have save button');
+
+    debugCheckbox.checked = false;
+    debugCheckbox.listeners.change({ target: debugCheckbox });
+    await saveBtn.listeners.click();
+
+    assert.equal((await ctrl.getSettings()).debugLogging, false, 'Saving UI form must persist debugLogging=false');
+    await ctrl.clearLogs();
+
+    // Execute request, connection test (which also records $0.000012 exact cost), manual reset, and clearAllScopes
+    await ctrl.handleBeforeRequest(
+      [
+        { role: 'system', content: 'Sys prompt' },
+        { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+      ],
+      'model'
+    );
+    await ctrl.testConnection();
+    await ctrl.manualResetCurrentScope();
+    await ctrl.clearAllScopes();
+
+    assert.equal((await ctrl.getLogs()).length, 0, 'With debugLogging=false, ZERO logs may be recorded across all operations');
+
+    // M6-R1: Check Stats tab displays exact $0.000012 AND 기존 미분류 $0.150000 (NOT '실제 청구액 기준' for $0.150012!)
+    await ui.render();
+    let statsBtn = null;
+    walk(mockBody, (n) => {
+      if (n.tagName === 'BUTTON' && n.textContent.startsWith('통계')) statsBtn = n;
+    });
+    assert.ok(statsBtn);
+    await statsBtn.listeners.click();
+    const statsTexts = [];
+    walk(mockBody, (n) => {
+      if (n.textContent) statsTexts.push(n.textContent);
+    });
+    const combinedStats = statsTexts.join('\n');
+    assert.ok(combinedStats.includes('$0.150012'), `Expected combined total $0.150012, got: ${combinedStats}`);
+    assert.ok(combinedStats.includes('실제 $0.000012'), `Expected exact $0.000012, got: ${combinedStats}`);
+    assert.ok(combinedStats.includes('기존 미분류 $0.150000'), `Expected historical unclassified $0.150000, got: ${combinedStats}`);
+    assert.ok(!combinedStats.includes('실제 청구액 기준'), 'Must not label unclassified historical total as exact charges');
   } finally {
-    await rm(tempDir, { recursive: true, force: true });
+    if (prevDoc === undefined) {
+      delete globalThis.document;
+    } else {
+      globalThis.document = prevDoc;
+    }
   }
 });

@@ -7,15 +7,7 @@ import vm from 'node:vm';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, '..');
 
-const pkg = JSON.parse(await readFile(resolve(rootDir, 'package.json'), 'utf8'));
-const { VERSION, PLUGIN_NAME, DISPLAY_NAME } = await import('../src/config.js');
-
-if (pkg.version !== VERSION) {
-  throw new Error(`Version mismatch: package.json=${pkg.version}, src/config.js=${VERSION}`);
-}
-
-// Explicit topological module order for zero-dependency deterministic bundling.
-const MODULE_ORDER = [
+export const MODULE_ORDER = [
   'src/config.js',
   'src/storage.js',
   'src/jev-client.js',
@@ -27,7 +19,7 @@ const MODULE_ORDER = [
   'src/main.js',
 ];
 
-function stripModuleSyntax(source, filePath) {
+export function stripModuleSyntax(source, filePath) {
   let code = String(source || '').replace(/\r\n?/g, '\n');
   // Remove internal relative ESM imports (single-line or multi-line).
   code = code.replace(
@@ -46,32 +38,52 @@ function stripModuleSyntax(source, filePath) {
   return code.trim();
 }
 
-const chunks = [];
-for (const relPath of MODULE_ORDER) {
-  const fullPath = resolve(rootDir, relPath);
-  const raw = await readFile(fullPath, 'utf8');
-  const stripped = stripModuleSyntax(raw, relPath);
-  chunks.push(`  // ===== ${relPath} =====\n${stripped}`);
+export async function buildBundleInMemory({ lineEnding = 'LF' } = {}) {
+  const pkg = JSON.parse(await readFile(resolve(rootDir, 'package.json'), 'utf8'));
+  const { VERSION, PLUGIN_NAME, DISPLAY_NAME } = await import('../src/config.js');
+
+  if (pkg.version !== VERSION) {
+    throw new Error(`Version mismatch: package.json=${pkg.version}, src/config.js=${VERSION}`);
+  }
+
+  const chunks = [];
+  for (const relPath of MODULE_ORDER) {
+    const fullPath = resolve(rootDir, relPath);
+    let raw = await readFile(fullPath, 'utf8');
+    if (lineEnding === 'CRLF') {
+      raw = raw.replace(/\r?\n/g, '\r\n');
+    } else if (lineEnding === 'LF') {
+      raw = raw.replace(/\r\n?/g, '\n');
+    }
+    const stripped = stripModuleSyntax(raw, relPath);
+    chunks.push(`  // ===== ${relPath} =====\n${stripped}`);
+  }
+
+  const header = [
+    `//@name ${PLUGIN_NAME}`,
+    `//@display-name ${DISPLAY_NAME} v${VERSION}`,
+    `//@api 3.0`,
+    `//@version ${VERSION}`,
+    `//@link https://github.com/magarindev-ctrl/Jevcache GitHub`,
+    `//@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js`,
+  ].join('\n');
+
+  const bundle = `${header}\n\n(() => {\n  'use strict';\n\n${chunks.join('\n\n')}\n\n  if (typeof initJevcachePlugin === 'function') {\n    initJevcachePlugin();\n  }\n})();\n`;
+
+  // Verify syntax before returning.
+  new vm.Script(bundle, { filename: 'dist/jevcache.js' });
+  const bytes = Buffer.byteLength(bundle, 'utf8');
+  const sha256 = createHash('sha256').update(bundle).digest('hex');
+  return { bundle, bytes, sha256 };
 }
 
-const header = [
-  `//@name ${PLUGIN_NAME}`,
-  `//@display-name ${DISPLAY_NAME} v${VERSION}`,
-  `//@api 3.0`,
-  `//@version ${VERSION}`,
-  `//@link https://github.com/magarindev-ctrl/Jevcache GitHub`,
-  `//@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js`,
-].join('\n');
+const isCliEntry =
+  process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
-const bundle = `${header}\n\n(() => {\n  'use strict';\n\n${chunks.join('\n\n')}\n\n  if (typeof initJevcachePlugin === 'function') {\n    initJevcachePlugin();\n  }\n})();\n`;
-
-// Verify syntax before writing.
-new vm.Script(bundle, { filename: 'dist/jevcache.js' });
-
-await mkdir(resolve(rootDir, 'dist'), { recursive: true });
-const outPath = resolve(rootDir, 'dist/jevcache.js');
-await writeFile(outPath, bundle, 'utf8');
-
-const bytes = Buffer.byteLength(bundle, 'utf8');
-const sha256 = createHash('sha256').update(bundle).digest('hex');
-console.log(`Built dist/jevcache.js (${bytes.toLocaleString()} bytes, SHA-256 ${sha256})`);
+if (isCliEntry) {
+  const { bundle, bytes, sha256 } = await buildBundleInMemory({ lineEnding: 'preserve' });
+  await mkdir(resolve(rootDir, 'dist'), { recursive: true });
+  const outPath = resolve(rootDir, 'dist/jevcache.js');
+  await writeFile(outPath, bundle, 'utf8');
+  console.log(`Built dist/jevcache.js (${bytes.toLocaleString()} bytes, SHA-256 ${sha256})`);
+}
