@@ -260,9 +260,10 @@ export function createJevcacheController(api, options = {}) {
    *   permitted, while replaced historical turns inside a gap or unconfirmed user turns extending
    *   past a stored trailing assistant reply are rejected.
    */
-  function matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope) {
+  function matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps = null) {
     const seq = scope?.chatMeta?.storeTurnSequence;
     if (!Array.isArray(seq) || seq.length < 2) return false;
+    const storeEndsOnAssistant = seq[seq.length - 1]?.role === 'assistant';
     let lastUserSeqIdx = -1;
     for (let j = seq.length - 1; j >= 0; j--) {
       if (seq[j].role === 'user') {
@@ -278,8 +279,17 @@ export function createJevcacheController(api, options = {}) {
 
     for (let k = strictTurns.length - 1; k >= 0; k--) {
       const t = strictTurns[k];
+      // Treat an unmatched trailing unmarked assistant message as a prefill ONLY when:
+      // - the live store ends on a user turn (normal turn + trailing prefill, H6-R25/R26), OR
+      // - this exact prefill fingerprint was already confirmed in this chat's previous post-chat
+      //   messages (empty-input Generate with recurring prefill).
+      // Otherwise, an unconfirmed trailing assistant reply extending past `[u1, a1]` (H6-R31) is rejected.
       const isTrailingUnmarkedAssist =
-        k === strictTurns.length - 1 && !t.removable && !t.hasMemo && t.role === 'assistant';
+        k === strictTurns.length - 1 &&
+        !t.removable &&
+        !t.hasMemo &&
+        t.role === 'assistant' &&
+        (!storeEndsOnAssistant || Boolean(t.fp && confirmedPostFps && confirmedPostFps.has(t.fp)));
       const isUnmarkedUserCandidate =
         !t.removable && !t.hasMemo && t.role === 'user' && (t.inChatWindow || t.fallbackTurn);
 
@@ -311,10 +321,15 @@ export function createJevcacheController(api, options = {}) {
     if (!hasAssistant || !hasUser) return false;
     if (lastMatch.seqIdx < lastUserSeqIdx) return false;
 
-    // Reject unconfirmed new user turn extending past a stored trailing assistant reply (H6-R27 at-fork).
+    // Reject unconfirmed new user turn extending past a stored trailing assistant reply (H6-R27 at-fork),
+    // while allowing previously confirmed recurring post-chat user instructions (H6-R32).
     if (
       seq[lastMatch.seqIdx]?.role === 'assistant' &&
-      skippedUnmarkedUserTurnPositions.some((pos) => pos > lastMatch.turnPos)
+      skippedUnmarkedUserTurnPositions.some((pos) => {
+        if (pos <= lastMatch.turnPos) return false;
+        const fp = strictTurns[pos]?.fp || '';
+        return !(fp && confirmedPostFps && confirmedPostFps.has(fp));
+      })
     ) {
       return false;
     }
@@ -516,6 +531,90 @@ export function createJevcacheController(api, options = {}) {
       }
     }
 
+    // Collect previously confirmed recurring post-chat instructions & prefills belonging to THIS
+    // resolved scope (H6-R31, H6-R32) so empty-input Generate with recurring `[End] Reply now.` or
+    // `Narrator prefill:` keeps caching while unknown trailing extensions remain rejected.
+    const confirmedPostFps = new Set();
+    if (hasPrev && prevMatchedStore) {
+      const storeFps = scope?.chatMeta?.storeTurnFingerprints;
+      const isUnmarkedNonStorePost = (m) => {
+        if (!m || (m.role !== 'user' && m.role !== 'assistant')) return false;
+        if (m.removable === true || m.name === DELTA_MSG_NAME) return false;
+        if (typeof m.name === 'string' && m.name.startsWith('example_')) return false;
+        const memo = typeof m.memo === 'string' ? m.memo.trim() : '';
+        if (memo && !NON_CHAT_MEMOS_SET.has(memo)) return false;
+        const txt = extractMessageTextForScope(m);
+        if (!txt || txt === CONTINUE_SENTINEL) return false;
+        const fp = `${m.role}\0${txt}`;
+        if (storeFps && storeFps.has(fp)) return false;
+        return fp;
+      };
+      if (Array.isArray(prevScopeState.lastPostMessages)) {
+        for (const m of prevScopeState.lastPostMessages) {
+          const fp = isUnmarkedNonStorePost(m);
+          if (fp) confirmedPostFps.add(fp);
+        }
+      }
+      // On fully stripped requests where recurring trailing unmarked `user` instructions (e.g.
+      // `[End] Reply now.`) have not been split into `lastPostMessages`, recognize them when they
+      // sit strictly after a store-matched `user` turn (Turn 1 baseline `[u1, [End]]`) OR recurred
+      // at the trailing tail across two consecutive committed turns (`beforeLastTurn` -> `lastRawMessages`).
+      if (
+        (!Array.isArray(prevScopeState.lastPostMessages) || prevScopeState.lastPostMessages.length === 0) &&
+        Array.isArray(prevScopeState.lastRawMessages) &&
+        prevScopeState.lastRawMessages.length > 0 &&
+        storeFps &&
+        storeFps.size > 0
+      ) {
+        const prevRawList = prevScopeState.lastRawMessages;
+        let lastStoreMatchIdx = -1;
+        let lastStoreMatchRole = null;
+        for (let i = 0; i < prevRawList.length; i++) {
+          const m = prevRawList[i];
+          if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+          const txt = extractMessageTextForScope(m);
+          if (txt && storeFps.has(`${m.role}\0${txt}`)) {
+            lastStoreMatchIdx = i;
+            lastStoreMatchRole = m.role;
+          }
+        }
+        if (lastStoreMatchIdx >= 0) {
+          if (lastStoreMatchRole === 'user') {
+            for (let i = lastStoreMatchIdx + 1; i < prevRawList.length; i++) {
+              const m = prevRawList[i];
+              if (!m || m.role !== 'user') continue;
+              const fp = isUnmarkedNonStorePost(m);
+              if (fp) confirmedPostFps.add(fp);
+            }
+          } else if (Array.isArray(prevScopeState.beforeLastTurn?.lastRawMessages)) {
+            const earlierTailFps = new Set();
+            const earlierRaw = prevScopeState.beforeLastTurn.lastRawMessages;
+            for (let i = earlierRaw.length - 1; i >= 0; i--) {
+              const m = earlierRaw[i];
+              if (!m) continue;
+              if (m.role === 'user') {
+                const fp = isUnmarkedNonStorePost(m);
+                if (fp) {
+                  earlierTailFps.add(fp);
+                  continue;
+                }
+              }
+              if (m.role === 'system') continue;
+              break;
+            }
+            for (let i = lastStoreMatchIdx + 1; i < prevRawList.length; i++) {
+              const m = prevRawList[i];
+              if (!m || m.role !== 'user') continue;
+              const fp = isUnmarkedNonStorePost(m);
+              if (fp && earlierTailFps.has(fp)) {
+                confirmedPostFps.add(fp);
+              }
+            }
+          }
+        }
+      }
+    }
+
     // Single incoming user turn (e.g. Turn 1, sliding-window single active-user, stripped user, or image-only turn):
     // Live active user takes strict precedence over stale cached baselines (H6-R14, H6-R15, H6-R18..R20, H6-R23).
     const matchesSingleUserTurn = (sole) => {
@@ -585,8 +684,8 @@ export function createJevcacheController(api, options = {}) {
         return !matchesSingleUserTurn(strictTurns[0]);
       }
       if (hasAnyAssistant) {
-        // Multi-turn with assistant reply(s): require ordered gap-free store correspondence reaching the live active user.
-        if (matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope)) {
+        // Multi-turn with assistant reply(s): require ordered chronological store correspondence reaching the live active user.
+        if (matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps)) {
           return false;
         }
         // Special case: Turn 1 (single user + post-chat cards + trailing unmatched assistant prefill, no stored assistant yet).
@@ -594,7 +693,8 @@ export function createJevcacheController(api, options = {}) {
         const lastIsUnmatchedAssist =
           strictTurns[strictTurns.length - 1].role === 'assistant' &&
           turnMatchesScopeStore(strictTurns[strictTurns.length - 1], scope) === false;
-        if (!nonTrailingAssist && lastIsUnmatchedAssist) {
+        const storeEndsOnAssistant = seq.length > 0 && seq[seq.length - 1]?.role === 'assistant';
+        if (!nonTrailingAssist && lastIsUnmatchedAssist && !storeEndsOnAssistant) {
           const userTurns = strictTurns.slice(0, -1).filter((t) => t.role === 'user');
           return !userTurns.some((t) => matchesSingleUserTurn(t));
         }
@@ -605,12 +705,12 @@ export function createJevcacheController(api, options = {}) {
       return !strictTurns.some((t) => t.role === 'user' && matchesSingleUserTurn(t));
     }
 
-    // Check ordered gap-free store correspondence first when unmarked inline depth cards (Depth-1, Depth-2, ...)
+    // Check ordered chronological store correspondence first when unmarked inline depth cards (Depth-1, Depth-2, ...)
     // may appear inside a single-marker conversation window (H6-R17, H6-R21).
     const hasUnmarkedUserInWindow = strictTurns.some(
       (t) => !t.removable && !t.hasMemo && t.role === 'user' && t.inChatWindow
     );
-    if (hasUnmarkedUserInWindow && matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope)) {
+    if (hasUnmarkedUserInWindow && matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps)) {
       return false;
     }
 
@@ -629,13 +729,18 @@ export function createJevcacheController(api, options = {}) {
       }
     }
 
-    // 2. Final turn correspondence & parent-at-fork / repeated-text protection (H6-R6..R12, H6-R27, H6-R28):
+    // 2. Final turn correspondence & parent-at-fork / repeated-text / assistant-ended fork protection
+    //    (H6-R6..R12, H6-R27, H6-R28, H6-R31):
     const lastTurn = strictTurns[strictTurns.length - 1];
     const lastStoreHit = turnMatchesScopeStore(lastTurn, scope);
     if (lastStoreHit === false) {
-      // An incoming active user turn that does not exist in the resolved chat store extends the chat
-      // beyond its confirmed history (e.g. parent chat at fork point `[u1, a1]` receiving `a-u2`, H6-R27).
-      if (lastTurn.role === 'user') {
+      // An incoming active user turn OR marked assistant turn (`removable: true` / `memo`) that
+      // does not exist in the resolved chat store extends the chat beyond its confirmed history
+      // (e.g. parent chat at fork point `[u1, a1]` receiving `a-u2` or empty-input `a2`, H6-R27, H6-R31).
+      if (
+        lastTurn.role === 'user' ||
+        (lastTurn.role === 'assistant' && (lastTurn.hasMemo || lastTurn.removable))
+      ) {
         if (!hasPrev || !prevMatchedStore || !turnMatchesPrevLookup(lastTurn, prevMemoSet, prevFpSet)) {
           return true;
         }
@@ -657,20 +762,25 @@ export function createJevcacheController(api, options = {}) {
       if (!(lastTurn.mmFp && hasPrev && prevMatchedStore && prevMmFpSet.has(lastTurn.mmFp))) {
         return true;
       }
-    } else if (lastStoreHit === true && lastTurn.role === 'user' && !lastTurn.hasMemo && seq.length >= 2) {
+    } else if (lastStoreHit === true && !lastTurn.hasMemo && seq.length >= 2) {
       // Memo-stripped multi-turn requests (`removable: true`, no memo): enforce ordered chronological
-      // correspondence reaching the live current user so repeated RP inputs ("Keep going.") matching
-      // an older turn cannot bypass validation (H6-R27, H6-R28).
-      if (!matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope)) {
+      // correspondence reaching the live active turn so repeated RP inputs ("Keep going." or repeated
+      // assistant text) matching an older turn cannot bypass validation (H6-R27, H6-R28, H6-R31).
+      if (strictTurns.length >= 2) {
+        if (!matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps)) {
+          return true;
+        }
+      } else if (lastTurn.role === 'assistant' && !turnMatchesSeqEntry(lastTurn, seq[seq.length - 1])) {
         return true;
       }
     }
 
-    // 3. Forked chat with stripped newest active user (historical turns keep canonical markers, newest user
-    //    loses both `memo` and `removable`, H6-R24, H6-R27):
+    // 3. Forked chat with stripped newest turn (historical turns keep canonical markers, newest turn
+    //    loses both `memo` and `removable`, H6-R24, H6-R27, H6-R31, H6-R32):
     //    - Case 3a: `strictTurns` ends BEFORE `latestStoreUser` and unmarked trailing user(s) follow -> one must match `latestStoreUser`.
     //    - Case 3b: Resolved store ends on `assistant` (`[u1, a1]` at fork point) AND `lastMarkedIdx` is `assistant`,
-    //      yet unmarked trailing user message(s) extend past `a1` (without `CONTINUE_SENTINEL`) -> reject unconfirmed extension.
+    //      yet unconfirmed unmarked trailing user/assistant message(s) (not in `confirmedPostFps` and without
+    //      `CONTINUE_SENTINEL`) extend past `a1` -> reject unconfirmed extension.
     if (Array.isArray(rawMessages) && rawMessages.length > 0 && latestStoreUser) {
       const hasLatestUserInStrict = strictTurns.some((t) =>
         turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp)
@@ -696,34 +806,47 @@ export function createJevcacheController(api, options = {}) {
           (m) => m && typeof m.content === 'string' && m.content.trim() === CONTINUE_SENTINEL
         );
         const trailingUnmarkedUsers = [];
+        const trailingUnmarkedAssists = [];
         for (let i = lastMarkedIdx + 1; i < rawMessages.length; i++) {
           const m = rawMessages[i];
-          if (!m || m.role !== 'user') continue;
+          if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
           if (m.removable === false || m.name === DELTA_MSG_NAME) continue;
           if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
           if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
           const txt = extractMessageTextForScope(m);
           if (txt === CONTINUE_SENTINEL) continue;
           if (!txt && !hasUsableStructuredPayload(m)) continue;
-          trailingUnmarkedUsers.push(m);
+          if (m.role === 'user') {
+            trailingUnmarkedUsers.push({ msg: m, fp: txt ? `user\0${txt}` : '' });
+          } else {
+            trailingUnmarkedAssists.push({ msg: m, fp: txt ? `assistant\0${txt}` : '' });
+          }
         }
-        if (trailingUnmarkedUsers.length > 0) {
-          if (!hasLatestUserInStrict) {
-            const liveTargetData =
-              latestStoreUser.fp && latestStoreUser.fp.startsWith('user\0')
-                ? latestStoreUser.fp.slice('user\0'.length)
-                : (scope.chatMeta.lastActiveUserData || '');
-            const matchedTrailingUser = liveTargetData
-              ? trailingUnmarkedUsers.some((m) => unmarkedUserMatchesLiveTarget(m, liveTargetData))
-              : false;
-            if (!matchedTrailingUser) {
-              return true;
-            }
-          } else if (
-            storeEndsOnAssistant &&
-            rawMessages[lastMarkedIdx]?.role === 'assistant' &&
-            !hasContinueSentinel
-          ) {
+        if (trailingUnmarkedUsers.length > 0 && !hasLatestUserInStrict) {
+          const liveTargetData =
+            latestStoreUser.fp && latestStoreUser.fp.startsWith('user\0')
+              ? latestStoreUser.fp.slice('user\0'.length)
+              : (scope.chatMeta.lastActiveUserData || '');
+          const matchedTrailingUser = liveTargetData
+            ? trailingUnmarkedUsers.some(({ msg }) => unmarkedUserMatchesLiveTarget(msg, liveTargetData))
+            : false;
+          if (!matchedTrailingUser) {
+            return true;
+          }
+        } else if (
+          storeEndsOnAssistant &&
+          rawMessages[lastMarkedIdx]?.role === 'assistant' &&
+          !hasContinueSentinel
+        ) {
+          const latestStoreAssistFp =
+            storeEndsOnAssistant && seq.length > 0 ? seq[seq.length - 1]?.fp || '' : '';
+          const hasUnconfirmedUser = trailingUnmarkedUsers.some(
+            ({ fp }) => !(fp && confirmedPostFps.has(fp))
+          );
+          const hasUnconfirmedAssist = trailingUnmarkedAssists.some(
+            ({ fp }) => !(fp && (fp === latestStoreAssistFp || confirmedPostFps.has(fp)))
+          );
+          if (hasUnconfirmedUser || hasUnconfirmedAssist) {
             return true;
           }
         }

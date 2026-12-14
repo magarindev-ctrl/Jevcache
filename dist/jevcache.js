@@ -2451,34 +2451,71 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         // Inline or trailing system message — do not push as chat turn
       }
     }
-    // Exclude confirmed trailing unmarked assistant prefills (e.g. `Narrator prefill:`) that do not
-    // exist in the live chat store when preceded by a real chat turn (H6-R25, H6-R26), preventing
-    // false Continue detection and keeping `chatEnd` aligned across previous & current partitions.
+    // Exclude confirmed trailing unmarked assistant prefills (e.g. `Narrator prefill:`) and
+    // trailing unmarked post-chat user instructions (e.g. `[End] Reply now.`) that do not exist in
+    // the live chat store when preceded by the confirmed latest chat turn (H6-R25, H6-R26, H6-R30, H6-R32).
+    // When `chatMeta.trimmedTrailingPrefillCount` is explicitly recorded (including `0` for historical
+    // partitions), treat that recorded boundary as authoritative and NEVER re-evaluate against the
+    // current live store (so edited or deleted historical dialogue remains visible to rewrite detection).
     const storeFps = chatMeta?.storeTurnFingerprints;
+    const storeSeq = Array.isArray(chatMeta?.storeTurnSequence) ? chatMeta.storeTurnSequence : null;
+    const lastStoreSeqFp =
+      storeSeq && storeSeq.length > 0 ? storeSeq[storeSeq.length - 1]?.fp || '' : '';
     let trimmedTrailingPrefillCount = 0;
-    const savedPrefillCount = Number.isInteger(chatMeta?.trimmedTrailingPrefillCount)
+    const hasAuthoritativePrefillCount = Number.isInteger(chatMeta?.trimmedTrailingPrefillCount);
+    const savedPrefillCount = hasAuthoritativePrefillCount
       ? Math.max(0, chatMeta.trimmedTrailingPrefillCount)
       : 0;
-    if (chatIndices.length >= 2 && ((storeFps && storeFps.size > 0) || savedPrefillCount > 0)) {
+    if (
+      chatIndices.length >= 2 &&
+      (hasAuthoritativePrefillCount ? savedPrefillCount > 0 : Boolean(storeFps && storeFps.size > 0))
+    ) {
       while (chatIndices.length >= 2) {
         const tailIdx = chatIndices[chatIndices.length - 1];
         const tailMsg = list[tailIdx];
-        if (!tailMsg || tailMsg.role !== 'assistant' || isContinueMessage(tailMsg)) break;
+        if (
+          !tailMsg ||
+          (tailMsg.role !== 'assistant' && tailMsg.role !== 'user') ||
+          isContinueMessage(tailMsg)
+        ) {
+          break;
+        }
         const tailText = typeof tailMsg.content === 'string' ? tailMsg.content.trim() : '';
         if (!tailText) break;
-        const shouldTrimByStore = Boolean(
-          storeFps &&
-            storeFps.size > 0 &&
-            !storeFps.has(`assistant\0${tailText}`) &&
-            chatIndices.slice(0, -1).some((prevIdx) => {
-              const pm = list[prevIdx];
-              if (!pm || (pm.role !== 'user' && pm.role !== 'assistant')) return false;
-              const pt = typeof pm.content === 'string' ? pm.content.trim() : '';
-              return Boolean(pt && storeFps.has(`${pm.role}\0${pt}`));
-            })
-        );
-        const shouldTrimBySaved = trimmedTrailingPrefillCount < savedPrefillCount;
-        if (!shouldTrimByStore && !shouldTrimBySaved) break;
+        if (hasAuthoritativePrefillCount) {
+          if (trimmedTrailingPrefillCount >= savedPrefillCount) break;
+        } else if (tailMsg.role === 'assistant') {
+          const shouldTrimByStore = Boolean(
+            storeFps &&
+              storeFps.size > 0 &&
+              !storeFps.has(`assistant\0${tailText}`) &&
+              chatIndices.slice(0, -1).some((prevIdx) => {
+                const pm = list[prevIdx];
+                if (!pm || (pm.role !== 'user' && pm.role !== 'assistant')) return false;
+                const pt = typeof pm.content === 'string' ? pm.content.trim() : '';
+                return Boolean(pt && storeFps.has(`${pm.role}\0${pt}`));
+              })
+          );
+          if (!shouldTrimByStore) break;
+        } else {
+          // Trailing unmarked `user` post-chat card (e.g. `[End] Reply now.`): trim ONLY when not
+          // in the live store, non-multimodal, AND the live store's latest turn is already present
+          // earlier in `chatIndices` (so a modified active user turn is never misclassified).
+          const shouldTrimPostUser = Boolean(
+            storeFps &&
+              storeFps.size > 0 &&
+              lastStoreSeqFp &&
+              !hasMultimodal(tailMsg) &&
+              !storeFps.has(`user\0${tailText}`) &&
+              chatIndices.slice(0, -1).some((prevIdx) => {
+                const pm = list[prevIdx];
+                if (!pm || (pm.role !== 'user' && pm.role !== 'assistant')) return false;
+                const pt = typeof pm.content === 'string' ? pm.content.trim() : '';
+                return Boolean(pt && `${pm.role}\0${pt}` === lastStoreSeqFp);
+              })
+          );
+          if (!shouldTrimPostUser) break;
+        }
         chatIndices.pop();
         trimmedTrailingPrefillCount += 1;
       }
@@ -2514,7 +2551,7 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     rescuedAnchors,
     chatEnd,
     postChatStart,
-    ...(trimmedTrailingPrefillCount > 0 ? { trimmedTrailingPrefillCount } : {}),
+    trimmedTrailingPrefillCount,
     firstChatId:
       chatIndices.length > 0
         ? rescuedAnchors.get(chatIndices[0]) || getTurnMessageId(list[chatIndices[0]], chatIndices[0])
@@ -2579,7 +2616,13 @@ function isContinueMessage(msg) {
   if (!msg || typeof msg.content !== 'string') return false;
   return msg.content.trim() === CONTINUE_SENTINEL;
 }
-function detectContinueRequest(messages, prevRawMessages, chatMessageIds, chatMeta = null) {
+function detectContinueRequest(
+  messages,
+  prevRawMessages,
+  chatMessageIds,
+  chatMeta = null,
+  prevChatMeta = null
+) {
   const list = Array.isArray(messages) ? messages : [];
   if (list.length === 0) return false;
   // Explicit RisuAI continue sentinel (check both trailing tail and `part.chatEnd` so
@@ -2593,7 +2636,11 @@ function detectContinueRequest(messages, prevRawMessages, chatMessageIds, chatMe
   // (true "Continue" on the same response, NOT a brand new turn in empty-input RP).
   if (part.chatEnd >= 0 && list[part.chatEnd]?.role === 'assistant') {
     if (Array.isArray(prevRawMessages) && prevRawMessages.length > 0) {
-      const prevPart = partitionMessages(prevRawMessages, chatMessageIds, chatMeta);
+      const prevPart = partitionMessages(
+        prevRawMessages,
+        chatMessageIds,
+        prevChatMeta !== null ? prevChatMeta : chatMeta
+      );
       const prevEnd = prevPart.chatEnd;
       const currEndId = getTurnMessageId(list[part.chatEnd], part.chatEnd);
       const prevEndId = prevEnd >= 0 ? getTurnMessageId(prevRawMessages[prevEnd], prevEnd) : null;
@@ -3979,7 +4026,23 @@ function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null)
       return { isReroll: false, sameUserContent: false };
     }
 
-    const prevPart = partitionMessages(prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
+    // Partition previous raw request using its own saved rescued/prefill boundary (never the current
+    // live store fingerprints, so deleted/edited historical replies are never misclassified as prefills, H6-R30).
+    const prevPartMeta = {
+      ...(prevScopeState.lastRescuedChatMeta && typeof prevScopeState.lastRescuedChatMeta === 'object'
+        ? prevScopeState.lastRescuedChatMeta
+        : {}),
+      trimmedTrailingPrefillCount: Number.isInteger(
+        prevScopeState.lastRescuedChatMeta?.trimmedTrailingPrefillCount
+      )
+        ? prevScopeState.lastRescuedChatMeta.trimmedTrailingPrefillCount
+        : 0,
+      ...(Array.isArray(prevScopeState.historicalRescuedAnchors) &&
+      prevScopeState.historicalRescuedAnchors.length > 0
+        ? { historicalRescuedAnchors: prevScopeState.historicalRescuedAnchors }
+        : {}),
+    };
+    const prevPart = partitionMessages(prevScopeState.lastRawMessages, chatMessageIds, prevPartMeta);
     const currPart = partitionMessages(messages, chatMessageIds, chatMeta);
     const prevEntries = buildDisambiguatedEntries(prevScopeState.lastRawMessages, prevPart);
     const currEntries = buildDisambiguatedEntries(messages, currPart);
@@ -12360,9 +12423,10 @@ function slicePartitionForChatRange(fullPart, startOffset, endOffset) {
 
 function buildSavedRescuedChatMeta(rawList, part, chatMessageIds, chatMeta) {
   if (!part) return null;
-  const trimmedPrefills = Number.isInteger(part.trimmedTrailingPrefillCount) && part.trimmedTrailingPrefillCount > 0
-    ? part.trimmedTrailingPrefillCount
-    : 0;
+  const trimmedPrefills =
+    Number.isInteger(part.trimmedTrailingPrefillCount) && part.trimmedTrailingPrefillCount > 0
+      ? part.trimmedTrailingPrefillCount
+      : 0;
   const data = typeof chatMeta?.lastActiveUserData === 'string' ? chatMeta.lastActiveUserData.trim() : '';
   const lastIdx = part.chatEnd;
   const lastMsg = lastIdx >= 0 ? rawList[lastIdx] : null;
@@ -12376,7 +12440,8 @@ function buildSavedRescuedChatMeta(rawList, part, chatMessageIds, chatMeta) {
           lastMsg.removable !== true &&
           !(lastMemo && chatMessageIds && chatMessageIds.has(lastMemo))))
   );
-  if (!wasRescued && trimmedPrefills === 0) return null;
+  // Always persist authoritative `trimmedTrailingPrefillCount` (including `0`) so historical
+  // partitioning never re-classifies edited/deleted assistant dialogue as a trailing prefill (H6-R30).
   return {
     ...(wasRescued
       ? {
@@ -12385,7 +12450,7 @@ function buildSavedRescuedChatMeta(rawList, part, chatMessageIds, chatMeta) {
             typeof chatMeta?.lastActiveUserChatId === 'string' ? chatMeta.lastActiveUserChatId.trim() : '',
         }
       : {}),
-    ...(trimmedPrefills > 0 ? { trimmedTrailingPrefillCount: trimmedPrefills } : {}),
+    trimmedTrailingPrefillCount: trimmedPrefills,
   };
 }
 
@@ -12510,17 +12575,24 @@ function buildUpdatedHistoricalRescuedAnchors(prevAnchors, rawList, part, chatMe
   return list.length > 32 ? list.slice(-32) : list;
 }
 
-function withHistoricalRescuedAnchors(meta, historicalAnchors, storeTurnFingerprints = null) {
+function withHistoricalRescuedAnchors(meta, historicalAnchors, { historical = false } = {}) {
   const hasAnchors = Array.isArray(historicalAnchors) && historicalAnchors.length > 0;
-  const hasStoreFps = storeTurnFingerprints && storeTurnFingerprints.size > 0;
-  if (!hasAnchors && !hasStoreFps) {
+  if (!hasAnchors && !historical) {
     return meta || null;
   }
-  return {
-    ...(meta && typeof meta === 'object' ? meta : {}),
-    ...(hasAnchors ? { historicalRescuedAnchors: historicalAnchors } : {}),
-    ...(hasStoreFps && !meta?.storeTurnFingerprints ? { storeTurnFingerprints } : {}),
-  };
+  const base = meta && typeof meta === 'object' ? { ...meta } : {};
+  if (historical) {
+    // Historical partitions must rely solely on their own recorded prefill count (never live store
+    // fingerprints, which lose edited/deleted historical assistant turns, H6-R30).
+    delete base.storeTurnFingerprints;
+    if (!Number.isInteger(base.trimmedTrailingPrefillCount)) {
+      base.trimmedTrailingPrefillCount = 0;
+    }
+  }
+  if (hasAnchors) {
+    base.historicalRescuedAnchors = historicalAnchors;
+  }
+  return base;
 }
 
 /**
@@ -14396,7 +14468,18 @@ async function processRequestTurn({
 
   // 3. Continue request detection -> transient pass keeping frozen prefix intact with zero ledger
   //    mutation on fast path, OR state-immutable raw passthrough when non-fast-path (H3).
-  const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds, initialChatMeta);
+  const contPrevMeta = withHistoricalRescuedAnchors(
+    prevScopeState.lastRescuedChatMeta,
+    prevScopeState.historicalRescuedAnchors,
+    { historical: true }
+  );
+  const isContinue = detectContinueRequest(
+    rawList,
+    prevScopeState.lastRawMessages,
+    chatMessageIds,
+    initialChatMeta,
+    contPrevMeta
+  );
   if (isContinue) {
     if (!layoutSettingChanged) {
       const contPostCount = validateDetectedPostCount(
@@ -14404,11 +14487,6 @@ async function processRequestTurn({
         rawList,
         prevScopeState.detectedPostCount || 0,
         chatMessageIds
-      );
-      const contPrevMeta = withHistoricalRescuedAnchors(
-        prevScopeState.lastRescuedChatMeta,
-        prevScopeState.historicalRescuedAnchors,
-        chatMeta?.storeTurnFingerprints || null
       );
       const contHistory = detectRewrittenHistory(
         prevScopeState.lastRawMessages,
@@ -14887,7 +14965,7 @@ async function processRequestTurn({
   const prevRescuedChatMeta = withHistoricalRescuedAnchors(
     workingPrev.lastRescuedChatMeta,
     workingPrev.historicalRescuedAnchors,
-    chatMeta?.storeTurnFingerprints || null
+    { historical: true }
   );
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
@@ -18859,9 +18937,10 @@ function createJevcacheController(api, options = {}) {
    *   permitted, while replaced historical turns inside a gap or unconfirmed user turns extending
    *   past a stored trailing assistant reply are rejected.
    */
-  function matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope) {
+  function matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps = null) {
     const seq = scope?.chatMeta?.storeTurnSequence;
     if (!Array.isArray(seq) || seq.length < 2) return false;
+    const storeEndsOnAssistant = seq[seq.length - 1]?.role === 'assistant';
     let lastUserSeqIdx = -1;
     for (let j = seq.length - 1; j >= 0; j--) {
       if (seq[j].role === 'user') {
@@ -18877,8 +18956,17 @@ function createJevcacheController(api, options = {}) {
 
     for (let k = strictTurns.length - 1; k >= 0; k--) {
       const t = strictTurns[k];
+      // Treat an unmatched trailing unmarked assistant message as a prefill ONLY when:
+      // - the live store ends on a user turn (normal turn + trailing prefill, H6-R25/R26), OR
+      // - this exact prefill fingerprint was already confirmed in this chat's previous post-chat
+      //   messages (empty-input Generate with recurring prefill).
+      // Otherwise, an unconfirmed trailing assistant reply extending past `[u1, a1]` (H6-R31) is rejected.
       const isTrailingUnmarkedAssist =
-        k === strictTurns.length - 1 && !t.removable && !t.hasMemo && t.role === 'assistant';
+        k === strictTurns.length - 1 &&
+        !t.removable &&
+        !t.hasMemo &&
+        t.role === 'assistant' &&
+        (!storeEndsOnAssistant || Boolean(t.fp && confirmedPostFps && confirmedPostFps.has(t.fp)));
       const isUnmarkedUserCandidate =
         !t.removable && !t.hasMemo && t.role === 'user' && (t.inChatWindow || t.fallbackTurn);
 
@@ -18910,10 +18998,15 @@ function createJevcacheController(api, options = {}) {
     if (!hasAssistant || !hasUser) return false;
     if (lastMatch.seqIdx < lastUserSeqIdx) return false;
 
-    // Reject unconfirmed new user turn extending past a stored trailing assistant reply (H6-R27 at-fork).
+    // Reject unconfirmed new user turn extending past a stored trailing assistant reply (H6-R27 at-fork),
+    // while allowing previously confirmed recurring post-chat user instructions (H6-R32).
     if (
       seq[lastMatch.seqIdx]?.role === 'assistant' &&
-      skippedUnmarkedUserTurnPositions.some((pos) => pos > lastMatch.turnPos)
+      skippedUnmarkedUserTurnPositions.some((pos) => {
+        if (pos <= lastMatch.turnPos) return false;
+        const fp = strictTurns[pos]?.fp || '';
+        return !(fp && confirmedPostFps && confirmedPostFps.has(fp));
+      })
     ) {
       return false;
     }
@@ -19115,6 +19208,90 @@ function createJevcacheController(api, options = {}) {
       }
     }
 
+    // Collect previously confirmed recurring post-chat instructions & prefills belonging to THIS
+    // resolved scope (H6-R31, H6-R32) so empty-input Generate with recurring `[End] Reply now.` or
+    // `Narrator prefill:` keeps caching while unknown trailing extensions remain rejected.
+    const confirmedPostFps = new Set();
+    if (hasPrev && prevMatchedStore) {
+      const storeFps = scope?.chatMeta?.storeTurnFingerprints;
+      const isUnmarkedNonStorePost = (m) => {
+        if (!m || (m.role !== 'user' && m.role !== 'assistant')) return false;
+        if (m.removable === true || m.name === DELTA_MSG_NAME) return false;
+        if (typeof m.name === 'string' && m.name.startsWith('example_')) return false;
+        const memo = typeof m.memo === 'string' ? m.memo.trim() : '';
+        if (memo && !NON_CHAT_MEMOS_SET.has(memo)) return false;
+        const txt = extractMessageTextForScope(m);
+        if (!txt || txt === CONTINUE_SENTINEL) return false;
+        const fp = `${m.role}\0${txt}`;
+        if (storeFps && storeFps.has(fp)) return false;
+        return fp;
+      };
+      if (Array.isArray(prevScopeState.lastPostMessages)) {
+        for (const m of prevScopeState.lastPostMessages) {
+          const fp = isUnmarkedNonStorePost(m);
+          if (fp) confirmedPostFps.add(fp);
+        }
+      }
+      // On fully stripped requests where recurring trailing unmarked `user` instructions (e.g.
+      // `[End] Reply now.`) have not been split into `lastPostMessages`, recognize them when they
+      // sit strictly after a store-matched `user` turn (Turn 1 baseline `[u1, [End]]`) OR recurred
+      // at the trailing tail across two consecutive committed turns (`beforeLastTurn` -> `lastRawMessages`).
+      if (
+        (!Array.isArray(prevScopeState.lastPostMessages) || prevScopeState.lastPostMessages.length === 0) &&
+        Array.isArray(prevScopeState.lastRawMessages) &&
+        prevScopeState.lastRawMessages.length > 0 &&
+        storeFps &&
+        storeFps.size > 0
+      ) {
+        const prevRawList = prevScopeState.lastRawMessages;
+        let lastStoreMatchIdx = -1;
+        let lastStoreMatchRole = null;
+        for (let i = 0; i < prevRawList.length; i++) {
+          const m = prevRawList[i];
+          if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+          const txt = extractMessageTextForScope(m);
+          if (txt && storeFps.has(`${m.role}\0${txt}`)) {
+            lastStoreMatchIdx = i;
+            lastStoreMatchRole = m.role;
+          }
+        }
+        if (lastStoreMatchIdx >= 0) {
+          if (lastStoreMatchRole === 'user') {
+            for (let i = lastStoreMatchIdx + 1; i < prevRawList.length; i++) {
+              const m = prevRawList[i];
+              if (!m || m.role !== 'user') continue;
+              const fp = isUnmarkedNonStorePost(m);
+              if (fp) confirmedPostFps.add(fp);
+            }
+          } else if (Array.isArray(prevScopeState.beforeLastTurn?.lastRawMessages)) {
+            const earlierTailFps = new Set();
+            const earlierRaw = prevScopeState.beforeLastTurn.lastRawMessages;
+            for (let i = earlierRaw.length - 1; i >= 0; i--) {
+              const m = earlierRaw[i];
+              if (!m) continue;
+              if (m.role === 'user') {
+                const fp = isUnmarkedNonStorePost(m);
+                if (fp) {
+                  earlierTailFps.add(fp);
+                  continue;
+                }
+              }
+              if (m.role === 'system') continue;
+              break;
+            }
+            for (let i = lastStoreMatchIdx + 1; i < prevRawList.length; i++) {
+              const m = prevRawList[i];
+              if (!m || m.role !== 'user') continue;
+              const fp = isUnmarkedNonStorePost(m);
+              if (fp && earlierTailFps.has(fp)) {
+                confirmedPostFps.add(fp);
+              }
+            }
+          }
+        }
+      }
+    }
+
     // Single incoming user turn (e.g. Turn 1, sliding-window single active-user, stripped user, or image-only turn):
     // Live active user takes strict precedence over stale cached baselines (H6-R14, H6-R15, H6-R18..R20, H6-R23).
     const matchesSingleUserTurn = (sole) => {
@@ -19184,8 +19361,8 @@ function createJevcacheController(api, options = {}) {
         return !matchesSingleUserTurn(strictTurns[0]);
       }
       if (hasAnyAssistant) {
-        // Multi-turn with assistant reply(s): require ordered gap-free store correspondence reaching the live active user.
-        if (matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope)) {
+        // Multi-turn with assistant reply(s): require ordered chronological store correspondence reaching the live active user.
+        if (matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps)) {
           return false;
         }
         // Special case: Turn 1 (single user + post-chat cards + trailing unmatched assistant prefill, no stored assistant yet).
@@ -19193,7 +19370,8 @@ function createJevcacheController(api, options = {}) {
         const lastIsUnmatchedAssist =
           strictTurns[strictTurns.length - 1].role === 'assistant' &&
           turnMatchesScopeStore(strictTurns[strictTurns.length - 1], scope) === false;
-        if (!nonTrailingAssist && lastIsUnmatchedAssist) {
+        const storeEndsOnAssistant = seq.length > 0 && seq[seq.length - 1]?.role === 'assistant';
+        if (!nonTrailingAssist && lastIsUnmatchedAssist && !storeEndsOnAssistant) {
           const userTurns = strictTurns.slice(0, -1).filter((t) => t.role === 'user');
           return !userTurns.some((t) => matchesSingleUserTurn(t));
         }
@@ -19204,12 +19382,12 @@ function createJevcacheController(api, options = {}) {
       return !strictTurns.some((t) => t.role === 'user' && matchesSingleUserTurn(t));
     }
 
-    // Check ordered gap-free store correspondence first when unmarked inline depth cards (Depth-1, Depth-2, ...)
+    // Check ordered chronological store correspondence first when unmarked inline depth cards (Depth-1, Depth-2, ...)
     // may appear inside a single-marker conversation window (H6-R17, H6-R21).
     const hasUnmarkedUserInWindow = strictTurns.some(
       (t) => !t.removable && !t.hasMemo && t.role === 'user' && t.inChatWindow
     );
-    if (hasUnmarkedUserInWindow && matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope)) {
+    if (hasUnmarkedUserInWindow && matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps)) {
       return false;
     }
 
@@ -19228,13 +19406,18 @@ function createJevcacheController(api, options = {}) {
       }
     }
 
-    // 2. Final turn correspondence & parent-at-fork / repeated-text protection (H6-R6..R12, H6-R27, H6-R28):
+    // 2. Final turn correspondence & parent-at-fork / repeated-text / assistant-ended fork protection
+    //    (H6-R6..R12, H6-R27, H6-R28, H6-R31):
     const lastTurn = strictTurns[strictTurns.length - 1];
     const lastStoreHit = turnMatchesScopeStore(lastTurn, scope);
     if (lastStoreHit === false) {
-      // An incoming active user turn that does not exist in the resolved chat store extends the chat
-      // beyond its confirmed history (e.g. parent chat at fork point `[u1, a1]` receiving `a-u2`, H6-R27).
-      if (lastTurn.role === 'user') {
+      // An incoming active user turn OR marked assistant turn (`removable: true` / `memo`) that
+      // does not exist in the resolved chat store extends the chat beyond its confirmed history
+      // (e.g. parent chat at fork point `[u1, a1]` receiving `a-u2` or empty-input `a2`, H6-R27, H6-R31).
+      if (
+        lastTurn.role === 'user' ||
+        (lastTurn.role === 'assistant' && (lastTurn.hasMemo || lastTurn.removable))
+      ) {
         if (!hasPrev || !prevMatchedStore || !turnMatchesPrevLookup(lastTurn, prevMemoSet, prevFpSet)) {
           return true;
         }
@@ -19256,20 +19439,25 @@ function createJevcacheController(api, options = {}) {
       if (!(lastTurn.mmFp && hasPrev && prevMatchedStore && prevMmFpSet.has(lastTurn.mmFp))) {
         return true;
       }
-    } else if (lastStoreHit === true && lastTurn.role === 'user' && !lastTurn.hasMemo && seq.length >= 2) {
+    } else if (lastStoreHit === true && !lastTurn.hasMemo && seq.length >= 2) {
       // Memo-stripped multi-turn requests (`removable: true`, no memo): enforce ordered chronological
-      // correspondence reaching the live current user so repeated RP inputs ("Keep going.") matching
-      // an older turn cannot bypass validation (H6-R27, H6-R28).
-      if (!matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope)) {
+      // correspondence reaching the live active turn so repeated RP inputs ("Keep going." or repeated
+      // assistant text) matching an older turn cannot bypass validation (H6-R27, H6-R28, H6-R31).
+      if (strictTurns.length >= 2) {
+        if (!matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps)) {
+          return true;
+        }
+      } else if (lastTurn.role === 'assistant' && !turnMatchesSeqEntry(lastTurn, seq[seq.length - 1])) {
         return true;
       }
     }
 
-    // 3. Forked chat with stripped newest active user (historical turns keep canonical markers, newest user
-    //    loses both `memo` and `removable`, H6-R24, H6-R27):
+    // 3. Forked chat with stripped newest turn (historical turns keep canonical markers, newest turn
+    //    loses both `memo` and `removable`, H6-R24, H6-R27, H6-R31, H6-R32):
     //    - Case 3a: `strictTurns` ends BEFORE `latestStoreUser` and unmarked trailing user(s) follow -> one must match `latestStoreUser`.
     //    - Case 3b: Resolved store ends on `assistant` (`[u1, a1]` at fork point) AND `lastMarkedIdx` is `assistant`,
-    //      yet unmarked trailing user message(s) extend past `a1` (without `CONTINUE_SENTINEL`) -> reject unconfirmed extension.
+    //      yet unconfirmed unmarked trailing user/assistant message(s) (not in `confirmedPostFps` and without
+    //      `CONTINUE_SENTINEL`) extend past `a1` -> reject unconfirmed extension.
     if (Array.isArray(rawMessages) && rawMessages.length > 0 && latestStoreUser) {
       const hasLatestUserInStrict = strictTurns.some((t) =>
         turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp)
@@ -19295,34 +19483,47 @@ function createJevcacheController(api, options = {}) {
           (m) => m && typeof m.content === 'string' && m.content.trim() === CONTINUE_SENTINEL
         );
         const trailingUnmarkedUsers = [];
+        const trailingUnmarkedAssists = [];
         for (let i = lastMarkedIdx + 1; i < rawMessages.length; i++) {
           const m = rawMessages[i];
-          if (!m || m.role !== 'user') continue;
+          if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
           if (m.removable === false || m.name === DELTA_MSG_NAME) continue;
           if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
           if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
           const txt = extractMessageTextForScope(m);
           if (txt === CONTINUE_SENTINEL) continue;
           if (!txt && !hasUsableStructuredPayload(m)) continue;
-          trailingUnmarkedUsers.push(m);
+          if (m.role === 'user') {
+            trailingUnmarkedUsers.push({ msg: m, fp: txt ? `user\0${txt}` : '' });
+          } else {
+            trailingUnmarkedAssists.push({ msg: m, fp: txt ? `assistant\0${txt}` : '' });
+          }
         }
-        if (trailingUnmarkedUsers.length > 0) {
-          if (!hasLatestUserInStrict) {
-            const liveTargetData =
-              latestStoreUser.fp && latestStoreUser.fp.startsWith('user\0')
-                ? latestStoreUser.fp.slice('user\0'.length)
-                : (scope.chatMeta.lastActiveUserData || '');
-            const matchedTrailingUser = liveTargetData
-              ? trailingUnmarkedUsers.some((m) => unmarkedUserMatchesLiveTarget(m, liveTargetData))
-              : false;
-            if (!matchedTrailingUser) {
-              return true;
-            }
-          } else if (
-            storeEndsOnAssistant &&
-            rawMessages[lastMarkedIdx]?.role === 'assistant' &&
-            !hasContinueSentinel
-          ) {
+        if (trailingUnmarkedUsers.length > 0 && !hasLatestUserInStrict) {
+          const liveTargetData =
+            latestStoreUser.fp && latestStoreUser.fp.startsWith('user\0')
+              ? latestStoreUser.fp.slice('user\0'.length)
+              : (scope.chatMeta.lastActiveUserData || '');
+          const matchedTrailingUser = liveTargetData
+            ? trailingUnmarkedUsers.some(({ msg }) => unmarkedUserMatchesLiveTarget(msg, liveTargetData))
+            : false;
+          if (!matchedTrailingUser) {
+            return true;
+          }
+        } else if (
+          storeEndsOnAssistant &&
+          rawMessages[lastMarkedIdx]?.role === 'assistant' &&
+          !hasContinueSentinel
+        ) {
+          const latestStoreAssistFp =
+            storeEndsOnAssistant && seq.length > 0 ? seq[seq.length - 1]?.fp || '' : '';
+          const hasUnconfirmedUser = trailingUnmarkedUsers.some(
+            ({ fp }) => !(fp && confirmedPostFps.has(fp))
+          );
+          const hasUnconfirmedAssist = trailingUnmarkedAssists.some(
+            ({ fp }) => !(fp && (fp === latestStoreAssistFp || confirmedPostFps.has(fp)))
+          );
+          if (hasUnconfirmedUser || hasUnconfirmedAssist) {
             return true;
           }
         }

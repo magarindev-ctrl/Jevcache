@@ -636,34 +636,71 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         // Inline or trailing system message — do not push as chat turn
       }
     }
-    // Exclude confirmed trailing unmarked assistant prefills (e.g. `Narrator prefill:`) that do not
-    // exist in the live chat store when preceded by a real chat turn (H6-R25, H6-R26), preventing
-    // false Continue detection and keeping `chatEnd` aligned across previous & current partitions.
+    // Exclude confirmed trailing unmarked assistant prefills (e.g. `Narrator prefill:`) and
+    // trailing unmarked post-chat user instructions (e.g. `[End] Reply now.`) that do not exist in
+    // the live chat store when preceded by the confirmed latest chat turn (H6-R25, H6-R26, H6-R30, H6-R32).
+    // When `chatMeta.trimmedTrailingPrefillCount` is explicitly recorded (including `0` for historical
+    // partitions), treat that recorded boundary as authoritative and NEVER re-evaluate against the
+    // current live store (so edited or deleted historical dialogue remains visible to rewrite detection).
     const storeFps = chatMeta?.storeTurnFingerprints;
+    const storeSeq = Array.isArray(chatMeta?.storeTurnSequence) ? chatMeta.storeTurnSequence : null;
+    const lastStoreSeqFp =
+      storeSeq && storeSeq.length > 0 ? storeSeq[storeSeq.length - 1]?.fp || '' : '';
     let trimmedTrailingPrefillCount = 0;
-    const savedPrefillCount = Number.isInteger(chatMeta?.trimmedTrailingPrefillCount)
+    const hasAuthoritativePrefillCount = Number.isInteger(chatMeta?.trimmedTrailingPrefillCount);
+    const savedPrefillCount = hasAuthoritativePrefillCount
       ? Math.max(0, chatMeta.trimmedTrailingPrefillCount)
       : 0;
-    if (chatIndices.length >= 2 && ((storeFps && storeFps.size > 0) || savedPrefillCount > 0)) {
+    if (
+      chatIndices.length >= 2 &&
+      (hasAuthoritativePrefillCount ? savedPrefillCount > 0 : Boolean(storeFps && storeFps.size > 0))
+    ) {
       while (chatIndices.length >= 2) {
         const tailIdx = chatIndices[chatIndices.length - 1];
         const tailMsg = list[tailIdx];
-        if (!tailMsg || tailMsg.role !== 'assistant' || isContinueMessage(tailMsg)) break;
+        if (
+          !tailMsg ||
+          (tailMsg.role !== 'assistant' && tailMsg.role !== 'user') ||
+          isContinueMessage(tailMsg)
+        ) {
+          break;
+        }
         const tailText = typeof tailMsg.content === 'string' ? tailMsg.content.trim() : '';
         if (!tailText) break;
-        const shouldTrimByStore = Boolean(
-          storeFps &&
-            storeFps.size > 0 &&
-            !storeFps.has(`assistant\0${tailText}`) &&
-            chatIndices.slice(0, -1).some((prevIdx) => {
-              const pm = list[prevIdx];
-              if (!pm || (pm.role !== 'user' && pm.role !== 'assistant')) return false;
-              const pt = typeof pm.content === 'string' ? pm.content.trim() : '';
-              return Boolean(pt && storeFps.has(`${pm.role}\0${pt}`));
-            })
-        );
-        const shouldTrimBySaved = trimmedTrailingPrefillCount < savedPrefillCount;
-        if (!shouldTrimByStore && !shouldTrimBySaved) break;
+        if (hasAuthoritativePrefillCount) {
+          if (trimmedTrailingPrefillCount >= savedPrefillCount) break;
+        } else if (tailMsg.role === 'assistant') {
+          const shouldTrimByStore = Boolean(
+            storeFps &&
+              storeFps.size > 0 &&
+              !storeFps.has(`assistant\0${tailText}`) &&
+              chatIndices.slice(0, -1).some((prevIdx) => {
+                const pm = list[prevIdx];
+                if (!pm || (pm.role !== 'user' && pm.role !== 'assistant')) return false;
+                const pt = typeof pm.content === 'string' ? pm.content.trim() : '';
+                return Boolean(pt && storeFps.has(`${pm.role}\0${pt}`));
+              })
+          );
+          if (!shouldTrimByStore) break;
+        } else {
+          // Trailing unmarked `user` post-chat card (e.g. `[End] Reply now.`): trim ONLY when not
+          // in the live store, non-multimodal, AND the live store's latest turn is already present
+          // earlier in `chatIndices` (so a modified active user turn is never misclassified).
+          const shouldTrimPostUser = Boolean(
+            storeFps &&
+              storeFps.size > 0 &&
+              lastStoreSeqFp &&
+              !hasMultimodal(tailMsg) &&
+              !storeFps.has(`user\0${tailText}`) &&
+              chatIndices.slice(0, -1).some((prevIdx) => {
+                const pm = list[prevIdx];
+                if (!pm || (pm.role !== 'user' && pm.role !== 'assistant')) return false;
+                const pt = typeof pm.content === 'string' ? pm.content.trim() : '';
+                return Boolean(pt && `${pm.role}\0${pt}` === lastStoreSeqFp);
+              })
+          );
+          if (!shouldTrimPostUser) break;
+        }
         chatIndices.pop();
         trimmedTrailingPrefillCount += 1;
       }
@@ -699,7 +736,7 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     rescuedAnchors,
     chatEnd,
     postChatStart,
-    ...(trimmedTrailingPrefillCount > 0 ? { trimmedTrailingPrefillCount } : {}),
+    trimmedTrailingPrefillCount,
     firstChatId:
       chatIndices.length > 0
         ? rescuedAnchors.get(chatIndices[0]) || getTurnMessageId(list[chatIndices[0]], chatIndices[0])
@@ -768,7 +805,13 @@ export function isContinueMessage(msg) {
   return msg.content.trim() === CONTINUE_SENTINEL;
 }
 
-export function detectContinueRequest(messages, prevRawMessages, chatMessageIds, chatMeta = null) {
+export function detectContinueRequest(
+  messages,
+  prevRawMessages,
+  chatMessageIds,
+  chatMeta = null,
+  prevChatMeta = null
+) {
   const list = Array.isArray(messages) ? messages : [];
   if (list.length === 0) return false;
   // Explicit RisuAI continue sentinel (check both trailing tail and `part.chatEnd` so
@@ -782,7 +825,11 @@ export function detectContinueRequest(messages, prevRawMessages, chatMessageIds,
   // (true "Continue" on the same response, NOT a brand new turn in empty-input RP).
   if (part.chatEnd >= 0 && list[part.chatEnd]?.role === 'assistant') {
     if (Array.isArray(prevRawMessages) && prevRawMessages.length > 0) {
-      const prevPart = partitionMessages(prevRawMessages, chatMessageIds, chatMeta);
+      const prevPart = partitionMessages(
+        prevRawMessages,
+        chatMessageIds,
+        prevChatMeta !== null ? prevChatMeta : chatMeta
+      );
       const prevEnd = prevPart.chatEnd;
       const currEndId = getTurnMessageId(list[part.chatEnd], part.chatEnd);
       const prevEndId = prevEnd >= 0 ? getTurnMessageId(prevRawMessages[prevEnd], prevEnd) : null;
@@ -2172,7 +2219,23 @@ export function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta 
       return { isReroll: false, sameUserContent: false };
     }
 
-    const prevPart = partitionMessages(prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
+    // Partition previous raw request using its own saved rescued/prefill boundary (never the current
+    // live store fingerprints, so deleted/edited historical replies are never misclassified as prefills, H6-R30).
+    const prevPartMeta = {
+      ...(prevScopeState.lastRescuedChatMeta && typeof prevScopeState.lastRescuedChatMeta === 'object'
+        ? prevScopeState.lastRescuedChatMeta
+        : {}),
+      trimmedTrailingPrefillCount: Number.isInteger(
+        prevScopeState.lastRescuedChatMeta?.trimmedTrailingPrefillCount
+      )
+        ? prevScopeState.lastRescuedChatMeta.trimmedTrailingPrefillCount
+        : 0,
+      ...(Array.isArray(prevScopeState.historicalRescuedAnchors) &&
+      prevScopeState.historicalRescuedAnchors.length > 0
+        ? { historicalRescuedAnchors: prevScopeState.historicalRescuedAnchors }
+        : {}),
+    };
+    const prevPart = partitionMessages(prevScopeState.lastRawMessages, chatMessageIds, prevPartMeta);
     const currPart = partitionMessages(messages, chatMessageIds, chatMeta);
     const prevEntries = buildDisambiguatedEntries(prevScopeState.lastRawMessages, prevPart);
     const currEntries = buildDisambiguatedEntries(messages, currPart);

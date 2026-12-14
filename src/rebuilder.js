@@ -1069,9 +1069,10 @@ function slicePartitionForChatRange(fullPart, startOffset, endOffset) {
 
 function buildSavedRescuedChatMeta(rawList, part, chatMessageIds, chatMeta) {
   if (!part) return null;
-  const trimmedPrefills = Number.isInteger(part.trimmedTrailingPrefillCount) && part.trimmedTrailingPrefillCount > 0
-    ? part.trimmedTrailingPrefillCount
-    : 0;
+  const trimmedPrefills =
+    Number.isInteger(part.trimmedTrailingPrefillCount) && part.trimmedTrailingPrefillCount > 0
+      ? part.trimmedTrailingPrefillCount
+      : 0;
   const data = typeof chatMeta?.lastActiveUserData === 'string' ? chatMeta.lastActiveUserData.trim() : '';
   const lastIdx = part.chatEnd;
   const lastMsg = lastIdx >= 0 ? rawList[lastIdx] : null;
@@ -1085,7 +1086,8 @@ function buildSavedRescuedChatMeta(rawList, part, chatMessageIds, chatMeta) {
           lastMsg.removable !== true &&
           !(lastMemo && chatMessageIds && chatMessageIds.has(lastMemo))))
   );
-  if (!wasRescued && trimmedPrefills === 0) return null;
+  // Always persist authoritative `trimmedTrailingPrefillCount` (including `0`) so historical
+  // partitioning never re-classifies edited/deleted assistant dialogue as a trailing prefill (H6-R30).
   return {
     ...(wasRescued
       ? {
@@ -1094,7 +1096,7 @@ function buildSavedRescuedChatMeta(rawList, part, chatMessageIds, chatMeta) {
             typeof chatMeta?.lastActiveUserChatId === 'string' ? chatMeta.lastActiveUserChatId.trim() : '',
         }
       : {}),
-    ...(trimmedPrefills > 0 ? { trimmedTrailingPrefillCount: trimmedPrefills } : {}),
+    trimmedTrailingPrefillCount: trimmedPrefills,
   };
 }
 
@@ -1219,17 +1221,24 @@ function buildUpdatedHistoricalRescuedAnchors(prevAnchors, rawList, part, chatMe
   return list.length > 32 ? list.slice(-32) : list;
 }
 
-function withHistoricalRescuedAnchors(meta, historicalAnchors, storeTurnFingerprints = null) {
+function withHistoricalRescuedAnchors(meta, historicalAnchors, { historical = false } = {}) {
   const hasAnchors = Array.isArray(historicalAnchors) && historicalAnchors.length > 0;
-  const hasStoreFps = storeTurnFingerprints && storeTurnFingerprints.size > 0;
-  if (!hasAnchors && !hasStoreFps) {
+  if (!hasAnchors && !historical) {
     return meta || null;
   }
-  return {
-    ...(meta && typeof meta === 'object' ? meta : {}),
-    ...(hasAnchors ? { historicalRescuedAnchors: historicalAnchors } : {}),
-    ...(hasStoreFps && !meta?.storeTurnFingerprints ? { storeTurnFingerprints } : {}),
-  };
+  const base = meta && typeof meta === 'object' ? { ...meta } : {};
+  if (historical) {
+    // Historical partitions must rely solely on their own recorded prefill count (never live store
+    // fingerprints, which lose edited/deleted historical assistant turns, H6-R30).
+    delete base.storeTurnFingerprints;
+    if (!Number.isInteger(base.trimmedTrailingPrefillCount)) {
+      base.trimmedTrailingPrefillCount = 0;
+    }
+  }
+  if (hasAnchors) {
+    base.historicalRescuedAnchors = historicalAnchors;
+  }
+  return base;
 }
 
 /**
@@ -3105,7 +3114,18 @@ export async function processRequestTurn({
 
   // 3. Continue request detection -> transient pass keeping frozen prefix intact with zero ledger
   //    mutation on fast path, OR state-immutable raw passthrough when non-fast-path (H3).
-  const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds, initialChatMeta);
+  const contPrevMeta = withHistoricalRescuedAnchors(
+    prevScopeState.lastRescuedChatMeta,
+    prevScopeState.historicalRescuedAnchors,
+    { historical: true }
+  );
+  const isContinue = detectContinueRequest(
+    rawList,
+    prevScopeState.lastRawMessages,
+    chatMessageIds,
+    initialChatMeta,
+    contPrevMeta
+  );
   if (isContinue) {
     if (!layoutSettingChanged) {
       const contPostCount = validateDetectedPostCount(
@@ -3113,11 +3133,6 @@ export async function processRequestTurn({
         rawList,
         prevScopeState.detectedPostCount || 0,
         chatMessageIds
-      );
-      const contPrevMeta = withHistoricalRescuedAnchors(
-        prevScopeState.lastRescuedChatMeta,
-        prevScopeState.historicalRescuedAnchors,
-        chatMeta?.storeTurnFingerprints || null
       );
       const contHistory = detectRewrittenHistory(
         prevScopeState.lastRawMessages,
@@ -3596,7 +3611,7 @@ export async function processRequestTurn({
   const prevRescuedChatMeta = withHistoricalRescuedAnchors(
     workingPrev.lastRescuedChatMeta,
     workingPrev.historicalRescuedAnchors,
-    chatMeta?.storeTurnFingerprints || null
+    { historical: true }
   );
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
