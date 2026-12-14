@@ -2603,3 +2603,244 @@ test('H1ai: Same-paragraph bare <-> occN multiplicity flip propagates invalidati
     assert.equal(lastRes.summary.refCount, 0, `${name}: T4 L1 revert must NOT resurrect stale ref T1-1`);
   }
 });
+
+test('H1aj: Attributed XML group (<Party id="red">) preserves Name: owner prefix when Carol is inserted ahead of Alice, and Member rename invalidates old owner (H1-R26)', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+
+  const mkParty = (aHp, bHp, withCarol = false) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party id="red">\n${withCarol ? 'Name: Carol\nHP: 100\nRole: Archer\n\n' : ''}Name: Alice\nHP: ${aHp}\nRole: Knight\n\nName: Bob\nHP: ${bHp}\nRole: Mage\n</Party>`;
+
+  for (const aliceT3Hp of [70, 90]) {
+    const r1 = await processRequestTurn({
+      scopeKey: `h1aj_party_${aliceT3Hp}`,
+      currRawMessages: [{ role: 'system', content: mkParty(100, 100, false) }, { role: 'user', memo: 'u1', content: 't1' }],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 1000,
+    });
+    const r2 = await processRequestTurn({
+      scopeKey: `h1aj_party_${aliceT3Hp}`,
+      currRawMessages: [
+        { role: 'system', content: mkParty(85, 90, false) },
+        { role: 'user', memo: 'u1', content: 't1' },
+        { role: 'assistant', memo: 'a1', content: 'r1' },
+        { role: 'user', memo: 'u2', content: 't2' },
+      ],
+      prevScopeState: r1.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 2000,
+    });
+    const t1Items = r2.nextScopeState.ledger.turns[0].items;
+    const aliceT1 = t1Items.find((it) => it.text === 'HP: 85');
+    const bobT1 = t1Items.find((it) => it.text === 'HP: 90');
+    assert.ok(aliceT1 && bobT1);
+    assert.ok(aliceT1.key.includes('owner:alice:field:hp'), `Expected owner:alice key, got ${aliceT1.key}`);
+    assert.ok(bobT1.key.includes('owner:bob:field:hp'), `Expected owner:bob key, got ${bobT1.key}`);
+
+    const r3 = await processRequestTurn({
+      scopeKey: `h1aj_party_${aliceT3Hp}`,
+      currRawMessages: [
+        { role: 'system', content: mkParty(aliceT3Hp, 90, true) },
+        { role: 'user', memo: 'u1', content: 't1' },
+        { role: 'assistant', memo: 'a1', content: 'r1' },
+        { role: 'user', memo: 'u2', content: 't2' },
+        { role: 'assistant', memo: 'a2', content: 'r2' },
+        { role: 'user', memo: 'u3', content: 't3' },
+      ],
+      prevScopeState: r2.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 3000,
+    });
+    assert.equal(r3.summary.refCount, 0, `aliceT3Hp=${aliceT3Hp}: Alice must NEVER ref Bob T1-2`);
+    const aliceT2 = r3.nextScopeState.ledger.turns[1].items.find((it) => it.ownerLabel === 'alice');
+    assert.ok(aliceT2, `aliceT3Hp=${aliceT3Hp}: Alice update must be emitted`);
+    assert.equal(aliceT2.mode, 'update');
+    assert.equal(aliceT2.replaces, aliceT1.contentLabel, `Alice must supersede Alice ${aliceT1.contentLabel}, NEVER Bob ${bobT1.contentLabel}`);
+    assert.notEqual(aliceT2.replaces, bobT1.contentLabel);
+  }
+
+  // Single <Member id="m1"> whose Name: changes Alice -> Alice II -> Alice must never resurrect stale HP ref
+  const mkMember = (name, hp) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\n<Member id="m1">\nName: ${name}\nMP: 30\nHP: ${hp}\n</Member>\n</Party>`;
+  let mState = null;
+  let mLast = null;
+  const mSeq = [
+    ['Alice', 100],
+    ['Alice', 85],
+    ['Alice II', 65],
+    ['Alice', 85],
+  ];
+  for (let i = 0; i < mSeq.length; i++) {
+    const turnNum = i + 1;
+    const chat = [];
+    for (let t = 1; t <= turnNum; t++) {
+      chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+      if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+    }
+    const r = await processRequestTurn({
+      scopeKey: 'h1aj_member_rename',
+      currRawMessages: [{ role: 'system', content: mkMember(mSeq[i][0], mSeq[i][1]) }, ...chat],
+      prevScopeState: mState,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: turnNum * 1000,
+    });
+    mState = r.nextScopeState;
+    mLast = r;
+  }
+  assert.equal(mLast.summary.refCount, 0, 'Member Name rename Alice->Alice II->Alice must NOT resurrect stale HP ref');
+});
+
+test('H1ak: Korean target line (대상: 슬라임) or different mid-paragraph attribute never hijacks 이름: 앨리스 owner key (H1-R27)', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const mkKr = (target, hp) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Status>\n이름: 앨리스\n대상: ${target}\nMP: 30\nHP: ${hp}\n</Status>`;
+
+  for (const bp of [false, true]) {
+    let state = null;
+    let lastRes = null;
+    const hpKeys = [];
+    const seq = [
+      ['슬라임', 100],
+      ['슬라임', 85],
+      ['박쥐', 65],
+      ['슬라임', 85],
+    ];
+    for (let i = 0; i < seq.length; i++) {
+      const turnNum = i + 1;
+      const chat = [];
+      for (let t = 1; t <= turnNum; t++) {
+        chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+        if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+      }
+      const r = await processRequestTurn({
+        scopeKey: `h1ak_kr_target_${bp}`,
+        currRawMessages: [{ role: 'system', content: mkKr(seq[i][0], seq[i][1]) }, ...chat],
+        prevScopeState: state,
+        chatMessageIds: chatIds,
+        settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: bp },
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: jev,
+        nowMs: turnNum * 1000,
+      });
+      state = r.nextScopeState;
+      lastRes = r;
+      if (i >= 1) {
+        const hpIt = state.ledger.turns.at(-1).items.find((it) => it.text === `HP: ${seq[i][1]}`);
+        assert.ok(hpIt, `bp=${bp} turn=${turnNum}: expected HP item`);
+        assert.equal(hpIt.ownerLabel, '앨리스', `bp=${bp}: HP owner must stay 앨리스, got ${hpIt.ownerLabel}`);
+        assert.ok(hpIt.plainOrigin.includes('[앨리스]') && !hpIt.plainOrigin.includes('[슬라임]'));
+        hpKeys.push(hpIt.key);
+      }
+    }
+    assert.equal(new Set(hpKeys).size, 1, `bp=${bp}: HP key must stay invariant across 대상 flips: ${hpKeys.join(', ')}`);
+    assert.equal(lastRes.summary.refCount, 0, `bp=${bp}: T4 must emit update HP: 85, NEVER resurrect stale ref`);
+  }
+
+  // Mid-paragraph different keyword (`Name: Alice` followed by `NPC: Slime`) must NOT hijack Alice either
+  const mkNpc = (npc, hp) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Status>\nName: Alice\nNPC: ${npc}\nMP: 30\nHP: ${hp}\n</Status>`;
+  let state = null;
+  let lastRes = null;
+  const seq2 = [
+    ['Slime', 100],
+    ['Slime', 85],
+    ['Bat', 65],
+    ['Slime', 85],
+  ];
+  for (let i = 0; i < seq2.length; i++) {
+    const turnNum = i + 1;
+    const chat = [];
+    for (let t = 1; t <= turnNum; t++) {
+      chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+      if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+    }
+    const r = await processRequestTurn({
+      scopeKey: 'h1ak_mid_npc',
+      currRawMessages: [{ role: 'system', content: mkNpc(seq2[i][0], seq2[i][1]) }, ...chat],
+      prevScopeState: state,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false },
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: turnNum * 1000,
+    });
+    state = r.nextScopeState;
+    lastRes = r;
+  }
+  assert.equal(lastRes.summary.refCount, 0, 'Mid-paragraph NPC: flip must NOT hijack Name: Alice or resurrect stale ref');
+  const finalHp = state.ledger.turns.at(-1).items.find((it) => it.text === 'HP: 85');
+  assert.equal(finalHp?.ownerLabel, 'alice');
+});
+
+test('H1al: Sub-paragraph insertion before Equipment shifts At home->At work->At home ordinal (2->3) and STILL invalidates stale ref (H1-R28)', async () => {
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const jevL1 = async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.95,
+      boundaryLevel: h.candidates.some((c) => c.level === 'L1_paragraph') ? 'L1_paragraph' : h.candidates[0]?.level || 'L0_line',
+      boundaryConfidence: 0.95,
+      sourceCategory: 'status_tracker',
+      sourceConfidence: 0.97,
+      contradictionProb: 0.1,
+      strongOverrideWarning: false,
+      severeContradiction: false,
+      priorityScore: 1.8,
+    })),
+  });
+
+  const mkShift = (withInv, loc, hp) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\n\n[Alice]\nRole: Knight\n\n${withInv ? 'Inventory\nGold: 50\n\n' : ''}Equipment\nSword: 1\n\n${loc}\nMP: 30\nHP: ${hp}\n\n</Party>`;
+
+  for (const bp of [false, true]) {
+    let state = null;
+    let lastRes = null;
+    const seq = [
+      [false, 'In town', 100],
+      [false, 'At home', 85],
+      [true, 'At work', 65],
+      [true, 'At home', 85],
+    ];
+    for (let i = 0; i < seq.length; i++) {
+      const turnNum = i + 1;
+      const chat = [];
+      for (let t = 1; t <= turnNum; t++) {
+        chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+        if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+      }
+      const r = await processRequestTurn({
+        scopeKey: `h1al_shift_${bp}`,
+        currRawMessages: [{ role: 'system', content: mkShift(seq[i][0], seq[i][1], seq[i][2]) }, ...chat],
+        prevScopeState: state,
+        chatMessageIds: chatIds,
+        settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: bp },
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: jevL1,
+        nowMs: turnNum * 1000,
+      });
+      state = r.nextScopeState;
+      lastRes = r;
+    }
+    assert.equal(lastRes.summary.refCount, 0, `bp=${bp}: Shifted At home->At work->At home must emit full body, NEVER stale ref T1-1`);
+    const d4 = lastRes.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+    assert.ok(d4?.content.includes('At home') && d4?.content.includes('HP: 85'));
+  }
+});

@@ -242,15 +242,16 @@ function extractOwnerHeaderInfo(line) {
     return key ? { key, display, kind: 'section' } : null;
   }
   // Explicit entity name line: Name: Alice / 이름: 앨리스 / Character: Bob
-  // Deliberately excludes mutable attributes like Title/Class/Role so changing a character's
-  // title never mutates the persistent owner key of sibling fields (H1-R15).
+  // Deliberately excludes mutable attributes like Title/Class/Role/대상(target) so changing
+  // an interaction target or title never mutates the persistent owner key of sibling fields (H1-R15, H1-R27).
   const named = trimmed.match(
-    /^(?:[-*•+▪▫◆◇▶▷]\s+)?(?:name|이름|character|캐릭터|캐릭|인물|member|대상|npc|pc)\s*[:：=]\s*([^\r\n]{1,48})$/i
+    /^(?:[-*•+▪▫◆◇▶▷]\s+)?(name|이름|character|캐릭터|캐릭|인물|member|npc|pc)\s*[:：=]\s*([^\r\n]{1,48})$/i
   );
   if (named) {
-    const display = named[1].trim();
+    const fieldKey = named[1].toLowerCase();
+    const display = named[2].trim();
     const key = normalizeFieldLabel(display);
-    return key ? { key, display, kind: 'named_field' } : null;
+    return key ? { key, display, kind: 'named_field', fieldKey } : null;
   }
   return null;
 }
@@ -547,6 +548,7 @@ export function createTextStructureIndex(text) {
     const subSectionHeaderLines = new Set();
     let currentOwner = null;
     let currentOwnerKind = null;
+    let currentOwnerFieldKey = null;
     let currentOwnerParaOrd = 0;
     let sawBlankSinceHeader = false;
     for (let li = sLine; li <= eLine; li++) {
@@ -561,16 +563,23 @@ export function createTextStructureIndex(text) {
       if (ownerHdr) {
         // Section headers ([Alice], ### Alice, **Alice**) always establish a new owner.
         // Explicit entity-name lines (`Name: Alice`, `Name: Bob`) start a new owner at the start
-        // of a container, after a blank line, OR when switching between consecutive `Name:` records
-        // without a blank line (H1-R21), while never overriding a `[Section]` header mid-paragraph!
+        // of a container, after a blank line, OR when the SAME record-opening field keyword repeats
+        // consecutively without a blank line (H1-R21), while NEVER letting a different attribute
+        // hijack an existing `Name:`/`이름:` record mid-paragraph (H1-R27).
+        const sameNamedRecordKey =
+          currentOwnerKind === 'named_field' &&
+          ownerHdr.kind === 'named_field' &&
+          ownerHdr.fieldKey &&
+          ownerHdr.fieldKey === currentOwnerFieldKey;
         if (
           ownerHdr.kind === 'section' ||
           !currentOwner ||
           sawBlankSinceHeader ||
-          currentOwnerKind === 'named_field'
+          sameNamedRecordKey
         ) {
           currentOwner = ownerHdr.key;
           currentOwnerKind = ownerHdr.kind;
+          currentOwnerFieldKey = ownerHdr.fieldKey || null;
           currentOwnerParaOrd = 0;
           sawBlankSinceHeader = false;
           switchedOwner = true;
@@ -639,6 +648,18 @@ export function createTextStructureIndex(text) {
       }
       return `sub#${ord}`;
     };
+    const ownerActiveSubScopes = new Map();
+    for (const [li, ow] of lineOwner.entries()) {
+      const ss = getLineSubScope(li);
+      if (ss && ss !== 'main') {
+        let s = ownerActiveSubScopes.get(ow);
+        if (!s) {
+          s = new Set();
+          ownerActiveSubScopes.set(ow, s);
+        }
+        s.add(ss);
+      }
+    }
     const ownerSubScopeFieldCounts = new Map();
     const ownerSubScopeFieldLines = new Map();
     for (const [fId, linesForField] of fieldLines.entries()) {
@@ -667,6 +688,7 @@ export function createTextStructureIndex(text) {
       ownerHeaderCounts,
       ownerHeaderFirstLine,
       ownerSubLabelCounts,
+      ownerActiveSubScopes,
       ownerFieldCounts,
       ownerSubScopeFieldCounts,
       ownerSubScopeFieldLines,
@@ -850,7 +872,7 @@ export function extractStableFieldId(text, options = {}) {
  * L1 paragraphs, and L2/L3 coverage keys so a logical field ALWAYS produces the exact same suffix
  * regardless of which sibling fields changed or which boundary level was chosen.
  */
-function describeFieldAtLine(lineIdx, fieldId, containerStats, scopeStartLine = 0, containerHasDistinctIdentity = false) {
+function describeFieldAtLine(lineIdx, fieldId, containerStats, scopeStartLine = 0) {
   const encFid = encodeFieldToken(fieldId);
   if (!containerStats || containerStats.status !== 'indexed') {
     const rel = Math.max(0, lineIdx - scopeStartLine);
@@ -869,14 +891,10 @@ function describeFieldAtLine(lineIdx, fieldId, containerStats, scopeStartLine = 
   const subScope = ow ? containerStats.getLineSubScope(lineIdx) : null;
   const subSection = ow ? containerStats.lineSubSection.get(lineIdx) || null : null;
   const count = containerStats.fieldCounts.get(fieldId) || 0;
-  // Determine owner-prefix structurally (NEVER based on how many other owners happen to exist
-  // in the current turn, H1-R22!):
-  // - Structural section headers (`[Alice]`, `### Alice`, `**Alice**`) ALWAYS scope their fields.
-  // - Explicit entity records (`Name: Alice`) ALWAYS scope their fields in shared/non-distinct
-  //   containers (`<Party>`), while inside an already-distinct XML instance (`<Member id="Alice">`)
-  //   the XML instance itself provides stable entity identity (H1-R15).
-  const useOwnerPrefix = Boolean(ow && (owKind === 'section' || !containerHasDistinctIdentity));
-  if (useOwnerPrefix && subScope) {
+  // Always scope fields by their structural owner (`[Alice]`, `### Alice`, `**Alice**`, or
+  // `Name: Alice`) regardless of whether the enclosing XML container carries an attribute
+  // (e.g. `<Party id="red">` is a group container holding multiple `Name:` records, H1-R26).
+  if (ow && subScope) {
     const encOwner = encodeFieldToken(ow);
     const scopePrefix = subScope === 'main' ? `owner:${encOwner}` : `owner:${encOwner}:${subScope}`;
     const subKey = `${ow}\0${subScope}\0${fieldId}`;
@@ -1068,7 +1086,6 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
   const scopeStartLine = innerContainer ? innerContainer.startLine : 0;
   const scopeEndLine = innerContainer ? innerContainer.endLine : structureIndex.lines.length - 1;
   const scopeEncTag = innerContainer?.enclosingTag || '';
-  const containerHasDistinctIdentity = Boolean(innerContainer?.isDistinctInstance);
   const containerStats = structureIndex.getContainerStats(scopeStartLine, scopeEndLine, scopeEncTag);
   const innerAncestors = innerContainer?.ancestorInstanceIds || (innerContainer ? [innerContainer.instanceId] : null);
 
@@ -1155,7 +1172,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
           if (fid) {
             specs.push({
               lineIdx: li,
-              ...describeFieldAtLine(li, fid, containerStats, scopeStartLine, containerHasDistinctIdentity),
+              ...describeFieldAtLine(li, fid, containerStats, scopeStartLine),
             });
           }
         }
@@ -1204,8 +1221,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
             li,
             fid,
             containerStats,
-            scopeStartLine,
-            containerHasDistinctIdentity
+            scopeStartLine
           ).canonicalSuffix;
           if (!covSpecs.has(spec) && covSpecs.size >= 64) {
             capped = true;
@@ -1227,6 +1243,17 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
       if (covSpecs.size > 0) coveredFieldSpecs = [...covSpecs];
     }
 
+    const activeContainerOwners =
+      isSubContainer && containerStats.status === 'indexed' && containerStats.ownerDisplayByKey.size <= 64
+        ? [...containerStats.ownerDisplayByKey.keys()]
+        : null;
+    let activeOwnerSubScopes = null;
+    if (isSubContainer && ownerLabel && containerStats.status === 'indexed') {
+      const subSet = containerStats.ownerActiveSubScopes?.get(ownerLabel);
+      if (!subSet) activeOwnerSubScopes = [];
+      else if (subSet.size <= 64) activeOwnerSubScopes = [...subSet];
+    }
+
     const candidate = {
       level: c.level,
       start: c.start,
@@ -1245,6 +1272,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
       ...(fieldCanonicalSuffixes ? { fieldCanonicalSuffixes } : {}),
       ...(fieldUniqueness ? { fieldUniqueness } : {}),
       ...(fieldUniqueness === 'duplicate' ? { fieldDuplicateInContainer: true } : {}),
+      ...(activeContainerOwners ? { activeContainerOwners } : {}),
       ...(ownerLabel
         ? {
             ownerLabel,
@@ -1255,6 +1283,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
             ...(ownerSubParaOrdinal !== null ? { ownerSubParaOrdinal } : {}),
             ...(subParaScope ? { subParaScope } : {}),
             ...(subSectionDisplayLabel ? { subSectionDisplayLabel } : {}),
+            ...(activeOwnerSubScopes ? { activeOwnerSubScopes } : {}),
           }
         : {}),
       ...(fieldOccurrenceOrdinal !== null ? { fieldOccurrenceOrdinal } : {}),
