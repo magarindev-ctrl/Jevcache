@@ -18639,22 +18639,32 @@ function createJevcacheController(api, options = {}) {
 
   function extractMessageTextForScope(msg) {
     if (!msg || typeof msg !== 'object') return '';
-    if (typeof msg.content === 'string') return msg.content.trim();
+    if (typeof msg.content === 'string' && msg.content.trim()) return msg.content.trim();
     if (Array.isArray(msg.content)) {
-      return msg.content
+      const joined = msg.content
         .filter((p) => p && typeof p.text === 'string')
         .map((p) => p.text)
         .join('\n')
         .trim();
+      if (joined) return joined;
     }
     if (Array.isArray(msg.parts)) {
-      return msg.parts
+      const joined = msg.parts
         .filter((p) => p && typeof p.text === 'string')
         .map((p) => p.text)
         .join('\n')
         .trim();
+      if (joined) return joined;
     }
     return '';
+  }
+
+  function hasUsableStructuredPayload(msg) {
+    if (!msg || typeof msg !== 'object') return false;
+    return (
+      (Array.isArray(msg.content) && msg.content.length > 0) ||
+      (Array.isArray(msg.parts) && msg.parts.length > 0)
+    );
   }
 
   function extractIncomingChatTurns(msgs) {
@@ -18680,22 +18690,30 @@ function createJevcacheController(api, options = {}) {
       const isChatTurn = (startIdx >= 0 && i >= startIdx) || m.removable === true || hasMemo;
       if (!isChatTurn) continue;
       const txt = extractMessageTextForScope(m);
-      if (!txt || txt === CONTINUE_SENTINEL) continue;
+      if (txt === CONTINUE_SENTINEL) continue;
+      if (!txt && !hasUsableStructuredPayload(m)) continue;
       turns.push({
-        fp: `${m.role}\0${txt}`,
+        fp: txt ? `${m.role}\0${txt}` : '',
         role: m.role,
         removable: m.removable === true,
         hasMemo,
+        textlessStructured: !txt && hasUsableStructuredPayload(m),
       });
     }
     return turns;
   }
 
-  function extractIncomingChatTurnFps(msgs) {
-    return extractIncomingChatTurns(msgs).map((t) => t.fp);
+  function extractStrictChatTurnFps(turns) {
+    return turns
+      .filter((t) => t.fp && (t.removable || t.role === 'assistant' || t.hasMemo))
+      .map((t) => t.fp);
   }
 
-  function recordKnownScopeSnapshot(scope, extraMemos = [], extraFps = []) {
+  function extractIncomingChatTurnFps(msgs) {
+    return extractStrictChatTurnFps(extractIncomingChatTurns(msgs));
+  }
+
+  function recordKnownScopeSnapshot(scope, extraMemos = [], extraStrictFps = []) {
     if (!scope?.scopeKey) return;
     if ((scope.liveChatMessageIds && scope.liveChatMessageIds.size > 0) || extraMemos.length > 0) {
       const prevIds = knownScopeLiveIds.get(scope.scopeKey);
@@ -18712,13 +18730,13 @@ function createJevcacheController(api, options = {}) {
       }
     }
     const storeFps = scope.chatMeta?.storeTurnFingerprints;
-    if ((storeFps && storeFps.size > 0) || extraFps.length > 0) {
+    if ((storeFps && storeFps.size > 0) || extraStrictFps.length > 0) {
       const prevFps = knownScopeTurnFps.get(scope.scopeKey);
       const nextFps = new Set(prevFps || []);
       if (storeFps) {
         for (const fp of storeFps) nextFps.add(fp);
       }
-      for (const fp of extraFps) nextFps.add(fp);
+      for (const fp of extraStrictFps) nextFps.add(fp);
       knownScopeTurnFps.delete(scope.scopeKey);
       knownScopeTurnFps.set(scope.scopeKey, nextFps);
       if (knownScopeTurnFps.size > 64) {
@@ -18732,7 +18750,9 @@ function createJevcacheController(api, options = {}) {
     if (!scope?.scopeKey) return false;
     const liveIds = scope.liveChatMessageIds;
     const storeFps = scope.chatMeta?.storeTurnFingerprints;
-    const incomingTurnFps = incomingTurns.map((t) => t.fp);
+    // Exclude non-removable user prompt/post cards so shared preset instructions never masquerade as
+    // chat ownership evidence across independent chats (H6-R10).
+    const strictTurnFps = extractStrictChatTurnFps(incomingTurns);
 
     // 1. Switch into an empty chat while carrying existing multi-turn conversation history (H6-R7).
     if (scope.chatMeta && scope.chatMeta.storeMessageCount === 0) {
@@ -18761,13 +18781,13 @@ function createJevcacheController(api, options = {}) {
       }
     }
 
-    // 3. Marker-stripped / content correspondence check across known scopes (H6-R7).
-    if (incomingTurnFps.length > 0) {
+    // 3. Marker-stripped / actual chat-turn correspondence check across known scopes (H6-R7, H6-R10).
+    if (strictTurnFps.length > 0) {
       const missingFps =
         storeFps && storeFps.size > 0
-          ? incomingTurnFps.filter((fp) => !storeFps.has(fp))
+          ? strictTurnFps.filter((fp) => !storeFps.has(fp))
           : scope.chatMeta && scope.chatMeta.storeMessageCount === 0
-            ? incomingTurnFps
+            ? strictTurnFps
             : [];
       if (missingFps.length > 0) {
         for (const [otherKey, otherFps] of knownScopeTurnFps.entries()) {
@@ -18781,8 +18801,58 @@ function createJevcacheController(api, options = {}) {
     return false;
   }
 
+  function hasColdStartScopeMismatch(explicitMemos, incomingTurns, scope) {
+    if (!scope?.scopeKey || !scope.chatMeta) return false;
+    const hasAssistantTurn = incomingTurns.some((t) => t.role === 'assistant');
+    if (!hasAssistantTurn || scope.chatMeta.activeMessageCount < 2) return false;
+
+    // Cold-start explicit memo validation: in a multi-turn request with canonical IDs, prior turns
+    // before the active user must exist in the resolved live chat, and an unknown active memo must
+    // not replace an established chat's live active turn (H6-R8).
+    if (explicitMemos.length >= 2 && scope.liveChatMessageIds && scope.liveChatMessageIds.size > 0) {
+      const nonFinalMissing = explicitMemos.slice(0, -1).filter((id) => !scope.liveChatMessageIds.has(id));
+      if (nonFinalMissing.length > 0) return true;
+      const currActive = explicitMemos[explicitMemos.length - 1];
+      if (
+        currActive &&
+        !scope.liveChatMessageIds.has(currActive) &&
+        scope.chatMeta.lastActiveUserChatId &&
+        !explicitMemos.includes(scope.chatMeta.lastActiveUserChatId)
+      ) {
+        return true;
+      }
+    }
+
+    // Cold-start marker-stripped / structured validation: prior actual chat turns must correspond to
+    // the resolved live chat's stored messages (H6-R8, H6-R9).
+    const storeFps = scope.chatMeta.storeTurnFingerprints;
+    if (explicitMemos.length === 0 && storeFps && storeFps.size > 0) {
+      const strictTurns = incomingTurns.filter((t) => t.removable || t.role === 'assistant');
+      const strictFps = strictTurns.filter((t) => t.fp).map((t) => t.fp);
+      if (strictFps.length > 0) {
+        const nonFinalMissing = strictTurns
+          .slice(0, -1)
+          .filter((t) => t.fp && !storeFps.has(t.fp));
+        if (nonFinalMissing.length > 0) return true;
+        if (!strictFps.some((fp) => storeFps.has(fp))) return true;
+        const currActiveFp = strictFps[strictFps.length - 1];
+        const liveLastUserFp = scope.chatMeta.lastActiveUserData ? `user\0${scope.chatMeta.lastActiveUserData}` : '';
+        if (currActiveFp && !storeFps.has(currActiveFp) && liveLastUserFp && !strictFps.includes(liveLastUserFp)) {
+          return true;
+        }
+      } else if (strictTurns.some((t) => t.textlessStructured)) {
+        // Conservative correspondence when structured turns carry no usable text against a text-populated chat (H6-R9).
+        return true;
+      }
+    }
+    return false;
+  }
+
   function hasPersistedScopeMismatch(explicitMemos, incomingTurns, scope, prevScopeState) {
-    if (!scope?.scopeKey || !prevScopeState?.lastRawMessages) return false;
+    if (!scope?.scopeKey) return false;
+    if (!prevScopeState?.lastRawMessages) {
+      return hasColdStartScopeMismatch(explicitMemos, incomingTurns, scope);
+    }
 
     // 1. Persisted explicit memo divergence (catches forked chats even if the source chat was never observed earlier, H6-R6).
     if (explicitMemos.length > 0 && scope.liveChatMessageIds && scope.liveChatMessageIds.size > 0) {
@@ -18808,18 +18878,23 @@ function createJevcacheController(api, options = {}) {
       }
     }
 
-    // 2. Persisted marker-stripped turn content divergence (H6-R7), while allowing non-removable depth/post user cards.
+    // 2. Persisted marker-stripped turn content divergence (H6-R7, H6-R9), excluding non-removable depth/post user cards.
     const storeFps = scope.chatMeta?.storeTurnFingerprints;
-    const incomingTurnFps = incomingTurns.map((t) => t.fp);
-    if (explicitMemos.length === 0 && incomingTurnFps.length > 0 && storeFps && storeFps.size > 0) {
+    const strictTurns = incomingTurns.filter((t) => t.removable || t.role === 'assistant');
+    const strictFps = strictTurns.filter((t) => t.fp).map((t) => t.fp);
+    if (explicitMemos.length === 0 && storeFps && storeFps.size > 0) {
       const prevFps = extractIncomingChatTurnFps(prevScopeState.lastRawMessages);
       if (prevFps.length > 0 && prevFps.some((fp) => storeFps.has(fp))) {
-        if (!incomingTurnFps.some((fp) => storeFps.has(fp))) return true;
-        const prevSet = new Set(prevFps);
-        const strictNonFinalMissing = incomingTurns
-          .slice(0, -1)
-          .filter((t) => (t.removable || t.role === 'assistant') && !storeFps.has(t.fp) && !prevSet.has(t.fp));
-        if (strictNonFinalMissing.length > 0) return true;
+        if (strictFps.length > 0) {
+          if (!strictFps.some((fp) => storeFps.has(fp))) return true;
+          const prevSet = new Set(prevFps);
+          const strictNonFinalMissing = strictTurns
+            .slice(0, -1)
+            .filter((t) => t.fp && !storeFps.has(t.fp) && !prevSet.has(t.fp));
+          if (strictNonFinalMissing.length > 0) return true;
+        } else if (strictTurns.some((t) => t.textlessStructured)) {
+          return true;
+        }
       }
     }
     return false;
@@ -18872,8 +18947,12 @@ function createJevcacheController(api, options = {}) {
     if (!scopeKey) {
       recentRawCache.clear();
       inFlightByCacheKey.clear();
+      knownScopeLiveIds.clear();
+      knownScopeTurnFps.clear();
       return;
     }
+    knownScopeLiveIds.delete(scopeKey);
+    knownScopeTurnFps.delete(scopeKey);
     const prefix = `${scopeKey}:`;
     for (const k of [...recentRawCache.keys()]) {
       if (k.startsWith(prefix)) recentRawCache.delete(k);
@@ -18921,7 +19000,7 @@ function createJevcacheController(api, options = {}) {
     scopePromise.catch(() => {});
     const explicitMemos = extractExplicitChatMemos(messages);
     const incomingTurns = extractIncomingChatTurns(messages);
-    const incomingTurnFps = incomingTurns.map((t) => t.fp);
+    const incomingStrictTurnFps = extractStrictChatTurnFps(incomingTurns);
 
     try {
       const admitted = await enqueueAdmission(async () => {
@@ -18994,7 +19073,7 @@ function createJevcacheController(api, options = {}) {
           ) {
             return cloneMessages(messages);
           }
-          recordKnownScopeSnapshot(scope, explicitMemos, incomingTurnFps);
+          recordKnownScopeSnapshot(scope, explicitMemos, incomingStrictTurnFps);
 
           const result = await processRequestTurn({
             scopeKey: scope.scopeKey,

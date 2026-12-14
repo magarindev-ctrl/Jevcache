@@ -10089,3 +10089,248 @@ test('Review #19 regressions: H6-R6 forked chat mismatch, H6-R7 marker-stripped 
     assert.ok(delta.includes('30'), `H5-R5 (${label}): HP 30 must reach assembled prompt! Got: ${delta}`);
   }
 });
+
+test('Review #20 regressions: H6-R8 cold-start baseline guard, H6-R9 empty-content parts[] fallback, H6-R10 shared post-chat instruction', async () => {
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const makeMockFetch = () => async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    const answers = {};
+    for (const q of Object.keys(body?.questions || {})) {
+      if (q.endsWith('_action')) answers[q] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 };
+      else if (q.endsWith('_boundary')) answers[q] = { type: 'choice', choice: 'L0_line', confidence: 0.95 };
+      else if (q.endsWith('_source')) answers[q] = { type: 'choice', choice: 'status_tracker', confidence: 0.95 };
+      else if (q.endsWith('_contradiction')) answers[q] = { type: 'noul', noul: 0.1 };
+      else if (q.endsWith('_priority')) answers[q] = { type: 'score', score: 1.5 };
+    }
+    const payload = JSON.stringify({ model: 'typesafe/jev-1.14-test', answers, usage: { input_tokens: 100, output_tokens: 10, cost: 0.00001 } });
+    return { ok: true, status: 200, async json() { return JSON.parse(payload); }, async text() { return payload; } };
+  };
+
+  // H6-R8: Fresh controller cold-start switch into nonempty Chat B must NOT seed Chat A's baseline into Chat B (both explicit memo and marker-stripped)
+  for (const mode of ['id', 'stripped']) {
+    const localStore = new Map();
+    const pluginStore = new Map();
+    const makeDriver = (map) => ({
+      async getItem(k) { return map.has(k) ? map.get(k) : null; },
+      async setItem(k, v) { map.set(k, v); },
+      async removeItem(k) { map.delete(k); },
+    });
+    const chatData = [
+      {
+        id: 'cold_chat_a',
+        message: [
+          { chatId: 'a-u1', role: 'user', data: 'I enter the tower.' },
+          { chatId: 'a-a1', role: 'char', data: 'The gate creaks open.' },
+          { chatId: 'a-u2', role: 'user', data: 'I look for the key.' },
+        ],
+      },
+      {
+        id: 'cold_chat_b',
+        message: [
+          { chatId: 'b-u1', role: 'user', data: 'I visit the market.' },
+          { chatId: 'b-a1', role: 'char', data: 'The merchant smiles.' },
+          { chatId: 'b-u2', role: 'user', data: 'I buy a cloak.' },
+        ],
+      },
+    ];
+    let currentChatIdx = 0;
+    let delayIdxGate = null;
+    let idxStarted = null;
+    const api = {
+      getLocalPluginStorage: async () => makeDriver(localStore),
+      pluginStorage: makeDriver(pluginStore),
+      getCurrentCharacterIndex: async () => {
+        if (delayIdxGate) {
+          const g = delayIdxGate;
+          delayIdxGate = null;
+          if (idxStarted) idxStarted();
+          await g;
+        }
+        return 0;
+      },
+      getCurrentChatIndex: async () => currentChatIdx,
+      getChatFromIndex: async (_c, i) => chatData[i],
+      getCharacter: async () => ({ chaId: 'char_cold', name: 'ColdChar', chatPage: currentChatIdx, chats: chatData }),
+    };
+    const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 11000 });
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      apiProvider: 'openrouter',
+      insertPosition: 'before_last_user',
+      blueprintReuseEnabled: false,
+      tailOptimizationEnabled: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-test-r20', 'openrouter');
+
+    const mkTurns = (quest, hp, entries) => [
+      { role: 'system', content: `${pad}<Status>\nQuest: ${quest}\nHP: ${hp}\n</Status>` },
+      marker,
+      ...entries.map((e) => ({
+        role: e.role === 'user' ? 'user' : 'assistant',
+        removable: true,
+        ...(mode === 'id' ? { memo: e.chatId } : {}),
+        content: e.data,
+      })),
+    ];
+
+    let releaseIdx;
+    const startedP = new Promise((r) => { idxStarted = r; });
+    delayIdxGate = new Promise((r) => { releaseIdx = r; });
+    const chatAReq = mkTurns('Find the crown', 80, chatData[0].message);
+    const pending = ctrl.handleBeforeRequest(chatAReq, 'model');
+    await startedP;
+    currentChatIdx = 1; // Switch to Chat B during very first cold-start lookup!
+    releaseIdx();
+    const outA = await pending;
+    assert.deepEqual(outA, chatAReq, `H6-R8 (${mode}): cold-start switch must return raw passthrough`);
+
+    const chatBStoredAfterA = [...localStore.values()]
+      .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+      .find((x) => x && x.scopeKey?.includes('cold_chat_b'));
+    assert.equal(chatBStoredAfterA, undefined, `H6-R8 (${mode}): Chat B must NOT be seeded with Chat A's baseline`);
+
+    // Subsequent legitimate Chat B request must NOT contain Chat A's "Find the crown" / HP 80
+    const chatBReq = mkTurns('Buy a cloak', 45, chatData[1].message);
+    const outB = await ctrl.handleBeforeRequest(chatBReq, 'model');
+    assert.ok(!JSON.stringify(outB).includes('Find the crown'), `H6-R8 (${mode}): Chat B must never see Chat A quest`);
+  }
+
+  // H6-R9: Marker-stripped structured `parts[]` with `content: ''` must fall through to parts[] text for scope matching
+  {
+    const localStore = new Map();
+    const pluginStore = new Map();
+    const makeDriver = (map) => ({
+      async getItem(k) { return map.has(k) ? map.get(k) : null; },
+      async setItem(k, v) { map.set(k, v); },
+      async removeItem(k) { map.delete(k); },
+    });
+    const chatData = [
+      { id: 'parts_chat_0', message: ['u1', 'a1', 'u2', 'a2', 'u3'].map((v) => ({ chatId: v, role: v.startsWith('u') ? 'user' : 'char', data: v })) },
+      { id: 'parts_chat_1', message: ['other-u1', 'other-a1', 'other-u2'].map((v) => ({ chatId: v, role: v.includes('-u') ? 'user' : 'char', data: v })) },
+    ];
+    let currentChatIdx = 0;
+    let delayIdxGate = null;
+    let idxStarted = null;
+    const api = {
+      getLocalPluginStorage: async () => makeDriver(localStore),
+      pluginStorage: makeDriver(pluginStore),
+      getCurrentCharacterIndex: async () => {
+        if (delayIdxGate) {
+          const g = delayIdxGate;
+          delayIdxGate = null;
+          if (idxStarted) idxStarted();
+          await g;
+        }
+        return 0;
+      },
+      getCurrentChatIndex: async () => currentChatIdx,
+      getChatFromIndex: async (_c, i) => chatData[i],
+      getCharacter: async () => ({ chaId: 'char_parts', name: 'PartsChar', chatPage: currentChatIdx, chats: chatData }),
+    };
+    const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 12000 });
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      apiProvider: 'openrouter',
+      insertPosition: 'before_last_user',
+      blueprintReuseEnabled: false,
+      tailOptimizationEnabled: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-test-r20b', 'openrouter');
+
+    const mkPartsTurn = (hp, texts) => [
+      { role: 'system', content: `${pad}<Status>\nHP: ${hp}\n</Status>` },
+      marker,
+      ...texts.map((t) => ({
+        role: /(?:^|-)a\d+$/.test(t) ? 'assistant' : 'user',
+        removable: true,
+        content: '',
+        parts: [{ text: t }, { inlineData: { mimeType: 'image/png', data: 'AAAA' } }],
+      })),
+    ];
+
+    currentChatIdx = 1;
+    await ctrl.handleBeforeRequest(mkPartsTurn(48, ['other-u1']), 'model');
+    await ctrl.handleBeforeRequest(mkPartsTurn(38, ['other-u1', 'other-a1', 'other-u2']), 'model');
+    currentChatIdx = 0;
+    await ctrl.handleBeforeRequest(mkPartsTurn(100, ['u1']), 'model');
+    await ctrl.handleBeforeRequest(mkPartsTurn(90, ['u1', 'a1', 'u2']), 'model');
+
+    let releaseIdx;
+    const startedP = new Promise((r) => { idxStarted = r; });
+    delayIdxGate = new Promise((r) => { releaseIdx = r; });
+    const chatAT3 = mkPartsTurn(80, ['u1', 'a1', 'u2', 'a2', 'u3']);
+    const pending = ctrl.handleBeforeRequest(chatAT3, 'model');
+    await startedP;
+    currentChatIdx = 1;
+    releaseIdx();
+    const out = await pending;
+    assert.deepEqual(out, chatAT3, 'H6-R9: empty-content parts[] switch must return raw passthrough');
+    assert.ok(!JSON.stringify(out).includes('HP: 48'), 'H6-R9: must not leak Chat B frozen context');
+    const chatBState = [...localStore.values()]
+      .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+      .find((x) => x && x.scopeKey?.includes('parts_chat_1'));
+    assert.equal(chatBState.ledger.turns.length, 1, 'H6-R9: Chat B ledger must stay at 1 turn');
+  }
+
+  // H6-R10: Shared non-removable post-chat preset instruction must NOT disable caching in subsequent chats (before or after clearAllScopes)
+  {
+    const localStore = new Map();
+    const pluginStore = new Map();
+    const makeDriver = (map) => ({
+      async getItem(k) { return map.has(k) ? map.get(k) : null; },
+      async setItem(k, v) { map.set(k, v); },
+      async removeItem(k) { map.delete(k); },
+    });
+    const chatData = [
+      { id: 'shared_post_0', message: ['u1', 'a1', 'u2'].map((v) => ({ chatId: v, role: v.startsWith('u') ? 'user' : 'char', data: v })) },
+      { id: 'shared_post_1', message: ['other-u1', 'other-a1', 'other-u2'].map((v) => ({ chatId: v, role: v.includes('-u') ? 'user' : 'char', data: v })) },
+    ];
+    let currentChatIdx = 0;
+    const api = {
+      getLocalPluginStorage: async () => makeDriver(localStore),
+      pluginStorage: makeDriver(pluginStore),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => currentChatIdx,
+      getChatFromIndex: async (_c, i) => chatData[i],
+      getCharacter: async () => ({ chaId: 'char_shared', name: 'SharedChar', chatPage: currentChatIdx, chats: chatData }),
+    };
+    const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 13000 });
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      apiProvider: 'openrouter',
+      insertPosition: 'before_last_user',
+      blueprintReuseEnabled: false,
+      tailOptimizationEnabled: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-test-r20c', 'openrouter');
+
+    const sharedPost = { role: 'user', removable: false, content: 'Stay in character and use the language of the last user message.' };
+    const mkShared = (hp, ids) => [
+      { role: 'system', content: `${pad}<Status>\nHP: ${hp}\n</Status>` },
+      marker,
+      ...ids.map((id) => ({ role: /(?:^|-)a\d+$/.test(id) ? 'assistant' : 'user', removable: true, memo: id, content: id })),
+      sharedPost,
+    ];
+
+    currentChatIdx = 0;
+    await ctrl.handleBeforeRequest(mkShared(100, ['u1']), 'model');
+    const a2 = await ctrl.handleBeforeRequest(mkShared(90, ['u1', 'a1', 'u2']), 'model');
+    assert.ok(a2.some((m) => m.name === DELTA_MSG_NAME), 'H6-R10: Chat A Turn 2 must emit delta');
+
+    currentChatIdx = 1;
+    await ctrl.handleBeforeRequest(mkShared(48, ['other-u1']), 'model');
+    const b2 = await ctrl.handleBeforeRequest(mkShared(41, ['other-u1', 'other-a1', 'other-u2']), 'model');
+    assert.ok(b2.some((m) => m.name === DELTA_MSG_NAME), 'H6-R10: Chat B with shared non-removable post instruction must still cache and emit delta');
+
+    // Also verify clearAllScopes resets in-memory scope registries cleanly
+    await ctrl.clearAllScopes();
+    currentChatIdx = 1;
+    await ctrl.handleBeforeRequest(mkShared(48, ['other-u1']), 'model');
+    const b2AfterClear = await ctrl.handleBeforeRequest(mkShared(41, ['other-u1', 'other-a1', 'other-u2']), 'model');
+    assert.ok(b2AfterClear.some((m) => m.name === DELTA_MSG_NAME), 'H6-R10: Chat B must cache cleanly after clearAllScopes');
+  }
+});
