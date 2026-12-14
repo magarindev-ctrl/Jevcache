@@ -1671,6 +1671,7 @@ function getMessageScopedFieldSet(text, structureIndex) {
       scopedSpecs: new Set(),
       unindexedScopes: new Set(),
       fieldBaseCounts: new Map(),
+      specsByBaseKey: new Map(),
       trimmedLines: new Set(),
     };
   }
@@ -1678,6 +1679,7 @@ function getMessageScopedFieldSet(text, structureIndex) {
   const scopedSpecs = new Set();
   const unindexedScopes = new Set();
   const fieldBaseCounts = new Map();
+  const specsByBaseKey = new Map();
   const trimmedLines = new Set();
   for (let li = 0; li < structureIndex.lines.length; li++) {
     const trimmed = String(structureIndex.lines[li] || '').trim();
@@ -1701,11 +1703,30 @@ function getMessageScopedFieldSet(text, structureIndex) {
       const ss = ow ? stats.getLineSubScope(li) || '' : '';
       const baseKey = `${scopeId}\0${ow}\0${ss}\0${fid}`;
       fieldBaseCounts.set(baseKey, (fieldBaseCounts.get(baseKey) || 0) + 1);
+      let spSet = specsByBaseKey.get(baseKey);
+      if (!spSet) {
+        spSet = new Set();
+        specsByBaseKey.set(baseKey, spSet);
+      }
+      spSet.add(spec);
     }
   }
-  const result = { scopedSpecs, unindexedScopes, fieldBaseCounts, trimmedLines };
+  const result = { scopedSpecs, unindexedScopes, fieldBaseCounts, specsByBaseKey, trimmedLines };
   structureIndex._fullScopedFieldSet = result;
   return result;
+}
+
+function mergeRemovedMetas(primary, secondary) {
+  if (!primary) return secondary || null;
+  if (!secondary) return primary;
+  const pScopes = [primary, ...(Array.isArray(primary.extraScopes) ? primary.extraScopes : [])];
+  const sScopes = [secondary, ...(Array.isArray(secondary.extraScopes) ? secondary.extraScopes : [])];
+  const combined = [...pScopes, ...sScopes].map((s) => {
+    const { extraScopes, ...rest } = s;
+    return rest;
+  });
+  if (combined.length === 1) return combined[0];
+  return { ...combined[0], extraScopes: combined.slice(1) };
 }
 
 function buildCurrContainerScopeSnapshot(currText, currStructureIndex, pCont, removedOwnersMap, fallbackCurrPos) {
@@ -1779,6 +1800,7 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
   const aEndLine = Math.min(prevStructureIndex.lines.length - 1, aEndLineExcl - 1);
   if (aStartLine > aEndLine || prevStructureIndex.lines.length === 0) return null;
 
+  const prevMsgFields = getMessageScopedFieldSet(prevText, prevStructureIndex);
   const currMsgFields = getMessageScopedFieldSet(currText, currStructureIndex);
   const groupsByContainer = new Map();
   const getOrCreateContainerGroup = (pCont) => {
@@ -1803,6 +1825,8 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
         overflow: false,
         unindexed: false,
         sawAnyRemovedLine: false,
+        sawAnyUnsurvivedLine: false,
+        survivedMovedFieldCount: 0,
       };
       groupsByContainer.set(scopeKey, g);
     }
@@ -1839,6 +1863,7 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
     const pStats = prevStructureIndex.getContainerStats(pStartLine, pEndLine, pEncTag);
     if (pStats.status !== 'indexed') {
       g.unindexed = true;
+      g.sawAnyUnsurvivedLine = true;
       return;
     }
     const ow = pStats.lineOwner.get(li);
@@ -1854,14 +1879,40 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
     const fid = prevStructureIndex.getLineFieldId(li, pEncTag);
     if (fid) {
       const spec = describeFieldAtLine(li, fid, pStats, pStartLine).canonicalSuffix;
-      if (fromWrapperBoundary && currMsgFields.scopedSpecs.has(`${pScopeId}\0${spec}`)) return;
-      const migratedInteriorSurvived = fromWrapperBoundary && currMsgFields.trimmedLines.has(trimmed);
-      if (!g.removedFieldSpecs.has(spec)) {
-        g.removedFieldTotalCount += 1;
-        if (g.removedFieldSpecs.size >= 64) {
-          g.overflow = true;
-        } else {
-          g.removedFieldSpecs.add(spec);
+      const ss = ow ? pStats.getLineSubScope(li) || '' : '';
+      const baseCountKey = `${pScopeId}\0${ow || ''}\0${ss}\0${fid}`;
+      const prevLogicalCount = prevMsgFields.fieldBaseCounts.get(baseCountKey) || 0;
+      const currLogicalCount = currMsgFields.fieldBaseCounts.get(baseCountKey) || 0;
+      const cardinalityChanged =
+        (prevLogicalCount > 1 || currLogicalCount > 1) && currLogicalCount !== prevLogicalCount;
+      // Reconcile pure-removal field survival across the whole message so moving a field
+      // (`-MP: 20` ... `+MP: 21`) never emits a contradictory deletion notice (H1-R51),
+      // while duplicate-field contraction (`3 -> 2`) retires all prior occurrence keys (H1-R49).
+      if (
+        !cardinalityChanged &&
+        currMsgFields.scopedSpecs.has(`${pScopeId}\0${spec}`) &&
+        currLogicalCount >= prevLogicalCount
+      ) {
+        if (!fromWrapperBoundary) g.survivedMovedFieldCount += 1;
+        return;
+      }
+      if (!fromWrapperBoundary && currLogicalCount < prevLogicalCount) {
+        g.sawAnyUnsurvivedLine = true;
+      }
+      const migratedInteriorSurvived =
+        (fromWrapperBoundary && currMsgFields.trimmedLines.has(trimmed)) ||
+        (!fromWrapperBoundary && currLogicalCount >= prevLogicalCount && currLogicalCount > 0);
+      const specsToRetire = cardinalityChanged
+        ? [...(prevMsgFields.specsByBaseKey.get(baseCountKey) || [spec])]
+        : [spec];
+      for (const sp of specsToRetire) {
+        if (!g.removedFieldSpecs.has(sp)) {
+          g.removedFieldTotalCount += 1;
+          if (g.removedFieldSpecs.size >= 64) {
+            g.overflow = true;
+          } else {
+            g.removedFieldSpecs.add(sp);
+          }
         }
       }
       if (!migratedInteriorSurvived && !g.removedFieldNamesSet.has(fid)) {
@@ -1870,6 +1921,8 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
           g.removedFieldNames.push(extractFieldDisplayName(trimmed, fid));
         }
       }
+    } else if (!fromWrapperBoundary) {
+      g.sawAnyUnsurvivedLine = true;
     }
   };
 
@@ -1916,6 +1969,10 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
       g.removedOwnersMap,
       th.afterStart
     );
+    const suppressRemovalNotice =
+      !g.sawAnyUnsurvivedLine &&
+      g.removedFieldNames.length === 0 &&
+      (g.survivedMovedFieldCount > 0 || g.removedFieldSpecs.size > 0);
     scopes.push({
       enclosingTag: g.enclosingTag,
       enclosingHeading: g.enclosingHeading,
@@ -1931,6 +1988,7 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
       removedFieldNames: g.removedFieldNames.length > 0 ? g.removedFieldNames : null,
       removedFieldTotalCount: g.removedFieldTotalCount,
       removedFieldCoverage: g.unindexed ? 'unknown' : g.overflow ? 'overflow' : 'complete',
+      ...(suppressRemovalNotice ? { suppressRemovalNotice: true } : {}),
       scopeSnapshot,
     });
   }
@@ -1975,12 +2033,15 @@ function inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, cu
   const prevMsgFields = getMessageScopedFieldSet(prevText, prevStructureIndex);
   const currMsgFields = getMessageScopedFieldSet(currText, currStructureIndex);
   const currContainersAtHunk = new Set();
+  const currHunkFieldIds = new Set();
   if (bStartLine <= bEndLine && currStructureIndex.lines.length > 0) {
     for (let li = bStartLine; li <= bEndLine; li++) {
       const trimmed = String(currStructureIndex.lines[li] || '').trim();
       if (!trimmed) continue;
       const cCont = findLineStructuralContainer(currText, currStructureIndex, li);
       if (cCont?.instanceId) currContainersAtHunk.add(cCont.instanceId);
+      const cFid = currStructureIndex.getLineFieldId(li, cCont?.enclosingTag || '');
+      if (cFid) currHunkFieldIds.add(cFid);
     }
   }
 
@@ -2048,8 +2109,6 @@ function inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, cu
     const fid = prevStructureIndex.getLineFieldId(li, pEncTag);
     if (!fid) return;
     const spec = describeFieldAtLine(li, fid, pStats, pStartLine).canonicalSuffix;
-    if (currMsgFields.scopedSpecs.has(`${pScopeId}\0${spec}`)) return;
-
     const ow = pStats.lineOwner.get(li) || null;
     const owDisplay = ow ? pStats.ownerDisplayByKey.get(ow) || ow : null;
     const ss = ow ? pStats.getLineSubScope(li) || null : null;
@@ -2057,11 +2116,28 @@ function inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, cu
     const baseCountKey = `${pScopeId}\0${ow || ''}\0${ss || ''}\0${fid}`;
     const prevLogicalCount = prevMsgFields.fieldBaseCounts.get(baseCountKey) || 0;
     const currLogicalCount = currMsgFields.fieldBaseCounts.get(baseCountKey) || 0;
-    // If logical count in the same (container, owner, subScope) did not shrink (e.g. a sibling
-    // owner or duplicate occurrence was added so `field:hp` became `owner:alice:field:hp` or
-    // `field:tag:occ0`), retire the old canonical key without emitting a false removal notice (H1-R44).
+    const cardinalityChanged =
+      (prevLogicalCount > 1 || currLogicalCount > 1) && currLogicalCount !== prevLogicalCount;
+
+    // Duplicate-field contraction/expansion (e.g. `Tag: A, B, C` -> `Tag: B2, C`) shifts
+    // occurrence ordinals (`occ2 -> occ1`), so an existing `occ1` key in `curr` does NOT prove
+    // the historical `occ1` field survived: retire all prior occurrence keys (H1-R49).
+    if (!cardinalityChanged && currMsgFields.scopedSpecs.has(`${pScopeId}\0${spec}`)) return;
+
+    // Suppress model-visible removal notices (while still retiring old ledger keys) when:
+    // 1. Logical field count in the same scope did not shrink (canonical key migration, H1-R44), OR
+    // 2. A container wrapper was unwrapped/renamed AND the same field was directly replaced in this
+    //    modified hunk (`<box id="B">\nHP: 30\n</box>` -> `HP: 10`) or survived verbatim (H1-R52).
+    const containerDisappearedInCurr =
+      Boolean(pScopeId) &&
+      !currStructureIndex.xmlBlocks.some((b) => (b.instanceId || b.tag) === pScopeId) &&
+      !currStructureIndex.mdSections.some((s) => (s.instanceId || s.heading) === pScopeId);
+    const unwrappedAndReplacedInHunk =
+      containerDisappearedInCurr &&
+      (currHunkFieldIds.has(fid) || (fromDisappearedContainer && currMsgFields.trimmedLines.has(trimmed)));
     const suppressNotice =
-      !fromDisappearedContainer && currLogicalCount >= prevLogicalCount && currLogicalCount > 0;
+      (!fromDisappearedContainer && currLogicalCount >= prevLogicalCount && currLogicalCount > 0) ||
+      unwrappedAndReplacedInHunk;
     const g = getOrCreateGroup(pCont, ow, owDisplay, ss, subObj?.display || null, suppressNotice);
 
     let contSet = containerDeletedSpecSets.get(pScopeId);
@@ -2069,20 +2145,24 @@ function inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, cu
       contSet = new Set();
       containerDeletedSpecSets.set(pScopeId, contSet);
     }
-    if (!contSet.has(spec)) {
-      if (contSet.size >= 64) {
-        containerOverflowSet.add(pScopeId);
-      } else {
-        contSet.add(spec);
+    const specsToRetire = cardinalityChanged
+      ? [...(prevMsgFields.specsByBaseKey.get(baseCountKey) || [spec])]
+      : [spec];
+    for (const sp of specsToRetire) {
+      if (!contSet.has(sp)) {
+        if (contSet.size >= 64) {
+          containerOverflowSet.add(pScopeId);
+        } else {
+          contSet.add(sp);
+        }
       }
-    }
-
-    if (!g.deletedSpecs.has(spec)) {
-      g.removedFieldTotalCount += 1;
-      if (g.deletedSpecs.size >= 64 || containerOverflowSet.has(pScopeId)) {
-        g.overflow = true;
-      } else {
-        g.deletedSpecs.add(spec);
+      if (!g.deletedSpecs.has(sp)) {
+        g.removedFieldTotalCount += 1;
+        if (g.deletedSpecs.size >= 64 || containerOverflowSet.has(pScopeId)) {
+          g.overflow = true;
+        } else {
+          g.deletedSpecs.add(sp);
+        }
       }
     }
     if (!suppressNotice && !g.removedFieldNamesSet.has(fid)) {
@@ -2160,17 +2240,67 @@ function inspectAddedContainerScopeMigration(prevText, prevStructureIndex, currT
 
   const newContainers = [];
   const seenIds = new Set();
+  const prevMsgFields = getMessageScopedFieldSet(prevText, prevStructureIndex);
+  const currMsgFields = getMessageScopedFieldSet(currText, currStructureIndex);
+  const groupsByScope = new Map();
+  const getOrCreateScopeGroup = (pCont) => {
+    const pScopeId = pCont?.instanceId || '';
+    let g = groupsByScope.get(pScopeId);
+    if (!g) {
+      g = {
+        containerInstanceId: pCont?.instanceId || null,
+        explicitRootScope: !pCont,
+        ancestorContainerIds: pCont?.ancestorInstanceIds || null,
+        enclosingTag: pCont?.enclosingTag || null,
+        enclosingHeading: pCont?.enclosingHeading || null,
+        containerDisplayPath: pCont?.displayPath || null,
+        deletedSpecs: new Set(),
+        overflow: false,
+        unindexed: false,
+      };
+      groupsByScope.set(pScopeId, g);
+    }
+    return g;
+  };
+
   for (let li = bStartLine; li <= bEndLine; li++) {
     const cCont = findLineStructuralContainer(currText, currStructureIndex, li);
     if (cCont && cCont.startLine === li && cCont.instanceId && !seenIds.has(cCont.instanceId)) {
       seenIds.add(cCont.instanceId);
       newContainers.push(cCont);
     }
+    // Also retire shifted repeated-field occurrence keys when an added/modified line expands
+    // duplicate field cardinality (`Tag: A, B` -> `Tag: X, A, B`) (H1-R49).
+    const cScopeId = cCont?.instanceId || '';
+    const cStartLine = cCont ? cCont.startLine : 0;
+    const cEndLine = cCont ? cCont.endLine : currStructureIndex.lines.length - 1;
+    const cEncTag = cCont?.enclosingTag || '';
+    const cStats = currStructureIndex.getContainerStats(cStartLine, cEndLine, cEncTag);
+    if (cStats.status === 'indexed') {
+      const fid = currStructureIndex.getLineFieldId(li, cEncTag);
+      if (fid) {
+        const ow = cStats.lineOwner.get(li) || '';
+        const ss = ow ? cStats.getLineSubScope(li) || '' : '';
+        const baseKey = `${cScopeId}\0${ow}\0${ss}\0${fid}`;
+        const prevCnt = prevMsgFields.fieldBaseCounts.get(baseKey) || 0;
+        const currCnt = currMsgFields.fieldBaseCounts.get(baseKey) || 0;
+        if (prevCnt >= 1 && currCnt > prevCnt && currCnt > 1) {
+          const prevSpecs = prevMsgFields.specsByBaseKey.get(baseKey);
+          if (prevSpecs && prevSpecs.size > 0) {
+            const g = getOrCreateScopeGroup(cCont);
+            for (const sp of prevSpecs) {
+              if (!g.deletedSpecs.has(sp)) {
+                if (g.deletedSpecs.size >= 64) g.overflow = true;
+                else g.deletedSpecs.add(sp);
+              }
+            }
+          }
+        }
+      }
+    }
   }
-  if (newContainers.length === 0) return null;
 
   const aBase = Number.isInteger(th.aLineStart) ? Math.max(0, th.aLineStart) : 0;
-  const groupsByScope = new Map();
 
   for (const cCont of newContainers) {
     const interiorLines = new Set();
@@ -2197,21 +2327,7 @@ function inspectAddedContainerScopeMigration(prevText, prevStructureIndex, currT
       const pEncTag = pCont?.enclosingTag || '';
       const pStats = prevStructureIndex.getContainerStats(pStartLine, pEndLine, pEncTag);
 
-      let g = groupsByScope.get(pScopeId);
-      if (!g) {
-        g = {
-          containerInstanceId: pCont?.instanceId || null,
-          explicitRootScope: !pCont,
-          ancestorContainerIds: pCont?.ancestorInstanceIds || null,
-          enclosingTag: pCont?.enclosingTag || null,
-          enclosingHeading: pCont?.enclosingHeading || null,
-          containerDisplayPath: pCont?.displayPath || null,
-          deletedSpecs: new Set(),
-          overflow: false,
-          unindexed: false,
-        };
-        groupsByScope.set(pScopeId, g);
-      }
+      const g = getOrCreateScopeGroup(pCont);
 
       if (pStats.status !== 'indexed') {
         g.unindexed = true;
@@ -2288,15 +2404,37 @@ function extractPrimaryMessageIdentity(lines) {
   if (!Array.isArray(lines) || lines.length === 0) return null;
 
   // 1. Primary outer XML opening tag carrying a strong structural identity attribute (`id`, `name`, `key`, etc.).
-  //    Do NOT return early so we also collect any single-owner entity header for cross-format comparison (H1-R43).
+  //    Skip leading XML declarations (`<?xml ...?>`), DOCTYPE, and comments (`<!-- ... -->`) (H1-R53),
+  //    and do NOT return early so we also collect any single-owner entity header (H1-R43).
   let xmlIdentity = null;
-  const firstOpen = lines[0].match(/^<([A-Za-z가-힣_][\w가-힣.:-]*)(\s+[^<>]+)>/);
-  if (firstOpen && !lines[0].startsWith('</')) {
+  let firstXmlLineIdx = 0;
+  let inXmlComment = false;
+  while (firstXmlLineIdx < lines.length) {
+    const l = lines[firstXmlLineIdx];
+    if (inXmlComment) {
+      if (l.includes('-->')) inXmlComment = false;
+      firstXmlLineIdx += 1;
+      continue;
+    }
+    if (/^<\?[^?]*\?>$/.test(l) || /^<!DOCTYPE\b[^>]*>$/i.test(l)) {
+      firstXmlLineIdx += 1;
+      continue;
+    }
+    if (l.startsWith('<!--')) {
+      if (!l.includes('-->')) inXmlComment = true;
+      firstXmlLineIdx += 1;
+      continue;
+    }
+    break;
+  }
+  const firstOpenLine = firstXmlLineIdx < lines.length ? lines[firstXmlLineIdx] : '';
+  const firstOpen = firstOpenLine.match(/^<([A-Za-z가-힣_][\w가-힣.:-]*)(\s+[^<>]+)>/);
+  if (firstOpen && !firstOpenLine.startsWith('</')) {
     const tag = firstOpen[1].toLowerCase();
     const attr = extractXmlAttrInfo(firstOpen[2], STRONG_XML_IDENTITY_KEYS);
     if (attr?.attrId) {
       const distinctIds = new Set([attr.attrId]);
-      for (let i = 1; i < lines.length; i++) {
+      for (let i = firstXmlLineIdx + 1; i < lines.length; i++) {
         const m = lines[i].match(/^<([A-Za-z가-힣_][\w가-힣.:-]*)(\s+[^<>]+)>/);
         if (m && !lines[i].startsWith('</') && m[1].toLowerCase() === tag) {
           const other = extractXmlAttrInfo(m[2], STRONG_XML_IDENTITY_KEYS);
@@ -2322,7 +2460,7 @@ function extractPrimaryMessageIdentity(lines) {
   let ownerIdentity = null;
   const entityOwners = new Set();
   let firstOwnerIdx = -1;
-  for (let i = 0; i < lines.length; i++) {
+  for (let i = firstXmlLineIdx; i < lines.length; i++) {
     const l = lines[i];
     const isBracket = /^\[([^\[\]\r\n]{1,48})\]\s*:?\s*$/.test(l);
     const hdr = extractOwnerHeaderInfo(l);
@@ -2331,7 +2469,7 @@ function extractPrimaryMessageIdentity(lines) {
       if (firstOwnerIdx < 0) firstOwnerIdx = i;
     }
   }
-  if (entityOwners.size === 1 && firstOwnerIdx >= 0 && firstOwnerIdx <= 2) {
+  if (entityOwners.size === 1 && firstOwnerIdx >= 0 && firstOwnerIdx <= firstXmlLineIdx + 2) {
     ownerIdentity = [...entityOwners][0];
   }
 
@@ -3493,16 +3631,26 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       const removedMeta = isRemoved
         ? inspectRemovedSpan(prevText, prevStructureIndex, currText, msgStructureIndex, th)
         : th.changeKind === 'modified' && prevStructureIndex
-          ? inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, msgStructureIndex, th)
+          ? mergeRemovedMetas(
+              inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, msgStructureIndex, th),
+              inspectAddedContainerScopeMigration(prevText, prevStructureIndex, currText, msgStructureIndex, th)
+            )
           : th.changeKind === 'added' && prevStructureIndex
             ? inspectAddedContainerScopeMigration(prevText, prevStructureIndex, currText, msgStructureIndex, th)
             : null;
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
-      const enclosingTag = sectionCand?.enclosingTag || removedMeta?.enclosingTag || null;
-      const enclosingHeading = sectionCand?.enclosingHeading || removedMeta?.enclosingHeading || null;
-      const containerInstanceId = sectionCand?.containerInstanceId || removedMeta?.containerInstanceId || null;
-      const containerDisplayPath = sectionCand?.containerDisplayPath || removedMeta?.containerDisplayPath || null;
+      // Keep previous-scope deletion metadata strictly separate from current replacement hints
+      // so unwrapping `<box id="B">\nHP: 30\n</box>` -> root `HP: 10` never leaks the obsolete
+      // `<box id="B">` identity onto the new uncontained root replacement (H1-R52).
+      const enclosingTag = isRemoved ? removedMeta?.enclosingTag || null : sectionCand?.enclosingTag || null;
+      const enclosingHeading = isRemoved ? removedMeta?.enclosingHeading || null : sectionCand?.enclosingHeading || null;
+      const containerInstanceId = isRemoved
+        ? removedMeta?.containerInstanceId || null
+        : sectionCand?.containerInstanceId || null;
+      const containerDisplayPath = isRemoved
+        ? removedMeta?.containerDisplayPath || null
+        : sectionCand?.containerDisplayPath || null;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -3536,8 +3684,8 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
           enclosingHeading,
           containerInstanceId,
           containerDisplayPath,
-          ...(removedMeta?.ownerDisplayLabel ? { ownerDisplayLabel: removedMeta.ownerDisplayLabel } : {}),
-          ...(removedMeta?.subSectionDisplayLabel ? { subSectionDisplayLabel: removedMeta.subSectionDisplayLabel } : {}),
+          ...(isRemoved && removedMeta?.ownerDisplayLabel ? { ownerDisplayLabel: removedMeta.ownerDisplayLabel } : {}),
+          ...(isRemoved && removedMeta?.subSectionDisplayLabel ? { subSectionDisplayLabel: removedMeta.subSectionDisplayLabel } : {}),
           matchedLorebook,
           positionLabel: `${capitalizeRole(currMsg.role)} #${origCurrIdx + 1}`,
           stableKeySeed: `${currMsg.role || 'system'}:${stableMessageId}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
@@ -3616,17 +3764,24 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
           ? isRemoved
             ? inspectRemovedSpan(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th)
             : th.changeKind === 'modified'
-              ? inspectModifiedDeletedFields(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th)
+              ? mergeRemovedMetas(
+                  inspectModifiedDeletedFields(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th),
+                  inspectAddedContainerScopeMigration(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th)
+                )
               : th.changeKind === 'added'
                 ? inspectAddedContainerScopeMigration(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th)
                 : null
           : null;
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
-      const enclosingTag = sectionCand?.enclosingTag || removedMeta?.enclosingTag || null;
-      const enclosingHeading = sectionCand?.enclosingHeading || removedMeta?.enclosingHeading || null;
-      const containerInstanceId = sectionCand?.containerInstanceId || removedMeta?.containerInstanceId || null;
-      const containerDisplayPath = sectionCand?.containerDisplayPath || removedMeta?.containerDisplayPath || null;
+      const enclosingTag = isRemoved ? removedMeta?.enclosingTag || null : sectionCand?.enclosingTag || null;
+      const enclosingHeading = isRemoved ? removedMeta?.enclosingHeading || null : sectionCand?.enclosingHeading || null;
+      const containerInstanceId = isRemoved
+        ? removedMeta?.containerInstanceId || null
+        : sectionCand?.containerInstanceId || null;
+      const containerDisplayPath = isRemoved
+        ? removedMeta?.containerDisplayPath || null
+        : sectionCand?.containerDisplayPath || null;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -3661,8 +3816,8 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
           enclosingHeading,
           containerInstanceId,
           containerDisplayPath,
-          ...(removedMeta?.ownerDisplayLabel ? { ownerDisplayLabel: removedMeta.ownerDisplayLabel } : {}),
-          ...(removedMeta?.subSectionDisplayLabel ? { subSectionDisplayLabel: removedMeta.subSectionDisplayLabel } : {}),
+          ...(isRemoved && removedMeta?.ownerDisplayLabel ? { ownerDisplayLabel: removedMeta.ownerDisplayLabel } : {}),
+          ...(isRemoved && removedMeta?.subSectionDisplayLabel ? { subSectionDisplayLabel: removedMeta.subSectionDisplayLabel } : {}),
           matchedLorebook,
           positionLabel: `Trailing-Slot -${sp.shiftedTailOffset} (${capitalizeRole(sp.currMsg.role)})`,
           stableKeySeed: `shifted_tail:${sp.shiftedTailOffset}:${sp.currMsg.role || 'user'}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
@@ -3911,7 +4066,7 @@ export function extractFrozenTailSlotDiffs(
       ? createTextStructureIndex(currText)
       : null;
     const tailPrevStructureIndex =
-      textHunks.some((th) => !th.compactCombined && (!isRollingMemory || th.changeKind === 'added'))
+      textHunks.some((th) => !th.compactCombined)
         ? createTextStructureIndex(prevText)
         : null;
     for (const th of textHunks) {
@@ -3955,17 +4110,24 @@ export function extractFrozenTailSlotDiffs(
           ? !isRollingMemory && isRemoved
             ? inspectRemovedSpan(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th)
             : !isRollingMemory && th.changeKind === 'modified'
-              ? inspectModifiedDeletedFields(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th)
-              : th.changeKind === 'added'
+              ? mergeRemovedMetas(
+                  inspectModifiedDeletedFields(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th),
+                  inspectAddedContainerScopeMigration(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th)
+                )
+              : th.changeKind === 'added' || (isRollingMemory && th.changeKind === 'modified')
                 ? inspectAddedContainerScopeMigration(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th)
                 : null
           : null;
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
-      const enclosingTag = sectionCand?.enclosingTag || removedMeta?.enclosingTag || null;
-      const enclosingHeading = sectionCand?.enclosingHeading || removedMeta?.enclosingHeading || null;
-      const containerInstanceId = sectionCand?.containerInstanceId || removedMeta?.containerInstanceId || null;
-      const containerDisplayPath = sectionCand?.containerDisplayPath || removedMeta?.containerDisplayPath || null;
+      const enclosingTag = isRemoved ? removedMeta?.enclosingTag || null : sectionCand?.enclosingTag || null;
+      const enclosingHeading = isRemoved ? removedMeta?.enclosingHeading || null : sectionCand?.enclosingHeading || null;
+      const containerInstanceId = isRemoved
+        ? removedMeta?.containerInstanceId || null
+        : sectionCand?.containerInstanceId || null;
+      const containerDisplayPath = isRemoved
+        ? removedMeta?.containerDisplayPath || null
+        : sectionCand?.containerDisplayPath || null;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -4002,8 +4164,8 @@ export function extractFrozenTailSlotDiffs(
           enclosingHeading,
           containerInstanceId,
           containerDisplayPath,
-          ...(removedMeta?.ownerDisplayLabel ? { ownerDisplayLabel: removedMeta.ownerDisplayLabel } : {}),
-          ...(removedMeta?.subSectionDisplayLabel ? { subSectionDisplayLabel: removedMeta.subSectionDisplayLabel } : {}),
+          ...(isRemoved && removedMeta?.ownerDisplayLabel ? { ownerDisplayLabel: removedMeta.ownerDisplayLabel } : {}),
+          ...(isRemoved && removedMeta?.subSectionDisplayLabel ? { subSectionDisplayLabel: removedMeta.subSectionDisplayLabel } : {}),
           matchedLorebook,
           positionLabel: `Post-Slot -${neg} (${capitalizeRole(cm.role)})`,
           stableKeySeed: `tail:${neg}:${cm.role || 'system'}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,

@@ -75,7 +75,7 @@ export function createEmptyLedger(firstChatId, staticHash, epochId = createEpoch
 /**
  * Verify that all turns referenced via `ref` or `replaces` still exist in the active context.
  */
-export function validateLedgerIntegrity(ledger, activeChatIds) {
+export function validateLedgerIntegrity(ledger, activeChatIds, { frozenSentPrefix = null } = {}) {
   if (!ledger || ledger.version !== LEDGER_VERSION || !Array.isArray(ledger.turns)) {
     return { valid: false, reason: 'ledger_schema_invalid' };
   }
@@ -83,9 +83,18 @@ export function validateLedgerIntegrity(ledger, activeChatIds) {
     return { valid: true, reason: null };
   }
 
-  // Filter turns whose anchored user message is still inside the active prompt window.
+  // Filter turns whose anchored user message is still inside the active prompt window,
+  // OR whose delta remains verified verbatim inside `frozenSentPrefix` (prefix-pinned evicted
+  // sliding turns or split-range baked early turns, H3-R7, H3-R8).
+  const hasPrefixVerify = Array.isArray(frozenSentPrefix);
+  const isPinnedOrBakedPresent = (t) => {
+    if (!t || !(t.pinnedToPrefix || t.bakedInFrozenPreChat)) return false;
+    if (!t.text) return true;
+    if (!hasPrefixVerify) return true;
+    return frozenSentPrefix.some((m) => m && typeof m.content === 'string' && m.content.includes(t.text));
+  };
   const survivingTurns = activeChatIds
-    ? ledger.turns.filter((t) => t && t.id && activeChatIds.has(t.id))
+    ? ledger.turns.filter((t) => t && t.id && (activeChatIds.has(t.id) || isPinnedOrBakedPresent(t)))
     : ledger.turns;
 
   if (survivingTurns.length !== ledger.turns.length) {
@@ -663,7 +672,7 @@ function partitionSlidingLedgerTurns(
   ledger,
   activeTurnIds,
   currentActiveUserId = null,
-  { occMapById = null, currentActiveOrdinal = null } = {}
+  { occMapById = null, currentActiveOrdinal = null, bakedDeltaTexts = null } = {}
 ) {
   const turns = Array.isArray(ledger?.turns) ? ledger.turns : [];
   const pinnedTurns = [];
@@ -673,6 +682,9 @@ function partitionSlidingLedgerTurns(
   // First pass: remap ordinal-bearing turns using exact previous-to-current occurrence mapping
   // (`occMapById`) so evicted duplicate occurrences (e.g. X1 when X2/X3 survive) become pinned
   // and surviving occurrences update their window-relative ordinal (e.g. X2: 1 -> 0) (H3-R4).
+  // Turns already baked verbatim inside a split-range `workingFrozenPreChat` are marked
+  // `bakedInFrozenPreChat` and omitted from both pinned and anchored lists so they are never
+  // emitted twice (H3-R7).
   const occupiedCurrOccsById = new Map();
   const reserveOcc = (id, occ) => {
     let s = occupiedCurrOccsById.get(id);
@@ -692,6 +704,11 @@ function partitionSlidingLedgerTurns(
   for (let i = 0; i < turns.length; i++) {
     const t = turns[i];
     if (!t || !t.text) continue;
+    if (t.bakedInFrozenPreChat || (bakedDeltaTexts && bakedDeltaTexts.has(t.text))) {
+      t.bakedInFrozenPreChat = true;
+      decisionByIdx.set(i, 'baked');
+      continue;
+    }
     if (t.pinnedToPrefix) {
       decisionByIdx.set(i, 'pin');
       continue;
@@ -868,7 +885,9 @@ export function evaluatePreJevEpochReset({
     ) {
       return { shouldReset: true, reason: 'context_window_shifted' };
     }
-    const integrity = validateLedgerIntegrity(ledger, activeTurnIds);
+    const integrity = validateLedgerIntegrity(ledger, activeTurnIds, {
+      frozenSentPrefix: prevScopeState.frozenSentPrefix,
+    });
     if (!integrity.valid) {
       return { shouldReset: true, reason: integrity.reason };
     }
@@ -1175,12 +1194,150 @@ function buildSlidingActiveTurnIds(currChatMessages, chatStartOffset) {
  * immediately after `basePreChat` — never dropped and never mutating `prevScopeState.ledger` when
  * `cloneLedger` is enabled (H3).
  */
+/**
+ * Explicitly preserve retained early chat messages (and any deltas already attached to them)
+ * across split-range sliding transitions (`U1 A1 U2 A2 U3 A3 U4` -> `U1 A1 U2 A2 U4 A4 U5`)
+ * by matching retained raw messages directly against `prevState.frozenSentPrefix` instead of
+ * relying on raw-vs-frozen index arithmetic or rejecting slices containing delta messages.
+ * Falls back to keeping `currSplitIdx = null` if retained messages cannot be matched cleanly
+ * so retained conversation turns are NEVER silently discarded (H3-R7).
+ */
+function resolveSplitRangeFrozenPreChat({
+  prevState,
+  historyInfo,
+  basePreChat,
+  chatMessageIds,
+  postCountOverride = null,
+}) {
+  const defaultCurrSplit =
+    Number.isInteger(historyInfo?.currSlidingStartIdx) && historyInfo.currSlidingStartIdx >= 0
+      ? historyInfo.currSlidingStartIdx
+      : null;
+  const emptyBaked = new Set();
+  if (
+    !prevState ||
+    !historyInfo ||
+    !(historyInfo.frontTrimmedCount > 0) ||
+    historyInfo.midDeletedCount > 0 ||
+    historyInfo.chatCleared ||
+    !Number.isInteger(historyInfo.firstTrimmedPrevIdx) ||
+    !Array.isArray(prevState.lastRawMessages) ||
+    !Array.isArray(prevState.frozenSentPrefix)
+  ) {
+    return { frozenPreChat: basePreChat, currSplitIdx: defaultCurrSplit, bakedDeltaTexts: emptyBaked };
+  }
+
+  const prevWindowStart = Number.isInteger(prevState.lastChatWindowStartIdx)
+    ? prevState.lastChatWindowStartIdx
+    : extractPrefixZone(
+        prevState.lastRawMessages,
+        chatMessageIds,
+        null,
+        null,
+        prevState.detectedPostCount || postCountOverride || null
+      ).preChatMessages.length;
+
+  // No retained early chat messages before `firstTrimmedPrevIdx` -> standard front-trim.
+  if (historyInfo.firstTrimmedPrevIdx <= prevWindowStart) {
+    return { frozenPreChat: basePreChat, currSplitIdx: defaultCurrSplit, bakedDeltaTexts: emptyBaked };
+  }
+
+  const prevRetained = prevState.lastRawMessages.slice(prevWindowStart, historyInfo.firstTrimmedPrevIdx);
+  if (prevRetained.length === 0) {
+    return { frozenPreChat: basePreChat, currSplitIdx: defaultCurrSplit, bakedDeltaTexts: emptyBaked };
+  }
+
+  const frozen = prevState.frozenSentPrefix;
+  const ledgerTurns = Array.isArray(prevState.ledger?.turns) ? prevState.ledger.turns : [];
+  const retainedTurnIds = new Set();
+  for (let i = 0; i < prevRetained.length; i++) {
+    retainedTurnIds.add(normalizeTurnBaseId(getTurnMessageId(prevRetained[i], prevWindowStart + i)));
+  }
+
+  const matchesFrozenMsg = (fm, rm) => {
+    if (!fm || !rm || isDeltaMessage(fm)) return false;
+    const roleCompat =
+      fm.role === rm.role || (rm.role === 'system' && fm.role === 'user');
+    if (!roleCompat) return false;
+    const fc = String(fm.content || '');
+    const rc = String(rm.content || '');
+    if (fc === rc) return { ok: true, appendedDelta: false };
+    if (fm.memo && rm.memo && fm.memo === rm.memo) {
+      return { ok: true, appendedDelta: fc.length > rc.length && fc.startsWith(`${rc}\n\n`) };
+    }
+    if (rm.role === 'user' && fm.role === 'user' && rc.length > 0 && fc.startsWith(`${rc}\n\n`)) {
+      return { ok: true, appendedDelta: true };
+    }
+    return false;
+  };
+
+  let cursor = basePreChat.length;
+  const bakedDeltaTexts = new Set();
+  let matchedAll = true;
+
+  for (let ri = 0; ri < prevRetained.length; ri++) {
+    const rm = prevRetained[ri];
+    while (cursor < frozen.length && isDeltaMessage(frozen[cursor])) {
+      if (frozen[cursor].content) bakedDeltaTexts.add(frozen[cursor].content);
+      cursor += 1;
+    }
+    if (cursor >= frozen.length) {
+      matchedAll = false;
+      break;
+    }
+    const hit = matchesFrozenMsg(frozen[cursor], rm);
+    if (!hit) {
+      matchedAll = false;
+      break;
+    }
+    if (hit.appendedDelta) {
+      const fc = String(frozen[cursor].content || '');
+      for (const t of ledgerTurns) {
+        if (t && t.text && fc.includes(t.text)) {
+          bakedDeltaTexts.add(t.text);
+        }
+      }
+    }
+    cursor += 1;
+  }
+
+  if (matchedAll) {
+    // Include any immediately trailing `after_last_user` delta belonging specifically to a
+    // retained early turn (never swallowing a `before_last_user` delta belonging to the first trimmed turn!).
+    while (cursor < frozen.length && isDeltaMessage(frozen[cursor])) {
+      const dText = frozen[cursor].content || '';
+      const ownerTurn = ledgerTurns.find((t) => t && t.text === dText);
+      if (ownerTurn && retainedTurnIds.has(normalizeTurnBaseId(ownerTurn.id))) {
+        bakedDeltaTexts.add(dText);
+        cursor += 1;
+      } else {
+        break;
+      }
+    }
+    return {
+      frozenPreChat: cloneMessages(frozen.slice(0, cursor)),
+      currSplitIdx: defaultCurrSplit,
+      bakedDeltaTexts,
+    };
+  }
+
+  // Conservative fallback: keep retained early messages inside `currZone.chatMessages` so no
+  // conversation turns are ever silently dropped.
+  return {
+    frozenPreChat: basePreChat,
+    currSplitIdx: null,
+    bakedDeltaTexts: emptyBaked,
+  };
+}
+
 function assembleSlidingWindowPrefix({
   basePreChat,
   prevChatMessages = null,
   prevChatStartOffset = 0,
   currChatMessages,
   chatStartOffset,
+  chatMessageIds = null,
+  bakedDeltaTexts = null,
   ledger = null,
   pinnedTurns = null,
   anchoredTurns = null,
@@ -1205,7 +1362,8 @@ function assembleSlidingWindowPrefix({
           prevChatMessages,
           prevChatStartOffset,
           currChatMessages,
-          chatStartOffset
+          chatStartOffset,
+          chatMessageIds
         ).occMapById
       : null;
     const activeIdForDelta = currentDeltaText ? currentActiveUserId : null;
@@ -1215,6 +1373,7 @@ function assembleSlidingWindowPrefix({
     const parted = partitionSlidingLedgerTurns(workingLedger, slidingIds, activeIdForDelta, {
       occMapById,
       currentActiveOrdinal,
+      bakedDeltaTexts,
     });
     resolvedPinned = parted.pinnedTurns;
     resolvedAnchored = parted.anchoredTurns;
@@ -2300,15 +2459,31 @@ export async function processRequestTurn({
         contPostCount || null
       );
       if (fast.isFastPath) {
-        const contPrevSplitIdx =
-          fast.slidingWindow && Number.isInteger(contHistory.firstTrimmedPrevIdx)
-            ? contHistory.firstTrimmedPrevIdx
-            : null;
-        const contCurrSplitIdx =
+        let basePrefix = fast.slidingWindow
+          ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
+          : cloneMessages(prevScopeState.frozenSentPrefix);
+        let contBakedDeltaTexts = new Set();
+        let contCurrSplitIdx =
           fast.slidingWindow &&
           Number.isInteger(contHistory.currSlidingStartIdx) &&
           contHistory.currSlidingStartIdx >= 0
             ? contHistory.currSlidingStartIdx
+            : null;
+        if (fast.slidingWindow) {
+          const splitRes = resolveSplitRangeFrozenPreChat({
+            prevState: prevScopeState,
+            historyInfo: contHistory,
+            basePreChat: basePrefix,
+            chatMessageIds,
+            postCountOverride: contPostCount || null,
+          });
+          basePrefix = splitRes.frozenPreChat;
+          contCurrSplitIdx = splitRes.currSplitIdx;
+          contBakedDeltaTexts = splitRes.bakedDeltaTexts;
+        }
+        const contPrevSplitIdx =
+          fast.slidingWindow && Number.isInteger(contHistory.firstTrimmedPrevIdx)
+            ? contHistory.firstTrimmedPrevIdx
             : null;
         const contPrevZone = extractPrefixZone(
           prevScopeState.lastRawMessages,
@@ -2349,23 +2524,6 @@ export async function processRequestTurn({
             }
           );
 
-        let basePrefix = fast.slidingWindow
-          ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
-          : cloneMessages(prevScopeState.frozenSentPrefix);
-        const contInsertedTailCount = countPreChatInsertedTailSlots(prevScopeState.frozenTailSlots);
-        const contFrozenSplitIdx = Number.isInteger(contHistory.firstTrimmedPrevIdx)
-          ? contHistory.firstTrimmedPrevIdx + contInsertedTailCount
-          : -1;
-        if (
-          fast.slidingWindow &&
-          contFrozenSplitIdx > basePrefix.length &&
-          Array.isArray(prevScopeState.frozenSentPrefix) &&
-          prevScopeState.frozenSentPrefix.length >= contFrozenSplitIdx
-        ) {
-          const cand = prevScopeState.frozenSentPrefix.slice(0, contFrozenSplitIdx);
-          if (!cand.some(isDeltaMessage)) basePrefix = cloneMessages(cand);
-        }
-
         const canServeFastContinue =
           !contTailLost &&
           !contTailChanged &&
@@ -2397,6 +2555,8 @@ export async function processRequestTurn({
               prevChatStartOffset: contPrevOrdZone.preChatMessages.length,
               currChatMessages: contCurrZone.chatMessages,
               chatStartOffset: contCurrZone.preChatMessages.length,
+              chatMessageIds,
+              bakedDeltaTexts: contBakedDeltaTexts,
               ledger: prevScopeState.ledger,
               currentActiveUserId: null,
               currentDeltaText: '',
@@ -2705,26 +2865,18 @@ export async function processRequestTurn({
   );
 
   // In split-range templates (pinned early chat turns + non-chat summaries + sliding recent window),
-  // upgrade workingFrozenPreChat to include everything up to the first trimmed sliding-window message
-  // so all pinned segments stay byte-exact frozen! Offset by `frozenTailSlots.length` because frozen
-  // tail slots were inserted ahead of the chat boundary inside `frozenSentPrefix`.
+  // explicitly preserve retained early chat turns (and any deltas already baked into them) inside
+  // `workingFrozenPreChat` by matching against `workingPrev.frozenSentPrefix` (H3-R7).
   const prevInsertedTailCount = countPreChatInsertedTailSlots(workingPrev.frozenTailSlots);
-  const frozenSplitIdx = Number.isInteger(rewrittenHistory.firstTrimmedPrevIdx)
-    ? rewrittenHistory.firstTrimmedPrevIdx + prevInsertedTailCount
-    : -1;
-  if (
-    rewrittenHistory.frontTrimmedCount > 0 &&
-    rewrittenHistory.midDeletedCount === 0 &&
-    !rewrittenHistory.chatCleared &&
-    frozenSplitIdx > workingFrozenPreChat.length &&
-    Array.isArray(workingPrev.frozenSentPrefix) &&
-    workingPrev.frozenSentPrefix.length >= frozenSplitIdx
-  ) {
-    const candidatePre = workingPrev.frozenSentPrefix.slice(0, frozenSplitIdx);
-    if (!candidatePre.some(isDeltaMessage)) {
-      workingFrozenPreChat = cloneMessages(candidatePre);
-    }
-  }
+  const splitPreRes = resolveSplitRangeFrozenPreChat({
+    prevState: workingPrev,
+    historyInfo: rewrittenHistory,
+    basePreChat: workingFrozenPreChat,
+    chatMessageIds,
+    postCountOverride,
+  });
+  workingFrozenPreChat = splitPreRes.frozenPreChat;
+  const splitBakedDeltaTexts = splitPreRes.bakedDeltaTexts;
 
   let workingFrozenSentPrefix = cloneMessages(workingPrev.frozenSentPrefix);
   // On the baseline -> Turn 1 transition when a shifted post-chat suffix is first detected,
@@ -2753,12 +2905,7 @@ export async function processRequestTurn({
       workingFrozenPreChat.length > 0
   );
 
-  const currPreChatSplitIdx =
-    isSlidingWindow &&
-    Number.isInteger(rewrittenHistory.currSlidingStartIdx) &&
-    rewrittenHistory.currSlidingStartIdx >= 0
-      ? rewrittenHistory.currSlidingStartIdx
-      : null;
+  const currPreChatSplitIdx = isSlidingWindow ? splitPreRes.currSplitIdx : null;
 
   const prevZone = extractPrefixZone(
     workingPrev.lastRawMessages,
@@ -3201,6 +3348,8 @@ export async function processRequestTurn({
         prevChatStartOffset: prevOrdinalChatZone.preChatMessages.length,
         currChatMessages: currZone.chatMessages,
         chatStartOffset: currZone.preChatMessages.length,
+        chatMessageIds,
+        bakedDeltaTexts: splitBakedDeltaTexts,
         ledger: nextLedger,
         currentActiveUserId: null,
         currentDeltaText: '',
@@ -3459,6 +3608,8 @@ export async function processRequestTurn({
         prevChatStartOffset: prevOrdinalChatZone.preChatMessages.length,
         currChatMessages: currZone.chatMessages,
         chatStartOffset: currZone.preChatMessages.length,
+        chatMessageIds,
+        bakedDeltaTexts: splitBakedDeltaTexts,
         ledger: nextLedger,
         currentActiveUserId: null,
         currentDeltaText: '',
@@ -3716,7 +3867,8 @@ export async function processRequestTurn({
       prevOrdinalChatZone.chatMessages,
       prevOrdinalChatZone.preChatMessages.length,
       currZone.chatMessages,
-      currZone.preChatMessages.length
+      currZone.preChatMessages.length,
+      chatMessageIds
     );
     const currentActiveOrdinal = computeAnchorSameIdOrdinal(
       currZone.chatMessages,
@@ -3726,6 +3878,7 @@ export async function processRequestTurn({
     const parted = partitionSlidingLedgerTurns(nextLedger, slidingIds, activeUser.id, {
       occMapById,
       currentActiveOrdinal,
+      bakedDeltaTexts: splitBakedDeltaTexts,
     });
     slidingPinnedTurns = parted.pinnedTurns;
     slidingAnchoredTurns = parted.anchoredTurns;
@@ -4294,28 +4447,86 @@ export async function processRequestTurn({
     let selectedCandidate = null;
     let blockText = '';
     if (hunk.changeKind === 'removed') {
-      const label = buildSourceLabel(hunk, decision);
       const rmAllScopes = hunk.removedMeta
         ? [
             hunk.removedMeta,
             ...(Array.isArray(hunk.removedMeta.extraScopes) ? hunk.removedMeta.extraScopes : []),
           ]
         : [];
-      const rmFields = [];
-      const rmFieldSeen = new Set();
-      let totalFields = 0;
-      for (const sc of rmAllScopes) {
-        if (!sc) continue;
-        const names = Array.isArray(sc.removedFieldNames) ? sc.removedFieldNames : [];
-        totalFields += Number(sc.removedFieldTotalCount || names.length);
-        for (const nm of names) {
-          if (!rmFieldSeen.has(nm)) {
-            rmFieldSeen.add(nm);
-            rmFields.push(nm);
-          }
-        }
+      const activeRmScopes = rmAllScopes.filter((sc) => sc && !sc.suppressRemovalNotice);
+      // When every scope of a pure `removed` hunk had all removed fields survive elsewhere in
+      // the message (e.g. `-MP: 20` ... `+MP: 21`, H1-R51), suppress the contradictory notice.
+      if (rmAllScopes.length > 0 && activeRmScopes.length === 0) {
+        continue;
       }
-      if (rmFields.length === 0) totalFields = 0;
+      // Emit independently labelled removal notices per previous container when a single hunk
+      // deleted multiple sibling containers (e.g. `<box id="A">` + `<box id="B">`, H1-R50).
+      if (activeRmScopes.length > 1) {
+        for (let sIdx = 0; sIdx < activeRmScopes.length; sIdx++) {
+          const sc = activeRmScopes[sIdx];
+          const scopedHunk = {
+            ...hunk,
+            id: `${hunk.id}:scope_${sIdx}`,
+            removedMeta: sc,
+            hints: {
+              ...hunk.hints,
+              enclosingTag: sc.explicitRootScope ? null : sc.enclosingTag || null,
+              enclosingHeading: sc.explicitRootScope ? null : sc.enclosingHeading || null,
+              containerInstanceId: sc.explicitRootScope ? null : sc.containerInstanceId || null,
+              containerDisplayPath: sc.explicitRootScope ? null : sc.containerDisplayPath || null,
+              ownerDisplayLabel: sc.ownerDisplayLabel || null,
+              subSectionDisplayLabel: sc.subSectionDisplayLabel || null,
+            },
+          };
+          const scLabel = buildSourceLabel(scopedHunk, decision);
+          const scFields = Array.isArray(sc.removedFieldNames) ? sc.removedFieldNames : [];
+          const scTotal = scFields.length > 0 ? Number(sc.removedFieldTotalCount || scFields.length) : 0;
+          let scDetail = '';
+          if (scFields.length > 0) {
+            const shown = scFields.slice(0, 8).join(', ');
+            const extra = scTotal > 8 ? ` 외 ${scTotal - 8}개` : '';
+            scDetail = ` · 제거된 필드: ${shown}${extra}`;
+          }
+          const scText = `(이전 컨텍스트에서 제거/비활성화됨: ${scLabel.plainOrigin}${scDetail})`;
+          baseResolvedEntries.push({
+            origOrder: i + sIdx * 0.001,
+            hunk: scopedHunk,
+            decision,
+            selectedCandidate: null,
+            blockText: scText,
+            spanWidth: 0,
+            droppedByRefinement: false,
+          });
+        }
+        continue;
+      }
+      const singleScope = activeRmScopes[0] || hunk.removedMeta || null;
+      const singleHunk = singleScope
+        ? {
+            ...hunk,
+            removedMeta: singleScope,
+            hints: {
+              ...hunk.hints,
+              enclosingTag: singleScope.explicitRootScope
+                ? null
+                : singleScope.enclosingTag || hunk.hints?.enclosingTag || null,
+              enclosingHeading: singleScope.explicitRootScope
+                ? null
+                : singleScope.enclosingHeading || hunk.hints?.enclosingHeading || null,
+              containerInstanceId: singleScope.explicitRootScope
+                ? null
+                : singleScope.containerInstanceId || hunk.hints?.containerInstanceId || null,
+              containerDisplayPath: singleScope.explicitRootScope
+                ? null
+                : singleScope.containerDisplayPath || hunk.hints?.containerDisplayPath || null,
+              ownerDisplayLabel: singleScope.ownerDisplayLabel || null,
+              subSectionDisplayLabel: singleScope.subSectionDisplayLabel || null,
+            },
+          }
+        : hunk;
+      const label = buildSourceLabel(singleHunk, decision);
+      const rmFields = Array.isArray(singleScope?.removedFieldNames) ? singleScope.removedFieldNames : [];
+      const totalFields = rmFields.length > 0 ? Number(singleScope?.removedFieldTotalCount || rmFields.length) : 0;
       let fieldDetail = '';
       if (rmFields.length > 0) {
         const shown = rmFields.slice(0, 8).join(', ');
@@ -4323,6 +4534,17 @@ export async function processRequestTurn({
         fieldDetail = ` · 제거된 필드: ${shown}${extra}`;
       }
       blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.plainOrigin}${fieldDetail})`;
+      if (!blockText) continue;
+      baseResolvedEntries.push({
+        origOrder: i,
+        hunk: singleHunk,
+        decision,
+        selectedCandidate: null,
+        blockText,
+        spanWidth: 0,
+        droppedByRefinement: false,
+      });
+      continue;
     } else {
       selectedCandidate =
         (hunk.candidates || []).find((c) => c.level === decision.boundaryLevel) ||

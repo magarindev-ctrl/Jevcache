@@ -6092,3 +6092,592 @@ test('H3-R4: Three duplicate anonymous occurrences remap ordinals accurately on 
   assert.ok(legD1 >= 0 && legD1 < legR1, `Legacy Δ1 must pick unoccupied X1 (before Reply 1), not collide with X2: d1=${legD1}, r1=${legR1}`);
   assert.ok(legD2 > legR1 && legD2 < legR2, `Ordinal Δ2 must remain on X2 (between Reply 1 and Reply 2): d2=${legD2}, r1=${legR1}, r2=${legR2}`);
 });
+
+test('H1-R49: Duplicate-field contraction (A,B,C -> B2,C -> B2,B) retires shifted occurrence keys without resurrecting obsolete ref', async () => {
+  const jevL0 = makeL0Jev('status_tracker');
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const mkTags = (tags) =>
+    `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<Status>\n${tags.map((v) => `Tag: ${v}`).join('\n')}\nHP: 10\n</Status>`;
+
+  // Baseline: A, Z, C
+  const r0 = await processRequestTurn({
+    scopeKey: 'h1r49_contract',
+    currRawMessages: [
+      { role: 'system', content: mkTags(['A', 'Z', 'C']) },
+      { role: 'user', memo: 'u1', content: 't1' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL0,
+    nowMs: 1000,
+  });
+  // T1: A, B, C -> caches `Tag: B` under `field:tag:occ1`
+  const r1 = await processRequestTurn({
+    scopeKey: 'h1r49_contract',
+    currRawMessages: [
+      { role: 'system', content: mkTags(['A', 'B', 'C']) },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL0,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  // T2: B2, C -> Tag contracts 3 -> 2 (C shifts from occ2 -> occ1!)
+  const r2 = await processRequestTurn({
+    scopeKey: 'h1r49_contract',
+    currRawMessages: [
+      { role: 'system', content: mkTags(['B2', 'C']) },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+      { role: 'assistant', memo: 'a2', content: 'r2' },
+      { role: 'user', memo: 'u3', content: 't3' },
+    ],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL0,
+    nowMs: 3000,
+  });
+  const t2Turn = r2.nextScopeState.ledger.turns.at(-1);
+  assert.ok(
+    (t2Turn.invalidatedKeys || []).some((k) => k.endsWith(':field:tag:occ1')),
+    `Contraction 3->2 must invalidate occ1 (got ${JSON.stringify(t2Turn.invalidatedKeys)})`
+  );
+  // T3: B2, B -> Tag: B returns at occ1 -> MUST emit fresh `full` (NEVER `ref` to T1-1!)
+  const r3 = await processRequestTurn({
+    scopeKey: 'h1r49_contract',
+    currRawMessages: [
+      { role: 'system', content: mkTags(['B2', 'B']) },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+      { role: 'assistant', memo: 'a2', content: 'r2' },
+      { role: 'user', memo: 'u3', content: 't3' },
+      { role: 'assistant', memo: 'a3', content: 'r3' },
+      { role: 'user', memo: 'u4', content: 't4' },
+    ],
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL0,
+    nowMs: 4000,
+  });
+  assert.equal(r3.summary.refCount, 0, 'Returning Tag: B at occ1 after contraction must NOT resurrect stale T1 ref');
+  const t3TagItem = r3.nextScopeState.ledger.turns.at(-1).items.find((it) => String(it.text || '').includes('Tag: B'));
+  assert.ok(t3TagItem && t3TagItem.mode === 'full', `Expected fresh full entry for Tag: B, got ${JSON.stringify(t3TagItem)}`);
+});
+
+test('H1-R50: Multi-container sibling deletion emits independently labelled notices for each container without misattribution', async () => {
+  const jevL0 = makeL0Jev('status_tracker');
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const prevDoc = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<world>\n<box id="A">\nHP: 10\n</box>\n<box id="B">\nMP: 20\n</box>\n<box id="C">\nGold: 50\n</box>\n</world>`;
+  const currDoc = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<world>\n<box id="C">\nGold: 50\n</box>\n</world>`;
+
+  const r0 = await processRequestTurn({
+    scopeKey: 'h1r50_multi',
+    currRawMessages: [
+      { role: 'system', content: prevDoc },
+      { role: 'user', memo: 'u1', content: 't1' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL0,
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'h1r50_multi',
+    currRawMessages: [
+      { role: 'system', content: currDoc },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL0,
+    nowMs: 2000,
+  });
+  const deltaText = r1.messages
+    .filter((m) => m.name === DELTA_MSG_NAME)
+    .map((m) => m.content)
+    .join('\n');
+  assert.ok(deltaText.includes('<box id="A">'), 'Removal notice must identify <box id="A">');
+  assert.ok(deltaText.includes('<box id="B">'), 'Removal notice must identify <box id="B">');
+  const items = r1.nextScopeState.ledger.turns.at(-1).items;
+  const itemA = items.find((it) => String(it.text || '').includes('<box id="A">'));
+  const itemB = items.find((it) => String(it.text || '').includes('<box id="B">'));
+  assert.ok(itemA && itemA.text.includes('HP') && !itemA.text.includes('MP'), `Box A notice must list HP only: ${itemA?.text}`);
+  assert.ok(itemB && itemB.text.includes('MP') && !itemB.text.includes('HP'), `Box B notice must list MP only: ${itemB?.text}`);
+});
+
+test('H1-R51: Pure removal hunk followed by addition hunk for moved field (-MP:20 ... +MP:21) emits zero contradictory deletion notice', async () => {
+  const jevL0 = makeL0Jev('status_tracker');
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const unchangedMid = Array.from({ length: 10 }, (_, i) => `Note${i}: stable filler line ${i}`).join('\n');
+  const prevDoc = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<Status>\nHP: 10\nMP: 20\n${unchangedMid}\nGold: 100\n</Status>`;
+  // HP stays unchanged so `-MP: 20` is a PURE `removed` hunk and `+MP: 21` is a pure `added` hunk
+  const currDoc = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<Status>\nHP: 10\n${unchangedMid}\nGold: 100\nMP: 21\n</Status>`;
+
+  const r0 = await processRequestTurn({
+    scopeKey: 'h1r51_pure_move',
+    currRawMessages: [
+      { role: 'system', content: prevDoc },
+      { role: 'user', memo: 'u1', content: 't1' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL0,
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'h1r51_pure_move',
+    currRawMessages: [
+      { role: 'system', content: currDoc },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL0,
+    nowMs: 2000,
+  });
+  const deltaText = r1.messages
+    .filter((m) => m.name === DELTA_MSG_NAME)
+    .map((m) => m.content)
+    .join('\n');
+  assert.ok(deltaText.includes('MP: 21'), 'Moved MP: 21 must be relocated');
+  assert.ok(
+    !deltaText.includes('제거/비활성화됨'),
+    `Pure removal of moved MP MUST NOT emit a contradictory deletion notice:\n${deltaText}`
+  );
+});
+
+test('H1-R52: Modified opening wrapper boundary retires root refs AND reverse unwrap+edit keeps root identity without false deletion notice', async () => {
+  const jevL0 = makeL0Jev('status_tracker');
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5', 'a5', 'u6']);
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+
+  // Part A: Replacing `Title: Old` with `<box id="B">` (modified opening boundary!) around unchanged HP: 10
+  const docsA = [
+    `${STATIC_SYSTEM_PREFIX.repeat(3)}\nTitle: Old\nHP: 99\nFooter: ok`,
+    `${STATIC_SYSTEM_PREFIX.repeat(3)}\nTitle: Old\nHP: 10\nFooter: ok`,
+    `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<box id="B">\nHP: 10\n</box>\nFooter: ok`,
+    `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<box id="B">\nHP: 30\n</box>\nFooter: ok`,
+    `${STATIC_SYSTEM_PREFIX.repeat(3)}\nHP: 10\nFooter: ok`,
+  ];
+  let prev = null;
+  let last = null;
+  for (let i = 0; i < docsA.length; i++) {
+    const chat = [];
+    for (let t = 0; t <= i; t++) {
+      chat.push({ role: 'user', memo: `u${t + 1}`, content: `t${t + 1}` });
+      if (t < i) chat.push({ role: 'assistant', memo: `a${t + 1}`, content: `r${t + 1}` });
+    }
+    last = await processRequestTurn({
+      scopeKey: 'h1r52_mod_wrap',
+      currRawMessages: [{ role: 'system', content: docsA[i] }, ...chat],
+      prevScopeState: prev?.nextScopeState || null,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jevL0,
+      nowMs: (i + 1) * 1000,
+    });
+    prev = last;
+  }
+  // On final turn (unwrap `<box id="B">HP: 30</box>` -> root `HP: 10`):
+  // 1) MUST NOT resurrect stale T1 root `HP: 10` ref (modified opening boundary retired it!)
+  assert.equal(last.summary.refCount, 0, 'Final root HP: 10 must NOT resurrect stale T1 ref after modified-boundary wrap');
+  // 2) Reverse unwrap+edit MUST emit root `HP: 10` WITHOUT obsolete `<box id="B">` identity or false HP deletion notice!
+  const finalDelta = String(last.nextScopeState.ledger.turns.at(-1)?.text || '');
+  assert.ok(finalDelta.includes('HP: 10'), 'Unwrapped HP: 10 replacement must be emitted');
+  assert.ok(!finalDelta.includes('box id="B"') && !finalDelta.includes('box[id=b]'), `Root replacement must NOT inherit obsolete <box id="B"> identity:\n${finalDelta}`);
+  assert.ok(!finalDelta.includes('제거된 필드: HP'), `Unwrapping + editing HP: 30 -> HP: 10 must NOT falsely announce HP deletion:\n${finalDelta}`);
+});
+
+test('H1-R53: XML declarations and leading XML comments do not disable primary structural identity extraction', () => {
+  const mkXmlIdCard = (pre, id, hp) =>
+    `${pre}<card id="${id}">\nHP: ${hp}\nMP: 50\nLevel: 1\nRank: A\nXP: 0\nRole: Fighter\n</card>`;
+
+  for (const preamble of ['<?xml version="1.0"?>\n', '<!-- card header -->\n', '<!-- line1\nline2 -->\n']) {
+    const prev = [
+      { role: 'system', content: mkXmlIdCard(preamble, 'Alice', 10) },
+      { role: 'system', content: mkXmlIdCard(preamble, 'Bob', 20) },
+      { role: 'user', memo: 'u1', content: 't1' },
+    ];
+    const curr = [
+      { role: 'system', content: mkXmlIdCard(preamble, 'Bob', 21) },
+      { role: 'system', content: mkXmlIdCard(preamble, 'Carol', 30) },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+    ];
+    const diff = extractPrefixDiff(prev, curr, {
+      chatMessageIds: new Set(['u1', 'a1', 'u2']),
+      prevPrefixMessageIds: ['m0', 'm1', 'm2'],
+      nextMessageSeq: 3,
+    });
+    assert.equal(diff.nextPrefixMessageIds[0], 'm1', `Bob must retain m1 with preamble ${JSON.stringify(preamble)}`);
+    assert.equal(diff.nextPrefixMessageIds[1], 'm3', `Carol must receive fresh m3 with preamble ${JSON.stringify(preamble)}`);
+  }
+});
+
+test('H3-R5: Changed inline system message between sliding turns does not falsely pin surviving UUID turns', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const mkSys = (hp) => `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<Status>\nHP: ${hp}\nMP: 50\n</Status>`;
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const marker = { role: 'system', content: '[Start a new chat]' };
+
+  const r0 = await processRequestTurn({
+    scopeKey: 'h3r5_inline',
+    currRawMessages: [{ role: 'system', content: mkSys(100) }, marker, { role: 'user', memo: 'u1', content: 'u1' }],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'h3r5_inline',
+    currRawMessages: [
+      { role: 'system', content: mkSys(90) },
+      marker,
+      { role: 'user', memo: 'u1', content: 'u1' },
+      { role: 'assistant', memo: 'a1', content: 'a1' },
+      { role: 'user', memo: 'u2', content: 'u2' },
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  const r2 = await processRequestTurn({
+    scopeKey: 'h3r5_inline',
+    currRawMessages: [
+      { role: 'system', content: mkSys(80) },
+      marker,
+      { role: 'user', memo: 'u1', content: 'u1' },
+      { role: 'assistant', memo: 'a1', content: 'a1' },
+      { role: 'user', memo: 'u2', content: 'u2' },
+      { role: 'assistant', memo: 'a2', content: 'a2' },
+      { role: 'system', content: '[InlineOld]' },
+      { role: 'user', memo: 'u3', content: 'u3' },
+    ],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+
+  // Sliding turn where [InlineOld] -> [InlineNew] AND [u1, a1] trimmed!
+  const r3 = await processRequestTurn({
+    scopeKey: 'h3r5_inline',
+    currRawMessages: [
+      { role: 'system', content: mkSys(80) },
+      marker,
+      { role: 'user', memo: 'u2', content: 'u2' },
+      { role: 'assistant', memo: 'a2', content: 'a2' },
+      { role: 'system', content: '[InlineNew]' },
+      { role: 'user', memo: 'u3', content: 'u3' },
+      { role: 'assistant', memo: 'a3', content: 'a3' },
+      { role: 'user', memo: 'u4', content: 'u4' },
+    ],
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  const tU2 = r3.nextScopeState.ledger.turns.find((t) => t.id === 'u2');
+  const tU3 = r3.nextScopeState.ledger.turns.find((t) => t.id === 'u3');
+  assert.equal(tU2.pinnedToPrefix, false, 'Surviving u2 must NOT be pinned when inline system card changed');
+  assert.equal(tU3.pinnedToPrefix, false, 'Surviving u3 must NOT be pinned when inline system card changed');
+  const dU2 = r3.messages.findIndex((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 90'));
+  const dU3 = r3.messages.findIndex((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 80'));
+  const u2Idx = r3.messages.findIndex((m) => m.memo === 'u2');
+  const u3Idx = r3.messages.findIndex((m) => m.memo === 'u3');
+  assert.ok(dU2 >= 0 && dU2 < u2Idx && u2Idx < dU3 && dU3 < u3Idx, `Deltas must stay anchored in chronological order: dU2=${dU2}, u2=${u2Idx}, dU3=${dU3}, u3=${u3Idx}`);
+
+  // Also verify sliding Continue with [InlineNew] keeps u3 delta after u2!
+  const rCont = await processRequestTurn({
+    scopeKey: 'h3r5_inline',
+    currRawMessages: [
+      { role: 'system', content: mkSys(80) },
+      marker,
+      { role: 'user', memo: 'u2', content: 'u2' },
+      { role: 'assistant', memo: 'a2', content: 'a2' },
+      { role: 'system', content: '[InlineNew]' },
+      { role: 'user', memo: 'u3', content: 'u3' },
+      { role: 'assistant', memo: 'a3', content: 'a3' },
+      { role: 'user', content: CONTINUE_SENTINEL },
+    ],
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 4500,
+  });
+  const cDU3 = rCont.messages.findIndex((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 80'));
+  const cU2 = rCont.messages.findIndex((m) => m.memo === 'u2');
+  const cU3 = rCont.messages.findIndex((m) => m.memo === 'u3');
+  assert.ok(cDU3 > cU2 && cDU3 < cU3, `Continue must keep u3 delta anchored between u2 and u3: dU3=${cDU3}, u2=${cU2}, u3=${cU3}`);
+});
+
+test('H3-R6: Repeated anonymous turn cannot disguise an in-place history rewrite as front trimming on Continue', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const mkSys = (hp) => `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<Status>\nHP: ${hp}\nMP: 50\n</Status>`;
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const X = { role: 'user', content: 'again' };
+
+  const r0 = await processRequestTurn({
+    scopeKey: 'h3r6_anon_edit',
+    currRawMessages: [{ role: 'system', content: mkSys(100) }, marker, X],
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'h3r6_anon_edit',
+    currRawMessages: [{ role: 'system', content: mkSys(90) }, marker, X, { role: 'assistant', content: 'Reply 1' }, X],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+
+  // Continue where Reply 1 was edited in place -> MUST NOT falsely treat as front-trimmed!
+  const rCont = await processRequestTurn({
+    scopeKey: 'h3r6_anon_edit',
+    currRawMessages: [
+      { role: 'system', content: mkSys(90) },
+      marker,
+      X,
+      { role: 'assistant', content: 'Reply 1 edited' },
+      X,
+      { role: 'assistant', content: 'Reply 2' },
+      { role: 'user', content: CONTINUE_SENTINEL },
+    ],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2500,
+  });
+  assert.equal(rCont.outcome, 'continue_transient');
+  assert.equal(
+    rCont.reason,
+    'continue_passthrough_unchanged_state',
+    `Edited Reply 1 must fall back to raw passthrough instead of fake sliding trim (got ${rCont.reason})`
+  );
+  assert.equal(rCont.prefixPreserved, false);
+});
+
+test('H3-R7: Split-range transition preserves retained early chat turns and never duplicates their deltas across all insertPosition modes and Continue', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const mkSys = (hp) => `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<Status>\nHP: ${hp}\nMP: 50\n</Status>`;
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5']);
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const mkTurns = (arr) =>
+    arr.map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', memo: id, content: id }));
+
+  for (const insertPosition of ['before_last_user', 'after_last_user', 'append_last_user']) {
+    const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false, insertPosition };
+    const r0 = await processRequestTurn({
+      scopeKey: `h3r7_${insertPosition}`,
+      currRawMessages: [{ role: 'system', content: mkSys(100) }, marker, ...mkTurns(['u1'])],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 1000,
+    });
+    // Delta on u2 (HP: 90)
+    const r1 = await processRequestTurn({
+      scopeKey: `h3r7_${insertPosition}`,
+      currRawMessages: [{ role: 'system', content: mkSys(90) }, marker, ...mkTurns(['u1', 'a1', 'u2'])],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 2000,
+    });
+    // Delta on u4 (HP: 80)
+    const r2 = await processRequestTurn({
+      scopeKey: `h3r7_${insertPosition}`,
+      currRawMessages: [
+        { role: 'system', content: mkSys(80) },
+        marker,
+        ...mkTurns(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']),
+      ],
+      prevScopeState: r1.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 3000,
+    });
+
+    // Split-range Continue: [u3, a3] slid out, [u1, a1, u2, a2] retained!
+    const rCont = await processRequestTurn({
+      scopeKey: `h3r7_${insertPosition}`,
+      currRawMessages: [
+        { role: 'system', content: mkSys(80) },
+        marker,
+        ...mkTurns(['u1', 'a1', 'u2', 'a2', 'u4', 'a4']),
+        { role: 'user', content: CONTINUE_SENTINEL },
+      ],
+      prevScopeState: r2.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 3500,
+    });
+    assert.equal(rCont.outcome, 'continue_transient');
+    for (const id of ['u1', 'a1', 'u2', 'a2', 'u4', 'a4']) {
+      assert.ok(
+        rCont.messages.some((m) => m.memo === id),
+        `${insertPosition} Continue must retain ${id}`
+      );
+    }
+    const contHp90Count = rCont.messages.filter((m) => String(m.content || '').includes('HP: 90')).length;
+    assert.equal(contHp90Count, 1, `${insertPosition} Continue must emit u2 delta exactly once (got ${contHp90Count})`);
+
+    // Split-range Turn 3: [u3, a3] slid out, [u1, a1, u2, a2] retained, u5 appended!
+    const r3 = await processRequestTurn({
+      scopeKey: `h3r7_${insertPosition}`,
+      currRawMessages: [
+        { role: 'system', content: mkSys(80) },
+        marker,
+        ...mkTurns(['u1', 'a1', 'u2', 'a2', 'u4', 'a4', 'u5']),
+      ],
+      prevScopeState: r2.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 4000,
+    });
+    for (const id of ['u1', 'a1', 'u2', 'a2', 'u4', 'a4', 'u5']) {
+      assert.ok(
+        r3.messages.some((m) => m.memo === id),
+        `${insertPosition} split-range turn must retain ${id}`
+      );
+    }
+    const hp90Count = r3.messages.filter((m) => String(m.content || '').includes('HP: 90')).length;
+    const hp80Count = r3.messages.filter((m) => String(m.content || '').includes('HP: 80')).length;
+    assert.equal(hp90Count, 1, `${insertPosition} must emit u2 delta exactly once (got ${hp90Count})`);
+    assert.equal(hp80Count, 1, `${insertPosition} must emit u4 delta exactly once (got ${hp80Count})`);
+  }
+});
+
+test('H3-R8: Clean append-only growth after a valid sliding turn preserves pinned UUID deltas without unnecessary ledger reset', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const mkSys = (hp) => `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<Status>\nHP: ${hp}\nMP: 50\n</Status>`;
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5']);
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const mkTurns = (arr) =>
+    arr.map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', memo: id, content: id }));
+
+  const r0 = await processRequestTurn({
+    scopeKey: 'h3r8_post_slide_append',
+    currRawMessages: [{ role: 'system', content: mkSys(100) }, marker, ...mkTurns(['u1'])],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  // T1: delta on u2 (HP: 90 -> T1-1)
+  const r1 = await processRequestTurn({
+    scopeKey: 'h3r8_post_slide_append',
+    currRawMessages: [{ role: 'system', content: mkSys(90) }, marker, ...mkTurns(['u1', 'a1', 'u2'])],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  // T2: delta on u3 (HP: 80 -> T2-1, replaces T1-1!)
+  const r2 = await processRequestTurn({
+    scopeKey: 'h3r8_post_slide_append',
+    currRawMessages: [{ role: 'system', content: mkSys(80) }, marker, ...mkTurns(['u1', 'a1', 'u2', 'a2', 'u3'])],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  // T3 (sliding): [u1, a1, u2, a2] slide out -> u2's delta (T1-1) becomes pinnedToPrefix = true!
+  const r3 = await processRequestTurn({
+    scopeKey: 'h3r8_post_slide_append',
+    currRawMessages: [{ role: 'system', content: mkSys(80) }, marker, ...mkTurns(['u3', 'a3', 'u4'])],
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  assert.equal(r3.outcome, 'fast_path');
+  assert.equal(r3.nextScopeState.ledger.turns.find((t) => t.id === 'u2')?.pinnedToPrefix, true);
+
+  // T4 (clean append-only growth after sliding!): MUST NOT auto_rebase with `ledger_replaces_evicted`!
+  const r4 = await processRequestTurn({
+    scopeKey: 'h3r8_post_slide_append',
+    currRawMessages: [{ role: 'system', content: mkSys(80) }, marker, ...mkTurns(['u3', 'a3', 'u4', 'a4', 'u5'])],
+    prevScopeState: r3.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 5000,
+  });
+  assert.equal(r4.outcome, 'fast_path', `Append-only growth after sliding must stay fast_path (got ${r4.outcome}/${r4.reason})`);
+  assert.equal(r4.prefixPreserved, true, 'Prefix cache continuity must remain preserved after sliding');
+});

@@ -1847,6 +1847,34 @@ function alignChatEntrySequences(prevList, currList) {
     };
   }
 
+  // Track baseId multiplicity so ambiguous repeated anonymous messages (e.g. two identical
+  // `"again"` turns) cannot disguise an in-place history rewrite as front-trimming (H3-R6).
+  const prevBaseCounts = new Map();
+  for (let i = 0; i < P; i++) {
+    const id = prevList[i].baseId;
+    prevBaseCounts.set(id, (prevBaseCounts.get(id) || 0) + 1);
+  }
+  const currBaseCounts = new Map();
+  for (let i = 0; i < C; i++) {
+    const id = currList[i].baseId;
+    currBaseCounts.set(id, (currBaseCounts.get(id) || 0) + 1);
+  }
+  const isUnambiguousMatch = (p, c) => {
+    const id = prevList[p].baseId;
+    if (!id.startsWith('anon:') && !id.startsWith('idx:')) return true;
+    return prevBaseCounts.get(id) === 1 && currBaseCounts.get(id) === 1;
+  };
+
+  let inPlaceMatches = 0;
+  let inPlaceUniqueMatches = 0;
+  const minLen = Math.min(P, C);
+  for (let i = 0; i < minLen; i++) {
+    if (matchesEntry(i, i)) {
+      inPlaceMatches += 1;
+      if (isUnambiguousMatch(i, i)) inPlaceUniqueMatches += 1;
+    }
+  }
+
   let best = null;
   for (let pinLen = 0; pinLen <= maxPin; pinLen++) {
     for (let k = pinLen + 1; k < P; k++) {
@@ -1858,12 +1886,32 @@ function alignChatEntrySequences(prevList, currList) {
       const hasSplitGap = pinLen > 0;
       const hasNewTail = C > pinLen + mLen;
       if (hasSplitGap && !hasNewTail) continue;
+
+      let slideUniqueMatches = 0;
+      for (let i = 0; i < pinLen; i++) {
+        if (isUnambiguousMatch(i, i)) slideUniqueMatches += 1;
+      }
+      for (let j = 0; j < mLen; j++) {
+        if (isUnambiguousMatch(k + j, pinLen + j)) slideUniqueMatches += 1;
+      }
       const totalMatched = pinLen + mLen;
+
+      // Reject ambiguous sliding interpretations that are weaker than or contradicted by
+      // an unshifted in-place history-edit interpretation (H3-R6).
+      if (slideUniqueMatches < inPlaceUniqueMatches) continue;
+      if (slideUniqueMatches === 0 && totalMatched <= inPlaceMatches) continue;
+      if (mLen === 1 && slideUniqueMatches === 0 && inPlaceMatches > 0) continue;
+
       if (
         !best ||
-        totalMatched > best.totalMatched ||
-        (totalMatched === best.totalMatched && !hasSplitGap && best.hasSplitGap) ||
-        (totalMatched === best.totalMatched &&
+        slideUniqueMatches > best.slideUniqueMatches ||
+        (slideUniqueMatches === best.slideUniqueMatches && totalMatched > best.totalMatched) ||
+        (slideUniqueMatches === best.slideUniqueMatches &&
+          totalMatched === best.totalMatched &&
+          !hasSplitGap &&
+          best.hasSplitGap) ||
+        (slideUniqueMatches === best.slideUniqueMatches &&
+          totalMatched === best.totalMatched &&
           hasSplitGap === best.hasSplitGap &&
           k < best.slidePrevStart)
       ) {
@@ -1872,6 +1920,7 @@ function alignChatEntrySequences(prevList, currList) {
           slidePrevStart: k,
           suffixMatchLen: mLen,
           totalMatched,
+          slideUniqueMatches,
           hasSplitGap,
         };
       }
@@ -1909,55 +1958,65 @@ function alignChatEntrySequences(prevList, currList) {
 }
 
 /**
+ * Filter a raw chat slice down to true chat-turn entries (matching `partitionMessages`'s
+ * exclusion of non-chat inline `role: 'system'` cards) while preserving each turn's
+ * 0-based same-ID occurrence ordinal across the slice (H3-R5).
+ */
+function extractFilteredChatAlignEntries(chatMessages, startOffset, chatMessageIds = null) {
+  const arr = Array.isArray(chatMessages) ? chatMessages : [];
+  const hasExplicitSet = Boolean(chatMessageIds && chatMessageIds.size > 0);
+  const occByPos = [];
+  const idCounts = new Map();
+  const entries = [];
+  for (let i = 0; i < arr.length; i++) {
+    const m = arr[i];
+    if (!m || isDeltaMessage(m)) continue;
+    const isExplicitChat = Boolean(
+      (hasExplicitSet && m.memo && chatMessageIds.has(m.memo)) || m.removable === true
+    );
+    // Exclude non-chat inline system cards (e.g. `[InlineOld]` -> `[InlineNew]`) unless explicitly
+    // marked as chat turns, matching `detectRewrittenHistory` (H3-R5).
+    if (m.role === 'system' && !isExplicitChat) continue;
+    const baseId = getTurnMessageId(m, startOffset + i);
+    const occ = idCounts.get(baseId) || 0;
+    idCounts.set(baseId, occ + 1);
+    occByPos.push(occ);
+    entries.push({ baseId, fp: messageFingerprint(m), sliceIdx: i });
+  }
+  return { entries, occByPos, idCounts };
+}
+
+/**
  * Compute exact order-preserving previous-to-current occurrence correspondence between two
- * chat windows (`prevChatMessages` -> `currChatMessages`), returning `occMapById` mapping
- * `turnId -> Map<prevSameIdOrdinal, currSameIdOrdinal>` so front-trimmed duplicate turn IDs
- * stay pinned/anchored to their true historical occurrence (H3-R4).
+ * chat windows (`prevChatMessages` -> `currChatMessages`), filtering out non-chat inline
+ * system cards so changed inline cards never trigger false evictions (H3-R4, H3-R5).
  */
 export function alignSlidingChatCorrespondence(
   prevChatMessages,
   prevStartOffset,
   currChatMessages,
-  currStartOffset
+  currStartOffset,
+  chatMessageIds = null
 ) {
-  const prevArr = Array.isArray(prevChatMessages) ? prevChatMessages : [];
-  const currArr = Array.isArray(currChatMessages) ? currChatMessages : [];
-  const prevOccByPos = new Array(prevArr.length);
-  const prevIdCounts = new Map();
-  const prevList = prevArr.map((m, i) => {
-    const baseId = getTurnMessageId(m, prevStartOffset + i);
-    const occ = prevIdCounts.get(baseId) || 0;
-    prevIdCounts.set(baseId, occ + 1);
-    prevOccByPos[i] = occ;
-    return { baseId, fp: messageFingerprint(m) };
-  });
+  const prevFiltered = extractFilteredChatAlignEntries(prevChatMessages, prevStartOffset, chatMessageIds);
+  const currFiltered = extractFilteredChatAlignEntries(currChatMessages, currStartOffset, chatMessageIds);
 
-  const currOccByPos = new Array(currArr.length);
-  const currIdCounts = new Map();
-  const currList = currArr.map((m, i) => {
-    const baseId = getTurnMessageId(m, currStartOffset + i);
-    const occ = currIdCounts.get(baseId) || 0;
-    currIdCounts.set(baseId, occ + 1);
-    currOccByPos[i] = occ;
-    return { baseId, fp: messageFingerprint(m) };
-  });
-
-  const aligned = alignChatEntrySequences(prevList, currList);
+  const aligned = alignChatEntrySequences(prevFiltered.entries, currFiltered.entries);
   const occMapById = new Map();
   for (const { prevPos, currPos } of aligned.matchedPairs) {
-    const id = prevList[prevPos].baseId;
+    const id = prevFiltered.entries[prevPos].baseId;
     let mp = occMapById.get(id);
     if (!mp) {
       mp = new Map();
       occMapById.set(id, mp);
     }
-    mp.set(prevOccByPos[prevPos], currOccByPos[currPos]);
+    mp.set(prevFiltered.occByPos[prevPos], currFiltered.occByPos[currPos]);
   }
   return {
     ...aligned,
     occMapById,
-    prevIdCounts,
-    currIdCounts,
+    prevIdCounts: prevFiltered.idCounts,
+    currIdCounts: currFiltered.idCounts,
   };
 }
 
