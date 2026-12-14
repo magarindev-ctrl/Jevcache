@@ -13,14 +13,33 @@ const NON_CHAT_MEMOS = new Set([
   'example',
 ]);
 
+function cloneNestedValue(val, depth = 0) {
+  if (val === null || typeof val !== 'object' || depth > 8) return val;
+  if (Array.isArray(val)) return val.map((item) => cloneNestedValue(item, depth + 1));
+  const out = {};
+  for (const [k, v] of Object.entries(val)) {
+    out[k] = cloneNestedValue(v, depth + 1);
+  }
+  return out;
+}
+
 export function cloneMessage(msg) {
   if (!msg || typeof msg !== 'object') return msg;
   const copy = { ...msg };
+  if (Array.isArray(msg.content)) {
+    copy.content = cloneNestedValue(msg.content);
+  }
+  if (Array.isArray(msg.parts)) {
+    copy.parts = cloneNestedValue(msg.parts);
+  }
+  if (msg.inlineData && typeof msg.inlineData === 'object') {
+    copy.inlineData = cloneNestedValue(msg.inlineData);
+  }
   if (Array.isArray(msg.multimodals)) {
-    copy.multimodals = msg.multimodals.map((m) => (m && typeof m === 'object' ? { ...m } : m));
+    copy.multimodals = cloneNestedValue(msg.multimodals);
   }
   if (Array.isArray(msg.images)) {
-    copy.images = msg.images.map((m) => (m && typeof m === 'object' ? { ...m } : m));
+    copy.images = cloneNestedValue(msg.images);
   }
   if (Array.isArray(msg.attr)) {
     copy.attr = [...msg.attr];
@@ -35,34 +54,129 @@ export function cloneMessages(messages) {
   return Array.isArray(messages) ? messages.map(cloneMessage) : [];
 }
 
-export function multimodalFingerprint(msg) {
-  if (!msg || typeof msg !== 'object') return '';
+function serializeMultimodalPayload(obj) {
+  if (obj == null) return '';
+  if (typeof obj === 'string') return obj;
+  if (typeof obj !== 'object') return String(obj);
+  try {
+    return JSON.stringify(obj);
+  } catch {
+    return String(obj);
+  }
+}
+
+export function collectMultimodalParts(msg) {
+  if (!msg || typeof msg !== 'object') return [];
   const parts = [];
   if (Array.isArray(msg.multimodals) && msg.multimodals.length > 0) {
     for (const m of msg.multimodals) {
-      const b64 = typeof m?.base64 === 'string' ? m.base64 : '';
-      parts.push(
-        `mm:${m?.type || 'unknown'}:${b64.length}:${b64.slice(0, 48)}:${b64.slice(-48)}`
-      );
+      if (!m) continue;
+      const inline = m.inlineData || m.inline_data || null;
+      const payload =
+        typeof m.base64 === 'string'
+          ? m.base64
+          : typeof m.data === 'string'
+            ? m.data
+            : typeof m.url === 'string'
+              ? m.url
+              : typeof inline?.data === 'string'
+                ? inline.data
+                : serializeMultimodalPayload(m);
+      const mediaType =
+        m.mimeType || m.mime_type || m.mediaType || inline?.mimeType || inline?.mime_type || m.type || 'unknown';
+      parts.push({ kind: 'mm', mediaType: String(mediaType), id: String(m.id || ''), payload });
     }
   }
   if (Array.isArray(msg.images) && msg.images.length > 0) {
     for (const img of msg.images) {
-      const data = typeof img?.data === 'string' ? img.data : typeof img?.url === 'string' ? img.url : '';
-      parts.push(
-        `img:${img?.mediaType || img?.type || 'unknown'}:${data.length}:${data.slice(0, 48)}:${data.slice(-48)}`
-      );
+      if (!img) continue;
+      const inline = img.inlineData || img.inline_data || null;
+      const payload =
+        typeof img === 'string'
+          ? img
+          : typeof img.data === 'string'
+            ? img.data
+            : typeof img.url === 'string'
+              ? img.url
+              : typeof img.base64 === 'string'
+                ? img.base64
+                : typeof inline?.data === 'string'
+                  ? inline.data
+                  : serializeMultimodalPayload(img);
+      const mediaType =
+        typeof img === 'string'
+          ? 'image'
+          : img.mediaType || img.mimeType || img.mime_type || inline?.mimeType || inline?.mime_type || img.type || 'unknown';
+      parts.push({ kind: 'img', mediaType: String(mediaType), id: String(img?.id || ''), payload });
     }
   }
-  return parts.length > 0 ? hashText(parts.join('|')) : '';
+  const topInline = msg.inlineData || msg.inline_data;
+  if (topInline && typeof topInline === 'object') {
+    const list = Array.isArray(topInline) ? topInline : [topInline];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const payload = typeof item.data === 'string' ? item.data : serializeMultimodalPayload(item);
+      const mediaType = item.mimeType || item.mime_type || item.type || 'inlineData';
+      parts.push({ kind: 'inlineData', mediaType: String(mediaType), id: String(item.id || ''), payload });
+    }
+  }
+  const collectContentArray = (arr, kindPrefix) => {
+    if (!Array.isArray(arr) || arr.length === 0) return;
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue;
+      const inline = item.inlineData || item.inline_data || null;
+      const imageUrl = item.image_url || item.imageUrl || null;
+      const source = item.source && typeof item.source === 'object' ? item.source : null;
+      const isNonTextTyped = typeof item.type === 'string' && item.type !== 'text' && item.type !== 'input_text';
+      if (!inline && !imageUrl && !source && !isNonTextTyped && typeof item.base64 !== 'string') {
+        continue;
+      }
+      const payload =
+        typeof inline?.data === 'string'
+          ? inline.data
+          : typeof imageUrl === 'string'
+            ? imageUrl
+            : typeof imageUrl?.url === 'string'
+              ? imageUrl.url
+              : typeof source?.data === 'string'
+                ? source.data
+                : typeof source?.url === 'string'
+                  ? source.url
+                  : typeof item.base64 === 'string'
+                    ? item.base64
+                    : typeof item.data === 'string'
+                      ? item.data
+                      : serializeMultimodalPayload(item);
+      const mediaType =
+        inline?.mimeType ||
+        inline?.mime_type ||
+        source?.media_type ||
+        source?.mediaType ||
+        item.mimeType ||
+        item.mime_type ||
+        item.type ||
+        'unknown';
+      parts.push({ kind: kindPrefix, mediaType: String(mediaType), id: String(item.id || ''), payload });
+    }
+  };
+  collectContentArray(msg.content, 'content_part');
+  collectContentArray(msg.parts, 'part');
+  return parts;
+}
+
+export function multimodalFingerprint(msg) {
+  const collected = collectMultimodalParts(msg);
+  if (collected.length === 0) return '';
+  const partHashes = collected.map((p) => {
+    // Hash the FULL payload (never head/tail slicing) so mid-image edits are always detected (H4).
+    const payloadHash = hashText(p.payload);
+    return `${p.kind}:${p.mediaType}:${p.id}:${p.payload.length}:${payloadHash}`;
+  });
+  return hashText(partHashes.join('|'));
 }
 
 export function hasMultimodal(msg) {
-  return Boolean(
-    msg &&
-      ((Array.isArray(msg.multimodals) && msg.multimodals.length > 0) ||
-        (Array.isArray(msg.images) && msg.images.length > 0))
-  );
+  return collectMultimodalParts(msg).length > 0;
 }
 
 export function messageFingerprint(msg) {

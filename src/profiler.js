@@ -22,14 +22,20 @@ export function computeSlotKey(hunk) {
   const role = hunk.role || 'system';
   const idx = Number.isInteger(hunk.messageIndex) ? hunk.messageIndex : -1;
   const isRemoved = hunk.changeKind === 'removed';
-  const anchor =
+  const hasHint = Boolean(
+    hunk.hints?.matchedLorebook || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading
+  );
+  const rawAnchor =
     hunk.hints?.matchedLorebook ||
     (hunk.hints?.enclosingTag ? `<${hunk.hints.enclosingTag}>` : '') ||
     (hunk.hints?.enclosingHeading ? `##${hunk.hints.enclosingHeading}` : '') ||
     (hunk.changeKind === 'added' || isRemoved ? hunk.changeKind : 'body');
-  // Keep removal rules in a dedicated `:removed` namespace so deletion decisions
-  // never collide with or leak onto `added`/`modified` edits at the same slot (H1-R32).
-  const suffix = isRemoved && anchor !== 'removed' ? ':removed' : '';
+  // Prevent a literal lorebook/hint ending in `:removed` or named `removed` from colliding
+  // with the `:removed` removal namespace (H1-R32, H5).
+  const collidesWithRemovedNs =
+    hasHint && (rawAnchor === 'removed' || rawAnchor.endsWith(':removed'));
+  const anchor = collidesWithRemovedNs ? `${rawAnchor}:hint` : rawAnchor;
+  const suffix = isRemoved && (hasHint || rawAnchor !== 'removed') ? ':removed' : '';
   return `${role}:${idx}:${anchor}${suffix}`;
 }
 
@@ -326,9 +332,17 @@ export function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
       continue;
     }
 
-    // Require 3-turn confirmation (learnedFromTurns >= 3) before skipping Jev,
-    // so Jev genuinely sees and validates the 3-turn volatility pattern first!
-    const confirmed = Number(rule.learnedFromTurns || 0) >= 3 && Number(rule.confidence || 0) >= minActionConf;
+    // Require per-slot independent confirmation (at least 2 distinct-turn consistent Jev
+    // transitions spanning a 3-turn window, H5) before skipping Jev.
+    const effectiveConsistent = Number.isInteger(rule.consistentTransitions)
+      ? rule.consistentTransitions
+      : Number(rule.learnedFromTurns || 0) >= 3
+        ? 2
+        : 0;
+    const confirmed =
+      effectiveConsistent >= 2 &&
+      Number(rule.learnedFromTurns || 0) >= 3 &&
+      Number(rule.confidence || 0) >= minActionConf;
     if (!confirmed) {
       hunksNeedingJev.push({ hunk, origIndex: i });
       continue;
@@ -385,6 +399,7 @@ export function updateBlueprint({
   hunks,
   decisions,
   windowTurns,
+  currentTurnSeq = null,
   resolvedModel,
   nowMs = Date.now(),
 }) {
@@ -424,7 +439,39 @@ export function updateBlueprint({
       continue;
     }
 
-    // Record / upgrade slot rule with Jev's latest decision
+    // Record / upgrade slot rule with independent per-slot observation & consistency counts (H5).
+    const sameTurnRepeat =
+      Number.isInteger(currentTurnSeq) &&
+      Number.isInteger(existing?.lastObservedTurnSeq) &&
+      existing.lastObservedTurnSeq === currentTurnSeq;
+    const prevObserved = Number.isInteger(existing?.observedTurnCount)
+      ? existing.observedTurnCount
+      : existing
+        ? Math.max(1, Number(existing.learnedFromTurns || 1) - 1)
+        : 0;
+    const prevConsistent = Number.isInteger(existing?.consistentTransitions)
+      ? existing.consistentTransitions
+      : existing
+        ? Math.max(1, Number(existing.learnedFromTurns || 1) - 1)
+        : 0;
+    const decisionMatchesPrev = Boolean(
+      existing &&
+        existing.action === dec.action &&
+        existing.boundaryLevel === dec.boundaryLevel &&
+        existing.sourceCategory === dec.sourceCategory &&
+        existing.changeKind === (hunk.changeKind || null)
+    );
+    const observedTurnCount = sameTurnRepeat ? Math.max(1, prevObserved) : prevObserved + 1;
+    const consistentTransitions = sameTurnRepeat
+      ? decisionMatchesPrev
+        ? Math.max(1, prevConsistent)
+        : 1
+      : decisionMatchesPrev
+        ? prevConsistent + 1
+        : 1;
+    // 1 consistent transition spans 2 turns (Baseline -> T2); 2 consistent transitions span 3 turns (T1->T2->T3).
+    const learnedFromTurns = Math.min(3, consistentTransitions + 1);
+
     next.slots[slotKey] = {
       slotKey,
       changeKind: hunk.changeKind || null,
@@ -438,7 +485,10 @@ export function updateBlueprint({
       confidence: dec.actionConfidence ?? 0,
       boundaryConfidence: dec.boundaryConfidence ?? 0,
       sourceConfidence: dec.sourceConfidence ?? 0,
-      learnedFromTurns: Math.max(Number(existing?.learnedFromTurns || 0), Number(windowTurns || 1)),
+      observedTurnCount,
+      consistentTransitions,
+      ...(Number.isInteger(currentTurnSeq) ? { lastObservedTurnSeq: currentTurnSeq } : {}),
+      learnedFromTurns,
       typicalDeltaChars: existing
         ? Math.round((Number(existing.typicalDeltaChars || deltaChars) + deltaChars) / 2)
         : deltaChars,

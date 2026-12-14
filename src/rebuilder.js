@@ -933,7 +933,12 @@ export function evaluatePreJevEpochReset({
     return { shouldReset: true, reason: 'frozen_turns_limit' };
   }
 
-  // 4. Prefix change ratio exceeded threshold
+  // 4. Multimodal attachment mutation forces clean rebase (cannot be faithfully represented as text delta, H4)
+  if (diffSummary?.multimodalChanged) {
+    return { shouldReset: true, reason: 'multimodal_changed' };
+  }
+
+  // 5. Prefix change ratio exceeded threshold
   const maxChangeRatio = settings?.maxChangeRatio ?? 0.3;
   if (diffSummary && diffSummary.changeRatio > maxChangeRatio) {
     return { shouldReset: true, reason: 'change_ratio_exceeded' };
@@ -4288,6 +4293,9 @@ export async function processRequestTurn({
         currPostMessages: currZone.postMessages,
       }
     );
+    if (tailSlotDiff.multimodalChanged) {
+      diffSummary.multimodalChanged = true;
+    }
     if (tailSlotDiff.hunks.length > 0) {
       diffSummary.hunks.push(...tailSlotDiff.hunks);
       diffSummary.changedChars += tailSlotDiff.changedChars;
@@ -4640,6 +4648,7 @@ export async function processRequestTurn({
     hunks: diffSummary.hunks,
     decisions,
     windowTurns: threeTurnProfile.windowTurns,
+    currentTurnSeq: threeTurnProfile.currHistoryEntry?.turnSeq ?? null,
     resolvedModel: jevTracker.resolvedModel || workingPrev.blueprint?.resolvedModel || '',
     nowMs,
   });

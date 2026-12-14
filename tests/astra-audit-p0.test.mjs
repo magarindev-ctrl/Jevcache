@@ -9,7 +9,16 @@ import {
   matchHunksAgainstBlueprint,
   updateBlueprint,
 } from '../src/profiler.js';
-import { CONTINUE_SENTINEL, DELTA_MSG_NAME, detectRewrittenHistory } from '../src/scope.js';
+import {
+  CONTINUE_SENTINEL,
+  DELTA_MSG_NAME,
+  cloneMessage,
+  collectMultimodalParts,
+  detectRewrittenHistory,
+  hasMultimodal,
+  multimodalFingerprint,
+} from '../src/scope.js';
+import { createJevcacheController } from '../src/main.js';
 
 const STATIC_SYSTEM_PREFIX =
   'You are an immersive Korean RPG narrator. Maintain world consistency, rich sensory description, and character voice at all times.\n' +
@@ -8693,4 +8702,394 @@ test('H3-R18..R22: Historical rescue bounds/repeated text, anonymous Continue ed
     { role: 'user', memo: 'u5', content: 'u5' },
   ], 60, 'h3r22');
   assert.equal(r22.reason, 'jev_relocated_to_tail');
+});
+
+test('H4: Full-payload multimodal hashing, inlineData deep clone/detection, and forced rebase on mid-image or text+image mutations', async () => {
+  const head64 = 'A'.repeat(64);
+  const tail64 = 'Z'.repeat(64);
+  const imgA = `${head64}MIDDLE_IMAGE_BYTES_ALPHA_1111${tail64}`;
+  const imgB = `${head64}MIDDLE_IMAGE_BYTES_BRAVO_2222${tail64}`;
+  assert.equal(imgA.length, imgB.length);
+  assert.equal(imgA.slice(0, 48), imgB.slice(0, 48));
+  assert.equal(imgA.slice(-48), imgB.slice(-48));
+
+  // 1. Full payload hashing distinguishes equal-length, same-head/tail mid-payload changes
+  const mA = { role: 'user', content: 'look', multimodals: [{ type: 'image', base64: imgA }] };
+  const mB = { role: 'user', content: 'look', multimodals: [{ type: 'image', base64: imgB }] };
+  assert.notEqual(multimodalFingerprint(mA), multimodalFingerprint(mB));
+
+  // 2. Nested inlineData detection, collection, and deep-clone isolation
+  const mInlineA = {
+    role: 'user',
+    content: [{ type: 'text', text: 'scene' }, { inlineData: { mimeType: 'image/png', data: imgA } }],
+  };
+  const mInlineB = {
+    role: 'user',
+    content: [{ type: 'text', text: 'scene' }, { inlineData: { mimeType: 'image/png', data: imgB } }],
+  };
+  assert.equal(hasMultimodal(mInlineA), true);
+  assert.equal(collectMultimodalParts(mInlineA).length, 1);
+  assert.notEqual(multimodalFingerprint(mInlineA), multimodalFingerprint(mInlineB));
+  const cloned = cloneMessage(mInlineA);
+  cloned.content[1].inlineData.data = 'MUTATED';
+  assert.equal(mInlineA.content[1].inlineData.data, imgA, 'cloneMessage must deep-clone nested inlineData');
+
+  // 3. Mid-image change in preChat forces auto_rebase (never returns stale image)
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3']);
+  const jev = makeL0Jev('status_tracker');
+  const r0 = await processRequestTurn({
+    scopeKey: 'h4_mm',
+    currRawMessages: [
+      { role: 'system', content: `${pad}<Status>\nHP: 100\n</Status>`, multimodals: [{ type: 'image', base64: imgA }] },
+      marker,
+      { role: 'user', memo: 'u1', content: 'u1' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    liveChatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  // Simultaneous text + mid-image edit on Turn 2 MUST trigger multimodal_changed rebase (not relocate text while keeping stale imgA!)
+  const r1 = await processRequestTurn({
+    scopeKey: 'h4_mm',
+    currRawMessages: [
+      { role: 'system', content: `${pad}<Status>\nHP: 95\n</Status>`, multimodals: [{ type: 'image', base64: imgB }] },
+      marker,
+      { role: 'user', memo: 'u1', content: 'u1' },
+      { role: 'assistant', memo: 'a1', content: 'a1' },
+      { role: 'user', memo: 'u2', content: 'u2' },
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    liveChatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'auto_rebase');
+  assert.equal(r1.reason, 'multimodal_changed');
+  assert.equal(r1.messages[0].multimodals[0].base64, imgB, 'Rebased output must carry updated image B');
+  assert.equal(jev.getCallCount(), 0, 'Pre-Jev multimodal_changed rebase must skip Jev call');
+});
+
+test('H5: Per-slot Blueprint confirmation requires independent consistent transitions and closes literal :removed slotKey collision', async () => {
+  // 1. Literal :removed lorebook name cannot collide with removal namespace
+  const activeLiteralRemoved = {
+    role: 'system',
+    messageIndex: 0,
+    changeKind: 'modified',
+    hints: { matchedLorebook: 'Quest:removed' },
+  };
+  const removedQuest = {
+    role: 'system',
+    messageIndex: 0,
+    changeKind: 'removed',
+    hints: { matchedLorebook: 'Quest' },
+  };
+  assert.notEqual(
+    computeSlotKey(activeLiteralRemoved),
+    computeSlotKey(removedQuest),
+    'Active lorebook named Quest:removed must not collide with removed Quest slotKey'
+  );
+
+  // 2. Slot unchanged on Turn 1-2 that mutates for the FIRST TIME on Turn 3 MUST NOT confirm on Turn 4
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5']);
+  const mk = (ids) =>
+    ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', content: id, memo: id }));
+  const evaluatedSlotsPerCall = [];
+  const jev = async ({ hunks }) => {
+    evaluatedSlotsPerCall.push(hunks.map((h) => computeSlotKey(h)));
+    return {
+      ok: true,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.96,
+        boundaryLevel: h.candidates.some((c) => c.level === 'L0_line') ? 'L0_line' : h.candidates[0]?.level || 'L4_message',
+        boundaryConfidence: 0.95,
+        sourceCategory: 'status_tracker',
+        sourceConfidence: 0.95,
+        contradictionProb: 0.1,
+        strongOverrideWarning: false,
+        severeContradiction: false,
+        priorityScore: 1.5,
+      })),
+      resolvedModel: 'typesafe/jev-1.14-test',
+      usage: { inputTokens: 300, outputTokens: 20, costUsd: 0.00001 },
+      latencyMs: 50,
+      callCount: 1,
+    };
+  };
+  const makePrompt = (hp, mana, ids) => [
+    { role: 'system', content: `${pad}<Status>\nHP: ${hp}\n</Status>\n<Mana>\nMP: ${mana}\n</Mana>` },
+    marker,
+    ...mk(ids),
+  ];
+  const go = (prev, hp, mana, ids, ts) =>
+    processRequestTurn({
+      scopeKey: 'h5_bp',
+      currRawMessages: makePrompt(hp, mana, ids),
+      prevScopeState: prev?.nextScopeState || null,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: true },
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: ts,
+    });
+
+  // T1: Baseline
+  const r1 = await go(null, 100, 50, 'u1', 1000);
+  // T2: Only <Status> changes (<Mana> stays 50)
+  const r2 = await go(r1, 90, 50, 'u1 a1 u2', 2000);
+  assert.equal(evaluatedSlotsPerCall.length, 1);
+  // T3: <Status> changes (2nd time -> confirmed) AND <Mana> changes for the VERY FIRST TIME (1st observation!)
+  const r3 = await go(r2, 80, 45, 'u1 a1 u2 a2 u3', 3000);
+  assert.equal(evaluatedSlotsPerCall.length, 2);
+  const manaRuleT3 = Object.values(r3.nextScopeState.blueprint.slots).find((s) => s.slotKey.includes('<Mana>'));
+  assert.equal(manaRuleT3.consistentTransitions, 1, 'First observation of <Mana> on Turn 3 must have consistentTransitions=1');
+  assert.ok(manaRuleT3.learnedFromTurns < 3, 'First observation of <Mana> on Turn 3 must NOT have learnedFromTurns >= 3');
+
+  // T4: Both <Status> and <Mana> change -> <Status> reused from blueprint, <Mana> MUST STILL be sent to Jev!
+  const r4 = await go(r3, 70, 40, 'u1 a1 u2 a2 u3 a3 u4', 4000);
+  assert.equal(evaluatedSlotsPerCall.length, 3, 'Turn 4 MUST still call Jev for <Mana> (only observed once on T3)');
+  assert.ok(
+    evaluatedSlotsPerCall[2].some((k) => k.includes('<Mana>')) &&
+      !evaluatedSlotsPerCall[2].some((k) => k.includes('<Status>')),
+    `Expected only <Mana> to call Jev on T4, got ${JSON.stringify(evaluatedSlotsPerCall[2])}`
+  );
+
+  // T5: Now <Mana> has 2 consistent transitions -> BOTH <Status> and <Mana> reuse with 0 Jev calls!
+  const r5 = await go(r4, 60, 35, 'u1 a1 u2 a2 u3 a3 u4 a4 u5', 5000);
+  assert.equal(evaluatedSlotsPerCall.length, 3, 'Turn 5 should reuse both confirmed slots with 0 Jev calls');
+  assert.equal(r5.summary.blueprintReusedCount, 2);
+
+  // 3. Inconsistent Jev decision resets consistentTransitions back to 1
+  const hunk = {
+    id: 'h0',
+    role: 'system',
+    messageIndex: 0,
+    changeKind: 'modified',
+    beforeText: 'MP: 50',
+    afterText: 'MP: 45',
+    hints: { enclosingTag: 'Mana' },
+    candidates: [{ level: 'L0_line', text: 'MP: 45' }],
+  };
+  const bp1 = updateBlueprint({
+    prevBlueprint: createEmptyBlueprint('ep_h5'),
+    epochId: 'ep_h5',
+    hunks: [hunk],
+    decisions: [{ action: 'ignore_keep_frozen', actionConfidence: 0.9, boundaryLevel: 'L0_line', sourceCategory: 'noise' }],
+    windowTurns: 2,
+    currentTurnSeq: 2,
+    nowMs: 2000,
+  });
+  const bp2Flip = updateBlueprint({
+    prevBlueprint: bp1,
+    epochId: 'ep_h5',
+    hunks: [hunk],
+    decisions: [{ action: 'relocate_to_tail', actionConfidence: 0.95, boundaryLevel: 'L0_line', sourceCategory: 'status_tracker' }],
+    windowTurns: 3,
+    currentTurnSeq: 3,
+    nowMs: 3000,
+  });
+  const mFlip = matchHunksAgainstBlueprint([hunk], bp2Flip, DEFAULT_SETTINGS);
+  assert.equal(mFlip.reusedDecisionsByIndex.size, 0, 'Flipped Jev decision must reset confirmation and require Jev');
+});
+
+test('H6: Concurrent identical requests share in-flight Promise (1 Jev call), different requests serialize per scope, and manualReset/clearAllScopes prevent stale Ledger resurrection', async () => {
+  const localStore = new Map();
+  const pluginStore = new Map();
+  const makeDriver = (map) => ({
+    async getItem(k) { return map.has(k) ? map.get(k) : null; },
+    async setItem(k, v) { map.set(k, v); },
+    async removeItem(k) { map.delete(k); },
+  });
+  let currentCharId = 'char_h6';
+  let currentChatId = 'chat_h6';
+  const api = {
+    getLocalPluginStorage: async () => makeDriver(localStore),
+    pluginStorage: makeDriver(pluginStore),
+    getCharacter: async () => ({
+      chaId: currentCharId,
+      name: 'H6Char',
+      chatPage: 0,
+      chats: [
+        {
+          id: currentChatId,
+          message: [
+            { chatId: 'u1', role: 'user', data: 'u1' },
+            { chatId: 'a1', role: 'char', data: 'a1' },
+            { chatId: 'u2', role: 'user', data: 'u2' },
+            { chatId: 'a2', role: 'char', data: 'a2' },
+            { chatId: 'u3', role: 'user', data: 'u3' },
+            { chatId: 'a3', role: 'char', data: 'a3' },
+            { chatId: 'u4', role: 'user', data: 'u4' },
+          ],
+        },
+      ],
+    }),
+  };
+
+  let fetchCalls = 0;
+  let releaseGate = null;
+  let waitForJevStart = null;
+  const resetGate = () => {
+    let resolveStart;
+    waitForJevStart = new Promise((r) => { resolveStart = r; });
+    let resolveRelease;
+    const gate = new Promise((r) => { resolveRelease = r; });
+    releaseGate = resolveRelease;
+    return { resolveStart, gate };
+  };
+
+  let activeGate = null;
+  const fetchFn = async (_url, opts) => {
+    fetchCalls += 1;
+    const body = JSON.parse(opts.body);
+    const answers = {};
+    for (const q of Object.keys(body?.questions || {})) {
+      if (q.endsWith('_action')) answers[q] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 };
+      else if (q.endsWith('_boundary')) answers[q] = { type: 'choice', choice: 'L0_line', confidence: 0.95 };
+      else if (q.endsWith('_source')) answers[q] = { type: 'choice', choice: 'status_tracker', confidence: 0.95 };
+      else if (q.endsWith('_contradiction')) answers[q] = { type: 'noul', noul: 0.1 };
+      else if (q.endsWith('_priority')) answers[q] = { type: 'score', score: 1.5 };
+    }
+    const gate = activeGate;
+    if (gate) {
+      gate.resolveStart();
+      await gate.gate;
+    }
+    const payload = JSON.stringify({
+      model: 'typesafe/jev-1.14-test',
+      answers,
+      usage: { input_tokens: 200, output_tokens: 20, cost: 0.00001 },
+    });
+    return {
+      ok: true,
+      status: 200,
+      async json() { return JSON.parse(payload); },
+      async text() { return payload; },
+    };
+  };
+
+  let now = 1000;
+  const controller = createJevcacheController(api, { fetchFn, nowFn: () => now });
+  await controller.saveSettings({
+    ...DEFAULT_SETTINGS,
+    enabled: true,
+    apiProvider: 'openrouter',
+    blueprintReuseEnabled: false,
+    tailOptimizationEnabled: false,
+  });
+  await controller.saveApiKey('sk-or-v1-test-h6-key', 'openrouter');
+
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const turn1 = [
+    { role: 'system', content: `${pad}<Status>\nHP: 100\n</Status>` },
+    marker,
+    { role: 'user', memo: 'u1', content: 'u1' },
+  ];
+  const turn2 = [
+    { role: 'system', content: `${pad}<Status>\nHP: 90\n</Status>` },
+    marker,
+    { role: 'user', memo: 'u1', content: 'u1' },
+    { role: 'assistant', memo: 'a1', content: 'a1' },
+    { role: 'user', memo: 'u2', content: 'u2' },
+  ];
+  const turn3 = [
+    { role: 'system', content: `${pad}<Status>\nHP: 80\n</Status>` },
+    marker,
+    { role: 'user', memo: 'u1', content: 'u1' },
+    { role: 'assistant', memo: 'a1', content: 'a1' },
+    { role: 'user', memo: 'u2', content: 'u2' },
+    { role: 'assistant', memo: 'a2', content: 'a2' },
+    { role: 'user', memo: 'u3', content: 'u3' },
+  ];
+  const turn4 = [
+    { role: 'system', content: `${pad}<Status>\nHP: 70\n</Status>` },
+    marker,
+    { role: 'user', memo: 'u1', content: 'u1' },
+    { role: 'assistant', memo: 'a1', content: 'a1' },
+    { role: 'user', memo: 'u2', content: 'u2' },
+    { role: 'assistant', memo: 'a2', content: 'a2' },
+    { role: 'user', memo: 'u3', content: 'u3' },
+    { role: 'assistant', memo: 'a3', content: 'a3' },
+    { role: 'user', memo: 'u4', content: 'u4' },
+  ];
+
+  // Baseline on Turn 1
+  await controller.handleBeforeRequest(turn1, 'model');
+  assert.equal(fetchCalls, 0);
+
+  // 1. Two identical concurrent requests on Turn 2 share ONE in-flight Promise -> Jev called ONLY ONCE
+  now = 2000;
+  activeGate = resetGate();
+  const pA = controller.handleBeforeRequest(turn2, 'model');
+  const pB = controller.handleBeforeRequest(turn2, 'model');
+  await waitForJevStart;
+  releaseGate();
+  const [resA, resB] = await Promise.all([pA, pB]);
+  assert.equal(fetchCalls, 1, 'Two identical concurrent requests must deduplicate to 1 Jev call');
+  assert.deepEqual(resA, resB);
+  assert.notEqual(resA, resB, 'Each caller receives an isolated cloned message array');
+  assert.equal((await controller.getCurrentScopeSummary())?.turnsCount, 1);
+
+  // 2. Two DIFFERENT concurrent requests on the same scope serialize cleanly without losing Turn 3's ledger entry
+  now = 2500;
+  activeGate = resetGate();
+  const pT3 = controller.handleBeforeRequest(turn3, 'model');
+  await waitForJevStart;
+  activeGate = null; // allow T4 to finish immediately once T3 completes
+  const pT4 = controller.handleBeforeRequest(turn4, 'model');
+  releaseGate();
+  const [resT3, resT4] = await Promise.all([pT3, pT4]);
+  assert.ok(resT3.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 80')));
+  assert.ok(resT4.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 70')));
+  assert.equal((await controller.getCurrentScopeSummary())?.turnsCount, 3, 'Serialized Turn 3 + Turn 4 must retain all 3 ledger turns');
+
+  // 3. Manual reset while a Jev request is in-flight MUST NOT allow stale Ledger resurrection
+  now = 3000;
+  await controller.manualResetCurrentScope();
+  await controller.handleBeforeRequest(turn1, 'model');
+  now = 3500;
+  activeGate = resetGate();
+  const pStale = controller.handleBeforeRequest(turn2, 'model');
+  await waitForJevStart;
+  await controller.manualResetCurrentScope();
+  assert.equal(await controller.getCurrentScopeSummary(), null, 'Scope must be cleared immediately after manualReset');
+  releaseGate();
+  await pStale;
+  assert.equal(
+    await controller.getCurrentScopeSummary(),
+    null,
+    'Completed pre-reset in-flight request MUST NOT resurrect deleted Ledger!'
+  );
+
+  // 4. clearAllScopes while a Jev request is in-flight ALSO prevents resurrection
+  activeGate = null;
+  now = 4000;
+  await controller.handleBeforeRequest(turn1, 'model');
+  now = 5000;
+  activeGate = resetGate();
+  const pStaleAll = controller.handleBeforeRequest(turn2, 'model');
+  await waitForJevStart;
+  await controller.clearAllScopes();
+  releaseGate();
+  await pStaleAll;
+  assert.equal(
+    await controller.getCurrentScopeSummary(),
+    null,
+    'Completed pre-clearAllScopes in-flight request MUST NOT resurrect deleted Ledger!'
+  );
 });

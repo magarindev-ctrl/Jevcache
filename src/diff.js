@@ -1,5 +1,6 @@
 import { estimateTokens, hashText } from './config.js';
 import {
+  hasMultimodal,
   messageFingerprint,
   multimodalFingerprint,
   partitionMessages,
@@ -4684,6 +4685,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
   const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs);
   const hunks = [];
   let changedChars = 0;
+  let multimodalChanged = false;
 
   for (const pair of alignments) {
     if (pair.kind === 'same') {
@@ -4699,6 +4701,9 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       const origCurrIdx = entry.origIdx;
       const stableMessageId = `m${msgSeq++}`;
       nextPrefixMessageIds[origCurrIdx] = stableMessageId;
+      if (hasMultimodal(msg)) {
+        multimodalChanged = true;
+      }
       const text = String(msg?.content || '');
       if (!text.trim()) continue;
       changedChars += text.length;
@@ -4749,6 +4754,9 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       const msg = entry.msg;
       const origPrevIdx = entry.origIdx;
       const stableMessageId = getPrevStableMsgId(origPrevIdx);
+      if (hasMultimodal(msg)) {
+        multimodalChanged = true;
+      }
       const text = String(msg?.content || '');
       if (!text.trim()) continue;
       changedChars += text.length;
@@ -4790,13 +4798,16 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     const stableMessageId = getPrevStableMsgId(origPrevIdx);
     nextPrefixMessageIds[origCurrIdx] = stableMessageId;
 
-    // If only multimodal attachment changed while text is identical, skip text slicing
-    // and let prefix change ratio account for it safely.
+    // Detect multimodal attachment changes unconditionally (both image-only AND simultaneous
+    // text + image edits) so stale attachments are never reused from the frozen prefix (H4).
     const prevText = String(prevMsg?.content || '');
     const currText = String(currMsg?.content || '');
-    if (prevText === currText && multimodalFingerprint(prevMsg) !== multimodalFingerprint(currMsg)) {
+    if (multimodalFingerprint(prevMsg) !== multimodalFingerprint(currMsg)) {
+      multimodalChanged = true;
       changedChars += Math.ceil(totalPrevChars * 0.4);
-      continue;
+      if (prevText === currText) {
+        continue;
+      }
     }
 
     const rawTextHunks = diffTextHunks(prevText, currText);
@@ -4953,10 +4964,13 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     if (messageFingerprint(sp.prevMsg) === messageFingerprint(sp.currMsg)) continue;
     const prevText = String(sp.prevMsg?.content || '');
     const currText = String(sp.currMsg?.content || '');
-    if (prevText === currText) {
-      if (multimodalFingerprint(sp.prevMsg) !== multimodalFingerprint(sp.currMsg)) {
-        changedChars += Math.ceil(totalPrevChars * 0.4);
+    if (multimodalFingerprint(sp.prevMsg) !== multimodalFingerprint(sp.currMsg)) {
+      multimodalChanged = true;
+      changedChars += Math.ceil(totalPrevChars * 0.4);
+      if (prevText === currText) {
+        continue;
       }
+    } else if (prevText === currText) {
       continue;
     }
 
@@ -5186,6 +5200,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     changedChars,
     totalPrevChars,
     changeRatio: changedChars / totalPrevChars,
+    multimodalChanged,
     slidingWindow: isSlidingWindow,
     shiftedTailInPrefix,
     prevPrefixLength: prevZone.prefixMessages.length,
@@ -5304,9 +5319,10 @@ export function extractFrozenTailSlotDiffs(
   const baselineRefs = [];
   const slotStats = [];
   let changedChars = 0;
+  let multimodalChanged = false;
 
   if (slots.length === 0) {
-    return { hunks, changedChars, baselineRefs, slotStats };
+    return { hunks, changedChars, multimodalChanged, baselineRefs, slotStats };
   }
 
   const prevMatch =
@@ -5337,6 +5353,9 @@ export function extractFrozenTailSlotDiffs(
     // A transient tail card that was frozen at baseline disappeared on this turn: emit a compact
     // removal notice with whole-slot invalidation metadata so historical refs are retired (H2-R2).
     if (prevPresent && !currPresent && pm) {
+      if (hasMultimodal(pm)) {
+        multimodalChanged = true;
+      }
       const removedText = String(pm.content || '');
       if (!removedText.trim()) continue;
       changedChars += Math.min(removedText.length, 400);
@@ -5379,6 +5398,9 @@ export function extractFrozenTailSlotDiffs(
     }
 
     if (!pm || !cm) continue;
+    if (multimodalFingerprint(pm) !== multimodalFingerprint(cm)) {
+      multimodalChanged = true;
+    }
     const isReappearing = !prevPresent && currPresent;
     const prevText = String(pm.content || '');
     const currText = String(cm.content || '');
@@ -5660,7 +5682,7 @@ export function extractFrozenTailSlotDiffs(
     });
   }
 
-  return { hunks, changedChars, baselineRefs, slotStats };
+  return { hunks, changedChars, multimodalChanged, baselineRefs, slotStats };
 }
 
 /**

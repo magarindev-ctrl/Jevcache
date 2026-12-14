@@ -99,6 +99,33 @@ export function createStorage(api) {
   const memPlugin = createMemoryDriver();
   let localDriverPromise = null;
   let writeChain = Promise.resolve();
+  const scopeGenerations = new Map();
+  let globalGeneration = 0;
+
+  function getScopeGeneration(scopeKey) {
+    return {
+      global: globalGeneration,
+      scope: scopeKey ? scopeGenerations.get(scopeKey) || 0 : 0,
+    };
+  }
+
+  function bumpScopeGeneration(scopeKey) {
+    if (!scopeKey) return getScopeGeneration('');
+    scopeGenerations.set(scopeKey, (scopeGenerations.get(scopeKey) || 0) + 1);
+    return getScopeGeneration(scopeKey);
+  }
+
+  function bumpGlobalGeneration() {
+    globalGeneration += 1;
+    return { global: globalGeneration, scope: 0 };
+  }
+
+  function isGenerationStale(scopeKey, expectedGen) {
+    if (!expectedGen || typeof expectedGen !== 'object') return false;
+    if (expectedGen.global !== globalGeneration) return true;
+    if (scopeKey && expectedGen.scope !== (scopeGenerations.get(scopeKey) || 0)) return true;
+    return false;
+  }
 
   function enqueue(fn) {
     const next = writeChain.then(fn, fn);
@@ -179,6 +206,11 @@ export function createStorage(api) {
   }
 
   return {
+    getScopeGeneration,
+    bumpScopeGeneration,
+    bumpGlobalGeneration,
+    isGenerationStale,
+
     async getLocalStorageKind() {
       const info = await getLocalDriver();
       return info.kind;
@@ -240,9 +272,14 @@ export function createStorage(api) {
       return data;
     },
 
-    async saveScopeState(scopeKey, state) {
+    async saveScopeState(scopeKey, state, expectedGen = null) {
       if (!scopeKey || !state) return null;
       return enqueue(async () => {
+        // Re-check generation INSIDE the serialized write closure so an in-flight request
+        // superseded by manual reset or clearAllScopes can NEVER resurrect deleted state (H6).
+        if (isGenerationStale(scopeKey, expectedGen)) {
+          return null;
+        }
         const nowIso = new Date().toISOString();
         const payload = { ...state, scopeKey, updatedAt: nowIso };
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
@@ -274,6 +311,7 @@ export function createStorage(api) {
 
     async deleteScopeState(scopeKey) {
       if (!scopeKey) return;
+      bumpScopeGeneration(scopeKey);
       return enqueue(async () => {
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
         if (index && index.scopes && Object.prototype.hasOwnProperty.call(index.scopes, scopeKey)) {
@@ -285,6 +323,7 @@ export function createStorage(api) {
     },
 
     async clearAllScopes() {
+      bumpGlobalGeneration();
       return enqueue(async () => {
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
         const keys = index && index.scopes ? Object.keys(index.scopes) : [];
