@@ -2293,6 +2293,15 @@ test('T22 (P1-LB-R10): CBS edge placeholders decline inline compound status fiel
       entry: leadEntry,
       text: 'You are the narrator.\n[OOC: Reply in Korean only] Luna guards the Moonlight Tavern from the soldiers of the Black Legion.',
     },
+    // P1-LB-R14: Compact comma-separated RPG status fields
+    {
+      entry: trailEntry,
+      text: 'The harbor gate opens only for guild members of rank Captain, HP 90, MP 40',
+    },
+    {
+      entry: trailEntry,
+      text: 'You are the narrator.\nThe harbor gate opens only for guild members of rank Captain, HP 90, MP 40',
+    },
   ];
 
   for (const tc of compoundCases) {
@@ -2305,13 +2314,61 @@ test('T22 (P1-LB-R10): CBS edge placeholders decline inline compound status fiel
     assert.equal(ext.strippedMessages[0].content, tc.text);
   }
 
-  // End-to-end: inline HP updates (both pipe-separated and bracketed `[HP: 90/100]`) still flow to Jev!
-  for (const fmt of ['| HP: $/100 | Location: West Pier', '[HP: $/100]', '[HP $/100]', '[체력: $/100]']) {
+  // P1-LB-R13: Legitimate abbreviated character names (`Dr. Elena Vance`, `Prof. J. K. Vance`) isolate & deactivate cleanly
+  const drLore = leadEntry.content.replace('{{char}}', 'Dr. Elena Vance');
+  for (const embedded of [false, true]) {
+    const padDr = 'Static world rules.\n'.repeat(20);
+    const sysBase = { role: 'system', content: padDr };
+    const preOn = embedded
+      ? [{ role: 'system', content: `${padDr}\n\n${drLore}` }]
+      : [sysBase, { role: 'system', content: drLore }];
+    const jevCallsDr = [];
+    const rd0 = await processRequestTurn({
+      scopeKey: `s22-dr-${embedded}`,
+      currRawMessages: [...preOn, u1],
+      prevScopeState: null,
+      chatMessageIds: new Set(['u1', 'a1', 'u2']),
+      chatMeta: makeChatMeta([u1]),
+      lorebookEntries: [leadEntry],
+      lorebookCatalogLoaded: true,
+      settings: makeSettings(),
+      apiKey: TEST_API_KEY,
+      evaluateJevFn: makeStatusJevMock(jevCallsDr),
+      nowMs: 1000,
+    });
+    assert.ok(rd0.messages.some((m) => m.name === ACTIVE_LOREBOOK_MSG_NAME && m.content.includes(drLore)));
+    assert.equal(rd0.nextScopeState.frozenSentPrefix.some((m) => String(m.content || '').includes(drLore)), false);
+    const rd1 = await processRequestTurn({
+      scopeKey: `s22-dr-${embedded}`,
+      currRawMessages: [sysBase, u1, a1, u2],
+      prevScopeState: rd0.nextScopeState,
+      chatMessageIds: new Set(['u1', 'a1', 'u2']),
+      chatMeta: makeChatMeta([u1, a1, u2]),
+      lorebookEntries: [leadEntry],
+      lorebookCatalogLoaded: true,
+      settings: makeSettings(),
+      apiKey: TEST_API_KEY,
+      evaluateJevFn: makeStatusJevMock(jevCallsDr),
+      nowMs: 2000,
+    });
+    assert.equal(rd1.outcome, 'fast_path');
+    assert.equal(jevCallsDr.length, 0);
+    assert.equal(rd1.messages.some((m) => String(m.content || '').includes(drLore)), false);
+  }
+
+  // End-to-end: inline HP updates (pipe, bracketed, AND compact comma-separated `Captain, HP 90, MP 40`) flow to Jev!
+  for (const fmt of [
+    '| HP: $/100 | Location: West Pier',
+    '[HP: $/100]',
+    '[HP $/100]',
+    '[체력: $/100]',
+    ', HP $, MP 40',
+  ]) {
     const jevCalls = [];
     const pad = 'Static background rules.\n'.repeat(25);
     const mkCompoundSys = (hp) => ({
       role: 'system',
-      content: `${pad}\nThe harbor gate opens only for guild members of rank Captain ${fmt.replace('$', String(hp))}`,
+      content: `${pad}\nThe harbor gate opens only for guild members of rank Captain${fmt.startsWith(',') ? '' : ' '}${fmt.replace('$', String(hp))}`,
     });
     const r0 = await processRequestTurn({
       scopeKey: `s22-${fmt}`,
@@ -2341,7 +2398,7 @@ test('T22 (P1-LB-R10): CBS edge placeholders decline inline compound status fiel
     });
     assert.equal(r1.outcome, 'relocated', `Format ${fmt} must route HP change to relocated delta`);
     assert.equal(jevCalls.length, 1, `HP mutation on ${fmt} must reach Jev`);
-    assert.ok(r1.messages.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('90/100')));
+    assert.ok(r1.messages.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('90')));
     assert.equal(r1.messages.some((m) => m.name === ACTIVE_LOREBOOK_MSG_NAME), false);
   }
 });

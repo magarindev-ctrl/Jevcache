@@ -5881,10 +5881,13 @@ const MAX_CBS_EDGE_PLACEHOLDER_CHARS = 64;
 const MAX_CBS_EDGE_PLACEHOLDER_WORDS = 6;
 // Positive allowlist for unambiguous single-line CBS edge placeholder values (e.g. character names,
 // ranks, factions, short titles like `Luna`, `Captain`, `Raven Guard`, `Lv.5`, `Dr. Elena Vance`).
-// Excludes brackets (`[]`, `()`, `{}`), XML delimiters (`<>`), assignments (`:`, `=`), fractions (`/`),
-// and inline separators (`|`, `;`, `—`, `–`, `•`, `·`) so compound fields/OOC notes are never swallowed.
+// Excludes commas (`,`), brackets (`[]`, `()`, `{}`), XML delimiters (`<>`), assignments (`:`, `=`),
+// fractions (`/`), and inline separators (`|`, `;`, `—`, `–`, `•`, `·`) so compound fields/OOC notes
+// and comma-separated RPG status lists (`Captain, HP 90, MP 40`) are never swallowed.
 const CBS_EDGE_VALUE_ALLOWLIST_RE =
-  /^[A-Za-z0-9가-힣ぁ-ゔァ-ヴー々〆〤\u4e00-\u9fff\s'’.,_-]+$/;
+  /^[A-Za-z0-9가-힣ぁ-ゔァ-ヴー々〆〤\u4e00-\u9fff\s'’._-]+$/;
+const CBS_TITLE_ABBREV_RE =
+  /(^|\s)(?:Dr|Mr|Mrs|Ms|Mx|Prof|St|Capt|Cmdr|Sgt|Lt|Gen|Col|Maj|Rev|Hon|Jr|Sr|Lv|No|Vol|Ch|Pt|[A-Z])\.(?=\s)/gi;
 
 const DECORATOR_LINE_RE = /^@@{1,2}[a-zA-Z0-9_-]+(?:\s+.*)?$/;
 const PROBABILITY_DECORATOR_RE = /^@@{1,2}probability\s+(\d+(?:\.\d+)?)\s*$/i;
@@ -6303,7 +6306,8 @@ function isValidCbsEdgeSlice(slice) {
   if (!trimmed) return true;
   if (trimmed.length > MAX_CBS_EDGE_PLACEHOLDER_CHARS) return false;
   if (!CBS_EDGE_VALUE_ALLOWLIST_RE.test(trimmed)) return false;
-  if (/[.!?。！？]\s/.test(trimmed)) return false;
+  const withoutTitleAbbrev = trimmed.replace(CBS_TITLE_ABBREV_RE, '$1');
+  if (/[.!?。！？]\s/.test(withoutTitleAbbrev)) return false;
   if (/\s-{1,2}\s/.test(trimmed)) return false;
   if (trimmed.split(/\s+/).length > MAX_CBS_EDGE_PLACEHOLDER_WORDS) return false;
   return true;
