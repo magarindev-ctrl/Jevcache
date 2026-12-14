@@ -1346,6 +1346,19 @@ export function createJevcacheController(api, options = {}) {
           }
           recordKnownScopeSnapshot(scope, explicitMemos, extractStrictChatTurnFps(incomingTurns, scope));
 
+          const isStaleNow = () =>
+            storage.isGenerationStale(scope.scopeKey, entryGen) ||
+            entryConfigRev !== configRevision;
+          const makeAbortedStageRes = () => ({
+            ok: false,
+            reason: 'aborted_stale',
+            callCount: 0,
+            succeededCallCount: 0,
+            failedCallCount: 0,
+            usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, exactCostUsd: 0, estimatedCostUsd: 0, costEstimated: false },
+            latencyMs: 0,
+          });
+
           const result = await processRequestTurn({
             scopeKey: scope.scopeKey,
             currRawMessages: messages,
@@ -1357,40 +1370,49 @@ export function createJevcacheController(api, options = {}) {
             settings,
             apiKey,
             nowMs: execNowMs,
+            isStaleFn: isStaleNow,
             evaluateJevFn: ({ hunks, apiKey: key, settings: cfg, threeTurnProfile, maxBatches }) =>
-              evaluateHunksWithJev({
-                hunks,
-                apiKey: key,
-                settings: cfg,
-                threeTurnProfile,
-                maxBatches,
-                fetchFn,
-                api,
-              }),
+              isStaleNow()
+                ? Promise.resolve(makeAbortedStageRes())
+                : evaluateHunksWithJev({
+                    hunks,
+                    apiKey: key,
+                    settings: cfg,
+                    threeTurnProfile,
+                    maxBatches,
+                    fetchFn,
+                    api,
+                  }),
             evaluateTailLayoutFn: ({ candidateSlots, contextInfo, apiKey: key, settings: cfg }) =>
-              evaluateTailLayoutWithJev({
-                candidateSlots,
-                contextInfo,
-                apiKey: key,
-                settings: cfg,
-                fetchFn,
-                api,
-              }),
+              isStaleNow()
+                ? Promise.resolve(makeAbortedStageRes())
+                : evaluateTailLayoutWithJev({
+                    candidateSlots,
+                    contextInfo,
+                    apiKey: key,
+                    settings: cfg,
+                    fetchFn,
+                    api,
+                  }),
             evaluateTailRefinementFn: ({ candidates, tailContext, apiKey: key, settings: cfg }) =>
-              evaluateTailRefinementWithJev({
-                candidates,
-                tailContext,
-                apiKey: key,
-                settings: cfg,
-                fetchFn,
-                api,
-              }),
+              isStaleNow()
+                ? Promise.resolve(makeAbortedStageRes())
+                : evaluateTailRefinementWithJev({
+                    candidates,
+                    tailContext,
+                    apiKey: key,
+                    settings: cfg,
+                    fetchFn,
+                    api,
+                  }),
           });
 
           const isStale =
-            storage.isGenerationStale(scope.scopeKey, entryGen) ||
-            entryConfigRev !== configRevision ||
+            result.outcome === 'aborted_stale' ||
+            isStaleNow() ||
             arrivalSeq < (lastCommittedSeqByScope.get(scope.scopeKey) || 0);
+          const outputMessages = isStale ? cloneMessages(messages) : result.messages;
+
           if (result.nextScopeState && !isStale) {
             const saved = await storage.saveScopeState(scope.scopeKey, result.nextScopeState, entryGen);
             if (saved) {
@@ -1401,8 +1423,8 @@ export function createJevcacheController(api, options = {}) {
             }
           }
 
-          // Never populate recentRawCache if config/generation changed in-flight (M5-R1), if the turn
-          // failed open, or if the committed ledger already reached an Epoch policy limit (M1-R1).
+          // Never populate recentRawCache if config/generation changed in-flight (M5-R1/M5-R2),
+          // if the turn failed open, or if the committed ledger already reached an Epoch policy limit (M1-R1).
           const reachedPolicyLimit = hasReachedEpochPolicyLimit(result.nextScopeState, settings);
           if (
             !isStale &&
@@ -1415,7 +1437,7 @@ export function createJevcacheController(api, options = {}) {
               at: execNowMs,
               gen: entryGen,
               configRev: entryConfigRev,
-              messages: cloneMessages(result.messages),
+              messages: cloneMessages(outputMessages),
             });
             // Keep retry cache strictly bounded at <= 16 entries (Low #1).
             pruneRecentCache(execNowMs);
@@ -1431,35 +1453,37 @@ export function createJevcacheController(api, options = {}) {
           }
 
           // Update usage.cost and cache stats in an isolated try/catch so post-commit telemetry
-          // errors NEVER abort or fail-open already-committed result.messages (M4).
+          // errors NEVER abort or fail-open already-committed outputMessages (M4).
           try {
             await storage.updateStats((st) => {
               const madeJevCalls = Number(result.jevResult?.callCount || 0) > 0;
               st.totalRequests += 1;
-              if (
-                !madeJevCalls &&
-                (result.outcome === 'fast_path' ||
-                  result.outcome === 'fast_path_replay' ||
-                  (result.outcome === 'continue_transient' && result.prefixPreserved))
-              ) {
-                st.fastPathSkips += 1;
-              }
-              if (
-                !madeJevCalls &&
-                result.summary?.blueprintReusedCount > 0 &&
-                result.summary?.jevEvaluatedCount === 0
-              ) {
-                st.blueprintReuseHits = (st.blueprintReuseHits || 0) + 1;
-              }
-              if (result.prefixPreserved) {
-                st.prefixKeptCount += 1;
-              }
-              if (result.outcome === 'auto_rebase') {
-                st.autoRebaseCount += 1;
-              }
-              if (result.summary) {
-                st.relocatedBlocksCount += result.summary.relocatedCount || 0;
-                st.refDeduplicatedCount += result.summary.refCount || 0;
+              if (!isStale) {
+                if (
+                  !madeJevCalls &&
+                  (result.outcome === 'fast_path' ||
+                    result.outcome === 'fast_path_replay' ||
+                    (result.outcome === 'continue_transient' && result.prefixPreserved))
+                ) {
+                  st.fastPathSkips += 1;
+                }
+                if (
+                  !madeJevCalls &&
+                  result.summary?.blueprintReusedCount > 0 &&
+                  result.summary?.jevEvaluatedCount === 0
+                ) {
+                  st.blueprintReuseHits = (st.blueprintReuseHits || 0) + 1;
+                }
+                if (result.prefixPreserved) {
+                  st.prefixKeptCount += 1;
+                }
+                if (result.outcome === 'auto_rebase') {
+                  st.autoRebaseCount += 1;
+                }
+                if (result.summary) {
+                  st.relocatedBlocksCount += result.summary.relocatedCount || 0;
+                  st.refDeduplicatedCount += result.summary.refCount || 0;
+                }
               }
               if (result.jevResult) {
                 const succeededCalls = Number.isFinite(Number(result.jevResult.succeededCallCount))
@@ -1506,22 +1530,25 @@ export function createJevcacheController(api, options = {}) {
             // Isolate post-commit stats storage failures from main request output (M4).
           }
 
+          // Re-check live debugLogging consent inside storage.appendLog (M8-R2) so disabling
+          // logging & clearing logs while a request is in-flight never recreates logs.
           if (settings.debugLogging) {
             try {
-              const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
+              const severity =
+                result.outcome === 'fail_open' || result.outcome === 'aborted_stale' ? 'warn' : 'info';
               const diagPayload = {
                 ...(result.diag || {}),
                 ...(getHookOrder ? { hookOrder: getHookOrder() } : {}),
                 rawShape: summarizeMessageShape(messages),
-                outShape: summarizeMessageShape(result.messages),
+                outShape: summarizeMessageShape(outputMessages),
               };
               await storage.appendLog(severity, `request.${result.outcome}`, {
                 v: VERSION,
                 scopeKey: scope.scopeKey,
                 reason: result.reason || null,
-                prefixPreserved: result.prefixPreserved,
+                prefixPreserved: isStale ? false : result.prefixPreserved,
                 error: result.error || null,
-                summary: result.summary || null,
+                summary: isStale ? null : result.summary || null,
                 diag: diagPayload,
                 jev: result.jevResult
                   ? {
@@ -1586,7 +1613,7 @@ export function createJevcacheController(api, options = {}) {
             }
           }
 
-          return result.messages;
+          return outputMessages;
         });
 
         const inFlightEntry = {

@@ -1902,3 +1902,306 @@ test('M8-R1 & M6-R1: Settings UI exposes working debugLogging opt-out (silencing
     }
   }
 });
+
+// ============================================================================
+// P1 Review #2 Regression Tests (M2-R3, M5-R2, M8-R2)
+// ============================================================================
+
+test('M2-R3: Truncated previews center on middle-of-line Korean diffs so actual HP changes remain visible and distinguishable', async () => {
+  const roster = ['Aria', 'Leon', 'Cora', 'Kian', 'Leo', 'James', 'Robin', 'Jane'];
+  const sysPad = 'Static world lore.\n'.repeat(250);
+  const mkPrompt = (delta) =>
+    sysPad +
+    roster
+      .map(
+        (name, i) =>
+          `<NPC id="${i}">\n이름: ${name} | 소속: 은빛 기사단 | 직업: 성기사 | 현재 위치: 북문 성벽 경비 초소 | HP: ${90 + i - delta}/100 | MP: 80/100 | 기분: 평온 | 관계: 중립 | 소지품: 검, 방패 | 임무: 북문 방어\n</NPC>`
+      )
+      .join('\n\nStable divider.\n\n');
+
+  const ids = new Set(['u1', 'a1', 'u2']);
+  const capturedPayloads = [];
+  const evalFn = (params) =>
+    evaluateHunksWithJev({
+      ...params,
+      fetchFn: async (_url, opts) => {
+        const parsed = JSON.parse(opts.body);
+        capturedPayloads.push({ bytes: utf8ByteLength(opts.body), hunks: parsed.state.hunks });
+        const answers = {};
+        for (let i = 0; i < parsed.state.hunks.length; i++) {
+          const h = parsed.state.hunks[i];
+          // Evaluator strictly treats identical before/after previews as noise!
+          const action = h.before === h.after ? 'ignore_keep_frozen' : 'relocate_to_tail';
+          answers[`h${i}_action`] = { type: 'choice', choice: action, confidence: 0.95 };
+          answers[`h${i}_boundary`] = { type: 'choice', choice: 'L2_section', confidence: 0.94 };
+          answers[`h${i}_source`] = { type: 'choice', choice: 'status_tracker', confidence: 0.95 };
+          answers[`h${i}_contradiction`] = { type: 'noul', noul: 0.05 };
+          answers[`h${i}_priority`] = { type: 'score', score: 2 };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              model: 'typesafe/jev-1.14',
+              answers,
+              usage: { input_tokens: 450, output_tokens: 15, cost: 0.000019 },
+            });
+          },
+        };
+      },
+    });
+
+  const r1 = await processRequestTurn({
+    scopeKey: 'm2-r3-korean-status',
+    currRawMessages: [
+      { role: 'system', content: mkPrompt(0) },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: ids,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: evalFn,
+    evaluateTailRefinementFn: async () => ({ ok: true, decisions: [] }),
+    nowMs: 1000,
+  });
+
+  const r2 = await processRequestTurn({
+    scopeKey: 'm2-r3-korean-status',
+    currRawMessages: [
+      { role: 'system', content: mkPrompt(20) },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'r1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+    ],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: ids,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: evalFn,
+    evaluateTailRefinementFn: async () => ({ ok: true, decisions: [] }),
+    nowMs: 2000,
+  });
+
+  assert.equal(r2.outcome, 'relocated', 'All 8 Korean HP edits must relocate instead of becoming frozen_noise_ignored');
+  assert.ok(capturedPayloads.length >= 1);
+  let totalHunksSeen = 0;
+  for (const p of capturedPayloads) {
+    assert.ok(p.bytes <= DEFAULT_SETTINGS.maxStateBytes, `Payload exceeded 24KB: ${p.bytes}B`);
+    for (const h of p.hunks) {
+      totalHunksSeen += 1;
+      assert.notEqual(h.before, h.after, `Hunk ${h.id} before/after previews must remain distinguishable`);
+      assert.ok(h.before.includes('HP: ') && h.after.includes('HP: '), `Hunk ${h.id} must preserve HP context`);
+    }
+  }
+  assert.equal(totalHunksSeen, 8);
+  const outJson = JSON.stringify(r2.messages);
+  assert.ok(outJson.includes('HP: 70/100') && outJson.includes('HP: 77/100'), 'Updated HP values must reach outgoing prompt');
+});
+
+test('M5-R2: Removing API key or disabling Jevcache while Call #2 is in-flight prevents Call #3 dispatch and returns raw messages', async () => {
+  for (const mode of ['remove_key', 'disable_plugin']) {
+    let call2EnteredResolve;
+    const call2Entered = new Promise((r) => {
+      call2EnteredResolve = r;
+    });
+    let releaseCall2;
+    const call2Gate = new Promise((r) => {
+      releaseCall2 = r;
+    });
+    const dispatchedStages = [];
+
+    const api = makeMockApi({
+      chatMessages: [{ chatId: 'u1', role: 'user', data: 't1' }],
+      nativeFetch: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        const stage = body.state?.tailContext
+          ? 'tail_refinement'
+          : body.state?.hunks
+            ? 'diff_decisions'
+            : 'other';
+        dispatchedStages.push(stage);
+        if (stage === 'diff_decisions') {
+          call2EnteredResolve();
+          await call2Gate;
+        }
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              model: 'typesafe/jev-1.14',
+              answers: {
+                h0_action: { type: 'choice', choice: 'relocate_to_tail', confidence: 0.98 },
+                h0_boundary: { type: 'choice', choice: 'L2_section', confidence: 0.98 },
+                h0_source: { type: 'choice', choice: 'status_tracker', confidence: 0.98 },
+                h0_contradiction: { type: 'noul', noul: 0.05 },
+                h0_priority: { type: 'score', score: 2 },
+                h1_action: { type: 'choice', choice: 'relocate_to_tail', confidence: 0.98 },
+                h1_boundary: { type: 'choice', choice: 'L2_section', confidence: 0.98 },
+                h1_source: { type: 'choice', choice: 'status_tracker', confidence: 0.98 },
+                h1_contradiction: { type: 'noul', noul: 0.05 },
+                h1_priority: { type: 'score', score: 2 },
+              },
+              usage: { input_tokens: 300, output_tokens: 10, cost: 0.000012 },
+            });
+          },
+        };
+      },
+    });
+
+    const ctrl = createJevcacheController(api, { nowFn: () => 5000 });
+    await ctrl.saveApiKey('sk-or-v1-active1234');
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, adaptiveTailRefinement: true });
+
+    const sysBase = 'Static world lore.\n'.repeat(190);
+    const mkMsgs = (n, hp) => {
+      const msgs = [
+        { role: 'system', content: sysBase },
+        ...['Aria', 'Knight'].map((name, i) => ({
+          role: 'system',
+          memo: `status${i}`,
+          content: `<Profile>\nName: ${name}\nHP: ${hp}\n${'While in the city, the party keeps quiet and observes the guards.\n'.repeat(33)}\n</Profile>`,
+        })),
+      ];
+      const store = [];
+      for (let i = 1; i <= n; i++) {
+        msgs.push({ role: 'user', memo: `u${i}`, removable: true, content: `u${i}` });
+        store.push({ chatId: `u${i}`, role: 'user', data: `u${i}` });
+        if (i < n) {
+          msgs.push({ role: 'assistant', memo: `a${i}`, removable: true, content: `a${i}` });
+          store.push({ chatId: `a${i}`, role: 'char', data: `a${i}` });
+        }
+      }
+      api._state.chatMessages = store;
+      return msgs;
+    };
+
+    await ctrl.handleBeforeRequest(mkMsgs(1, 100), 'model');
+    const rawTurn2 = mkMsgs(2, 90);
+    const pendingTurn2 = ctrl.handleBeforeRequest(rawTurn2, 'model');
+    await call2Entered;
+
+    if (mode === 'remove_key') {
+      await ctrl.saveApiKey('');
+    } else {
+      await ctrl.saveSettings({ ...(await ctrl.getSettings()), enabled: false });
+    }
+
+    releaseCall2();
+    const outTurn2 = await pendingTurn2;
+
+    assert.deepEqual(dispatchedStages, ['diff_decisions'], `${mode}: Call #3 refinement must NOT be dispatched after config change`);
+    assert.deepEqual(outTurn2, rawTurn2, `${mode}: In-flight request must return raw untouched messages (no transformed delta)`);
+    assert.equal((await ctrl.getCurrentScopeSummary()).turnsCount, 0, `${mode}: Persistent ledger must remain untouched`);
+  }
+});
+
+test('M8-R2: Pending request and connection test never recreate logs after debugLogging is disabled and cleared', async () => {
+  // 1) In-flight handleBeforeRequest
+  let reqEnteredResolve;
+  const reqEntered = new Promise((r) => {
+    reqEnteredResolve = r;
+  });
+  let releaseReq;
+  const reqGate = new Promise((r) => {
+    releaseReq = r;
+  });
+  let connEnteredResolve;
+  const connEntered = new Promise((r) => {
+    connEnteredResolve = r;
+  });
+  let releaseConn;
+  const connGate = new Promise((r) => {
+    releaseConn = r;
+  });
+
+  const api = makeMockApi({
+    chatMessages: [{ chatId: 'u1', role: 'user', data: 't1' }],
+    nativeFetch: async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      if (body.state?.ping) {
+        connEnteredResolve();
+        await connGate;
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              model: 'typesafe/jev-1.14',
+              answers: { ready: { type: 'noul', noul: 0.99 } },
+              usage: { input_tokens: 100, output_tokens: 5, cost: 0.00001 },
+            });
+          },
+        };
+      }
+      reqEnteredResolve();
+      await reqGate;
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            model: 'typesafe/jev-1.14',
+            answers: {
+              h0_action: { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 },
+              h0_boundary: { type: 'choice', choice: 'L2_section', confidence: 0.95 },
+              h0_source: { type: 'choice', choice: 'status_tracker', confidence: 0.95 },
+              h0_contradiction: { type: 'noul', noul: 0.05 },
+              h0_priority: { type: 'score', score: 2 },
+            },
+            usage: { input_tokens: 300, output_tokens: 10, cost: 0.000012 },
+          });
+        },
+      };
+    },
+  });
+
+  const ctrl = createJevcacheController(api, { nowFn: () => 5000 });
+  await ctrl.saveApiKey('sk-or-v1-test1234');
+  await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, debugLogging: true });
+
+  const sysBase = 'World lore.\n'.repeat(20);
+  await ctrl.handleBeforeRequest(
+    [
+      { role: 'system', content: `${sysBase}<Status>\nHP: 100\n</Status>` },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+    ],
+    'model'
+  );
+  api._state.chatMessages = [
+    { chatId: 'u1', role: 'user', data: 't1' },
+    { chatId: 'a1', role: 'char', data: 'r1' },
+    { chatId: 'u2', role: 'user', data: 't2' },
+  ];
+
+  // Start BOTH a request AND a connection test while debugLogging === true
+  const pReq = ctrl.handleBeforeRequest(
+    [
+      { role: 'system', content: `${sysBase}<Status>\nHP: 80\n</Status>` },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'r1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+    ],
+    'model'
+  );
+  const pConn = ctrl.testConnection();
+  await Promise.all([reqEntered, connEntered]);
+
+  // Disable debugLogging and clear logs while both are in-flight
+  await ctrl.saveSettings({ ...(await ctrl.getSettings()), debugLogging: false });
+  await ctrl.clearLogs();
+  assert.deepEqual(await ctrl.getLogs(), []);
+
+  // Release both pending network calls
+  releaseReq();
+  releaseConn();
+  await Promise.all([pReq, pConn]);
+
+  assert.deepEqual(
+    await ctrl.getLogs(),
+    [],
+    'Neither pending handleBeforeRequest nor pending testConnection may recreate logs after debugLogging=false & clearLogs'
+  );
+});

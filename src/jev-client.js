@@ -129,6 +129,129 @@ function truncatePreviewBytes(text, maxBytes) {
   return `${head}${sep}${tail}`;
 }
 
+function computeDiffBounds(a, b) {
+  const sA = typeof a === 'string' ? a : '';
+  const sB = typeof b === 'string' ? b : '';
+  const minLen = Math.min(sA.length, sB.length);
+  let p = 0;
+  while (p < minLen && sA.charCodeAt(p) === sB.charCodeAt(p)) {
+    p += 1;
+  }
+  // Never split a UTF-16 surrogate pair across the common prefix boundary.
+  if (p > 0) {
+    const prevCode = sA.charCodeAt(p - 1);
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+      p -= 1;
+    }
+  }
+  const maxSuffix = minLen - p;
+  let s = 0;
+  while (s < maxSuffix && sA.charCodeAt(sA.length - 1 - s) === sB.charCodeAt(sB.length - 1 - s)) {
+    s += 1;
+  }
+  if (s > 0) {
+    const startCode = sA.charCodeAt(sA.length - s);
+    if (startCode >= 0xdc00 && startCode <= 0xdfff) {
+      s -= 1;
+    }
+  }
+  return {
+    prefix: sA.slice(0, p),
+    suffix: s > 0 ? sA.slice(sA.length - s) : '',
+    diffA: sA.slice(p, sA.length - s),
+    diffB: sB.slice(p, sB.length - s),
+  };
+}
+
+function buildCenteredDiffPreview(prefixCtx, diffCore, suffixCtx, maxBytes) {
+  const full = `${prefixCtx}${diffCore}${suffixCtx}`;
+  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
+  if (!full || limit <= 0) return '';
+  if (utf8ByteLength(full) <= limit) return full;
+
+  const leadEll = prefixCtx.length > 0 ? '...' : '';
+  const trailEll = suffixCtx.length > 0 ? '...' : '';
+  const ellBytes = utf8ByteLength(leadEll) + utf8ByteLength(trailEll);
+  const usable = Math.max(0, limit - ellBytes);
+  if (usable < 8) {
+    return truncatePreviewBytes(diffCore || full, limit);
+  }
+
+  const diffBytes = utf8ByteLength(diffCore);
+  const maxCoreBudget = Math.min(diffBytes, Math.max(Math.floor(usable * 0.65), usable - 24));
+  const coreSlice =
+    diffBytes <= maxCoreBudget ? diffCore : truncatePreviewBytes(diffCore, maxCoreBudget);
+  const coreActualBytes = utf8ByteLength(coreSlice);
+  const ctxRemain = Math.max(0, usable - coreActualBytes);
+
+  // Favor slightly more left context (e.g. "HP: ") so field labels directly before changed values survive.
+  let leftBudget = Math.floor(ctxRemain * 0.6);
+  let rightBudget = ctxRemain - leftBudget;
+  const leftFullBytes = utf8ByteLength(prefixCtx);
+  const rightFullBytes = utf8ByteLength(suffixCtx);
+  if (leftFullBytes < leftBudget) {
+    rightBudget += leftBudget - leftFullBytes;
+    leftBudget = leftFullBytes;
+  } else if (rightFullBytes < rightBudget) {
+    leftBudget += rightBudget - rightFullBytes;
+    rightBudget = rightFullBytes;
+  }
+
+  const leftSlice = leftFullBytes <= leftBudget ? prefixCtx : sliceUtf8Suffix(prefixCtx, leftBudget);
+  const rightSlice =
+    rightFullBytes <= rightBudget ? suffixCtx : sliceUtf8Prefix(suffixCtx, rightBudget);
+  const needLead = leftSlice.length < prefixCtx.length;
+  const needTrail = rightSlice.length < suffixCtx.length;
+  return `${needLead ? '...' : ''}${leftSlice}${coreSlice}${rightSlice}${needTrail ? '...' : ''}`;
+}
+
+/**
+ * Truncate a (before, after) pair centered on the actual differing span so middle-of-line
+ * modifications (e.g. `HP: 90/100` -> `HP: 70/100` inside a long Korean status bar) always
+ * remain clearly visible and distinguishable inside the UTF-8 byte budget (M2-R3).
+ */
+function truncateDiffPreviewPair(beforeText, afterText, maxBytes) {
+  const sA = typeof beforeText === 'string' ? beforeText : '';
+  const sB = typeof afterText === 'string' ? afterText : '';
+  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
+  if (limit <= 0) return { before: '', after: '', diffAnchor: '' };
+  if (!sA || !sB || sA === sB) {
+    return {
+      before: truncatePreviewBytes(sA, limit),
+      after: truncatePreviewBytes(sB, limit),
+      diffAnchor: '',
+    };
+  }
+  const bounds = computeDiffBounds(sA, sB);
+  const before = buildCenteredDiffPreview(bounds.prefix, bounds.diffA, bounds.suffix, limit);
+  const after = buildCenteredDiffPreview(bounds.prefix, bounds.diffB, bounds.suffix, limit);
+  // Build a short exact substring from `sB` anchored right on the changed region for candidate centering.
+  const anchorLeft = sliceUtf8Suffix(bounds.prefix, 16);
+  const anchorRight = sliceUtf8Prefix(bounds.suffix, 16);
+  const anchorCore = bounds.diffB ? sliceUtf8Prefix(bounds.diffB, 32) : '';
+  const diffAnchor = `${anchorLeft}${anchorCore}${anchorRight}`;
+  return { before, after, diffAnchor };
+}
+
+function truncateCandidatePreview(text, maxBytes, diffAnchor = '') {
+  const s = typeof text === 'string' ? text : '';
+  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
+  if (!s || limit <= 0) return '';
+  if (utf8ByteLength(s) <= limit) return s;
+  if (diffAnchor) {
+    const idx = s.indexOf(diffAnchor);
+    if (idx >= 0) {
+      return buildCenteredDiffPreview(
+        s.slice(0, idx),
+        diffAnchor,
+        s.slice(idx + diffAnchor.length),
+        limit
+      );
+    }
+  }
+  return truncatePreviewBytes(s, limit);
+}
+
 function serializeHunkForState(
   hunk,
   previewBudget,
@@ -142,6 +265,7 @@ function serializeHunkForState(
     compactMeta = false,
   } = {}
 ) {
+  const diffPair = truncateDiffPreviewPair(hunk.beforeText || '', hunk.afterText || '', previewBudget);
   const candidatesObj = {};
   const list = Array.isArray(hunk.candidates) ? hunk.candidates : [];
   const candBudget = Math.floor(previewBudget * candRatio);
@@ -150,7 +274,7 @@ function serializeHunkForState(
       includeCandPreview && candBudget > 0
         ? {
             chars: c.text.length,
-            preview: truncatePreviewBytes(c.text, candBudget),
+            preview: truncateCandidatePreview(c.text, candBudget, diffPair.diffAnchor),
           }
         : {
             chars: c.text.length,
@@ -164,13 +288,16 @@ function serializeHunkForState(
           observedInRecentTurns: trajectory.observedInRecentTurns,
           windowTurns: trajectory.windowTurns,
           isHabitualVolatile: trajectory.isHabitualVolatile,
-          recentTransitions: (trajectory.recentTransitions || []).slice(-3).map((t) => ({
-            turnSeq: t.turnSeq,
-            changeKind: t.changeKind,
-            deltaChars: t.deltaChars,
-            before: truncatePreviewBytes(t.before || '', histBudget),
-            after: truncatePreviewBytes(t.after || '', histBudget),
-          })),
+          recentTransitions: (trajectory.recentTransitions || []).slice(-3).map((t) => {
+            const trPair = truncateDiffPreviewPair(t.before || '', t.after || '', histBudget);
+            return {
+              turnSeq: t.turnSeq,
+              changeKind: t.changeKind,
+              deltaChars: t.deltaChars,
+              before: trPair.before,
+              after: trPair.after,
+            };
+          }),
         }
       : null;
 
@@ -191,8 +318,8 @@ function serializeHunkForState(
       matchedLorebook: compactMeta && loreHint ? truncatePreviewBytes(String(loreHint), 48) : loreHint,
     },
     prefixShare: Number((hunk.prefixShare || 0).toFixed(4)),
-    before: truncatePreviewBytes(hunk.beforeText || '', previewBudget),
-    after: truncatePreviewBytes(hunk.afterText || '', previewBudget),
+    before: diffPair.before,
+    after: diffPair.after,
     ...(includeCtx && ctxBudget > 0
       ? {
           contextBefore: truncatePreviewBytes(hunk.contextBefore || '', ctxBudget),
@@ -227,6 +354,11 @@ function payloadHasDecisionEvidence(hunks, payload) {
     const hasAfter = typeof raw?.afterText === 'string' && raw.afterText.trim().length > 0;
     if (hasBefore && (!ser.before || !ser.before.trim())) return false;
     if (hasAfter && (!ser.after || !ser.after.trim())) return false;
+    // M2-R3: Meaningfully modified hunks must remain distinguishable after truncation so
+    // middle-of-line edits are never hidden behind identical before/after previews.
+    if (hasBefore && hasAfter && raw.beforeText.trim() !== raw.afterText.trim() && ser.before === ser.after) {
+      return false;
+    }
     if (Array.isArray(raw?.candidates) && raw.candidates.length > 1 && raw?.changeKind !== 'removed') {
       for (const c of raw.candidates) {
         const hasText = typeof c?.text === 'string' && c.text.trim().length > 0;
@@ -1074,25 +1206,30 @@ export function buildTailLayoutPayload(candidateSlots, contextInfo = {}, setting
         activeTurnNegOffset: contextInfo.activeTurnNegOffset ?? null,
         ...(contextInfo.singleTurnBaseline ? { singleTurnBaseline: true } : {}),
       },
-      slots: targetList.map((slot, idx) => ({
-        slotKey: `s${idx}`,
-        slotIndexInPost: slot.slotIdx,
-        negOffsetFromEnd: slot.negOffset,
-        role: slot.role,
-        chars: slot.chars,
-        estimatedTokens: slot.estimatedTokens,
-        isStaticAcrossTurns: Boolean(slot.isStatic),
-        isLastMessage: slot.slotIdx === Number(contextInfo.postCount || 0) - 1,
-        preview: truncatePreviewBytes(slot.currContent || '', prof.previewBytes),
-        ...(!slot.isStatic && slot.prevContent && prof.prevRatio > 0 && prof.previewBytes > 0
-          ? {
-              prevPreview: truncatePreviewBytes(
-                slot.prevContent,
-                Math.floor(prof.previewBytes * prof.prevRatio)
-              ),
-            }
-          : {}),
-      })),
+      slots: targetList.map((slot, idx) => {
+        const isMutatingPair = !slot.isStatic && slot.prevContent && slot.currContent && prof.prevRatio > 0 && prof.previewBytes > 0;
+        const mutPair = isMutatingPair
+          ? truncateDiffPreviewPair(
+              slot.prevContent,
+              slot.currContent,
+              Math.floor(prof.previewBytes * prof.prevRatio)
+            )
+          : null;
+        return {
+          slotKey: `s${idx}`,
+          slotIndexInPost: slot.slotIdx,
+          negOffsetFromEnd: slot.negOffset,
+          role: slot.role,
+          chars: slot.chars,
+          estimatedTokens: slot.estimatedTokens,
+          isStaticAcrossTurns: Boolean(slot.isStatic),
+          isLastMessage: slot.slotIdx === Number(contextInfo.postCount || 0) - 1,
+          preview: isMutatingPair
+            ? truncateCandidatePreview(slot.currContent || '', prof.previewBytes, mutPair.diffAnchor)
+            : truncatePreviewBytes(slot.currContent || '', prof.previewBytes),
+          ...(mutPair ? { prevPreview: mutPair.before } : {}),
+        };
+      }),
     };
 
     const nextQuestions = {};

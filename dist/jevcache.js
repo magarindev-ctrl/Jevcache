@@ -420,6 +420,7 @@ function createStorage(api) {
   let writeChain = Promise.resolve();
   const scopeGenerations = new Map();
   let globalGeneration = 0;
+  let liveDebugLogging = null;
 
   function getScopeGeneration(scopeKey) {
     return {
@@ -594,6 +595,9 @@ function createStorage(api) {
 
     async saveSettings(next) {
       const normalized = normalizeSettings(next);
+      // Update live logging flag synchronously so queued or in-flight log writes immediately
+      // honor debugLogging=false even before the serialized write finishes (M8-R2).
+      liveDebugLogging = normalized.debugLogging;
       return enqueue(async () => {
         await writePluginJson(STORAGE_KEYS.settings, normalized);
         return normalized;
@@ -705,7 +709,19 @@ function createStorage(api) {
     },
 
     async appendLog(severity, event, details = null) {
+      if (liveDebugLogging === false) {
+        return null;
+      }
       return enqueue(async () => {
+        // Re-check live logging consent inside the serialized write queue so pending requests or
+        // connection tests can never recreate logs after debugLogging is disabled & cleared (M8-R2).
+        if (liveDebugLogging === false) {
+          return null;
+        }
+        const currentSettings = normalizeSettings(await readPluginJson(STORAGE_KEYS.settings, null));
+        if (!currentSettings.debugLogging) {
+          return null;
+        }
         const logs = await this.getLogs();
         const entry = {
           time: new Date().toISOString(),
@@ -848,6 +864,129 @@ function truncatePreviewBytes(text, maxBytes) {
   return `${head}${sep}${tail}`;
 }
 
+function computeDiffBounds(a, b) {
+  const sA = typeof a === 'string' ? a : '';
+  const sB = typeof b === 'string' ? b : '';
+  const minLen = Math.min(sA.length, sB.length);
+  let p = 0;
+  while (p < minLen && sA.charCodeAt(p) === sB.charCodeAt(p)) {
+    p += 1;
+  }
+  // Never split a UTF-16 surrogate pair across the common prefix boundary.
+  if (p > 0) {
+    const prevCode = sA.charCodeAt(p - 1);
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+      p -= 1;
+    }
+  }
+  const maxSuffix = minLen - p;
+  let s = 0;
+  while (s < maxSuffix && sA.charCodeAt(sA.length - 1 - s) === sB.charCodeAt(sB.length - 1 - s)) {
+    s += 1;
+  }
+  if (s > 0) {
+    const startCode = sA.charCodeAt(sA.length - s);
+    if (startCode >= 0xdc00 && startCode <= 0xdfff) {
+      s -= 1;
+    }
+  }
+  return {
+    prefix: sA.slice(0, p),
+    suffix: s > 0 ? sA.slice(sA.length - s) : '',
+    diffA: sA.slice(p, sA.length - s),
+    diffB: sB.slice(p, sB.length - s),
+  };
+}
+
+function buildCenteredDiffPreview(prefixCtx, diffCore, suffixCtx, maxBytes) {
+  const full = `${prefixCtx}${diffCore}${suffixCtx}`;
+  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
+  if (!full || limit <= 0) return '';
+  if (utf8ByteLength(full) <= limit) return full;
+
+  const leadEll = prefixCtx.length > 0 ? '...' : '';
+  const trailEll = suffixCtx.length > 0 ? '...' : '';
+  const ellBytes = utf8ByteLength(leadEll) + utf8ByteLength(trailEll);
+  const usable = Math.max(0, limit - ellBytes);
+  if (usable < 8) {
+    return truncatePreviewBytes(diffCore || full, limit);
+  }
+
+  const diffBytes = utf8ByteLength(diffCore);
+  const maxCoreBudget = Math.min(diffBytes, Math.max(Math.floor(usable * 0.65), usable - 24));
+  const coreSlice =
+    diffBytes <= maxCoreBudget ? diffCore : truncatePreviewBytes(diffCore, maxCoreBudget);
+  const coreActualBytes = utf8ByteLength(coreSlice);
+  const ctxRemain = Math.max(0, usable - coreActualBytes);
+
+  // Favor slightly more left context (e.g. "HP: ") so field labels directly before changed values survive.
+  let leftBudget = Math.floor(ctxRemain * 0.6);
+  let rightBudget = ctxRemain - leftBudget;
+  const leftFullBytes = utf8ByteLength(prefixCtx);
+  const rightFullBytes = utf8ByteLength(suffixCtx);
+  if (leftFullBytes < leftBudget) {
+    rightBudget += leftBudget - leftFullBytes;
+    leftBudget = leftFullBytes;
+  } else if (rightFullBytes < rightBudget) {
+    leftBudget += rightBudget - rightFullBytes;
+    rightBudget = rightFullBytes;
+  }
+
+  const leftSlice = leftFullBytes <= leftBudget ? prefixCtx : sliceUtf8Suffix(prefixCtx, leftBudget);
+  const rightSlice =
+    rightFullBytes <= rightBudget ? suffixCtx : sliceUtf8Prefix(suffixCtx, rightBudget);
+  const needLead = leftSlice.length < prefixCtx.length;
+  const needTrail = rightSlice.length < suffixCtx.length;
+  return `${needLead ? '...' : ''}${leftSlice}${coreSlice}${rightSlice}${needTrail ? '...' : ''}`;
+}
+
+/**
+ * Truncate a (before, after) pair centered on the actual differing span so middle-of-line
+ * modifications (e.g. `HP: 90/100` -> `HP: 70/100` inside a long Korean status bar) always
+ * remain clearly visible and distinguishable inside the UTF-8 byte budget (M2-R3).
+ */
+function truncateDiffPreviewPair(beforeText, afterText, maxBytes) {
+  const sA = typeof beforeText === 'string' ? beforeText : '';
+  const sB = typeof afterText === 'string' ? afterText : '';
+  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
+  if (limit <= 0) return { before: '', after: '', diffAnchor: '' };
+  if (!sA || !sB || sA === sB) {
+    return {
+      before: truncatePreviewBytes(sA, limit),
+      after: truncatePreviewBytes(sB, limit),
+      diffAnchor: '',
+    };
+  }
+  const bounds = computeDiffBounds(sA, sB);
+  const before = buildCenteredDiffPreview(bounds.prefix, bounds.diffA, bounds.suffix, limit);
+  const after = buildCenteredDiffPreview(bounds.prefix, bounds.diffB, bounds.suffix, limit);
+  // Build a short exact substring from `sB` anchored right on the changed region for candidate centering.
+  const anchorLeft = sliceUtf8Suffix(bounds.prefix, 16);
+  const anchorRight = sliceUtf8Prefix(bounds.suffix, 16);
+  const anchorCore = bounds.diffB ? sliceUtf8Prefix(bounds.diffB, 32) : '';
+  const diffAnchor = `${anchorLeft}${anchorCore}${anchorRight}`;
+  return { before, after, diffAnchor };
+}
+
+function truncateCandidatePreview(text, maxBytes, diffAnchor = '') {
+  const s = typeof text === 'string' ? text : '';
+  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
+  if (!s || limit <= 0) return '';
+  if (utf8ByteLength(s) <= limit) return s;
+  if (diffAnchor) {
+    const idx = s.indexOf(diffAnchor);
+    if (idx >= 0) {
+      return buildCenteredDiffPreview(
+        s.slice(0, idx),
+        diffAnchor,
+        s.slice(idx + diffAnchor.length),
+        limit
+      );
+    }
+  }
+  return truncatePreviewBytes(s, limit);
+}
+
 function serializeHunkForState(
   hunk,
   previewBudget,
@@ -861,6 +1000,7 @@ function serializeHunkForState(
     compactMeta = false,
   } = {}
 ) {
+  const diffPair = truncateDiffPreviewPair(hunk.beforeText || '', hunk.afterText || '', previewBudget);
   const candidatesObj = {};
   const list = Array.isArray(hunk.candidates) ? hunk.candidates : [];
   const candBudget = Math.floor(previewBudget * candRatio);
@@ -869,7 +1009,7 @@ function serializeHunkForState(
       includeCandPreview && candBudget > 0
         ? {
             chars: c.text.length,
-            preview: truncatePreviewBytes(c.text, candBudget),
+            preview: truncateCandidatePreview(c.text, candBudget, diffPair.diffAnchor),
           }
         : {
             chars: c.text.length,
@@ -883,13 +1023,16 @@ function serializeHunkForState(
           observedInRecentTurns: trajectory.observedInRecentTurns,
           windowTurns: trajectory.windowTurns,
           isHabitualVolatile: trajectory.isHabitualVolatile,
-          recentTransitions: (trajectory.recentTransitions || []).slice(-3).map((t) => ({
-            turnSeq: t.turnSeq,
-            changeKind: t.changeKind,
-            deltaChars: t.deltaChars,
-            before: truncatePreviewBytes(t.before || '', histBudget),
-            after: truncatePreviewBytes(t.after || '', histBudget),
-          })),
+          recentTransitions: (trajectory.recentTransitions || []).slice(-3).map((t) => {
+            const trPair = truncateDiffPreviewPair(t.before || '', t.after || '', histBudget);
+            return {
+              turnSeq: t.turnSeq,
+              changeKind: t.changeKind,
+              deltaChars: t.deltaChars,
+              before: trPair.before,
+              after: trPair.after,
+            };
+          }),
         }
       : null;
 
@@ -910,8 +1053,8 @@ function serializeHunkForState(
       matchedLorebook: compactMeta && loreHint ? truncatePreviewBytes(String(loreHint), 48) : loreHint,
     },
     prefixShare: Number((hunk.prefixShare || 0).toFixed(4)),
-    before: truncatePreviewBytes(hunk.beforeText || '', previewBudget),
-    after: truncatePreviewBytes(hunk.afterText || '', previewBudget),
+    before: diffPair.before,
+    after: diffPair.after,
     ...(includeCtx && ctxBudget > 0
       ? {
           contextBefore: truncatePreviewBytes(hunk.contextBefore || '', ctxBudget),
@@ -946,6 +1089,11 @@ function payloadHasDecisionEvidence(hunks, payload) {
     const hasAfter = typeof raw?.afterText === 'string' && raw.afterText.trim().length > 0;
     if (hasBefore && (!ser.before || !ser.before.trim())) return false;
     if (hasAfter && (!ser.after || !ser.after.trim())) return false;
+    // M2-R3: Meaningfully modified hunks must remain distinguishable after truncation so
+    // middle-of-line edits are never hidden behind identical before/after previews.
+    if (hasBefore && hasAfter && raw.beforeText.trim() !== raw.afterText.trim() && ser.before === ser.after) {
+      return false;
+    }
     if (Array.isArray(raw?.candidates) && raw.candidates.length > 1 && raw?.changeKind !== 'removed') {
       for (const c of raw.candidates) {
         const hasText = typeof c?.text === 'string' && c.text.trim().length > 0;
@@ -1787,25 +1935,30 @@ function buildTailLayoutPayload(candidateSlots, contextInfo = {}, settings = nul
         activeTurnNegOffset: contextInfo.activeTurnNegOffset ?? null,
         ...(contextInfo.singleTurnBaseline ? { singleTurnBaseline: true } : {}),
       },
-      slots: targetList.map((slot, idx) => ({
-        slotKey: `s${idx}`,
-        slotIndexInPost: slot.slotIdx,
-        negOffsetFromEnd: slot.negOffset,
-        role: slot.role,
-        chars: slot.chars,
-        estimatedTokens: slot.estimatedTokens,
-        isStaticAcrossTurns: Boolean(slot.isStatic),
-        isLastMessage: slot.slotIdx === Number(contextInfo.postCount || 0) - 1,
-        preview: truncatePreviewBytes(slot.currContent || '', prof.previewBytes),
-        ...(!slot.isStatic && slot.prevContent && prof.prevRatio > 0 && prof.previewBytes > 0
-          ? {
-              prevPreview: truncatePreviewBytes(
-                slot.prevContent,
-                Math.floor(prof.previewBytes * prof.prevRatio)
-              ),
-            }
-          : {}),
-      })),
+      slots: targetList.map((slot, idx) => {
+        const isMutatingPair = !slot.isStatic && slot.prevContent && slot.currContent && prof.prevRatio > 0 && prof.previewBytes > 0;
+        const mutPair = isMutatingPair
+          ? truncateDiffPreviewPair(
+              slot.prevContent,
+              slot.currContent,
+              Math.floor(prof.previewBytes * prof.prevRatio)
+            )
+          : null;
+        return {
+          slotKey: `s${idx}`,
+          slotIndexInPost: slot.slotIdx,
+          negOffsetFromEnd: slot.negOffset,
+          role: slot.role,
+          chars: slot.chars,
+          estimatedTokens: slot.estimatedTokens,
+          isStaticAcrossTurns: Boolean(slot.isStatic),
+          isLastMessage: slot.slotIdx === Number(contextInfo.postCount || 0) - 1,
+          preview: isMutatingPair
+            ? truncateCandidatePreview(slot.currContent || '', prof.previewBytes, mutPair.diffAnchor)
+            : truncatePreviewBytes(slot.currContent || '', prof.previewBytes),
+          ...(mutPair ? { prevPreview: mutPair.before } : {}),
+        };
+      }),
     };
 
     const nextQuestions = {};
@@ -14865,7 +15018,11 @@ async function applyBaselineTailLayoutIfHeavy({
   jevTracker = null,
   jevCallsUsed = 0,
   nowMs = Date.now(),
+  isStaleFn = null,
 }) {
+  if (typeof isStaleFn === 'function' && isStaleFn()) {
+    return { state: baselineState, jevTracker, jevCallsUsed, keptTailTokens: null, abortedStale: true };
+  }
   if (
     !baselineState ||
     baselineState.tailPlan ||
@@ -14893,6 +15050,9 @@ async function applyBaselineTailLayoutIfHeavy({
   }
 
   const tracker = jevTracker || createJevTracker();
+  if (typeof isStaleFn === 'function' && isStaleFn()) {
+    return { state: baselineState, jevTracker: tracker, jevCallsUsed, keptTailTokens: null, abortedStale: true };
+  }
   const layoutRes = await evaluateTailLayoutFn({
     candidateSlots: analysis.candidateSlots,
     contextInfo: {
@@ -14905,8 +15065,12 @@ async function applyBaselineTailLayoutIfHeavy({
     apiKey,
     settings,
   });
-  const nextCallsUsed = jevCallsUsed + (layoutRes?.callCount || 1);
+  const nextCallsUsed =
+    jevCallsUsed + (Number.isFinite(Number(layoutRes?.callCount)) ? Number(layoutRes.callCount) : 1);
   recordJevStage(tracker, 'tail_layout', layoutRes, { fatal: false });
+  if (typeof isStaleFn === 'function' && isStaleFn()) {
+    return { state: baselineState, jevTracker: tracker, jevCallsUsed: nextCallsUsed, keptTailTokens: null, abortedStale: true };
+  }
 
   if (!layoutRes || !layoutRes.ok) {
     return { state: baselineState, jevTracker: tracker, jevCallsUsed: nextCallsUsed, keptTailTokens: null };
@@ -14999,6 +15163,7 @@ async function processRequestTurn({
   evaluateTailLayoutFn = null,
   evaluateTailRefinementFn = null,
   nowMs = Date.now(),
+  isStaleFn = null,
 }) {
   const rawList = Array.isArray(currRawMessages) ? currRawMessages : [];
   if (rawList.length === 0) {
@@ -15009,6 +15174,19 @@ async function processRequestTurn({
       prefixPreserved: false,
       jevResult: null,
     };
+  }
+
+  const isAborted = () => typeof isStaleFn === 'function' && Boolean(isStaleFn());
+  const makeAbortedResult = (tracker = null) => ({
+    outcome: 'aborted_stale',
+    reason: 'config_or_scope_changed',
+    messages: cloneMessages(rawList),
+    nextScopeState: null,
+    prefixPreserved: false,
+    jevResult: finalizeJevTracker(tracker),
+  });
+  if (isAborted()) {
+    return makeAbortedResult(null);
   }
 
   // M7: Never mutate roles (system promotion/hoisting/tail optimization) on first request or while
@@ -15075,8 +15253,12 @@ async function processRequestTurn({
             evaluateTailLayoutFn,
             maxJevCalls,
             nowMs,
+            isStaleFn,
           })
         : { state: baseFresh, jevTracker: null, jevCallsUsed: 0, keptTailTokens: null };
+    if (opt.abortedStale || isAborted()) {
+      return makeAbortedResult(opt.jevTracker);
+    }
     const fresh = opt.state;
     const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(fresh.frozenTailSlots);
     return {
@@ -15229,7 +15411,11 @@ async function processRequestTurn({
         evaluateTailLayoutFn,
         maxJevCalls,
         nowMs,
+        isStaleFn,
       });
+      if (opt.abortedStale || isAborted()) {
+        return makeAbortedResult(opt.jevTracker);
+      }
       const fresh = opt.state;
       const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
       return {
@@ -15572,7 +15758,11 @@ async function processRequestTurn({
         evaluateTailLayoutFn,
         maxJevCalls,
         nowMs,
+        isStaleFn,
       });
+      if (opt.abortedStale || isAborted()) {
+        return makeAbortedResult(opt.jevTracker);
+      }
       const fresh = opt.state;
       const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
       return {
@@ -15632,7 +15822,11 @@ async function processRequestTurn({
         evaluateTailLayoutFn,
         maxJevCalls,
         nowMs,
+        isStaleFn,
       });
+      if (opt.abortedStale || isAborted()) {
+        return makeAbortedResult(opt.jevTracker);
+      }
       const fresh = opt.state;
       const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(fresh.frozenTailSlots);
       return {
@@ -16099,7 +16293,11 @@ async function processRequestTurn({
       jevTracker,
       jevCallsUsed,
       nowMs,
+      isStaleFn,
     });
+    if (opt.abortedStale || isAborted()) {
+      return makeAbortedResult(opt.jevTracker || jevTracker);
+    }
     const fresh = opt.state;
     jevCallsUsed = opt.jevCallsUsed;
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
@@ -16168,6 +16366,9 @@ async function processRequestTurn({
       );
 
       if (analysis.candidateSlots.length > 0) {
+        if (isAborted()) {
+          return makeAbortedResult(jevTracker);
+        }
         const layoutRes = await evaluateTailLayoutFn({
           candidateSlots: analysis.candidateSlots,
           contextInfo: {
@@ -16183,6 +16384,9 @@ async function processRequestTurn({
           ? Number(layoutRes.callCount)
           : 1;
         recordJevStage(jevTracker, 'tail_layout', layoutRes, { fatal: false });
+        if (isAborted()) {
+          return makeAbortedResult(jevTracker);
+        }
 
         if (layoutRes && layoutRes.ok) {
           const planned = buildTailPlanFromDecisions(
@@ -16382,7 +16586,11 @@ async function processRequestTurn({
         jevTracker,
         jevCallsUsed,
         nowMs,
+        isStaleFn,
       });
+      if (opt.abortedStale || isAborted()) {
+        return makeAbortedResult(opt.jevTracker || jevTracker);
+      }
       const fresh = opt.state;
       jevCallsUsed = opt.jevCallsUsed;
       const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
@@ -16663,7 +16871,11 @@ async function processRequestTurn({
       jevTracker,
       jevCallsUsed,
       nowMs,
+      isStaleFn,
     });
+    if (opt.abortedStale || isAborted()) {
+      return makeAbortedResult(opt.jevTracker || jevTracker);
+    }
     const fresh = opt.state;
     jevCallsUsed = opt.jevCallsUsed;
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
@@ -16900,6 +17112,9 @@ async function processRequestTurn({
     const remainingBatchesForCall2 = shouldReserveForCall3
       ? remainingCallsBeforeCall2 - 1
       : remainingCallsBeforeCall2;
+    if (isAborted()) {
+      return makeAbortedResult(jevTracker);
+    }
     let diffJevRes = await evaluateJevFn({
       hunks: hunksNeedingJev.map((x) => x.hunk),
       apiKey,
@@ -16907,6 +17122,12 @@ async function processRequestTurn({
       threeTurnProfile,
       maxBatches: remainingBatchesForCall2,
     });
+    if (isAborted()) {
+      if (diffJevRes && Number(diffJevRes.callCount || 0) > 0) {
+        recordJevStage(jevTracker, 'diff_decisions', diffJevRes, { fatal: false });
+      }
+      return makeAbortedResult(jevTracker);
+    }
     // M2-R2: If Call #3 reservation left too few batches for actual UTF-8 byte packing,
     // release the optional refinement reservation (0 HTTP calls spent) and retry with full budget.
     if (
@@ -16915,6 +17136,9 @@ async function processRequestTurn({
       diffJevRes.reason === 'batch_capacity_exceeded' &&
       remainingBatchesForCall2 < remainingCallsBeforeCall2
     ) {
+      if (isAborted()) {
+        return makeAbortedResult(jevTracker);
+      }
       diffJevRes = await evaluateJevFn({
         hunks: hunksNeedingJev.map((x) => x.hunk),
         apiKey,
@@ -16922,6 +17146,12 @@ async function processRequestTurn({
         threeTurnProfile,
         maxBatches: remainingCallsBeforeCall2,
       });
+      if (isAborted()) {
+        if (diffJevRes && Number(diffJevRes.callCount || 0) > 0) {
+          recordJevStage(jevTracker, 'diff_decisions', diffJevRes, { fatal: false });
+        }
+        return makeAbortedResult(jevTracker);
+      }
     }
     if (diffJevRes && !diffJevRes.ok && diffJevRes.reason === 'batch_capacity_exceeded') {
       // Hunks exceeded the strict per-turn batch / UTF-8 byte budget: cleanly rebase instead of
@@ -16955,7 +17185,11 @@ async function processRequestTurn({
         jevTracker,
         jevCallsUsed,
         nowMs,
+        isStaleFn,
       });
+      if (opt.abortedStale || isAborted()) {
+        return makeAbortedResult(opt.jevTracker || jevTracker);
+      }
       const fresh = opt.state;
       jevCallsUsed = opt.jevCallsUsed;
       const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
@@ -18084,6 +18318,9 @@ async function processRequestTurn({
     }
 
     if (refineCandidates.length >= 2) {
+      if (isAborted()) {
+        return makeAbortedResult(jevTracker);
+      }
       const refRes = await evaluateTailRefinementFn({
         candidates: refineCandidates,
         tailContext: {
@@ -18097,6 +18334,9 @@ async function processRequestTurn({
         ? Number(refRes.callCount)
         : 1;
       recordJevStage(jevTracker, 'tail_refinement', refRes, { fatal: false });
+      if (isAborted()) {
+        return makeAbortedResult(jevTracker);
+      }
 
       if (refRes && refRes.ok && Array.isArray(refRes.decisions)) {
         const candByEntryId = new Map(refineCandidates.map((c) => [c.entryId, c]));
@@ -21067,6 +21307,19 @@ function createJevcacheController(api, options = {}) {
           }
           recordKnownScopeSnapshot(scope, explicitMemos, extractStrictChatTurnFps(incomingTurns, scope));
 
+          const isStaleNow = () =>
+            storage.isGenerationStale(scope.scopeKey, entryGen) ||
+            entryConfigRev !== configRevision;
+          const makeAbortedStageRes = () => ({
+            ok: false,
+            reason: 'aborted_stale',
+            callCount: 0,
+            succeededCallCount: 0,
+            failedCallCount: 0,
+            usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, exactCostUsd: 0, estimatedCostUsd: 0, costEstimated: false },
+            latencyMs: 0,
+          });
+
           const result = await processRequestTurn({
             scopeKey: scope.scopeKey,
             currRawMessages: messages,
@@ -21078,40 +21331,49 @@ function createJevcacheController(api, options = {}) {
             settings,
             apiKey,
             nowMs: execNowMs,
+            isStaleFn: isStaleNow,
             evaluateJevFn: ({ hunks, apiKey: key, settings: cfg, threeTurnProfile, maxBatches }) =>
-              evaluateHunksWithJev({
-                hunks,
-                apiKey: key,
-                settings: cfg,
-                threeTurnProfile,
-                maxBatches,
-                fetchFn,
-                api,
-              }),
+              isStaleNow()
+                ? Promise.resolve(makeAbortedStageRes())
+                : evaluateHunksWithJev({
+                    hunks,
+                    apiKey: key,
+                    settings: cfg,
+                    threeTurnProfile,
+                    maxBatches,
+                    fetchFn,
+                    api,
+                  }),
             evaluateTailLayoutFn: ({ candidateSlots, contextInfo, apiKey: key, settings: cfg }) =>
-              evaluateTailLayoutWithJev({
-                candidateSlots,
-                contextInfo,
-                apiKey: key,
-                settings: cfg,
-                fetchFn,
-                api,
-              }),
+              isStaleNow()
+                ? Promise.resolve(makeAbortedStageRes())
+                : evaluateTailLayoutWithJev({
+                    candidateSlots,
+                    contextInfo,
+                    apiKey: key,
+                    settings: cfg,
+                    fetchFn,
+                    api,
+                  }),
             evaluateTailRefinementFn: ({ candidates, tailContext, apiKey: key, settings: cfg }) =>
-              evaluateTailRefinementWithJev({
-                candidates,
-                tailContext,
-                apiKey: key,
-                settings: cfg,
-                fetchFn,
-                api,
-              }),
+              isStaleNow()
+                ? Promise.resolve(makeAbortedStageRes())
+                : evaluateTailRefinementWithJev({
+                    candidates,
+                    tailContext,
+                    apiKey: key,
+                    settings: cfg,
+                    fetchFn,
+                    api,
+                  }),
           });
 
           const isStale =
-            storage.isGenerationStale(scope.scopeKey, entryGen) ||
-            entryConfigRev !== configRevision ||
+            result.outcome === 'aborted_stale' ||
+            isStaleNow() ||
             arrivalSeq < (lastCommittedSeqByScope.get(scope.scopeKey) || 0);
+          const outputMessages = isStale ? cloneMessages(messages) : result.messages;
+
           if (result.nextScopeState && !isStale) {
             const saved = await storage.saveScopeState(scope.scopeKey, result.nextScopeState, entryGen);
             if (saved) {
@@ -21122,8 +21384,8 @@ function createJevcacheController(api, options = {}) {
             }
           }
 
-          // Never populate recentRawCache if config/generation changed in-flight (M5-R1), if the turn
-          // failed open, or if the committed ledger already reached an Epoch policy limit (M1-R1).
+          // Never populate recentRawCache if config/generation changed in-flight (M5-R1/M5-R2),
+          // if the turn failed open, or if the committed ledger already reached an Epoch policy limit (M1-R1).
           const reachedPolicyLimit = hasReachedEpochPolicyLimit(result.nextScopeState, settings);
           if (
             !isStale &&
@@ -21136,7 +21398,7 @@ function createJevcacheController(api, options = {}) {
               at: execNowMs,
               gen: entryGen,
               configRev: entryConfigRev,
-              messages: cloneMessages(result.messages),
+              messages: cloneMessages(outputMessages),
             });
             // Keep retry cache strictly bounded at <= 16 entries (Low #1).
             pruneRecentCache(execNowMs);
@@ -21152,35 +21414,37 @@ function createJevcacheController(api, options = {}) {
           }
 
           // Update usage.cost and cache stats in an isolated try/catch so post-commit telemetry
-          // errors NEVER abort or fail-open already-committed result.messages (M4).
+          // errors NEVER abort or fail-open already-committed outputMessages (M4).
           try {
             await storage.updateStats((st) => {
               const madeJevCalls = Number(result.jevResult?.callCount || 0) > 0;
               st.totalRequests += 1;
-              if (
-                !madeJevCalls &&
-                (result.outcome === 'fast_path' ||
-                  result.outcome === 'fast_path_replay' ||
-                  (result.outcome === 'continue_transient' && result.prefixPreserved))
-              ) {
-                st.fastPathSkips += 1;
-              }
-              if (
-                !madeJevCalls &&
-                result.summary?.blueprintReusedCount > 0 &&
-                result.summary?.jevEvaluatedCount === 0
-              ) {
-                st.blueprintReuseHits = (st.blueprintReuseHits || 0) + 1;
-              }
-              if (result.prefixPreserved) {
-                st.prefixKeptCount += 1;
-              }
-              if (result.outcome === 'auto_rebase') {
-                st.autoRebaseCount += 1;
-              }
-              if (result.summary) {
-                st.relocatedBlocksCount += result.summary.relocatedCount || 0;
-                st.refDeduplicatedCount += result.summary.refCount || 0;
+              if (!isStale) {
+                if (
+                  !madeJevCalls &&
+                  (result.outcome === 'fast_path' ||
+                    result.outcome === 'fast_path_replay' ||
+                    (result.outcome === 'continue_transient' && result.prefixPreserved))
+                ) {
+                  st.fastPathSkips += 1;
+                }
+                if (
+                  !madeJevCalls &&
+                  result.summary?.blueprintReusedCount > 0 &&
+                  result.summary?.jevEvaluatedCount === 0
+                ) {
+                  st.blueprintReuseHits = (st.blueprintReuseHits || 0) + 1;
+                }
+                if (result.prefixPreserved) {
+                  st.prefixKeptCount += 1;
+                }
+                if (result.outcome === 'auto_rebase') {
+                  st.autoRebaseCount += 1;
+                }
+                if (result.summary) {
+                  st.relocatedBlocksCount += result.summary.relocatedCount || 0;
+                  st.refDeduplicatedCount += result.summary.refCount || 0;
+                }
               }
               if (result.jevResult) {
                 const succeededCalls = Number.isFinite(Number(result.jevResult.succeededCallCount))
@@ -21227,22 +21491,25 @@ function createJevcacheController(api, options = {}) {
             // Isolate post-commit stats storage failures from main request output (M4).
           }
 
+          // Re-check live debugLogging consent inside storage.appendLog (M8-R2) so disabling
+          // logging & clearing logs while a request is in-flight never recreates logs.
           if (settings.debugLogging) {
             try {
-              const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
+              const severity =
+                result.outcome === 'fail_open' || result.outcome === 'aborted_stale' ? 'warn' : 'info';
               const diagPayload = {
                 ...(result.diag || {}),
                 ...(getHookOrder ? { hookOrder: getHookOrder() } : {}),
                 rawShape: summarizeMessageShape(messages),
-                outShape: summarizeMessageShape(result.messages),
+                outShape: summarizeMessageShape(outputMessages),
               };
               await storage.appendLog(severity, `request.${result.outcome}`, {
                 v: VERSION,
                 scopeKey: scope.scopeKey,
                 reason: result.reason || null,
-                prefixPreserved: result.prefixPreserved,
+                prefixPreserved: isStale ? false : result.prefixPreserved,
                 error: result.error || null,
-                summary: result.summary || null,
+                summary: isStale ? null : result.summary || null,
                 diag: diagPayload,
                 jev: result.jevResult
                   ? {
@@ -21307,7 +21574,7 @@ function createJevcacheController(api, options = {}) {
             }
           }
 
-          return result.messages;
+          return outputMessages;
         });
 
         const inFlightEntry = {

@@ -103,6 +103,7 @@ export function createStorage(api) {
   let writeChain = Promise.resolve();
   const scopeGenerations = new Map();
   let globalGeneration = 0;
+  let liveDebugLogging = null;
 
   function getScopeGeneration(scopeKey) {
     return {
@@ -277,6 +278,9 @@ export function createStorage(api) {
 
     async saveSettings(next) {
       const normalized = normalizeSettings(next);
+      // Update live logging flag synchronously so queued or in-flight log writes immediately
+      // honor debugLogging=false even before the serialized write finishes (M8-R2).
+      liveDebugLogging = normalized.debugLogging;
       return enqueue(async () => {
         await writePluginJson(STORAGE_KEYS.settings, normalized);
         return normalized;
@@ -388,7 +392,19 @@ export function createStorage(api) {
     },
 
     async appendLog(severity, event, details = null) {
+      if (liveDebugLogging === false) {
+        return null;
+      }
       return enqueue(async () => {
+        // Re-check live logging consent inside the serialized write queue so pending requests or
+        // connection tests can never recreate logs after debugLogging is disabled & cleared (M8-R2).
+        if (liveDebugLogging === false) {
+          return null;
+        }
+        const currentSettings = normalizeSettings(await readPluginJson(STORAGE_KEYS.settings, null));
+        if (!currentSettings.debugLogging) {
+          return null;
+        }
         const logs = await this.getLogs();
         const entry = {
           time: new Date().toISOString(),

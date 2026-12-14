@@ -2930,7 +2930,11 @@ async function applyBaselineTailLayoutIfHeavy({
   jevTracker = null,
   jevCallsUsed = 0,
   nowMs = Date.now(),
+  isStaleFn = null,
 }) {
+  if (typeof isStaleFn === 'function' && isStaleFn()) {
+    return { state: baselineState, jevTracker, jevCallsUsed, keptTailTokens: null, abortedStale: true };
+  }
   if (
     !baselineState ||
     baselineState.tailPlan ||
@@ -2958,6 +2962,9 @@ async function applyBaselineTailLayoutIfHeavy({
   }
 
   const tracker = jevTracker || createJevTracker();
+  if (typeof isStaleFn === 'function' && isStaleFn()) {
+    return { state: baselineState, jevTracker: tracker, jevCallsUsed, keptTailTokens: null, abortedStale: true };
+  }
   const layoutRes = await evaluateTailLayoutFn({
     candidateSlots: analysis.candidateSlots,
     contextInfo: {
@@ -2970,8 +2977,12 @@ async function applyBaselineTailLayoutIfHeavy({
     apiKey,
     settings,
   });
-  const nextCallsUsed = jevCallsUsed + (layoutRes?.callCount || 1);
+  const nextCallsUsed =
+    jevCallsUsed + (Number.isFinite(Number(layoutRes?.callCount)) ? Number(layoutRes.callCount) : 1);
   recordJevStage(tracker, 'tail_layout', layoutRes, { fatal: false });
+  if (typeof isStaleFn === 'function' && isStaleFn()) {
+    return { state: baselineState, jevTracker: tracker, jevCallsUsed: nextCallsUsed, keptTailTokens: null, abortedStale: true };
+  }
 
   if (!layoutRes || !layoutRes.ok) {
     return { state: baselineState, jevTracker: tracker, jevCallsUsed: nextCallsUsed, keptTailTokens: null };
@@ -3064,6 +3075,7 @@ export async function processRequestTurn({
   evaluateTailLayoutFn = null,
   evaluateTailRefinementFn = null,
   nowMs = Date.now(),
+  isStaleFn = null,
 }) {
   const rawList = Array.isArray(currRawMessages) ? currRawMessages : [];
   if (rawList.length === 0) {
@@ -3074,6 +3086,19 @@ export async function processRequestTurn({
       prefixPreserved: false,
       jevResult: null,
     };
+  }
+
+  const isAborted = () => typeof isStaleFn === 'function' && Boolean(isStaleFn());
+  const makeAbortedResult = (tracker = null) => ({
+    outcome: 'aborted_stale',
+    reason: 'config_or_scope_changed',
+    messages: cloneMessages(rawList),
+    nextScopeState: null,
+    prefixPreserved: false,
+    jevResult: finalizeJevTracker(tracker),
+  });
+  if (isAborted()) {
+    return makeAbortedResult(null);
   }
 
   // M7: Never mutate roles (system promotion/hoisting/tail optimization) on first request or while
@@ -3140,8 +3165,12 @@ export async function processRequestTurn({
             evaluateTailLayoutFn,
             maxJevCalls,
             nowMs,
+            isStaleFn,
           })
         : { state: baseFresh, jevTracker: null, jevCallsUsed: 0, keptTailTokens: null };
+    if (opt.abortedStale || isAborted()) {
+      return makeAbortedResult(opt.jevTracker);
+    }
     const fresh = opt.state;
     const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(fresh.frozenTailSlots);
     return {
@@ -3294,7 +3323,11 @@ export async function processRequestTurn({
         evaluateTailLayoutFn,
         maxJevCalls,
         nowMs,
+        isStaleFn,
       });
+      if (opt.abortedStale || isAborted()) {
+        return makeAbortedResult(opt.jevTracker);
+      }
       const fresh = opt.state;
       const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
       return {
@@ -3637,7 +3670,11 @@ export async function processRequestTurn({
         evaluateTailLayoutFn,
         maxJevCalls,
         nowMs,
+        isStaleFn,
       });
+      if (opt.abortedStale || isAborted()) {
+        return makeAbortedResult(opt.jevTracker);
+      }
       const fresh = opt.state;
       const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
       return {
@@ -3697,7 +3734,11 @@ export async function processRequestTurn({
         evaluateTailLayoutFn,
         maxJevCalls,
         nowMs,
+        isStaleFn,
       });
+      if (opt.abortedStale || isAborted()) {
+        return makeAbortedResult(opt.jevTracker);
+      }
       const fresh = opt.state;
       const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(fresh.frozenTailSlots);
       return {
@@ -4164,7 +4205,11 @@ export async function processRequestTurn({
       jevTracker,
       jevCallsUsed,
       nowMs,
+      isStaleFn,
     });
+    if (opt.abortedStale || isAborted()) {
+      return makeAbortedResult(opt.jevTracker || jevTracker);
+    }
     const fresh = opt.state;
     jevCallsUsed = opt.jevCallsUsed;
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
@@ -4233,6 +4278,9 @@ export async function processRequestTurn({
       );
 
       if (analysis.candidateSlots.length > 0) {
+        if (isAborted()) {
+          return makeAbortedResult(jevTracker);
+        }
         const layoutRes = await evaluateTailLayoutFn({
           candidateSlots: analysis.candidateSlots,
           contextInfo: {
@@ -4248,6 +4296,9 @@ export async function processRequestTurn({
           ? Number(layoutRes.callCount)
           : 1;
         recordJevStage(jevTracker, 'tail_layout', layoutRes, { fatal: false });
+        if (isAborted()) {
+          return makeAbortedResult(jevTracker);
+        }
 
         if (layoutRes && layoutRes.ok) {
           const planned = buildTailPlanFromDecisions(
@@ -4447,7 +4498,11 @@ export async function processRequestTurn({
         jevTracker,
         jevCallsUsed,
         nowMs,
+        isStaleFn,
       });
+      if (opt.abortedStale || isAborted()) {
+        return makeAbortedResult(opt.jevTracker || jevTracker);
+      }
       const fresh = opt.state;
       jevCallsUsed = opt.jevCallsUsed;
       const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
@@ -4728,7 +4783,11 @@ export async function processRequestTurn({
       jevTracker,
       jevCallsUsed,
       nowMs,
+      isStaleFn,
     });
+    if (opt.abortedStale || isAborted()) {
+      return makeAbortedResult(opt.jevTracker || jevTracker);
+    }
     const fresh = opt.state;
     jevCallsUsed = opt.jevCallsUsed;
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
@@ -4965,6 +5024,9 @@ export async function processRequestTurn({
     const remainingBatchesForCall2 = shouldReserveForCall3
       ? remainingCallsBeforeCall2 - 1
       : remainingCallsBeforeCall2;
+    if (isAborted()) {
+      return makeAbortedResult(jevTracker);
+    }
     let diffJevRes = await evaluateJevFn({
       hunks: hunksNeedingJev.map((x) => x.hunk),
       apiKey,
@@ -4972,6 +5034,12 @@ export async function processRequestTurn({
       threeTurnProfile,
       maxBatches: remainingBatchesForCall2,
     });
+    if (isAborted()) {
+      if (diffJevRes && Number(diffJevRes.callCount || 0) > 0) {
+        recordJevStage(jevTracker, 'diff_decisions', diffJevRes, { fatal: false });
+      }
+      return makeAbortedResult(jevTracker);
+    }
     // M2-R2: If Call #3 reservation left too few batches for actual UTF-8 byte packing,
     // release the optional refinement reservation (0 HTTP calls spent) and retry with full budget.
     if (
@@ -4980,6 +5048,9 @@ export async function processRequestTurn({
       diffJevRes.reason === 'batch_capacity_exceeded' &&
       remainingBatchesForCall2 < remainingCallsBeforeCall2
     ) {
+      if (isAborted()) {
+        return makeAbortedResult(jevTracker);
+      }
       diffJevRes = await evaluateJevFn({
         hunks: hunksNeedingJev.map((x) => x.hunk),
         apiKey,
@@ -4987,6 +5058,12 @@ export async function processRequestTurn({
         threeTurnProfile,
         maxBatches: remainingCallsBeforeCall2,
       });
+      if (isAborted()) {
+        if (diffJevRes && Number(diffJevRes.callCount || 0) > 0) {
+          recordJevStage(jevTracker, 'diff_decisions', diffJevRes, { fatal: false });
+        }
+        return makeAbortedResult(jevTracker);
+      }
     }
     if (diffJevRes && !diffJevRes.ok && diffJevRes.reason === 'batch_capacity_exceeded') {
       // Hunks exceeded the strict per-turn batch / UTF-8 byte budget: cleanly rebase instead of
@@ -5020,7 +5097,11 @@ export async function processRequestTurn({
         jevTracker,
         jevCallsUsed,
         nowMs,
+        isStaleFn,
       });
+      if (opt.abortedStale || isAborted()) {
+        return makeAbortedResult(opt.jevTracker || jevTracker);
+      }
       const fresh = opt.state;
       jevCallsUsed = opt.jevCallsUsed;
       const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
@@ -6149,6 +6230,9 @@ export async function processRequestTurn({
     }
 
     if (refineCandidates.length >= 2) {
+      if (isAborted()) {
+        return makeAbortedResult(jevTracker);
+      }
       const refRes = await evaluateTailRefinementFn({
         candidates: refineCandidates,
         tailContext: {
@@ -6162,6 +6246,9 @@ export async function processRequestTurn({
         ? Number(refRes.callCount)
         : 1;
       recordJevStage(jevTracker, 'tail_refinement', refRes, { fatal: false });
+      if (isAborted()) {
+        return makeAbortedResult(jevTracker);
+      }
 
       if (refRes && refRes.ok && Array.isArray(refRes.decisions)) {
         const candByEntryId = new Map(refineCandidates.map((c) => [c.entryId, c]));
