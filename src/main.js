@@ -123,6 +123,7 @@ export function createJevcacheController(api, options = {}) {
   function extractIncomingChatTurns(msgs) {
     if (!Array.isArray(msgs) || msgs.length === 0) return [];
     let startIdx = -1;
+    let lastMarkedIdx = -1;
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
       if (!m) continue;
@@ -132,15 +133,16 @@ export function createJevcacheController(api, options = {}) {
       ) {
         startIdx = i + 1;
       }
-    }
-    const hasExplicitMarker = msgs.some(
-      (m) =>
-        m &&
+      if (
         (m.role === 'user' || m.role === 'assistant') &&
         m.name !== DELTA_MSG_NAME &&
         !(typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) &&
         (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0))
-    );
+      ) {
+        lastMarkedIdx = i;
+      }
+    }
+    const hasExplicitMarker = lastMarkedIdx >= 0;
     const turns = [];
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
@@ -152,9 +154,13 @@ export function createJevcacheController(api, options = {}) {
       const memo = typeof m.memo === 'string' && m.memo.trim() ? m.memo.trim() : '';
       const hasMemo = memo.length > 0;
       const isMarkedTurn = m.removable === true || hasMemo;
-      // When the request carries removable/memo markers on actual chat turns, ignore unmarked post/depth cards.
-      if (hasExplicitMarker && !isMarkedTurn) continue;
-      const isChatTurn = isMarkedTurn || (startIdx >= 0 && i >= startIdx);
+      // Include historical unmarked turns between `[Start a new chat]` and the last marked turn
+      // (single-marker layouts where sibling plugins strip `removable` from earlier turns, H6-R14),
+      // while excluding trailing unmarked post-chat cards AFTER `lastMarkedIdx` (H6-R10 & H6-R13).
+      const isHistoricalBetweenMarkerAndActive =
+        hasExplicitMarker && startIdx >= 0 && i >= startIdx && i < lastMarkedIdx;
+      if (hasExplicitMarker && !isMarkedTurn && !isHistoricalBetweenMarkerAndActive) continue;
+      const isChatTurn = isMarkedTurn || isHistoricalBetweenMarkerAndActive || (startIdx >= 0 && i >= startIdx);
       if (!isChatTurn) continue;
       const txt = extractMessageTextForScope(m);
       if (txt === CONTINUE_SENTINEL) continue;
@@ -165,6 +171,7 @@ export function createJevcacheController(api, options = {}) {
         role: m.role,
         removable: m.removable === true,
         hasMemo,
+        inChatWindow: isHistoricalBetweenMarkerAndActive,
         textlessStructured: !txt && hasUsableStructuredPayload(m),
       });
     }
@@ -173,7 +180,7 @@ export function createJevcacheController(api, options = {}) {
 
   function extractStrictChatTurnFps(turns) {
     return turns
-      .filter((t) => t.fp && (t.removable || t.hasMemo || t.role === 'assistant'))
+      .filter((t) => t.fp && (t.removable || t.hasMemo || t.inChatWindow || t.role === 'assistant'))
       .map((t) => t.fp);
   }
 
@@ -266,7 +273,7 @@ export function createJevcacheController(api, options = {}) {
 
   function hasScopeStoreCorrespondenceMismatch(incomingTurns, scope, prevScopeState) {
     if (!scope?.scopeKey || !scope.chatMeta) return false;
-    const strictTurns = incomingTurns.filter((t) => t.removable || t.hasMemo || t.role === 'assistant');
+    const strictTurns = incomingTurns.filter((t) => t.removable || t.hasMemo || t.inChatWindow || t.role === 'assistant');
     if (strictTurns.length === 0) return false;
 
     // Empty chat with multi-turn or assistant history is always a mismatch.
@@ -280,18 +287,25 @@ export function createJevcacheController(api, options = {}) {
     const prevFpSet = new Set(prevTurns.filter((t) => t.fp).map((t) => t.fp));
     const prevMatchedStore = prevTurns.some((t) => turnMatchesScopeStore(t, scope) === true);
 
-    // Preserve static single-chat mock tests where Turn 1 had a single user turn with synthetic memos
-    // not present in the mock's fixed chat.message and Turn 2 continues directly from Turn 1.
-    if (hasPrev && !prevMatchedStore && strictTurns.some((t) => turnMatchesPrevLookup(t, prevMemoSet, prevFpSet))) {
-      return false;
-    }
-
-    // Single user turn without prior assistant history on cold start (Turn 1 of a chat or mock):
-    // allow unless an established persisted scope already matched the store and this turn is completely disjoint.
+    // Single incoming user turn (e.g. Turn 1 OR sliding-window single active-user request, H6-R14):
+    // - Against an empty or greeting-only destination (no prior user turns stored yet), allow legitimate Turn 1.
+    // - Against an established destination chat that already has user history (`storeMessageCount >= 2` or
+    //   `lastActiveUserChatId`/`lastActiveUserData`), validate that the sole incoming turn corresponds to the store!
     const isMultiTurnOrAssistant = strictTurns.length >= 2 || strictTurns.some((t) => t.role === 'assistant');
     if (!isMultiTurnOrAssistant) {
-      if (hasPrev && prevMatchedStore) {
-        const sole = strictTurns[0];
+      const sole = strictTurns[0];
+      const storeHasEstablishedUser = Boolean(
+        scope.chatMeta.storeMessageCount >= 2 ||
+        scope.chatMeta.lastActiveUserChatId ||
+        scope.chatMeta.lastActiveUserData
+      );
+      if (storeHasEstablishedUser) {
+        if (turnMatchesScopeStore(sole, scope) === false) {
+          if (!hasPrev || !turnMatchesPrevLookup(sole, prevMemoSet, prevFpSet)) {
+            return true;
+          }
+        }
+      } else if (hasPrev && prevMatchedStore) {
         if (turnMatchesScopeStore(sole, scope) === false && !turnMatchesPrevLookup(sole, prevMemoSet, prevFpSet)) {
           return true;
         }

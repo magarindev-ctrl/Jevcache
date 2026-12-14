@@ -10502,3 +10502,126 @@ test('Review #21 regressions: H6-R11 greeting-only cold start, H6-R12 partially 
     assert.ok(b2.some((m) => m.name === DELTA_MSG_NAME), 'H6-R13: Chat B with shared non-removable assistant post card must still cache and emit delta');
   }
 });
+
+test('Review #22 regression: H6-R14 single-marker and single active-user layouts protect established destination chats on cold start', async () => {
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const makeMockFetch = () => async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    const answers = {};
+    for (const q of Object.keys(body?.questions || {})) {
+      if (q.endsWith('_action')) answers[q] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 };
+      else if (q.endsWith('_boundary')) answers[q] = { type: 'choice', choice: 'L0_line', confidence: 0.95 };
+      else if (q.endsWith('_source')) answers[q] = { type: 'choice', choice: 'status_tracker', confidence: 0.95 };
+      else if (q.endsWith('_contradiction')) answers[q] = { type: 'noul', noul: 0.1 };
+      else if (q.endsWith('_priority')) answers[q] = { type: 'score', score: 1.5 };
+    }
+    const payload = JSON.stringify({ model: 'typesafe/jev-1.14-test', answers, usage: { input_tokens: 100, output_tokens: 10, cost: 0.00001 } });
+    return { ok: true, status: 200, async json() { return JSON.parse(payload); }, async text() { return payload; } };
+  };
+
+  for (const layout of ['single_marker_no_memo', 'single_marker_with_memo', 'single_active_window_memo']) {
+    for (const withTrailingAssist of [false, true]) {
+      const localStore = new Map();
+      const pluginStore = new Map();
+      const makeDriver = (map) => ({
+        async getItem(k) { return map.has(k) ? map.get(k) : null; },
+        async setItem(k, v) { map.set(k, v); },
+        async removeItem(k) { map.delete(k); },
+      });
+      const chatData = [
+        {
+          id: 'r22_chat_a',
+          message: [
+            { chatId: 'a-u1', role: 'user', data: 'I enter the tower.' },
+            { chatId: 'a-a1', role: 'char', data: 'The gate creaks open.' },
+            { chatId: 'a-u2', role: 'user', data: 'I look for the key.' },
+          ],
+        },
+        {
+          id: 'r22_chat_b',
+          message: [
+            { chatId: 'b-u1', role: 'user', data: 'I visit the market.' },
+            { chatId: 'b-a1', role: 'char', data: 'The merchant smiles.' },
+            { chatId: 'b-u2', role: 'user', data: 'I buy a cloak.' },
+          ],
+        },
+      ];
+      let currentChatIdx = 0;
+      let delayIdxGate = null;
+      let idxStarted = null;
+      const api = {
+        getLocalPluginStorage: async () => makeDriver(localStore),
+        pluginStorage: makeDriver(pluginStore),
+        getCurrentCharacterIndex: async () => {
+          if (delayIdxGate) {
+            const g = delayIdxGate;
+            delayIdxGate = null;
+            if (idxStarted) idxStarted();
+            await g;
+          }
+          return 0;
+        },
+        getCurrentChatIndex: async () => currentChatIdx,
+        getChatFromIndex: async (_c, i) => chatData[i],
+        getCharacter: async () => ({ chaId: 'char_r22', name: 'R22Char', chatPage: currentChatIdx, chats: chatData }),
+      };
+      const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 16000 });
+      await ctrl.saveSettings({
+        ...DEFAULT_SETTINGS,
+        enabled: true,
+        apiProvider: 'openrouter',
+        insertPosition: 'before_last_user',
+        blueprintReuseEnabled: false,
+        tailOptimizationEnabled: false,
+      });
+      await ctrl.saveApiKey('sk-or-v1-test-r22', 'openrouter');
+
+      const buildReq = (quest, hp, entries) => {
+        const turns =
+          layout === 'single_active_window_memo'
+            ? [{ role: 'user', removable: true, memo: entries.at(-1).chatId, content: entries.at(-1).data }]
+            : entries.map((e, i) => {
+                const isLast = i === entries.length - 1;
+                return {
+                  role: e.role === 'user' ? 'user' : 'assistant',
+                  ...(isLast ? { removable: true } : {}),
+                  ...(isLast && layout === 'single_marker_with_memo' ? { memo: e.chatId } : {}),
+                  content: e.data,
+                };
+              });
+        return [
+          { role: 'system', content: `${pad}<Status>\nQuest: ${quest}\nHP: ${hp}\n</Status>` },
+          marker,
+          ...turns,
+          ...(withTrailingAssist ? [{ role: 'assistant', content: 'Narrator prefill:' }] : []),
+        ];
+      };
+
+      let releaseIdx;
+      const startedP = new Promise((r) => { idxStarted = r; });
+      delayIdxGate = new Promise((r) => { releaseIdx = r; });
+      const chatAReq = buildReq('Find the crown', 80, chatData[0].message);
+      const pending = ctrl.handleBeforeRequest(chatAReq, 'model');
+      await startedP;
+      currentChatIdx = 1;
+      releaseIdx();
+      const outA = await pending;
+      assert.deepEqual(outA, chatAReq, `H6-R14 (${layout}/assist=${withTrailingAssist}): must return raw passthrough`);
+
+      const storedB = [...localStore.values()]
+        .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+        .find((x) => x && x.scopeKey?.includes('r22_chat_b'));
+      assert.equal(storedB, undefined, `H6-R14 (${layout}/assist=${withTrailingAssist}): Chat B must NOT be seeded with Chat A`);
+
+      // Legitimate Chat B request succeeds cleanly without seeing Chat A's Quest/HP
+      const chatBReq = buildReq('Buy a cloak', 45, chatData[1].message);
+      const outB = await ctrl.handleBeforeRequest(chatBReq, 'model');
+      assert.ok(!JSON.stringify(outB).includes('Find the crown'), `H6-R14 (${layout}/assist=${withTrailingAssist}): Chat B must not see Chat A`);
+      const storedBAfter = [...localStore.values()]
+        .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+        .find((x) => x && x.scopeKey?.includes('r22_chat_b'));
+      assert.ok(storedBAfter, `H6-R14 (${layout}/assist=${withTrailingAssist}): legitimate Chat B must establish its own baseline`);
+    }
+  }
+});

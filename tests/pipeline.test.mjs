@@ -117,6 +117,15 @@ test('End-to-end controller: local API key isolation, main-model filter, retry c
   };
 
   const api = createMockRisuApi({ nativeFetch: mockFetch });
+  const origGetChar = api.getCharacter;
+  api.getCharacter = async () => {
+    const ch = await origGetChar();
+    ch.chats[0].message.push(
+      { chatId: 'a2', role: 'char', data: '둘째 응답' },
+      { chatId: 'u3', role: 'user', data: '셋째 턴' }
+    );
+    return ch;
+  };
   let clock = 10_000;
   const ctrl = createJevcacheController(api, { nowFn: () => clock });
 
@@ -214,6 +223,15 @@ test('Controller tracks blueprintReuseHits stat and exposes learned blueprint sl
   };
 
   const api = createMockRisuApi({ nativeFetch: mockFetch });
+  const origGetChar = api.getCharacter;
+  api.getCharacter = async () => {
+    const ch = await origGetChar();
+    ch.chats[0].message.push(
+      { chatId: 'a2', role: 'char', data: '둘째 응답' },
+      { chatId: 'u3', role: 'user', data: '셋째 턴' }
+    );
+    return ch;
+  };
   api.getCharacter = async () => ({
     chaId: 'char-bp',
     name: 'Aria',
@@ -397,6 +415,15 @@ test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-ca
   };
 
   const api = createMockRisuApi({ nativeFetch: mockFetch });
+  const origGetChar = api.getCharacter;
+  api.getCharacter = async () => {
+    const ch = await origGetChar();
+    ch.chats[0].message.push(
+      { chatId: 'a2', role: 'char', data: '둘째 응답' },
+      { chatId: 'u3', role: 'user', data: '셋째 턴' }
+    );
+    return ch;
+  };
   api.getCharacter = async () => ({
     chaId: 'char-tail3',
     name: 'Aria',
@@ -553,7 +580,7 @@ test('initJevcachePlugin rebinds beforeRequest behind slower sibling plugins wit
   await ctrl.handleBeforeRequest(
     [
       { role: 'system', content: 'Base system prompt\n'.repeat(10) },
-      { role: 'user', memo: 'm1', removable: true, content: '안녕' },
+      { role: 'user', memo: 'u1', removable: true, content: '안녕' },
     ],
     'model'
   );
@@ -613,6 +640,15 @@ test('v0.3.11: End-to-end controller supports TypeSafe Direct API with isolated 
   };
 
   const api = createMockRisuApi({ nativeFetch: mockFetch });
+  const origGetChar = api.getCharacter;
+  api.getCharacter = async () => {
+    const ch = await origGetChar();
+    ch.chats[0].message.push(
+      { chatId: 'a2', role: 'char', data: '둘째 응답' },
+      { chatId: 'u3', role: 'user', data: '셋째 턴' }
+    );
+    return ch;
+  };
   let clock = 500_000;
   const ctrl = createJevcacheController(api, { nowFn: () => clock });
 
@@ -642,7 +678,7 @@ test('v0.3.11: End-to-end controller supports TypeSafe Direct API with isolated 
   await ctrl.handleBeforeRequest(
     [
       { role: 'system', content: `${baseSys}HP: 100/100` },
-      { role: 'user', memo: 'm1', removable: true, content: '첫 턴' },
+      { role: 'user', memo: 'u1', removable: true, content: '첫 턴' },
     ],
     'model'
   );
@@ -651,9 +687,9 @@ test('v0.3.11: End-to-end controller supports TypeSafe Direct API with isolated 
   const out1 = await ctrl.handleBeforeRequest(
     [
       { role: 'system', content: `${baseSys}HP: 65/100` },
-      { role: 'user', memo: 'm1', removable: true, content: '첫 턴' },
-      { role: 'assistant', memo: 'm2', removable: true, content: '첫 응답' },
-      { role: 'user', memo: 'm3', removable: true, content: '둘째 턴' },
+      { role: 'user', memo: 'u1', removable: true, content: '첫 턴' },
+      { role: 'assistant', memo: 'a1', removable: true, content: '첫 응답' },
+      { role: 'user', memo: 'u2', removable: true, content: '둘째 턴' },
     ],
     'model'
   );
@@ -714,6 +750,15 @@ test('v0.3.12: End-to-end controller supports keyless local Ollama Clef pipeline
   };
 
   const api = createMockRisuApi({ nativeFetch: mockFetch });
+  const origGetChar = api.getCharacter;
+  api.getCharacter = async () => {
+    const ch = await origGetChar();
+    ch.chats[0].message.push(
+      { chatId: 'a2', role: 'char', data: '둘째 응답' },
+      { chatId: 'u3', role: 'user', data: '셋째 턴' }
+    );
+    return ch;
+  };
   let clock = 700_000;
   const ctrl = createJevcacheController(api, { nowFn: () => clock });
 
@@ -754,7 +799,7 @@ test('v0.3.12: End-to-end controller supports keyless local Ollama Clef pipeline
   await ctrl.handleBeforeRequest(
     [
       { role: 'system', content: `${baseSys}HP: 100/100` },
-      { role: 'user', memo: 'm1', removable: true, content: '첫 턴' },
+      { role: 'user', memo: 'u1', removable: true, content: '첫 턴' },
     ],
     'model'
   );
@@ -763,9 +808,9 @@ test('v0.3.12: End-to-end controller supports keyless local Ollama Clef pipeline
   const out1 = await ctrl.handleBeforeRequest(
     [
       { role: 'system', content: `${baseSys}HP: 55/100` },
-      { role: 'user', memo: 'm1', removable: true, content: '첫 턴' },
-      { role: 'assistant', memo: 'm2', removable: true, content: '첫 응답' },
-      { role: 'user', memo: 'm3', removable: true, content: '둘째 턴' },
+      { role: 'user', memo: 'u1', removable: true, content: '첫 턴' },
+      { role: 'assistant', memo: 'a1', removable: true, content: '첫 응답' },
+      { role: 'user', memo: 'u2', removable: true, content: '둘째 턴' },
     ],
     'model'
   );
@@ -793,11 +838,11 @@ test('v0.3.12: End-to-end controller supports keyless local Ollama Clef pipeline
   clock += 4000;
   const rawTurn2 = [
     { role: 'system', content: `${baseSys}HP: 30/100` },
-    { role: 'user', memo: 'm1', removable: true, content: '첫 턴' },
-    { role: 'assistant', memo: 'm2', removable: true, content: '첫 응답' },
-    { role: 'user', memo: 'm3', removable: true, content: '둘째 턴' },
-    { role: 'assistant', memo: 'm4', removable: true, content: '둘째 응답' },
-    { role: 'user', memo: 'm5', removable: true, content: '셋째 턴' },
+    { role: 'user', memo: 'u1', removable: true, content: '첫 턴' },
+    { role: 'assistant', memo: 'a1', removable: true, content: '첫 응답' },
+    { role: 'user', memo: 'u2', removable: true, content: '둘째 턴' },
+    { role: 'assistant', memo: 'a2', removable: true, content: '둘째 응답' },
+    { role: 'user', memo: 'u3', removable: true, content: '셋째 턴' },
   ];
   const out2 = await ctrl.handleBeforeRequest(rawTurn2, 'model');
   assert.equal(out2[0].content, `${baseSys}HP: 30/100`, 'Missing custom model must fail-open');
