@@ -5,6 +5,29 @@ import { extractPrefixZone } from './diff.js';
 export const MAX_TURN_HISTORY = 3;
 export const BLUEPRINT_VERSION = 3;
 
+function isPureSingleNoiseScalar(valuePart) {
+  const v = String(valuePart || '').trim();
+  if (!v || v.length > 64) return false;
+  // Never allow compound delimiters, secondary assignments, or bracketed sub-fields (`HP=90`, `[HP 90/100]`, `|`, `,`, `;`, etc.)
+  if (/[|,;·=[\]{}()<>]/.test(v)) return false;
+  // Reject any embedded secondary `key:` pair
+  if (/\s[A-Za-z가-힣_][A-Za-z0-9가-힣_.-]{0,24}\s*[:：]/.test(v)) return false;
+  // Positive allowlist 1: single compact scalar token (no whitespace) such as `10:00`, `2026-12-14`, `42`, `Sunny`, `10:00:05Z`
+  if (/^[A-Za-z0-9가-힣._:+\-/%#°℃℉]+$/.test(v)) {
+    if (v.includes('/') && !/^\d{1,4}\/\d{1,2}(?:\/\d{1,4})?$/.test(v)) return false;
+    return true;
+  }
+  // Positive allowlist 2: multi-token date/time/turn clock expressions only (rejects `10:00 HP 90`, `HP 90/100`, etc.)
+  const tokens = v.split(/\s+/);
+  if (tokens.length > 6) return false;
+  const isTimeLikeToken = (tok) =>
+    /^\d{1,4}(?:[:./\-]\d{1,4})*(?:[Zz]|[+-]\d{2}:?\d{2})?$/.test(tok) ||
+    /^(?:AM|PM|UTC|GMT|KST|JST|EST|PST|Day|Turn|Round|Step|Week|Month|Year|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|Mon|Tue|Wed|Thu|Fri|Sat|Sun)$/i.test(tok) ||
+    /^(?:오전|오후|새벽|아침|낮|저녁|밤|월요일|화요일|수요일|목요일|금요일|토요일|일요일)$/.test(tok) ||
+    /^\d+(?:년|월|일|시|분|초|일차|턴|회차|주차)$/.test(tok);
+  return tokens.every(isTimeLikeToken);
+}
+
 function extractHunkIgnoreFieldSignature(hunk) {
   if (!hunk || typeof hunk !== 'object') return '';
   const collectFieldIds = (text) => {
@@ -18,14 +41,10 @@ function extractHunkIgnoreFieldSignature(hunk) {
         return null;
       }
       const valuePart = m[2].trim();
-      // Reject compound single-line status formats (`Timestamp: 10:00 | HP: 90`, comma/semicolon-separated,
-      // or multiple key:value pairs on one line) so learned noise rules never silence sibling values (H5-R4).
-      if (
-        !valuePart ||
-        /[|,;·]/.test(valuePart) ||
-        /\s\/\s/.test(valuePart) ||
-        /[\s(\[][A-Za-z가-힣_][A-Za-z0-9가-힣_.-]{0,24}\s*[:：]/.test(valuePart)
-      ) {
+      // Positively require a pure single scalar/time noise value so compact RPG status formats
+      // (`Timestamp: 10:00 HP=90`, `Timestamp: 10:00 [HP 90/100]`, pipe/comma-separated fields)
+      // can never reuse an `ignore_keep_frozen` blueprint rule (H5-R4, H5-R5).
+      if (!isPureSingleNoiseScalar(valuePart)) {
         return null;
       }
       ids.add(m[1].trim().toLowerCase().replace(/\s+/g, ' '));

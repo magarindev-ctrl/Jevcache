@@ -2927,8 +2927,10 @@ function extractChatMetaFromChatObj(chatObj) {
   const allChatIds = new Set();
   const disabledChatIds = new Set();
   const chatIdToIndex = new Map();
+  const storeTurnFingerprints = new Set();
   let lastActiveUserData = '';
   let lastActiveUserChatId = '';
+  let activeMessageCount = 0;
 
   const msgs = Array.isArray(chatObj?.message) ? chatObj.message : [];
   let allBeforeIdx = -1;
@@ -2953,9 +2955,17 @@ function extractChatMetaFromChatObj(chatObj) {
       chatIdToIndex.set(cid, i);
       if (isDis) disabledChatIds.add(cid);
     }
-    if (!isDis && entry.role === 'user' && typeof entry.data === 'string' && entry.data.trim()) {
-      lastActiveUserData = entry.data.trim();
-      lastActiveUserChatId = cid;
+    if (!isDis) {
+      activeMessageCount += 1;
+      const normRole = entry.role === 'user' ? 'user' : 'assistant';
+      const dataStr = typeof entry.data === 'string' ? entry.data.trim() : '';
+      if (dataStr) {
+        storeTurnFingerprints.add(`${normRole}\0${dataStr}`);
+      }
+      if (entry.role === 'user' && dataStr) {
+        lastActiveUserData = dataStr;
+        lastActiveUserChatId = cid;
+      }
     }
   }
 
@@ -2963,9 +2973,11 @@ function extractChatMetaFromChatObj(chatObj) {
     allChatIds,
     disabledChatIds,
     chatIdToIndex,
+    storeTurnFingerprints,
     lastActiveUserData,
     lastActiveUserChatId,
     storeMessageCount: msgs.length,
+    activeMessageCount,
   };
 }
 
@@ -3005,17 +3017,19 @@ export async function resolveChatScope(api, messages, settings) {
       }
 
       // 2. Fetch character metadata (chaId/name) and fallback chat object if needed.
+      // Prefer index-bound `getCharacterFromIndex(charIdx)` when available so switching characters
+      // during an async lookup never mixes charIdx's chat with a different character's chaId (H6-R5).
       let char = null;
-      if (typeof api.getCharacter === 'function') {
+      if (charIdx >= 0 && typeof api.getCharacterFromIndex === 'function') {
         try {
-          char = await api.getCharacter();
+          char = await api.getCharacterFromIndex(charIdx);
         } catch {
           char = null;
         }
       }
-      if (!char && charIdx >= 0 && typeof api.getCharacterFromIndex === 'function') {
+      if (!char && typeof api.getCharacter === 'function') {
         try {
-          char = await api.getCharacterFromIndex(charIdx);
+          char = await api.getCharacter();
         } catch {
           char = null;
         }

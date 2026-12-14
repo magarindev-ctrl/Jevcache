@@ -9837,3 +9837,255 @@ test('Review #18 regressions: H6-R5 cross-chat binding, H5-R3 owner ignore isola
     );
   }
 });
+
+test('Review #19 regressions: H6-R6 forked chat mismatch, H6-R7 marker-stripped & empty-chat switch, H5-R5 compact HP= and bracketed status', async () => {
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const tc = (n) =>
+    Array.from({ length: 2 * n - 1 }, (_, i) => (i % 2 ? 'a' : 'u') + (1 + Math.floor(i / 2))).join(' ');
+  const chatIds = new Set(tc(12).split(' '));
+  const mk = (ids) =>
+    ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', content: id, memo: id }));
+
+  const makeMockFetch = () => async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    const answers = {};
+    for (const q of Object.keys(body?.questions || {})) {
+      if (q.endsWith('_action')) answers[q] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 };
+      else if (q.endsWith('_boundary')) answers[q] = { type: 'choice', choice: 'L0_line', confidence: 0.95 };
+      else if (q.endsWith('_source')) answers[q] = { type: 'choice', choice: 'status_tracker', confidence: 0.95 };
+      else if (q.endsWith('_contradiction')) answers[q] = { type: 'noul', noul: 0.1 };
+      else if (q.endsWith('_priority')) answers[q] = { type: 'score', score: 1.5 };
+    }
+    const payload = JSON.stringify({ model: 'typesafe/jev-1.14-test', answers, usage: { input_tokens: 100, output_tokens: 10, cost: 0.00001 } });
+    return { ok: true, status: 200, async json() { return JSON.parse(payload); }, async text() { return payload; } };
+  };
+
+  // H6-R6: Forked chats sharing opening IDs (u1, a1) diverge at u2/u3 vs other-u2 -> switching during char-index lookup must not overwrite Chat B
+  {
+    const localStore = new Map();
+    const pluginStore = new Map();
+    const makeDriver = (map) => ({
+      async getItem(k) { return map.has(k) ? map.get(k) : null; },
+      async setItem(k, v) { map.set(k, v); },
+      async removeItem(k) { map.delete(k); },
+    });
+    const chatMessages = [
+      [
+        { chatId: 'u1', role: 'user', data: 'u1' },
+        { chatId: 'a1', role: 'char', data: 'a1' },
+        { chatId: 'u2', role: 'user', data: 'u2' },
+        { chatId: 'a2', role: 'char', data: 'a2' },
+        { chatId: 'u3', role: 'user', data: 'u3' },
+      ],
+      [
+        { chatId: 'u1', role: 'user', data: 'u1' },
+        { chatId: 'a1', role: 'char', data: 'a1' },
+        { chatId: 'other-u2', role: 'user', data: 'other-u2' },
+      ],
+    ];
+    let currentChatIdx = 0;
+    let delayIdxGate = null;
+    let idxStarted = null;
+    const api = {
+      getLocalPluginStorage: async () => makeDriver(localStore),
+      pluginStorage: makeDriver(pluginStore),
+      getCurrentCharacterIndex: async () => {
+        if (delayIdxGate) {
+          const g = delayIdxGate;
+          delayIdxGate = null;
+          if (idxStarted) idxStarted();
+          await g;
+        }
+        return 0;
+      },
+      getCurrentChatIndex: async () => currentChatIdx,
+      getChatFromIndex: async (_c, i) => ({ id: `fork_chat_${i}`, message: chatMessages[i] }),
+      getCharacter: async () => ({ chaId: 'char_fork', name: 'ForkChar', chatPage: currentChatIdx, chats: [{ id: 'fork_chat_0', message: chatMessages[0] }, { id: 'fork_chat_1', message: chatMessages[1] }] }),
+    };
+    const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 9000 });
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      apiProvider: 'openrouter',
+      insertPosition: 'before_last_user',
+      blueprintReuseEnabled: false,
+      tailOptimizationEnabled: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-test-r19', 'openrouter');
+
+    const mkForkTurn = (hp, ids) => [
+      { role: 'system', content: `${pad}<Status>\nHP: ${hp}\n</Status>` },
+      marker,
+      ...ids.map((id) => ({
+        role: id.startsWith('a') ? 'assistant' : 'user',
+        memo: id,
+        content: id,
+      })),
+    ];
+
+    // Establish Chat B (forked after u1, a1 -> other-u2) and Chat A (u1, a1, u2)
+    currentChatIdx = 1;
+    await ctrl.handleBeforeRequest(mkForkTurn(48, ['u1']), 'model');
+    await ctrl.handleBeforeRequest(mkForkTurn(41, ['u1', 'a1', 'other-u2']), 'model');
+    currentChatIdx = 0;
+    await ctrl.handleBeforeRequest(mkForkTurn(100, ['u1']), 'model');
+    await ctrl.handleBeforeRequest(mkForkTurn(90, ['u1', 'a1', 'u2']), 'model');
+
+    // Submit Chat A's u3 turn while delaying getCurrentCharacterIndex, switch to Chat B, then release
+    let releaseIdx;
+    const startedP = new Promise((r) => { idxStarted = r; });
+    delayIdxGate = new Promise((r) => { releaseIdx = r; });
+    const chatAT3 = mkForkTurn(80, ['u1', 'a1', 'u2', 'a2', 'u3']);
+    const pending = ctrl.handleBeforeRequest(chatAT3, 'model');
+    await startedP;
+    currentChatIdx = 1;
+    releaseIdx();
+
+    const out = await pending;
+    assert.deepEqual(out, chatAT3, 'H6-R6: forked chat switch during lookup must return state-immutable raw passthrough');
+    const chatBState = [...localStore.values()]
+      .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+      .find((x) => x && x.scopeKey?.includes('fork_chat_1'));
+    assert.equal(chatBState.lastActiveUserId, 'other-u2', 'H6-R6: Chat B active user must stay other-u2');
+    assert.equal(chatBState.ledger.turns.length, 1, 'H6-R6: Chat B ledger turns must remain 1');
+  }
+
+  // H6-R7: Marker-stripped requests (removable: true, no memos) switching to Chat B OR an empty Chat C must return raw passthrough without corrupting target
+  {
+    const localStore = new Map();
+    const pluginStore = new Map();
+    const makeDriver = (map) => ({
+      async getItem(k) { return map.has(k) ? map.get(k) : null; },
+      async setItem(k, v) { map.set(k, v); },
+      async removeItem(k) { map.delete(k); },
+    });
+    const chatData = [
+      { id: 'strip_chat_0', message: ['u1', 'a1', 'u2', 'a2', 'u3'].map((v) => ({ chatId: v, role: v.startsWith('u') ? 'user' : 'char', data: v })) },
+      { id: 'strip_chat_1', message: ['other-u1', 'other-a1', 'other-u2'].map((v) => ({ chatId: v, role: v.includes('-u') ? 'user' : 'char', data: v })) },
+      { id: 'strip_chat_empty', message: [] },
+    ];
+    let currentChatIdx = 0;
+    let delayIdxGate = null;
+    let idxStarted = null;
+    const api = {
+      getLocalPluginStorage: async () => makeDriver(localStore),
+      pluginStorage: makeDriver(pluginStore),
+      getCurrentCharacterIndex: async () => {
+        if (delayIdxGate) {
+          const g = delayIdxGate;
+          delayIdxGate = null;
+          if (idxStarted) idxStarted();
+          await g;
+        }
+        return 0;
+      },
+      getCurrentChatIndex: async () => currentChatIdx,
+      getChatFromIndex: async (_c, i) => chatData[i],
+      getCharacter: async () => ({ chaId: 'char_strip', name: 'StripChar', chatPage: currentChatIdx, chats: chatData }),
+    };
+    const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 9500 });
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      apiProvider: 'openrouter',
+      insertPosition: 'before_last_user',
+      blueprintReuseEnabled: false,
+      tailOptimizationEnabled: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-test-r19b', 'openrouter');
+
+    const mkStripped = (hp, texts) => [
+      { role: 'system', content: `${pad}<Status>\nHP: ${hp}\n</Status>` },
+      marker,
+      ...texts.map((t) => ({
+        role: /(?:^|-)a\d+$/.test(t) ? 'assistant' : 'user',
+        removable: true,
+        content: t,
+      })),
+    ];
+
+    // Establish Chat B (48 -> 41) and Chat A (100 -> 90)
+    currentChatIdx = 1;
+    await ctrl.handleBeforeRequest(mkStripped(48, ['other-u1']), 'model');
+    await ctrl.handleBeforeRequest(mkStripped(41, ['other-u1', 'other-a1', 'other-u2']), 'model');
+    currentChatIdx = 0;
+    await ctrl.handleBeforeRequest(mkStripped(100, ['u1']), 'model');
+    await ctrl.handleBeforeRequest(mkStripped(90, ['u1', 'a1', 'u2']), 'model');
+
+    // Switch to Chat B during lookup of Chat A's marker-stripped Turn 3
+    let releaseB;
+    const startedB = new Promise((r) => { idxStarted = r; });
+    delayIdxGate = new Promise((r) => { releaseB = r; });
+    const chatAT3 = mkStripped(80, ['u1', 'a1', 'u2', 'a2', 'u3']);
+    const pendingB = ctrl.handleBeforeRequest(chatAT3, 'model');
+    await startedB;
+    currentChatIdx = 1;
+    releaseB();
+    const outB = await pendingB;
+    assert.deepEqual(outB, chatAT3, 'H6-R7: marker-stripped switch to Chat B must return raw passthrough (no HP: 48/41 leak)');
+    assert.ok(!JSON.stringify(outB).includes('HP: 48'), 'H6-R7: must never leak Chat B frozen context');
+    const chatBState = [...localStore.values()]
+      .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+      .find((x) => x && x.scopeKey?.includes('strip_chat_1'));
+    assert.equal(chatBState.ledger.turns.length, 1, 'H6-R7: Chat B ledger must stay at 1 turn');
+    assert.equal(chatBState.lastRawMessages.at(-1).content, 'other-u2', 'H6-R7: Chat B last raw user must remain other-u2');
+
+    // Switch to empty Chat C during lookup of Chat A's marker-stripped Turn 3
+    let releaseC;
+    const startedC = new Promise((r) => { idxStarted = r; });
+    delayIdxGate = new Promise((r) => { releaseC = r; });
+    const pendingC = ctrl.handleBeforeRequest(chatAT3, 'model');
+    await startedC;
+    currentChatIdx = 2;
+    releaseC();
+    const outC = await pendingC;
+    assert.deepEqual(outC, chatAT3, 'H6-R7: switch into empty chat must return raw passthrough');
+    const emptyChatState = [...localStore.values()]
+      .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+      .find((x) => x && x.scopeKey?.includes('strip_chat_empty'));
+    assert.equal(emptyChatState, undefined, 'H6-R7: empty chat must NOT receive a polluted baseline from Chat A');
+  }
+
+  // H5-R5: Compact `HP=` and bracketed `[HP 90/100]` status lines must never be silently suppressed by ignore_keep_frozen
+  for (const [label, fmt] of [
+    ['eq', (t, hp) => `<Status>\nTimestamp: ${t} HP=${hp}\n</Status>`],
+    ['bracket', (t, hp) => `<Status>\nTimestamp: ${t} [HP ${hp}/100]\n</Status>`],
+  ]) {
+    const docs = [
+      fmt('10:00', 90),
+      fmt('10:01', 90),
+      fmt('10:02', 90),
+      fmt('10:02', 30),
+    ];
+    const baseJev = makeL0Jev('status_tracker');
+    let jevCalls = 0;
+    const selectiveJev = async (inp) => {
+      jevCalls += 1;
+      const res = await baseJev(inp);
+      if (jevCalls <= 2) {
+        for (const d of res.decisions) {
+          d.action = 'ignore_keep_frozen';
+          d.sourceCategory = 'noise';
+        }
+      }
+      return res;
+    };
+    let r = null;
+    for (let i = 0; i < docs.length; i++) {
+      r = await processRequestTurn({
+        scopeKey: `h5r5_${label}`,
+        currRawMessages: [{ role: 'system', content: `${pad}${docs[i]}` }, marker, ...mk(tc(i + 1))],
+        prevScopeState: r?.nextScopeState || null,
+        chatMessageIds: chatIds,
+        liveChatMessageIds: chatIds,
+        settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: true },
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: selectiveJev,
+      });
+    }
+    assert.equal(jevCalls, 3, `H5-R5 (${label}): Turn 4 HP change must invoke Jev`);
+    const delta = r.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+    assert.ok(delta.includes('30'), `H5-R5 (${label}): HP 30 must reach assembled prompt! Got: ${delta}`);
+  }
+});

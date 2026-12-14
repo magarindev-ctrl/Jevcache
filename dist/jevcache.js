@@ -4733,8 +4733,10 @@ function extractChatMetaFromChatObj(chatObj) {
   const allChatIds = new Set();
   const disabledChatIds = new Set();
   const chatIdToIndex = new Map();
+  const storeTurnFingerprints = new Set();
   let lastActiveUserData = '';
   let lastActiveUserChatId = '';
+  let activeMessageCount = 0;
 
   const msgs = Array.isArray(chatObj?.message) ? chatObj.message : [];
   let allBeforeIdx = -1;
@@ -4759,9 +4761,17 @@ function extractChatMetaFromChatObj(chatObj) {
       chatIdToIndex.set(cid, i);
       if (isDis) disabledChatIds.add(cid);
     }
-    if (!isDis && entry.role === 'user' && typeof entry.data === 'string' && entry.data.trim()) {
-      lastActiveUserData = entry.data.trim();
-      lastActiveUserChatId = cid;
+    if (!isDis) {
+      activeMessageCount += 1;
+      const normRole = entry.role === 'user' ? 'user' : 'assistant';
+      const dataStr = typeof entry.data === 'string' ? entry.data.trim() : '';
+      if (dataStr) {
+        storeTurnFingerprints.add(`${normRole}\0${dataStr}`);
+      }
+      if (entry.role === 'user' && dataStr) {
+        lastActiveUserData = dataStr;
+        lastActiveUserChatId = cid;
+      }
     }
   }
 
@@ -4769,9 +4779,11 @@ function extractChatMetaFromChatObj(chatObj) {
     allChatIds,
     disabledChatIds,
     chatIdToIndex,
+    storeTurnFingerprints,
     lastActiveUserData,
     lastActiveUserChatId,
     storeMessageCount: msgs.length,
+    activeMessageCount,
   };
 }
 async function resolveChatScope(api, messages, settings) {
@@ -4810,17 +4822,19 @@ async function resolveChatScope(api, messages, settings) {
       }
 
       // 2. Fetch character metadata (chaId/name) and fallback chat object if needed.
+      // Prefer index-bound `getCharacterFromIndex(charIdx)` when available so switching characters
+      // during an async lookup never mixes charIdx's chat with a different character's chaId (H6-R5).
       let char = null;
-      if (typeof api.getCharacter === 'function') {
+      if (charIdx >= 0 && typeof api.getCharacterFromIndex === 'function') {
         try {
-          char = await api.getCharacter();
+          char = await api.getCharacterFromIndex(charIdx);
         } catch {
           char = null;
         }
       }
-      if (!char && charIdx >= 0 && typeof api.getCharacterFromIndex === 'function') {
+      if (!char && typeof api.getCharacter === 'function') {
         try {
-          char = await api.getCharacterFromIndex(charIdx);
+          char = await api.getCharacter();
         } catch {
           char = null;
         }
@@ -10708,6 +10722,29 @@ function capitalizeRole(role) {
 const MAX_TURN_HISTORY = 3;
 const BLUEPRINT_VERSION = 3;
 
+function isPureSingleNoiseScalar(valuePart) {
+  const v = String(valuePart || '').trim();
+  if (!v || v.length > 64) return false;
+  // Never allow compound delimiters, secondary assignments, or bracketed sub-fields (`HP=90`, `[HP 90/100]`, `|`, `,`, `;`, etc.)
+  if (/[|,;·=[\]{}()<>]/.test(v)) return false;
+  // Reject any embedded secondary `key:` pair
+  if (/\s[A-Za-z가-힣_][A-Za-z0-9가-힣_.-]{0,24}\s*[:：]/.test(v)) return false;
+  // Positive allowlist 1: single compact scalar token (no whitespace) such as `10:00`, `2026-12-14`, `42`, `Sunny`, `10:00:05Z`
+  if (/^[A-Za-z0-9가-힣._:+\-/%#°℃℉]+$/.test(v)) {
+    if (v.includes('/') && !/^\d{1,4}\/\d{1,2}(?:\/\d{1,4})?$/.test(v)) return false;
+    return true;
+  }
+  // Positive allowlist 2: multi-token date/time/turn clock expressions only (rejects `10:00 HP 90`, `HP 90/100`, etc.)
+  const tokens = v.split(/\s+/);
+  if (tokens.length > 6) return false;
+  const isTimeLikeToken = (tok) =>
+    /^\d{1,4}(?:[:./\-]\d{1,4})*(?:[Zz]|[+-]\d{2}:?\d{2})?$/.test(tok) ||
+    /^(?:AM|PM|UTC|GMT|KST|JST|EST|PST|Day|Turn|Round|Step|Week|Month|Year|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|Mon|Tue|Wed|Thu|Fri|Sat|Sun)$/i.test(tok) ||
+    /^(?:오전|오후|새벽|아침|낮|저녁|밤|월요일|화요일|수요일|목요일|금요일|토요일|일요일)$/.test(tok) ||
+    /^\d+(?:년|월|일|시|분|초|일차|턴|회차|주차)$/.test(tok);
+  return tokens.every(isTimeLikeToken);
+}
+
 function extractHunkIgnoreFieldSignature(hunk) {
   if (!hunk || typeof hunk !== 'object') return '';
   const collectFieldIds = (text) => {
@@ -10721,14 +10758,10 @@ function extractHunkIgnoreFieldSignature(hunk) {
         return null;
       }
       const valuePart = m[2].trim();
-      // Reject compound single-line status formats (`Timestamp: 10:00 | HP: 90`, comma/semicolon-separated,
-      // or multiple key:value pairs on one line) so learned noise rules never silence sibling values (H5-R4).
-      if (
-        !valuePart ||
-        /[|,;·]/.test(valuePart) ||
-        /\s\/\s/.test(valuePart) ||
-        /[\s(\[][A-Za-z가-힣_][A-Za-z0-9가-힣_.-]{0,24}\s*[:：]/.test(valuePart)
-      ) {
+      // Positively require a pure single scalar/time noise value so compact RPG status formats
+      // (`Timestamp: 10:00 HP=90`, `Timestamp: 10:00 [HP 90/100]`, pipe/comma-separated fields)
+      // can never reuse an `ignore_keep_frozen` blueprint rule (H5-R4, H5-R5).
+      if (!isPureSingleNoiseScalar(valuePart)) {
         return null;
       }
       ids.add(m[1].trim().toLowerCase().replace(/\s+/g, ' '));
@@ -18578,6 +18611,7 @@ function createJevcacheController(api, options = {}) {
   const inFlightByCacheKey = new Map();
   const lastCommittedSeqByScope = new Map();
   const knownScopeLiveIds = new Map();
+  const knownScopeTurnFps = new Map();
   let admissionChain = Promise.resolve();
   let nextArrivalSeq = 0;
 
@@ -18603,45 +18637,192 @@ function createJevcacheController(api, options = {}) {
     return out;
   }
 
-  function recordKnownScopeLiveIds(scope) {
-    if (!scope?.scopeKey || !scope.liveChatMessageIds || scope.liveChatMessageIds.size === 0) return;
-    knownScopeLiveIds.delete(scope.scopeKey);
-    knownScopeLiveIds.set(scope.scopeKey, new Set(scope.liveChatMessageIds));
-    if (knownScopeLiveIds.size > 64) {
-      const oldest = knownScopeLiveIds.keys().next().value;
-      if (oldest !== undefined) knownScopeLiveIds.delete(oldest);
+  function extractMessageTextForScope(msg) {
+    if (!msg || typeof msg !== 'object') return '';
+    if (typeof msg.content === 'string') return msg.content.trim();
+    if (Array.isArray(msg.content)) {
+      return msg.content
+        .filter((p) => p && typeof p.text === 'string')
+        .map((p) => p.text)
+        .join('\n')
+        .trim();
+    }
+    if (Array.isArray(msg.parts)) {
+      return msg.parts
+        .filter((p) => p && typeof p.text === 'string')
+        .map((p) => p.text)
+        .join('\n')
+        .trim();
+    }
+    return '';
+  }
+
+  function extractIncomingChatTurns(msgs) {
+    if (!Array.isArray(msgs) || msgs.length === 0) return [];
+    let startIdx = -1;
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      if (!m) continue;
+      if (
+        m.memo === 'NewChat' ||
+        (m.role === 'system' && typeof m.content === 'string' && m.content.trim() === '[Start a new chat]')
+      ) {
+        startIdx = i + 1;
+      }
+    }
+    const turns = [];
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+      if (m.name === DELTA_MSG_NAME) continue;
+      if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
+      const hasMemo = typeof m.memo === 'string' && m.memo.trim().length > 0;
+      const isChatTurn = (startIdx >= 0 && i >= startIdx) || m.removable === true || hasMemo;
+      if (!isChatTurn) continue;
+      const txt = extractMessageTextForScope(m);
+      if (!txt || txt === CONTINUE_SENTINEL) continue;
+      turns.push({
+        fp: `${m.role}\0${txt}`,
+        role: m.role,
+        removable: m.removable === true,
+        hasMemo,
+      });
+    }
+    return turns;
+  }
+
+  function extractIncomingChatTurnFps(msgs) {
+    return extractIncomingChatTurns(msgs).map((t) => t.fp);
+  }
+
+  function recordKnownScopeSnapshot(scope, extraMemos = [], extraFps = []) {
+    if (!scope?.scopeKey) return;
+    if ((scope.liveChatMessageIds && scope.liveChatMessageIds.size > 0) || extraMemos.length > 0) {
+      const prevIds = knownScopeLiveIds.get(scope.scopeKey);
+      const nextIds = new Set(prevIds || []);
+      if (scope.liveChatMessageIds) {
+        for (const id of scope.liveChatMessageIds) nextIds.add(id);
+      }
+      for (const id of extraMemos) nextIds.add(id);
+      knownScopeLiveIds.delete(scope.scopeKey);
+      knownScopeLiveIds.set(scope.scopeKey, nextIds);
+      if (knownScopeLiveIds.size > 64) {
+        const oldest = knownScopeLiveIds.keys().next().value;
+        if (oldest !== undefined) knownScopeLiveIds.delete(oldest);
+      }
+    }
+    const storeFps = scope.chatMeta?.storeTurnFingerprints;
+    if ((storeFps && storeFps.size > 0) || extraFps.length > 0) {
+      const prevFps = knownScopeTurnFps.get(scope.scopeKey);
+      const nextFps = new Set(prevFps || []);
+      if (storeFps) {
+        for (const fp of storeFps) nextFps.add(fp);
+      }
+      for (const fp of extraFps) nextFps.add(fp);
+      knownScopeTurnFps.delete(scope.scopeKey);
+      knownScopeTurnFps.set(scope.scopeKey, nextFps);
+      if (knownScopeTurnFps.size > 64) {
+        const oldest = knownScopeTurnFps.keys().next().value;
+        if (oldest !== undefined) knownScopeTurnFps.delete(oldest);
+      }
     }
   }
 
-  function hasKnownOtherScopeMismatch(explicitMemos, scope) {
-    if (!explicitMemos.length || !scope?.liveChatMessageIds || scope.liveChatMessageIds.size === 0) {
-      return false;
-    }
-    if (explicitMemos.some((id) => scope.liveChatMessageIds.has(id))) {
-      return false;
-    }
-    for (const [otherKey, otherIds] of knownScopeLiveIds.entries()) {
-      if (otherKey === scope.scopeKey) continue;
-      if (explicitMemos.some((id) => otherIds.has(id))) {
+  function hasKnownOtherScopeMismatch(explicitMemos, incomingTurns, scope) {
+    if (!scope?.scopeKey) return false;
+    const liveIds = scope.liveChatMessageIds;
+    const storeFps = scope.chatMeta?.storeTurnFingerprints;
+    const incomingTurnFps = incomingTurns.map((t) => t.fp);
+
+    // 1. Switch into an empty chat while carrying existing multi-turn conversation history (H6-R7).
+    if (scope.chatMeta && scope.chatMeta.storeMessageCount === 0) {
+      const hasAssistantTurn = incomingTurns.some((t) => t.role === 'assistant');
+      const removableCount = incomingTurns.filter((t) => t.removable).length;
+      if (hasAssistantTurn || removableCount >= 2 || explicitMemos.length >= 2) {
         return true;
+      }
+    }
+
+    // 2. Explicit memo divergence check (covers both disjoint and forked chats sharing early IDs, H6-R5 & H6-R6).
+    if (explicitMemos.length > 0) {
+      const missingMemos =
+        liveIds && liveIds.size > 0
+          ? explicitMemos.filter((id) => !liveIds.has(id))
+          : scope.chatMeta && scope.chatMeta.storeMessageCount === 0
+            ? explicitMemos
+            : [];
+      if (missingMemos.length > 0) {
+        for (const [otherKey, otherIds] of knownScopeLiveIds.entries()) {
+          if (otherKey === scope.scopeKey) continue;
+          if (missingMemos.some((id) => otherIds.has(id))) {
+            return true;
+          }
+        }
+      }
+    }
+
+    // 3. Marker-stripped / content correspondence check across known scopes (H6-R7).
+    if (incomingTurnFps.length > 0) {
+      const missingFps =
+        storeFps && storeFps.size > 0
+          ? incomingTurnFps.filter((fp) => !storeFps.has(fp))
+          : scope.chatMeta && scope.chatMeta.storeMessageCount === 0
+            ? incomingTurnFps
+            : [];
+      if (missingFps.length > 0) {
+        for (const [otherKey, otherFps] of knownScopeTurnFps.entries()) {
+          if (otherKey === scope.scopeKey) continue;
+          if (missingFps.some((fp) => otherFps.has(fp))) {
+            return true;
+          }
+        }
       }
     }
     return false;
   }
 
-  function hasPersistedScopeMismatch(explicitMemos, scope, prevScopeState) {
-    if (!explicitMemos.length || !scope?.liveChatMessageIds || scope.liveChatMessageIds.size === 0) {
-      return false;
+  function hasPersistedScopeMismatch(explicitMemos, incomingTurns, scope, prevScopeState) {
+    if (!scope?.scopeKey || !prevScopeState?.lastRawMessages) return false;
+
+    // 1. Persisted explicit memo divergence (catches forked chats even if the source chat was never observed earlier, H6-R6).
+    if (explicitMemos.length > 0 && scope.liveChatMessageIds && scope.liveChatMessageIds.size > 0) {
+      const missingMemos = explicitMemos.filter((id) => !scope.liveChatMessageIds.has(id));
+      if (missingMemos.length > 0) {
+        const prevMemos = extractExplicitChatMemos(prevScopeState.lastRawMessages);
+        if (prevMemos.length > 0 && prevMemos.some((id) => scope.liveChatMessageIds.has(id))) {
+          const prevSet = new Set(prevMemos);
+          const nonFinalMissing = explicitMemos.slice(0, -1).filter((id) => !scope.liveChatMessageIds.has(id));
+          if (nonFinalMissing.length > 0) return true;
+          if (!explicitMemos.some((id) => prevSet.has(id))) return true;
+          const prevActive = prevMemos[prevMemos.length - 1];
+          const currActive = explicitMemos[explicitMemos.length - 1];
+          if (
+            prevActive &&
+            currActive &&
+            !scope.liveChatMessageIds.has(currActive) &&
+            !explicitMemos.includes(prevActive)
+          ) {
+            return true;
+          }
+        }
+      }
     }
-    if (explicitMemos.some((id) => scope.liveChatMessageIds.has(id))) {
-      return false;
+
+    // 2. Persisted marker-stripped turn content divergence (H6-R7), while allowing non-removable depth/post user cards.
+    const storeFps = scope.chatMeta?.storeTurnFingerprints;
+    const incomingTurnFps = incomingTurns.map((t) => t.fp);
+    if (explicitMemos.length === 0 && incomingTurnFps.length > 0 && storeFps && storeFps.size > 0) {
+      const prevFps = extractIncomingChatTurnFps(prevScopeState.lastRawMessages);
+      if (prevFps.length > 0 && prevFps.some((fp) => storeFps.has(fp))) {
+        if (!incomingTurnFps.some((fp) => storeFps.has(fp))) return true;
+        const prevSet = new Set(prevFps);
+        const strictNonFinalMissing = incomingTurns
+          .slice(0, -1)
+          .filter((t) => (t.removable || t.role === 'assistant') && !storeFps.has(t.fp) && !prevSet.has(t.fp));
+        if (strictNonFinalMissing.length > 0) return true;
+      }
     }
-    const prevMemos = extractExplicitChatMemos(prevScopeState?.lastRawMessages);
-    if (prevMemos.length === 0) return false;
-    const prevMatchedLive = prevMemos.some((id) => scope.liveChatMessageIds.has(id));
-    if (!prevMatchedLive) return false;
-    const prevSet = new Set(prevMemos);
-    return !explicitMemos.some((id) => prevSet.has(id));
+    return false;
   }
 
   function buildSettingsCacheSig(settings, providerSig) {
@@ -18739,6 +18920,8 @@ function createJevcacheController(api, options = {}) {
     settingsPromise.catch(() => {});
     scopePromise.catch(() => {});
     const explicitMemos = extractExplicitChatMemos(messages);
+    const incomingTurns = extractIncomingChatTurns(messages);
+    const incomingTurnFps = incomingTurns.map((t) => t.fp);
 
     try {
       const admitted = await enqueueAdmission(async () => {
@@ -18752,10 +18935,10 @@ function createJevcacheController(api, options = {}) {
             ? `${provider}:${resolveApiEndpoint(settings)}:${resolveModelSlug(settings)}`
             : `${provider}:${resolveModelSlug(settings)}`;
         const scope = await scopePromise;
-        if (!scope || hasKnownOtherScopeMismatch(explicitMemos, scope)) {
+        if (!scope || hasKnownOtherScopeMismatch(explicitMemos, incomingTurns, scope)) {
           return { passthrough: true };
         }
-        recordKnownScopeLiveIds(scope);
+        recordKnownScopeSnapshot(scope);
         const entryGen = storage.resolveGenerationFromSnapshot(arrivalGenSnap, scope.scopeKey);
         if (storage.isGenerationStale(scope.scopeKey, entryGen)) {
           return { passthrough: true };
@@ -18804,13 +18987,14 @@ function createJevcacheController(api, options = {}) {
             storage.getApiKey(provider),
           ]);
           // Re-verify generation after waiting on storage reset barriers (H6-R2), and guard against
-          // cross-chat scope mismatch against persisted canonical memos (H6-R5).
+          // cross-chat scope mismatch against persisted canonical memos/turns (H6-R5..R7).
           if (
             storage.isGenerationStale(scope.scopeKey, entryGen) ||
-            hasPersistedScopeMismatch(explicitMemos, scope, prevScopeState)
+            hasPersistedScopeMismatch(explicitMemos, incomingTurns, scope, prevScopeState)
           ) {
             return cloneMessages(messages);
           }
+          recordKnownScopeSnapshot(scope, explicitMemos, incomingTurnFps);
 
           const result = await processRequestTurn({
             scopeKey: scope.scopeKey,
