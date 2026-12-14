@@ -83,6 +83,8 @@ function compactPreview(text, maxChars = 160) {
 /**
  * Derive a stable slot key for a diff hunk so recurring changes at the same prompt slot
  * (e.g. user #16 <TurnMeta> or user #32 [System]) map to the same blueprint rule across turns.
+ * @param {DiffHunk} hunk
+ * @returns {string}
  */
 export function computeSlotKey(hunk) {
   if (!hunk || typeof hunk !== 'object') return 'unknown';
@@ -353,6 +355,9 @@ export function createEmptyBlueprint(epochId) {
  * - `reused`: hunks matching a validated (3-turn confirmed or high-confidence) blueprint slot
  *   whose size & candidate boundaries remain consistent -> 0ms, 0 Jev calls!
  * - `needsJev`: new/unvalidated/anomalous hunks that require Jev Decisions API evaluation.
+ * @param {DiffHunk[]} hunks
+ * @param {Record<string, any> | null | undefined} blueprint
+ * @param {JevcacheSettings} settings
  */
 export function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
   const list = Array.isArray(hunks) ? hunks : [];

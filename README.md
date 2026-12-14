@@ -35,9 +35,10 @@ System One 호환 결정(Decision) 모델(**OpenRouter `~typesafe/jev-latest`**,
 ## 개발 및 검증
 
 ```bash
-npm run build   # src/ -> dist/jevcache.js 단일 번들 생성 및 문법 검증
-npm test        # Node 내장 테스트 스위트 실행
-npm run check   # 빌드 + 테스트 일괄 실행
+npm run build      # src/ -> dist/jevcache.js 단일 번들 생성 및 문법 검증 (외부 런타임 의존성 0개)
+npm test           # Node 내장 테스트 스위트 실행
+npm run typecheck  # JSDoc + TypeScript checkJs(noEmit) 정적 타입 검사 (devDependency: typescript)
+npm run check      # 빌드 + 테스트 일괄 실행
 ```
 
 상세 설계는 [plan.md](./plan.md)를 참고하세요.

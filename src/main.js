@@ -49,6 +49,16 @@ function summarizeMessageShape(messages) {
   };
 }
 
+/**
+ * @param {RisuaiApi | null | undefined} api
+ * @param {{
+ *   fetchFn?: Function | null,
+ *   nowFn?: () => number,
+ *   getHookOrder?: (() => any) | null,
+ *   onManualReset?: (() => any) | null,
+ *   onRequestCompleted?: (() => any) | null,
+ * }} [options]
+ */
 export function createJevcacheController(api, options = {}) {
   const storage = createStorage(api);
   const fetchFn = options.fetchFn || null;
@@ -70,6 +80,7 @@ export function createJevcacheController(api, options = {}) {
   const lastCommittedSeqByScope = new Map();
   const knownScopeLiveIds = new Map();
   const knownScopeTurnFps = new Map();
+  /** @type {Promise<void>} */
   let admissionChain = Promise.resolve();
   let nextArrivalSeq = 0;
   let configRevision = 0;
@@ -1183,12 +1194,23 @@ export function createJevcacheController(api, options = {}) {
     return false;
   }
 
+  /**
+   * @template T
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
   function enqueueAdmission(fn) {
     const p = admissionChain.then(fn, fn);
-    admissionChain = p.catch(() => {});
+    admissionChain = p.then(() => {}, () => {});
     return p;
   }
 
+  /**
+   * @template T
+   * @param {string} scopeKey
+   * @param {() => Promise<T>} taskFn
+   * @returns {Promise<T>}
+   */
   function enqueueScopeTask(scopeKey, taskFn) {
     const key = scopeKey || '__default__';
     const prevTail = scopeQueues.get(key) || Promise.resolve();
@@ -1790,7 +1812,12 @@ export function createJevcacheController(api, options = {}) {
       invalidateScopeCaches(null);
       return saved;
     },
+    /** @param {ApiProvider} [provider] */
     getApiKey: (provider = 'openrouter') => storage.getApiKey(provider),
+    /**
+     * @param {string} key
+     * @param {ApiProvider} [provider]
+     */
     saveApiKey: async (key, provider = 'openrouter') => {
       configRevision += 1;
       const saved = await storage.setApiKey(key, provider);
@@ -1902,6 +1929,16 @@ const DEFAULT_LATE_REBIND_DELAY_MS = 2500;
 const DEFAULT_SECONDARY_REBIND_DELAY_MS = 8000;
 const DEFAULT_POST_FIRST_REQ_REBIND_DELAY_MS = 1500;
 
+/**
+ * @param {{
+ *   api?: RisuaiApi,
+ *   rebindDelayMs?: number,
+ *   secondaryRebindDelayMs?: number,
+ *   postFirstReqDelayMs?: number,
+ *   nowFn?: () => number,
+ *   fetchFn?: Function | null,
+ * }} [options]
+ */
 export async function initJevcachePlugin(options = {}) {
   const api = options.api || globalThis.Risuai || globalThis.risuai;
   if (!api) return null;
@@ -1932,6 +1969,7 @@ export async function initJevcachePlugin(options = {}) {
 
   function scheduleTimer(fn, delayMs) {
     if (unloaded || delayMs <= 0) return;
+    /** @type {any} */
     const t = setTimeout(() => {
       activeTimers.delete(t);
       if (!unloaded) void fn();

@@ -3310,6 +3310,25 @@ async function applyBaselineTailLayoutIfHeavy({
  * - Frozen Prefix byte-exact preservation + Ledger (full/update/ref/replaces) + Auto Epoch Reset
  * - Sliding-window preChat freezing & active delta carry-forward
  * - Fail-Open pass-through on any Jev error/timeout
+ * @param {{
+ *   scopeKey: string,
+ *   currRawMessages: RisuMessage[],
+ *   prevScopeState: ScopeState | null,
+ *   chatMessageIds: Set<string>,
+ *   liveChatMessageIds?: Set<string> | null,
+ *   chatMeta?: Record<string, any> | null,
+ *   lorebookHints?: LorebookHint[],
+ *   lorebookEntries?: RisuLorebookEntry[],
+ *   lorebookCatalogLoaded?: boolean,
+ *   settings: JevcacheSettings,
+ *   apiKey: string,
+ *   evaluateJevFn: Function,
+ *   evaluateTailLayoutFn?: Function | null,
+ *   evaluateTailRefinementFn?: Function | null,
+ *   nowMs?: number,
+ *   isStaleFn?: (() => boolean) | null,
+ * }} params
+ * @returns {Promise<RebuildResult>}
  */
 export async function processRequestTurn({
   scopeKey,

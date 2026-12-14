@@ -45,6 +45,7 @@ export function maskApiKeyPreview(key) {
   return `${s.slice(0, 8)}…${s.slice(-4)}`;
 }
 
+/** @returns {JevcacheStats} */
 export function createDefaultStats() {
   return {
     schemaVersion: 1,
@@ -96,10 +97,15 @@ function createMemoryDriver() {
   };
 }
 
+/**
+ * @param {RisuaiApi | null | undefined} api
+ * @returns {JevcacheStorage}
+ */
 export function createStorage(api) {
   const memLocal = createMemoryDriver();
   const memPlugin = createMemoryDriver();
   let localDriverPromise = null;
+  /** @type {Promise<void>} */
   let writeChain = Promise.resolve();
   const scopeGenerations = new Map();
   let globalGeneration = 0;
@@ -145,9 +151,14 @@ export function createStorage(api) {
     return false;
   }
 
+  /**
+   * @template T
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
   function enqueue(fn) {
     const next = writeChain.then(fn, fn);
-    writeChain = next.catch(() => {});
+    writeChain = next.then(() => {}, () => {});
     return next;
   }
 

@@ -154,6 +154,9 @@ function formatUsd(usd) {
   return `$${n.toFixed(6)}`;
 }
 
+/**
+ * @param {ReturnType<import('./main.js').createJevcacheController>} controller
+ */
 export function createSettingsUI(controller) {
   let activeTab = 'settings';
   let statusBanner = null; // { tone: 'ok'|'err'|'warn'|'', text: string }

@@ -318,6 +318,8 @@ export function normalizeLorebookEntry(entry, { disambigKeySuffix = '' } = {}) {
 /**
  * Build a deduplicated, longest-first catalog of dynamic (non-alwaysActive) lorebook entries
  * eligible for deterministic Pre-Diff isolation.
+ * @param {RisuLorebookEntry[]} rawEntries
+ * @returns {LorebookCatalogEntry[]}
  */
 export function collectDynamicLorebookCatalog(rawEntries) {
   if (!Array.isArray(rawEntries) || rawEntries.length === 0) return [];
@@ -904,6 +906,10 @@ export function extractDynamicLorebooksFromPreChat(
 // Content-Addressed Lorebook Reference Pool & XML+Markdown Formatters (P1-6)
 // ============================================================================
 
+/**
+ * @param {string | null} [epochId]
+ * @returns {LorebookPoolState}
+ */
 export function createEmptyLorebookPool(epochId = null) {
   return {
     epochId: epochId || null,
@@ -1024,6 +1030,11 @@ export function formatActiveLorebookMessage(activeRenderItems) {
  * Evaluate dynamic lorebook activation, optional Frozen Pool promotion (2nd unchanged static
  * observation >= minTokens), CBS/mutation invalidation (`A -> B -> A` ALWAYS emits `update` +
  * `supersedes`, NEVER stale `ref`), and Pool break-even ceiling (`lorebook_pool_limit`).
+ * @param {LorebookPoolState | null | undefined} prevPool
+ * @param {any[]} extractedEntries
+ * @param {JevcacheSettings} settings
+ * @param {{ epochId?: string | null, readOnly?: boolean }} [options]
+ * @returns {LorebookPoolTransitionResult}
  */
 export function evaluateLorebookPoolTransition(
   prevPool,
@@ -1090,6 +1101,7 @@ export function evaluateLorebookPoolTransition(
     return Boolean(prevSeenRec?.poolInvalidated || prevSeenRec?.mutated);
   });
 
+  /** @type {LorebookActiveRenderItem[]} */
   const activeRenderItems = [];
   const newlyPooledItems = [];
   let poolLimitExceeded = false;

@@ -91,6 +91,7 @@ export const SOURCE_CATEGORY_LABELS = Object.freeze({
   other_dynamic: '동적 자료',
 });
 
+/** @type {Readonly<JevcacheSettings>} */
 export const DEFAULT_SETTINGS = Object.freeze({
   enabled: true,
   apiProvider: 'openrouter',
@@ -156,6 +157,10 @@ export function normalizeCustomApiUrl(rawUrl) {
   return parsed.toString();
 }
 
+/**
+ * @param {Partial<JevcacheSettings> | null | undefined} settings
+ * @returns {ApiProvider}
+ */
 export function resolveApiProvider(settings) {
   if (settings?.apiProvider === 'typesafe') return 'typesafe';
   if (settings?.apiProvider === 'custom') return 'custom';
@@ -168,6 +173,10 @@ export function getDefaultModelForProvider(provider) {
   return DEFAULT_OPENROUTER_MODEL;
 }
 
+/**
+ * @param {Partial<JevcacheSettings> | null | undefined} settings
+ * @returns {string}
+ */
 export function resolveApiEndpoint(settings) {
   const provider = resolveApiProvider(settings);
   if (provider === 'typesafe') return TYPESAFE_SYSTEMONE_URL;
@@ -175,6 +184,10 @@ export function resolveApiEndpoint(settings) {
   return OPENROUTER_DECISIONS_URL;
 }
 
+/**
+ * @param {Record<string, any> | null | undefined} raw
+ * @returns {JevcacheSettings}
+ */
 export function normalizeSettings(raw) {
   const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const apiProvider = API_PROVIDERS.includes(input.apiProvider)

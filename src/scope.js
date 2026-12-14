@@ -30,6 +30,10 @@ function cloneNestedValue(val, depth = 0) {
   return out;
 }
 
+/**
+ * @param {RisuMessage} msg
+ * @returns {RisuMessage}
+ */
 export function cloneMessage(msg) {
   if (!msg || typeof msg !== 'object') return msg;
   const copy = { ...msg };
@@ -57,6 +61,10 @@ export function cloneMessage(msg) {
   return copy;
 }
 
+/**
+ * @param {RisuMessage[]} messages
+ * @returns {RisuMessage[]}
+ */
 export function cloneMessages(messages) {
   return Array.isArray(messages) ? messages.map(cloneMessage) : [];
 }
@@ -641,6 +649,7 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     }
   }
 
+  let trimmedTrailingPrefillCount = 0;
   // Fallback when both `removable` and `memo` markers were stripped:
   // If a `[Start a new chat]` / `NewChat` marker exists, only scan after it so pre-chat
   // [OOC]/character/lorebook user+assistant blocks are never misclassified as chat turns.
@@ -677,7 +686,6 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     const storeSeq = Array.isArray(chatMeta?.storeTurnSequence) ? chatMeta.storeTurnSequence : null;
     const lastStoreSeqFp =
       storeSeq && storeSeq.length > 0 ? storeSeq[storeSeq.length - 1]?.fp || '' : '';
-    let trimmedTrailingPrefillCount = 0;
     const hasAuthoritativePrefillCount = Number.isInteger(chatMeta?.trimmedTrailingPrefillCount);
     const savedPrefillCount = hasAuthoritativePrefillCount
       ? Math.max(0, chatMeta.trimmedTrailingPrefillCount)
@@ -736,9 +744,6 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         trimmedTrailingPrefillCount += 1;
       }
     }
-    if (trimmedTrailingPrefillCount > 0) {
-      chatIndices._trimmedTrailingPrefillCount = trimmedTrailingPrefillCount;
-    }
   }
 
   const chatStart = chatIndices.length > 0 ? chatIndices[0] : list.length;
@@ -757,7 +762,6 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     trailingChatStart = chatIndices[k];
   }
 
-  const trimmedTrailingPrefillCount = Number(chatIndices._trimmedTrailingPrefillCount || 0);
   return {
     chatIndices,
     chatStart,
@@ -3128,6 +3132,12 @@ function extractChatMetaFromChatObj(chatObj) {
   };
 }
 
+/**
+ * @param {RisuaiApi | null | undefined} api
+ * @param {RisuMessage[]} messages
+ * @param {JevcacheSettings} settings
+ * @returns {Promise<ChatScope>}
+ */
 export async function resolveChatScope(api, messages, settings) {
   let charId = 'default';
   let chatId = 'default';

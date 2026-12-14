@@ -699,6 +699,7 @@ export async function callJevDecisions({
             } catch {
               // Ignore abort errors
             }
+            /** @type {Error & { code?: symbol | string }} */
             const err = new Error('Jev request timed out');
             err.name = 'AbortError';
             err.code = timeoutSentinel;
@@ -979,6 +980,18 @@ export function interpretHunkDecision(hunk, answers, index, settings) {
   };
 }
 
+/**
+ * @param {{
+ *   hunks: DiffHunk[],
+ *   apiKey: string,
+ *   settings: JevcacheSettings,
+ *   threeTurnProfile?: Record<string, any> | null,
+ *   maxBatches?: number,
+ *   fetchFn?: Function | null,
+ *   api?: RisuaiApi | null,
+ * }} params
+ * @returns {Promise<JevEvalResult>}
+ */
 export async function evaluateHunksWithJev({
   hunks,
   apiKey,

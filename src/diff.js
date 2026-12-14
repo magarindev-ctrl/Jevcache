@@ -283,6 +283,7 @@ function extractOwnerHeaderLabel(line) {
 }
 
 function parseAllXmlBlocks(text, lineStarts, lines) {
+  /** @type {XmlBlock[]} */
   const blocks = [];
   const tagRe = /<(\/?)([A-Za-z가-힣_][A-Za-z0-9가-힣_:-]*)(\s[^<>]*)?(\/?)>/g;
   const stack = [];
@@ -4524,6 +4525,10 @@ export function filterReorderedFrozenTailHunks(
 /**
  * Extract all prefix diff hunks between previous raw messages and current raw messages,
  * with L0..L4 candidate boundaries and zero-cost structural source hints.
+ * @param {RisuMessage[]} prevRawMessages
+ * @param {RisuMessage[]} currRawMessages
+ * @param {Record<string, any>} [options]
+ * @returns {DiffSummary}
  */
 export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   const chatMessageIds = options.chatMessageIds || new Set();
@@ -4684,6 +4689,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
   const nextPrefixMessageIds = new Array(currZone.prefixMessages.length).fill(null);
 
   const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs);
+  /** @type {DiffHunk[]} */
   const hunks = [];
   let changedChars = 0;
   let multimodalChanged = false;
@@ -5322,6 +5328,7 @@ export function extractFrozenTailSlotDiffs(
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
   const slots = Array.isArray(frozenTailSlots) ? frozenTailSlots : [];
   const denom = Math.max(1, Number(totalPrevChars) || 1);
+  /** @type {DiffHunk[]} */
   const hunks = [];
   const baselineRefs = [];
   const slotStats = [];

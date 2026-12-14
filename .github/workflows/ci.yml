@@ -22,6 +22,10 @@ jobs:
           node --check dist/jevcache.js
       - name: Run unit and audit test suite
         run: node --test tests/*.test.mjs
+      - name: Install dev dependencies and run static typecheck (checkJs)
+        run: |
+          npm ci
+          npm run typecheck
       - name: Verify committed bundle parity and git diff cleanliness
         run: |
           git diff --exit-code dist/jevcache.js

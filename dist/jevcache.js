@@ -91,6 +91,8 @@ const SOURCE_CATEGORY_LABELS = Object.freeze({
   chat_correction: '과거 대화 보정',
   other_dynamic: '동적 자료',
 });
+
+/** @type {Readonly<JevcacheSettings>} */
 const DEFAULT_SETTINGS = Object.freeze({
   enabled: true,
   apiProvider: 'openrouter',
@@ -154,6 +156,11 @@ function normalizeCustomApiUrl(rawUrl) {
   }
   return parsed.toString();
 }
+
+/**
+ * @param {Partial<JevcacheSettings> | null | undefined} settings
+ * @returns {ApiProvider}
+ */
 function resolveApiProvider(settings) {
   if (settings?.apiProvider === 'typesafe') return 'typesafe';
   if (settings?.apiProvider === 'custom') return 'custom';
@@ -164,12 +171,22 @@ function getDefaultModelForProvider(provider) {
   if (provider === 'custom') return '';
   return DEFAULT_OPENROUTER_MODEL;
 }
+
+/**
+ * @param {Partial<JevcacheSettings> | null | undefined} settings
+ * @returns {string}
+ */
 function resolveApiEndpoint(settings) {
   const provider = resolveApiProvider(settings);
   if (provider === 'typesafe') return TYPESAFE_SYSTEMONE_URL;
   if (provider === 'custom') return normalizeCustomApiUrl(settings?.customApiUrl);
   return OPENROUTER_DECISIONS_URL;
 }
+
+/**
+ * @param {Record<string, any> | null | undefined} raw
+ * @returns {JevcacheSettings}
+ */
 function normalizeSettings(raw) {
   const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const apiProvider = API_PROVIDERS.includes(input.apiProvider)
@@ -401,6 +418,8 @@ function maskApiKeyPreview(key) {
   if (s.length <= 12) return '••••••';
   return `${s.slice(0, 8)}…${s.slice(-4)}`;
 }
+
+/** @returns {JevcacheStats} */
 function createDefaultStats() {
   return {
     schemaVersion: 1,
@@ -451,10 +470,16 @@ function createMemoryDriver() {
     },
   };
 }
+
+/**
+ * @param {RisuaiApi | null | undefined} api
+ * @returns {JevcacheStorage}
+ */
 function createStorage(api) {
   const memLocal = createMemoryDriver();
   const memPlugin = createMemoryDriver();
   let localDriverPromise = null;
+  /** @type {Promise<void>} */
   let writeChain = Promise.resolve();
   const scopeGenerations = new Map();
   let globalGeneration = 0;
@@ -500,9 +525,14 @@ function createStorage(api) {
     return false;
   }
 
+  /**
+   * @template T
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
   function enqueue(fn) {
     const next = writeChain.then(fn, fn);
-    writeChain = next.catch(() => {});
+    writeChain = next.then(() => {}, () => {});
     return next;
   }
 
@@ -1469,6 +1499,7 @@ async function callJevDecisions({
             } catch {
               // Ignore abort errors
             }
+            /** @type {Error & { code?: symbol | string }} */
             const err = new Error('Jev request timed out');
             err.name = 'AbortError';
             err.code = timeoutSentinel;
@@ -1747,6 +1778,19 @@ function interpretHunkDecision(hunk, answers, index, settings) {
     priorityScore,
   };
 }
+
+/**
+ * @param {{
+ *   hunks: DiffHunk[],
+ *   apiKey: string,
+ *   settings: JevcacheSettings,
+ *   threeTurnProfile?: Record<string, any> | null,
+ *   maxBatches?: number,
+ *   fetchFn?: Function | null,
+ *   api?: RisuaiApi | null,
+ * }} params
+ * @returns {Promise<JevEvalResult>}
+ */
 async function evaluateHunksWithJev({
   hunks,
   apiKey,
@@ -2642,6 +2686,11 @@ function cloneNestedValue(val, depth = 0) {
   }
   return out;
 }
+
+/**
+ * @param {RisuMessage} msg
+ * @returns {RisuMessage}
+ */
 function cloneMessage(msg) {
   if (!msg || typeof msg !== 'object') return msg;
   const copy = { ...msg };
@@ -2668,6 +2717,11 @@ function cloneMessage(msg) {
   }
   return copy;
 }
+
+/**
+ * @param {RisuMessage[]} messages
+ * @returns {RisuMessage[]}
+ */
 function cloneMessages(messages) {
   return Array.isArray(messages) ? messages.map(cloneMessage) : [];
 }
@@ -3241,6 +3295,7 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     }
   }
 
+  let trimmedTrailingPrefillCount = 0;
   // Fallback when both `removable` and `memo` markers were stripped:
   // If a `[Start a new chat]` / `NewChat` marker exists, only scan after it so pre-chat
   // [OOC]/character/lorebook user+assistant blocks are never misclassified as chat turns.
@@ -3277,7 +3332,6 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     const storeSeq = Array.isArray(chatMeta?.storeTurnSequence) ? chatMeta.storeTurnSequence : null;
     const lastStoreSeqFp =
       storeSeq && storeSeq.length > 0 ? storeSeq[storeSeq.length - 1]?.fp || '' : '';
-    let trimmedTrailingPrefillCount = 0;
     const hasAuthoritativePrefillCount = Number.isInteger(chatMeta?.trimmedTrailingPrefillCount);
     const savedPrefillCount = hasAuthoritativePrefillCount
       ? Math.max(0, chatMeta.trimmedTrailingPrefillCount)
@@ -3336,9 +3390,6 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         trimmedTrailingPrefillCount += 1;
       }
     }
-    if (trimmedTrailingPrefillCount > 0) {
-      chatIndices._trimmedTrailingPrefillCount = trimmedTrailingPrefillCount;
-    }
   }
 
   const chatStart = chatIndices.length > 0 ? chatIndices[0] : list.length;
@@ -3357,7 +3408,6 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     trailingChatStart = chatIndices[k];
   }
 
-  const trimmedTrailingPrefillCount = Number(chatIndices._trimmedTrailingPrefillCount || 0);
   return {
     chatIndices,
     chatStart,
@@ -5719,6 +5769,13 @@ function extractChatMetaFromChatObj(chatObj) {
     activeMessageCount,
   };
 }
+
+/**
+ * @param {RisuaiApi | null | undefined} api
+ * @param {RisuMessage[]} messages
+ * @param {JevcacheSettings} settings
+ * @returns {Promise<ChatScope>}
+ */
 async function resolveChatScope(api, messages, settings) {
   let charId = 'default';
   let chatId = 'default';
@@ -6175,6 +6232,8 @@ function normalizeLorebookEntry(entry, { disambigKeySuffix = '' } = {}) {
 /**
  * Build a deduplicated, longest-first catalog of dynamic (non-alwaysActive) lorebook entries
  * eligible for deterministic Pre-Diff isolation.
+ * @param {RisuLorebookEntry[]} rawEntries
+ * @returns {LorebookCatalogEntry[]}
  */
 function collectDynamicLorebookCatalog(rawEntries) {
   if (!Array.isArray(rawEntries) || rawEntries.length === 0) return [];
@@ -6760,6 +6819,11 @@ function extractDynamicLorebooksFromPreChat(
 // ============================================================================
 // Content-Addressed Lorebook Reference Pool & XML+Markdown Formatters (P1-6)
 // ============================================================================
+
+/**
+ * @param {string | null} [epochId]
+ * @returns {LorebookPoolState}
+ */
 function createEmptyLorebookPool(epochId = null) {
   return {
     epochId: epochId || null,
@@ -6877,6 +6941,11 @@ function formatActiveLorebookMessage(activeRenderItems) {
  * Evaluate dynamic lorebook activation, optional Frozen Pool promotion (2nd unchanged static
  * observation >= minTokens), CBS/mutation invalidation (`A -> B -> A` ALWAYS emits `update` +
  * `supersedes`, NEVER stale `ref`), and Pool break-even ceiling (`lorebook_pool_limit`).
+ * @param {LorebookPoolState | null | undefined} prevPool
+ * @param {any[]} extractedEntries
+ * @param {JevcacheSettings} settings
+ * @param {{ epochId?: string | null, readOnly?: boolean }} [options]
+ * @returns {LorebookPoolTransitionResult}
  */
 function evaluateLorebookPoolTransition(
   prevPool,
@@ -6943,6 +7012,7 @@ function evaluateLorebookPoolTransition(
     return Boolean(prevSeenRec?.poolInvalidated || prevSeenRec?.mutated);
   });
 
+  /** @type {LorebookActiveRenderItem[]} */
   const activeRenderItems = [];
   const newlyPooledItems = [];
   let poolLimitExceeded = false;
@@ -7484,6 +7554,7 @@ function extractOwnerHeaderLabel(line) {
 }
 
 function parseAllXmlBlocks(text, lineStarts, lines) {
+  /** @type {XmlBlock[]} */
   const blocks = [];
   const tagRe = /<(\/?)([A-Za-z가-힣_][A-Za-z0-9가-힣_:-]*)(\s[^<>]*)?(\/?)>/g;
   const stack = [];
@@ -11722,6 +11793,10 @@ function filterReorderedFrozenTailHunks(
 /**
  * Extract all prefix diff hunks between previous raw messages and current raw messages,
  * with L0..L4 candidate boundaries and zero-cost structural source hints.
+ * @param {RisuMessage[]} prevRawMessages
+ * @param {RisuMessage[]} currRawMessages
+ * @param {Record<string, any>} [options]
+ * @returns {DiffSummary}
  */
 function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   const chatMessageIds = options.chatMessageIds || new Set();
@@ -11882,6 +11957,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   const nextPrefixMessageIds = new Array(currZone.prefixMessages.length).fill(null);
 
   const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs);
+  /** @type {DiffHunk[]} */
   const hunks = [];
   let changedChars = 0;
   let multimodalChanged = false;
@@ -12520,6 +12596,7 @@ function extractFrozenTailSlotDiffs(
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
   const slots = Array.isArray(frozenTailSlots) ? frozenTailSlots : [];
   const denom = Math.max(1, Number(totalPrevChars) || 1);
+  /** @type {DiffHunk[]} */
   const hunks = [];
   const baselineRefs = [];
   const slotStats = [];
@@ -13091,6 +13168,8 @@ function compactPreview(text, maxChars = 160) {
 /**
  * Derive a stable slot key for a diff hunk so recurring changes at the same prompt slot
  * (e.g. user #16 <TurnMeta> or user #32 [System]) map to the same blueprint rule across turns.
+ * @param {DiffHunk} hunk
+ * @returns {string}
  */
 function computeSlotKey(hunk) {
   if (!hunk || typeof hunk !== 'object') return 'unknown';
@@ -13359,6 +13438,9 @@ function createEmptyBlueprint(epochId) {
  * - `reused`: hunks matching a validated (3-turn confirmed or high-confidence) blueprint slot
  *   whose size & candidate boundaries remain consistent -> 0ms, 0 Jev calls!
  * - `needsJev`: new/unvalidated/anomalous hunks that require Jev Decisions API evaluation.
+ * @param {DiffHunk[]} hunks
+ * @param {Record<string, any> | null | undefined} blueprint
+ * @param {JevcacheSettings} settings
  */
 function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
   const list = Array.isArray(hunks) ? hunks : [];
@@ -16842,6 +16924,25 @@ async function applyBaselineTailLayoutIfHeavy({
  * - Frozen Prefix byte-exact preservation + Ledger (full/update/ref/replaces) + Auto Epoch Reset
  * - Sliding-window preChat freezing & active delta carry-forward
  * - Fail-Open pass-through on any Jev error/timeout
+ * @param {{
+ *   scopeKey: string,
+ *   currRawMessages: RisuMessage[],
+ *   prevScopeState: ScopeState | null,
+ *   chatMessageIds: Set<string>,
+ *   liveChatMessageIds?: Set<string> | null,
+ *   chatMeta?: Record<string, any> | null,
+ *   lorebookHints?: LorebookHint[],
+ *   lorebookEntries?: RisuLorebookEntry[],
+ *   lorebookCatalogLoaded?: boolean,
+ *   settings: JevcacheSettings,
+ *   apiKey: string,
+ *   evaluateJevFn: Function,
+ *   evaluateTailLayoutFn?: Function | null,
+ *   evaluateTailRefinementFn?: Function | null,
+ *   nowMs?: number,
+ *   isStaleFn?: (() => boolean) | null,
+ * }} params
+ * @returns {Promise<RebuildResult>}
  */
 async function processRequestTurn({
   scopeKey,
@@ -21082,6 +21183,10 @@ function formatUsd(usd) {
   if (!Number.isFinite(n) || n <= 0) return '$0.000000';
   return `$${n.toFixed(6)}`;
 }
+
+/**
+ * @param {ReturnType<import('./main.js').createJevcacheController>} controller
+ */
 function createSettingsUI(controller) {
   let activeTab = 'settings';
   let statusBanner = null; // { tone: 'ok'|'err'|'warn'|'', text: string }
@@ -22252,6 +22357,17 @@ function summarizeMessageShape(messages) {
     tail,
   };
 }
+
+/**
+ * @param {RisuaiApi | null | undefined} api
+ * @param {{
+ *   fetchFn?: Function | null,
+ *   nowFn?: () => number,
+ *   getHookOrder?: (() => any) | null,
+ *   onManualReset?: (() => any) | null,
+ *   onRequestCompleted?: (() => any) | null,
+ * }} [options]
+ */
 function createJevcacheController(api, options = {}) {
   const storage = createStorage(api);
   const fetchFn = options.fetchFn || null;
@@ -22273,6 +22389,7 @@ function createJevcacheController(api, options = {}) {
   const lastCommittedSeqByScope = new Map();
   const knownScopeLiveIds = new Map();
   const knownScopeTurnFps = new Map();
+  /** @type {Promise<void>} */
   let admissionChain = Promise.resolve();
   let nextArrivalSeq = 0;
   let configRevision = 0;
@@ -23386,12 +23503,23 @@ function createJevcacheController(api, options = {}) {
     return false;
   }
 
+  /**
+   * @template T
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
   function enqueueAdmission(fn) {
     const p = admissionChain.then(fn, fn);
-    admissionChain = p.catch(() => {});
+    admissionChain = p.then(() => {}, () => {});
     return p;
   }
 
+  /**
+   * @template T
+   * @param {string} scopeKey
+   * @param {() => Promise<T>} taskFn
+   * @returns {Promise<T>}
+   */
   function enqueueScopeTask(scopeKey, taskFn) {
     const key = scopeKey || '__default__';
     const prevTail = scopeQueues.get(key) || Promise.resolve();
@@ -23993,7 +24121,12 @@ function createJevcacheController(api, options = {}) {
       invalidateScopeCaches(null);
       return saved;
     },
+    /** @param {ApiProvider} [provider] */
     getApiKey: (provider = 'openrouter') => storage.getApiKey(provider),
+    /**
+     * @param {string} key
+     * @param {ApiProvider} [provider]
+     */
     saveApiKey: async (key, provider = 'openrouter') => {
       configRevision += 1;
       const saved = await storage.setApiKey(key, provider);
@@ -24104,6 +24237,17 @@ function createJevcacheController(api, options = {}) {
 const DEFAULT_LATE_REBIND_DELAY_MS = 2500;
 const DEFAULT_SECONDARY_REBIND_DELAY_MS = 8000;
 const DEFAULT_POST_FIRST_REQ_REBIND_DELAY_MS = 1500;
+
+/**
+ * @param {{
+ *   api?: RisuaiApi,
+ *   rebindDelayMs?: number,
+ *   secondaryRebindDelayMs?: number,
+ *   postFirstReqDelayMs?: number,
+ *   nowFn?: () => number,
+ *   fetchFn?: Function | null,
+ * }} [options]
+ */
 async function initJevcachePlugin(options = {}) {
   const api = options.api || globalThis.Risuai || globalThis.risuai;
   if (!api) return null;
@@ -24134,6 +24278,7 @@ async function initJevcachePlugin(options = {}) {
 
   function scheduleTimer(fn, delayMs) {
     if (unloaded || delayMs <= 0) return;
+    /** @type {any} */
     const t = setTimeout(() => {
       activeTimers.delete(t);
       if (!unloaded) void fn();
