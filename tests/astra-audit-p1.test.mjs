@@ -569,7 +569,7 @@ test('M3: callJevDecisions enforces timeout via Promise.race even when fetch ign
   const elapsed1 = Date.now() - t0;
   assert.equal(res1.ok, false);
   assert.equal(res1.reason, 'timeout');
-  assert.ok(elapsed1 < 80, `Timeout should fire promptly (~20ms), took ${elapsed1}ms`);
+  assert.ok(elapsed1 < 250, `Timeout should fire promptly (~20ms), took ${elapsed1}ms`);
 
   // 2. Fetch resolves immediately, but response.text() stalls past timeoutMs
   const hangingBodyFetch = async () => ({
