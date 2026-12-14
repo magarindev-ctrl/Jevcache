@@ -167,39 +167,332 @@ export function checkFastPath(
   };
 }
 
-/**
- * Find enclosing balanced XML/HTML tags around a character span [start, end].
- */
-function findEnclosingXmlBlocks(text, start, end) {
+const MAX_INDEXED_LINES = 50_000;
+
+export function encodeFieldToken(raw) {
+  return String(raw || '').replace(/[%+,:|/[\]]/g, (ch) =>
+    `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`
+  );
+}
+
+function buildLineStarts(text) {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) starts.push(i + 1);
+  }
+  return starts;
+}
+
+function offsetToLineIndex(lineStarts, offset) {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (lineStarts[mid] <= offset) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+function extractXmlAttrId(attrChunk) {
+  if (!attrChunk) return null;
+  const attrs = new Map();
+  const attrRe = /\b([A-Za-z_][\w:-]*)\s*=\s*(?:"([^"]{1,64})"|'([^']{1,64})'|([^\s"'=<>`]{1,64}))/g;
+  let m;
+  while ((m = attrRe.exec(attrChunk)) !== null) {
+    const k = m[1].toLowerCase();
+    const v = normalizeFieldLabel(m[2] ?? m[3] ?? m[4] ?? '', { allowPureNumber: true });
+    if (v && !attrs.has(k)) attrs.set(k, v);
+  }
+  for (const key of ['id', 'name', 'key', 'char', 'character', 'entity', 'label', 'slot', 'type']) {
+    if (attrs.has(key)) return `${key}=${attrs.get(key)}`;
+  }
+  return null;
+}
+
+function extractOwnerHeaderLabel(line) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed || trimmed.length > 96) return null;
+  // Bracketed entity header: [Alice], [파티원 A]
+  const br = trimmed.match(/^\[([^\[\]\r\n]{1,48})\]\s*:?\s*$/);
+  if (br) return normalizeFieldLabel(br[1]);
+  // Markdown subheading: ### Alice
+  const md = trimmed.match(/^#{1,6}\s+(.{1,60})$/);
+  if (md) return normalizeFieldLabel(md[1]);
+  // Bold-only entity header: **Alice** or **Alice**:
+  const bold = trimmed.match(/^\*\*([^*\r\n]{1,48})\*\*\s*:?\s*$/);
+  if (bold) return normalizeFieldLabel(bold[1]);
+  // Explicit entity name line: Name: Alice / 이름: 앨리스 / Character: Bob
+  const named = trimmed.match(
+    /^(?:[-*•+▪▫◆◇▶▷]\s+)?(?:name|이름|character|캐릭터|캐릭|인물|member|대상|npc|pc|title|제목)\s*[:：=]\s*([^\r\n]{1,48})$/i
+  );
+  if (named) return normalizeFieldLabel(named[1]);
+  return null;
+}
+
+function parseAllXmlBlocks(text, lineStarts, lines) {
   const blocks = [];
-  const tagRe = /<(\/?)([A-Za-z가-힣_][A-Za-z0-9가-힣_:-]*)(?:\s[^<>]*)?(\/?)>/g;
+  const tagRe = /<(\/?)([A-Za-z가-힣_][A-Za-z0-9가-힣_:-]*)(\s[^<>]*)?(\/?)>/g;
   const stack = [];
   let match;
   while ((match = tagRe.exec(text)) !== null) {
     const isClose = match[1] === '/';
     const name = match[2];
-    const isSelfClose = match[3] === '/';
+    const attrChunk = match[3] || '';
+    const isSelfClose = match[4] === '/';
     if (isSelfClose) continue;
     if (!isClose) {
-      stack.push({ name, openStart: match.index, openEnd: match.index + match[0].length });
+      stack.push({
+        name,
+        attrId: extractXmlAttrId(attrChunk),
+        openStart: match.index,
+        openEnd: match.index + match[0].length,
+        parentOpenStart: stack.length > 0 ? stack[stack.length - 1].openStart : -1,
+      });
     } else {
       for (let s = stack.length - 1; s >= 0; s--) {
         if (stack[s].name.toLowerCase() === name.toLowerCase()) {
           const open = stack.splice(s, 1)[0];
           const closeEnd = match.index + match[0].length;
-          if (open.openStart <= start && closeEnd >= end) {
-            blocks.push({
-              tag: open.name,
-              start: open.openStart,
-              end: closeEnd,
-            });
-          }
+          blocks.push({
+            tag: open.name,
+            attrId: open.attrId,
+            start: open.openStart,
+            end: closeEnd,
+            startLine: offsetToLineIndex(lineStarts, open.openStart),
+            endLine: offsetToLineIndex(lineStarts, Math.max(open.openStart, closeEnd - 1)),
+            parentOpenStart: open.parentOpenStart,
+          });
           break;
         }
       }
     }
   }
-  // Sort innermost to outermost
+  // Sort by opening offset so sibling ordinals are deterministic
+  blocks.sort((a, b) => a.start - b.start || b.end - a.end);
+
+  const byOpenStart = new Map();
+  const byParentAndTag = new Map();
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    byOpenStart.set(b.start, b);
+    const gk = `${b.parentOpenStart}:${b.tag.toLowerCase()}`;
+    const grp = byParentAndTag.get(gk) || [];
+    grp.push(b);
+    byParentAndTag.set(gk, grp);
+  }
+
+  // Assign stable local instance IDs for repeated or attributed tags
+  for (const grp of byParentAndTag.values()) {
+    const isMulti = grp.length > 1;
+    const ownerCandidates = isMulti
+      ? grp.map((b) => {
+          if (b.attrId) return null;
+          let checked = 0;
+          for (let li = b.startLine + 1; li <= b.endLine && checked < 3; li++) {
+            const t = String(lines[li] || '').trim();
+            if (!t || /^<\//.test(t)) continue;
+            checked += 1;
+            const ow = extractOwnerHeaderLabel(t);
+            if (ow) return ow;
+          }
+          return null;
+        })
+      : [];
+    const ownerCounts = new Map();
+    for (const ow of ownerCandidates) {
+      if (ow) ownerCounts.set(ow, (ownerCounts.get(ow) || 0) + 1);
+    }
+    const localSeen = new Map();
+    for (let i = 0; i < grp.length; i++) {
+      const b = grp[i];
+      let localId;
+      if (b.attrId) {
+        localId = `${b.tag}[${encodeFieldToken(b.attrId)}]`;
+      } else if (isMulti) {
+        const ow = ownerCandidates[i];
+        if (ow && ownerCounts.get(ow) === 1) {
+          localId = `${b.tag}[owner=${encodeFieldToken(ow)}]`;
+        } else {
+          localId = `${b.tag}#${i}`;
+        }
+      } else {
+        localId = b.tag;
+      }
+      const seenCount = localSeen.get(localId) || 0;
+      localSeen.set(localId, seenCount + 1);
+      b.localInstanceId = seenCount > 0 ? `${localId}#${seenCount}` : localId;
+      b.isDistinctInstance = Boolean(b.attrId || isMulti);
+    }
+  }
+
+  // Propagate distinguishing ancestor prefixes so nested <Member id="Alice"><Stats> stays distinct
+  // from <Member id="Bob"><Stats>, while unique <Party><Status> keeps simply "Status".
+  for (const b of blocks) {
+    const chain = [b.localInstanceId];
+    let pStart = b.parentOpenStart;
+    let depth = 0;
+    while (pStart >= 0 && depth < 6) {
+      const parent = byOpenStart.get(pStart);
+      if (!parent) break;
+      if (parent.isDistinctInstance) chain.unshift(parent.localInstanceId);
+      pStart = parent.parentOpenStart;
+      depth += 1;
+    }
+    b.instanceId = chain.join('/');
+  }
+
+  return blocks;
+}
+
+function parseAllMarkdownSections(text, lineStarts, lines) {
+  const headings = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^(#{1,4})\s+(.+)$/);
+    if (m) {
+      headings.push({ lineIdx: i, level: m[1].length, title: m[2].trim(), start: lineStarts[i] });
+    }
+  }
+  if (headings.length === 0) return [];
+
+  const titleCounts = new Map();
+  for (const h of headings) {
+    const k = h.title.toLowerCase();
+    titleCounts.set(k, (titleCounts.get(k) || 0) + 1);
+  }
+  const titleSeen = new Map();
+  const sections = [];
+  for (let h = 0; h < headings.length; h++) {
+    const cur = headings[h];
+    let secEnd = text.length;
+    let endLine = lines.length - 1;
+    for (let next = h + 1; next < headings.length; next++) {
+      if (headings[next].level <= cur.level) {
+        secEnd = headings[next].start;
+        endLine = Math.max(cur.lineIdx, headings[next].lineIdx - 1);
+        while (secEnd > cur.start && (text[secEnd - 1] === '\n' || text[secEnd - 1] === '\r')) {
+          secEnd -= 1;
+        }
+        break;
+      }
+    }
+    const normTitle = cur.title.toLowerCase();
+    const ord = titleSeen.get(normTitle) || 0;
+    titleSeen.set(normTitle, ord + 1);
+    const instanceId =
+      (titleCounts.get(normTitle) || 0) > 1 ? `${cur.title}#${ord}` : cur.title;
+    sections.push({
+      heading: cur.title,
+      level: cur.level,
+      start: cur.start,
+      end: secEnd,
+      startLine: cur.lineIdx,
+      endLine,
+      instanceId,
+    });
+  }
+  return sections;
+}
+
+export function createTextStructureIndex(text) {
+  const str = String(text || '');
+  const lines = str.split('\n');
+  const lineStarts = buildLineStarts(str);
+  const xmlBlocks = parseAllXmlBlocks(str, lineStarts, lines);
+  const mdSections = parseAllMarkdownSections(str, lineStarts, lines);
+  const lineFieldCache = new Map(); // enclosingTagLower -> Array(lines.length)
+  const containerStatsCache = new Map();
+
+  const getLineFieldArray = (enclosingTag = '') => {
+    const key = String(enclosingTag || '').toLowerCase();
+    let arr = lineFieldCache.get(key);
+    if (!arr) {
+      arr = new Array(lines.length);
+      lineFieldCache.set(key, arr);
+    }
+    return arr;
+  };
+
+  const getLineFieldId = (lineIdx, enclosingTag = '') => {
+    if (lineIdx < 0 || lineIdx >= lines.length) return null;
+    const arr = getLineFieldArray(enclosingTag);
+    if (arr[lineIdx] === undefined) {
+      arr[lineIdx] = extractSingleLineFieldId(lines[lineIdx], enclosingTag);
+    }
+    return arr[lineIdx];
+  };
+
+  const getContainerStats = (startLine, endLine, enclosingTag = '') => {
+    const sLine = Math.max(0, startLine);
+    const eLine = Math.min(lines.length - 1, endLine);
+    const cKey = `${sLine}:${eLine}:${String(enclosingTag || '').toLowerCase()}`;
+    const cached = containerStatsCache.get(cKey);
+    if (cached) return cached;
+    if (eLine - sLine + 1 > MAX_INDEXED_LINES) {
+      const unknown = { status: 'unknown' };
+      containerStatsCache.set(cKey, unknown);
+      return unknown;
+    }
+    const fieldCounts = new Map();
+    const fieldLines = new Map();
+    const lineOwner = new Map();
+    const ownerFieldCounts = new Map();
+    let currentOwner = null;
+    for (let li = sLine; li <= eLine; li++) {
+      const raw = lines[li];
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const ownerHdr = extractOwnerHeaderLabel(trimmed);
+      if (ownerHdr) {
+        currentOwner = ownerHdr;
+      }
+      const fId = getLineFieldId(li, enclosingTag);
+      if (fId) {
+        fieldCounts.set(fId, (fieldCounts.get(fId) || 0) + 1);
+        const list = fieldLines.get(fId);
+        if (list) list.push(li);
+        else fieldLines.set(fId, [li]);
+        if (currentOwner) {
+          lineOwner.set(li, currentOwner);
+          const ok = `${currentOwner}\0${fId}`;
+          ownerFieldCounts.set(ok, (ownerFieldCounts.get(ok) || 0) + 1);
+        }
+      }
+    }
+    const stats = {
+      status: 'indexed',
+      fieldCounts,
+      fieldLines,
+      lineOwner,
+      ownerFieldCounts,
+    };
+    containerStatsCache.set(cKey, stats);
+    return stats;
+  };
+
+  return {
+    text: str,
+    lines,
+    lineStarts,
+    xmlBlocks,
+    mdSections,
+    offsetToLine: (offset) => offsetToLineIndex(lineStarts, offset),
+    getLineFieldId,
+    getContainerStats,
+  };
+}
+
+/**
+ * Find enclosing balanced XML/HTML tags around a character span [start, end].
+ */
+function findEnclosingXmlBlocks(text, start, end, structureIndex = null) {
+  const idx = structureIndex || createTextStructureIndex(text);
+  const blocks = [];
+  for (const b of idx.xmlBlocks) {
+    if (b.start <= start && b.end >= end) {
+      blocks.push(b);
+    }
+  }
   blocks.sort((a, b) => (a.end - a.start) - (b.end - b.start));
   return blocks;
 }
@@ -207,48 +500,15 @@ function findEnclosingXmlBlocks(text, start, end) {
 /**
  * Find enclosing Markdown heading sections around [start, end].
  */
-function findEnclosingMarkdownSections(text, start, end) {
-  const lines = [];
-  let offset = 0;
-  for (const rawLine of text.split('\n')) {
-    lines.push({ text: rawLine, start: offset, end: offset + rawLine.length });
-    offset += rawLine.length + 1;
-  }
-
-  const headings = [];
-  for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].text.match(/^(#{1,4})\s+(.+)$/);
-    if (m) {
-      headings.push({ lineIdx: i, level: m[1].length, title: m[2].trim(), start: lines[i].start });
-    }
-  }
-  if (headings.length === 0) return [];
-
+function findEnclosingMarkdownSections(text, start, end, structureIndex = null) {
+  const idx = structureIndex || createTextStructureIndex(text);
   const sections = [];
-  for (let h = 0; h < headings.length; h++) {
-    const cur = headings[h];
-    if (cur.start > start) break;
-    let secEnd = text.length;
-    for (let next = h + 1; next < headings.length; next++) {
-      if (headings[next].level <= cur.level) {
-        secEnd = headings[next].start;
-        // Trim trailing newlines before next heading
-        while (secEnd > cur.start && (text[secEnd - 1] === '\n' || text[secEnd - 1] === '\r')) {
-          secEnd -= 1;
-        }
-        break;
-      }
-    }
-    if (cur.start <= start && secEnd >= end) {
-      sections.push({
-        heading: cur.title,
-        level: cur.level,
-        start: cur.start,
-        end: secEnd,
-      });
+  for (const s of idx.mdSections) {
+    if (s.start > start) break;
+    if (s.start <= start && s.end >= end) {
+      sections.push(s);
     }
   }
-  // Sort innermost (deepest heading level / smallest span) first
   sections.sort((a, b) => (a.end - a.start) - (b.end - b.start));
   return sections;
 }
@@ -291,24 +551,20 @@ function expandParagraphBounds(text, start, end) {
   return { start: s, end: e };
 }
 
-function countNewlines(text, start, end) {
-  let count = 0;
-  const s = Math.max(0, start);
-  const e = Math.min(text.length, end);
-  for (let i = s; i < e; i++) {
-    if (text.charCodeAt(i) === 10) count += 1;
-  }
-  return count;
-}
-
-function normalizeFieldLabel(raw) {
+function normalizeFieldLabel(raw, { allowPureNumber = false } = {}) {
   if (!raw) return null;
-  const s = String(raw)
+  const rawTrimmed = String(raw).trim();
+  if (!rawTrimmed) return null;
+  // Reject URLs, schemes, and ISO date/timestamps before stripping punctuation
+  if (/:\/\//.test(rawTrimmed) || /^https?:/i.test(rawTrimmed)) return null;
+  if (/^\d{4}-\d{2}-\d{2}(?:[tT\s]\d{1,2}(?::\d{2}(?::\d{2})?)?)?Z?$/i.test(rawTrimmed)) return null;
+  const s = rawTrimmed
     .replace(/[*_`~"'[\](){}]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (!s || s.length > 40) return null;
-  if (/^[\d\s.,/\\\-+!?#@$%^&*=<>|]+$/.test(s)) return null;
+  if (!allowPureNumber && /^[\d\s.,/\\\-+!?#@$%^&*=<>|:;~]+$/.test(s)) return null;
+  if (/^[\s.,/\\\-+!?#@$%^&*=<>|:;~]+$/.test(s)) return null;
   if (s.split(' ').length > 4) return null;
   return s.toLowerCase();
 }
@@ -317,15 +573,16 @@ function extractSingleLineFieldId(line, enclosingTag = '') {
   let trimmed = String(line || '').trim();
   if (!trimmed) return null;
 
-  // Markdown table row: | Key | Value | (separator rows like |---| are filtered by normalizeFieldLabel)
+  // Markdown table row: | Key | Value | (timestamps, alignment rows :---, and URLs are rejected)
   const tableMatch = trimmed.match(/^\|\s*([^|\r\n]{1,48}?)\s*\|/);
   if (tableMatch) {
     const cell = normalizeFieldLabel(tableMatch[1]);
     if (cell) return cell;
+    return null;
   }
 
   // Inline XML subtag on the line: <hp>80/100</hp> or <stat name="HP">80</stat>
-  const xmlMatch = trimmed.match(/^<([A-Za-z_][\w.:-]{0,47})(?:\s+[^>]*)?>/);
+  const xmlMatch = trimmed.match(/^<([A-Za-z_][\w.:-]{0,47})(\s+[^>]*)?>/);
   if (xmlMatch) {
     const tagLower = xmlMatch[1].toLowerCase();
     const encLower = String(enclosingTag || '').toLowerCase();
@@ -346,6 +603,10 @@ function extractSingleLineFieldId(line, enclosingTag = '') {
     .replace(/^(?:[-*•+▪▫◆◇▶▷]|\d+[.)])\s+/, '')
     .trim();
 
+  // Reject standalone URLs or ISO timestamps before key-value split
+  if (/^https?:\/\//i.test(stripped)) return null;
+  if (/^\d{4}-\d{2}-\d{2}[tT ]\d{2}:\d{2}/.test(stripped)) return null;
+
   // Key-value delimiter: ":", "：", "=" (avoid URLs like https://)
   const kvMatch = stripped.match(/^([^:=\r\n|]{1,48}?)\s*(?::|：|=)(?!\/\/)/);
   if (kvMatch) {
@@ -356,7 +617,7 @@ function extractSingleLineFieldId(line, enclosingTag = '') {
   return null;
 }
 
-export function extractStableFieldId(text, options = {}) {
+export function extractStableFieldIds(text, options = {}) {
   const enclosingTag = options?.enclosingTag || '';
   const lines = String(text || '')
     .split(/\r?\n/)
@@ -369,23 +630,14 @@ export function extractStableFieldId(text, options = {}) {
     if (!id) return null;
     ids.push(id);
   }
-  return ids.join('+');
+  return ids;
 }
 
-function isFieldDuplicateInScope(scopeText, fieldId, enclosingTag = '') {
-  if (!fieldId || !scopeText || scopeText.length > 50000) return false;
-  const parts = fieldId.split('+');
-  const lines = String(scopeText).split(/\r?\n/);
-  for (const part of parts) {
-    let count = 0;
-    for (const line of lines) {
-      if (extractSingleLineFieldId(line, enclosingTag) === part) {
-        count += 1;
-        if (count > 1) return true;
-      }
-    }
-  }
-  return false;
+export function extractStableFieldId(text, options = {}) {
+  const ids = extractStableFieldIds(text, options);
+  if (!ids) return null;
+  if (ids.length === 1) return encodeFieldToken(ids[0]);
+  return `multi:${ids.map(encodeFieldToken).join(',')}`;
 }
 
 /**
@@ -396,26 +648,33 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
   if (fullLen === 0) return [];
 
   const forFrozenTailSlot = Boolean(options?.forFrozenTailSlot);
+  const structureIndex = options?.structureIndex || createTextStructureIndex(text);
   const lineB = expandLineBounds(text, spanStart, spanEnd);
   const paraB = expandParagraphBounds(text, spanStart, spanEnd);
-  const xmlBlocks = findEnclosingXmlBlocks(text, lineB.start, lineB.end);
-  const mdSections = findEnclosingMarkdownSections(text, lineB.start, lineB.end);
+  const xmlBlocks = findEnclosingXmlBlocks(text, lineB.start, lineB.end, structureIndex);
+  const mdSections = findEnclosingMarkdownSections(text, lineB.start, lineB.end, structureIndex);
 
   // Merge structural containers (XML tags & Markdown sections) ordered smallest -> largest
   const structural = [
     ...xmlBlocks.map((b) => ({
       start: b.start,
       end: b.end,
+      startLine: b.startLine,
+      endLine: b.endLine,
       label: `<${b.tag}>`,
       enclosingTag: b.tag,
       enclosingHeading: null,
+      instanceId: b.instanceId || b.tag,
     })),
     ...mdSections.map((s) => ({
       start: s.start,
       end: s.end,
+      startLine: s.startLine,
+      endLine: s.endLine,
       label: `## ${s.heading}`,
       enclosingTag: null,
       enclosingHeading: s.heading,
+      instanceId: s.instanceId || s.heading,
     })),
   ].sort((a, b) => (a.end - a.start) - (b.end - b.start));
 
@@ -460,6 +719,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
       description: `Enclosing structural section (${compactStructural[0].label})`,
       enclosingTag: compactStructural[0].enclosingTag,
       enclosingHeading: compactStructural[0].enclosingHeading,
+      containerInstanceId: compactStructural[0].instanceId,
     });
   }
 
@@ -471,6 +731,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
       description: `Outer parent container (${compactStructural[1].label})`,
       enclosingTag: compactStructural[1].enclosingTag,
       enclosingHeading: compactStructural[1].enclosingHeading,
+      containerInstanceId: compactStructural[1].instanceId,
     });
   }
 
@@ -501,32 +762,76 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
 
   const bySpan = new Map();
   const innerContainer = compactStructural[0] || structural[0] || null;
-  const innerContainerText =
-    innerContainer && innerContainer.end - innerContainer.start <= 50000
-      ? text.slice(innerContainer.start, innerContainer.end)
-      : null;
+  const scopeStartLine = innerContainer ? innerContainer.startLine : 0;
+  const scopeEndLine = innerContainer ? innerContainer.endLine : structureIndex.lines.length - 1;
+  const scopeEncTag = innerContainer?.enclosingTag || '';
+  const containerStats = structureIndex.getContainerStats(scopeStartLine, scopeEndLine, scopeEncTag);
+
   for (const c of rawCandidates) {
     const sliced = text.slice(c.start, c.end).trim();
     if (!sliced) continue;
     const spanKey = `${c.start}:${c.end}`;
     const isSubContainer = c.level === 'L0_line' || c.level === 'L1_paragraph';
-    const lineStart = countNewlines(text, 0, c.start);
+    const lineStart = structureIndex.offsetToLine(c.start);
+    const lineEnd = structureIndex.offsetToLine(Math.max(c.start, c.end - 1));
     const relLineInContainer =
       isSubContainer &&
       innerContainer &&
       innerContainer.start <= c.start &&
       c.end <= innerContainer.end
-        ? countNewlines(text, innerContainer.start, c.start)
+        ? lineStart - innerContainer.startLine
         : null;
-    let fieldDuplicateInContainer = false;
+
+    let fieldIds = null;
+    let fieldUniqueness = null;
+    let ownerLabel = null;
+    let ownerFieldUnique = false;
+    let fieldOccurrenceOrdinal = null;
+    let coveredFieldIds = null;
+
     if (isSubContainer) {
-      const encTag = innerContainer?.enclosingTag || '';
-      const fId = extractStableFieldId(sliced, { enclosingTag: encTag });
-      if (fId) {
-        const scopeText = innerContainerText !== null ? innerContainerText : text;
-        fieldDuplicateInContainer = isFieldDuplicateInScope(scopeText, fId, encTag);
+      fieldIds = extractStableFieldIds(sliced, { enclosingTag: scopeEncTag });
+      if (fieldIds && fieldIds.length > 0) {
+        if (containerStats.status !== 'indexed') {
+          fieldUniqueness = 'unknown';
+        } else {
+          const primaryId = fieldIds[0];
+          const anyDup = fieldIds.some((fid) => (containerStats.fieldCounts.get(fid) || 0) > 1);
+          fieldUniqueness = anyDup ? 'duplicate' : 'unique';
+          if (anyDup) {
+            // Find the actual line index of primaryId within [lineStart..lineEnd]
+            let firstFieldLine = lineStart;
+            for (let li = lineStart; li <= lineEnd; li++) {
+              if (structureIndex.getLineFieldId(li, scopeEncTag) === primaryId) {
+                firstFieldLine = li;
+                break;
+              }
+            }
+            const ow = containerStats.lineOwner.get(firstFieldLine) || null;
+            if (ow) {
+              ownerLabel = ow;
+              ownerFieldUnique = fieldIds.every(
+                (fid) => (containerStats.ownerFieldCounts.get(`${ow}\0${fid}`) || 0) === 1
+              );
+            }
+            const occList = containerStats.fieldLines.get(primaryId) || [];
+            const ordIdx = occList.indexOf(firstFieldLine);
+            if (ordIdx >= 0) fieldOccurrenceOrdinal = ordIdx;
+          }
+        }
       }
     }
+
+    // Collect distinct field IDs covered by this candidate (for compound/container ref invalidation)
+    if (containerStats.status === 'indexed' && lineEnd - lineStart <= 200) {
+      const cov = new Set();
+      for (let li = lineStart; li <= lineEnd && cov.size < 64; li++) {
+        const fid = structureIndex.getLineFieldId(li, scopeEncTag);
+        if (fid) cov.add(fid);
+      }
+      if (cov.size > 0) coveredFieldIds = [...cov];
+    }
+
     const candidate = {
       level: c.level,
       start: c.start,
@@ -535,9 +840,15 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
       description: `${c.description} (${sliced.length} chars)`,
       enclosingTag: c.enclosingTag || null,
       enclosingHeading: c.enclosingHeading || null,
+      containerInstanceId: c.containerInstanceId || (isSubContainer ? innerContainer?.instanceId || null : null),
       lineStart,
       ...(relLineInContainer !== null ? { relLineInContainer } : {}),
-      ...(fieldDuplicateInContainer ? { fieldDuplicateInContainer: true } : {}),
+      ...(fieldIds ? { fieldIds } : {}),
+      ...(fieldUniqueness ? { fieldUniqueness } : {}),
+      ...(fieldUniqueness === 'duplicate' ? { fieldDuplicateInContainer: true } : {}),
+      ...(ownerLabel ? { ownerLabel, ownerFieldUnique } : {}),
+      ...(fieldOccurrenceOrdinal !== null ? { fieldOccurrenceOrdinal } : {}),
+      ...(coveredFieldIds ? { coveredFieldIds } : {}),
     };
     const existing = bySpan.get(spanKey);
     if (!existing || (priorityRank[candidate.level] || 0) > (priorityRank[existing.level] || 0)) {
@@ -1441,17 +1752,23 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     }
 
     const textHunks = diffTextHunks(prevText, currText);
+    const msgStructureIndex = textHunks.some((th) => th.changeKind !== 'removed')
+      ? createTextStructureIndex(currText)
+      : null;
     for (const th of textHunks) {
       const deltaLen = Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
       const candidates =
         th.changeKind === 'removed'
           ? []
-          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd);
+          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
+              structureIndex: msgStructureIndex,
+            });
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
       const enclosingTag = sectionCand?.enclosingTag || null;
       const enclosingHeading = sectionCand?.enclosingHeading || null;
+      const containerInstanceId = sectionCand?.containerInstanceId || null;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -1480,9 +1797,10 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         hints: {
           enclosingTag,
           enclosingHeading,
+          containerInstanceId,
           matchedLorebook,
           positionLabel: `${capitalizeRole(currMsg.role)} #${origCurrIdx + 1}`,
-          stableKeySeed: `${currMsg.role || 'system'}:${origCurrIdx}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
+          stableKeySeed: `${currMsg.role || 'system'}:${origCurrIdx}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
         },
       });
     }
@@ -1510,6 +1828,9 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       textHunks = coalesceFrozenTailTextHunks(filtered.hunks, currText, 8);
     }
 
+    const shiftedStructureIndex = textHunks.some((th) => th.changeKind !== 'removed' && !th.compactCombined)
+      ? createTextStructureIndex(currText)
+      : null;
     for (const th of textHunks) {
       const deltaLen = th.compactCombined
         ? Math.max(1, String(th.afterText || '').length)
@@ -1533,11 +1854,13 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
               ].filter((c) => Boolean(c.text))
             : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
                 forFrozenTailSlot: isLargeRolling,
+                structureIndex: shiftedStructureIndex,
               });
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
       const enclosingTag = sectionCand?.enclosingTag || null;
       const enclosingHeading = sectionCand?.enclosingHeading || null;
+      const containerInstanceId = sectionCand?.containerInstanceId || null;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -1567,9 +1890,10 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         hints: {
           enclosingTag,
           enclosingHeading,
+          containerInstanceId,
           matchedLorebook,
           positionLabel: `Trailing-Slot -${sp.shiftedTailOffset} (${capitalizeRole(sp.currMsg.role)})`,
-          stableKeySeed: `shifted_tail:${sp.shiftedTailOffset}:${sp.currMsg.role || 'user'}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
+          stableKeySeed: `shifted_tail:${sp.shiftedTailOffset}:${sp.currMsg.role || 'user'}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
         },
       });
     }
@@ -1787,6 +2111,9 @@ export function extractFrozenTailSlotDiffs(
     const textHunks = coalesceFrozenTailTextHunks(filtered.hunks, currText, 8);
     let slotNetTokens = 0;
 
+    const tailStructureIndex = textHunks.some((th) => th.changeKind !== 'removed' && !th.compactCombined)
+      ? createTextStructureIndex(currText)
+      : null;
     for (const th of textHunks) {
       const deltaLen = th.compactCombined
         ? Math.max(1, String(th.afterText || '').length)
@@ -1811,11 +2138,13 @@ export function extractFrozenTailSlotDiffs(
               ].filter((c) => Boolean(c.text))
             : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
                 forFrozenTailSlot: true,
+                structureIndex: tailStructureIndex,
               });
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
       const enclosingTag = sectionCand?.enclosingTag || null;
       const enclosingHeading = sectionCand?.enclosingHeading || null;
+      const containerInstanceId = sectionCand?.containerInstanceId || null;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -1847,9 +2176,10 @@ export function extractFrozenTailSlotDiffs(
         hints: {
           enclosingTag,
           enclosingHeading,
+          containerInstanceId,
           matchedLorebook,
           positionLabel: `Post-Slot -${neg} (${capitalizeRole(cm.role)})`,
-          stableKeySeed: `tail:${neg}:${cm.role || 'system'}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
+          stableKeySeed: `tail:${neg}:${cm.role || 'system'}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
         },
       });
     }

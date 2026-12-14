@@ -42,7 +42,8 @@ import {
   hasFrozenTailSlotChanges,
   extractFrozenTailSlotDiffs,
   findCommonPrefix,
-  extractStableFieldId,
+  extractStableFieldIds,
+  encodeFieldToken,
 } from './diff.js';
 import {
   createTurnHistoryEntry,
@@ -190,12 +191,17 @@ function buildSourceLabel(hunk, decision) {
  * Build a stable ledger key for a relocated block so future updates to the same block
  * produce `update` + `replaces` instead of duplicates.
  */
-function buildBlockKey(hunk, decision, selectedCandidate) {
+function buildBlockIdentity(hunk, decision, selectedCandidate) {
   const tag = selectedCandidate?.enclosingTag || hunk.hints?.enclosingTag || '';
   const heading = selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
+  const instanceId = selectedCandidate?.containerInstanceId || hunk.hints?.containerInstanceId || '';
   const lore = hunk.hints?.matchedLorebook || '';
-  const containerAnchor = lore || tag || heading;
+  const containerAnchor = lore || instanceId || tag || heading;
   const anchor = containerAnchor || hunk.hints?.stableKeySeed || hunk.id;
+  const baseScope = `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}`;
+  const scopePrefix = containerAnchor ? `${baseScope}:${containerAnchor}` : baseScope;
+  const containerKey = containerAnchor ? scopePrefix : null;
+
   // Additive chronological entries and distinct RAG memory episodes inside a frozen rolling tail
   // slot must NOT overwrite/supersede each other merely because they landed at the same line index;
   // key them by content-prefix hash so each episode keeps its own identity and hits `mode: 'ref'`
@@ -207,17 +213,36 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
     (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph')
   ) {
     const stableAnchor = containerAnchor || 'mem';
-    return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`;
+    return {
+      key: `${baseScope}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`,
+      containerKey: null,
+      coveredFieldKeys: null,
+    };
   }
+
+  const rawCovered = Array.isArray(selectedCandidate?.coveredFieldIds)
+    ? selectedCandidate.coveredFieldIds
+    : null;
+  const buildCoveredKeys = (ids, ownerPrefix = '', occSuffix = '') => {
+    if (!Array.isArray(ids) || ids.length === 0) return null;
+    const out = [];
+    for (const fid of ids) {
+      const tok = encodeFieldToken(fid);
+      out.push(`${scopePrefix}${ownerPrefix}:field:${tok}${occSuffix}`);
+    }
+    return [...new Set(out)];
+  };
+
   // Sub-container granularity (L0_line / L1_paragraph): differentiate independent fields/lines
-  // inside the same enclosing tag/heading/lorebook so independent edits (e.g. HP + Gold inside
-  // <Status>) do not collide onto the container key and silently drop one another, while
-  // repeated edits to the SAME field still resolve to the same persistent key (`supersedes`).
+  // inside the same enclosing tag/heading/lorebook with deterministic owner/instance stability
+  // that never depends on which sibling fields changed in the current turn.
   if (
     selectedCandidate &&
     (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph')
   ) {
-    const fieldId = extractStableFieldId(selectedCandidate.text, { enclosingTag: tag });
+    const fieldIds = Array.isArray(selectedCandidate.fieldIds)
+      ? selectedCandidate.fieldIds
+      : extractStableFieldIds(selectedCandidate.text, { enclosingTag: tag });
     const relPos = Number.isInteger(selectedCandidate.relLineInContainer)
       ? `rel${selectedCandidate.relLineInContainer}`
       : Number.isInteger(selectedCandidate.lineStart)
@@ -225,22 +250,57 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
         : Number.isInteger(hunk.bLineStart)
           ? `line${hunk.bLineStart}`
           : null;
-    if (fieldId) {
-      const fieldSuffix =
-        selectedCandidate.fieldDuplicateInContainer && relPos
-          ? `field:${fieldId}:${relPos}`
-          : `field:${fieldId}`;
-      if (containerAnchor) {
-        return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${containerAnchor}:${fieldSuffix}`;
-      }
-      return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${fieldSuffix}`;
+
+    if (fieldIds && fieldIds.length > 0) {
+      const uniqueness =
+        selectedCandidate.fieldUniqueness ||
+        (selectedCandidate.fieldDuplicateInContainer ? 'duplicate' : 'unique');
+      const ownerPrefix =
+        uniqueness === 'duplicate' && selectedCandidate.ownerLabel && selectedCandidate.ownerFieldUnique
+          ? `:owner:${encodeFieldToken(selectedCandidate.ownerLabel)}`
+          : '';
+      const occSuffix =
+        uniqueness === 'duplicate' && !ownerPrefix
+          ? Number.isInteger(selectedCandidate.fieldOccurrenceOrdinal)
+            ? `:occ${selectedCandidate.fieldOccurrenceOrdinal}`
+            : relPos
+              ? `:${relPos}`
+              : `:${hunk.id}`
+          : uniqueness === 'unknown'
+            ? `:${relPos || hunk.id}`
+            : '';
+
+      const key =
+        fieldIds.length === 1
+          ? `${scopePrefix}${ownerPrefix}:field:${encodeFieldToken(fieldIds[0])}${occSuffix}`
+          : `${scopePrefix}${ownerPrefix}:fields:${fieldIds.map(encodeFieldToken).join(',')}${occSuffix}`;
+      return {
+        key,
+        containerKey,
+        coveredFieldKeys: buildCoveredKeys(rawCovered || fieldIds, ownerPrefix, occSuffix),
+        ambiguousFieldKey: uniqueness === 'unknown',
+      };
     }
+
     if (containerAnchor && relPos) {
       const subKind = selectedCandidate.level === 'L1_paragraph' ? 'para' : 'line';
-      return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${containerAnchor}:${subKind}:${relPos}`;
+      return {
+        key: `${scopePrefix}:${subKind}:${relPos}`,
+        containerKey,
+        coveredFieldKeys: buildCoveredKeys(rawCovered),
+      };
     }
   }
-  return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${anchor}`;
+
+  return {
+    key: `${baseScope}:${anchor}`,
+    containerKey,
+    coveredFieldKeys: buildCoveredKeys(rawCovered),
+  };
+}
+
+function buildBlockKey(hunk, decision, selectedCandidate) {
+  return buildBlockIdentity(hunk, decision, selectedCandidate).key;
 }
 
 /**
@@ -964,7 +1024,9 @@ function buildTurnItemsFromResolvedEntries(
       selectedSpansByMsg.set(hunk.messageIndex, existingSpans);
     }
 
-    let blockKey = buildBlockKey(hunk, decision, selectedCandidate);
+    const blockId = buildBlockIdentity(hunk, decision, selectedCandidate);
+    let blockKey = blockId.key;
+    let disambiguatedThisTurn = false;
     if (seenKeysThisTurn.has(blockKey)) {
       if (!selectedCandidate) continue;
       // Independent non-overlapping span whose persistent key still collided: disambiguate
@@ -983,6 +1045,7 @@ function buildTurnItemsFromResolvedEntries(
         dupIdx += 1;
       }
       blockKey = candidateKey;
+      disambiguatedThisTurn = true;
     }
     seenKeysThisTurn.add(blockKey);
 
@@ -990,12 +1053,24 @@ function buildTurnItemsFromResolvedEntries(
     const blockTokens = estimateTokens(blockText);
     const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(hunk, decision);
     const prior = priorLatestByKey.get(blockKey);
+    const allowPriorRef = Boolean(
+      prior &&
+        !prior.refInvalidated &&
+        prior.hash &&
+        prior.hash === contentHash &&
+        !blockId.ambiguousFieldKey &&
+        !disambiguatedThisTurn
+    );
     const activeByHash =
-      !prior && blockTokens >= MIN_EPOCH_CONTENT_REF_TOKENS && priorActiveByContentHash
+      !prior &&
+      !blockId.ambiguousFieldKey &&
+      !disambiguatedThisTurn &&
+      blockTokens >= MIN_EPOCH_CONTENT_REF_TOKENS &&
+      priorActiveByContentHash
         ? priorActiveByContentHash.get(contentHash)
         : null;
 
-    if (prior && prior.hash === contentHash) {
+    if (allowPriorRef) {
       if (!seenRefLabelsThisTurn.has(prior.contentLabel)) {
         seenRefLabelsThisTurn.add(prior.contentLabel);
         turnItems.push({
@@ -1011,6 +1086,8 @@ function buildTurnItemsFromResolvedEntries(
           plainOrigin,
           priority: decision.priorityScore,
           strongOverrideWarning: false,
+          ...(blockId.containerKey ? { containerKey: blockId.containerKey } : {}),
+          ...(blockId.coveredFieldKeys ? { coveredFieldKeys: blockId.coveredFieldKeys } : {}),
         });
       }
     } else if (activeByHash) {
@@ -1034,15 +1111,16 @@ function buildTurnItemsFromResolvedEntries(
     } else {
       seq += 1;
       const contentLabel = `T${turnLabel}-${seq}`;
+      const canSupersedePrior = Boolean(prior && !prior.refInvalidated && !blockId.ambiguousFieldKey);
       activeEntryIndices.push(idx);
       turnItems.push({
         key: blockKey,
         hash: contentHash,
         textLen: blockText.length,
         textTokens: blockTokens,
-        mode: prior ? 'update' : 'full',
+        mode: canSupersedePrior ? 'update' : 'full',
         contentLabel,
-        ...(prior ? { replaces: prior.contentLabel } : {}),
+        ...(canSupersedePrior ? { replaces: prior.contentLabel } : {}),
         sourceCategory: decision.sourceCategory,
         sourceLabel: fullLabel,
         shortLabel,
@@ -1050,6 +1128,8 @@ function buildTurnItemsFromResolvedEntries(
         priority: decision.priorityScore,
         strongOverrideWarning: Boolean(decision.strongOverrideWarning),
         text: blockText,
+        ...(blockId.containerKey ? { containerKey: blockId.containerKey } : {}),
+        ...(blockId.coveredFieldKeys ? { coveredFieldKeys: blockId.coveredFieldKeys } : {}),
       });
     }
   }
@@ -2800,6 +2880,8 @@ export async function processRequestTurn({
   const carriedEvictedItems = [];
 
   const priorLatestByKey = new Map();
+  const keysCoveringField = new Map(); // coveredFieldKey -> Set<itemKey>
+  const childrenByContainer = new Map(); // containerKey -> Set<itemKey>
   for (const turn of nextLedger.turns) {
     for (const item of turn.items || []) {
       if (item.mode === 'baseline_ref') continue;
@@ -2808,19 +2890,84 @@ export async function processRequestTurn({
         typeof item.text === 'string'
           ? estimateTokens(item.text)
           : Number(item.textTokens || Math.ceil(textLen / 4));
+      const covered = Array.isArray(item.coveredFieldKeys) ? item.coveredFieldKeys : null;
+      // Cross-granularity invalidation: a compound/wider update invalidates stale single-field
+      // refs it overlaps, and a single-field update invalidates stale enclosing compound/container refs.
+      if (item.mode !== 'ref') {
+        const containerChildren = childrenByContainer.get(item.key);
+        if (containerChildren) {
+          for (const childKey of containerChildren) {
+            if (childKey === item.key) continue;
+            const prevChild = priorLatestByKey.get(childKey);
+            if (prevChild) {
+              prevChild.hash = null;
+              prevChild.refInvalidated = true;
+            }
+          }
+        }
+        if (covered) {
+          for (const fk of covered) {
+            if (fk !== item.key) {
+              const prevSub = priorLatestByKey.get(fk);
+              if (prevSub) {
+                prevSub.hash = null;
+                prevSub.refInvalidated = true;
+              }
+            }
+            const holders = keysCoveringField.get(fk);
+            if (holders) {
+              for (const hKey of holders) {
+                if (hKey === item.key) continue;
+                const prevHolder = priorLatestByKey.get(hKey);
+                if (prevHolder) {
+                  prevHolder.hash = null;
+                  prevHolder.refInvalidated = true;
+                }
+              }
+            }
+          }
+        }
+        if (item.containerKey && item.containerKey !== item.key) {
+          const prevCont = priorLatestByKey.get(item.containerKey);
+          if (prevCont) {
+            prevCont.hash = null;
+            prevCont.refInvalidated = true;
+          }
+        }
+      }
       priorLatestByKey.set(item.key, {
         hash: item.hash,
         contentLabel: item.contentLabel,
         shortLabel: item.shortLabel,
         textLen,
         textTokens,
+        refInvalidated: false,
       });
+      if (item.containerKey && item.containerKey !== item.key) {
+        let cs = childrenByContainer.get(item.containerKey);
+        if (!cs) {
+          cs = new Set();
+          childrenByContainer.set(item.containerKey, cs);
+        }
+        cs.add(item.key);
+      }
+      if (covered) {
+        for (const fk of covered) {
+          let s = keysCoveringField.get(fk);
+          if (!s) {
+            s = new Set();
+            keysCoveringField.set(fk, s);
+          }
+          s.add(item.key);
+        }
+      }
     }
   }
   const priorActiveByContentHash = new Map();
   for (const [key, info] of priorLatestByKey.entries()) {
     if (
       info.hash &&
+      !info.refInvalidated &&
       info.textTokens >= MIN_EPOCH_CONTENT_REF_TOKENS &&
       !priorActiveByContentHash.has(info.hash)
     ) {
