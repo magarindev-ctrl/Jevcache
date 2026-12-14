@@ -12449,3 +12449,169 @@ test('Review #28 regressions: H6-R33 divergent unmarked assistant reply isolatio
     }
   }
 });
+
+test('Review #29 regressions: H6-R35 Continue sentinel divergent assistant isolation, H6-R36 dual-stripped latest exchange assistant validation', async () => {
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const makeMockFetch = () => async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    const answers = {};
+    for (const q of Object.keys(body?.questions || {})) {
+      if (q.endsWith('_action')) answers[q] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 };
+      else if (q.endsWith('_boundary')) answers[q] = { type: 'choice', choice: 'L0_line', confidence: 0.95 };
+      else if (q.endsWith('_source')) answers[q] = { type: 'choice', choice: 'status_tracker', confidence: 0.95 };
+      else if (q.endsWith('_contradiction')) answers[q] = { type: 'noul', noul: 0.1 };
+      else if (q.endsWith('_priority')) answers[q] = { type: 'score', score: 1.5 };
+    }
+    const payload = JSON.stringify({ model: 'typesafe/jev-1.14-test', answers, usage: { input_tokens: 100, output_tokens: 10, cost: 0.00001 } });
+    return { ok: true, status: 200, async json() { return JSON.parse(payload); }, async text() { return payload; } };
+  };
+  const makeDriver = (map) => ({
+    async getItem(k) { return map.has(k) ? map.get(k) : null; },
+    async setItem(k, v) { map.set(k, v); },
+    async removeItem(k) { map.delete(k); },
+  });
+
+  const u = (data, id) => ({ role: 'user', chatId: id, data });
+  const a = (data, id) => ({ role: 'char', chatId: id, data });
+  const pack = (entry, layout = 'none') => ({
+    role: entry.role === 'user' ? 'user' : 'assistant',
+    content: entry.data,
+    ...(layout === 'id' ? { removable: true, memo: entry.chatId } : layout === 'strip' ? { removable: true } : {}),
+  });
+  const mkReq = (ab, turns, hp = ab === 'A' ? 80 : 45) => [
+    {
+      role: 'system',
+      content: `${pad}<Status>\nQuest: ${ab === 'A' ? 'Find the crown' : 'Buy a cloak'}\nHP: ${hp}\n</Status>`,
+    },
+    marker,
+    ...turns,
+  ];
+
+  const u1 = u('I enter the tower.', 'u1');
+  const a1A = a('The gate creaks open.', 'a-a1');
+  const a1B = a('A wooden bridge spans the moat.', 'b-a1');
+  const u2 = u('I check the lantern.', 'u2');
+  const a2A = a('An owl flies out.', 'a-a2');
+  const a2B = a('A fox darts past.', 'b-a2');
+  const contSentinel = { role: 'user', content: CONTINUE_SENTINEL };
+
+  async function runSwitchCheck({ label, A, B, turnsA, turnsB, warmPrefixB = null, turnsWarmB = null }) {
+    const local = new Map();
+    const plugins = new Map();
+    const chats = [
+      { id: 'r29_chat_a', message: [...A] },
+      { id: 'r29_chat_b', message: [...B] },
+    ];
+    let idx = 1;
+    let pendingGate = null;
+    let clock = 21000;
+    const api = {
+      getLocalPluginStorage: async () => makeDriver(local),
+      pluginStorage: makeDriver(plugins),
+      getCurrentCharacterIndex: async () => {
+        if (pendingGate) {
+          const p = pendingGate;
+          pendingGate = null;
+          p.start();
+          await p.gate;
+        }
+        return 0;
+      },
+      getCurrentChatIndex: async () => idx,
+      getChatFromIndex: async (_c, j) => chats[j],
+      getCharacter: async () => ({ chaId: 'char_r29_iso', name: 'R29Iso', chatPage: idx, chats }),
+    };
+    const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      apiProvider: 'openrouter',
+      insertPosition: 'before_last_user',
+      blueprintReuseEnabled: false,
+      tailOptimizationEnabled: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-test-r29-iso', 'openrouter');
+
+    const send = async (m) => {
+      clock += 42000;
+      return ctrl.handleBeforeRequest(m, 'model');
+    };
+    const getBState = () =>
+      [...local.values()]
+        .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+        .find((x) => x && x.scopeKey?.endsWith('r29_chat_b'));
+
+    if (warmPrefixB && turnsWarmB) {
+      chats[1].message = [...warmPrefixB];
+      await send(mkReq('B', turnsWarmB, 45));
+      assert.ok(getBState(), `${label}: warm setup must persist Chat B`);
+      chats[1].message = [...B];
+    }
+
+    const beforeB = JSON.stringify(getBState());
+    let startResolve;
+    let releaseResolve;
+    const started = new Promise((r) => { startResolve = r; });
+    pendingGate = { start: startResolve, gate: new Promise((r) => { releaseResolve = r; }) };
+    idx = 0;
+    const reqA = mkReq('A', turnsA, 80);
+    const pendingA = send(reqA);
+    await started;
+    idx = 1;
+    releaseResolve();
+    const outA = await pendingA;
+
+    assert.deepEqual(outA, reqA, `${label}: divergent Chat A must passthrough unchanged`);
+    assert.ok(!JSON.stringify(outA).includes('Buy a cloak'), `${label}: Chat A must never receive Chat B quest`);
+    assert.equal(JSON.stringify(getBState()), beforeB, `${label}: Chat B persisted state must stay completely untouched`);
+
+    const outB = await send(mkReq('B', turnsB, 42));
+    assert.ok(!JSON.stringify(outB).includes('Find the crown'), `${label}: subsequent Chat B must never see Chat A quest`);
+    assert.ok(!JSON.stringify(outB).includes(A[A.length - 1].data), `${label}: subsequent Chat B must never see Chat A divergent reply`);
+    assert.ok(getBState(), `${label}: legitimate Chat B must persist/keep its baseline`);
+  }
+
+  // H6-R35: Divergent assistant replies with `[Continue the last response]` appended (short & long, id/strip/none/rescue, cold & warm)
+  for (const depth of ['short', 'long']) {
+    const A = depth === 'short' ? [u1, a1A] : [u1, a1A, u2, a2A];
+    const B = depth === 'short' ? [u1, a1B] : [u1, a1A, u2, a2B];
+    const lastIdx = A.length - 1;
+    for (const type of ['id', 'strip', 'none', 'rescue']) {
+      const turns = (es) =>
+        es.map((e, i) => pack(e, type === 'rescue' ? (i === lastIdx ? 'none' : 'id') : type));
+      for (const warm of [false, true]) {
+        await runSwitchCheck({
+          label: `H6-R35 continue_${depth} (${type}, warm=${warm})`,
+          A,
+          B,
+          turnsA: [...turns(A), contSentinel],
+          turnsB: turns(B),
+          warmPrefixB: warm ? B.slice(0, lastIdx) : null,
+          turnsWarmB: warm ? turns(B.slice(0, lastIdx)) : null,
+        });
+      }
+    }
+  }
+
+  // H6-R36: Both messages of the latest exchange `[U2, A2]` stripped after marked `[U1, A1]`
+  // (cold & warm, with and without Continue sentinel)
+  {
+    const A = [u1, a1A, u2, a2A];
+    const B = [u1, a1A, u2, a2B];
+    const packDualStripped = (es) => es.map((e, i) => pack(e, i < 2 ? 'id' : 'none'));
+    for (const withContinue of [false, true]) {
+      for (const warm of [false, true]) {
+        await runSwitchCheck({
+          label: `H6-R36 dual_stripped_exchange (cont=${withContinue}, warm=${warm})`,
+          A,
+          B,
+          turnsA: withContinue ? [...packDualStripped(A), contSentinel] : packDualStripped(A),
+          turnsB: packDualStripped(B),
+          warmPrefixB: warm ? B.slice(0, 3) : null,
+          turnsWarmB: warm ? packDualStripped(B.slice(0, 3)) : null,
+        });
+      }
+    }
+  }
+});
