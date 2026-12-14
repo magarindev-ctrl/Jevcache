@@ -12824,3 +12824,218 @@ test('Review #30 regressions: H6-R37 single-marker trailing validation, H6-R38 u
     assert.equal(coldCont.nextScopeState, null);
   }
 });
+
+test('Review #31 regressions: H6-R39 quoted/ellipsis dialogue isolation, H6-R40 mid-chat assistant prefill change recovery', async () => {
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const makeMockFetch = () => async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    const answers = {};
+    for (const q of Object.keys(body?.questions || {})) {
+      if (q.endsWith('_action')) answers[q] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 };
+      else if (q.endsWith('_boundary')) answers[q] = { type: 'choice', choice: 'L0_line', confidence: 0.95 };
+      else if (q.endsWith('_source')) answers[q] = { type: 'choice', choice: 'status_tracker', confidence: 0.95 };
+      else if (q.endsWith('_contradiction')) answers[q] = { type: 'noul', noul: 0.1 };
+      else if (q.endsWith('_priority')) answers[q] = { type: 'score', score: 1.5 };
+    }
+    const payload = JSON.stringify({ model: 'typesafe/jev-1.14-test', answers, usage: { input_tokens: 100, output_tokens: 10, cost: 0.00001 } });
+    return { ok: true, status: 200, async json() { return JSON.parse(payload); }, async text() { return payload; } };
+  };
+  const makeDriver = (map) => ({
+    async getItem(k) { return map.has(k) ? map.get(k) : null; },
+    async setItem(k, v) { map.set(k, v); },
+    async removeItem(k) { map.delete(k); },
+  });
+
+  const u = (data, id) => ({ role: 'user', chatId: id, data });
+  const a = (data, id) => ({ role: 'char', chatId: id, data });
+  const pack = (entry, layout = 'none') => ({
+    role: entry.role === 'user' ? 'user' : 'assistant',
+    content: entry.data,
+    ...(layout === 'id' ? { removable: true, memo: entry.chatId } : layout === 'strip' ? { removable: true } : {}),
+  });
+  const mkReq = (ab, turns, hp = ab === 'A' ? 80 : 45) => [
+    {
+      role: 'system',
+      content: `${pad}<Status>\nQuest: ${ab === 'A' ? 'Find the crown' : 'Buy a cloak'}\nHP: ${hp}\n</Status>`,
+    },
+    marker,
+    ...turns,
+  ];
+
+  // H6-R39: Ordinary quoted dialogue and prose ending in ellipses must NEVER qualify as cold prefills
+  {
+    const u1 = u('I enter the tower.', 'u1');
+    const u2 = u('I check the lantern.', 'u2');
+    const a2B = a('A fox darts past.', 'b-a2');
+    const dialoguePairs = [
+      ['quoted', a('"Who goes there?"', 'a-a1'), a('"Don’t light it. They’ll see us."', 'a-a2')],
+      ['ellipsis', a('A voice whispers from the dark…', 'a-a1'), a('The flame dies, and then you hear footsteps...', 'a-a2')],
+    ];
+
+    for (const [group, a1A, a2A] of dialoguePairs) {
+      for (const len of ['short', 'long']) {
+        const A = len === 'short' ? [u1, a1A] : [u1, a1A, u2, a2A];
+        const B = A.slice(0, -1);
+        const nextB = len === 'short' ? [u1, a2B] : [u1, a1A, u2, a2B];
+        for (const style of ['id', 'strip', 'none', 'rescue', 'dual']) {
+          if (style === 'dual' && len === 'short') continue;
+          const render = (es) =>
+            es.map((m, i) =>
+              pack(
+                m,
+                style === 'rescue'
+                  ? i === B.length
+                    ? 'none'
+                    : 'id'
+                  : style === 'dual'
+                    ? i < 2
+                      ? 'id'
+                      : 'none'
+                    : style
+              )
+            );
+          for (const warm of [false, true]) {
+            const label = `H6-R39 ${group}_${len} (${style}, warm=${warm})`;
+            const local = new Map();
+            const plugins = new Map();
+            const chats = [
+              { id: 'r31_chat_a', message: [...A] },
+              { id: 'r31_chat_b', message: [...B] },
+            ];
+            let idx = 1;
+            let pendingGate = null;
+            let clock = 21000;
+            const api = {
+              getLocalPluginStorage: async () => makeDriver(local),
+              pluginStorage: makeDriver(plugins),
+              getCurrentCharacterIndex: async () => {
+                if (pendingGate) {
+                  const p = pendingGate;
+                  pendingGate = null;
+                  p.start();
+                  await p.gate;
+                }
+                return 0;
+              },
+              getCurrentChatIndex: async () => idx,
+              getChatFromIndex: async (_c, j) => chats[j],
+              getCharacter: async () => ({ chaId: 'char_r31_iso', name: 'R31Iso', chatPage: idx, chats }),
+            };
+            const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
+            await ctrl.saveSettings({
+              ...DEFAULT_SETTINGS,
+              enabled: true,
+              apiProvider: 'openrouter',
+              insertPosition: 'before_last_user',
+              blueprintReuseEnabled: false,
+              tailOptimizationEnabled: false,
+            });
+            await ctrl.saveApiKey('sk-or-v1-test-r31-iso', 'openrouter');
+
+            const send = async (m) => {
+              clock += 42000;
+              return ctrl.handleBeforeRequest(m, 'model');
+            };
+            const getBState = () =>
+              [...local.values()]
+                .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+                .find((x) => x && x.scopeKey?.endsWith('r31_chat_b'));
+
+            if (warm) {
+              chats[1].message = [...B];
+              await send(mkReq('B', render(B), 45));
+              assert.ok(getBState(), `${label}: warm setup must persist Chat B`);
+            }
+
+            const beforeB = JSON.stringify(getBState());
+            let startResolve;
+            let releaseResolve;
+            const started = new Promise((r) => { startResolve = r; });
+            pendingGate = { start: startResolve, gate: new Promise((r) => { releaseResolve = r; }) };
+            idx = 0;
+            const reqA = mkReq('A', render(A), 80);
+            const pendingA = send(reqA);
+            await started;
+            idx = 1;
+            releaseResolve();
+            const outA = await pendingA;
+
+            assert.deepEqual(outA, reqA, `${label}: ordinary dialogue must not pass as cold prefill`);
+            assert.ok(!JSON.stringify(outA).includes('Buy a cloak'), `${label}: Chat A must not receive Chat B quest`);
+            assert.equal(JSON.stringify(getBState()), beforeB, `${label}: Chat B persisted state must stay untouched`);
+
+            chats[1].message = [...nextB];
+            const outB = await send(mkReq('B', render(nextB), 42));
+            assert.ok(!JSON.stringify(outB).includes('Find the crown'), `${label}: Chat B must not see Chat A quest`);
+            assert.ok(!JSON.stringify(outB).includes(A[A.length - 1].data), `${label}: Chat B must not see Chat A dialogue`);
+            assert.ok(getBState(), `${label}: legitimate Chat B must persist/keep baseline`);
+          }
+        }
+      }
+    }
+  }
+
+  // H6-R40: Switching a legitimate preset assistant prefill mid-chat (`Narrator prefill:` -> `<thought>`)
+  // must keep caching cleanly across canonical (`id`) and fully stripped (`none`) layouts
+  {
+    const hist = [
+      u('I enter the tower.', 'u1'),
+      a('The gate creaks open.', 'a1'),
+      u('I check the lantern.', 'u2'),
+      a('A warm flame flickers to life.', 'a2'),
+      u('I climb the stairs.', 'u3'),
+      a('Dust drifts through the stairwell.', 'a3'),
+      u('I open the attic door.', 'u4'),
+    ];
+    for (const layout of ['id', 'none']) {
+      const local = new Map();
+      const plugins = new Map();
+      const chats = [{ id: `r40_${layout}`, message: [] }];
+      let clock = 24000;
+      const api = {
+        getLocalPluginStorage: async () => makeDriver(local),
+        pluginStorage: makeDriver(plugins),
+        getCurrentCharacterIndex: async () => 0,
+        getCurrentChatIndex: async () => 0,
+        getChatFromIndex: async () => chats[0],
+        getCharacter: async () => ({ chaId: 'char_r40', name: 'R40', chatPage: 0, chats }),
+      };
+      const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
+      await ctrl.saveSettings({
+        ...DEFAULT_SETTINGS,
+        enabled: true,
+        apiProvider: 'openrouter',
+        insertPosition: 'before_last_user',
+        blueprintReuseEnabled: false,
+        tailOptimizationEnabled: false,
+      });
+      await ctrl.saveApiKey('sk-or-v1-test-r40', 'openrouter');
+
+      const sendWithPrefill = async (count, hp, prefillText) => {
+        chats[0].message = hist.slice(0, count);
+        clock += 42000;
+        const turns = chats[0].message.map((e) => pack(e, layout));
+        if (prefillText) {
+          turns.push({ role: 'assistant', content: prefillText });
+        }
+        return ctrl.handleBeforeRequest(mkReq('A', turns, hp), 'model');
+      };
+
+      await sendWithPrefill(1, 100, 'Narrator prefill:');
+      const out2 = await sendWithPrefill(3, 90, 'Narrator prefill:');
+      const out3 = await sendWithPrefill(5, 80, '<thought>');
+      const out4 = await sendWithPrefill(7, 70, '<thought>');
+
+      assert.ok(out2.some((m) => m.name === DELTA_MSG_NAME), `H6-R40 (${layout}): Turn 2 must emit delta #1`);
+      assert.ok(out3.some((m) => m.name === DELTA_MSG_NAME), `H6-R40 (${layout}): Turn 3 after prefill switch must emit delta #2`);
+      assert.ok(out4.some((m) => m.name === DELTA_MSG_NAME), `H6-R40 (${layout}): Turn 4 with new prefill must emit delta #3`);
+      assert.deepEqual(
+        out4.filter((m) => m.role === 'assistant' && m.content !== '<thought>').map((m) => m.content),
+        [hist[1].data, hist[3].data, hist[5].data],
+        `H6-R40 (${layout}): all 3 assistant replies must stay intact after mid-chat prefill switch`
+      );
+      assert.equal(out4[out4.length - 1].content, '<thought>', `H6-R40 (${layout}): new prefill must remain last`);
+    }
+  }
+});

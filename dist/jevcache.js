@@ -18986,18 +18986,38 @@ function createJevcacheController(api, options = {}) {
   }
 
   /**
-   * Recognize structural assistant prefill stubs (e.g. `Narrator prefill:`, `<thought>`, `### Response:`,
-   * `[Narration]`, `...`) vs full generated prose replies (e.g. `The gate creaks open.`), so a cold
-   * user-ended destination never misclassifies foreign assistant dialogue as a preset prefill (H6-R38).
+   * Whole-string structural matcher for unconfirmed assistant prefill stubs (e.g. `Narrator prefill:`,
+   * `<thought>`, `### Response:`, `[Narration]`, ```` ``` ````). Strictly rejects ordinary quoted
+   * dialogue (`"Who goes there?"`), prose ending in ellipses (`A voice whispers from the dark…`),
+   * and completed sentences so foreign assistant dialogue is never misclassified as a prefill (H6-R38, H6-R39).
    */
   function looksLikeAssistantPrefillStub(text) {
     const t = typeof text === 'string' ? text.trim() : '';
-    if (!t || t.length > 160) return false;
-    if (/[:\-\u2014]\s*$/.test(t)) return true;
-    if (/(\.\.\.|\u2026)\s*$/.test(t)) return true;
-    if (/^<[^>\n]{1,40}>\s*$/.test(t) || /<[^/>\n]{1,40}>\s*$/.test(t)) return true;
-    if (/^(?:#{1,6}\s+|\[[^\]\n]{1,40}\]\s*$|\([^)\n]{1,40}\)\s*$|```|["'\u300c\u300e])/.test(t)) {
-      return !/[.!?。！？]\s*$/.test(t);
+    if (!t || t.length > 64 || /\n/.test(t)) return false;
+    // Standalone opening XML/HTML tag or comment (e.g. `<thought>`, `<response>`, `<!--`)
+    if (/^(?:<[A-Za-z][A-Za-z0-9_.:-]{0,31}(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:="[^"\n]*")?)*>|<!--)$/.test(t)) {
+      return true;
+    }
+    // Standalone code fence opening (e.g. ``` or ```json)
+    if (/^```[A-Za-z0-9_-]{0,16}$/.test(t)) {
+      return true;
+    }
+    // Reject any quote or terminal sentence punctuation in label/heading/bracket stubs
+    if (/[.!?。！？"'“”‘’「」『』…]/.test(t)) {
+      return false;
+    }
+    // Short single-line label ending in `:` (e.g. `Narrator prefill:`, `Assistant:`, `### Response:`, `[OOC]:`)
+    if (
+      t.length <= 48 &&
+      /^(?:#{1,6}\s+)?(?:\[[^\]\n]{1,32}\]|[A-Za-z0-9_\uAC00-\uD7A3\u3040-\u30FF\u4E00-\u9FFF][A-Za-z0-9_\s\-/\uAC00-\uD7A3\u3040-\u30FF\u4E00-\u9FFF]{0,36}):$/.test(
+        t
+      )
+    ) {
+      return true;
+    }
+    // Standalone bracket tag or markdown heading stub (e.g. `[Narration]`, `### Response`)
+    if (t.length <= 48 && (/^\[[^\]\n]{1,36}\]$/.test(t) || /^#{1,6}\s+[^\n]{1,36}$/.test(t))) {
+      return true;
     }
     return false;
   }
@@ -19005,7 +19025,14 @@ function createJevcacheController(api, options = {}) {
   function isAllowedTrailingAssistantPrefill(
     fp,
     rawText,
-    { hasContinueSentinel = false, hasPrev = false, prevMatchedStore = false, storeEndsOnAssistant = false, confirmedPostFps = null } = {}
+    {
+      hasContinueSentinel = false,
+      hasPrev = false,
+      prevMatchedStore = false,
+      hasFreshLiveUserAdvance = false,
+      storeEndsOnAssistant = false,
+      confirmedPostFps = null,
+    } = {}
   ) {
     if (fp && confirmedPostFps && confirmedPostFps.has(fp)) {
       return true;
@@ -19013,7 +19040,11 @@ function createJevcacheController(api, options = {}) {
     if (hasContinueSentinel || storeEndsOnAssistant) {
       return false;
     }
-    if (hasPrev && prevMatchedStore) {
+    // On a warmed scope, only allow an unseen prefill stub when the chat has independently
+    // advanced to a brand-new live user turn not present in `prevScopeState` (recovering mid-chat
+    // preset prefill changes like `Narrator prefill:` -> `<thought>` without weakening cross-chat
+    // isolation on unchanged warmed chats, H6-R40).
+    if (hasPrev && prevMatchedStore && !hasFreshLiveUserAdvance) {
       return false;
     }
     const text =
@@ -19072,6 +19103,7 @@ function createJevcacheController(api, options = {}) {
           hasContinueSentinel: Boolean(prefillCtx?.hasContinueSentinel),
           hasPrev: Boolean(prefillCtx?.hasPrev),
           prevMatchedStore: Boolean(prefillCtx?.prevMatchedStore),
+          hasFreshLiveUserAdvance: Boolean(prefillCtx?.hasFreshLiveUserAdvance),
           storeEndsOnAssistant,
           confirmedPostFps,
         });
@@ -19437,10 +19469,34 @@ function createJevcacheController(api, options = {}) {
       Array.isArray(rawMessages) &&
         rawMessages.some((m) => m && typeof m.content === 'string' && m.content.trim() === CONTINUE_SENTINEL)
     );
+    const prevHasLatestLiveUser = Boolean(
+      hasPrev &&
+        prevMatchedStore &&
+        latestStoreUser &&
+        prevTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp))
+    );
+    const hasFreshLiveUserAdvance = Boolean(
+      hasPrev &&
+        prevMatchedStore &&
+        !storeEndsOnAssistant &&
+        latestStoreUser &&
+        !prevHasLatestLiveUser &&
+        (strictTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp)) ||
+          (latestStoreUser.fp &&
+            latestStoreUser.fp.startsWith('user\0') &&
+            Array.isArray(rawMessages) &&
+            rawMessages.some(
+              (m) =>
+                m &&
+                m.role === 'user' &&
+                unmarkedUserMatchesLiveTarget(m, latestStoreUser.fp.slice('user\0'.length))
+            )))
+    );
     const prefillCtx = {
       hasContinueSentinel: requestHasContinueSentinel,
       hasPrev,
       prevMatchedStore,
+      hasFreshLiveUserAdvance,
       storeEndsOnAssistant,
       confirmedPostFps,
     };
