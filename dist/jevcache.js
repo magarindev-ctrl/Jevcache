@@ -2452,25 +2452,39 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
       }
     }
     // Exclude confirmed trailing unmarked assistant prefills (e.g. `Narrator prefill:`) that do not
-    // exist in the live chat store when preceded by a real chat turn (H6-R25), preventing false
-    // Continue detection and keeping `chatEnd` aligned with the active user turn.
+    // exist in the live chat store when preceded by a real chat turn (H6-R25, H6-R26), preventing
+    // false Continue detection and keeping `chatEnd` aligned across previous & current partitions.
     const storeFps = chatMeta?.storeTurnFingerprints;
-    if (storeFps && storeFps.size > 0 && chatIndices.length >= 2) {
+    let trimmedTrailingPrefillCount = 0;
+    const savedPrefillCount = Number.isInteger(chatMeta?.trimmedTrailingPrefillCount)
+      ? Math.max(0, chatMeta.trimmedTrailingPrefillCount)
+      : 0;
+    if (chatIndices.length >= 2 && ((storeFps && storeFps.size > 0) || savedPrefillCount > 0)) {
       while (chatIndices.length >= 2) {
         const tailIdx = chatIndices[chatIndices.length - 1];
         const tailMsg = list[tailIdx];
         if (!tailMsg || tailMsg.role !== 'assistant' || isContinueMessage(tailMsg)) break;
         const tailText = typeof tailMsg.content === 'string' ? tailMsg.content.trim() : '';
-        if (!tailText || storeFps.has(`assistant\0${tailText}`)) break;
-        const hasEarlierStoredTurn = chatIndices.slice(0, -1).some((prevIdx) => {
-          const pm = list[prevIdx];
-          if (!pm || (pm.role !== 'user' && pm.role !== 'assistant')) return false;
-          const pt = typeof pm.content === 'string' ? pm.content.trim() : '';
-          return Boolean(pt && storeFps.has(`${pm.role}\0${pt}`));
-        });
-        if (!hasEarlierStoredTurn) break;
+        if (!tailText) break;
+        const shouldTrimByStore = Boolean(
+          storeFps &&
+            storeFps.size > 0 &&
+            !storeFps.has(`assistant\0${tailText}`) &&
+            chatIndices.slice(0, -1).some((prevIdx) => {
+              const pm = list[prevIdx];
+              if (!pm || (pm.role !== 'user' && pm.role !== 'assistant')) return false;
+              const pt = typeof pm.content === 'string' ? pm.content.trim() : '';
+              return Boolean(pt && storeFps.has(`${pm.role}\0${pt}`));
+            })
+        );
+        const shouldTrimBySaved = trimmedTrailingPrefillCount < savedPrefillCount;
+        if (!shouldTrimByStore && !shouldTrimBySaved) break;
         chatIndices.pop();
+        trimmedTrailingPrefillCount += 1;
       }
+    }
+    if (trimmedTrailingPrefillCount > 0) {
+      chatIndices._trimmedTrailingPrefillCount = trimmedTrailingPrefillCount;
     }
   }
 
@@ -2490,6 +2504,7 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     trailingChatStart = chatIndices[k];
   }
 
+  const trimmedTrailingPrefillCount = Number(chatIndices._trimmedTrailingPrefillCount || 0);
   return {
     chatIndices,
     chatStart,
@@ -2499,6 +2514,7 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     rescuedAnchors,
     chatEnd,
     postChatStart,
+    ...(trimmedTrailingPrefillCount > 0 ? { trimmedTrailingPrefillCount } : {}),
     firstChatId:
       chatIndices.length > 0
         ? rescuedAnchors.get(chatIndices[0]) || getTurnMessageId(list[chatIndices[0]], chatIndices[0])
@@ -12343,25 +12359,33 @@ function slicePartitionForChatRange(fullPart, startOffset, endOffset) {
 }
 
 function buildSavedRescuedChatMeta(rawList, part, chatMessageIds, chatMeta) {
+  if (!part) return null;
+  const trimmedPrefills = Number.isInteger(part.trimmedTrailingPrefillCount) && part.trimmedTrailingPrefillCount > 0
+    ? part.trimmedTrailingPrefillCount
+    : 0;
   const data = typeof chatMeta?.lastActiveUserData === 'string' ? chatMeta.lastActiveUserData.trim() : '';
-  if (!data || !part) return null;
   const lastIdx = part.chatEnd;
   const lastMsg = lastIdx >= 0 ? rawList[lastIdx] : null;
   const lastMemo = typeof lastMsg?.memo === 'string' ? lastMsg.memo.trim() : '';
-  const wasRescued =
-    Boolean(part.rescuedAnchors?.size > 0) ||
-    Boolean(
-      part.hasExplicitMarkers &&
-        lastMsg &&
-        lastMsg.role === 'user' &&
-        lastMsg.removable !== true &&
-        !(lastMemo && chatMessageIds && chatMessageIds.has(lastMemo))
-    );
-  if (!wasRescued) return null;
+  const wasRescued = Boolean(
+    data &&
+      (part.rescuedAnchors?.size > 0 ||
+        (part.hasExplicitMarkers &&
+          lastMsg &&
+          lastMsg.role === 'user' &&
+          lastMsg.removable !== true &&
+          !(lastMemo && chatMessageIds && chatMessageIds.has(lastMemo))))
+  );
+  if (!wasRescued && trimmedPrefills === 0) return null;
   return {
-    lastActiveUserData: data,
-    lastActiveUserChatId:
-      typeof chatMeta?.lastActiveUserChatId === 'string' ? chatMeta.lastActiveUserChatId.trim() : '',
+    ...(wasRescued
+      ? {
+          lastActiveUserData: data,
+          lastActiveUserChatId:
+            typeof chatMeta?.lastActiveUserChatId === 'string' ? chatMeta.lastActiveUserChatId.trim() : '',
+        }
+      : {}),
+    ...(trimmedPrefills > 0 ? { trimmedTrailingPrefillCount: trimmedPrefills } : {}),
   };
 }
 
@@ -12486,13 +12510,16 @@ function buildUpdatedHistoricalRescuedAnchors(prevAnchors, rawList, part, chatMe
   return list.length > 32 ? list.slice(-32) : list;
 }
 
-function withHistoricalRescuedAnchors(meta, historicalAnchors) {
-  if (!Array.isArray(historicalAnchors) || historicalAnchors.length === 0) {
+function withHistoricalRescuedAnchors(meta, historicalAnchors, storeTurnFingerprints = null) {
+  const hasAnchors = Array.isArray(historicalAnchors) && historicalAnchors.length > 0;
+  const hasStoreFps = storeTurnFingerprints && storeTurnFingerprints.size > 0;
+  if (!hasAnchors && !hasStoreFps) {
     return meta || null;
   }
   return {
     ...(meta && typeof meta === 'object' ? meta : {}),
-    historicalRescuedAnchors: historicalAnchors,
+    ...(hasAnchors ? { historicalRescuedAnchors: historicalAnchors } : {}),
+    ...(hasStoreFps && !meta?.storeTurnFingerprints ? { storeTurnFingerprints } : {}),
   };
 }
 
@@ -14380,7 +14407,8 @@ async function processRequestTurn({
       );
       const contPrevMeta = withHistoricalRescuedAnchors(
         prevScopeState.lastRescuedChatMeta,
-        prevScopeState.historicalRescuedAnchors
+        prevScopeState.historicalRescuedAnchors,
+        chatMeta?.storeTurnFingerprints || null
       );
       const contHistory = detectRewrittenHistory(
         prevScopeState.lastRawMessages,
@@ -14858,7 +14886,8 @@ async function processRequestTurn({
   const workingChatMeta = withHistoricalRescuedAnchors(chatMeta, workingPrev.historicalRescuedAnchors);
   const prevRescuedChatMeta = withHistoricalRescuedAnchors(
     workingPrev.lastRescuedChatMeta,
-    workingPrev.historicalRescuedAnchors
+    workingPrev.historicalRescuedAnchors,
+    chatMeta?.storeTurnFingerprints || null
   );
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
@@ -18821,11 +18850,14 @@ function createJevcacheController(api, options = {}) {
   }
 
   /**
-   * Ordered gap-free store alignment for single-marker / unmarked fallback chats that may carry
-   * unmarked inline depth cards (Depth-1, Depth-2, etc.) alongside historical turns (H6-R14, H6-R21).
-   * Returns true ONLY when every marked/assistant/historical turn matches a contiguous chronological
-   * slice of `storeTurnSequence` reaching the latest active user turn, and any unmatched entries are
-   * strictly extra unmarked `user` cards (never replaced historical user turns).
+   * Ordered chronological store alignment for single-marker, memo-stripped multi-turn, and unmarked
+   * fallback chats (H6-R14, H6-R21, H6-R27, H6-R28, H6-R29).
+   * - Every marked/assistant/historical turn must align in strictly increasing chronological order
+   *   with `storeTurnSequence` and reach the live active user turn.
+   * - Contiguous store pairs allow extra unmarked `user` depth notes (Depth-1, Depth-2, ...).
+   * - Pure split-range sliding gaps (`sB - sA > 1` with NO unmatched user turn inside the gap) are
+   *   permitted, while replaced historical turns inside a gap or unconfirmed user turns extending
+   *   past a stored trailing assistant reply are rejected.
    */
   function matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope) {
     const seq = scope?.chatMeta?.storeTurnSequence;
@@ -18877,9 +18909,28 @@ function createJevcacheController(api, options = {}) {
     const hasUser = matched.some((m) => m.role === 'user');
     if (!hasAssistant || !hasUser) return false;
     if (lastMatch.seqIdx < lastUserSeqIdx) return false;
-    // Require gap-free contiguity across matched store entries so a replaced historical turn is never
-    // misclassified as an extra depth note.
-    if (lastMatch.seqIdx - firstMatch.seqIdx + 1 !== matched.length) return false;
+
+    // Reject unconfirmed new user turn extending past a stored trailing assistant reply (H6-R27 at-fork).
+    if (
+      seq[lastMatch.seqIdx]?.role === 'assistant' &&
+      skippedUnmarkedUserTurnPositions.some((pos) => pos > lastMatch.turnPos)
+    ) {
+      return false;
+    }
+
+    // Per-interval check: allow pure split-range sliding gaps (`sB - sA > 1` with zero unmatched
+    // user turns inside the gap, H6-R29), while rejecting any unmatched user turn sitting inside a
+    // store gap (replaced historical turn!).
+    for (let p = 0; p < matched.length - 1; p++) {
+      const a = matched[p];
+      const b = matched[p + 1];
+      if (b.seqIdx - a.seqIdx > 1) {
+        if (skippedUnmarkedUserTurnPositions.some((pos) => pos > a.turnPos && pos < b.turnPos)) {
+          return false;
+        }
+      }
+    }
+
     // If an unmatched unmarked user sits before the earliest matched turn while the store ALSO has an
     // unmatched user turn immediately preceding `firstMatch.seqIdx`, treat it as a replaced user turn.
     if (
@@ -19177,11 +19228,17 @@ function createJevcacheController(api, options = {}) {
       }
     }
 
-    // 2. If the final turn itself fails store correspondence while the destination chat already has an
-    //    established active user turn that is absent from incoming turns, this is a forked/diverged switch.
+    // 2. Final turn correspondence & parent-at-fork / repeated-text protection (H6-R6..R12, H6-R27, H6-R28):
     const lastTurn = strictTurns[strictTurns.length - 1];
     const lastStoreHit = turnMatchesScopeStore(lastTurn, scope);
     if (lastStoreHit === false) {
+      // An incoming active user turn that does not exist in the resolved chat store extends the chat
+      // beyond its confirmed history (e.g. parent chat at fork point `[u1, a1]` receiving `a-u2`, H6-R27).
+      if (lastTurn.role === 'user') {
+        if (!hasPrev || !prevMatchedStore || !turnMatchesPrevLookup(lastTurn, prevMemoSet, prevFpSet)) {
+          return true;
+        }
+      }
       const liveLastId = scope.chatMeta.lastActiveUserChatId || '';
       const liveLastFp = scope.chatMeta.lastActiveUserData ? `user\0${scope.chatMeta.lastActiveUserData}` : '';
       const hasLiveLast = strictTurns.some((t) => turnMatchesTarget(t, liveLastId, liveLastFp));
@@ -19199,46 +19256,58 @@ function createJevcacheController(api, options = {}) {
       if (!(lastTurn.mmFp && hasPrev && prevMatchedStore && prevMmFpSet.has(lastTurn.mmFp))) {
         return true;
       }
+    } else if (lastStoreHit === true && lastTurn.role === 'user' && !lastTurn.hasMemo && seq.length >= 2) {
+      // Memo-stripped multi-turn requests (`removable: true`, no memo): enforce ordered chronological
+      // correspondence reaching the live current user so repeated RP inputs ("Keep going.") matching
+      // an older turn cannot bypass validation (H6-R27, H6-R28).
+      if (!matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope)) {
+        return true;
+      }
     }
 
     // 3. Forked chat with stripped newest active user (historical turns keep canonical markers, newest user
-    //    loses both `memo` and `removable`, H6-R24): if `strictTurns` ends BEFORE `latestStoreUser` and
-    //    unmarked trailing `user` message(s) follow `lastMarkedIdx`, verify one matches `latestStoreUser`
-    //    using the same matching criteria as `partitionMessages` last-user rescue.
+    //    loses both `memo` and `removable`, H6-R24, H6-R27):
+    //    - Case 3a: `strictTurns` ends BEFORE `latestStoreUser` and unmarked trailing user(s) follow -> one must match `latestStoreUser`.
+    //    - Case 3b: Resolved store ends on `assistant` (`[u1, a1]` at fork point) AND `lastMarkedIdx` is `assistant`,
+    //      yet unmarked trailing user message(s) extend past `a1` (without `CONTINUE_SENTINEL`) -> reject unconfirmed extension.
     if (Array.isArray(rawMessages) && rawMessages.length > 0 && latestStoreUser) {
       const hasLatestUserInStrict = strictTurns.some((t) =>
         turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp)
       );
-      if (!hasLatestUserInStrict) {
-        let lastMarkedIdx = -1;
-        for (let i = 0; i < rawMessages.length; i++) {
-          const m = rawMessages[i];
-          if (
-            m &&
-            (m.role === 'user' || m.role === 'assistant') &&
-            m.removable !== false &&
-            m.name !== DELTA_MSG_NAME &&
-            !(typeof m.name === 'string' && m.name.startsWith('example_')) &&
-            !(typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) &&
-            (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0))
-          ) {
-            lastMarkedIdx = i;
-          }
+      const storeEndsOnAssistant = seq.length > 0 && seq[seq.length - 1]?.role === 'assistant';
+      let lastMarkedIdx = -1;
+      for (let i = 0; i < rawMessages.length; i++) {
+        const m = rawMessages[i];
+        if (
+          m &&
+          (m.role === 'user' || m.role === 'assistant') &&
+          m.removable !== false &&
+          m.name !== DELTA_MSG_NAME &&
+          !(typeof m.name === 'string' && m.name.startsWith('example_')) &&
+          !(typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) &&
+          (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0))
+        ) {
+          lastMarkedIdx = i;
         }
-        if (lastMarkedIdx >= 0) {
-          const trailingUnmarkedUsers = [];
-          for (let i = lastMarkedIdx + 1; i < rawMessages.length; i++) {
-            const m = rawMessages[i];
-            if (!m || m.role !== 'user') continue;
-            if (m.removable === false || m.name === DELTA_MSG_NAME) continue;
-            if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
-            if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
-            const txt = extractMessageTextForScope(m);
-            if (txt === CONTINUE_SENTINEL) continue;
-            if (!txt && !hasUsableStructuredPayload(m)) continue;
-            trailingUnmarkedUsers.push(m);
-          }
-          if (trailingUnmarkedUsers.length > 0) {
+      }
+      if (lastMarkedIdx >= 0) {
+        const hasContinueSentinel = rawMessages.some(
+          (m) => m && typeof m.content === 'string' && m.content.trim() === CONTINUE_SENTINEL
+        );
+        const trailingUnmarkedUsers = [];
+        for (let i = lastMarkedIdx + 1; i < rawMessages.length; i++) {
+          const m = rawMessages[i];
+          if (!m || m.role !== 'user') continue;
+          if (m.removable === false || m.name === DELTA_MSG_NAME) continue;
+          if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
+          if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
+          const txt = extractMessageTextForScope(m);
+          if (txt === CONTINUE_SENTINEL) continue;
+          if (!txt && !hasUsableStructuredPayload(m)) continue;
+          trailingUnmarkedUsers.push(m);
+        }
+        if (trailingUnmarkedUsers.length > 0) {
+          if (!hasLatestUserInStrict) {
             const liveTargetData =
               latestStoreUser.fp && latestStoreUser.fp.startsWith('user\0')
                 ? latestStoreUser.fp.slice('user\0'.length)
@@ -19249,6 +19318,12 @@ function createJevcacheController(api, options = {}) {
             if (!matchedTrailingUser) {
               return true;
             }
+          } else if (
+            storeEndsOnAssistant &&
+            rawMessages[lastMarkedIdx]?.role === 'assistant' &&
+            !hasContinueSentinel
+          ) {
+            return true;
           }
         }
       }

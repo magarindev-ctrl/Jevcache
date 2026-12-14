@@ -11524,17 +11524,25 @@ test('Review #25 regressions: H6-R22 shared preset cards & stripped forks, H6-R2
     );
   }
 
-  // H6-R25: Shared trailing assistant prefill (`Narrator prefill:`) must NOT disable caching or cause false Continue in fully stripped chats
+  // H6-R25 & H6-R26: Shared trailing assistant prefill (`Narrator prefill:`) must NOT disable caching,
+  // cause false Continue, or corrupt actual assistant replies into user-role deltas in fully stripped chats
   {
     const local = new Map();
     const plugins = new Map();
     const prefill = { role: 'assistant', content: 'Narrator prefill:' };
+    const fetchPayloads = [];
+    const spyingFetch = async (url, opts) => {
+      fetchPayloads.push(JSON.parse(opts.body));
+      return makeMockFetch()(url, opts);
+    };
     const histA = [
       u('I enter the tower.', 'a-u1'),
       a('The gate creaks open.', 'a-a1'),
       u('I look for the key.', 'a-u2'),
       a('A silver key hangs on the hook.', 'a-a2'),
       u('I unlock the inner door.', 'a-u3'),
+      a('The inner chamber glows softly.', 'a-a3'),
+      u('I step inside.', 'a-u4'),
     ];
     const histB = [
       u('I visit the market.', 'b-u1'),
@@ -11557,7 +11565,7 @@ test('Review #25 regressions: H6-R22 shared preset cards & stripped forks, H6-R2
       getChatFromIndex: async (_c, j) => chats[j],
       getCharacter: async () => ({ chaId: 'char_r25_pre', name: 'R25Pre', chatPage: idx, chats }),
     };
-    const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
+    const ctrl = createJevcacheController(api, { fetchFn: spyingFetch, nowFn: () => clock });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
       enabled: true,
@@ -11578,12 +11586,56 @@ test('Review #25 regressions: H6-R22 shared preset cards & stripped forks, H6-R2
       );
     };
 
-    // Chat A advances cleanly across 3 turns with shared prefill
+    const assertPreservedAssistantReplies = (out, expectedReplies, label) => {
+      const nonPrefillAssists = out.filter(
+        (m) => m.role === 'assistant' && m.content !== prefill.content
+      );
+      assert.deepEqual(
+        nonPrefillAssists.map((m) => m.content),
+        expectedReplies,
+        `${label}: actual assistant replies must keep assistant role, exact content, chronological order, and exact count`
+      );
+      const deltas = out.filter((m) => m.name === DELTA_MSG_NAME);
+      for (const reply of expectedReplies) {
+        assert.ok(
+          !deltas.some((d) => String(d.content || '').includes(reply)),
+          `${label}: assistant reply "${reply}" must NEVER be relocated into __jevcache_delta__`
+        );
+      }
+      assert.ok(
+        !deltas.some((d) => String(d.content || '').includes('제거/비활성화됨')),
+        `${label}: must NOT emit spurious removal notices for preserved assistant replies`
+      );
+      assert.equal(out[out.length - 1].role, 'assistant', `${label}: trailing prefill must remain assistant`);
+      assert.equal(out[out.length - 1].content, prefill.content, `${label}: trailing prefill must remain last`);
+    };
+
+    // Chat A advances cleanly across 3 turns with shared prefill + unchanged system prompt + exact retry
     await sendStrippedWithPrefill(0, 'A', histA, 1, 100);
     const outA2 = await sendStrippedWithPrefill(0, 'A', histA, 3, 85);
     assert.ok(outA2.some((m) => m.name === DELTA_MSG_NAME), 'H6-R25: Chat A Turn 2 must advance & emit delta (no false Continue)');
+    assertPreservedAssistantReplies(outA2, ['The gate creaks open.'], 'H6-R26 Chat A Turn 2');
+
     const outA3 = await sendStrippedWithPrefill(0, 'A', histA, 5, 70);
     assert.ok(outA3.some((m) => m.name === DELTA_MSG_NAME), 'H6-R25: Chat A Turn 3 must advance & emit delta');
+    assertPreservedAssistantReplies(
+      outA3,
+      ['The gate creaks open.', 'A silver key hangs on the hook.'],
+      'H6-R26 Chat A Turn 3'
+    );
+
+    const jevCountBeforeRetry = fetchPayloads.length;
+    const outA3Retry = await sendStrippedWithPrefill(0, 'A', histA, 5, 70);
+    assert.deepEqual(outA3Retry, outA3, 'H6-R26: Exact retry with prefill must replay identically');
+    assert.equal(fetchPayloads.length, jevCountBeforeRetry, 'H6-R26: Exact retry must use 0 Jev calls');
+
+    const outA4SameSys = await sendStrippedWithPrefill(0, 'A', histA, 7, 70);
+    assertPreservedAssistantReplies(
+      outA4SameSys,
+      ['The gate creaks open.', 'A silver key hangs on the hook.', 'The inner chamber glows softly.'],
+      'H6-R26 Chat A Turn 4 (unchanged system prompt)'
+    );
+    assert.equal(fetchPayloads.length, jevCountBeforeRetry, 'H6-R26: Unchanged system prompt turn must use 0 Jev calls');
 
     // Chat B with the EXACT SAME trailing `Narrator prefill:` must establish baseline and advance cleanly
     await sendStrippedWithPrefill(1, 'B', histB, 1, 50);
@@ -11593,7 +11645,279 @@ test('Review #25 regressions: H6-R22 shared preset cards & stripped forks, H6-R2
     assert.ok(stateB1, 'H6-R25: Chat B with shared Narrator prefill must establish its own baseline');
     const outB2 = await sendStrippedWithPrefill(1, 'B', histB, 3, 45);
     assert.ok(outB2.some((m) => m.name === DELTA_MSG_NAME), 'H6-R25: Chat B Turn 2 must emit delta');
+    assertPreservedAssistantReplies(outB2, ['The merchant smiles warmly.'], 'H6-R26 Chat B Turn 2');
+
     const outB3 = await sendStrippedWithPrefill(1, 'B', histB, 5, 40);
     assert.ok(outB3.some((m) => m.name === DELTA_MSG_NAME), 'H6-R25: Chat B Turn 3 must emit delta');
+    assertPreservedAssistantReplies(
+      outB3,
+      ['The merchant smiles warmly.', 'The cloak fits neatly over your armor.'],
+      'H6-R26 Chat B Turn 3'
+    );
+
+    // Verify ZERO assistant dialogue or prefill leaked into Jev evaluation payloads
+    for (const payload of fetchPayloads) {
+      const stateStr = String(payload?.state || '');
+      for (const forbidden of [
+        'The gate creaks open.',
+        'A silver key hangs on the hook.',
+        'The inner chamber glows softly.',
+        'The merchant smiles warmly.',
+        'The cloak fits neatly over your armor.',
+        'Narrator prefill:',
+      ]) {
+        assert.ok(
+          !stateStr.includes(forbidden),
+          `H6-R26: Assistant dialogue/prefill "${forbidden}" must never enter Jev evaluation payload`
+        );
+      }
+    }
+  }
+});
+
+test('Review #26 regressions: H6-R27 parent-at-fork isolation, H6-R28 repeated anonymous multi-turn text, H6-R29 fully stripped split-range sliding', async () => {
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const makeMockFetch = () => async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    const answers = {};
+    for (const q of Object.keys(body?.questions || {})) {
+      if (q.endsWith('_action')) answers[q] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 };
+      else if (q.endsWith('_boundary')) answers[q] = { type: 'choice', choice: 'L0_line', confidence: 0.95 };
+      else if (q.endsWith('_source')) answers[q] = { type: 'choice', choice: 'status_tracker', confidence: 0.95 };
+      else if (q.endsWith('_contradiction')) answers[q] = { type: 'noul', noul: 0.1 };
+      else if (q.endsWith('_priority')) answers[q] = { type: 'score', score: 1.5 };
+    }
+    const payload = JSON.stringify({ model: 'typesafe/jev-1.14-test', answers, usage: { input_tokens: 100, output_tokens: 10, cost: 0.00001 } });
+    return { ok: true, status: 200, async json() { return JSON.parse(payload); }, async text() { return payload; } };
+  };
+  const makeDriver = (map) => ({
+    async getItem(k) { return map.has(k) ? map.get(k) : null; },
+    async setItem(k, v) { map.set(k, v); },
+    async removeItem(k) { map.delete(k); },
+  });
+
+  const u = (data, id) => ({ role: 'user', chatId: id, data });
+  const a = (data, id) => ({ role: 'char', chatId: id, data });
+  const pack = (entry, layout = 'none') => ({
+    role: entry.role === 'user' ? 'user' : 'assistant',
+    content: entry.data,
+    ...(layout === 'id' ? { removable: true, memo: entry.chatId } : layout === 'strip' ? { removable: true } : {}),
+  });
+  const mkReq = (ab, turns, hp = ab === 'A' ? 80 : 45) => [
+    {
+      role: 'system',
+      content: `${pad}<Status>\nQuest: ${ab === 'A' ? 'Find the crown' : 'Buy a cloak'}\nHP: ${hp}\n</Status>`,
+    },
+    marker,
+    ...turns,
+  ];
+
+  async function runIsolationScenario(label, A, B, turnsA, turnsB, opts = {}) {
+    const local = new Map();
+    const plugins = new Map();
+    const chats = [
+      { id: 'r26_chat_a', message: [...A] },
+      { id: 'r26_chat_b', message: [...B] },
+    ];
+    let idx = 1;
+    let pendingGate = null;
+    let clock = 21000;
+    const api = {
+      getLocalPluginStorage: async () => makeDriver(local),
+      pluginStorage: makeDriver(plugins),
+      getCurrentCharacterIndex: async () => {
+        if (pendingGate) {
+          const p = pendingGate;
+          pendingGate = null;
+          p.start();
+          await p.gate;
+        }
+        return 0;
+      },
+      getCurrentChatIndex: async () => idx,
+      getChatFromIndex: async (_c, j) => chats[j],
+      getCharacter: async () => ({ chaId: 'char_r26', name: 'R26Char', chatPage: idx, chats }),
+    };
+    const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      apiProvider: 'openrouter',
+      insertPosition: 'before_last_user',
+      blueprintReuseEnabled: false,
+      tailOptimizationEnabled: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-test-r26', 'openrouter');
+
+    const send = async (m) => {
+      clock += 42000;
+      return ctrl.handleBeforeRequest(m, 'model');
+    };
+    const getBState = () =>
+      [...local.values()]
+        .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+        .find((x) => x && x.scopeKey?.endsWith('r26_chat_b'));
+
+    if (opts.warm) {
+      chats[1].message = [...(opts.prior || B)];
+      await send(mkReq('B', opts.warm, 45));
+      assert.ok(getBState(), `${label}: warm setup must persist Chat B baseline`);
+      chats[1].message = [...B];
+    }
+
+    const beforeStr = JSON.stringify(getBState());
+    let startResolve;
+    let releaseResolve;
+    const started = new Promise((r) => { startResolve = r; });
+    pendingGate = { start: startResolve, gate: new Promise((r) => { releaseResolve = r; }) };
+    idx = 0;
+    const reqA = mkReq('A', turnsA, 80);
+    const pendingA = send(reqA);
+    await started;
+    idx = 1;
+    releaseResolve();
+    const outA = await pendingA;
+
+    assert.deepEqual(outA, reqA, `${label}: switched Chat A must return raw passthrough`);
+    assert.ok(!JSON.stringify(outA).includes('Buy a cloak'), `${label}: Chat A must never receive Chat B frozen context`);
+    assert.equal(JSON.stringify(getBState()), beforeStr, `${label}: Chat B persisted state must remain completely untouched`);
+
+    if (opts.nextB) {
+      chats[1].message = [...opts.nextB];
+    }
+    const outB = await send(mkReq('B', turnsB, 42));
+    assert.ok(!JSON.stringify(outB).includes('Find the crown'), `${label}: subsequent Chat B must never see Chat A quest`);
+    assert.ok(!JSON.stringify(outB).includes('I look for the key.'), `${label}: subsequent Chat B must never see Chat A user turn`);
+    assert.ok(getBState(), `${label}: legitimate Chat B must maintain/establish its baseline`);
+  }
+
+  // H6-R27: Parent chat still at fork point `[u1, a1]` receiving forked Chat A `[u1, a1, a-u2]`
+  const base = [u('I enter the tower.', 'u1'), a('The gate creaks open.', 'a1')];
+  const ua = u('I look for the key.', 'a-u2');
+  const ub = u('I buy a cloak.', 'b-u2');
+  for (const type of ['id', 'strip', 'none', 'rescue']) {
+    const turns = (list) =>
+      list.map((e, i) => pack(e, type === 'rescue' ? (i === 2 ? 'none' : 'id') : type));
+    for (const warm of [false, true]) {
+      const A = [...base, ua];
+      const B = [...base, ub];
+      await runIsolationScenario(`H6-R27 parent_at_fork (${type}, warm=${warm})`, A, base, turns(A), turns(B), {
+        warm: warm ? turns(base.slice(0, 1)) : null,
+        prior: base.slice(0, 1),
+        nextB: B,
+      });
+    }
+  }
+
+  // H6-R28: Repeated anonymous user text (`Keep going.`) in multi-turn requests (strip/none/id/rescue, diverged & at-fork)
+  const repBase = [u('Keep going.', 'u1'), a('Same reply.', 'a1')];
+  const repA = [...repBase, u('Keep going.', 'a-u2')];
+  const repB = [...repBase, u('I buy a cloak.', 'b-u2')];
+  for (const type of ['strip', 'none', 'id', 'rescue']) {
+    const turns = (list) =>
+      list.map((e, i) => pack(e, type === 'rescue' ? (i === 2 ? 'none' : 'id') : type));
+    for (const warm of [false, true]) {
+      await runIsolationScenario(`H6-R28 repeated_multi_diverged (${type}, warm=${warm})`, repA, repB, turns(repA), turns(repB), {
+        warm: warm ? turns(repB) : null,
+      });
+      await runIsolationScenario(`H6-R28 repeated_multi_at_fork (${type}, warm=${warm})`, repA, repBase, turns(repA), turns(repB), {
+        warm: warm ? turns(repBase.slice(0, 1)) : null,
+        prior: repBase.slice(0, 1),
+        nextB: repB,
+      });
+    }
+  }
+
+  // H6-R29: Fully stripped split-range sliding window caches & emits deltas cleanly,
+  // while a replaced historical user sitting inside the gap is still rejected
+  {
+    const local = new Map();
+    const plugins = new Map();
+    const fullHist = [
+      u('Opening quest.', 'u1'),
+      a('Welcome hero.', 'a1'),
+      u('Turn 2 action.', 'u2'),
+      a('Turn 2 reply.', 'a2'),
+      u('Turn 3 action.', 'u3'),
+      a('Turn 3 reply.', 'a3'),
+      u('Turn 4 action.', 'u4'),
+      a('Turn 4 reply.', 'a4'),
+      u('Turn 5 action.', 'u5'),
+      a('Turn 5 reply.', 'a5'),
+      u('Turn 6 action.', 'u6'),
+    ];
+    const summary = { role: 'system', content: '<Summary>Earlier turns summarized.</Summary>' };
+    const chats = [{ id: 'r29_split_chat', message: [] }];
+    let clock = 30000;
+    const api = {
+      getLocalPluginStorage: async () => makeDriver(local),
+      pluginStorage: makeDriver(plugins),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getChatFromIndex: async () => chats[0],
+      getCharacter: async () => ({ chaId: 'char_r29', name: 'R29Split', chatPage: 0, chats }),
+    };
+    const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      apiProvider: 'openrouter',
+      insertPosition: 'before_last_user',
+      blueprintReuseEnabled: false,
+      tailOptimizationEnabled: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-test-r29', 'openrouter');
+
+    const getSplitState = () =>
+      [...local.values()]
+        .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+        .find((x) => x && x.scopeKey?.endsWith('r29_split_chat'));
+
+    const sendWindow = async (storeLen, windowIndices, hp, extraMiddle = []) => {
+      chats[0].message = fullHist.slice(0, storeLen);
+      clock += 10000;
+      const pinned = fullHist.slice(0, 2).map((e) => pack(e, 'none'));
+      const recent = windowIndices.map((idx) => pack(fullHist[idx], 'none'));
+      const req = [
+        { role: 'system', content: `${pad}<Status>\nHP: ${hp}\n</Status>` },
+        marker,
+        ...pinned,
+        summary,
+        ...extraMiddle,
+        ...recent,
+      ];
+      return { req, out: await ctrl.handleBeforeRequest(req, 'model') };
+    };
+
+    // Baseline on Turn 4: pinned [u1, a1] + summary + [u3, a3, u4]
+    await sendWindow(7, [4, 5, 6], 100);
+    assert.ok(getSplitState(), 'H6-R29: Split-range baseline must persist');
+
+    // Sliding Turn 5: pinned [u1, a1] + summary + [u4, a4, u5]
+    const r5 = await sendWindow(9, [6, 7, 8], 85);
+    assert.ok(r5.out.some((m) => m.name === DELTA_MSG_NAME), 'H6-R29: Fully stripped split-range Turn 5 must emit delta');
+    assert.equal(getSplitState()?.ledger?.turns?.length, 1, 'H6-R29: Ledger must advance on Turn 5');
+
+    // Sliding Turn 6: pinned [u1, a1] + summary + [u5, a5, u6]
+    const r6 = await sendWindow(11, [8, 9, 10], 70);
+    assert.ok(r6.out.some((m) => m.name === DELTA_MSG_NAME), 'H6-R29: Fully stripped split-range Turn 6 must emit delta');
+    assert.equal(getSplitState()?.ledger?.turns?.length, 2, 'H6-R29: Ledger must advance on Turn 6');
+
+    // Negative control: a replaced historical user sitting inside the gap must still be rejected (state-immutable passthrough)
+    const stateBeforeReplaced = JSON.stringify(getSplitState());
+    const replacedReq = await sendWindow(11, [8, 9, 10], 60, [
+      { role: 'user', content: 'Replaced unrelated historical turn from another chat.' },
+    ]);
+    assert.deepEqual(
+      replacedReq.out,
+      replacedReq.req,
+      'H6-R29: Replaced historical user inside a split gap must return raw passthrough'
+    );
+    assert.equal(
+      JSON.stringify(getSplitState()),
+      stateBeforeReplaced,
+      'H6-R29: Replaced historical user inside a split gap must leave persisted state untouched'
+    );
   }
 });

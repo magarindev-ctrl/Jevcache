@@ -1068,25 +1068,33 @@ function slicePartitionForChatRange(fullPart, startOffset, endOffset) {
 }
 
 function buildSavedRescuedChatMeta(rawList, part, chatMessageIds, chatMeta) {
+  if (!part) return null;
+  const trimmedPrefills = Number.isInteger(part.trimmedTrailingPrefillCount) && part.trimmedTrailingPrefillCount > 0
+    ? part.trimmedTrailingPrefillCount
+    : 0;
   const data = typeof chatMeta?.lastActiveUserData === 'string' ? chatMeta.lastActiveUserData.trim() : '';
-  if (!data || !part) return null;
   const lastIdx = part.chatEnd;
   const lastMsg = lastIdx >= 0 ? rawList[lastIdx] : null;
   const lastMemo = typeof lastMsg?.memo === 'string' ? lastMsg.memo.trim() : '';
-  const wasRescued =
-    Boolean(part.rescuedAnchors?.size > 0) ||
-    Boolean(
-      part.hasExplicitMarkers &&
-        lastMsg &&
-        lastMsg.role === 'user' &&
-        lastMsg.removable !== true &&
-        !(lastMemo && chatMessageIds && chatMessageIds.has(lastMemo))
-    );
-  if (!wasRescued) return null;
+  const wasRescued = Boolean(
+    data &&
+      (part.rescuedAnchors?.size > 0 ||
+        (part.hasExplicitMarkers &&
+          lastMsg &&
+          lastMsg.role === 'user' &&
+          lastMsg.removable !== true &&
+          !(lastMemo && chatMessageIds && chatMessageIds.has(lastMemo))))
+  );
+  if (!wasRescued && trimmedPrefills === 0) return null;
   return {
-    lastActiveUserData: data,
-    lastActiveUserChatId:
-      typeof chatMeta?.lastActiveUserChatId === 'string' ? chatMeta.lastActiveUserChatId.trim() : '',
+    ...(wasRescued
+      ? {
+          lastActiveUserData: data,
+          lastActiveUserChatId:
+            typeof chatMeta?.lastActiveUserChatId === 'string' ? chatMeta.lastActiveUserChatId.trim() : '',
+        }
+      : {}),
+    ...(trimmedPrefills > 0 ? { trimmedTrailingPrefillCount: trimmedPrefills } : {}),
   };
 }
 
@@ -1211,13 +1219,16 @@ function buildUpdatedHistoricalRescuedAnchors(prevAnchors, rawList, part, chatMe
   return list.length > 32 ? list.slice(-32) : list;
 }
 
-function withHistoricalRescuedAnchors(meta, historicalAnchors) {
-  if (!Array.isArray(historicalAnchors) || historicalAnchors.length === 0) {
+function withHistoricalRescuedAnchors(meta, historicalAnchors, storeTurnFingerprints = null) {
+  const hasAnchors = Array.isArray(historicalAnchors) && historicalAnchors.length > 0;
+  const hasStoreFps = storeTurnFingerprints && storeTurnFingerprints.size > 0;
+  if (!hasAnchors && !hasStoreFps) {
     return meta || null;
   }
   return {
     ...(meta && typeof meta === 'object' ? meta : {}),
-    historicalRescuedAnchors: historicalAnchors,
+    ...(hasAnchors ? { historicalRescuedAnchors: historicalAnchors } : {}),
+    ...(hasStoreFps && !meta?.storeTurnFingerprints ? { storeTurnFingerprints } : {}),
   };
 }
 
@@ -3105,7 +3116,8 @@ export async function processRequestTurn({
       );
       const contPrevMeta = withHistoricalRescuedAnchors(
         prevScopeState.lastRescuedChatMeta,
-        prevScopeState.historicalRescuedAnchors
+        prevScopeState.historicalRescuedAnchors,
+        chatMeta?.storeTurnFingerprints || null
       );
       const contHistory = detectRewrittenHistory(
         prevScopeState.lastRawMessages,
@@ -3583,7 +3595,8 @@ export async function processRequestTurn({
   const workingChatMeta = withHistoricalRescuedAnchors(chatMeta, workingPrev.historicalRescuedAnchors);
   const prevRescuedChatMeta = withHistoricalRescuedAnchors(
     workingPrev.lastRescuedChatMeta,
-    workingPrev.historicalRescuedAnchors
+    workingPrev.historicalRescuedAnchors,
+    chatMeta?.storeTurnFingerprints || null
   );
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)

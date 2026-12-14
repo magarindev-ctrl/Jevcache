@@ -637,25 +637,39 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
       }
     }
     // Exclude confirmed trailing unmarked assistant prefills (e.g. `Narrator prefill:`) that do not
-    // exist in the live chat store when preceded by a real chat turn (H6-R25), preventing false
-    // Continue detection and keeping `chatEnd` aligned with the active user turn.
+    // exist in the live chat store when preceded by a real chat turn (H6-R25, H6-R26), preventing
+    // false Continue detection and keeping `chatEnd` aligned across previous & current partitions.
     const storeFps = chatMeta?.storeTurnFingerprints;
-    if (storeFps && storeFps.size > 0 && chatIndices.length >= 2) {
+    let trimmedTrailingPrefillCount = 0;
+    const savedPrefillCount = Number.isInteger(chatMeta?.trimmedTrailingPrefillCount)
+      ? Math.max(0, chatMeta.trimmedTrailingPrefillCount)
+      : 0;
+    if (chatIndices.length >= 2 && ((storeFps && storeFps.size > 0) || savedPrefillCount > 0)) {
       while (chatIndices.length >= 2) {
         const tailIdx = chatIndices[chatIndices.length - 1];
         const tailMsg = list[tailIdx];
         if (!tailMsg || tailMsg.role !== 'assistant' || isContinueMessage(tailMsg)) break;
         const tailText = typeof tailMsg.content === 'string' ? tailMsg.content.trim() : '';
-        if (!tailText || storeFps.has(`assistant\0${tailText}`)) break;
-        const hasEarlierStoredTurn = chatIndices.slice(0, -1).some((prevIdx) => {
-          const pm = list[prevIdx];
-          if (!pm || (pm.role !== 'user' && pm.role !== 'assistant')) return false;
-          const pt = typeof pm.content === 'string' ? pm.content.trim() : '';
-          return Boolean(pt && storeFps.has(`${pm.role}\0${pt}`));
-        });
-        if (!hasEarlierStoredTurn) break;
+        if (!tailText) break;
+        const shouldTrimByStore = Boolean(
+          storeFps &&
+            storeFps.size > 0 &&
+            !storeFps.has(`assistant\0${tailText}`) &&
+            chatIndices.slice(0, -1).some((prevIdx) => {
+              const pm = list[prevIdx];
+              if (!pm || (pm.role !== 'user' && pm.role !== 'assistant')) return false;
+              const pt = typeof pm.content === 'string' ? pm.content.trim() : '';
+              return Boolean(pt && storeFps.has(`${pm.role}\0${pt}`));
+            })
+        );
+        const shouldTrimBySaved = trimmedTrailingPrefillCount < savedPrefillCount;
+        if (!shouldTrimByStore && !shouldTrimBySaved) break;
         chatIndices.pop();
+        trimmedTrailingPrefillCount += 1;
       }
+    }
+    if (trimmedTrailingPrefillCount > 0) {
+      chatIndices._trimmedTrailingPrefillCount = trimmedTrailingPrefillCount;
     }
   }
 
@@ -675,6 +689,7 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     trailingChatStart = chatIndices[k];
   }
 
+  const trimmedTrailingPrefillCount = Number(chatIndices._trimmedTrailingPrefillCount || 0);
   return {
     chatIndices,
     chatStart,
@@ -684,6 +699,7 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     rescuedAnchors,
     chatEnd,
     postChatStart,
+    ...(trimmedTrailingPrefillCount > 0 ? { trimmedTrailingPrefillCount } : {}),
     firstChatId:
       chatIndices.length > 0
         ? rescuedAnchors.get(chatIndices[0]) || getTurnMessageId(list[chatIndices[0]], chatIndices[0])
