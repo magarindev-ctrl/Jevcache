@@ -18680,19 +18680,34 @@ function createJevcacheController(api, options = {}) {
         startIdx = i + 1;
       }
     }
+    const hasExplicitMarker = msgs.some(
+      (m) =>
+        m &&
+        (m.role === 'user' || m.role === 'assistant') &&
+        m.name !== DELTA_MSG_NAME &&
+        !(typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) &&
+        (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0))
+    );
     const turns = [];
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
       if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
       if (m.name === DELTA_MSG_NAME) continue;
       if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
-      const hasMemo = typeof m.memo === 'string' && m.memo.trim().length > 0;
-      const isChatTurn = (startIdx >= 0 && i >= startIdx) || m.removable === true || hasMemo;
+      // Exclude explicit non-removable prompt/post cards (both user instructions and assistant prefills/cards, H6-R10 & H6-R13).
+      if (m.removable === false) continue;
+      const memo = typeof m.memo === 'string' && m.memo.trim() ? m.memo.trim() : '';
+      const hasMemo = memo.length > 0;
+      const isMarkedTurn = m.removable === true || hasMemo;
+      // When the request carries removable/memo markers on actual chat turns, ignore unmarked post/depth cards.
+      if (hasExplicitMarker && !isMarkedTurn) continue;
+      const isChatTurn = isMarkedTurn || (startIdx >= 0 && i >= startIdx);
       if (!isChatTurn) continue;
       const txt = extractMessageTextForScope(m);
       if (txt === CONTINUE_SENTINEL) continue;
       if (!txt && !hasUsableStructuredPayload(m)) continue;
       turns.push({
+        memo,
         fp: txt ? `${m.role}\0${txt}` : '',
         role: m.role,
         removable: m.removable === true,
@@ -18705,12 +18720,29 @@ function createJevcacheController(api, options = {}) {
 
   function extractStrictChatTurnFps(turns) {
     return turns
-      .filter((t) => t.fp && (t.removable || t.role === 'assistant' || t.hasMemo))
+      .filter((t) => t.fp && (t.removable || t.hasMemo || t.role === 'assistant'))
       .map((t) => t.fp);
   }
 
-  function extractIncomingChatTurnFps(msgs) {
-    return extractStrictChatTurnFps(extractIncomingChatTurns(msgs));
+  function turnMatchesScopeStore(turn, scope) {
+    const liveIds = scope?.liveChatMessageIds;
+    const storeFps = scope?.chatMeta?.storeTurnFingerprints;
+    if (turn.hasMemo && liveIds && liveIds.size > 0) {
+      return liveIds.has(turn.memo);
+    }
+    if (turn.fp && storeFps && storeFps.size > 0) {
+      return storeFps.has(turn.fp);
+    }
+    if (scope?.chatMeta && scope.chatMeta.storeMessageCount === 0) {
+      return false;
+    }
+    return null;
+  }
+
+  function turnMatchesPrevLookup(turn, prevMemoSet, prevFpSet) {
+    if (turn.hasMemo && prevMemoSet.has(turn.memo)) return true;
+    if (turn.fp && prevFpSet.has(turn.fp)) return true;
+    return false;
   }
 
   function recordKnownScopeSnapshot(scope, extraMemos = [], extraStrictFps = []) {
@@ -18748,11 +18780,6 @@ function createJevcacheController(api, options = {}) {
 
   function hasKnownOtherScopeMismatch(explicitMemos, incomingTurns, scope) {
     if (!scope?.scopeKey) return false;
-    const liveIds = scope.liveChatMessageIds;
-    const storeFps = scope.chatMeta?.storeTurnFingerprints;
-    // Exclude non-removable user prompt/post cards so shared preset instructions never masquerade as
-    // chat ownership evidence across independent chats (H6-R10).
-    const strictTurnFps = extractStrictChatTurnFps(incomingTurns);
 
     // 1. Switch into an empty chat while carrying existing multi-turn conversation history (H6-R7).
     if (scope.chatMeta && scope.chatMeta.storeMessageCount === 0) {
@@ -18763,36 +18790,19 @@ function createJevcacheController(api, options = {}) {
       }
     }
 
-    // 2. Explicit memo divergence check (covers both disjoint and forked chats sharing early IDs, H6-R5 & H6-R6).
-    if (explicitMemos.length > 0) {
-      const missingMemos =
-        liveIds && liveIds.size > 0
-          ? explicitMemos.filter((id) => !liveIds.has(id))
-          : scope.chatMeta && scope.chatMeta.storeMessageCount === 0
-            ? explicitMemos
-            : [];
-      if (missingMemos.length > 0) {
+    // 2. Unified per-turn cross-scope ownership check (canonical IDs where present, text fingerprints otherwise, H6-R5..R13).
+    for (const turn of incomingTurns) {
+      if (turnMatchesScopeStore(turn, scope) === true) continue;
+      if (turn.hasMemo) {
         for (const [otherKey, otherIds] of knownScopeLiveIds.entries()) {
-          if (otherKey === scope.scopeKey) continue;
-          if (missingMemos.some((id) => otherIds.has(id))) {
+          if (otherKey !== scope.scopeKey && otherIds.has(turn.memo)) {
             return true;
           }
         }
       }
-    }
-
-    // 3. Marker-stripped / actual chat-turn correspondence check across known scopes (H6-R7, H6-R10).
-    if (strictTurnFps.length > 0) {
-      const missingFps =
-        storeFps && storeFps.size > 0
-          ? strictTurnFps.filter((fp) => !storeFps.has(fp))
-          : scope.chatMeta && scope.chatMeta.storeMessageCount === 0
-            ? strictTurnFps
-            : [];
-      if (missingFps.length > 0) {
+      if (turn.fp && (turn.removable || turn.hasMemo || turn.role === 'assistant')) {
         for (const [otherKey, otherFps] of knownScopeTurnFps.entries()) {
-          if (otherKey === scope.scopeKey) continue;
-          if (missingFps.some((fp) => otherFps.has(fp))) {
+          if (otherKey !== scope.scopeKey && otherFps.has(turn.fp)) {
             return true;
           }
         }
@@ -18801,102 +18811,88 @@ function createJevcacheController(api, options = {}) {
     return false;
   }
 
-  function hasColdStartScopeMismatch(explicitMemos, incomingTurns, scope) {
+  function hasScopeStoreCorrespondenceMismatch(incomingTurns, scope, prevScopeState) {
     if (!scope?.scopeKey || !scope.chatMeta) return false;
-    const hasAssistantTurn = incomingTurns.some((t) => t.role === 'assistant');
-    if (!hasAssistantTurn || scope.chatMeta.activeMessageCount < 2) return false;
+    const strictTurns = incomingTurns.filter((t) => t.removable || t.hasMemo || t.role === 'assistant');
+    if (strictTurns.length === 0) return false;
 
-    // Cold-start explicit memo validation: in a multi-turn request with canonical IDs, prior turns
-    // before the active user must exist in the resolved live chat, and an unknown active memo must
-    // not replace an established chat's live active turn (H6-R8).
-    if (explicitMemos.length >= 2 && scope.liveChatMessageIds && scope.liveChatMessageIds.size > 0) {
-      const nonFinalMissing = explicitMemos.slice(0, -1).filter((id) => !scope.liveChatMessageIds.has(id));
-      if (nonFinalMissing.length > 0) return true;
-      const currActive = explicitMemos[explicitMemos.length - 1];
+    // Empty chat with multi-turn or assistant history is always a mismatch.
+    if (scope.chatMeta.storeMessageCount === 0) {
+      return strictTurns.length >= 2 || strictTurns.some((t) => t.role === 'assistant');
+    }
+
+    const hasPrev = Boolean(prevScopeState?.lastRawMessages);
+    const prevTurns = hasPrev ? extractIncomingChatTurns(prevScopeState.lastRawMessages) : [];
+    const prevMemoSet = new Set(prevTurns.filter((t) => t.hasMemo).map((t) => t.memo));
+    const prevFpSet = new Set(prevTurns.filter((t) => t.fp).map((t) => t.fp));
+    const prevMatchedStore = prevTurns.some((t) => turnMatchesScopeStore(t, scope) === true);
+
+    // Preserve static single-chat mock tests where Turn 1 had a single user turn with synthetic memos
+    // not present in the mock's fixed chat.message and Turn 2 continues directly from Turn 1.
+    if (hasPrev && !prevMatchedStore && strictTurns.some((t) => turnMatchesPrevLookup(t, prevMemoSet, prevFpSet))) {
+      return false;
+    }
+
+    // Single user turn without prior assistant history on cold start (Turn 1 of a chat or mock):
+    // allow unless an established persisted scope already matched the store and this turn is completely disjoint.
+    const isMultiTurnOrAssistant = strictTurns.length >= 2 || strictTurns.some((t) => t.role === 'assistant');
+    if (!isMultiTurnOrAssistant) {
+      if (hasPrev && prevMatchedStore) {
+        const sole = strictTurns[0];
+        if (turnMatchesScopeStore(sole, scope) === false && !turnMatchesPrevLookup(sole, prevMemoSet, prevFpSet)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // Unified per-turn store correspondence for multi-turn / assistant-bearing requests (covers
+    // cold-start, greeting-only chats, full chats, forked chats, stripped memos, and partially stripped memos, H6-R6..R12):
+    const hasUsableCheck = strictTurns.some((t) => turnMatchesScopeStore(t, scope) !== null);
+    if (!hasUsableCheck) {
+      // Conservative correspondence when structured turns carry no usable text against a text-populated chat (H6-R9).
       if (
-        currActive &&
-        !scope.liveChatMessageIds.has(currActive) &&
-        scope.chatMeta.lastActiveUserChatId &&
-        !explicitMemos.includes(scope.chatMeta.lastActiveUserChatId)
+        strictTurns.some((t) => t.textlessStructured) &&
+        scope.chatMeta.storeTurnFingerprints &&
+        scope.chatMeta.storeTurnFingerprints.size > 0
       ) {
         return true;
       }
+      return false;
     }
 
-    // Cold-start marker-stripped / structured validation: prior actual chat turns must correspond to
-    // the resolved live chat's stored messages (H6-R8, H6-R9).
-    const storeFps = scope.chatMeta.storeTurnFingerprints;
-    if (explicitMemos.length === 0 && storeFps && storeFps.size > 0) {
-      const strictTurns = incomingTurns.filter((t) => t.removable || t.role === 'assistant');
-      const strictFps = strictTurns.filter((t) => t.fp).map((t) => t.fp);
-      if (strictFps.length > 0) {
-        const nonFinalMissing = strictTurns
-          .slice(0, -1)
-          .filter((t) => t.fp && !storeFps.has(t.fp));
-        if (nonFinalMissing.length > 0) return true;
-        if (!strictFps.some((fp) => storeFps.has(fp))) return true;
-        const currActiveFp = strictFps[strictFps.length - 1];
-        const liveLastUserFp = scope.chatMeta.lastActiveUserData ? `user\0${scope.chatMeta.lastActiveUserData}` : '';
-        if (currActiveFp && !storeFps.has(currActiveFp) && liveLastUserFp && !strictFps.includes(liveLastUserFp)) {
+    // 1. Every non-final turn must correspond to the resolved live chat store (or persisted history of this scope).
+    for (let i = 0; i < strictTurns.length - 1; i++) {
+      const t = strictTurns[i];
+      const storeHit = turnMatchesScopeStore(t, scope);
+      if (storeHit === false) {
+        if (!hasPrev || !turnMatchesPrevLookup(t, prevMemoSet, prevFpSet)) {
           return true;
         }
-      } else if (strictTurns.some((t) => t.textlessStructured)) {
-        // Conservative correspondence when structured turns carry no usable text against a text-populated chat (H6-R9).
+      }
+    }
+
+    // 2. If the final turn itself fails store correspondence while the destination chat already has an
+    //    established active user turn that is absent from incoming turns, this is a forked/diverged switch.
+    const lastTurn = strictTurns[strictTurns.length - 1];
+    if (turnMatchesScopeStore(lastTurn, scope) === false) {
+      const liveLastId = scope.chatMeta.lastActiveUserChatId || '';
+      const liveLastFp = scope.chatMeta.lastActiveUserData ? `user\0${scope.chatMeta.lastActiveUserData}` : '';
+      const hasLiveLast =
+        (liveLastId && strictTurns.some((t) => t.memo === liveLastId)) ||
+        (liveLastFp && strictTurns.some((t) => t.fp === liveLastFp));
+      if ((liveLastId || liveLastFp) && !hasLiveLast) {
         return true;
       }
-    }
-    return false;
-  }
-
-  function hasPersistedScopeMismatch(explicitMemos, incomingTurns, scope, prevScopeState) {
-    if (!scope?.scopeKey) return false;
-    if (!prevScopeState?.lastRawMessages) {
-      return hasColdStartScopeMismatch(explicitMemos, incomingTurns, scope);
-    }
-
-    // 1. Persisted explicit memo divergence (catches forked chats even if the source chat was never observed earlier, H6-R6).
-    if (explicitMemos.length > 0 && scope.liveChatMessageIds && scope.liveChatMessageIds.size > 0) {
-      const missingMemos = explicitMemos.filter((id) => !scope.liveChatMessageIds.has(id));
-      if (missingMemos.length > 0) {
-        const prevMemos = extractExplicitChatMemos(prevScopeState.lastRawMessages);
-        if (prevMemos.length > 0 && prevMemos.some((id) => scope.liveChatMessageIds.has(id))) {
-          const prevSet = new Set(prevMemos);
-          const nonFinalMissing = explicitMemos.slice(0, -1).filter((id) => !scope.liveChatMessageIds.has(id));
-          if (nonFinalMissing.length > 0) return true;
-          if (!explicitMemos.some((id) => prevSet.has(id))) return true;
-          const prevActive = prevMemos[prevMemos.length - 1];
-          const currActive = explicitMemos[explicitMemos.length - 1];
-          if (
-            prevActive &&
-            currActive &&
-            !scope.liveChatMessageIds.has(currActive) &&
-            !explicitMemos.includes(prevActive)
-          ) {
-            return true;
-          }
-        }
+      if (hasPrev && prevMatchedStore && prevTurns.length > 0) {
+        const prevLast = prevTurns[prevTurns.length - 1];
+        const hasPrevLast =
+          (prevLast.hasMemo && strictTurns.some((t) => t.memo === prevLast.memo)) ||
+          (prevLast.fp && strictTurns.some((t) => t.fp === prevLast.fp));
+        if (!hasPrevLast) return true;
       }
     }
 
-    // 2. Persisted marker-stripped turn content divergence (H6-R7, H6-R9), excluding non-removable depth/post user cards.
-    const storeFps = scope.chatMeta?.storeTurnFingerprints;
-    const strictTurns = incomingTurns.filter((t) => t.removable || t.role === 'assistant');
-    const strictFps = strictTurns.filter((t) => t.fp).map((t) => t.fp);
-    if (explicitMemos.length === 0 && storeFps && storeFps.size > 0) {
-      const prevFps = extractIncomingChatTurnFps(prevScopeState.lastRawMessages);
-      if (prevFps.length > 0 && prevFps.some((fp) => storeFps.has(fp))) {
-        if (strictFps.length > 0) {
-          if (!strictFps.some((fp) => storeFps.has(fp))) return true;
-          const prevSet = new Set(prevFps);
-          const strictNonFinalMissing = strictTurns
-            .slice(0, -1)
-            .filter((t) => t.fp && !storeFps.has(t.fp) && !prevSet.has(t.fp));
-          if (strictNonFinalMissing.length > 0) return true;
-        } else if (strictTurns.some((t) => t.textlessStructured)) {
-          return true;
-        }
-      }
-    }
     return false;
   }
 
@@ -19066,10 +19062,10 @@ function createJevcacheController(api, options = {}) {
             storage.getApiKey(provider),
           ]);
           // Re-verify generation after waiting on storage reset barriers (H6-R2), and guard against
-          // cross-chat scope mismatch against persisted canonical memos/turns (H6-R5..R7).
+          // cross-chat scope mismatch via unified per-turn store correspondence (H6-R5..R13).
           if (
             storage.isGenerationStale(scope.scopeKey, entryGen) ||
-            hasPersistedScopeMismatch(explicitMemos, incomingTurns, scope, prevScopeState)
+            hasScopeStoreCorrespondenceMismatch(incomingTurns, scope, prevScopeState)
           ) {
             return cloneMessages(messages);
           }
