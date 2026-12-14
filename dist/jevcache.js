@@ -949,39 +949,66 @@ function truncateDiffPreviewPair(beforeText, afterText, maxBytes) {
   const sA = typeof beforeText === 'string' ? beforeText : '';
   const sB = typeof afterText === 'string' ? afterText : '';
   const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
-  if (limit <= 0) return { before: '', after: '', diffAnchor: '' };
+  if (limit <= 0) return { before: '', after: '', bounds: null, rawAfter: sB };
   if (!sA || !sB || sA === sB) {
     return {
       before: truncatePreviewBytes(sA, limit),
       after: truncatePreviewBytes(sB, limit),
-      diffAnchor: '',
+      bounds: null,
+      rawAfter: sB,
     };
   }
   const bounds = computeDiffBounds(sA, sB);
   const before = buildCenteredDiffPreview(bounds.prefix, bounds.diffA, bounds.suffix, limit);
   const after = buildCenteredDiffPreview(bounds.prefix, bounds.diffB, bounds.suffix, limit);
-  // Build a short exact substring from `sB` anchored right on the changed region for candidate centering.
-  const anchorLeft = sliceUtf8Suffix(bounds.prefix, 16);
-  const anchorRight = sliceUtf8Prefix(bounds.suffix, 16);
-  const anchorCore = bounds.diffB ? sliceUtf8Prefix(bounds.diffB, 32) : '';
-  const diffAnchor = `${anchorLeft}${anchorCore}${anchorRight}`;
-  return { before, after, diffAnchor };
+  return { before, after, bounds, rawAfter: sB };
 }
 
-function truncateCandidatePreview(text, maxBytes, diffAnchor = '') {
+function truncateCandidatePreview(text, maxBytes, diffPair = null) {
   const s = typeof text === 'string' ? text : '';
   const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
   if (!s || limit <= 0) return '';
   if (utf8ByteLength(s) <= limit) return s;
-  if (diffAnchor) {
-    const idx = s.indexOf(diffAnchor);
-    if (idx >= 0) {
-      return buildCenteredDiffPreview(
-        s.slice(0, idx),
-        diffAnchor,
-        s.slice(idx + diffAnchor.length),
-        limit
-      );
+
+  const bounds = diffPair?.bounds || null;
+  const rawAfter = typeof diffPair?.rawAfter === 'string' ? diffPair.rawAfter : '';
+  if (bounds) {
+    // 1. Prefer locating the full contiguous `rawAfter` inside the enclosing candidate so the
+    //    exact changed span `[candDiffStart, candDiffEnd]` (including multi-field edits >32B) is
+    //    centered directly without synthesizing a non-contiguous anchor (M2-R4).
+    if (rawAfter) {
+      const afterIdx = s.indexOf(rawAfter);
+      if (afterIdx >= 0) {
+        const diffStart = afterIdx + bounds.prefix.length;
+        const diffEnd = diffStart + bounds.diffB.length;
+        return buildCenteredDiffPreview(
+          s.slice(0, diffStart),
+          s.slice(diffStart, diffEnd),
+          s.slice(diffEnd),
+          limit
+        );
+      }
+    }
+    // 2. Fallback: search for a genuinely contiguous substring from `rawAfter` covering `bounds.diffB`.
+    const leftCtx = sliceUtf8Suffix(bounds.prefix, 16);
+    const rightCtx = sliceUtf8Prefix(bounds.suffix, 16);
+    const contiguousCandidates = [
+      `${leftCtx}${bounds.diffB}${rightCtx}`,
+      `${leftCtx}${bounds.diffB}`,
+      bounds.diffB,
+      bounds.diffB ? `${leftCtx}${sliceUtf8Prefix(bounds.diffB, 32)}` : `${leftCtx}${rightCtx}`,
+    ];
+    for (const needle of contiguousCandidates) {
+      if (!needle) continue;
+      const idx = s.indexOf(needle);
+      if (idx >= 0) {
+        return buildCenteredDiffPreview(
+          s.slice(0, idx),
+          needle,
+          s.slice(idx + needle.length),
+          limit
+        );
+      }
     }
   }
   return truncatePreviewBytes(s, limit);
@@ -1009,7 +1036,7 @@ function serializeHunkForState(
       includeCandPreview && candBudget > 0
         ? {
             chars: c.text.length,
-            preview: truncateCandidatePreview(c.text, candBudget, diffPair.diffAnchor),
+            preview: truncateCandidatePreview(c.text, candBudget, diffPair),
           }
         : {
             chars: c.text.length,
@@ -1936,14 +1963,16 @@ function buildTailLayoutPayload(candidateSlots, contextInfo = {}, settings = nul
         ...(contextInfo.singleTurnBaseline ? { singleTurnBaseline: true } : {}),
       },
       slots: targetList.map((slot, idx) => {
-        const isMutatingPair = !slot.isStatic && slot.prevContent && slot.currContent && prof.prevRatio > 0 && prof.previewBytes > 0;
-        const mutPair = isMutatingPair
-          ? truncateDiffPreviewPair(
-              slot.prevContent,
-              slot.currContent,
-              Math.floor(prof.previewBytes * prof.prevRatio)
-            )
+        const isMutatingPair =
+          !slot.isStatic &&
+          slot.prevContent &&
+          slot.currContent &&
+          slot.prevContent !== slot.currContent &&
+          prof.previewBytes > 0;
+        const mutBounds = isMutatingPair
+          ? computeDiffBounds(slot.prevContent, slot.currContent)
           : null;
+        const prevBudget = Math.floor(prof.previewBytes * prof.prevRatio);
         return {
           slotKey: `s${idx}`,
           slotIndexInPost: slot.slotIdx,
@@ -1953,10 +1982,17 @@ function buildTailLayoutPayload(candidateSlots, contextInfo = {}, settings = nul
           estimatedTokens: slot.estimatedTokens,
           isStaticAcrossTurns: Boolean(slot.isStatic),
           isLastMessage: slot.slotIdx === Number(contextInfo.postCount || 0) - 1,
-          preview: isMutatingPair
-            ? truncateCandidatePreview(slot.currContent || '', prof.previewBytes, mutPair.diffAnchor)
+          // Generate current preview directly from computed diff bounds at full previewBytes budget (M2-R4).
+          preview: mutBounds
+            ? buildCenteredDiffPreview(mutBounds.prefix, mutBounds.diffB, mutBounds.suffix, prof.previewBytes)
             : truncatePreviewBytes(slot.currContent || '', prof.previewBytes),
-          ...(mutPair ? { prevPreview: mutPair.before } : {}),
+          ...(!slot.isStatic && slot.prevContent && prevBudget > 0
+            ? {
+                prevPreview: mutBounds
+                  ? buildCenteredDiffPreview(mutBounds.prefix, mutBounds.diffA, mutBounds.suffix, prevBudget)
+                  : truncatePreviewBytes(slot.prevContent, prevBudget),
+              }
+            : {}),
         };
       }),
     };

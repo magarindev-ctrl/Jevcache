@@ -2205,3 +2205,114 @@ test('M8-R2: Pending request and connection test never recreate logs after debug
     'Neither pending handleBeforeRequest nor pending testConnection may recreate logs after debugLogging=false & clearLogs'
   );
 });
+
+// ============================================================================
+// P1 Review #3 Regression Test (M2-R4)
+// ============================================================================
+
+test('M2-R4: Simultaneous multi-field changes (>32B changed span) stay visible in both Call #1 tail-layout and Call #2 candidate previews', async () => {
+  const head =
+    Array.from(
+      { length: 10 },
+      (_, i) => `인물 ${i + 1} | 직업: 성기사 | 현재 위치: 북문 성벽 경비 초소 | 관계: 중립`
+    ).join('\n') + '\n';
+  const tail =
+    '\n' +
+    Array.from(
+      { length: 8 },
+      (_, i) => `인물 ${12 + i} | 직업: 상인 | 현재 위치: 성벽 안 상점 | 관계: 중립`
+    ).join('\n');
+  const mkLine = (hp, loc, mood) =>
+    `인물 11 | HP: ${hp}/100 | 소속: 은빛 기사단 | 위치: ${loc} | 기분: ${mood} | 임무: 북문 방어`;
+  const oldLine = mkLine(90, '북문', '평온');
+  const newLine = mkLine(70, '치료소', '불안');
+  const beforeCard = `${head}${oldLine}${tail}`;
+  const afterCard = `${head}${newLine}${tail}`;
+
+  // 1) Controller-level Call #1 tail-layout payload preserves ALL 3 simultaneous field changes (HP, location, mood)
+  let capturedTailSlot = null;
+  const api = makeMockApi({
+    chatMessages: [{ chatId: 'u1', role: 'user', data: 't1' }],
+    nativeFetch: async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      if (Array.isArray(body.state?.slots)) {
+        capturedTailSlot = body.state.slots[0];
+      }
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            model: 'typesafe/jev-1.14',
+            answers: {
+              s0_action: { type: 'choice', choice: 'keep_at_tail', confidence: 0.95 },
+              s0_role: { type: 'choice', choice: 'keep_role', confidence: 0.95 },
+              s0_recency: { type: 'noul', noul: 0.9 },
+            },
+            usage: { input_tokens: 400, output_tokens: 10, cost: 0.000017 },
+          });
+        },
+      };
+    },
+  });
+  const ctrl = createJevcacheController(api, { nowFn: () => 5000 });
+  await ctrl.saveApiKey('sk-or-v1-test1234');
+
+  await ctrl.handleBeforeRequest(
+    [
+      { role: 'system', content: 'System rules.\n'.repeat(20) },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'user', content: beforeCard },
+    ],
+    'model'
+  );
+  api._state.chatMessages = [
+    { chatId: 'u1', role: 'user', data: 't1' },
+    { chatId: 'a1', role: 'char', data: 'r1' },
+    { chatId: 'u2', role: 'user', data: 't2' },
+  ];
+  await ctrl.handleBeforeRequest(
+    [
+      { role: 'system', content: 'System rules.\n'.repeat(20) },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'r1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+      { role: 'user', content: afterCard },
+    ],
+    'model'
+  );
+
+  assert.ok(capturedTailSlot, 'Call #1 tail layout slot must be sent on Turn 2');
+  assert.ok(capturedTailSlot.prevPreview.includes('HP: 90/100'), 'prevPreview must contain old HP');
+  assert.ok(capturedTailSlot.preview.includes('HP: 70/100'), 'current preview must contain updated HP');
+  assert.ok(capturedTailSlot.preview.includes('위치: 치료소'), 'current preview must contain updated location');
+  assert.ok(capturedTailSlot.preview.includes('기분: 불안'), 'current preview must contain updated mood');
+
+  // 2) Decision candidate previews (L0_line, L2_section, L4_message) also preserve ALL 3 simultaneous field changes
+  const hunk = {
+    id: 'multi_field_hunk',
+    changeKind: 'modified',
+    role: 'system',
+    messageIndex: 0,
+    beforeText: oldLine,
+    afterText: newLine,
+    prefixShare: 0.05,
+    hints: {},
+    candidates: [
+      { level: 'L0_line', text: newLine },
+      { level: 'L2_section', text: afterCard },
+      { level: 'L4_message', text: afterCard },
+    ],
+  };
+  const planned = planHunkBatchesForJev([hunk], DEFAULT_SETTINGS);
+  assert.equal(planned.capacityExceeded, false);
+  const serHunk = planned.payloads[0].state.hunks[0];
+  assert.ok(serHunk.before.includes('HP: 90/100'));
+  assert.ok(serHunk.after.includes('HP: 70/100') && serHunk.after.includes('치료소') && serHunk.after.includes('불안'));
+  for (const level of ['L0_line', 'L2_section', 'L4_message']) {
+    const pv = serHunk.candidates[level].preview;
+    assert.ok(pv.includes('HP: 70/100'), `${level} candidate preview must include updated HP`);
+    assert.ok(pv.includes('위치: 치료소'), `${level} candidate preview must include updated location`);
+    assert.ok(pv.includes('기분: 불안'), `${level} candidate preview must include updated mood`);
+  }
+});
