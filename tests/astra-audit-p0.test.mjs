@@ -12615,3 +12615,212 @@ test('Review #29 regressions: H6-R35 Continue sentinel divergent assistant isola
     }
   }
 });
+
+test('Review #30 regressions: H6-R37 single-marker trailing validation, H6-R38 user-ended destination foreign assistant & cold-Continue isolation', async () => {
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const makeMockFetch = () => async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    const answers = {};
+    for (const q of Object.keys(body?.questions || {})) {
+      if (q.endsWith('_action')) answers[q] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 };
+      else if (q.endsWith('_boundary')) answers[q] = { type: 'choice', choice: 'L0_line', confidence: 0.95 };
+      else if (q.endsWith('_source')) answers[q] = { type: 'choice', choice: 'status_tracker', confidence: 0.95 };
+      else if (q.endsWith('_contradiction')) answers[q] = { type: 'noul', noul: 0.1 };
+      else if (q.endsWith('_priority')) answers[q] = { type: 'score', score: 1.5 };
+    }
+    const payload = JSON.stringify({ model: 'typesafe/jev-1.14-test', answers, usage: { input_tokens: 100, output_tokens: 10, cost: 0.00001 } });
+    return { ok: true, status: 200, async json() { return JSON.parse(payload); }, async text() { return payload; } };
+  };
+  const makeDriver = (map) => ({
+    async getItem(k) { return map.has(k) ? map.get(k) : null; },
+    async setItem(k, v) { map.set(k, v); },
+    async removeItem(k) { map.delete(k); },
+  });
+
+  const u = (data, id) => ({ role: 'user', chatId: id, data });
+  const a = (data, id) => ({ role: 'char', chatId: id, data });
+  const pack = (entry, layout = 'none') => ({
+    role: entry.role === 'user' ? 'user' : 'assistant',
+    content: entry.data,
+    ...(layout === 'id' ? { removable: true, memo: entry.chatId } : layout === 'strip' ? { removable: true } : {}),
+  });
+  const mkReq = (ab, turns, hp = ab === 'A' ? 80 : 45) => [
+    {
+      role: 'system',
+      content: `${pad}<Status>\nQuest: ${ab === 'A' ? 'Find the crown' : 'Buy a cloak'}\nHP: ${hp}\n</Status>`,
+    },
+    marker,
+    ...turns,
+  ];
+
+  const u1 = u('I enter the tower.', 'u1');
+  const a1A = a('The gate creaks open.', 'a-a1');
+  const u2 = u('I check the lantern.', 'u2');
+  const a2A = a('An owl flies out.', 'a-a2');
+  const a2B = a('A fox darts past.', 'b-a2');
+  const contSentinel = { role: 'user', content: CONTINUE_SENTINEL };
+
+  async function runSwitchCheck({ label, A, B, turnsA, turnsB, warmPrefixB = null, turnsWarmB = null, nextB = null }) {
+    const local = new Map();
+    const plugins = new Map();
+    const chats = [
+      { id: 'r30_chat_a', message: [...A] },
+      { id: 'r30_chat_b', message: [...B] },
+    ];
+    let idx = 1;
+    let pendingGate = null;
+    let clock = 21000;
+    const api = {
+      getLocalPluginStorage: async () => makeDriver(local),
+      pluginStorage: makeDriver(plugins),
+      getCurrentCharacterIndex: async () => {
+        if (pendingGate) {
+          const p = pendingGate;
+          pendingGate = null;
+          p.start();
+          await p.gate;
+        }
+        return 0;
+      },
+      getCurrentChatIndex: async () => idx,
+      getChatFromIndex: async (_c, j) => chats[j],
+      getCharacter: async () => ({ chaId: 'char_r30_iso', name: 'R30Iso', chatPage: idx, chats }),
+    };
+    const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      apiProvider: 'openrouter',
+      insertPosition: 'before_last_user',
+      blueprintReuseEnabled: false,
+      tailOptimizationEnabled: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-test-r30-iso', 'openrouter');
+
+    const send = async (m) => {
+      clock += 42000;
+      return ctrl.handleBeforeRequest(m, 'model');
+    };
+    const getBState = () =>
+      [...local.values()]
+        .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+        .find((x) => x && x.scopeKey?.endsWith('r30_chat_b'));
+
+    if (warmPrefixB && turnsWarmB) {
+      chats[1].message = [...warmPrefixB];
+      await send(mkReq('B', turnsWarmB, 45));
+      assert.ok(getBState(), `${label}: warm setup must persist Chat B`);
+      chats[1].message = [...B];
+    }
+
+    const beforeB = JSON.stringify(getBState());
+    let startResolve;
+    let releaseResolve;
+    const started = new Promise((r) => { startResolve = r; });
+    pendingGate = { start: startResolve, gate: new Promise((r) => { releaseResolve = r; }) };
+    idx = 0;
+    const reqA = mkReq('A', turnsA, 80);
+    const pendingA = send(reqA);
+    await started;
+    idx = 1;
+    releaseResolve();
+    const outA = await pendingA;
+
+    assert.deepEqual(outA, reqA, `${label}: divergent Chat A must passthrough unchanged`);
+    assert.ok(!JSON.stringify(outA).includes('Buy a cloak'), `${label}: Chat A must never receive Chat B quest`);
+    assert.equal(JSON.stringify(getBState()), beforeB, `${label}: Chat B persisted state must stay completely untouched`);
+
+    if (nextB) {
+      chats[1].message = [...nextB];
+    }
+    const outB = await send(mkReq('B', turnsB, 42));
+    assert.ok(!JSON.stringify(outB).includes('Find the crown'), `${label}: subsequent Chat B must never see Chat A quest`);
+    assert.ok(!JSON.stringify(outB).includes(A[A.length - 1].data), `${label}: subsequent Chat B must never see Chat A assistant reply`);
+    assert.ok(getBState(), `${label}: legitimate Chat B must persist/keep its baseline`);
+  }
+
+  // H6-R37: Single-marker layout (U1/A1 unmarked, U2 marked with id or strip, A2 unmarked & divergent)
+  for (const layout of ['id', 'strip']) {
+    const A = [u1, a1A, u2, a2A];
+    const B = [u1, a1A, u2, a2B];
+    const render = (es) => es.map((m, i) => pack(m, i === 2 ? layout : 'none'));
+    for (const withContinue of [false, true]) {
+      for (const warm of [false, true]) {
+        await runSwitchCheck({
+          label: `H6-R37 single_marker_U2 (${layout}, cont=${withContinue}, warm=${warm})`,
+          A,
+          B,
+          turnsA: withContinue ? [...render(A), contSentinel] : render(A),
+          turnsB: render(B),
+          warmPrefixB: warm ? B.slice(0, -1) : null,
+          turnsWarmB: warm ? render(B.slice(0, -1)) : null,
+        });
+      }
+    }
+  }
+
+  // H6-R38: User-ended parent destination (`[U1]` or `[U1, A1, U2]`) receiving branch `[U1, A1-A]` or
+  // `[U1, A1, U2, A2-A]` across id/strip/none/rescue/dual, cold & warm, with and without Continue sentinel
+  for (const len of ['short', 'long']) {
+    const A = len === 'short' ? [u1, a1A] : [u1, a1A, u2, a2A];
+    const B = A.slice(0, -1);
+    const nextB = len === 'short' ? [u1, a2B] : [u1, a1A, u2, a2B];
+    for (const style of ['id', 'strip', 'none', 'rescue', 'dual']) {
+      if (style === 'dual' && len === 'short') continue;
+      const render = (es) =>
+        es.map((m, i) =>
+          pack(
+            m,
+            style === 'rescue'
+              ? i === B.length
+                ? 'none'
+                : 'id'
+              : style === 'dual'
+                ? i < 2
+                  ? 'id'
+                  : 'none'
+                : style
+          )
+        );
+      for (const withContinue of [false, true]) {
+        for (const warm of [false, true]) {
+          await runSwitchCheck({
+            label: `H6-R38 user_ended_${len} (${style}, cont=${withContinue}, warm=${warm})`,
+            A,
+            B,
+            turnsA: withContinue ? [...render(A), contSentinel] : render(A),
+            turnsB: render(nextB),
+            warmPrefixB: warm ? B : null,
+            turnsWarmB: warm ? render(B) : null,
+            nextB,
+          });
+        }
+      }
+    }
+  }
+
+  // H6-R38 direct cold-Continue invariant: processRequestTurn with no baseline + CONTINUE_SENTINEL
+  // must stay transient passthrough (`nextScopeState === null`) and never bake CONTINUE_SENTINEL.
+  {
+    const coldCont = await processRequestTurn({
+      scopeKey: 'h6r38_cold_cont',
+      currRawMessages: [
+        { role: 'system', content: `${pad}<Status>\nHP: 80\n</Status>` },
+        marker,
+        pack(u1, 'id'),
+        pack(a1A, 'id'),
+        contSentinel,
+      ],
+      prevScopeState: null,
+      chatMessageIds: new Set(['u1', 'a-a1']),
+      settings: DEFAULT_SETTINGS,
+      apiKey: 'sk-or-v1-test-r38',
+      evaluateJevFn: makeL0Jev('status_tracker'),
+      nowMs: 1000,
+    });
+    assert.equal(coldCont.outcome, 'continue_transient');
+    assert.equal(coldCont.reason, 'continue_cold_passthrough');
+    assert.equal(coldCont.nextScopeState, null);
+  }
+});

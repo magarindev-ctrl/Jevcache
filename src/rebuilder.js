@@ -3029,6 +3029,20 @@ export async function processRequestTurn({
 
   // 1. First request protection (no previous baseline or no chat turn yet)
   if (!prevScopeState || !Array.isArray(prevScopeState.lastRawMessages) || !activeUser) {
+    // Never seed a cold baseline from a transient Continue request containing CONTINUE_SENTINEL (H6-R35, H6-R38).
+    if (
+      !prevScopeState &&
+      detectContinueRequest(rawList, null, chatMessageIds, initialChatMeta)
+    ) {
+      return {
+        outcome: 'continue_transient',
+        reason: 'continue_cold_passthrough',
+        messages: cloneMessages(rawList),
+        nextScopeState: null,
+        prefixPreserved: false,
+        jevResult: null,
+      };
+    }
     const baseFresh = buildBaselineState(
       scopeKey,
       rawList,

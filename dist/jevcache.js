@@ -14414,6 +14414,20 @@ async function processRequestTurn({
 
   // 1. First request protection (no previous baseline or no chat turn yet)
   if (!prevScopeState || !Array.isArray(prevScopeState.lastRawMessages) || !activeUser) {
+    // Never seed a cold baseline from a transient Continue request containing CONTINUE_SENTINEL (H6-R35, H6-R38).
+    if (
+      !prevScopeState &&
+      detectContinueRequest(rawList, null, chatMessageIds, initialChatMeta)
+    ) {
+      return {
+        outcome: 'continue_transient',
+        reason: 'continue_cold_passthrough',
+        messages: cloneMessages(rawList),
+        nextScopeState: null,
+        prefixPreserved: false,
+        jevResult: null,
+      };
+    }
     const baseFresh = buildBaselineState(
       scopeKey,
       rawList,
@@ -18972,6 +18986,46 @@ function createJevcacheController(api, options = {}) {
   }
 
   /**
+   * Recognize structural assistant prefill stubs (e.g. `Narrator prefill:`, `<thought>`, `### Response:`,
+   * `[Narration]`, `...`) vs full generated prose replies (e.g. `The gate creaks open.`), so a cold
+   * user-ended destination never misclassifies foreign assistant dialogue as a preset prefill (H6-R38).
+   */
+  function looksLikeAssistantPrefillStub(text) {
+    const t = typeof text === 'string' ? text.trim() : '';
+    if (!t || t.length > 160) return false;
+    if (/[:\-\u2014]\s*$/.test(t)) return true;
+    if (/(\.\.\.|\u2026)\s*$/.test(t)) return true;
+    if (/^<[^>\n]{1,40}>\s*$/.test(t) || /<[^/>\n]{1,40}>\s*$/.test(t)) return true;
+    if (/^(?:#{1,6}\s+|\[[^\]\n]{1,40}\]\s*$|\([^)\n]{1,40}\)\s*$|```|["'\u300c\u300e])/.test(t)) {
+      return !/[.!?。！？]\s*$/.test(t);
+    }
+    return false;
+  }
+
+  function isAllowedTrailingAssistantPrefill(
+    fp,
+    rawText,
+    { hasContinueSentinel = false, hasPrev = false, prevMatchedStore = false, storeEndsOnAssistant = false, confirmedPostFps = null } = {}
+  ) {
+    if (fp && confirmedPostFps && confirmedPostFps.has(fp)) {
+      return true;
+    }
+    if (hasContinueSentinel || storeEndsOnAssistant) {
+      return false;
+    }
+    if (hasPrev && prevMatchedStore) {
+      return false;
+    }
+    const text =
+      typeof rawText === 'string' && rawText
+        ? rawText
+        : fp && fp.startsWith('assistant\0')
+          ? fp.slice('assistant\0'.length)
+          : '';
+    return looksLikeAssistantPrefillStub(text);
+  }
+
+  /**
    * Ordered chronological store alignment for single-marker, memo-stripped multi-turn, and unmarked
    * fallback chats (H6-R14, H6-R21, H6-R27, H6-R28, H6-R29).
    * - Every marked/assistant/historical turn must align in strictly increasing chronological order
@@ -18981,7 +19035,12 @@ function createJevcacheController(api, options = {}) {
    *   permitted, while replaced historical turns inside a gap or unconfirmed user turns extending
    *   past a stored trailing assistant reply are rejected.
    */
-  function matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps = null) {
+  function matchesOrderedStoreWithUnmarkedDepthCards(
+    strictTurns,
+    scope,
+    confirmedPostFps = null,
+    prefillCtx = null
+  ) {
     const seq = scope?.chatMeta?.storeTurnSequence;
     if (!Array.isArray(seq) || seq.length < 2) return false;
     const storeEndsOnAssistant = seq[seq.length - 1]?.role === 'assistant';
@@ -19000,17 +19059,22 @@ function createJevcacheController(api, options = {}) {
 
     for (let k = strictTurns.length - 1; k >= 0; k--) {
       const t = strictTurns[k];
-      // Treat an unmatched trailing unmarked assistant message as a prefill ONLY when:
-      // - the live store ends on a user turn (normal turn + trailing prefill, H6-R25/R26), OR
-      // - this exact prefill fingerprint was already confirmed in this chat's previous post-chat
-      //   messages (empty-input Generate with recurring prefill).
-      // Otherwise, an unconfirmed trailing assistant reply extending past `[u1, a1]` (H6-R31) is rejected.
+      // Treat an unmatched trailing unmarked assistant message as a prefill ONLY when validated
+      // by `isAllowedTrailingAssistantPrefill` (never on Continue, never when store ends on
+      // assistant without prior confirmation, never for foreign prose replies on cold/warm chats,
+      // H6-R31, H6-R33, H6-R38).
       const isTrailingUnmarkedAssist =
         k === strictTurns.length - 1 &&
         !t.removable &&
         !t.hasMemo &&
         t.role === 'assistant' &&
-        (!storeEndsOnAssistant || Boolean(t.fp && confirmedPostFps && confirmedPostFps.has(t.fp)));
+        isAllowedTrailingAssistantPrefill(t.fp, '', {
+          hasContinueSentinel: Boolean(prefillCtx?.hasContinueSentinel),
+          hasPrev: Boolean(prefillCtx?.hasPrev),
+          prevMatchedStore: Boolean(prefillCtx?.prevMatchedStore),
+          storeEndsOnAssistant,
+          confirmedPostFps,
+        });
       const isUnmarkedUserCandidate =
         !t.removable && !t.hasMemo && t.role === 'user' && (t.inChatWindow || t.fallbackTurn);
 
@@ -19369,14 +19433,25 @@ function createJevcacheController(api, options = {}) {
 
     const isMultiTurnOrAssistant = strictTurns.length >= 2 || strictTurns.some((t) => t.role === 'assistant');
     const storeEndsOnAssistant = seq.length > 0 && seq[seq.length - 1]?.role === 'assistant';
+    const requestHasContinueSentinel = Boolean(
+      Array.isArray(rawMessages) &&
+        rawMessages.some((m) => m && typeof m.content === 'string' && m.content.trim() === CONTINUE_SENTINEL)
+    );
+    const prefillCtx = {
+      hasContinueSentinel: requestHasContinueSentinel,
+      hasPrev,
+      prevMatchedStore,
+      storeEndsOnAssistant,
+      confirmedPostFps,
+    };
 
-    // Shared trailing-unmarked-turn correspondence check (H6-R24, H6-R27, H6-R31..R33, H6-R35, H6-R36):
+    // Shared trailing-unmarked-turn correspondence check (H6-R24, H6-R27, H6-R31..R33, H6-R35..R38):
     // When historical turns keep canonical/removable markers and newer turn(s) lose both `memo` and
     // `removable` (single-marker or multi-marker), independently validate BOTH:
     //  1) unmarked trailing user turns (must match `latestStoreUser` when absent from `strictTurns`,
     //     or belong to `confirmedPostFps` when extending past a stored assistant without Continue), AND
     //  2) unmarked trailing assistant turns (validated independently of trailing-user rescue AND
-    //     independently of `CONTINUE_SENTINEL` so divergent assistant dialogue can never slip through).
+    //     independently of `CONTINUE_SENTINEL` so divergent/foreign assistant dialogue can never slip through).
     const hasTrailingUnmarkedMismatch = () => {
       if (!Array.isArray(rawMessages) || rawMessages.length === 0 || !latestStoreUser) {
         return false;
@@ -19401,9 +19476,7 @@ function createJevcacheController(api, options = {}) {
       }
       if (lastMarkedIdx < 0) return false;
 
-      const hasContinueSentinel = rawMessages.some(
-        (m) => m && typeof m.content === 'string' && m.content.trim() === CONTINUE_SENTINEL
-      );
+      const hasContinueSentinel = requestHasContinueSentinel;
       const trailingUnmarkedUsers = [];
       const trailingUnmarkedAssists = [];
       let lastTrailingUserRawIdx = -1;
@@ -19420,7 +19493,7 @@ function createJevcacheController(api, options = {}) {
           trailingUnmarkedUsers.push({ msg: m, fp: txt ? `user\0${txt}` : '', rawIdx: i });
           lastTrailingUserRawIdx = i;
         } else {
-          trailingUnmarkedAssists.push({ msg: m, fp: txt ? `assistant\0${txt}` : '', rawIdx: i });
+          trailingUnmarkedAssists.push({ msg: m, text: txt, fp: txt ? `assistant\0${txt}` : '', rawIdx: i });
         }
       }
 
@@ -19452,7 +19525,7 @@ function createJevcacheController(api, options = {}) {
       }
 
       // (2) Independent unmarked trailing assistant validation (runs EVEN AFTER trailing-user rescue
-      //     AND EVEN WHEN `CONTINUE_SENTINEL` is present, H6-R35 & H6-R36)
+      //     AND EVEN WHEN `CONTINUE_SENTINEL` is present, H6-R35, H6-R36, H6-R38)
       if (trailingUnmarkedAssists.length > 0) {
         const storeFps = scope?.chatMeta?.storeTurnFingerprints;
         if (storeEndsOnAssistant) {
@@ -19473,14 +19546,20 @@ function createJevcacheController(api, options = {}) {
             }
           }
         } else {
-          // Store ends on a user turn: a trailing prefill AFTER `lastTrailingUserRawIdx` is allowed,
-          // but any unmarked assistant turn sitting BEFORE a trailing user turn is historical dialogue
-          // and must exist in the live store.
-          for (const aEntry of trailingUnmarkedAssists) {
-            if (aEntry.rawIdx < lastTrailingUserRawIdx) {
+          // Store ends on a user turn:
+          // - Any unmarked assistant BEFORE `lastTrailingUserRawIdx` is historical dialogue -> must exist in store.
+          // - Any unmarked assistant AFTER `lastTrailingUserRawIdx` (or trailing after marked user) must either
+          //   be a confirmed recurring prefill or a cold structural prefill stub (never Continue or foreign prose, H6-R38).
+          for (let k = 0; k < trailingUnmarkedAssists.length; k++) {
+            const aEntry = trailingUnmarkedAssists[k];
+            const isVeryLastAssist =
+              k === trailingUnmarkedAssists.length - 1 && aEntry.rawIdx > lastTrailingUserRawIdx;
+            if (!isVeryLastAssist) {
               if (!aEntry.fp || !storeFps || !storeFps.has(aEntry.fp)) {
                 return true;
               }
+            } else if (!isAllowedTrailingAssistantPrefill(aEntry.fp, aEntry.text, prefillCtx)) {
+              return true;
             }
           }
         }
@@ -19523,20 +19602,19 @@ function createJevcacheController(api, options = {}) {
     if (isFallbackOnly) {
       const hasAnyAssistant = strictTurns.some((t) => t.role === 'assistant');
       // Single unmarked user + trailing unmatched assistant prefill -> validate sole user turn strictly
-      // ONLY when the live store does NOT end on an assistant turn OR the trailing assistant is a
-      // confirmed recurring prefill of this chat (so divergent `[u1, a1-A]` vs `[u1, a1-B]` is rejected, H6-R33).
+      // ONLY when the trailing assistant qualifies as a legitimate prefill (H6-R33, H6-R38).
       if (
         strictTurns.length === 2 &&
         strictTurns[0].role === 'user' &&
         strictTurns[1].role === 'assistant' &&
         turnMatchesScopeStore(strictTurns[1], scope) === false &&
-        (!storeEndsOnAssistant || Boolean(strictTurns[1].fp && confirmedPostFps.has(strictTurns[1].fp)))
+        isAllowedTrailingAssistantPrefill(strictTurns[1].fp, '', prefillCtx)
       ) {
         return !matchesSingleUserTurn(strictTurns[0]);
       }
       if (hasAnyAssistant) {
         // Multi-turn with assistant reply(s): require ordered chronological store correspondence reaching the live active user.
-        if (matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps)) {
+        if (matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps, prefillCtx)) {
           return false;
         }
         // Special case: Turn 1 (single user + post-chat cards + trailing unmatched assistant prefill, no stored assistant yet).
@@ -19547,8 +19625,7 @@ function createJevcacheController(api, options = {}) {
         if (
           !nonTrailingAssist &&
           lastIsUnmatchedAssist &&
-          (!storeEndsOnAssistant ||
-            Boolean(strictTurns[strictTurns.length - 1].fp && confirmedPostFps.has(strictTurns[strictTurns.length - 1].fp)))
+          isAllowedTrailingAssistantPrefill(strictTurns[strictTurns.length - 1].fp, '', prefillCtx)
         ) {
           const userTurns = strictTurns.slice(0, -1).filter((t) => t.role === 'user');
           return !userTurns.some((t) => matchesSingleUserTurn(t));
@@ -19561,12 +19638,16 @@ function createJevcacheController(api, options = {}) {
     }
 
     // Check ordered chronological store correspondence first when unmarked inline depth cards (Depth-1, Depth-2, ...)
-    // may appear inside a single-marker conversation window (H6-R17, H6-R21).
+    // may appear inside a single-marker conversation window (H6-R17, H6-R21), then ALWAYS run trailing
+    // unmarked validation (H6-R37).
     const hasUnmarkedUserInWindow = strictTurns.some(
       (t) => !t.removable && !t.hasMemo && t.role === 'user' && t.inChatWindow
     );
-    if (hasUnmarkedUserInWindow && matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps)) {
-      return false;
+    if (
+      hasUnmarkedUserInWindow &&
+      matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps, prefillCtx)
+    ) {
+      return hasTrailingUnmarkedMismatch();
     }
 
     // 1. Every non-final turn must correspond to the resolved live chat store (or persisted history of this scope).
@@ -19622,7 +19703,7 @@ function createJevcacheController(api, options = {}) {
       // correspondence reaching the live active turn so repeated RP inputs ("Keep going." or repeated
       // assistant text) matching an older turn cannot bypass validation (H6-R27, H6-R28, H6-R31).
       if (strictTurns.length >= 2) {
-        if (!matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps)) {
+        if (!matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps, prefillCtx)) {
           return true;
         }
       } else if (lastTurn.role === 'assistant' && !turnMatchesSeqEntry(lastTurn, seq[seq.length - 1])) {
