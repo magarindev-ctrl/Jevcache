@@ -4161,40 +4161,67 @@ function offsetToLineIndex(lineStarts, offset) {
   return lo;
 }
 
-function extractXmlAttrId(attrChunk) {
+function extractXmlAttrInfo(attrChunk) {
   if (!attrChunk) return null;
   const attrs = new Map();
   const attrRe = /\b([A-Za-z_][\w:-]*)\s*=\s*(?:"([^"]{1,64})"|'([^']{1,64})'|([^\s"'=<>`]{1,64}))/g;
   let m;
   while ((m = attrRe.exec(attrChunk)) !== null) {
-    const k = m[1].toLowerCase();
-    const v = normalizeFieldLabel(m[2] ?? m[3] ?? m[4] ?? '', { allowPureNumber: true });
-    if (v && !attrs.has(k)) attrs.set(k, v);
+    const rawKey = m[1];
+    const k = rawKey.toLowerCase();
+    const rawVal = String(m[2] ?? m[3] ?? m[4] ?? '').trim();
+    const normVal = normalizeFieldLabel(rawVal, { allowPureNumber: true });
+    if (normVal && !attrs.has(k)) {
+      attrs.set(k, {
+        attrId: `${k}=${normVal}`,
+        attrDisplay: `${rawKey}="${rawVal.replace(/["<>]/g, '')}"`,
+      });
+    }
   }
   for (const key of ['id', 'name', 'key', 'char', 'character', 'entity', 'label', 'slot', 'type']) {
-    if (attrs.has(key)) return `${key}=${attrs.get(key)}`;
+    if (attrs.has(key)) return attrs.get(key);
+  }
+  return null;
+}
+
+function extractOwnerHeaderInfo(line) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed || trimmed.length > 96) return null;
+  // Bracketed entity header: [Alice], [파티원 A]
+  const br = trimmed.match(/^\[([^\[\]\r\n]{1,48})\]\s*:?\s*$/);
+  if (br) {
+    const display = br[1].trim();
+    const key = normalizeFieldLabel(display);
+    return key ? { key, display, kind: 'section' } : null;
+  }
+  // Markdown subheading: ### Alice
+  const md = trimmed.match(/^#{1,6}\s+(.{1,60})$/);
+  if (md) {
+    const display = md[1].trim();
+    const key = normalizeFieldLabel(display);
+    return key ? { key, display, kind: 'section' } : null;
+  }
+  // Bold-only entity header: **Alice** or **Alice**:
+  const bold = trimmed.match(/^\*\*([^*\r\n]{1,48})\*\*\s*:?\s*$/);
+  if (bold) {
+    const display = bold[1].trim();
+    const key = normalizeFieldLabel(display);
+    return key ? { key, display, kind: 'section' } : null;
+  }
+  // Explicit entity name line: Name: Alice / 이름: 앨리스 / Character: Bob
+  const named = trimmed.match(
+    /^(?:[-*•+▪▫◆◇▶▷]\s+)?(?:name|이름|character|캐릭터|캐릭|인물|member|대상|npc|pc|title|제목)\s*[:：=]\s*([^\r\n]{1,48})$/i
+  );
+  if (named) {
+    const display = named[1].trim();
+    const key = normalizeFieldLabel(display);
+    return key ? { key, display, kind: 'named_field' } : null;
   }
   return null;
 }
 
 function extractOwnerHeaderLabel(line) {
-  const trimmed = String(line || '').trim();
-  if (!trimmed || trimmed.length > 96) return null;
-  // Bracketed entity header: [Alice], [파티원 A]
-  const br = trimmed.match(/^\[([^\[\]\r\n]{1,48})\]\s*:?\s*$/);
-  if (br) return normalizeFieldLabel(br[1]);
-  // Markdown subheading: ### Alice
-  const md = trimmed.match(/^#{1,6}\s+(.{1,60})$/);
-  if (md) return normalizeFieldLabel(md[1]);
-  // Bold-only entity header: **Alice** or **Alice**:
-  const bold = trimmed.match(/^\*\*([^*\r\n]{1,48})\*\*\s*:?\s*$/);
-  if (bold) return normalizeFieldLabel(bold[1]);
-  // Explicit entity name line: Name: Alice / 이름: 앨리스 / Character: Bob
-  const named = trimmed.match(
-    /^(?:[-*•+▪▫◆◇▶▷]\s+)?(?:name|이름|character|캐릭터|캐릭|인물|member|대상|npc|pc|title|제목)\s*[:：=]\s*([^\r\n]{1,48})$/i
-  );
-  if (named) return normalizeFieldLabel(named[1]);
-  return null;
+  return extractOwnerHeaderInfo(line)?.key || null;
 }
 
 function parseAllXmlBlocks(text, lineStarts, lines) {
@@ -4209,9 +4236,11 @@ function parseAllXmlBlocks(text, lineStarts, lines) {
     const isSelfClose = match[4] === '/';
     if (isSelfClose) continue;
     if (!isClose) {
+      const attrInfo = extractXmlAttrInfo(attrChunk);
       stack.push({
         name,
-        attrId: extractXmlAttrId(attrChunk),
+        attrId: attrInfo?.attrId || null,
+        attrDisplay: attrInfo?.attrDisplay || null,
         openStart: match.index,
         openEnd: match.index + match[0].length,
         parentOpenStart: stack.length > 0 ? stack[stack.length - 1].openStart : -1,
@@ -4224,6 +4253,7 @@ function parseAllXmlBlocks(text, lineStarts, lines) {
           blocks.push({
             tag: open.name,
             attrId: open.attrId,
+            attrDisplay: open.attrDisplay,
             start: open.openStart,
             end: closeEnd,
             startLine: offsetToLineIndex(lineStarts, open.openStart),
@@ -4240,16 +4270,19 @@ function parseAllXmlBlocks(text, lineStarts, lines) {
 
   const byOpenStart = new Map();
   const byParentAndTag = new Map();
+  const tagTotalCounts = new Map();
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
     byOpenStart.set(b.start, b);
-    const gk = `${b.parentOpenStart}:${b.tag.toLowerCase()}`;
+    const tl = b.tag.toLowerCase();
+    tagTotalCounts.set(tl, (tagTotalCounts.get(tl) || 0) + 1);
+    const gk = `${b.parentOpenStart}:${tl}`;
     const grp = byParentAndTag.get(gk) || [];
     grp.push(b);
     byParentAndTag.set(gk, grp);
   }
 
-  // Assign stable local instance IDs for repeated or attributed tags
+  // Assign stable local instance IDs & human-readable display labels for repeated/attributed tags
   for (const grp of byParentAndTag.values()) {
     const isMulti = grp.length > 1;
     const ownerCandidates = isMulti
@@ -4260,7 +4293,7 @@ function parseAllXmlBlocks(text, lineStarts, lines) {
             const t = String(lines[li] || '').trim();
             if (!t || /^<\//.test(t)) continue;
             checked += 1;
-            const ow = extractOwnerHeaderLabel(t);
+            const ow = extractOwnerHeaderInfo(t);
             if (ow) return ow;
           }
           return null;
@@ -4268,45 +4301,77 @@ function parseAllXmlBlocks(text, lineStarts, lines) {
       : [];
     const ownerCounts = new Map();
     for (const ow of ownerCandidates) {
-      if (ow) ownerCounts.set(ow, (ownerCounts.get(ow) || 0) + 1);
+      if (ow) ownerCounts.set(ow.key, (ownerCounts.get(ow.key) || 0) + 1);
     }
     const localSeen = new Map();
     for (let i = 0; i < grp.length; i++) {
       const b = grp[i];
       let localId;
+      let localDisplay;
       if (b.attrId) {
         localId = `${b.tag}[${encodeFieldToken(b.attrId)}]`;
+        localDisplay = `<${b.tag} ${b.attrDisplay}>`;
       } else if (isMulti) {
         const ow = ownerCandidates[i];
-        if (ow && ownerCounts.get(ow) === 1) {
-          localId = `${b.tag}[owner=${encodeFieldToken(ow)}]`;
+        if (ow && ownerCounts.get(ow.key) === 1) {
+          localId = `${b.tag}[owner=${encodeFieldToken(ow.key)}]`;
+          localDisplay = `<${b.tag} (${ow.display})>`;
         } else {
           localId = `${b.tag}#${i}`;
+          localDisplay = `<${b.tag} #${i + 1}>`;
         }
       } else {
         localId = b.tag;
+        localDisplay = `<${b.tag}>`;
       }
       const seenCount = localSeen.get(localId) || 0;
       localSeen.set(localId, seenCount + 1);
       b.localInstanceId = seenCount > 0 ? `${localId}#${seenCount}` : localId;
+      b.localDisplay = seenCount > 0 ? `${localDisplay} #${seenCount + 1}` : localDisplay;
       b.isDistinctInstance = Boolean(b.attrId || isMulti);
     }
   }
 
-  // Propagate distinguishing ancestor prefixes so nested <Member id="Alice"><Stats> stays distinct
-  // from <Member id="Bob"><Stats>, while unique <Party><Status> keeps simply "Status".
+  // Build full structural XML ancestor path (`Party/Hero/Stats` vs `Party/Companion/Stats`,
+  // `Party/Member[id=alice]` vs `Party/Member[id=bob]`) AND track ancestor instance IDs
+  // so nested containers never collide and L0/L1/L2/L3 bidirectional invalidation stays exact.
   for (const b of blocks) {
-    const chain = [b.localInstanceId];
-    let pStart = b.parentOpenStart;
+    const rawAncestors = [];
+    let cur = b;
     let depth = 0;
-    while (pStart >= 0 && depth < 6) {
-      const parent = byOpenStart.get(pStart);
-      if (!parent) break;
-      if (parent.isDistinctInstance) chain.unshift(parent.localInstanceId);
-      pStart = parent.parentOpenStart;
+    while (cur && depth < 7) {
+      rawAncestors.unshift(cur);
+      cur = cur.parentOpenStart >= 0 ? byOpenStart.get(cur.parentOpenStart) : null;
       depth += 1;
     }
-    b.instanceId = chain.join('/');
+    const pathIds = [];
+    const ancestorInstanceIds = [];
+    for (let i = 0; i < rawAncestors.length; i++) {
+      pathIds.push(rawAncestors[i].localInstanceId);
+      ancestorInstanceIds.unshift(pathIds.join('/'));
+    }
+    b.instanceId = ancestorInstanceIds[0];
+    b.ancestorInstanceIds = ancestorInstanceIds;
+
+    // Human-readable display path: keep simple `<Tag>` when top-level or globally unique without
+    // distinct ancestors; include parent tags when disambiguating nested/repeated tags (e.g. `<Hero> > <Stats>`).
+    const needsParentDisplay =
+      rawAncestors.length > 1 &&
+      ((tagTotalCounts.get(b.tag.toLowerCase()) || 0) > 1 ||
+        rawAncestors.slice(0, -1).some((anc) => anc.isDistinctInstance));
+    if (needsParentDisplay) {
+      // Omit a single outermost wrapper if the immediate parent already distinguishes (e.g. <Hero> > <Stats>)
+      // or show all distinct + immediate parent tags up to 3 levels for clarity.
+      const relevant = rawAncestors.filter(
+        (anc, idx) =>
+          idx === rawAncestors.length - 1 ||
+          idx === rawAncestors.length - 2 ||
+          anc.isDistinctInstance
+      );
+      b.displayPath = relevant.slice(-3).map((anc) => anc.localDisplay).join(' > ');
+    } else {
+      b.displayPath = b.localDisplay;
+    }
   }
 
   return blocks;
@@ -4402,15 +4467,33 @@ function createTextStructureIndex(text) {
     const fieldCounts = new Map();
     const fieldLines = new Map();
     const lineOwner = new Map();
+    const ownerDisplayByKey = new Map();
+    const ownerHeaderCounts = new Map();
     const ownerFieldCounts = new Map();
     let currentOwner = null;
+    let currentOwnerKind = null;
+    let sawBlankSinceHeader = false;
     for (let li = sLine; li <= eLine; li++) {
       const raw = lines[li];
       const trimmed = raw.trim();
-      if (!trimmed) continue;
-      const ownerHdr = extractOwnerHeaderLabel(trimmed);
+      if (!trimmed) {
+        sawBlankSinceHeader = true;
+        continue;
+      }
+      const ownerHdr = extractOwnerHeaderInfo(trimmed);
       if (ownerHdr) {
-        currentOwner = ownerHdr;
+        if (ownerHdr.kind === 'section' || currentOwnerKind !== 'section' || sawBlankSinceHeader) {
+          currentOwner = ownerHdr.key;
+          currentOwnerKind = ownerHdr.kind;
+          sawBlankSinceHeader = false;
+          if (!ownerDisplayByKey.has(ownerHdr.key)) {
+            ownerDisplayByKey.set(ownerHdr.key, ownerHdr.display);
+          }
+          ownerHeaderCounts.set(ownerHdr.key, (ownerHeaderCounts.get(ownerHdr.key) || 0) + 1);
+        }
+      }
+      if (currentOwner) {
+        lineOwner.set(li, currentOwner);
       }
       const fId = getLineFieldId(li, enclosingTag);
       if (fId) {
@@ -4419,7 +4502,6 @@ function createTextStructureIndex(text) {
         if (list) list.push(li);
         else fieldLines.set(fId, [li]);
         if (currentOwner) {
-          lineOwner.set(li, currentOwner);
           const ok = `${currentOwner}\0${fId}`;
           ownerFieldCounts.set(ok, (ownerFieldCounts.get(ok) || 0) + 1);
         }
@@ -4430,6 +4512,8 @@ function createTextStructureIndex(text) {
       fieldCounts,
       fieldLines,
       lineOwner,
+      ownerDisplayByKey,
+      ownerHeaderCounts,
       ownerFieldCounts,
     };
     containerStatsCache.set(cKey, stats);
@@ -4605,6 +4689,60 @@ function extractStableFieldId(text, options = {}) {
 }
 
 /**
+ * Single canonical per-field identifier generator shared by L0 single fields, L0 compound edits,
+ * L1 paragraphs, and L2/L3 coverage keys so a logical field ALWAYS produces the exact same suffix
+ * regardless of which sibling fields changed or which boundary level was chosen.
+ */
+function describeFieldAtLine(lineIdx, fieldId, containerStats, scopeStartLine = 0) {
+  const encFid = encodeFieldToken(fieldId);
+  if (!containerStats || containerStats.status !== 'indexed') {
+    const rel = Math.max(0, lineIdx - scopeStartLine);
+    return {
+      fieldId,
+      canonicalSuffix: `field:${encFid}:rel${rel}`,
+      uniqueness: 'unknown',
+      ownerLabel: null,
+      ownerDisplayLabel: null,
+      ambiguous: true,
+    };
+  }
+  const ow = containerStats.lineOwner.get(lineIdx) || null;
+  const owDisplay = ow ? containerStats.ownerDisplayByKey.get(ow) || ow : null;
+  const count = containerStats.fieldCounts.get(fieldId) || 0;
+  if (count <= 1) {
+    return {
+      fieldId,
+      canonicalSuffix: `field:${encFid}`,
+      uniqueness: 'unique',
+      ownerLabel: ow,
+      ownerDisplayLabel: owDisplay,
+      ambiguous: false,
+    };
+  }
+  if (ow && (containerStats.ownerFieldCounts.get(`${ow}\0${fieldId}`) || 0) === 1) {
+    return {
+      fieldId,
+      canonicalSuffix: `owner:${encodeFieldToken(ow)}:field:${encFid}`,
+      uniqueness: 'duplicate',
+      ownerLabel: ow,
+      ownerDisplayLabel: owDisplay,
+      ambiguous: false,
+    };
+  }
+  const occList = containerStats.fieldLines.get(fieldId) || [];
+  const ordIdx = occList.indexOf(lineIdx);
+  const occTag = ordIdx >= 0 ? `occ${ordIdx}` : `rel${Math.max(0, lineIdx - scopeStartLine)}`;
+  return {
+    fieldId,
+    canonicalSuffix: `field:${encFid}:${occTag}`,
+    uniqueness: 'duplicate',
+    ownerLabel: ow,
+    ownerDisplayLabel: owDisplay,
+    ambiguous: false,
+  };
+}
+
+/**
  * Build deduplicated L0..L4 deterministic candidate boundaries for a changed span in `text`.
  */
 function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
@@ -4629,6 +4767,8 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
       enclosingTag: b.tag,
       enclosingHeading: null,
       instanceId: b.instanceId || b.tag,
+      ancestorInstanceIds: b.ancestorInstanceIds || [b.instanceId || b.tag],
+      displayPath: b.displayPath || `<${b.tag}>`,
     })),
     ...mdSections.map((s) => ({
       start: s.start,
@@ -4639,6 +4779,8 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
       enclosingTag: null,
       enclosingHeading: s.heading,
       instanceId: s.instanceId || s.heading,
+      ancestorInstanceIds: [s.instanceId || s.heading],
+      displayPath: s.heading,
     })),
   ].sort((a, b) => (a.end - a.start) - (b.end - b.start));
 
@@ -4684,6 +4826,8 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
       enclosingTag: compactStructural[0].enclosingTag,
       enclosingHeading: compactStructural[0].enclosingHeading,
       containerInstanceId: compactStructural[0].instanceId,
+      ancestorContainerIds: compactStructural[0].ancestorInstanceIds,
+      containerDisplayPath: compactStructural[0].displayPath,
     });
   }
 
@@ -4696,6 +4840,8 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
       enclosingTag: compactStructural[1].enclosingTag,
       enclosingHeading: compactStructural[1].enclosingHeading,
       containerInstanceId: compactStructural[1].instanceId,
+      ancestorContainerIds: compactStructural[1].ancestorInstanceIds,
+      containerDisplayPath: compactStructural[1].displayPath,
     });
   }
 
@@ -4730,6 +4876,7 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
   const scopeEndLine = innerContainer ? innerContainer.endLine : structureIndex.lines.length - 1;
   const scopeEncTag = innerContainer?.enclosingTag || '';
   const containerStats = structureIndex.getContainerStats(scopeStartLine, scopeEndLine, scopeEncTag);
+  const innerAncestors = innerContainer?.ancestorInstanceIds || (innerContainer ? [innerContainer.instanceId] : null);
 
   for (const c of rawCandidates) {
     const sliced = text.slice(c.start, c.end).trim();
@@ -4747,53 +4894,91 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
         : null;
 
     let fieldIds = null;
+    let fieldCanonicalSuffixes = null;
     let fieldUniqueness = null;
     let ownerLabel = null;
+    let ownerDisplayLabel = null;
     let ownerFieldUnique = false;
+    let ownerUniqueInContainer = false;
     let fieldOccurrenceOrdinal = null;
     let coveredFieldIds = null;
+    let coveredFieldSpecs = null;
 
     if (isSubContainer) {
+      // Extract structural owner independently of field parsing so owner-headed L1 paragraphs
+      // (e.g. `[Alice]\nHP: 85\nRole: Knight`) preserve their entity identity across shifts.
+      if (containerStats.status === 'indexed') {
+        const spanOwners = new Set();
+        for (let li = lineStart; li <= lineEnd; li++) {
+          if (!String(structureIndex.lines[li] || '').trim()) continue;
+          const ow = containerStats.lineOwner.get(li);
+          if (ow) spanOwners.add(ow);
+        }
+        if (spanOwners.size === 1) {
+          const soleOwner = [...spanOwners][0];
+          ownerLabel = soleOwner;
+          ownerDisplayLabel = containerStats.ownerDisplayByKey.get(soleOwner) || soleOwner;
+          ownerUniqueInContainer = (containerStats.ownerHeaderCounts.get(soleOwner) || 0) === 1;
+        }
+      }
+
       fieldIds = extractStableFieldIds(sliced, { enclosingTag: scopeEncTag });
       if (fieldIds && fieldIds.length > 0) {
-        if (containerStats.status !== 'indexed') {
-          fieldUniqueness = 'unknown';
-        } else {
-          const primaryId = fieldIds[0];
-          const anyDup = fieldIds.some((fid) => (containerStats.fieldCounts.get(fid) || 0) > 1);
-          fieldUniqueness = anyDup ? 'duplicate' : 'unique';
-          if (anyDup) {
-            // Find the actual line index of primaryId within [lineStart..lineEnd]
-            let firstFieldLine = lineStart;
-            for (let li = lineStart; li <= lineEnd; li++) {
-              if (structureIndex.getLineFieldId(li, scopeEncTag) === primaryId) {
-                firstFieldLine = li;
-                break;
-              }
-            }
-            const ow = containerStats.lineOwner.get(firstFieldLine) || null;
-            if (ow) {
-              ownerLabel = ow;
-              ownerFieldUnique = fieldIds.every(
-                (fid) => (containerStats.ownerFieldCounts.get(`${ow}\0${fid}`) || 0) === 1
-              );
-            }
-            const occList = containerStats.fieldLines.get(primaryId) || [];
-            const ordIdx = occList.indexOf(firstFieldLine);
-            if (ordIdx >= 0) fieldOccurrenceOrdinal = ordIdx;
+        // Match each non-empty line in [lineStart..lineEnd] to its exact canonical field descriptor
+        const specs = [];
+        for (let li = lineStart; li <= lineEnd; li++) {
+          const tLine = String(structureIndex.lines[li] || '').trim();
+          if (!tLine) continue;
+          const fid = structureIndex.getLineFieldId(li, scopeEncTag);
+          if (fid) {
+            specs.push({
+              lineIdx: li,
+              ...describeFieldAtLine(li, fid, containerStats, scopeStartLine),
+            });
           }
+        }
+        if (specs.length === fieldIds.length) {
+          fieldCanonicalSuffixes = specs.map((s) => s.canonicalSuffix);
+          if (containerStats.status !== 'indexed') {
+            fieldUniqueness = 'unknown';
+          } else {
+            const anyDup = specs.some((s) => s.uniqueness === 'duplicate');
+            fieldUniqueness = anyDup ? 'duplicate' : 'unique';
+            if (anyDup) {
+              const firstDup = specs.find((s) => s.uniqueness === 'duplicate') || specs[0];
+              if (firstDup.ownerLabel) {
+                ownerLabel = firstDup.ownerLabel;
+                ownerDisplayLabel = firstDup.ownerDisplayLabel || firstDup.ownerLabel;
+                ownerFieldUnique = specs
+                  .filter((s) => s.uniqueness === 'duplicate')
+                  .every((s) => (containerStats.ownerFieldCounts.get(`${s.ownerLabel}\0${s.fieldId}`) || 0) === 1);
+              }
+              const occList = containerStats.fieldLines.get(firstDup.fieldId) || [];
+              const ordIdx = occList.indexOf(firstDup.lineIdx);
+              if (ordIdx >= 0) fieldOccurrenceOrdinal = ordIdx;
+            }
+          }
+        } else {
+          fieldUniqueness = containerStats.status !== 'indexed' ? 'unknown' : 'unique';
         }
       }
     }
 
-    // Collect distinct field IDs covered by this candidate (for compound/container ref invalidation)
+    // Collect exact canonical per-field coverage specs for this candidate (using the SAME
+    // describeFieldAtLine function used by standalone L0 fields!) so compound/L1/L2/L3 updates
+    // invalidate every covered field cleanly regardless of mixed unique/duplicate fields.
     if (containerStats.status === 'indexed' && lineEnd - lineStart <= 200) {
-      const cov = new Set();
-      for (let li = lineStart; li <= lineEnd && cov.size < 64; li++) {
+      const covIds = new Set();
+      const covSpecs = new Set();
+      for (let li = lineStart; li <= lineEnd && covSpecs.size < 64; li++) {
         const fid = structureIndex.getLineFieldId(li, scopeEncTag);
-        if (fid) cov.add(fid);
+        if (fid) {
+          covIds.add(fid);
+          covSpecs.add(describeFieldAtLine(li, fid, containerStats, scopeStartLine).canonicalSuffix);
+        }
       }
-      if (cov.size > 0) coveredFieldIds = [...cov];
+      if (covIds.size > 0) coveredFieldIds = [...covIds];
+      if (covSpecs.size > 0) coveredFieldSpecs = [...covSpecs];
     }
 
     const candidate = {
@@ -4805,14 +4990,19 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
       enclosingTag: c.enclosingTag || null,
       enclosingHeading: c.enclosingHeading || null,
       containerInstanceId: c.containerInstanceId || (isSubContainer ? innerContainer?.instanceId || null : null),
+      ancestorContainerIds: c.ancestorContainerIds || (isSubContainer ? innerAncestors : null),
+      containerDisplayPath: c.containerDisplayPath || (isSubContainer ? innerContainer?.displayPath || null : null),
+      containerLineCount: scopeEndLine - scopeStartLine + 1,
       lineStart,
       ...(relLineInContainer !== null ? { relLineInContainer } : {}),
       ...(fieldIds ? { fieldIds } : {}),
+      ...(fieldCanonicalSuffixes ? { fieldCanonicalSuffixes } : {}),
       ...(fieldUniqueness ? { fieldUniqueness } : {}),
       ...(fieldUniqueness === 'duplicate' ? { fieldDuplicateInContainer: true } : {}),
-      ...(ownerLabel ? { ownerLabel, ownerFieldUnique } : {}),
+      ...(ownerLabel ? { ownerLabel, ownerDisplayLabel, ownerFieldUnique, ownerUniqueInContainer } : {}),
       ...(fieldOccurrenceOrdinal !== null ? { fieldOccurrenceOrdinal } : {}),
       ...(coveredFieldIds ? { coveredFieldIds } : {}),
+      ...(coveredFieldSpecs ? { coveredFieldSpecs } : {}),
     };
     const existing = bySpan.get(spanKey);
     if (!existing || (priorityRank[candidate.level] || 0) > (priorityRank[existing.level] || 0)) {
@@ -5733,6 +5923,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       const enclosingTag = sectionCand?.enclosingTag || null;
       const enclosingHeading = sectionCand?.enclosingHeading || null;
       const containerInstanceId = sectionCand?.containerInstanceId || null;
+      const containerDisplayPath = sectionCand?.containerDisplayPath || null;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -5762,6 +5953,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           enclosingTag,
           enclosingHeading,
           containerInstanceId,
+          containerDisplayPath,
           matchedLorebook,
           positionLabel: `${capitalizeRole(currMsg.role)} #${origCurrIdx + 1}`,
           stableKeySeed: `${currMsg.role || 'system'}:${origCurrIdx}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
@@ -5825,6 +6017,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       const enclosingTag = sectionCand?.enclosingTag || null;
       const enclosingHeading = sectionCand?.enclosingHeading || null;
       const containerInstanceId = sectionCand?.containerInstanceId || null;
+      const containerDisplayPath = sectionCand?.containerDisplayPath || null;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -5855,6 +6048,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           enclosingTag,
           enclosingHeading,
           containerInstanceId,
+          containerDisplayPath,
           matchedLorebook,
           positionLabel: `Trailing-Slot -${sp.shiftedTailOffset} (${capitalizeRole(sp.currMsg.role)})`,
           stableKeySeed: `shifted_tail:${sp.shiftedTailOffset}:${sp.currMsg.role || 'user'}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
@@ -6109,6 +6303,7 @@ function extractFrozenTailSlotDiffs(
       const enclosingTag = sectionCand?.enclosingTag || null;
       const enclosingHeading = sectionCand?.enclosingHeading || null;
       const containerInstanceId = sectionCand?.containerInstanceId || null;
+      const containerDisplayPath = sectionCand?.containerDisplayPath || null;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -6141,6 +6336,7 @@ function extractFrozenTailSlotDiffs(
           enclosingTag,
           enclosingHeading,
           containerInstanceId,
+          containerDisplayPath,
           matchedLorebook,
           positionLabel: `Post-Slot -${neg} (${capitalizeRole(cm.role)})`,
           stableKeySeed: `tail:${neg}:${cm.role || 'system'}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
@@ -6778,7 +6974,7 @@ function priorityTier(score) {
 /**
  * Build a human/LLM-friendly source label combining Jev's category + deterministic structural hints.
  */
-function buildSourceLabel(hunk, decision) {
+function buildSourceLabel(hunk, decision, selectedCandidate = null) {
   const catLabel = SOURCE_CATEGORY_LABELS[decision.sourceCategory] || SOURCE_CATEGORY_LABELS.other_dynamic;
   const mdParts = [];
   const plainParts = [];
@@ -6786,12 +6982,22 @@ function buildSourceLabel(hunk, decision) {
     mdParts.push(`\`${hunk.hints.matchedLorebook}\``);
     plainParts.push(hunk.hints.matchedLorebook);
   }
-  if (hunk.hints?.enclosingTag) {
-    mdParts.push(`\`<${hunk.hints.enclosingTag}>\``);
-    plainParts.push(`<${hunk.hints.enclosingTag}>`);
-  } else if (hunk.hints?.enclosingHeading) {
-    mdParts.push(`\`${hunk.hints.enclosingHeading}\``);
-    plainParts.push(hunk.hints.enclosingHeading);
+  const structDisplay =
+    selectedCandidate?.containerDisplayPath ||
+    hunk.hints?.containerDisplayPath ||
+    (selectedCandidate?.enclosingTag
+      ? `<${selectedCandidate.enclosingTag}>`
+      : hunk.hints?.enclosingTag
+        ? `<${hunk.hints.enclosingTag}>`
+        : selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '');
+  if (structDisplay) {
+    mdParts.push(`\`${structDisplay}\``);
+    plainParts.push(structDisplay);
+  }
+  const ownerDisplay = selectedCandidate?.ownerDisplayLabel || selectedCandidate?.ownerLabel || '';
+  if (ownerDisplay && !structDisplay.toLowerCase().includes(ownerDisplay.toLowerCase())) {
+    mdParts.push(`[${ownerDisplay}]`);
+    plainParts.push(`[${ownerDisplay}]`);
   }
   if (hunk.hints?.positionLabel) {
     mdParts.push(hunk.hints.positionLabel);
@@ -6806,20 +7012,55 @@ function buildSourceLabel(hunk, decision) {
   };
 }
 
+const STRUCTURED_STATE_CATEGORIES = new Set([
+  'status_tracker',
+  'character_state',
+  'world_state',
+  'rules_constraint',
+]);
+
 /**
  * Build a stable ledger key for a relocated block so future updates to the same block
- * produce `update` + `replaces` instead of duplicates.
+ * produce `update` + `replaces` instead of duplicates, while keeping every distinct
+ * owner/container/field isolated and maintaining exact cross-granularity coverage links.
  */
 function buildBlockIdentity(hunk, decision, selectedCandidate) {
   const tag = selectedCandidate?.enclosingTag || hunk.hints?.enclosingTag || '';
   const heading = selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
   const instanceId = selectedCandidate?.containerInstanceId || hunk.hints?.containerInstanceId || '';
   const lore = hunk.hints?.matchedLorebook || '';
-  const containerAnchor = lore || instanceId || tag || heading;
+  const structAnchor = instanceId || tag || heading;
+  // Combine lorebook hint with structural container instance path so two distinct instances
+  // (`Member[id=alice]` vs `Member[id=bob]`) matching the same Lorebook never collapse!
+  const containerAnchor =
+    lore && structAnchor
+      ? lore === structAnchor
+        ? structAnchor
+        : `lore:${encodeFieldToken(lore)}:${structAnchor}`
+      : lore || structAnchor;
   const anchor = containerAnchor || hunk.hints?.stableKeySeed || hunk.id;
   const baseScope = `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}`;
+  const wholeMessageKey = `${baseScope}:__msg__`;
   const scopePrefix = containerAnchor ? `${baseScope}:${containerAnchor}` : baseScope;
   const containerKey = containerAnchor ? scopePrefix : null;
+
+  // Collect all enclosing ancestor container keys (for L0/L1 <-> L2 <-> L3 <-> L4 bidirectional invalidation)
+  const rawAncestors = Array.isArray(selectedCandidate?.ancestorContainerIds)
+    ? selectedCandidate.ancestorContainerIds
+    : structAnchor
+      ? [structAnchor]
+      : [];
+  const ancestorSet = new Set();
+  if (containerKey) ancestorSet.add(containerKey);
+  for (const ancId of rawAncestors) {
+    if (!ancId) continue;
+    ancestorSet.add(`${baseScope}:${ancId}`);
+    if (lore && lore !== ancId) {
+      ancestorSet.add(`${baseScope}:lore:${encodeFieldToken(lore)}:${ancId}`);
+    }
+  }
+  ancestorSet.add(wholeMessageKey);
+  const ancestorContainerKeys = [...ancestorSet];
 
   // Additive chronological entries and distinct RAG memory episodes inside a frozen rolling tail
   // slot must NOT overwrite/supersede each other merely because they landed at the same line index;
@@ -6835,14 +7076,30 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
     return {
       key: `${baseScope}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`,
       containerKey: null,
+      ancestorContainerKeys: null,
       coveredFieldKeys: null,
+      allowCrossKeyContentRef: true,
     };
   }
 
+  const rawCoveredSpecs = Array.isArray(selectedCandidate?.coveredFieldSpecs)
+    ? selectedCandidate.coveredFieldSpecs
+    : null;
   const rawCovered = Array.isArray(selectedCandidate?.coveredFieldIds)
     ? selectedCandidate.coveredFieldIds
     : null;
-  const buildCoveredKeys = (ids, ownerPrefix = '', occSuffix = '') => {
+  const buildCoveredKeysFromSpecs = (specs) => {
+    if (!Array.isArray(specs) || specs.length === 0) return null;
+    const out = [];
+    for (const suf of specs) {
+      out.push(`${scopePrefix}:${suf}`);
+      if (lore && structAnchor && lore !== structAnchor) {
+        out.push(`${baseScope}:${structAnchor}:${suf}`);
+      }
+    }
+    return [...new Set(out)];
+  };
+  const buildLegacyCoveredKeys = (ids, ownerPrefix = '', occSuffix = '') => {
     if (!Array.isArray(ids) || ids.length === 0) return null;
     const out = [];
     for (const fid of ids) {
@@ -6853,12 +7110,15 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
   };
 
   // Sub-container granularity (L0_line / L1_paragraph): differentiate independent fields/lines
-  // inside the same enclosing tag/heading/lorebook with deterministic owner/instance stability
+  // inside the same enclosing tag/heading/lorebook with canonical per-field or owner stability
   // that never depends on which sibling fields changed in the current turn.
   if (
     selectedCandidate &&
     (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph')
   ) {
+    const canonicalSuffixes = Array.isArray(selectedCandidate.fieldCanonicalSuffixes)
+      ? selectedCandidate.fieldCanonicalSuffixes
+      : null;
     const fieldIds = Array.isArray(selectedCandidate.fieldIds)
       ? selectedCandidate.fieldIds
       : extractStableFieldIds(selectedCandidate.text, { enclosingTag: tag });
@@ -6869,6 +7129,22 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         : Number.isInteger(hunk.bLineStart)
           ? `line${hunk.bLineStart}`
           : null;
+
+    if (canonicalSuffixes && canonicalSuffixes.length > 0) {
+      const uniqueness = selectedCandidate.fieldUniqueness || 'unique';
+      const key =
+        canonicalSuffixes.length === 1
+          ? `${scopePrefix}:${canonicalSuffixes[0]}`
+          : `${scopePrefix}:fields:${canonicalSuffixes.join('|')}`;
+      return {
+        key,
+        containerKey,
+        ancestorContainerKeys,
+        coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs || canonicalSuffixes),
+        ambiguousFieldKey: uniqueness === 'unknown',
+        allowCrossKeyContentRef: false,
+      };
+    }
 
     if (fieldIds && fieldIds.length > 0) {
       const uniqueness =
@@ -6896,8 +7172,28 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
       return {
         key,
         containerKey,
-        coveredFieldKeys: buildCoveredKeys(rawCovered || fieldIds, ownerPrefix, occSuffix),
+        ancestorContainerKeys,
+        coveredFieldKeys:
+          buildCoveredKeysFromSpecs(rawCoveredSpecs) ||
+          buildLegacyCoveredKeys(rawCovered || fieldIds, ownerPrefix, occSuffix),
         ambiguousFieldKey: uniqueness === 'unknown',
+        allowCrossKeyContentRef: false,
+      };
+    }
+
+    // Owner-headed L1 paragraph (e.g. `[Alice]\nHP: 85\nRole: Knight`): key by unique structural owner
+    // so inserting lines above `[Alice]` never causes Alice to supersede `[Bob]`'s positional slot!
+    if (
+      selectedCandidate.level === 'L1_paragraph' &&
+      selectedCandidate.ownerLabel &&
+      selectedCandidate.ownerUniqueInContainer
+    ) {
+      return {
+        key: `${scopePrefix}:para:owner:${encodeFieldToken(selectedCandidate.ownerLabel)}`,
+        containerKey,
+        ancestorContainerKeys,
+        coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs),
+        allowCrossKeyContentRef: false,
       };
     }
 
@@ -6906,15 +7202,33 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
       return {
         key: `${scopePrefix}:${subKind}:${relPos}`,
         containerKey,
-        coveredFieldKeys: buildCoveredKeys(rawCovered),
+        ancestorContainerKeys,
+        coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs) || buildLegacyCoveredKeys(rawCovered),
+        positionalFallback: true,
+        ownerLabel: selectedCandidate.ownerLabel || null,
+        containerLineCount: Number.isInteger(selectedCandidate.containerLineCount)
+          ? selectedCandidate.containerLineCount
+          : null,
+        allowCrossKeyContentRef: Boolean(
+          hunk.isFrozenTailSlot ||
+            (!STRUCTURED_STATE_CATEGORIES.has(decision.sourceCategory) && !selectedCandidate.ownerLabel)
+        ),
       };
     }
   }
 
+  const isWholeMessage = selectedCandidate?.level === 'L4_message';
+  const allowCrossKeyContentRef = Boolean(
+    hunk.isFrozenTailSlot ||
+      (decision.sourceCategory === 'memory_summary' && !structAnchor)
+  );
   return {
     key: `${baseScope}:${anchor}`,
     containerKey,
-    coveredFieldKeys: buildCoveredKeys(rawCovered),
+    ancestorContainerKeys,
+    ...(isWholeMessage ? { isWholeMessage: true, wholeMessageKey } : {}),
+    coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs) || buildLegacyCoveredKeys(rawCovered),
+    allowCrossKeyContentRef,
   };
 }
 
@@ -7670,18 +7984,28 @@ function buildTurnItemsFromResolvedEntries(
 
     const contentHash = hashText(blockText);
     const blockTokens = estimateTokens(blockText);
-    const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(hunk, decision);
+    const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(hunk, decision, selectedCandidate);
     const prior = priorLatestByKey.get(blockKey);
+    const positionalPriorMatch =
+      !blockId.positionalFallback ||
+      Boolean(
+        prior &&
+          (prior.ownerLabel || null) === (blockId.ownerLabel || null) &&
+          Number.isInteger(prior.containerLineCount) &&
+          prior.containerLineCount === blockId.containerLineCount
+      );
     const allowPriorRef = Boolean(
       prior &&
         !prior.refInvalidated &&
         prior.hash &&
         prior.hash === contentHash &&
         !blockId.ambiguousFieldKey &&
-        !disambiguatedThisTurn
+        !disambiguatedThisTurn &&
+        positionalPriorMatch
     );
     const activeByHash =
       !prior &&
+      blockId.allowCrossKeyContentRef === true &&
       !blockId.ambiguousFieldKey &&
       !disambiguatedThisTurn &&
       blockTokens >= MIN_EPOCH_CONTENT_REF_TOKENS &&
@@ -7706,7 +8030,10 @@ function buildTurnItemsFromResolvedEntries(
           priority: decision.priorityScore,
           strongOverrideWarning: false,
           ...(blockId.containerKey ? { containerKey: blockId.containerKey } : {}),
+          ...(blockId.ancestorContainerKeys ? { ancestorContainerKeys: blockId.ancestorContainerKeys } : {}),
+          ...(blockId.isWholeMessage ? { isWholeMessage: true, wholeMessageKey: blockId.wholeMessageKey } : {}),
           ...(blockId.coveredFieldKeys ? { coveredFieldKeys: blockId.coveredFieldKeys } : {}),
+          ...(blockId.allowCrossKeyContentRef ? { allowCrossKeyContentRef: true } : {}),
         });
       }
     } else if (activeByHash) {
@@ -7725,12 +8052,18 @@ function buildTurnItemsFromResolvedEntries(
           plainOrigin,
           priority: decision.priorityScore,
           strongOverrideWarning: false,
+          allowCrossKeyContentRef: true,
         });
       }
     } else {
       seq += 1;
       const contentLabel = `T${turnLabel}-${seq}`;
-      const canSupersedePrior = Boolean(prior && !prior.refInvalidated && !blockId.ambiguousFieldKey);
+      const canSupersedePrior = Boolean(
+        prior &&
+          !prior.refInvalidated &&
+          !blockId.ambiguousFieldKey &&
+          positionalPriorMatch
+      );
       activeEntryIndices.push(idx);
       turnItems.push({
         key: blockKey,
@@ -7748,7 +8081,16 @@ function buildTurnItemsFromResolvedEntries(
         strongOverrideWarning: Boolean(decision.strongOverrideWarning),
         text: blockText,
         ...(blockId.containerKey ? { containerKey: blockId.containerKey } : {}),
+        ...(blockId.ancestorContainerKeys ? { ancestorContainerKeys: blockId.ancestorContainerKeys } : {}),
+        ...(blockId.isWholeMessage ? { isWholeMessage: true, wholeMessageKey: blockId.wholeMessageKey } : {}),
         ...(blockId.coveredFieldKeys ? { coveredFieldKeys: blockId.coveredFieldKeys } : {}),
+        ...(blockId.allowCrossKeyContentRef ? { allowCrossKeyContentRef: true } : {}),
+        ...(blockId.positionalFallback
+          ? {
+              ownerLabel: blockId.ownerLabel || null,
+              containerLineCount: blockId.containerLineCount,
+            }
+          : {}),
       });
     }
   }
@@ -9500,7 +9842,16 @@ async function processRequestTurn({
 
   const priorLatestByKey = new Map();
   const keysCoveringField = new Map(); // coveredFieldKey -> Set<itemKey>
-  const childrenByContainer = new Map(); // containerKey -> Set<itemKey>
+  const childrenByContainer = new Map(); // ancestorContainerKey -> Set<itemKey>
+  const wholeMessageKeysByScope = new Map(); // wholeMessageKey -> Set<itemKey>
+  const invalidatePriorKey = (k, selfKey) => {
+    if (!k || k === selfKey) return;
+    const prev = priorLatestByKey.get(k);
+    if (prev) {
+      prev.hash = null;
+      prev.refInvalidated = true;
+    }
+  };
   for (const turn of nextLedger.turns) {
     for (const item of turn.items || []) {
       if (item.mode === 'baseline_ref') continue;
@@ -9510,47 +9861,50 @@ async function processRequestTurn({
           ? estimateTokens(item.text)
           : Number(item.textTokens || Math.ceil(textLen / 4));
       const covered = Array.isArray(item.coveredFieldKeys) ? item.coveredFieldKeys : null;
-      // Cross-granularity invalidation: a compound/wider update invalidates stale single-field
-      // refs it overlaps, and a single-field update invalidates stale enclosing compound/container refs.
+      const ancestors = Array.isArray(item.ancestorContainerKeys)
+        ? item.ancestorContainerKeys
+        : item.containerKey
+          ? [item.containerKey]
+          : null;
+      // Cross-granularity & nested container bidirectional invalidation:
+      // 1. An outer container (L2 / L3 / L4) update invalidates every descendant field/child ref.
+      // 2. A child/field/compound update invalidates every overlapping field/compound ref AND
+      //    every enclosing ancestor container (L2 / L3 / L4) ref.
       if (item.mode !== 'ref') {
         const containerChildren = childrenByContainer.get(item.key);
         if (containerChildren) {
           for (const childKey of containerChildren) {
-            if (childKey === item.key) continue;
-            const prevChild = priorLatestByKey.get(childKey);
-            if (prevChild) {
-              prevChild.hash = null;
-              prevChild.refInvalidated = true;
+            invalidatePriorKey(childKey, item.key);
+          }
+        }
+        if (item.isWholeMessage && item.wholeMessageKey) {
+          const msgChildren = childrenByContainer.get(item.wholeMessageKey);
+          if (msgChildren) {
+            for (const childKey of msgChildren) {
+              invalidatePriorKey(childKey, item.key);
             }
           }
         }
         if (covered) {
           for (const fk of covered) {
-            if (fk !== item.key) {
-              const prevSub = priorLatestByKey.get(fk);
-              if (prevSub) {
-                prevSub.hash = null;
-                prevSub.refInvalidated = true;
-              }
-            }
+            invalidatePriorKey(fk, item.key);
             const holders = keysCoveringField.get(fk);
             if (holders) {
               for (const hKey of holders) {
-                if (hKey === item.key) continue;
-                const prevHolder = priorLatestByKey.get(hKey);
-                if (prevHolder) {
-                  prevHolder.hash = null;
-                  prevHolder.refInvalidated = true;
-                }
+                invalidatePriorKey(hKey, item.key);
               }
             }
           }
         }
-        if (item.containerKey && item.containerKey !== item.key) {
-          const prevCont = priorLatestByKey.get(item.containerKey);
-          if (prevCont) {
-            prevCont.hash = null;
-            prevCont.refInvalidated = true;
+        if (ancestors) {
+          for (const ancKey of ancestors) {
+            invalidatePriorKey(ancKey, item.key);
+            const wmHolders = wholeMessageKeysByScope.get(ancKey);
+            if (wmHolders) {
+              for (const wmKey of wmHolders) {
+                invalidatePriorKey(wmKey, item.key);
+              }
+            }
           }
         }
       }
@@ -9561,14 +9915,28 @@ async function processRequestTurn({
         textLen,
         textTokens,
         refInvalidated: false,
+        allowCrossKeyContentRef: Boolean(item.allowCrossKeyContentRef),
+        ownerLabel: item.ownerLabel ?? null,
+        containerLineCount: Number.isInteger(item.containerLineCount) ? item.containerLineCount : null,
       });
-      if (item.containerKey && item.containerKey !== item.key) {
-        let cs = childrenByContainer.get(item.containerKey);
-        if (!cs) {
-          cs = new Set();
-          childrenByContainer.set(item.containerKey, cs);
+      if (ancestors) {
+        for (const ancKey of ancestors) {
+          if (!ancKey || ancKey === item.key) continue;
+          let cs = childrenByContainer.get(ancKey);
+          if (!cs) {
+            cs = new Set();
+            childrenByContainer.set(ancKey, cs);
+          }
+          cs.add(item.key);
         }
-        cs.add(item.key);
+      }
+      if (item.isWholeMessage && item.wholeMessageKey) {
+        let ws = wholeMessageKeysByScope.get(item.wholeMessageKey);
+        if (!ws) {
+          ws = new Set();
+          wholeMessageKeysByScope.set(item.wholeMessageKey, ws);
+        }
+        ws.add(item.key);
       }
       if (covered) {
         for (const fk of covered) {
@@ -9585,6 +9953,7 @@ async function processRequestTurn({
   const priorActiveByContentHash = new Map();
   for (const [key, info] of priorLatestByKey.entries()) {
     if (
+      info.allowCrossKeyContentRef &&
       info.hash &&
       !info.refInvalidated &&
       info.textTokens >= MIN_EPOCH_CONTENT_REF_TOKENS &&

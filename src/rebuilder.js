@@ -159,7 +159,7 @@ function priorityTier(score) {
 /**
  * Build a human/LLM-friendly source label combining Jev's category + deterministic structural hints.
  */
-function buildSourceLabel(hunk, decision) {
+function buildSourceLabel(hunk, decision, selectedCandidate = null) {
   const catLabel = SOURCE_CATEGORY_LABELS[decision.sourceCategory] || SOURCE_CATEGORY_LABELS.other_dynamic;
   const mdParts = [];
   const plainParts = [];
@@ -167,12 +167,22 @@ function buildSourceLabel(hunk, decision) {
     mdParts.push(`\`${hunk.hints.matchedLorebook}\``);
     plainParts.push(hunk.hints.matchedLorebook);
   }
-  if (hunk.hints?.enclosingTag) {
-    mdParts.push(`\`<${hunk.hints.enclosingTag}>\``);
-    plainParts.push(`<${hunk.hints.enclosingTag}>`);
-  } else if (hunk.hints?.enclosingHeading) {
-    mdParts.push(`\`${hunk.hints.enclosingHeading}\``);
-    plainParts.push(hunk.hints.enclosingHeading);
+  const structDisplay =
+    selectedCandidate?.containerDisplayPath ||
+    hunk.hints?.containerDisplayPath ||
+    (selectedCandidate?.enclosingTag
+      ? `<${selectedCandidate.enclosingTag}>`
+      : hunk.hints?.enclosingTag
+        ? `<${hunk.hints.enclosingTag}>`
+        : selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '');
+  if (structDisplay) {
+    mdParts.push(`\`${structDisplay}\``);
+    plainParts.push(structDisplay);
+  }
+  const ownerDisplay = selectedCandidate?.ownerDisplayLabel || selectedCandidate?.ownerLabel || '';
+  if (ownerDisplay && !structDisplay.toLowerCase().includes(ownerDisplay.toLowerCase())) {
+    mdParts.push(`[${ownerDisplay}]`);
+    plainParts.push(`[${ownerDisplay}]`);
   }
   if (hunk.hints?.positionLabel) {
     mdParts.push(hunk.hints.positionLabel);
@@ -187,20 +197,55 @@ function buildSourceLabel(hunk, decision) {
   };
 }
 
+const STRUCTURED_STATE_CATEGORIES = new Set([
+  'status_tracker',
+  'character_state',
+  'world_state',
+  'rules_constraint',
+]);
+
 /**
  * Build a stable ledger key for a relocated block so future updates to the same block
- * produce `update` + `replaces` instead of duplicates.
+ * produce `update` + `replaces` instead of duplicates, while keeping every distinct
+ * owner/container/field isolated and maintaining exact cross-granularity coverage links.
  */
 function buildBlockIdentity(hunk, decision, selectedCandidate) {
   const tag = selectedCandidate?.enclosingTag || hunk.hints?.enclosingTag || '';
   const heading = selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
   const instanceId = selectedCandidate?.containerInstanceId || hunk.hints?.containerInstanceId || '';
   const lore = hunk.hints?.matchedLorebook || '';
-  const containerAnchor = lore || instanceId || tag || heading;
+  const structAnchor = instanceId || tag || heading;
+  // Combine lorebook hint with structural container instance path so two distinct instances
+  // (`Member[id=alice]` vs `Member[id=bob]`) matching the same Lorebook never collapse!
+  const containerAnchor =
+    lore && structAnchor
+      ? lore === structAnchor
+        ? structAnchor
+        : `lore:${encodeFieldToken(lore)}:${structAnchor}`
+      : lore || structAnchor;
   const anchor = containerAnchor || hunk.hints?.stableKeySeed || hunk.id;
   const baseScope = `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}`;
+  const wholeMessageKey = `${baseScope}:__msg__`;
   const scopePrefix = containerAnchor ? `${baseScope}:${containerAnchor}` : baseScope;
   const containerKey = containerAnchor ? scopePrefix : null;
+
+  // Collect all enclosing ancestor container keys (for L0/L1 <-> L2 <-> L3 <-> L4 bidirectional invalidation)
+  const rawAncestors = Array.isArray(selectedCandidate?.ancestorContainerIds)
+    ? selectedCandidate.ancestorContainerIds
+    : structAnchor
+      ? [structAnchor]
+      : [];
+  const ancestorSet = new Set();
+  if (containerKey) ancestorSet.add(containerKey);
+  for (const ancId of rawAncestors) {
+    if (!ancId) continue;
+    ancestorSet.add(`${baseScope}:${ancId}`);
+    if (lore && lore !== ancId) {
+      ancestorSet.add(`${baseScope}:lore:${encodeFieldToken(lore)}:${ancId}`);
+    }
+  }
+  ancestorSet.add(wholeMessageKey);
+  const ancestorContainerKeys = [...ancestorSet];
 
   // Additive chronological entries and distinct RAG memory episodes inside a frozen rolling tail
   // slot must NOT overwrite/supersede each other merely because they landed at the same line index;
@@ -216,14 +261,30 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
     return {
       key: `${baseScope}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`,
       containerKey: null,
+      ancestorContainerKeys: null,
       coveredFieldKeys: null,
+      allowCrossKeyContentRef: true,
     };
   }
 
+  const rawCoveredSpecs = Array.isArray(selectedCandidate?.coveredFieldSpecs)
+    ? selectedCandidate.coveredFieldSpecs
+    : null;
   const rawCovered = Array.isArray(selectedCandidate?.coveredFieldIds)
     ? selectedCandidate.coveredFieldIds
     : null;
-  const buildCoveredKeys = (ids, ownerPrefix = '', occSuffix = '') => {
+  const buildCoveredKeysFromSpecs = (specs) => {
+    if (!Array.isArray(specs) || specs.length === 0) return null;
+    const out = [];
+    for (const suf of specs) {
+      out.push(`${scopePrefix}:${suf}`);
+      if (lore && structAnchor && lore !== structAnchor) {
+        out.push(`${baseScope}:${structAnchor}:${suf}`);
+      }
+    }
+    return [...new Set(out)];
+  };
+  const buildLegacyCoveredKeys = (ids, ownerPrefix = '', occSuffix = '') => {
     if (!Array.isArray(ids) || ids.length === 0) return null;
     const out = [];
     for (const fid of ids) {
@@ -234,12 +295,15 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
   };
 
   // Sub-container granularity (L0_line / L1_paragraph): differentiate independent fields/lines
-  // inside the same enclosing tag/heading/lorebook with deterministic owner/instance stability
+  // inside the same enclosing tag/heading/lorebook with canonical per-field or owner stability
   // that never depends on which sibling fields changed in the current turn.
   if (
     selectedCandidate &&
     (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph')
   ) {
+    const canonicalSuffixes = Array.isArray(selectedCandidate.fieldCanonicalSuffixes)
+      ? selectedCandidate.fieldCanonicalSuffixes
+      : null;
     const fieldIds = Array.isArray(selectedCandidate.fieldIds)
       ? selectedCandidate.fieldIds
       : extractStableFieldIds(selectedCandidate.text, { enclosingTag: tag });
@@ -250,6 +314,22 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         : Number.isInteger(hunk.bLineStart)
           ? `line${hunk.bLineStart}`
           : null;
+
+    if (canonicalSuffixes && canonicalSuffixes.length > 0) {
+      const uniqueness = selectedCandidate.fieldUniqueness || 'unique';
+      const key =
+        canonicalSuffixes.length === 1
+          ? `${scopePrefix}:${canonicalSuffixes[0]}`
+          : `${scopePrefix}:fields:${canonicalSuffixes.join('|')}`;
+      return {
+        key,
+        containerKey,
+        ancestorContainerKeys,
+        coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs || canonicalSuffixes),
+        ambiguousFieldKey: uniqueness === 'unknown',
+        allowCrossKeyContentRef: false,
+      };
+    }
 
     if (fieldIds && fieldIds.length > 0) {
       const uniqueness =
@@ -277,8 +357,28 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
       return {
         key,
         containerKey,
-        coveredFieldKeys: buildCoveredKeys(rawCovered || fieldIds, ownerPrefix, occSuffix),
+        ancestorContainerKeys,
+        coveredFieldKeys:
+          buildCoveredKeysFromSpecs(rawCoveredSpecs) ||
+          buildLegacyCoveredKeys(rawCovered || fieldIds, ownerPrefix, occSuffix),
         ambiguousFieldKey: uniqueness === 'unknown',
+        allowCrossKeyContentRef: false,
+      };
+    }
+
+    // Owner-headed L1 paragraph (e.g. `[Alice]\nHP: 85\nRole: Knight`): key by unique structural owner
+    // so inserting lines above `[Alice]` never causes Alice to supersede `[Bob]`'s positional slot!
+    if (
+      selectedCandidate.level === 'L1_paragraph' &&
+      selectedCandidate.ownerLabel &&
+      selectedCandidate.ownerUniqueInContainer
+    ) {
+      return {
+        key: `${scopePrefix}:para:owner:${encodeFieldToken(selectedCandidate.ownerLabel)}`,
+        containerKey,
+        ancestorContainerKeys,
+        coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs),
+        allowCrossKeyContentRef: false,
       };
     }
 
@@ -287,15 +387,33 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
       return {
         key: `${scopePrefix}:${subKind}:${relPos}`,
         containerKey,
-        coveredFieldKeys: buildCoveredKeys(rawCovered),
+        ancestorContainerKeys,
+        coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs) || buildLegacyCoveredKeys(rawCovered),
+        positionalFallback: true,
+        ownerLabel: selectedCandidate.ownerLabel || null,
+        containerLineCount: Number.isInteger(selectedCandidate.containerLineCount)
+          ? selectedCandidate.containerLineCount
+          : null,
+        allowCrossKeyContentRef: Boolean(
+          hunk.isFrozenTailSlot ||
+            (!STRUCTURED_STATE_CATEGORIES.has(decision.sourceCategory) && !selectedCandidate.ownerLabel)
+        ),
       };
     }
   }
 
+  const isWholeMessage = selectedCandidate?.level === 'L4_message';
+  const allowCrossKeyContentRef = Boolean(
+    hunk.isFrozenTailSlot ||
+      (decision.sourceCategory === 'memory_summary' && !structAnchor)
+  );
   return {
     key: `${baseScope}:${anchor}`,
     containerKey,
-    coveredFieldKeys: buildCoveredKeys(rawCovered),
+    ancestorContainerKeys,
+    ...(isWholeMessage ? { isWholeMessage: true, wholeMessageKey } : {}),
+    coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs) || buildLegacyCoveredKeys(rawCovered),
+    allowCrossKeyContentRef,
   };
 }
 
@@ -1051,18 +1169,28 @@ function buildTurnItemsFromResolvedEntries(
 
     const contentHash = hashText(blockText);
     const blockTokens = estimateTokens(blockText);
-    const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(hunk, decision);
+    const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(hunk, decision, selectedCandidate);
     const prior = priorLatestByKey.get(blockKey);
+    const positionalPriorMatch =
+      !blockId.positionalFallback ||
+      Boolean(
+        prior &&
+          (prior.ownerLabel || null) === (blockId.ownerLabel || null) &&
+          Number.isInteger(prior.containerLineCount) &&
+          prior.containerLineCount === blockId.containerLineCount
+      );
     const allowPriorRef = Boolean(
       prior &&
         !prior.refInvalidated &&
         prior.hash &&
         prior.hash === contentHash &&
         !blockId.ambiguousFieldKey &&
-        !disambiguatedThisTurn
+        !disambiguatedThisTurn &&
+        positionalPriorMatch
     );
     const activeByHash =
       !prior &&
+      blockId.allowCrossKeyContentRef === true &&
       !blockId.ambiguousFieldKey &&
       !disambiguatedThisTurn &&
       blockTokens >= MIN_EPOCH_CONTENT_REF_TOKENS &&
@@ -1087,7 +1215,10 @@ function buildTurnItemsFromResolvedEntries(
           priority: decision.priorityScore,
           strongOverrideWarning: false,
           ...(blockId.containerKey ? { containerKey: blockId.containerKey } : {}),
+          ...(blockId.ancestorContainerKeys ? { ancestorContainerKeys: blockId.ancestorContainerKeys } : {}),
+          ...(blockId.isWholeMessage ? { isWholeMessage: true, wholeMessageKey: blockId.wholeMessageKey } : {}),
           ...(blockId.coveredFieldKeys ? { coveredFieldKeys: blockId.coveredFieldKeys } : {}),
+          ...(blockId.allowCrossKeyContentRef ? { allowCrossKeyContentRef: true } : {}),
         });
       }
     } else if (activeByHash) {
@@ -1106,12 +1237,18 @@ function buildTurnItemsFromResolvedEntries(
           plainOrigin,
           priority: decision.priorityScore,
           strongOverrideWarning: false,
+          allowCrossKeyContentRef: true,
         });
       }
     } else {
       seq += 1;
       const contentLabel = `T${turnLabel}-${seq}`;
-      const canSupersedePrior = Boolean(prior && !prior.refInvalidated && !blockId.ambiguousFieldKey);
+      const canSupersedePrior = Boolean(
+        prior &&
+          !prior.refInvalidated &&
+          !blockId.ambiguousFieldKey &&
+          positionalPriorMatch
+      );
       activeEntryIndices.push(idx);
       turnItems.push({
         key: blockKey,
@@ -1129,7 +1266,16 @@ function buildTurnItemsFromResolvedEntries(
         strongOverrideWarning: Boolean(decision.strongOverrideWarning),
         text: blockText,
         ...(blockId.containerKey ? { containerKey: blockId.containerKey } : {}),
+        ...(blockId.ancestorContainerKeys ? { ancestorContainerKeys: blockId.ancestorContainerKeys } : {}),
+        ...(blockId.isWholeMessage ? { isWholeMessage: true, wholeMessageKey: blockId.wholeMessageKey } : {}),
         ...(blockId.coveredFieldKeys ? { coveredFieldKeys: blockId.coveredFieldKeys } : {}),
+        ...(blockId.allowCrossKeyContentRef ? { allowCrossKeyContentRef: true } : {}),
+        ...(blockId.positionalFallback
+          ? {
+              ownerLabel: blockId.ownerLabel || null,
+              containerLineCount: blockId.containerLineCount,
+            }
+          : {}),
       });
     }
   }
@@ -2881,7 +3027,16 @@ export async function processRequestTurn({
 
   const priorLatestByKey = new Map();
   const keysCoveringField = new Map(); // coveredFieldKey -> Set<itemKey>
-  const childrenByContainer = new Map(); // containerKey -> Set<itemKey>
+  const childrenByContainer = new Map(); // ancestorContainerKey -> Set<itemKey>
+  const wholeMessageKeysByScope = new Map(); // wholeMessageKey -> Set<itemKey>
+  const invalidatePriorKey = (k, selfKey) => {
+    if (!k || k === selfKey) return;
+    const prev = priorLatestByKey.get(k);
+    if (prev) {
+      prev.hash = null;
+      prev.refInvalidated = true;
+    }
+  };
   for (const turn of nextLedger.turns) {
     for (const item of turn.items || []) {
       if (item.mode === 'baseline_ref') continue;
@@ -2891,47 +3046,50 @@ export async function processRequestTurn({
           ? estimateTokens(item.text)
           : Number(item.textTokens || Math.ceil(textLen / 4));
       const covered = Array.isArray(item.coveredFieldKeys) ? item.coveredFieldKeys : null;
-      // Cross-granularity invalidation: a compound/wider update invalidates stale single-field
-      // refs it overlaps, and a single-field update invalidates stale enclosing compound/container refs.
+      const ancestors = Array.isArray(item.ancestorContainerKeys)
+        ? item.ancestorContainerKeys
+        : item.containerKey
+          ? [item.containerKey]
+          : null;
+      // Cross-granularity & nested container bidirectional invalidation:
+      // 1. An outer container (L2 / L3 / L4) update invalidates every descendant field/child ref.
+      // 2. A child/field/compound update invalidates every overlapping field/compound ref AND
+      //    every enclosing ancestor container (L2 / L3 / L4) ref.
       if (item.mode !== 'ref') {
         const containerChildren = childrenByContainer.get(item.key);
         if (containerChildren) {
           for (const childKey of containerChildren) {
-            if (childKey === item.key) continue;
-            const prevChild = priorLatestByKey.get(childKey);
-            if (prevChild) {
-              prevChild.hash = null;
-              prevChild.refInvalidated = true;
+            invalidatePriorKey(childKey, item.key);
+          }
+        }
+        if (item.isWholeMessage && item.wholeMessageKey) {
+          const msgChildren = childrenByContainer.get(item.wholeMessageKey);
+          if (msgChildren) {
+            for (const childKey of msgChildren) {
+              invalidatePriorKey(childKey, item.key);
             }
           }
         }
         if (covered) {
           for (const fk of covered) {
-            if (fk !== item.key) {
-              const prevSub = priorLatestByKey.get(fk);
-              if (prevSub) {
-                prevSub.hash = null;
-                prevSub.refInvalidated = true;
-              }
-            }
+            invalidatePriorKey(fk, item.key);
             const holders = keysCoveringField.get(fk);
             if (holders) {
               for (const hKey of holders) {
-                if (hKey === item.key) continue;
-                const prevHolder = priorLatestByKey.get(hKey);
-                if (prevHolder) {
-                  prevHolder.hash = null;
-                  prevHolder.refInvalidated = true;
-                }
+                invalidatePriorKey(hKey, item.key);
               }
             }
           }
         }
-        if (item.containerKey && item.containerKey !== item.key) {
-          const prevCont = priorLatestByKey.get(item.containerKey);
-          if (prevCont) {
-            prevCont.hash = null;
-            prevCont.refInvalidated = true;
+        if (ancestors) {
+          for (const ancKey of ancestors) {
+            invalidatePriorKey(ancKey, item.key);
+            const wmHolders = wholeMessageKeysByScope.get(ancKey);
+            if (wmHolders) {
+              for (const wmKey of wmHolders) {
+                invalidatePriorKey(wmKey, item.key);
+              }
+            }
           }
         }
       }
@@ -2942,14 +3100,28 @@ export async function processRequestTurn({
         textLen,
         textTokens,
         refInvalidated: false,
+        allowCrossKeyContentRef: Boolean(item.allowCrossKeyContentRef),
+        ownerLabel: item.ownerLabel ?? null,
+        containerLineCount: Number.isInteger(item.containerLineCount) ? item.containerLineCount : null,
       });
-      if (item.containerKey && item.containerKey !== item.key) {
-        let cs = childrenByContainer.get(item.containerKey);
-        if (!cs) {
-          cs = new Set();
-          childrenByContainer.set(item.containerKey, cs);
+      if (ancestors) {
+        for (const ancKey of ancestors) {
+          if (!ancKey || ancKey === item.key) continue;
+          let cs = childrenByContainer.get(ancKey);
+          if (!cs) {
+            cs = new Set();
+            childrenByContainer.set(ancKey, cs);
+          }
+          cs.add(item.key);
         }
-        cs.add(item.key);
+      }
+      if (item.isWholeMessage && item.wholeMessageKey) {
+        let ws = wholeMessageKeysByScope.get(item.wholeMessageKey);
+        if (!ws) {
+          ws = new Set();
+          wholeMessageKeysByScope.set(item.wholeMessageKey, ws);
+        }
+        ws.add(item.key);
       }
       if (covered) {
         for (const fk of covered) {
@@ -2966,6 +3138,7 @@ export async function processRequestTurn({
   const priorActiveByContentHash = new Map();
   for (const [key, info] of priorLatestByKey.entries()) {
     if (
+      info.allowCrossKeyContentRef &&
       info.hash &&
       !info.refInvalidated &&
       info.textTokens >= MIN_EPOCH_CONTENT_REF_TOKENS &&
