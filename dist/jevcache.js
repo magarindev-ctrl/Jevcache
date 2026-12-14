@@ -10715,13 +10715,23 @@ function extractHunkIgnoreFieldSignature(hunk) {
     for (const rawLine of String(text || '').split('\n')) {
       const line = rawLine.trim();
       if (!line) continue;
-      const m = line.match(/^(?:[-*•]\s*)?([A-Za-z0-9가-힣_.\-/ ]{1,40})\s*[:：]\s*\S/);
-      if (m) {
-        ids.add(m[1].trim().toLowerCase().replace(/\s+/g, ' '));
-      } else {
+      const m = line.match(/^(?:[-*•]\s*)?([A-Za-z0-9가-힣_.\-/ ]{1,40})\s*[:：]\s*(.+)$/);
+      if (!m) {
         // Non-field prose line inside hunk -> cannot safely restrict to a single learned noise field
         return null;
       }
+      const valuePart = m[2].trim();
+      // Reject compound single-line status formats (`Timestamp: 10:00 | HP: 90`, comma/semicolon-separated,
+      // or multiple key:value pairs on one line) so learned noise rules never silence sibling values (H5-R4).
+      if (
+        !valuePart ||
+        /[|,;·]/.test(valuePart) ||
+        /\s\/\s/.test(valuePart) ||
+        /[\s(\[][A-Za-z가-힣_][A-Za-z0-9가-힣_.-]{0,24}\s*[:：]/.test(valuePart)
+      ) {
+        return null;
+      }
+      ids.add(m[1].trim().toLowerCase().replace(/\s+/g, ' '));
     }
     return ids;
   };
@@ -10731,9 +10741,19 @@ function extractHunkIgnoreFieldSignature(hunk) {
   const bSorted = [...beforeIds].sort().join(',');
   const aSorted = [...afterIds].sort().join(',');
   if (bSorted !== aSorted) return '';
-  const owner = String(hunk.hints?.ownerDisplayLabel || '').trim().toLowerCase();
-  const container = String(hunk.hints?.containerInstanceId || hunk.hints?.enclosingTag || '').trim().toLowerCase();
-  return `${container}|${owner}|${aSorted}`;
+  // Derive canonical owner & sub-scope from the narrow L0 candidate (not only removal hints)
+  // so distinct owners inside the same container (e.g. [System] Time vs [Quest] Time) stay isolated (H5-R3).
+  const narrow = Array.isArray(hunk.candidates)
+    ? hunk.candidates.find((c) => c && c.level === 'L0_line') || hunk.candidates[0] || null
+    : null;
+  const owner = String(narrow?.ownerLabel ?? hunk.hints?.ownerDisplayLabel ?? '').trim().toLowerCase();
+  const subScope = String(narrow?.subParaScope ?? hunk.hints?.subSectionDisplayLabel ?? '').trim().toLowerCase();
+  const container = String(
+    narrow?.containerInstanceId ?? hunk.hints?.containerInstanceId ?? hunk.hints?.enclosingTag ?? ''
+  )
+    .trim()
+    .toLowerCase();
+  return `${container}|${owner}|${subScope}|${aSorted}`;
 }
 
 function compactPreview(text, maxChars = 160) {
@@ -12970,14 +12990,47 @@ function resolveSplitRangeFrozenPreChat({
     const roleCompat =
       fm.role === rm.role || (rm.role === 'system' && fm.role === 'user');
     if (!roleCompat) return false;
+    // Recognize structured `content[]` and `parts[]` messages with appended delta text parts (H4-R3).
+    if (Array.isArray(fm.content) !== Array.isArray(rm.content)) return false;
+    if (Array.isArray(fm.content) && Array.isArray(rm.content)) {
+      if (JSON.stringify(fm.content) === JSON.stringify(rm.content)) {
+        return { ok: true, appendedDelta: false };
+      }
+      if (
+        fm.content.length > rm.content.length &&
+        JSON.stringify(fm.content.slice(0, rm.content.length)) === JSON.stringify(rm.content)
+      ) {
+        const trailing = fm.content.slice(rm.content.length);
+        if (trailing.every((p) => p && typeof p.text === 'string')) {
+          return { ok: true, appendedDelta: true, appendedText: trailing.map((p) => p.text).join('\n') };
+        }
+      }
+      return false;
+    }
+    if (Array.isArray(fm.parts) !== Array.isArray(rm.parts)) return false;
+    if (Array.isArray(fm.parts) && Array.isArray(rm.parts)) {
+      if (JSON.stringify(fm.parts) === JSON.stringify(rm.parts)) {
+        return { ok: true, appendedDelta: false };
+      }
+      if (
+        fm.parts.length > rm.parts.length &&
+        JSON.stringify(fm.parts.slice(0, rm.parts.length)) === JSON.stringify(rm.parts)
+      ) {
+        const trailing = fm.parts.slice(rm.parts.length);
+        if (trailing.every((p) => p && typeof p.text === 'string')) {
+          return { ok: true, appendedDelta: true, appendedText: trailing.map((p) => p.text).join('\n') };
+        }
+      }
+      return false;
+    }
     const fc = String(fm.content || '');
     const rc = String(rm.content || '');
     if (fc === rc) return { ok: true, appendedDelta: false };
     if (fm.memo && rm.memo && fm.memo === rm.memo) {
-      return { ok: true, appendedDelta: fc.length > rc.length && fc.startsWith(`${rc}\n\n`) };
+      return { ok: true, appendedDelta: fc.length > rc.length && fc.startsWith(`${rc}\n\n`), appendedText: fc };
     }
     if (rm.role === 'user' && fm.role === 'user' && rc.length > 0 && fc.startsWith(`${rc}\n\n`)) {
-      return { ok: true, appendedDelta: true };
+      return { ok: true, appendedDelta: true, appendedText: fc };
     }
     return false;
   };
@@ -13002,9 +13055,9 @@ function resolveSplitRangeFrozenPreChat({
       break;
     }
     if (hit.appendedDelta) {
-      const fc = String(frozen[cursor].content || '');
+      const searchText = typeof hit.appendedText === 'string' ? hit.appendedText : String(frozen[cursor].content || '');
       for (const t of ledgerTurns) {
-        if (t && t.text && fc.includes(t.text)) {
+        if (t && t.text && searchText.includes(t.text)) {
           bakedDeltaTexts.add(t.text);
         }
       }
@@ -18524,8 +18577,72 @@ function createJevcacheController(api, options = {}) {
   const scopeQueues = new Map();
   const inFlightByCacheKey = new Map();
   const lastCommittedSeqByScope = new Map();
+  const knownScopeLiveIds = new Map();
   let admissionChain = Promise.resolve();
   let nextArrivalSeq = 0;
+
+  const NON_CHAT_MEMOS_SET = new Set([
+    'NewChat',
+    'NewChatExample',
+    'supaMemory',
+    'supaPrompt',
+    'hypaMemory',
+    'inlay',
+    'example',
+  ]);
+
+  function extractExplicitChatMemos(msgs) {
+    const out = [];
+    if (!Array.isArray(msgs)) return out;
+    for (const m of msgs) {
+      if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+      if (typeof m.memo === 'string' && m.memo.trim() && !NON_CHAT_MEMOS_SET.has(m.memo)) {
+        out.push(m.memo.trim());
+      }
+    }
+    return out;
+  }
+
+  function recordKnownScopeLiveIds(scope) {
+    if (!scope?.scopeKey || !scope.liveChatMessageIds || scope.liveChatMessageIds.size === 0) return;
+    knownScopeLiveIds.delete(scope.scopeKey);
+    knownScopeLiveIds.set(scope.scopeKey, new Set(scope.liveChatMessageIds));
+    if (knownScopeLiveIds.size > 64) {
+      const oldest = knownScopeLiveIds.keys().next().value;
+      if (oldest !== undefined) knownScopeLiveIds.delete(oldest);
+    }
+  }
+
+  function hasKnownOtherScopeMismatch(explicitMemos, scope) {
+    if (!explicitMemos.length || !scope?.liveChatMessageIds || scope.liveChatMessageIds.size === 0) {
+      return false;
+    }
+    if (explicitMemos.some((id) => scope.liveChatMessageIds.has(id))) {
+      return false;
+    }
+    for (const [otherKey, otherIds] of knownScopeLiveIds.entries()) {
+      if (otherKey === scope.scopeKey) continue;
+      if (explicitMemos.some((id) => otherIds.has(id))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasPersistedScopeMismatch(explicitMemos, scope, prevScopeState) {
+    if (!explicitMemos.length || !scope?.liveChatMessageIds || scope.liveChatMessageIds.size === 0) {
+      return false;
+    }
+    if (explicitMemos.some((id) => scope.liveChatMessageIds.has(id))) {
+      return false;
+    }
+    const prevMemos = extractExplicitChatMemos(prevScopeState?.lastRawMessages);
+    if (prevMemos.length === 0) return false;
+    const prevMatchedLive = prevMemos.some((id) => scope.liveChatMessageIds.has(id));
+    if (!prevMatchedLive) return false;
+    const prevSet = new Set(prevMemos);
+    return !explicitMemos.some((id) => prevSet.has(id));
+  }
 
   function buildSettingsCacheSig(settings, providerSig) {
     return [
@@ -18609,14 +18726,23 @@ function createJevcacheController(api, options = {}) {
     }
 
     const nowMs = nowFn();
-    // Capture arrival sequence & generation snapshot synchronously BEFORE any async lookup so
-    // resets or newer requests arriving later can never be overwritten by delayed older arrivals (H6-R1..R3).
+    // Capture arrival sequence, generation snapshot, and start chat-scope lookup IMMEDIATELY upon
+    // hook invocation (before awaiting admission order) so switching chats while an earlier lookup
+    // is delayed can never bind a request to the wrong chat (H6-R1..R3, H6-R5).
     const arrivalSeq = ++nextArrivalSeq;
     const arrivalGenSnap = storage.captureGenerationSnapshot();
+    const settingsPromise = storage.getSettings();
+    const scopePromise = settingsPromise.then((s) =>
+      s && s.enabled ? resolveChatScope(api, messages, s) : null
+    );
+    // Attach no-op rejection handlers so queued requests never emit UnhandledPromiseRejection before awaiting.
+    settingsPromise.catch(() => {});
+    scopePromise.catch(() => {});
+    const explicitMemos = extractExplicitChatMemos(messages);
 
     try {
       const admitted = await enqueueAdmission(async () => {
-        const settings = await storage.getSettings();
+        const settings = await settingsPromise;
         if (!settings.enabled) {
           return { passthrough: true };
         }
@@ -18625,7 +18751,11 @@ function createJevcacheController(api, options = {}) {
           provider === 'custom'
             ? `${provider}:${resolveApiEndpoint(settings)}:${resolveModelSlug(settings)}`
             : `${provider}:${resolveModelSlug(settings)}`;
-        const scope = await resolveChatScope(api, messages, settings);
+        const scope = await scopePromise;
+        if (!scope || hasKnownOtherScopeMismatch(explicitMemos, scope)) {
+          return { passthrough: true };
+        }
+        recordKnownScopeLiveIds(scope);
         const entryGen = storage.resolveGenerationFromSnapshot(arrivalGenSnap, scope.scopeKey);
         if (storage.isGenerationStale(scope.scopeKey, entryGen)) {
           return { passthrough: true };
@@ -18673,8 +18803,12 @@ function createJevcacheController(api, options = {}) {
             storage.getScopeState(scope.scopeKey),
             storage.getApiKey(provider),
           ]);
-          // Re-verify generation after waiting on storage reset barriers (H6-R2).
-          if (storage.isGenerationStale(scope.scopeKey, entryGen)) {
+          // Re-verify generation after waiting on storage reset barriers (H6-R2), and guard against
+          // cross-chat scope mismatch against persisted canonical memos (H6-R5).
+          if (
+            storage.isGenerationStale(scope.scopeKey, entryGen) ||
+            hasPersistedScopeMismatch(explicitMemos, scope, prevScopeState)
+          ) {
             return cloneMessages(messages);
           }
 

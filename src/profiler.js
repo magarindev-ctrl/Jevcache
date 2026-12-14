@@ -12,13 +12,23 @@ function extractHunkIgnoreFieldSignature(hunk) {
     for (const rawLine of String(text || '').split('\n')) {
       const line = rawLine.trim();
       if (!line) continue;
-      const m = line.match(/^(?:[-*•]\s*)?([A-Za-z0-9가-힣_.\-/ ]{1,40})\s*[:：]\s*\S/);
-      if (m) {
-        ids.add(m[1].trim().toLowerCase().replace(/\s+/g, ' '));
-      } else {
+      const m = line.match(/^(?:[-*•]\s*)?([A-Za-z0-9가-힣_.\-/ ]{1,40})\s*[:：]\s*(.+)$/);
+      if (!m) {
         // Non-field prose line inside hunk -> cannot safely restrict to a single learned noise field
         return null;
       }
+      const valuePart = m[2].trim();
+      // Reject compound single-line status formats (`Timestamp: 10:00 | HP: 90`, comma/semicolon-separated,
+      // or multiple key:value pairs on one line) so learned noise rules never silence sibling values (H5-R4).
+      if (
+        !valuePart ||
+        /[|,;·]/.test(valuePart) ||
+        /\s\/\s/.test(valuePart) ||
+        /[\s(\[][A-Za-z가-힣_][A-Za-z0-9가-힣_.-]{0,24}\s*[:：]/.test(valuePart)
+      ) {
+        return null;
+      }
+      ids.add(m[1].trim().toLowerCase().replace(/\s+/g, ' '));
     }
     return ids;
   };
@@ -28,9 +38,19 @@ function extractHunkIgnoreFieldSignature(hunk) {
   const bSorted = [...beforeIds].sort().join(',');
   const aSorted = [...afterIds].sort().join(',');
   if (bSorted !== aSorted) return '';
-  const owner = String(hunk.hints?.ownerDisplayLabel || '').trim().toLowerCase();
-  const container = String(hunk.hints?.containerInstanceId || hunk.hints?.enclosingTag || '').trim().toLowerCase();
-  return `${container}|${owner}|${aSorted}`;
+  // Derive canonical owner & sub-scope from the narrow L0 candidate (not only removal hints)
+  // so distinct owners inside the same container (e.g. [System] Time vs [Quest] Time) stay isolated (H5-R3).
+  const narrow = Array.isArray(hunk.candidates)
+    ? hunk.candidates.find((c) => c && c.level === 'L0_line') || hunk.candidates[0] || null
+    : null;
+  const owner = String(narrow?.ownerLabel ?? hunk.hints?.ownerDisplayLabel ?? '').trim().toLowerCase();
+  const subScope = String(narrow?.subParaScope ?? hunk.hints?.subSectionDisplayLabel ?? '').trim().toLowerCase();
+  const container = String(
+    narrow?.containerInstanceId ?? hunk.hints?.containerInstanceId ?? hunk.hints?.enclosingTag ?? ''
+  )
+    .trim()
+    .toLowerCase();
+  return `${container}|${owner}|${subScope}|${aSorted}`;
 }
 
 function compactPreview(text, maxChars = 160) {

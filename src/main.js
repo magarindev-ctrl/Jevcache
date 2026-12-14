@@ -61,8 +61,72 @@ export function createJevcacheController(api, options = {}) {
   const scopeQueues = new Map();
   const inFlightByCacheKey = new Map();
   const lastCommittedSeqByScope = new Map();
+  const knownScopeLiveIds = new Map();
   let admissionChain = Promise.resolve();
   let nextArrivalSeq = 0;
+
+  const NON_CHAT_MEMOS_SET = new Set([
+    'NewChat',
+    'NewChatExample',
+    'supaMemory',
+    'supaPrompt',
+    'hypaMemory',
+    'inlay',
+    'example',
+  ]);
+
+  function extractExplicitChatMemos(msgs) {
+    const out = [];
+    if (!Array.isArray(msgs)) return out;
+    for (const m of msgs) {
+      if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+      if (typeof m.memo === 'string' && m.memo.trim() && !NON_CHAT_MEMOS_SET.has(m.memo)) {
+        out.push(m.memo.trim());
+      }
+    }
+    return out;
+  }
+
+  function recordKnownScopeLiveIds(scope) {
+    if (!scope?.scopeKey || !scope.liveChatMessageIds || scope.liveChatMessageIds.size === 0) return;
+    knownScopeLiveIds.delete(scope.scopeKey);
+    knownScopeLiveIds.set(scope.scopeKey, new Set(scope.liveChatMessageIds));
+    if (knownScopeLiveIds.size > 64) {
+      const oldest = knownScopeLiveIds.keys().next().value;
+      if (oldest !== undefined) knownScopeLiveIds.delete(oldest);
+    }
+  }
+
+  function hasKnownOtherScopeMismatch(explicitMemos, scope) {
+    if (!explicitMemos.length || !scope?.liveChatMessageIds || scope.liveChatMessageIds.size === 0) {
+      return false;
+    }
+    if (explicitMemos.some((id) => scope.liveChatMessageIds.has(id))) {
+      return false;
+    }
+    for (const [otherKey, otherIds] of knownScopeLiveIds.entries()) {
+      if (otherKey === scope.scopeKey) continue;
+      if (explicitMemos.some((id) => otherIds.has(id))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasPersistedScopeMismatch(explicitMemos, scope, prevScopeState) {
+    if (!explicitMemos.length || !scope?.liveChatMessageIds || scope.liveChatMessageIds.size === 0) {
+      return false;
+    }
+    if (explicitMemos.some((id) => scope.liveChatMessageIds.has(id))) {
+      return false;
+    }
+    const prevMemos = extractExplicitChatMemos(prevScopeState?.lastRawMessages);
+    if (prevMemos.length === 0) return false;
+    const prevMatchedLive = prevMemos.some((id) => scope.liveChatMessageIds.has(id));
+    if (!prevMatchedLive) return false;
+    const prevSet = new Set(prevMemos);
+    return !explicitMemos.some((id) => prevSet.has(id));
+  }
 
   function buildSettingsCacheSig(settings, providerSig) {
     return [
@@ -146,14 +210,23 @@ export function createJevcacheController(api, options = {}) {
     }
 
     const nowMs = nowFn();
-    // Capture arrival sequence & generation snapshot synchronously BEFORE any async lookup so
-    // resets or newer requests arriving later can never be overwritten by delayed older arrivals (H6-R1..R3).
+    // Capture arrival sequence, generation snapshot, and start chat-scope lookup IMMEDIATELY upon
+    // hook invocation (before awaiting admission order) so switching chats while an earlier lookup
+    // is delayed can never bind a request to the wrong chat (H6-R1..R3, H6-R5).
     const arrivalSeq = ++nextArrivalSeq;
     const arrivalGenSnap = storage.captureGenerationSnapshot();
+    const settingsPromise = storage.getSettings();
+    const scopePromise = settingsPromise.then((s) =>
+      s && s.enabled ? resolveChatScope(api, messages, s) : null
+    );
+    // Attach no-op rejection handlers so queued requests never emit UnhandledPromiseRejection before awaiting.
+    settingsPromise.catch(() => {});
+    scopePromise.catch(() => {});
+    const explicitMemos = extractExplicitChatMemos(messages);
 
     try {
       const admitted = await enqueueAdmission(async () => {
-        const settings = await storage.getSettings();
+        const settings = await settingsPromise;
         if (!settings.enabled) {
           return { passthrough: true };
         }
@@ -162,7 +235,11 @@ export function createJevcacheController(api, options = {}) {
           provider === 'custom'
             ? `${provider}:${resolveApiEndpoint(settings)}:${resolveModelSlug(settings)}`
             : `${provider}:${resolveModelSlug(settings)}`;
-        const scope = await resolveChatScope(api, messages, settings);
+        const scope = await scopePromise;
+        if (!scope || hasKnownOtherScopeMismatch(explicitMemos, scope)) {
+          return { passthrough: true };
+        }
+        recordKnownScopeLiveIds(scope);
         const entryGen = storage.resolveGenerationFromSnapshot(arrivalGenSnap, scope.scopeKey);
         if (storage.isGenerationStale(scope.scopeKey, entryGen)) {
           return { passthrough: true };
@@ -210,8 +287,12 @@ export function createJevcacheController(api, options = {}) {
             storage.getScopeState(scope.scopeKey),
             storage.getApiKey(provider),
           ]);
-          // Re-verify generation after waiting on storage reset barriers (H6-R2).
-          if (storage.isGenerationStale(scope.scopeKey, entryGen)) {
+          // Re-verify generation after waiting on storage reset barriers (H6-R2), and guard against
+          // cross-chat scope mismatch against persisted canonical memos (H6-R5).
+          if (
+            storage.isGenerationStale(scope.scopeKey, entryGen) ||
+            hasPersistedScopeMismatch(explicitMemos, scope, prevScopeState)
+          ) {
             return cloneMessages(messages);
           }
 

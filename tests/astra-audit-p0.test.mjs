@@ -9480,7 +9480,15 @@ test('Review #17 H4-R1/R2, H5-R1/R2, H2-R12, H1-R71: structured append_last_user
       evaluateJevFn: jev,
     });
     const delta = r1.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
-    assert.ok(delta.includes('HP') && delta.includes('SP') && delta.includes('XP'), `H1-R71: must report HP, SP, and XP removals for Alice! Got: ${delta}`);
+    const r1Items = r1.nextScopeState.ledger.turns.at(-1)?.items || [];
+    const aliceRemovalTexts = r1Items
+      .filter((it) => it.isRemovalNotice && /Alice/i.test(String(it.text || '')))
+      .map((it) => String(it.text || ''))
+      .join('\n');
+    assert.ok(
+      aliceRemovalTexts.includes('HP') && aliceRemovalTexts.includes('SP') && aliceRemovalTexts.includes('XP'),
+      `H1-R71: Alice removal notices must specifically report HP, SP, and XP removals! Got Alice notices: ${aliceRemovalTexts} | full delta: ${delta}`
+    );
   }
 
   // H2-R12: Existing borrowed ref cannot emit jev_ref_only on the exact turn its source card disappears
@@ -9542,6 +9550,290 @@ test('Review #17 H4-R1/R2, H5-R1/R2, H2-R12, H1-R71: structured append_last_user
     assert.ok(
       !t5Items.some((it) => it.mode === 'ref'),
       `H2-R12: must NOT emit retained reference to disappearing Beta, got ${JSON.stringify(t5Items)}`
+    );
+  }
+});
+
+test('Review #18 regressions: H6-R5 cross-chat binding, H5-R3 owner ignore isolation, H5-R4 compound line ignore, H4-R3 structured split-range dedup', async () => {
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const tc = (n) =>
+    Array.from({ length: 2 * n - 1 }, (_, i) => (i % 2 ? 'a' : 'u') + (1 + Math.floor(i / 2))).join(' ');
+  const chatIds = new Set(tc(12).split(' '));
+  const mk = (ids) =>
+    ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', content: id, memo: id }));
+
+  // H6-R5: Delayed character lookup on Chat A + concurrent duplicate Chat A request + switch to Chat B
+  {
+    const localStore = new Map();
+    const pluginStore = new Map();
+    const makeDriver = (map) => ({
+      async getItem(k) { return map.has(k) ? map.get(k) : null; },
+      async setItem(k, v) { map.set(k, v); },
+      async removeItem(k) { map.delete(k); },
+    });
+
+    let currentChatIdx = 0;
+    let delayCharGate = null;
+    let charLookupStarted = null;
+    const chatObj = (idx) => ({
+      id: `chat_r18_${idx}`,
+      message: ['u1', 'a1', 'u2', 'a2', 'u3', 'a3'].map((id) => ({
+        chatId: idx ? `other-${id}` : id,
+        role: id.startsWith('u') ? 'user' : 'char',
+        data: idx ? `other-${id}` : id,
+      })),
+    });
+    const api = {
+      getLocalPluginStorage: async () => makeDriver(localStore),
+      pluginStorage: makeDriver(pluginStore),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => currentChatIdx,
+      getChatFromIndex: async (_c, i) => chatObj(i),
+      getCharacter: async () => {
+        if (delayCharGate) {
+          const g = delayCharGate;
+          delayCharGate = null;
+          if (charLookupStarted) charLookupStarted();
+          await g;
+        }
+        return { chaId: 'char_r18', name: 'R18Char', chatPage: currentChatIdx, chats: [chatObj(0), chatObj(1)] };
+      },
+    };
+    const fetchFn = async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      const answers = {};
+      for (const q of Object.keys(body?.questions || {})) {
+        if (q.endsWith('_action')) answers[q] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 };
+        else if (q.endsWith('_boundary')) answers[q] = { type: 'choice', choice: 'L0_line', confidence: 0.95 };
+        else if (q.endsWith('_source')) answers[q] = { type: 'choice', choice: 'status_tracker', confidence: 0.95 };
+        else if (q.endsWith('_contradiction')) answers[q] = { type: 'noul', noul: 0.1 };
+        else if (q.endsWith('_priority')) answers[q] = { type: 'score', score: 1.5 };
+      }
+      const payload = JSON.stringify({ model: 'typesafe/jev-1.14-test', answers, usage: { input_tokens: 100, output_tokens: 10, cost: 0.00001 } });
+      return { ok: true, status: 200, async json() { return JSON.parse(payload); }, async text() { return payload; } };
+    };
+    let clock = 5000;
+    const ctrl = createJevcacheController(api, { fetchFn, nowFn: () => clock });
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      apiProvider: 'openrouter',
+      insertPosition: 'before_last_user',
+      blueprintReuseEnabled: false,
+      tailOptimizationEnabled: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-test-r18', 'openrouter');
+
+    const mkTurn = (hp, ids, prefix = '') => [
+      { role: 'system', content: `${pad}<Status>\nHP: ${hp}\n</Status>` },
+      marker,
+      ...ids.split(' ').map((id) => ({
+        role: id.startsWith('u') ? 'user' : 'assistant',
+        memo: `${prefix}${id}`,
+        content: `${prefix}${id}`,
+      })),
+    ];
+
+    // Establish Chat B (HP 48 -> 41) and Chat A (HP 100)
+    currentChatIdx = 1;
+    await ctrl.handleBeforeRequest(mkTurn(48, 'u1', 'other-'), 'model');
+    await ctrl.handleBeforeRequest(mkTurn(41, 'u1 a1 u2', 'other-'), 'model');
+    currentChatIdx = 0;
+    await ctrl.handleBeforeRequest(mkTurn(100, 'u1'), 'model');
+
+    let releaseChar;
+    const startedP = new Promise((r) => { charLookupStarted = r; });
+    delayCharGate = new Promise((r) => { releaseChar = r; });
+
+    const chatAT2 = mkTurn(90, 'u1 a1 u2');
+    const p1 = ctrl.handleBeforeRequest(chatAT2, 'model');
+    await startedP;
+    const p2 = ctrl.handleBeforeRequest(chatAT2, 'model');
+    await new Promise((r) => setImmediate(r));
+    currentChatIdx = 1; // Switch to Chat B before p1's character lookup resolves!
+    releaseChar();
+
+    const [res1, res2] = await Promise.all([p1, p2]);
+    assert.deepEqual(res1, res2, 'H6-R5: concurrent duplicate Chat A requests must produce identical responses');
+    assert.ok(!JSON.stringify(res2).includes('HP: 48'), 'H6-R5: Chat A response must NEVER include Chat B frozen context');
+
+    const storedScopes = [...localStore.values()]
+      .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+      .filter((x) => x && x.ledger);
+    const chatBState = storedScopes.find((s) => s.scopeKey.includes('chat_r18_1'));
+    assert.ok(chatBState, 'H6-R5: Chat B scope state must exist');
+    assert.equal(chatBState.lastActiveUserId, 'other-u2', 'H6-R5: Chat B lastActiveUserId must remain other-u2');
+    assert.equal(chatBState.ledger.turns.length, 1, 'H6-R5: Chat B ledger must stay at 1 turn (never polluted by Chat A)');
+
+    // Also verify state-immutable raw passthrough if a mismatched chat payload arrives after switching to Chat B
+    const mismatched = await ctrl.handleBeforeRequest(mkTurn(80, 'u1 a1 u2 a2 u3'), 'model');
+    assert.deepEqual(mismatched, mkTurn(80, 'u1 a1 u2 a2 u3'), 'H6-R5: explicit memo mismatch must return raw passthrough');
+    const chatBAfter = [...localStore.values()]
+      .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+      .find((x) => x && x.scopeKey?.includes('chat_r18_1'));
+    assert.equal(chatBAfter.ledger.turns.length, 1, 'H6-R5: mismatched raw passthrough must leave Chat B state untouched');
+  }
+
+  // H5-R3: Ignore-rule owner isolation ([System] Time vs [Quest] Time inside same <Status>)
+  {
+    const card = (sysT, questT) =>
+      `<Status>\n[System]\nTime: ${sysT}\n[Quest]\nTime: ${questT}\n</Status>`;
+    const docs = [
+      card('10:00', '2 days'),
+      card('10:01', '2 days'),
+      card('10:02', '2 days'),
+      card('10:02', 'Expired'),
+    ];
+    const baseJev = makeL0Jev('status_tracker');
+    let jevCalls = 0;
+    const selectiveJev = async (inp) => {
+      jevCalls += 1;
+      const res = await baseJev(inp);
+      if (jevCalls <= 2) {
+        for (const d of res.decisions) {
+          d.action = 'ignore_keep_frozen';
+          d.sourceCategory = 'noise';
+        }
+      }
+      return res;
+    };
+    let r = null;
+    for (let i = 0; i < docs.length; i++) {
+      r = await processRequestTurn({
+        scopeKey: 'h5r3',
+        currRawMessages: [{ role: 'system', content: `${pad}${docs[i]}` }, marker, ...mk(tc(i + 1))],
+        prevScopeState: r?.nextScopeState || null,
+        chatMessageIds: chatIds,
+        liveChatMessageIds: chatIds,
+        settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: true },
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: selectiveJev,
+      });
+    }
+    assert.equal(jevCalls, 3, 'H5-R3: [Quest] Time change must bypass [System] Time ignore rule and invoke Jev');
+    const delta = r.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+    assert.ok(delta.includes('Expired'), `H5-R3: Quest Time=Expired must be delivered in delta! Got: ${delta}`);
+  }
+
+  // H5-R4: Compact compound status lines (pipe and comma separators) must never reuse ignore_keep_frozen
+  for (const sep of [' | ', ', ']) {
+    const card = (ts, hp) => `<Status>\nTimestamp: ${ts}${sep}HP: ${hp}\n</Status>`;
+    const docs = [
+      card('10:00', 90),
+      card('10:01', 90),
+      card('10:02', 90),
+      card('10:03', 30),
+    ];
+    const baseJev = makeL0Jev('status_tracker');
+    let jevCalls = 0;
+    const selectiveJev = async (inp) => {
+      jevCalls += 1;
+      const res = await baseJev(inp);
+      if (jevCalls <= 2) {
+        for (const d of res.decisions) {
+          d.action = 'ignore_keep_frozen';
+          d.sourceCategory = 'noise';
+        }
+      }
+      return res;
+    };
+    let r = null;
+    for (let i = 0; i < docs.length; i++) {
+      r = await processRequestTurn({
+        scopeKey: `h5r4_${sep.trim()}`,
+        currRawMessages: [{ role: 'system', content: `${pad}${docs[i]}` }, marker, ...mk(tc(i + 1))],
+        prevScopeState: r?.nextScopeState || null,
+        chatMessageIds: chatIds,
+        liveChatMessageIds: chatIds,
+        settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: true },
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: selectiveJev,
+      });
+    }
+    assert.equal(jevCalls, 3, `H5-R4 (${JSON.stringify(sep)}): compound line must invoke Jev on Turn 4`);
+    const delta = r.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+    assert.ok(delta.includes('HP: 30'), `H5-R4 (${JSON.stringify(sep)}): HP: 30 must reach assembled prompt! Got: ${delta}`);
+  }
+
+  // H4-R3: Structured content[] and parts[] user turns with append_last_user do not duplicate deltas during split-range sliding (normal + Continue)
+  for (const kind of ['content', 'parts']) {
+    const buildChat = (ids) =>
+      mk(ids).map((m) =>
+        m.memo === 'u2'
+          ? {
+              ...m,
+              content: '',
+              [kind]: [
+                { type: 'text', text: 'look at this image' },
+                { inlineData: { mimeType: 'image/png', data: 'AAAA' } },
+              ],
+            }
+          : m
+      );
+    const hpDoc = (n) => `<Status>\nHP: ${n}\nMP: 50\n</Status>`;
+    const slideSettings = {
+      ...DEFAULT_SETTINGS,
+      blueprintReuseEnabled: false,
+      insertPosition: 'append_last_user',
+    };
+    const jev = makeL0Jev('status_tracker');
+    let r = null;
+    for (let n = 1; n <= 4; n++) {
+      r = await processRequestTurn({
+        scopeKey: `h4r3_${kind}`,
+        currRawMessages: [{ role: 'system', content: `${pad}${hpDoc(110 - n * 10)}` }, marker, ...buildChat(tc(n))],
+        prevScopeState: r?.nextScopeState || null,
+        chatMessageIds: chatIds,
+        liveChatMessageIds: chatIds,
+        settings: slideSettings,
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: jev,
+      });
+    }
+    // Split-range sliding: keep u1, a1, u2, a2 (retaining structured u2 with appended HP: 90), trim u3/a3, add u5
+    const rSlide = await processRequestTurn({
+      scopeKey: `h4r3_${kind}`,
+      currRawMessages: [
+        { role: 'system', content: `${pad}${hpDoc(70)}` },
+        marker,
+        ...buildChat('u1 a1 u2 a2 u4 a4 u5'),
+      ],
+      prevScopeState: r.nextScopeState,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      settings: slideSettings,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+    });
+    const slideHps = JSON.stringify(rSlide.messages).match(/HP: \d+/g) || [];
+    assert.equal(
+      slideHps.filter((x) => x === 'HP: 90').length,
+      1,
+      `H4-R3 (${kind} normal slide): HP: 90 must appear exactly once! Got sequence: ${JSON.stringify(slideHps)}`
+    );
+
+    // Sliding Continue from the same pre-slide state
+    const rCont = await processRequestTurn({
+      scopeKey: `h4r3_${kind}`,
+      currRawMessages: [
+        { role: 'system', content: `${pad}${hpDoc(70)}` },
+        marker,
+        ...buildChat('u1 a1 u2 a2 u4 a4'),
+        { role: 'user', content: CONTINUE_SENTINEL },
+      ],
+      prevScopeState: r.nextScopeState,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      settings: slideSettings,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+    });
+    const contHps = JSON.stringify(rCont.messages).match(/HP: \d+/g) || [];
+    assert.equal(
+      contHps.filter((x) => x === 'HP: 90').length,
+      1,
+      `H4-R3 (${kind} sliding Continue): HP: 90 must appear exactly once! Got sequence: ${JSON.stringify(contHps)}`
     );
   }
 });

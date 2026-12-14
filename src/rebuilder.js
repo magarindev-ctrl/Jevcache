@@ -1773,14 +1773,47 @@ function resolveSplitRangeFrozenPreChat({
     const roleCompat =
       fm.role === rm.role || (rm.role === 'system' && fm.role === 'user');
     if (!roleCompat) return false;
+    // Recognize structured `content[]` and `parts[]` messages with appended delta text parts (H4-R3).
+    if (Array.isArray(fm.content) !== Array.isArray(rm.content)) return false;
+    if (Array.isArray(fm.content) && Array.isArray(rm.content)) {
+      if (JSON.stringify(fm.content) === JSON.stringify(rm.content)) {
+        return { ok: true, appendedDelta: false };
+      }
+      if (
+        fm.content.length > rm.content.length &&
+        JSON.stringify(fm.content.slice(0, rm.content.length)) === JSON.stringify(rm.content)
+      ) {
+        const trailing = fm.content.slice(rm.content.length);
+        if (trailing.every((p) => p && typeof p.text === 'string')) {
+          return { ok: true, appendedDelta: true, appendedText: trailing.map((p) => p.text).join('\n') };
+        }
+      }
+      return false;
+    }
+    if (Array.isArray(fm.parts) !== Array.isArray(rm.parts)) return false;
+    if (Array.isArray(fm.parts) && Array.isArray(rm.parts)) {
+      if (JSON.stringify(fm.parts) === JSON.stringify(rm.parts)) {
+        return { ok: true, appendedDelta: false };
+      }
+      if (
+        fm.parts.length > rm.parts.length &&
+        JSON.stringify(fm.parts.slice(0, rm.parts.length)) === JSON.stringify(rm.parts)
+      ) {
+        const trailing = fm.parts.slice(rm.parts.length);
+        if (trailing.every((p) => p && typeof p.text === 'string')) {
+          return { ok: true, appendedDelta: true, appendedText: trailing.map((p) => p.text).join('\n') };
+        }
+      }
+      return false;
+    }
     const fc = String(fm.content || '');
     const rc = String(rm.content || '');
     if (fc === rc) return { ok: true, appendedDelta: false };
     if (fm.memo && rm.memo && fm.memo === rm.memo) {
-      return { ok: true, appendedDelta: fc.length > rc.length && fc.startsWith(`${rc}\n\n`) };
+      return { ok: true, appendedDelta: fc.length > rc.length && fc.startsWith(`${rc}\n\n`), appendedText: fc };
     }
     if (rm.role === 'user' && fm.role === 'user' && rc.length > 0 && fc.startsWith(`${rc}\n\n`)) {
-      return { ok: true, appendedDelta: true };
+      return { ok: true, appendedDelta: true, appendedText: fc };
     }
     return false;
   };
@@ -1805,9 +1838,9 @@ function resolveSplitRangeFrozenPreChat({
       break;
     }
     if (hit.appendedDelta) {
-      const fc = String(frozen[cursor].content || '');
+      const searchText = typeof hit.appendedText === 'string' ? hit.appendedText : String(frozen[cursor].content || '');
       for (const t of ledgerTurns) {
-        if (t && t.text && fc.includes(t.text)) {
+        if (t && t.text && searchText.includes(t.text)) {
           bakedDeltaTexts.add(t.text);
         }
       }
