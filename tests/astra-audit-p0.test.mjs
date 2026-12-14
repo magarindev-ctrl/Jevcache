@@ -7903,3 +7903,432 @@ test('H3-R14: Rescued active user turn is emitted exactly once with valid ordina
     }
   }
 });
+
+test('H1-R64: Unchanged-value cross-owner & container transfer emits destination update and deduplicates wrapper removal notice', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const tc = (n) =>
+    Array.from({ length: 2 * n - 1 }, (_, i) => (i % 2 ? 'a' : 'u') + (1 + Math.floor(i / 2))).join(' ');
+  const chatIds = new Set(tc(6).split(' '));
+  const mk = (ids) =>
+    ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', content: id, memo: id }));
+  const go = (prev, doc, n, scopeKey) =>
+    processRequestTurn({
+      scopeKey,
+      currRawMessages: [{ role: 'system', content: pad + doc }, marker, ...mk(tc(n))],
+      prevScopeState: prev?.nextScopeState || null,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: n * 1000,
+    });
+
+  // Case 1: Wrapper removal `<box id="A">[Alice] HP: 10</box>` -> `[Bob] HP: 10` (unchanged value)
+  {
+    const doc0 = `<world>\n[Bob]\nMP: 40\n<box id="A">\n[Alice]\nHP: 9\n</box>\nFooter: ok\n</world>`;
+    const doc1 = `<world>\n[Bob]\nMP: 40\n<box id="A">\n[Alice]\nHP: 10\n</box>\nFooter: ok\n</world>`;
+    const doc2 = `<world>\n[Bob]\nMP: 40\nHP: 10\nFooter: ok\n</world>`;
+    const r0 = await go(null, doc0, 1, 'h1r64_wrapped');
+    const r1 = await go(r0, doc1, 2, 'h1r64_wrapped');
+    const r2 = await go(r1, doc2, 3, 'h1r64_wrapped');
+    const t2 = r2.nextScopeState.ledger.turns.at(-1);
+    const items = t2?.items || [];
+    const aliceNotices = items.filter((it) => it.isRemovalNotice && it.text?.includes('Alice'));
+    assert.equal(aliceNotices.length, 1, 'Must emit exactly ONE deduplicated Alice removal notice');
+    assert.ok(aliceNotices[0].text.includes('HP'), 'Alice removal notice must mention HP');
+    assert.ok(
+      items.some((it) => !it.isRemovalNotice && it.ownerLabel === 'bob' && it.text?.includes('HP: 10')),
+      'Bob must receive the transferred HP: 10 update'
+    );
+    assert.ok(
+      (t2.invalidatedKeys || []).some((k) => k.includes('box[id=a]') && k.includes('alice') && k.includes('field:hp')),
+      'Alice historical HP key must be invalidated'
+    );
+  }
+
+  // Case 2: Wrapperless `[Alice]` deletion transferring unchanged `HP: 10` to `[Bob]`
+  {
+    const doc0 = `<world>\n[Bob]\nMP: 40\n[Alice]\nHP: 9\nFooter: ok\n</world>`;
+    const doc1 = `<world>\n[Bob]\nMP: 40\n[Alice]\nHP: 10\nFooter: ok\n</world>`;
+    const doc2 = `<world>\n[Bob]\nMP: 40\nHP: 10\nFooter: ok\n</world>`;
+    const r0 = await go(null, doc0, 1, 'h1r64_wrapperless');
+    const r1 = await go(r0, doc1, 2, 'h1r64_wrapperless');
+    const r2 = await go(r1, doc2, 3, 'h1r64_wrapperless');
+    const t2 = r2.nextScopeState.ledger.turns.at(-1);
+    assert.ok(
+      t2.items.some((it) => !it.isRemovalNotice && it.ownerLabel === 'bob' && it.text?.includes('HP: 10')),
+      'Wrapperless transfer must emit Bob HP: 10'
+    );
+    assert.ok(
+      (t2.invalidatedKeys || []).some((k) => k.includes('alice') && k.includes('field:hp')),
+      'Wrapperless transfer must invalidate Alice HP'
+    );
+  }
+
+  // Case 3: Container rename `<box id="A">HP: 10</box>` -> `<card id="B">HP: 10</card>`
+  {
+    const doc0 = `<world>\n<box id="A">\nHP: 9\n</box>\n</world>`;
+    const doc1 = `<world>\n<box id="A">\nHP: 10\n</box>\n</world>`;
+    const doc2 = `<world>\n<card id="B">\nHP: 10\n</card>\n</world>`;
+    const r0 = await go(null, doc0, 1, 'h1r64_rename');
+    const r1 = await go(r0, doc1, 2, 'h1r64_rename');
+    const r2 = await go(r1, doc2, 3, 'h1r64_rename');
+    const t2 = r2.nextScopeState.ledger.turns.at(-1);
+    assert.ok(
+      t2.items.some((it) => !it.isRemovalNotice && it.key?.includes('card[id=b]') && it.text?.includes('HP: 10')),
+      'Container rename must emit HP: 10 under destination card[id=b]'
+    );
+    assert.ok(
+      (t2.invalidatedKeys || []).some((k) => k.includes('box[id=a]') && k.includes('field:hp')),
+      'Container rename must invalidate old box[id=a] HP key'
+    );
+  }
+});
+
+test('H1-R65: Primary XML identity resolves across >400-line leading comment prologs before similarity feature cap', () => {
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const makeComment = (n) =>
+    '<!--\n' + Array.from({ length: n }, (_, i) => `prolog comment line ${i + 1}`).join('\n') + '\n-->\n';
+
+  for (const commentLines of [397, 398, 400, 600]) {
+    const prolog = makeComment(commentLines);
+    const prevMsgs = [
+      { role: 'system', content: `${prolog}<card id="Alice">\nHP: 100\n</card>` },
+      { role: 'system', content: `${prolog}<card id="Bob">\nHP: 80\n</card>` },
+      marker,
+      { role: 'user', memo: 'u1', content: 'u1' },
+    ];
+    const currMsgs = [
+      { role: 'system', content: `${prolog}<card id="Bob">\nHP: 80\n</card>` },
+      { role: 'system', content: `${prolog}<card id="Carol">\nHP: 60\n</card>` },
+      marker,
+      { role: 'user', memo: 'u1', content: 'u1' },
+      { role: 'assistant', memo: 'a1', content: 'a1' },
+      { role: 'user', memo: 'u2', content: 'u2' },
+    ];
+    const d = extractPrefixDiff(prevMsgs, currMsgs, {
+      chatMessageIds: chatIds,
+      prevPrefixMessageIds: ['m0', 'm1', 'm2', 'm3'],
+      nextMessageSeq: 4,
+    });
+    assert.deepEqual(
+      d.nextPrefixMessageIds.slice(0, 2),
+      ['m1', 'm4'],
+      `Prolog of ${commentLines} lines must preserve Bob (m1) and allocate Carol (m4), got ${JSON.stringify(d.nextPrefixMessageIds)}`
+    );
+  }
+});
+
+test('H2-R3, H2-R4 & H2-R6: Reappearing frozen tail cards identify removed archive entries, report modified-hunk field drops, and activate metadata-only reappearances', async () => {
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const tc = (n) =>
+    Array.from({ length: 2 * n - 1 }, (_, i) => (i % 2 ? 'a' : 'u') + (1 + Math.floor(i / 2))).join(' ');
+  const chatIds = new Set(tc(10).split(' '));
+  const mk = (ids) =>
+    ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', content: id, memo: id }));
+  const makeCard = (tag, label, count = 75) =>
+    `<${tag}>\n` +
+    Array.from({ length: count }, (_, i) => `- [${label} #${i + 1}] Detailed archive record ${i + 1} for ${label} world state.`).join('\n') +
+    `\n</${tag}>`;
+  const cardA = makeCard('CardAlpha', 'Alpha', 130);
+  const cardB = makeCard('CardBeta', 'Beta', 75);
+  const cards = (arr) => arr.map((c) => (typeof c === 'string' ? { role: 'system', content: c } : c));
+
+  for (const action of ['freeze_base_and_diff', 'hoist_static_to_prefix']) {
+    const mockLayout = async ({ candidateSlots }) => ({
+      ok: true,
+      decisions: candidateSlots.map((s) => ({
+        negOffset: s.negOffset,
+        action,
+        hoistRole: 'keep_role',
+        actionConfidence: 0.96,
+        recencyProb: 0.1,
+      })),
+    });
+    const runTurn = (prev, n, arr, scopeKey) =>
+      processRequestTurn({
+        scopeKey,
+        currRawMessages: [{ role: 'system', content: `${pad}<Status>\nHP: 100\nMP: 50\n</Status>` }, marker, ...mk(tc(n)), ...cards(arr)],
+        prevScopeState: prev?.nextScopeState || null,
+        chatMessageIds: chatIds,
+        liveChatMessageIds: chatIds,
+        settings: cfg,
+        apiKey: 'sk-or-v1-test1234',
+        evaluateTailLayoutFn: mockLayout,
+        evaluateJevFn: makeL0Jev('memory_summary'),
+        nowMs: n * 1000,
+      });
+
+    // H2-R3: Narrative deletion identifies #35 vs #36 vs #75 distinctly
+    const p = await runTurn(null, 1, [cardA, cardB], `h2r3_${action}`);
+    const r = await runTurn(p, 2, [cardA], `h2r3_${action}`);
+    const t35 = await runTurn(r, 3, [cardA, cardB.replace(/- \[Beta #35\][^\n]*\n/, '')], `h2r3_${action}`);
+    const t36 = await runTurn(r, 3, [cardA, cardB.replace(/- \[Beta #36\][^\n]*\n/, '')], `h2r3_${action}`);
+    const t75 = await runTurn(r, 3, [cardA, cardB.replace(/- \[Beta #75\][^\n]*\n/, '')], `h2r3_${action}`);
+    const s35 = JSON.stringify(t35.messages);
+    const s36 = JSON.stringify(t36.messages);
+    const s75 = JSON.stringify(t75.messages);
+    assert.notEqual(s35, s36, `H2-R3 (${action}): removing #35 vs #36 must produce distinct prompts`);
+    assert.notEqual(s35, s75, `H2-R3 (${action}): removing #35 vs #75 must produce distinct prompts`);
+    assert.notEqual(s36, s75, `H2-R3 (${action}): removing #36 vs #75 must produce distinct prompts`);
+    assert.ok(t35.nextScopeState.ledger.turns.at(-1).text.includes('Beta #35'));
+    assert.ok(t75.nextScopeState.ledger.turns.at(-1).text.includes('Beta #75'));
+
+    // H2-R6: Metadata-only reappearance (`name: 'status'`) activates baseline and differs from absent control
+    const tMeta = await runTurn(r, 3, [cardA, { role: 'system', name: 'status', content: cardB }], `h2r6_${action}`);
+    const tAbsent = await runTurn(r, 3, [cardA], `h2r6_${action}`);
+    assert.notEqual(JSON.stringify(tMeta.messages), JSON.stringify(tAbsent.messages));
+    assert.ok(tMeta.nextScopeState.ledger.turns.length > r.nextScopeState.ledger.turns.length);
+    const metaDelta = tMeta.nextScopeState.ledger.turns.at(-1).text;
+    assert.ok(metaDelta.includes('Baseline-Slot') && metaDelta.includes('name=status'));
+
+    // H2-R4: Modified reappearance distinguishes HP:90+MP:50 from HP:90 (MP deleted)
+    const bFields = cardB.replace(/- \[Beta #35\][^\n]*\n- \[Beta #36\][^\n]*/, 'HP: 100\nMP: 50');
+    const cKeepMp = bFields.replace('HP: 100\nMP: 50', 'HP: 90\nMP: 50');
+    const cDropMp = bFields.replace('HP: 100\nMP: 50', 'HP: 90');
+    const pf = await runTurn(null, 1, [cardA, bFields], `h2r4_${action}`);
+    const rf = await runTurn(pf, 2, [cardA], `h2r4_${action}`);
+    const tKeep = await runTurn(rf, 3, [cardA, cKeepMp], `h2r4_${action}`);
+    const tDrop = await runTurn(rf, 3, [cardA, cDropMp], `h2r4_${action}`);
+    assert.notEqual(JSON.stringify(tKeep.messages), JSON.stringify(tDrop.messages), `H2-R4 (${action}): dropped MP must change outgoing prompt`);
+    assert.ok(tDrop.nextScopeState.ledger.turns.at(-1).text.includes('MP'), `H2-R4 (${action}): dropped MP must appear in delta`);
+  }
+});
+
+test('H2-R5: Same-turn cross-slot content transfer never borrows disappearing scope or resurrects invalidated refs', async () => {
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const tc = (n) =>
+    Array.from({ length: 2 * n - 1 }, (_, i) => (i % 2 ? 'a' : 'u') + (1 + Math.floor(i / 2))).join(' ');
+  const chatIds = new Set(tc(10).split(' '));
+  const mk = (ids) =>
+    ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', content: id, memo: id }));
+  const makeCard = (tag, label, count) =>
+    `<${tag}>\n` +
+    Array.from({ length: count }, (_, i) => `- [${label} #${i + 1}] Detailed archive record ${i + 1} for ${label} world state.`).join('\n') +
+    `\n</${tag}>`;
+  const supp1 = makeCard('SupportOne', 'S1', 200);
+  const supp2 = makeCard('SupportTwo', 'S2', 200);
+  const supp3 = makeCard('SupportThree', 'S3', 200);
+  const alphaBase = makeCard('CardAlpha', 'Alpha', 75);
+  const betaBase = makeCard('CardBeta', 'Beta', 75);
+  const longX =
+    'LONG_ARCHIVE_X: ' +
+    'Detailed historical narrative event recorded in the central vault with coordinates and witnesses. '.repeat(12);
+  const alphaWithX = alphaBase.replace('</CardAlpha>', `${longX}\n</CardAlpha>`);
+  const betaWithX = betaBase.replace('</CardBeta>', `${longX}\n</CardBeta>`);
+  const mockLayout = async ({ candidateSlots }) => ({
+    ok: true,
+    decisions: candidateSlots.map((s) => ({
+      negOffset: s.negOffset,
+      action: 'freeze_base_and_diff',
+      hoistRole: 'keep_role',
+      actionConfidence: 0.96,
+      recencyProb: 0.1,
+    })),
+  });
+  const step = (prev, n, arr) =>
+    processRequestTurn({
+      scopeKey: 'h2r5_cross_slot',
+      currRawMessages: [
+        { role: 'system', content: `${pad}<Status>\nHP: 100\nMP: 50\n</Status>` },
+        marker,
+        ...mk(tc(n)),
+        ...arr.map((c) => ({ role: 'system', content: c })),
+      ],
+      prevScopeState: prev?.nextScopeState || null,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateTailLayoutFn: mockLayout,
+      evaluateJevFn: makeL0Jev('memory_summary'),
+      nowMs: n * 1000,
+    });
+
+  const t0 = await step(null, 1, [supp1, supp2, supp3, alphaBase, betaBase]);
+  const t1 = await step(t0, 2, [supp1, supp2, supp3, alphaBase, betaWithX]);
+  const t2 = await step(t1, 3, [supp1, supp2, supp3, alphaWithX]);
+  const t3 = await step(t2, 4, [supp1, supp2, supp3]);
+  const t4 = await step(t3, 5, [supp1, supp2, supp3, alphaBase, betaBase]);
+  const t5 = await step(t4, 6, [supp1, supp2, supp3, alphaBase, betaWithX]);
+  assert.equal(t5.prefixPreserved, true, 'tailPlan must stay valid across T0..T5');
+  assert.notEqual(t5.reason, 'jev_ref_only', 'T5 must NOT resurrect invalidated ref');
+  const t5Items = t5.nextScopeState.ledger.turns.at(-1)?.items || [];
+  assert.ok(
+    t5Items.some((it) => it.mode === 'full' && it.text?.includes('LONG_ARCHIVE_X')),
+    `T5 must emit fresh full entry for LONG_ARCHIVE_X, got: ${JSON.stringify(t5Items.map((i) => [i.mode, i.contentLabel]))}`
+  );
+});
+
+test('H3-R15: Pre-chat card insertion preserves offset-independent bakedChatTurns and blocks evicted baked dialogue across all insertPosition modes', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const extraCard = { role: 'system', content: 'Dynamic pre-chat lore card inserted before NewChat' };
+  const cont = { role: 'user', content: CONTINUE_SENTINEL };
+  const tc = (n) =>
+    Array.from({ length: 2 * n - 1 }, (_, i) => (i % 2 ? 'a' : 'u') + (1 + Math.floor(i / 2))).join(' ');
+  const chatIds = new Set(tc(12).split(' '));
+  const mk = (ids) =>
+    ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', content: id, memo: id }));
+  const hp = (n) => `<Status>\nHP: ${n}\nMP: 50\n</Status>`;
+
+  for (const insertPosition of ['before_last_user', 'after_last_user', 'append_last_user']) {
+    const run = (prev, preCards, h, chat, nowMs) =>
+      processRequestTurn({
+        scopeKey: `h3r15_${insertPosition}`,
+        currRawMessages: [{ role: 'system', content: pad + hp(h) }, ...preCards, marker, ...chat],
+        prevScopeState: prev?.nextScopeState || null,
+        chatMessageIds: chatIds,
+        liveChatMessageIds: chatIds,
+        settings: { ...cfg, insertPosition },
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: jev,
+        nowMs,
+      });
+
+    const s0 = await run(null, [], 100, mk('u1 a1 u2 a2 u3 a3 u4'), 1000);
+    const s1 = await run(s0, [], 90, mk('u1 a1 u2 a2 u3 a3 u4 a4 u5'), 2000);
+    const s2 = await run(s1, [], 80, mk('u1 a1 u2 a2 u4 a4 u5'), 3000);
+    assert.equal(s2.nextScopeState.bakedChatTurns?.length, 4);
+
+    // Insert pre-chat card before [Start a new chat] while appending A5 U6
+    const s3 = await run(s2, [extraCard], 80, mk('u1 a1 u2 a2 u4 a4 u5 a5 u6'), 4000);
+    assert.equal(s3.nextScopeState.bakedChatTurns?.length, 4);
+
+    // Evict U1 A1 U2 A2 -> neither normal sliding nor Sliding Continue may leak stale U1/A1/U2/A2
+    const s4Normal = await run(s3, [extraCard], 80, mk('u5 a5 u6 a6 u7'), 5000);
+    const memosNormal = s4Normal.messages.map((m) => m.memo).filter(Boolean);
+    assert.ok(!memosNormal.includes('u1') && !memosNormal.includes('u2'), `${insertPosition} normal leaked stale u1/u2: ${memosNormal}`);
+
+    const s4Cont = await run(s3, [extraCard], 80, [...mk('u5 a5 u6 a6'), cont], 6000);
+    const memosCont = s4Cont.messages.map((m) => m.memo).filter(Boolean);
+    assert.ok(!memosCont.includes('u1') && !memosCont.includes('u2'), `${insertPosition} Continue leaked stale u1/u2: ${memosCont}`);
+  }
+});
+
+test('H3-R16: Sliding Continue rejects edits to previously-active turn and interior message insertions', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const cont = { role: 'user', content: CONTINUE_SENTINEL };
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u99', 'a99']);
+  const mk = (ids) =>
+    ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', content: id, memo: id }));
+  const hp = (n) => `<Status>\nHP: ${n}\nMP: 50\n</Status>`;
+  const go = (prev, h, chat, nowMs) =>
+    processRequestTurn({
+      scopeKey: 'h3r16_cont',
+      currRawMessages: [{ role: 'system', content: pad + hp(h) }, marker, ...chat],
+      prevScopeState: prev?.nextScopeState || null,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs,
+    });
+
+  const r0 = await go(null, 100, mk('u1 a1 u2 a2 u3'), 1000);
+  const r1 = await go(r0, 90, mk('u1 a1 u2 a2 u3'), 2000);
+
+  // Control: clean sliding Continue fast-paths
+  const okCont = await go(r1, 90, [...mk('u2 a2 u3 a3'), cont], 3000);
+  assert.equal(okCont.prefixPreserved, true);
+
+  // Edited previously-active U3 -> MUST passthrough
+  const editedU3 = mk('u2 a2 u3 a3').map((m) => (m.memo === 'u3' ? { ...m, content: 'u3-edited' } : m));
+  const badU3 = await go(r1, 90, [...editedU3, cont], 4000);
+  assert.equal(badU3.prefixPreserved, false);
+
+  // Interior insertions (both marked with UUIDs and unmarked) -> MUST passthrough
+  for (const insPair of [
+    [
+      { role: 'user', memo: 'u99', content: 'inserted-user' },
+      { role: 'assistant', memo: 'a99', content: 'inserted-reply' },
+    ],
+    [
+      { role: 'user', content: 'inserted-user' },
+      { role: 'assistant', content: 'inserted-reply' },
+    ],
+  ]) {
+    const badIns = await go(r1, 90, [...mk('u2 a2'), ...insPair, ...mk('u3 a3'), cont], 5000);
+    assert.equal(badIns.prefixPreserved, false);
+  }
+});
+
+test('H3-R17: Previously rescued turns retain anchors across sliding, Continue, append-only, and multi-turn stripped-marker chains', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const cont = { role: 'user', content: CONTINUE_SENTINEL };
+  const tc = (n) =>
+    Array.from({ length: 2 * n - 1 }, (_, i) => (i % 2 ? 'a' : 'u') + (1 + Math.floor(i / 2))).join(' ');
+  const chatIds = new Set(tc(12).split(' '));
+  const mk = (ids) =>
+    ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', content: id, memo: id }));
+  const hp = (n) => `<Status>\nHP: ${n}\nMP: 50\n</Status>`;
+  const sx = (prev, h, chat, data = '', id = '', nowMs = 1000) =>
+    processRequestTurn({
+      scopeKey: 'h3r17_rescued',
+      currRawMessages: [{ role: 'system', content: pad + hp(h) }, marker, ...(typeof chat === 'string' ? mk(chat) : chat)],
+      prevScopeState: prev?.nextScopeState || null,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      chatMeta: { lastActiveUserData: data, lastActiveUserChatId: id, allChatIds: chatIds },
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs,
+    });
+
+  const r0 = await sx(null, 100, tc(1), 'u1', 'u1', 1000);
+  const r1 = await sx(r0, 90, tc(2), 'u2', 'u2', 2000);
+  const r2 = await sx(r1, 80, tc(3), 'u3', 'u3', 3000);
+  const ans = 'Rescued user message';
+  const u4Unmarked = { role: 'user', content: ans };
+  const r3 = await sx(r2, 70, [...mk('u2 a2 u3 a3'), u4Unmarked], ans, 'u4', 4000);
+
+  for (const [label, u4Var] of [
+    ['unmarked', u4Unmarked],
+    ['removableOnly', { ...u4Unmarked, removable: true }],
+  ]) {
+    const q = await sx(r3, 70, [...mk('u3 a3'), u4Var, ...mk('a4 u5')], 'u5', 'u5', 5000);
+    assert.equal(q.nextScopeState.ledger.turns.find((t) => t.id === 'u3')?.pinnedToPrefix, false, `${label}: u3 must not be pinned`);
+    assert.equal(q.nextScopeState.ledger.turns.find((t) => t.id === 'u4')?.pinnedToPrefix, false, `${label}: u4 must not be pinned`);
+    const qSeq = q.messages
+      .slice(2)
+      .map((m) => (m.name === DELTA_MSG_NAME ? `Δ${m.content.match(/HP: (\d+)/)?.[1]}` : m.memo || m.content))
+      .join(' ');
+    assert.ok(qSeq.includes('u3 a3 Δ70 Rescued user message a4 u5'), `${label}: unexpected order ${qSeq}`);
+
+    const co = await sx(r3, 70, [...mk('u3 a3'), u4Var, ...mk('a4'), cont], ans, 'u4', 6000);
+    const coSeq = co.messages
+      .slice(2)
+      .map((m) => (m.name === DELTA_MSG_NAME ? `Δ${m.content.match(/HP: (\d+)/)?.[1]}` : m.memo || m.content))
+      .join(' ');
+    assert.ok(coSeq.includes('u3 a3 Δ70 Rescued user message a4'), `${label} Continue: unexpected order ${coSeq}`);
+
+    const app = await sx(r3, 70, [...mk('u2 a2 u3 a3'), u4Var, ...mk('a4 u5')], 'u5', 'u5', 7000);
+    assert.notEqual(app.reason, 'ledger_turn_evicted', `${label}: append-only must not trigger ledger_turn_evicted`);
+    assert.equal(app.prefixPreserved, true);
+
+    const u5Unmarked = { role: 'user', content: 'second rescued question' };
+    const c1 = await sx(r3, 60, [...mk('u3 a3'), u4Var, ...mk('a4'), u5Unmarked], u5Unmarked.content, 'u5', 8000);
+    const c2 = await sx(c1, 50, [u4Var, ...mk('a4'), u5Unmarked, ...mk('a5 u6')], 'u6', 'u6', 9000);
+    assert.equal(c2.nextScopeState.ledger.turns.find((t) => t.id === 'u4')?.pinnedToPrefix, false);
+    assert.equal(c2.nextScopeState.ledger.turns.find((t) => t.id === 'u5')?.pinnedToPrefix, false);
+  }
+});

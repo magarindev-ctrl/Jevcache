@@ -1976,6 +1976,129 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     }
   }
 
+  // Carry forward surviving previously-rescued turn anchors into historical chat membership when
+  // a formatter consistently strips markers (`memo` / `removable`) across turns (H3-R17).
+  // Bind ONLY when exact unambiguous 1-to-1 correspondence exists inside or contiguous with chat.
+  const historicalRescued = Array.isArray(chatMeta?.historicalRescuedAnchors)
+    ? chatMeta.historicalRescuedAnchors
+    : [];
+  if (hasExplicitMarkers && historicalRescued.length > 0 && chatIndices.length > 0) {
+    let newChatIdx = -1;
+    for (let i = 0; i < list.length; i++) {
+      if (isNewChatMarker(list[i])) {
+        newChatIdx = i;
+        break;
+      }
+    }
+    const minHistScan = newChatIdx >= 0 ? newChatIdx + 1 : 0;
+    const chatIndexSet = new Set(chatIndices);
+    const presentExplicitMemos = new Set();
+    for (let i = 0; i < list.length; i++) {
+      const mm = typeof list[i]?.memo === 'string' ? list[i].memo.trim() : '';
+      if (mm) presentExplicitMemos.add(mm);
+    }
+    const boundAnchorIds = new Set(rescuedAnchors.values());
+    let addedAnyHistorical = false;
+
+    // Resolve anchors iteratively so multi-turn adjacent unmarked chains (e.g. `[u4, a4, u5, a5, u6]`
+    // where both u4 and u5 lost markers) expand contiguously without crossing system cards.
+    let progress = true;
+    let passes = 0;
+    while (progress && passes < 4) {
+      progress = false;
+      passes += 1;
+      const curFirst = Math.min(...chatIndices);
+      const curLast = Math.max(...chatIndices);
+
+      const isRegionEligible = (idx) => {
+        if (idx < minHistScan) return false;
+        if (idx >= curFirst && idx <= curLast) return true;
+        if (idx < curFirst) {
+          for (let k = idx + 1; k < curFirst; k++) {
+            const mk = list[k];
+            if (!mk) return false;
+            if (isNewChatMarker(mk)) return false;
+            if (mk.name === DELTA_MSG_NAME) continue;
+            if (chatIndexSet.has(k)) continue;
+            if (mk.role !== 'user' && mk.role !== 'assistant') return false;
+          }
+          return true;
+        }
+        for (let k = curLast + 1; k < idx; k++) {
+          const mk = list[k];
+          if (!mk) return false;
+          if (mk.name === DELTA_MSG_NAME) continue;
+          if (chatIndexSet.has(k)) continue;
+          if (mk.role !== 'user' && mk.role !== 'assistant') return false;
+        }
+        return true;
+      };
+
+      for (const anchor of historicalRescued) {
+        const anchorId = typeof anchor?.chatId === 'string' ? anchor.chatId.trim() : '';
+        const anchorNorm = typeof anchor?.contentNorm === 'string' ? anchor.contentNorm.trim() : '';
+        const anchorRole = anchor?.role || 'user';
+        if (!anchorId || !anchorNorm) continue;
+        if (presentExplicitMemos.has(anchorId) || boundAnchorIds.has(anchorId)) continue;
+
+        const maxWrapperLen = Math.max(1500, anchorNorm.length * 4);
+        const exactMatches = [];
+        const boundedMatches = [];
+        for (let i = minHistScan; i < list.length; i++) {
+          const m = list[i];
+          if (!m || m.role !== anchorRole) continue;
+          if (m.name === DELTA_MSG_NAME) continue;
+          if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
+          if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
+          const mMemo = typeof m.memo === 'string' ? m.memo.trim() : '';
+          if (mMemo && chatMessageIds && chatMessageIds.has(mMemo)) continue;
+          if (rescuedAnchors.has(i)) continue;
+          if (!isRegionEligible(i)) continue;
+
+          const normContent = String(m.content || '').replace(/\r\n?/g, '\n');
+          const normTrim = normContent.trim();
+          if (normTrim === anchorNorm) {
+            exactMatches.push(i);
+            continue;
+          }
+          if (normTrim.length > maxWrapperLen) continue;
+          if (
+            anchorNorm.length >= 4 &&
+            normTrim.length > anchorNorm.length &&
+            normTrim.endsWith(anchorNorm) &&
+            normTrim[normTrim.length - anchorNorm.length - 1] === '\n'
+          ) {
+            exactMatches.push(i);
+          } else if (
+            anchorNorm.length >= 6 &&
+            normContent.length > anchorNorm.length &&
+            hasLineBoundedText(normContent, anchorNorm)
+          ) {
+            boundedMatches.push(i);
+          }
+        }
+
+        const chosenList = exactMatches.length > 0 ? exactMatches : boundedMatches;
+        // Conservative ambiguity fallback: bind ONLY when there is a single unambiguous match.
+        if (chosenList.length === 1) {
+          const chosenIdx = chosenList[0];
+          if (!chatIndexSet.has(chosenIdx)) {
+            chatIndices.push(chosenIdx);
+            chatIndexSet.add(chosenIdx);
+            addedAnyHistorical = true;
+          }
+          rescuedAnchors.set(chosenIdx, anchorId);
+          boundAnchorIds.add(anchorId);
+          progress = true;
+        }
+      }
+    }
+
+    if (addedAnyHistorical) {
+      chatIndices.sort((a, b) => a - b);
+    }
+  }
+
   // Fallback when both `removable` and `memo` markers were stripped:
   // If a `[Start a new chat]` / `NewChat` marker exists, only scan after it so pre-chat
   // [OOC]/character/lorebook user+assistant blocks are never misclassified as chat turns.
@@ -3862,6 +3985,22 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
 
   const prevEntries = buildDisambiguatedEntries(prevRawMessages, prevPart);
   const currEntries = buildDisambiguatedEntries(currRawMessages, currPart);
+  const isContinue =
+    Boolean(options?.isContinue) ||
+    (currEntries.length > 0 && isContinueMessage(currRawMessages[currEntries[currEntries.length - 1].index]));
+  let lastNonContinueCurrPos = currEntries.length - 1;
+  while (
+    lastNonContinueCurrPos >= 0 &&
+    isContinueMessage(currRawMessages[currEntries[lastNonContinueCurrPos].index])
+  ) {
+    lastNonContinueCurrPos -= 1;
+  }
+  // During Continue, require exact fingerprint match for ALL surviving history including the
+  // previously active turn (which is now historical before the new partial reply + Continue).
+  // During normal (non-Continue) turns, retain the last-turn exemption for reroll/edit and
+  // sibling-plugin reformatting of the previous active turn (H3-R16).
+  const isExemptActiveTurnEdit = (prevPos, _currPos) =>
+    !isContinue && prevPos === prevEntries.length - 1;
 
   const prevById = new Map();
   for (const pe of prevEntries) {
@@ -3886,16 +4025,62 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
   const frontTrimmedIds = new Set();
   const survivingChatIds = new Set();
   const rewrittenIndices = [];
+  const rewrittenIndexSet = new Set();
   let rewrittenCount = 0;
   let midDeletedCount = 0;
   let chatCleared = false;
   let growingMarkerShift = false;
   let firstTrimmedPrevIdx = -1;
 
+  const markRewritten = (currIdx) => {
+    if (Number.isInteger(currIdx) && rewrittenIndexSet.has(currIdx)) return;
+    if (Number.isInteger(currIdx)) {
+      rewrittenIndexSet.add(currIdx);
+      rewrittenIndices.push(currIdx);
+    }
+    rewrittenCount += 1;
+  };
+
   const markTrimmed = (pe) => {
     frontTrimmedIds.add(pe.id);
     if (firstTrimmedPrevIdx === -1 || pe.index < firstTrimmedPrevIdx) {
       firstTrimmedPrevIdx = pe.index;
+    }
+  };
+
+  // Verify that no raw messages (including unmarked user/assistant turns not in `chatMessageIds`)
+  // were inserted, removed, or mutated between immediately consecutive surviving chat turns
+  // (e.g. `U2 A2 [inserted-user inserted-reply] U3 A3` during Continue — H3-R16).
+  const checkRawInterTurnGap = (prevPairA, prevPairB, currPairA, currPairB) => {
+    if (!prevPairA || !prevPairB || !currPairA || !currPairB) return;
+    if (prevPairB.p !== prevPairA.p + 1) return;
+    const prevGap = [];
+    for (let i = prevPairA.index + 1; i < prevPairB.index; i++) {
+      const m = prevRawMessages[i];
+      if (m && !isDeltaMessage(m)) prevGap.push(m);
+    }
+    const currGap = [];
+    for (let i = currPairA.index + 1; i < currPairB.index; i++) {
+      const m = currRawMessages[i];
+      if (m && !isDeltaMessage(m)) currGap.push(m);
+    }
+    if (prevGap.length === currGap.length) {
+      let same = true;
+      for (let i = 0; i < prevGap.length; i++) {
+        if (messageFingerprint(prevGap[i]) !== messageFingerprint(currGap[i])) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return;
+    }
+    // Flag inserted/removed/mutated `user`/`assistant` chat turns between immediately consecutive
+    // surviving chat turns, while preserving inline `system` status messages (H3-R5, H3-R16).
+    const hasChatRoleDiff =
+      currGap.some((m) => m.role === 'user' || m.role === 'assistant') ||
+      prevGap.some((m) => m.role === 'user' || m.role === 'assistant');
+    if (hasChatRoleDiff) {
+      markRewritten(currPairA.index + 1);
     }
   };
 
@@ -3916,9 +4101,16 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
       const pe = prevEntries[p];
       const ce = currEntries[p];
       survivingChatIds.add(pe.id);
-      if (p < prevEntries.length - 1 && ce.fp !== pe.fp) {
-        rewrittenCount += 1;
-        rewrittenIndices.push(ce.index);
+      if (!isExemptActiveTurnEdit(p, p) && ce.fp !== pe.fp) {
+        markRewritten(ce.index);
+      }
+      if (p > 0) {
+        checkRawInterTurnGap(
+          { p: p - 1, index: prevEntries[p - 1].index },
+          { p, index: pe.index },
+          currEntries[p - 1],
+          ce
+        );
       }
     }
     for (let p = seqSlide.pinLen; p < seqSlide.slidePrevStart; p++) {
@@ -3947,9 +4139,16 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
       const pe = prevEntries[p];
       const ce = currEntries[c];
       survivingChatIds.add(pe.id);
-      if (p < prevEntries.length - 1 && ce.fp !== pe.fp) {
-        rewrittenCount += 1;
-        rewrittenIndices.push(ce.index);
+      if (!isExemptActiveTurnEdit(p, c) && ce.fp !== pe.fp) {
+        markRewritten(ce.index);
+      }
+      if (j > 0) {
+        checkRawInterTurnGap(
+          { p: p - 1, index: prevEntries[p - 1].index },
+          { p, index: pe.index },
+          currEntries[c - 1],
+          ce
+        );
       }
     }
     return {
@@ -4073,12 +4272,9 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
             const rightC = rightP <= lastSurvivingPos ? currPosById.get(prevEntries[rightP].id) : -1;
             const currGap = leftC >= 0 && rightC >= 0 ? rightC - leftC - 1 : -1;
             if (leftC >= 0 && rightC >= 0 && (rightC <= leftC || currGap > 0)) {
-              rewrittenCount += 1;
               const approxCurrPos =
                 rightC > leftC ? Math.min(rightC - 1, leftC + (p - leftP)) : leftC;
-              if (currEntries[approxCurrPos]) {
-                rewrittenIndices.push(currEntries[approxCurrPos].index);
-              }
+              markRewritten(currEntries[approxCurrPos]?.index);
             } else if (isContiguousSplitSlide && currGap === 0) {
               markTrimmed(pe);
             } else {
@@ -4113,11 +4309,52 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
         }
       } else {
         survivingChatIds.add(pe.id);
-        // Check historical edits (ignore the very last turn if it's being rerolled/edited)
-        if (p < prevEntries.length - 1 && currEntry.fp !== pe.fp) {
-          rewrittenCount += 1;
-          rewrittenIndices.push(currEntry.index);
+        const currPos = currPosById.get(pe.id);
+        // Check historical edits (only exempt genuine reroll/edit of the still-active last turn, H3-R16)
+        if (!isExemptActiveTurnEdit(p, currPos) && currEntry.fp !== pe.fp) {
+          markRewritten(currEntry.index);
         }
+      }
+    }
+
+    // Require complete, strictly ordered, gap-free correspondence across surviving historical turns
+    // so inserted interior turns (`U2 A2 inserted-user inserted-reply U3 A3`), reordered turns, or
+    // leading unexpected turns before the first surviving turn are never accepted as clean sliding (H3-R16).
+    const survivingPairs = [];
+    for (let p = firstSurvivingPos; p < prevEntries.length; p++) {
+      const pe = prevEntries[p];
+      const c = currPosById.get(pe.id);
+      if (c !== undefined) {
+        survivingPairs.push({ p, c, ce: currEntries[c] });
+      }
+    }
+    if (survivingPairs.length > 0 && firstSurvivingPos > 0 && survivingPairs[0].c > 0) {
+      for (let ci = 0; ci < survivingPairs[0].c; ci++) {
+        const ce = currEntries[ci];
+        if (ce && !isContinueMessage(currRawMessages[ce.index])) {
+          markRewritten(ce.index);
+        }
+      }
+    }
+    for (let si = 1; si < survivingPairs.length; si++) {
+      const prevPair = survivingPairs[si - 1];
+      const nextPair = survivingPairs[si];
+      if (nextPair.c <= prevPair.c) {
+        markRewritten(nextPair.ce.index);
+      } else if (nextPair.c - prevPair.c > 1) {
+        for (let ci = prevPair.c + 1; ci < nextPair.c; ci++) {
+          const ce = currEntries[ci];
+          if (ce && !isContinueMessage(currRawMessages[ce.index])) {
+            markRewritten(ce.index);
+          }
+        }
+      } else {
+        checkRawInterTurnGap(
+          { p: prevPair.p, index: prevEntries[prevPair.p].index },
+          { p: nextPair.p, index: prevEntries[nextPair.p].index },
+          prevPair.ce,
+          nextPair.ce
+        );
       }
     }
   }
@@ -6008,6 +6245,7 @@ function getMessageScopedFieldSet(text, structureIndex) {
       specsByBaseKey: new Map(),
       linesByBaseKey: new Map(),
       trimmedLines: new Set(),
+      trimmedLinesByOwnerSubScope: new Map(),
     };
   }
   if (structureIndex._fullScopedFieldSet) return structureIndex._fullScopedFieldSet;
@@ -6017,6 +6255,7 @@ function getMessageScopedFieldSet(text, structureIndex) {
   const specsByBaseKey = new Map();
   const linesByBaseKey = new Map();
   const trimmedLines = new Set();
+  const trimmedLinesByOwnerSubScope = new Map();
   for (let li = 0; li < structureIndex.lines.length; li++) {
     const trimmed = String(structureIndex.lines[li] || '').trim();
     if (!trimmed) continue;
@@ -6051,6 +6290,13 @@ function getMessageScopedFieldSet(text, structureIndex) {
         linesByBaseKey.set(baseKey, lineArr);
       }
       lineArr.push({ spec, trimmed, lineIdx: li, fid, scopeId, ow, ss });
+      const ownerSubTrimKey = `${ow}\0${ss}\0${trimmed}`;
+      let ownerSubScopes = trimmedLinesByOwnerSubScope.get(ownerSubTrimKey);
+      if (!ownerSubScopes) {
+        ownerSubScopes = new Set();
+        trimmedLinesByOwnerSubScope.set(ownerSubTrimKey, ownerSubScopes);
+      }
+      ownerSubScopes.add(scopeId);
     }
   }
   const result = {
@@ -6060,6 +6306,7 @@ function getMessageScopedFieldSet(text, structureIndex) {
     specsByBaseKey,
     linesByBaseKey,
     trimmedLines,
+    trimmedLinesByOwnerSubScope,
   };
   structureIndex._fullScopedFieldSet = result;
   return result;
@@ -6317,7 +6564,14 @@ function buildCurrContainerScopeSnapshot(currText, currStructureIndex, pCont, re
   };
 }
 
-function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructureIndex, th) {
+function isPureStructuralDelimiterLine(trimmed) {
+  if (!trimmed) return true;
+  if (/^<\/?[A-Za-z가-힣_][\w가-힣.:-]*(?:\s+[^<>]*)?\/?>$/.test(trimmed)) return true;
+  if (/^\[([^\[\]\r\n]{1,48})\]\s*:?\s*$/.test(trimmed)) return true;
+  return false;
+}
+
+function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructureIndex, th, options = null) {
   if (!prevStructureIndex || !currStructureIndex) return null;
   const aStartLine = Number.isInteger(th.aLineStart) ? Math.max(0, th.aLineStart) : 0;
   const aEndLineExcl = Number.isInteger(th.aLineEnd) ? Math.max(aStartLine + 1, th.aLineEnd) : aStartLine + 1;
@@ -6327,6 +6581,7 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
   const prevMsgFields = getMessageScopedFieldSet(prevText, prevStructureIndex);
   const currMsgFields = getMessageScopedFieldSet(currText, currStructureIndex);
   const currScopeIds = getStructureScopeIdSet(currStructureIndex);
+  const claimedDisappearedContainerIds = options?.claimedDisappearedContainerIds || null;
   const groupsByContainer = new Map();
   const getOrCreateContainerGroup = (pCont) => {
     const scopeKey = pCont?.instanceId || '';
@@ -6347,6 +6602,9 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
         retiredBaseKeys: new Set(),
         removedFieldNamesSet: new Set(),
         removedFieldNames: [],
+        removedNarrativeLines: [],
+        removedNarrativeTotalCount: 0,
+        removedNarrativeAmbiguous: false,
         hunkDeletedLinesByBaseKey: new Map(),
         netDeletedCapByBaseKey: new Map(),
         claimMetaByBaseKey: new Map(),
@@ -6356,6 +6614,7 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
         sawAnyUnsurvivedLine: false,
         sawNonFieldRemovedLine: false,
         survivedMovedFieldCount: 0,
+        onlyAlreadyClaimedWrapper: false,
       };
       groupsByContainer.set(scopeKey, g);
     }
@@ -6377,10 +6636,21 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
       !disappearedContainers.has(pCont.instanceId)
     ) {
       if (!currScopeIds.has(pCont.instanceId)) {
+        if (claimedDisappearedContainerIds?.has(pCont.instanceId)) {
+          // This container's full interior was already inspected and notified by an earlier
+          // pure-removal hunk (e.g. `<box id="A">` already covered `</box>`, H1-R64).
+          const g = getOrCreateContainerGroup(pCont);
+          if (!g.sawAnyRemovedLine) {
+            g.onlyAlreadyClaimedWrapper = true;
+          }
+          return;
+        }
         disappearedContainers.set(pCont.instanceId, pCont);
+        claimedDisappearedContainerIds?.add(pCont.instanceId);
       }
     }
     const g = getOrCreateContainerGroup(pCont);
+    g.onlyAlreadyClaimedWrapper = false;
     g.sawAnyRemovedLine = true;
     const pScopeId = pCont?.instanceId || '';
     const pStartLine = pCont ? pCont.startLine : 0;
@@ -6433,8 +6703,25 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
       if (!fromWrapperBoundary && currLogicalCount < prevLogicalCount) {
         g.sawAnyUnsurvivedLine = true;
       }
+      // Only treat an interior line from a deleted container wrapper as migrated-in-place when
+      // a line with the SAME `(owner, subScope)` survives inside a valid ancestor container
+      // (e.g. unwrapping unowned `<box id="A">HP: 10</box>` -> root `HP: 10`, H1-R46), NEVER
+      // when ownership transferred to a different owner like `[Alice]` -> `[Bob]` (H1-R64).
+      let sameOwnerAncestorSurvived = false;
+      if (fromWrapperBoundary) {
+        const destScopes = currMsgFields.trimmedLinesByOwnerSubScope.get(`${ow || ''}\0${ss}\0${trimmed}`);
+        if (destScopes && destScopes.size > 0) {
+          const prevAncestors = Array.isArray(pCont?.ancestorInstanceIds) ? pCont.ancestorInstanceIds : [];
+          for (const dScope of destScopes) {
+            if (dScope === '' || prevAncestors.includes(dScope)) {
+              sameOwnerAncestorSurvived = true;
+              break;
+            }
+          }
+        }
+      }
       const migratedInteriorSurvived =
-        (fromWrapperBoundary && currMsgFields.trimmedLines.has(trimmed)) ||
+        (fromWrapperBoundary && sameOwnerAncestorSurvived) ||
         (!fromWrapperBoundary && currLogicalCount >= prevLogicalCount && currLogicalCount > 0);
       if (duplicateShifted) {
         if (!g.retiredBaseKeys.has(baseCountKey)) {
@@ -6478,6 +6765,15 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
     } else if (!fromWrapperBoundary) {
       g.sawAnyUnsurvivedLine = true;
       g.sawNonFieldRemovedLine = true;
+      if (!isPureStructuralDelimiterLine(trimmed)) {
+        g.removedNarrativeTotalCount += 1;
+        if (g.removedNarrativeLines.length < 12) {
+          g.removedNarrativeLines.push(trimmed);
+        }
+        if (currMsgFields.trimmedLines.has(trimmed)) {
+          g.removedNarrativeAmbiguous = true;
+        }
+      }
     }
   };
 
@@ -6525,9 +6821,10 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
       th.afterStart
     );
     const suppressRemovalNotice =
-      !g.sawAnyUnsurvivedLine &&
-      g.removedFieldNames.length === 0 &&
-      (g.survivedMovedFieldCount > 0 || g.removedFieldSpecs.size > 0 || g.overflow);
+      g.onlyAlreadyClaimedWrapper ||
+      (!g.sawAnyUnsurvivedLine &&
+        g.removedFieldNames.length === 0 &&
+        (g.survivedMovedFieldCount > 0 || g.removedFieldSpecs.size > 0 || g.overflow));
     let confirmedDeletedTotal = 0;
     const deletionClaims = [];
     for (const [bk, seenLines] of g.hunkDeletedLinesByBaseKey.entries()) {
@@ -6560,6 +6857,13 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
       removedFieldSpecs: g.unindexed ? null : g.removedFieldSpecs.size > 0 ? [...g.removedFieldSpecs] : null,
       removedFieldNames: g.removedFieldNames.length > 0 ? g.removedFieldNames : null,
       removedFieldTotalCount: confirmedDeletedTotal,
+      ...(g.removedNarrativeLines.length > 0
+        ? {
+            removedNarrativeLines: g.removedNarrativeLines,
+            removedNarrativeTotalCount: g.removedNarrativeTotalCount,
+            ...(g.removedNarrativeAmbiguous ? { removedNarrativeAmbiguous: true } : {}),
+          }
+        : {}),
       removedFieldCoverage: g.unindexed ? 'unknown' : g.overflow ? 'overflow' : 'complete',
       ...(suppressRemovalNotice ? { suppressRemovalNotice: true } : {}),
       scopeSnapshot,
@@ -6572,6 +6876,203 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
     ...scopes[0],
     extraScopes: scopes.slice(1),
   };
+}
+
+/**
+ * Detect textually unchanged interior field lines whose structural owner or sub-section changed
+ * between `prevText` and `currText` (e.g. removing `<box id="A">\n[Alice]` and `</box>` around an
+ * unchanged `HP: 10` so `HP: 10` now belongs to `[Bob]` in `<world>`, H1-R64).
+ * Synthesizes contiguous destination `added` hunks for those transferred lines (and attaches old-owner
+ * invalidation metadata when no pure-removal wrapper hunk already claimed the source container).
+ */
+function buildStructuralTransferHunks(
+  prevText,
+  prevStructureIndex,
+  currText,
+  currStructureIndex,
+  rawTextHunks,
+  claimedDisappearedContainerIds = null
+) {
+  if (!prevStructureIndex || !currStructureIndex || !Array.isArray(rawTextHunks) || rawTextHunks.length === 0) {
+    return [];
+  }
+  const prevLines = prevStructureIndex.lines;
+  const currLines = currStructureIndex.lines;
+  const gaps = [];
+  let aCur = 0;
+  let bCur = 0;
+  for (const th of rawTextHunks) {
+    if (th.aLineStart > aCur && th.bLineStart > bCur && th.aLineStart - aCur === th.bLineStart - bCur) {
+      gaps.push({ aStart: aCur, bStart: bCur, len: th.aLineStart - aCur });
+    }
+    aCur = Math.max(aCur, Number(th.aLineEnd ?? th.aLineStart ?? aCur));
+    bCur = Math.max(bCur, Number(th.bLineEnd ?? th.bLineStart ?? bCur));
+  }
+  if (prevLines.length > aCur && currLines.length > bCur && prevLines.length - aCur === currLines.length - bCur) {
+    gaps.push({ aStart: aCur, bStart: bCur, len: prevLines.length - aCur });
+  }
+  if (gaps.length === 0) return [];
+
+  const transferred = [];
+  for (const gap of gaps) {
+    for (let k = 0; k < gap.len; k++) {
+      const pi = gap.aStart + k;
+      const ci = gap.bStart + k;
+      const lineStr = currLines[ci];
+      if (prevLines[pi] !== lineStr) continue;
+      const trimmed = String(lineStr || '').trim();
+      if (!trimmed || isPureStructuralDelimiterLine(trimmed)) continue;
+
+      const pCont = findLineStructuralContainer(prevText, prevStructureIndex, pi);
+      const cCont = findLineStructuralContainer(currText, currStructureIndex, ci);
+      const pStart = pCont ? pCont.startLine : 0;
+      const pEnd = pCont ? pCont.endLine : prevLines.length - 1;
+      const pTag = pCont?.enclosingTag || '';
+      const cStart = cCont ? cCont.startLine : 0;
+      const cEnd = cCont ? cCont.endLine : currLines.length - 1;
+      const cTag = cCont?.enclosingTag || '';
+
+      const pStats = prevStructureIndex.getContainerStats(pStart, pEnd, pTag);
+      const cStats = currStructureIndex.getContainerStats(cStart, cEnd, cTag);
+      if (pStats.status !== 'indexed' || cStats.status !== 'indexed') continue;
+
+      const pFid = prevStructureIndex.getLineFieldId(pi, pTag);
+      const cFid = currStructureIndex.getLineFieldId(ci, cTag);
+      if (!pFid && !cFid) continue;
+
+      const pOwner = pStats.lineOwner.get(pi) || '';
+      const cOwner = cStats.lineOwner.get(ci) || '';
+      const pSub = pOwner ? pStats.getLineSubScope(pi) || '' : '';
+      const cSub = cOwner ? cStats.getLineSubScope(ci) || '' : '';
+      const pScopeId = pCont?.instanceId || '';
+      const cScopeId = cCont?.instanceId || '';
+      const ownerOrSubChanged = pOwner !== cOwner || pSub !== cSub;
+      const prevAncestors = Array.isArray(pCont?.ancestorInstanceIds) ? pCont.ancestorInstanceIds : [];
+      const isUnwrapIntoAncestor = cScopeId === '' || prevAncestors.includes(cScopeId);
+      const nonAncestorContainerChanged = pScopeId !== cScopeId && !isUnwrapIntoAncestor;
+      if (!ownerOrSubChanged && !nonAncestorContainerChanged) continue;
+      const pSpec = pFid ? describeFieldAtLine(pi, pFid, pStats, pStart).canonicalSuffix : null;
+      const pOwnerDisplay = pOwner ? pStats.ownerDisplayByKey.get(pOwner) || pOwner : null;
+      const pSubDisplay = pStats.lineSubSection.get(pi)?.display || null;
+      transferred.push({
+        pi,
+        ci,
+        trimmed,
+        lineStr,
+        pCont,
+        pScopeId,
+        cScopeId,
+        pOwner,
+        pOwnerDisplay,
+        pSub,
+        pSubDisplay,
+        pFid,
+        pSpec,
+        cOwner,
+        cSub,
+      });
+    }
+  }
+  if (transferred.length === 0) return [];
+
+  const groups = [];
+  for (const tr of transferred) {
+    const prev = groups[groups.length - 1];
+    if (
+      prev &&
+      prev.endCi + 1 === tr.ci &&
+      prev.pScopeId === tr.pScopeId &&
+      prev.pOwner === tr.pOwner &&
+      prev.pSub === tr.pSub &&
+      prev.cScopeId === tr.cScopeId &&
+      prev.cOwner === tr.cOwner &&
+      prev.cSub === tr.cSub
+    ) {
+      prev.items.push(tr);
+      prev.endCi = tr.ci;
+    } else {
+      groups.push({
+        startPi: tr.pi,
+        startCi: tr.ci,
+        endCi: tr.ci,
+        pCont: tr.pCont,
+        pScopeId: tr.pScopeId,
+        pOwner: tr.pOwner,
+        pOwnerDisplay: tr.pOwnerDisplay,
+        pSub: tr.pSub,
+        pSubDisplay: tr.pSubDisplay,
+        cScopeId: tr.cScopeId,
+        cOwner: tr.cOwner,
+        cSub: tr.cSub,
+        items: [tr],
+      });
+    }
+  }
+
+  const out = [];
+  for (const gr of groups) {
+    const afterStart = currStructureIndex.lineStarts[gr.startCi] ?? 0;
+    const endLineStr = currLines[gr.endCi] || '';
+    const afterEnd = (currStructureIndex.lineStarts[gr.endCi] ?? afterStart) + endLineStr.length;
+    const afterText = gr.items.map((x) => x.lineStr).join('\n');
+    const alreadyCoveredByWrapper =
+      Boolean(gr.pScopeId) && Boolean(claimedDisappearedContainerIds?.has(gr.pScopeId));
+    const specs = gr.items.map((x) => x.pSpec).filter(Boolean);
+    const fieldNames = [];
+    const seenFids = new Set();
+    for (const x of gr.items) {
+      if (x.pFid && !seenFids.has(x.pFid)) {
+        seenFids.add(x.pFid);
+        fieldNames.push(extractFieldDisplayName(x.trimmed, x.pFid));
+      }
+    }
+    const transferRemovedMeta =
+      !alreadyCoveredByWrapper && specs.length > 0
+        ? {
+            enclosingTag: gr.pCont?.enclosingTag || null,
+            enclosingHeading: gr.pCont?.enclosingHeading || null,
+            containerInstanceId: gr.pCont?.instanceId || null,
+            explicitRootScope: !gr.pCont,
+            ancestorContainerIds: gr.pCont?.ancestorInstanceIds || null,
+            containerDisplayPath: gr.pCont?.displayPath || null,
+            ownerDisplayLabel: gr.pOwnerDisplay || null,
+            subSectionDisplayLabel: gr.pSubDisplay || null,
+            removedOwners: gr.pOwner ? [{ key: gr.pOwner, display: gr.pOwnerDisplay || gr.pOwner }] : [],
+            removedSubScopes: gr.pSub ? [gr.pSub] : null,
+            hasUnownedDeletedField: !gr.pOwner,
+            hasUnscopedDeletedField: !gr.pSub,
+            removedFieldSpecs: [...new Set(specs)],
+            removedFieldNames: fieldNames.length > 0 ? fieldNames : null,
+            removedFieldTotalCount: gr.items.length,
+            removedFieldCoverage: 'complete',
+          }
+        : null;
+    out.push({
+      changeKind: 'added',
+      beforeText: '',
+      afterText,
+      afterStart,
+      afterEnd,
+      aLineStart: gr.startPi,
+      aLineEnd: gr.startPi,
+      bLineStart: gr.startCi,
+      bLineEnd: gr.endCi + 1,
+      isStructuralTransfer: true,
+      ...(transferRemovedMeta ? { transferRemovedMeta } : {}),
+    });
+  }
+  return out;
+}
+
+function hasAmbiguousOrOversizedNarrativeRemoval(removedMeta) {
+  if (!removedMeta) return false;
+  const scopes = [removedMeta, ...(Array.isArray(removedMeta.extraScopes) ? removedMeta.extraScopes : [])];
+  for (const sc of scopes) {
+    if (!sc || sc.suppressRemovalNotice) continue;
+    if (sc.removedNarrativeAmbiguous) return true;
+    if (Number(sc.removedNarrativeTotalCount || 0) > 6) return true;
+  }
+  return false;
 }
 
 /**
@@ -7401,16 +7902,19 @@ function extractPrimaryMessageIdentity(lines) {
 
 function extractMessageAlignFeatures(msg) {
   const text = String(msg?.content || '').trim();
-  const lines = text
+  const allLines = text
     ? text
         .split('\n')
         .map((l) => l.trim())
         .filter(Boolean)
-        .slice(0, 400)
     : [];
+  // Resolve primary XML/owner identity from the FULL original message lines before applying
+  // the 400-line similarity-feature cap so long leading XML comments/prologs never drop identity (H1-R65).
+  const primaryIdentity = extractPrimaryMessageIdentity(allLines);
+  const lines = allLines.slice(0, 400);
   const lineCounts = new Map();
   const xmlTags = new Set();
-  let primaryTag = '';
+  let primaryTag = primaryIdentity?.xmlIdentity?.tag || '';
   const headings = new Set();
   const fieldKeys = new Set();
 
@@ -7445,7 +7949,7 @@ function extractMessageAlignFeatures(msg) {
     lineTotal: lines.length,
     xmlTags,
     primaryTag,
-    primaryIdentity: extractPrimaryMessageIdentity(lines),
+    primaryIdentity,
     headings,
     fieldKeys,
   };
@@ -8533,29 +9037,80 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       continue;
     }
 
-    const textHunks = diffTextHunks(prevText, currText);
-    const msgStructureIndex = textHunks.length > 0 ? createTextStructureIndex(currText) : null;
-    const prevStructureIndex = textHunks.length > 0 ? createTextStructureIndex(prevText) : null;
+    const rawTextHunks = diffTextHunks(prevText, currText);
+    const msgStructureIndex = rawTextHunks.length > 0 ? createTextStructureIndex(currText) : null;
+    const prevStructureIndex = rawTextHunks.length > 0 ? createTextStructureIndex(prevText) : null;
+    const claimedDisappearedContainerIds = new Set();
+    const removedMetaByRawIdx = new Map();
+    if (prevStructureIndex) {
+      for (let hi = 0; hi < rawTextHunks.length; hi++) {
+        if (rawTextHunks[hi].changeKind === 'removed') {
+          removedMetaByRawIdx.set(
+            hi,
+            inspectRemovedSpan(prevText, prevStructureIndex, currText, msgStructureIndex, rawTextHunks[hi], {
+              claimedDisappearedContainerIds,
+            })
+          );
+        }
+      }
+    }
+    const transferHunks = prevStructureIndex
+      ? buildStructuralTransferHunks(
+          prevText,
+          prevStructureIndex,
+          currText,
+          msgStructureIndex,
+          rawTextHunks,
+          claimedDisappearedContainerIds
+        )
+      : [];
+    const textHunks = transferHunks.length > 0 ? [...rawTextHunks, ...transferHunks] : rawTextHunks;
     const msgHunksStart = hunks.length;
-    for (const th of textHunks) {
+    for (let hi = 0; hi < textHunks.length; hi++) {
+      const th = textHunks[hi];
       const deltaLen = Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
       const isRemoved = th.changeKind === 'removed';
+      const removedMeta = isRemoved
+        ? removedMetaByRawIdx.get(hi) ??
+          inspectRemovedSpan(prevText, prevStructureIndex, currText, msgStructureIndex, th, {
+            claimedDisappearedContainerIds,
+          })
+        : th.isStructuralTransfer
+          ? th.transferRemovedMeta || null
+          : th.changeKind === 'modified' && prevStructureIndex
+            ? mergeRemovedMetas(
+                inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, msgStructureIndex, th),
+                inspectAddedContainerScopeMigration(prevText, prevStructureIndex, currText, msgStructureIndex, th, rawTextHunks)
+              )
+            : th.changeKind === 'added' && prevStructureIndex
+              ? inspectAddedContainerScopeMigration(prevText, prevStructureIndex, currText, msgStructureIndex, th, rawTextHunks)
+              : null;
+      const ambiguousNarrativeRemoval =
+        isRemoved &&
+        hasAmbiguousOrOversizedNarrativeRemoval(removedMeta) &&
+        currText.trim().length > 0 &&
+        currText.length <= 16000;
       const candidates = isRemoved
-        ? []
+        ? ambiguousNarrativeRemoval
+          ? [
+              {
+                level: 'L4_message',
+                start: 0,
+                end: currText.length,
+                text: currText.trim(),
+                description: `Complete current message replacement (${currText.trim().length} chars)`,
+                enclosingTag: removedMeta?.enclosingTag || null,
+                enclosingHeading: removedMeta?.enclosingHeading || null,
+                containerInstanceId: removedMeta?.containerInstanceId || null,
+                containerDisplayPath: removedMeta?.containerDisplayPath || null,
+                lineStart: 0,
+              },
+            ]
+          : []
         : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
             structureIndex: msgStructureIndex,
           });
-      const removedMeta = isRemoved
-        ? inspectRemovedSpan(prevText, prevStructureIndex, currText, msgStructureIndex, th)
-        : th.changeKind === 'modified' && prevStructureIndex
-          ? mergeRemovedMetas(
-              inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, msgStructureIndex, th),
-              inspectAddedContainerScopeMigration(prevText, prevStructureIndex, currText, msgStructureIndex, th, textHunks)
-            )
-          : th.changeKind === 'added' && prevStructureIndex
-            ? inspectAddedContainerScopeMigration(prevText, prevStructureIndex, currText, msgStructureIndex, th, textHunks)
-            : null;
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
       // Keep previous-scope deletion metadata strictly separate from current replacement hints
@@ -8596,6 +9151,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         contextAfter: ctxAfter,
         prefixShare: deltaLen / totalPrevChars,
         candidates,
+        ...(ambiguousNarrativeRemoval ? { ambiguousNarrativeRemoval: true } : {}),
         ...(removedMeta ? { removedMeta } : {}),
         hints: {
           enclosingTag,
@@ -8641,8 +9197,35 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
 
     const shiftedStructureIndex = textHunks.length > 0 ? createTextStructureIndex(currText) : null;
     const shiftedPrevStructureIndex = textHunks.length > 0 ? createTextStructureIndex(prevText) : null;
+    const shiftedClaimedDisappeared = new Set();
+    const shiftedRemovedByIdx = new Map();
+    if (shiftedPrevStructureIndex) {
+      for (let hi = 0; hi < textHunks.length; hi++) {
+        if (!textHunks[hi].compactCombined && textHunks[hi].changeKind === 'removed') {
+          shiftedRemovedByIdx.set(
+            hi,
+            inspectRemovedSpan(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, textHunks[hi], {
+              claimedDisappearedContainerIds: shiftedClaimedDisappeared,
+            })
+          );
+        }
+      }
+    }
+    const shiftedTransfers =
+      !isLargeRolling && shiftedPrevStructureIndex
+        ? buildStructuralTransferHunks(
+            prevText,
+            shiftedPrevStructureIndex,
+            currText,
+            shiftedStructureIndex,
+            rawTextHunks,
+            shiftedClaimedDisappeared
+          )
+        : [];
+    const finalShiftedHunks = shiftedTransfers.length > 0 ? [...textHunks, ...shiftedTransfers] : textHunks;
     const shiftedHunksStart = hunks.length;
-    for (const th of textHunks) {
+    for (let hi = 0; hi < finalShiftedHunks.length; hi++) {
+      const th = finalShiftedHunks[hi];
       const deltaLen = th.compactCombined
         ? Math.max(1, String(th.afterText || '').length)
         : Math.max(th.beforeText.length, th.afterText.length);
@@ -8691,20 +9274,48 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           : null;
       const removedMeta = th.compactCombined
         ? mergeRemovedMetas(compactUnknownMeta, compactMigrationMeta)
-        : shiftedPrevStructureIndex
-          ? isRemoved
-            ? inspectRemovedSpan(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th)
-            : th.changeKind === 'modified'
-              ? mergeRemovedMetas(
-                  inspectModifiedDeletedFields(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th),
-                  inspectAddedContainerScopeMigration(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th, rawTextHunks)
-                )
-              : th.changeKind === 'added'
-                ? inspectAddedContainerScopeMigration(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th, rawTextHunks)
-                : null
-          : null;
+        : th.isStructuralTransfer
+          ? th.transferRemovedMeta || null
+          : shiftedPrevStructureIndex
+            ? isRemoved
+              ? shiftedRemovedByIdx.get(hi) ??
+                inspectRemovedSpan(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th, {
+                  claimedDisappearedContainerIds: shiftedClaimedDisappeared,
+                })
+              : th.changeKind === 'modified'
+                ? mergeRemovedMetas(
+                    inspectModifiedDeletedFields(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th),
+                    inspectAddedContainerScopeMigration(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th, rawTextHunks)
+                  )
+                : th.changeKind === 'added'
+                  ? inspectAddedContainerScopeMigration(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th, rawTextHunks)
+                  : null
+            : null;
 
-      const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
+      const ambiguousNarrativeRemoval =
+        isRemoved &&
+        hasAmbiguousOrOversizedNarrativeRemoval(removedMeta) &&
+        currText.trim().length > 0 &&
+        currText.length <= 16000;
+      const finalCandidates =
+        isRemoved && ambiguousNarrativeRemoval
+          ? [
+              {
+                level: 'L4_message',
+                start: 0,
+                end: currText.length,
+                text: currText.trim(),
+                description: `Complete current trailing message replacement (${currText.trim().length} chars)`,
+                enclosingTag: removedMeta?.enclosingTag || null,
+                enclosingHeading: removedMeta?.enclosingHeading || null,
+                containerInstanceId: removedMeta?.containerInstanceId || null,
+                containerDisplayPath: removedMeta?.containerDisplayPath || null,
+                lineStart: 0,
+              },
+            ]
+          : candidates;
+
+      const sectionCand = finalCandidates.find((c) => c.level === 'L2_section') || finalCandidates[0] || null;
       const enclosingTag = isRemoved ? removedMeta?.enclosingTag || null : sectionCand?.enclosingTag || null;
       const enclosingHeading = isRemoved ? removedMeta?.enclosingHeading || null : sectionCand?.enclosingHeading || null;
       const containerInstanceId = isRemoved
@@ -8740,7 +9351,8 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         contextBefore: ctxBefore,
         contextAfter: ctxAfter,
         prefixShare: deltaLen / totalPrevChars,
-        candidates,
+        candidates: finalCandidates,
+        ...(ambiguousNarrativeRemoval ? { ambiguousNarrativeRemoval: true } : {}),
         ...(removedMeta ? { removedMeta } : {}),
         hints: {
           enclosingTag,
@@ -8966,25 +9578,32 @@ function extractFrozenTailSlotDiffs(
 
     if (!pm || !cm) continue;
     const isReappearing = !prevPresent && currPresent;
-    if (isReappearing && messageFingerprint(pm) === messageFingerprint(cm)) {
-      // A previously absent transient frozen tail slot re-appeared verbatim matching its
-      // frozen baseline copy: emit a compact baseline_ref so the LLM knows it is active again
-      // after an earlier removal notice, without duplicating its body or calling Jev.
-      const reappearedText = String(cm.content || '');
+    const prevText = String(pm.content || '');
+    const currText = String(cm.content || '');
+    // Handle reappearance BEFORE text-equality early exit so metadata-only changes (e.g. updated
+    // `name` or `role` on a verbatim reappearing slot) ALWAYS emit reactivation + metadata change (H2-R6).
+    if (isReappearing && prevText === currText) {
+      const reappearedText = currText;
       if (reappearedText.trim()) {
+        const metaChanges = [];
+        if ((pm.name || '') !== (cm.name || '')) {
+          metaChanges.push(`name=${cm.name || '(none)'}`);
+        }
+        if ((pm.role || '') !== (cm.role || '')) {
+          metaChanges.push(`role=${cm.role || 'system'}`);
+        }
+        const metaNote = metaChanges.length > 0 ? metaChanges.join(', ') : null;
         baselineRefs.push({
           slotNeg: neg,
-          hash: hashText(reappearedText),
+          hash: hashText(metaNote ? `${reappearedText}\0meta:${metaNote}` : reappearedText),
           chars: reappearedText.length,
           snippet: reappearedText.trim().slice(0, 72),
+          ...(metaNote ? { metadataNote: metaNote } : {}),
         });
       }
       continue;
     }
     if (messageFingerprint(pm) === messageFingerprint(cm)) continue;
-
-    const prevText = String(pm.content || '');
-    const currText = String(cm.content || '');
     if (prevText === currText) continue;
 
     const isRollingMemory = (slot.action || 'freeze_base_and_diff') === 'freeze_base_and_diff';
@@ -9005,54 +9624,46 @@ function extractFrozenTailSlotDiffs(
     }
 
     const textHunks = coalesceFrozenTailTextHunks(filtered.hunks, currText, 8);
-    // When a previously absent frozen slot reappears with changes relative to its baseline,
-    // emit an explicit reactivation baseline_ref unless a textual hunk already replaces the entire slot,
-    // guaranteeing the prior removal notice is ALWAYS superseded even when filtering removes every hunk (H2-R1).
-    if (isReappearing && currText.trim()) {
-      const fullSlotReplaced = textHunks.some(
-        (th) => th.changeKind !== 'removed' && th.afterStart === 0 && th.afterEnd >= currText.length
-      );
-      if (!fullSlotReplaced) {
-        baselineRefs.push({
-          slotNeg: neg,
-          hash: hashText(currText),
-          chars: currText.length,
-          snippet: currText.trim().slice(0, 72),
-          ...(textHunks.length > 0 ? { modifiedReappearance: true } : {}),
-        });
-      }
-    }
     let slotNetTokens = 0;
 
     const tailStructureIndex = textHunks.length > 0 ? createTextStructureIndex(currText) : null;
     const tailPrevStructureIndex = textHunks.length > 0 ? createTextStructureIndex(prevText) : null;
+    const tailClaimedDisappeared = new Set();
+    const tailRemovedByIdx = new Map();
+    if (tailPrevStructureIndex) {
+      for (let hi = 0; hi < textHunks.length; hi++) {
+        if (!textHunks[hi].compactCombined && (!isRollingMemory || isReappearing) && textHunks[hi].changeKind === 'removed') {
+          tailRemovedByIdx.set(
+            hi,
+            inspectRemovedSpan(prevText, tailPrevStructureIndex, currText, tailStructureIndex, textHunks[hi], {
+              claimedDisappearedContainerIds: tailClaimedDisappeared,
+            })
+          );
+        }
+      }
+    }
+    const tailTransfers =
+      (!isRollingMemory || isReappearing) && tailPrevStructureIndex
+        ? buildStructuralTransferHunks(
+            prevText,
+            tailPrevStructureIndex,
+            currText,
+            tailStructureIndex,
+            rawTextHunks,
+            tailClaimedDisappeared
+          )
+        : [];
+    const finalTailHunks = tailTransfers.length > 0 ? [...textHunks, ...tailTransfers] : textHunks;
+    let slotHasFullReplacement = false;
     const slotHunksStart = hunks.length;
-    for (const th of textHunks) {
+    for (let hi = 0; hi < finalTailHunks.length; hi++) {
+      const th = finalTailHunks[hi];
       const deltaLen = th.compactCombined
         ? Math.max(1, String(th.afterText || '').length)
         : Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
       slotNetTokens += estimateTokens(String(th.afterText || ''));
       const isRemoved = th.changeKind === 'removed';
-      const candidates = isRemoved
-        ? []
-        : th.compactCombined
-          ? [
-              {
-                level: 'L0_line',
-                start: th.afterStart,
-                end: th.afterEnd,
-                text: String(th.afterText || '').trim(),
-                description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
-                enclosingTag: null,
-                enclosingHeading: null,
-                lineStart: th.bLineStart,
-              },
-            ].filter((c) => Boolean(c.text))
-          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
-              forFrozenTailSlot: true,
-              structureIndex: tailStructureIndex,
-            });
       const compactMigrationMeta =
         th.compactCombined && tailPrevStructureIndex
           ? inspectAddedContainerScopeMigration(
@@ -9072,23 +9683,73 @@ function extractFrozenTailSlotDiffs(
               ancestorContainerIds: null,
               removedFieldSpecs: null,
               removedFieldCoverage: 'unknown',
-              ...(isRollingMemory && !isRemoved ? { suppressRemovalNotice: true } : {}),
+              ...(isRollingMemory && !isRemoved && !isReappearing ? { suppressRemovalNotice: true } : {}),
             }
           : null;
+      // Enable modified-field deletion analysis on reappearing rolling-memory slots as well as
+      // hoisted static slots so mixed modification+deletion hunks never silently drop fields (H2-R4).
       const removedMeta = th.compactCombined
         ? mergeRemovedMetas(compactUnknownMeta, compactMigrationMeta)
-        : tailPrevStructureIndex
-          ? (!isRollingMemory || isReappearing) && isRemoved
-            ? inspectRemovedSpan(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th)
-            : !isRollingMemory && th.changeKind === 'modified'
-              ? mergeRemovedMetas(
-                  inspectModifiedDeletedFields(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th),
-                  inspectAddedContainerScopeMigration(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th, rawTextHunks)
-                )
-              : th.changeKind === 'added' || (isRollingMemory && th.changeKind === 'modified')
-                ? inspectAddedContainerScopeMigration(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th, rawTextHunks)
-                : null
-          : null;
+        : th.isStructuralTransfer
+          ? th.transferRemovedMeta || null
+          : tailPrevStructureIndex
+            ? (!isRollingMemory || isReappearing) && isRemoved
+              ? tailRemovedByIdx.get(hi) ??
+                inspectRemovedSpan(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th, {
+                  claimedDisappearedContainerIds: tailClaimedDisappeared,
+                })
+              : (!isRollingMemory || isReappearing) && th.changeKind === 'modified'
+                ? mergeRemovedMetas(
+                    inspectModifiedDeletedFields(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th),
+                    inspectAddedContainerScopeMigration(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th, rawTextHunks)
+                  )
+                : th.changeKind === 'added' || (isRollingMemory && !isReappearing && th.changeKind === 'modified')
+                  ? inspectAddedContainerScopeMigration(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th, rawTextHunks)
+                  : null
+            : null;
+
+      const ambiguousNarrativeRemoval =
+        isRemoved &&
+        hasAmbiguousOrOversizedNarrativeRemoval(removedMeta) &&
+        currText.trim().length > 0 &&
+        currText.length <= 16000;
+      if (ambiguousNarrativeRemoval || (!isRemoved && th.afterStart === 0 && th.afterEnd >= currText.length)) {
+        slotHasFullReplacement = true;
+      }
+      const candidates = isRemoved
+        ? ambiguousNarrativeRemoval
+          ? [
+              {
+                level: 'L4_message',
+                start: 0,
+                end: currText.length,
+                text: currText.trim(),
+                description: `Complete current slot replacement (${currText.trim().length} chars)`,
+                enclosingTag: removedMeta?.enclosingTag || null,
+                enclosingHeading: removedMeta?.enclosingHeading || null,
+                containerInstanceId: removedMeta?.containerInstanceId || null,
+                containerDisplayPath: removedMeta?.containerDisplayPath || null,
+                lineStart: 0,
+              },
+            ]
+          : []
+        : th.compactCombined
+          ? [
+              {
+                level: 'L0_line',
+                start: th.afterStart,
+                end: th.afterEnd,
+                text: String(th.afterText || '').trim(),
+                description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
+                enclosingTag: null,
+                enclosingHeading: null,
+                lineStart: th.bLineStart,
+              },
+            ].filter((c) => Boolean(c.text))
+          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
+              forFrozenTailSlot: true,
+              structureIndex: tailStructureIndex,
+            });
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
       const enclosingTag = isRemoved ? removedMeta?.enclosingTag || null : sectionCand?.enclosingTag || null;
@@ -9129,6 +9790,7 @@ function extractFrozenTailSlotDiffs(
         contextAfter: ctxAfter,
         prefixShare: deltaLen / denom,
         candidates,
+        ...(ambiguousNarrativeRemoval ? { ambiguousNarrativeRemoval: true } : {}),
         ...(removedMeta ? { removedMeta } : {}),
         hints: {
           enclosingTag,
@@ -9141,6 +9803,18 @@ function extractFrozenTailSlotDiffs(
           positionLabel: `Post-Slot -${neg} (${capitalizeRole(cm.role)})`,
           stableKeySeed: `tail:${neg}:${cm.role || 'system'}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
         },
+      });
+    }
+    // When a previously absent frozen slot reappears with changes relative to its baseline,
+    // emit an explicit reactivation baseline_ref unless a textual hunk or ambiguous-narrative
+    // replacement already emits the full current slot (H2-R1, H2-R3).
+    if (isReappearing && currText.trim() && !slotHasFullReplacement) {
+      baselineRefs.push({
+        slotNeg: neg,
+        hash: hashText(currText),
+        chars: currText.length,
+        snippet: currText.trim().slice(0, 72),
+        ...(finalTailHunks.length > 0 ? { modifiedReappearance: true } : {}),
       });
     }
     if (hunks.length > slotHunksStart) {
@@ -10743,6 +11417,56 @@ function buildSavedRescuedChatMeta(rawList, part, chatMessageIds, chatMeta) {
 }
 
 /**
+ * Maintain a bounded chronological list of previously-rescued turn anchors (`{ chatId, contentNorm, role }`)
+ * so stripped-marker messages retain their historical turn correspondence across subsequent sliding turns
+ * and Continue requests (H3-R17).
+ */
+function buildUpdatedHistoricalRescuedAnchors(prevAnchors, rawList, part, chatMessageIds, chatMeta) {
+  const byId = new Map();
+  if (Array.isArray(prevAnchors)) {
+    for (const a of prevAnchors) {
+      if (a && typeof a.chatId === 'string' && a.chatId.trim() && typeof a.contentNorm === 'string' && a.contentNorm.trim()) {
+        byId.set(a.chatId.trim(), {
+          chatId: a.chatId.trim(),
+          contentNorm: a.contentNorm.trim(),
+          role: a.role || 'user',
+        });
+      }
+    }
+  }
+  if (part?.rescuedAnchors && part.rescuedAnchors.size > 0) {
+    for (const [idx, anchorId] of part.rescuedAnchors.entries()) {
+      const m = rawList?.[idx];
+      const id = typeof anchorId === 'string' ? anchorId.trim() : '';
+      const norm = typeof m?.content === 'string' ? m.content.replace(/\r\n?/g, '\n').trim() : '';
+      if (id && norm) {
+        byId.set(id, { chatId: id, contentNorm: norm, role: m.role || 'user' });
+      }
+    }
+  }
+  const savedActive = buildSavedRescuedChatMeta(rawList, part, chatMessageIds, chatMeta);
+  if (savedActive?.lastActiveUserChatId && savedActive?.lastActiveUserData) {
+    const id = savedActive.lastActiveUserChatId.trim();
+    const norm = savedActive.lastActiveUserData.replace(/\r\n?/g, '\n').trim();
+    if (id && norm && !byId.has(id)) {
+      byId.set(id, { chatId: id, contentNorm: norm, role: 'user' });
+    }
+  }
+  const list = [...byId.values()];
+  return list.length > 32 ? list.slice(-32) : list;
+}
+
+function withHistoricalRescuedAnchors(meta, historicalAnchors) {
+  if (!Array.isArray(historicalAnchors) || historicalAnchors.length === 0) {
+    return meta || null;
+  }
+  return {
+    ...(meta && typeof meta === 'object' ? meta : {}),
+    historicalRescuedAnchors: historicalAnchors,
+  };
+}
+
+/**
  * Compute the 0-based same-ID occurrence ordinal of the latest message matching `targetTurnId`
  * inside `chatMessages`, so duplicate resolved turn IDs (e.g. repeated anonymous `"Continue"` turns)
  * stay pinned to their exact original occurrence across subsequent sliding turns & Continue (H3-R3, H3-R14).
@@ -10971,14 +11695,74 @@ function buildSlidingActiveTurnIds(
 }
 
 /**
- * Compute the persisted raw start index of the active unbaked chat window (`lastChatWindowStartIdx`).
- * When a previous split-range turn baked retained early chat turns (`raw[base..prevWindowStart)`)
- * into `workingFrozenPreChat`, subsequent append-only turns MUST preserve `prevWindowStart` so a
- * later split-range trim recognizes those turns as already baked and never duplicates them (H3-R9).
+ * Extract lightweight identity+fingerprint records for chat turns baked into `frozenPreChat`
+ * so retained-range validity never depends on fragile absolute raw offsets when pre-chat
+ * system/lore messages are inserted, removed, or reordered (H3-R15).
  */
-function resolveNextChatWindowStartIdx(workingPrev, rawList, currZone, isSlidingWindow) {
+function extractBakedChatTurnsFromRawRange(rawList, startIdx, endIdx, chatMessageIds, chatMeta = null, canonicalPart = null) {
+  if (!Array.isArray(rawList) || rawList.length === 0 || endIdx <= startIdx) return [];
+  const part = canonicalPart || partitionMessages(rawList, chatMessageIds, chatMeta);
+  const out = [];
+  for (const idx of part.chatIndices) {
+    if (idx >= startIdx && idx < endIdx) {
+      const m = rawList[idx];
+      if (!m || isDeltaMessage(m)) continue;
+      out.push({
+        id: part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx),
+        fp: messageFingerprint(m),
+      });
+    }
+  }
+  return out;
+}
+
+function extractBakedChatTurnsFromFrozenPreChat(frozenPreChat, chatMessageIds) {
+  if (!Array.isArray(frozenPreChat) || frozenPreChat.length === 0) return [];
+  const bakedPart = partitionMessages(frozenPreChat, chatMessageIds);
+  const out = [];
+  for (const idx of bakedPart.chatIndices) {
+    const m = frozenPreChat[idx];
+    if (!m || isDeltaMessage(m)) continue;
+    out.push({
+      id: getTurnMessageId(m, idx),
+      fp: messageFingerprint(m),
+    });
+  }
+  return out;
+}
+
+/**
+ * Compute the persisted raw start index of the active unbaked chat window (`lastChatWindowStartIdx`).
+ * When a previous split-range turn baked retained early chat turns into `workingFrozenPreChat`,
+ * subsequent append-only turns preserve the post-baked window offset by matching persisted
+ * `bakedChatTurns` against the leading chat turns — even when pre-chat system/lore cards are
+ * inserted, removed, or reordered before `[Start a new chat]` (H3-R9, H3-R15).
+ */
+function resolveNextChatWindowStartIdx(workingPrev, rawList, currZone, isSlidingWindow, bakedChatTurns = null) {
   const currPreLen = currZone.preChatMessages.length;
   if (isSlidingWindow) return currPreLen;
+  const effectiveBaked = Array.isArray(bakedChatTurns) && bakedChatTurns.length > 0
+    ? bakedChatTurns
+    : Array.isArray(workingPrev?.bakedChatTurns) && workingPrev.bakedChatTurns.length > 0
+      ? workingPrev.bakedChatTurns
+      : null;
+  if (effectiveBaked && effectiveBaked.length > 0) {
+    const chatIndices = Array.isArray(currZone?.part?.chatIndices) ? currZone.part.chatIndices : [];
+    if (chatIndices.length >= effectiveBaked.length) {
+      let allMatch = true;
+      for (let i = 0; i < effectiveBaked.length; i++) {
+        const m = rawList[chatIndices[i]];
+        if (!m || messageFingerprint(m) !== effectiveBaked[i].fp) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) {
+        return chatIndices[effectiveBaked.length - 1] + 1;
+      }
+    }
+    return currPreLen;
+  }
   const prevWindowStart = workingPrev?.lastChatWindowStartIdx;
   if (
     !Number.isInteger(prevWindowStart) ||
@@ -11071,32 +11855,48 @@ function checkFrozenPreChatRangeValidity({
   if (!prevState || !Array.isArray(prevState.lastRawMessages)) {
     return { valid: true, reason: null };
   }
-  const prevFullZone = extractPrefixZone(
-    prevState.lastRawMessages,
-    chatMessageIds,
-    null,
-    prevChatMeta,
-    prevState.detectedPostCount || postCountOverride || null
-  );
-  const baseRawPreLen = prevFullZone.preChatMessages.length;
-  const prevWindowStart = Number.isInteger(prevState.lastChatWindowStartIdx)
-    ? prevState.lastChatWindowStartIdx
-    : baseRawPreLen;
-  const effectiveBakedRawEnd = Number.isInteger(splitPreRes?.bakedRawEnd)
-    ? splitPreRes.bakedRawEnd
-    : prevWindowStart;
 
-  if (effectiveBakedRawEnd <= baseRawPreLen) {
-    return { valid: true, reason: null };
-  }
-
-  const expectedBakedTurns = [];
-  for (const idx of prevFullZone.part.chatIndices) {
-    if (idx < effectiveBakedRawEnd) {
-      expectedBakedTurns.push(prevState.lastRawMessages[idx]);
+  // Prefer persisted offset-independent baked chat membership (H3-R15) so inserting/removing
+  // pre-chat system/lore cards before `[Start a new chat]` can NEVER defeat baked-range eviction
+  // checks. Fall back to raw-range derivation only for legacy snapshots lacking `bakedChatTurns`.
+  let expectedBakedFps = null;
+  if (Array.isArray(splitPreRes?.bakedChatTurns) && splitPreRes.bakedChatTurns.length > 0) {
+    expectedBakedFps = splitPreRes.bakedChatTurns.map((t) => t.fp);
+  } else if (Array.isArray(prevState.bakedChatTurns) && prevState.bakedChatTurns.length > 0) {
+    expectedBakedFps = prevState.bakedChatTurns.map((t) => t.fp);
+  } else {
+    const prevFullZone = extractPrefixZone(
+      prevState.lastRawMessages,
+      chatMessageIds,
+      null,
+      prevChatMeta,
+      prevState.detectedPostCount || postCountOverride || null
+    );
+    const baseRawPreLen = prevFullZone.preChatMessages.length;
+    const prevWindowStart = Number.isInteger(prevState.lastChatWindowStartIdx)
+      ? prevState.lastChatWindowStartIdx
+      : baseRawPreLen;
+    const effectiveBakedRawEnd = Number.isInteger(splitPreRes?.bakedRawEnd)
+      ? splitPreRes.bakedRawEnd
+      : prevWindowStart;
+    if (effectiveBakedRawEnd > baseRawPreLen) {
+      const derived = [];
+      for (const idx of prevFullZone.part.chatIndices) {
+        if (idx < effectiveBakedRawEnd) {
+          derived.push(messageFingerprint(prevState.lastRawMessages[idx]));
+        }
+      }
+      if (derived.length > 0) expectedBakedFps = derived;
+    }
+    if (!expectedBakedFps) {
+      const fromFrozen = extractBakedChatTurnsFromFrozenPreChat(frozenPreChat, chatMessageIds);
+      if (fromFrozen.length > 0) {
+        expectedBakedFps = fromFrozen.map((t) => t.fp);
+      }
     }
   }
-  if (expectedBakedTurns.length === 0) {
+
+  if (!expectedBakedFps || expectedBakedFps.length === 0) {
     return { valid: true, reason: null };
   }
 
@@ -11107,11 +11907,11 @@ function checkFrozenPreChatRangeValidity({
       currPreTurns.push(currRawMessages[idx]);
     }
   }
-  if (currPreTurns.length !== expectedBakedTurns.length) {
+  if (currPreTurns.length !== expectedBakedFps.length) {
     return { valid: false, reason: 'split_range_baked_evicted_rebase' };
   }
-  for (let i = 0; i < expectedBakedTurns.length; i++) {
-    if (messageFingerprint(currPreTurns[i]) !== messageFingerprint(expectedBakedTurns[i])) {
+  for (let i = 0; i < expectedBakedFps.length; i++) {
+    if (messageFingerprint(currPreTurns[i]) !== expectedBakedFps[i]) {
       return { valid: false, reason: 'split_range_baked_evicted_rebase' };
     }
   }
@@ -11146,6 +11946,9 @@ function resolveSplitRangeFrozenPreChat({
       ? historyInfo.currSlidingStartIdx
       : null;
   const emptyBaked = new Set();
+  const prevPersistedBaked = Array.isArray(prevState?.bakedChatTurns) && prevState.bakedChatTurns.length > 0
+    ? prevState.bakedChatTurns
+    : extractBakedChatTurnsFromFrozenPreChat(basePreChat, chatMessageIds);
   if (
     !prevState ||
     !historyInfo ||
@@ -11162,16 +11965,18 @@ function resolveSplitRangeFrozenPreChat({
       bakedDeltaTexts: emptyBaked,
       disjointOk: true,
       bakedRawEnd: prevState?.lastChatWindowStartIdx ?? null,
+      bakedChatTurns: prevPersistedBaked,
     };
   }
 
-  const baseRawPreLen = extractPrefixZone(
+  const prevFullZone = extractPrefixZone(
     prevState.lastRawMessages,
     chatMessageIds,
     null,
     prevChatMeta,
     prevState.detectedPostCount || postCountOverride || null
-  ).preChatMessages.length;
+  );
+  const baseRawPreLen = prevFullZone.preChatMessages.length;
   const prevWindowStart = Number.isInteger(prevState.lastChatWindowStartIdx)
     ? prevState.lastChatWindowStartIdx
     : baseRawPreLen;
@@ -11185,6 +11990,7 @@ function resolveSplitRangeFrozenPreChat({
       bakedDeltaTexts: emptyBaked,
       disjointOk: true,
       bakedRawEnd: prevWindowStart,
+      bakedChatTurns: prevPersistedBaked,
     };
   }
 
@@ -11196,6 +12002,7 @@ function resolveSplitRangeFrozenPreChat({
       bakedDeltaTexts: emptyBaked,
       disjointOk: true,
       bakedRawEnd: prevWindowStart,
+      bakedChatTurns: prevPersistedBaked,
     };
   }
 
@@ -11266,12 +12073,21 @@ function resolveSplitRangeFrozenPreChat({
         break;
       }
     }
+    const newlyBakedTurns = extractBakedChatTurnsFromRawRange(
+      prevState.lastRawMessages,
+      prevWindowStart,
+      historyInfo.firstTrimmedPrevIdx,
+      chatMessageIds,
+      prevChatMeta,
+      prevFullZone.part
+    );
     return {
       frozenPreChat: cloneMessages(frozen.slice(0, cursor)),
       currSplitIdx: defaultCurrSplit,
       bakedDeltaTexts,
       disjointOk: true,
       bakedRawEnd: historyInfo.firstTrimmedPrevIdx,
+      bakedChatTurns: [...prevPersistedBaked, ...newlyBakedTurns],
     };
   }
 
@@ -11282,8 +12098,9 @@ function resolveSplitRangeFrozenPreChat({
     frozenPreChat: basePreChat,
     currSplitIdx: null,
     bakedDeltaTexts: emptyBaked,
-    disjointOk: prevWindowStart <= baseRawPreLen,
+    disjointOk: prevWindowStart <= baseRawPreLen && prevPersistedBaked.length === 0,
     bakedRawEnd: prevWindowStart,
+    bakedChatTurns: prevPersistedBaked,
   };
 }
 
@@ -11834,8 +12651,12 @@ function buildTurnItemsFromResolvedEntries(
     } else if (activeByHash) {
       if (!seenRefLabelsThisTurn.has(activeByHash.contentLabel)) {
         seenRefLabelsThisTurn.add(activeByHash.contentLabel);
+        // Key cross-slot content refs under the DESTINATION `blockKey` (recording `refSourceKey`
+        // separately) so ledger replay can NEVER resurrect an invalidated source key and future
+        // disappearance of the destination slot invalidates this ref cleanly (H2-R5).
         turnItems.push({
-          key: activeByHash.key || blockKey,
+          key: blockKey,
+          refSourceKey: activeByHash.key || null,
           hash: contentHash,
           textLen: activeByHash.textLen || blockText.length,
           textTokens: activeByHash.textTokens || blockTokens,
@@ -11847,6 +12668,9 @@ function buildTurnItemsFromResolvedEntries(
           plainOrigin,
           priority: decision.priorityScore,
           strongOverrideWarning: false,
+          ...(blockId.containerKey ? { containerKey: blockId.containerKey } : {}),
+          ...(blockId.ancestorContainerKeys ? { ancestorContainerKeys: blockId.ancestorContainerKeys } : {}),
+          ...(blockId.isWholeMessage ? { isWholeMessage: true, wholeMessageKey: blockId.wholeMessageKey } : {}),
           allowCrossKeyContentRef: true,
         });
       }
@@ -11918,16 +12742,18 @@ function buildTurnItemsFromResolvedEntries(
     if (seenKeysThisTurn.has(bKey)) continue;
     seenKeysThisTurn.add(bKey);
     const label = `Baseline-Slot-${bref.slotNeg}`;
+    const metaSuffix = bref.metadataNote ? ` [${bref.metadataNote}]` : '';
     turnItems.push({
       key: bKey,
       hash: bref.hash,
       textLen: Number(bref.chars || 0),
       mode: 'baseline_ref',
       ...(bref.modifiedReappearance ? { modifiedReappearance: true } : {}),
+      ...(bref.metadataNote ? { metadataNote: bref.metadataNote } : {}),
       contentLabel: label,
       sourceCategory: 'memory_summary',
-      sourceLabel: `기억·요약 · 출처: Post-Slot -${bref.slotNeg}`,
-      shortLabel: `"${String(bref.snippet || '').trim()}…"`,
+      sourceLabel: `기억·요약 · 출처: Post-Slot -${bref.slotNeg}${metaSuffix}`,
+      shortLabel: `"${String(bref.snippet || '').trim()}…"${metaSuffix}`,
       plainOrigin: `Post-Slot -${bref.slotNeg}`,
       priority: 1,
       strongOverrideWarning: false,
@@ -12040,6 +12866,13 @@ function buildBaselineState(
   initLedger.prefixMessageIds = zone.prefixMessages.map((_, idx) => `m${idx}`);
   initLedger.nextMessageSeq = zone.prefixMessages.length;
   const savedRescuedMeta = buildSavedRescuedChatMeta(currRawMessages, zone.part, chatMessageIds, chatMeta);
+  const initialHistoricalRescuedAnchors = buildUpdatedHistoricalRescuedAnchors(
+    chatMeta?.historicalRescuedAnchors || null,
+    currRawMessages,
+    zone.part,
+    chatMessageIds,
+    chatMeta
+  );
 
   return {
     scopeKey,
@@ -12065,7 +12898,11 @@ function buildBaselineState(
     lastActiveUserHash: activeTurn?.messageHash || null,
     lastStoreMessageCount: Number(chatMeta?.storeMessageCount || 0),
     lastChatWindowStartIdx: zone.preChatMessages.length,
+    bakedChatTurns: [],
     ...(savedRescuedMeta ? { lastRescuedChatMeta: savedRescuedMeta } : {}),
+    ...(initialHistoricalRescuedAnchors.length > 0
+      ? { historicalRescuedAnchors: initialHistoricalRescuedAnchors }
+      : {}),
     lastRequestAtMs: nowMs,
     beforeLastTurn: null,
     turnHistory: appendTurnHistory(baseHistory, entry),
@@ -12318,7 +13155,8 @@ async function processRequestTurn({
   const insertPosition = resolveInsertPosition(settings);
   const maxJevCalls = resolveMaxJevCalls(settings);
   const currRawHash = rawMessagesHash(rawList);
-  const activeUser = findActiveTurn(rawList, chatMessageIds, chatMeta);
+  const initialChatMeta = withHistoricalRescuedAnchors(chatMeta, prevScopeState?.historicalRescuedAnchors);
+  const activeUser = findActiveTurn(rawList, chatMessageIds, initialChatMeta);
   const storeChatIdsCount = chatMeta?.allChatIds ? chatMeta.allChatIds.size : liveChatMessageIds ? liveChatMessageIds.size : 0;
   const currStoreCount = Number(chatMeta?.storeMessageCount || storeChatIdsCount || 0);
   const prevStoreCount = Number(prevScopeState?.lastStoreMessageCount || 0);
@@ -12423,7 +13261,7 @@ async function processRequestTurn({
 
   // 3. Continue request detection -> transient pass keeping frozen prefix intact with zero ledger
   //    mutation on fast path, OR state-immutable raw passthrough when non-fast-path (H3).
-  const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
+  const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds, initialChatMeta);
   if (isContinue) {
     if (!layoutSettingChanged) {
       const contPostCount = validateDetectedPostCount(
@@ -12432,16 +13270,20 @@ async function processRequestTurn({
         prevScopeState.detectedPostCount || 0,
         chatMessageIds
       );
-      const contPrevMeta = prevScopeState.lastRescuedChatMeta || null;
+      const contPrevMeta = withHistoricalRescuedAnchors(
+        prevScopeState.lastRescuedChatMeta,
+        prevScopeState.historicalRescuedAnchors
+      );
       const contHistory = detectRewrittenHistory(
         prevScopeState.lastRawMessages,
         rawList,
         chatMessageIds,
         {
           liveChatMessageIds,
-          chatMeta,
+          chatMeta: initialChatMeta,
           prevChatMeta: contPrevMeta,
           postCountOverride: contPostCount || null,
+          isContinue: true,
         }
       );
       const fast = checkFastPath(
@@ -12450,7 +13292,7 @@ async function processRequestTurn({
         chatMessageIds,
         contHistory,
         contPostCount || null,
-        chatMeta,
+        initialChatMeta,
         contPrevMeta
       );
       if (fast.isFastPath) {
@@ -12498,7 +13340,7 @@ async function processRequestTurn({
           rawList,
           chatMessageIds,
           contCurrSplitIdx,
-          chatMeta,
+          initialChatMeta,
           contPostCount || null
         );
         const prevHadFrozenTailSlots =
@@ -12535,7 +13377,7 @@ async function processRequestTurn({
               chatMessageIds,
               splitPreRes: contSplitRes,
               postCountOverride: contPostCount || null,
-              chatMeta,
+              chatMeta: initialChatMeta,
               prevChatMeta: contPrevMeta,
             })
           : { valid: true, reason: null };
@@ -12585,7 +13427,7 @@ async function processRequestTurn({
               chatStartOffset: contCurrZone.preChatMessages.length,
               currChatPart: contCurrChatPart,
               chatMessageIds,
-              chatMeta,
+              chatMeta: initialChatMeta,
               prevChatMeta: contPrevMeta,
               bakedDeltaTexts: contBakedDeltaTexts,
               ledger: prevScopeState.ledger,
@@ -12768,9 +13610,15 @@ async function processRequestTurn({
       ...(Number.isInteger(prevScopeState.beforeLastTurn.lastChatWindowStartIdx)
         ? { lastChatWindowStartIdx: prevScopeState.beforeLastTurn.lastChatWindowStartIdx }
         : {}),
+      ...(Array.isArray(prevScopeState.beforeLastTurn.bakedChatTurns)
+        ? { bakedChatTurns: JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.bakedChatTurns)) }
+        : { bakedChatTurns: [] }),
       ...(prevScopeState.beforeLastTurn.lastRescuedChatMeta
         ? { lastRescuedChatMeta: prevScopeState.beforeLastTurn.lastRescuedChatMeta }
         : { lastRescuedChatMeta: null }),
+      ...(Array.isArray(prevScopeState.beforeLastTurn.historicalRescuedAnchors)
+        ? { historicalRescuedAnchors: JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.historicalRescuedAnchors)) }
+        : { historicalRescuedAnchors: [] }),
       turnHistory: Array.isArray(prevScopeState.beforeLastTurn.turnHistory)
         ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.turnHistory))
         : [],
@@ -12809,8 +13657,14 @@ async function processRequestTurn({
     ...(Number.isInteger(workingPrev.lastChatWindowStartIdx)
       ? { lastChatWindowStartIdx: workingPrev.lastChatWindowStartIdx }
       : {}),
+    ...(Array.isArray(workingPrev.bakedChatTurns) && workingPrev.bakedChatTurns.length > 0
+      ? { bakedChatTurns: JSON.parse(JSON.stringify(workingPrev.bakedChatTurns)) }
+      : {}),
     ...(workingPrev.lastRescuedChatMeta
       ? { lastRescuedChatMeta: workingPrev.lastRescuedChatMeta }
+      : {}),
+    ...(Array.isArray(workingPrev.historicalRescuedAnchors) && workingPrev.historicalRescuedAnchors.length > 0
+      ? { historicalRescuedAnchors: JSON.parse(JSON.stringify(workingPrev.historicalRescuedAnchors)) }
       : {}),
     turnHistory: Array.isArray(workingPrev.turnHistory)
       ? JSON.parse(JSON.stringify(workingPrev.turnHistory))
@@ -12893,14 +13747,18 @@ async function processRequestTurn({
   const effectivePostCount = Math.max(detectedShiftedPostCount, lockedTailPlanPostCount);
   const postCountOverride = effectivePostCount > 0 ? effectivePostCount : null;
 
-  const prevRescuedChatMeta = workingPrev.lastRescuedChatMeta || null;
+  const workingChatMeta = withHistoricalRescuedAnchors(chatMeta, workingPrev.historicalRescuedAnchors);
+  const prevRescuedChatMeta = withHistoricalRescuedAnchors(
+    workingPrev.lastRescuedChatMeta,
+    workingPrev.historicalRescuedAnchors
+  );
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
   const rewrittenHistory = detectRewrittenHistory(
     workingPrev.lastRawMessages,
     rawList,
     chatMessageIds,
-    { liveChatMessageIds, chatMeta, prevChatMeta: prevRescuedChatMeta, postCountOverride }
+    { liveChatMessageIds, chatMeta: workingChatMeta, prevChatMeta: prevRescuedChatMeta, postCountOverride }
   );
 
   // In split-range templates (pinned early chat turns + non-chat summaries + sliding recent window),
@@ -12969,15 +13827,27 @@ async function processRequestTurn({
     rawList,
     chatMessageIds,
     currPreChatSplitIdx,
-    chatMeta,
+    workingChatMeta,
     postCountOverride
   );
   const currSavedRescuedMeta = buildSavedRescuedChatMeta(
     rawList,
     currZone.part,
     chatMessageIds,
-    chatMeta
+    workingChatMeta
   );
+  const currHistoricalRescuedAnchors = buildUpdatedHistoricalRescuedAnchors(
+    workingPrev.historicalRescuedAnchors,
+    rawList,
+    currZone.part,
+    chatMessageIds,
+    workingChatMeta
+  );
+  const nextBakedChatTurns = Array.isArray(splitPreRes?.bakedChatTurns)
+    ? splitPreRes.bakedChatTurns
+    : Array.isArray(workingPrev.bakedChatTurns)
+      ? workingPrev.bakedChatTurns
+      : [];
   const prevOrdinalChatPart = slicePartitionForChatRange(
     prevOrdinalChatZone.part,
     prevOrdinalChatZone.preChatMessages.length,
@@ -12997,13 +13867,14 @@ async function processRequestTurn({
     workingPrev,
     rawList,
     currZone,
-    isSlidingWindow
+    isSlidingWindow,
+    nextBakedChatTurns
   );
 
   const jevTracker = createJevTracker();
   let jevCallsUsed = 0;
 
-  // Disjointness & retained-range guard (H3-R9, H3-R12): if `workingFrozenPreChat` and the sliding
+  // Disjointness & retained-range guard (H3-R9, H3-R12, H3-R15): if `workingFrozenPreChat` and the sliding
   // `currZone.chatMessages` overlap on already-baked retained turns OR previously baked turns were
   // evicted/shrunk out of `rawList`, cleanly rebase instead of duplicating or retaining obsolete history.
   const bakedRangeCheck = isSlidingWindow
@@ -13015,7 +13886,7 @@ async function processRequestTurn({
         chatMessageIds,
         splitPreRes,
         postCountOverride,
-        chatMeta,
+        chatMeta: workingChatMeta,
         prevChatMeta: prevRescuedChatMeta,
       })
     : { valid: true, reason: null };
@@ -13086,7 +13957,7 @@ async function processRequestTurn({
     chatMessageIds,
     rewrittenHistory,
     postCountOverride,
-    chatMeta,
+    workingChatMeta,
     prevRescuedChatMeta
   );
 
@@ -13387,7 +14258,7 @@ async function processRequestTurn({
       diffSummary: null,
       rewrittenHistory,
       chatMessageIds,
-      chatMeta,
+      chatMeta: workingChatMeta,
       settings,
       postCountOverride,
       nowMs,
@@ -13486,7 +14357,7 @@ async function processRequestTurn({
         chatStartOffset: currZone.preChatMessages.length,
         currChatPart,
         chatMessageIds,
-        chatMeta,
+        chatMeta: workingChatMeta,
         prevChatMeta: prevRescuedChatMeta,
         bakedDeltaTexts: splitBakedDeltaTexts,
         ledger: nextLedger,
@@ -13569,7 +14440,9 @@ async function processRequestTurn({
         lastActiveUserHash: activeUser.messageHash,
         lastStoreMessageCount: currStoreCount,
         lastChatWindowStartIdx: nextChatWindowStartIdx,
+        bakedChatTurns: nextBakedChatTurns,
         lastRescuedChatMeta: currSavedRescuedMeta,
+        historicalRescuedAnchors: currHistoricalRescuedAnchors,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
         turnHistory: nextTurnHistory,
@@ -13610,7 +14483,7 @@ async function processRequestTurn({
   // 6. Hierarchical prefix diff + frozen rolling tail-slot diff
   const diffSummary = extractPrefixDiff(workingPrev.lastRawMessages, rawList, {
     chatMessageIds,
-    chatMeta,
+    chatMeta: workingChatMeta,
     prevChatMeta: prevRescuedChatMeta,
     lorebookHints,
     frontTrimmedIds: isSlidingWindow ? rewrittenHistory.frontTrimmedIds : new Set(),
@@ -13755,7 +14628,7 @@ async function processRequestTurn({
         chatStartOffset: currZone.preChatMessages.length,
         currChatPart,
         chatMessageIds,
-        chatMeta,
+        chatMeta: workingChatMeta,
         prevChatMeta: prevRescuedChatMeta,
         bakedDeltaTexts: splitBakedDeltaTexts,
         ledger: nextLedger,
@@ -13824,7 +14697,9 @@ async function processRequestTurn({
         lastActiveUserHash: activeUser.messageHash,
         lastStoreMessageCount: currStoreCount,
         lastChatWindowStartIdx: nextChatWindowStartIdx,
+        bakedChatTurns: nextBakedChatTurns,
         lastRescuedChatMeta: currSavedRescuedMeta,
+        historicalRescuedAnchors: currHistoricalRescuedAnchors,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
         turnHistory: nextTurnHistory,
@@ -14156,10 +15031,13 @@ async function processRequestTurn({
         }
       }
     }
+    const turnWholeInvalidatedPrefixes = new Set();
+    const turnInvalidatedKeySet = new Set();
     if (Array.isArray(turn.wholeMessageInvalidatedScopes)) {
       for (const scopeBase of turn.wholeMessageInvalidatedScopes) {
         if (typeof scopeBase !== 'string' || !scopeBase) continue;
         const msgPrefix = `${scopeBase}:`;
+        turnWholeInvalidatedPrefixes.add(msgPrefix);
         for (const existingKey of priorLatestByKey.keys()) {
           if (existingKey.startsWith(msgPrefix)) {
             invalidatePriorKey(existingKey, null);
@@ -14169,16 +15047,19 @@ async function processRequestTurn({
     }
     if (Array.isArray(turn.invalidatedKeys)) {
       for (const invKey of turn.invalidatedKeys) {
+        turnInvalidatedKeySet.add(invKey);
         invalidateKeyAndHolders(invKey, null);
         const containerChildren = childrenByContainer.get(invKey);
         if (containerChildren) {
           for (const childKey of containerChildren) {
+            turnInvalidatedKeySet.add(childKey);
             invalidatePriorKey(childKey, null);
           }
         }
         const incompleteParents = incompleteParentsByContainer.get(invKey);
         if (incompleteParents) {
           for (const pKey of incompleteParents.keys()) {
+            turnInvalidatedKeySet.add(pKey);
             invalidatePriorKey(pKey, null);
           }
         }
@@ -14186,21 +15067,32 @@ async function processRequestTurn({
     }
     if (Array.isArray(turn.invalidatedSelfOnlyKeys)) {
       for (const selfOnlyKey of turn.invalidatedSelfOnlyKeys) {
+        turnInvalidatedKeySet.add(selfOnlyKey);
         invalidatePriorKey(selfOnlyKey, null);
         const incompleteParents = incompleteParentsByContainer.get(selfOnlyKey);
         if (incompleteParents) {
           for (const pKey of incompleteParents.keys()) {
+            turnInvalidatedKeySet.add(pKey);
             invalidatePriorKey(pKey, null);
           }
         }
         const wmHolders = wholeMessageKeysByScope.get(selfOnlyKey);
         if (wmHolders) {
           for (const wmKey of wmHolders) {
+            turnInvalidatedKeySet.add(wmKey);
             invalidatePriorKey(wmKey, null);
           }
         }
       }
     }
+    const isKeyInvalidatedInTurn = (k) => {
+      if (!k) return false;
+      if (turnInvalidatedKeySet.has(k)) return true;
+      for (const pref of turnWholeInvalidatedPrefixes) {
+        if (k.startsWith(pref)) return true;
+      }
+      return false;
+    };
     for (const item of turn.items || []) {
       if (item.mode === 'baseline_ref') continue;
       const textLen = typeof item.text === 'string' ? item.text.length : Number(item.textLen || 0);
@@ -14379,6 +15271,17 @@ async function processRequestTurn({
           }
         }
       }
+      // Prevent reference replay from resurrecting any key invalidated in the same turn or
+      // referencing a source key that has already been invalidated (H2-R5).
+      if (item.mode === 'ref') {
+        const refSourceInvalidated = Boolean(
+          item.refSourceKey &&
+            (isKeyInvalidatedInTurn(item.refSourceKey) || priorLatestByKey.get(item.refSourceKey)?.refInvalidated)
+        );
+        if (isKeyInvalidatedInTurn(item.key) || refSourceInvalidated) {
+          continue;
+        }
+      }
       priorLatestByKey.set(item.key, {
         hash: item.hash,
         contentLabel: item.contentLabel,
@@ -14465,12 +15368,31 @@ async function processRequestTurn({
       }
     }
   }
+  // Exclude currently disappearing whole-message scopes from cross-key reference selection so
+  // a simultaneous same-turn cross-slot transfer can NEVER borrow a disappearing card's ref (H2-R5).
+  const disappearingScopePrefixesThisTurn = new Set();
+  for (const h of diffSummary.hunks) {
+    if (h.changeKind === 'removed' && h.isWholeMessageRemoved) {
+      const smid =
+        h.stableMessageId ||
+        (h.isFrozenTailSlot ? `slot${Math.abs(h.messageIndex)}` : `idx${h.messageIndex}`);
+      disappearingScopePrefixesThisTurn.add(`msg:${h.role}:${smid}:`);
+    }
+  }
+  const isDisappearingThisTurn = (k) => {
+    if (!k || disappearingScopePrefixesThisTurn.size === 0) return false;
+    for (const pref of disappearingScopePrefixesThisTurn) {
+      if (k.startsWith(pref)) return true;
+    }
+    return false;
+  };
   const priorActiveByContentHash = new Map();
   for (const [key, info] of priorLatestByKey.entries()) {
     if (
       info.allowCrossKeyContentRef &&
       info.hash &&
       !info.refInvalidated &&
+      !isDisappearingThisTurn(key) &&
       info.textTokens >= MIN_EPOCH_CONTENT_REF_TOKENS &&
       !priorActiveByContentHash.has(info.hash)
     ) {
@@ -14522,6 +15444,34 @@ async function processRequestTurn({
       return true;
     }
     return false;
+  };
+
+  const formatNarrativeExcerpt = (line) => {
+    const clean = String(line || '').replace(/\s+/g, ' ').trim();
+    if (clean.length <= 120) return clean;
+    return `${clean.slice(0, 84)}…${clean.slice(-28)}`;
+  };
+  const formatRemovalNoticeDetail = (scopeRm, isWholeMessageRemoved, fallbackDetail = '') => {
+    const parts = [];
+    const rmFields = Array.isArray(scopeRm?.removedFieldNames) ? scopeRm.removedFieldNames : [];
+    const totalFields = rmFields.length > 0 ? Number(scopeRm?.removedFieldTotalCount || rmFields.length) : 0;
+    if (rmFields.length > 0) {
+      const shownList = rmFields.slice(0, 8);
+      const shown = shownList.join(', ');
+      const extra = totalFields > 8 ? ` 외 ${totalFields - shownList.length}개` : '';
+      parts.push(`제거된 필드: ${shown}${extra}`);
+    }
+    const rmNarr = !isWholeMessageRemoved && Array.isArray(scopeRm?.removedNarrativeLines)
+      ? scopeRm.removedNarrativeLines
+      : [];
+    const totalNarr = rmNarr.length > 0 ? Number(scopeRm?.removedNarrativeTotalCount || rmNarr.length) : 0;
+    if (rmNarr.length > 0) {
+      const shownNarr = rmNarr.slice(0, 6).map(formatNarrativeExcerpt);
+      const extraNarr = totalNarr > shownNarr.length ? ` 외 ${totalNarr - shownNarr.length}개` : '';
+      parts.push(`제거된 항목: ${shownNarr.join(' | ')}${extraNarr}`);
+    }
+    if (parts.length > 0) return ` · ${parts.join(' · ')}`;
+    return fallbackDetail;
   };
 
   const makeSyntheticRemovalEntries = (baseEntries) => {
@@ -14584,15 +15534,7 @@ async function processRequestTurn({
           },
         };
         const label = buildSourceLabel(syntheticHunk, entry.decision);
-        const rmFields = Array.isArray(scopeRm.removedFieldNames) ? scopeRm.removedFieldNames : [];
-        const totalFields = Number(scopeRm.removedFieldTotalCount || rmFields.length);
-        let fieldDetail = ' · 일부 항목 제거됨';
-        if (rmFields.length > 0) {
-          const shownList = rmFields.slice(0, 8);
-          const shown = shownList.join(', ');
-          const extra = totalFields > 8 ? ` 외 ${totalFields - shownList.length}개` : '';
-          fieldDetail = ` · 제거된 필드: ${shown}${extra}`;
-        }
+        const fieldDetail = formatRemovalNoticeDetail(scopeRm, false, ' · 일부 항목 제거됨');
         const blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.plainOrigin}${fieldDetail})`;
         synth.push({
           origOrder: entry.origOrder + (sIdx + 1) * 0.001,
@@ -14622,6 +15564,24 @@ async function processRequestTurn({
     let selectedCandidate = null;
     let blockText = '';
     if (hunk.changeKind === 'removed') {
+      // When a non-whole-message narrative removal cannot be unambiguously identified by a concise
+      // excerpt (e.g. >6 deleted lines or duplicate lines), emit the complete current-state
+      // replacement so the model never has to guess which fragments disappeared (H2-R3).
+      if (!hunk.isWholeMessageRemoved && hunk.ambiguousNarrativeRemoval && Array.isArray(hunk.candidates) && hunk.candidates.length > 0) {
+        const fullCand = hunk.candidates[0];
+        if (fullCand?.text) {
+          baseResolvedEntries.push({
+            origOrder: i,
+            hunk: { ...hunk, changeKind: 'modified' },
+            decision,
+            selectedCandidate: fullCand,
+            blockText: fullCand.text,
+            spanWidth: fullCand.end - fullCand.start,
+            droppedByRefinement: false,
+          });
+          continue;
+        }
+      }
       const rmAllScopes = hunk.removedMeta
         ? [
             hunk.removedMeta,
@@ -14654,15 +15614,7 @@ async function processRequestTurn({
             },
           };
           const scLabel = buildSourceLabel(scopedHunk, decision);
-          const scFields = Array.isArray(sc.removedFieldNames) ? sc.removedFieldNames : [];
-          const scTotal = scFields.length > 0 ? Number(sc.removedFieldTotalCount || scFields.length) : 0;
-          let scDetail = '';
-          if (scFields.length > 0) {
-            const shownList = scFields.slice(0, 8);
-            const shown = shownList.join(', ');
-            const extra = scTotal > 8 ? ` 외 ${scTotal - shownList.length}개` : '';
-            scDetail = ` · 제거된 필드: ${shown}${extra}`;
-          }
+          const scDetail = formatRemovalNoticeDetail(sc, Boolean(hunk.isWholeMessageRemoved), '');
           const scText = `(이전 컨텍스트에서 제거/비활성화됨: ${scLabel.plainOrigin}${scDetail})`;
           baseResolvedEntries.push({
             origOrder: i + sIdx * 0.001,
@@ -14704,15 +15656,7 @@ async function processRequestTurn({
           }
         : hunk;
       const label = buildSourceLabel(singleHunk, decision);
-      const rmFields = Array.isArray(singleScope?.removedFieldNames) ? singleScope.removedFieldNames : [];
-      const totalFields = rmFields.length > 0 ? Number(singleScope?.removedFieldTotalCount || rmFields.length) : 0;
-      let fieldDetail = '';
-      if (rmFields.length > 0) {
-        const shownList = rmFields.slice(0, 8);
-        const shown = shownList.join(', ');
-        const extra = totalFields > 8 ? ` 외 ${totalFields - shownList.length}개` : '';
-        fieldDetail = ` · 제거된 필드: ${shown}${extra}`;
-      }
+      const fieldDetail = formatRemovalNoticeDetail(singleScope, Boolean(hunk.isWholeMessageRemoved), '');
       blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.plainOrigin}${fieldDetail})`;
       if (!blockText) continue;
       baseResolvedEntries.push({
@@ -15214,7 +16158,9 @@ async function processRequestTurn({
       lastActiveUserHash: activeUser.messageHash,
       lastStoreMessageCount: currStoreCount,
       lastChatWindowStartIdx: nextChatWindowStartIdx,
+      bakedChatTurns: nextBakedChatTurns,
       lastRescuedChatMeta: currSavedRescuedMeta,
+      historicalRescuedAnchors: currHistoricalRescuedAnchors,
       lastRequestAtMs: nowMs,
       beforeLastTurn: snapshotBeforeThisTurn,
       turnHistory: threeTurnProfile.nextTurnHistory,

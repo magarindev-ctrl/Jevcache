@@ -218,6 +218,129 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     }
   }
 
+  // Carry forward surviving previously-rescued turn anchors into historical chat membership when
+  // a formatter consistently strips markers (`memo` / `removable`) across turns (H3-R17).
+  // Bind ONLY when exact unambiguous 1-to-1 correspondence exists inside or contiguous with chat.
+  const historicalRescued = Array.isArray(chatMeta?.historicalRescuedAnchors)
+    ? chatMeta.historicalRescuedAnchors
+    : [];
+  if (hasExplicitMarkers && historicalRescued.length > 0 && chatIndices.length > 0) {
+    let newChatIdx = -1;
+    for (let i = 0; i < list.length; i++) {
+      if (isNewChatMarker(list[i])) {
+        newChatIdx = i;
+        break;
+      }
+    }
+    const minHistScan = newChatIdx >= 0 ? newChatIdx + 1 : 0;
+    const chatIndexSet = new Set(chatIndices);
+    const presentExplicitMemos = new Set();
+    for (let i = 0; i < list.length; i++) {
+      const mm = typeof list[i]?.memo === 'string' ? list[i].memo.trim() : '';
+      if (mm) presentExplicitMemos.add(mm);
+    }
+    const boundAnchorIds = new Set(rescuedAnchors.values());
+    let addedAnyHistorical = false;
+
+    // Resolve anchors iteratively so multi-turn adjacent unmarked chains (e.g. `[u4, a4, u5, a5, u6]`
+    // where both u4 and u5 lost markers) expand contiguously without crossing system cards.
+    let progress = true;
+    let passes = 0;
+    while (progress && passes < 4) {
+      progress = false;
+      passes += 1;
+      const curFirst = Math.min(...chatIndices);
+      const curLast = Math.max(...chatIndices);
+
+      const isRegionEligible = (idx) => {
+        if (idx < minHistScan) return false;
+        if (idx >= curFirst && idx <= curLast) return true;
+        if (idx < curFirst) {
+          for (let k = idx + 1; k < curFirst; k++) {
+            const mk = list[k];
+            if (!mk) return false;
+            if (isNewChatMarker(mk)) return false;
+            if (mk.name === DELTA_MSG_NAME) continue;
+            if (chatIndexSet.has(k)) continue;
+            if (mk.role !== 'user' && mk.role !== 'assistant') return false;
+          }
+          return true;
+        }
+        for (let k = curLast + 1; k < idx; k++) {
+          const mk = list[k];
+          if (!mk) return false;
+          if (mk.name === DELTA_MSG_NAME) continue;
+          if (chatIndexSet.has(k)) continue;
+          if (mk.role !== 'user' && mk.role !== 'assistant') return false;
+        }
+        return true;
+      };
+
+      for (const anchor of historicalRescued) {
+        const anchorId = typeof anchor?.chatId === 'string' ? anchor.chatId.trim() : '';
+        const anchorNorm = typeof anchor?.contentNorm === 'string' ? anchor.contentNorm.trim() : '';
+        const anchorRole = anchor?.role || 'user';
+        if (!anchorId || !anchorNorm) continue;
+        if (presentExplicitMemos.has(anchorId) || boundAnchorIds.has(anchorId)) continue;
+
+        const maxWrapperLen = Math.max(1500, anchorNorm.length * 4);
+        const exactMatches = [];
+        const boundedMatches = [];
+        for (let i = minHistScan; i < list.length; i++) {
+          const m = list[i];
+          if (!m || m.role !== anchorRole) continue;
+          if (m.name === DELTA_MSG_NAME) continue;
+          if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
+          if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
+          const mMemo = typeof m.memo === 'string' ? m.memo.trim() : '';
+          if (mMemo && chatMessageIds && chatMessageIds.has(mMemo)) continue;
+          if (rescuedAnchors.has(i)) continue;
+          if (!isRegionEligible(i)) continue;
+
+          const normContent = String(m.content || '').replace(/\r\n?/g, '\n');
+          const normTrim = normContent.trim();
+          if (normTrim === anchorNorm) {
+            exactMatches.push(i);
+            continue;
+          }
+          if (normTrim.length > maxWrapperLen) continue;
+          if (
+            anchorNorm.length >= 4 &&
+            normTrim.length > anchorNorm.length &&
+            normTrim.endsWith(anchorNorm) &&
+            normTrim[normTrim.length - anchorNorm.length - 1] === '\n'
+          ) {
+            exactMatches.push(i);
+          } else if (
+            anchorNorm.length >= 6 &&
+            normContent.length > anchorNorm.length &&
+            hasLineBoundedText(normContent, anchorNorm)
+          ) {
+            boundedMatches.push(i);
+          }
+        }
+
+        const chosenList = exactMatches.length > 0 ? exactMatches : boundedMatches;
+        // Conservative ambiguity fallback: bind ONLY when there is a single unambiguous match.
+        if (chosenList.length === 1) {
+          const chosenIdx = chosenList[0];
+          if (!chatIndexSet.has(chosenIdx)) {
+            chatIndices.push(chosenIdx);
+            chatIndexSet.add(chosenIdx);
+            addedAnyHistorical = true;
+          }
+          rescuedAnchors.set(chosenIdx, anchorId);
+          boundAnchorIds.add(anchorId);
+          progress = true;
+        }
+      }
+    }
+
+    if (addedAnyHistorical) {
+      chatIndices.sort((a, b) => a - b);
+    }
+  }
+
   // Fallback when both `removable` and `memo` markers were stripped:
   // If a `[Start a new chat]` / `NewChat` marker exists, only scan after it so pre-chat
   // [OOC]/character/lorebook user+assistant blocks are never misclassified as chat turns.
@@ -2113,6 +2236,22 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
 
   const prevEntries = buildDisambiguatedEntries(prevRawMessages, prevPart);
   const currEntries = buildDisambiguatedEntries(currRawMessages, currPart);
+  const isContinue =
+    Boolean(options?.isContinue) ||
+    (currEntries.length > 0 && isContinueMessage(currRawMessages[currEntries[currEntries.length - 1].index]));
+  let lastNonContinueCurrPos = currEntries.length - 1;
+  while (
+    lastNonContinueCurrPos >= 0 &&
+    isContinueMessage(currRawMessages[currEntries[lastNonContinueCurrPos].index])
+  ) {
+    lastNonContinueCurrPos -= 1;
+  }
+  // During Continue, require exact fingerprint match for ALL surviving history including the
+  // previously active turn (which is now historical before the new partial reply + Continue).
+  // During normal (non-Continue) turns, retain the last-turn exemption for reroll/edit and
+  // sibling-plugin reformatting of the previous active turn (H3-R16).
+  const isExemptActiveTurnEdit = (prevPos, _currPos) =>
+    !isContinue && prevPos === prevEntries.length - 1;
 
   const prevById = new Map();
   for (const pe of prevEntries) {
@@ -2137,16 +2276,62 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
   const frontTrimmedIds = new Set();
   const survivingChatIds = new Set();
   const rewrittenIndices = [];
+  const rewrittenIndexSet = new Set();
   let rewrittenCount = 0;
   let midDeletedCount = 0;
   let chatCleared = false;
   let growingMarkerShift = false;
   let firstTrimmedPrevIdx = -1;
 
+  const markRewritten = (currIdx) => {
+    if (Number.isInteger(currIdx) && rewrittenIndexSet.has(currIdx)) return;
+    if (Number.isInteger(currIdx)) {
+      rewrittenIndexSet.add(currIdx);
+      rewrittenIndices.push(currIdx);
+    }
+    rewrittenCount += 1;
+  };
+
   const markTrimmed = (pe) => {
     frontTrimmedIds.add(pe.id);
     if (firstTrimmedPrevIdx === -1 || pe.index < firstTrimmedPrevIdx) {
       firstTrimmedPrevIdx = pe.index;
+    }
+  };
+
+  // Verify that no raw messages (including unmarked user/assistant turns not in `chatMessageIds`)
+  // were inserted, removed, or mutated between immediately consecutive surviving chat turns
+  // (e.g. `U2 A2 [inserted-user inserted-reply] U3 A3` during Continue — H3-R16).
+  const checkRawInterTurnGap = (prevPairA, prevPairB, currPairA, currPairB) => {
+    if (!prevPairA || !prevPairB || !currPairA || !currPairB) return;
+    if (prevPairB.p !== prevPairA.p + 1) return;
+    const prevGap = [];
+    for (let i = prevPairA.index + 1; i < prevPairB.index; i++) {
+      const m = prevRawMessages[i];
+      if (m && !isDeltaMessage(m)) prevGap.push(m);
+    }
+    const currGap = [];
+    for (let i = currPairA.index + 1; i < currPairB.index; i++) {
+      const m = currRawMessages[i];
+      if (m && !isDeltaMessage(m)) currGap.push(m);
+    }
+    if (prevGap.length === currGap.length) {
+      let same = true;
+      for (let i = 0; i < prevGap.length; i++) {
+        if (messageFingerprint(prevGap[i]) !== messageFingerprint(currGap[i])) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return;
+    }
+    // Flag inserted/removed/mutated `user`/`assistant` chat turns between immediately consecutive
+    // surviving chat turns, while preserving inline `system` status messages (H3-R5, H3-R16).
+    const hasChatRoleDiff =
+      currGap.some((m) => m.role === 'user' || m.role === 'assistant') ||
+      prevGap.some((m) => m.role === 'user' || m.role === 'assistant');
+    if (hasChatRoleDiff) {
+      markRewritten(currPairA.index + 1);
     }
   };
 
@@ -2167,9 +2352,16 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
       const pe = prevEntries[p];
       const ce = currEntries[p];
       survivingChatIds.add(pe.id);
-      if (p < prevEntries.length - 1 && ce.fp !== pe.fp) {
-        rewrittenCount += 1;
-        rewrittenIndices.push(ce.index);
+      if (!isExemptActiveTurnEdit(p, p) && ce.fp !== pe.fp) {
+        markRewritten(ce.index);
+      }
+      if (p > 0) {
+        checkRawInterTurnGap(
+          { p: p - 1, index: prevEntries[p - 1].index },
+          { p, index: pe.index },
+          currEntries[p - 1],
+          ce
+        );
       }
     }
     for (let p = seqSlide.pinLen; p < seqSlide.slidePrevStart; p++) {
@@ -2198,9 +2390,16 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
       const pe = prevEntries[p];
       const ce = currEntries[c];
       survivingChatIds.add(pe.id);
-      if (p < prevEntries.length - 1 && ce.fp !== pe.fp) {
-        rewrittenCount += 1;
-        rewrittenIndices.push(ce.index);
+      if (!isExemptActiveTurnEdit(p, c) && ce.fp !== pe.fp) {
+        markRewritten(ce.index);
+      }
+      if (j > 0) {
+        checkRawInterTurnGap(
+          { p: p - 1, index: prevEntries[p - 1].index },
+          { p, index: pe.index },
+          currEntries[c - 1],
+          ce
+        );
       }
     }
     return {
@@ -2324,12 +2523,9 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
             const rightC = rightP <= lastSurvivingPos ? currPosById.get(prevEntries[rightP].id) : -1;
             const currGap = leftC >= 0 && rightC >= 0 ? rightC - leftC - 1 : -1;
             if (leftC >= 0 && rightC >= 0 && (rightC <= leftC || currGap > 0)) {
-              rewrittenCount += 1;
               const approxCurrPos =
                 rightC > leftC ? Math.min(rightC - 1, leftC + (p - leftP)) : leftC;
-              if (currEntries[approxCurrPos]) {
-                rewrittenIndices.push(currEntries[approxCurrPos].index);
-              }
+              markRewritten(currEntries[approxCurrPos]?.index);
             } else if (isContiguousSplitSlide && currGap === 0) {
               markTrimmed(pe);
             } else {
@@ -2364,11 +2560,52 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
         }
       } else {
         survivingChatIds.add(pe.id);
-        // Check historical edits (ignore the very last turn if it's being rerolled/edited)
-        if (p < prevEntries.length - 1 && currEntry.fp !== pe.fp) {
-          rewrittenCount += 1;
-          rewrittenIndices.push(currEntry.index);
+        const currPos = currPosById.get(pe.id);
+        // Check historical edits (only exempt genuine reroll/edit of the still-active last turn, H3-R16)
+        if (!isExemptActiveTurnEdit(p, currPos) && currEntry.fp !== pe.fp) {
+          markRewritten(currEntry.index);
         }
+      }
+    }
+
+    // Require complete, strictly ordered, gap-free correspondence across surviving historical turns
+    // so inserted interior turns (`U2 A2 inserted-user inserted-reply U3 A3`), reordered turns, or
+    // leading unexpected turns before the first surviving turn are never accepted as clean sliding (H3-R16).
+    const survivingPairs = [];
+    for (let p = firstSurvivingPos; p < prevEntries.length; p++) {
+      const pe = prevEntries[p];
+      const c = currPosById.get(pe.id);
+      if (c !== undefined) {
+        survivingPairs.push({ p, c, ce: currEntries[c] });
+      }
+    }
+    if (survivingPairs.length > 0 && firstSurvivingPos > 0 && survivingPairs[0].c > 0) {
+      for (let ci = 0; ci < survivingPairs[0].c; ci++) {
+        const ce = currEntries[ci];
+        if (ce && !isContinueMessage(currRawMessages[ce.index])) {
+          markRewritten(ce.index);
+        }
+      }
+    }
+    for (let si = 1; si < survivingPairs.length; si++) {
+      const prevPair = survivingPairs[si - 1];
+      const nextPair = survivingPairs[si];
+      if (nextPair.c <= prevPair.c) {
+        markRewritten(nextPair.ce.index);
+      } else if (nextPair.c - prevPair.c > 1) {
+        for (let ci = prevPair.c + 1; ci < nextPair.c; ci++) {
+          const ce = currEntries[ci];
+          if (ce && !isContinueMessage(currRawMessages[ce.index])) {
+            markRewritten(ce.index);
+          }
+        }
+      } else {
+        checkRawInterTurnGap(
+          { p: prevPair.p, index: prevEntries[prevPair.p].index },
+          { p: nextPair.p, index: prevEntries[nextPair.p].index },
+          prevPair.ce,
+          nextPair.ce
+        );
       }
     }
   }
