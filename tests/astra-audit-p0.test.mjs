@@ -2345,3 +2345,261 @@ test('H1ad: Deep XML nesting (>=8 shared intermediate tags) keeps distinct persi
   assert.equal(diff600.hunks.length, 600);
   assert.ok(elapsed < 150, `600-hunk single-owner diff must stay fast (<150ms), took ${elapsed.toFixed(1)}ms`);
 });
+
+test('H1ae: Consecutive Name: records without blank lines preserve distinct Bob vs Alice identities & model origin (H1-R21)', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const mkRoster = (a, b) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\nName: Alice\nHP: ${a}\nRole: Knight\nName: Bob\nHP: ${b}\nRole: Mage\n</Party>`;
+
+  const base = await processRequestTurn({
+    scopeKey: 'h1ae_roster',
+    currRawMessages: [{ role: 'system', content: mkRoster(100, 100) }, { role: 'user', memo: 'u1', content: 't1' }],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  const chat2 = [
+    { role: 'user', memo: 'u1', content: 't1' },
+    { role: 'assistant', memo: 'a1', content: 'r1' },
+    { role: 'user', memo: 'u2', content: 't2' },
+  ];
+  const onlyAlice = await processRequestTurn({
+    scopeKey: 'h1ae_roster',
+    currRawMessages: [{ role: 'system', content: mkRoster(85, 100) }, ...chat2],
+    prevScopeState: structuredClone(base.nextScopeState),
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  const onlyBob = await processRequestTurn({
+    scopeKey: 'h1ae_roster',
+    currRawMessages: [{ role: 'system', content: mkRoster(100, 85) }, ...chat2],
+    prevScopeState: structuredClone(base.nextScopeState),
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.notEqual(JSON.stringify(onlyAlice.messages), JSON.stringify(onlyBob.messages));
+  const aIt = onlyAlice.nextScopeState.ledger.turns[0].items[0];
+  const bIt = onlyBob.nextScopeState.ledger.turns[0].items[0];
+  assert.ok(aIt.key.includes('owner:alice:field:hp'), `Expected Alice owner key, got ${aIt.key}`);
+  assert.ok(bIt.key.includes('owner:bob:field:hp'), `Expected Bob owner key, got ${bIt.key}`);
+  assert.ok(bIt.plainOrigin.includes('[Bob]') && !bIt.plainOrigin.includes('[Alice]'), `Bob origin must say [Bob], got ${bIt.plainOrigin}`);
+});
+
+test('H1af: Owner count flip (Alice alone -> Alice+Bob -> Alice alone) keeps Alice Name: key invariant (H1-R22)', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const mk = (hp, withBob) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\nName: Alice\nHP: ${hp}\nRole: Knight${withBob ? '\n\nName: Bob\nMP: 100\nRole: Mage' : ''}\n</Party>`;
+
+  for (const bp of [false, true]) {
+    let state = null;
+    let lastRes = null;
+    const keys = [];
+    const seq = [
+      [100, false],
+      [85, false],
+      [65, true],
+      [85, false],
+    ];
+    for (let i = 0; i < seq.length; i++) {
+      const turnNum = i + 1;
+      const chat = [];
+      for (let t = 1; t <= turnNum; t++) {
+        chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+        if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+      }
+      const r = await processRequestTurn({
+        scopeKey: `h1af_owner_count_${bp}`,
+        currRawMessages: [{ role: 'system', content: mk(seq[i][0], seq[i][1]) }, ...chat],
+        prevScopeState: state,
+        chatMessageIds: chatIds,
+        settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: bp },
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: jev,
+        nowMs: turnNum * 1000,
+      });
+      state = r.nextScopeState;
+      lastRes = r;
+      if (i >= 1) {
+        const aIt = state.ledger.turns.at(-1).items.find((it) => it.text?.includes(`HP: ${seq[i][0]}`));
+        assert.ok(aIt);
+        keys.push(aIt.key);
+      }
+    }
+    assert.equal(new Set(keys).size, 1, `bp=${bp}: Alice HP key must stay identical when Bob enters/leaves: ${keys.join(', ')}`);
+    assert.equal(lastRes.summary.refCount, 0, `bp=${bp}: T4 must emit full HP: 85, NEVER resurrect stale ref`);
+  }
+});
+
+test('H1ag & H1ah: Mutable short prose heading (At home->At work->At home) and mixed field+prose paragraph never resurrect stale ref (H1-R23, H1-R24)', async () => {
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const pickLvl = (lvl) => async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.95,
+      boundaryLevel: h.candidates.some((c) => c.level === lvl) ? lvl : h.candidates[0]?.level || 'L0_line',
+      boundaryConfidence: 0.95,
+      sourceCategory: 'status_tracker',
+      sourceConfidence: 0.97,
+      contradictionProb: 0.1,
+      strongOverrideWarning: false,
+      severeContradiction: false,
+      priorityScore: 1.8,
+    })),
+  });
+
+  // H1ag (H1-R23): At home -> At work -> At home with HP in same sub-paragraph (blueprint on & off)
+  const mkLoc = (loc, hp) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\n\n[Alice]\nRole: Knight\n\n${loc}\nMP: 30\nHP: ${hp}\n\n</Party>`;
+  for (const bp of [false, true]) {
+    let state = null;
+    let lastRes = null;
+    const seq = [
+      ['In town', 100],
+      ['At home', 85],
+      ['At work', 65],
+      ['At home', 85],
+    ];
+    for (let i = 0; i < seq.length; i++) {
+      const turnNum = i + 1;
+      const chat = [];
+      for (let t = 1; t <= turnNum; t++) {
+        chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+        if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+      }
+      const r = await processRequestTurn({
+        scopeKey: `h1ag_loc_${bp}`,
+        currRawMessages: [{ role: 'system', content: mkLoc(seq[i][0], seq[i][1]) }, ...chat],
+        prevScopeState: state,
+        chatMessageIds: chatIds,
+        settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: bp },
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: pickLvl('L1_paragraph'),
+        nowMs: turnNum * 1000,
+      });
+      state = r.nextScopeState;
+      lastRes = r;
+    }
+    assert.equal(lastRes.summary.refCount, 0, `bp=${bp}: T4 revert At home + HP 85 must emit full body, NEVER stale ref`);
+    const d4 = lastRes.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+    assert.ok(d4?.content.includes('At home') && d4?.content.includes('HP: 85'));
+  }
+
+  // H1ah (H1-R24): Mixed field + short prose line inside [Alice] paragraph undergoing L0<->L1
+  const mkMixed = (note) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\n\n[Alice]\nHP: 90\n${note}\nRole: Knight\n\n</Party>`;
+  for (const [outer, mid] of [
+    ['L0_line', 'L1_paragraph'],
+    ['L1_paragraph', 'L0_line'],
+  ]) {
+    let state = null;
+    let lastRes = null;
+    const seq = ['At camp', 'At home', 'At work', 'At home'];
+    for (let i = 0; i < seq.length; i++) {
+      const turnNum = i + 1;
+      const chat = [];
+      for (let t = 1; t <= turnNum; t++) {
+        chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+        if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+      }
+      const r = await processRequestTurn({
+        scopeKey: `h1ah_mixed_${outer}_${mid}`,
+        currRawMessages: [{ role: 'system', content: mkMixed(seq[i]) }, ...chat],
+        prevScopeState: state,
+        chatMessageIds: chatIds,
+        settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false },
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: pickLvl(turnNum === 3 ? mid : outer),
+        nowMs: turnNum * 1000,
+      });
+      state = r.nextScopeState;
+      lastRes = r;
+    }
+    assert.equal(lastRes.summary.relocatedCount, 1, `Mixed field+prose ${outer}->${mid}->${outer} must emit full body`);
+    assert.equal(lastRes.summary.refCount, 0, `Mixed field+prose ${outer}->${mid}->${outer} must NOT resurrect stale ref`);
+  }
+});
+
+test('H1ai: Same-paragraph bare <-> occN multiplicity flip propagates invalidation to covering L1 paragraph (H1-R25)', async () => {
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const mk = (firstHp, dupSecond) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\n\n[Alice]\nHP: ${firstHp}\nMP: 30\n${dupSecond ? 'HP: 75' : 'SP: 75'}\n\n</Party>`;
+
+  for (const [name, seq] of [
+    [
+      'unique_dup_unique',
+      [
+        [100, false],
+        [85, false],
+        [65, true],
+        [85, false],
+      ],
+    ],
+    [
+      'dup_unique_dup',
+      [
+        [100, true],
+        [85, true],
+        [65, false],
+        [85, true],
+      ],
+    ],
+  ]) {
+    let state = null;
+    let lastRes = null;
+    for (let i = 0; i < seq.length; i++) {
+      const turnNum = i + 1;
+      const chat = [];
+      for (let t = 1; t <= turnNum; t++) {
+        chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+        if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+      }
+      const lvl = turnNum === 3 ? 'L0_line' : 'L1_paragraph';
+      const r = await processRequestTurn({
+        scopeKey: `h1ai_${name}`,
+        currRawMessages: [{ role: 'system', content: mk(seq[i][0], seq[i][1]) }, ...chat],
+        prevScopeState: state,
+        chatMessageIds: chatIds,
+        settings: cfg,
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: async ({ hunks }) => ({
+          ok: true,
+          callCount: 1,
+          decisions: hunks.map((h) => ({
+            hunkId: h.id,
+            action: 'relocate_to_tail',
+            actionConfidence: 0.95,
+            boundaryLevel: h.candidates.some((c) => c.level === lvl) ? lvl : h.candidates[0]?.level || 'L0_line',
+            boundaryConfidence: 0.95,
+            sourceCategory: 'status_tracker',
+            sourceConfidence: 0.97,
+            contradictionProb: 0.1,
+            strongOverrideWarning: false,
+            severeContradiction: false,
+            priorityScore: 1.8,
+          })),
+        }),
+        nowMs: turnNum * 1000,
+      });
+      state = r.nextScopeState;
+      lastRes = r;
+    }
+    assert.equal(lastRes.summary.relocatedCount, 1, `${name}: T4 L1 revert must emit full body`);
+    assert.equal(lastRes.summary.refCount, 0, `${name}: T4 L1 revert must NOT resurrect stale ref T1-1`);
+  }
+});

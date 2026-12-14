@@ -543,7 +543,8 @@ export function createTextStructureIndex(text) {
     const ownerSubLabelCounts = new Map();
     const ownerFieldCounts = new Map();
     const paraHasField = new Map(); // `${owner}\0${paraOrd}` -> boolean
-    const paraSubCandidate = new Map(); // `${owner}\0${paraOrd}` -> { key, display }
+    const paraSubCandidate = new Map(); // `${owner}\0${paraOrd}` -> { key, display, lineIdx }
+    const subSectionHeaderLines = new Set();
     let currentOwner = null;
     let currentOwnerKind = null;
     let currentOwnerParaOrd = 0;
@@ -558,11 +559,16 @@ export function createTextStructureIndex(text) {
       const ownerHdr = extractOwnerHeaderInfo(trimmed);
       let switchedOwner = false;
       if (ownerHdr) {
-        // Section headers ([Alice], ### Alice, **Alice**) always establish a new owner;
-        // named_field lines (Name: Alice) only establish an owner at the start of a container
-        // or after a blank-line paragraph break so mutable/secondary fields never hijack an
-        // existing owner mid-paragraph (H1-R15).
-        if (ownerHdr.kind === 'section' || !currentOwner || sawBlankSinceHeader) {
+        // Section headers ([Alice], ### Alice, **Alice**) always establish a new owner.
+        // Explicit entity-name lines (`Name: Alice`, `Name: Bob`) start a new owner at the start
+        // of a container, after a blank line, OR when switching between consecutive `Name:` records
+        // without a blank line (H1-R21), while never overriding a `[Section]` header mid-paragraph!
+        if (
+          ownerHdr.kind === 'section' ||
+          !currentOwner ||
+          sawBlankSinceHeader ||
+          currentOwnerKind === 'named_field'
+        ) {
           currentOwner = ownerHdr.key;
           currentOwnerKind = ownerHdr.kind;
           currentOwnerParaOrd = 0;
@@ -583,7 +589,7 @@ export function createTextStructureIndex(text) {
         sawBlankSinceHeader = false;
         const subHdr = !fId ? extractSubSectionHeaderInfo(trimmed) : null;
         if (subHdr) {
-          paraSubCandidate.set(`${currentOwner}\0${currentOwnerParaOrd}`, subHdr);
+          paraSubCandidate.set(`${currentOwner}\0${currentOwnerParaOrd}`, { ...subHdr, lineIdx: li });
         }
       }
       if (currentOwner) {
@@ -604,12 +610,13 @@ export function createTextStructureIndex(text) {
       }
     }
     // Only promote a sub-paragraph first line to a named sub-section (`sub:inventory`, `sub:bank`,
-    // `sub:pet`) when that sub-paragraph actually contains structured `Key: Value` fields, so
-    // mutable prose paragraphs stay anchored on `sub#N` even without trailing punctuation!
+    // `sub:pet`) when that sub-paragraph actually contains structured `Key: Value` fields, AND
+    // record exact confirmed header line indices for coverage completeness checks (H1-R24).
     const validParaSubSection = new Map();
     for (const [pk, subHdr] of paraSubCandidate.entries()) {
       if (!paraHasField.get(pk)) continue;
       validParaSubSection.set(pk, subHdr);
+      subSectionHeaderLines.add(subHdr.lineIdx);
       const ow = pk.slice(0, pk.indexOf('\0'));
       const sk = `${ow}\0${subHdr.key}`;
       ownerSubLabelCounts.set(sk, (ownerSubLabelCounts.get(sk) || 0) + 1);
@@ -654,6 +661,7 @@ export function createTextStructureIndex(text) {
       lineOwnerKind,
       lineSubParaOrdinal,
       lineSubSection,
+      subSectionHeaderLines,
       getLineSubScope,
       ownerDisplayByKey,
       ownerHeaderCounts,
@@ -842,7 +850,7 @@ export function extractStableFieldId(text, options = {}) {
  * L1 paragraphs, and L2/L3 coverage keys so a logical field ALWAYS produces the exact same suffix
  * regardless of which sibling fields changed or which boundary level was chosen.
  */
-function describeFieldAtLine(lineIdx, fieldId, containerStats, scopeStartLine = 0) {
+function describeFieldAtLine(lineIdx, fieldId, containerStats, scopeStartLine = 0, containerHasDistinctIdentity = false) {
   const encFid = encodeFieldToken(fieldId);
   if (!containerStats || containerStats.status !== 'indexed') {
     const rel = Math.max(0, lineIdx - scopeStartLine);
@@ -861,12 +869,13 @@ function describeFieldAtLine(lineIdx, fieldId, containerStats, scopeStartLine = 
   const subScope = ow ? containerStats.getLineSubScope(lineIdx) : null;
   const subSection = ow ? containerStats.lineSubSection.get(lineIdx) || null : null;
   const count = containerStats.fieldCounts.get(fieldId) || 0;
-  // Use reliable owner + sub-paragraph scoping whenever the owner is a structural section header
-  // (`[Alice]`, `### Alice`, `**Alice**`) OR when multiple named-field owners coexist in the
-  // container. A lone `Name:` line inside an already-distinct XML container does not add a mutable
-  // owner prefix to unique fields (H1-R15), while sibling sub-paragraphs (`[Alice]` vs `Pet` /
-  // `Inventory` vs `Bank`) always keep distinct, count-flip-immune keys (H1-R10, H1-R16, H1-R17).
-  const useOwnerPrefix = Boolean(ow && (owKind === 'section' || containerStats.ownerDisplayByKey.size > 1));
+  // Determine owner-prefix structurally (NEVER based on how many other owners happen to exist
+  // in the current turn, H1-R22!):
+  // - Structural section headers (`[Alice]`, `### Alice`, `**Alice**`) ALWAYS scope their fields.
+  // - Explicit entity records (`Name: Alice`) ALWAYS scope their fields in shared/non-distinct
+  //   containers (`<Party>`), while inside an already-distinct XML instance (`<Member id="Alice">`)
+  //   the XML instance itself provides stable entity identity (H1-R15).
+  const useOwnerPrefix = Boolean(ow && (owKind === 'section' || !containerHasDistinctIdentity));
   if (useOwnerPrefix && subScope) {
     const encOwner = encodeFieldToken(ow);
     const scopePrefix = subScope === 'main' ? `owner:${encOwner}` : `owner:${encOwner}:${subScope}`;
@@ -952,6 +961,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
       instanceId: b.instanceId || b.tag,
       ancestorInstanceIds: b.ancestorInstanceIds || [b.instanceId || b.tag],
       displayPath: b.displayPath || `<${b.tag}>`,
+      isDistinctInstance: Boolean(b.isDistinctInstance),
     })),
     ...mdSections.map((s) => ({
       start: s.start,
@@ -1058,6 +1068,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
   const scopeStartLine = innerContainer ? innerContainer.startLine : 0;
   const scopeEndLine = innerContainer ? innerContainer.endLine : structureIndex.lines.length - 1;
   const scopeEncTag = innerContainer?.enclosingTag || '';
+  const containerHasDistinctIdentity = Boolean(innerContainer?.isDistinctInstance);
   const containerStats = structureIndex.getContainerStats(scopeStartLine, scopeEndLine, scopeEncTag);
   const innerAncestors = innerContainer?.ancestorInstanceIds || (innerContainer ? [innerContainer.instanceId] : null);
 
@@ -1144,7 +1155,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
           if (fid) {
             specs.push({
               lineIdx: li,
-              ...describeFieldAtLine(li, fid, containerStats, scopeStartLine),
+              ...describeFieldAtLine(li, fid, containerStats, scopeStartLine, containerHasDistinctIdentity),
             });
           }
         }
@@ -1189,7 +1200,13 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
         if (!trimmed) continue;
         const fid = structureIndex.getLineFieldId(li, scopeEncTag);
         if (fid) {
-          const spec = describeFieldAtLine(li, fid, containerStats, scopeStartLine).canonicalSuffix;
+          const spec = describeFieldAtLine(
+            li,
+            fid,
+            containerStats,
+            scopeStartLine,
+            containerHasDistinctIdentity
+          ).canonicalSuffix;
           if (!covSpecs.has(spec) && covSpecs.size >= 64) {
             capped = true;
             break;
@@ -1198,7 +1215,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
           covSpecs.add(spec);
         } else if (
           !extractOwnerHeaderInfo(trimmed) &&
-          !extractSubSectionHeaderInfo(trimmed) &&
+          !containerStats.subSectionHeaderLines?.has(li) &&
           !/^<\/?[A-Za-z가-힣_]/.test(trimmed)
         ) {
           hasUnlabeledContentLine = true;

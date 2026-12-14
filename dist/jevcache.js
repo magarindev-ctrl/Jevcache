@@ -4509,7 +4509,8 @@ function createTextStructureIndex(text) {
     const ownerSubLabelCounts = new Map();
     const ownerFieldCounts = new Map();
     const paraHasField = new Map(); // `${owner}\0${paraOrd}` -> boolean
-    const paraSubCandidate = new Map(); // `${owner}\0${paraOrd}` -> { key, display }
+    const paraSubCandidate = new Map(); // `${owner}\0${paraOrd}` -> { key, display, lineIdx }
+    const subSectionHeaderLines = new Set();
     let currentOwner = null;
     let currentOwnerKind = null;
     let currentOwnerParaOrd = 0;
@@ -4524,11 +4525,16 @@ function createTextStructureIndex(text) {
       const ownerHdr = extractOwnerHeaderInfo(trimmed);
       let switchedOwner = false;
       if (ownerHdr) {
-        // Section headers ([Alice], ### Alice, **Alice**) always establish a new owner;
-        // named_field lines (Name: Alice) only establish an owner at the start of a container
-        // or after a blank-line paragraph break so mutable/secondary fields never hijack an
-        // existing owner mid-paragraph (H1-R15).
-        if (ownerHdr.kind === 'section' || !currentOwner || sawBlankSinceHeader) {
+        // Section headers ([Alice], ### Alice, **Alice**) always establish a new owner.
+        // Explicit entity-name lines (`Name: Alice`, `Name: Bob`) start a new owner at the start
+        // of a container, after a blank line, OR when switching between consecutive `Name:` records
+        // without a blank line (H1-R21), while never overriding a `[Section]` header mid-paragraph!
+        if (
+          ownerHdr.kind === 'section' ||
+          !currentOwner ||
+          sawBlankSinceHeader ||
+          currentOwnerKind === 'named_field'
+        ) {
           currentOwner = ownerHdr.key;
           currentOwnerKind = ownerHdr.kind;
           currentOwnerParaOrd = 0;
@@ -4549,7 +4555,7 @@ function createTextStructureIndex(text) {
         sawBlankSinceHeader = false;
         const subHdr = !fId ? extractSubSectionHeaderInfo(trimmed) : null;
         if (subHdr) {
-          paraSubCandidate.set(`${currentOwner}\0${currentOwnerParaOrd}`, subHdr);
+          paraSubCandidate.set(`${currentOwner}\0${currentOwnerParaOrd}`, { ...subHdr, lineIdx: li });
         }
       }
       if (currentOwner) {
@@ -4570,12 +4576,13 @@ function createTextStructureIndex(text) {
       }
     }
     // Only promote a sub-paragraph first line to a named sub-section (`sub:inventory`, `sub:bank`,
-    // `sub:pet`) when that sub-paragraph actually contains structured `Key: Value` fields, so
-    // mutable prose paragraphs stay anchored on `sub#N` even without trailing punctuation!
+    // `sub:pet`) when that sub-paragraph actually contains structured `Key: Value` fields, AND
+    // record exact confirmed header line indices for coverage completeness checks (H1-R24).
     const validParaSubSection = new Map();
     for (const [pk, subHdr] of paraSubCandidate.entries()) {
       if (!paraHasField.get(pk)) continue;
       validParaSubSection.set(pk, subHdr);
+      subSectionHeaderLines.add(subHdr.lineIdx);
       const ow = pk.slice(0, pk.indexOf('\0'));
       const sk = `${ow}\0${subHdr.key}`;
       ownerSubLabelCounts.set(sk, (ownerSubLabelCounts.get(sk) || 0) + 1);
@@ -4620,6 +4627,7 @@ function createTextStructureIndex(text) {
       lineOwnerKind,
       lineSubParaOrdinal,
       lineSubSection,
+      subSectionHeaderLines,
       getLineSubScope,
       ownerDisplayByKey,
       ownerHeaderCounts,
@@ -4806,7 +4814,7 @@ function extractStableFieldId(text, options = {}) {
  * L1 paragraphs, and L2/L3 coverage keys so a logical field ALWAYS produces the exact same suffix
  * regardless of which sibling fields changed or which boundary level was chosen.
  */
-function describeFieldAtLine(lineIdx, fieldId, containerStats, scopeStartLine = 0) {
+function describeFieldAtLine(lineIdx, fieldId, containerStats, scopeStartLine = 0, containerHasDistinctIdentity = false) {
   const encFid = encodeFieldToken(fieldId);
   if (!containerStats || containerStats.status !== 'indexed') {
     const rel = Math.max(0, lineIdx - scopeStartLine);
@@ -4825,12 +4833,13 @@ function describeFieldAtLine(lineIdx, fieldId, containerStats, scopeStartLine = 
   const subScope = ow ? containerStats.getLineSubScope(lineIdx) : null;
   const subSection = ow ? containerStats.lineSubSection.get(lineIdx) || null : null;
   const count = containerStats.fieldCounts.get(fieldId) || 0;
-  // Use reliable owner + sub-paragraph scoping whenever the owner is a structural section header
-  // (`[Alice]`, `### Alice`, `**Alice**`) OR when multiple named-field owners coexist in the
-  // container. A lone `Name:` line inside an already-distinct XML container does not add a mutable
-  // owner prefix to unique fields (H1-R15), while sibling sub-paragraphs (`[Alice]` vs `Pet` /
-  // `Inventory` vs `Bank`) always keep distinct, count-flip-immune keys (H1-R10, H1-R16, H1-R17).
-  const useOwnerPrefix = Boolean(ow && (owKind === 'section' || containerStats.ownerDisplayByKey.size > 1));
+  // Determine owner-prefix structurally (NEVER based on how many other owners happen to exist
+  // in the current turn, H1-R22!):
+  // - Structural section headers (`[Alice]`, `### Alice`, `**Alice**`) ALWAYS scope their fields.
+  // - Explicit entity records (`Name: Alice`) ALWAYS scope their fields in shared/non-distinct
+  //   containers (`<Party>`), while inside an already-distinct XML instance (`<Member id="Alice">`)
+  //   the XML instance itself provides stable entity identity (H1-R15).
+  const useOwnerPrefix = Boolean(ow && (owKind === 'section' || !containerHasDistinctIdentity));
   if (useOwnerPrefix && subScope) {
     const encOwner = encodeFieldToken(ow);
     const scopePrefix = subScope === 'main' ? `owner:${encOwner}` : `owner:${encOwner}:${subScope}`;
@@ -4916,6 +4925,7 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
       instanceId: b.instanceId || b.tag,
       ancestorInstanceIds: b.ancestorInstanceIds || [b.instanceId || b.tag],
       displayPath: b.displayPath || `<${b.tag}>`,
+      isDistinctInstance: Boolean(b.isDistinctInstance),
     })),
     ...mdSections.map((s) => ({
       start: s.start,
@@ -5022,6 +5032,7 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
   const scopeStartLine = innerContainer ? innerContainer.startLine : 0;
   const scopeEndLine = innerContainer ? innerContainer.endLine : structureIndex.lines.length - 1;
   const scopeEncTag = innerContainer?.enclosingTag || '';
+  const containerHasDistinctIdentity = Boolean(innerContainer?.isDistinctInstance);
   const containerStats = structureIndex.getContainerStats(scopeStartLine, scopeEndLine, scopeEncTag);
   const innerAncestors = innerContainer?.ancestorInstanceIds || (innerContainer ? [innerContainer.instanceId] : null);
 
@@ -5108,7 +5119,7 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
           if (fid) {
             specs.push({
               lineIdx: li,
-              ...describeFieldAtLine(li, fid, containerStats, scopeStartLine),
+              ...describeFieldAtLine(li, fid, containerStats, scopeStartLine, containerHasDistinctIdentity),
             });
           }
         }
@@ -5153,7 +5164,13 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
         if (!trimmed) continue;
         const fid = structureIndex.getLineFieldId(li, scopeEncTag);
         if (fid) {
-          const spec = describeFieldAtLine(li, fid, containerStats, scopeStartLine).canonicalSuffix;
+          const spec = describeFieldAtLine(
+            li,
+            fid,
+            containerStats,
+            scopeStartLine,
+            containerHasDistinctIdentity
+          ).canonicalSuffix;
           if (!covSpecs.has(spec) && covSpecs.size >= 64) {
             capped = true;
             break;
@@ -5162,7 +5179,7 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
           covSpecs.add(spec);
         } else if (
           !extractOwnerHeaderInfo(trimmed) &&
-          !extractSubSectionHeaderInfo(trimmed) &&
+          !containerStats.subSectionHeaderLines?.has(li) &&
           !/^<\/?[A-Za-z가-힣_]/.test(trimmed)
         ) {
           hasUnlabeledContentLine = true;
@@ -7371,6 +7388,9 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         coverageIncomplete,
         ownerLabel: selectedCandidate.ownerLabel || null,
         subParaScope: selectedCandidate.subParaScope || null,
+        ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
+          ? selectedCandidate.ownerSubParaOrdinal
+          : null,
         ambiguousFieldKey: uniqueness === 'unknown',
         allowCrossKeyContentRef: false,
       };
@@ -7409,6 +7429,9 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         coverageIncomplete,
         ownerLabel: selectedCandidate.ownerLabel || null,
         subParaScope: selectedCandidate.subParaScope || null,
+        ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
+          ? selectedCandidate.ownerSubParaOrdinal
+          : null,
         ambiguousFieldKey: uniqueness === 'unknown',
         allowCrossKeyContentRef: false,
       };
@@ -7443,6 +7466,9 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         coverageIncomplete,
         ownerLabel: selectedCandidate.ownerLabel,
         subParaScope: subScope || (selectedCandidate.ownerHeaderInSpan !== false ? 'main' : null),
+        ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
+          ? selectedCandidate.ownerSubParaOrdinal
+          : null,
         allowCrossKeyContentRef: false,
       };
     }
@@ -7458,6 +7484,9 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         positionalFallback: true,
         ownerLabel: selectedCandidate.ownerLabel || null,
         subParaScope: selectedCandidate.subParaScope || null,
+        ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
+          ? selectedCandidate.ownerSubParaOrdinal
+          : null,
         containerLineCount: Number.isInteger(selectedCandidate.containerLineCount)
           ? selectedCandidate.containerLineCount
           : null,
@@ -8340,6 +8369,7 @@ function buildTurnItemsFromResolvedEntries(
         ...(blockId.coverageIncomplete ? { coverageIncomplete: true } : {}),
         ...(blockId.ownerLabel ? { ownerLabel: blockId.ownerLabel } : {}),
         ...(blockId.subParaScope ? { subParaScope: blockId.subParaScope } : {}),
+        ...(Number.isInteger(blockId.ownerSubParaOrdinal) ? { ownerSubParaOrdinal: blockId.ownerSubParaOrdinal } : {}),
         ...(blockId.allowCrossKeyContentRef ? { allowCrossKeyContentRef: true } : {}),
         ...(blockId.positionalFallback
           ? {
@@ -10100,6 +10130,7 @@ async function processRequestTurn({
   const keysCoveringField = new Map(); // coveredFieldKey -> Set<itemKey>
   const childrenByContainer = new Map(); // ancestorContainerKey -> Set<itemKey>
   const incompleteParentsByContainer = new Map(); // containerKey -> Map<itemKey, { ownerLabel, subParaScope }>
+  const itemsByOwnerParaOrd = new Map(); // `${scopeContainer}\0${owner}\0${ord}` -> Map<itemKey, subParaScope>
   const occKeysByFieldBase = new Map(); // baseFieldKey (without :occN) -> Set<occItemKey>
   const wholeMessageKeysByScope = new Map(); // wholeMessageKey -> Set<itemKey>
   const ownerMatchesKey = (ownerLabel, targetKey) => {
@@ -10120,6 +10151,27 @@ async function processRequestTurn({
     if (prev) {
       prev.hash = null;
       prev.refInvalidated = true;
+    }
+  };
+  const invalidateKeyAndHolders = (targetKey, selfKey) => {
+    invalidatePriorKey(targetKey, selfKey);
+    const holders = keysCoveringField.get(targetKey);
+    if (holders) {
+      for (const hKey of holders) {
+        invalidatePriorKey(hKey, selfKey);
+      }
+    }
+  };
+  const registerOccKey = (k) => {
+    if (typeof k !== 'string') return;
+    const occReg = k.match(/^(.*:field:[^:]+):occ\d+$/);
+    if (occReg) {
+      let s = occKeysByFieldBase.get(occReg[1]);
+      if (!s) {
+        s = new Set();
+        occKeysByFieldBase.set(occReg[1], s);
+      }
+      s.add(k);
     }
   };
   for (const turn of nextLedger.turns) {
@@ -10180,32 +10232,48 @@ async function processRequestTurn({
             }
           }
         }
-        // Invalidate across bare <-> :occN multiplicity flips for the exact same scoped field base (H1-R17)
+        // If a sub-paragraph at the exact same `(scopeContainer, ownerLabel, ownerSubParaOrdinal)`
+        // changed its promoted sub-section label (e.g. `At home` -> `At work`, H1-R23), invalidate
+        // all prior refs from the previous sub-scope at that paragraph slot so reverting back to
+        // `At home` NEVER resurrects a stale ref!
+        if (
+          scopeContainer &&
+          item.ownerLabel &&
+          Number.isInteger(item.ownerSubParaOrdinal) &&
+          item.ownerSubParaOrdinal >= 1 &&
+          item.subParaScope
+        ) {
+          const ordKey = `${scopeContainer}\0${item.ownerLabel}\0${item.ownerSubParaOrdinal}`;
+          const prevAtOrd = itemsByOwnerParaOrd.get(ordKey);
+          if (prevAtOrd) {
+            for (const [pKey, pSub] of prevAtOrd.entries()) {
+              if (pSub && pSub !== item.subParaScope) {
+                invalidateKeyAndHolders(pKey, item.key);
+              }
+            }
+          }
+        }
+        // Invalidate across bare <-> :occN multiplicity flips for the exact same scoped field base,
+        // propagating to covering parent paragraphs too (H1-R17, H1-R25)!
         const invalidateFieldMultiplicity = (fk) => {
           if (typeof fk !== 'string') return;
           const m = fk.match(/^(.*:field:[^:]+)(:occ\d+)?$/);
           if (!m) return;
           const baseFieldKey = m[1];
           if (m[2]) {
-            invalidatePriorKey(baseFieldKey, item.key);
+            invalidateKeyAndHolders(baseFieldKey, item.key);
           } else {
             const prevOccs = occKeysByFieldBase.get(baseFieldKey);
             if (prevOccs) {
-              for (const ok of prevOccs) invalidatePriorKey(ok, item.key);
+              for (const ok of prevOccs) invalidateKeyAndHolders(ok, item.key);
             }
           }
         };
         invalidateFieldMultiplicity(item.key);
         if (covered) {
           for (const fk of covered) {
-            invalidatePriorKey(fk, item.key);
+            invalidateKeyAndHolders(fk, item.key);
             invalidateFieldMultiplicity(fk);
-            const holders = keysCoveringField.get(fk);
-            if (holders) {
-              for (const hKey of holders) {
-                invalidatePriorKey(hKey, item.key);
-              }
-            }
           }
         }
         if (ancestors) {
@@ -10249,16 +10317,21 @@ async function processRequestTurn({
         subParaScope: item.subParaScope ?? null,
         containerLineCount: Number.isInteger(item.containerLineCount) ? item.containerLineCount : null,
       });
-      if (typeof item.key === 'string') {
-        const occReg = item.key.match(/^(.*:field:[^:]+):occ\d+$/);
-        if (occReg) {
-          let s = occKeysByFieldBase.get(occReg[1]);
-          if (!s) {
-            s = new Set();
-            occKeysByFieldBase.set(occReg[1], s);
-          }
-          s.add(item.key);
+      registerOccKey(item.key);
+      if (
+        scopeContainer &&
+        item.ownerLabel &&
+        Number.isInteger(item.ownerSubParaOrdinal) &&
+        item.ownerSubParaOrdinal >= 1 &&
+        item.subParaScope
+      ) {
+        const ordKey = `${scopeContainer}\0${item.ownerLabel}\0${item.ownerSubParaOrdinal}`;
+        let pm = itemsByOwnerParaOrd.get(ordKey);
+        if (!pm) {
+          pm = new Map();
+          itemsByOwnerParaOrd.set(ordKey, pm);
         }
+        pm.set(item.key, item.subParaScope);
       }
       if (item.coverageIncomplete && scopeContainer) {
         let ip = incompleteParentsByContainer.get(scopeContainer);
@@ -10292,6 +10365,7 @@ async function processRequestTurn({
       }
       if (covered) {
         for (const fk of covered) {
+          registerOccKey(fk);
           let s = keysCoveringField.get(fk);
           if (!s) {
             s = new Set();
