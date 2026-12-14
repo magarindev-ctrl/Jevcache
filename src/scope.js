@@ -146,6 +146,11 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
       chatIndices.push(i);
     }
   }
+  // A lone Continue sentinel without any marked chat turns is not an explicit marker set;
+  // fall back to `[Start a new chat]` / role scanning so anonymous chat turns stay intact.
+  if (chatIndices.length > 0 && chatIndices.every((idx) => isContinueMessage(list[idx]))) {
+    chatIndices.length = 0;
+  }
 
   const hasExplicitMarkers = chatIndices.length > 0;
 
@@ -337,13 +342,15 @@ export function isContinueMessage(msg) {
 export function detectContinueRequest(messages, prevRawMessages, chatMessageIds, chatMeta = null) {
   const list = Array.isArray(messages) ? messages : [];
   if (list.length === 0) return false;
-  // Explicit RisuAI continue sentinel
+  // Explicit RisuAI continue sentinel (check both trailing tail and `part.chatEnd` so
+  // presets with 3+ post-chat system/memory cards after CONTINUE_SENTINEL are still detected).
   for (let i = list.length - 1; i >= Math.max(0, list.length - 3); i--) {
     if (isContinueMessage(list[i])) return true;
   }
+  const part = partitionMessages(list, chatMessageIds, chatMeta);
+  if (part.chatEnd >= 0 && isContinueMessage(list[part.chatEnd])) return true;
   // Trailing chat message is assistant ONLY when it is the exact same assistant turn as before
   // (true "Continue" on the same response, NOT a brand new turn in empty-input RP).
-  const part = partitionMessages(list, chatMessageIds, chatMeta);
   if (part.chatEnd >= 0 && list[part.chatEnd]?.role === 'assistant') {
     if (Array.isArray(prevRawMessages) && prevRawMessages.length > 0) {
       const prevPart = partitionMessages(prevRawMessages, chatMessageIds, chatMeta);

@@ -222,9 +222,18 @@ const STRUCTURED_STATE_CATEGORIES = new Set([
  * owner/container/field isolated and maintaining exact cross-granularity coverage links.
  */
 function buildBlockIdentity(hunk, decision, selectedCandidate) {
-  const tag = selectedCandidate?.enclosingTag || hunk.hints?.enclosingTag || '';
-  const heading = selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
-  const instanceId = selectedCandidate?.containerInstanceId || hunk.hints?.containerInstanceId || '';
+  const isExplicitRootRemoval = Boolean(
+    hunk.changeKind === 'removed' &&
+      hunk.removedMeta?.explicitRootScope &&
+      !hunk.removedMeta?.containerInstanceId
+  );
+  const tag = isExplicitRootRemoval ? '' : selectedCandidate?.enclosingTag || hunk.hints?.enclosingTag || '';
+  const heading = isExplicitRootRemoval
+    ? ''
+    : selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
+  const instanceId = isExplicitRootRemoval
+    ? ''
+    : selectedCandidate?.containerInstanceId || hunk.hints?.containerInstanceId || '';
   const lore = hunk.hints?.matchedLorebook || '';
   const structAnchor = instanceId || tag || heading;
   // Combine lorebook hint with structural container instance path so two distinct instances
@@ -317,9 +326,9 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
     return {
       key: `${baseScope}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`,
       containerKey: null,
-      ancestorContainerKeys: null,
+      ancestorContainerKeys: decision.sourceCategory === 'memory_summary' ? null : ancestorContainerKeys,
       coveredFieldKeys: null,
-      allowCrossKeyContentRef: true,
+      allowCrossKeyContentRef: decision.sourceCategory === 'memory_summary',
     };
   }
 
@@ -839,10 +848,30 @@ function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasSh
 }
 
 /**
+ * Compute the 0-based same-ID occurrence ordinal of the latest message matching `targetTurnId`
+ * inside `chatMessages`, so duplicate resolved turn IDs (e.g. repeated anonymous `"Continue"` turns)
+ * stay pinned to their exact original occurrence across subsequent sliding turns & Continue (H3-R3).
+ */
+function computeAnchorSameIdOrdinal(chatMessages, chatStartOffset, targetTurnId) {
+  if (!targetTurnId || !Array.isArray(chatMessages) || chatMessages.length === 0) return null;
+  let lastIdx = -1;
+  let count = 0;
+  for (let i = 0; i < chatMessages.length; i++) {
+    if (getTurnMessageId(chatMessages[i], chatStartOffset + i) === targetTurnId) {
+      lastIdx = i;
+      count += 1;
+    }
+  }
+  return lastIdx >= 0 ? count - 1 : null;
+}
+
+/**
  * Reassemble the sliding chat tail (after frozenPreChat) by:
  * 1. Emitting previously pinned (evicted) sliding-window deltas verbatim in chronological order
  *    right after `workingFrozenPreChat` so prior deltas stay 100% byte-identical and cacheable.
- * 2. Re-attaching still-in-window ledger deltas and placing the current turn's delta according to `insertPosition`.
+ * 2. Re-attaching still-in-window ledger deltas to their exact occurrence index (preventing
+ *    duplicate resolved turn IDs from jumping backward onto earlier occurrences, H3-R3) and
+ *    placing the current turn's delta according to `insertPosition`.
  */
 function assembleSlidingChatWithDeltas(
   currChatMessages,
@@ -865,6 +894,17 @@ function assembleSlidingChatWithDeltas(
     }
   }
 
+  const indicesById = new Map();
+  for (let i = 0; i < currChatMessages.length; i++) {
+    const id = getTurnMessageId(currChatMessages[i], chatStartOffset + i);
+    let arr = indicesById.get(id);
+    if (!arr) {
+      arr = [];
+      indicesById.set(id, arr);
+    }
+    arr.push(i);
+  }
+
   const anchoredByTurnId = new Map();
   for (const t of Array.isArray(anchoredTurns) ? anchoredTurns : []) {
     if (t && t.id && t.text) {
@@ -873,32 +913,54 @@ function assembleSlidingChatWithDeltas(
         arr = [];
         anchoredByTurnId.set(t.id, arr);
       }
-      arr.push(t.text);
+      arr.push(t);
+    }
+  }
+
+  const deltasByChatIdx = new Map();
+  const pushDeltaAtIdx = (chatIdx, text) => {
+    let arr = deltasByChatIdx.get(chatIdx);
+    if (!arr) {
+      arr = [];
+      deltasByChatIdx.set(chatIdx, arr);
+    }
+    arr.push(text);
+  };
+
+  for (const [turnId, turnList] of anchoredByTurnId.entries()) {
+    const occList = indicesById.get(turnId);
+    if (!occList || occList.length === 0) continue;
+    const legacyTurns = turnList.filter(
+      (t) => !(Number.isInteger(t.anchorSameIdOrdinal) && t.anchorSameIdOrdinal >= 0)
+    );
+    let legacyIdx = 0;
+    for (const t of turnList) {
+      let targetIdx;
+      if (Number.isInteger(t.anchorSameIdOrdinal) && t.anchorSameIdOrdinal >= 0) {
+        targetIdx = occList[Math.min(t.anchorSameIdOrdinal, occList.length - 1)];
+      } else {
+        // Right-align legacy turns without stored ordinal so the newest delta stays on the last occurrence
+        const remaining = legacyTurns.length - legacyIdx;
+        const occPos = Math.max(0, occList.length - remaining);
+        targetIdx = occList[occPos];
+        legacyIdx += 1;
+      }
+      pushDeltaAtIdx(targetIdx, t.text);
     }
   }
 
   let currentAnchorIdx = -1;
   if (activeUserId && currentDeltaText) {
-    for (let i = currChatMessages.length - 1; i >= 0; i--) {
-      if (getTurnMessageId(currChatMessages[i], chatStartOffset + i) === activeUserId) {
-        currentAnchorIdx = i;
-        break;
-      }
+    const occList = indicesById.get(activeUserId);
+    if (occList && occList.length > 0) {
+      currentAnchorIdx = occList[occList.length - 1];
+      pushDeltaAtIdx(currentAnchorIdx, currentDeltaText);
     }
   }
 
   for (let i = 0; i < currChatMessages.length; i++) {
     const msg = cloneMessage(currChatMessages[i]);
-    const id = getTurnMessageId(msg, chatStartOffset + i);
-    const deltaList = [];
-    const anchoredList = anchoredByTurnId.get(id);
-    if (anchoredList && anchoredList.length > 0) {
-      deltaList.push(...anchoredList);
-      anchoredByTurnId.delete(id);
-    }
-    if (i === currentAnchorIdx && currentDeltaText) {
-      deltaList.push(currentDeltaText);
-    }
+    const deltaList = deltasByChatIdx.get(i) || [];
 
     if (deltaList.length === 0) {
       out.push(msg);
@@ -1015,6 +1077,7 @@ const ROUTINE_RESET_REASONS = new Set([
   'delta_tokens_limit_projected',
   'promotion_mode_changed',
   'tail_optimization_toggled',
+  'insert_position_changed',
 ]);
 
 function describeIdKind(id) {
@@ -1038,6 +1101,14 @@ function resolveHoistToTop(settings) {
 function resolveTailOptEnabled(settings) {
   if (typeof settings?.tailOptimizationEnabled === 'boolean') return settings.tailOptimizationEnabled;
   return DEFAULT_SETTINGS.tailOptimizationEnabled;
+}
+
+function resolveInsertPosition(settings) {
+  const pos = settings?.insertPosition;
+  if (pos === 'before_last_user' || pos === 'append_last_user' || pos === 'after_last_user') {
+    return pos;
+  }
+  return DEFAULT_SETTINGS.insertPosition || 'before_last_user';
 }
 
 function resolveMaxJevCalls(settings) {
@@ -1571,7 +1642,8 @@ function buildBaselineState(
   promotionMode = DEFAULT_SETTINGS.preChatSystemPromotion,
   hoistToTop = DEFAULT_SETTINGS.hoistSystemPreChat,
   tailOptEnabled = DEFAULT_SETTINGS.tailOptimizationEnabled,
-  preservedTailPlan = null
+  preservedTailPlan = null,
+  insertPosition = DEFAULT_SETTINGS.insertPosition || 'before_last_user'
 ) {
   const postOverride =
     Number.isInteger(detectedPostCount) && detectedPostCount > 0 ? detectedPostCount : null;
@@ -1654,6 +1726,7 @@ function buildBaselineState(
     preChatPromotionMode: promotionMode,
     hoistSystemPreChat: effectiveHoist,
     tailOptimizationEnabled: Boolean(tailOptEnabled),
+    insertPosition: insertPosition || DEFAULT_SETTINGS.insertPosition || 'before_last_user',
     tailPlan,
     frozenTailSlots,
     promotedSystemCount: promoted.promotedCount,
@@ -1689,7 +1762,8 @@ function buildResetState(
   promotionMode = DEFAULT_SETTINGS.preChatSystemPromotion,
   hoistToTop = DEFAULT_SETTINGS.hoistSystemPreChat,
   tailOptEnabled = DEFAULT_SETTINGS.tailOptimizationEnabled,
-  tailPlanOverride = null
+  tailPlanOverride = null,
+  insertPosition = DEFAULT_SETTINGS.insertPosition || 'before_last_user'
 ) {
   const keepBlueprint =
     ROUTINE_RESET_REASONS.has(reason) && Boolean(blueprintOverride || prevState?.blueprint);
@@ -1743,7 +1817,8 @@ function buildResetState(
     promotionMode,
     hoistToTop,
     tailOptEnabled,
-    carriedTailPlan
+    carriedTailPlan,
+    insertPosition
   );
 }
 
@@ -1915,6 +1990,7 @@ export async function processRequestTurn({
   const promotionMode = resolvePromotionMode(settings);
   const hoistToTop = promotionMode !== 'off' && resolveHoistToTop(settings);
   const tailOptEnabled = resolveTailOptEnabled(settings);
+  const insertPosition = resolveInsertPosition(settings);
   const maxJevCalls = resolveMaxJevCalls(settings);
   const currRawHash = rawMessagesHash(rawList);
   const activeUser = findActiveTurn(rawList, chatMessageIds, chatMeta);
@@ -1936,7 +2012,8 @@ export async function processRequestTurn({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      null
+      null,
+      insertPosition
     );
     const opt = activeUser
       ? await applyBaselineTailLayoutIfHeavy({
@@ -1993,11 +2070,14 @@ export async function processRequestTurn({
       : prevScopeState.detectedPostCount > 0
         ? false
         : DEFAULT_SETTINGS.tailOptimizationEnabled;
+  const prevInsertPosition =
+    prevScopeState.insertPosition || DEFAULT_SETTINGS.insertPosition || 'before_last_user';
 
   const layoutSettingChanged =
     prevPromotionMode !== promotionMode ||
     prevHoistToTop !== hoistToTop ||
-    prevTailOptEnabled !== tailOptEnabled;
+    prevTailOptEnabled !== tailOptEnabled ||
+    prevInsertPosition !== insertPosition;
 
   // 2. Identical raw retry / exact reroll (when layout settings are unchanged) -> return exact
   //    same transformed output, 0 Jev calls
@@ -2130,7 +2210,7 @@ export async function processRequestTurn({
               ledger: prevScopeState.ledger,
               currentActiveUserId: null,
               currentDeltaText: '',
-              insertPosition: settings?.insertPosition || 'before_last_user',
+              insertPosition,
               frozenTailSlots: prevScopeState.frozenTailSlots,
               hoistToTop,
               cloneLedger: true,
@@ -2170,7 +2250,9 @@ export async function processRequestTurn({
     const reason =
       prevPromotionMode !== promotionMode || prevHoistToTop !== hoistToTop
         ? 'promotion_mode_changed'
-        : 'tail_optimization_toggled';
+        : prevTailOptEnabled !== tailOptEnabled
+          ? 'tail_optimization_toggled'
+          : 'insert_position_changed';
     const fresh = buildResetState(
       scopeKey,
       rawList,
@@ -2184,7 +2266,8 @@ export async function processRequestTurn({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      null
+      null,
+      insertPosition
     );
     const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(fresh.frozenTailSlots);
     return {
@@ -2228,7 +2311,8 @@ export async function processRequestTurn({
         promotionMode,
         hoistToTop,
         tailOptEnabled,
-        null
+        null,
+        insertPosition
       );
       const opt = await applyBaselineTailLayoutIfHeavy({
         baselineState: baseFresh,
@@ -2555,7 +2639,8 @@ export async function processRequestTurn({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      null
+      null,
+      insertPosition
     );
     const opt = await applyBaselineTailLayoutIfHeavy({
       baselineState: baseFresh,
@@ -2834,7 +2919,8 @@ export async function processRequestTurn({
         promotionMode,
         hoistToTop,
         tailOptEnabled,
-        activeTailPlan
+        activeTailPlan,
+        insertPosition
       );
       const opt = await applyBaselineTailLayoutIfHeavy({
         baselineState: baseFresh,
@@ -2911,7 +2997,7 @@ export async function processRequestTurn({
         ledger: nextLedger,
         currentActiveUserId: null,
         currentDeltaText: '',
-        insertPosition: settings?.insertPosition || 'before_last_user',
+        insertPosition,
         frozenTailSlots: activeFrozenTailSlots,
         hoistToTop,
         excludeDynamicNegOffsets: postPart.newlyDynamicNegOffsets,
@@ -2975,6 +3061,7 @@ export async function processRequestTurn({
         frozenPreChat: workingFrozenPreChat,
         frozenSentPrefix: nextFrozenPrefix,
         tailOptimizationEnabled: tailOptEnabled,
+        insertPosition,
         tailPlan: activeTailPlan,
         frozenTailSlots: activeFrozenTailSlots,
         topSystemChars: workingTopSystemChars,
@@ -3092,7 +3179,8 @@ export async function processRequestTurn({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      activeTailPlan
+      activeTailPlan,
+      insertPosition
     );
     const opt = await applyBaselineTailLayoutIfHeavy({
       baselineState: baseFresh,
@@ -3164,7 +3252,7 @@ export async function processRequestTurn({
         ledger: nextLedger,
         currentActiveUserId: null,
         currentDeltaText: '',
-        insertPosition: settings?.insertPosition || 'before_last_user',
+        insertPosition,
         frozenTailSlots: activeFrozenTailSlots,
         hoistToTop,
         excludeDynamicNegOffsets: postPart.newlyDynamicNegOffsets,
@@ -3214,6 +3302,7 @@ export async function processRequestTurn({
         frozenPreChat: workingFrozenPreChat,
         frozenSentPrefix: nextFrozenPrefix,
         tailOptimizationEnabled: tailOptEnabled,
+        insertPosition,
         tailPlan: activeTailPlan,
         frozenTailSlots: activeFrozenTailSlots,
         topSystemChars: workingTopSystemChars,
@@ -3274,7 +3363,8 @@ export async function processRequestTurn({
         'off',
         false,
         false,
-        null
+        null,
+        insertPosition
       );
       return {
         outcome: 'fail_open',
@@ -3320,7 +3410,8 @@ export async function processRequestTurn({
         'off',
         false,
         false,
-        null
+        null,
+        insertPosition
       );
       return {
         outcome: 'fail_open',
@@ -3356,7 +3447,8 @@ export async function processRequestTurn({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      activeTailPlan
+      activeTailPlan,
+      insertPosition
     );
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
     return {
@@ -3839,9 +3931,129 @@ export async function processRequestTurn({
     nextLedger.turns.reduce((max, t) => Math.max(max, Number(t.label) || 0), 0) + 1;
   let ignoredCount = 0;
 
+  // Emit model-visible removal notices for fields deleted inside a `modified` hunk whenever
+  // NO active replacement in the same message unambiguously covers the deleted scope (e.g. Jev
+  // chose `L0_line`, or Call #3 tightened `L2_section` -> `L0_line`, or the deleted field belonged
+  // to a different container/root scope than the selected replacement, H1-R41).
+  const isScopeCoveredByCandidate = (scopeRm, cand) => {
+    if (!scopeRm || !cand) return false;
+    if (cand.level === 'L4_message') return true;
+    if (
+      (cand.level === 'L2_section' || cand.level === 'L3_parent') &&
+      cand.containerInstanceId &&
+      !scopeRm.explicitRootScope
+    ) {
+      if (
+        scopeRm.containerInstanceId === cand.containerInstanceId ||
+        (Array.isArray(scopeRm.ancestorContainerIds) &&
+          scopeRm.ancestorContainerIds.includes(cand.containerInstanceId))
+      ) {
+        return true;
+      }
+    }
+    if (
+      cand.level === 'L1_paragraph' &&
+      cand.ownerLabel &&
+      cand.subParaScope &&
+      (scopeRm.explicitRootScope
+        ? !cand.containerInstanceId
+        : Boolean(cand.containerInstanceId) && scopeRm.containerInstanceId === cand.containerInstanceId) &&
+      Array.isArray(scopeRm.removedOwners) &&
+      scopeRm.removedOwners.length === 1 &&
+      scopeRm.removedOwners[0].key === cand.ownerLabel &&
+      Array.isArray(scopeRm.removedSubScopes) &&
+      scopeRm.removedSubScopes.length === 1 &&
+      scopeRm.removedSubScopes[0] === cand.subParaScope
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const makeSyntheticRemovalEntries = (baseEntries) => {
+    const activeCandidatesByMsg = new Map();
+    for (const e of baseEntries) {
+      if (!e || e.isSyntheticRemovalNotice || e.droppedByRefinement || !e.selectedCandidate) continue;
+      let arr = activeCandidatesByMsg.get(e.hunk.messageIndex);
+      if (!arr) {
+        arr = [];
+        activeCandidatesByMsg.set(e.hunk.messageIndex, arr);
+      }
+      arr.push(e.selectedCandidate);
+    }
+
+    const synth = [];
+    for (const entry of baseEntries) {
+      if (!entry || entry.isSyntheticRemovalNotice) continue;
+      const hunk = entry.hunk;
+      if (!hunk || hunk.changeKind !== 'modified' || !hunk.removedMeta) continue;
+      const msgCands = activeCandidatesByMsg.get(hunk.messageIndex) || [];
+      const allScopes = [
+        hunk.removedMeta,
+        ...(Array.isArray(hunk.removedMeta.extraScopes) ? hunk.removedMeta.extraScopes : []),
+      ];
+      const uncoveredScopes = [];
+      for (const scopeRm of allScopes) {
+        if (!scopeRm || scopeRm.suppressRemovalNotice) continue;
+        const hasDeletedContent =
+          (Array.isArray(scopeRm.removedFieldSpecs) && scopeRm.removedFieldSpecs.length > 0) ||
+          scopeRm.removedFieldCoverage === 'overflow' ||
+          scopeRm.removedFieldCoverage === 'unknown';
+        if (!hasDeletedContent) continue;
+        if (!msgCands.some((cand) => isScopeCoveredByCandidate(scopeRm, cand))) {
+          uncoveredScopes.push(scopeRm);
+        }
+      }
+      for (let sIdx = 0; sIdx < uncoveredScopes.length; sIdx++) {
+        const scopeRm = uncoveredScopes[sIdx];
+        const syntheticHunk = {
+          ...entry.hunk,
+          id: `${entry.hunk.id}:removed_fields_${sIdx}`,
+          changeKind: 'removed',
+          isWholeMessageRemoved: false,
+          removedMeta: scopeRm,
+          hints: {
+            ...entry.hunk.hints,
+            enclosingTag: scopeRm.explicitRootScope
+              ? null
+              : scopeRm.enclosingTag || entry.hunk.hints?.enclosingTag || null,
+            enclosingHeading: scopeRm.explicitRootScope
+              ? null
+              : scopeRm.enclosingHeading || entry.hunk.hints?.enclosingHeading || null,
+            containerInstanceId: scopeRm.explicitRootScope ? null : scopeRm.containerInstanceId || null,
+            containerDisplayPath: scopeRm.explicitRootScope ? null : scopeRm.containerDisplayPath || null,
+            ownerDisplayLabel: scopeRm.ownerDisplayLabel || null,
+            subSectionDisplayLabel: scopeRm.subSectionDisplayLabel || null,
+          },
+        };
+        const label = buildSourceLabel(syntheticHunk, entry.decision);
+        const rmFields = Array.isArray(scopeRm.removedFieldNames) ? scopeRm.removedFieldNames : [];
+        const totalFields = Number(scopeRm.removedFieldTotalCount || rmFields.length);
+        let fieldDetail = ' · 일부 항목 제거됨';
+        if (rmFields.length > 0) {
+          const shown = rmFields.slice(0, 8).join(', ');
+          const extra = totalFields > 8 ? ` 외 ${totalFields - 8}개` : '';
+          fieldDetail = ` · 제거된 필드: ${shown}${extra}`;
+        }
+        const blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.plainOrigin}${fieldDetail})`;
+        synth.push({
+          origOrder: entry.origOrder + (sIdx + 1) * 0.001,
+          hunk: syntheticHunk,
+          decision: entry.decision,
+          selectedCandidate: null,
+          blockText,
+          spanWidth: 0,
+          droppedByRefinement: false,
+          isSyntheticRemovalNotice: true,
+        });
+      }
+    }
+    return synth;
+  };
+
   // Pre-resolve candidate spans and process wider spans first so a smaller hunk contained
   // inside an already-selected block from the same message is never duplicated.
-  const resolvedEntries = [];
+  const baseResolvedEntries = [];
   for (let i = 0; i < diffSummary.hunks.length; i++) {
     const hunk = diffSummary.hunks[i];
     const decision = decisions[i];
@@ -3873,7 +4085,7 @@ export async function processRequestTurn({
     }
     if (!blockText) continue;
     const spanWidth = selectedCandidate ? selectedCandidate.end - selectedCandidate.start : 0;
-    resolvedEntries.push({
+    baseResolvedEntries.push({
       origOrder: i,
       hunk,
       decision,
@@ -3884,12 +4096,20 @@ export async function processRequestTurn({
     });
   }
 
-  resolvedEntries.sort((a, b) => {
-    if (a.hunk.messageIndex === b.hunk.messageIndex) {
-      return b.spanWidth - a.spanWidth || a.origOrder - b.origOrder;
-    }
-    return a.origOrder - b.origOrder;
-  });
+  const sortResolvedEntries = (list) => {
+    list.sort((a, b) => {
+      if (a.hunk.messageIndex === b.hunk.messageIndex) {
+        return b.spanWidth - a.spanWidth || a.origOrder - b.origOrder;
+      }
+      return a.origOrder - b.origOrder;
+    });
+    return list;
+  };
+
+  let resolvedEntries = sortResolvedEntries([
+    ...baseResolvedEntries,
+    ...makeSyntheticRemovalEntries(baseResolvedEntries),
+  ]);
 
   const postPart = partitionOutPost(diffSummary.postMessages, { allowDynamicFreeze: true });
   const keptPostTokens = postPart.keptEstimatedTokens;
@@ -3920,7 +4140,7 @@ export async function processRequestTurn({
     const refineCandidates = [];
     for (const entryIdx of builtDelta.activeEntryIndices) {
       const entry = resolvedEntries[entryIdx];
-      if (!entry) continue;
+      if (!entry || entry.isSyntheticRemovalNotice || entry.hunk.changeKind === 'removed') continue;
       const isMemory = entry.decision.sourceCategory === 'memory_summary';
       const minimalCand = findSmallestStrictCandidate(entry.hunk, entry.selectedCandidate);
       // Long-term memory entries without a smaller valid candidate are NEVER sent to Call #3.
@@ -3978,12 +4198,10 @@ export async function processRequestTurn({
           }
         }
         if (changedAny) {
-          resolvedEntries.sort((a, b) => {
-            if (a.hunk.messageIndex === b.hunk.messageIndex) {
-              return b.spanWidth - a.spanWidth || a.origOrder - b.origOrder;
-            }
-            return a.origOrder - b.origOrder;
-          });
+          resolvedEntries = sortResolvedEntries([
+            ...baseResolvedEntries,
+            ...makeSyntheticRemovalEntries(baseResolvedEntries),
+          ]);
           builtDelta = buildTurnItemsFromResolvedEntries(
             resolvedEntries,
             priorLatestByKey,
@@ -4019,7 +4237,8 @@ export async function processRequestTurn({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      activeTailPlan
+      activeTailPlan,
+      insertPosition
     );
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
     return {
@@ -4054,7 +4273,7 @@ export async function processRequestTurn({
       anchoredTurns: slidingAnchoredTurns,
       currentActiveUserId: activeUser.id,
       currentDeltaText: deltaText,
-      insertPosition: settings?.insertPosition || 'before_last_user',
+      insertPosition,
       frozenTailSlots: activeFrozenTailSlots,
       hoistToTop,
       excludeDynamicNegOffsets: postPart.newlyDynamicNegOffsets,
@@ -4068,7 +4287,7 @@ export async function processRequestTurn({
     const tailWithDelta = assembleTailWithDelta(
       diffSummary.newTailMessages,
       deltaText,
-      settings?.insertPosition || 'before_last_user',
+      insertPosition,
       detectedShiftedPostCount > 0
     );
     const sealedTail = sealPostPreChatSystemRoles(tailWithDelta, hoistToTop);
@@ -4141,8 +4360,11 @@ export async function processRequestTurn({
     const baseScope = `msg:${hunk.role}:${stableMsgId}`;
     const wholeMessageKey = `${baseScope}:__msg__`;
     const lore = hunk.hints?.matchedLorebook || '';
-    const resolveScopeContainer = (instId) => {
-      const structAnchor = instId || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading || '';
+    const resolveScopeContainer = (instId, { explicitRootScope = false } = {}) => {
+      const structAnchor =
+        explicitRootScope && !instId
+          ? ''
+          : instId || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading || '';
       const containerAnchor =
         lore && structAnchor
           ? lore === structAnchor
@@ -4153,46 +4375,65 @@ export async function processRequestTurn({
     };
     const recordRemovedMetaInvalidation = (rm) => {
       if (!rm) return;
-      const sc = resolveScopeContainer(rm.containerInstanceId);
-      const structAnchor =
-        rm.containerInstanceId || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading || '';
-      if (rm.scopeSnapshot) {
-        mergeScopeSnap(sc, rm.scopeSnapshot);
-      }
-      if (rm.removedFieldCoverage === 'overflow' || rm.removedFieldCoverage === 'unknown') {
-        // Conservative container-wide invalidation when >64 removed fields overflowed or
-        // container exceeded index limits (H1-R35).
-        turnInvalidatedKeySet.add(sc);
-        if (lore && structAnchor && lore !== structAnchor) {
-          turnInvalidatedKeySet.add(`${baseScope}:${structAnchor}`);
-        }
-        turnInvalidatedSelfOnlyKeySet.add(wholeMessageKey);
-        return;
-      }
-      if (Array.isArray(rm.removedFieldSpecs) && rm.removedFieldSpecs.length > 0) {
-        const scopePrefix = sc === wholeMessageKey ? baseScope : sc;
-        for (const spec of rm.removedFieldSpecs) {
-          turnInvalidatedKeySet.add(`${scopePrefix}:${spec}`);
-          if (lore && structAnchor && lore !== structAnchor) {
-            turnInvalidatedKeySet.add(`${baseScope}:${structAnchor}:${spec}`);
+      const scopes = [rm, ...(Array.isArray(rm.extraScopes) ? rm.extraScopes : [])];
+      for (const scopeRm of scopes) {
+        if (!scopeRm) continue;
+        const explicitRootScope = Boolean(scopeRm.explicitRootScope && !scopeRm.containerInstanceId);
+        const sc = resolveScopeContainer(scopeRm.containerInstanceId, { explicitRootScope });
+        const structAnchor = explicitRootScope
+          ? ''
+          : scopeRm.containerInstanceId || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading || '';
+        const invalidateAncestors = () => {
+          if (Array.isArray(scopeRm.ancestorContainerIds)) {
+            for (const ancId of scopeRm.ancestorContainerIds) {
+              if (!ancId) continue;
+              turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:${ancId}`);
+              if (lore && lore !== ancId) {
+                turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:lore:${encodeFieldToken(lore)}:${ancId}`);
+              }
+            }
           }
+          turnInvalidatedSelfOnlyKeySet.add(wholeMessageKey);
+        };
+        if (scopeRm.scopeSnapshot) {
+          mergeScopeSnap(sc, scopeRm.scopeSnapshot);
         }
-      }
-      if (hunk.changeKind === 'removed' || (Array.isArray(rm.removedFieldSpecs) && rm.removedFieldSpecs.length > 0)) {
-        turnInvalidatedSelfOnlyKeySet.add(sc);
-        if (lore && structAnchor && lore !== structAnchor) {
-          turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:${structAnchor}`);
+        if (scopeRm.removedFieldCoverage === 'overflow' || scopeRm.removedFieldCoverage === 'unknown') {
+          // Conservative container-wide invalidation when >64 removed fields overflowed, container
+          // exceeded index limits, or a compact shifted hunk dropped lines — while ALWAYS also
+          // invalidating enclosing ancestor containers so nested L3/L4 refs never survive (H1-R35, H1-R42).
+          turnInvalidatedKeySet.add(sc);
+          if (lore && structAnchor && lore !== structAnchor) {
+            turnInvalidatedKeySet.add(`${baseScope}:${structAnchor}`);
+          }
+          if (explicitRootScope && lore) {
+            turnInvalidatedKeySet.add(wholeMessageKey);
+          }
+          invalidateAncestors();
+          continue;
         }
-        if (Array.isArray(rm.ancestorContainerIds)) {
-          for (const ancId of rm.ancestorContainerIds) {
-            if (!ancId) continue;
-            turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:${ancId}`);
-            if (lore && lore !== ancId) {
-              turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:lore:${encodeFieldToken(lore)}:${ancId}`);
+        if (Array.isArray(scopeRm.removedFieldSpecs) && scopeRm.removedFieldSpecs.length > 0) {
+          const scopePrefix = sc === wholeMessageKey ? baseScope : sc;
+          for (const spec of scopeRm.removedFieldSpecs) {
+            turnInvalidatedKeySet.add(`${scopePrefix}:${spec}`);
+            if (lore && structAnchor && lore !== structAnchor) {
+              turnInvalidatedKeySet.add(`${baseScope}:${structAnchor}:${spec}`);
+            }
+            if (explicitRootScope && lore) {
+              turnInvalidatedKeySet.add(`${baseScope}:${spec}`);
             }
           }
         }
-        turnInvalidatedSelfOnlyKeySet.add(wholeMessageKey);
+        if (
+          hunk.changeKind === 'removed' ||
+          (Array.isArray(scopeRm.removedFieldSpecs) && scopeRm.removedFieldSpecs.length > 0)
+        ) {
+          turnInvalidatedSelfOnlyKeySet.add(sc);
+          if (lore && structAnchor && lore !== structAnchor) {
+            turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:${structAnchor}`);
+          }
+          invalidateAncestors();
+        }
       }
     };
 
@@ -4224,9 +4465,16 @@ export async function processRequestTurn({
   const turnInvalidatedSelfOnlyKeys =
     turnInvalidatedSelfOnlyKeySet.size > 0 ? [...turnInvalidatedSelfOnlyKeySet] : null;
 
+  const anchorSameIdOrdinal = computeAnchorSameIdOrdinal(
+    currZone.chatMessages,
+    currZone.preChatMessages.length,
+    activeUser.id
+  );
+
   if (deltaText || hasScopeSnapshots || turnInvalidatedKeys || turnInvalidatedSelfOnlyKeys) {
     nextLedger.turns.push({
       id: activeUser.id,
+      ...(Number.isInteger(anchorSameIdOrdinal) ? { anchorSameIdOrdinal } : {}),
       label: turnLabel,
       messageHash: activeUser.messageHash,
       text: deltaText || '',
@@ -4273,6 +4521,7 @@ export async function processRequestTurn({
       frozenPreChat: workingFrozenPreChat,
       frozenSentPrefix: nextFrozenPrefix,
       tailOptimizationEnabled: tailOptEnabled,
+      insertPosition,
       tailPlan: activeTailPlan,
       frozenTailSlots: activeFrozenTailSlots,
       topSystemChars: workingTopSystemChars,

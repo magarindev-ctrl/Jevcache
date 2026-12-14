@@ -1904,6 +1904,11 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
       chatIndices.push(i);
     }
   }
+  // A lone Continue sentinel without any marked chat turns is not an explicit marker set;
+  // fall back to `[Start a new chat]` / role scanning so anonymous chat turns stay intact.
+  if (chatIndices.length > 0 && chatIndices.every((idx) => isContinueMessage(list[idx]))) {
+    chatIndices.length = 0;
+  }
 
   const hasExplicitMarkers = chatIndices.length > 0;
 
@@ -2091,13 +2096,15 @@ function isContinueMessage(msg) {
 function detectContinueRequest(messages, prevRawMessages, chatMessageIds, chatMeta = null) {
   const list = Array.isArray(messages) ? messages : [];
   if (list.length === 0) return false;
-  // Explicit RisuAI continue sentinel
+  // Explicit RisuAI continue sentinel (check both trailing tail and `part.chatEnd` so
+  // presets with 3+ post-chat system/memory cards after CONTINUE_SENTINEL are still detected).
   for (let i = list.length - 1; i >= Math.max(0, list.length - 3); i--) {
     if (isContinueMessage(list[i])) return true;
   }
+  const part = partitionMessages(list, chatMessageIds, chatMeta);
+  if (part.chatEnd >= 0 && isContinueMessage(list[part.chatEnd])) return true;
   // Trailing chat message is assistant ONLY when it is the exact same assistant turn as before
   // (true "Continue" on the same response, NOT a brand new turn in empty-input RP).
-  const part = partitionMessages(list, chatMessageIds, chatMeta);
   if (part.chatEnd >= 0 && list[part.chatEnd]?.role === 'assistant') {
     if (Array.isArray(prevRawMessages) && prevRawMessages.length > 0) {
       const prevPart = partitionMessages(prevRawMessages, chatMessageIds, chatMeta);
@@ -4161,7 +4168,7 @@ function offsetToLineIndex(lineStarts, offset) {
   return lo;
 }
 
-function extractXmlAttrInfo(attrChunk) {
+function extractXmlAttrInfo(attrChunk, allowedKeys = null) {
   if (!attrChunk) return null;
   const attrs = new Map();
   const attrRe = /\b([A-Za-z_][\w:-]*)\s*=\s*(?:"([^"]{1,64})"|'([^']{1,64})'|([^\s"'=<>`]{1,64}))/g;
@@ -4178,7 +4185,11 @@ function extractXmlAttrInfo(attrChunk) {
       });
     }
   }
-  for (const key of ['id', 'name', 'key', 'char', 'character', 'entity', 'label', 'slot', 'type']) {
+  const priority =
+    Array.isArray(allowedKeys) && allowedKeys.length > 0
+      ? allowedKeys
+      : ['id', 'name', 'key', 'char', 'character', 'entity', 'label', 'slot', 'type'];
+  for (const key of priority) {
     if (attrs.has(key)) return attrs.get(key);
   }
   return null;
@@ -5739,11 +5750,12 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
   const subSectionDisplayLabel = removedSubLabels.size === 1 ? [...removedSubLabels][0] : null;
 
   return {
-    enclosingTag: prevContainer?.enclosingTag || currContainer?.enclosingTag || null,
-    enclosingHeading: prevContainer?.enclosingHeading || currContainer?.enclosingHeading || null,
-    containerInstanceId: prevContainer?.instanceId || currContainer?.instanceId || null,
-    ancestorContainerIds: prevContainer?.ancestorInstanceIds || currContainer?.ancestorInstanceIds || null,
-    containerDisplayPath: prevContainer?.displayPath || currContainer?.displayPath || null,
+    enclosingTag: prevContainer?.enclosingTag || null,
+    enclosingHeading: prevContainer?.enclosingHeading || null,
+    containerInstanceId: prevContainer?.instanceId || null,
+    explicitRootScope: !prevContainer,
+    ancestorContainerIds: prevContainer?.ancestorInstanceIds || null,
+    containerDisplayPath: prevContainer?.displayPath || null,
     ownerDisplayLabel,
     subSectionDisplayLabel,
     removedOwners,
@@ -5757,8 +5769,20 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
 }
 
 /**
- * Detect fields removed inside a `modified` hunk (`prevSpecs \ currSpecs`) so deleting a field
- * adjacent to an edited line invalidates prior ledger refs for the dropped field (H1-R35).
+ * Resolve the innermost structural container for a single line index inside `structureIndex`.
+ */
+function findLineStructuralContainer(text, structureIndex, lineIdx) {
+  const startOff = structureIndex.lineStarts[lineIdx] ?? 0;
+  const endOff = startOff + String(structureIndex.lines[lineIdx] || '').length;
+  return findInnermostStructuralContainer(text, structureIndex, startOff, endOff);
+}
+
+/**
+ * Detect fields removed inside a `modified` hunk (`prevScopedSpecs \ currScopedSpecs`) while
+ * comparing container-scoped field identities, preserving each deleted field's actual `prev`
+ * container (including explicit root scope), and collecting removed field display names so
+ * model-visible removal notices can be emitted when a narrow replacement does not cover them
+ * (H1-R35, H1-R38, H1-R41).
  */
 function inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, currStructureIndex, th) {
   if (!prevStructureIndex || !currStructureIndex) return null;
@@ -5767,77 +5791,284 @@ function inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, cu
   const aEndLine = Math.min(prevStructureIndex.lines.length - 1, aEndLineExcl - 1);
   if (aStartLine > aEndLine || prevStructureIndex.lines.length === 0) return null;
 
-  const prevSpanStart = prevStructureIndex.lineStarts[aStartLine] ?? 0;
-  const prevSpanEnd =
-    (prevStructureIndex.lineStarts[aEndLine] ?? prevSpanStart) +
-    String(prevStructureIndex.lines[aEndLine] || '').length;
-  const prevContainer = findInnermostStructuralContainer(prevText, prevStructureIndex, prevSpanStart, prevSpanEnd);
-  const pStartLine = prevContainer ? prevContainer.startLine : 0;
-  const pEndLine = prevContainer ? prevContainer.endLine : prevStructureIndex.lines.length - 1;
-  const pEncTag = prevContainer?.enclosingTag || '';
-  const prevStats = prevStructureIndex.getContainerStats(pStartLine, pEndLine, pEncTag);
-
   const bStartLine = Number.isInteger(th.bLineStart) ? Math.max(0, th.bLineStart) : 0;
   const bEndLineExcl = Number.isInteger(th.bLineEnd) ? Math.max(bStartLine, th.bLineEnd) : bStartLine;
   const bEndLine = Math.min(currStructureIndex.lines.length - 1, bEndLineExcl - 1);
-  const currSpanStart = Math.max(0, Math.min(currText.length, Number(th.afterStart) || 0));
-  const currSpanEnd = Math.max(currSpanStart, Math.min(currText.length, Number(th.afterEnd) || currSpanStart));
-  const currContainer = findInnermostStructuralContainer(currText, currStructureIndex, currSpanStart, currSpanEnd);
-  const cStartLine = currContainer ? currContainer.startLine : 0;
-  const cEndLine = currContainer ? currContainer.endLine : Math.max(0, currStructureIndex.lines.length - 1);
-  const cEncTag = currContainer?.enclosingTag || '';
-  const currStats = currStructureIndex.getContainerStats(cStartLine, cEndLine, cEncTag);
 
-  const containerInstanceId = prevContainer?.instanceId || currContainer?.instanceId || null;
-  const ancestorContainerIds = prevContainer?.ancestorInstanceIds || currContainer?.ancestorInstanceIds || null;
-
-  if (prevStats.status !== 'indexed' || currStats.status !== 'indexed') {
-    return {
-      containerInstanceId,
-      ancestorContainerIds,
-      removedFieldSpecs: null,
-      removedFieldCoverage: 'unknown',
-    };
-  }
-
-  const currSpecs = new Set();
+  const currScopedSpecs = new Set();
+  const currUnindexedScopes = new Set();
+  const currContainersAtHunk = new Set();
   if (bStartLine <= bEndLine && currStructureIndex.lines.length > 0) {
     for (let li = bStartLine; li <= bEndLine; li++) {
       const trimmed = String(currStructureIndex.lines[li] || '').trim();
       if (!trimmed) continue;
+      const cCont = findLineStructuralContainer(currText, currStructureIndex, li);
+      const cScopeId = cCont?.instanceId || '';
+      if (cScopeId) currContainersAtHunk.add(cScopeId);
+      const cStartLine = cCont ? cCont.startLine : 0;
+      const cEndLine = cCont ? cCont.endLine : currStructureIndex.lines.length - 1;
+      const cEncTag = cCont?.enclosingTag || '';
+      const cStats = currStructureIndex.getContainerStats(cStartLine, cEndLine, cEncTag);
+      if (cStats.status !== 'indexed') {
+        currUnindexedScopes.add(cScopeId);
+        continue;
+      }
       const fid = currStructureIndex.getLineFieldId(li, cEncTag);
       if (fid) {
-        currSpecs.add(describeFieldAtLine(li, fid, currStats, cStartLine).canonicalSuffix);
+        const spec = describeFieldAtLine(li, fid, cStats, cStartLine).canonicalSuffix;
+        currScopedSpecs.add(`${cScopeId}\0${spec}`);
       }
     }
   }
 
-  const deletedSpecs = new Set();
-  let overflow = false;
-  for (let li = aStartLine; li <= aEndLine; li++) {
-    const trimmed = String(prevStructureIndex.lines[li] || '').trim();
-    if (!trimmed) continue;
-    const fid = prevStructureIndex.getLineFieldId(li, pEncTag);
-    if (!fid) continue;
-    const spec = describeFieldAtLine(li, fid, prevStats, pStartLine).canonicalSuffix;
-    if (currSpecs.has(spec)) continue;
-    if (!deletedSpecs.has(spec)) {
-      if (deletedSpecs.size >= 64) {
-        overflow = true;
-      } else {
-        deletedSpecs.add(spec);
-      }
+  const groupsByScope = new Map();
+  const getOrCreateGroup = (pCont) => {
+    const scopeKey = pCont?.instanceId || '';
+    let g = groupsByScope.get(scopeKey);
+    if (!g) {
+      g = {
+        containerInstanceId: pCont?.instanceId || null,
+        explicitRootScope: !pCont,
+        ancestorContainerIds: pCont?.ancestorInstanceIds || null,
+        enclosingTag: pCont?.enclosingTag || null,
+        enclosingHeading: pCont?.enclosingHeading || null,
+        containerDisplayPath: pCont?.displayPath || null,
+        removedOwnersMap: new Map(),
+        removedSubLabels: new Set(),
+        removedSubScopes: new Set(),
+        deletedSpecs: new Set(),
+        removedFieldNamesSet: new Set(),
+        removedFieldNames: [],
+        removedFieldTotalCount: 0,
+        overflow: false,
+        unindexed: false,
+      };
+      groupsByScope.set(scopeKey, g);
     }
-  }
-
-  if (deletedSpecs.size === 0 && !overflow) return null;
-
-  return {
-    containerInstanceId,
-    ancestorContainerIds,
-    removedFieldSpecs: deletedSpecs.size > 0 ? [...deletedSpecs] : null,
-    removedFieldCoverage: overflow ? 'overflow' : 'complete',
+    return g;
   };
+
+  const inspectedPrevLines = new Set();
+  const renamedPrevContainers = new Map();
+  const inspectPrevLine = (li, pContOverride = null) => {
+    if (inspectedPrevLines.has(li)) return;
+    inspectedPrevLines.add(li);
+    const trimmed = String(prevStructureIndex.lines[li] || '').trim();
+    if (!trimmed) return;
+    const pCont = pContOverride || findLineStructuralContainer(prevText, prevStructureIndex, li);
+    if (
+      pCont &&
+      pCont.instanceId &&
+      (li === pCont.startLine || li === pCont.endLine) &&
+      !currContainersAtHunk.has(pCont.instanceId) &&
+      !renamedPrevContainers.has(pCont.instanceId)
+    ) {
+      renamedPrevContainers.set(pCont.instanceId, pCont);
+    }
+    const pScopeId = pCont?.instanceId || '';
+    const pStartLine = pCont ? pCont.startLine : 0;
+    const pEndLine = pCont ? pCont.endLine : prevStructureIndex.lines.length - 1;
+    const pEncTag = pCont?.enclosingTag || '';
+    const pStats = prevStructureIndex.getContainerStats(pStartLine, pEndLine, pEncTag);
+
+    if (pStats.status !== 'indexed' || currUnindexedScopes.has(pScopeId)) {
+      const g = getOrCreateGroup(pCont);
+      g.unindexed = true;
+      return;
+    }
+
+    const fid = prevStructureIndex.getLineFieldId(li, pEncTag);
+    if (!fid) return;
+    const spec = describeFieldAtLine(li, fid, pStats, pStartLine).canonicalSuffix;
+    if (currScopedSpecs.has(`${pScopeId}\0${spec}`)) return;
+
+    const g = getOrCreateGroup(pCont);
+    const ow = pStats.lineOwner.get(li);
+    if (ow && !g.removedOwnersMap.has(ow)) {
+      g.removedOwnersMap.set(ow, pStats.ownerDisplayByKey.get(ow) || ow);
+    }
+    if (ow) {
+      const ss = pStats.getLineSubScope(li);
+      if (ss) g.removedSubScopes.add(ss);
+    }
+    const subObj = pStats.lineSubSection.get(li);
+    if (subObj?.display) g.removedSubLabels.add(subObj.display);
+
+    if (!g.deletedSpecs.has(spec)) {
+      g.removedFieldTotalCount += 1;
+      if (g.deletedSpecs.size >= 64) {
+        g.overflow = true;
+      } else {
+        g.deletedSpecs.add(spec);
+      }
+    }
+    if (!g.removedFieldNamesSet.has(fid)) {
+      g.removedFieldNamesSet.add(fid);
+      if (g.removedFieldNames.length < 12) {
+        g.removedFieldNames.push(extractFieldDisplayName(trimmed, fid));
+      }
+    }
+  };
+
+  for (let li = aStartLine; li <= aEndLine; li++) {
+    inspectPrevLine(li);
+  }
+
+  // If the modified hunk renamed or removed a structural container boundary (e.g. `<box id="A">`
+  // -> `<box id="B">` while inner `HP: 10` lines stayed textually unchanged), also inspect the
+  // container's interior lines so all obsolete fields under `box[id=a]` are invalidated (H1-R38).
+  for (const pCont of renamedPrevContainers.values()) {
+    const stillExistsInCurr =
+      currStructureIndex.xmlBlocks.some((b) => (b.instanceId || b.tag) === pCont.instanceId) ||
+      currStructureIndex.mdSections.some((s) => (s.instanceId || s.heading) === pCont.instanceId);
+    if (stillExistsInCurr) continue;
+    const endCap = Math.min(prevStructureIndex.lines.length - 1, pCont.endLine);
+    for (let li = pCont.startLine; li <= endCap; li++) {
+      inspectPrevLine(li);
+    }
+  }
+
+  const scopes = [];
+  for (const g of groupsByScope.values()) {
+    if (!g.unindexed && !g.overflow && g.deletedSpecs.size === 0) continue;
+    const removedOwners = [...g.removedOwnersMap.entries()].map(([key, display]) => ({ key, display }));
+    const ownerDisplayLabel =
+      removedOwners.length === 1
+        ? removedOwners[0].display
+        : removedOwners.length > 3
+          ? `${removedOwners.slice(0, 3).map((o) => o.display).join(', ')} 외 ${removedOwners.length - 3}`
+          : removedOwners.length > 1
+            ? removedOwners.map((o) => o.display).join(', ')
+            : null;
+    const subSectionDisplayLabel = g.removedSubLabels.size === 1 ? [...g.removedSubLabels][0] : null;
+    scopes.push({
+      enclosingTag: g.enclosingTag,
+      enclosingHeading: g.enclosingHeading,
+      containerInstanceId: g.containerInstanceId,
+      explicitRootScope: g.explicitRootScope,
+      ancestorContainerIds: g.ancestorContainerIds,
+      containerDisplayPath: g.containerDisplayPath,
+      ownerDisplayLabel,
+      subSectionDisplayLabel,
+      removedOwners,
+      removedSubScopes: g.removedSubScopes.size > 0 ? [...g.removedSubScopes] : null,
+      removedFieldSpecs: g.unindexed ? null : g.deletedSpecs.size > 0 ? [...g.deletedSpecs] : null,
+      removedFieldNames: g.removedFieldNames.length > 0 ? g.removedFieldNames : null,
+      removedFieldTotalCount: g.removedFieldTotalCount,
+      removedFieldCoverage: g.unindexed ? 'unknown' : g.overflow ? 'overflow' : 'complete',
+    });
+  }
+
+  if (scopes.length === 0) return null;
+  if (scopes.length === 1) return scopes[0];
+  return {
+    ...scopes[0],
+    extraScopes: scopes.slice(1),
+  };
+}
+
+/**
+ * When an `added` hunk introduces a new container wrapper around previously unchanged lines
+ * (e.g. root `HP: 10` wrapped into `<box id="B">\nHP: 10\n</box>`), detect the wrapped fields'
+ * original `prev` scope (including explicit root scope) so prior ledger refs are invalidated
+ * without emitting a spurious deletion notice (H1-R38).
+ */
+function inspectAddedContainerScopeMigration(prevText, prevStructureIndex, currText, currStructureIndex, th) {
+  if (!prevStructureIndex || !currStructureIndex) return null;
+  const bStartLine = Number.isInteger(th.bLineStart) ? Math.max(0, th.bLineStart) : 0;
+  const bEndLineExcl = Number.isInteger(th.bLineEnd) ? Math.max(bStartLine, th.bLineEnd) : bStartLine;
+  const bEndLine = Math.min(currStructureIndex.lines.length - 1, bEndLineExcl - 1);
+  if (bStartLine > bEndLine) return null;
+
+  const newContainers = [];
+  const seenIds = new Set();
+  for (let li = bStartLine; li <= bEndLine; li++) {
+    const cCont = findLineStructuralContainer(currText, currStructureIndex, li);
+    if (cCont && cCont.startLine === li && cCont.instanceId && !seenIds.has(cCont.instanceId)) {
+      seenIds.add(cCont.instanceId);
+      newContainers.push(cCont);
+    }
+  }
+  if (newContainers.length === 0) return null;
+
+  const aBase = Number.isInteger(th.aLineStart) ? Math.max(0, th.aLineStart) : 0;
+  const groupsByScope = new Map();
+
+  for (const cCont of newContainers) {
+    const interiorLines = new Set();
+    const cEndCap = Math.min(currStructureIndex.lines.length - 1, cCont.endLine);
+    for (let ci = cCont.startLine + 1; ci < cEndCap; ci++) {
+      const t = String(currStructureIndex.lines[ci] || '').trim();
+      if (t) interiorLines.add(t);
+    }
+    if (interiorLines.size === 0) continue;
+
+    const scanEnd = Math.min(prevStructureIndex.lines.length - 1, aBase + (cEndCap - cCont.startLine) + 4);
+    for (let pli = aBase; pli <= scanEnd; pli++) {
+      const pTrim = String(prevStructureIndex.lines[pli] || '').trim();
+      if (!pTrim || !interiorLines.has(pTrim)) continue;
+      const pCont = findLineStructuralContainer(prevText, prevStructureIndex, pli);
+      const pScopeId = pCont?.instanceId || '';
+      if (pScopeId === cCont.instanceId) continue;
+
+      const pStartLine = pCont ? pCont.startLine : 0;
+      const pEndLine = pCont ? pCont.endLine : prevStructureIndex.lines.length - 1;
+      const pEncTag = pCont?.enclosingTag || '';
+      const pStats = prevStructureIndex.getContainerStats(pStartLine, pEndLine, pEncTag);
+
+      let g = groupsByScope.get(pScopeId);
+      if (!g) {
+        g = {
+          containerInstanceId: pCont?.instanceId || null,
+          explicitRootScope: !pCont,
+          ancestorContainerIds: pCont?.ancestorInstanceIds || null,
+          enclosingTag: pCont?.enclosingTag || null,
+          enclosingHeading: pCont?.enclosingHeading || null,
+          containerDisplayPath: pCont?.displayPath || null,
+          deletedSpecs: new Set(),
+          overflow: false,
+          unindexed: false,
+        };
+        groupsByScope.set(pScopeId, g);
+      }
+
+      if (pStats.status !== 'indexed') {
+        g.unindexed = true;
+        continue;
+      }
+      const fid = prevStructureIndex.getLineFieldId(pli, pEncTag);
+      if (!fid) continue;
+      const spec = describeFieldAtLine(pli, fid, pStats, pStartLine).canonicalSuffix;
+      if (!g.deletedSpecs.has(spec)) {
+        if (g.deletedSpecs.size >= 64) g.overflow = true;
+        else g.deletedSpecs.add(spec);
+      }
+    }
+  }
+
+  const scopes = [];
+  for (const g of groupsByScope.values()) {
+    if (!g.unindexed && !g.overflow && g.deletedSpecs.size === 0) continue;
+    scopes.push({
+      enclosingTag: g.enclosingTag,
+      enclosingHeading: g.enclosingHeading,
+      containerInstanceId: g.containerInstanceId,
+      explicitRootScope: g.explicitRootScope,
+      ancestorContainerIds: g.ancestorContainerIds,
+      containerDisplayPath: g.containerDisplayPath,
+      removedOwners: [],
+      removedSubScopes: null,
+      removedFieldSpecs: g.unindexed ? null : g.deletedSpecs.size > 0 ? [...g.deletedSpecs] : null,
+      removedFieldNames: null,
+      removedFieldTotalCount: g.deletedSpecs.size,
+      removedFieldCoverage: g.unindexed ? 'unknown' : g.overflow ? 'overflow' : 'complete',
+      suppressRemovalNotice: true,
+    });
+  }
+
+  if (scopes.length === 0) return null;
+  if (scopes.length === 1) return scopes[0];
+  return { ...scopes[0], extraScopes: scopes.slice(1) };
 }
 
 function getNormalizedMemo(msg) {
@@ -5868,6 +6099,52 @@ function multisetLineDice(aCounts, aTotal, bCounts, bTotal) {
     if (other) shared += cnt < other ? cnt : other;
   }
   return (2 * shared) / (aTotal + bTotal);
+}
+
+const STRONG_XML_IDENTITY_KEYS = ['id', 'name', 'key', 'char', 'character', 'entity', 'slot'];
+
+function extractPrimaryMessageIdentity(lines) {
+  if (!Array.isArray(lines) || lines.length === 0) return null;
+
+  // 1. Primary outer XML opening tag carrying a strong structural identity attribute (`id`, `name`, `key`, etc.).
+  //    Only assigned when no other line opens the same tag with a different identity (multi-card containers stay null).
+  const firstOpen = lines[0].match(/^<([A-Za-z가-힣_][\w가-힣.:-]*)(\s+[^<>]+)>/);
+  if (firstOpen && !lines[0].startsWith('</')) {
+    const tag = firstOpen[1].toLowerCase();
+    const attr = extractXmlAttrInfo(firstOpen[2], STRONG_XML_IDENTITY_KEYS);
+    if (attr?.attrId) {
+      const distinctIds = new Set([attr.attrId]);
+      for (let i = 1; i < lines.length; i++) {
+        const m = lines[i].match(/^<([A-Za-z가-힣_][\w가-힣.:-]*)(\s+[^<>]+)>/);
+        if (m && !lines[i].startsWith('</') && m[1].toLowerCase() === tag) {
+          const other = extractXmlAttrInfo(m[2], STRONG_XML_IDENTITY_KEYS);
+          if (other?.attrId) distinctIds.add(other.attrId);
+        }
+      }
+      if (distinctIds.size === 1) {
+        return { kind: `xml:${tag}`, value: attr.attrId };
+      }
+    }
+  }
+
+  // 2. Single-owner entity header (`[Alice]` or `Name: Alice` / `이름: 앨리스`) near the top of the message.
+  //    Deliberately excludes Markdown headings (`# Status - Day 1`) so evolving subtitles still align.
+  const entityOwners = new Set();
+  let firstOwnerIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    const isBracket = /^\[([^\[\]\r\n]{1,48})\]\s*:?\s*$/.test(l);
+    const hdr = extractOwnerHeaderInfo(l);
+    if (hdr && (isBracket || hdr.kind === 'named_field')) {
+      entityOwners.add(hdr.key);
+      if (firstOwnerIdx < 0) firstOwnerIdx = i;
+    }
+  }
+  if (entityOwners.size === 1 && firstOwnerIdx >= 0 && firstOwnerIdx <= 2) {
+    return { kind: 'entity_owner', value: [...entityOwners][0] };
+  }
+
+  return null;
 }
 
 function extractMessageAlignFeatures(msg) {
@@ -5916,6 +6193,7 @@ function extractMessageAlignFeatures(msg) {
     lineTotal: lines.length,
     xmlTags,
     primaryTag,
+    primaryIdentity: extractPrimaryMessageIdentity(lines),
     headings,
     fieldKeys,
   };
@@ -5926,6 +6204,18 @@ function computeMessagePairScore(fa, fb) {
   if (fa.memo && fb.memo && fa.memo !== fb.memo) return -Infinity;
   if (fa.empty && fb.empty) return 1.0;
   if (fa.empty || fb.empty) return fa.memo && fa.memo === fb.memo ? 1.5 : -Infinity;
+
+  // Reject conflicting primary structural identities (e.g. `<card id="Alice">` vs `<card id="Bob">`,
+  // or `[Alice]` vs `[Bob]`) so structurally similar templates never steal another entity's ID (H1-R37).
+  let identityBonus = 0;
+  if (
+    fa.primaryIdentity &&
+    fb.primaryIdentity &&
+    fa.primaryIdentity.kind === fb.primaryIdentity.kind
+  ) {
+    if (fa.primaryIdentity.value !== fb.primaryIdentity.value) return -Infinity;
+    identityBonus = 1.2;
+  }
 
   const lineSim = multisetLineDice(fa.lineCounts, fa.lineTotal, fb.lineCounts, fb.lineTotal);
 
@@ -5952,7 +6242,7 @@ function computeMessagePairScore(fa, fb) {
   }
 
   const sameMemoBonus = fa.memo && fb.memo && fa.memo === fb.memo ? 1.0 : 0;
-  return lineSim + tagBonus + headingBonus + keyBonus + sameMemoBonus;
+  return lineSim + tagBonus + headingBonus + keyBonus + sameMemoBonus + identityBonus;
 }
 
 const GAP_MIN_MATCH_SCORE = 0.3;
@@ -6042,16 +6332,14 @@ function alignUnmatchedGap(prevPrefix, currPrefix, pStart, pEnd, cStart, cEnd, o
     }
   }
 
-  // Reject any non-memo match that is ambiguous (an alternative alignment excluding `(a, b)`
-  // achieves within GAP_AMBIGUITY_MARGIN of `bestTotalScore`), so uncertain replacements get fresh IDs.
+  // Reject any match that is ambiguous (an alternative alignment excluding `(a, b)` achieves
+  // within GAP_AMBIGUITY_MARGIN of `bestTotalScore`), across the ENTIRE supported gap range
+  // without exempting duplicate memos (unique memos are already anchored beforehand, H1-R34, H1-R39).
   const confirmedMatches = [];
   for (const m of matched) {
-    const sameMemo = Boolean(prevFeats[m.a].memo && prevFeats[m.a].memo === currFeats[m.b].memo);
-    if (!sameMemo && gapM * gapN <= 900) {
-      const altDp = solveGapMonotonicDp(gapM, gapN, scores, m.a, m.b);
-      if (bestTotalScore - altDp[0] <= GAP_AMBIGUITY_MARGIN) {
-        continue;
-      }
+    const altDp = solveGapMonotonicDp(gapM, gapN, scores, m.a, m.b);
+    if (bestTotalScore - altDp[0] <= GAP_AMBIGUITY_MARGIN) {
+      continue;
     }
     confirmedMatches.push(m);
   }
@@ -6150,11 +6438,41 @@ function alignPrefixMessages(prevPrefix, currPrefix) {
         currMemoCounts.get(currMemos[cj]) === 1
     );
 
+  const lisOnCurrIdx = (candPairs) => {
+    if (!Array.isArray(candPairs) || candPairs.length === 0) return [];
+    const tails = [];
+    const prevLink = new Int32Array(candPairs.length).fill(-1);
+    for (let k = 0; k < candPairs.length; k++) {
+      const val = candPairs[k].currIdx;
+      let lo = 0;
+      let hi = tails.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (candPairs[tails[mid]].currIdx < val) lo = mid + 1;
+        else hi = mid;
+      }
+      if (lo > 0) prevLink[k] = tails[lo - 1];
+      tails[lo] = k;
+    }
+    const chosen = [];
+    let cur = tails.length > 0 ? tails[tails.length - 1] : -1;
+    while (cur >= 0) {
+      chosen.push(candPairs[cur]);
+      cur = prevLink[cur];
+    }
+    chosen.reverse();
+    return chosen;
+  };
+
   const anchors = [];
   if (midM > 0 && midN > 0) {
     if (midM * midN <= 120_000) {
+      // Exact lexicographic optimization maximizing (uniqueMemoCount, exactFpCount) using
+      // Float64Array integer arithmetic (exact up to 2^53 - 1, H1-R40).
       const cols = midN + 1;
-      const dp = new Int32Array((midM + 1) * cols);
+      const FP_WEIGHT = 1;
+      const MEMO_WEIGHT = Math.max(midM, midN) + 1;
+      const dp = new Float64Array((midM + 1) * cols);
       for (let i = midM - 1; i >= 0; i--) {
         const pi = sP + i;
         const rowOff = i * cols;
@@ -6163,9 +6481,9 @@ function alignPrefixMessages(prevPrefix, currPrefix) {
           const cj = sC + j;
           let weight = 0;
           if (isUniqueMemoAnchor(pi, cj)) {
-            weight = 10000;
+            weight = MEMO_WEIGHT;
           } else if (prevFps[pi] === currFps[cj] && !hasConflictingMemo(prevPrefix[pi], currPrefix[cj])) {
-            weight = 100;
+            weight = FP_WEIGHT;
           }
           let best = dp[nextRowOff + j];
           const skipC = dp[rowOff + j + 1];
@@ -6186,10 +6504,10 @@ function alignPrefixMessages(prevPrefix, currPrefix) {
         let weight = 0;
         let kind = null;
         if (isUniqueMemoAnchor(pi, cj)) {
-          weight = 10000;
+          weight = MEMO_WEIGHT;
           kind = prevFps[pi] === currFps[cj] ? 'same' : 'modified';
         } else if (prevFps[pi] === currFps[cj] && !hasConflictingMemo(prevPrefix[pi], currPrefix[cj])) {
-          weight = 100;
+          weight = FP_WEIGHT;
           kind = 'same';
         }
         const curVal = dp[i * cols + j];
@@ -6204,13 +6522,29 @@ function alignPrefixMessages(prevPrefix, currPrefix) {
         }
       }
     } else {
-      // Large-chat O(k log k) anchor fallback: unique memo anchors first, then unique fp anchors
+      // Large-chat O(k log k) two-stage priority LIS: lock maximum unique memo anchors FIRST,
+      // then run unique exact-fp LIS inside each gap between chosen memo anchors (H1-R40).
       const currUniqueMemoPos = new Map();
       for (let j = sC; j < eC; j++) {
         if (currMemos[j] && currMemoCounts.get(currMemos[j]) === 1) {
           currUniqueMemoPos.set(currMemos[j], j);
         }
       }
+      const memoCands = [];
+      for (let i = sP; i < eP; i++) {
+        if (prevMemos[i] && prevMemoCounts.get(prevMemos[i]) === 1 && currUniqueMemoPos.has(prevMemos[i])) {
+          const cj = currUniqueMemoPos.get(prevMemos[i]);
+          if (prevPrefix[i]?.role === currPrefix[cj]?.role) {
+            memoCands.push({
+              kind: prevFps[i] === currFps[cj] ? 'same' : 'modified',
+              prevIdx: i,
+              currIdx: cj,
+            });
+          }
+        }
+      }
+      const chosenMemos = lisOnCurrIdx(memoCands);
+
       const prevFpCounts = new Map();
       for (let i = sP; i < eP; i++) prevFpCounts.set(prevFps[i], (prevFpCounts.get(prevFps[i]) || 0) + 1);
       const currFpCounts = new Map();
@@ -6221,47 +6555,37 @@ function alignPrefixMessages(prevPrefix, currPrefix) {
         if (next === 1) currUniqueFpPos.set(currFps[j], j);
         else currUniqueFpPos.delete(currFps[j]);
       }
-      const candPairs = [];
-      for (let i = sP; i < eP; i++) {
-        if (prevMemos[i] && prevMemoCounts.get(prevMemos[i]) === 1 && currUniqueMemoPos.has(prevMemos[i])) {
-          const cj = currUniqueMemoPos.get(prevMemos[i]);
-          if (prevPrefix[i]?.role === currPrefix[cj]?.role) {
-            candPairs.push({
-              kind: prevFps[i] === currFps[cj] ? 'same' : 'modified',
-              prevIdx: i,
-              currIdx: cj,
-            });
-            continue;
+
+      const bounds = [
+        { prevIdx: sP - 1, currIdx: sC - 1, isSentinel: true },
+        ...chosenMemos,
+        { prevIdx: eP, currIdx: eC, isSentinel: true },
+      ];
+      for (let bIdx = 0; bIdx < bounds.length - 1; bIdx++) {
+        const left = bounds[bIdx];
+        const right = bounds[bIdx + 1];
+        const pLo = left.prevIdx + 1;
+        const pHi = right.prevIdx;
+        const cLo = left.currIdx + 1;
+        const cHi = right.currIdx;
+        if (pLo < pHi && cLo < cHi) {
+          const fpCands = [];
+          for (let i = pLo; i < pHi; i++) {
+            if (prevFpCounts.get(prevFps[i]) === 1 && currUniqueFpPos.has(prevFps[i])) {
+              const cj = currUniqueFpPos.get(prevFps[i]);
+              if (cj >= cLo && cj < cHi && !hasConflictingMemo(prevPrefix[i], currPrefix[cj])) {
+                fpCands.push({ kind: 'same', prevIdx: i, currIdx: cj });
+              }
+            }
+          }
+          if (fpCands.length > 0) {
+            anchors.push(...lisOnCurrIdx(fpCands));
           }
         }
-        if (prevFpCounts.get(prevFps[i]) === 1 && currUniqueFpPos.has(prevFps[i])) {
-          const cj = currUniqueFpPos.get(prevFps[i]);
-          if (!hasConflictingMemo(prevPrefix[i], currPrefix[cj])) {
-            candPairs.push({ kind: 'same', prevIdx: i, currIdx: cj });
-          }
+        if (!right.isSentinel) {
+          anchors.push(right);
         }
       }
-      // LIS on currIdx
-      const tails = [];
-      const prevLink = new Int32Array(candPairs.length).fill(-1);
-      for (let k = 0; k < candPairs.length; k++) {
-        const val = candPairs[k].currIdx;
-        let lo = 0;
-        let hi = tails.length;
-        while (lo < hi) {
-          const mid = (lo + hi) >> 1;
-          if (candPairs[tails[mid]].currIdx < val) lo = mid + 1;
-          else hi = mid;
-        }
-        if (lo > 0) prevLink[k] = tails[lo - 1];
-        tails[lo] = k;
-      }
-      let cur = tails.length > 0 ? tails[tails.length - 1] : -1;
-      while (cur >= 0) {
-        anchors.push(candPairs[cur]);
-        cur = prevLink[cur];
-      }
-      anchors.reverse();
     }
   }
 
@@ -6869,11 +7193,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
 
     const textHunks = diffTextHunks(prevText, currText);
     const msgStructureIndex = textHunks.length > 0 ? createTextStructureIndex(currText) : null;
-    const prevStructureIndex = textHunks.some(
-      (th) => th.changeKind === 'removed' || (th.changeKind === 'modified' && th.beforeText)
-    )
-      ? createTextStructureIndex(prevText)
-      : null;
+    const prevStructureIndex = textHunks.length > 0 ? createTextStructureIndex(prevText) : null;
     for (const th of textHunks) {
       const deltaLen = Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
@@ -6887,7 +7207,9 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         ? inspectRemovedSpan(prevText, prevStructureIndex, currText, msgStructureIndex, th)
         : th.changeKind === 'modified' && prevStructureIndex
           ? inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, msgStructureIndex, th)
-          : null;
+          : th.changeKind === 'added' && prevStructureIndex
+            ? inspectAddedContainerScopeMigration(prevText, prevStructureIndex, currText, msgStructureIndex, th)
+            : null;
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
       const enclosingTag = sectionCand?.enclosingTag || removedMeta?.enclosingTag || null;
@@ -6994,8 +7316,18 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
               forFrozenTailSlot: isLargeRolling,
               structureIndex: shiftedStructureIndex,
             });
-      const removedMeta =
-        !th.compactCombined && shiftedPrevStructureIndex
+      const removedMeta = th.compactCombined
+        ? isRemoved || String(th.beforeText || '').trim()
+          ? {
+              containerInstanceId: null,
+              explicitRootScope: true,
+              ancestorContainerIds: null,
+              removedFieldSpecs: null,
+              removedFieldCoverage: 'unknown',
+              ...(isLargeRolling && !isRemoved ? { suppressRemovalNotice: true } : {}),
+            }
+          : null
+        : shiftedPrevStructureIndex
           ? isRemoved
             ? inspectRemovedSpan(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th)
             : th.changeKind === 'modified'
@@ -7291,38 +7623,63 @@ function extractFrozenTailSlotDiffs(
     const tailStructureIndex = textHunks.some((th) => th.changeKind !== 'removed' && !th.compactCombined)
       ? createTextStructureIndex(currText)
       : null;
+    const tailPrevStructureIndex =
+      !isRollingMemory &&
+      textHunks.some(
+        (th) => !th.compactCombined && (th.changeKind === 'removed' || (th.changeKind === 'modified' && th.beforeText))
+      )
+        ? createTextStructureIndex(prevText)
+        : null;
     for (const th of textHunks) {
       const deltaLen = th.compactCombined
         ? Math.max(1, String(th.afterText || '').length)
         : Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
       slotNetTokens += estimateTokens(String(th.afterText || ''));
-      const candidates =
-        th.changeKind === 'removed'
-          ? []
-          : th.compactCombined
-            ? [
-                {
-                  level: 'L0_line',
-                  start: th.afterStart,
-                  end: th.afterEnd,
-                  text: String(th.afterText || '').trim(),
-                  description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
-                  enclosingTag: null,
-                  enclosingHeading: null,
-                  lineStart: th.bLineStart,
-                },
-              ].filter((c) => Boolean(c.text))
-            : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
-                forFrozenTailSlot: true,
-                structureIndex: tailStructureIndex,
-              });
+      const isRemoved = th.changeKind === 'removed';
+      const candidates = isRemoved
+        ? []
+        : th.compactCombined
+          ? [
+              {
+                level: 'L0_line',
+                start: th.afterStart,
+                end: th.afterEnd,
+                text: String(th.afterText || '').trim(),
+                description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
+                enclosingTag: null,
+                enclosingHeading: null,
+                lineStart: th.bLineStart,
+              },
+            ].filter((c) => Boolean(c.text))
+          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
+              forFrozenTailSlot: true,
+              structureIndex: tailStructureIndex,
+            });
+      const removedMeta = th.compactCombined
+        ? isRemoved || String(th.beforeText || '').trim()
+          ? {
+              containerInstanceId: null,
+              explicitRootScope: true,
+              ancestorContainerIds: null,
+              removedFieldSpecs: null,
+              removedFieldCoverage: 'unknown',
+              ...(isRollingMemory && !isRemoved ? { suppressRemovalNotice: true } : {}),
+            }
+          : null
+        : tailPrevStructureIndex
+          ? isRemoved
+            ? inspectRemovedSpan(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th)
+            : th.changeKind === 'modified'
+              ? inspectModifiedDeletedFields(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th)
+              : null
+          : null;
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
-      const enclosingTag = sectionCand?.enclosingTag || null;
-      const enclosingHeading = sectionCand?.enclosingHeading || null;
-      const containerInstanceId = sectionCand?.containerInstanceId || null;
-      const containerDisplayPath = sectionCand?.containerDisplayPath || null;
+      const enclosingTag = sectionCand?.enclosingTag || removedMeta?.enclosingTag || null;
+      const enclosingHeading = sectionCand?.enclosingHeading || removedMeta?.enclosingHeading || null;
+      const containerInstanceId = sectionCand?.containerInstanceId || removedMeta?.containerInstanceId || null;
+      const containerDisplayPath = sectionCand?.containerDisplayPath || removedMeta?.containerDisplayPath || null;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -7341,6 +7698,7 @@ function extractFrozenTailSlotDiffs(
         isFrozenTailSlot: true,
         tailNegOffset: neg,
         tailSlotAction: slot.action || 'freeze_base_and_diff',
+        aLineStart: th.aLineStart,
         bLineStart: th.bLineStart,
         role: cm.role || 'system',
         memo: cm.memo || null,
@@ -7352,11 +7710,14 @@ function extractFrozenTailSlotDiffs(
         contextAfter: ctxAfter,
         prefixShare: deltaLen / denom,
         candidates,
+        ...(removedMeta ? { removedMeta } : {}),
         hints: {
           enclosingTag,
           enclosingHeading,
           containerInstanceId,
           containerDisplayPath,
+          ...(removedMeta?.ownerDisplayLabel ? { ownerDisplayLabel: removedMeta.ownerDisplayLabel } : {}),
+          ...(removedMeta?.subSectionDisplayLabel ? { subSectionDisplayLabel: removedMeta.subSectionDisplayLabel } : {}),
           matchedLorebook,
           positionLabel: `Post-Slot -${neg} (${capitalizeRole(cm.role)})`,
           stableKeySeed: `tail:${neg}:${cm.role || 'system'}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
@@ -7410,6 +7771,16 @@ function coalesceFrozenTailTextHunks(textHunks, currText, maxHunks = 8) {
       prev.afterStart = Math.min(prev.afterStart, h.afterStart);
       prev.afterEnd = Math.max(prev.afterEnd, h.afterEnd);
       prev.afterText = currText.slice(prev.afterStart, prev.afterEnd);
+      if (Number.isInteger(h.aLineStart)) {
+        prev.aLineStart = Number.isInteger(prev.aLineStart)
+          ? Math.min(prev.aLineStart, h.aLineStart)
+          : h.aLineStart;
+      }
+      if (Number.isInteger(h.aLineEnd)) {
+        prev.aLineEnd = Number.isInteger(prev.aLineEnd)
+          ? Math.max(prev.aLineEnd, h.aLineEnd)
+          : h.aLineEnd;
+      }
       prev.bLineEnd = Math.max(prev.bLineEnd, h.bLineEnd);
     } else {
       merged.push({ ...h });
@@ -7437,12 +7808,16 @@ function coalesceFrozenTailTextHunks(textHunks, currText, maxHunks = 8) {
       }
       const first = slice[0];
       const last = slice[slice.length - 1];
+      const aStarts = slice.map((s) => s.aLineStart).filter(Number.isInteger);
+      const aEnds = slice.map((s) => s.aLineEnd).filter(Number.isInteger);
       out.push({
         changeKind: slice.every((s) => s.changeKind === 'added') ? 'added' : 'modified',
         beforeText: slice.map((s) => s.beforeText).filter(Boolean).join('\n'),
         afterText: slice.map((s) => String(s.afterText || '').trim()).filter(Boolean).join('\n'),
         afterStart: first.afterStart,
         afterEnd: last.afterEnd,
+        ...(aStarts.length > 0 ? { aLineStart: Math.min(...aStarts) } : {}),
+        ...(aEnds.length > 0 ? { aLineEnd: Math.max(...aEnds) } : {}),
         bLineStart: first.bLineStart,
         bLineEnd: last.bLineEnd,
         compactCombined: true,
@@ -7453,14 +7828,19 @@ function coalesceFrozenTailTextHunks(textHunks, currText, maxHunks = 8) {
   if (removedOnly.length > 0) {
     const firstRem = removedOnly[0];
     const lastRem = removedOnly[removedOnly.length - 1];
+    const remAStarts = removedOnly.map((s) => s.aLineStart).filter(Number.isInteger);
+    const remAEnds = removedOnly.map((s) => s.aLineEnd).filter(Number.isInteger);
     out.push({
       changeKind: 'removed',
       beforeText: removedOnly.map((s) => s.beforeText).filter(Boolean).join('\n'),
       afterText: '',
       afterStart: firstRem.afterStart,
       afterEnd: firstRem.afterStart,
+      ...(remAStarts.length > 0 ? { aLineStart: Math.min(...remAStarts) } : {}),
+      ...(remAEnds.length > 0 ? { aLineEnd: Math.max(...remAEnds) } : {}),
       bLineStart: firstRem.bLineStart,
       bLineEnd: lastRem.bLineEnd,
+      ...(removedOnly.length > 1 ? { compactCombined: true } : {}),
     });
   }
 
@@ -8090,9 +8470,18 @@ const STRUCTURED_STATE_CATEGORIES = new Set([
  * owner/container/field isolated and maintaining exact cross-granularity coverage links.
  */
 function buildBlockIdentity(hunk, decision, selectedCandidate) {
-  const tag = selectedCandidate?.enclosingTag || hunk.hints?.enclosingTag || '';
-  const heading = selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
-  const instanceId = selectedCandidate?.containerInstanceId || hunk.hints?.containerInstanceId || '';
+  const isExplicitRootRemoval = Boolean(
+    hunk.changeKind === 'removed' &&
+      hunk.removedMeta?.explicitRootScope &&
+      !hunk.removedMeta?.containerInstanceId
+  );
+  const tag = isExplicitRootRemoval ? '' : selectedCandidate?.enclosingTag || hunk.hints?.enclosingTag || '';
+  const heading = isExplicitRootRemoval
+    ? ''
+    : selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
+  const instanceId = isExplicitRootRemoval
+    ? ''
+    : selectedCandidate?.containerInstanceId || hunk.hints?.containerInstanceId || '';
   const lore = hunk.hints?.matchedLorebook || '';
   const structAnchor = instanceId || tag || heading;
   // Combine lorebook hint with structural container instance path so two distinct instances
@@ -8185,9 +8574,9 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
     return {
       key: `${baseScope}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`,
       containerKey: null,
-      ancestorContainerKeys: null,
+      ancestorContainerKeys: decision.sourceCategory === 'memory_summary' ? null : ancestorContainerKeys,
       coveredFieldKeys: null,
-      allowCrossKeyContentRef: true,
+      allowCrossKeyContentRef: decision.sourceCategory === 'memory_summary',
     };
   }
 
@@ -8707,10 +9096,30 @@ function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasSh
 }
 
 /**
+ * Compute the 0-based same-ID occurrence ordinal of the latest message matching `targetTurnId`
+ * inside `chatMessages`, so duplicate resolved turn IDs (e.g. repeated anonymous `"Continue"` turns)
+ * stay pinned to their exact original occurrence across subsequent sliding turns & Continue (H3-R3).
+ */
+function computeAnchorSameIdOrdinal(chatMessages, chatStartOffset, targetTurnId) {
+  if (!targetTurnId || !Array.isArray(chatMessages) || chatMessages.length === 0) return null;
+  let lastIdx = -1;
+  let count = 0;
+  for (let i = 0; i < chatMessages.length; i++) {
+    if (getTurnMessageId(chatMessages[i], chatStartOffset + i) === targetTurnId) {
+      lastIdx = i;
+      count += 1;
+    }
+  }
+  return lastIdx >= 0 ? count - 1 : null;
+}
+
+/**
  * Reassemble the sliding chat tail (after frozenPreChat) by:
  * 1. Emitting previously pinned (evicted) sliding-window deltas verbatim in chronological order
  *    right after `workingFrozenPreChat` so prior deltas stay 100% byte-identical and cacheable.
- * 2. Re-attaching still-in-window ledger deltas and placing the current turn's delta according to `insertPosition`.
+ * 2. Re-attaching still-in-window ledger deltas to their exact occurrence index (preventing
+ *    duplicate resolved turn IDs from jumping backward onto earlier occurrences, H3-R3) and
+ *    placing the current turn's delta according to `insertPosition`.
  */
 function assembleSlidingChatWithDeltas(
   currChatMessages,
@@ -8733,6 +9142,17 @@ function assembleSlidingChatWithDeltas(
     }
   }
 
+  const indicesById = new Map();
+  for (let i = 0; i < currChatMessages.length; i++) {
+    const id = getTurnMessageId(currChatMessages[i], chatStartOffset + i);
+    let arr = indicesById.get(id);
+    if (!arr) {
+      arr = [];
+      indicesById.set(id, arr);
+    }
+    arr.push(i);
+  }
+
   const anchoredByTurnId = new Map();
   for (const t of Array.isArray(anchoredTurns) ? anchoredTurns : []) {
     if (t && t.id && t.text) {
@@ -8741,32 +9161,54 @@ function assembleSlidingChatWithDeltas(
         arr = [];
         anchoredByTurnId.set(t.id, arr);
       }
-      arr.push(t.text);
+      arr.push(t);
+    }
+  }
+
+  const deltasByChatIdx = new Map();
+  const pushDeltaAtIdx = (chatIdx, text) => {
+    let arr = deltasByChatIdx.get(chatIdx);
+    if (!arr) {
+      arr = [];
+      deltasByChatIdx.set(chatIdx, arr);
+    }
+    arr.push(text);
+  };
+
+  for (const [turnId, turnList] of anchoredByTurnId.entries()) {
+    const occList = indicesById.get(turnId);
+    if (!occList || occList.length === 0) continue;
+    const legacyTurns = turnList.filter(
+      (t) => !(Number.isInteger(t.anchorSameIdOrdinal) && t.anchorSameIdOrdinal >= 0)
+    );
+    let legacyIdx = 0;
+    for (const t of turnList) {
+      let targetIdx;
+      if (Number.isInteger(t.anchorSameIdOrdinal) && t.anchorSameIdOrdinal >= 0) {
+        targetIdx = occList[Math.min(t.anchorSameIdOrdinal, occList.length - 1)];
+      } else {
+        // Right-align legacy turns without stored ordinal so the newest delta stays on the last occurrence
+        const remaining = legacyTurns.length - legacyIdx;
+        const occPos = Math.max(0, occList.length - remaining);
+        targetIdx = occList[occPos];
+        legacyIdx += 1;
+      }
+      pushDeltaAtIdx(targetIdx, t.text);
     }
   }
 
   let currentAnchorIdx = -1;
   if (activeUserId && currentDeltaText) {
-    for (let i = currChatMessages.length - 1; i >= 0; i--) {
-      if (getTurnMessageId(currChatMessages[i], chatStartOffset + i) === activeUserId) {
-        currentAnchorIdx = i;
-        break;
-      }
+    const occList = indicesById.get(activeUserId);
+    if (occList && occList.length > 0) {
+      currentAnchorIdx = occList[occList.length - 1];
+      pushDeltaAtIdx(currentAnchorIdx, currentDeltaText);
     }
   }
 
   for (let i = 0; i < currChatMessages.length; i++) {
     const msg = cloneMessage(currChatMessages[i]);
-    const id = getTurnMessageId(msg, chatStartOffset + i);
-    const deltaList = [];
-    const anchoredList = anchoredByTurnId.get(id);
-    if (anchoredList && anchoredList.length > 0) {
-      deltaList.push(...anchoredList);
-      anchoredByTurnId.delete(id);
-    }
-    if (i === currentAnchorIdx && currentDeltaText) {
-      deltaList.push(currentDeltaText);
-    }
+    const deltaList = deltasByChatIdx.get(i) || [];
 
     if (deltaList.length === 0) {
       out.push(msg);
@@ -8883,6 +9325,7 @@ const ROUTINE_RESET_REASONS = new Set([
   'delta_tokens_limit_projected',
   'promotion_mode_changed',
   'tail_optimization_toggled',
+  'insert_position_changed',
 ]);
 
 function describeIdKind(id) {
@@ -8906,6 +9349,14 @@ function resolveHoistToTop(settings) {
 function resolveTailOptEnabled(settings) {
   if (typeof settings?.tailOptimizationEnabled === 'boolean') return settings.tailOptimizationEnabled;
   return DEFAULT_SETTINGS.tailOptimizationEnabled;
+}
+
+function resolveInsertPosition(settings) {
+  const pos = settings?.insertPosition;
+  if (pos === 'before_last_user' || pos === 'append_last_user' || pos === 'after_last_user') {
+    return pos;
+  }
+  return DEFAULT_SETTINGS.insertPosition || 'before_last_user';
 }
 
 function resolveMaxJevCalls(settings) {
@@ -9439,7 +9890,8 @@ function buildBaselineState(
   promotionMode = DEFAULT_SETTINGS.preChatSystemPromotion,
   hoistToTop = DEFAULT_SETTINGS.hoistSystemPreChat,
   tailOptEnabled = DEFAULT_SETTINGS.tailOptimizationEnabled,
-  preservedTailPlan = null
+  preservedTailPlan = null,
+  insertPosition = DEFAULT_SETTINGS.insertPosition || 'before_last_user'
 ) {
   const postOverride =
     Number.isInteger(detectedPostCount) && detectedPostCount > 0 ? detectedPostCount : null;
@@ -9522,6 +9974,7 @@ function buildBaselineState(
     preChatPromotionMode: promotionMode,
     hoistSystemPreChat: effectiveHoist,
     tailOptimizationEnabled: Boolean(tailOptEnabled),
+    insertPosition: insertPosition || DEFAULT_SETTINGS.insertPosition || 'before_last_user',
     tailPlan,
     frozenTailSlots,
     promotedSystemCount: promoted.promotedCount,
@@ -9557,7 +10010,8 @@ function buildResetState(
   promotionMode = DEFAULT_SETTINGS.preChatSystemPromotion,
   hoistToTop = DEFAULT_SETTINGS.hoistSystemPreChat,
   tailOptEnabled = DEFAULT_SETTINGS.tailOptimizationEnabled,
-  tailPlanOverride = null
+  tailPlanOverride = null,
+  insertPosition = DEFAULT_SETTINGS.insertPosition || 'before_last_user'
 ) {
   const keepBlueprint =
     ROUTINE_RESET_REASONS.has(reason) && Boolean(blueprintOverride || prevState?.blueprint);
@@ -9611,7 +10065,8 @@ function buildResetState(
     promotionMode,
     hoistToTop,
     tailOptEnabled,
-    carriedTailPlan
+    carriedTailPlan,
+    insertPosition
   );
 }
 
@@ -9783,6 +10238,7 @@ async function processRequestTurn({
   const promotionMode = resolvePromotionMode(settings);
   const hoistToTop = promotionMode !== 'off' && resolveHoistToTop(settings);
   const tailOptEnabled = resolveTailOptEnabled(settings);
+  const insertPosition = resolveInsertPosition(settings);
   const maxJevCalls = resolveMaxJevCalls(settings);
   const currRawHash = rawMessagesHash(rawList);
   const activeUser = findActiveTurn(rawList, chatMessageIds, chatMeta);
@@ -9804,7 +10260,8 @@ async function processRequestTurn({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      null
+      null,
+      insertPosition
     );
     const opt = activeUser
       ? await applyBaselineTailLayoutIfHeavy({
@@ -9861,11 +10318,14 @@ async function processRequestTurn({
       : prevScopeState.detectedPostCount > 0
         ? false
         : DEFAULT_SETTINGS.tailOptimizationEnabled;
+  const prevInsertPosition =
+    prevScopeState.insertPosition || DEFAULT_SETTINGS.insertPosition || 'before_last_user';
 
   const layoutSettingChanged =
     prevPromotionMode !== promotionMode ||
     prevHoistToTop !== hoistToTop ||
-    prevTailOptEnabled !== tailOptEnabled;
+    prevTailOptEnabled !== tailOptEnabled ||
+    prevInsertPosition !== insertPosition;
 
   // 2. Identical raw retry / exact reroll (when layout settings are unchanged) -> return exact
   //    same transformed output, 0 Jev calls
@@ -9998,7 +10458,7 @@ async function processRequestTurn({
               ledger: prevScopeState.ledger,
               currentActiveUserId: null,
               currentDeltaText: '',
-              insertPosition: settings?.insertPosition || 'before_last_user',
+              insertPosition,
               frozenTailSlots: prevScopeState.frozenTailSlots,
               hoistToTop,
               cloneLedger: true,
@@ -10038,7 +10498,9 @@ async function processRequestTurn({
     const reason =
       prevPromotionMode !== promotionMode || prevHoistToTop !== hoistToTop
         ? 'promotion_mode_changed'
-        : 'tail_optimization_toggled';
+        : prevTailOptEnabled !== tailOptEnabled
+          ? 'tail_optimization_toggled'
+          : 'insert_position_changed';
     const fresh = buildResetState(
       scopeKey,
       rawList,
@@ -10052,7 +10514,8 @@ async function processRequestTurn({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      null
+      null,
+      insertPosition
     );
     const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(fresh.frozenTailSlots);
     return {
@@ -10096,7 +10559,8 @@ async function processRequestTurn({
         promotionMode,
         hoistToTop,
         tailOptEnabled,
-        null
+        null,
+        insertPosition
       );
       const opt = await applyBaselineTailLayoutIfHeavy({
         baselineState: baseFresh,
@@ -10423,7 +10887,8 @@ async function processRequestTurn({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      null
+      null,
+      insertPosition
     );
     const opt = await applyBaselineTailLayoutIfHeavy({
       baselineState: baseFresh,
@@ -10702,7 +11167,8 @@ async function processRequestTurn({
         promotionMode,
         hoistToTop,
         tailOptEnabled,
-        activeTailPlan
+        activeTailPlan,
+        insertPosition
       );
       const opt = await applyBaselineTailLayoutIfHeavy({
         baselineState: baseFresh,
@@ -10779,7 +11245,7 @@ async function processRequestTurn({
         ledger: nextLedger,
         currentActiveUserId: null,
         currentDeltaText: '',
-        insertPosition: settings?.insertPosition || 'before_last_user',
+        insertPosition,
         frozenTailSlots: activeFrozenTailSlots,
         hoistToTop,
         excludeDynamicNegOffsets: postPart.newlyDynamicNegOffsets,
@@ -10843,6 +11309,7 @@ async function processRequestTurn({
         frozenPreChat: workingFrozenPreChat,
         frozenSentPrefix: nextFrozenPrefix,
         tailOptimizationEnabled: tailOptEnabled,
+        insertPosition,
         tailPlan: activeTailPlan,
         frozenTailSlots: activeFrozenTailSlots,
         topSystemChars: workingTopSystemChars,
@@ -10960,7 +11427,8 @@ async function processRequestTurn({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      activeTailPlan
+      activeTailPlan,
+      insertPosition
     );
     const opt = await applyBaselineTailLayoutIfHeavy({
       baselineState: baseFresh,
@@ -11032,7 +11500,7 @@ async function processRequestTurn({
         ledger: nextLedger,
         currentActiveUserId: null,
         currentDeltaText: '',
-        insertPosition: settings?.insertPosition || 'before_last_user',
+        insertPosition,
         frozenTailSlots: activeFrozenTailSlots,
         hoistToTop,
         excludeDynamicNegOffsets: postPart.newlyDynamicNegOffsets,
@@ -11082,6 +11550,7 @@ async function processRequestTurn({
         frozenPreChat: workingFrozenPreChat,
         frozenSentPrefix: nextFrozenPrefix,
         tailOptimizationEnabled: tailOptEnabled,
+        insertPosition,
         tailPlan: activeTailPlan,
         frozenTailSlots: activeFrozenTailSlots,
         topSystemChars: workingTopSystemChars,
@@ -11142,7 +11611,8 @@ async function processRequestTurn({
         'off',
         false,
         false,
-        null
+        null,
+        insertPosition
       );
       return {
         outcome: 'fail_open',
@@ -11188,7 +11658,8 @@ async function processRequestTurn({
         'off',
         false,
         false,
-        null
+        null,
+        insertPosition
       );
       return {
         outcome: 'fail_open',
@@ -11224,7 +11695,8 @@ async function processRequestTurn({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      activeTailPlan
+      activeTailPlan,
+      insertPosition
     );
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
     return {
@@ -11707,9 +12179,129 @@ async function processRequestTurn({
     nextLedger.turns.reduce((max, t) => Math.max(max, Number(t.label) || 0), 0) + 1;
   let ignoredCount = 0;
 
+  // Emit model-visible removal notices for fields deleted inside a `modified` hunk whenever
+  // NO active replacement in the same message unambiguously covers the deleted scope (e.g. Jev
+  // chose `L0_line`, or Call #3 tightened `L2_section` -> `L0_line`, or the deleted field belonged
+  // to a different container/root scope than the selected replacement, H1-R41).
+  const isScopeCoveredByCandidate = (scopeRm, cand) => {
+    if (!scopeRm || !cand) return false;
+    if (cand.level === 'L4_message') return true;
+    if (
+      (cand.level === 'L2_section' || cand.level === 'L3_parent') &&
+      cand.containerInstanceId &&
+      !scopeRm.explicitRootScope
+    ) {
+      if (
+        scopeRm.containerInstanceId === cand.containerInstanceId ||
+        (Array.isArray(scopeRm.ancestorContainerIds) &&
+          scopeRm.ancestorContainerIds.includes(cand.containerInstanceId))
+      ) {
+        return true;
+      }
+    }
+    if (
+      cand.level === 'L1_paragraph' &&
+      cand.ownerLabel &&
+      cand.subParaScope &&
+      (scopeRm.explicitRootScope
+        ? !cand.containerInstanceId
+        : Boolean(cand.containerInstanceId) && scopeRm.containerInstanceId === cand.containerInstanceId) &&
+      Array.isArray(scopeRm.removedOwners) &&
+      scopeRm.removedOwners.length === 1 &&
+      scopeRm.removedOwners[0].key === cand.ownerLabel &&
+      Array.isArray(scopeRm.removedSubScopes) &&
+      scopeRm.removedSubScopes.length === 1 &&
+      scopeRm.removedSubScopes[0] === cand.subParaScope
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const makeSyntheticRemovalEntries = (baseEntries) => {
+    const activeCandidatesByMsg = new Map();
+    for (const e of baseEntries) {
+      if (!e || e.isSyntheticRemovalNotice || e.droppedByRefinement || !e.selectedCandidate) continue;
+      let arr = activeCandidatesByMsg.get(e.hunk.messageIndex);
+      if (!arr) {
+        arr = [];
+        activeCandidatesByMsg.set(e.hunk.messageIndex, arr);
+      }
+      arr.push(e.selectedCandidate);
+    }
+
+    const synth = [];
+    for (const entry of baseEntries) {
+      if (!entry || entry.isSyntheticRemovalNotice) continue;
+      const hunk = entry.hunk;
+      if (!hunk || hunk.changeKind !== 'modified' || !hunk.removedMeta) continue;
+      const msgCands = activeCandidatesByMsg.get(hunk.messageIndex) || [];
+      const allScopes = [
+        hunk.removedMeta,
+        ...(Array.isArray(hunk.removedMeta.extraScopes) ? hunk.removedMeta.extraScopes : []),
+      ];
+      const uncoveredScopes = [];
+      for (const scopeRm of allScopes) {
+        if (!scopeRm || scopeRm.suppressRemovalNotice) continue;
+        const hasDeletedContent =
+          (Array.isArray(scopeRm.removedFieldSpecs) && scopeRm.removedFieldSpecs.length > 0) ||
+          scopeRm.removedFieldCoverage === 'overflow' ||
+          scopeRm.removedFieldCoverage === 'unknown';
+        if (!hasDeletedContent) continue;
+        if (!msgCands.some((cand) => isScopeCoveredByCandidate(scopeRm, cand))) {
+          uncoveredScopes.push(scopeRm);
+        }
+      }
+      for (let sIdx = 0; sIdx < uncoveredScopes.length; sIdx++) {
+        const scopeRm = uncoveredScopes[sIdx];
+        const syntheticHunk = {
+          ...entry.hunk,
+          id: `${entry.hunk.id}:removed_fields_${sIdx}`,
+          changeKind: 'removed',
+          isWholeMessageRemoved: false,
+          removedMeta: scopeRm,
+          hints: {
+            ...entry.hunk.hints,
+            enclosingTag: scopeRm.explicitRootScope
+              ? null
+              : scopeRm.enclosingTag || entry.hunk.hints?.enclosingTag || null,
+            enclosingHeading: scopeRm.explicitRootScope
+              ? null
+              : scopeRm.enclosingHeading || entry.hunk.hints?.enclosingHeading || null,
+            containerInstanceId: scopeRm.explicitRootScope ? null : scopeRm.containerInstanceId || null,
+            containerDisplayPath: scopeRm.explicitRootScope ? null : scopeRm.containerDisplayPath || null,
+            ownerDisplayLabel: scopeRm.ownerDisplayLabel || null,
+            subSectionDisplayLabel: scopeRm.subSectionDisplayLabel || null,
+          },
+        };
+        const label = buildSourceLabel(syntheticHunk, entry.decision);
+        const rmFields = Array.isArray(scopeRm.removedFieldNames) ? scopeRm.removedFieldNames : [];
+        const totalFields = Number(scopeRm.removedFieldTotalCount || rmFields.length);
+        let fieldDetail = ' · 일부 항목 제거됨';
+        if (rmFields.length > 0) {
+          const shown = rmFields.slice(0, 8).join(', ');
+          const extra = totalFields > 8 ? ` 외 ${totalFields - 8}개` : '';
+          fieldDetail = ` · 제거된 필드: ${shown}${extra}`;
+        }
+        const blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.plainOrigin}${fieldDetail})`;
+        synth.push({
+          origOrder: entry.origOrder + (sIdx + 1) * 0.001,
+          hunk: syntheticHunk,
+          decision: entry.decision,
+          selectedCandidate: null,
+          blockText,
+          spanWidth: 0,
+          droppedByRefinement: false,
+          isSyntheticRemovalNotice: true,
+        });
+      }
+    }
+    return synth;
+  };
+
   // Pre-resolve candidate spans and process wider spans first so a smaller hunk contained
   // inside an already-selected block from the same message is never duplicated.
-  const resolvedEntries = [];
+  const baseResolvedEntries = [];
   for (let i = 0; i < diffSummary.hunks.length; i++) {
     const hunk = diffSummary.hunks[i];
     const decision = decisions[i];
@@ -11741,7 +12333,7 @@ async function processRequestTurn({
     }
     if (!blockText) continue;
     const spanWidth = selectedCandidate ? selectedCandidate.end - selectedCandidate.start : 0;
-    resolvedEntries.push({
+    baseResolvedEntries.push({
       origOrder: i,
       hunk,
       decision,
@@ -11752,12 +12344,20 @@ async function processRequestTurn({
     });
   }
 
-  resolvedEntries.sort((a, b) => {
-    if (a.hunk.messageIndex === b.hunk.messageIndex) {
-      return b.spanWidth - a.spanWidth || a.origOrder - b.origOrder;
-    }
-    return a.origOrder - b.origOrder;
-  });
+  const sortResolvedEntries = (list) => {
+    list.sort((a, b) => {
+      if (a.hunk.messageIndex === b.hunk.messageIndex) {
+        return b.spanWidth - a.spanWidth || a.origOrder - b.origOrder;
+      }
+      return a.origOrder - b.origOrder;
+    });
+    return list;
+  };
+
+  let resolvedEntries = sortResolvedEntries([
+    ...baseResolvedEntries,
+    ...makeSyntheticRemovalEntries(baseResolvedEntries),
+  ]);
 
   const postPart = partitionOutPost(diffSummary.postMessages, { allowDynamicFreeze: true });
   const keptPostTokens = postPart.keptEstimatedTokens;
@@ -11788,7 +12388,7 @@ async function processRequestTurn({
     const refineCandidates = [];
     for (const entryIdx of builtDelta.activeEntryIndices) {
       const entry = resolvedEntries[entryIdx];
-      if (!entry) continue;
+      if (!entry || entry.isSyntheticRemovalNotice || entry.hunk.changeKind === 'removed') continue;
       const isMemory = entry.decision.sourceCategory === 'memory_summary';
       const minimalCand = findSmallestStrictCandidate(entry.hunk, entry.selectedCandidate);
       // Long-term memory entries without a smaller valid candidate are NEVER sent to Call #3.
@@ -11846,12 +12446,10 @@ async function processRequestTurn({
           }
         }
         if (changedAny) {
-          resolvedEntries.sort((a, b) => {
-            if (a.hunk.messageIndex === b.hunk.messageIndex) {
-              return b.spanWidth - a.spanWidth || a.origOrder - b.origOrder;
-            }
-            return a.origOrder - b.origOrder;
-          });
+          resolvedEntries = sortResolvedEntries([
+            ...baseResolvedEntries,
+            ...makeSyntheticRemovalEntries(baseResolvedEntries),
+          ]);
           builtDelta = buildTurnItemsFromResolvedEntries(
             resolvedEntries,
             priorLatestByKey,
@@ -11887,7 +12485,8 @@ async function processRequestTurn({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      activeTailPlan
+      activeTailPlan,
+      insertPosition
     );
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
     return {
@@ -11922,7 +12521,7 @@ async function processRequestTurn({
       anchoredTurns: slidingAnchoredTurns,
       currentActiveUserId: activeUser.id,
       currentDeltaText: deltaText,
-      insertPosition: settings?.insertPosition || 'before_last_user',
+      insertPosition,
       frozenTailSlots: activeFrozenTailSlots,
       hoistToTop,
       excludeDynamicNegOffsets: postPart.newlyDynamicNegOffsets,
@@ -11936,7 +12535,7 @@ async function processRequestTurn({
     const tailWithDelta = assembleTailWithDelta(
       diffSummary.newTailMessages,
       deltaText,
-      settings?.insertPosition || 'before_last_user',
+      insertPosition,
       detectedShiftedPostCount > 0
     );
     const sealedTail = sealPostPreChatSystemRoles(tailWithDelta, hoistToTop);
@@ -12009,8 +12608,11 @@ async function processRequestTurn({
     const baseScope = `msg:${hunk.role}:${stableMsgId}`;
     const wholeMessageKey = `${baseScope}:__msg__`;
     const lore = hunk.hints?.matchedLorebook || '';
-    const resolveScopeContainer = (instId) => {
-      const structAnchor = instId || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading || '';
+    const resolveScopeContainer = (instId, { explicitRootScope = false } = {}) => {
+      const structAnchor =
+        explicitRootScope && !instId
+          ? ''
+          : instId || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading || '';
       const containerAnchor =
         lore && structAnchor
           ? lore === structAnchor
@@ -12021,46 +12623,65 @@ async function processRequestTurn({
     };
     const recordRemovedMetaInvalidation = (rm) => {
       if (!rm) return;
-      const sc = resolveScopeContainer(rm.containerInstanceId);
-      const structAnchor =
-        rm.containerInstanceId || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading || '';
-      if (rm.scopeSnapshot) {
-        mergeScopeSnap(sc, rm.scopeSnapshot);
-      }
-      if (rm.removedFieldCoverage === 'overflow' || rm.removedFieldCoverage === 'unknown') {
-        // Conservative container-wide invalidation when >64 removed fields overflowed or
-        // container exceeded index limits (H1-R35).
-        turnInvalidatedKeySet.add(sc);
-        if (lore && structAnchor && lore !== structAnchor) {
-          turnInvalidatedKeySet.add(`${baseScope}:${structAnchor}`);
-        }
-        turnInvalidatedSelfOnlyKeySet.add(wholeMessageKey);
-        return;
-      }
-      if (Array.isArray(rm.removedFieldSpecs) && rm.removedFieldSpecs.length > 0) {
-        const scopePrefix = sc === wholeMessageKey ? baseScope : sc;
-        for (const spec of rm.removedFieldSpecs) {
-          turnInvalidatedKeySet.add(`${scopePrefix}:${spec}`);
-          if (lore && structAnchor && lore !== structAnchor) {
-            turnInvalidatedKeySet.add(`${baseScope}:${structAnchor}:${spec}`);
+      const scopes = [rm, ...(Array.isArray(rm.extraScopes) ? rm.extraScopes : [])];
+      for (const scopeRm of scopes) {
+        if (!scopeRm) continue;
+        const explicitRootScope = Boolean(scopeRm.explicitRootScope && !scopeRm.containerInstanceId);
+        const sc = resolveScopeContainer(scopeRm.containerInstanceId, { explicitRootScope });
+        const structAnchor = explicitRootScope
+          ? ''
+          : scopeRm.containerInstanceId || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading || '';
+        const invalidateAncestors = () => {
+          if (Array.isArray(scopeRm.ancestorContainerIds)) {
+            for (const ancId of scopeRm.ancestorContainerIds) {
+              if (!ancId) continue;
+              turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:${ancId}`);
+              if (lore && lore !== ancId) {
+                turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:lore:${encodeFieldToken(lore)}:${ancId}`);
+              }
+            }
           }
+          turnInvalidatedSelfOnlyKeySet.add(wholeMessageKey);
+        };
+        if (scopeRm.scopeSnapshot) {
+          mergeScopeSnap(sc, scopeRm.scopeSnapshot);
         }
-      }
-      if (hunk.changeKind === 'removed' || (Array.isArray(rm.removedFieldSpecs) && rm.removedFieldSpecs.length > 0)) {
-        turnInvalidatedSelfOnlyKeySet.add(sc);
-        if (lore && structAnchor && lore !== structAnchor) {
-          turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:${structAnchor}`);
+        if (scopeRm.removedFieldCoverage === 'overflow' || scopeRm.removedFieldCoverage === 'unknown') {
+          // Conservative container-wide invalidation when >64 removed fields overflowed, container
+          // exceeded index limits, or a compact shifted hunk dropped lines — while ALWAYS also
+          // invalidating enclosing ancestor containers so nested L3/L4 refs never survive (H1-R35, H1-R42).
+          turnInvalidatedKeySet.add(sc);
+          if (lore && structAnchor && lore !== structAnchor) {
+            turnInvalidatedKeySet.add(`${baseScope}:${structAnchor}`);
+          }
+          if (explicitRootScope && lore) {
+            turnInvalidatedKeySet.add(wholeMessageKey);
+          }
+          invalidateAncestors();
+          continue;
         }
-        if (Array.isArray(rm.ancestorContainerIds)) {
-          for (const ancId of rm.ancestorContainerIds) {
-            if (!ancId) continue;
-            turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:${ancId}`);
-            if (lore && lore !== ancId) {
-              turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:lore:${encodeFieldToken(lore)}:${ancId}`);
+        if (Array.isArray(scopeRm.removedFieldSpecs) && scopeRm.removedFieldSpecs.length > 0) {
+          const scopePrefix = sc === wholeMessageKey ? baseScope : sc;
+          for (const spec of scopeRm.removedFieldSpecs) {
+            turnInvalidatedKeySet.add(`${scopePrefix}:${spec}`);
+            if (lore && structAnchor && lore !== structAnchor) {
+              turnInvalidatedKeySet.add(`${baseScope}:${structAnchor}:${spec}`);
+            }
+            if (explicitRootScope && lore) {
+              turnInvalidatedKeySet.add(`${baseScope}:${spec}`);
             }
           }
         }
-        turnInvalidatedSelfOnlyKeySet.add(wholeMessageKey);
+        if (
+          hunk.changeKind === 'removed' ||
+          (Array.isArray(scopeRm.removedFieldSpecs) && scopeRm.removedFieldSpecs.length > 0)
+        ) {
+          turnInvalidatedSelfOnlyKeySet.add(sc);
+          if (lore && structAnchor && lore !== structAnchor) {
+            turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:${structAnchor}`);
+          }
+          invalidateAncestors();
+        }
       }
     };
 
@@ -12092,9 +12713,16 @@ async function processRequestTurn({
   const turnInvalidatedSelfOnlyKeys =
     turnInvalidatedSelfOnlyKeySet.size > 0 ? [...turnInvalidatedSelfOnlyKeySet] : null;
 
+  const anchorSameIdOrdinal = computeAnchorSameIdOrdinal(
+    currZone.chatMessages,
+    currZone.preChatMessages.length,
+    activeUser.id
+  );
+
   if (deltaText || hasScopeSnapshots || turnInvalidatedKeys || turnInvalidatedSelfOnlyKeys) {
     nextLedger.turns.push({
       id: activeUser.id,
+      ...(Number.isInteger(anchorSameIdOrdinal) ? { anchorSameIdOrdinal } : {}),
       label: turnLabel,
       messageHash: activeUser.messageHash,
       text: deltaText || '',
@@ -12141,6 +12769,7 @@ async function processRequestTurn({
       frozenPreChat: workingFrozenPreChat,
       frozenSentPrefix: nextFrozenPrefix,
       tailOptimizationEnabled: tailOptEnabled,
+      insertPosition,
       tailPlan: activeTailPlan,
       frozenTailSlots: activeFrozenTailSlots,
       topSystemChars: workingTopSystemChars,
