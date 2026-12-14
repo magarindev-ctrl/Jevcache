@@ -393,7 +393,18 @@ interface JevEvalResult {
   callCount?: number;
   succeededCallCount?: number;
   failedCallCount?: number;
-  stages?: string[];
+  stages?: Array<{
+    stage: string;
+    ok: boolean;
+    calls: number;
+    succeededCalls: number;
+    failedCalls: number;
+    latencyMs: number;
+    inputTokens: number;
+    costUsd: number;
+    costEstimated: boolean;
+    reason?: string;
+  }>;
   resolvedModel?: string | null;
   error?: string | null;
   [key: string]: any;
@@ -403,9 +414,9 @@ interface LedgerState {
   version: number;
   epochId: string;
   firstChatId: string | null;
-  staticPreChatHash: string;
-  prefixMessageIds: string[];
-  nextMessageSeq: number;
+  staticHash: string | null;
+  prefixMessageIds?: string[];
+  nextMessageSeq?: number;
   turns: any[];
   totalDeltaTokens: number;
   frozenTurnCount: number;
