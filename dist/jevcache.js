@@ -7459,7 +7459,7 @@ function capitalizeRole(role) {
 
   // ===== src/profiler.js =====
 const MAX_TURN_HISTORY = 3;
-const BLUEPRINT_VERSION = 1;
+const BLUEPRINT_VERSION = 2;
 
 function compactPreview(text, maxChars = 160) {
   const s = typeof text === 'string' ? text.trim() : '';
@@ -7734,7 +7734,12 @@ function createEmptyBlueprint(epochId) {
  */
 function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
   const list = Array.isArray(hunks) ? hunks : [];
-  if (!settings?.blueprintReuseEnabled || !blueprint || typeof blueprint.slots !== 'object') {
+  if (
+    !settings?.blueprintReuseEnabled ||
+    !blueprint ||
+    blueprint.version !== BLUEPRINT_VERSION ||
+    typeof blueprint.slots !== 'object'
+  ) {
     return {
       reusedDecisionsByIndex: new Map(),
       hunksNeedingJev: list.map((hunk, origIndex) => ({ hunk, origIndex })),
@@ -7757,14 +7762,16 @@ function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
     }
 
     // Never reuse a removal-learned rule for `added`/`modified` hunks, never reuse
-    // `removed + ignore_keep_frozen`, and never apply a non-removal rule to a `removed` hunk (H1-R32).
+    // `removed + ignore_keep_frozen`, never reuse legacy rules lacking `changeKind`, and never
+    // apply a non-removal rule to a `removed` hunk (H1-R32).
     const ruleIsRemoved =
       rule.changeKind === 'removed' ||
       (typeof rule.slotKey === 'string' && rule.slotKey.endsWith(':removed'));
     if (
+      !rule.changeKind ||
       (ruleIsRemoved && hunk.changeKind !== 'removed') ||
       (hunk.changeKind === 'removed' && rule.action === 'ignore_keep_frozen') ||
-      (hunk.changeKind === 'removed' && rule.changeKind && rule.changeKind !== 'removed')
+      (hunk.changeKind === 'removed' && rule.changeKind !== 'removed')
     ) {
       hunksNeedingJev.push({ hunk, origIndex: i });
       continue;

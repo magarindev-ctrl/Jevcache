@@ -3193,10 +3193,32 @@ test('H1ap: Blueprint never learns removed+ignore_keep_frozen, isolates :removed
   });
   assert.equal(Object.keys(bpIgnored.slots).length, 0, 'removed + ignore_keep_frozen must never be learned');
 
-  // 2) Legacy/persisted removal rule in normal slotKey or `:removed` slotKey must NEVER be reused
-  //    for `added`/`modified`, nor may legacy `removed + ignore_keep_frozen` be reused for `removed`.
-  const legacyBp = {
+  // 2) Legacy v1 blueprint (without changeKind) AND v2 removal rules must NEVER be reused
+  //    for `added`/`modified`, nor may `removed + ignore_keep_frozen` be reused for `removed`.
+  const legacyV1Bp = {
     version: 1,
+    epochId: 'ep1',
+    turnsAnalyzed: 3,
+    updatedAtMs: 3000,
+    resolvedModel: 'test',
+    slots: {
+      'system:0:<Party>': {
+        slotKey: 'system:0:<Party>',
+        action: 'ignore_keep_frozen',
+        boundaryLevel: 'L0_line',
+        sourceCategory: 'status_tracker',
+        confidence: 0.99,
+        learnedFromTurns: 3,
+        typicalDeltaChars: 40,
+      },
+    },
+  };
+  const mLegacyV1 = matchHunksAgainstBlueprint([removedHunk, addedHunk, modifiedHunk], legacyV1Bp, DEFAULT_SETTINGS);
+  assert.equal(mLegacyV1.reusedDecisionsByIndex.size, 0, 'Legacy v1 blueprints lacking changeKind must be rejected via BLUEPRINT_VERSION bump');
+  assert.equal(mLegacyV1.hunksNeedingJev.length, 3);
+
+  const tamperedV2Bp = {
+    version: 2,
     epochId: 'ep1',
     turnsAnalyzed: 3,
     updatedAtMs: 3000,
@@ -3224,7 +3246,7 @@ test('H1ap: Blueprint never learns removed+ignore_keep_frozen, isolates :removed
       },
     },
   };
-  const mLegacy = matchHunksAgainstBlueprint([removedHunk, addedHunk, modifiedHunk], legacyBp, DEFAULT_SETTINGS);
+  const mLegacy = matchHunksAgainstBlueprint([removedHunk, addedHunk, modifiedHunk], tamperedV2Bp, DEFAULT_SETTINGS);
   assert.equal(mLegacy.reusedDecisionsByIndex.size, 0, 'Removal rules must never leak or reuse ignore_keep_frozen');
   assert.equal(mLegacy.hunksNeedingJev.length, 3);
 
