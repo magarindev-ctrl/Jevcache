@@ -9,7 +9,7 @@ import {
   matchHunksAgainstBlueprint,
   updateBlueprint,
 } from '../src/profiler.js';
-import { DELTA_MSG_NAME } from '../src/scope.js';
+import { CONTINUE_SENTINEL, DELTA_MSG_NAME } from '../src/scope.js';
 
 const STATIC_SYSTEM_PREFIX =
   'You are an immersive Korean RPG narrator. Maintain world consistency, rich sensory description, and character voice at all times.\n' +
@@ -3740,4 +3740,514 @@ test('H1aw: Complete turn-level scopeSnapshots disables legacy ownerSubParaOrdin
   assert.equal(t4Inv.mode, 'update', 'Shifted Inventory with complete scopeSnapshot must keep update continuity');
   assert.equal(t4Inv.replaces, 'T1-1', 'T4 Inventory must supersede T1-1 instead of falsely invalidating via legacy ordinal fallback');
   assert.equal(t4Res.summary.relocatedCount, 1);
+});
+
+// ============================================================================
+// J-2: H2 (frozen_tail_slots_lost immediate auto_rebase) & H3 (Sliding Continue)
+// ============================================================================
+
+test('H2a: Losing all frozen tail slots triggers immediate frozen_tail_slots_lost auto_rebase without stale tailPlan or ghost duplication (1 -> 0 -> 0 -> 1)', async () => {
+  const chatIds = new Set(['u0', 'a0', 'u1', 'a1', 'u2', 'a2', 'u3']);
+  const heavyCard = `<LongTermMemory>\n${Array.from(
+    { length: 75 },
+    (_, i) => `- [Memory #${i + 1}] Chronicle entry describing detailed events in sector ${i + 1} of the northern citadel.`
+  ).join('\n')}\n</LongTermMemory>`;
+
+  const countCardOccurrences = (msgs) =>
+    msgs.reduce((n, m) => {
+      const c = typeof m?.content === 'string' ? m.content : '';
+      return n + (c.split('<LongTermMemory>').length - 1);
+    }, 0);
+
+  let layoutCalls = 0;
+  const mockLayout = async ({ candidateSlots }) => {
+    layoutCalls += 1;
+    return {
+      ok: true,
+      decisions: candidateSlots.map((s) => ({
+        negOffset: s.negOffset,
+        action: 'freeze_base_and_diff',
+        hoistRole: 'keep_role',
+        actionConfidence: 0.96,
+        recencyProb: 0.1,
+      })),
+    };
+  };
+  const jev = makeL0Jev('memory_summary');
+
+  const mkPrompt = (turns, includeCard) => [
+    { role: 'system', content: STATIC_SYSTEM_PREFIX.repeat(4) },
+    ...turns,
+    ...(includeCard ? [{ role: 'system', content: heavyCard }] : []),
+  ];
+
+  // Turn 0 (Baseline): 1 heavy tail memory card frozen into #1 system via Call #1
+  const t0Turns = [{ role: 'user', memo: 'u0', removable: true, content: 'Begin the expedition.' }];
+  const r0 = await processRequestTurn({
+    scopeKey: 'h2a_lost_card',
+    currRawMessages: mkPrompt(t0Turns, true),
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+  assert.equal(layoutCalls, 1);
+  assert.equal(r0.nextScopeState.frozenTailSlots.length, 1);
+  assert.equal(countCardOccurrences(r0.messages), 1, 'Turn 0 must contain exactly 1 memory card');
+
+  // Turn 1: Memory card disappears completely -> MUST immediately auto_rebase (`frozen_tail_slots_lost`),
+  // NEVER reuse stale prevState.tailPlan, and output 0 copies of the removed card!
+  const t1Turns = [
+    ...t0Turns,
+    { role: 'assistant', memo: 'a0', removable: true, content: 'You step into the courtyard.' },
+    { role: 'user', memo: 'u1', removable: true, content: 'Inspect the gate.' },
+  ];
+  const r1 = await processRequestTurn({
+    scopeKey: 'h2a_lost_card',
+    currRawMessages: mkPrompt(t1Turns, false),
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'auto_rebase');
+  assert.equal(r1.reason, 'frozen_tail_slots_lost');
+  assert.equal(r1.prefixPreserved, false);
+  assert.equal(r1.nextScopeState.tailPlan, null, 'stale prevState.tailPlan must NOT be carried');
+  assert.equal(r1.nextScopeState.frozenTailSlots.length, 0);
+  assert.equal(countCardOccurrences(r1.messages), 0, 'Turn 1 must contain 0 ghost memory cards');
+
+  // Turn 2: Card remains absent -> fast_path with 0 cards
+  const t2Turns = [
+    ...t1Turns,
+    { role: 'assistant', memo: 'a1', removable: true, content: 'The iron gate is locked.' },
+    { role: 'user', memo: 'u2', removable: true, content: 'Look around.' },
+  ];
+  const r2 = await processRequestTurn({
+    scopeKey: 'h2a_lost_card',
+    currRawMessages: mkPrompt(t2Turns, false),
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'fast_path');
+  assert.equal(countCardOccurrences(r2.messages), 0, 'Turn 2 must still contain 0 cards');
+
+  // Turn 3: Card reappears -> MUST appear exactly ONCE (never 2x duplicate!)
+  const t3Turns = [
+    ...t2Turns,
+    { role: 'assistant', memo: 'a2', removable: true, content: 'You find an old ledger.' },
+    { role: 'user', memo: 'u3', removable: true, content: 'Read it.' },
+  ];
+  const r3 = await processRequestTurn({
+    scopeKey: 'h2a_lost_card',
+    currRawMessages: mkPrompt(t3Turns, true),
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 4000,
+  });
+  assert.equal(countCardOccurrences(r3.messages), 1, 'Turn 3 reappearance must emit memory card exactly once, never twice');
+});
+
+test('H2b: Dynamic-only frozen tail card loss rebases cleanly, and partial 1-of-2 frozen card disappearance + verbatim reappearance emits baseline_ref with 0 Jev calls', async () => {
+  const chatIds = new Set(['d0', 'da0', 'd1', 'da1', 'd2', 'da2', 'd3']);
+  const makeCard = (tag, label, count = 75) =>
+    `<${tag}>\n${Array.from(
+      { length: count },
+      (_, i) => `- [${label} #${i + 1}] Detailed archive record ${i + 1} for ${label} world state.`
+    ).join('\n')}\n</${tag}>`;
+
+  const cardA = makeCard('CardAlpha', 'Alpha', 130);
+  const cardB = makeCard('CardBeta', 'Beta', 75);
+
+  // Part 1: Dynamic-only frozen card disappears -> frozen_tail_slots_lost auto_rebase (0 ghosts)
+  {
+    const dyn0 = [
+      { role: 'system', content: STATIC_SYSTEM_PREFIX.repeat(3) },
+      { role: 'user', memo: 'd0', removable: true, content: 'Start.' },
+    ];
+    const r0 = await processRequestTurn({
+      scopeKey: 'h2b_dyn_only',
+      currRawMessages: dyn0,
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings: DEFAULT_SETTINGS,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: makeL0Jev('memory_summary'),
+      evaluateTailLayoutFn: async () => ({ ok: true, decisions: [] }),
+      nowMs: 1000,
+    });
+    const dyn1 = [
+      ...dyn0,
+      { role: 'assistant', memo: 'da0', removable: true, content: 'Reply 0.' },
+      { role: 'user', memo: 'd1', removable: true, content: 'Next.' },
+      { role: 'system', content: cardA },
+    ];
+    const r1 = await processRequestTurn({
+      scopeKey: 'h2b_dyn_only',
+      currRawMessages: dyn1,
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: DEFAULT_SETTINGS,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: makeL0Jev('memory_summary'),
+      evaluateTailLayoutFn: async () => ({ ok: true, decisions: [] }),
+      nowMs: 2000,
+    });
+    assert.equal(r1.nextScopeState.frozenTailSlots.length, 1);
+
+    const dyn2 = [
+      ...dyn0,
+      { role: 'assistant', memo: 'da0', removable: true, content: 'Reply 0.' },
+      { role: 'user', memo: 'd1', removable: true, content: 'Next.' },
+      { role: 'assistant', memo: 'da1', removable: true, content: 'Reply 1.' },
+      { role: 'user', memo: 'd2', removable: true, content: 'After card gone.' },
+    ];
+    const r2 = await processRequestTurn({
+      scopeKey: 'h2b_dyn_only',
+      currRawMessages: dyn2,
+      prevScopeState: r1.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: DEFAULT_SETTINGS,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: makeL0Jev('memory_summary'),
+      evaluateTailLayoutFn: async () => ({ ok: true, decisions: [] }),
+      nowMs: 3000,
+    });
+    assert.equal(r2.outcome, 'auto_rebase');
+    assert.equal(r2.reason, 'frozen_tail_slots_lost');
+    assert.equal(r2.messages.some((m) => String(m.content || '').includes('<CardAlpha>')), false);
+  }
+
+  // Part 2: 2 baseline frozen cards (Alpha 75 lines + Beta 45 lines) -> Beta disappears on Turn 1
+  // (validateTailPlan stays valid because Alpha >= 60% weight -> removal notice) -> Beta reappears
+  // verbatim on Turn 2 -> emits compact Baseline-Slot baseline_ref with 0 Jev calls!
+  {
+    const jev = makeL0Jev('memory_summary');
+    const mockLayout = async ({ candidateSlots }) => ({
+      ok: true,
+      decisions: candidateSlots.map((s) => ({
+        negOffset: s.negOffset,
+        action: 'freeze_base_and_diff',
+        hoistRole: 'keep_role',
+        actionConfidence: 0.96,
+        recencyProb: 0.1,
+      })),
+    });
+    const t0 = [
+      { role: 'system', content: STATIC_SYSTEM_PREFIX.repeat(3) },
+      { role: 'user', memo: 'd0', removable: true, content: 'Turn 0' },
+      { role: 'system', content: cardA },
+      { role: 'system', content: cardB },
+    ];
+    const r0 = await processRequestTurn({
+      scopeKey: 'h2b_partial_reappear',
+      currRawMessages: t0,
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings: DEFAULT_SETTINGS,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      evaluateTailLayoutFn: mockLayout,
+      nowMs: 1000,
+    });
+    assert.equal(r0.nextScopeState.frozenTailSlots.length, 2);
+
+    const t1 = [
+      { role: 'system', content: STATIC_SYSTEM_PREFIX.repeat(3) },
+      { role: 'user', memo: 'd0', removable: true, content: 'Turn 0' },
+      { role: 'assistant', memo: 'da0', removable: true, content: 'Reply 0' },
+      { role: 'user', memo: 'd1', removable: true, content: 'Turn 1' },
+      { role: 'system', content: cardA },
+    ];
+    const r1 = await processRequestTurn({
+      scopeKey: 'h2b_partial_reappear',
+      currRawMessages: t1,
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: DEFAULT_SETTINGS,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      evaluateTailLayoutFn: mockLayout,
+      nowMs: 2000,
+    });
+    assert.equal(r1.outcome, 'relocated');
+    const callsAfterT1 = jev.getCallCount();
+
+    const t2 = [
+      { role: 'system', content: STATIC_SYSTEM_PREFIX.repeat(3) },
+      { role: 'user', memo: 'd0', removable: true, content: 'Turn 0' },
+      { role: 'assistant', memo: 'da0', removable: true, content: 'Reply 0' },
+      { role: 'user', memo: 'd1', removable: true, content: 'Turn 1' },
+      { role: 'assistant', memo: 'da1', removable: true, content: 'Reply 1' },
+      { role: 'user', memo: 'd2', removable: true, content: 'Turn 2' },
+      { role: 'system', content: cardA },
+      { role: 'system', content: cardB },
+    ];
+    const r2 = await processRequestTurn({
+      scopeKey: 'h2b_partial_reappear',
+      currRawMessages: t2,
+      prevScopeState: r1.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: DEFAULT_SETTINGS,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      evaluateTailLayoutFn: mockLayout,
+      nowMs: 3000,
+    });
+    assert.equal(r2.outcome, 'relocated');
+    assert.equal(r2.prefixPreserved, true);
+    assert.equal(jev.getCallCount(), callsAfterT1, 'Verbatim reappearance must emit baseline_ref with 0 Jev calls');
+    const deltaMsgs = r2.messages.filter((m) => m.name === DELTA_MSG_NAME);
+    assert.ok(
+      deltaMsgs.some((m) => m.content.includes('Baseline-Slot-1')),
+      'Turn 2 must emit Baseline-Slot-1 re-activation pointer after Turn 1 removal'
+    );
+  }
+});
+
+test('H3a: Sliding-window Continue preserves latest anchored and newly-evicted deltas via deep-cloned ledger without mutating prevScopeState', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const chatIds = new Set(['u0', 'a0', 'u1', 'a1', 'u2', 'a2']);
+  const mkSys = (hp) => `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<Status>\nHP: ${hp}\nMP: 50\n</Status>`;
+
+  // Turn 0 (Baseline): HP 100
+  const raw0 = [
+    { role: 'system', content: mkSys(100) },
+    { role: 'user', memo: 'u0', removable: true, content: 'Turn 0 prompt' },
+    { role: 'assistant', memo: 'a0', removable: true, content: 'Turn 0 reply' },
+    { role: 'user', memo: 'u1', removable: true, content: 'Turn 1 prompt' },
+  ];
+  const r0 = await processRequestTurn({
+    scopeKey: 'h3a_sliding_cont',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+
+  // Turn 1: HP 100 -> 80 relocated to u2 (`pinnedToPrefix === false`)
+  const raw1 = [
+    { role: 'system', content: mkSys(80) },
+    { role: 'user', memo: 'u0', removable: true, content: 'Turn 0 prompt' },
+    { role: 'assistant', memo: 'a0', removable: true, content: 'Turn 0 reply' },
+    { role: 'user', memo: 'u1', removable: true, content: 'Turn 1 prompt' },
+    { role: 'assistant', memo: 'a1', removable: true, content: 'Turn 1 reply' },
+    { role: 'user', memo: 'u2', removable: true, content: 'Turn 2 prompt' },
+  ];
+  const r1 = await processRequestTurn({
+    scopeKey: 'h3a_sliding_cont',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(r1.nextScopeState.ledger.turns.length, 1);
+  assert.equal(r1.nextScopeState.ledger.turns[0].pinnedToPrefix, false);
+  const callsAfterT1 = jev.getCallCount();
+  const prevLedgerSnapshot = JSON.stringify(r1.nextScopeState.ledger);
+
+  // Case 1: Sliding-window Continue where u0/a0 slide off, u2 stays in window -> HP: 80 MUST appear anchored!
+  const rawContAnchored = [
+    { role: 'system', content: mkSys(80) },
+    { role: 'user', memo: 'u1', removable: true, content: 'Turn 1 prompt' },
+    { role: 'assistant', memo: 'a1', removable: true, content: 'Turn 1 reply' },
+    { role: 'user', memo: 'u2', removable: true, content: 'Turn 2 prompt' },
+    { role: 'assistant', memo: 'a2', removable: true, content: 'Partial reply...' },
+    { role: 'user', content: CONTINUE_SENTINEL },
+  ];
+  const rCont1 = await processRequestTurn({
+    scopeKey: 'h3a_sliding_cont',
+    currRawMessages: rawContAnchored,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(rCont1.outcome, 'continue_transient');
+  assert.equal(rCont1.prefixPreserved, true);
+  assert.equal(jev.getCallCount(), callsAfterT1, 'Sliding Continue fast path must use 0 Jev calls');
+  assert.ok(
+    rCont1.messages.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 80')),
+    'Sliding Continue MUST preserve latest anchored HP: 80 delta!'
+  );
+  assert.equal(
+    JSON.stringify(r1.nextScopeState.ledger),
+    prevLedgerSnapshot,
+    'Sliding Continue must NOT mutate prevScopeState.ledger'
+  );
+  assert.equal(rCont1.nextScopeState.ledger.turns.length, 1);
+
+  // Case 2: Tight sliding-window Continue where even u2 slid off -> HP: 80 MUST be pinned in output
+  // via deep-cloned ledger WITHOUT mutating prevScopeState.ledger.turns[0].pinnedToPrefix!
+  const rawContEvicted = [
+    { role: 'system', content: mkSys(80) },
+    { role: 'assistant', memo: 'a2', removable: true, content: 'Partial reply...' },
+    { role: 'user', content: CONTINUE_SENTINEL },
+  ];
+  const rCont2 = await processRequestTurn({
+    scopeKey: 'h3a_sliding_cont',
+    currRawMessages: rawContEvicted,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  assert.equal(rCont2.outcome, 'continue_transient');
+  assert.equal(rCont2.prefixPreserved, true);
+  assert.ok(
+    rCont2.messages.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 80')),
+    'Evicted-turn Sliding Continue MUST pin HP: 80 delta in output!'
+  );
+  assert.equal(
+    r1.nextScopeState.ledger.turns[0].pinnedToPrefix,
+    false,
+    'Deep-clone must keep prevScopeState.ledger.turns[0].pinnedToPrefix === false'
+  );
+  assert.equal(JSON.stringify(rCont2.nextScopeState.ledger), prevLedgerSnapshot);
+});
+
+test('H3b: Non-fast-path Continue (system change, frozen tail loss, or layout toggle) passes raw messages verbatim without mutating persistent state', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const chatIds = new Set(['u0', 'a0', 'u1', 'a1', 'u2', 'a2']);
+  const mkSys = (hp) => `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<Status>\nHP: ${hp}\nMP: 50\n</Status>`;
+
+  const raw0 = [
+    { role: 'system', content: mkSys(100) },
+    { role: 'user', memo: 'u0', removable: true, content: 'Start' },
+  ];
+  const r0 = await processRequestTurn({
+    scopeKey: 'h3b_nonfast_cont',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+
+  const raw1 = [
+    { role: 'system', content: mkSys(80) },
+    { role: 'user', memo: 'u0', removable: true, content: 'Start' },
+    { role: 'assistant', memo: 'a0', removable: true, content: 'Reply 0' },
+    { role: 'user', memo: 'u1', removable: true, content: 'Attack' },
+  ];
+  const r1 = await processRequestTurn({
+    scopeKey: 'h3b_nonfast_cont',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(r1.nextScopeState.ledger.turns.length, 1);
+  const callsBeforeCont = jev.getCallCount();
+  const stateSnapBeforeCont = JSON.stringify(r1.nextScopeState);
+
+  // Non-fast-path Continue: system prompt HP ALSO mutated (80 -> 70) during Continue!
+  const rawContMutated = [
+    { role: 'system', content: mkSys(70) },
+    { role: 'user', memo: 'u0', removable: true, content: 'Start' },
+    { role: 'assistant', memo: 'a0', removable: true, content: 'Reply 0' },
+    { role: 'user', memo: 'u1', removable: true, content: 'Attack' },
+    { role: 'assistant', memo: 'a1', removable: true, content: 'Partial swing...' },
+    { role: 'user', content: CONTINUE_SENTINEL },
+  ];
+  const rCont = await processRequestTurn({
+    scopeKey: 'h3b_nonfast_cont',
+    currRawMessages: rawContMutated,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(rCont.outcome, 'continue_transient');
+  assert.equal(rCont.reason, 'continue_passthrough_unchanged_state');
+  assert.equal(rCont.prefixPreserved, false);
+  assert.equal(jev.getCallCount(), callsBeforeCont, 'Non-fast-path Continue must use 0 Jev calls');
+  assert.equal(rCont.nextScopeState, r1.nextScopeState, 'nextScopeState must be exact immutable prevScopeState');
+  assert.equal(JSON.stringify(rCont.nextScopeState), stateSnapBeforeCont, 'Persistent state must be 100% unchanged');
+  assert.equal(rCont.nextScopeState.ledger.turns.length, 1, 'Transient Continue must NOT pollute ledger (turns stays 1)');
+  assert.ok(rCont.messages[0].content.includes('HP: 70'), 'Passthrough must deliver latest HP: 70 verbatim');
+  assert.equal(rCont.messages.at(-1).content, CONTINUE_SENTINEL);
+
+  // Layout setting changed during Continue must ALSO passthrough without rebasing or baking CONTINUE_SENTINEL!
+  const rContLayout = await processRequestTurn({
+    scopeKey: 'h3b_nonfast_cont',
+    currRawMessages: [
+      { role: 'system', content: mkSys(80) },
+      { role: 'user', memo: 'u0', removable: true, content: 'Start' },
+      { role: 'assistant', memo: 'a0', removable: true, content: 'Reply 0' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Attack' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Partial swing...' },
+      { role: 'user', content: CONTINUE_SENTINEL },
+    ],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, tailOptimizationEnabled: false },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 3500,
+  });
+  assert.equal(rContLayout.outcome, 'continue_transient');
+  assert.equal(rContLayout.reason, 'continue_passthrough_unchanged_state');
+  assert.equal(rContLayout.nextScopeState, r1.nextScopeState);
+
+  // Subsequent normal Turn 2 diffs cleanly from unchanged Turn 1 state (HP: 80 -> 70)!
+  const raw2 = [
+    { role: 'system', content: mkSys(70) },
+    { role: 'user', memo: 'u0', removable: true, content: 'Start' },
+    { role: 'assistant', memo: 'a0', removable: true, content: 'Reply 0' },
+    { role: 'user', memo: 'u1', removable: true, content: 'Attack' },
+    { role: 'assistant', memo: 'a1', removable: true, content: 'Full swing finishes!' },
+    { role: 'user', memo: 'u2', removable: true, content: 'Next move' },
+  ];
+  const r2 = await processRequestTurn({
+    scopeKey: 'h3b_nonfast_cont',
+    currRawMessages: raw2,
+    prevScopeState: rCont.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(r2.prefixPreserved, true);
+  assert.equal(r2.nextScopeState.ledger.turns.length, 2);
+  const t2Delta = r2.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+  assert.ok(t2Delta && t2Delta.content.includes('HP: 70'), 'Turn 2 must cleanly relocate HP: 70');
+  assert.ok(t2Delta.content.includes('supersedes="T1-1"'), 'Turn 2 HP: 70 must cleanly supersede T1-1');
 });

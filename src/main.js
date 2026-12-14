@@ -161,7 +161,7 @@ export function createJevcacheController(api, options = {}) {
         if (
           result.outcome === 'fast_path' ||
           result.outcome === 'fast_path_replay' ||
-          result.outcome === 'continue_transient'
+          (result.outcome === 'continue_transient' && result.prefixPreserved)
         ) {
           st.fastPathSkips += 1;
         }

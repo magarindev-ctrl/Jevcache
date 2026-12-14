@@ -3184,7 +3184,7 @@ export function hasFrozenTailSlotChanges(
       currMatch
     );
     if (!prevPresent && !currPresent) continue;
-    if (prevPresent && !currPresent) return true;
+    if (prevPresent !== currPresent) return true;
     if (pm && cm && messageFingerprint(pm) !== messageFingerprint(cm)) {
       return true;
     }
@@ -3284,6 +3284,21 @@ export function extractFrozenTailSlotDiffs(
     }
 
     if (!pm || !cm) continue;
+    if (!prevPresent && currPresent && messageFingerprint(pm) === messageFingerprint(cm)) {
+      // A previously absent transient frozen tail slot re-appeared verbatim matching its
+      // frozen baseline copy: emit a compact baseline_ref so the LLM knows it is active again
+      // after an earlier removal notice, without duplicating its body or calling Jev.
+      const reappearedText = String(cm.content || '');
+      if (reappearedText.trim()) {
+        baselineRefs.push({
+          slotNeg: neg,
+          hash: hashText(reappearedText),
+          chars: reappearedText.length,
+          snippet: reappearedText.trim().slice(0, 72),
+        });
+      }
+      continue;
+    }
     if (messageFingerprint(pm) === messageFingerprint(cm)) continue;
 
     const prevText = String(pm.content || '');
