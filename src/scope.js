@@ -2928,6 +2928,7 @@ function extractChatMetaFromChatObj(chatObj) {
   const disabledChatIds = new Set();
   const chatIdToIndex = new Map();
   const storeTurnFingerprints = new Set();
+  const storeTurnSequence = [];
   let lastActiveUserData = '';
   let lastActiveUserChatId = '';
   let activeMessageCount = 0;
@@ -2959,9 +2960,11 @@ function extractChatMetaFromChatObj(chatObj) {
       activeMessageCount += 1;
       const normRole = entry.role === 'user' ? 'user' : 'assistant';
       const dataStr = typeof entry.data === 'string' ? entry.data.trim() : '';
-      if (dataStr) {
-        storeTurnFingerprints.add(`${normRole}\0${dataStr}`);
+      const fp = dataStr ? `${normRole}\0${dataStr}` : '';
+      if (fp) {
+        storeTurnFingerprints.add(fp);
       }
+      storeTurnSequence.push({ id: cid, role: normRole, fp });
       if (entry.role === 'user' && dataStr) {
         lastActiveUserData = dataStr;
         lastActiveUserChatId = cid;
@@ -2974,6 +2977,7 @@ function extractChatMetaFromChatObj(chatObj) {
     disabledChatIds,
     chatIdToIndex,
     storeTurnFingerprints,
+    storeTurnSequence,
     lastActiveUserData,
     lastActiveUserChatId,
     storeMessageCount: msgs.length,
