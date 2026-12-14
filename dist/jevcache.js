@@ -18985,17 +18985,36 @@ function createJevcacheController(api, options = {}) {
     return false;
   }
 
-  const PREFILL_LABEL_KEYWORD_RE =
-    /\b(?:prefill|narrator|narration|assistant|response|reply|output|thought|thinking|ooc|draft|answer)\b|(?:프리필|서술|응답|답변)/i;
+  const EXACT_PREFILL_LABELS = new Set([
+    'prefill',
+    'narrator',
+    'narration',
+    'narrator prefill',
+    'assistant',
+    'assistant prefill',
+    'assistant response',
+    'response',
+    'reply',
+    'output',
+    'thought',
+    'thinking',
+    'ooc',
+    'draft',
+    'answer',
+    '프리필',
+    '서술',
+    '응답',
+    '답변',
+  ]);
 
   /**
-   * Whole-string structural matcher for unconfirmed assistant prefill stubs (e.g. `Narrator prefill:`,
-   * `<thought>`, `### Response:`, `[Narration]`, ```` ``` ````). Strictly rejects ordinary dialogue,
-   * quoted speech, ellipsis prose, and bracketed RPG narration (`[The gate creaks open]`,
-   * `[Quest complete: Find the crown]`) so foreign assistant replies never qualify as unconfirmed
-   * prefills (H6-R38, H6-R39, H6-R42).
+   * Exact whole-string structural matcher for unconfirmed assistant prefill stubs (e.g.
+   * `Narrator prefill:`, `<thought>`, `### Response:`, `[Narration]`, ```` ``` ````, or exact
+   * `<charName>:` matching `scope.charName`). Strictly rejects ordinary dialogue, quoted speech,
+   * ellipsis prose, and arbitrary bracketed RPG messages (`[No answer]`, `[No response]`,
+   * `[The gate creaks open]`) so foreign assistant replies never qualify (H6-R38..R45).
    */
-  function looksLikeAssistantPrefillStub(text) {
+  function looksLikeAssistantPrefillStub(text, charName = '') {
     const t = typeof text === 'string' ? text.trim() : '';
     if (!t || t.length > 64 || /\n/.test(t)) return false;
     // Standalone opening XML/HTML tag or comment (e.g. `<thought>`, `<response>`, `<!--`)
@@ -19006,31 +19025,39 @@ function createJevcacheController(api, options = {}) {
     if (/^```[A-Za-z0-9_-]{0,16}$/.test(t)) {
       return true;
     }
-    // Reject any quote or sentence punctuation in label/heading/bracket stubs
+    // Exact resolved character-name colon prefill (e.g. `Alice:` when `scope.charName === 'Alice'`, H6-R45)
+    const normChar = typeof charName === 'string' ? charName.trim().replace(/\s+/g, ' ').toLowerCase() : '';
+    if (normChar && t.endsWith(':')) {
+      const colonHead = t.slice(0, -1).trim().replace(/\s+/g, ' ').toLowerCase();
+      if (colonHead === normChar) {
+        return true;
+      }
+    }
+    // Reject any quote or sentence punctuation in structural label/heading/bracket stubs
     if (/[.!?。！？"'“”‘’「」『』…]/.test(t)) {
       return false;
     }
-    // Short 1–2 word structural colon label containing a prefill/role keyword (e.g. `Narrator prefill:`,
-    // `Assistant:`, `### Response:`, `OOC:`)
-    if (
-      t.length <= 48 &&
-      /^(?:#{1,6}\s+)?[A-Za-z\uAC00-\uD7A3][A-Za-z0-9_\-\uAC00-\uD7A3]{0,19}(?:\s+[A-Za-z0-9_\-\uAC00-\uD7A3]{1,19})?:$/.test(
-        t
-      ) &&
-      PREFILL_LABEL_KEYWORD_RE.test(t)
-    ) {
-      return true;
+    const normalizeLabel = (s) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+    // Exact colon-terminated structural label (e.g. `Narrator prefill:`, `Assistant:`, `### Response:`)
+    if (t.endsWith(':')) {
+      const inner = normalizeLabel(t.slice(0, -1).replace(/^#{1,6}\s+/, ''));
+      if (EXACT_PREFILL_LABELS.has(inner)) {
+        return true;
+      }
     }
-    // Standalone structural bracket label or markdown heading with an explicit prefill/role keyword
-    // (e.g. `[Narration]`, `[Response]`, `[OOC]`, `### Response`)
-    if (
-      t.length <= 36 &&
-      (/^\[[A-Za-z\uAC00-\uD7A3][A-Za-z0-9_\-\s\uAC00-\uD7A3]{0,20}\]$/.test(t) ||
-        /^#{1,6}\s+[A-Za-z\uAC00-\uD7A3][A-Za-z0-9_\-\s\uAC00-\uD7A3]{0,20}$/.test(t)) &&
-      PREFILL_LABEL_KEYWORD_RE.test(t) &&
-      t.replace(/^#+\s*/, '').replace(/^\[|\]$/g, '').trim().split(/\s+/).length <= 2
-    ) {
-      return true;
+    // Exact standalone bracketed structural label (e.g. `[Narration]`, `[Response]`, `[OOC]`)
+    if (t.startsWith('[') && t.endsWith(']')) {
+      const inner = normalizeLabel(t.slice(1, -1));
+      if (EXACT_PREFILL_LABELS.has(inner)) {
+        return true;
+      }
+    }
+    // Exact markdown heading structural label (e.g. `### Response`, `## Narration`)
+    if (/^#{1,6}\s+/.test(t)) {
+      const inner = normalizeLabel(t.replace(/^#{1,6}\s+/, ''));
+      if (EXACT_PREFILL_LABELS.has(inner)) {
+        return true;
+      }
     }
     return false;
   }
@@ -19045,6 +19072,7 @@ function createJevcacheController(api, options = {}) {
       hasFreshLiveUserAdvance = false,
       storeEndsOnAssistant = false,
       confirmedPostFps = null,
+      charName = '',
     } = {}
   ) {
     if (fp && confirmedPostFps && confirmedPostFps.has(fp)) {
@@ -19055,8 +19083,8 @@ function createJevcacheController(api, options = {}) {
     }
     // On a warmed scope, only allow an unseen prefill stub when the chat has independently
     // advanced to a brand-new live user turn not present in `prevScopeState` (recovering mid-chat
-    // preset prefill changes like `Narrator prefill:` -> `<thought>` without weakening cross-chat
-    // isolation on unchanged warmed chats, H6-R40).
+    // preset prefill changes like `Narrator prefill:` -> `<thought>` / `Alice:` without weakening
+    // cross-chat isolation on unchanged warmed chats, H6-R40, H6-R43, H6-R45).
     if (hasPrev && prevMatchedStore && !hasFreshLiveUserAdvance) {
       return false;
     }
@@ -19066,7 +19094,7 @@ function createJevcacheController(api, options = {}) {
         : fp && fp.startsWith('assistant\0')
           ? fp.slice('assistant\0'.length)
           : '';
-    return looksLikeAssistantPrefillStub(text);
+    return looksLikeAssistantPrefillStub(text, charName);
   }
 
   /**
@@ -19119,6 +19147,7 @@ function createJevcacheController(api, options = {}) {
           hasFreshLiveUserAdvance: Boolean(prefillCtx?.hasFreshLiveUserAdvance),
           storeEndsOnAssistant,
           confirmedPostFps,
+          charName: prefillCtx?.charName || scope?.charName || '',
         });
       const isUnmarkedUserCandidate =
         !t.removable && !t.hasMemo && t.role === 'user' && (t.inChatWindow || t.fallbackTurn);
@@ -19537,6 +19566,7 @@ function createJevcacheController(api, options = {}) {
       hasFreshLiveUserAdvance,
       storeEndsOnAssistant,
       confirmedPostFps,
+      charName: scope?.charName || '',
     };
 
     // Shared trailing-unmarked-turn correspondence check (H6-R24, H6-R27, H6-R31..R33, H6-R35..R38):
