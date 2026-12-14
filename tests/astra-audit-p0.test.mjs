@@ -10625,3 +10625,315 @@ test('Review #22 regression: H6-R14 single-marker and single active-user layouts
     }
   }
 });
+
+test('Review #23 regressions: H6-R15 empty/greeting single-turn cold start, H6-R16 canonical ID precedence over identical text, H6-R17 unmarked inline depth card caching', async () => {
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const makeMockFetch = () => async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    const answers = {};
+    for (const q of Object.keys(body?.questions || {})) {
+      if (q.endsWith('_action')) answers[q] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 };
+      else if (q.endsWith('_boundary')) answers[q] = { type: 'choice', choice: 'L0_line', confidence: 0.95 };
+      else if (q.endsWith('_source')) answers[q] = { type: 'choice', choice: 'status_tracker', confidence: 0.95 };
+      else if (q.endsWith('_contradiction')) answers[q] = { type: 'noul', noul: 0.1 };
+      else if (q.endsWith('_priority')) answers[q] = { type: 'score', score: 1.5 };
+    }
+    const payload = JSON.stringify({ model: 'typesafe/jev-1.14-test', answers, usage: { input_tokens: 100, output_tokens: 10, cost: 0.00001 } });
+    return { ok: true, status: 200, async json() { return JSON.parse(payload); }, async text() { return payload; } };
+  };
+
+  // H6-R15: Single active-user request (memo or stripped) switched into full, greeting-only, or empty destination
+  // must return raw passthrough without persisting an unverified baseline into Chat B.
+  for (const layout of ['single_active_window_memo', 'single_marker_no_memo']) {
+    for (const dest of ['full', 'greeting', 'empty']) {
+      for (const withTrailingAssist of [false, true]) {
+        const localStore = new Map();
+        const pluginStore = new Map();
+        const makeDriver = (map) => ({
+          async getItem(k) { return map.has(k) ? map.get(k) : null; },
+          async setItem(k, v) { map.set(k, v); },
+          async removeItem(k) { map.delete(k); },
+        });
+        const aFull = [
+          { chatId: 'a-u1', role: 'user', data: 'I enter the tower.' },
+          { chatId: 'a-a1', role: 'char', data: 'The gate creaks open.' },
+          { chatId: 'a-u2', role: 'user', data: 'I look for the key.' },
+        ];
+        const bFull = [
+          { chatId: 'b-u1', role: 'user', data: 'I visit the market.' },
+          { chatId: 'b-a1', role: 'char', data: 'The merchant smiles.' },
+          { chatId: 'b-u2', role: 'user', data: 'I buy a cloak.' },
+        ];
+        const chatData = [
+          { id: 'r23_chat_a', message: [...aFull] },
+          {
+            id: 'r23_chat_b',
+            message: dest === 'full' ? [...bFull] : dest === 'greeting' ? bFull.slice(1, 2) : [],
+          },
+        ];
+        let currentChatIdx = 0;
+        let delayIdxGate = null;
+        let idxStarted = null;
+        const api = {
+          getLocalPluginStorage: async () => makeDriver(localStore),
+          pluginStorage: makeDriver(pluginStore),
+          getCurrentCharacterIndex: async () => {
+            if (delayIdxGate) {
+              const g = delayIdxGate;
+              delayIdxGate = null;
+              if (idxStarted) idxStarted();
+              await g;
+            }
+            return 0;
+          },
+          getCurrentChatIndex: async () => currentChatIdx,
+          getChatFromIndex: async (_c, i) => chatData[i],
+          getCharacter: async () => ({ chaId: 'char_r23', name: 'R23Char', chatPage: currentChatIdx, chats: chatData }),
+        };
+        const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 17000 });
+        await ctrl.saveSettings({
+          ...DEFAULT_SETTINGS,
+          enabled: true,
+          apiProvider: 'openrouter',
+          insertPosition: 'before_last_user',
+          blueprintReuseEnabled: false,
+          tailOptimizationEnabled: false,
+        });
+        await ctrl.saveApiKey('sk-or-v1-test-r23', 'openrouter');
+
+        const buildSingleActive = (quest, hp, entries) => {
+          const last = entries.at(-1);
+          const turn = {
+            role: 'user',
+            removable: true,
+            ...(layout === 'single_active_window_memo' ? { memo: last.chatId } : {}),
+            content: last.data,
+          };
+          return [
+            { role: 'system', content: `${pad}<Status>\nQuest: ${quest}\nHP: ${hp}\n</Status>` },
+            marker,
+            turn,
+            ...(withTrailingAssist ? [{ role: 'assistant', content: 'Narrator prefill:' }] : []),
+          ];
+        };
+
+        let releaseIdx;
+        const startedP = new Promise((r) => { idxStarted = r; });
+        delayIdxGate = new Promise((r) => { releaseIdx = r; });
+        const chatAReq = buildSingleActive('Find the crown', 80, aFull);
+        const pending = ctrl.handleBeforeRequest(chatAReq, 'model');
+        await startedP;
+        currentChatIdx = 1;
+        releaseIdx();
+        const outA = await pending;
+        assert.deepEqual(outA, chatAReq, `H6-R15 (${layout}/${dest}/assist=${withTrailingAssist}): must return raw passthrough`);
+
+        const storedB = [...localStore.values()]
+          .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+          .find((x) => x && x.scopeKey?.includes('r23_chat_b'));
+        assert.equal(storedB, undefined, `H6-R15 (${layout}/${dest}/assist=${withTrailingAssist}): Chat B must NOT be seeded with Chat A`);
+
+        // Legitimate Chat B request (once chat.message includes b-u2) establishes its own clean baseline without Chat A context
+        chatData[1].message = dest === 'full' ? [...bFull] : dest === 'greeting' ? bFull.slice(1) : bFull.slice(-1);
+        const chatBReq = buildSingleActive('Buy a cloak', 45, chatData[1].message);
+        const outB = await ctrl.handleBeforeRequest(chatBReq, 'model');
+        assert.ok(!JSON.stringify(outB).includes('Find the crown'), `H6-R15 (${layout}/${dest}/assist=${withTrailingAssist}): Chat B must not see Chat A`);
+        const storedBAfter = [...localStore.values()]
+          .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+          .find((x) => x && x.scopeKey?.includes('r23_chat_b'));
+        assert.ok(storedBAfter, `H6-R15 (${layout}/${dest}/assist=${withTrailingAssist}): legitimate Chat B must establish baseline`);
+      }
+    }
+  }
+
+  // H6-R16: Identical RP text ("Keep going.") must NEVER override conflicting canonical message IDs (a-u2 vs b-u2)
+  for (const warmedMode of ['unwarmed', 'warmed_memo', 'warmed_stripped']) {
+    const localStore = new Map();
+    const pluginStore = new Map();
+    const makeDriver = (map) => ({
+      async getItem(k) { return map.has(k) ? map.get(k) : null; },
+      async setItem(k, v) { map.set(k, v); },
+      async removeItem(k) { map.delete(k); },
+    });
+    const chatData = [
+      {
+        id: 'r23_same_a',
+        message: [
+          { chatId: 'a-u1', role: 'user', data: 'I enter the tower.' },
+          { chatId: 'a-a1', role: 'char', data: 'The gate creaks open.' },
+          { chatId: 'a-u2', role: 'user', data: 'Keep going.' },
+        ],
+      },
+      {
+        id: 'r23_same_b',
+        message: [
+          { chatId: 'b-u1', role: 'user', data: 'I visit the market.' },
+          { chatId: 'b-a1', role: 'char', data: 'The merchant smiles.' },
+          { chatId: 'b-u2', role: 'user', data: 'Keep going.' },
+        ],
+      },
+    ];
+    let currentChatIdx = 1;
+    let delayIdxGate = null;
+    let idxStarted = null;
+    const api = {
+      getLocalPluginStorage: async () => makeDriver(localStore),
+      pluginStorage: makeDriver(pluginStore),
+      getCurrentCharacterIndex: async () => {
+        if (delayIdxGate) {
+          const g = delayIdxGate;
+          delayIdxGate = null;
+          if (idxStarted) idxStarted();
+          await g;
+        }
+        return 0;
+      },
+      getCurrentChatIndex: async () => currentChatIdx,
+      getChatFromIndex: async (_c, i) => chatData[i],
+      getCharacter: async () => ({ chaId: 'char_r23_same', name: 'R23Same', chatPage: currentChatIdx, chats: chatData }),
+    };
+    const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 17500 });
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      apiProvider: 'openrouter',
+      insertPosition: 'before_last_user',
+      blueprintReuseEnabled: false,
+      tailOptimizationEnabled: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-test-r23-same', 'openrouter');
+
+    const buildReq = (quest, hp, entries, includeMemo = true) => [
+      { role: 'system', content: `${pad}<Status>\nQuest: ${quest}\nHP: ${hp}\n</Status>` },
+      marker,
+      {
+        role: 'user',
+        removable: true,
+        ...(includeMemo ? { memo: entries.at(-1).chatId } : {}),
+        content: entries.at(-1).data,
+      },
+    ];
+
+    if (warmedMode !== 'unwarmed') {
+      currentChatIdx = 1;
+      await ctrl.handleBeforeRequest(buildReq('Buy a cloak', 45, chatData[1].message, warmedMode === 'warmed_memo'), 'model');
+    }
+
+    currentChatIdx = 0;
+    let releaseIdx;
+    const startedP = new Promise((r) => { idxStarted = r; });
+    delayIdxGate = new Promise((r) => { releaseIdx = r; });
+    const chatAReq = buildReq('Find the crown', 80, chatData[0].message, true);
+    const pending = ctrl.handleBeforeRequest(chatAReq, 'model');
+    await startedP;
+    currentChatIdx = 1;
+    releaseIdx();
+    const outA = await pending;
+
+    assert.deepEqual(outA, chatAReq, `H6-R16 (${warmedMode}): conflicting canonical memo a-u2 vs b-u2 must return raw passthrough`);
+    assert.ok(!JSON.stringify(outA).includes('HP: 45'), `H6-R16 (${warmedMode}): must never return Chat B frozen HP 45 to Chat A`);
+    const storedB = [...localStore.values()]
+      .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+      .find((x) => x && x.scopeKey?.includes('r23_same_b'));
+    if (warmedMode === 'unwarmed') {
+      assert.equal(storedB, undefined, 'H6-R16 (unwarmed): Chat B must not be seeded by Chat A');
+    } else {
+      assert.ok(storedB, `H6-R16 (${warmedMode}): Chat B state must remain intact`);
+      if (warmedMode === 'warmed_memo') {
+        assert.equal(storedB.lastActiveUserId, 'b-u2', 'H6-R16 (warmed_memo): Chat B active ID must stay b-u2');
+      }
+      assert.ok(!JSON.stringify(storedB.lastRawMessages).includes('HP: 80'), `H6-R16 (${warmedMode}): Chat B persisted raw context must not be overwritten with Chat A HP 80`);
+    }
+  }
+
+  // H6-R17: Unmarked inline depth cards (`[Depth-1 Note]`) before active user must NOT disable caching across turns
+  for (const noteMode of ['none', 'inline', 'explicit-false', 'trailing', 'single_marker_inline']) {
+    const localStore = new Map();
+    const pluginStore = new Map();
+    const makeDriver = (map) => ({
+      async getItem(k) { return map.has(k) ? map.get(k) : null; },
+      async setItem(k, v) { map.set(k, v); },
+      async removeItem(k) { map.delete(k); },
+    });
+    const fullHistory = [
+      { chatId: 'd-u1', role: 'user', data: 'I enter the tower.' },
+      { chatId: 'd-a1', role: 'char', data: 'The gate creaks open.' },
+      { chatId: 'd-u2', role: 'user', data: 'I look for the key.' },
+      { chatId: 'd-a2', role: 'char', data: 'A brass key glints on the shelf.' },
+      { chatId: 'd-u3', role: 'user', data: 'I pocket the brass key.' },
+    ];
+    const chatData = [{ id: `r23_depth_${noteMode}`, message: [] }];
+    const api = {
+      getLocalPluginStorage: async () => makeDriver(localStore),
+      pluginStorage: makeDriver(pluginStore),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getChatFromIndex: async () => chatData[0],
+      getCharacter: async () => ({ chaId: 'char_r23_depth', name: 'R23Depth', chatPage: 0, chats: chatData }),
+    };
+    const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 18000 });
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      apiProvider: 'openrouter',
+      insertPosition: 'before_last_user',
+      blueprintReuseEnabled: false,
+      tailOptimizationEnabled: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-test-r23-depth', 'openrouter');
+
+    const sendTurn = async (hp, count) => {
+      chatData[0].message = fullHistory.slice(0, count);
+      const turns = chatData[0].message.map((e, i) => {
+        const isLast = i === chatData[0].message.length - 1;
+        if (noteMode === 'single_marker_inline') {
+          return {
+            role: e.role === 'user' ? 'user' : 'assistant',
+            ...(isLast ? { removable: true, memo: e.chatId } : {}),
+            content: e.data,
+          };
+        }
+        return {
+          role: e.role === 'user' ? 'user' : 'assistant',
+          removable: true,
+          memo: e.chatId,
+          content: e.data,
+        };
+      });
+      const req = [
+        { role: 'system', content: `${pad}<Status>\nQuest: Find the crown\nHP: ${hp}\n</Status>` },
+        marker,
+        ...turns,
+      ];
+      if (noteMode !== 'none') {
+        const insertAt = noteMode === 'trailing' ? req.length : req.length - 1;
+        req.splice(insertAt, 0, {
+          role: 'user',
+          content: '[Depth-1 Note] Keep prose vivid.',
+          ...(noteMode === 'explicit-false' ? { removable: false } : {}),
+        });
+      }
+      return ctrl.handleBeforeRequest(req, 'model');
+    };
+
+    await sendTurn(100, 1);
+    const stateAfter1 = [...localStore.values()]
+      .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+      .find((x) => x && x.scopeKey?.includes(`r23_depth_${noteMode}`));
+    assert.ok(stateAfter1, `H6-R17 (${noteMode}): Turn 1 must establish baseline`);
+
+    const out2 = await sendTurn(80, 3);
+    assert.ok(out2.some((m) => m.name === DELTA_MSG_NAME), `H6-R17 (${noteMode}): Turn 2 must emit delta`);
+
+    const out3 = await sendTurn(65, 5);
+    if (noteMode === 'single_marker_inline') {
+      const stateAfter3 = [...localStore.values()]
+        .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+        .find((x) => x && x.scopeKey?.includes(`r23_depth_${noteMode}`));
+      assert.equal(stateAfter3?.lastActiveUserId, 'd-u3', 'H6-R17 (single_marker_inline): Turn 3 must remain cached (not rejected as scope mismatch)');
+    } else {
+      assert.ok(out3.some((m) => m.name === DELTA_MSG_NAME), `H6-R17 (${noteMode}): Turn 3 must emit delta`);
+    }
+  }
+});

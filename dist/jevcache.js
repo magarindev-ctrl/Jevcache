@@ -18671,6 +18671,7 @@ function createJevcacheController(api, options = {}) {
     if (!Array.isArray(msgs) || msgs.length === 0) return [];
     let startIdx = -1;
     let lastMarkedIdx = -1;
+    let markedCount = 0;
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
       if (!m) continue;
@@ -18682,14 +18683,34 @@ function createJevcacheController(api, options = {}) {
       }
       if (
         (m.role === 'user' || m.role === 'assistant') &&
+        m.removable !== false &&
         m.name !== DELTA_MSG_NAME &&
         !(typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) &&
         (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0))
       ) {
         lastMarkedIdx = i;
+        markedCount += 1;
       }
     }
     const hasExplicitMarker = lastMarkedIdx >= 0;
+    // Only treat unmarked messages between `[Start a new chat]` and `lastMarkedIdx` as historical
+    // chat turns in single-marker layouts (`markedCount === 1`) where an unmarked assistant turn
+    // proves earlier dialogue exists (H6-R14), while preserving unmarked inline depth notes (e.g.
+    // `[Depth-1 Note]` user cards immediately before the active user) in canonical or single-marker
+    // chats (H6-R17).
+    let lastUnmarkedAssistantInWindowIdx = -1;
+    if (markedCount === 1 && startIdx >= 0 && lastMarkedIdx > startIdx) {
+      for (let i = startIdx; i < lastMarkedIdx; i++) {
+        const m = msgs[i];
+        if (!m || m.role !== 'assistant') continue;
+        if (m.removable === false || m.name === DELTA_MSG_NAME) continue;
+        if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
+        const txt = extractMessageTextForScope(m);
+        if (txt === CONTINUE_SENTINEL) continue;
+        if (!txt && !hasUsableStructuredPayload(m)) continue;
+        lastUnmarkedAssistantInWindowIdx = i;
+      }
+    }
     const turns = [];
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
@@ -18701,11 +18722,11 @@ function createJevcacheController(api, options = {}) {
       const memo = typeof m.memo === 'string' && m.memo.trim() ? m.memo.trim() : '';
       const hasMemo = memo.length > 0;
       const isMarkedTurn = m.removable === true || hasMemo;
-      // Include historical unmarked turns between `[Start a new chat]` and the last marked turn
-      // (single-marker layouts where sibling plugins strip `removable` from earlier turns, H6-R14),
-      // while excluding trailing unmarked post-chat cards AFTER `lastMarkedIdx` (H6-R10 & H6-R13).
       const isHistoricalBetweenMarkerAndActive =
-        hasExplicitMarker && startIdx >= 0 && i >= startIdx && i < lastMarkedIdx;
+        markedCount === 1 &&
+        lastUnmarkedAssistantInWindowIdx >= 0 &&
+        i >= startIdx &&
+        i <= lastUnmarkedAssistantInWindowIdx;
       if (hasExplicitMarker && !isMarkedTurn && !isHistoricalBetweenMarkerAndActive) continue;
       const isChatTurn = isMarkedTurn || isHistoricalBetweenMarkerAndActive || (startIdx >= 0 && i >= startIdx);
       if (!isChatTurn) continue;
@@ -18747,8 +18768,22 @@ function createJevcacheController(api, options = {}) {
   }
 
   function turnMatchesPrevLookup(turn, prevMemoSet, prevFpSet) {
-    if (turn.hasMemo && prevMemoSet.has(turn.memo)) return true;
+    // Canonical IDs take strict precedence whenever present — never let identical text
+    // (e.g. "Keep going.") override conflicting or absent canonical memos (H6-R16).
+    if (turn.hasMemo) {
+      return prevMemoSet.has(turn.memo);
+    }
     if (turn.fp && prevFpSet.has(turn.fp)) return true;
+    return false;
+  }
+
+  function turnMatchesTarget(turn, targetId, targetFp) {
+    if (targetId && turn.hasMemo) {
+      return turn.memo === targetId;
+    }
+    if (targetFp && turn.fp) {
+      return turn.fp === targetFp;
+    }
     return false;
   }
 
@@ -18809,7 +18844,12 @@ function createJevcacheController(api, options = {}) {
       }
       if (turn.fp && (turn.removable || turn.hasMemo || turn.role === 'assistant')) {
         for (const [otherKey, otherFps] of knownScopeTurnFps.entries()) {
-          if (otherKey !== scope.scopeKey && otherFps.has(turn.fp)) {
+          if (otherKey === scope.scopeKey) continue;
+          const otherIds = knownScopeLiveIds.get(otherKey);
+          // Do not let identical short text (e.g. "Keep going.") falsely cross-attribute a turn
+          // when canonical IDs exist on both sides and do not match (H6-R16).
+          if (turn.hasMemo && otherIds && otherIds.size > 0) continue;
+          if (otherFps.has(turn.fp)) {
             return true;
           }
         }
@@ -18823,9 +18863,10 @@ function createJevcacheController(api, options = {}) {
     const strictTurns = incomingTurns.filter((t) => t.removable || t.hasMemo || t.inChatWindow || t.role === 'assistant');
     if (strictTurns.length === 0) return false;
 
-    // Empty chat with multi-turn or assistant history is always a mismatch.
+    // Empty chat cannot positively confirm any incoming chat turn — preserve raw request without
+    // committing an unverified baseline until chat.message confirms correspondence (H6-R7, H6-R15).
     if (scope.chatMeta.storeMessageCount === 0) {
-      return strictTurns.length >= 2 || strictTurns.some((t) => t.role === 'assistant');
+      return true;
     }
 
     const hasPrev = Boolean(prevScopeState?.lastRawMessages);
@@ -18834,28 +18875,26 @@ function createJevcacheController(api, options = {}) {
     const prevFpSet = new Set(prevTurns.filter((t) => t.fp).map((t) => t.fp));
     const prevMatchedStore = prevTurns.some((t) => turnMatchesScopeStore(t, scope) === true);
 
-    // Single incoming user turn (e.g. Turn 1 OR sliding-window single active-user request, H6-R14):
-    // - Against an empty or greeting-only destination (no prior user turns stored yet), allow legitimate Turn 1.
-    // - Against an established destination chat that already has user history (`storeMessageCount >= 2` or
-    //   `lastActiveUserChatId`/`lastActiveUserData`), validate that the sole incoming turn corresponds to the store!
+    // Single incoming user turn (e.g. Turn 1 OR sliding-window single active-user request, H6-R14, H6-R15):
+    // Require positive correspondence with the resolved live chat store (or verified prior scope history);
+    // when a sole turn cannot be confirmed against an empty, greeting-only, or established destination,
+    // return raw passthrough without persisting an unverified baseline.
     const isMultiTurnOrAssistant = strictTurns.length >= 2 || strictTurns.some((t) => t.role === 'assistant');
     if (!isMultiTurnOrAssistant) {
       const sole = strictTurns[0];
-      const storeHasEstablishedUser = Boolean(
-        scope.chatMeta.storeMessageCount >= 2 ||
-        scope.chatMeta.lastActiveUserChatId ||
-        scope.chatMeta.lastActiveUserData
-      );
-      if (storeHasEstablishedUser) {
-        if (turnMatchesScopeStore(sole, scope) === false) {
-          if (!hasPrev || !turnMatchesPrevLookup(sole, prevMemoSet, prevFpSet)) {
-            return true;
-          }
-        }
-      } else if (hasPrev && prevMatchedStore) {
-        if (turnMatchesScopeStore(sole, scope) === false && !turnMatchesPrevLookup(sole, prevMemoSet, prevFpSet)) {
+      const storeHit = turnMatchesScopeStore(sole, scope);
+      if (storeHit === false) {
+        if (!hasPrev || !prevMatchedStore || !turnMatchesPrevLookup(sole, prevMemoSet, prevFpSet)) {
           return true;
         }
+      } else if (
+        storeHit === null &&
+        sole.textlessStructured &&
+        scope.chatMeta.storeTurnFingerprints &&
+        scope.chatMeta.storeTurnFingerprints.size > 0 &&
+        (!hasPrev || !prevMatchedStore)
+      ) {
+        return true;
       }
       return false;
     }
@@ -18892,17 +18931,15 @@ function createJevcacheController(api, options = {}) {
     if (turnMatchesScopeStore(lastTurn, scope) === false) {
       const liveLastId = scope.chatMeta.lastActiveUserChatId || '';
       const liveLastFp = scope.chatMeta.lastActiveUserData ? `user\0${scope.chatMeta.lastActiveUserData}` : '';
-      const hasLiveLast =
-        (liveLastId && strictTurns.some((t) => t.memo === liveLastId)) ||
-        (liveLastFp && strictTurns.some((t) => t.fp === liveLastFp));
+      const hasLiveLast = strictTurns.some((t) => turnMatchesTarget(t, liveLastId, liveLastFp));
       if ((liveLastId || liveLastFp) && !hasLiveLast) {
         return true;
       }
       if (hasPrev && prevMatchedStore && prevTurns.length > 0) {
         const prevLast = prevTurns[prevTurns.length - 1];
-        const hasPrevLast =
-          (prevLast.hasMemo && strictTurns.some((t) => t.memo === prevLast.memo)) ||
-          (prevLast.fp && strictTurns.some((t) => t.fp === prevLast.fp));
+        const hasPrevLast = strictTurns.some((t) =>
+          turnMatchesTarget(t, prevLast.hasMemo ? prevLast.memo : '', prevLast.fp)
+        );
         if (!hasPrevLast) return true;
       }
     }
