@@ -636,6 +636,27 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         // Inline or trailing system message — do not push as chat turn
       }
     }
+    // Exclude confirmed trailing unmarked assistant prefills (e.g. `Narrator prefill:`) that do not
+    // exist in the live chat store when preceded by a real chat turn (H6-R25), preventing false
+    // Continue detection and keeping `chatEnd` aligned with the active user turn.
+    const storeFps = chatMeta?.storeTurnFingerprints;
+    if (storeFps && storeFps.size > 0 && chatIndices.length >= 2) {
+      while (chatIndices.length >= 2) {
+        const tailIdx = chatIndices[chatIndices.length - 1];
+        const tailMsg = list[tailIdx];
+        if (!tailMsg || tailMsg.role !== 'assistant' || isContinueMessage(tailMsg)) break;
+        const tailText = typeof tailMsg.content === 'string' ? tailMsg.content.trim() : '';
+        if (!tailText || storeFps.has(`assistant\0${tailText}`)) break;
+        const hasEarlierStoredTurn = chatIndices.slice(0, -1).some((prevIdx) => {
+          const pm = list[prevIdx];
+          if (!pm || (pm.role !== 'user' && pm.role !== 'assistant')) return false;
+          const pt = typeof pm.content === 'string' ? pm.content.trim() : '';
+          return Boolean(pt && storeFps.has(`${pm.role}\0${pt}`));
+        });
+        if (!hasEarlierStoredTurn) break;
+        chatIndices.pop();
+      }
+    }
   }
 
   const chatStart = chatIndices.length > 0 ? chatIndices[0] : list.length;

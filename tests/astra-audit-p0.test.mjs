@@ -11322,3 +11322,278 @@ test('Review #24 regressions: H6-R18 fully stripped & image-only multimodals, H6
     }
   }
 });
+
+test('Review #25 regressions: H6-R22 shared preset cards & stripped forks, H6-R23 live active user over stale cache, H6-R24 forked stripped newest user, H6-R25 shared assistant prefill caching', async () => {
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const makeMockFetch = () => async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    const answers = {};
+    for (const q of Object.keys(body?.questions || {})) {
+      if (q.endsWith('_action')) answers[q] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 };
+      else if (q.endsWith('_boundary')) answers[q] = { type: 'choice', choice: 'L0_line', confidence: 0.95 };
+      else if (q.endsWith('_source')) answers[q] = { type: 'choice', choice: 'status_tracker', confidence: 0.95 };
+      else if (q.endsWith('_contradiction')) answers[q] = { type: 'noul', noul: 0.1 };
+      else if (q.endsWith('_priority')) answers[q] = { type: 'score', score: 1.5 };
+    }
+    const payload = JSON.stringify({ model: 'typesafe/jev-1.14-test', answers, usage: { input_tokens: 100, output_tokens: 10, cost: 0.00001 } });
+    return { ok: true, status: 200, async json() { return JSON.parse(payload); }, async text() { return payload; } };
+  };
+  const makeDriver = (map) => ({
+    async getItem(k) { return map.has(k) ? map.get(k) : null; },
+    async setItem(k, v) { map.set(k, v); },
+    async removeItem(k) { map.delete(k); },
+  });
+
+  const u = (data, id) => ({ role: 'user', chatId: id, data });
+  const a = (data, id) => ({ role: 'char', chatId: id, data });
+  const pack = (entry, layout = 'none') => ({
+    role: entry.role === 'user' ? 'user' : 'assistant',
+    content: entry.data,
+    ...(layout === 'id' ? { removable: true, memo: entry.chatId } : layout === 'strip' ? { removable: true } : {}),
+  });
+  const mkReq = (ab, turns, hp = ab === 'A' ? 80 : 45) => [
+    {
+      role: 'system',
+      content: `${pad}<Status>\nQuest: ${ab === 'A' ? 'Find the crown' : 'Buy a cloak'}\nHP: ${hp}\n</Status>`,
+    },
+    marker,
+    ...turns,
+  ];
+
+  async function runIsolationScenario(label, A, B, turnsA, turnsB, opts = {}) {
+    const local = new Map();
+    const plugins = new Map();
+    const chats = [
+      { id: 'r25_chat_a', message: [...A] },
+      { id: 'r25_chat_b', message: [...B] },
+    ];
+    let idx = 1;
+    let pendingGate = null;
+    let clock = 21000;
+    const api = {
+      getLocalPluginStorage: async () => makeDriver(local),
+      pluginStorage: makeDriver(plugins),
+      getCurrentCharacterIndex: async () => {
+        if (pendingGate) {
+          const p = pendingGate;
+          pendingGate = null;
+          p.start();
+          await p.gate;
+        }
+        return 0;
+      },
+      getCurrentChatIndex: async () => idx,
+      getChatFromIndex: async (_c, j) => chats[j],
+      getCharacter: async () => ({ chaId: 'char_r25', name: 'R25Char', chatPage: idx, chats }),
+    };
+    const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      apiProvider: 'openrouter',
+      insertPosition: 'before_last_user',
+      blueprintReuseEnabled: false,
+      tailOptimizationEnabled: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-test-r25', 'openrouter');
+
+    const send = async (m) => {
+      clock += 42000;
+      return ctrl.handleBeforeRequest(m, 'model');
+    };
+    const getBState = () =>
+      [...local.values()]
+        .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+        .find((x) => x && x.scopeKey?.endsWith('r25_chat_b'));
+
+    if (opts.warm) {
+      chats[1].message = [...(opts.prior || B)];
+      await send(mkReq('B', opts.warm, 45));
+      assert.ok(getBState(), `${label}: warm setup must persist Chat B baseline`);
+      chats[1].message = [...B];
+    }
+
+    const beforeStr = JSON.stringify(getBState());
+    let startResolve;
+    let releaseResolve;
+    const started = new Promise((r) => { startResolve = r; });
+    pendingGate = { start: startResolve, gate: new Promise((r) => { releaseResolve = r; }) };
+    idx = 0;
+    const reqA = mkReq('A', turnsA, 80);
+    const pendingA = send(reqA);
+    await started;
+    idx = 1;
+    releaseResolve();
+    const outA = await pendingA;
+
+    assert.deepEqual(outA, reqA, `${label}: switched Chat A must return raw passthrough`);
+    assert.ok(!JSON.stringify(outA).includes('Buy a cloak'), `${label}: Chat A must never receive Chat B frozen context`);
+    assert.equal(JSON.stringify(getBState()), beforeStr, `${label}: Chat B persisted state must remain completely untouched`);
+
+    const outB = await send(mkReq('B', turnsB, 42));
+    assert.ok(!JSON.stringify(outB).includes('Find the crown'), `${label}: subsequent Chat B must never see Chat A quest`);
+    assert.ok(getBState(), `${label}: legitimate Chat B must maintain/establish its baseline`);
+  }
+
+  const base = [u('I enter the tower.', 'u1'), a('The gate creaks open.', 'a1')];
+  const ua = u('I look for the key.', 'a-u2');
+  const ub = u('I buy a cloak.', 'b-u2');
+  const aa = u('Keep going.', 'a-u2');
+  const old = u('Keep going.', 'b-u1');
+  const mart = [old, a('The merchant smiles.', 'b-a1'), ub];
+  const note = { role: 'user', content: '[Depth-1 Note] Keep prose vivid.' };
+  const post = { role: 'user', content: '[End] Reply now.' };
+  const image = { role: 'user', content: '', multimodals: [{ type: 'image', base64: 'AAAA' }] };
+
+  // H6-R22: Shared preset card (`[End] Reply now.`), fully stripped fork, fork media, old+note, old+post
+  for (const warm of [false, true]) {
+    await runIsolationScenario(
+      `H6-R22 shared_post_text (warm=${warm})`,
+      [ua],
+      [ub],
+      [pack(ua), post],
+      [pack(ub), post],
+      warm ? { warm: [pack(ub), post] } : {}
+    );
+    await runIsolationScenario(
+      `H6-R22 shared_post_image (warm=${warm})`,
+      [u('', 'a-u2')],
+      [ub],
+      [image, post],
+      [pack(ub), post],
+      warm ? { warm: [pack(ub), post] } : {}
+    );
+    await runIsolationScenario(
+      `H6-R22 stripped_fork (warm=${warm})`,
+      [...base, ua],
+      [...base, ub],
+      [...base, ua].map((e) => pack(e)),
+      [...base, ub].map((e) => pack(e)),
+      warm ? { warm: [...base, ub].map((e) => pack(e)) } : {}
+    );
+    await runIsolationScenario(
+      `H6-R22 stripped_fork_media (warm=${warm})`,
+      [...base, u('', 'a-u2')],
+      [...base, ub],
+      [...base.map((e) => pack(e)), image],
+      [...base, ub].map((e) => pack(e)),
+      warm ? { warm: [...base, ub].map((e) => pack(e)) } : {}
+    );
+    await runIsolationScenario(
+      `H6-R22 old_plus_note (warm=${warm})`,
+      [aa],
+      mart,
+      [note, pack(aa)],
+      [note, pack(ub)],
+      warm ? { warm: [note, pack(ub)] } : {}
+    );
+    await runIsolationScenario(
+      `H6-R22 old_plus_post (warm=${warm})`,
+      [aa],
+      mart,
+      [pack(aa), post],
+      [pack(ub), post],
+      warm ? { warm: [pack(ub), post] } : {}
+    );
+  }
+
+  // H6-R23: Stale cached user (`Keep going.`) must NEVER override contradictory live active user (`I buy a cloak.`)
+  for (const layout of ['strip', 'none', 'id']) {
+    await runIsolationScenario(
+      `H6-R23 stale_cache_vs_live (${layout})`,
+      [aa],
+      mart,
+      [pack(aa, layout)],
+      [pack(ub, layout)],
+      { prior: [old], warm: [pack(old, layout)] }
+    );
+  }
+
+  // H6-R24: Forked chats where historical turns keep canonical markers (`id`) and newest active user loses both memo & removable
+  for (const warm of [false, true]) {
+    const turnsA = [...base.map((e) => pack(e, 'id')), pack(ua, 'none')];
+    const turnsB = [...base.map((e) => pack(e, 'id')), pack(ub, 'none')];
+    await runIsolationScenario(
+      `H6-R24 forked_stripped_newest_user (warm=${warm})`,
+      [...base, ua],
+      [...base, ub],
+      turnsA,
+      turnsB,
+      warm ? { warm: turnsB } : {}
+    );
+  }
+
+  // H6-R25: Shared trailing assistant prefill (`Narrator prefill:`) must NOT disable caching or cause false Continue in fully stripped chats
+  {
+    const local = new Map();
+    const plugins = new Map();
+    const prefill = { role: 'assistant', content: 'Narrator prefill:' };
+    const histA = [
+      u('I enter the tower.', 'a-u1'),
+      a('The gate creaks open.', 'a-a1'),
+      u('I look for the key.', 'a-u2'),
+      a('A silver key hangs on the hook.', 'a-a2'),
+      u('I unlock the inner door.', 'a-u3'),
+    ];
+    const histB = [
+      u('I visit the market.', 'b-u1'),
+      a('The merchant smiles warmly.', 'b-a1'),
+      u('I buy a dark cloak.', 'b-u2'),
+      a('The cloak fits neatly over your armor.', 'b-a2'),
+      u('I head toward the eastern road.', 'b-u3'),
+    ];
+    const chats = [
+      { id: 'r25_prefill_a', message: [] },
+      { id: 'r25_prefill_b', message: [] },
+    ];
+    let idx = 0;
+    let clock = 25000;
+    const api = {
+      getLocalPluginStorage: async () => makeDriver(local),
+      pluginStorage: makeDriver(plugins),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => idx,
+      getChatFromIndex: async (_c, j) => chats[j],
+      getCharacter: async () => ({ chaId: 'char_r25_pre', name: 'R25Pre', chatPage: idx, chats }),
+    };
+    const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      apiProvider: 'openrouter',
+      insertPosition: 'before_last_user',
+      blueprintReuseEnabled: false,
+      tailOptimizationEnabled: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-test-r25-pre', 'openrouter');
+
+    const sendStrippedWithPrefill = async (chatIdx, ab, hist, count, hp) => {
+      idx = chatIdx;
+      chats[chatIdx].message = hist.slice(0, count);
+      clock += 10000;
+      return ctrl.handleBeforeRequest(
+        mkReq(ab, [...chats[chatIdx].message.map((e) => pack(e, 'none')), prefill], hp),
+        'model'
+      );
+    };
+
+    // Chat A advances cleanly across 3 turns with shared prefill
+    await sendStrippedWithPrefill(0, 'A', histA, 1, 100);
+    const outA2 = await sendStrippedWithPrefill(0, 'A', histA, 3, 85);
+    assert.ok(outA2.some((m) => m.name === DELTA_MSG_NAME), 'H6-R25: Chat A Turn 2 must advance & emit delta (no false Continue)');
+    const outA3 = await sendStrippedWithPrefill(0, 'A', histA, 5, 70);
+    assert.ok(outA3.some((m) => m.name === DELTA_MSG_NAME), 'H6-R25: Chat A Turn 3 must advance & emit delta');
+
+    // Chat B with the EXACT SAME trailing `Narrator prefill:` must establish baseline and advance cleanly
+    await sendStrippedWithPrefill(1, 'B', histB, 1, 50);
+    const stateB1 = [...local.values()]
+      .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+      .find((x) => x && x.scopeKey?.endsWith('r25_prefill_b'));
+    assert.ok(stateB1, 'H6-R25: Chat B with shared Narrator prefill must establish its own baseline');
+    const outB2 = await sendStrippedWithPrefill(1, 'B', histB, 3, 45);
+    assert.ok(outB2.some((m) => m.name === DELTA_MSG_NAME), 'H6-R25: Chat B Turn 2 must emit delta');
+    const outB3 = await sendStrippedWithPrefill(1, 'B', histB, 5, 40);
+    assert.ok(outB3.some((m) => m.name === DELTA_MSG_NAME), 'H6-R25: Chat B Turn 3 must emit delta');
+  }
+});

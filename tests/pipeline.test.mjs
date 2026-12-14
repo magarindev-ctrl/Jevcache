@@ -424,19 +424,21 @@ test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-ca
     );
     return ch;
   };
+  const allTailChatMessages = [
+    { chatId: 'm1', role: 'user', data: '첫 턴' },
+    { chatId: 'm2', role: 'char', data: '첫 응답' },
+    { chatId: 'm3', role: 'user', data: '둘째 턴' },
+    { chatId: 'm4', role: 'char', data: '둘째 응답' },
+    { chatId: 'm5', role: 'user', data: '셋째 턴' },
+  ];
+  let liveMsgCount = 1;
   api.getCharacter = async () => ({
     chaId: 'char-tail3',
     name: 'Aria',
     chats: [
       {
         id: 'chat-tail3',
-        message: [
-          { chatId: 'm1', role: 'user', data: '첫 턴' },
-          { chatId: 'm2', role: 'char', data: '첫 응답' },
-          { chatId: 'm3', role: 'user', data: '둘째 턴' },
-          { chatId: 'm4', role: 'char', data: '둘째 응답' },
-          { chatId: 'm5', role: 'user', data: '셋째 턴' },
-        ],
+        message: allTailChatMessages.slice(0, liveMsgCount),
       },
     ],
   });
@@ -458,6 +460,7 @@ test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-ca
   ];
 
   // Turn 0 baseline
+  liveMsgCount = 1;
   await ctrl.handleBeforeRequest(
     buildMsgs(100, [], '첫 턴', ['Episode 1: Arrived at the ancient gate. '.repeat(8)]),
     'model'
@@ -466,6 +469,7 @@ test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-ca
 
   // Turn 1: Call #1 (tail layout) + Call #2 (preChat diff) = 2 calls
   clock += 5000;
+  liveMsgCount = 3;
   const out1 = await ctrl.handleBeforeRequest(
     buildMsgs(
       90,
@@ -492,6 +496,7 @@ test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-ca
 
   // Turn 2: Reuses tailPlan (0 Call #1 calls!) + Call #2 diffs preChat & new Episode 3 = 1 call
   clock += 5000;
+  liveMsgCount = 5;
   const out2 = await ctrl.handleBeforeRequest(
     buildMsgs(
       80,
