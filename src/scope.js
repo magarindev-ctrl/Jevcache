@@ -1,4 +1,11 @@
-import { DELTA_TAGS, estimateTokens, hashText } from './config.js';
+import {
+  ACTIVE_LOREBOOK_MSG_NAME,
+  DELTA_TAGS,
+  LOREBOOK_POOL_MSG_NAME,
+  LOREBOOK_TAGS,
+  estimateTokens,
+  hashText,
+} from './config.js';
 
 export const CONTINUE_SENTINEL = '[Continue the last response]';
 export const DELTA_MSG_NAME = '__jevcache_delta__';
@@ -208,6 +215,30 @@ export function isDeltaMessage(msg) {
   return false;
 }
 
+export function isActiveLorebookMessage(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.name === ACTIVE_LOREBOOK_MSG_NAME) return true;
+  if (typeof msg.content === 'string') {
+    const trimmed = msg.content.trimStart();
+    if (trimmed.startsWith(`<${LOREBOOK_TAGS.activeEnvelope}`)) return true;
+  }
+  return false;
+}
+
+export function isLorebookPoolMessage(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.name === LOREBOOK_POOL_MSG_NAME) return true;
+  if (typeof msg.content === 'string') {
+    const trimmed = msg.content.trimStart();
+    if (trimmed.startsWith(`<${LOREBOOK_TAGS.poolEnvelope}`)) return true;
+  }
+  return false;
+}
+
+export function isJevcacheSyntheticMessage(msg) {
+  return isDeltaMessage(msg) || isActiveLorebookMessage(msg) || isLorebookPoolMessage(msg);
+}
+
 function isNewChatMarker(msg) {
   if (!msg || typeof msg !== 'object') return false;
   if (msg.memo === 'NewChat') return true;
@@ -232,7 +263,7 @@ function hasLineBoundedText(haystack, needle) {
 export function isChatTurnMessage(msg, chatMessageIds) {
   if (!msg || typeof msg !== 'object') return false;
   if (msg.role !== 'user' && msg.role !== 'assistant') return false;
-  if (msg.name === DELTA_MSG_NAME) return false;
+  if (isJevcacheSyntheticMessage(msg)) return false;
   if (typeof msg.name === 'string' && msg.name.startsWith('example_')) return false;
   if (typeof msg.memo === 'string' && NON_CHAT_MEMOS.has(msg.memo)) return false;
   if (isContinueMessage(msg)) return true;
@@ -298,7 +329,7 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
       for (let i = list.length - 1; i > curLastIdx; i--) {
         const m = list[i];
         if (!m || m.role !== 'user') continue;
-        if (m.name === DELTA_MSG_NAME) continue;
+        if (isJevcacheSyntheticMessage(m)) continue;
         if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
         if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
         const normContent = String(m.content || '').replace(/\r\n?/g, '\n');
@@ -474,7 +505,7 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
             const mk = list[k];
             if (!mk) return false;
             if (isNewChatMarker(mk)) return false;
-            if (mk.name === DELTA_MSG_NAME) continue;
+            if (isJevcacheSyntheticMessage(mk)) continue;
             if (chatIndexSet.has(k)) continue;
             if (mk.role !== 'user' && mk.role !== 'assistant') return false;
           }
@@ -483,7 +514,7 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         for (let k = curLast + 1; k < idx; k++) {
           const mk = list[k];
           if (!mk) return false;
-          if (mk.name === DELTA_MSG_NAME) continue;
+          if (isJevcacheSyntheticMessage(mk)) continue;
           if (chatIndexSet.has(k)) continue;
           if (mk.role !== 'user' && mk.role !== 'assistant') return false;
         }
@@ -503,7 +534,7 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         for (let i = lower; i <= upper; i++) {
           const m = list[i];
           if (!m || m.role !== anchorRole) continue;
-          if (m.name === DELTA_MSG_NAME) continue;
+          if (isJevcacheSyntheticMessage(m)) continue;
           if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
           if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
           const mMemo = typeof m.memo === 'string' ? m.memo.trim() : '';
@@ -626,7 +657,7 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     for (let i = startScan; i < list.length; i++) {
       const m = list[i];
       if (!m) continue;
-      if (m.name === DELTA_MSG_NAME) continue;
+      if (isJevcacheSyntheticMessage(m)) continue;
       if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
       if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
       if (m.role === 'user' || m.role === 'assistant') {
@@ -975,7 +1006,7 @@ function isPromotablePreChatUser(msg, chatMessageIds) {
   if (!msg || typeof msg !== 'object') return false;
   if (msg.role !== 'user') return false;
   if (hasMultimodal(msg)) return false;
-  if (isDeltaMessage(msg)) return false;
+  if (isJevcacheSyntheticMessage(msg)) return false;
   if (typeof msg.name === 'string' && msg.name.startsWith('example_')) return false;
   if (msg.removable === true) return false;
   if (typeof msg.memo === 'string' && chatMessageIds && chatMessageIds.has(msg.memo)) return false;
@@ -1621,7 +1652,7 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
 
   const isEligibleCandidate = (slot, msg) => {
     if (!msg || msg.role !== slot.role) return false;
-    if (hasMultimodal(msg) || isContinueMessage(msg) || isNewChatMarker(msg) || isDeltaMessage(msg)) {
+    if (hasMultimodal(msg) || isContinueMessage(msg) || isNewChatMarker(msg) || isJevcacheSyntheticMessage(msg)) {
       return false;
     }
     if (msg.removable === true) return false;
@@ -1955,7 +1986,7 @@ export function freezeHeavyKeptTailSlots(
       hasMultimodal(rawMsg) ||
       isContinueMessage(rawMsg) ||
       isNewChatMarker(rawMsg) ||
-      isDeltaMessage(rawMsg)
+      isJevcacheSyntheticMessage(rawMsg)
     ) {
       continue;
     }
@@ -2467,7 +2498,7 @@ function extractFilteredChatAlignEntries(
   const entries = [];
   for (const i of part.chatIndices) {
     const m = arr[i];
-    if (!m || isDeltaMessage(m)) continue;
+    if (!m || isJevcacheSyntheticMessage(m)) continue;
     const baseId = part.rescuedAnchors?.get(i) || getTurnMessageId(m, startOffset + i);
     const occ = idCounts.get(baseId) || 0;
     idCounts.set(baseId, occ + 1);
@@ -3105,6 +3136,7 @@ export async function resolveChatScope(api, messages, settings) {
   let chatMeta = null;
   let storeMessageCount = 0;
   const lorebookHints = [];
+  const lorebookEntries = [];
 
   if (api) {
     try {
@@ -3180,24 +3212,35 @@ export async function resolveChatScope(api, messages, settings) {
       // Fall back safely to message-derived scope
     }
 
-    if (settings?.useLorebookHints !== false && typeof api.getCurrentLorebookEntries === 'function') {
+    const needLorebookHints = settings?.useLorebookHints !== false;
+    const needDynamicLorebooks = settings?.dynamicLorebookIsolation !== false;
+    if (
+      (needLorebookHints || needDynamicLorebooks) &&
+      typeof api.getCurrentLorebookEntries === 'function'
+    ) {
       try {
         const entries = await api.getCurrentLorebookEntries();
         if (Array.isArray(entries)) {
           for (const e of entries) {
-            const body = typeof e?.content === 'string' ? e.content.trim() : '';
-            if (!body || body.length < 12) continue;
-            const name = String(e?.comment || e?.key || '').trim();
-            if (!name) continue;
-            lorebookHints.push({
-              name,
-              snippet: body.slice(0, 120),
-              alwaysActive: Boolean(e?.alwaysActive),
-            });
+            if (!e || typeof e !== 'object') continue;
+            if (needDynamicLorebooks) {
+              lorebookEntries.push(e);
+            }
+            if (needLorebookHints) {
+              const body = typeof e.content === 'string' ? e.content.trim() : '';
+              if (!body || body.length < 12) continue;
+              const name = String(e.comment || e.key || '').trim();
+              if (!name) continue;
+              lorebookHints.push({
+                name,
+                snippet: body.slice(0, 120),
+                alwaysActive: Boolean(e.alwaysActive),
+              });
+            }
           }
         }
       } catch {
-        // Optional hint only — ignore failures
+        // Optional metadata only — ignore failures
       }
     }
   }
@@ -3227,5 +3270,6 @@ export async function resolveChatScope(api, messages, settings) {
     liveChatMessageIds: chatMeta ? chatMeta.allChatIds : null,
     storeMessageCount,
     lorebookHints,
+    lorebookEntries,
   };
 }

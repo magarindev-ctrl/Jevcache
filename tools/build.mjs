@@ -12,6 +12,7 @@ export const MODULE_ORDER = [
   'src/storage.js',
   'src/jev-client.js',
   'src/scope.js',
+  'src/lorebook.js',
   'src/diff.js',
   'src/profiler.js',
   'src/rebuilder.js',

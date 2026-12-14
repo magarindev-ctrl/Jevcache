@@ -20,6 +20,7 @@ import {
   CONTINUE_SENTINEL,
   cloneMessages,
   hasMultimodal,
+  isJevcacheSyntheticMessage,
   multimodalFingerprint,
   rawMessagesHash,
   resolveChatScope,
@@ -141,7 +142,7 @@ export function createJevcacheController(api, options = {}) {
       if (
         (m.role === 'user' || m.role === 'assistant') &&
         m.removable !== false &&
-        m.name !== DELTA_MSG_NAME &&
+        !isJevcacheSyntheticMessage(m) &&
         !(typeof m.name === 'string' && m.name.startsWith('example_')) &&
         !(typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) &&
         (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0))
@@ -160,7 +161,7 @@ export function createJevcacheController(api, options = {}) {
       for (let i = startIdx; i < lastMarkedIdx; i++) {
         const m = msgs[i];
         if (!m || m.role !== 'assistant') continue;
-        if (m.removable === false || m.name === DELTA_MSG_NAME) continue;
+        if (m.removable === false || isJevcacheSyntheticMessage(m)) continue;
         if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
         if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
         const txt = extractMessageTextForScope(m);
@@ -174,7 +175,7 @@ export function createJevcacheController(api, options = {}) {
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
       if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
-      if (m.name === DELTA_MSG_NAME) continue;
+      if (isJevcacheSyntheticMessage(m)) continue;
       if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
       if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
       // Exclude explicit non-removable prompt/post cards (both user instructions and assistant prefills/cards, H6-R10 & H6-R13).
@@ -665,7 +666,7 @@ export function createJevcacheController(api, options = {}) {
       const storeFps = scope?.chatMeta?.storeTurnFingerprints;
       const isUnmarkedNonStorePost = (m) => {
         if (!m || (m.role !== 'user' && m.role !== 'assistant')) return false;
-        if (m.removable === true || m.name === DELTA_MSG_NAME) return false;
+        if (m.removable === true || isJevcacheSyntheticMessage(m)) return false;
         if (typeof m.name === 'string' && m.name.startsWith('example_')) return false;
         const memo = typeof m.memo === 'string' ? m.memo.trim() : '';
         if (memo && !NON_CHAT_MEMOS_SET.has(memo)) return false;
@@ -857,7 +858,7 @@ export function createJevcacheController(api, options = {}) {
           m &&
           (m.role === 'user' || m.role === 'assistant') &&
           m.removable !== false &&
-          m.name !== DELTA_MSG_NAME &&
+          !isJevcacheSyntheticMessage(m) &&
           !(typeof m.name === 'string' && m.name.startsWith('example_')) &&
           !(typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) &&
           (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0))
@@ -874,7 +875,7 @@ export function createJevcacheController(api, options = {}) {
       for (let i = lastMarkedIdx + 1; i < rawMessages.length; i++) {
         const m = rawMessages[i];
         if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
-        if (m.removable === false || m.name === DELTA_MSG_NAME) continue;
+        if (m.removable === false || isJevcacheSyntheticMessage(m)) continue;
         if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
         if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
         const txt = extractMessageTextForScope(m);
@@ -1120,6 +1121,11 @@ export function createJevcacheController(api, options = {}) {
       settings.adaptiveTailRefinement !== false ? '1' : '0',
       settings.blueprintReuseEnabled !== false ? '1' : '0',
       settings.useLorebookHints !== false ? '1' : '0',
+      settings.dynamicLorebookIsolation !== false ? '1' : '0',
+      settings.lorebookPoolEnabled !== false ? '1' : '0',
+      settings.lorebookPoolMinTokens ?? 400,
+      settings.maxLorebookPoolTokens ?? 12000,
+      settings.maxLorebookPoolEntries ?? 24,
       settings.maxJevCallsPerTurn || 3,
       settings.actionConfidenceThreshold ?? 0.6,
       settings.boundaryConfidenceThreshold ?? 0.55,
@@ -1367,6 +1373,7 @@ export function createJevcacheController(api, options = {}) {
             liveChatMessageIds: scope.liveChatMessageIds,
             chatMeta: scope.chatMeta,
             lorebookHints: scope.lorebookHints,
+            lorebookEntries: scope.lorebookEntries,
             settings,
             apiKey,
             nowMs: execNowMs,
@@ -1705,6 +1712,8 @@ export function createJevcacheController(api, options = {}) {
       turnsTracked: Array.isArray(state.turnHistory) ? state.turnHistory.length : 0,
       hoistedTailSlots: frozenSlots.filter((s) => s?.action === 'hoist_static_to_prefix').length,
       frozenMemorySlots: frozenSlots.filter((s) => s?.action === 'freeze_base_and_diff').length,
+      lorebookPoolEntries: Number(state.lorebookPool?.totalPoolEntries || 0),
+      lorebookPoolTokens: Number(state.lorebookPool?.totalPoolTokens || 0),
       blueprintSlotCount: slots.length,
       blueprintSlots: slots
         .sort((a, b) => (b.hitCount || 0) - (a.hitCount || 0) || (b.lastSeenAtMs || 0) - (a.lastSeenAtMs || 0))

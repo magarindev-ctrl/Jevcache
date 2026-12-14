@@ -225,6 +225,7 @@ Jevcache/
 │   ├── config.js           # 기본 설정, 임계값, 모델 슬러그(~typesafe/jev-latest), 정규화
 │   ├── storage.js          # pluginStorage / getLocalPluginStorage 분리(API 키 로컬), Ledger LRU, 로그 마스킹
 │   ├── scope.js            # 캐릭터·채팅 scopeKey 식별, 첫 요청/리롤/수정/Continue 감지
+│   ├── lorebook.js         # 동적 로어북 Pre-Diff 패턴 A/B 무손실 분할, 3계층 활성 영역, Content-Addressed Pool
 │   ├── diff.js             # 메시지 공통 프리픽스 스캔, 세그먼트 분할(XML/MD/문단/줄), Hunk 및 L0~L4 후보 경계 생성
 │   ├── profiler.js         # 최근 3턴 변동 프로파일 압축(stabilityMap·궤적) 및 채팅별 캐싱 청사진(Blueprint) 학습·재사용
 │   ├── jev-client.js       # OpenRouter Decisions API 클라이언트, 3턴 프로파일 직렬화, 타임아웃·Fail-Open, usage.cost 집계
@@ -239,7 +240,8 @@ Jevcache/
     ├── profiler.test.mjs   # 3턴 변동 프로파일 압축, 청사진 3턴 확정·재사용·이상치 가드 테스트
     ├── rebuilder.test.mjs  # 프리픽스 바이트 동결, 슬라이딩 윈도우, 청사진 학습·재사용, Ledger·Epoch Reset 테스트
     ├── jev-client.test.mjs # Decisions API 요청/응답 파싱, 3턴 프로파일 28KB 예산, 저신뢰 폴백, 타임아웃 Fail-Open 테스트
-    └── pipeline.test.mjs   # 로어북·상태창·리롤·수정·멀티모달·슬라이딩 윈도우·청사진 재사용 종단간(E2E) 시나리오 테스트
+    ├── pipeline.test.mjs   # 로어북·상태창·리롤·수정·멀티모달·슬라이딩 윈도우·청사진 재사용 종단간(E2E) 시나리오 테스트
+    └── lorebook-3tier.test.mjs # 동적 로어북 3계층(패턴 A/B, CBS, 슬라이딩/Continue/Reroll, Content-Addressed Pool) 회귀 테스트
 ```
 
 ---
@@ -291,3 +293,28 @@ Jevcache/
   2. **4턴 이후 (재사용 단계)**: 동일 슬롯에 예상 크기 범위 내의 변경만 발생하면 외부 판정 API를 호출하지 않고(`외부 판정 호출 0회 · $0 · 로컬 즉시 처리`) 청사진 규칙을 적용합니다.
   3. **안전 이상치 가드**: 처음 보는 신규 슬롯(새 로어북 발동 등), 변경 크기가 기존 평균 대비 4배 이상 급증한 경우, 또는 학습된 경계 레벨이 사라진 경우에만 해당 Hunk만 Jev로 재검증합니다.
   4. **루틴 리베이스 보존**: 비활성 TTL 만료나 누적 델타 상한 등 루틴 리베이스 시에는 학습된 청사진을 유지하고, 프리셋 전면 교체·과거 대화 삭제·수동 초기화 시에만 청사진을 초기화합니다.
+
+---
+
+## 10. 동적 로어북 3계층 아키텍처 & Content-Addressed Pool (v0.4.0)
+
+조건부 키워드로 수시 발동/비활성화되는 동적 로어북을 영속 상태 델타 원장(`<turn_context_updates>`)에 굽지 않고 물리적으로 분리해, 비활성화 시 잔류 문맥 오염과 불필요한 Jev 호출·`changeRatio` 리베이스를 근본 제거합니다.
+
+```text
+[Tier 1: Frozen Prefix (정적 preChat + 상시 활성 로어북 + 이전 대화)]
+  -> [Tier 1.5: 선택적 Lorebook Reference Pool (<lorebook_reference_pool>, 대형 정적 반복 항목 1회 동결)]
+  -> [Tier 2: 영속 상태 Delta Ledger (<turn_context_updates>, 상태창·장기기억 등 영속 변화)]
+  -> [Tier 3: 비영속 현재 활성 동적 로어북 영역 (<active_lorebook_context>, 현재 턴 전용 · 비활성 시 물리 제거)]
+  -> [최신 유저 메시지 (before_last_user 기준, deferredTail로 다음 턴에 바이트-정확 편입)]
+  -> [Kept Post Messages]
+```
+
+- **Pre-Diff 결정적 분할 (`src/lorebook.js`)**:
+  - **패턴 A (독립 메시지)**: `preChat`의 동적 로어북 단일 메시지를 diff·`promotePreChatMessages`·Blueprint·`changeRatio` 계산 전에 분리.
+  - **패턴 B (단일 메시지 내 무손실 분할)**: 단일 `preChat` 메시지에 합쳐진 1개 이상 동적 로어북을 인접 구분선 최대 1개 단위로 분할하고, 매 분할마다 `reconstructPatternBMessage(residualPieces, extractedSpans) === originalContent`를 자가 검증(불일치 시 분할 중단 후 원문 유지).
+  - **CBS 안전 가드**: 선형 시간(`O(n)`) 리터럴 앵커 매칭(`>= 24` 비공백 문자 & `>= 40%` 정적 비율)을 요구하며, 순수 CBS(`{{getvar::...}}`)는 무리하게 분리하지 않고 기존 Jev diff 경로로 안전 폴백.
+- **선택적 Content-Addressed Pool**:
+  - `logicalKey`(항목 고유 ID), `renderedHash`(실제 렌더링 해시), `contentLabel`(단조 증가 `LP-k` / `LD-m`)을 엄격 분리.
+  - 2회 이상 동일 `renderedHash`로 활성화된 비-CBS 대형 항목(`>= lorebookPoolMinTokens`, 기본 `400` 토큰)만 1회 동결하고 이후 `<active_lorebook_ref id="LP-k" />`로 축약. 슬라이딩 윈도우에서도 참조 무결성을 위해 `frozenPreChat` 직후에 풀 메시지를 고정 유지.
+  - CBS/내용 변이(`A -> B -> A` 포함) 감지 시 해당 `logicalKey`는 Epoch 동안 영구 `mutated` 처리하고 기존 `LP-k`를 무효화하여 `mode="update"` + `supersedes` 전문만 출력(stale `ref` 금지).
+  - 풀 토큰/항목 상한(`maxLorebookPoolTokens` 기본 `12,000`, `maxLorebookPoolEntries` 기본 `24`) 초과 시 루틴 자동 리베이스(`lorebook_pool_limit`)로 Blueprint와 `tailPlan`을 보존한 채 정리.

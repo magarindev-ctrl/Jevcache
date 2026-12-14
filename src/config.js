@@ -1,4 +1,4 @@
-export const VERSION = '0.3.13';
+export const VERSION = '0.4.0';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -69,6 +69,17 @@ export const DELTA_TAGS = Object.freeze({
   retained: 'retained_references',
 });
 
+export const ACTIVE_LOREBOOK_MSG_NAME = '__jevcache_active_lorebook__';
+export const LOREBOOK_POOL_MSG_NAME = '__jevcache_lorebook_pool__';
+
+export const LOREBOOK_TAGS = Object.freeze({
+  activeEnvelope: 'active_lorebook_context',
+  activeEntry: 'active_lorebook',
+  activeRef: 'active_lorebook_ref',
+  poolEnvelope: 'lorebook_reference_pool',
+  poolEntry: 'pool_entry',
+});
+
 export const SOURCE_CATEGORY_LABELS = Object.freeze({
   lorebook: '로어북',
   status_tracker: '상태창',
@@ -105,6 +116,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
   maxStateBytes: 24000,
   maxHunksPerBatch: 8,
   useLorebookHints: true,
+  dynamicLorebookIsolation: true,
+  lorebookPoolEnabled: true,
+  lorebookPoolMinTokens: 400,
+  maxLorebookPoolTokens: 12000,
+  maxLorebookPoolEntries: 24,
   debugLogging: true,
 });
 
@@ -255,6 +271,29 @@ export function normalizeSettings(raw) {
       true
     ),
     useLorebookHints: input.useLorebookHints !== false,
+    dynamicLorebookIsolation: input.dynamicLorebookIsolation !== false,
+    lorebookPoolEnabled: input.lorebookPoolEnabled !== false,
+    lorebookPoolMinTokens: clampNumber(
+      input.lorebookPoolMinTokens,
+      DEFAULT_SETTINGS.lorebookPoolMinTokens,
+      100,
+      8000,
+      true
+    ),
+    maxLorebookPoolTokens: clampNumber(
+      input.maxLorebookPoolTokens,
+      DEFAULT_SETTINGS.maxLorebookPoolTokens,
+      1000,
+      100000,
+      true
+    ),
+    maxLorebookPoolEntries: clampNumber(
+      input.maxLorebookPoolEntries,
+      DEFAULT_SETTINGS.maxLorebookPoolEntries,
+      1,
+      100,
+      true
+    ),
     debugLogging: input.debugLogging !== false,
   };
 }

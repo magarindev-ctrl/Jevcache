@@ -720,6 +720,20 @@ export function createSettingsUI(controller) {
         draft.useLorebookHints = e.target.checked;
       },
     });
+    const dynamicLorebookCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.dynamicLorebookIsolation !== false,
+      onChange: (e) => {
+        draft.dynamicLorebookIsolation = e.target.checked;
+      },
+    });
+    const lorebookPoolCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.lorebookPoolEnabled !== false,
+      onChange: (e) => {
+        draft.lorebookPoolEnabled = e.target.checked;
+      },
+    });
     const blueprintCheck = el('input', {
       type: 'checkbox',
       checked: draft.blueprintReuseEnabled,
@@ -826,6 +840,14 @@ export function createSettingsUI(controller) {
       ]),
       el('label', { className: 'jc-check' }, [loreHintCheck, '활성 로어북 이름 힌트 수집 (출처 라벨 정확도 향상)']),
       el('label', { className: 'jc-check' }, [
+        dynamicLorebookCheck,
+        '동적 로어북 3계층 격리 (비활성 로어북 물리 제거 · Jev 호출 0회 · 권장)',
+      ]),
+      el('label', { className: 'jc-check' }, [
+        lorebookPoolCheck,
+        '대형 반복 로어북 참조 풀 동결 (2회차 정적 활성 시 참조 ID로 축약)',
+      ]),
+      el('label', { className: 'jc-check' }, [
         debugLoggingCheck,
         '진단 로그 기록 (최근 80건 마스킹 저장 · 끄면 요청/초기화/연결 테스트 로그 미기록)',
       ]),
@@ -876,6 +898,11 @@ export function createSettingsUI(controller) {
         ? `후미 배치 최적화 활성: 고정 후미 카드 승격 ${currentScopeInfo.hoistedTailSlots || 0}개 · 장기기억 동결/델타 분리 ${currentScopeInfo.frozenMemorySlots || 0}개`
         : null;
 
+    const lorebookPoolSummaryLine =
+      currentScopeInfo && (currentScopeInfo.lorebookPoolEntries || 0) > 0
+        ? `동적 로어북 참조 풀: ${currentScopeInfo.lorebookPoolEntries}개 동결 · 약 ${(currentScopeInfo.lorebookPoolTokens || 0).toLocaleString()} 토큰`
+        : null;
+
     const blueprintSummaryLine =
       currentScopeInfo && currentScopeInfo.blueprintSlotCount > 0
         ? `학습된 청사진 슬롯 ${currentScopeInfo.blueprintSlotCount}개 (관측 ${currentScopeInfo.turnsTracked}턴): ` +
@@ -896,6 +923,7 @@ export function createSettingsUI(controller) {
           : '현재 채팅에 저장된 캐시 기준점이 아직 없습니다 (다음 전송 시 자동 생성).',
       }),
       tailPlanSummaryLine ? el('p', { className: 'jc-help', text: tailPlanSummaryLine }) : null,
+      lorebookPoolSummaryLine ? el('p', { className: 'jc-help', text: lorebookPoolSummaryLine }) : null,
       blueprintSummaryLine ? el('p', { className: 'jc-help', text: blueprintSummaryLine }) : null,
       el('div', { className: 'jc-grid' }, [
         el('div', { className: 'jc-field' }, [
@@ -1011,6 +1039,48 @@ export function createSettingsUI(controller) {
               value: draft.contradictionWarningThreshold,
               onInput: (e) => {
                 draft.contradictionWarningThreshold = Number(e.target.value);
+              },
+            }),
+          ]),
+          el('div', { className: 'jc-field' }, [
+            el('label', { text: '로어북 풀 최소 토큰 (100~8000)' }),
+            el('input', {
+              className: 'jc-input',
+              type: 'number',
+              min: 100,
+              max: 8000,
+              step: 100,
+              value: draft.lorebookPoolMinTokens ?? 400,
+              onInput: (e) => {
+                draft.lorebookPoolMinTokens = Number(e.target.value);
+              },
+            }),
+          ]),
+          el('div', { className: 'jc-field' }, [
+            el('label', { text: '로어북 풀 최대 누적 토큰 (1000~100000)' }),
+            el('input', {
+              className: 'jc-input',
+              type: 'number',
+              min: 1000,
+              max: 100000,
+              step: 1000,
+              value: draft.maxLorebookPoolTokens ?? 12000,
+              onInput: (e) => {
+                draft.maxLorebookPoolTokens = Number(e.target.value);
+              },
+            }),
+          ]),
+          el('div', { className: 'jc-field' }, [
+            el('label', { text: '로어북 풀 최대 항목 수 (1~100)' }),
+            el('input', {
+              className: 'jc-input',
+              type: 'number',
+              min: 1,
+              max: 100,
+              step: 1,
+              value: draft.maxLorebookPoolEntries ?? 24,
+              onInput: (e) => {
+                draft.maxLorebookPoolEntries = Number(e.target.value);
               },
             }),
           ]),

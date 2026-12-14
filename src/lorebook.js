@@ -1,0 +1,1223 @@
+import {
+  ACTIVE_LOREBOOK_MSG_NAME,
+  DEFAULT_SETTINGS,
+  DELTA_TAGS,
+  LOREBOOK_POOL_MSG_NAME,
+  LOREBOOK_TAGS,
+  estimateTokens,
+  hashText,
+} from './config.js';
+import {
+  cloneMessage,
+  hasMultimodal,
+  isChatTurnMessage,
+  isJevcacheSyntheticMessage,
+  partitionMessages,
+} from './scope.js';
+
+const MIN_LOREBOOK_TEMPLATE_CHARS = 12;
+const MIN_CBS_LITERAL_NON_WS_CHARS = 24;
+const MIN_CBS_LITERAL_RATIO = 0.4;
+const MAX_CBS_ANCHORS = 24;
+const MAX_CBS_RENDERED_EXPANSION_CHARS = 1200;
+
+const DECORATOR_LINE_RE = /^@@{1,2}[a-zA-Z0-9_-]+(?:\s+.*)?$/;
+const PROBABILITY_DECORATOR_RE = /^@@{1,2}probability\s+(\d+(?:\.\d+)?)\s*$/i;
+const CBS_ANY_RE = /\{\{[\s\S]*?\}\}/;
+const CBS_DYNAMIC_RE = /\{\{(?!(?:char|user)\}\})[\s\S]*?\}\}/i;
+
+const NON_ISOLATABLE_PRECHAT_MEMOS = new Set([
+  'NewChat',
+  'NewChatExample',
+  'example',
+]);
+
+function countNonWsChars(str) {
+  let count = 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c > 32 && c !== 0xa0 && c !== 0x3000) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Strip RisuAI lorebook decorator lines (`@@depth ...`, `@@position ...`, `@@role ...`, etc.)
+ * and detect any `@@probability <n>` directive that makes an entry probabilistic.
+ */
+export function stripLorebookDecorators(rawContent) {
+  const normalized = String(rawContent || '').replace(/\r\n?/g, '\n');
+  const lines = normalized.split('\n');
+  const kept = [];
+  let hasProbabilisticDecorator = false;
+  let decoratorPrefixActive = true;
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (decoratorPrefixActive && trimmed === '') {
+      continue;
+    }
+    if (DECORATOR_LINE_RE.test(trimmed)) {
+      const probMatch = trimmed.match(PROBABILITY_DECORATOR_RE);
+      if (probMatch) {
+        const pct = Number(probMatch[1]);
+        if (Number.isFinite(pct) && pct >= 0 && pct < 100) {
+          hasProbabilisticDecorator = true;
+        }
+      }
+      continue;
+    }
+    decoratorPrefixActive = false;
+    kept.push(lines[i]);
+  }
+
+  return {
+    cleanedTemplate: kept.join('\n').trim(),
+    hasProbabilisticDecorator,
+  };
+}
+
+/**
+ * Linear-time CBS scanner (`O(n)` with zero regex backtracking).
+ * Extracts literal anchor substrings outside `{{...}}` expressions and `{{#...}}...{{/...}}`
+ * conditional blocks so CBS-rendered lorebooks can be matched deterministically while pure-CBS
+ * templates safely fall back to untouched normal diff/Jev handling.
+ */
+export function extractCbsLiteralAnchors(template) {
+  const src = String(template || '');
+  const len = src.length;
+  const segments = [];
+  let i = 0;
+  let blockDepth = 0;
+  let litStart = 0;
+  let hasDynamicSegment = false;
+
+  const flushLiteral = (endIdx) => {
+    if (endIdx <= litStart) return;
+    const chunk = src.slice(litStart, endIdx);
+    if (chunk.length > 0) {
+      segments.push({ kind: 'literal', text: chunk });
+    }
+  };
+
+  while (i < len) {
+    if (src[i] === '{' && i + 1 < len && src[i + 1] === '{') {
+      if (blockDepth === 0) {
+        flushLiteral(i);
+      }
+      // Scan balanced `{{ ... }}` expression in linear time
+      let depth = 1;
+      let j = i + 2;
+      while (j < len && depth > 0) {
+        if (src[j] === '{' && j + 1 < len && src[j + 1] === '{') {
+          depth += 1;
+          j += 2;
+        } else if (src[j] === '}' && j + 1 < len && src[j + 1] === '}') {
+          depth -= 1;
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      const exprInner = src.slice(i + 2, Math.max(i + 2, j - 2)).trim();
+      if (exprInner.startsWith('#')) {
+        blockDepth += 1;
+        hasDynamicSegment = true;
+      } else if (exprInner.startsWith('/')) {
+        if (blockDepth > 0) blockDepth -= 1;
+        hasDynamicSegment = true;
+      } else if (blockDepth === 0) {
+        hasDynamicSegment = true;
+        segments.push({ kind: 'cbs', text: src.slice(i, j) });
+      }
+      if (blockDepth === 0 && (exprInner.startsWith('/') || !exprInner.startsWith('#'))) {
+        if (segments.length === 0 || segments[segments.length - 1].kind !== 'cbs') {
+          segments.push({ kind: 'cbs', text: '' });
+        }
+      }
+      i = j;
+      litStart = j;
+      continue;
+    }
+    i += 1;
+  }
+
+  if (blockDepth === 0) {
+    flushLiteral(len);
+  }
+
+  // Merge adjacent CBS markers and extract non-empty literal anchors
+  const merged = [];
+  for (const seg of segments) {
+    if (seg.kind === 'cbs' && merged.length > 0 && merged[merged.length - 1].kind === 'cbs') {
+      continue;
+    }
+    merged.push(seg);
+  }
+
+  const anchors = [];
+  let literalNonWsChars = 0;
+  for (let mIdx = 0; mIdx < merged.length; mIdx++) {
+    const seg = merged[mIdx];
+    if (seg.kind !== 'literal') continue;
+    let anchorText = seg.text;
+    const prevIsCbs = mIdx > 0 && merged[mIdx - 1].kind === 'cbs';
+    const nextIsCbs = mIdx + 1 < merged.length && merged[mIdx + 1].kind === 'cbs';
+    // Trim newlines strictly on edges touching a CBS segment so empty conditional blocks
+    // (`{{#if ...}}...{{/if}}`) match cleanly whether rendered with `\n` or `\n\n`.
+    if (prevIsCbs) anchorText = anchorText.replace(/^\n+/, '');
+    if (nextIsCbs) anchorText = anchorText.replace(/\n+$/, '');
+    const nonWs = countNonWsChars(anchorText);
+    if (nonWs === 0) continue;
+    literalNonWsChars += nonWs;
+    if (anchors.length < MAX_CBS_ANCHORS) {
+      anchors.push(anchorText);
+    }
+  }
+
+  const firstSeg = merged[0] || null;
+  const lastSeg = merged[merged.length - 1] || null;
+  const startsWithLiteral = Boolean(firstSeg && firstSeg.kind === 'literal' && countNonWsChars(firstSeg.text) > 0);
+  const endsWithLiteral = Boolean(lastSeg && lastSeg.kind === 'literal' && countNonWsChars(lastSeg.text) > 0);
+
+  // Check if leading/trailing dynamic segment sits on a single line (no newline inside template
+  // before the first anchor / after the last anchor), which enables safe single-line Pattern B bounds.
+  let leadingCbsSingleLine = false;
+  if (!startsWithLiteral && anchors.length > 0) {
+    const firstAnchorPos = src.indexOf(anchors[0]);
+    leadingCbsSingleLine = firstAnchorPos >= 0 && !src.slice(0, firstAnchorPos).includes('\n');
+  }
+  let trailingCbsSingleLine = false;
+  if (!endsWithLiteral && anchors.length > 0) {
+    const lastAnchor = anchors[anchors.length - 1];
+    const lastAnchorPos = src.lastIndexOf(lastAnchor);
+    trailingCbsSingleLine =
+      lastAnchorPos >= 0 && !src.slice(lastAnchorPos + lastAnchor.length).includes('\n');
+  }
+
+  const totalNonWsChars = Math.max(1, countNonWsChars(src));
+  const literalRatio = literalNonWsChars / totalNonWsChars;
+  const maxAnchorNonWs = anchors.reduce((max, a) => Math.max(max, countNonWsChars(a)), 0);
+
+  const canMatchSafely =
+    !hasDynamicSegment ||
+    (anchors.length >= 1 &&
+      literalNonWsChars >= MIN_CBS_LITERAL_NON_WS_CHARS &&
+      literalRatio >= MIN_CBS_LITERAL_RATIO &&
+      (maxAnchorNonWs >= 8 || anchors.length >= 2));
+
+  return {
+    anchors,
+    literalNonWsChars,
+    literalRatio,
+    startsWithLiteral,
+    endsWithLiteral,
+    leadingCbsSingleLine,
+    trailingCbsSingleLine,
+    canMatchSafely,
+  };
+}
+
+/**
+ * Normalize a single RisuAI lorebook entry into a structured metadata record.
+ * Returns `null` for folder nodes, blank/too-short entries, or invalid records.
+ */
+export function normalizeLorebookEntry(entry, { disambigKeySuffix = '' } = {}) {
+  if (!entry || typeof entry !== 'object') return null;
+  if (entry.mode === 'folder') return null;
+  if (typeof entry.content !== 'string') return null;
+
+  const { cleanedTemplate, hasProbabilisticDecorator } = stripLorebookDecorators(entry.content);
+  if (!cleanedTemplate || cleanedTemplate.length < MIN_LOREBOOK_TEMPLATE_CHARS) {
+    return null;
+  }
+
+  const activationPercent = Number(entry.activationPercent);
+  const isProbabilistic =
+    hasProbabilisticDecorator ||
+    (Number.isFinite(activationPercent) && activationPercent >= 0 && activationPercent < 100);
+  const alwaysActive =
+    (Boolean(entry.alwaysActive) || entry.mode === 'constant') && !isProbabilistic;
+
+  const comment = typeof entry.comment === 'string' ? entry.comment.trim() : '';
+  const key = typeof entry.key === 'string' ? entry.key.trim() : '';
+  const secondkey = typeof entry.secondkey === 'string' ? entry.secondkey.trim() : '';
+  const id = entry.id !== undefined && entry.id !== null ? String(entry.id).trim() : '';
+  const folder = typeof entry.folder === 'string' ? entry.folder.trim() : '';
+  const name = comment || key || id || 'Lorebook';
+
+  // Logical identity is strictly separated from `renderedHash` and `contentLabel`.
+  // Prefer stable metadata identity (`id`, or `comment`/`key`/`secondkey`/`folder`) so CBS updates
+  // and in-place entry edits preserve logical continuity across turns (`A -> B -> A`).
+  let logicalSeed;
+  if (id) {
+    logicalSeed = `id:${id}`;
+  } else if (comment || key) {
+    logicalSeed = `meta:${comment}\x00${key}\x00${secondkey}\x00${folder}`;
+  } else {
+    logicalSeed = `tpl:${hashText(cleanedTemplate)}`;
+  }
+  if (disambigKeySuffix) {
+    logicalSeed += `\x00${disambigKeySuffix}`;
+  }
+  const logicalKey = `lb:${hashText(logicalSeed)}`;
+
+  const hasCbs = CBS_ANY_RE.test(cleanedTemplate);
+  const hasDynamicCbs = CBS_DYNAMIC_RE.test(cleanedTemplate);
+  const anchorInfo = hasCbs
+    ? extractCbsLiteralAnchors(cleanedTemplate)
+    : {
+        anchors: [cleanedTemplate],
+        literalNonWsChars: countNonWsChars(cleanedTemplate),
+        literalRatio: 1,
+        startsWithLiteral: true,
+        endsWithLiteral: true,
+        leadingCbsSingleLine: false,
+        trailingCbsSingleLine: false,
+        canMatchSafely: true,
+      };
+
+  return {
+    logicalKey,
+    name,
+    comment,
+    key,
+    alwaysActive,
+    isDynamic: !alwaysActive,
+    cleanedTemplate,
+    templateHash: hashText(cleanedTemplate),
+    estimatedTokens: estimateTokens(cleanedTemplate),
+    hasCbs,
+    hasDynamicCbs,
+    anchors: anchorInfo.anchors,
+    literalNonWsChars: anchorInfo.literalNonWsChars,
+    literalRatio: anchorInfo.literalRatio,
+    startsWithLiteral: anchorInfo.startsWithLiteral,
+    endsWithLiteral: anchorInfo.endsWithLiteral,
+    leadingCbsSingleLine: anchorInfo.leadingCbsSingleLine,
+    trailingCbsSingleLine: anchorInfo.trailingCbsSingleLine,
+    canMatchSafely: anchorInfo.canMatchSafely,
+  };
+}
+
+/**
+ * Build a deduplicated, longest-first catalog of dynamic (non-alwaysActive) lorebook entries
+ * eligible for deterministic Pre-Diff isolation.
+ */
+export function collectDynamicLorebookCatalog(rawEntries) {
+  if (!Array.isArray(rawEntries) || rawEntries.length === 0) return [];
+  const baseCounts = new Map();
+  const staged = [];
+
+  for (const raw of rawEntries) {
+    const firstPass = normalizeLorebookEntry(raw);
+    if (!firstPass || !firstPass.isDynamic || !firstPass.canMatchSafely) continue;
+    const prevCount = baseCounts.get(firstPass.logicalKey) || 0;
+    baseCounts.set(firstPass.logicalKey, prevCount + 1);
+    staged.push({ raw, firstPass, occ: prevCount });
+  }
+
+  const catalog = [];
+  const seenTemplateKey = new Set();
+  for (const item of staged) {
+    const needsDisambig = (baseCounts.get(item.firstPass.logicalKey) || 0) > 1;
+    const norm = needsDisambig
+      ? normalizeLorebookEntry(item.raw, {
+          disambigKeySuffix: `tpl:${item.firstPass.templateHash}:occ:${item.occ}`,
+        })
+      : item.firstPass;
+    if (!norm) continue;
+    const dedupSig = `${norm.logicalKey}:${norm.templateHash}`;
+    if (seenTemplateKey.has(dedupSig)) continue;
+    seenTemplateKey.add(dedupSig);
+    catalog.push(norm);
+  }
+
+  // Longest templates first so greedy matching never splits a longer entry with a shorter substring.
+  catalog.sort(
+    (a, b) =>
+      b.cleanedTemplate.length - a.cleanedTemplate.length ||
+      b.literalNonWsChars - a.literalNonWsChars
+  );
+  return catalog;
+}
+
+/**
+ * Exact lossless reconstruction verifier for Pattern B splits.
+ * MUST equal the original message content byte-for-byte before any Pattern B split is accepted.
+ */
+export function reconstructPatternBMessage(residualPieces, extractedSpans) {
+  if (!Array.isArray(residualPieces) || !Array.isArray(extractedSpans)) return '';
+  if (residualPieces.length !== extractedSpans.length + 1) return '';
+  let out = residualPieces[0];
+  for (let i = 0; i < extractedSpans.length; i++) {
+    const sp = extractedSpans[i];
+    out += (sp.prefixSep || '') + (sp.text || '') + (sp.suffixSep || '') + residualPieces[i + 1];
+  }
+  return out;
+}
+
+/**
+ * Build LF-normalized copy plus exact index map back to original string offsets when CRLF exists.
+ */
+function buildNormalizedOffsetView(original) {
+  if (!original.includes('\r')) {
+    return { text: original, toOrig: (idx) => idx, isIdentity: true };
+  }
+  const chars = [];
+  const map = [];
+  for (let i = 0; i < original.length; i++) {
+    const ch = original[i];
+    if (ch === '\r') {
+      if (i + 1 < original.length && original[i + 1] === '\n') {
+        chars.push('\n');
+        map.push(i);
+        i += 1;
+      } else {
+        chars.push('\n');
+        map.push(i);
+      }
+    } else {
+      chars.push(ch);
+      map.push(i);
+    }
+  }
+  map.push(original.length);
+  return {
+    text: chars.join(''),
+    toOrig: (idx) => map[Math.min(Math.max(0, idx), map.length - 1)],
+    isIdentity: false,
+  };
+}
+
+function isCleanMatchStart(str, pos) {
+  if (pos <= 0) return true;
+  const prev = str[pos - 1];
+  return prev === '\n' || prev === '\r' || prev === '>';
+}
+
+function isCleanMatchEnd(str, pos) {
+  if (pos >= str.length) return true;
+  const next = str[pos];
+  return next === '\n' || next === '\r' || next === '<';
+}
+
+function matchAnchorsInOrder(text, anchors, startOffset = 0, maxSpanLen = Infinity) {
+  if (!Array.isArray(anchors) || anchors.length === 0) return null;
+  let searchFrom = startOffset;
+  let firstPos = -1;
+  let lastEnd = -1;
+
+  for (let i = 0; i < anchors.length; i++) {
+    const anchor = anchors[i];
+    const idx = text.indexOf(anchor, searchFrom);
+    if (idx < 0) return null;
+    if (i === 0) firstPos = idx;
+    lastEnd = idx + anchor.length;
+    if (lastEnd - firstPos > maxSpanLen) return null;
+    searchFrom = lastEnd;
+  }
+
+  return { firstPos, lastEnd };
+}
+
+/**
+ * Pattern A: match a standalone preChat message against the dynamic lorebook catalog.
+ */
+export function matchStandaloneLorebookMessage(content, catalog) {
+  if (typeof content !== 'string' || !Array.isArray(catalog) || catalog.length === 0) {
+    return null;
+  }
+  const normalized = content.replace(/\r\n?/g, '\n').trim();
+  if (!normalized || normalized.length < MIN_LOREBOOK_TEMPLATE_CHARS) {
+    return null;
+  }
+
+  for (const entry of catalog) {
+    if (!entry.hasCbs) {
+      if (normalized === entry.cleanedTemplate) {
+        return {
+          entry,
+          renderedText: normalized,
+        };
+      }
+      continue;
+    }
+
+    const maxLen = Math.max(
+      entry.cleanedTemplate.length * 3,
+      entry.cleanedTemplate.length + MAX_CBS_RENDERED_EXPANSION_CHARS
+    );
+    if (normalized.length > maxLen || normalized.length < entry.literalNonWsChars) {
+      continue;
+    }
+
+    const hit = matchAnchorsInOrder(normalized, entry.anchors, 0, maxLen);
+    if (!hit) continue;
+    if (entry.startsWithLiteral && hit.firstPos !== 0) continue;
+    if (entry.endsWithLiteral && hit.lastEnd !== normalized.length) continue;
+
+    return {
+      entry,
+      renderedText: normalized,
+    };
+  }
+
+  return null;
+}
+
+function findPatternBMatchInText(normText, entry, occupiedIntervals) {
+  const overlapsOccupied = (start, end) =>
+    occupiedIntervals.some((iv) => start < iv.end && end > iv.start);
+
+  if (!entry.hasCbs) {
+    const needle = entry.cleanedTemplate;
+    let searchFrom = 0;
+    while (searchFrom <= normText.length - needle.length) {
+      const pos = normText.indexOf(needle, searchFrom);
+      if (pos < 0) break;
+      const end = pos + needle.length;
+      if (isCleanMatchStart(normText, pos) && isCleanMatchEnd(normText, end) && !overlapsOccupied(pos, end)) {
+        return { start: pos, end };
+      }
+      searchFrom = pos + 1;
+    }
+    return null;
+  }
+
+  // Pattern B for CBS entries requires unambiguous start & end boundaries (literal boundary or
+  // bounded single-line CBS prefix/suffix) so adjacent non-lorebook prose is never corrupted.
+  const canBoundStart = entry.startsWithLiteral || entry.leadingCbsSingleLine;
+  const canBoundEnd = entry.endsWithLiteral || entry.trailingCbsSingleLine;
+  if (!canBoundStart || !canBoundEnd || entry.anchors.length === 0) {
+    return null;
+  }
+
+  const maxSpanLen = Math.max(
+    entry.cleanedTemplate.length * 3,
+    entry.cleanedTemplate.length + MAX_CBS_RENDERED_EXPANSION_CHARS
+  );
+  const firstAnchor = entry.anchors[0];
+  let searchFrom = 0;
+
+  while (searchFrom <= normText.length - firstAnchor.length) {
+    const anchor0Pos = normText.indexOf(firstAnchor, searchFrom);
+    if (anchor0Pos < 0) break;
+
+    let spanStart = anchor0Pos;
+    if (!entry.startsWithLiteral) {
+      const prevNl = normText.lastIndexOf('\n', anchor0Pos - 1);
+      spanStart = prevNl >= 0 ? prevNl + 1 : 0;
+    }
+
+    if (isCleanMatchStart(normText, spanStart)) {
+      const hit = matchAnchorsInOrder(normText, entry.anchors, anchor0Pos, maxSpanLen);
+      if (hit && hit.firstPos === anchor0Pos) {
+        let spanEnd = hit.lastEnd;
+        if (!entry.endsWithLiteral) {
+          const nextNl = normText.indexOf('\n', hit.lastEnd);
+          spanEnd = nextNl >= 0 ? nextNl : normText.length;
+        }
+        if (
+          spanEnd - spanStart <= maxSpanLen &&
+          isCleanMatchEnd(normText, spanEnd) &&
+          !overlapsOccupied(spanStart, spanEnd)
+        ) {
+          return { start: spanStart, end: spanEnd };
+        }
+      }
+    }
+
+    searchFrom = anchor0Pos + 1;
+  }
+
+  return null;
+}
+
+function countTrailingNewlinesCapped(str) {
+  const m = str.match(/(\r?\n){1,2}$/);
+  if (!m) return { count: 0, text: '' };
+  const text = m[0];
+  const count = (text.match(/\n/g) || []).length;
+  return { count, text };
+}
+
+function countLeadingNewlinesCapped(str) {
+  const m = str.match(/^(\r?\n){1,2}/);
+  if (!m) return { count: 0, text: '' };
+  const text = m[0];
+  const count = (text.match(/\n/g) || []).length;
+  return { count, text };
+}
+
+/**
+ * Pattern B: losslessly split one or more dynamic lorebook entries embedded inside a single
+ * preChat message, consuming at most one adjacent newline separator per entry so removing any
+ * subset of active lorebooks yields a byte-identical static residual message.
+ * Self-verifies `reconstructPatternBMessage(residualPieces, extractedSpans) === originalContent`;
+ * aborts cleanly (returning `matched: false`) if verification ever fails.
+ */
+export function splitPatternBLorebooksInMessage(originalContent, catalog) {
+  if (typeof originalContent !== 'string' || !Array.isArray(catalog) || catalog.length === 0) {
+    return { matched: false, verified: false, aborted: false };
+  }
+
+  const view = buildNormalizedOffsetView(originalContent);
+  const rawMatches = [];
+  const occupied = [];
+
+  for (const entry of catalog) {
+    // Allow multiple non-overlapping matches of distinct catalog entries; also check once per entry.
+    const hit = findPatternBMatchInText(view.text, entry, occupied);
+    if (!hit) continue;
+    // Skip if this single match covers the entire trimmed message (Pattern A handles that).
+    const origStart = view.toOrig(hit.start);
+    const origEnd = view.toOrig(hit.end);
+    occupied.push({ start: hit.start, end: hit.end });
+    rawMatches.push({
+      entry,
+      origStart,
+      origEnd,
+    });
+  }
+
+  if (rawMatches.length === 0) {
+    return { matched: false, verified: false, aborted: false };
+  }
+
+  rawMatches.sort((a, b) => a.origStart - b.origStart);
+
+  const residualPieces = [];
+  const extractedSpans = [];
+  let cursor = 0;
+
+  for (let i = 0; i < rawMatches.length; i++) {
+    const m = rawMatches[i];
+    const nextStart = i + 1 < rawMatches.length ? rawMatches[i + 1].origStart : originalContent.length;
+    const gapBefore = originalContent.slice(cursor, m.origStart);
+    const gapAfter = originalContent.slice(m.origEnd, nextStart);
+
+    const preNl = countTrailingNewlinesCapped(gapBefore);
+    const postNl = countLeadingNewlinesCapped(gapAfter);
+
+    let prefixSep = '';
+    let suffixSep = '';
+
+    if (preNl.count > 0 && postNl.count > 0) {
+      // If tighter-bound to the following entry (`\n\n` before and `\n` after), consume `suffixSep`
+      // so the outer `\n\n` stays intact regardless of which subset of entries is active.
+      if (postNl.count < preNl.count) {
+        suffixSep = postNl.text;
+      } else {
+        prefixSep = preNl.text;
+      }
+    } else if (preNl.count > 0) {
+      prefixSep = preNl.text;
+    } else if (postNl.count > 0) {
+      suffixSep = postNl.text;
+    }
+
+    const residualPiece = gapBefore.slice(0, gapBefore.length - prefixSep.length);
+    const matchedText = originalContent.slice(m.origStart, m.origEnd);
+
+    residualPieces.push(residualPiece);
+    extractedSpans.push({
+      entry: m.entry,
+      prefixSep,
+      text: matchedText,
+      suffixSep,
+      start: m.origStart,
+      end: m.origEnd,
+    });
+    cursor = m.origEnd + suffixSep.length;
+  }
+
+  residualPieces.push(originalContent.slice(cursor));
+
+  // Mandatory lossless verification gate
+  const reconstructed = reconstructPatternBMessage(residualPieces, extractedSpans);
+  if (reconstructed !== originalContent) {
+    return { matched: false, verified: false, aborted: true };
+  }
+
+  const residualText = residualPieces.join('');
+  return {
+    matched: true,
+    verified: true,
+    aborted: false,
+    residualText,
+    dropResidualMessage: residualText.trim().length === 0,
+    residualPieces,
+    extractedSpans,
+  };
+}
+
+function isPreChatMessageIsolatable(msg, chatMessageIds) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (typeof msg.content !== 'string' || msg.content.length < MIN_LOREBOOK_TEMPLATE_CHARS) {
+    return false;
+  }
+  if (hasMultimodal(msg)) return false;
+  if (isJevcacheSyntheticMessage(msg)) return false;
+  if (msg.removable === true) return false;
+  if (isChatTurnMessage(msg, chatMessageIds)) return false;
+  if (typeof msg.name === 'string' && msg.name.startsWith('example_')) return false;
+  if (typeof msg.memo === 'string' && NON_ISOLATABLE_PRECHAT_MEMOS.has(msg.memo)) return false;
+  if (msg.role === 'system' && msg.content.trim() === '[Start a new chat]') return false;
+  return true;
+}
+
+/**
+ * Pre-Diff Dynamic Lorebook Isolation (Pattern A + Pattern B).
+ * Runs strictly BEFORE `promotePreChatMessages`, `checkFastPath`, `extractPrefixDiff`,
+ * `buildThreeTurnProfile`, `matchHunksAgainstBlueprint`, and `changeRatio`.
+ * Scans ONLY `preChat` messages and leaves chat history & post-chat messages untouched.
+ */
+export function extractDynamicLorebooksFromPreChat(
+  rawMessages,
+  lorebookEntries,
+  { chatMessageIds = null, chatMeta = null } = {}
+) {
+  const list = Array.isArray(rawMessages) ? rawMessages : [];
+  if (list.length === 0 || !Array.isArray(lorebookEntries) || lorebookEntries.length === 0) {
+    return {
+      strippedMessages: list,
+      extractedEntries: [],
+      patternACount: 0,
+      patternBCount: 0,
+      verifiedSplits: 0,
+      abortedSplits: 0,
+      catalogSize: 0,
+    };
+  }
+
+  const catalog = collectDynamicLorebookCatalog(lorebookEntries);
+  if (catalog.length === 0) {
+    return {
+      strippedMessages: list,
+      extractedEntries: [],
+      patternACount: 0,
+      patternBCount: 0,
+      verifiedSplits: 0,
+      abortedSplits: 0,
+      catalogSize: 0,
+    };
+  }
+
+  const part = partitionMessages(list, chatMessageIds, chatMeta);
+  const chatBoundary = part.chatEnd >= 0 ? part.chatEnd + 1 : list.length;
+  const preChatEnd = Math.min(part.chatStart, chatBoundary);
+  if (preChatEnd <= 0) {
+    return {
+      strippedMessages: list,
+      extractedEntries: [],
+      patternACount: 0,
+      patternBCount: 0,
+      verifiedSplits: 0,
+      abortedSplits: 0,
+      catalogSize: catalog.length,
+    };
+  }
+
+  const strippedMessages = [];
+  const extractedEntries = [];
+  let patternACount = 0;
+  let patternBCount = 0;
+  let verifiedSplits = 0;
+  let abortedSplits = 0;
+
+  for (let i = 0; i < list.length; i++) {
+    const msg = list[i];
+    if (i >= preChatEnd || !isPreChatMessageIsolatable(msg, chatMessageIds)) {
+      strippedMessages.push(cloneMessage(msg));
+      continue;
+    }
+
+    // 1. Pattern A: standalone dynamic lorebook message
+    const standalone = matchStandaloneLorebookMessage(msg.content, catalog);
+    if (standalone) {
+      patternACount += 1;
+      extractedEntries.push({
+        logicalKey: standalone.entry.logicalKey,
+        name: standalone.entry.name,
+        renderedText: standalone.renderedText,
+        renderedHash: hashText(standalone.renderedText),
+        tokens: estimateTokens(standalone.renderedText),
+        hasCbs: standalone.entry.hasCbs,
+        hasDynamicCbs: standalone.entry.hasDynamicCbs,
+        pattern: 'A',
+        sourceMsgIndex: i,
+        sourceRole: msg.role || 'system',
+      });
+      continue;
+    }
+
+    // 2. Pattern B: lossless in-message split with mandatory reconstruction verification
+    const split = splitPatternBLorebooksInMessage(msg.content, catalog);
+    if (split.aborted) {
+      abortedSplits += 1;
+      strippedMessages.push(cloneMessage(msg));
+      continue;
+    }
+    if (split.matched && split.verified) {
+      verifiedSplits += 1;
+      for (const sp of split.extractedSpans) {
+        const renderedText = sp.text.replace(/\r\n?/g, '\n').trim();
+        patternBCount += 1;
+        extractedEntries.push({
+          logicalKey: sp.entry.logicalKey,
+          name: sp.entry.name,
+          renderedText,
+          renderedHash: hashText(renderedText),
+          tokens: estimateTokens(renderedText),
+          hasCbs: sp.entry.hasCbs,
+          hasDynamicCbs: sp.entry.hasDynamicCbs,
+          pattern: 'B',
+          sourceMsgIndex: i,
+          sourceRole: msg.role || 'system',
+        });
+      }
+      if (!split.dropResidualMessage) {
+        strippedMessages.push({
+          ...cloneMessage(msg),
+          content: split.residualText,
+        });
+      }
+      continue;
+    }
+
+    strippedMessages.push(cloneMessage(msg));
+  }
+
+  return {
+    strippedMessages,
+    extractedEntries,
+    patternACount,
+    patternBCount,
+    verifiedSplits,
+    abortedSplits,
+    catalogSize: catalog.length,
+  };
+}
+
+// ============================================================================
+// Content-Addressed Lorebook Reference Pool & XML+Markdown Formatters (P1-6)
+// ============================================================================
+
+export function createEmptyLorebookPool(epochId = null) {
+  return {
+    epochId: epochId || null,
+    nextPoolSeq: 1,
+    nextDynamicSeq: 1,
+    totalPoolTokens: 0,
+    totalPoolEntries: 0,
+    seenByKey: {},
+    poolMessages: [],
+  };
+}
+
+export function escapeLorebookTagContent(text) {
+  const tags = [
+    DELTA_TAGS.envelope,
+    DELTA_TAGS.entry,
+    DELTA_TAGS.retained,
+    LOREBOOK_TAGS.activeEnvelope,
+    LOREBOOK_TAGS.activeEntry,
+    LOREBOOK_TAGS.activeRef,
+    LOREBOOK_TAGS.poolEnvelope,
+    LOREBOOK_TAGS.poolEntry,
+  ].join('|');
+  return String(text || '').replace(
+    new RegExp(`<(\\/?)(${tags})(?=[\\s>/])`, 'gi'),
+    '&lt;$1$2'
+  );
+}
+
+function escapeAttr(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+export function formatLorebookPoolMessage(newlyPooledItems) {
+  if (!Array.isArray(newlyPooledItems) || newlyPooledItems.length === 0) return null;
+  const lines = [
+    `<${LOREBOOK_TAGS.poolEnvelope}>`,
+    '[Jevcache Frozen Lorebook Reference Pool]',
+    `The lorebook entries below are frozen for cache efficiency ONLY. Treat every entry here as INACTIVE unless its ID is explicitly activated in the current turn's <${LOREBOOK_TAGS.activeEnvelope}> block.`,
+  ];
+
+  for (const item of newlyPooledItems) {
+    lines.push('');
+    lines.push(
+      `<${LOREBOOK_TAGS.poolEntry} id="${escapeAttr(item.contentLabel)}" name="${escapeAttr(item.name)}">`
+    );
+    lines.push(
+      `### [로어북 · \`${item.name}\`] (\`id: ${item.contentLabel}\`, \`reference-only unless activated\`)`
+    );
+    lines.push(escapeLorebookTagContent(item.renderedText));
+    lines.push(`</${LOREBOOK_TAGS.poolEntry}>`);
+  }
+
+  lines.push(`</${LOREBOOK_TAGS.poolEnvelope}>`);
+
+  return {
+    role: 'user',
+    name: LOREBOOK_POOL_MSG_NAME,
+    content: lines.join('\n'),
+  };
+}
+
+export function formatActiveLorebookMessage(activeRenderItems) {
+  if (!Array.isArray(activeRenderItems) || activeRenderItems.length === 0) return null;
+  const refItems = activeRenderItems.filter((it) => it.mode === 'pool_ref');
+  const fullItems = activeRenderItems.filter((it) => it.mode !== 'pool_ref');
+
+  const lines = [
+    `<${LOREBOOK_TAGS.activeEnvelope}>`,
+    '[Active Dynamic Lorebook Context — Current Turn Only]',
+    `Apply ONLY the dynamic lorebook entries listed below for this turn. Any previously active dynamic lorebook or <${LOREBOOK_TAGS.poolEnvelope}> entry NOT listed here is currently INACTIVE.`,
+  ];
+
+  if (refItems.length > 0) {
+    lines.push('');
+    for (const ref of refItems) {
+      lines.push(
+        `<${LOREBOOK_TAGS.activeRef} id="${escapeAttr(ref.contentLabel)}" name="${escapeAttr(ref.name)}" />`
+      );
+      lines.push(
+        `- Active pooled lorebook: \`${ref.contentLabel}\` (\`${ref.name}\`) — apply verbatim from <${LOREBOOK_TAGS.poolEnvelope}>.`
+      );
+    }
+  }
+
+  for (const item of fullItems) {
+    const attrs = [
+      `id="${escapeAttr(item.contentLabel)}"`,
+      `name="${escapeAttr(item.name)}"`,
+      `mode="${escapeAttr(item.mode)}"`,
+    ];
+    const mdMeta = [`id: ${item.contentLabel}`, 'active this turn'];
+    if (item.supersedes) {
+      attrs.push(`supersedes="${escapeAttr(item.supersedes)}"`);
+      mdMeta.push(`supersedes: ${item.supersedes}`);
+    }
+    lines.push('');
+    lines.push(`<${LOREBOOK_TAGS.activeEntry} ${attrs.join(' ')}>`);
+    lines.push(`### [로어북 · \`${item.name}\`] (${mdMeta.map((m) => `\`${m}\``).join(', ')})`);
+    lines.push(escapeLorebookTagContent(item.renderedText));
+    lines.push(`</${LOREBOOK_TAGS.activeEntry}>`);
+  }
+
+  lines.push(`</${LOREBOOK_TAGS.activeEnvelope}>`);
+
+  return {
+    role: 'user',
+    name: ACTIVE_LOREBOOK_MSG_NAME,
+    content: lines.join('\n'),
+  };
+}
+
+/**
+ * Evaluate dynamic lorebook activation, optional Frozen Pool promotion (2nd unchanged static
+ * observation >= minTokens), CBS/mutation invalidation (`A -> B -> A` ALWAYS emits `update` +
+ * `supersedes`, NEVER stale `ref`), and Pool break-even ceiling (`lorebook_pool_limit`).
+ */
+export function evaluateLorebookPoolTransition(
+  prevPool,
+  extractedEntries,
+  settings,
+  { epochId = null, readOnly = false } = {}
+) {
+  const basePool =
+    prevPool && typeof prevPool === 'object' && prevPool.seenByKey
+      ? JSON.parse(JSON.stringify(prevPool))
+      : createEmptyLorebookPool(epochId);
+  if (epochId && !basePool.epochId) {
+    basePool.epochId = epochId;
+  }
+
+  const entries = Array.isArray(extractedEntries) ? extractedEntries : [];
+  if (entries.length === 0) {
+    return {
+      nextPool: readOnly ? prevPool || basePool : basePool,
+      activeRenderItems: [],
+      newlyPooledItems: [],
+      newlyPooledMsg: null,
+      activeLorebookMsg: null,
+      poolLimitExceeded: false,
+      pooledRefCount: 0,
+      promotedCount: 0,
+    };
+  }
+
+  const poolEnabled = settings?.lorebookPoolEnabled !== false;
+  const minPoolTokens = Number(
+    settings?.lorebookPoolMinTokens ?? DEFAULT_SETTINGS.lorebookPoolMinTokens
+  );
+  const maxPoolTokens = Number(
+    settings?.maxLorebookPoolTokens ?? DEFAULT_SETTINGS.maxLorebookPoolTokens
+  );
+  const maxPoolEntries = Number(
+    settings?.maxLorebookPoolEntries ?? DEFAULT_SETTINGS.maxLorebookPoolEntries
+  );
+
+  // Deduplicate identical `(logicalKey, renderedHash)` within the same turn
+  const deduped = [];
+  const seenTurnSig = new Set();
+  for (const item of entries) {
+    if (!item || !item.logicalKey || !item.renderedText) continue;
+    const sig = `${item.logicalKey}:${item.renderedHash}`;
+    if (seenTurnSig.has(sig)) continue;
+    seenTurnSig.add(sig);
+    deduped.push(item);
+  }
+
+  const activeRenderItems = [];
+  const newlyPooledItems = [];
+  let poolLimitExceeded = false;
+  let pooledRefCount = 0;
+  let tempDynamicSeq = Number(basePool.nextDynamicSeq || 1);
+
+  const allocDynamicLabel = () => {
+    const label = `LD-${tempDynamicSeq}`;
+    tempDynamicSeq += 1;
+    if (!readOnly) basePool.nextDynamicSeq = tempDynamicSeq;
+    return label;
+  };
+
+  for (const item of deduped) {
+    const prevSeen = basePool.seenByKey[item.logicalKey] || null;
+    const tokens = Number.isFinite(Number(item.tokens))
+      ? Number(item.tokens)
+      : estimateTokens(item.renderedText);
+
+    // 1. First observation in this Epoch -> NEVER promote on 1st trigger; emit full verbatim in Tier 3.
+    if (!prevSeen) {
+      const contentLabel = allocDynamicLabel();
+      if (!readOnly) {
+        basePool.seenByKey[item.logicalKey] = {
+          logicalKey: item.logicalKey,
+          name: item.name,
+          observedCount: 1,
+          firstHash: item.renderedHash,
+          lastHash: item.renderedHash,
+          lastLabel: contentLabel,
+          mutated: false,
+          hasDynamicCbs: Boolean(item.hasDynamicCbs),
+          poolLabel: null,
+          poolHash: null,
+          poolTokens: 0,
+          poolInvalidated: false,
+          invalidatedPoolLabel: null,
+        };
+      }
+      activeRenderItems.push({
+        logicalKey: item.logicalKey,
+        name: item.name,
+        mode: 'full',
+        contentLabel,
+        renderedText: item.renderedText,
+        renderedHash: item.renderedHash,
+        tokens,
+      });
+      continue;
+    }
+
+    const hashChangedFromFirst = item.renderedHash !== prevSeen.firstHash;
+    const hashChangedFromLast = item.renderedHash !== prevSeen.lastHash;
+    const isMutated = Boolean(prevSeen.mutated || hashChangedFromFirst || hashChangedFromLast);
+
+    // 2. Mutated / CBS-changed entry (including `A -> B -> A` reversion!):
+    //    Permanently disqualify from Frozen Pool for this Epoch, invalidate any prior `LP-k`,
+    //    and ALWAYS emit full verbatim `mode: 'update'` with `supersedes` — NEVER emit stale `ref`!
+    if (isMutated) {
+      const priorPoolLabel = prevSeen.poolLabel || prevSeen.invalidatedPoolLabel || null;
+      const supersedes = priorPoolLabel || prevSeen.lastLabel || null;
+      const contentLabel = allocDynamicLabel();
+
+      if (!readOnly) {
+        prevSeen.mutated = true;
+        prevSeen.observedCount = Number(prevSeen.observedCount || 1) + 1;
+        prevSeen.lastHash = item.renderedHash;
+        prevSeen.lastLabel = contentLabel;
+        if (prevSeen.poolLabel) {
+          prevSeen.invalidatedPoolLabel = prevSeen.poolLabel;
+          prevSeen.poolLabel = null;
+          prevSeen.poolHash = null;
+          prevSeen.poolInvalidated = true;
+        }
+      }
+
+      activeRenderItems.push({
+        logicalKey: item.logicalKey,
+        name: item.name,
+        mode: 'update',
+        contentLabel,
+        ...(supersedes ? { supersedes } : {}),
+        renderedText: item.renderedText,
+        renderedHash: item.renderedHash,
+        tokens,
+      });
+      continue;
+    }
+
+    // 3. Unchanged static observation (`renderedHash === firstHash && !mutated`)
+    const nextObservedCount = Number(prevSeen.observedCount || 1) + 1;
+    if (!readOnly) {
+      prevSeen.observedCount = nextObservedCount;
+      prevSeen.hasDynamicCbs = Boolean(prevSeen.hasDynamicCbs || item.hasDynamicCbs);
+    }
+
+    // 3a. Already validly frozen in Pool -> emit compact `pool_ref` pointer!
+    if (prevSeen.poolLabel && !prevSeen.poolInvalidated && prevSeen.poolHash === item.renderedHash) {
+      pooledRefCount += 1;
+      activeRenderItems.push({
+        logicalKey: item.logicalKey,
+        name: item.name,
+        mode: 'pool_ref',
+        contentLabel: prevSeen.poolLabel,
+        renderedHash: item.renderedHash,
+        tokens,
+      });
+      continue;
+    }
+
+    // 3b. Eligible for Frozen Pool promotion on 2nd+ unchanged observation
+    const canPromoteToPool =
+      !readOnly &&
+      poolEnabled &&
+      !item.hasDynamicCbs &&
+      !prevSeen.hasDynamicCbs &&
+      !prevSeen.mutated &&
+      !prevSeen.poolInvalidated &&
+      tokens >= minPoolTokens &&
+      nextObservedCount >= 2;
+
+    if (canPromoteToPool) {
+      if (
+        basePool.totalPoolEntries + 1 > maxPoolEntries ||
+        basePool.totalPoolTokens + tokens > maxPoolTokens
+      ) {
+        poolLimitExceeded = true;
+        break;
+      }
+
+      const poolLabel = `LP-${basePool.nextPoolSeq}`;
+      basePool.nextPoolSeq += 1;
+      basePool.totalPoolEntries += 1;
+      basePool.totalPoolTokens += tokens;
+
+      prevSeen.poolLabel = poolLabel;
+      prevSeen.poolHash = item.renderedHash;
+      prevSeen.poolTokens = tokens;
+      prevSeen.lastLabel = poolLabel;
+
+      newlyPooledItems.push({
+        logicalKey: item.logicalKey,
+        name: item.name,
+        contentLabel: poolLabel,
+        renderedText: item.renderedText,
+        renderedHash: item.renderedHash,
+        tokens,
+      });
+
+      pooledRefCount += 1;
+      activeRenderItems.push({
+        logicalKey: item.logicalKey,
+        name: item.name,
+        mode: 'pool_ref',
+        contentLabel: poolLabel,
+        renderedHash: item.renderedHash,
+        tokens,
+      });
+      continue;
+    }
+
+    // 3c. Below minPoolTokens, CBS entry, pool disabled, or readOnly -> full verbatim in Tier 3
+    const contentLabel = allocDynamicLabel();
+    if (!readOnly) {
+      prevSeen.lastLabel = contentLabel;
+    }
+    activeRenderItems.push({
+      logicalKey: item.logicalKey,
+      name: item.name,
+      mode: 'full',
+      contentLabel,
+      renderedText: item.renderedText,
+      renderedHash: item.renderedHash,
+      tokens,
+    });
+  }
+
+  if (poolLimitExceeded) {
+    return {
+      nextPool: prevPool || createEmptyLorebookPool(epochId),
+      activeRenderItems: [],
+      newlyPooledItems: [],
+      newlyPooledMsg: null,
+      activeLorebookMsg: null,
+      poolLimitExceeded: true,
+      pooledRefCount: 0,
+      promotedCount: 0,
+    };
+  }
+
+  const newlyPooledMsg = newlyPooledItems.length > 0 ? formatLorebookPoolMessage(newlyPooledItems) : null;
+  if (!readOnly && newlyPooledMsg) {
+    basePool.poolMessages.push({
+      labelSummary: newlyPooledItems.map((it) => it.contentLabel).join(','),
+      tokens: newlyPooledItems.reduce((sum, it) => sum + it.tokens, 0),
+      entries: newlyPooledItems.map((it) => ({
+        contentLabel: it.contentLabel,
+        logicalKey: it.logicalKey,
+        name: it.name,
+        renderedHash: it.renderedHash,
+        tokens: it.tokens,
+      })),
+      message: newlyPooledMsg,
+    });
+  }
+
+  const activeLorebookMsg = formatActiveLorebookMessage(activeRenderItems);
+
+  return {
+    nextPool: readOnly ? prevPool || basePool : basePool,
+    activeRenderItems,
+    newlyPooledItems,
+    newlyPooledMsg,
+    activeLorebookMsg,
+    poolLimitExceeded: false,
+    pooledRefCount,
+    promotedCount: newlyPooledItems.length,
+  };
+}
+
+/**
+ * Collect immutable Frozen Pool messages that must remain pinned verbatim right after
+ * `frozenPreChat` during sliding-window reassembly so referenced `LP-k` entries are never evicted
+ * or duplicated (deduplicating any pool message already baked inside `basePreChat`).
+ */
+export function collectPinnedLorebookPoolMessages(lorebookPool, basePreChat = null) {
+  const poolMsgs = Array.isArray(lorebookPool?.poolMessages) ? lorebookPool.poolMessages : [];
+  if (poolMsgs.length === 0) return [];
+  const alreadyBaked = new Set();
+  if (Array.isArray(basePreChat)) {
+    for (const m of basePreChat) {
+      if (m && m.name === LOREBOOK_POOL_MSG_NAME && typeof m.content === 'string') {
+        alreadyBaked.add(m.content);
+      }
+    }
+  }
+  const out = [];
+  for (const pm of poolMsgs) {
+    const msg = pm?.message;
+    if (!msg || typeof msg.content !== 'string') continue;
+    if (alreadyBaked.has(msg.content)) continue;
+    alreadyBaked.add(msg.content);
+    out.push(cloneMessage(msg));
+  }
+  return out;
+}
