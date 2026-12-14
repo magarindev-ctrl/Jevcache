@@ -34,6 +34,7 @@ import {
   validateTailPlan,
   detectReroll,
   detectRewrittenHistory,
+  alignSlidingChatCorrespondence,
 } from './scope.js';
 import {
   extractPrefixZone,
@@ -280,11 +281,36 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
   // container (H1-R33).
   if (hunk.changeKind === 'removed') {
     const rm = hunk.removedMeta || null;
-    const removedOwners = Array.isArray(rm?.removedOwners) ? rm.removedOwners : [];
-    const removedSpecs = Array.isArray(rm?.removedFieldSpecs) ? rm.removedFieldSpecs : [];
-    const removedSubs = Array.isArray(rm?.removedSubScopes) ? rm.removedSubScopes : [];
+    const allScopes = rm
+      ? [rm, ...(Array.isArray(rm.extraScopes) ? rm.extraScopes : [])]
+      : [];
+    const removedOwners = [];
+    const seenOwnerKeys = new Set();
+    const removedSpecs = [];
+    const removedSubs = [];
+    const seenSubs = new Set();
+    let anyOverflow = false;
+    for (const s of allScopes) {
+      if (!s) continue;
+      if (s.removedFieldCoverage === 'overflow') anyOverflow = true;
+      for (const o of Array.isArray(s.removedOwners) ? s.removedOwners : []) {
+        if (o?.key && !seenOwnerKeys.has(o.key)) {
+          seenOwnerKeys.add(o.key);
+          removedOwners.push(o);
+        }
+      }
+      for (const sp of Array.isArray(s.removedFieldSpecs) ? s.removedFieldSpecs : []) {
+        removedSpecs.push(s.containerInstanceId ? `${s.containerInstanceId}:${sp}` : sp);
+      }
+      for (const ss of Array.isArray(s.removedSubScopes) ? s.removedSubScopes : []) {
+        if (!seenSubs.has(ss)) {
+          seenSubs.add(ss);
+          removedSubs.push(ss);
+        }
+      }
+    }
     const detailTok =
-      removedSpecs.length > 0 && rm?.removedFieldCoverage !== 'overflow'
+      removedSpecs.length > 0 && !anyOverflow
         ? `:f:${hashText(removedSpecs.join('|'))}`
         : `:h:${hashText(String(hunk.beforeText || '').trim().slice(0, 200))}`;
     let remKey;
@@ -623,21 +649,143 @@ function getFrozenPreChat(scopeState, chatMessageIds) {
  * Once a turn is marked `pinnedToPrefix`, it stays at its exact chronological prefix position
  * for the rest of the Epoch so Turn 1..K deltas remain 100% byte-identical and cacheable.
  */
-function partitionSlidingLedgerTurns(ledger, activeTurnIds, currentActiveUserId = null) {
+/**
+ * Strip the occurrence-disambiguation suffix (`#2`, `#3`, ...) that `findActiveTurn` appends
+ * to duplicate `anon:` turn IDs so occurrence tracking and `occMapById` consistently key by
+ * the canonical base turn ID returned by `getTurnMessageId` (H3-R4).
+ */
+function normalizeTurnBaseId(turnId) {
+  if (typeof turnId !== 'string') return '';
+  return turnId.startsWith('anon:') ? turnId.replace(/#\d+$/, '') : turnId;
+}
+
+function partitionSlidingLedgerTurns(
+  ledger,
+  activeTurnIds,
+  currentActiveUserId = null,
+  { occMapById = null, currentActiveOrdinal = null } = {}
+) {
   const turns = Array.isArray(ledger?.turns) ? ledger.turns : [];
   const pinnedTurns = [];
   const anchoredTurns = [];
+  const currActiveBaseId = currentActiveUserId ? normalizeTurnBaseId(currentActiveUserId) : null;
 
-  for (const t of turns) {
-    if (!t || !t.text) continue;
-    const collidesWithCurrent = Boolean(currentActiveUserId && t.id === currentActiveUserId);
-    const stillActive = Boolean(t.id && activeTurnIds && activeTurnIds.has(t.id));
-    if (t.pinnedToPrefix || !stillActive || collidesWithCurrent) {
-      t.pinnedToPrefix = true;
-      pinnedTurns.push(t);
-    } else {
-      anchoredTurns.push(t);
+  // First pass: remap ordinal-bearing turns using exact previous-to-current occurrence mapping
+  // (`occMapById`) so evicted duplicate occurrences (e.g. X1 when X2/X3 survive) become pinned
+  // and surviving occurrences update their window-relative ordinal (e.g. X2: 1 -> 0) (H3-R4).
+  const occupiedCurrOccsById = new Map();
+  const reserveOcc = (id, occ) => {
+    let s = occupiedCurrOccsById.get(id);
+    if (!s) {
+      s = new Set();
+      occupiedCurrOccsById.set(id, s);
     }
+    s.add(occ);
+  };
+  if (currActiveBaseId && Number.isInteger(currentActiveOrdinal) && currentActiveOrdinal >= 0) {
+    reserveOcc(currActiveBaseId, currentActiveOrdinal);
+  }
+
+  const decisionByIdx = new Map();
+  const legacyIndicesById = new Map();
+
+  for (let i = 0; i < turns.length; i++) {
+    const t = turns[i];
+    if (!t || !t.text) continue;
+    if (t.pinnedToPrefix) {
+      decisionByIdx.set(i, 'pin');
+      continue;
+    }
+    const baseId = normalizeTurnBaseId(t.id);
+    const stillActive = Boolean(
+      baseId && activeTurnIds && (activeTurnIds.has(t.id) || activeTurnIds.has(baseId))
+    );
+    if (!stillActive) {
+      t.pinnedToPrefix = true;
+      decisionByIdx.set(i, 'pin');
+      continue;
+    }
+
+    const hasOrdinal = Number.isInteger(t.anchorSameIdOrdinal) && t.anchorSameIdOrdinal >= 0;
+    if (hasOrdinal) {
+      let nextOrdinal = t.anchorSameIdOrdinal;
+      if (occMapById) {
+        const idMap = occMapById.get(baseId);
+        if (!idMap || !idMap.has(t.anchorSameIdOrdinal)) {
+          t.pinnedToPrefix = true;
+          decisionByIdx.set(i, 'pin');
+          continue;
+        }
+        nextOrdinal = idMap.get(t.anchorSameIdOrdinal);
+      }
+      const collidesWithCurrent = Boolean(
+        currActiveBaseId &&
+          baseId === currActiveBaseId &&
+          (!Number.isInteger(currentActiveOrdinal) || nextOrdinal === currentActiveOrdinal)
+      );
+      if (collidesWithCurrent) {
+        t.pinnedToPrefix = true;
+        decisionByIdx.set(i, 'pin');
+      } else {
+        t.anchorSameIdOrdinal = nextOrdinal;
+        reserveOcc(baseId, nextOrdinal);
+        decisionByIdx.set(i, 'anchor');
+      }
+    } else {
+      let arr = legacyIndicesById.get(baseId);
+      if (!arr) {
+        arr = [];
+        legacyIndicesById.set(baseId, arr);
+      }
+      arr.push(i);
+    }
+  }
+
+  // Second pass: resolve legacy turns (without stored ordinal) against unoccupied surviving
+  // occurrences so evicted legacy occurrences pin cleanly instead of colliding with ordinal turns.
+  for (const [turnBaseId, idxList] of legacyIndicesById.entries()) {
+    if (occMapById) {
+      const idMap = occMapById.get(turnBaseId);
+      const occOccupied = occupiedCurrOccsById.get(turnBaseId) || new Set();
+      const freeSurviving = idMap
+        ? [...idMap.values()].filter((occ) => !occOccupied.has(occ)).sort((a, b) => a - b)
+        : [];
+      const evictCount = Math.max(0, idxList.length - freeSurviving.length);
+      for (let k = 0; k < idxList.length; k++) {
+        const turnIdx = idxList[k];
+        const t = turns[turnIdx];
+        if (k < evictCount) {
+          t.pinnedToPrefix = true;
+          decisionByIdx.set(turnIdx, 'pin');
+        } else {
+          const assignedOcc = freeSurviving[freeSurviving.length - (idxList.length - k)];
+          t.anchorSameIdOrdinal = assignedOcc;
+          reserveOcc(turnBaseId, assignedOcc);
+          decisionByIdx.set(turnIdx, 'anchor');
+        }
+      }
+    } else {
+      for (const turnIdx of idxList) {
+        const t = turns[turnIdx];
+        const collidesWithCurrent = Boolean(
+          currActiveBaseId &&
+            turnBaseId === currActiveBaseId &&
+            (!Number.isInteger(currentActiveOrdinal) || currentActiveOrdinal === 0)
+        );
+        if (collidesWithCurrent) {
+          t.pinnedToPrefix = true;
+          decisionByIdx.set(turnIdx, 'pin');
+        } else {
+          decisionByIdx.set(turnIdx, 'anchor');
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < turns.length; i++) {
+    const d = decisionByIdx.get(i);
+    if (d === 'pin') pinnedTurns.push(turns[i]);
+    else if (d === 'anchor') anchoredTurns.push(turns[i]);
   }
 
   return { pinnedTurns, anchoredTurns };
@@ -853,11 +1001,12 @@ function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasSh
  * stay pinned to their exact original occurrence across subsequent sliding turns & Continue (H3-R3).
  */
 function computeAnchorSameIdOrdinal(chatMessages, chatStartOffset, targetTurnId) {
-  if (!targetTurnId || !Array.isArray(chatMessages) || chatMessages.length === 0) return null;
+  const baseTargetId = normalizeTurnBaseId(targetTurnId);
+  if (!baseTargetId || !Array.isArray(chatMessages) || chatMessages.length === 0) return null;
   let lastIdx = -1;
   let count = 0;
   for (let i = 0; i < chatMessages.length; i++) {
-    if (getTurnMessageId(chatMessages[i], chatStartOffset + i) === targetTurnId) {
+    if (getTurnMessageId(chatMessages[i], chatStartOffset + i) === baseTargetId) {
       lastIdx = i;
       count += 1;
     }
@@ -908,10 +1057,11 @@ function assembleSlidingChatWithDeltas(
   const anchoredByTurnId = new Map();
   for (const t of Array.isArray(anchoredTurns) ? anchoredTurns : []) {
     if (t && t.id && t.text) {
-      let arr = anchoredByTurnId.get(t.id);
+      const baseId = normalizeTurnBaseId(t.id);
+      let arr = anchoredByTurnId.get(baseId);
       if (!arr) {
         arr = [];
-        anchoredByTurnId.set(t.id, arr);
+        anchoredByTurnId.set(baseId, arr);
       }
       arr.push(t);
     }
@@ -927,31 +1077,46 @@ function assembleSlidingChatWithDeltas(
     arr.push(text);
   };
 
+  const activeBaseId = activeUserId ? normalizeTurnBaseId(activeUserId) : null;
   for (const [turnId, turnList] of anchoredByTurnId.entries()) {
     const occList = indicesById.get(turnId);
     if (!occList || occList.length === 0) continue;
-    const legacyTurns = turnList.filter(
-      (t) => !(Number.isInteger(t.anchorSameIdOrdinal) && t.anchorSameIdOrdinal >= 0)
-    );
-    let legacyIdx = 0;
+    const occupiedPositions = new Set();
+    if (activeBaseId && currentDeltaText && turnId === activeBaseId) {
+      occupiedPositions.add(occList.length - 1);
+    }
+    const ordinalTurns = [];
+    const legacyTurns = [];
     for (const t of turnList) {
-      let targetIdx;
       if (Number.isInteger(t.anchorSameIdOrdinal) && t.anchorSameIdOrdinal >= 0) {
-        targetIdx = occList[Math.min(t.anchorSameIdOrdinal, occList.length - 1)];
+        ordinalTurns.push(t);
       } else {
-        // Right-align legacy turns without stored ordinal so the newest delta stays on the last occurrence
-        const remaining = legacyTurns.length - legacyIdx;
-        const occPos = Math.max(0, occList.length - remaining);
-        targetIdx = occList[occPos];
-        legacyIdx += 1;
+        legacyTurns.push(t);
       }
-      pushDeltaAtIdx(targetIdx, t.text);
+    }
+    for (const t of ordinalTurns) {
+      const occPos = Math.min(t.anchorSameIdOrdinal, occList.length - 1);
+      occupiedPositions.add(occPos);
+      pushDeltaAtIdx(occList[occPos], t.text);
+    }
+    if (legacyTurns.length > 0) {
+      const freePositions = [];
+      for (let pos = 0; pos < occList.length; pos++) {
+        if (!occupiedPositions.has(pos)) freePositions.push(pos);
+      }
+      const targetPool = freePositions.length > 0 ? freePositions : occList.map((_, pos) => pos);
+      for (let lIdx = 0; lIdx < legacyTurns.length; lIdx++) {
+        const remaining = legacyTurns.length - lIdx;
+        const poolPos = Math.max(0, targetPool.length - remaining);
+        const occPos = targetPool[poolPos];
+        pushDeltaAtIdx(occList[occPos], legacyTurns[lIdx].text);
+      }
     }
   }
 
   let currentAnchorIdx = -1;
-  if (activeUserId && currentDeltaText) {
-    const occList = indicesById.get(activeUserId);
+  if (activeBaseId && currentDeltaText) {
+    const occList = indicesById.get(activeBaseId);
     if (occList && occList.length > 0) {
       currentAnchorIdx = occList[occList.length - 1];
       pushDeltaAtIdx(currentAnchorIdx, currentDeltaText);
@@ -1012,6 +1177,8 @@ function buildSlidingActiveTurnIds(currChatMessages, chatStartOffset) {
  */
 function assembleSlidingWindowPrefix({
   basePreChat,
+  prevChatMessages = null,
+  prevChatStartOffset = 0,
   currChatMessages,
   chatStartOffset,
   ledger = null,
@@ -1033,11 +1200,22 @@ function assembleSlidingWindowPrefix({
       ? JSON.parse(JSON.stringify(ledger || { turns: [] }))
       : ledger;
     const slidingIds = buildSlidingActiveTurnIds(currChatMessages, chatStartOffset);
-    const parted = partitionSlidingLedgerTurns(
-      workingLedger,
-      slidingIds,
-      currentDeltaText ? currentActiveUserId : null
-    );
+    const occMapById = Array.isArray(prevChatMessages)
+      ? alignSlidingChatCorrespondence(
+          prevChatMessages,
+          prevChatStartOffset,
+          currChatMessages,
+          chatStartOffset
+        ).occMapById
+      : null;
+    const activeIdForDelta = currentDeltaText ? currentActiveUserId : null;
+    const currentActiveOrdinal = activeIdForDelta
+      ? computeAnchorSameIdOrdinal(currChatMessages, chatStartOffset, activeIdForDelta)
+      : null;
+    const parted = partitionSlidingLedgerTurns(workingLedger, slidingIds, activeIdForDelta, {
+      occMapById,
+      currentActiveOrdinal,
+    });
     resolvedPinned = parted.pinnedTurns;
     resolvedAnchored = parted.anchoredTurns;
   }
@@ -1741,6 +1919,7 @@ function buildBaselineState(
     lastActiveUserId: activeTurn?.id || null,
     lastActiveUserHash: activeTurn?.messageHash || null,
     lastStoreMessageCount: Number(chatMeta?.storeMessageCount || 0),
+    lastChatWindowStartIdx: zone.preChatMessages.length,
     lastRequestAtMs: nowMs,
     beforeLastTurn: null,
     turnHistory: appendTurnHistory(baseHistory, entry),
@@ -2203,8 +2382,19 @@ export async function processRequestTurn({
 
           let contPrefix;
           if (fast.slidingWindow) {
+            const contPrevOrdZone = extractPrefixZone(
+              prevScopeState.lastRawMessages,
+              chatMessageIds,
+              Number.isInteger(prevScopeState.lastChatWindowStartIdx)
+                ? prevScopeState.lastChatWindowStartIdx
+                : null,
+              null,
+              prevScopeState.detectedPostCount || contPostCount || null
+            );
             const assembled = assembleSlidingWindowPrefix({
               basePreChat: basePrefix,
+              prevChatMessages: contPrevOrdZone.chatMessages,
+              prevChatStartOffset: contPrevOrdZone.preChatMessages.length,
               currChatMessages: contCurrZone.chatMessages,
               chatStartOffset: contCurrZone.preChatMessages.length,
               ledger: prevScopeState.ledger,
@@ -2384,6 +2574,9 @@ export async function processRequestTurn({
       lastActiveUserId: prevScopeState.beforeLastTurn.lastActiveUserId,
       lastActiveUserHash: prevScopeState.beforeLastTurn.lastActiveUserHash,
       lastStoreMessageCount: Number(prevScopeState.beforeLastTurn.lastStoreMessageCount || 0),
+      ...(Number.isInteger(prevScopeState.beforeLastTurn.lastChatWindowStartIdx)
+        ? { lastChatWindowStartIdx: prevScopeState.beforeLastTurn.lastChatWindowStartIdx }
+        : {}),
       turnHistory: Array.isArray(prevScopeState.beforeLastTurn.turnHistory)
         ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.turnHistory))
         : [],
@@ -2419,6 +2612,9 @@ export async function processRequestTurn({
     lastActiveUserId: workingPrev.lastActiveUserId,
     lastActiveUserHash: workingPrev.lastActiveUserHash,
     lastStoreMessageCount: Number(workingPrev.lastStoreMessageCount || 0),
+    ...(Number.isInteger(workingPrev.lastChatWindowStartIdx)
+      ? { lastChatWindowStartIdx: workingPrev.lastChatWindowStartIdx }
+      : {}),
     turnHistory: Array.isArray(workingPrev.turnHistory)
       ? JSON.parse(JSON.stringify(workingPrev.turnHistory))
       : [],
@@ -2572,6 +2768,15 @@ export async function processRequestTurn({
       : null,
     null,
     postCountOverride
+  );
+  const prevOrdinalChatZone = extractPrefixZone(
+    workingPrev.lastRawMessages,
+    chatMessageIds,
+    Number.isInteger(workingPrev.lastChatWindowStartIdx)
+      ? workingPrev.lastChatWindowStartIdx
+      : null,
+    null,
+    workingPrev.detectedPostCount || postCountOverride || null
   );
   const currZone = extractPrefixZone(
     rawList,
@@ -2992,6 +3197,8 @@ export async function processRequestTurn({
     if (fastPath.slidingWindow) {
       const assembled = assembleSlidingWindowPrefix({
         basePreChat: workingFrozenPreChat,
+        prevChatMessages: prevOrdinalChatZone.chatMessages,
+        prevChatStartOffset: prevOrdinalChatZone.preChatMessages.length,
         currChatMessages: currZone.chatMessages,
         chatStartOffset: currZone.preChatMessages.length,
         ledger: nextLedger,
@@ -3072,6 +3279,7 @@ export async function processRequestTurn({
         lastActiveUserId: activeUser.id,
         lastActiveUserHash: activeUser.messageHash,
         lastStoreMessageCount: currStoreCount,
+        lastChatWindowStartIdx: currZone.preChatMessages.length,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
         turnHistory: nextTurnHistory,
@@ -3247,6 +3455,8 @@ export async function processRequestTurn({
     if (isSlidingWindow) {
       const assembled = assembleSlidingWindowPrefix({
         basePreChat: workingFrozenPreChat,
+        prevChatMessages: prevOrdinalChatZone.chatMessages,
+        prevChatStartOffset: prevOrdinalChatZone.preChatMessages.length,
         currChatMessages: currZone.chatMessages,
         chatStartOffset: currZone.preChatMessages.length,
         ledger: nextLedger,
@@ -3313,6 +3523,7 @@ export async function processRequestTurn({
         lastActiveUserId: activeUser.id,
         lastActiveUserHash: activeUser.messageHash,
         lastStoreMessageCount: currStoreCount,
+        lastChatWindowStartIdx: currZone.preChatMessages.length,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
         turnHistory: nextTurnHistory,
@@ -3501,7 +3712,21 @@ export async function processRequestTurn({
       currZone.chatMessages,
       currZone.preChatMessages.length
     );
-    const parted = partitionSlidingLedgerTurns(nextLedger, slidingIds, activeUser.id);
+    const { occMapById } = alignSlidingChatCorrespondence(
+      prevOrdinalChatZone.chatMessages,
+      prevOrdinalChatZone.preChatMessages.length,
+      currZone.chatMessages,
+      currZone.preChatMessages.length
+    );
+    const currentActiveOrdinal = computeAnchorSameIdOrdinal(
+      currZone.chatMessages,
+      currZone.preChatMessages.length,
+      activeUser.id
+    );
+    const parted = partitionSlidingLedgerTurns(nextLedger, slidingIds, activeUser.id, {
+      occMapById,
+      currentActiveOrdinal,
+    });
     slidingPinnedTurns = parted.pinnedTurns;
     slidingAnchoredTurns = parted.anchoredTurns;
     nextLedger.firstChatId = currZone.part.firstChatId;
@@ -3955,6 +4180,8 @@ export async function processRequestTurn({
       cand.level === 'L1_paragraph' &&
       cand.ownerLabel &&
       cand.subParaScope &&
+      !scopeRm.hasUnownedDeletedField &&
+      !scopeRm.hasUnscopedDeletedField &&
       (scopeRm.explicitRootScope
         ? !cand.containerInstanceId
         : Boolean(cand.containerInstanceId) && scopeRm.containerInstanceId === cand.containerInstanceId) &&
@@ -3995,11 +4222,14 @@ export async function processRequestTurn({
       const uncoveredScopes = [];
       for (const scopeRm of allScopes) {
         if (!scopeRm || scopeRm.suppressRemovalNotice) continue;
-        const hasDeletedContent =
-          (Array.isArray(scopeRm.removedFieldSpecs) && scopeRm.removedFieldSpecs.length > 0) ||
-          scopeRm.removedFieldCoverage === 'overflow' ||
-          scopeRm.removedFieldCoverage === 'unknown';
-        if (!hasDeletedContent) continue;
+        // Require positive deletion evidence before emitting a model-visible removal notice so
+        // unindexed value-only modifications (`removedFieldCoverage === 'unknown'`) still trigger
+        // conservative ledger invalidation without fabricating a deletion claim (H1-R45).
+        const hasPositiveDeletionEvidence =
+          scopeRm.removedFieldCoverage !== 'unknown' &&
+          ((Array.isArray(scopeRm.removedFieldSpecs) && scopeRm.removedFieldSpecs.length > 0) ||
+            scopeRm.removedFieldCoverage === 'overflow');
+        if (!hasPositiveDeletionEvidence) continue;
         if (!msgCands.some((cand) => isScopeCoveredByCandidate(scopeRm, cand))) {
           uncoveredScopes.push(scopeRm);
         }
@@ -4065,10 +4295,27 @@ export async function processRequestTurn({
     let blockText = '';
     if (hunk.changeKind === 'removed') {
       const label = buildSourceLabel(hunk, decision);
-      const rmFields = Array.isArray(hunk.removedMeta?.removedFieldNames)
-        ? hunk.removedMeta.removedFieldNames
+      const rmAllScopes = hunk.removedMeta
+        ? [
+            hunk.removedMeta,
+            ...(Array.isArray(hunk.removedMeta.extraScopes) ? hunk.removedMeta.extraScopes : []),
+          ]
         : [];
-      const totalFields = Number(hunk.removedMeta?.removedFieldTotalCount || rmFields.length);
+      const rmFields = [];
+      const rmFieldSeen = new Set();
+      let totalFields = 0;
+      for (const sc of rmAllScopes) {
+        if (!sc) continue;
+        const names = Array.isArray(sc.removedFieldNames) ? sc.removedFieldNames : [];
+        totalFields += Number(sc.removedFieldTotalCount || names.length);
+        for (const nm of names) {
+          if (!rmFieldSeen.has(nm)) {
+            rmFieldSeen.add(nm);
+            rmFields.push(nm);
+          }
+        }
+      }
+      if (rmFields.length === 0) totalFields = 0;
       let fieldDetail = '';
       if (rmFields.length > 0) {
         const shown = rmFields.slice(0, 8).join(', ');
@@ -4532,6 +4779,7 @@ export async function processRequestTurn({
       lastActiveUserId: activeUser.id,
       lastActiveUserHash: activeUser.messageHash,
       lastStoreMessageCount: currStoreCount,
+      lastChatWindowStartIdx: currZone.preChatMessages.length,
       lastRequestAtMs: nowMs,
       beforeLastTurn: snapshotBeforeThisTurn,
       turnHistory: threeTurnProfile.nextTurnHistory,

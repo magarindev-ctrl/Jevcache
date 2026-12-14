@@ -1660,6 +1660,118 @@ function extractFieldDisplayName(line, fallbackFid) {
   return fallbackFid;
 }
 
+/**
+ * Build (lazily memoized on `structureIndex`) the complete map of container-scoped field
+ * canonical suffixes across an entire message so cross-hunk field moves (`-MP: 20` ... `+MP: 21`)
+ * are distinguished from true field deletions (H1-R44).
+ */
+function getMessageScopedFieldSet(text, structureIndex) {
+  if (!structureIndex) {
+    return {
+      scopedSpecs: new Set(),
+      unindexedScopes: new Set(),
+      fieldBaseCounts: new Map(),
+      trimmedLines: new Set(),
+    };
+  }
+  if (structureIndex._fullScopedFieldSet) return structureIndex._fullScopedFieldSet;
+  const scopedSpecs = new Set();
+  const unindexedScopes = new Set();
+  const fieldBaseCounts = new Map();
+  const trimmedLines = new Set();
+  for (let li = 0; li < structureIndex.lines.length; li++) {
+    const trimmed = String(structureIndex.lines[li] || '').trim();
+    if (!trimmed) continue;
+    trimmedLines.add(trimmed);
+    const cont = findLineStructuralContainer(text, structureIndex, li);
+    const scopeId = cont?.instanceId || '';
+    const sLine = cont ? cont.startLine : 0;
+    const eLine = cont ? cont.endLine : structureIndex.lines.length - 1;
+    const encTag = cont?.enclosingTag || '';
+    const stats = structureIndex.getContainerStats(sLine, eLine, encTag);
+    if (stats.status !== 'indexed') {
+      unindexedScopes.add(scopeId);
+      continue;
+    }
+    const fid = structureIndex.getLineFieldId(li, encTag);
+    if (fid) {
+      const spec = describeFieldAtLine(li, fid, stats, sLine).canonicalSuffix;
+      scopedSpecs.add(`${scopeId}\0${spec}`);
+      const ow = stats.lineOwner.get(li) || '';
+      const ss = ow ? stats.getLineSubScope(li) || '' : '';
+      const baseKey = `${scopeId}\0${ow}\0${ss}\0${fid}`;
+      fieldBaseCounts.set(baseKey, (fieldBaseCounts.get(baseKey) || 0) + 1);
+    }
+  }
+  const result = { scopedSpecs, unindexedScopes, fieldBaseCounts, trimmedLines };
+  structureIndex._fullScopedFieldSet = result;
+  return result;
+}
+
+function buildCurrContainerScopeSnapshot(currText, currStructureIndex, pCont, removedOwnersMap, fallbackCurrPos) {
+  let currCont = null;
+  if (pCont?.instanceId) {
+    const matchXml = currStructureIndex.xmlBlocks.find(
+      (b) => (b.instanceId || b.tag) === pCont.instanceId
+    );
+    if (matchXml) {
+      currCont = {
+        startLine: matchXml.startLine,
+        endLine: matchXml.endLine,
+        enclosingTag: matchXml.tag,
+        instanceId: matchXml.instanceId || matchXml.tag,
+      };
+    } else {
+      const matchMd = currStructureIndex.mdSections.find(
+        (s) => (s.instanceId || s.heading) === pCont.instanceId
+      );
+      if (matchMd) {
+        currCont = {
+          startLine: matchMd.startLine,
+          endLine: matchMd.endLine,
+          enclosingTag: null,
+          instanceId: matchMd.instanceId || matchMd.heading,
+        };
+      }
+    }
+  } else if (!pCont) {
+    const pos = Math.max(0, Math.min(currText.length, Number(fallbackCurrPos) || 0));
+    currCont = findInnermostStructuralContainer(currText, currStructureIndex, pos, pos);
+  }
+  const cStartLine = currCont ? currCont.startLine : 0;
+  const cEndLine = currCont ? currCont.endLine : Math.max(0, currStructureIndex.lines.length - 1);
+  const cEncTag = currCont?.enclosingTag || '';
+  const currStats = currStructureIndex.getContainerStats(cStartLine, cEndLine, cEncTag);
+  const snapContainerId = pCont?.instanceId || currCont?.instanceId || null;
+  if (currStats.status !== 'indexed') {
+    return {
+      containerInstanceId: snapContainerId,
+      ownerCoverage: 'unknown',
+      activeOwners: null,
+    };
+  }
+  const ownerCoverage = currStats.ownerDisplayByKey.size <= 64 ? 'complete' : 'overflow';
+  const activeOwners =
+    ownerCoverage === 'complete' ? [...currStats.ownerDisplayByKey.keys()] : null;
+  const subScopesByOwner = {};
+  for (const ow of removedOwnersMap.keys()) {
+    const subSet = currStats.ownerActiveSubScopes?.get(ow);
+    if (!subSet) {
+      subScopesByOwner[ow] = { coverage: 'complete', activeSubScopes: [] };
+    } else if (subSet.size <= 64) {
+      subScopesByOwner[ow] = { coverage: 'complete', activeSubScopes: [...subSet] };
+    } else {
+      subScopesByOwner[ow] = { coverage: 'overflow', activeSubScopes: null };
+    }
+  }
+  return {
+    containerInstanceId: snapContainerId,
+    ownerCoverage,
+    activeOwners,
+    ...(Object.keys(subScopesByOwner).length > 0 ? { subScopesByOwner } : {}),
+  };
+}
+
 function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructureIndex, th) {
   if (!prevStructureIndex || !currStructureIndex) return null;
   const aStartLine = Number.isInteger(th.aLineStart) ? Math.max(0, th.aLineStart) : 0;
@@ -1667,133 +1779,166 @@ function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructur
   const aEndLine = Math.min(prevStructureIndex.lines.length - 1, aEndLineExcl - 1);
   if (aStartLine > aEndLine || prevStructureIndex.lines.length === 0) return null;
 
-  const prevSpanStart = prevStructureIndex.lineStarts[aStartLine] ?? 0;
-  const prevSpanEnd =
-    (prevStructureIndex.lineStarts[aEndLine] ?? prevSpanStart) +
-    String(prevStructureIndex.lines[aEndLine] || '').length;
+  const currMsgFields = getMessageScopedFieldSet(currText, currStructureIndex);
+  const groupsByContainer = new Map();
+  const getOrCreateContainerGroup = (pCont) => {
+    const scopeKey = pCont?.instanceId || '';
+    let g = groupsByContainer.get(scopeKey);
+    if (!g) {
+      g = {
+        pCont: pCont || null,
+        enclosingTag: pCont?.enclosingTag || null,
+        enclosingHeading: pCont?.enclosingHeading || null,
+        containerInstanceId: pCont?.instanceId || null,
+        explicitRootScope: !pCont,
+        ancestorContainerIds: pCont?.ancestorInstanceIds || null,
+        containerDisplayPath: pCont?.displayPath || null,
+        removedOwnersMap: new Map(),
+        removedSubLabels: new Set(),
+        removedSubScopes: new Set(),
+        removedFieldSpecs: new Set(),
+        removedFieldNamesSet: new Set(),
+        removedFieldNames: [],
+        removedFieldTotalCount: 0,
+        overflow: false,
+        unindexed: false,
+        sawAnyRemovedLine: false,
+      };
+      groupsByContainer.set(scopeKey, g);
+    }
+    return g;
+  };
 
-  const prevContainer = findInnermostStructuralContainer(prevText, prevStructureIndex, prevSpanStart, prevSpanEnd);
-  const pStartLine = prevContainer ? prevContainer.startLine : 0;
-  const pEndLine = prevContainer ? prevContainer.endLine : prevStructureIndex.lines.length - 1;
-  const pEncTag = prevContainer?.enclosingTag || '';
-  const prevStats = prevStructureIndex.getContainerStats(pStartLine, pEndLine, pEncTag);
-
-  const removedOwnersMap = new Map();
-  const removedSubLabels = new Set();
-  const removedSubScopes = new Set();
-  const removedFieldSpecs = new Set();
-  const removedFieldNamesSet = new Set();
-  const removedFieldNames = [];
-  let removedFieldOverflow = false;
-  let removedFieldTotalCount = 0;
-
-  if (prevStats.status === 'indexed') {
-    for (let li = aStartLine; li <= aEndLine; li++) {
-      const trimmed = String(prevStructureIndex.lines[li] || '').trim();
-      if (!trimmed) continue;
-      const ow = prevStats.lineOwner.get(li);
-      if (ow && !removedOwnersMap.has(ow)) {
-        removedOwnersMap.set(ow, prevStats.ownerDisplayByKey.get(ow) || ow);
+  const inspectedLines = new Set();
+  const disappearedContainers = new Map();
+  const inspectLine = (li, { fromWrapperBoundary = false } = {}) => {
+    if (inspectedLines.has(li)) return;
+    inspectedLines.add(li);
+    const trimmed = String(prevStructureIndex.lines[li] || '').trim();
+    if (!trimmed) return;
+    const pCont = findLineStructuralContainer(prevText, prevStructureIndex, li);
+    if (
+      pCont &&
+      pCont.instanceId &&
+      (li === pCont.startLine || li === pCont.endLine) &&
+      !disappearedContainers.has(pCont.instanceId)
+    ) {
+      const stillInCurr =
+        currStructureIndex.xmlBlocks.some((b) => (b.instanceId || b.tag) === pCont.instanceId) ||
+        currStructureIndex.mdSections.some((s) => (s.instanceId || s.heading) === pCont.instanceId);
+      if (!stillInCurr) {
+        disappearedContainers.set(pCont.instanceId, pCont);
       }
-      if (ow) {
-        const ss = prevStats.getLineSubScope(li);
-        if (ss) removedSubScopes.add(ss);
-      }
-      const subObj = prevStats.lineSubSection.get(li);
-      if (subObj?.display) removedSubLabels.add(subObj.display);
-      const fid = prevStructureIndex.getLineFieldId(li, pEncTag);
-      if (fid) {
-        const spec = describeFieldAtLine(li, fid, prevStats, pStartLine).canonicalSuffix;
-        if (!removedFieldSpecs.has(spec)) {
-          removedFieldTotalCount += 1;
-          if (removedFieldSpecs.size >= 64) {
-            removedFieldOverflow = true;
-          } else {
-            removedFieldSpecs.add(spec);
-          }
+    }
+    const g = getOrCreateContainerGroup(pCont);
+    g.sawAnyRemovedLine = true;
+    const pScopeId = pCont?.instanceId || '';
+    const pStartLine = pCont ? pCont.startLine : 0;
+    const pEndLine = pCont ? pCont.endLine : prevStructureIndex.lines.length - 1;
+    const pEncTag = pCont?.enclosingTag || '';
+    const pStats = prevStructureIndex.getContainerStats(pStartLine, pEndLine, pEncTag);
+    if (pStats.status !== 'indexed') {
+      g.unindexed = true;
+      return;
+    }
+    const ow = pStats.lineOwner.get(li);
+    if (ow && !g.removedOwnersMap.has(ow)) {
+      g.removedOwnersMap.set(ow, pStats.ownerDisplayByKey.get(ow) || ow);
+    }
+    if (ow) {
+      const ss = pStats.getLineSubScope(li);
+      if (ss) g.removedSubScopes.add(ss);
+    }
+    const subObj = pStats.lineSubSection.get(li);
+    if (subObj?.display) g.removedSubLabels.add(subObj.display);
+    const fid = prevStructureIndex.getLineFieldId(li, pEncTag);
+    if (fid) {
+      const spec = describeFieldAtLine(li, fid, pStats, pStartLine).canonicalSuffix;
+      if (fromWrapperBoundary && currMsgFields.scopedSpecs.has(`${pScopeId}\0${spec}`)) return;
+      const migratedInteriorSurvived = fromWrapperBoundary && currMsgFields.trimmedLines.has(trimmed);
+      if (!g.removedFieldSpecs.has(spec)) {
+        g.removedFieldTotalCount += 1;
+        if (g.removedFieldSpecs.size >= 64) {
+          g.overflow = true;
+        } else {
+          g.removedFieldSpecs.add(spec);
         }
-        if (!removedFieldNamesSet.has(fid)) {
-          removedFieldNamesSet.add(fid);
-          if (removedFieldNames.length < 12) {
-            removedFieldNames.push(extractFieldDisplayName(trimmed, fid));
-          }
+      }
+      if (!migratedInteriorSurvived && !g.removedFieldNamesSet.has(fid)) {
+        g.removedFieldNamesSet.add(fid);
+        if (g.removedFieldNames.length < 12) {
+          g.removedFieldNames.push(extractFieldDisplayName(trimmed, fid));
         }
       }
     }
+  };
+
+  for (let li = aStartLine; li <= aEndLine; li++) {
+    inspectLine(li);
   }
 
-  const removedFieldCoverage =
-    prevStats.status !== 'indexed'
-      ? 'unknown'
-      : removedFieldOverflow
-        ? 'overflow'
-        : 'complete';
-
-  const currPos = Math.max(0, Math.min(currText.length, Number(th.afterStart) || 0));
-  const currContainer = findInnermostStructuralContainer(currText, currStructureIndex, currPos, currPos);
-  const cStartLine = currContainer ? currContainer.startLine : 0;
-  const cEndLine = currContainer ? currContainer.endLine : Math.max(0, currStructureIndex.lines.length - 1);
-  const cEncTag = currContainer?.enclosingTag || '';
-  const currStats = currStructureIndex.getContainerStats(cStartLine, cEndLine, cEncTag);
-
-  let scopeSnapshot = null;
-  const snapContainerId = currContainer?.instanceId || prevContainer?.instanceId || null;
-  if (currStats.status !== 'indexed') {
-    scopeSnapshot = {
-      containerInstanceId: snapContainerId,
-      ownerCoverage: 'unknown',
-      activeOwners: null,
-    };
-  } else {
-    const ownerCoverage = currStats.ownerDisplayByKey.size <= 64 ? 'complete' : 'overflow';
-    const activeOwners =
-      ownerCoverage === 'complete' ? [...currStats.ownerDisplayByKey.keys()] : null;
-    const subScopesByOwner = {};
-    for (const ow of removedOwnersMap.keys()) {
-      const subSet = currStats.ownerActiveSubScopes?.get(ow);
-      if (!subSet) {
-        subScopesByOwner[ow] = { coverage: 'complete', activeSubScopes: [] };
-      } else if (subSet.size <= 64) {
-        subScopesByOwner[ow] = { coverage: 'complete', activeSubScopes: [...subSet] };
-      } else {
-        subScopesByOwner[ow] = { coverage: 'overflow', activeSubScopes: null };
-      }
+  // If pure removal deleted a container wrapper (`<box id="A">` / `</box>`) while leaving interior
+  // lines unchanged, scan the disappeared container's interior so all old child field keys are
+  // retired under `box[id=a]` (H1-R46).
+  for (const pCont of disappearedContainers.values()) {
+    const endCap = Math.min(prevStructureIndex.lines.length - 1, pCont.endLine);
+    for (let li = pCont.startLine; li <= endCap; li++) {
+      inspectLine(li, { fromWrapperBoundary: true });
     }
-    scopeSnapshot = {
-      containerInstanceId: snapContainerId,
-      ownerCoverage,
-      activeOwners,
-      ...(Object.keys(subScopesByOwner).length > 0 ? { subScopesByOwner } : {}),
-    };
   }
 
-  const removedOwners = [...removedOwnersMap.entries()].map(([key, display]) => ({ key, display }));
-  const ownerDisplayLabel =
-    removedOwners.length === 1
-      ? removedOwners[0].display
-      : removedOwners.length > 3
-        ? `${removedOwners.slice(0, 3).map((o) => o.display).join(', ')} 외 ${removedOwners.length - 3}`
-        : removedOwners.length > 1
-          ? removedOwners.map((o) => o.display).join(', ')
-          : null;
-  const subSectionDisplayLabel = removedSubLabels.size === 1 ? [...removedSubLabels][0] : null;
+  // When all removed lines had blank/non-container lines only, still fall back to span container
+  if (groupsByContainer.size === 0) {
+    const prevSpanStart = prevStructureIndex.lineStarts[aStartLine] ?? 0;
+    const prevSpanEnd =
+      (prevStructureIndex.lineStarts[aEndLine] ?? prevSpanStart) +
+      String(prevStructureIndex.lines[aEndLine] || '').length;
+    const fallbackCont = findInnermostStructuralContainer(prevText, prevStructureIndex, prevSpanStart, prevSpanEnd);
+    getOrCreateContainerGroup(fallbackCont);
+  }
 
+  const scopes = [];
+  for (const g of groupsByContainer.values()) {
+    const removedOwners = [...g.removedOwnersMap.entries()].map(([key, display]) => ({ key, display }));
+    const ownerDisplayLabel =
+      removedOwners.length === 1
+        ? removedOwners[0].display
+        : removedOwners.length > 3
+          ? `${removedOwners.slice(0, 3).map((o) => o.display).join(', ')} 외 ${removedOwners.length - 3}`
+          : removedOwners.length > 1
+            ? removedOwners.map((o) => o.display).join(', ')
+            : null;
+    const subSectionDisplayLabel = g.removedSubLabels.size === 1 ? [...g.removedSubLabels][0] : null;
+    const scopeSnapshot = buildCurrContainerScopeSnapshot(
+      currText,
+      currStructureIndex,
+      g.pCont,
+      g.removedOwnersMap,
+      th.afterStart
+    );
+    scopes.push({
+      enclosingTag: g.enclosingTag,
+      enclosingHeading: g.enclosingHeading,
+      containerInstanceId: g.containerInstanceId,
+      explicitRootScope: g.explicitRootScope,
+      ancestorContainerIds: g.ancestorContainerIds,
+      containerDisplayPath: g.containerDisplayPath,
+      ownerDisplayLabel,
+      subSectionDisplayLabel,
+      removedOwners,
+      removedSubScopes: g.removedSubScopes.size > 0 ? [...g.removedSubScopes] : null,
+      removedFieldSpecs: g.unindexed ? null : g.removedFieldSpecs.size > 0 ? [...g.removedFieldSpecs] : null,
+      removedFieldNames: g.removedFieldNames.length > 0 ? g.removedFieldNames : null,
+      removedFieldTotalCount: g.removedFieldTotalCount,
+      removedFieldCoverage: g.unindexed ? 'unknown' : g.overflow ? 'overflow' : 'complete',
+      scopeSnapshot,
+    });
+  }
+
+  if (scopes.length === 1) return scopes[0];
   return {
-    enclosingTag: prevContainer?.enclosingTag || null,
-    enclosingHeading: prevContainer?.enclosingHeading || null,
-    containerInstanceId: prevContainer?.instanceId || null,
-    explicitRootScope: !prevContainer,
-    ancestorContainerIds: prevContainer?.ancestorInstanceIds || null,
-    containerDisplayPath: prevContainer?.displayPath || null,
-    ownerDisplayLabel,
-    subSectionDisplayLabel,
-    removedOwners,
-    removedSubScopes: removedSubScopes.size > 0 ? [...removedSubScopes] : null,
-    removedFieldSpecs: removedFieldSpecs.size > 0 ? [...removedFieldSpecs] : null,
-    removedFieldNames: removedFieldNames.length > 0 ? removedFieldNames : null,
-    removedFieldTotalCount,
-    removedFieldCoverage,
-    scopeSnapshot,
+    ...scopes[0],
+    extraScopes: scopes.slice(1),
   };
 }
 
@@ -1807,11 +1952,14 @@ function findLineStructuralContainer(text, structureIndex, lineIdx) {
 }
 
 /**
- * Detect fields removed inside a `modified` hunk (`prevScopedSpecs \ currScopedSpecs`) while
- * comparing container-scoped field identities, preserving each deleted field's actual `prev`
- * container (including explicit root scope), and collecting removed field display names so
- * model-visible removal notices can be emitted when a narrow replacement does not cover them
- * (H1-R35, H1-R38, H1-R41).
+ * Detect fields removed inside a `modified` hunk (`prevScopedSpecs \ currFullMessageScopedSpecs`)
+ * while:
+ * - Comparing container-scoped field identities against the ENTIRE current message so moving a field
+ *   to another hunk (`-MP: 20` ... `+MP: 21`) never triggers a false removal notice (H1-R44).
+ * - Preserving each deleted field's actual `prev` container (including explicit root scope, H1-R38).
+ * - Grouping deleted fields by `(container, owner, subScope)` (with explicit unowned/unscoped keys)
+ *   so partial L1 replacements never suppress unrelated unowned/other-subscope removals (H1-R48),
+ *   while still tracking per-container 64-field overflow (H1-R42).
  */
 function inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, currStructureIndex, th) {
   if (!prevStructureIndex || !currStructureIndex) return null;
@@ -1824,47 +1972,38 @@ function inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, cu
   const bEndLineExcl = Number.isInteger(th.bLineEnd) ? Math.max(bStartLine, th.bLineEnd) : bStartLine;
   const bEndLine = Math.min(currStructureIndex.lines.length - 1, bEndLineExcl - 1);
 
-  const currScopedSpecs = new Set();
-  const currUnindexedScopes = new Set();
+  const prevMsgFields = getMessageScopedFieldSet(prevText, prevStructureIndex);
+  const currMsgFields = getMessageScopedFieldSet(currText, currStructureIndex);
   const currContainersAtHunk = new Set();
   if (bStartLine <= bEndLine && currStructureIndex.lines.length > 0) {
     for (let li = bStartLine; li <= bEndLine; li++) {
       const trimmed = String(currStructureIndex.lines[li] || '').trim();
       if (!trimmed) continue;
       const cCont = findLineStructuralContainer(currText, currStructureIndex, li);
-      const cScopeId = cCont?.instanceId || '';
-      if (cScopeId) currContainersAtHunk.add(cScopeId);
-      const cStartLine = cCont ? cCont.startLine : 0;
-      const cEndLine = cCont ? cCont.endLine : currStructureIndex.lines.length - 1;
-      const cEncTag = cCont?.enclosingTag || '';
-      const cStats = currStructureIndex.getContainerStats(cStartLine, cEndLine, cEncTag);
-      if (cStats.status !== 'indexed') {
-        currUnindexedScopes.add(cScopeId);
-        continue;
-      }
-      const fid = currStructureIndex.getLineFieldId(li, cEncTag);
-      if (fid) {
-        const spec = describeFieldAtLine(li, fid, cStats, cStartLine).canonicalSuffix;
-        currScopedSpecs.add(`${cScopeId}\0${spec}`);
-      }
+      if (cCont?.instanceId) currContainersAtHunk.add(cCont.instanceId);
     }
   }
 
+  const containerDeletedSpecSets = new Map();
+  const containerOverflowSet = new Set();
   const groupsByScope = new Map();
-  const getOrCreateGroup = (pCont) => {
-    const scopeKey = pCont?.instanceId || '';
+  const getOrCreateGroup = (pCont, owKey, owDisplay, subScope, subDisplay, suppressNotice = false) => {
+    const scopeKey = `${pCont?.instanceId || ''}\0${owKey || ''}\0${subScope || ''}\0${suppressNotice ? '1' : '0'}`;
     let g = groupsByScope.get(scopeKey);
     if (!g) {
       g = {
+        pScopeId: pCont?.instanceId || '',
         containerInstanceId: pCont?.instanceId || null,
         explicitRootScope: !pCont,
         ancestorContainerIds: pCont?.ancestorInstanceIds || null,
         enclosingTag: pCont?.enclosingTag || null,
         enclosingHeading: pCont?.enclosingHeading || null,
         containerDisplayPath: pCont?.displayPath || null,
-        removedOwnersMap: new Map(),
-        removedSubLabels: new Set(),
-        removedSubScopes: new Set(),
+        ownerKey: owKey || null,
+        ownerDisplay: owDisplay || null,
+        subScope: subScope || null,
+        subDisplay: subDisplay || null,
+        suppressRemovalNotice: Boolean(suppressNotice),
         deletedSpecs: new Set(),
         removedFieldNamesSet: new Set(),
         removedFieldNames: [],
@@ -1879,7 +2018,7 @@ function inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, cu
 
   const inspectedPrevLines = new Set();
   const renamedPrevContainers = new Map();
-  const inspectPrevLine = (li, pContOverride = null) => {
+  const inspectPrevLine = (li, pContOverride = null, { fromDisappearedContainer = false } = {}) => {
     if (inspectedPrevLines.has(li)) return;
     inspectedPrevLines.add(li);
     const trimmed = String(prevStructureIndex.lines[li] || '').trim();
@@ -1900,8 +2039,8 @@ function inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, cu
     const pEncTag = pCont?.enclosingTag || '';
     const pStats = prevStructureIndex.getContainerStats(pStartLine, pEndLine, pEncTag);
 
-    if (pStats.status !== 'indexed' || currUnindexedScopes.has(pScopeId)) {
-      const g = getOrCreateGroup(pCont);
+    if (pStats.status !== 'indexed' || currMsgFields.unindexedScopes.has(pScopeId)) {
+      const g = getOrCreateGroup(pCont, null, null, null, null, false);
       g.unindexed = true;
       return;
     }
@@ -1909,29 +2048,44 @@ function inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, cu
     const fid = prevStructureIndex.getLineFieldId(li, pEncTag);
     if (!fid) return;
     const spec = describeFieldAtLine(li, fid, pStats, pStartLine).canonicalSuffix;
-    if (currScopedSpecs.has(`${pScopeId}\0${spec}`)) return;
+    if (currMsgFields.scopedSpecs.has(`${pScopeId}\0${spec}`)) return;
 
-    const g = getOrCreateGroup(pCont);
-    const ow = pStats.lineOwner.get(li);
-    if (ow && !g.removedOwnersMap.has(ow)) {
-      g.removedOwnersMap.set(ow, pStats.ownerDisplayByKey.get(ow) || ow);
-    }
-    if (ow) {
-      const ss = pStats.getLineSubScope(li);
-      if (ss) g.removedSubScopes.add(ss);
-    }
+    const ow = pStats.lineOwner.get(li) || null;
+    const owDisplay = ow ? pStats.ownerDisplayByKey.get(ow) || ow : null;
+    const ss = ow ? pStats.getLineSubScope(li) || null : null;
     const subObj = pStats.lineSubSection.get(li);
-    if (subObj?.display) g.removedSubLabels.add(subObj.display);
+    const baseCountKey = `${pScopeId}\0${ow || ''}\0${ss || ''}\0${fid}`;
+    const prevLogicalCount = prevMsgFields.fieldBaseCounts.get(baseCountKey) || 0;
+    const currLogicalCount = currMsgFields.fieldBaseCounts.get(baseCountKey) || 0;
+    // If logical count in the same (container, owner, subScope) did not shrink (e.g. a sibling
+    // owner or duplicate occurrence was added so `field:hp` became `owner:alice:field:hp` or
+    // `field:tag:occ0`), retire the old canonical key without emitting a false removal notice (H1-R44).
+    const suppressNotice =
+      !fromDisappearedContainer && currLogicalCount >= prevLogicalCount && currLogicalCount > 0;
+    const g = getOrCreateGroup(pCont, ow, owDisplay, ss, subObj?.display || null, suppressNotice);
+
+    let contSet = containerDeletedSpecSets.get(pScopeId);
+    if (!contSet) {
+      contSet = new Set();
+      containerDeletedSpecSets.set(pScopeId, contSet);
+    }
+    if (!contSet.has(spec)) {
+      if (contSet.size >= 64) {
+        containerOverflowSet.add(pScopeId);
+      } else {
+        contSet.add(spec);
+      }
+    }
 
     if (!g.deletedSpecs.has(spec)) {
       g.removedFieldTotalCount += 1;
-      if (g.deletedSpecs.size >= 64) {
+      if (g.deletedSpecs.size >= 64 || containerOverflowSet.has(pScopeId)) {
         g.overflow = true;
       } else {
         g.deletedSpecs.add(spec);
       }
     }
-    if (!g.removedFieldNamesSet.has(fid)) {
+    if (!suppressNotice && !g.removedFieldNamesSet.has(fid)) {
       g.removedFieldNamesSet.add(fid);
       if (g.removedFieldNames.length < 12) {
         g.removedFieldNames.push(extractFieldDisplayName(trimmed, fid));
@@ -1953,23 +2107,15 @@ function inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, cu
     if (stillExistsInCurr) continue;
     const endCap = Math.min(prevStructureIndex.lines.length - 1, pCont.endLine);
     for (let li = pCont.startLine; li <= endCap; li++) {
-      inspectPrevLine(li);
+      inspectPrevLine(li, null, { fromDisappearedContainer: true });
     }
   }
 
   const scopes = [];
   for (const g of groupsByScope.values()) {
-    if (!g.unindexed && !g.overflow && g.deletedSpecs.size === 0) continue;
-    const removedOwners = [...g.removedOwnersMap.entries()].map(([key, display]) => ({ key, display }));
-    const ownerDisplayLabel =
-      removedOwners.length === 1
-        ? removedOwners[0].display
-        : removedOwners.length > 3
-          ? `${removedOwners.slice(0, 3).map((o) => o.display).join(', ')} 외 ${removedOwners.length - 3}`
-          : removedOwners.length > 1
-            ? removedOwners.map((o) => o.display).join(', ')
-            : null;
-    const subSectionDisplayLabel = g.removedSubLabels.size === 1 ? [...g.removedSubLabels][0] : null;
+    const isOverflow = g.overflow || containerOverflowSet.has(g.pScopeId);
+    if (!g.unindexed && !isOverflow && g.deletedSpecs.size === 0) continue;
+    const removedOwners = g.ownerKey ? [{ key: g.ownerKey, display: g.ownerDisplay || g.ownerKey }] : [];
     scopes.push({
       enclosingTag: g.enclosingTag,
       enclosingHeading: g.enclosingHeading,
@@ -1977,14 +2123,17 @@ function inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, cu
       explicitRootScope: g.explicitRootScope,
       ancestorContainerIds: g.ancestorContainerIds,
       containerDisplayPath: g.containerDisplayPath,
-      ownerDisplayLabel,
-      subSectionDisplayLabel,
+      ownerDisplayLabel: g.ownerDisplay || null,
+      subSectionDisplayLabel: g.subDisplay || null,
       removedOwners,
-      removedSubScopes: g.removedSubScopes.size > 0 ? [...g.removedSubScopes] : null,
+      removedSubScopes: g.subScope ? [g.subScope] : null,
+      hasUnownedDeletedField: !g.ownerKey,
+      hasUnscopedDeletedField: !g.subScope,
+      ...(g.suppressRemovalNotice ? { suppressRemovalNotice: true } : {}),
       removedFieldSpecs: g.unindexed ? null : g.deletedSpecs.size > 0 ? [...g.deletedSpecs] : null,
       removedFieldNames: g.removedFieldNames.length > 0 ? g.removedFieldNames : null,
       removedFieldTotalCount: g.removedFieldTotalCount,
-      removedFieldCoverage: g.unindexed ? 'unknown' : g.overflow ? 'overflow' : 'complete',
+      removedFieldCoverage: g.unindexed ? 'unknown' : isOverflow ? 'overflow' : 'complete',
     });
   }
 
@@ -2026,7 +2175,10 @@ function inspectAddedContainerScopeMigration(prevText, prevStructureIndex, currT
   for (const cCont of newContainers) {
     const interiorLines = new Set();
     const cEndCap = Math.min(currStructureIndex.lines.length - 1, cCont.endLine);
-    for (let ci = cCont.startLine + 1; ci < cEndCap; ci++) {
+    // Include `cEndCap` for Markdown headings (whose final content line IS `endLine`, H1-R47);
+    // XML closing tags (`</box>`) naturally produce no field match in `prev`.
+    const lastInteriorLine = cCont.enclosingTag ? cEndCap - 1 : cEndCap;
+    for (let ci = cCont.startLine + 1; ci <= lastInteriorLine; ci++) {
       const t = String(currStructureIndex.lines[ci] || '').trim();
       if (t) interiorLines.add(t);
     }
@@ -2136,7 +2288,8 @@ function extractPrimaryMessageIdentity(lines) {
   if (!Array.isArray(lines) || lines.length === 0) return null;
 
   // 1. Primary outer XML opening tag carrying a strong structural identity attribute (`id`, `name`, `key`, etc.).
-  //    Only assigned when no other line opens the same tag with a different identity (multi-card containers stay null).
+  //    Do NOT return early so we also collect any single-owner entity header for cross-format comparison (H1-R43).
+  let xmlIdentity = null;
   const firstOpen = lines[0].match(/^<([A-Za-z가-힣_][\w가-힣.:-]*)(\s+[^<>]+)>/);
   if (firstOpen && !lines[0].startsWith('</')) {
     const tag = firstOpen[1].toLowerCase();
@@ -2151,13 +2304,22 @@ function extractPrimaryMessageIdentity(lines) {
         }
       }
       if (distinctIds.size === 1) {
-        return { kind: `xml:${tag}`, value: attr.attrId };
+        const eqIdx = attr.attrId.indexOf('=');
+        const attrKey = eqIdx >= 0 ? attr.attrId.slice(0, eqIdx) : 'id';
+        const attrVal = eqIdx >= 0 ? attr.attrId.slice(eqIdx + 1) : attr.attrId;
+        xmlIdentity = {
+          tag,
+          attrKey,
+          attrVal,
+          full: `xml:${tag}[${attr.attrId}]`,
+        };
       }
     }
   }
 
   // 2. Single-owner entity header (`[Alice]` or `Name: Alice` / `이름: 앨리스`) near the top of the message.
   //    Deliberately excludes Markdown headings (`# Status - Day 1`) so evolving subtitles still align.
+  let ownerIdentity = null;
   const entityOwners = new Set();
   let firstOwnerIdx = -1;
   for (let i = 0; i < lines.length; i++) {
@@ -2170,10 +2332,18 @@ function extractPrimaryMessageIdentity(lines) {
     }
   }
   if (entityOwners.size === 1 && firstOwnerIdx >= 0 && firstOwnerIdx <= 2) {
-    return { kind: 'entity_owner', value: [...entityOwners][0] };
+    ownerIdentity = [...entityOwners][0];
   }
 
-  return null;
+  if (!xmlIdentity && !ownerIdentity) return null;
+  const comparableKey = ownerIdentity || xmlIdentity?.attrVal || null;
+  const anchorKey = xmlIdentity ? xmlIdentity.full : `owner:${ownerIdentity}`;
+  return {
+    xmlIdentity,
+    ownerIdentity,
+    comparableKey,
+    anchorKey,
+  };
 }
 
 function extractMessageAlignFeatures(msg) {
@@ -2234,16 +2404,26 @@ function computeMessagePairScore(fa, fb) {
   if (fa.empty && fb.empty) return 1.0;
   if (fa.empty || fb.empty) return fa.memo && fa.memo === fb.memo ? 1.5 : -Infinity;
 
-  // Reject conflicting primary structural identities (e.g. `<card id="Alice">` vs `<card id="Bob">`,
-  // or `[Alice]` vs `[Bob]`) so structurally similar templates never steal another entity's ID (H1-R37).
+  // Reject conflicting primary structural identities across BOTH same-format (`<card id="Alice">` vs
+  // `<card id="Bob">`) AND mixed-format (`<card id="Bob">` vs `<card>\nName: Alice`) cards (H1-R37, H1-R43).
   let identityBonus = 0;
-  if (
-    fa.primaryIdentity &&
-    fb.primaryIdentity &&
-    fa.primaryIdentity.kind === fb.primaryIdentity.kind
-  ) {
-    if (fa.primaryIdentity.value !== fb.primaryIdentity.value) return -Infinity;
-    identityBonus = 1.2;
+  const idA = fa.primaryIdentity;
+  const idB = fb.primaryIdentity;
+  if (idA && idB) {
+    if (idA.xmlIdentity && idB.xmlIdentity && idA.xmlIdentity.tag === idB.xmlIdentity.tag) {
+      if (idA.xmlIdentity.full !== idB.xmlIdentity.full) return -Infinity;
+      identityBonus = 1.2;
+    }
+    if (idA.ownerIdentity && idB.ownerIdentity) {
+      if (idA.ownerIdentity !== idB.ownerIdentity) return -Infinity;
+      identityBonus = 1.2;
+    }
+    if (identityBonus === 0 && idA.comparableKey && idB.comparableKey) {
+      if (idA.comparableKey !== idB.comparableKey) return -Infinity;
+      if (Boolean(idA.xmlIdentity) !== Boolean(idB.xmlIdentity)) {
+        identityBonus = 1.2;
+      }
+    }
   }
 
   const lineSim = multisetLineDice(fa.lineCounts, fa.lineTotal, fb.lineCounts, fb.lineTotal);
@@ -2328,6 +2508,84 @@ function alignUnmatchedGap(prevPrefix, currPrefix, pStart, pEnd, cStart, cEnd, o
   for (let a = 0; a < gapM; a++) prevFeats.push(extractMessageAlignFeatures(prevPrefix[pStart + a]));
   const currFeats = [];
   for (let b = 0; b < gapN; b++) currFeats.push(extractMessageAlignFeatures(currPrefix[cStart + b]));
+
+  // Reserve unique matching primary structural identity anchors (e.g. `<card id="Bob">` <-> `<card id="Bob">`)
+  // BEFORE running similarity-based DP so two unrelated/mixed-format cards can never outvote a surviving
+  // uniquely-identified entity (H1-R43).
+  const prevIdCounts = new Map();
+  const prevIdPos = new Map();
+  for (let a = 0; a < gapM; a++) {
+    const key = prevFeats[a].primaryIdentity?.anchorKey;
+    if (!key) continue;
+    const next = (prevIdCounts.get(key) || 0) + 1;
+    prevIdCounts.set(key, next);
+    if (next === 1) prevIdPos.set(key, a);
+    else prevIdPos.delete(key);
+  }
+  const currIdCounts = new Map();
+  const currIdPos = new Map();
+  for (let b = 0; b < gapN; b++) {
+    const key = currFeats[b].primaryIdentity?.anchorKey;
+    if (!key) continue;
+    const next = (currIdCounts.get(key) || 0) + 1;
+    currIdCounts.set(key, next);
+    if (next === 1) currIdPos.set(key, b);
+    else currIdPos.delete(key);
+  }
+  const idCandPairs = [];
+  for (let a = 0; a < gapM; a++) {
+    const key = prevFeats[a].primaryIdentity?.anchorKey;
+    if (!key || prevIdCounts.get(key) !== 1 || currIdCounts.get(key) !== 1) continue;
+    const b = currIdPos.get(key);
+    if (
+      b !== undefined &&
+      prevFeats[a].role === currFeats[b].role &&
+      !hasConflictingMemo(prevPrefix[pStart + a], currPrefix[cStart + b]) &&
+      computeMessagePairScore(prevFeats[a], currFeats[b]) !== -Infinity
+    ) {
+      idCandPairs.push({ a, b });
+    }
+  }
+  if (idCandPairs.length > 0) {
+    // LIS on `b`
+    const tails = [];
+    const prevLink = new Int32Array(idCandPairs.length).fill(-1);
+    for (let k = 0; k < idCandPairs.length; k++) {
+      const val = idCandPairs[k].b;
+      let lo = 0;
+      let hi = tails.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (idCandPairs[tails[mid]].b < val) lo = mid + 1;
+        else hi = mid;
+      }
+      if (lo > 0) prevLink[k] = tails[lo - 1];
+      tails[lo] = k;
+    }
+    const chosenIdAnchors = [];
+    let cur = tails.length > 0 ? tails[tails.length - 1] : -1;
+    while (cur >= 0) {
+      chosenIdAnchors.push(idCandPairs[cur]);
+      cur = prevLink[cur];
+    }
+    chosenIdAnchors.reverse();
+    let subP = pStart;
+    let subC = cStart;
+    for (const anc of chosenIdAnchors) {
+      const absP = pStart + anc.a;
+      const absC = cStart + anc.b;
+      if (subP < absP || subC < absC) {
+        alignUnmatchedGap(prevPrefix, currPrefix, subP, absP, subC, absC, outPairs);
+      }
+      outPairs.push({ kind: 'modified', prevIdx: absP, currIdx: absC });
+      subP = absP + 1;
+      subC = absC + 1;
+    }
+    if (subP < pEnd || subC < cEnd) {
+      alignUnmatchedGap(prevPrefix, currPrefix, subP, pEnd, subC, cEnd, outPairs);
+    }
+    return;
+  }
 
   const scores = new Float64Array(gapM * gapN);
   for (let a = 0; a < gapM; a++) {
@@ -3315,9 +3573,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     const shiftedStructureIndex = textHunks.some((th) => !th.compactCombined)
       ? createTextStructureIndex(currText)
       : null;
-    const shiftedPrevStructureIndex = textHunks.some(
-      (th) => !th.compactCombined && (th.changeKind === 'removed' || (th.changeKind === 'modified' && th.beforeText))
-    )
+    const shiftedPrevStructureIndex = textHunks.some((th) => !th.compactCombined)
       ? createTextStructureIndex(prevText)
       : null;
     for (const th of textHunks) {
@@ -3361,7 +3617,9 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
             ? inspectRemovedSpan(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th)
             : th.changeKind === 'modified'
               ? inspectModifiedDeletedFields(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th)
-              : null
+              : th.changeKind === 'added'
+                ? inspectAddedContainerScopeMigration(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th)
+                : null
           : null;
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
@@ -3649,14 +3907,11 @@ export function extractFrozenTailSlotDiffs(
     const textHunks = coalesceFrozenTailTextHunks(filtered.hunks, currText, 8);
     let slotNetTokens = 0;
 
-    const tailStructureIndex = textHunks.some((th) => th.changeKind !== 'removed' && !th.compactCombined)
+    const tailStructureIndex = textHunks.some((th) => !th.compactCombined)
       ? createTextStructureIndex(currText)
       : null;
     const tailPrevStructureIndex =
-      !isRollingMemory &&
-      textHunks.some(
-        (th) => !th.compactCombined && (th.changeKind === 'removed' || (th.changeKind === 'modified' && th.beforeText))
-      )
+      textHunks.some((th) => !th.compactCombined && (!isRollingMemory || th.changeKind === 'added'))
         ? createTextStructureIndex(prevText)
         : null;
     for (const th of textHunks) {
@@ -3697,11 +3952,13 @@ export function extractFrozenTailSlotDiffs(
             }
           : null
         : tailPrevStructureIndex
-          ? isRemoved
+          ? !isRollingMemory && isRemoved
             ? inspectRemovedSpan(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th)
-            : th.changeKind === 'modified'
+            : !isRollingMemory && th.changeKind === 'modified'
               ? inspectModifiedDeletedFields(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th)
-              : null
+              : th.changeKind === 'added'
+                ? inspectAddedContainerScopeMigration(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th)
+                : null
           : null;
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;

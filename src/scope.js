@@ -1810,8 +1810,155 @@ function buildDisambiguatedEntries(rawMessages, part) {
       seenCounts.set(baseId, cnt);
       id = cnt === 1 ? baseId : `${baseId}#${cnt}`;
     }
-    return { index: idx, id, fp: messageFingerprint(m), msg: m };
+    return { index: idx, baseId, id, fp: messageFingerprint(m), msg: m };
   });
+}
+
+function alignChatEntrySequences(prevList, currList) {
+  const P = prevList.length;
+  const C = currList.length;
+  const matchesEntry = (p, c) => {
+    const pe = prevList[p];
+    const ce = currList[c];
+    if (pe.baseId === ce.baseId && pe.fp === ce.fp) return true;
+    if (
+      !pe.baseId.startsWith('anon:') &&
+      !pe.baseId.startsWith('idx:') &&
+      pe.baseId === ce.baseId
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  let maxPin = 0;
+  while (maxPin < P && maxPin < C && matchesEntry(maxPin, maxPin)) {
+    maxPin += 1;
+  }
+  if (maxPin === P) {
+    const matchedPairs = [];
+    for (let i = 0; i < P; i++) matchedPairs.push({ prevPos: i, currPos: i });
+    return {
+      matchedPairs,
+      pinLen: P,
+      slidePrevStart: P,
+      suffixMatchLen: 0,
+      matchedFullSuffix: true,
+    };
+  }
+
+  let best = null;
+  for (let pinLen = 0; pinLen <= maxPin; pinLen++) {
+    for (let k = pinLen + 1; k < P; k++) {
+      let mLen = 0;
+      while (k + mLen < P && pinLen + mLen < C && matchesEntry(k + mLen, pinLen + mLen)) {
+        mLen += 1;
+      }
+      if (mLen === 0 || k + mLen !== P) continue;
+      const hasSplitGap = pinLen > 0;
+      const hasNewTail = C > pinLen + mLen;
+      if (hasSplitGap && !hasNewTail) continue;
+      const totalMatched = pinLen + mLen;
+      if (
+        !best ||
+        totalMatched > best.totalMatched ||
+        (totalMatched === best.totalMatched && !hasSplitGap && best.hasSplitGap) ||
+        (totalMatched === best.totalMatched &&
+          hasSplitGap === best.hasSplitGap &&
+          k < best.slidePrevStart)
+      ) {
+        best = {
+          pinLen,
+          slidePrevStart: k,
+          suffixMatchLen: mLen,
+          totalMatched,
+          hasSplitGap,
+        };
+      }
+    }
+  }
+
+  if (best) {
+    const matchedPairs = [];
+    for (let i = 0; i < best.pinLen; i++) {
+      matchedPairs.push({ prevPos: i, currPos: i });
+    }
+    for (let j = 0; j < best.suffixMatchLen; j++) {
+      matchedPairs.push({ prevPos: best.slidePrevStart + j, currPos: best.pinLen + j });
+    }
+    return {
+      matchedPairs,
+      pinLen: best.pinLen,
+      slidePrevStart: best.slidePrevStart,
+      suffixMatchLen: best.suffixMatchLen,
+      matchedFullSuffix: true,
+    };
+  }
+
+  const matchedPairs = [];
+  for (let i = 0; i < maxPin; i++) {
+    matchedPairs.push({ prevPos: i, currPos: i });
+  }
+  return {
+    matchedPairs,
+    pinLen: maxPin,
+    slidePrevStart: P,
+    suffixMatchLen: 0,
+    matchedFullSuffix: false,
+  };
+}
+
+/**
+ * Compute exact order-preserving previous-to-current occurrence correspondence between two
+ * chat windows (`prevChatMessages` -> `currChatMessages`), returning `occMapById` mapping
+ * `turnId -> Map<prevSameIdOrdinal, currSameIdOrdinal>` so front-trimmed duplicate turn IDs
+ * stay pinned/anchored to their true historical occurrence (H3-R4).
+ */
+export function alignSlidingChatCorrespondence(
+  prevChatMessages,
+  prevStartOffset,
+  currChatMessages,
+  currStartOffset
+) {
+  const prevArr = Array.isArray(prevChatMessages) ? prevChatMessages : [];
+  const currArr = Array.isArray(currChatMessages) ? currChatMessages : [];
+  const prevOccByPos = new Array(prevArr.length);
+  const prevIdCounts = new Map();
+  const prevList = prevArr.map((m, i) => {
+    const baseId = getTurnMessageId(m, prevStartOffset + i);
+    const occ = prevIdCounts.get(baseId) || 0;
+    prevIdCounts.set(baseId, occ + 1);
+    prevOccByPos[i] = occ;
+    return { baseId, fp: messageFingerprint(m) };
+  });
+
+  const currOccByPos = new Array(currArr.length);
+  const currIdCounts = new Map();
+  const currList = currArr.map((m, i) => {
+    const baseId = getTurnMessageId(m, currStartOffset + i);
+    const occ = currIdCounts.get(baseId) || 0;
+    currIdCounts.set(baseId, occ + 1);
+    currOccByPos[i] = occ;
+    return { baseId, fp: messageFingerprint(m) };
+  });
+
+  const aligned = alignChatEntrySequences(prevList, currList);
+  const occMapById = new Map();
+  for (const { prevPos, currPos } of aligned.matchedPairs) {
+    const id = prevList[prevPos].baseId;
+    let mp = occMapById.get(id);
+    if (!mp) {
+      mp = new Map();
+      occMapById.set(id, mp);
+    }
+    mp.set(prevOccByPos[prevPos], currOccByPos[currPos]);
+  }
+  return {
+    ...aligned,
+    occMapById,
+    prevIdCounts,
+    currIdCounts,
+  };
 }
 
 export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds, options = {}) {
@@ -1891,16 +2038,6 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     }
   }
 
-  // Find first and last surviving previous chat positions.
-  let firstSurvivingPos = -1;
-  let lastSurvivingPos = -1;
-  for (let p = 0; p < prevEntries.length; p++) {
-    if (currById.has(prevEntries[p].id)) {
-      if (firstSurvivingPos === -1) firstSurvivingPos = p;
-      lastSurvivingPos = p;
-    }
-  }
-
   const frontTrimmedIds = new Set();
   const survivingChatIds = new Set();
   const rewrittenIndices = [];
@@ -1916,6 +2053,89 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
       firstTrimmedPrevIdx = pe.index;
     }
   };
+
+  // Order-preserving full-suffix sliding alignment handles duplicate anonymous turn IDs
+  // (e.g. `[X1, A1, X2, A2, X3]` -> `[X2, A2, X3, A3, X4]`) without misaligning `X1` onto `X2`
+  // or corrupting `firstTrimmedPrevIdx` / `currSlidingStartIdx` (H3-R4).
+  const seqSlide =
+    prevEntries.length > 0 && currEntries.length > 0
+      ? alignChatEntrySequences(prevEntries, currEntries)
+      : null;
+  if (
+    seqSlide &&
+    seqSlide.matchedFullSuffix &&
+    seqSlide.slidePrevStart > seqSlide.pinLen &&
+    seqSlide.slidePrevStart < prevEntries.length
+  ) {
+    for (let p = 0; p < seqSlide.pinLen; p++) {
+      const pe = prevEntries[p];
+      const ce = currEntries[p];
+      survivingChatIds.add(pe.id);
+      if (p < prevEntries.length - 1 && ce.fp !== pe.fp) {
+        rewrittenCount += 1;
+        rewrittenIndices.push(ce.index);
+      }
+    }
+    for (let p = seqSlide.pinLen; p < seqSlide.slidePrevStart; p++) {
+      const pe = prevEntries[p];
+      if (
+        seqSlide.pinLen > 0 &&
+        hasLiveStore &&
+        !pe.baseId.startsWith('anon:') &&
+        !pe.baseId.startsWith('idx:')
+      ) {
+        const existsInStore = allStoreIds.has(pe.baseId);
+        const isDisabled = Boolean(disabledStoreIds && disabledStoreIds.has(pe.baseId));
+        const storeIdx = chatIdToIndex && chatIdToIndex.has(pe.baseId) ? chatIdToIndex.get(pe.baseId) : null;
+        if (existsInStore && (!isDisabled || (storeIdx !== null && storeIdx < minCurrStoreIdx))) {
+          markTrimmed(pe);
+        } else {
+          midDeletedCount += 1;
+        }
+      } else {
+        markTrimmed(pe);
+      }
+    }
+    for (let j = 0; j < seqSlide.suffixMatchLen; j++) {
+      const p = seqSlide.slidePrevStart + j;
+      const c = seqSlide.pinLen + j;
+      const pe = prevEntries[p];
+      const ce = currEntries[c];
+      survivingChatIds.add(pe.id);
+      if (p < prevEntries.length - 1 && ce.fp !== pe.fp) {
+        rewrittenCount += 1;
+        rewrittenIndices.push(ce.index);
+      }
+    }
+    return {
+      rewrittenCount,
+      deletedCount: midDeletedCount,
+      midDeletedCount,
+      frontTrimmedCount: frontTrimmedIds.size,
+      frontTrimmedIds,
+      survivingChatIds,
+      chatCleared: false,
+      growingMarkerShift: false,
+      rewrittenIndices,
+      prevChatCount: prevEntries.length,
+      currChatCount: currPart.chatIndices.length,
+      firstTrimmedPrevIdx,
+      currSlidingStartIdx:
+        frontTrimmedIds.size > 0
+          ? currEntries[seqSlide.pinLen]?.index ?? currPart.trailingChatStart
+          : -1,
+    };
+  }
+
+  // Find first and last surviving previous chat positions.
+  let firstSurvivingPos = -1;
+  let lastSurvivingPos = -1;
+  for (let p = 0; p < prevEntries.length; p++) {
+    if (currById.has(prevEntries[p].id)) {
+      if (firstSurvivingPos === -1) firstSurvivingPos = p;
+      lastSurvivingPos = p;
+    }
+  }
 
   if (firstSurvivingPos === -1) {
     if (prevEntries.length > 0) {
