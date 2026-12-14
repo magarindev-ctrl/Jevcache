@@ -219,8 +219,11 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
   }
 
   // Carry forward surviving previously-rescued turn anchors into historical chat membership when
-  // a formatter consistently strips markers (`memo` / `removable`) across turns (H3-R17).
-  // Bind ONLY when exact unambiguous 1-to-1 correspondence exists inside or contiguous with chat.
+  // a formatter consistently strips markers (`memo` / `removable`) across turns (H3-R17, H3-R18, H3-R19).
+  // Constrain historical rescue strictly to chronologically eligible positions using surrounding
+  // anchors (`prevAnchorId` / `nextAnchorId` / `chatIdToIndex`), never allowing an older anchor to
+  // bind past a newer active chat turn into post-chat cards, and resolve repeated identical texts
+  // via global chronological 1-to-1 correspondence.
   const historicalRescued = Array.isArray(chatMeta?.historicalRescuedAnchors)
     ? chatMeta.historicalRescuedAnchors
     : [];
@@ -235,18 +238,110 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     const minHistScan = newChatIdx >= 0 ? newChatIdx + 1 : 0;
     const chatIndexSet = new Set(chatIndices);
     const presentExplicitMemos = new Set();
+    const storeIdToIndex = chatMeta?.chatIdToIndex instanceof Map ? chatMeta.chatIdToIndex : null;
+    const idToPlacedIndex = new Map();
     for (let i = 0; i < list.length; i++) {
       const mm = typeof list[i]?.memo === 'string' ? list[i].memo.trim() : '';
-      if (mm) presentExplicitMemos.add(mm);
+      if (mm) {
+        presentExplicitMemos.add(mm);
+        if (chatIndexSet.has(i) && !idToPlacedIndex.has(mm)) {
+          idToPlacedIndex.set(mm, i);
+        }
+      }
+    }
+    for (const [rIdx, rId] of rescuedAnchors.entries()) {
+      if (rId && !idToPlacedIndex.has(rId)) idToPlacedIndex.set(rId, rIdx);
     }
     const boundAnchorIds = new Set(rescuedAnchors.values());
     let addedAnyHistorical = false;
 
-    // Resolve anchors iteratively so multi-turn adjacent unmarked chains (e.g. `[u4, a4, u5, a5, u6]`
-    // where both u4 and u5 lost markers) expand contiguously without crossing system cards.
+    const normalizedHistorical = [];
+    for (let hIdx = 0; hIdx < historicalRescued.length; hIdx++) {
+      const anchor = historicalRescued[hIdx];
+      const anchorId = typeof anchor?.chatId === 'string' ? anchor.chatId.trim() : '';
+      const anchorNorm = typeof anchor?.contentNorm === 'string' ? anchor.contentNorm.trim() : '';
+      if (!anchorId || !anchorNorm) continue;
+      const storeIdx =
+        storeIdToIndex && storeIdToIndex.has(anchorId)
+          ? storeIdToIndex.get(anchorId)
+          : Number.isInteger(anchor?.storeIndex)
+            ? anchor.storeIndex
+            : null;
+      normalizedHistorical.push({
+        order: hIdx,
+        anchorId,
+        anchorNorm,
+        role: anchor?.role || 'user',
+        prevAnchorId: typeof anchor?.prevAnchorId === 'string' && anchor.prevAnchorId.trim() ? anchor.prevAnchorId.trim() : null,
+        nextAnchorId: typeof anchor?.nextAnchorId === 'string' && anchor.nextAnchorId.trim() ? anchor.nextAnchorId.trim() : null,
+        hadNewerTurn: Boolean(anchor?.hadNewerTurn),
+        storeIdx,
+      });
+    }
+
+    const computeChronologicalBounds = (entry, curLast) => {
+      let lower = minHistScan;
+      let upper = list.length - 1;
+
+      const curLastMsg = list[curLast];
+      const curLastId =
+        rescuedAnchors.get(curLast) ||
+        (typeof curLastMsg?.memo === 'string' ? curLastMsg.memo.trim() : '');
+      const curLastStoreIdx =
+        curLastId && storeIdToIndex && storeIdToIndex.has(curLastId)
+          ? storeIdToIndex.get(curLastId)
+          : null;
+
+      // Historical anchors come from prior turns: never allow them to capture post-chat cards
+      // beyond a newer active turn (H3-R18).
+      const canScanPastCurLast = Boolean(
+        !entry.hadNewerTurn &&
+          !entry.nextAnchorId &&
+          entry.anchorId === lastActiveUserChatId &&
+          !(curLastStoreIdx !== null && entry.storeIdx !== null && entry.storeIdx < curLastStoreIdx)
+      );
+      if (!canScanPastCurLast) {
+        upper = Math.min(upper, curLast - 1);
+      }
+
+      if (entry.prevAnchorId && idToPlacedIndex.has(entry.prevAnchorId)) {
+        lower = Math.max(lower, idToPlacedIndex.get(entry.prevAnchorId) + 1);
+      }
+      if (entry.nextAnchorId && idToPlacedIndex.has(entry.nextAnchorId)) {
+        upper = Math.min(upper, idToPlacedIndex.get(entry.nextAnchorId) - 1);
+      }
+
+      if (entry.storeIdx !== null && storeIdToIndex) {
+        for (const [placedId, placedIdx] of idToPlacedIndex.entries()) {
+          if (!storeIdToIndex.has(placedId)) continue;
+          const pStore = storeIdToIndex.get(placedId);
+          if (pStore < entry.storeIdx) {
+            lower = Math.max(lower, placedIdx + 1);
+          } else if (pStore > entry.storeIdx) {
+            upper = Math.min(upper, placedIdx - 1);
+          }
+        }
+      }
+
+      for (const other of normalizedHistorical) {
+        if (other.anchorId === entry.anchorId) continue;
+        const otherPlaced = idToPlacedIndex.get(other.anchorId);
+        if (!Number.isInteger(otherPlaced)) continue;
+        if (other.order < entry.order) {
+          lower = Math.max(lower, otherPlaced + 1);
+        } else if (other.order > entry.order) {
+          upper = Math.min(upper, otherPlaced - 1);
+        }
+      }
+
+      return { lower, upper };
+    };
+
+    // Resolve anchors iteratively so multi-turn adjacent unmarked chains expand contiguously
+    // while strictly honoring chronological bounds and 1-to-1 ordered correspondence (H3-R18, H3-R19).
     let progress = true;
     let passes = 0;
-    while (progress && passes < 4) {
+    while (progress && passes < 6) {
       progress = false;
       passes += 1;
       const curFirst = Math.min(...chatIndices);
@@ -276,17 +371,17 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         return true;
       };
 
-      for (const anchor of historicalRescued) {
-        const anchorId = typeof anchor?.chatId === 'string' ? anchor.chatId.trim() : '';
-        const anchorNorm = typeof anchor?.contentNorm === 'string' ? anchor.contentNorm.trim() : '';
-        const anchorRole = anchor?.role || 'user';
-        if (!anchorId || !anchorNorm) continue;
+      const pendingCandidates = [];
+      for (const entry of normalizedHistorical) {
+        const { anchorId, anchorNorm, role: anchorRole } = entry;
         if (presentExplicitMemos.has(anchorId) || boundAnchorIds.has(anchorId)) continue;
+        const { lower, upper } = computeChronologicalBounds(entry, curLast);
+        if (lower > upper) continue;
 
         const maxWrapperLen = Math.max(1500, anchorNorm.length * 4);
         const exactMatches = [];
         const boundedMatches = [];
-        for (let i = minHistScan; i < list.length; i++) {
+        for (let i = lower; i <= upper; i++) {
           const m = list[i];
           if (!m || m.role !== anchorRole) continue;
           if (m.name === DELTA_MSG_NAME) continue;
@@ -312,6 +407,7 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
           ) {
             exactMatches.push(i);
           } else if (
+            i < curLast &&
             anchorNorm.length >= 6 &&
             normContent.length > anchorNorm.length &&
             hasLineBoundedText(normContent, anchorNorm)
@@ -321,16 +417,70 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         }
 
         const chosenList = exactMatches.length > 0 ? exactMatches : boundedMatches;
-        // Conservative ambiguity fallback: bind ONLY when there is a single unambiguous match.
-        if (chosenList.length === 1) {
-          const chosenIdx = chosenList[0];
+        if (chosenList.length === 0) continue;
+        pendingCandidates.push({ entry, chosenList, lower, upper });
+      }
+
+      // First bind any anchor that has a unique candidate not contested by another anchor in this pass.
+      const claimCountByIdx = new Map();
+      for (const pc of pendingCandidates) {
+        for (const idx of pc.chosenList) {
+          claimCountByIdx.set(idx, (claimCountByIdx.get(idx) || 0) + 1);
+        }
+      }
+      let boundThisPass = false;
+      for (const pc of pendingCandidates) {
+        if (pc.chosenList.length === 1 && claimCountByIdx.get(pc.chosenList[0]) === 1) {
+          const chosenIdx = pc.chosenList[0];
           if (!chatIndexSet.has(chosenIdx)) {
             chatIndices.push(chosenIdx);
             chatIndexSet.add(chosenIdx);
             addedAnyHistorical = true;
           }
-          rescuedAnchors.set(chosenIdx, anchorId);
-          boundAnchorIds.add(anchorId);
+          rescuedAnchors.set(chosenIdx, pc.entry.anchorId);
+          boundAnchorIds.add(pc.entry.anchorId);
+          idToPlacedIndex.set(pc.entry.anchorId, chosenIdx);
+          progress = true;
+          boundThisPass = true;
+        }
+      }
+      if (boundThisPass) continue;
+
+      // Second: when repeated identical-text anchors share the exact same candidate set of equal
+      // cardinality (e.g. two unmarked `"X"` turns with `k` anchors and `k` surviving candidates in
+      // chronological order), bind them 1-to-1 in chronological order; otherwise remain conservative (H3-R19).
+      const bucketsByCandKey = new Map();
+      for (const pc of pendingCandidates) {
+        const key = `${pc.entry.role}\0${pc.entry.anchorNorm}\0${pc.chosenList.join(',')}`;
+        let arr = bucketsByCandKey.get(key);
+        if (!arr) {
+          arr = [];
+          bucketsByCandKey.set(key, arr);
+        }
+        arr.push(pc);
+      }
+      for (const group of bucketsByCandKey.values()) {
+        const candIndices = group[0].chosenList;
+        if (group.length !== candIndices.length) continue;
+        const disjointFromOthers = candIndices.every((idx) => claimCountByIdx.get(idx) === group.length);
+        if (!disjointFromOthers) continue;
+        group.sort((a, b) => {
+          if (a.entry.storeIdx !== null && b.entry.storeIdx !== null && a.entry.storeIdx !== b.entry.storeIdx) {
+            return a.entry.storeIdx - b.entry.storeIdx;
+          }
+          return a.entry.order - b.entry.order;
+        });
+        for (let k = 0; k < group.length; k++) {
+          const chosenIdx = candIndices[k];
+          const aid = group[k].entry.anchorId;
+          if (!chatIndexSet.has(chosenIdx)) {
+            chatIndices.push(chosenIdx);
+            chatIndexSet.add(chosenIdx);
+            addedAnyHistorical = true;
+          }
+          rescuedAnchors.set(chosenIdx, aid);
+          boundAnchorIds.add(aid);
+          idToPlacedIndex.set(aid, chosenIdx);
           progress = true;
         }
       }
@@ -2499,6 +2649,17 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
       const pe = prevEntries[p];
       const currEntry = currById.get(pe.id);
       if (!currEntry) {
+        if (isContinue && p > lastSurvivingPos) {
+          // During Continue, any missing/replaced previous trailing turn AFTER `lastSurvivingPos`
+          // (whether anonymous, removable-only, or formerly marked whose marker disappeared)
+          // means the previously active turn was edited or deleted — never treat as a front trim (H3-R20).
+          const approxIdx =
+            lastSurvivingCurrPos >= 0 && currEntries[lastSurvivingCurrPos + 1]
+              ? currEntries[lastSurvivingCurrPos + 1].index
+              : currEntries[currEntries.length - 1]?.index;
+          markRewritten(approxIdx);
+          continue;
+        }
         if (pe.id.startsWith('idx:')) {
           markTrimmed(pe);
         } else if (pe.id.startsWith('anon:')) {

@@ -8004,7 +8004,7 @@ test('H1-R65: Primary XML identity resolves across >400-line leading comment pro
       { role: 'user', memo: 'u1', content: 'u1' },
     ];
     const currMsgs = [
-      { role: 'system', content: `${prolog}<card id="Bob">\nHP: 80\n</card>` },
+      { role: 'system', content: `${prolog}<card id="Bob">\nHP: 70\n</card>` },
       { role: 'system', content: `${prolog}<card id="Carol">\nHP: 60\n</card>` },
       marker,
       { role: 'user', memo: 'u1', content: 'u1' },
@@ -8331,4 +8331,366 @@ test('H3-R17: Previously rescued turns retain anchors across sliding, Continue, 
     assert.equal(c2.nextScopeState.ledger.turns.find((t) => t.id === 'u4')?.pinnedToPrefix, false);
     assert.equal(c2.nextScopeState.ledger.turns.find((t) => t.id === 'u5')?.pinnedToPrefix, false);
   }
+});
+
+test('H1-R66..R69: Owner structural transfers, repeated-field occurrence retirement & distinguishing removals, and commented XML identity', async () => {
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const tc = (n) =>
+    Array.from({ length: 2 * n - 1 }, (_, i) => (i % 2 ? 'a' : 'u') + (1 + Math.floor(i / 2))).join(' ');
+  const chatIds = new Set(tc(10).split(' '));
+  const mk = (ids) =>
+    ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', content: id, memo: id }));
+  const runDoc = (prev, doc, n, scopeKey) =>
+    processRequestTurn({
+      scopeKey,
+      currRawMessages: [{ role: 'system', content: `${pad}${doc}` }, marker, ...mk(tc(n))],
+      prevScopeState: prev?.nextScopeState || null,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: makeL0Jev('status_window'),
+    });
+
+  // H1-R66: inserting [Carol] before Alice vs Bob HP produces distinct prompts, and moving [Bob] upward does not deactivate Bob
+  const base = '[Alice]\nSP: 55\nHP: 10\n[Bob]\nMP: 40\nHP: 10';
+  const r1a = await runDoc(await runDoc(null, base, 1, 'h1r66_a'), '[Alice]\nSP: 55\n[Carol]\nHP: 10\n[Bob]\nMP: 40\nHP: 10', 2, 'h1r66_a');
+  const r1b = await runDoc(await runDoc(null, base, 1, 'h1r66_b'), '[Alice]\nSP: 55\nHP: 10\n[Bob]\nMP: 40\n[Carol]\nHP: 10', 2, 'h1r66_b');
+  assert.notEqual(JSON.stringify(r1a.messages), JSON.stringify(r1b.messages));
+  assert.ok((r1a.messages.at(-2)?.content || '').includes('[Alice]'));
+  assert.ok((r1b.messages.at(-2)?.content || '').includes('[Bob]'));
+
+  const rm1 = await runDoc(
+    await runDoc(null, '[Alice]\nSP: 55\nHP: 10\nXP: 7\n[Bob]\nMP: 40', 1, 'h1r66_m'),
+    '[Alice]\nSP: 55\n[Bob]\nHP: 10\nXP: 7\nMP: 40',
+    2,
+    'h1r66_m'
+  );
+  const rmDelta = rm1.messages.at(-2)?.content || '';
+  assert.ok(!/제거\/비활성화됨:[^\n]*Bob/.test(rmDelta));
+  assert.ok(/제거\/비활성화됨:[^\n]*Alice/.test(rmDelta));
+
+  // H1-R67: moving [Bob] before Tag: A retires Bob's prior occ1=C so T4 emits fresh content (not jev_ref_only)
+  let r67 = await runDoc(null, '[Alice]\nTag: A\nXP: 7\n[Bob]\nTag: B\nTag: Z', 1, 'h1r67');
+  r67 = await runDoc(r67, '[Alice]\nTag: A\nXP: 7\n[Bob]\nTag: B\nTag: C', 2, 'h1r67');
+  r67 = await runDoc(r67, '[Bob]\nTag: A\nXP: 7\nTag: B\nTag: C', 3, 'h1r67');
+  r67 = await runDoc(r67, '[Bob]\nTag: A\nTag: B\nTag: D', 4, 'h1r67');
+  r67 = await runDoc(r67, '[Bob]\nTag: A\nTag: C\nTag: D', 5, 'h1r67');
+  assert.ok(!(r67.messages.at(-2)?.content || '').includes('jev_ref_only'));
+
+  // H1-R68: deleting Tag: red vs Tag: tan identifies which repeated value disappeared
+  const tBase = '<Status>\nTag: red\nTag: tan\nHP: 10\n</Status>';
+  const trA = await runDoc(await runDoc(null, tBase, 1, 'h1r68_a'), '<Status>\nTag: tan\nHP: 10\n</Status>', 2, 'h1r68_a');
+  const trB = await runDoc(await runDoc(null, tBase, 1, 'h1r68_b'), '<Status>\nTag: red\nHP: 10\n</Status>', 2, 'h1r68_b');
+  assert.notEqual(JSON.stringify(trA.messages), JSON.stringify(trB.messages));
+  assert.ok((trA.messages.at(-2)?.content || '').includes('Tag: red'));
+  assert.ok((trB.messages.at(-2)?.content || '').includes('Tag: tan'));
+
+  // H1-R69: XML comments containing example tags never create false sibling identity
+  const body = Array.from({ length: 401 }, (_, i) => `Ordinary line ${i + 1}`).join('\n');
+  const mkCard = (id, hp) => `<card id="${id}">\nRole: mage\nHP: ${hp}\n${body}\n<!--\n<card id="example">\n-->\n</card>`;
+  const d69 = extractPrefixDiff(
+    [
+      { role: 'system', content: mkCard('Alice', 10) },
+      { role: 'system', content: mkCard('Bob', 20) },
+      marker,
+      { role: 'user', memo: 'u1', content: 'u1' },
+    ],
+    [
+      { role: 'system', content: mkCard('Bob', 15) },
+      { role: 'system', content: mkCard('Carol', 30) },
+      marker,
+      { role: 'user', memo: 'u1', content: 'u1' },
+      { role: 'assistant', memo: 'a1', content: 'a1' },
+      { role: 'user', memo: 'u2', content: 'u2' },
+    ],
+    { chatMessageIds: chatIds, prevPrefixMessageIds: ['m0', 'm1', 'm2', 'm3'], nextMessageSeq: 4 }
+  );
+  assert.deepEqual(d69.nextPrefixMessageIds.slice(0, 2), ['m1', 'm4']);
+});
+
+test('H2-R7..R11: Cross-slot ref provenance, mixed/compact narrative & field deletion reporting, distinguishing excerpts, and metadata transitions', async () => {
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const tc = (n) =>
+    Array.from({ length: 2 * n - 1 }, (_, i) => (i % 2 ? 'a' : 'u') + (1 + Math.floor(i / 2))).join(' ');
+  const chatIds = new Set(tc(10).split(' '));
+  const mk = (ids) =>
+    ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', content: id, memo: id }));
+  const makeCard = (tag, label, count = 75) =>
+    `<${tag}>\n` +
+    Array.from({ length: count }, (_, i) => `- [${label} #${i + 1}] Detailed archive record ${i + 1} for ${label} world state.`).join('\n') +
+    `\n</${tag}>`;
+  const mkTailRunner = (action) => {
+    const mockLayout = async ({ candidateSlots }) => ({
+      ok: true,
+      decisions: candidateSlots.map((s) => ({
+        negOffset: s.negOffset,
+        action,
+        hoistRole: 'keep_role',
+        actionConfidence: 0.96,
+        recencyProb: 0.1,
+      })),
+    });
+    return (prev, n, cards, scopeKey) =>
+      processRequestTurn({
+        scopeKey,
+        currRawMessages: [
+          { role: 'system', content: `${pad}<Status>\nHP: 100\nMP: 50\n</Status>` },
+          marker,
+          ...mk(tc(n)),
+          ...cards.map((c) => (typeof c === 'string' ? { role: 'system', content: c } : c)),
+        ],
+        prevScopeState: prev?.nextScopeState || null,
+        chatMessageIds: chatIds,
+        liveChatMessageIds: chatIds,
+        settings: cfg,
+        apiKey: 'sk-or-v1-test1234',
+        evaluateTailLayoutFn: mockLayout,
+        evaluateJevFn: makeL0Jev('memory_summary'),
+      });
+  };
+
+  // H2-R7: Borrowed cross-slot refs never supersede source label and cascade-invalidate when source updates
+  const cardA = makeCard('CardAlpha', 'Alpha', 75);
+  const cardB = makeCard('CardBeta', 'Beta', 75);
+  const longX =
+    '- [SharedEvent] ' +
+    'This is a long shared narrative paragraph detailing ancient ruins, expedition logistics, faction treaties, weather reports, and tactical assessments across the northern frontier. '.repeat(3) +
+    'END_ORIG';
+  const goFreeze = mkTailRunner('freeze_base_and_diff');
+  let r7 = await goFreeze(null, 1, [cardA, cardB], 'h2r7_a');
+  r7 = await goFreeze(r7, 2, [cardA, cardB.replace('</CardBeta>', `${longX}\n</CardBeta>`)], 'h2r7_a');
+  const srcLabel = r7.nextScopeState.ledger.turns.at(-1).items.find((it) => it.text?.includes('END_ORIG'))?.contentLabel;
+  r7 = await goFreeze(r7, 3, [cardA.replace('</CardAlpha>', `${longX}\n</CardAlpha>`), cardB.replace('</CardBeta>', `${longX}\n</CardBeta>`)], 'h2r7_a');
+  assert.equal(r7.nextScopeState.ledger.turns.at(-1).items[0]?.mode, 'ref');
+  r7 = await goFreeze(r7, 4, [cardA.replace('</CardAlpha>', `${longX.replace('END_ORIG', 'END_ALPHA')}\n</CardAlpha>`), cardB.replace('</CardBeta>', `${longX}\n</CardBeta>`)], 'h2r7_a');
+  const alphaDelta = r7.messages.filter((m) => m.content?.includes('END_ALPHA')).map((m) => m.content).join('\n');
+  assert.ok(!alphaDelta.includes(`supersedes="${srcLabel}"`));
+
+  let r7b = await goFreeze(null, 1, [cardA, cardB], 'h2r7_b');
+  r7b = await goFreeze(r7b, 2, [cardA, cardB.replace('</CardBeta>', `${longX}\n</CardBeta>`)], 'h2r7_b');
+  r7b = await goFreeze(r7b, 3, [cardA.replace('</CardAlpha>', `${longX}\n</CardAlpha>`), cardB.replace('</CardBeta>', `${longX}\n</CardBeta>`)], 'h2r7_b');
+  r7b = await goFreeze(r7b, 4, [cardA.replace('</CardAlpha>', `${longX}\n</CardAlpha>`), cardB.replace('</CardBeta>', `${longX.replace('END_ORIG', 'END_BETA')}\n</CardBeta>`)], 'h2r7_b');
+  r7b = await goFreeze(r7b, 5, [cardA, cardB.replace('</CardBeta>', `${longX.replace('END_ORIG', 'END_BETA')}\n</CardBeta>`)], 'h2r7_b');
+  r7b = await goFreeze(r7b, 6, [cardA.replace('</CardAlpha>', `${longX}\n</CardAlpha>`), cardB.replace('</CardBeta>', `${longX.replace('END_ORIG', 'END_BETA')}\n</CardBeta>`)], 'h2r7_b');
+  assert.equal(r7b.nextScopeState.ledger.turns.at(-1).items.find((it) => it.text?.includes('END_ORIG') || it.mode === 'ref')?.mode, 'full');
+
+  // H2-R8 & H2-R9 & H2-R11 across both tail actions
+  const bigAlpha = makeCard('CardAlpha', 'Alpha', 130);
+  const bLines = cardB.split('\n');
+  const edit35 = bLines.map((l) => (l.includes('[Beta #35]') ? l + ' EDITED' : l)).join('\n');
+  const edit35Del36 = bLines.filter((l) => !l.includes('[Beta #36]')).map((l) => (l.includes('[Beta #35]') ? l + ' EDITED' : l)).join('\n');
+  const pos9 = [4, 11, 18, 25, 35, 42, 50, 58, 65];
+  const fLines = cardB.split('\n');
+  fLines[35] = 'HP: 100';
+  fLines[36] = 'MP: 50';
+  const fBase = fLines.join('\n');
+  const fKeep = fLines.map((l, i) => (i === 35 ? 'HP: 90' : pos9.includes(i) ? l + ' ED' : l)).join('\n');
+  const fDrop = fLines.filter((_, i) => i !== 36).map((l, i) => (i === 35 ? 'HP: 90' : pos9.includes(i) ? l + ' ED' : l)).join('\n');
+
+  for (const action of ['freeze_base_and_diff', 'hoist_static_to_prefix']) {
+    const go = mkTailRunner(action);
+    const r8a = await go(await go(await go(null, 1, [bigAlpha, cardB], `h2r8a_${action}`), 2, [bigAlpha], `h2r8a_${action}`), 3, [bigAlpha, edit35], `h2r8a_${action}`);
+    const r8b = await go(await go(await go(null, 1, [bigAlpha, cardB], `h2r8b_${action}`), 2, [bigAlpha], `h2r8b_${action}`), 3, [bigAlpha, edit35Del36], `h2r8b_${action}`);
+    assert.notEqual(JSON.stringify(r8a.messages), JSON.stringify(r8b.messages));
+
+    const r9a = await go(await go(await go(null, 1, [bigAlpha, fBase], `h2r9a_${action}`), 2, [bigAlpha], `h2r9a_${action}`), 3, [bigAlpha, fKeep], `h2r9a_${action}`);
+    const r9b = await go(await go(await go(null, 1, [bigAlpha, fBase], `h2r9b_${action}`), 2, [bigAlpha], `h2r9b_${action}`), 3, [bigAlpha, fDrop], `h2r9b_${action}`);
+    assert.notEqual(JSON.stringify(r9a.messages), JSON.stringify(r9b.messages));
+
+    let r11 = await go(null, 1, [bigAlpha, cardB], `h2r11_${action}`);
+    r11 = await go(r11, 2, [bigAlpha], `h2r11_${action}`);
+    r11 = await go(r11, 3, [bigAlpha, { role: 'system', name: 'status', content: cardB }], `h2r11_${action}`);
+    assert.ok((r11.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1)?.content || '').includes('name=status'));
+    r11 = await go(r11, 4, [bigAlpha, { role: 'system', content: cardB }], `h2r11_${action}`);
+    assert.ok((r11.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1)?.content || '').includes('name=(none)'));
+  }
+
+  // H2-R10: distinguishing excerpt for shared prefix+suffix narrative lines
+  const pre90 = 'A'.repeat(90);
+  const suf35 = 'Z'.repeat(35);
+  const l1 = `- ${pre90} MIDDLE_ALPHA_SEG ${suf35}`;
+  const l2 = `- ${pre90} MIDDLE_OMEGA_SEG ${suf35}`;
+  const mCard = `<CardBeta>\n` + Array.from({ length: 70 }, (_, i) => `- [Beta #${i + 1}] filler ${i + 1}`).join('\n') + `\n${l1}\n${l2}\n</CardBeta>`;
+  const r10a = await goFreeze(await goFreeze(await goFreeze(null, 1, [bigAlpha, mCard], 'h2r10a'), 2, [bigAlpha], 'h2r10a'), 3, [bigAlpha, mCard.replace(`${l1}\n`, '')], 'h2r10a');
+  const r10b = await goFreeze(await goFreeze(await goFreeze(null, 1, [bigAlpha, mCard], 'h2r10b'), 2, [bigAlpha], 'h2r10b'), 3, [bigAlpha, mCard.replace(`${l2}\n`, '')], 'h2r10b');
+  assert.notEqual(JSON.stringify(r10a.messages), JSON.stringify(r10b.messages));
+});
+
+test('H3-R18..R22: Historical rescue bounds/repeated text, anonymous Continue edit rejection, empty baked preChat preservation, and non-fast append rescue', async () => {
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const cont = { role: 'user', content: CONTINUE_SENTINEL };
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5', 'a5', 'u6']);
+  const chatMeta = {
+    chatIdToIndex: new Map(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5', 'a5', 'u6'].map((id, i) => [id, i])),
+  };
+  const go = (prev, msgs, hp, scopeKey, extra = {}) =>
+    processRequestTurn({
+      scopeKey,
+      currRawMessages: [{ role: 'system', content: `${pad}<Status>\nHP: ${hp}\n</Status>` }, marker, ...msgs],
+      prevScopeState: prev?.nextScopeState || null,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      chatMeta,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: makeL0Jev('status_window'),
+      ...extra,
+    });
+
+  // H3-R18: post-chat user card quoting old rescued U4 never hijacks active user U6
+  let r18 = await go(null, [
+    { role: 'user', memo: 'u1', content: 'u1' },
+    { role: 'assistant', memo: 'a1', content: 'a1' },
+    { role: 'user', memo: 'u2', content: 'u2' },
+    { role: 'assistant', memo: 'a2', content: 'a2' },
+    { role: 'user', memo: 'u3', content: 'u3' },
+  ], 100, 'h3r18');
+  r18 = await go(r18, [
+    { role: 'user', memo: 'u1', content: 'u1' },
+    { role: 'assistant', memo: 'a1', content: 'a1' },
+    { role: 'user', memo: 'u2', content: 'u2' },
+    { role: 'assistant', memo: 'a2', content: 'a2' },
+    { role: 'user', memo: 'u3', content: 'u3' },
+    { role: 'assistant', memo: 'a3', content: 'a3' },
+    { role: 'user', content: 'Keep going' },
+  ], 90, 'h3r18');
+  r18 = await go(r18, [
+    { role: 'user', memo: 'u2', content: 'u2' },
+    { role: 'assistant', memo: 'a2', content: 'a2' },
+    { role: 'user', memo: 'u3', content: 'u3' },
+    { role: 'assistant', memo: 'a3', content: 'a3' },
+    { role: 'user', content: 'Keep going' },
+    { role: 'assistant', memo: 'a4', content: 'a4' },
+    { role: 'user', memo: 'u5', content: 'u5' },
+  ], 80, 'h3r18');
+  r18 = await go(r18, [
+    { role: 'assistant', memo: 'a4', content: 'a4' },
+    { role: 'user', memo: 'u5', content: 'u5' },
+    { role: 'assistant', memo: 'a5', content: 'a5' },
+    { role: 'user', memo: 'u6', content: 'u6' },
+    { role: 'user', content: 'Summary\nKeep going\nLater decisions' },
+  ], 70, 'h3r18');
+  assert.equal(r18.nextScopeState.ledger.turns.at(-1).id, 'u6');
+  assert.equal(r18.messages.at(-1).content, 'Summary\nKeep going\nLater decisions');
+
+  // H3-R19: repeated identical rescued user turns preserve positions without false pinning
+  let r19 = await go(null, [
+    { role: 'user', memo: 'u1', content: 'u1' },
+    { role: 'assistant', memo: 'a1', content: 'a1' },
+    { role: 'user', memo: 'u2', content: 'u2' },
+    { role: 'assistant', memo: 'a2', content: 'a2' },
+    { role: 'user', memo: 'u3', content: 'u3' },
+  ], 100, 'h3r19');
+  r19 = await go(r19, [
+    { role: 'user', memo: 'u1', content: 'u1' },
+    { role: 'assistant', memo: 'a1', content: 'a1' },
+    { role: 'user', memo: 'u2', content: 'u2' },
+    { role: 'assistant', memo: 'a2', content: 'a2' },
+    { role: 'user', memo: 'u3', content: 'u3' },
+    { role: 'assistant', memo: 'a3', content: 'a3' },
+    { role: 'user', content: 'X_REPEAT' },
+  ], 90, 'h3r19');
+  r19 = await go(r19, [
+    { role: 'user', memo: 'u2', content: 'u2' },
+    { role: 'assistant', memo: 'a2', content: 'a2' },
+    { role: 'user', memo: 'u3', content: 'u3' },
+    { role: 'assistant', memo: 'a3', content: 'a3' },
+    { role: 'user', content: 'X_REPEAT' },
+    { role: 'assistant', memo: 'a4', content: 'a4' },
+    { role: 'user', content: 'X_REPEAT' },
+  ], 80, 'h3r19');
+  r19 = await go(r19, [
+    { role: 'user', memo: 'u3', content: 'u3' },
+    { role: 'assistant', memo: 'a3', content: 'a3' },
+    { role: 'user', content: 'X_REPEAT' },
+    { role: 'assistant', memo: 'a4', content: 'a4' },
+    { role: 'user', content: 'X_REPEAT' },
+    { role: 'assistant', memo: 'a5', content: 'a5' },
+    { role: 'user', memo: 'u6', content: 'u6' },
+  ], 70, 'h3r19');
+  assert.equal(r19.diag?.slidingPinnedCount ?? 0, 0);
+  assert.equal(r19.messages.filter((m) => m.role === 'user' && m.content === 'X_REPEAT').length, 2);
+
+  // H3-R20: sliding Continue rejects edited anonymous trailing active user
+  const r20Base = await go(null, [
+    { role: 'user', memo: 'u1', content: 'u1' },
+    { role: 'assistant', memo: 'a1', content: 'a1' },
+    { role: 'user', memo: 'u2', content: 'u2' },
+    { role: 'assistant', memo: 'a2', content: 'a2' },
+    { role: 'user', content: 'anon-U3' },
+  ], 100, 'h3r20');
+  const r20Cont = await go(r20Base, [
+    { role: 'user', memo: 'u2', content: 'u2' },
+    { role: 'assistant', memo: 'a2', content: 'a2' },
+    { role: 'user', content: 'anon-U3-edited' },
+    { role: 'assistant', memo: 'a3', content: 'a3' },
+    cont,
+  ], 100, 'h3r20');
+  assert.equal(r20Cont.reason, 'continue_passthrough_unchanged_state');
+
+  // H3-R21: marked chat without [Start a new chat] with unmarked preset user/assistant pair preserves prefix on clean slide
+  const go21 = (prev, msgs, hp) =>
+    processRequestTurn({
+      scopeKey: 'h3r21',
+      currRawMessages: [
+        { role: 'system', content: `${pad}<Status>\nHP: ${hp}\n</Status>` },
+        { role: 'user', content: 'Preset example prompt' },
+        { role: 'assistant', content: 'Preset example answer' },
+        ...msgs,
+      ],
+      prevScopeState: prev?.nextScopeState || null,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: makeL0Jev('status_window'),
+    });
+  let r21 = await go21(null, [
+    { role: 'user', memo: 'u1', content: 'u1' },
+    { role: 'assistant', memo: 'a1', content: 'a1' },
+    { role: 'user', memo: 'u2', content: 'u2' },
+  ], 100);
+  r21 = await go21(r21, [
+    { role: 'user', memo: 'u2', content: 'u2' },
+    { role: 'assistant', memo: 'a2', content: 'a2' },
+    { role: 'user', memo: 'u3', content: 'u3' },
+  ], 90);
+  assert.equal(r21.prefixPreserved, true);
+
+  // H3-R22: non-fast-path append-only growth after rescued U4 stays jev_relocated_to_tail
+  let r22 = await go(null, [
+    { role: 'user', memo: 'u1', content: 'u1' },
+    { role: 'assistant', memo: 'a1', content: 'a1' },
+    { role: 'user', memo: 'u2', content: 'u2' },
+    { role: 'assistant', memo: 'a2', content: 'a2' },
+    { role: 'user', memo: 'u3', content: 'u3' },
+  ], 100, 'h3r22');
+  r22 = await go(r22, [
+    { role: 'user', memo: 'u1', content: 'u1' },
+    { role: 'assistant', memo: 'a1', content: 'a1' },
+    { role: 'user', memo: 'u2', content: 'u2' },
+    { role: 'assistant', memo: 'a2', content: 'a2' },
+    { role: 'user', memo: 'u3', content: 'u3' },
+    { role: 'assistant', memo: 'a3', content: 'a3' },
+    { role: 'user', content: 'Unmarked U4 text' },
+  ], 70, 'h3r22');
+  r22 = await go(r22, [
+    { role: 'user', memo: 'u1', content: 'u1' },
+    { role: 'assistant', memo: 'a1', content: 'a1' },
+    { role: 'user', memo: 'u2', content: 'u2' },
+    { role: 'assistant', memo: 'a2', content: 'a2' },
+    { role: 'user', memo: 'u3', content: 'u3' },
+    { role: 'assistant', memo: 'a3', content: 'a3' },
+    { role: 'user', content: 'Unmarked U4 text' },
+    { role: 'assistant', memo: 'a4', content: 'a4' },
+    { role: 'user', memo: 'u5', content: 'u5' },
+  ], 60, 'h3r22');
+  assert.equal(r22.reason, 'jev_relocated_to_tail');
 });
