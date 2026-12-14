@@ -2264,6 +2264,35 @@ test('T22 (P1-LB-R10): CBS edge placeholders decline inline compound status fiel
       entry: leadEntry,
       text: 'You are the narrator.\nReply in Korean only | Luna guards the Moonlight Tavern from the soldiers of the Black Legion.',
     },
+    // P1-LB-R12: Bracketed RPG status fields & leading [OOC: ...] instructions
+    {
+      entry: trailEntry,
+      text: 'The harbor gate opens only for guild members of rank Captain [HP: 90/100]',
+    },
+    {
+      entry: trailEntry,
+      text: 'The harbor gate opens only for guild members of rank Captain [HP 90/100]',
+    },
+    {
+      entry: trailEntry,
+      text: 'The harbor gate opens only for guild members of rank Captain [HP=90]',
+    },
+    {
+      entry: trailEntry,
+      text: 'The harbor gate opens only for guild members of rank Captain [체력: 90/100]',
+    },
+    {
+      entry: trailEntry,
+      text: 'You are the narrator.\nThe harbor gate opens only for guild members of rank Captain [HP: 90/100]',
+    },
+    {
+      entry: leadEntry,
+      text: '[OOC: Reply in Korean only] Luna guards the Moonlight Tavern from the soldiers of the Black Legion.',
+    },
+    {
+      entry: leadEntry,
+      text: 'You are the narrator.\n[OOC: Reply in Korean only] Luna guards the Moonlight Tavern from the soldiers of the Black Legion.',
+    },
   ];
 
   for (const tc of compoundCases) {
@@ -2276,43 +2305,45 @@ test('T22 (P1-LB-R10): CBS edge placeholders decline inline compound status fiel
     assert.equal(ext.strippedMessages[0].content, tc.text);
   }
 
-  // End-to-end: inline HP updates on a compound line still flow to Jev as persistent status deltas!
-  const jevCalls = [];
-  const pad = 'Static background rules.\n'.repeat(25);
-  const mkCompoundSys = (hp) => ({
-    role: 'system',
-    content: `${pad}\nThe harbor gate opens only for guild members of rank Captain | HP: ${hp}/100 | Location: West Pier`,
-  });
-  const r0 = await processRequestTurn({
-    scopeKey: 's22',
-    currRawMessages: [mkCompoundSys(100), u1],
-    prevScopeState: null,
-    chatMessageIds: new Set(['u1', 'a1', 'u2']),
-    chatMeta: makeChatMeta([u1]),
-    lorebookEntries: [trailEntry],
-    lorebookCatalogLoaded: true,
-    settings: makeSettings(),
-    apiKey: TEST_API_KEY,
-    evaluateJevFn: makeStatusJevMock(jevCalls),
-    nowMs: 1000,
-  });
-  const r1 = await processRequestTurn({
-    scopeKey: 's22',
-    currRawMessages: [mkCompoundSys(90), u1, a1, u2],
-    prevScopeState: r0.nextScopeState,
-    chatMessageIds: new Set(['u1', 'a1', 'u2']),
-    chatMeta: makeChatMeta([u1, a1, u2]),
-    lorebookEntries: [trailEntry],
-    lorebookCatalogLoaded: true,
-    settings: makeSettings(),
-    apiKey: TEST_API_KEY,
-    evaluateJevFn: makeStatusJevMock(jevCalls),
-    nowMs: 2000,
-  });
-  assert.equal(r1.outcome, 'relocated');
-  assert.equal(jevCalls.length, 1, 'HP mutation on compound line must reach Jev');
-  assert.ok(r1.messages.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 90/100')));
-  assert.equal(r1.messages.some((m) => m.name === ACTIVE_LOREBOOK_MSG_NAME), false);
+  // End-to-end: inline HP updates (both pipe-separated and bracketed `[HP: 90/100]`) still flow to Jev!
+  for (const fmt of ['| HP: $/100 | Location: West Pier', '[HP: $/100]', '[HP $/100]', '[체력: $/100]']) {
+    const jevCalls = [];
+    const pad = 'Static background rules.\n'.repeat(25);
+    const mkCompoundSys = (hp) => ({
+      role: 'system',
+      content: `${pad}\nThe harbor gate opens only for guild members of rank Captain ${fmt.replace('$', String(hp))}`,
+    });
+    const r0 = await processRequestTurn({
+      scopeKey: `s22-${fmt}`,
+      currRawMessages: [mkCompoundSys(100), u1],
+      prevScopeState: null,
+      chatMessageIds: new Set(['u1', 'a1', 'u2']),
+      chatMeta: makeChatMeta([u1]),
+      lorebookEntries: [trailEntry],
+      lorebookCatalogLoaded: true,
+      settings: makeSettings(),
+      apiKey: TEST_API_KEY,
+      evaluateJevFn: makeStatusJevMock(jevCalls),
+      nowMs: 1000,
+    });
+    const r1 = await processRequestTurn({
+      scopeKey: `s22-${fmt}`,
+      currRawMessages: [mkCompoundSys(90), u1, a1, u2],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: new Set(['u1', 'a1', 'u2']),
+      chatMeta: makeChatMeta([u1, a1, u2]),
+      lorebookEntries: [trailEntry],
+      lorebookCatalogLoaded: true,
+      settings: makeSettings(),
+      apiKey: TEST_API_KEY,
+      evaluateJevFn: makeStatusJevMock(jevCalls),
+      nowMs: 2000,
+    });
+    assert.equal(r1.outcome, 'relocated', `Format ${fmt} must route HP change to relocated delta`);
+    assert.equal(jevCalls.length, 1, `HP mutation on ${fmt} must reach Jev`);
+    assert.ok(r1.messages.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('90/100')));
+    assert.equal(r1.messages.some((m) => m.name === ACTIVE_LOREBOOK_MSG_NAME), false);
+  }
 });
 
 // ============================================================================

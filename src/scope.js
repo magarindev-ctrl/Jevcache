@@ -3138,6 +3138,7 @@ export async function resolveChatScope(api, messages, settings) {
   const lorebookHints = [];
   const lorebookEntries = [];
   let lorebookCatalogLoaded = false;
+  let lorebookCatalogFailed = false;
 
   if (api) {
     try {
@@ -3242,7 +3243,8 @@ export async function resolveChatScope(api, messages, settings) {
           }
         }
       } catch {
-        // Optional metadata only — ignore failures
+        // Optional metadata only — mark outage so isolated scopes can fail open cleanly
+        lorebookCatalogFailed = true;
       }
     }
   }
@@ -3274,5 +3276,6 @@ export async function resolveChatScope(api, messages, settings) {
     lorebookHints,
     lorebookEntries,
     lorebookCatalogLoaded,
+    lorebookCatalogFailed,
   };
 }

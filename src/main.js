@@ -1312,7 +1312,10 @@ export function createJevcacheController(api, options = {}) {
         // P1-LB-R9: Only hit recentRawCache when NO task is pending for this scope, and only
         // share an in-flight promise when no distinct intervening request was admitted after it.
         // Consecutive identical retries still deduplicate; overlapping A -> B -> A serializes in FIFO.
-        const recent = pendingForScope === 0 ? recentRawCache.get(cacheKey) : null;
+        const recent =
+          pendingForScope === 0 && !scope.lorebookCatalogFailed
+            ? recentRawCache.get(cacheKey)
+            : null;
         if (
           recent &&
           recent.configRev === configRevision &&
@@ -1355,7 +1358,7 @@ export function createJevcacheController(api, options = {}) {
 
           const execNowMs = nowFn();
           pruneRecentCache(execNowMs);
-          const queuedHit = recentRawCache.get(cacheKey);
+          const queuedHit = !scope.lorebookCatalogFailed ? recentRawCache.get(cacheKey) : null;
           if (
             queuedHit &&
             queuedHit.configRev === configRevision &&
@@ -1449,7 +1452,7 @@ export function createJevcacheController(api, options = {}) {
             arrivalSeq < (lastCommittedSeqByScope.get(scope.scopeKey) || 0);
           const outputMessages = isStale ? cloneMessages(messages) : result.messages;
 
-          if (result.nextScopeState && !isStale) {
+          if (result.nextScopeState && result.nextScopeState !== prevScopeState && !isStale) {
             const saved = await storage.saveScopeState(scope.scopeKey, result.nextScopeState, entryGen);
             if (saved) {
               lastCommittedSeqByScope.set(
