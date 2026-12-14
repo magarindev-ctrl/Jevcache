@@ -20,7 +20,7 @@ const MIN_CBS_LITERAL_NON_WS_CHARS = 24;
 const MIN_CBS_LITERAL_RATIO = 0.4;
 const MAX_CBS_ANCHORS = 24;
 const MAX_CBS_RENDERED_EXPANSION_CHARS = 1200;
-const MAX_CBS_EDGE_PLACEHOLDER_CHARS = 160;
+const MAX_CBS_EDGE_PLACEHOLDER_CHARS = 100;
 
 const DECORATOR_LINE_RE = /^@@{1,2}[a-zA-Z0-9_-]+(?:\s+.*)?$/;
 const PROBABILITY_DECORATOR_RE = /^@@{1,2}probability\s+(\d+(?:\.\d+)?)\s*$/i;
@@ -428,7 +428,8 @@ function matchAnchorsInOrder(text, anchors, startOffset = 0, maxSpanLen = Infini
 
 /**
  * Validate a captured leading/trailing single-line CBS edge placeholder slice so unrelated
- * instructions, prose lines, or XML tags (`<lore>` / `</lore>`) can never be consumed (P1-LB-R3).
+ * instructions, inline compound status fields (`| HP: 90/100`), prose sentences, or XML tags
+ * (`<lore>` / `</lore>`) can never be consumed (P1-LB-R3, P1-LB-R10).
  */
 function isValidCbsEdgeSlice(slice) {
   if (!slice) return true;
@@ -436,6 +437,10 @@ function isValidCbsEdgeSlice(slice) {
   if (slice.includes('\n') || slice.includes('\r')) return false;
   if (slice.includes('<') || slice.includes('>')) return false;
   if (/[.!?。！？]\s/.test(slice)) return false;
+  // Reject inline compound separators (`|`, `;`, em/en-dash, bullet, ` - `, ` -- `)
+  if (/[|;•·—–]|\s-{1,2}\s/.test(slice)) return false;
+  // Reject sibling key-value field assignments (`HP: 90/100`, `Location: West Pier`, `HP=90`)
+  if (/(?:^|\s)[A-Za-z가-힣_][A-Za-z가-힣0-9_\s]{0,24}\s*[:=]\s*\S/.test(slice)) return false;
   return true;
 }
 

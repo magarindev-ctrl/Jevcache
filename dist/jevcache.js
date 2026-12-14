@@ -5874,7 +5874,7 @@ const MIN_CBS_LITERAL_NON_WS_CHARS = 24;
 const MIN_CBS_LITERAL_RATIO = 0.4;
 const MAX_CBS_ANCHORS = 24;
 const MAX_CBS_RENDERED_EXPANSION_CHARS = 1200;
-const MAX_CBS_EDGE_PLACEHOLDER_CHARS = 160;
+const MAX_CBS_EDGE_PLACEHOLDER_CHARS = 100;
 
 const DECORATOR_LINE_RE = /^@@{1,2}[a-zA-Z0-9_-]+(?:\s+.*)?$/;
 const PROBABILITY_DECORATOR_RE = /^@@{1,2}probability\s+(\d+(?:\.\d+)?)\s*$/i;
@@ -6282,7 +6282,8 @@ function matchAnchorsInOrder(text, anchors, startOffset = 0, maxSpanLen = Infini
 
 /**
  * Validate a captured leading/trailing single-line CBS edge placeholder slice so unrelated
- * instructions, prose lines, or XML tags (`<lore>` / `</lore>`) can never be consumed (P1-LB-R3).
+ * instructions, inline compound status fields (`| HP: 90/100`), prose sentences, or XML tags
+ * (`<lore>` / `</lore>`) can never be consumed (P1-LB-R3, P1-LB-R10).
  */
 function isValidCbsEdgeSlice(slice) {
   if (!slice) return true;
@@ -6290,6 +6291,10 @@ function isValidCbsEdgeSlice(slice) {
   if (slice.includes('\n') || slice.includes('\r')) return false;
   if (slice.includes('<') || slice.includes('>')) return false;
   if (/[.!?。！？]\s/.test(slice)) return false;
+  // Reject inline compound separators (`|`, `;`, em/en-dash, bullet, ` - `, ` -- `)
+  if (/[|;•·—–]|\s-{1,2}\s/.test(slice)) return false;
+  // Reject sibling key-value field assignments (`HP: 90/100`, `Location: West Pier`, `HP=90`)
+  if (/(?:^|\s)[A-Za-z가-힣_][A-Za-z가-힣0-9_\s]{0,24}\s*[:=]\s*\S/.test(slice)) return false;
   return true;
 }
 
@@ -16235,13 +16240,17 @@ function buildTurnItemsFromResolvedEntries(
   return { turnItems, deltaText, deltaTokens, activeEntryIndices };
 }
 
-function findLastActualUserIndex(messages) {
+/**
+ * Locate the trailing active `user` message ONLY when the message slice genuinely ends on a
+ * non-synthetic `user` turn. Never jumps backward across a trailing `assistant` reply in
+ * empty-input Generate requests (P1-LB-R11).
+ */
+function findTrailingActiveUserIndex(messages) {
   if (!Array.isArray(messages)) return -1;
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    if (m && m.role === 'user' && !isJevcacheSyntheticMessage(m)) {
-      return i;
-    }
+    if (!m || isJevcacheSyntheticMessage(m)) continue;
+    return m.role === 'user' ? i : -1;
   }
   return -1;
 }
@@ -16311,7 +16320,7 @@ function finalizeBaselineWithLorebooks({
     const chatPortion = Array.isArray(state.frozenSentPrefix)
       ? state.frozenSentPrefix.slice(preLen)
       : [];
-    const relUserIdx = findLastActualUserIndex(chatPortion);
+    const relUserIdx = findTrailingActiveUserIndex(chatPortion);
     if (relUserIdx >= 0) {
       const splitIdx = preLen + relUserIdx;
       state.lastDeferredTailMessages = cloneMessages(state.frozenSentPrefix.slice(splitIdx));
@@ -16367,7 +16376,7 @@ function assembleTieredNonSlidingTurn({
   const dynMsgs = cloneMessages(dynamicAppendedMessages);
 
   if (activeLorebookMsg && insertPosition === 'before_last_user' && !hasShiftedPostSuffix) {
-    const splitUserIdx = findLastActualUserIndex(sealedMsgs);
+    const splitUserIdx = findTrailingActiveUserIndex(sealedMsgs);
     if (splitUserIdx >= 0) {
       const prefixPart = sealedMsgs.slice(0, splitUserIdx);
       let beforeDelta = prefixPart;
@@ -16441,7 +16450,7 @@ function splitSlidingPrefixForActiveLorebook({
   const mainPart = slidingMessages.slice(0, slidingMessages.length - safeExtra);
   const extraPart = safeExtra > 0 ? slidingMessages.slice(slidingMessages.length - safeExtra) : [];
   const chatSlice = mainPart.slice(basePreChatLen);
-  const relUserIdx = findLastActualUserIndex(chatSlice);
+  const relUserIdx = findTrailingActiveUserIndex(chatSlice);
   if (relUserIdx < 0) {
     return {
       nextFrozenPrefix: slidingMessages,
@@ -17146,6 +17155,31 @@ async function processRequestTurn({
   const prevBaselineIsolated =
     prevScopeState.lorebookIsolationVersion === LOREBOOK_ISOLATION_VERSION &&
     prevScopeState.lorebookIsolatedBaseline === true;
+
+  // P1-LB-R8: If a previously isolated Epoch temporarily loses lorebook catalog availability
+  // mid-epoch (`lorebookCatalogLoaded === false`), fail open with a state-immutable raw
+  // passthrough instead of diffing unidentified dynamic lorebooks into persistent deltas or Jev.
+  if (dynamicLorebookEnabled && prevBaselineIsolated && lorebookCatalogLoaded === false) {
+    return {
+      outcome: 'fail_open',
+      reason: 'lorebook_catalog_unavailable',
+      messages: cloneMessages(origRawList),
+      nextScopeState: prevScopeState,
+      prefixPreserved: false,
+      jevResult: null,
+      diag: {
+        totalMsgs: origRawList.length,
+        preChatCount: Array.isArray(prevScopeState.frozenPreChat)
+          ? prevScopeState.frozenPreChat.length
+          : 0,
+        storeChatIds: storeChatIdsCount,
+        activeIdKind: describeIdKind(activeUser?.id),
+        activeRole: activeUser?.role || null,
+        jevCallsUsed: 0,
+      },
+    };
+  }
+
   const needsLorebookBaselineUpgrade = Boolean(
     dynamicLorebookEnabled && !prevBaselineIsolated && lorebookExtract.catalogSize > 0
   );
@@ -22218,6 +22252,8 @@ function createJevcacheController(api, options = {}) {
   // Per-scope FIFO execution queues, ordered admission chain, monotonic arrival seq, and
   // in-flight Promise deduplication (H6, H6-R1..R4).
   const scopeQueues = new Map();
+  const activeScopeQueueCount = new Map();
+  const lastAdmittedCacheKeyByScope = new Map();
   const inFlightByCacheKey = new Map();
   const lastCommittedSeqByScope = new Map();
   const knownScopeLiveIds = new Map();
@@ -23365,12 +23401,14 @@ function createJevcacheController(api, options = {}) {
     if (!scopeKey) {
       recentRawCache.clear();
       inFlightByCacheKey.clear();
+      lastAdmittedCacheKeyByScope.clear();
       knownScopeLiveIds.clear();
       knownScopeTurnFps.clear();
       return;
     }
     knownScopeLiveIds.delete(scopeKey);
     knownScopeTurnFps.delete(scopeKey);
+    lastAdmittedCacheKeyByScope.delete(scopeKey);
     const prefix = `${scopeKey}:`;
     for (const k of [...recentRawCache.keys()]) {
       if (k.startsWith(prefix)) recentRawCache.delete(k);
@@ -23457,7 +23495,12 @@ function createJevcacheController(api, options = {}) {
             : RECENT_REQUEST_TTL_MS;
 
         pruneRecentCache(nowFn());
-        const recent = recentRawCache.get(cacheKey);
+        const pendingForScope = activeScopeQueueCount.get(scope.scopeKey) || 0;
+        const lastAdmittedKey = lastAdmittedCacheKeyByScope.get(scope.scopeKey) || null;
+        // P1-LB-R9: Only hit recentRawCache when NO task is pending for this scope, and only
+        // share an in-flight promise when no distinct intervening request was admitted after it.
+        // Consecutive identical retries still deduplicate; overlapping A -> B -> A serializes in FIFO.
+        const recent = pendingForScope === 0 ? recentRawCache.get(cacheKey) : null;
         if (
           recent &&
           recent.configRev === configRevision &&
@@ -23467,7 +23510,8 @@ function createJevcacheController(api, options = {}) {
           return { cachedMessages: cloneMessages(recent.messages) };
         }
 
-        const existingInFlight = inFlightByCacheKey.get(cacheKey);
+        const existingInFlight =
+          lastAdmittedKey === cacheKey ? inFlightByCacheKey.get(cacheKey) : null;
         if (
           existingInFlight &&
           existingInFlight.configRev === configRevision &&
@@ -23476,7 +23520,18 @@ function createJevcacheController(api, options = {}) {
           return { sharedPromise: existingInFlight.promise };
         }
 
+        // Evict stale same-scope recentRawCache entries immediately upon admitting a distinct request.
+        const scopeCachePrefix = `${scope.scopeKey}:`;
+        for (const k of [...recentRawCache.keys()]) {
+          if (k.startsWith(scopeCachePrefix) && k !== cacheKey) {
+            recentRawCache.delete(k);
+          }
+        }
+        lastAdmittedCacheKeyByScope.set(scope.scopeKey, cacheKey);
+        activeScopeQueueCount.set(scope.scopeKey, pendingForScope + 1);
+
         const workPromise = enqueueScopeTask(scope.scopeKey, async () => {
+          try {
           // Reject stale queued requests BEFORE reading state or calling Jev (H6-R1, H6-R3, M5-R1).
           if (storage.isGenerationStale(scope.scopeKey, entryGen) || entryConfigRev !== configRevision) {
             return cloneMessages(messages);
@@ -23793,6 +23848,14 @@ function createJevcacheController(api, options = {}) {
           }
 
           return outputMessages;
+          } finally {
+            const rem = (activeScopeQueueCount.get(scope.scopeKey) || 1) - 1;
+            if (rem <= 0) {
+              activeScopeQueueCount.delete(scope.scopeKey);
+            } else {
+              activeScopeQueueCount.set(scope.scopeKey, rem);
+            }
+          }
         });
 
         const inFlightEntry = {

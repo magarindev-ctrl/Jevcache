@@ -2723,13 +2723,17 @@ function buildTurnItemsFromResolvedEntries(
   return { turnItems, deltaText, deltaTokens, activeEntryIndices };
 }
 
-function findLastActualUserIndex(messages) {
+/**
+ * Locate the trailing active `user` message ONLY when the message slice genuinely ends on a
+ * non-synthetic `user` turn. Never jumps backward across a trailing `assistant` reply in
+ * empty-input Generate requests (P1-LB-R11).
+ */
+function findTrailingActiveUserIndex(messages) {
   if (!Array.isArray(messages)) return -1;
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    if (m && m.role === 'user' && !isJevcacheSyntheticMessage(m)) {
-      return i;
-    }
+    if (!m || isJevcacheSyntheticMessage(m)) continue;
+    return m.role === 'user' ? i : -1;
   }
   return -1;
 }
@@ -2799,7 +2803,7 @@ function finalizeBaselineWithLorebooks({
     const chatPortion = Array.isArray(state.frozenSentPrefix)
       ? state.frozenSentPrefix.slice(preLen)
       : [];
-    const relUserIdx = findLastActualUserIndex(chatPortion);
+    const relUserIdx = findTrailingActiveUserIndex(chatPortion);
     if (relUserIdx >= 0) {
       const splitIdx = preLen + relUserIdx;
       state.lastDeferredTailMessages = cloneMessages(state.frozenSentPrefix.slice(splitIdx));
@@ -2855,7 +2859,7 @@ function assembleTieredNonSlidingTurn({
   const dynMsgs = cloneMessages(dynamicAppendedMessages);
 
   if (activeLorebookMsg && insertPosition === 'before_last_user' && !hasShiftedPostSuffix) {
-    const splitUserIdx = findLastActualUserIndex(sealedMsgs);
+    const splitUserIdx = findTrailingActiveUserIndex(sealedMsgs);
     if (splitUserIdx >= 0) {
       const prefixPart = sealedMsgs.slice(0, splitUserIdx);
       let beforeDelta = prefixPart;
@@ -2929,7 +2933,7 @@ function splitSlidingPrefixForActiveLorebook({
   const mainPart = slidingMessages.slice(0, slidingMessages.length - safeExtra);
   const extraPart = safeExtra > 0 ? slidingMessages.slice(slidingMessages.length - safeExtra) : [];
   const chatSlice = mainPart.slice(basePreChatLen);
-  const relUserIdx = findLastActualUserIndex(chatSlice);
+  const relUserIdx = findTrailingActiveUserIndex(chatSlice);
   if (relUserIdx < 0) {
     return {
       nextFrozenPrefix: slidingMessages,
@@ -3634,6 +3638,31 @@ export async function processRequestTurn({
   const prevBaselineIsolated =
     prevScopeState.lorebookIsolationVersion === LOREBOOK_ISOLATION_VERSION &&
     prevScopeState.lorebookIsolatedBaseline === true;
+
+  // P1-LB-R8: If a previously isolated Epoch temporarily loses lorebook catalog availability
+  // mid-epoch (`lorebookCatalogLoaded === false`), fail open with a state-immutable raw
+  // passthrough instead of diffing unidentified dynamic lorebooks into persistent deltas or Jev.
+  if (dynamicLorebookEnabled && prevBaselineIsolated && lorebookCatalogLoaded === false) {
+    return {
+      outcome: 'fail_open',
+      reason: 'lorebook_catalog_unavailable',
+      messages: cloneMessages(origRawList),
+      nextScopeState: prevScopeState,
+      prefixPreserved: false,
+      jevResult: null,
+      diag: {
+        totalMsgs: origRawList.length,
+        preChatCount: Array.isArray(prevScopeState.frozenPreChat)
+          ? prevScopeState.frozenPreChat.length
+          : 0,
+        storeChatIds: storeChatIdsCount,
+        activeIdKind: describeIdKind(activeUser?.id),
+        activeRole: activeUser?.role || null,
+        jevCallsUsed: 0,
+      },
+    };
+  }
+
   const needsLorebookBaselineUpgrade = Boolean(
     dynamicLorebookEnabled && !prevBaselineIsolated && lorebookExtract.catalogSize > 0
   );

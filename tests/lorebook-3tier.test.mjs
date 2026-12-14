@@ -1992,3 +1992,409 @@ test('T19 (P1-LB-R7): Untitled entries sharing the same key stay isolated in Tie
     state = res.nextScopeState;
   }
 });
+
+// ============================================================================
+// T20 (P1-LB-R8): Mid-Epoch Catalog Lookup Failure Uses State-Immutable Fail-Open
+// ============================================================================
+test('T20 (P1-LB-R8): Mid-epoch catalog lookup failure passes raw messages through without contaminating delta ledger or sending lorebook to Jev', async () => {
+  const loreBody = 'The lighthouse at the Crimson Guild is guarded by three dragons after sunset.';
+  const card = { id: 'red', comment: 'Crimson', content: loreBody, alwaysActive: false };
+  const pad = 'Follow the harbor storyline. Always write in the third person.\n'.repeat(25);
+  const sysMsg = { role: 'system', content: `${pad}<Status>\nHP: 100/100\n</Status>` };
+  const turns = [
+    { role: 'user', memo: 'u1', removable: true, content: 'turn 1' },
+    { role: 'assistant', memo: 'a1', removable: true, content: 'reply 1' },
+    { role: 'user', memo: 'u2', removable: true, content: 'turn 2' },
+    { role: 'assistant', memo: 'a2', removable: true, content: 'reply 2' },
+    { role: 'user', memo: 'u3', removable: true, content: 'turn 3' },
+    { role: 'assistant', memo: 'a3', removable: true, content: 'reply 3' },
+    { role: 'user', memo: 'u4', removable: true, content: 'turn 4' },
+  ];
+
+  const pluginStore = new Map();
+  const localStore = new Map();
+  let failCatalog = false;
+  let liveMessages = [];
+  const jevPayloads = [];
+  const mockApi = {
+    pluginStorage: {
+      getItem: (k) => (pluginStore.has(k) ? pluginStore.get(k) : null),
+      setItem: (k, v) => { pluginStore.set(k, v); },
+      removeItem: (k) => { pluginStore.delete(k); },
+    },
+    getLocalPluginStorage: async () => ({
+      getItem: async (k) => (localStore.has(k) ? localStore.get(k) : null),
+      setItem: async (k, v) => { localStore.set(k, v); },
+      removeItem: async (k) => { localStore.delete(k); },
+    }),
+    getCurrentCharacterIndex: async () => 0,
+    getCurrentChatIndex: async () => 0,
+    getCharacterFromIndex: async () => ({ chaId: 'char-r8', name: 'Lyra' }),
+    getChatFromIndex: async () => ({ id: 'chat-r8', message: liveMessages }),
+    getCurrentLorebookEntries: async () => {
+      if (failCatalog) throw new Error('temporary catalog failure');
+      return [card];
+    },
+    nativeFetch: async (_url, opts) => {
+      jevPayloads.push(String(opts?.body || ''));
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            model: 'typesafe/jev-1.14',
+            answers: {
+              h0_action: { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 },
+              h0_boundary: { type: 'choice', choice: 'L4_message', confidence: 0.95 },
+              h0_source: { type: 'choice', choice: 'lorebook', confidence: 0.95 },
+              h0_contradiction: { type: 'noul', noul: 0.1 },
+              h0_priority: { type: 'score', score: 1 },
+            },
+            usage: { inputTokens: 150, outputTokens: 5, costUsd: 0.00001 },
+          });
+        },
+      };
+    },
+  };
+
+  let clock = 10_000;
+  const ctrl = createJevcacheController(mockApi, { nowFn: () => clock });
+  await ctrl.saveApiKey(TEST_API_KEY);
+  await ctrl.saveSettings(makeSettings());
+
+  const runTurn = async (n, { includeLore = true, fail = false } = {}) => {
+    failCatalog = fail;
+    const chat = turns.slice(0, 2 * n - 1);
+    liveMessages = chat.map((t) => ({
+      role: t.role === 'user' ? 'user' : 'char',
+      chatId: t.memo,
+      data: t.content,
+    }));
+    clock += 3_000;
+    const raw = [sysMsg, ...(includeLore ? [{ role: 'system', content: loreBody }] : []), ...chat];
+    return { raw, out: await ctrl.handleBeforeRequest(raw, 'model') };
+  };
+
+  // Turn 1: catalog available -> isolated into Tier 3
+  const t1 = await runTurn(1, { includeLore: true, fail: false });
+  assert.ok(t1.out.some((m) => m.name === ACTIVE_LOREBOOK_MSG_NAME && m.content.includes(loreBody)));
+
+  // Turn 2: catalog lookup throws -> state-immutable raw passthrough, 0 Jev calls!
+  const t2 = await runTurn(2, { includeLore: true, fail: true });
+  assert.deepEqual(t2.out, t2.raw, 'Mid-epoch catalog failure must pass raw messages through untouched');
+  assert.equal(jevPayloads.length, 0, 'Unidentified dynamic lorebook must NEVER be sent to Jev');
+
+  // Turn 3: catalog recovers with lore active -> clean Tier 3 isolation, ZERO delta contamination, 0 Jev calls!
+  const t3 = await runTurn(3, { includeLore: true, fail: false });
+  assert.equal(t3.out.filter((m) => String(m.content || '').includes(loreBody)).length, 1);
+  assert.equal(t3.out.some((m) => m.name === DELTA_MSG_NAME), false);
+  assert.ok(t3.out.some((m) => m.name === ACTIVE_LOREBOOK_MSG_NAME && m.content.includes(loreBody)));
+  assert.equal(jevPayloads.length, 0);
+
+  // Turn 4: catalog recovers with lore inactive -> 100% physically absent!
+  const t4 = await runTurn(4, { includeLore: false, fail: false });
+  assert.equal(t4.out.some((m) => String(m.content || '').includes(loreBody)), false);
+  assert.equal(t4.out.some((m) => m.name === DELTA_MSG_NAME), false);
+  assert.equal(jevPayloads.length, 0);
+});
+
+// ============================================================================
+// T21 (P1-LB-R9): Overlapping A -> B -> A Rerolls Serialize Through Scope FIFO Queue
+// ============================================================================
+test('T21 (P1-LB-R9): Overlapping A -> B (in-flight) -> A reroll waits in FIFO queue and leaves storage synced to A', async () => {
+  const silverLore = makeLargeLoreText('SilverFleet', 25);
+  const crimsonLore = makeLargeLoreText('CrimsonFleet', 25);
+  const entries = [
+    { id: 'lb-silver', comment: 'Silver Fleet', content: silverLore, alwaysActive: false },
+    { id: 'lb-crimson', comment: 'Crimson Fleet', content: crimsonLore, alwaysActive: false },
+  ];
+  const pad = 'Static world foundation.\n'.repeat(30);
+  const mkSys = (hp) => ({ role: 'system', content: `${pad}\n<Status>\nHP: ${hp}/100\n</Status>` });
+  const u1 = { role: 'user', memo: 'u1', removable: true, content: 'turn 1' };
+  const a1 = { role: 'assistant', memo: 'a1', removable: true, content: 'reply 1' };
+  const u2 = { role: 'user', memo: 'u2', removable: true, content: 'turn 2' };
+  const a2 = { role: 'assistant', memo: 'a2', removable: true, content: 'reply 2' };
+  const u3 = { role: 'user', memo: 'u3', removable: true, content: 'turn 3' };
+
+  const pluginStore = new Map();
+  const localStore = new Map();
+  let liveMessages = [{ chatId: 'u1', role: 'user', data: 'turn 1' }];
+  let pauseNextFetch = false;
+  let resolveGate = null;
+  let resolveStarted = null;
+  const startedPromise = new Promise((r) => { resolveStarted = r; });
+  const gatePromise = new Promise((r) => { resolveGate = r; });
+
+  const mockApi = {
+    pluginStorage: {
+      getItem: (k) => (pluginStore.has(k) ? pluginStore.get(k) : null),
+      setItem: (k, v) => { pluginStore.set(k, v); },
+      removeItem: (k) => { pluginStore.delete(k); },
+    },
+    getLocalPluginStorage: async () => ({
+      getItem: async (k) => (localStore.has(k) ? localStore.get(k) : null),
+      setItem: async (k, v) => { localStore.set(k, v); },
+      removeItem: async (k) => { localStore.delete(k); },
+    }),
+    getCurrentCharacterIndex: async () => 0,
+    getCurrentChatIndex: async () => 0,
+    getCharacterFromIndex: async () => ({ chaId: 'char-r9', name: 'Lyra' }),
+    getChatFromIndex: async () => ({ id: 'chat-r9', message: liveMessages }),
+    getCurrentLorebookEntries: async () => entries,
+    nativeFetch: async () => {
+      if (pauseNextFetch) {
+        pauseNextFetch = false;
+        resolveStarted();
+        await gatePromise;
+      }
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            model: 'typesafe/jev-1.14',
+            answers: {
+              h0_action: { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 },
+              h0_boundary: { type: 'choice', choice: 'L2_section', confidence: 0.95 },
+              h0_source: { type: 'choice', choice: 'status_tracker', confidence: 0.95 },
+              h0_contradiction: { type: 'noul', noul: 0.1 },
+              h0_priority: { type: 'score', score: 2 },
+            },
+            usage: { inputTokens: 200, outputTokens: 10, costUsd: 0.00001 },
+          });
+        },
+      };
+    },
+  };
+
+  let clock = 10_000;
+  const ctrl = createJevcacheController(mockApi, { nowFn: () => clock });
+  await ctrl.saveApiKey(TEST_API_KEY);
+  await ctrl.saveSettings(makeSettings({ lorebookPoolMinTokens: 200 }));
+
+  // Turn 1: baseline with Silver + Crimson, HP 100
+  await ctrl.handleBeforeRequest(
+    [mkSys(100), { role: 'system', content: silverLore }, { role: 'system', content: crimsonLore }, u1],
+    'model'
+  );
+
+  // Turn 2A commits Silver + HP 90
+  liveMessages = [
+    { chatId: 'u1', role: 'user', data: 'turn 1' },
+    { chatId: 'a1', role: 'char', data: 'reply 1' },
+    { chatId: 'u2', role: 'user', data: 'turn 2' },
+  ];
+  const req2A = [mkSys(90), { role: 'system', content: silverLore }, u1, a1, u2];
+  const req2B = [mkSys(60), { role: 'system', content: crimsonLore }, u1, a1, u2];
+  clock += 3_000;
+  await ctrl.handleBeforeRequest(req2A, 'model');
+
+  // Start Turn 2B (paused awaiting Jev HTTP)
+  clock += 3_000;
+  pauseNextFetch = true;
+  const pB = ctrl.handleBeforeRequest(req2B, 'model');
+  await startedPromise;
+
+  // While 2B is in-flight, submit 2A again -> MUST wait behind 2B instead of bypassing via recentRawCache!
+  clock += 250;
+  let aResolvedEarly = false;
+  const pA = ctrl.handleBeforeRequest(req2A, 'model').then((res) => {
+    aResolvedEarly = true;
+    return res;
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(aResolvedEarly, false, 'Overlapping A reroll must NOT bypass pending B via recentRawCache');
+
+  resolveGate();
+  const [outB, outA] = await Promise.all([pB, pA]);
+  assert.ok(outB.some((m) => m.name === LOREBOOK_POOL_MSG_NAME && m.content.includes('CrimsonFleet')));
+  assert.ok(outA.some((m) => m.name === LOREBOOK_POOL_MSG_NAME && m.content.includes('SilverFleet')));
+  assert.equal(outA.some((m) => String(m.content || '').includes('CrimsonFleet')), false);
+
+  // Turn 3 MUST observe persisted 2A (Silver + HP 90), NOT discarded 2B (Crimson + HP 60)!
+  liveMessages = [
+    { chatId: 'u1', role: 'user', data: 'turn 1' },
+    { chatId: 'a1', role: 'char', data: 'reply 1' },
+    { chatId: 'u2', role: 'user', data: 'turn 2' },
+    { chatId: 'a2', role: 'char', data: 'reply 2' },
+    { chatId: 'u3', role: 'user', data: 'turn 3' },
+  ];
+  clock += 3_000;
+  const out3 = await ctrl.handleBeforeRequest([mkSys(90), u1, a1, u2, a2, u3], 'model');
+  assert.equal(out3.some((m) => String(m.content || '').includes('CrimsonFleet')), false);
+  assert.equal(out3.some((m) => String(m.content || '').includes('HP: 60/100')), false);
+  assert.ok(out3.some((m) => m.name === LOREBOOK_POOL_MSG_NAME && m.content.includes('SilverFleet')));
+  assert.ok(out3.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 90/100')));
+});
+
+// ============================================================================
+// T22 (P1-LB-R10): CBS Edge Placeholders Reject Compound Inline Fields & Instructions
+// ============================================================================
+test('T22 (P1-LB-R10): CBS edge placeholders decline inline compound status fields and inline instructions instead of swallowing them', async () => {
+  const trailEntry = {
+    id: 'trail',
+    comment: 'Harbor Gate',
+    content: 'The harbor gate opens only for guild members of rank {{getvar::rank}}',
+    alwaysActive: false,
+  };
+  const leadEntry = {
+    id: 'lead',
+    comment: 'Tavern Guard',
+    content: '{{char}} guards the Moonlight Tavern from the soldiers of the Black Legion.',
+    alwaysActive: false,
+  };
+  const u1 = { role: 'user', memo: 'u1', removable: true, content: 'turn 1' };
+  const a1 = { role: 'assistant', memo: 'a1', removable: true, content: 'reply 1' };
+  const u2 = { role: 'user', memo: 'u2', removable: true, content: 'turn 2' };
+
+  const compoundCases = [
+    {
+      entry: trailEntry,
+      text: 'The harbor gate opens only for guild members of rank Captain | HP: 90/100 | Location: West Pier',
+    },
+    {
+      entry: trailEntry,
+      text: 'You are the narrator.\nThe harbor gate opens only for guild members of rank Captain — Never write dialogue for the user.',
+    },
+    {
+      entry: leadEntry,
+      text: 'Reply in Korean only | Luna guards the Moonlight Tavern from the soldiers of the Black Legion.',
+    },
+    {
+      entry: leadEntry,
+      text: 'You are the narrator.\nReply in Korean only | Luna guards the Moonlight Tavern from the soldiers of the Black Legion.',
+    },
+  ];
+
+  for (const tc of compoundCases) {
+    const ext = extractDynamicLorebooksFromPreChat(
+      [{ role: 'system', content: tc.text }, u1],
+      [tc.entry],
+      { chatMessageIds: new Set(['u1']) }
+    );
+    assert.equal(ext.extractedEntries.length, 0, `Ambiguous inline compound line must NOT be extracted: ${tc.text}`);
+    assert.equal(ext.strippedMessages[0].content, tc.text);
+  }
+
+  // End-to-end: inline HP updates on a compound line still flow to Jev as persistent status deltas!
+  const jevCalls = [];
+  const pad = 'Static background rules.\n'.repeat(25);
+  const mkCompoundSys = (hp) => ({
+    role: 'system',
+    content: `${pad}\nThe harbor gate opens only for guild members of rank Captain | HP: ${hp}/100 | Location: West Pier`,
+  });
+  const r0 = await processRequestTurn({
+    scopeKey: 's22',
+    currRawMessages: [mkCompoundSys(100), u1],
+    prevScopeState: null,
+    chatMessageIds: new Set(['u1', 'a1', 'u2']),
+    chatMeta: makeChatMeta([u1]),
+    lorebookEntries: [trailEntry],
+    lorebookCatalogLoaded: true,
+    settings: makeSettings(),
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: makeStatusJevMock(jevCalls),
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 's22',
+    currRawMessages: [mkCompoundSys(90), u1, a1, u2],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: new Set(['u1', 'a1', 'u2']),
+    chatMeta: makeChatMeta([u1, a1, u2]),
+    lorebookEntries: [trailEntry],
+    lorebookCatalogLoaded: true,
+    settings: makeSettings(),
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: makeStatusJevMock(jevCalls),
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(jevCalls.length, 1, 'HP mutation on compound line must reach Jev');
+  assert.ok(r1.messages.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 90/100')));
+  assert.equal(r1.messages.some((m) => m.name === ACTIVE_LOREBOOK_MSG_NAME), false);
+});
+
+// ============================================================================
+// T23 (P1-LB-R11): Sliding-Window & Cold Baseline Empty-Input Generate Ordering
+// ============================================================================
+test('T23 (P1-LB-R11): Sliding-window and cold baseline empty-input Generate place Tier 3 AFTER assistant reply & delta with empty deferred tail', async () => {
+  const loreBody = 'The lighthouse at the Crimson Guild is guarded by three dragons after sunset.';
+  const card = { id: 'red', comment: 'Crimson', content: loreBody, alwaysActive: false };
+  const pad = 'Follow the harbor storyline. Always write in the third person.\n'.repeat(25);
+  const mkSys = (hp) => ({ role: 'system', content: `${pad}<Status>\nHP: ${hp}/100\n</Status>` });
+  const chat = [
+    { role: 'user', memo: 'u1', removable: true, content: 'turn 1' },
+    { role: 'assistant', memo: 'a1', removable: true, content: 'reply 1' },
+    { role: 'user', memo: 'u2', removable: true, content: 'turn 2' },
+    { role: 'assistant', memo: 'a2', removable: true, content: 'reply 2' },
+    { role: 'user', memo: 'u3', removable: true, content: 'turn 3' },
+    { role: 'assistant', memo: 'a3', removable: true, content: 'reply 3' },
+  ];
+  const allIds = new Set(chat.map((m) => m.memo));
+  const settings = makeSettings({ insertPosition: 'before_last_user' });
+  const evalJev = makeStatusJevMock();
+
+  // 1. Cold baseline ending on assistant reply (`[u1, a1, u2, a2]`)
+  const rCold = await processRequestTurn({
+    scopeKey: 's23-cold',
+    currRawMessages: [mkSys(100), { role: 'system', content: loreBody }, ...chat.slice(0, 4)],
+    prevScopeState: null,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta(chat.slice(0, 4)),
+    lorebookEntries: [card],
+    lorebookCatalogLoaded: true,
+    settings,
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: evalJev,
+    nowMs: 1000,
+  });
+  assert.equal(rCold.nextScopeState.lastDeferredTailMessages.length, 0, 'Cold assistant-ended baseline must not defer historical user');
+  assert.equal(rCold.messages[rCold.messages.length - 1].name, ACTIVE_LOREBOOK_MSG_NAME);
+  assert.equal(rCold.messages[rCold.messages.length - 2].memo, 'a2');
+
+  // 2. Sliding-window empty-input Generate (evicts u1/a1, keeps [u2, a2, u3, a3], HP 100 -> 70)
+  let state = null;
+  for (const n of [1, 2, 3]) {
+    const slice = chat.slice(0, n * 2 - 1);
+    const res = await processRequestTurn({
+      scopeKey: 's23-slide',
+      currRawMessages: [mkSys(100), { role: 'system', content: loreBody }, ...slice],
+      prevScopeState: state,
+      chatMessageIds: allIds,
+      chatMeta: makeChatMeta(slice),
+      lorebookEntries: [card],
+      lorebookCatalogLoaded: true,
+      settings,
+      apiKey: TEST_API_KEY,
+      evaluateJevFn: evalJev,
+      nowMs: n * 1000,
+    });
+    state = res.nextScopeState;
+  }
+
+  const rSlideGen = await processRequestTurn({
+    scopeKey: 's23-slide',
+    currRawMessages: [mkSys(70), { role: 'system', content: loreBody }, ...chat.slice(2, 6)],
+    prevScopeState: state,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta(chat.slice(0, 6)),
+    lorebookEntries: [card],
+    lorebookCatalogLoaded: true,
+    settings,
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: evalJev,
+    nowMs: 4000,
+  });
+  assert.equal(rSlideGen.outcome, 'relocated');
+  assert.equal(rSlideGen.prefixPreserved, true);
+  assert.equal(rSlideGen.nextScopeState.lastDeferredTailMessages.length, 0, 'Sliding assistant-ended Generate must have empty deferred tail');
+  const u3Idx = rSlideGen.messages.findIndex((m) => m.memo === 'u3');
+  const a3Idx = rSlideGen.messages.findIndex((m) => m.memo === 'a3');
+  const deltaIdx = rSlideGen.messages.findIndex((m) => m.name === DELTA_MSG_NAME);
+  const activeIdx = rSlideGen.messages.findIndex((m) => m.name === ACTIVE_LOREBOOK_MSG_NAME);
+  assert.ok(
+    u3Idx >= 0 && a3Idx === u3Idx + 1 && deltaIdx === a3Idx + 1 && activeIdx === deltaIdx + 1,
+    `Expected ... -> U3 -> A3 -> Delta -> Tier 3, got ${JSON.stringify({ u3Idx, a3Idx, deltaIdx, activeIdx })}`
+  );
+});

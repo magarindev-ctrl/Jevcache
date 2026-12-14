@@ -64,6 +64,8 @@ export function createJevcacheController(api, options = {}) {
   // Per-scope FIFO execution queues, ordered admission chain, monotonic arrival seq, and
   // in-flight Promise deduplication (H6, H6-R1..R4).
   const scopeQueues = new Map();
+  const activeScopeQueueCount = new Map();
+  const lastAdmittedCacheKeyByScope = new Map();
   const inFlightByCacheKey = new Map();
   const lastCommittedSeqByScope = new Map();
   const knownScopeLiveIds = new Map();
@@ -1211,12 +1213,14 @@ export function createJevcacheController(api, options = {}) {
     if (!scopeKey) {
       recentRawCache.clear();
       inFlightByCacheKey.clear();
+      lastAdmittedCacheKeyByScope.clear();
       knownScopeLiveIds.clear();
       knownScopeTurnFps.clear();
       return;
     }
     knownScopeLiveIds.delete(scopeKey);
     knownScopeTurnFps.delete(scopeKey);
+    lastAdmittedCacheKeyByScope.delete(scopeKey);
     const prefix = `${scopeKey}:`;
     for (const k of [...recentRawCache.keys()]) {
       if (k.startsWith(prefix)) recentRawCache.delete(k);
@@ -1303,7 +1307,12 @@ export function createJevcacheController(api, options = {}) {
             : RECENT_REQUEST_TTL_MS;
 
         pruneRecentCache(nowFn());
-        const recent = recentRawCache.get(cacheKey);
+        const pendingForScope = activeScopeQueueCount.get(scope.scopeKey) || 0;
+        const lastAdmittedKey = lastAdmittedCacheKeyByScope.get(scope.scopeKey) || null;
+        // P1-LB-R9: Only hit recentRawCache when NO task is pending for this scope, and only
+        // share an in-flight promise when no distinct intervening request was admitted after it.
+        // Consecutive identical retries still deduplicate; overlapping A -> B -> A serializes in FIFO.
+        const recent = pendingForScope === 0 ? recentRawCache.get(cacheKey) : null;
         if (
           recent &&
           recent.configRev === configRevision &&
@@ -1313,7 +1322,8 @@ export function createJevcacheController(api, options = {}) {
           return { cachedMessages: cloneMessages(recent.messages) };
         }
 
-        const existingInFlight = inFlightByCacheKey.get(cacheKey);
+        const existingInFlight =
+          lastAdmittedKey === cacheKey ? inFlightByCacheKey.get(cacheKey) : null;
         if (
           existingInFlight &&
           existingInFlight.configRev === configRevision &&
@@ -1322,7 +1332,18 @@ export function createJevcacheController(api, options = {}) {
           return { sharedPromise: existingInFlight.promise };
         }
 
+        // Evict stale same-scope recentRawCache entries immediately upon admitting a distinct request.
+        const scopeCachePrefix = `${scope.scopeKey}:`;
+        for (const k of [...recentRawCache.keys()]) {
+          if (k.startsWith(scopeCachePrefix) && k !== cacheKey) {
+            recentRawCache.delete(k);
+          }
+        }
+        lastAdmittedCacheKeyByScope.set(scope.scopeKey, cacheKey);
+        activeScopeQueueCount.set(scope.scopeKey, pendingForScope + 1);
+
         const workPromise = enqueueScopeTask(scope.scopeKey, async () => {
+          try {
           // Reject stale queued requests BEFORE reading state or calling Jev (H6-R1, H6-R3, M5-R1).
           if (storage.isGenerationStale(scope.scopeKey, entryGen) || entryConfigRev !== configRevision) {
             return cloneMessages(messages);
@@ -1639,6 +1660,14 @@ export function createJevcacheController(api, options = {}) {
           }
 
           return outputMessages;
+          } finally {
+            const rem = (activeScopeQueueCount.get(scope.scopeKey) || 1) - 1;
+            if (rem <= 0) {
+              activeScopeQueueCount.delete(scope.scopeKey);
+            } else {
+              activeScopeQueueCount.set(scope.scopeKey, rem);
+            }
+          }
         });
 
         const inFlightEntry = {
