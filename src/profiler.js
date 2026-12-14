@@ -21,12 +21,16 @@ export function computeSlotKey(hunk) {
   if (!hunk || typeof hunk !== 'object') return 'unknown';
   const role = hunk.role || 'system';
   const idx = Number.isInteger(hunk.messageIndex) ? hunk.messageIndex : -1;
+  const isRemoved = hunk.changeKind === 'removed';
   const anchor =
     hunk.hints?.matchedLorebook ||
     (hunk.hints?.enclosingTag ? `<${hunk.hints.enclosingTag}>` : '') ||
     (hunk.hints?.enclosingHeading ? `##${hunk.hints.enclosingHeading}` : '') ||
-    (hunk.changeKind === 'added' || hunk.changeKind === 'removed' ? hunk.changeKind : 'body');
-  return `${role}:${idx}:${anchor}`;
+    (hunk.changeKind === 'added' || isRemoved ? hunk.changeKind : 'body');
+  // Keep removal rules in a dedicated `:removed` namespace so deletion decisions
+  // never collide with or leak onto `added`/`modified` edits at the same slot (H1-R32).
+  const suffix = isRemoved && anchor !== 'removed' ? ':removed' : '';
+  return `${role}:${idx}:${anchor}${suffix}`;
 }
 
 /**
@@ -298,6 +302,20 @@ export function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
       continue;
     }
 
+    // Never reuse a removal-learned rule for `added`/`modified` hunks, never reuse
+    // `removed + ignore_keep_frozen`, and never apply a non-removal rule to a `removed` hunk (H1-R32).
+    const ruleIsRemoved =
+      rule.changeKind === 'removed' ||
+      (typeof rule.slotKey === 'string' && rule.slotKey.endsWith(':removed'));
+    if (
+      (ruleIsRemoved && hunk.changeKind !== 'removed') ||
+      (hunk.changeKind === 'removed' && rule.action === 'ignore_keep_frozen') ||
+      (hunk.changeKind === 'removed' && rule.changeKind && rule.changeKind !== 'removed')
+    ) {
+      hunksNeedingJev.push({ hunk, origIndex: i });
+      continue;
+    }
+
     // Require 3-turn confirmation (learnedFromTurns >= 3) before skipping Jev,
     // so Jev genuinely sees and validates the 3-turn volatility pattern first!
     const confirmed = Number(rule.learnedFromTurns || 0) >= 3 && Number(rule.confidence || 0) >= minActionConf;
@@ -377,6 +395,13 @@ export function updateBlueprint({
     if (!hunk || !dec || dec.action === 'rebase_reset') continue;
 
     const slotKey = computeSlotKey(hunk);
+    // Never learn `removed + ignore_keep_frozen` into the blueprint: silently ignoring
+    // future deletions risks stale state and must always be re-evaluated by Jev (H1-R32).
+    if (hunk.changeKind === 'removed' && dec.action === 'ignore_keep_frozen') {
+      delete next.slots[slotKey];
+      continue;
+    }
+
     const existing = next.slots[slotKey];
     const deltaChars = Math.max((hunk.beforeText || '').length, (hunk.afterText || '').length);
 
@@ -392,6 +417,7 @@ export function updateBlueprint({
     // Record / upgrade slot rule with Jev's latest decision
     next.slots[slotKey] = {
       slotKey,
+      changeKind: hunk.changeKind || null,
       positionLabel: hunk.hints?.positionLabel || `${hunk.role} #${(hunk.messageIndex ?? 0) + 1}`,
       action: dec.action,
       boundaryLevel: dec.boundaryLevel,

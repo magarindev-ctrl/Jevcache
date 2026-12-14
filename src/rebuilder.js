@@ -265,6 +265,44 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
   ancestorSet.add(wholeMessageKey);
   const ancestorContainerKeys = [...ancestorSet];
 
+  // Dedicated removal event identity (`${scopePrefix}:removed:...`): NEVER share L2/L3/L4
+  // container keys, keep distinct removed owners/fields isolated in the same turn, forbid
+  // past removal-notice `ref` reuse, and prevent partial deletions from superseding a parent
+  // container (H1-R33).
+  if (hunk.changeKind === 'removed') {
+    const rm = hunk.removedMeta || null;
+    const removedOwners = Array.isArray(rm?.removedOwners) ? rm.removedOwners : [];
+    const removedSpecs = Array.isArray(rm?.removedFieldSpecs) ? rm.removedFieldSpecs : [];
+    const removedSubs = Array.isArray(rm?.removedSubScopes) ? rm.removedSubScopes : [];
+    const detailTok =
+      removedSpecs.length > 0 && rm?.removedFieldCoverage !== 'overflow'
+        ? `:f:${hashText(removedSpecs.join('|'))}`
+        : `:h:${hashText(String(hunk.beforeText || '').trim().slice(0, 200))}`;
+    let remKey;
+    if (hunk.isWholeMessageRemoved) {
+      remKey = `${wholeMessageKey}:removed:${hashText(String(hunk.beforeText || '').slice(0, 200))}`;
+    } else if (removedOwners.length === 1) {
+      const owTok = encodeFieldToken(removedOwners[0].key);
+      const subTok = removedSubs.length === 1 ? `:sub:${encodeFieldToken(removedSubs[0])}` : '';
+      remKey = `${scopePrefix}:removed:owner:${owTok}${subTok}${detailTok}`;
+    } else if (removedOwners.length > 1) {
+      const owToks = removedOwners.map((o) => encodeFieldToken(o.key)).join(',');
+      remKey = `${scopePrefix}:removed:owners:${owToks}${detailTok}`;
+    } else if (removedSpecs.length > 0) {
+      remKey = `${scopePrefix}:removed:fields:${hashText(removedSpecs.join('|'))}`;
+    } else {
+      remKey = `${scopePrefix}:removed:span:${hashText(String(hunk.beforeText || '').trim().slice(0, 200))}`;
+    }
+    return {
+      key: remKey,
+      containerKey: null,
+      ancestorContainerKeys,
+      coveredFieldKeys: null,
+      isRemovalNotice: true,
+      allowCrossKeyContentRef: false,
+    };
+  }
+
   // Additive chronological entries and distinct RAG memory episodes inside a frozen rolling tail
   // slot must NOT overwrite/supersede each other merely because they landed at the same line index;
   // key them by content-prefix hash so each episode keeps its own identity and hits `mode: 'ref'`
@@ -1219,16 +1257,18 @@ function buildTurnItemsFromResolvedEntries(
     let blockKey = blockId.key;
     let disambiguatedThisTurn = false;
     if (seenKeysThisTurn.has(blockKey)) {
-      if (!selectedCandidate) continue;
-      // Independent non-overlapping span whose persistent key still collided: disambiguate
-      // deterministically instead of silently dropping the edit.
-      const spanDisambig = Number.isInteger(selectedCandidate.relLineInContainer)
-        ? `rel${selectedCandidate.relLineInContainer}`
-        : Number.isInteger(selectedCandidate.lineStart)
-          ? `line${selectedCandidate.lineStart}`
-          : hasNumericSpan
-            ? `span${selectedCandidate.start}_${selectedCandidate.end}`
-            : `hunk${idx}`;
+      // Independent non-overlapping span (or distinct removal notice) whose persistent key still
+      // collided: disambiguate deterministically instead of silently dropping the edit (H1-R33).
+      const spanDisambig =
+        selectedCandidate && Number.isInteger(selectedCandidate.relLineInContainer)
+          ? `rel${selectedCandidate.relLineInContainer}`
+          : selectedCandidate && Number.isInteger(selectedCandidate.lineStart)
+            ? `line${selectedCandidate.lineStart}`
+            : hasNumericSpan
+              ? `span${selectedCandidate.start}_${selectedCandidate.end}`
+              : Number.isInteger(hunk.aLineStart)
+                ? `aline${hunk.aLineStart}`
+                : `hunk${idx}`;
       let candidateKey = `${blockKey}:${spanDisambig}`;
       let dupIdx = 2;
       while (seenKeysThisTurn.has(candidateKey)) {
@@ -1256,7 +1296,8 @@ function buildTurnItemsFromResolvedEntries(
           prior.containerLineCount === blockId.containerLineCount
       );
     const allowPriorRef = Boolean(
-      prior &&
+      !blockId.isRemovalNotice &&
+        prior &&
         !prior.refInvalidated &&
         !ownerMismatch &&
         prior.hash &&
@@ -1266,6 +1307,7 @@ function buildTurnItemsFromResolvedEntries(
         positionalPriorMatch
     );
     const activeByHash =
+      !blockId.isRemovalNotice &&
       !prior &&
       blockId.allowCrossKeyContentRef === true &&
       !blockId.ambiguousFieldKey &&
@@ -1325,7 +1367,8 @@ function buildTurnItemsFromResolvedEntries(
       seq += 1;
       const contentLabel = `T${turnLabel}-${seq}`;
       const canSupersedePrior = Boolean(
-        prior &&
+        !blockId.isRemovalNotice &&
+          prior &&
           !prior.refInvalidated &&
           !ownerMismatch &&
           !blockId.ambiguousFieldKey &&
@@ -1340,6 +1383,7 @@ function buildTurnItemsFromResolvedEntries(
         mode: canSupersedePrior ? 'update' : 'full',
         contentLabel,
         ...(canSupersedePrior ? { replaces: prior.contentLabel } : {}),
+        ...(blockId.isRemovalNotice ? { isRemovalNotice: true } : {}),
         sourceCategory: decision.sourceCategory,
         sourceLabel: fullLabel,
         shortLabel,
@@ -3261,6 +3305,29 @@ export async function processRequestTurn({
             invalidatePriorKey(childKey, null);
           }
         }
+        const incompleteParents = incompleteParentsByContainer.get(invKey);
+        if (incompleteParents) {
+          for (const pKey of incompleteParents.keys()) {
+            invalidatePriorKey(pKey, null);
+          }
+        }
+      }
+    }
+    if (Array.isArray(turn.invalidatedSelfOnlyKeys)) {
+      for (const selfOnlyKey of turn.invalidatedSelfOnlyKeys) {
+        invalidatePriorKey(selfOnlyKey, null);
+        const incompleteParents = incompleteParentsByContainer.get(selfOnlyKey);
+        if (incompleteParents) {
+          for (const pKey of incompleteParents.keys()) {
+            invalidatePriorKey(pKey, null);
+          }
+        }
+        const wmHolders = wholeMessageKeysByScope.get(selfOnlyKey);
+        if (wmHolders) {
+          for (const wmKey of wmHolders) {
+            invalidatePriorKey(wmKey, null);
+          }
+        }
       }
     }
     for (const item of turn.items || []) {
@@ -3361,11 +3428,18 @@ export async function processRequestTurn({
             }
           }
         }
-        // Fallback when `activeOwnerSubScopes` was unavailable (legacy/uncapped): if a sub-paragraph
-        // at the exact same `(scopeContainer, ownerLabel, ownerSubParaOrdinal)` changed its promoted
-        // sub-section label (e.g. `At home` -> `At work`, H1-R23), invalidate prior refs at that slot.
+        // Fallback ONLY when neither per-item `activeOwnerSubScopes` nor turn-level complete
+        // `scopeSnapshots[scopeContainer].subScopesByOwner[owner]` is present (legacy/uncapped):
+        // when complete turn-level coverage exists, Step 1 already invalidated disappeared sub-scopes
+        // accurately without breaking shifted-but-present sub-scopes like `Inventory` (H1-R36).
+        const turnHasCompleteOwnerSubScopeSnap = Boolean(
+          scopeContainer &&
+            item.ownerLabel &&
+            turn.scopeSnapshots?.[scopeContainer]?.subScopesByOwner?.[item.ownerLabel]?.coverage === 'complete'
+        );
         if (
           !Array.isArray(item.activeOwnerSubScopes) &&
+          !turnHasCompleteOwnerSubScopeSnap &&
           scopeContainer &&
           item.ownerLabel &&
           Number.isInteger(item.ownerSubParaOrdinal) &&
@@ -3552,7 +3626,17 @@ export async function processRequestTurn({
     let blockText = '';
     if (hunk.changeKind === 'removed') {
       const label = buildSourceLabel(hunk, decision);
-      blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.shortLabel})`;
+      const rmFields = Array.isArray(hunk.removedMeta?.removedFieldNames)
+        ? hunk.removedMeta.removedFieldNames
+        : [];
+      const totalFields = Number(hunk.removedMeta?.removedFieldTotalCount || rmFields.length);
+      let fieldDetail = '';
+      if (rmFields.length > 0) {
+        const shown = rmFields.slice(0, 8).join(', ');
+        const extra = totalFields > 8 ? ` 외 ${totalFields - 8}개` : '';
+        fieldDetail = ` · 제거된 필드: ${shown}${extra}`;
+      }
+      blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.plainOrigin}${fieldDetail})`;
     } else {
       selectedCandidate =
         (hunk.candidates || []).find((c) => c.level === decision.boundaryLevel) ||
@@ -3782,6 +3866,7 @@ export async function processRequestTurn({
   // independent of Jev action choices and avoids repeating active-owner arrays on every item (H1-R29, H1-R30).
   const turnScopeSnapshots = {};
   const turnInvalidatedKeySet = new Set();
+  const turnInvalidatedSelfOnlyKeySet = new Set();
   const mergeScopeSnap = (scopeContainer, snap) => {
     if (!scopeContainer || !snap) return;
     let cur = turnScopeSnapshots[scopeContainer];
@@ -3844,26 +3929,62 @@ export async function processRequestTurn({
           : lore || structAnchor;
       return containerAnchor ? `${baseScope}:${containerAnchor}` : wholeMessageKey;
     };
+    const recordRemovedMetaInvalidation = (rm) => {
+      if (!rm) return;
+      const sc = resolveScopeContainer(rm.containerInstanceId);
+      const structAnchor =
+        rm.containerInstanceId || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading || '';
+      if (rm.scopeSnapshot) {
+        mergeScopeSnap(sc, rm.scopeSnapshot);
+      }
+      if (rm.removedFieldCoverage === 'overflow' || rm.removedFieldCoverage === 'unknown') {
+        // Conservative container-wide invalidation when >64 removed fields overflowed or
+        // container exceeded index limits (H1-R35).
+        turnInvalidatedKeySet.add(sc);
+        if (lore && structAnchor && lore !== structAnchor) {
+          turnInvalidatedKeySet.add(`${baseScope}:${structAnchor}`);
+        }
+        turnInvalidatedSelfOnlyKeySet.add(wholeMessageKey);
+        return;
+      }
+      if (Array.isArray(rm.removedFieldSpecs) && rm.removedFieldSpecs.length > 0) {
+        const scopePrefix = sc === wholeMessageKey ? baseScope : sc;
+        for (const spec of rm.removedFieldSpecs) {
+          turnInvalidatedKeySet.add(`${scopePrefix}:${spec}`);
+          if (lore && structAnchor && lore !== structAnchor) {
+            turnInvalidatedKeySet.add(`${baseScope}:${structAnchor}:${spec}`);
+          }
+        }
+      }
+      if (hunk.changeKind === 'removed' || (Array.isArray(rm.removedFieldSpecs) && rm.removedFieldSpecs.length > 0)) {
+        turnInvalidatedSelfOnlyKeySet.add(sc);
+        if (lore && structAnchor && lore !== structAnchor) {
+          turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:${structAnchor}`);
+        }
+        if (Array.isArray(rm.ancestorContainerIds)) {
+          for (const ancId of rm.ancestorContainerIds) {
+            if (!ancId) continue;
+            turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:${ancId}`);
+            if (lore && lore !== ancId) {
+              turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:lore:${encodeFieldToken(lore)}:${ancId}`);
+            }
+          }
+        }
+        turnInvalidatedSelfOnlyKeySet.add(wholeMessageKey);
+      }
+    };
 
     if (hunk.changeKind === 'removed') {
       if (hunk.isWholeMessageRemoved) {
         turnInvalidatedKeySet.add(wholeMessageKey);
         continue;
       }
-      const rm = hunk.removedMeta;
-      if (rm) {
-        const sc = resolveScopeContainer(rm.containerInstanceId);
-        if (rm.scopeSnapshot) {
-          mergeScopeSnap(sc, rm.scopeSnapshot);
-        }
-        if (Array.isArray(rm.removedFieldSpecs)) {
-          const scopePrefix = sc === wholeMessageKey ? baseScope : sc;
-          for (const spec of rm.removedFieldSpecs) {
-            turnInvalidatedKeySet.add(`${scopePrefix}:${spec}`);
-          }
-        }
-      }
+      recordRemovedMetaInvalidation(hunk.removedMeta);
       continue;
+    }
+
+    if (hunk.removedMeta) {
+      recordRemovedMetaInvalidation(hunk.removedMeta);
     }
 
     const subCand =
@@ -3878,8 +3999,10 @@ export async function processRequestTurn({
 
   const hasScopeSnapshots = Object.keys(turnScopeSnapshots).length > 0;
   const turnInvalidatedKeys = turnInvalidatedKeySet.size > 0 ? [...turnInvalidatedKeySet] : null;
+  const turnInvalidatedSelfOnlyKeys =
+    turnInvalidatedSelfOnlyKeySet.size > 0 ? [...turnInvalidatedSelfOnlyKeySet] : null;
 
-  if (deltaText || hasScopeSnapshots || turnInvalidatedKeys) {
+  if (deltaText || hasScopeSnapshots || turnInvalidatedKeys || turnInvalidatedSelfOnlyKeys) {
     nextLedger.turns.push({
       id: activeUser.id,
       label: turnLabel,
@@ -3889,6 +4012,7 @@ export async function processRequestTurn({
       items: deltaText ? turnItems : [],
       ...(hasScopeSnapshots ? { scopeSnapshots: turnScopeSnapshots } : {}),
       ...(turnInvalidatedKeys ? { invalidatedKeys: turnInvalidatedKeys } : {}),
+      ...(turnInvalidatedSelfOnlyKeys ? { invalidatedSelfOnlyKeys: turnInvalidatedSelfOnlyKeys } : {}),
       pinnedToPrefix: false,
     });
     if (deltaText) nextLedger.totalDeltaTokens += deltaTokens;

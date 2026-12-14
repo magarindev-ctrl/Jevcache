@@ -3,6 +3,12 @@ import assert from 'node:assert/strict';
 import { DEFAULT_SETTINGS } from '../src/config.js';
 import { findCommonPrefix, extractStableFieldId, extractPrefixDiff } from '../src/diff.js';
 import { processRequestTurn } from '../src/rebuilder.js';
+import {
+  computeSlotKey,
+  createEmptyBlueprint,
+  matchHunksAgainstBlueprint,
+  updateBlueprint,
+} from '../src/profiler.js';
 import { DELTA_MSG_NAME } from '../src/scope.js';
 
 const STATIC_SYSTEM_PREFIX =
@@ -3125,4 +3131,591 @@ test('H1ao: Dynamic lorebook insertion shifting <Status> index (2->3->2, with & 
     assert.equal(t4Hp?.mode, 'update');
     assert.equal(t4Hp?.replaces, 'T2-1', 'T4 HP=85 must supersede T3 HP=65 (T2-1)');
   }
+});
+
+test('H1ap: Blueprint never learns removed+ignore_keep_frozen, isolates :removed slotKey, and blocks removal rules on added/modified (H1-R32)', async () => {
+  const removedHunk = {
+    id: 'h_rem',
+    role: 'system',
+    messageIndex: 0,
+    changeKind: 'removed',
+    beforeText: 'Name: Alice\nHP: 85',
+    afterText: '',
+    prefixShare: 0.02,
+    hints: { enclosingTag: 'Party', positionLabel: 'System #1' },
+    candidates: [],
+  };
+  const addedHunk = {
+    id: 'h_add',
+    role: 'system',
+    messageIndex: 0,
+    changeKind: 'added',
+    beforeText: '',
+    afterText: 'Name: Alice\nHP: 85',
+    prefixShare: 0.02,
+    hints: { enclosingTag: 'Party', positionLabel: 'System #1' },
+    candidates: [{ level: 'L1_paragraph', text: 'Name: Alice\nHP: 85' }],
+  };
+  const modifiedHunk = {
+    ...addedHunk,
+    id: 'h_mod',
+    changeKind: 'modified',
+    beforeText: 'HP: 85',
+    afterText: 'HP: 65',
+    candidates: [{ level: 'L0_line', text: 'HP: 65' }],
+  };
+
+  assert.equal(computeSlotKey(removedHunk), 'system:0:<Party>:removed');
+  assert.equal(computeSlotKey(addedHunk), 'system:0:<Party>');
+  assert.equal(computeSlotKey(modifiedHunk), 'system:0:<Party>');
+
+  // 1) updateBlueprint refuses to store `removed + ignore_keep_frozen`
+  const bpIgnored = updateBlueprint({
+    prevBlueprint: createEmptyBlueprint('ep1'),
+    epochId: 'ep1',
+    hunks: [removedHunk],
+    decisions: [
+      {
+        hunkId: 'h_rem',
+        action: 'ignore_keep_frozen',
+        actionConfidence: 0.99,
+        boundaryLevel: 'L0_line',
+        boundaryConfidence: 0.99,
+        sourceCategory: 'status_tracker',
+        sourceConfidence: 0.99,
+        contradictionProb: 0,
+        priorityScore: 1,
+      },
+    ],
+    windowTurns: 3,
+    resolvedModel: 'test',
+    nowMs: 3000,
+  });
+  assert.equal(Object.keys(bpIgnored.slots).length, 0, 'removed + ignore_keep_frozen must never be learned');
+
+  // 2) Legacy/persisted removal rule in normal slotKey or `:removed` slotKey must NEVER be reused
+  //    for `added`/`modified`, nor may legacy `removed + ignore_keep_frozen` be reused for `removed`.
+  const legacyBp = {
+    version: 1,
+    epochId: 'ep1',
+    turnsAnalyzed: 3,
+    updatedAtMs: 3000,
+    resolvedModel: 'test',
+    slots: {
+      'system:0:<Party>': {
+        slotKey: 'system:0:<Party>:removed',
+        changeKind: 'removed',
+        action: 'ignore_keep_frozen',
+        boundaryLevel: 'L0_line',
+        sourceCategory: 'status_tracker',
+        confidence: 0.99,
+        learnedFromTurns: 3,
+        typicalDeltaChars: 40,
+      },
+      'system:0:<Party>:removed': {
+        slotKey: 'system:0:<Party>:removed',
+        changeKind: 'removed',
+        action: 'ignore_keep_frozen',
+        boundaryLevel: 'L0_line',
+        sourceCategory: 'status_tracker',
+        confidence: 0.99,
+        learnedFromTurns: 3,
+        typicalDeltaChars: 40,
+      },
+    },
+  };
+  const mLegacy = matchHunksAgainstBlueprint([removedHunk, addedHunk, modifiedHunk], legacyBp, DEFAULT_SETTINGS);
+  assert.equal(mLegacy.reusedDecisionsByIndex.size, 0, 'Removal rules must never leak or reuse ignore_keep_frozen');
+  assert.equal(mLegacy.hunksNeedingJev.length, 3);
+
+  // 3) End-to-end: Turn 3 deletes Alice with ignore_keep_frozen (blueprint ON), Turn 4 re-adds Alice ->
+  //    Turn 4 MUST still call Jev and relocate Alice (never silently ignored by blueprint!)
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const mk = (withAlice) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\nName: Bob\nMP: 30\n\n${withAlice ? 'Name: Alice\nHP: 85\n\n' : ''}Name: Carol\nSP: 40\n</Party>`;
+  let state = null;
+  let jevCalls = 0;
+  let t4Res = null;
+  const seq = [false, true, false, true];
+  for (let i = 0; i < seq.length; i++) {
+    const turnNum = i + 1;
+    const chat = [];
+    for (let t = 1; t <= turnNum; t++) {
+      chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+      if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+    }
+    const r = await processRequestTurn({
+      scopeKey: 'h1ap_e2e',
+      currRawMessages: [{ role: 'system', content: mk(seq[i]) }, ...chat],
+      prevScopeState: state,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: true },
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: async ({ hunks }) => {
+        jevCalls += 1;
+        return {
+          ok: true,
+          callCount: 1,
+          decisions: hunks.map((h) => ({
+            hunkId: h.id,
+            action: h.changeKind === 'removed' ? 'ignore_keep_frozen' : 'relocate_to_tail',
+            actionConfidence: 0.96,
+            boundaryLevel: h.candidates[0]?.level || 'L0_line',
+            boundaryConfidence: 0.95,
+            sourceCategory: 'status_tracker',
+            sourceConfidence: 0.96,
+            contradictionProb: 0.1,
+            strongOverrideWarning: false,
+            severeContradiction: false,
+            priorityScore: 1.8,
+          })),
+        };
+      },
+      nowMs: turnNum * 1000,
+    });
+    state = r.nextScopeState;
+    if (turnNum === 4) t4Res = r;
+  }
+  assert.equal(jevCalls, 3, 'T2, T3, T4 must all call Jev without leaking removal ignore rule');
+  assert.equal(t4Res.outcome, 'relocated');
+  const d4 = t4Res.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+  assert.ok(d4?.content.includes('Name: Alice') && d4?.content.includes('HP: 85'));
+});
+
+test('H1aq: Deleting multiple owners in the same turn emits distinct removal notices with plainOrigin and removed field names (H1-R33)', async () => {
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const prevDoc = `${STATIC_SYSTEM_PREFIX}\n<Party>\nName: Alice\nHP: 85\nRole: Mage\n\nName: Carol\nSP: 40\nRole: Knight\n\nName: Bob\nMP: 30\nRole: Scout\n</Party>`;
+  const currDoc = `${STATIC_SYSTEM_PREFIX}\n<Party>\nName: Carol\nSP: 40\nRole: Knight\n</Party>`;
+
+  const t1 = await processRequestTurn({
+    scopeKey: 'h1aq_multi_rem',
+    currRawMessages: [{ role: 'system', content: prevDoc }, { role: 'user', memo: 'u1', content: 't1' }],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: makeL0Jev('status_tracker'),
+    nowMs: 1000,
+  });
+  const t2 = await processRequestTurn({
+    scopeKey: 'h1aq_multi_rem',
+    currRawMessages: [
+      { role: 'system', content: currDoc },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+    ],
+    prevScopeState: t1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: makeL0Jev('status_tracker'),
+    nowMs: 2000,
+  });
+
+  const turnItems = t2.nextScopeState.ledger.turns.at(-1).items;
+  assert.equal(turnItems.length, 2, 'Both Alice and Bob removals in same turn must be preserved');
+  assert.ok(turnItems.every((it) => it.key.includes(':removed:owner:')));
+  assert.notEqual(turnItems[0].key, turnItems[1].key);
+  const aliceItem = turnItems.find((it) => it.text.includes('[Alice]'));
+  const bobItem = turnItems.find((it) => it.text.includes('[Bob]'));
+  assert.ok(aliceItem, `Alice removal notice body must include plainOrigin [Alice], got: ${JSON.stringify(turnItems.map((i) => i.text))}`);
+  assert.ok(bobItem, `Bob removal notice body must include plainOrigin [Bob], got: ${JSON.stringify(turnItems.map((i) => i.text))}`);
+  assert.ok(aliceItem.text.includes('<Party>') && aliceItem.text.includes('HP') && aliceItem.text.includes('Role'));
+  assert.ok(bobItem.text.includes('<Party>') && bobItem.text.includes('MP') && bobItem.text.includes('Role'));
+});
+
+test('H1ar: Partial removal never supersedes parent L2 container and repeated removal never reuses past removal notice as ref (H1-R33)', async () => {
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5']);
+  const mk = (bobMp, withAlice) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\nName: Bob\nMP: ${bobMp}\nRole: Scout\n\n${withAlice ? 'Name: Alice\nHP: 85\nRole: Mage\n\n' : ''}Name: Carol\nSP: 40\nRole: Knight\n</Party>`;
+
+  const jevL2 = async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.96,
+      boundaryLevel: h.candidates.some((c) => c.level === 'L2_section')
+        ? 'L2_section'
+        : h.candidates[0]?.level || 'L0_line',
+      boundaryConfidence: 0.95,
+      sourceCategory: 'status_tracker',
+      sourceConfidence: 0.96,
+      contradictionProb: 0.1,
+      strongOverrideWarning: false,
+      severeContradiction: false,
+      priorityScore: 1.8,
+    })),
+  });
+
+  // T1 baseline (Bob 30 + Alice), T2 update Bob 40 -> L2_section <Party> T1-1,
+  // T3 delete ONLY Alice -> dedicated removal key, NO supersedes="T1-1"!,
+  // T4 re-add Alice (Bob 40 + Alice) -> full L2 <Party> (NO stale ref T1-1!),
+  // T5 delete Alice AGAIN -> fresh full removal notice (NO mode:'ref' to T2-1!)
+  const seq = [
+    [30, true],
+    [40, true],
+    [40, false],
+    [40, true],
+    [40, false],
+  ];
+  let state = null;
+  const results = [];
+  for (let i = 0; i < seq.length; i++) {
+    const turnNum = i + 1;
+    const chat = [];
+    for (let t = 1; t <= turnNum; t++) {
+      chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+      if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+    }
+    const r = await processRequestTurn({
+      scopeKey: 'h1ar_rem_container',
+      currRawMessages: [{ role: 'system', content: mk(seq[i][0], seq[i][1]) }, ...chat],
+      prevScopeState: state,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false },
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jevL2,
+      nowMs: turnNum * 1000,
+    });
+    state = r.nextScopeState;
+    results.push(r);
+  }
+
+  const t2Turn = results[1].nextScopeState.ledger.turns.at(-1);
+  const t3Turn = results[2].nextScopeState.ledger.turns.at(-1);
+  const t4Res = results[3];
+  const t5Res = results[4];
+  const t5Turn = t5Res.nextScopeState.ledger.turns.at(-1);
+
+  assert.equal(t2Turn.items[0].contentLabel, 'T1-1');
+  assert.equal(t3Turn.items.length, 1);
+  assert.notEqual(t3Turn.items[0].key, t2Turn.items[0].key, 'Removal event must never share L2 container key');
+  assert.equal(t3Turn.items[0].mode, 'full', 'Partial deletion must emit mode:full, NEVER update/supersedes');
+  assert.equal(t3Turn.items[0].replaces, undefined, 'Partial deletion must NEVER supersede parent L2 container T1-1');
+  assert.equal(t4Res.summary.refCount, 0, 'T4 restored <Party> must not reuse stale L2 ref T1-1 after T3 deletion');
+  assert.equal(t5Res.summary.refCount, 0, 'T5 repeated deletion must NEVER reuse past removal notice via mode:ref');
+  assert.equal(t5Turn.items[0].mode, 'full');
+  assert.ok(t5Turn.items[0].text.includes('[Alice]') && t5Turn.items[0].text.includes('HP'));
+});
+
+test('H1as: alignPrefixMessages prioritizes unique identical memo anchors and forbids modified matching across distinct memos (H1-R34)', () => {
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+
+  // 1) Unique identical memo anchors even across full text rewrite + 3 inserted lorebooks
+  const prevMemo = [
+    { role: 'system', content: 'Static base world rules.' },
+    { role: 'system', memo: 'status-anchor', content: 'Completely old format line Alpha' },
+    { role: 'user', memo: 'u1', content: 't1' },
+  ];
+  const currMemo = [
+    { role: 'system', content: 'Static base world rules.' },
+    { role: 'system', content: 'Dynamic Lorebook 1: Castle' },
+    { role: 'system', content: 'Dynamic Lorebook 2: Guild' },
+    { role: 'system', content: 'Dynamic Lorebook 3: Forest' },
+    { role: 'system', memo: 'status-anchor', content: 'Brand new format line Omega' },
+    { role: 'user', memo: 'u1', content: 't1' },
+    { role: 'assistant', memo: 'a1', content: 'r1' },
+    { role: 'user', memo: 'u2', content: 't2' },
+  ];
+  const d1 = extractPrefixDiff(prevMemo, currMemo, {
+    chatMessageIds: chatIds,
+    prevPrefixMessageIds: ['m0', 'm1', 'm2'],
+    nextMessageSeq: 3,
+  });
+  const modHunk = d1.hunks.find((h) => h.memo === 'status-anchor');
+  assert.ok(modHunk, 'Unique identical memo must anchor as modified');
+  assert.equal(modHunk.changeKind, 'modified');
+  assert.equal(modHunk.stableMessageId, 'm1', 'Unique memo anchor must preserve stableMessageId m1');
+  assert.equal(d1.hunks.filter((h) => h.changeKind === 'added').length, 3);
+
+  // 2) Distinct non-empty memos MUST NEVER pair as modified even with 90% identical <Status> content
+  const prevDiffMemo = [
+    { role: 'system', content: 'Static base world rules.' },
+    { role: 'system', memo: 'card-A', content: '<Status>\n[Alice]\nHP: 100\nMP: 30\nGold: 50\n</Status>' },
+    { role: 'user', memo: 'u1', content: 't1' },
+  ];
+  const currDiffMemo = [
+    { role: 'system', content: 'Static base world rules.' },
+    { role: 'system', memo: 'card-B', content: '<Status>\n[Alice]\nHP: 80\nMP: 30\nGold: 50\n</Status>' },
+    { role: 'user', memo: 'u1', content: 't1' },
+    { role: 'assistant', memo: 'a1', content: 'r1' },
+    { role: 'user', memo: 'u2', content: 't2' },
+  ];
+  const d2 = extractPrefixDiff(prevDiffMemo, currDiffMemo, {
+    chatMessageIds: chatIds,
+    prevPrefixMessageIds: ['m0', 'm1', 'm2'],
+    nextMessageSeq: 3,
+  });
+  assert.equal(d2.hunks.some((h) => h.changeKind === 'modified'), false, 'Distinct memos must NEVER match as modified');
+  const remCardA = d2.hunks.find((h) => h.changeKind === 'removed' && h.memo === 'card-A');
+  const addCardB = d2.hunks.find((h) => h.changeKind === 'added' && h.memo === 'card-B');
+  assert.ok(remCardA && addCardB);
+  assert.equal(remCardA.stableMessageId, 'm1');
+  assert.notEqual(addCardB.stableMessageId, 'm1', 'card-B must get a brand-new stableMessageId');
+});
+
+test('H1at: Weighted monotonic gap DP survives 3-5 simultaneous lorebook insertions and assigns fresh IDs on ambiguous duplicate containers (H1-R34)', async () => {
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const jevL0 = makeL0Jev('status_tracker');
+  const rulesMsg = { role: 'system', content: `${STATIC_SYSTEM_PREFIX}\nStatic world rules.` };
+  const lores = Array.from({ length: 5 }, (_, i) => ({
+    role: 'system',
+    content: `Dynamic Keyword Lorebook #${i + 1}: Distant kingdom archive entry ${i + 1} with unrelated geography.`,
+  }));
+  const mkStatus = (hp, mp) => ({
+    role: 'system',
+    content: `<Status>\n[Alice]\nHP: ${hp}\nMP: ${mp}\n</Status>`,
+  });
+
+  // 1) 5 lorebooks inserted simultaneously ahead of modified <Status> (even with both HP and MP changing!)
+  let state = null;
+  let lastRes = null;
+  const turns = [
+    [rulesMsg, mkStatus(100, 50)],
+    [rulesMsg, mkStatus(85, 40)],
+    [rulesMsg, ...lores, mkStatus(65, 25)],
+    [rulesMsg, mkStatus(85, 40)],
+  ];
+  for (let i = 0; i < turns.length; i++) {
+    const turnNum = i + 1;
+    const chat = [];
+    for (let t = 1; t <= turnNum; t++) {
+      chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+      if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+    }
+    const r = await processRequestTurn({
+      scopeKey: 'h1at_5lores',
+      currRawMessages: [...turns[i], ...chat],
+      prevScopeState: state,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false, maxChangeRatio: 0.9 },
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jevL0,
+      nowMs: turnNum * 1000,
+    });
+    state = r.nextScopeState;
+    lastRes = r;
+  }
+  assert.equal(lastRes.summary.refCount, 0, 'T4 after 5-lorebook shift must emit full update, NEVER stale ref');
+  const t4Items = state.ledger.turns.at(-1).items;
+  assert.ok(t4Items.some((it) => it.text.includes('HP: 85') && it.mode === 'update'), 'T4 HP=85 must supersede T3 HP=65');
+
+  // 2) Ambiguous duplicate <Status> containers (1 -> 2 equally scoring <Status> messages) -> fresh IDs!
+  const dAmb = extractPrefixDiff(
+    [rulesMsg, { role: 'system', content: '<Status>\nHP: 100\n</Status>' }, { role: 'user', memo: 'u1', content: 't1' }],
+    [
+      rulesMsg,
+      { role: 'system', content: '<Status>\nHP: 80\n</Status>' },
+      { role: 'system', content: '<Status>\nHP: 60\n</Status>' },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+    ],
+    {
+      chatMessageIds: chatIds,
+      prevPrefixMessageIds: ['m0', 'm1', 'm2'],
+      nextMessageSeq: 3,
+    }
+  );
+  assert.equal(dAmb.hunks.some((h) => h.changeKind === 'modified'), false, 'Ambiguous 1->2 tie must not pick an arbitrary modified pair');
+  const addedStatus = dAmb.hunks.filter((h) => h.changeKind === 'added');
+  assert.equal(addedStatus.length, 2);
+  assert.ok(addedStatus.every((h) => h.stableMessageId !== 'm1'), 'Ambiguous replacements must receive fresh stableMessageIds');
+});
+
+test('H1au: Removing >64 fields sets removedFieldCoverage:overflow and conservatively invalidates field #65 (H1-R35)', async () => {
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const bigPrefix = STATIC_SYSTEM_PREFIX.repeat(6);
+  const mkFields = (val65, includeAll65) => {
+    const body = includeAll65
+      ? Array.from({ length: 65 }, (_, i) => `Stat${i}: ${i === 64 ? val65 : 10}`).join('\n')
+      : '';
+    return `${bigPrefix}\n<Status>\nKeep: 1\n${includeAll65 ? `${body}\n` : ''}</Status>`;
+  };
+
+  for (const remAction of ['relocate_to_tail', 'ignore_keep_frozen']) {
+    // Verify diff metadata reports removedFieldCoverage === 'overflow'
+    const rawDiff = extractPrefixDiff(
+      [{ role: 'system', content: mkFields(85, true) }, { role: 'user', memo: 'u1', content: 't1' }],
+      [
+        { role: 'system', content: mkFields(85, false) },
+        { role: 'user', memo: 'u1', content: 't1' },
+        { role: 'assistant', memo: 'a1', content: 'r1' },
+        { role: 'user', memo: 'u2', content: 't2' },
+      ],
+      { chatMessageIds: chatIds }
+    );
+    const remHunk = rawDiff.hunks.find((h) => h.changeKind === 'removed');
+    assert.equal(remHunk?.removedMeta?.removedFieldCoverage, 'overflow');
+
+    let state = null;
+    let t4Res = null;
+    const seq = [
+      [100, true],
+      [85, true],
+      [85, false],
+      [85, true],
+    ];
+    for (let i = 0; i < seq.length; i++) {
+      const turnNum = i + 1;
+      const chat = [];
+      for (let t = 1; t <= turnNum; t++) {
+        chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+        if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+      }
+      const r = await processRequestTurn({
+        scopeKey: `h1au_ovf_${remAction}`,
+        currRawMessages: [{ role: 'system', content: mkFields(seq[i][0], seq[i][1]) }, ...chat],
+        prevScopeState: state,
+        chatMessageIds: chatIds,
+        settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false, maxChangeRatio: 0.95 },
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: async ({ hunks }) => ({
+          ok: true,
+          callCount: 1,
+          decisions: hunks.map((h) => ({
+            hunkId: h.id,
+            action: h.changeKind === 'removed' ? remAction : 'relocate_to_tail',
+            actionConfidence: 0.95,
+            boundaryLevel: h.candidates.some((c) => c.level === 'L0_line')
+              ? 'L0_line'
+              : h.candidates[0]?.level || 'L4_message',
+            boundaryConfidence: 0.95,
+            sourceCategory: 'status_tracker',
+            sourceConfidence: 0.95,
+            contradictionProb: 0.1,
+            strongOverrideWarning: false,
+            severeContradiction: false,
+            priorityScore: 1.8,
+          })),
+        }),
+        nowMs: turnNum * 1000,
+      });
+      state = r.nextScopeState;
+      if (turnNum === 4) t4Res = r;
+    }
+    assert.equal(t4Res.summary.refCount, 0, `remAction=${remAction}: T4 re-added Stat64 must emit full body, NEVER stale ref`);
+    const d4 = t4Res.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+    assert.ok(d4?.content.includes('Stat64: 85'));
+  }
+});
+
+test('H1av: Fields dropped inside a modified hunk (prevSpecs \\ currSpecs) invalidate prior refs on reappearance (H1-R35)', async () => {
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const jevL0 = makeL0Jev('status_tracker');
+  const mk = (hp, poisonLine) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Status>\n[Alice]\nHP: ${hp}\n${poisonLine ? `${poisonLine}\n` : ''}MP: 30\n</Status>`;
+
+  // T1: HP:100, Poison:Mild
+  // T2: HP:100, Poison:Severe -> emits T1-1 (Poison: Severe)
+  // T3: HP:65 (Poison deleted right next to edited HP -> single `modified` hunk!)
+  // T4: HP:65, Poison:Severe -> MUST emit full Poison: Severe, NEVER stale ref T1-1!
+  const seq = [
+    [100, 'Poison: Mild'],
+    [100, 'Poison: Severe'],
+    [65, null],
+    [65, 'Poison: Severe'],
+  ];
+  let state = null;
+  let t4Res = null;
+  for (let i = 0; i < seq.length; i++) {
+    const turnNum = i + 1;
+    const chat = [];
+    for (let t = 1; t <= turnNum; t++) {
+      chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+      if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+    }
+    const r = await processRequestTurn({
+      scopeKey: 'h1av_mod_del',
+      currRawMessages: [{ role: 'system', content: mk(seq[i][0], seq[i][1]) }, ...chat],
+      prevScopeState: state,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false },
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jevL0,
+      nowMs: turnNum * 1000,
+    });
+    state = r.nextScopeState;
+    if (turnNum === 4) t4Res = r;
+  }
+
+  assert.equal(t4Res.summary.refCount, 0, 'T4 re-added Poison: Severe must emit full body, NEVER stale ref T1-1');
+  const d4 = t4Res.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+  assert.ok(d4?.content.includes('Poison: Severe'));
+});
+
+test('H1aw: Complete turn-level scopeSnapshots disables legacy ownerSubParaOrdinal fallback and preserves Inventory update/ref continuity (H1-R36)', async () => {
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const jevL1 = async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.96,
+      boundaryLevel: h.candidates.some((c) => c.level === 'L1_paragraph')
+        ? 'L1_paragraph'
+        : h.candidates[0]?.level || 'L0_line',
+      boundaryConfidence: 0.95,
+      sourceCategory: 'status_tracker',
+      sourceConfidence: 0.96,
+      contradictionProb: 0.1,
+      strongOverrideWarning: false,
+      severeContradiction: false,
+      priorityScore: 1.8,
+    })),
+  });
+
+  const mk = (withCamp, boots, gold) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\n\n[Alice]\nRole: Knight\n\n${withCamp ? 'Camp\nTent: Warm\n\n' : ''}Stats\nStr: 10\nDex: 10\n\nEquipment\nBoots: ${boots}\nGloves: High\n\nInventory\nGold: ${gold}\nKeys: 1\n\n[Bob]\nHP: 90\n\n</Party>`;
+
+  // T1: Stats (ord=1), Equipment (ord=2, Low), Inventory (ord=3, Gold:50)
+  // T2: Inventory (ord=3, Gold:80) -> T1-1
+  // T3: Insert Camp (ord=1) ahead of Stats (ord=2) AND edit Equipment (Boots: Low -> High,
+  //     now occupying ord=3 — Inventory's old ordinal!). turn.scopeSnapshots has
+  //     subScopesByOwner.alice.coverage === 'complete' including sub:inventory, so legacy
+  //     ownerSubParaOrdinal fallback MUST stay disabled!
+  // T4: Inventory updates Gold:80 -> 95 -> MUST emit mode:'update', replaces:'T1-1'!
+  const seq = [
+    [false, 'Low', 50],
+    [false, 'Low', 80],
+    [true, 'High', 80],
+    [true, 'High', 95],
+  ];
+  let state = null;
+  let t4Res = null;
+  for (let i = 0; i < seq.length; i++) {
+    const turnNum = i + 1;
+    const chat = [];
+    for (let t = 1; t <= turnNum; t++) {
+      chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+      if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+    }
+    const r = await processRequestTurn({
+      scopeKey: 'h1aw_inv_cont',
+      currRawMessages: [{ role: 'system', content: mk(seq[i][0], seq[i][1], seq[i][2]) }, ...chat],
+      prevScopeState: state,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false },
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jevL1,
+      nowMs: turnNum * 1000,
+    });
+    state = r.nextScopeState;
+    if (turnNum === 4) t4Res = r;
+  }
+
+  const t3Turn = state.ledger.turns[1];
+  const snapObj = Object.values(t3Turn.scopeSnapshots || {})[0];
+  assert.equal(snapObj?.subScopesByOwner?.alice?.coverage, 'complete');
+  const t3Equip = t3Turn.items.find((it) => it.text.includes('Boots: High'));
+  assert.equal(t3Equip?.ownerSubParaOrdinal, 3, 'T3 Equipment must occupy ordinal 3 (Inventory old ordinal)');
+  const t4Inv = state.ledger.turns.at(-1).items.find((it) => it.text.includes('Gold: 95'));
+  assert.ok(t4Inv, 'T4 must emit updated Inventory');
+  assert.equal(t4Inv.mode, 'update', 'Shifted Inventory with complete scopeSnapshot must keep update continuity');
+  assert.equal(t4Inv.replaces, 'T1-1', 'T4 Inventory must supersede T1-1 instead of falsely invalidating via legacy ordinal fallback');
+  assert.equal(t4Res.summary.relocatedCount, 1);
 });
