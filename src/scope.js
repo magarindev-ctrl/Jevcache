@@ -3137,6 +3137,7 @@ export async function resolveChatScope(api, messages, settings) {
   let storeMessageCount = 0;
   const lorebookHints = [];
   const lorebookEntries = [];
+  let lorebookCatalogLoaded = false;
 
   if (api) {
     try {
@@ -3221,6 +3222,7 @@ export async function resolveChatScope(api, messages, settings) {
       try {
         const entries = await api.getCurrentLorebookEntries();
         if (Array.isArray(entries)) {
+          lorebookCatalogLoaded = true;
           for (const e of entries) {
             if (!e || typeof e !== 'object') continue;
             if (needDynamicLorebooks) {
@@ -3271,5 +3273,6 @@ export async function resolveChatScope(api, messages, settings) {
     storeMessageCount,
     lorebookHints,
     lorebookEntries,
+    lorebookCatalogLoaded,
   };
 }

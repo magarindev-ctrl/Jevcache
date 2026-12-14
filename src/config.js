@@ -71,6 +71,7 @@ export const DELTA_TAGS = Object.freeze({
 
 export const ACTIVE_LOREBOOK_MSG_NAME = '__jevcache_active_lorebook__';
 export const LOREBOOK_POOL_MSG_NAME = '__jevcache_lorebook_pool__';
+export const LOREBOOK_ISOLATION_VERSION = 1;
 
 export const LOREBOOK_TAGS = Object.freeze({
   activeEnvelope: 'active_lorebook_context',

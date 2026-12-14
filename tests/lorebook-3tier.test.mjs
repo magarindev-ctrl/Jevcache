@@ -1340,3 +1340,655 @@ test('T12: fast_path_replay, insertPosition modes, !providerReady, toggle off, a
   const stats = await ctrl.getStats();
   assert.equal(stats.jevCalls, 0, 'Controller E2E dynamic lorebook activation must cost 0 Jev calls');
 });
+
+// ============================================================================
+// T13 (P1-LB-R1): Protect Historical Assistant & Unmarked Dialogue After NewChat / In Store
+// ============================================================================
+test('T13 (P1-LB-R1): Single-marker historical assistant dialogue quoting an inactive lorebook is never extracted into Tier 3', async () => {
+  const quotedLore = 'The Crimson Guild watches the northern harbor after sunset every winter.';
+  const entries = [
+    { id: 'lb-crimson', comment: 'Crimson Guild', key: 'crimson', content: quotedLore, alwaysActive: false },
+  ];
+  const sysMsg = { role: 'system', content: 'Narrator instructions for the harbor.' };
+  const newChat = { role: 'system', memo: 'NewChat', content: '[Start a new chat]' };
+  const u1 = { role: 'user', content: 'What did the rumor say?' };
+  const a1Inline = { role: 'assistant', content: `She whispered carefully:\n${quotedLore}\nThen stepped back.` };
+  const a1Exact = { role: 'assistant', content: quotedLore };
+  const u2 = { role: 'user', memo: 'u2', removable: true, content: 'Let us head inland.' };
+
+  // Case A: [Start a new chat] with unmarked U1/A1 (inline quote) and marked U2
+  const extInline = extractDynamicLorebooksFromPreChat(
+    [sysMsg, newChat, u1, a1Inline, u2],
+    entries,
+    { chatMessageIds: new Set(['u2']), chatMeta: makeChatMeta([u1, a1Inline, u2]) }
+  );
+  assert.equal(extInline.extractedEntries.length, 0);
+  assert.equal(extInline.strippedMessages.length, 5);
+  assert.equal(extInline.strippedMessages[3].content, a1Inline.content);
+
+  // Case B: [Start a new chat] with exact standalone assistant quote
+  const extExact = extractDynamicLorebooksFromPreChat(
+    [sysMsg, newChat, u1, a1Exact, u2],
+    entries,
+    { chatMessageIds: new Set(['u2']), chatMeta: makeChatMeta([u1, a1Exact, u2]) }
+  );
+  assert.equal(extExact.extractedEntries.length, 0);
+  assert.equal(extExact.strippedMessages.length, 5);
+  assert.equal(extExact.strippedMessages[3].content, quotedLore);
+
+  // Case C: Without [Start a new chat], store-confirmed unmarked U1/A1 before marked U2
+  const extNoMarker = extractDynamicLorebooksFromPreChat(
+    [sysMsg, { role: 'user', content: quotedLore }, a1Exact, u2],
+    entries,
+    {
+      chatMessageIds: new Set(['u2']),
+      chatMeta: makeChatMeta([{ role: 'user', content: quotedLore }, a1Exact, u2]),
+    }
+  );
+  assert.equal(extNoMarker.extractedEntries.length, 0);
+  assert.equal(extNoMarker.strippedMessages.length, 4);
+});
+
+// ============================================================================
+// T14 (P1-LB-R2): Legacy v0.3.13 Upgrade, Catalog Failure & Jev Fail-Open Recovery
+// ============================================================================
+test('T14 (P1-LB-R2): Legacy v0.3.13 baselines, catalog-unavailable baselines, and Jev fail_open raw baselines cleanly rebase once catalog is available', async () => {
+  const loreText = 'The Crimson Guild watches the northern harbor after sunset.';
+  const entries = [
+    { id: 'lb-crimson', comment: 'Crimson Guild', key: 'crimson', content: loreText, alwaysActive: false },
+  ];
+  const sysMsg = { role: 'system', content: 'You are a fantasy narrator.\n' + 'Static lore pad.\n'.repeat(25) };
+  const u1 = { role: 'user', memo: 'u1', removable: true, content: 'turn 1' };
+  const a1 = { role: 'assistant', memo: 'a1', removable: true, content: 'reply 1' };
+  const u2 = { role: 'user', memo: 'u2', removable: true, content: 'turn 2' };
+  const a2 = { role: 'assistant', memo: 'a2', removable: true, content: 'reply 2' };
+  const u3 = { role: 'user', memo: 'u3', removable: true, content: 'turn 3' };
+  const allIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3']);
+
+  // 1. Legacy v0.3.13 baseline (no lorebookIsolationVersion / lorebookIsolatedBaseline)
+  const rLegacyRaw = await processRequestTurn({
+    scopeKey: 's14-legacy',
+    currRawMessages: [sysMsg, { role: 'system', content: loreText }, u1],
+    prevScopeState: null,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta([u1]),
+    lorebookEntries: [],
+    settings: makeSettings({ dynamicLorebookIsolation: false }),
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: makeStatusJevMock(),
+    nowMs: 1000,
+  });
+  const simulatedV0313State = JSON.parse(JSON.stringify(rLegacyRaw.nextScopeState));
+  delete simulatedV0313State.dynamicLorebookIsolation;
+  delete simulatedV0313State.lorebookPoolEnabled;
+  delete simulatedV0313State.lorebookIsolationVersion;
+  delete simulatedV0313State.lorebookIsolatedBaseline;
+  delete simulatedV0313State.lorebookPool;
+
+  // 1a. Deactivated on first v0.4.0 turn -> rebases, purges old lorebook from frozen prefix, 0 Jev calls
+  const jevCallsLegacy = [];
+  const rUpDeact = await processRequestTurn({
+    scopeKey: 's14-legacy',
+    currRawMessages: [sysMsg, u1, a1, u2],
+    prevScopeState: simulatedV0313State,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta([u1, a1, u2]),
+    lorebookEntries: entries,
+    lorebookCatalogLoaded: true,
+    settings: makeSettings(),
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: makeStatusJevMock(jevCallsLegacy),
+    nowMs: 2000,
+  });
+  assert.equal(rUpDeact.outcome, 'auto_rebase');
+  assert.equal(rUpDeact.reason, 'dynamic_lorebook_baseline_upgrade');
+  assert.equal(jevCallsLegacy.length, 0);
+  assert.equal(rUpDeact.messages.some((m) => String(m.content || '').includes(loreText)), false);
+
+  // 1b. Kept active on first v0.4.0 turn -> rebases, isolates to Tier 3 once (zero duplication!)
+  const rUpKeep = await processRequestTurn({
+    scopeKey: 's14-legacy',
+    currRawMessages: [sysMsg, { role: 'system', content: loreText }, u1, a1, u2],
+    prevScopeState: simulatedV0313State,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta([u1, a1, u2]),
+    lorebookEntries: entries,
+    lorebookCatalogLoaded: true,
+    settings: makeSettings(),
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: makeStatusJevMock(),
+    nowMs: 2000,
+  });
+  assert.equal(rUpKeep.outcome, 'auto_rebase');
+  assert.equal(rUpKeep.reason, 'dynamic_lorebook_baseline_upgrade');
+  assert.equal(rUpKeep.messages.filter((m) => String(m.content || '').includes(loreText)).length, 1);
+  assert.equal(rUpKeep.nextScopeState.frozenSentPrefix.some((m) => String(m.content || '').includes(loreText)), false);
+
+  // 2. Temporary catalog-unavailable Turn 0 -> Turn 1 with catalog rebases cleanly
+  const rCatFail0 = await processRequestTurn({
+    scopeKey: 's14-cat',
+    currRawMessages: [sysMsg, { role: 'system', content: loreText }, u1],
+    prevScopeState: null,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta([u1]),
+    lorebookEntries: [],
+    lorebookCatalogLoaded: false,
+    settings: makeSettings(),
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: makeStatusJevMock(),
+    nowMs: 1000,
+  });
+  assert.equal(rCatFail0.nextScopeState.lorebookIsolatedBaseline, false);
+  const rCatRecover1 = await processRequestTurn({
+    scopeKey: 's14-cat',
+    currRawMessages: [sysMsg, u1, a1, u2],
+    prevScopeState: rCatFail0.nextScopeState,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta([u1, a1, u2]),
+    lorebookEntries: entries,
+    lorebookCatalogLoaded: true,
+    settings: makeSettings(),
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: makeStatusJevMock(),
+    nowMs: 2000,
+  });
+  assert.equal(rCatRecover1.outcome, 'auto_rebase');
+  assert.equal(rCatRecover1.reason, 'dynamic_lorebook_baseline_upgrade');
+  assert.equal(rCatRecover1.messages.some((m) => String(m.content || '').includes(loreText)), false);
+
+  // 3. Jev fail_open saved raw unisolated baseline -> next turn cleanly rebases & purges deactivated lorebook
+  const offSettings = makeSettings({ preChatSystemPromotion: 'off', tailOptimizationEnabled: false });
+  const rFo0 = await processRequestTurn({
+    scopeKey: 's14-fo',
+    currRawMessages: [sysMsg, { role: 'system', content: '<Stats>\nHP: 90\n</Stats>' }, u1],
+    prevScopeState: null,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta([u1]),
+    lorebookEntries: entries,
+    lorebookCatalogLoaded: true,
+    settings: offSettings,
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: makeStatusJevMock(),
+    nowMs: 1000,
+  });
+  const rFo1 = await processRequestTurn({
+    scopeKey: 's14-fo',
+    currRawMessages: [
+      sysMsg,
+      { role: 'system', content: loreText },
+      { role: 'system', content: '<Stats>\nHP: 70\n</Stats>' },
+      u1,
+      a1,
+      u2,
+    ],
+    prevScopeState: rFo0.nextScopeState,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta([u1, a1, u2]),
+    lorebookEntries: entries,
+    lorebookCatalogLoaded: true,
+    settings: offSettings,
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: async () => ({ ok: false, callCount: 1, reason: 'timeout' }),
+    nowMs: 2000,
+  });
+  assert.equal(rFo1.outcome, 'fail_open');
+  assert.equal(rFo1.nextScopeState.lorebookIsolatedBaseline, false);
+  const rFo2 = await processRequestTurn({
+    scopeKey: 's14-fo',
+    currRawMessages: [sysMsg, { role: 'system', content: '<Stats>\nHP: 70\n</Stats>' }, u1, a1, u2, a2, u3],
+    prevScopeState: rFo1.nextScopeState,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta([u1, a1, u2, a2, u3]),
+    lorebookEntries: entries,
+    lorebookCatalogLoaded: true,
+    settings: offSettings,
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: makeStatusJevMock(),
+    nowMs: 3000,
+  });
+  assert.equal(rFo2.outcome, 'auto_rebase');
+  assert.equal(rFo2.reason, 'dynamic_lorebook_baseline_upgrade');
+  assert.equal(rFo2.messages.some((m) => String(m.content || '').includes(loreText)), false);
+});
+
+// ============================================================================
+// T15 (P1-LB-R3): CBS Edge Placeholders Preserve Surrounding Instructions & XML Tags
+// ============================================================================
+test('T15 (P1-LB-R3): CBS leading/trailing placeholders never swallow surrounding system instructions or XML delimiters', () => {
+  const leadingEntry = {
+    id: 'cbs-lead',
+    comment: 'Guard',
+    content: '{{char}} guards the Moonlight Tavern from the soldiers of the Black Legion.',
+    alwaysActive: false,
+  };
+  const trailingEntry = {
+    id: 'cbs-trail',
+    comment: 'Harbor Gate',
+    content: 'The harbor gate opens only for guild members of rank {{getvar::rank}}',
+    alwaysActive: false,
+  };
+  const bothEntry = {
+    id: 'cbs-both',
+    comment: 'Both',
+    content: '{{char}} guards the Moonlight Tavern from the soldiers of {{getvar::army}}',
+    alwaysActive: false,
+  };
+  const rule = 'Answer only in Korean. Never narrate the user’s actions.';
+  const u1 = { role: 'user', memo: 'u1', removable: true, content: 'Hello.' };
+
+  // 1. Leading CBS preceded by permanent system instructions must NOT trigger Pattern A; Pattern B keeps instructions!
+  const leadRendered = 'Luna guards the Moonlight Tavern from the soldiers of the Black Legion.';
+  const leadExt = extractDynamicLorebooksFromPreChat(
+    [{ role: 'system', content: `${rule}\n\n${leadRendered}` }, u1],
+    [leadingEntry],
+    { chatMessageIds: new Set(['u1']) }
+  );
+  assert.equal(leadExt.patternACount, 0, 'Must NOT swallow permanent system instructions as Pattern A');
+  assert.equal(leadExt.patternBCount, 1);
+  assert.equal(leadExt.strippedMessages[0].content, rule);
+  assert.equal(leadExt.extractedEntries[0].renderedText, leadRendered);
+
+  // 2. Trailing CBS followed by permanent instructions
+  const trailRendered = 'The harbor gate opens only for guild members of rank Captain';
+  const trailExt = extractDynamicLorebooksFromPreChat(
+    [{ role: 'system', content: `${trailRendered}\n\n${rule}` }, u1],
+    [trailingEntry],
+    { chatMessageIds: new Set(['u1']) }
+  );
+  assert.equal(trailExt.patternACount, 0);
+  assert.equal(trailExt.patternBCount, 1);
+  assert.equal(trailExt.strippedMessages[0].content, rule);
+  assert.equal(trailExt.extractedEntries[0].renderedText, trailRendered);
+
+  // 3. Both leading & trailing CBS surrounded by permanent instructions
+  const bothRendered = 'Luna guards the Moonlight Tavern from the soldiers of Raven Guard';
+  const bothExt = extractDynamicLorebooksFromPreChat(
+    [{ role: 'system', content: `${rule}\n\n${bothRendered}\n\n${rule}` }, u1],
+    [bothEntry],
+    { chatMessageIds: new Set(['u1']) }
+  );
+  assert.equal(bothExt.patternACount, 0);
+  assert.equal(bothExt.patternBCount, 1);
+  assert.equal(bothExt.strippedMessages[0].content, `${rule}\n\n${rule}`);
+  assert.equal(bothExt.extractedEntries[0].renderedText, bothRendered);
+
+  // 4. XML wrapper preservation for BOTH leading and trailing CBS
+  const xmlTrail = splitPatternBLorebooksInMessage(
+    `<lore>${trailRendered}</lore>`,
+    collectDynamicLorebookCatalog([trailingEntry])
+  );
+  assert.equal(xmlTrail.matched, true);
+  assert.equal(xmlTrail.residualText, '<lore></lore>');
+  assert.equal(xmlTrail.extractedSpans[0].text, trailRendered);
+
+  const xmlLead = splitPatternBLorebooksInMessage(
+    `<lore>${leadRendered}</lore>`,
+    collectDynamicLorebookCatalog([leadingEntry])
+  );
+  assert.equal(xmlLead.matched, true);
+  assert.equal(xmlLead.residualText, '<lore></lore>');
+  assert.equal(xmlLead.extractedSpans[0].text, leadRendered);
+});
+
+// ============================================================================
+// T16 (P1-LB-R4): Rapid A -> B -> A Rerolls Keep Persisted Pool & Storage Synchronized
+// ============================================================================
+test('T16 (P1-LB-R4): Rapid A -> B -> A rerolls evict stale recentRawCache entries so storage and Turn 3 stay synced to A', async () => {
+  const silverLore = makeLargeLoreText('SilverFleet', 25);
+  const crimsonLore = makeLargeLoreText('CrimsonFleet', 25);
+  const entries = [
+    { id: 'lb-silver', comment: 'Silver Fleet', content: silverLore, alwaysActive: false },
+    { id: 'lb-crimson', comment: 'Crimson Fleet', content: crimsonLore, alwaysActive: false },
+  ];
+  const pad = 'Static world foundation.\n'.repeat(30);
+  const mkSys = (hp) => ({ role: 'system', content: `${pad}\n<Status>\nHP: ${hp}/100\n</Status>` });
+  const u1 = { role: 'user', memo: 'u1', removable: true, content: 'turn 1' };
+  const a1 = { role: 'assistant', memo: 'a1', removable: true, content: 'reply 1' };
+  const u2 = { role: 'user', memo: 'u2', removable: true, content: 'turn 2' };
+  const a2 = { role: 'assistant', memo: 'a2', removable: true, content: 'reply 2' };
+  const u3 = { role: 'user', memo: 'u3', removable: true, content: 'turn 3' };
+
+  const pluginStore = new Map();
+  const localStore = new Map();
+  let liveMessages = [
+    { chatId: 'u1', role: 'user', data: 'turn 1' },
+  ];
+  let jevFetchCount = 0;
+  const mockApi = {
+    pluginStorage: {
+      getItem: (k) => (pluginStore.has(k) ? pluginStore.get(k) : null),
+      setItem: (k, v) => { pluginStore.set(k, v); },
+      removeItem: (k) => { pluginStore.delete(k); },
+    },
+    getLocalPluginStorage: async () => ({
+      getItem: async (k) => (localStore.has(k) ? localStore.get(k) : null),
+      setItem: async (k, v) => { localStore.set(k, v); },
+      removeItem: async (k) => { localStore.delete(k); },
+    }),
+    getCurrentCharacterIndex: async () => 0,
+    getCurrentChatIndex: async () => 0,
+    getCharacterFromIndex: async () => ({ chaId: 'char-r4', name: 'Lyra' }),
+    getChatFromIndex: async () => ({ id: 'chat-r4', message: liveMessages }),
+    getCurrentLorebookEntries: async () => entries,
+    nativeFetch: async () => {
+      jevFetchCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            model: 'typesafe/jev-1.14',
+            answers: {
+              h0_action: { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 },
+              h0_boundary: { type: 'choice', choice: 'L2_section', confidence: 0.95 },
+              h0_source: { type: 'choice', choice: 'status_tracker', confidence: 0.95 },
+              h0_contradiction: { type: 'noul', noul: 0.1 },
+              h0_priority: { type: 'score', score: 2 },
+            },
+            usage: { inputTokens: 200, outputTokens: 10, cost: 0.00001 },
+          });
+        },
+      };
+    },
+  };
+
+  let clock = 10_000;
+  const ctrl = createJevcacheController(mockApi, { nowFn: () => clock });
+  await ctrl.saveApiKey(TEST_API_KEY);
+  await ctrl.saveSettings(makeSettings({ lorebookPoolMinTokens: 200 }));
+
+  // Turn 1: Silver + Crimson both active (observedCount = 1), HP 100
+  await ctrl.handleBeforeRequest(
+    [mkSys(100), { role: 'system', content: silverLore }, { role: 'system', content: crimsonLore }, u1],
+    'model'
+  );
+
+  // Turn 2A: Silver active (promotes Silver LP-1), HP 90
+  liveMessages = [
+    { chatId: 'u1', role: 'user', data: 'turn 1' },
+    { chatId: 'a1', role: 'char', data: 'reply 1' },
+    { chatId: 'u2', role: 'user', data: 'turn 2' },
+  ];
+  const req2A = [mkSys(90), { role: 'system', content: silverLore }, u1, a1, u2];
+  clock += 3_000;
+  const out2A = await ctrl.handleBeforeRequest(req2A, 'model');
+  assert.ok(out2A.some((m) => m.name === LOREBOOK_POOL_MSG_NAME && m.content.includes('SilverFleet')));
+  const jevAfter2A = jevFetchCount;
+
+  // Consecutive identical retry of 2A (1s later) STILL hits recentRawCache (0 extra Jev calls!)
+  clock += 1_000;
+  const out2ARetryImmediate = await ctrl.handleBeforeRequest(req2A, 'model');
+  assert.equal(jevFetchCount, jevAfter2A, 'Consecutive identical retry must keep recentRawCache deduplication');
+  assert.deepEqual(out2ARetryImmediate, out2A);
+
+  // Turn 2B (3s later): Reroll to Crimson (promotes Crimson LP-1), HP 60
+  const req2B = [mkSys(60), { role: 'system', content: crimsonLore }, u1, a1, u2];
+  clock += 3_000;
+  const out2B = await ctrl.handleBeforeRequest(req2B, 'model');
+  assert.ok(out2B.some((m) => m.name === LOREBOOK_POOL_MSG_NAME && m.content.includes('CrimsonFleet')));
+
+  // Turn 2A again (3s later — within 30s TTL!): MUST miss recentRawCache and re-commit Silver + HP 90!
+  clock += 3_000;
+  const out2AAgain = await ctrl.handleBeforeRequest(req2A, 'model');
+  assert.ok(out2AAgain.some((m) => m.name === LOREBOOK_POOL_MSG_NAME && m.content.includes('SilverFleet')));
+  assert.equal(out2AAgain.some((m) => String(m.content || '').includes('CrimsonFleet')), false);
+
+  // Turn 3 (3s later): Neither lorebook active, HP 90 -> MUST carry Silver LP-1 + HP 90 (ZERO Crimson / HP 60!)
+  liveMessages = [
+    { chatId: 'u1', role: 'user', data: 'turn 1' },
+    { chatId: 'a1', role: 'char', data: 'reply 1' },
+    { chatId: 'u2', role: 'user', data: 'turn 2' },
+    { chatId: 'a2', role: 'char', data: 'reply 2' },
+    { chatId: 'u3', role: 'user', data: 'turn 3' },
+  ];
+  clock += 3_000;
+  const out3 = await ctrl.handleBeforeRequest([mkSys(90), u1, a1, u2, a2, u3], 'model');
+  assert.equal(out3.some((m) => String(m.content || '').includes('CrimsonFleet')), false, 'Discarded Crimson pool must NOT leak into Turn 3');
+  assert.equal(out3.some((m) => String(m.content || '').includes('HP: 60/100')), false, 'Discarded HP 60 delta must NOT leak into Turn 3');
+  assert.ok(out3.some((m) => m.name === LOREBOOK_POOL_MSG_NAME && m.content.includes('SilverFleet')));
+  assert.ok(out3.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 90/100')));
+});
+
+// ============================================================================
+// T17 (P1-LB-R5): No Perpetual Pool Rebase + Enforced Lowered Pool Ceiling
+// ============================================================================
+test('T17 (P1-LB-R5): Continuously active entries exceeding maxLorebookPoolTokens avoid perpetual rebasing, and lowered ceilings trigger one clean rebase', async () => {
+  const big1 = makeLargeLoreText('Sapphire', 14); // ~600 tokens
+  const big2 = makeLargeLoreText('Emerald', 14);  // ~600 tokens
+  const huge1 = makeLargeLoreText('Indigo', 36);  // ~1500 tokens (> 1000 ceiling alone)
+  const entriesBoth = [
+    { id: 'sapphire', comment: 'Sapphire', content: big1, alwaysActive: false },
+    { id: 'emerald', comment: 'Emerald', content: big2, alwaysActive: false },
+  ];
+  const entriesHuge = [
+    { id: 'indigo', comment: 'Indigo', content: huge1, alwaysActive: false },
+  ];
+  const sysMsg = { role: 'system', content: 'Narrator baseline instructions.' };
+  const allTurns = [{ role: 'user', memo: 'u1', removable: true, content: 'u1' }];
+  for (let n = 2; n <= 6; n++) {
+    allTurns.push(
+      { role: 'assistant', memo: `a${n - 1}`, removable: true, content: `a${n - 1}` },
+      { role: 'user', memo: `u${n}`, removable: true, content: `u${n}` }
+    );
+  }
+  const allIds = new Set(allTurns.map((t) => t.memo));
+  const sliceTurns = (n) => allTurns.slice(0, 1 + (n - 1) * 2);
+
+  // 1. Two continuously active ~600-tok entries under maxLorebookPoolTokens: 1000 -> NO perpetual rebase!
+  let state = null;
+  for (let n = 1; n <= 5; n++) {
+    const res = await processRequestTurn({
+      scopeKey: 's17-two',
+      currRawMessages: [sysMsg, { role: 'system', content: big1 }, { role: 'system', content: big2 }, ...sliceTurns(n)],
+      prevScopeState: state,
+      chatMessageIds: allIds,
+      chatMeta: makeChatMeta(sliceTurns(n)),
+      lorebookEntries: entriesBoth,
+      settings: makeSettings({ maxLorebookPoolTokens: 1000 }),
+      apiKey: TEST_API_KEY,
+      evaluateJevFn: makeStatusJevMock(),
+      nowMs: n * 1000,
+    });
+    if (n === 1) {
+      assert.equal(res.outcome, 'baseline_created');
+    } else {
+      assert.equal(res.outcome, 'fast_path', `Turn ${n} must stay fast_path (no perpetual rebase)`);
+      assert.equal(res.prefixPreserved, true);
+      assert.equal(res.nextScopeState.lorebookPool.totalPoolEntries, 1, 'Entry 1 stays pooled in LP-1');
+      assert.ok(res.nextScopeState.lorebookPool.totalPoolTokens <= 1000);
+      const active = res.messages.find((m) => m.name === ACTIVE_LOREBOOK_MSG_NAME);
+      assert.ok(active && active.content.includes('active_lorebook_ref id="LP-1"'));
+      assert.ok(active && active.content.includes(big2), 'Overflow Entry 2 stays full verbatim in Tier 3');
+    }
+    state = res.nextScopeState;
+  }
+
+  // 2. Single entry larger than maxLorebookPoolTokens never rebases
+  let hugeState = null;
+  for (let n = 1; n <= 3; n++) {
+    const res = await processRequestTurn({
+      scopeKey: 's17-huge',
+      currRawMessages: [sysMsg, { role: 'system', content: huge1 }, ...sliceTurns(n)],
+      prevScopeState: hugeState,
+      chatMessageIds: allIds,
+      chatMeta: makeChatMeta(sliceTurns(n)),
+      lorebookEntries: entriesHuge,
+      settings: makeSettings({ maxLorebookPoolTokens: 1000 }),
+      apiKey: TEST_API_KEY,
+      evaluateJevFn: makeStatusJevMock(),
+      nowMs: n * 1000,
+    });
+    if (n > 1) {
+      assert.equal(res.outcome, 'fast_path');
+      assert.equal(res.nextScopeState.lorebookPool.totalPoolEntries, 0);
+    }
+    hugeState = res.nextScopeState;
+  }
+
+  // 3. Lowering maxLorebookPoolTokens from 12000 -> 1000 on an existing 1216-tok pool triggers ONE clean rebase then stabilizes
+  let lowState = null;
+  for (let n = 1; n <= 4; n++) {
+    const maxTok = n <= 2 ? 12000 : 1000;
+    const res = await processRequestTurn({
+      scopeKey: 's17-lower',
+      currRawMessages: [sysMsg, { role: 'system', content: big1 }, { role: 'system', content: big2 }, ...sliceTurns(n)],
+      prevScopeState: lowState,
+      chatMessageIds: allIds,
+      chatMeta: makeChatMeta(sliceTurns(n)),
+      lorebookEntries: entriesBoth,
+      settings: makeSettings({ maxLorebookPoolTokens: maxTok }),
+      apiKey: TEST_API_KEY,
+      evaluateJevFn: makeStatusJevMock(),
+      nowMs: n * 1000,
+    });
+    if (n === 2) {
+      assert.equal(res.nextScopeState.lorebookPool.totalPoolEntries, 2);
+      assert.ok(res.nextScopeState.lorebookPool.totalPoolTokens > 1000);
+    } else if (n === 3) {
+      assert.equal(res.outcome, 'auto_rebase', 'Lowering ceiling below existing pool must rebase');
+      assert.equal(res.reason, 'lorebook_pool_limit');
+      assert.equal(res.nextScopeState.lorebookPool.totalPoolEntries, 0);
+    } else if (n === 4) {
+      assert.equal(res.outcome, 'fast_path', 'Turn after lowered-ceiling rebase must stabilize with 0 loop');
+      assert.equal(res.nextScopeState.lorebookPool.totalPoolEntries, 1);
+      assert.ok(res.nextScopeState.lorebookPool.totalPoolTokens <= 1000);
+    }
+    lowState = res.nextScopeState;
+  }
+});
+
+// ============================================================================
+// T18 (P1-LB-R6): Empty-Input Generate Preserves Chronological Order After Deferred Tail
+// ============================================================================
+test('T18 (P1-LB-R6): Empty-input Generate with deferred Turn 1 user appends new delta & active lorebook AFTER [U1, A1]', async () => {
+  const loreText = 'Harbor Lighthouse Lore: The brass foghorn sounds three times when warships approach.';
+  const entries = [
+    { id: 'lb-horn', comment: 'Lighthouse', content: loreText, alwaysActive: false },
+  ];
+  const pad = 'Static world foundation.\n'.repeat(25);
+  const mkSys = (hp) => ({ role: 'system', content: `${pad}\n<Status>\nHP: ${hp}/100\n</Status>` });
+  const u1 = { role: 'user', memo: 'u1', removable: true, content: 'Watch the harbor.' };
+  const a1 = { role: 'assistant', memo: 'a1', removable: true, content: 'A ship looms in the fog.' };
+  const a2 = { role: 'assistant', memo: 'a2', removable: true, content: 'The foghorn booms thrice.' };
+  const allIds = new Set(['u1', 'a1', 'a2']);
+  const settings = makeSettings({ insertPosition: 'before_last_user' });
+  const evalJev = makeStatusJevMock();
+
+  // Turn 1: U1 active WITH lorebook -> U1 is deferred in lastDeferredTailMessages
+  const r1 = await processRequestTurn({
+    scopeKey: 's18',
+    currRawMessages: [mkSys(100), { role: 'system', content: loreText }, u1],
+    prevScopeState: null,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta([u1]),
+    lorebookEntries: entries,
+    settings,
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: evalJev,
+    nowMs: 1000,
+  });
+  assert.equal(r1.nextScopeState.lastDeferredTailMessages.length, 1);
+
+  // Turn 2: Empty-input Generate (only A1 added, HP -> 80, lorebook active)
+  const r2 = await processRequestTurn({
+    scopeKey: 's18',
+    currRawMessages: [mkSys(80), { role: 'system', content: loreText }, u1, a1],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta([u1, a1]),
+    lorebookEntries: entries,
+    settings,
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: evalJev,
+    nowMs: 2000,
+  });
+  assert.equal(r2.outcome, 'relocated');
+  assert.equal(r2.prefixPreserved, true);
+  const u1Idx2 = r2.messages.findIndex((m) => m.memo === 'u1');
+  const a1Idx2 = r2.messages.findIndex((m) => m.memo === 'a1');
+  const deltaIdx2 = r2.messages.findIndex((m) => m.name === DELTA_MSG_NAME);
+  const activeIdx2 = r2.messages.findIndex((m) => m.name === ACTIVE_LOREBOOK_MSG_NAME);
+  assert.ok(
+    u1Idx2 >= 0 && a1Idx2 === u1Idx2 + 1 && deltaIdx2 === a1Idx2 + 1 && activeIdx2 === deltaIdx2 + 1,
+    `Expected System -> U1 -> A1 -> Delta -> ActiveLorebook, got indices ${JSON.stringify({ u1Idx2, a1Idx2, deltaIdx2, activeIdx2 })}`
+  );
+
+  // Turn 3: Second consecutive empty-input Generate (A2 added, HP -> 60)
+  const r3 = await processRequestTurn({
+    scopeKey: 's18',
+    currRawMessages: [mkSys(60), { role: 'system', content: loreText }, u1, a1, a2],
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta([u1, a1, a2]),
+    lorebookEntries: entries,
+    settings,
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: evalJev,
+    nowMs: 3000,
+  });
+  assert.equal(r3.outcome, 'relocated');
+  assert.equal(r3.prefixPreserved, true);
+  const a2Idx3 = r3.messages.findIndex((m) => m.memo === 'a2');
+  const lastDeltaIdx3 = r3.messages.findLastIndex((m) => m.name === DELTA_MSG_NAME);
+  const activeIdx3 = r3.messages.findIndex((m) => m.name === ACTIVE_LOREBOOK_MSG_NAME);
+  assert.ok(a2Idx3 > deltaIdx2 && lastDeltaIdx3 === a2Idx3 + 1 && activeIdx3 === lastDeltaIdx3 + 1);
+});
+
+// ============================================================================
+// T19 (P1-LB-R7): Colliding / Ambiguous Entry Metadata Excluded From Pooling (No Stale Ref)
+// ============================================================================
+test('T19 (P1-LB-R7): Untitled entries sharing the same key stay isolated in Tier 3 without pooling and never emit stale ref on A->A->B->A', async () => {
+  const entryA1 = makeLargeLoreText('HarborNorth', 18);
+  const entryA1Edited = `${entryA1}\nUpdate: The northern drawbridge is raised until dawn.`;
+  const entryA2 = makeLargeLoreText('HarborSouth', 18);
+
+  // Two entries with NO id, NO comment, and identical key: 'harbor'
+  const entriesInitial = [
+    { key: 'harbor', content: entryA1, alwaysActive: false },
+    { key: 'harbor', content: entryA2, alwaysActive: false },
+  ];
+  const entriesEdited = [
+    { key: 'harbor', content: entryA1Edited, alwaysActive: false },
+    { key: 'harbor', content: entryA2, alwaysActive: false },
+  ];
+
+  const settings = makeSettings({ lorebookPoolMinTokens: 200 });
+  const sysMsg = { role: 'system', content: 'Narrator baseline.' };
+  const allTurns = [{ role: 'user', memo: 'u1', removable: true, content: 'u1' }];
+  for (let n = 2; n <= 5; n++) {
+    allTurns.push(
+      { role: 'assistant', memo: `a${n - 1}`, removable: true, content: `a${n - 1}` },
+      { role: 'user', memo: `u${n}`, removable: true, content: `u${n}` }
+    );
+  }
+  const allIds = new Set(allTurns.map((t) => t.memo));
+  const sliceTurns = (n) => allTurns.slice(0, 1 + (n - 1) * 2);
+
+  // Turn 1 (A), Turn 2 (A), Turn 3 (B), Turn 4 (A)
+  const sequence = [
+    { n: 1, content: entryA1, catalog: entriesInitial },
+    { n: 2, content: entryA1, catalog: entriesInitial },
+    { n: 3, content: entryA1Edited, catalog: entriesEdited },
+    { n: 4, content: entryA1, catalog: entriesInitial },
+  ];
+  let state = null;
+  for (const step of sequence) {
+    const res = await processRequestTurn({
+      scopeKey: 's19',
+      currRawMessages: [sysMsg, { role: 'system', content: step.content }, ...sliceTurns(step.n)],
+      prevScopeState: state,
+      chatMessageIds: allIds,
+      chatMeta: makeChatMeta(sliceTurns(step.n)),
+      lorebookEntries: step.catalog,
+      settings,
+      apiKey: TEST_API_KEY,
+      evaluateJevFn: makeStatusJevMock(),
+      nowMs: step.n * 1000,
+    });
+    assert.equal(res.nextScopeState.lorebookPool.totalPoolEntries, 0, 'Ambiguous metadata entries must not enter Frozen Pool');
+    const active = res.messages.find((m) => m.name === ACTIVE_LOREBOOK_MSG_NAME);
+    assert.ok(active && active.content.includes(step.content), `Turn ${step.n} must emit full verbatim content in Tier 3`);
+    assert.equal(active.content.includes('active_lorebook_ref'), false, `Turn ${step.n} must never emit stale pool ref`);
+    state = res.nextScopeState;
+  }
+});

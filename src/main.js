@@ -1159,6 +1159,13 @@ export function createJevcacheController(api, options = {}) {
   }
 
   function hasReachedEpochPolicyLimit(scopeState, settings) {
+    const poolTokens = Number(scopeState?.lorebookPool?.totalPoolTokens || 0);
+    const poolEntries = Number(scopeState?.lorebookPool?.totalPoolEntries || 0);
+    const maxPoolTokens = settings?.maxLorebookPoolTokens ?? 12000;
+    const maxPoolEntries = settings?.maxLorebookPoolEntries ?? 24;
+    if (poolEntries > 0 && (poolTokens > maxPoolTokens || poolEntries > maxPoolEntries)) {
+      return true;
+    }
     const ledger = scopeState?.ledger;
     if (!ledger || !Array.isArray(ledger.turns) || ledger.turns.length === 0) {
       return false;
@@ -1374,6 +1381,7 @@ export function createJevcacheController(api, options = {}) {
             chatMeta: scope.chatMeta,
             lorebookHints: scope.lorebookHints,
             lorebookEntries: scope.lorebookEntries,
+            lorebookCatalogLoaded: scope.lorebookCatalogLoaded,
             settings,
             apiKey,
             nowMs: execNowMs,
@@ -1427,6 +1435,16 @@ export function createJevcacheController(api, options = {}) {
                 scope.scopeKey,
                 Math.max(lastCommittedSeqByScope.get(scope.scopeKey) || 0, arrivalSeq)
               );
+              // P1-LB-R4: Evict older same-scope entries from recentRawCache whenever a new
+              // scope state commits so rapid `A -> B -> A` rerolls never return stale cached
+              // output while leaving persisted storage on `B` (consecutive identical retries
+              // remain cached via the freshly populated `cacheKey` below).
+              const scopePrefix = `${scope.scopeKey}:`;
+              for (const k of [...recentRawCache.keys()]) {
+                if (k.startsWith(scopePrefix) && k !== cacheKey) {
+                  recentRawCache.delete(k);
+                }
+              }
             }
           }
 

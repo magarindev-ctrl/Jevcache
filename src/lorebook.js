@@ -20,6 +20,7 @@ const MIN_CBS_LITERAL_NON_WS_CHARS = 24;
 const MIN_CBS_LITERAL_RATIO = 0.4;
 const MAX_CBS_ANCHORS = 24;
 const MAX_CBS_RENDERED_EXPANSION_CHARS = 1200;
+const MAX_CBS_EDGE_PLACEHOLDER_CHARS = 160;
 
 const DECORATOR_LINE_RE = /^@@{1,2}[a-zA-Z0-9_-]+(?:\s+.*)?$/;
 const PROBABILITY_DECORATOR_RE = /^@@{1,2}probability\s+(\d+(?:\.\d+)?)\s*$/i;
@@ -250,15 +251,18 @@ export function normalizeLorebookEntry(entry, { disambigKeySuffix = '' } = {}) {
   // Prefer stable metadata identity (`id`, or `comment`/`key`/`secondkey`/`folder`) so CBS updates
   // and in-place entry edits preserve logical continuity across turns (`A -> B -> A`).
   let logicalSeed;
+  let hasStableMetadataId = true;
   if (id) {
     logicalSeed = `id:${id}`;
   } else if (comment || key) {
     logicalSeed = `meta:${comment}\x00${key}\x00${secondkey}\x00${folder}`;
   } else {
     logicalSeed = `tpl:${hashText(cleanedTemplate)}`;
+    hasStableMetadataId = false;
   }
   if (disambigKeySuffix) {
     logicalSeed += `\x00${disambigKeySuffix}`;
+    hasStableMetadataId = false;
   }
   const logicalKey = `lb:${hashText(logicalSeed)}`;
 
@@ -289,6 +293,7 @@ export function normalizeLorebookEntry(entry, { disambigKeySuffix = '' } = {}) {
     estimatedTokens: estimateTokens(cleanedTemplate),
     hasCbs,
     hasDynamicCbs,
+    poolEligible: hasStableMetadataId && !hasDynamicCbs,
     anchors: anchorInfo.anchors,
     literalNonWsChars: anchorInfo.literalNonWsChars,
     literalRatio: anchorInfo.literalRatio,
@@ -422,6 +427,19 @@ function matchAnchorsInOrder(text, anchors, startOffset = 0, maxSpanLen = Infini
 }
 
 /**
+ * Validate a captured leading/trailing single-line CBS edge placeholder slice so unrelated
+ * instructions, prose lines, or XML tags (`<lore>` / `</lore>`) can never be consumed (P1-LB-R3).
+ */
+function isValidCbsEdgeSlice(slice) {
+  if (!slice) return true;
+  if (slice.length > MAX_CBS_EDGE_PLACEHOLDER_CHARS) return false;
+  if (slice.includes('\n') || slice.includes('\r')) return false;
+  if (slice.includes('<') || slice.includes('>')) return false;
+  if (/[.!?。！？]\s/.test(slice)) return false;
+  return true;
+}
+
+/**
  * Pattern A: match a standalone preChat message against the dynamic lorebook catalog.
  */
 export function matchStandaloneLorebookMessage(content, catalog) {
@@ -444,6 +462,12 @@ export function matchStandaloneLorebookMessage(content, catalog) {
       continue;
     }
 
+    const canBoundStart = entry.startsWithLiteral || entry.leadingCbsSingleLine;
+    const canBoundEnd = entry.endsWithLiteral || entry.trailingCbsSingleLine;
+    if (!canBoundStart || !canBoundEnd) {
+      continue;
+    }
+
     const maxLen = Math.max(
       entry.cleanedTemplate.length * 3,
       entry.cleanedTemplate.length + MAX_CBS_RENDERED_EXPANSION_CHARS
@@ -454,8 +478,16 @@ export function matchStandaloneLorebookMessage(content, catalog) {
 
     const hit = matchAnchorsInOrder(normalized, entry.anchors, 0, maxLen);
     if (!hit) continue;
-    if (entry.startsWithLiteral && hit.firstPos !== 0) continue;
-    if (entry.endsWithLiteral && hit.lastEnd !== normalized.length) continue;
+    if (entry.startsWithLiteral) {
+      if (hit.firstPos !== 0) continue;
+    } else if (!isValidCbsEdgeSlice(normalized.slice(0, hit.firstPos))) {
+      continue;
+    }
+    if (entry.endsWithLiteral) {
+      if (hit.lastEnd !== normalized.length) continue;
+    } else if (!isValidCbsEdgeSlice(normalized.slice(hit.lastEnd))) {
+      continue;
+    }
 
     return {
       entry,
@@ -486,7 +518,8 @@ function findPatternBMatchInText(normText, entry, occupiedIntervals) {
   }
 
   // Pattern B for CBS entries requires unambiguous start & end boundaries (literal boundary or
-  // bounded single-line CBS prefix/suffix) so adjacent non-lorebook prose is never corrupted.
+  // bounded single-line CBS prefix/suffix) so adjacent non-lorebook prose and XML tags (`<lore>`,
+  // `</lore>`) are never corrupted (P1-LB-R3).
   const canBoundStart = entry.startsWithLiteral || entry.leadingCbsSingleLine;
   const canBoundEnd = entry.endsWithLiteral || entry.trailingCbsSingleLine;
   if (!canBoundStart || !canBoundEnd || entry.anchors.length === 0) {
@@ -505,20 +538,37 @@ function findPatternBMatchInText(normText, entry, occupiedIntervals) {
     if (anchor0Pos < 0) break;
 
     let spanStart = anchor0Pos;
+    let startEdgeOk = true;
     if (!entry.startsWithLiteral) {
-      const prevNl = normText.lastIndexOf('\n', anchor0Pos - 1);
-      spanStart = prevNl >= 0 ? prevNl + 1 : 0;
+      // Stop backward scan at nearest newline OR XML closing delimiter `>` so opening tags stay intact.
+      let back = anchor0Pos;
+      while (back > 0) {
+        const ch = normText[back - 1];
+        if (ch === '\n' || ch === '\r' || ch === '>') break;
+        back -= 1;
+      }
+      spanStart = back;
+      startEdgeOk = isValidCbsEdgeSlice(normText.slice(spanStart, anchor0Pos));
     }
 
-    if (isCleanMatchStart(normText, spanStart)) {
+    if (startEdgeOk && isCleanMatchStart(normText, spanStart)) {
       const hit = matchAnchorsInOrder(normText, entry.anchors, anchor0Pos, maxSpanLen);
       if (hit && hit.firstPos === anchor0Pos) {
         let spanEnd = hit.lastEnd;
+        let endEdgeOk = true;
         if (!entry.endsWithLiteral) {
-          const nextNl = normText.indexOf('\n', hit.lastEnd);
-          spanEnd = nextNl >= 0 ? nextNl : normText.length;
+          // Stop forward scan at nearest newline OR XML opening delimiter `<` so closing tags stay intact.
+          let fwd = hit.lastEnd;
+          while (fwd < normText.length) {
+            const ch = normText[fwd];
+            if (ch === '\n' || ch === '\r' || ch === '<') break;
+            fwd += 1;
+          }
+          spanEnd = fwd;
+          endEdgeOk = isValidCbsEdgeSlice(normText.slice(hit.lastEnd, spanEnd));
         }
         if (
+          endEdgeOk &&
           spanEnd - spanStart <= maxSpanLen &&
           isCleanMatchEnd(normText, spanEnd) &&
           !overlapsOccupied(spanStart, spanEnd)
@@ -654,6 +704,7 @@ export function splitPatternBLorebooksInMessage(originalContent, catalog) {
 
 function isPreChatMessageIsolatable(msg, chatMessageIds) {
   if (!msg || typeof msg !== 'object') return false;
+  if (msg.role === 'assistant') return false;
   if (typeof msg.content !== 'string' || msg.content.length < MIN_LOREBOOK_TEMPLATE_CHARS) {
     return false;
   }
@@ -706,7 +757,37 @@ export function extractDynamicLorebooksFromPreChat(
 
   const part = partitionMessages(list, chatMessageIds, chatMeta);
   const chatBoundary = part.chatEnd >= 0 ? part.chatEnd + 1 : list.length;
-  const preChatEnd = Math.min(part.chatStart, chatBoundary);
+  let preChatEnd = Math.min(part.chatStart, chatBoundary);
+
+  // P1-LB-R1: Protect historical dialogue in single-marker / stripped-marker layouts where
+  // earlier turns follow `[Start a new chat]` or match live store turn fingerprints (`chatMeta`).
+  const storeFps =
+    chatMeta?.storeTurnFingerprints instanceof Set && chatMeta.storeTurnFingerprints.size > 0
+      ? chatMeta.storeTurnFingerprints
+      : null;
+  for (let i = 0; i < preChatEnd; i++) {
+    const m = list[i];
+    if (!m || typeof m !== 'object') continue;
+    if (
+      m.memo === 'NewChat' ||
+      (m.role === 'system' && typeof m.content === 'string' && m.content.trim() === '[Start a new chat]')
+    ) {
+      preChatEnd = Math.min(preChatEnd, i);
+      break;
+    }
+    if (
+      storeFps &&
+      (m.role === 'user' || m.role === 'assistant') &&
+      typeof m.content === 'string' &&
+      !NON_ISOLATABLE_PRECHAT_MEMOS.has(m.memo) &&
+      !(typeof m.name === 'string' && m.name.startsWith('example_')) &&
+      storeFps.has(`${m.role}\0${m.content.trim()}`)
+    ) {
+      preChatEnd = Math.min(preChatEnd, i);
+      break;
+    }
+  }
+
   if (preChatEnd <= 0) {
     return {
       strippedMessages: list,
@@ -745,6 +826,7 @@ export function extractDynamicLorebooksFromPreChat(
         tokens: estimateTokens(standalone.renderedText),
         hasCbs: standalone.entry.hasCbs,
         hasDynamicCbs: standalone.entry.hasDynamicCbs,
+        poolEligible: standalone.entry.poolEligible !== false,
         pattern: 'A',
         sourceMsgIndex: i,
         sourceRole: msg.role || 'system',
@@ -772,6 +854,7 @@ export function extractDynamicLorebooksFromPreChat(
           tokens: estimateTokens(renderedText),
           hasCbs: sp.entry.hasCbs,
           hasDynamicCbs: sp.entry.hasDynamicCbs,
+          poolEligible: sp.entry.poolEligible !== false,
           pattern: 'B',
           sourceMsgIndex: i,
           sourceRole: msg.role || 'system',
@@ -975,6 +1058,21 @@ export function evaluateLorebookPoolTransition(
     deduped.push(item);
   }
 
+  const activeLogicalKeys = new Set(deduped.map((it) => it.logicalKey));
+  // P1-LB-R5: Rebase (`lorebook_pool_limit`) can only reclaim space when the previous Epoch's pool
+  // actually holds at least one inactive or invalidated pooled entry. If every pooled entry is
+  // currently active (or the pool started empty), overflowing entries stay verbatim in Tier 3
+  // instead of triggering a perpetual rebase loop on every turn.
+  const prevPoolEntries = Array.isArray(prevPool?.poolMessages)
+    ? prevPool.poolMessages.flatMap((pm) => (Array.isArray(pm?.entries) ? pm.entries : []))
+    : [];
+  const hasEvictablePoolSpace = prevPoolEntries.some((pe) => {
+    if (!pe || !pe.logicalKey) return false;
+    if (!activeLogicalKeys.has(pe.logicalKey)) return true;
+    const prevSeenRec = prevPool?.seenByKey?.[pe.logicalKey];
+    return Boolean(prevSeenRec?.poolInvalidated || prevSeenRec?.mutated);
+  });
+
   const activeRenderItems = [];
   const newlyPooledItems = [];
   let poolLimitExceeded = false;
@@ -1089,20 +1187,40 @@ export function evaluateLorebookPoolTransition(
     const canPromoteToPool =
       !readOnly &&
       poolEnabled &&
+      item.poolEligible !== false &&
       !item.hasDynamicCbs &&
       !prevSeen.hasDynamicCbs &&
       !prevSeen.mutated &&
       !prevSeen.poolInvalidated &&
       tokens >= minPoolTokens &&
+      tokens <= maxPoolTokens &&
       nextObservedCount >= 2;
 
     if (canPromoteToPool) {
-      if (
+      const wouldExceedPool =
         basePool.totalPoolEntries + 1 > maxPoolEntries ||
-        basePool.totalPoolTokens + tokens > maxPoolTokens
-      ) {
-        poolLimitExceeded = true;
-        break;
+        basePool.totalPoolTokens + tokens > maxPoolTokens;
+      if (wouldExceedPool) {
+        if (hasEvictablePoolSpace) {
+          poolLimitExceeded = true;
+          break;
+        }
+        // Pool has no inactive/invalidated entries to reclaim -> emit full verbatim in Tier 3
+        // without triggering a futile rebase loop (P1-LB-R5).
+        const contentLabel = allocDynamicLabel();
+        if (!readOnly) {
+          prevSeen.lastLabel = contentLabel;
+        }
+        activeRenderItems.push({
+          logicalKey: item.logicalKey,
+          name: item.name,
+          mode: 'full',
+          contentLabel,
+          renderedText: item.renderedText,
+          renderedHash: item.renderedHash,
+          tokens,
+        });
+        continue;
       }
 
       const poolLabel = `LP-${basePool.nextPoolSeq}`;

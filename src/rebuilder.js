@@ -1,6 +1,7 @@
 import {
   DEFAULT_SETTINGS,
   LEDGER_VERSION,
+  LOREBOOK_ISOLATION_VERSION,
   DELTA_TAGS,
   SOURCE_CATEGORY_LABELS,
   estimateTokens,
@@ -850,6 +851,17 @@ function evaluateCommonEpochPolicyReset(prevScopeState, settings, nowMs) {
   const maxFrozenTurns = settings?.maxFrozenTurns ?? 12;
   if (hasAccumulatedTurns && ledger.frozenTurnCount >= maxFrozenTurns) {
     return { shouldReset: true, reason: 'frozen_turns_limit' };
+  }
+
+  // P1-LB-R5: Enforce lowered Lorebook Reference Pool ceilings against an existing Epoch pool.
+  const poolTokens = Number(prevScopeState?.lorebookPool?.totalPoolTokens || 0);
+  const poolEntries = Number(prevScopeState?.lorebookPool?.totalPoolEntries || 0);
+  const maxPoolTokens =
+    settings?.maxLorebookPoolTokens ?? DEFAULT_SETTINGS.maxLorebookPoolTokens;
+  const maxPoolEntries =
+    settings?.maxLorebookPoolEntries ?? DEFAULT_SETTINGS.maxLorebookPoolEntries;
+  if (poolEntries > 0 && (poolTokens > maxPoolTokens || poolEntries > maxPoolEntries)) {
+    return { shouldReset: true, reason: 'lorebook_pool_limit' };
   }
 
   return { shouldReset: false, reason: null };
@@ -2068,6 +2080,7 @@ const ROUTINE_RESET_REASONS = new Set([
   'insert_position_changed',
   'lorebook_pool_limit',
   'dynamic_lorebook_toggled',
+  'dynamic_lorebook_baseline_upgrade',
 ]);
 
 function describeIdKind(id) {
@@ -2753,6 +2766,7 @@ function finalizeBaselineWithLorebooks({
   lorebookPoolEnabled = false,
   recordDynamicSetting = dynamicLorebookEnabled,
   recordPoolSetting = lorebookPoolEnabled,
+  isolatedBaseline = false,
   insertPosition = DEFAULT_SETTINGS.insertPosition,
 }) {
   if (!state) return state;
@@ -2760,6 +2774,8 @@ function finalizeBaselineWithLorebooks({
   state.lastRawHash = origRawHash;
   state.dynamicLorebookIsolation = Boolean(recordDynamicSetting);
   state.lorebookPoolEnabled = Boolean(recordPoolSetting);
+  state.lorebookIsolationVersion = LOREBOOK_ISOLATION_VERSION;
+  state.lorebookIsolatedBaseline = Boolean(isolatedBaseline);
   state.lastActiveLorebookMsg = null;
   state.lastDeferredTailMessages = [];
   state.lorebookPool = emptyPool;
@@ -2814,18 +2830,28 @@ function assembleTieredNonSlidingTurn({
   hasShiftedPostSuffix = false,
   hoistToTop = true,
 }) {
-  const effectiveTail = [
-    ...cloneMessages(workingDeferredTail),
-    ...cloneMessages(baseNewTailMessages),
+  // P1-LB-R6: Commit the PREVIOUS turn's deferred tail onto `workingFrozenSentPrefix` FIRST,
+  // then run `assembleTailWithDelta` and active-user target detection strictly on the CURRENT
+  // turn's `baseNewTailMessages`. This ensures empty-input Generate (`baseNewTailMessages = [A1]`,
+  // no new user message) appends the current delta & Tier 3 AFTER `[U1, A1]` instead of jumping
+  // backward before historical `U1`.
+  const committedDeferred = sealPostPreChatSystemRoles(
+    cloneMessages(workingDeferredTail),
+    hoistToTop
+  );
+  const basePrefixWithDeferred = [
+    ...cloneMessages(workingFrozenSentPrefix),
+    ...committedDeferred.messages,
   ];
   const tailWithDelta = assembleTailWithDelta(
-    effectiveTail,
+    cloneMessages(baseNewTailMessages),
     deltaText,
     insertPosition,
     hasShiftedPostSuffix
   );
   const sealedTail = sealPostPreChatSystemRoles(tailWithDelta, hoistToTop);
   const sealedMsgs = sealedTail.messages;
+  const totalSealedCount = committedDeferred.demotedCount + sealedTail.demotedCount;
   const dynMsgs = cloneMessages(dynamicAppendedMessages);
 
   if (activeLorebookMsg && insertPosition === 'before_last_user' && !hasShiftedPostSuffix) {
@@ -2843,7 +2869,7 @@ function assembleTieredNonSlidingTurn({
         trailingDelta = [prefixPart[prefixPart.length - 1]];
       }
       const nextFrozenPrefix = [
-        ...cloneMessages(workingFrozenSentPrefix),
+        ...basePrefixWithDeferred,
         ...beforeDelta,
         ...(newlyPooledMsg ? [cloneMessage(newlyPooledMsg)] : []),
         ...dynMsgs,
@@ -2853,7 +2879,7 @@ function assembleTieredNonSlidingTurn({
         nextFrozenPrefix,
         deferredTailMessages: sealedMsgs.slice(splitUserIdx),
         activeLorebookMsg: cloneMessage(activeLorebookMsg),
-        sealedCount: sealedTail.demotedCount,
+        sealedCount: totalSealedCount,
       };
     }
   }
@@ -2870,7 +2896,7 @@ function assembleTieredNonSlidingTurn({
     endDelta = [sealedMsgs[sealedMsgs.length - 1]];
   }
   const nextFrozenPrefix = [
-    ...cloneMessages(workingFrozenSentPrefix),
+    ...basePrefixWithDeferred,
     ...beforeEndDelta,
     ...(newlyPooledMsg ? [cloneMessage(newlyPooledMsg)] : []),
     ...dynMsgs,
@@ -2880,7 +2906,7 @@ function assembleTieredNonSlidingTurn({
     nextFrozenPrefix,
     deferredTailMessages: [],
     activeLorebookMsg: activeLorebookMsg ? cloneMessage(activeLorebookMsg) : null,
-    sealedCount: sealedTail.demotedCount,
+    sealedCount: totalSealedCount,
   };
 }
 
@@ -3290,6 +3316,7 @@ export async function processRequestTurn({
   chatMeta = null,
   lorebookHints = [],
   lorebookEntries = [],
+  lorebookCatalogLoaded = undefined,
   settings,
   apiKey,
   evaluateJevFn,
@@ -3362,6 +3389,10 @@ export async function processRequestTurn({
       };
   const rawList =
     lorebookExtract.extractedEntries.length > 0 ? lorebookExtract.strippedMessages : origRawList;
+  const catalogVerifiedAvailable = Boolean(
+    lorebookCatalogLoaded === true ||
+      (lorebookCatalogLoaded === undefined && Array.isArray(lorebookEntries) && lorebookEntries.length > 0)
+  );
 
   const finalizeFreshBaseline = (
     freshState,
@@ -3369,6 +3400,7 @@ export async function processRequestTurn({
       enabled = dynamicLorebookEnabled,
       recordDynamicSetting = enabled,
       recordPoolSetting = enabled && lorebookPoolEnabled,
+      isolatedBaseline = Boolean(enabled && catalogVerifiedAvailable),
     } = {}
   ) =>
     finalizeBaselineWithLorebooks({
@@ -3380,6 +3412,7 @@ export async function processRequestTurn({
       lorebookPoolEnabled: enabled && lorebookPoolEnabled,
       recordDynamicSetting,
       recordPoolSetting,
+      isolatedBaseline,
       insertPosition,
     });
 
@@ -3595,6 +3628,15 @@ export async function processRequestTurn({
     typeof prevScopeState.lorebookPoolEnabled === 'boolean'
       ? prevScopeState.lorebookPoolEnabled
       : DEFAULT_SETTINGS.lorebookPoolEnabled;
+  // P1-LB-R2: Rebase legacy (v0.3.13) or unisolated fallback baselines (catalog-unavailable /
+  // Jev fail_open raw baselines) before replay or diffing as soon as a dynamic lorebook catalog
+  // is present, so deactivated lorebooks can never linger in frozenPreChat or duplicate in Tier 3.
+  const prevBaselineIsolated =
+    prevScopeState.lorebookIsolationVersion === LOREBOOK_ISOLATION_VERSION &&
+    prevScopeState.lorebookIsolatedBaseline === true;
+  const needsLorebookBaselineUpgrade = Boolean(
+    dynamicLorebookEnabled && !prevBaselineIsolated && lorebookExtract.catalogSize > 0
+  );
   const dynamicLorebookSettingChanged =
     prevDynamicLorebook !== dynamicLorebookEnabled ||
     (dynamicLorebookEnabled &&
@@ -3607,7 +3649,8 @@ export async function processRequestTurn({
     prevHoistToTop !== hoistToTop ||
     prevTailOptEnabled !== tailOptEnabled ||
     prevInsertPosition !== insertPosition ||
-    dynamicLorebookSettingChanged;
+    dynamicLorebookSettingChanged ||
+    needsLorebookBaselineUpgrade;
 
   // 2. Identical raw retry / exact reroll (when layout settings are unchanged) -> enforce common
   //    Epoch policy (TTL / maxDeltaTokens / maxFrozenTurns, M1) before returning exact replay.
@@ -3952,7 +3995,9 @@ export async function processRequestTurn({
           ? 'tail_optimization_toggled'
           : dynamicLorebookSettingChanged
             ? 'dynamic_lorebook_toggled'
-            : 'insert_position_changed';
+            : needsLorebookBaselineUpgrade
+              ? 'dynamic_lorebook_baseline_upgrade'
+              : 'insert_position_changed';
     const fresh = finalizeFreshBaseline(
       buildResetState(
         scopeKey,
@@ -3967,7 +4012,7 @@ export async function processRequestTurn({
         promotionMode,
         hoistToTop,
         tailOptEnabled,
-        null,
+        needsLorebookBaselineUpgrade ? prevScopeState.tailPlan || null : null,
         insertPosition
       )
     );
@@ -4157,6 +4202,9 @@ export async function processRequestTurn({
         typeof prevScopeState.beforeLastTurn.lorebookPoolEnabled === 'boolean'
           ? prevScopeState.beforeLastTurn.lorebookPoolEnabled
           : lorebookPoolEnabled,
+      lorebookIsolationVersion:
+        prevScopeState.beforeLastTurn.lorebookIsolationVersion ?? LOREBOOK_ISOLATION_VERSION,
+      lorebookIsolatedBaseline: Boolean(prevScopeState.beforeLastTurn.lorebookIsolatedBaseline),
       insertPosition: prevScopeState.beforeLastTurn.insertPosition || insertPosition,
       tailPlan: prevScopeState.beforeLastTurn.tailPlan
         ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.tailPlan))
@@ -4224,6 +4272,9 @@ export async function processRequestTurn({
       typeof workingPrev.lorebookPoolEnabled === 'boolean'
         ? workingPrev.lorebookPoolEnabled
         : lorebookPoolEnabled,
+    lorebookIsolationVersion:
+      workingPrev.lorebookIsolationVersion ?? LOREBOOK_ISOLATION_VERSION,
+    lorebookIsolatedBaseline: Boolean(workingPrev.lorebookIsolatedBaseline),
     insertPosition: workingPrev.insertPosition || insertPosition,
     tailPlan: workingPrev.tailPlan ? JSON.parse(JSON.stringify(workingPrev.tailPlan)) : null,
     frozenTailSlots: Array.isArray(workingPrev.frozenTailSlots)
@@ -5742,6 +5793,7 @@ export async function processRequestTurn({
           enabled: false,
           recordDynamicSetting: dynamicLorebookEnabled,
           recordPoolSetting: lorebookPoolEnabled,
+          isolatedBaseline: false,
         }
       );
       return {
