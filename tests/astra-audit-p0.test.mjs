@@ -1505,3 +1505,509 @@ test('H1r: Final model input distinguishes owner/instance when only Alice vs onl
     assert.ok(deltaB.includes(sc.expectB) && !deltaB.includes(sc.expectA), `${sc.name}: Delta B must identify ${sc.expectB}`);
   }
 });
+
+test('H1s: Independent L1 paragraphs under same owner ([Alice] HP vs Inventory & prose) keep distinct persistent keys', async () => {
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const jevL1 = async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.95,
+      boundaryLevel: h.candidates.some((c) => c.level === 'L1_paragraph')
+        ? 'L1_paragraph'
+        : h.candidates[0]?.level || 'L0_line',
+      boundaryConfidence: 0.95,
+      sourceCategory: 'status_tracker',
+      sourceConfidence: 0.97,
+      contradictionProb: 0.1,
+      strongOverrideWarning: false,
+      severeContradiction: false,
+      priorityScore: 1.8,
+    })),
+  });
+
+  // Part A: Primary [Alice] paragraph + subsequent inherited-owner Inventory paragraph
+  const mkMulti = (hp, gold) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\n\n[Alice]\nHP: ${hp}\nRole: Knight\n\nInventory\nGold: ${gold}\nKeys: 2\n\n</Party>`;
+  const r1 = await processRequestTurn({
+    scopeKey: 'h1s_multi_para',
+    currRawMessages: [{ role: 'system', content: mkMulti(100, 100) }, { role: 'user', memo: 'u1', content: 't1' }],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL1,
+    nowMs: 1000,
+  });
+  const r2 = await processRequestTurn({
+    scopeKey: 'h1s_multi_para',
+    currRawMessages: [
+      { role: 'system', content: mkMulti(85, 40) },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+    ],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL1,
+    nowMs: 2000,
+  });
+  const t1Items = r2.nextScopeState.ledger.turns[0].items;
+  const hpItem = t1Items.find((it) => it.text?.includes('HP: 85'));
+  const goldItem = t1Items.find((it) => it.text?.includes('Gold: 40'));
+  assert.ok(hpItem && goldItem);
+  assert.notEqual(hpItem.key, goldItem.key, 'Primary [Alice] paragraph and Inventory sub-paragraph must have distinct keys');
+
+  const r3 = await processRequestTurn({
+    scopeKey: 'h1s_multi_para',
+    currRawMessages: [
+      { role: 'system', content: mkMulti(85, 20) },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+      { role: 'assistant', memo: 'a2', content: 'r2' },
+      { role: 'user', memo: 'u3', content: 't3' },
+    ],
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL1,
+    nowMs: 3000,
+  });
+  const goldUpd = r3.nextScopeState.ledger.turns[1].items.find((it) => it.text?.includes('Gold: 20'));
+  assert.ok(goldUpd);
+  assert.equal(goldUpd.mode, 'update');
+  assert.equal(goldUpd.replaces, goldItem.contentLabel, 'Inventory update must supersede Inventory T1-2, NEVER HP T1-1');
+  assert.notEqual(goldUpd.replaces, hpItem.contentLabel);
+
+  // Part B: Unlabeled prose paragraphs under same [Alice] owner
+  const mkProse = (a, b) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\n\n[Alice]\nAt the ${a}.\nWaiting.\n\nCarrying a ${b}.\nResting.\n\n</Party>`;
+  const p1 = await processRequestTurn({
+    scopeKey: 'h1s_multi_prose',
+    currRawMessages: [{ role: 'system', content: mkProse('gate', 'gem') }, { role: 'user', memo: 'u1', content: 't1' }],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL1,
+    nowMs: 1000,
+  });
+  const p2 = await processRequestTurn({
+    scopeKey: 'h1s_multi_prose',
+    currRawMessages: [
+      { role: 'system', content: mkProse('port', 'gem') },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+    ],
+    prevScopeState: p1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL1,
+    nowMs: 2000,
+  });
+  const p3 = await processRequestTurn({
+    scopeKey: 'h1s_multi_prose',
+    currRawMessages: [
+      { role: 'system', content: mkProse('port', 'coin') },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+      { role: 'assistant', memo: 'a2', content: 'r2' },
+      { role: 'user', memo: 'u3', content: 't3' },
+    ],
+    prevScopeState: p2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL1,
+    nowMs: 3000,
+  });
+  const proseFirst = p2.nextScopeState.ledger.turns[0].items[0];
+  const proseSecond = p3.nextScopeState.ledger.turns[1].items[0];
+  assert.notEqual(proseFirst.key, proseSecond.key);
+  assert.equal(proseSecond.mode, 'full', 'Second prose paragraph must NOT supersede primary [Alice] paragraph');
+  assert.equal(proseSecond.replaces ?? null, null);
+
+  const p4 = await processRequestTurn({
+    scopeKey: 'h1s_multi_prose',
+    currRawMessages: [
+      { role: 'system', content: mkProse('port', 'ring') },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+      { role: 'assistant', memo: 'a2', content: 'r2' },
+      { role: 'user', memo: 'u3', content: 't3' },
+      { role: 'assistant', memo: 'a3', content: 'r3' },
+      { role: 'user', memo: 'u4', content: 't4' },
+    ],
+    prevScopeState: p3.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jevL1,
+    nowMs: 4000,
+  });
+  const proseSecondUpd = p4.nextScopeState.ledger.turns[2].items[0];
+  assert.equal(proseSecondUpd.mode, 'update');
+  assert.equal(proseSecondUpd.replaces, proseSecond.contentLabel);
+});
+
+test('H1t: Field duplicate-count flips (dup->unique->dup and unique->dup->unique) keep stable owner key and never resurrect stale ref', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const mk = (aliceLine, bobLine) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\n[Alice]\n${aliceLine}\nRole: Knight\n[Bob]\n${bobLine}\nRole: Mage\n</Party>`;
+
+  const sequences = [
+    {
+      name: 'dup_unique_dup',
+      turns: [
+        ['HP: 100', 'HP: 100'],
+        ['HP: 85', 'HP: 100'],
+        ['HP: 65', 'MP: 100'],
+        ['HP: 85', 'HP: 100'],
+      ],
+    },
+    {
+      name: 'unique_dup_unique',
+      turns: [
+        ['HP: 100', 'MP: 100'],
+        ['HP: 85', 'MP: 100'],
+        ['HP: 65', 'HP: 100'],
+        ['HP: 85', 'MP: 100'],
+      ],
+    },
+  ];
+
+  for (const seq of sequences) {
+    for (const bp of [false, true]) {
+      let state = null;
+      let lastRes = null;
+      const keys = [];
+      for (let i = 0; i < seq.turns.length; i++) {
+        const turnNum = i + 1;
+        const chat = [];
+        for (let t = 1; t <= turnNum; t++) {
+          chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+          if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+        }
+        const r = await processRequestTurn({
+          scopeKey: `h1t_${seq.name}_${bp}`,
+          currRawMessages: [{ role: 'system', content: mk(seq.turns[i][0], seq.turns[i][1]) }, ...chat],
+          prevScopeState: state,
+          chatMessageIds: chatIds,
+          settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: bp },
+          apiKey: 'sk-or-v1-test1234',
+          evaluateJevFn: jev,
+          nowMs: turnNum * 1000,
+        });
+        state = r.nextScopeState;
+        lastRes = r;
+        if (i >= 1) {
+          const aliceIt = state.ledger.turns
+            .at(-1)
+            ?.items.find((it) => it.text?.includes(seq.turns[i][0]) && it.key.includes(':owner:alice:'));
+          assert.ok(aliceIt, `${seq.name} (bp=${bp}) turn ${turnNum}: expected Alice HP item`);
+          keys.push(aliceIt.key);
+        }
+      }
+      assert.equal(new Set(keys).size, 1, `${seq.name} (bp=${bp}): Alice HP key must stay identical across count flips: ${keys.join(', ')}`);
+      assert.equal(lastRes.summary.refCount, 0, `${seq.name} (bp=${bp}): T4 must NOT resurrect stale ref T1-1`);
+      const d4 = lastRes.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+      assert.ok(d4?.content.includes('HP: 85'), `${seq.name} (bp=${bp}): T4 Delta must emit full HP: 85`);
+      assert.ok(!d4?.content.includes('<retained_references>'));
+    }
+  }
+});
+
+test('H1u: L4_message uses dedicated wholeMessageKey (never superseded by L2_section) and L2 <-> L4 round-trips never resurrect stale ref', async () => {
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const mk = (a, b) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\n<Member id="Alice">\nHP: ${a}\nMP: 30\n</Member>\n<Member id="Bob">\nHP: ${b}\nMP: 30\n</Member>\n</Party>`;
+
+  const pickLevel = (lvl) => async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.95,
+      boundaryLevel: h.candidates.some((c) => c.level === lvl) ? lvl : h.candidates[0]?.level || 'L4_message',
+      boundaryConfidence: 0.95,
+      sourceCategory: 'status_tracker',
+      sourceConfidence: 0.97,
+      contradictionProb: 0.1,
+      strongOverrideWarning: false,
+      severeContradiction: false,
+      priorityScore: 1.8,
+    })),
+  });
+
+  // Part A: T2 L4_message (Alice 85 + Bob 40) -> T3 L2_section (Alice 65 only) must NOT supersede T1-1!
+  const a1 = await processRequestTurn({
+    scopeKey: 'h1u_l4_l2_supersedes',
+    currRawMessages: [{ role: 'system', content: mk(100, 100) }, { role: 'user', memo: 'u1', content: 't1' }],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: pickLevel('L4_message'),
+    nowMs: 1000,
+  });
+  const a2 = await processRequestTurn({
+    scopeKey: 'h1u_l4_l2_supersedes',
+    currRawMessages: [
+      { role: 'system', content: mk(85, 40) },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+    ],
+    prevScopeState: a1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: pickLevel('L4_message'),
+    nowMs: 2000,
+  });
+  const l4Item = a2.nextScopeState.ledger.turns[0].items[0];
+  assert.ok(l4Item.key.endsWith(':__msg__'), `L4_message must use wholeMessageKey, got ${l4Item.key}`);
+
+  const a3 = await processRequestTurn({
+    scopeKey: 'h1u_l4_l2_supersedes',
+    currRawMessages: [
+      { role: 'system', content: mk(65, 40) },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+      { role: 'assistant', memo: 'a2', content: 'r2' },
+      { role: 'user', memo: 'u3', content: 't3' },
+    ],
+    prevScopeState: a2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: pickLevel('L2_section'),
+    nowMs: 3000,
+  });
+  const l2Item = a3.nextScopeState.ledger.turns[1].items[0];
+  assert.notEqual(l2Item.key, l4Item.key);
+  assert.equal(l2Item.replaces ?? null, null, 'L2_section (Alice only) must NEVER supersede L4_message (Alice+Bob)');
+  const d3 = a3.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+  assert.ok(!d3.content.includes(`supersedes="${l4Item.contentLabel}"`));
+
+  // Part B: Both L2 -> L4 -> L2 AND L4 -> L2 -> L4 value reverts emit full body on T4 (no stale ref)
+  for (const [firstLvl, midLvl] of [
+    ['L2_section', 'L4_message'],
+    ['L4_message', 'L2_section'],
+  ]) {
+    let state = null;
+    let lastRes = null;
+    const seq = [100, 85, 65, 85];
+    for (let i = 0; i < seq.length; i++) {
+      const turnNum = i + 1;
+      const chat = [];
+      for (let t = 1; t <= turnNum; t++) {
+        chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+        if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+      }
+      const lvl = turnNum === 3 ? midLvl : firstLvl;
+      const r = await processRequestTurn({
+        scopeKey: `h1u_rt_${firstLvl}_${midLvl}`,
+        currRawMessages: [{ role: 'system', content: mk(seq[i], 100) }, ...chat],
+        prevScopeState: state,
+        chatMessageIds: chatIds,
+        settings: cfg,
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: pickLevel(lvl),
+        nowMs: turnNum * 1000,
+      });
+      state = r.nextScopeState;
+      lastRes = r;
+    }
+    assert.equal(lastRes.summary.relocatedCount, 1, `${firstLvl}->${midLvl}->${firstLvl} must emit full body`);
+    assert.equal(lastRes.summary.refCount, 0, `${firstLvl}->${midLvl}->${firstLvl} must NOT resurrect stale ref`);
+  }
+});
+
+test('H1v: Unlabeled >=42-token persona_character prose in distinct XML Members never cross-aliases via Epoch hash', async () => {
+  const jev = makeL0Jev('persona_character');
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3']);
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const longProse =
+    'Awaiting the signal near the northern watchtower gate and ready to assist any traveler crossing the border before nightfall. '.repeat(3).trim();
+  const longStatic = `${STATIC_SYSTEM_PREFIX}${'Persistent world rules and lore for this session.\n'.repeat(36)}`;
+  const mk = (a, b) =>
+    `${longStatic}\n<Party>\n<Member id="Alice">\n${a}\nMP: 30\n</Member>\n<Member id="Bob">\n${b}\nMP: 30\n</Member>\n</Party>`;
+
+  const r1 = await processRequestTurn({
+    scopeKey: 'h1v_unlabeled_persona',
+    currRawMessages: [{ role: 'system', content: mk('Idle', 'Idle') }, { role: 'user', memo: 'u1', content: 't1' }],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  const r2 = await processRequestTurn({
+    scopeKey: 'h1v_unlabeled_persona',
+    currRawMessages: [
+      { role: 'system', content: mk(longProse, 'Idle') },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+    ],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  const r3 = await processRequestTurn({
+    scopeKey: 'h1v_unlabeled_persona',
+    currRawMessages: [
+      { role: 'system', content: mk(longProse, longProse) },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+      { role: 'assistant', memo: 'a2', content: 'r2' },
+      { role: 'user', memo: 'u3', content: 't3' },
+    ],
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(r3.summary.relocatedCount, 1, 'Bob unlabeled long persona prose must emit its own full entry');
+  assert.equal(r3.summary.refCount, 0, 'Bob must NEVER cross-alias Alice via Epoch content hash');
+  const aliceIt = r2.nextScopeState.ledger.turns[0].items[0];
+  const bobIt = r3.nextScopeState.ledger.turns[1].items[0];
+  assert.equal(bobIt.mode, 'full');
+  assert.notEqual(aliceIt.key, bobIt.key);
+  assert.ok(bobIt.key.includes('bob') && !bobIt.key.includes('alice'));
+});
+
+test('H1w: 65+ fields in same owner paragraph conservatively invalidate both L0->L1->L0 and L1->L0->L1 reverts', async () => {
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const longStatic = `${STATIC_SYSTEM_PREFIX}${'Persistent world rules and lore for this session.\n'.repeat(55)}`;
+  const padFields = Array.from({ length: 65 }, (_, i) => `Stat${String(i + 1).padStart(2, '0')}: ${i + 1}`).join('\n');
+  const mk = (hp) => `${longStatic}\n<Party>\n\n[Alice]\n${padFields}\nHP: ${hp}\n\n[Bob]\nHP: 100\n\n</Party>`;
+
+  for (const [outer, mid] of [
+    ['L0_line', 'L1_paragraph'],
+    ['L1_paragraph', 'L0_line'],
+  ]) {
+    let state = null;
+    let lastRes = null;
+    const seq = [100, 85, 65, 85];
+    for (let i = 0; i < seq.length; i++) {
+      const turnNum = i + 1;
+      const chat = [];
+      for (let t = 1; t <= turnNum; t++) {
+        chat.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+        if (t < turnNum) chat.push({ role: 'assistant', memo: `a${t}`, content: `r${t}` });
+      }
+      const wantLvl = turnNum === 3 ? mid : outer;
+      const r = await processRequestTurn({
+        scopeKey: `h1w_65fields_${outer}_${mid}`,
+        currRawMessages: [{ role: 'system', content: mk(seq[i]) }, ...chat],
+        prevScopeState: state,
+        chatMessageIds: chatIds,
+        settings: cfg,
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: async ({ hunks }) => ({
+          ok: true,
+          callCount: 1,
+          decisions: hunks.map((h) => ({
+            hunkId: h.id,
+            action: 'relocate_to_tail',
+            actionConfidence: 0.95,
+            boundaryLevel: h.candidates.some((c) => c.level === wantLvl) ? wantLvl : h.candidates[0]?.level || 'L0_line',
+            boundaryConfidence: 0.95,
+            sourceCategory: 'status_tracker',
+            sourceConfidence: 0.97,
+            contradictionProb: 0.1,
+            strongOverrideWarning: false,
+            severeContradiction: false,
+            priorityScore: 1.8,
+          })),
+        }),
+        nowMs: turnNum * 1000,
+      });
+      state = r.nextScopeState;
+      lastRes = r;
+    }
+    assert.equal(lastRes.summary.relocatedCount, 1, `66th field ${outer}->${mid}->${outer} must emit full body`);
+    assert.equal(lastRes.summary.refCount, 0, `66th field ${outer}->${mid}->${outer} must NEVER resurrect stale ref`);
+    const d4 = lastRes.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
+    assert.ok(d4?.content.includes('HP: 85'));
+  }
+});
+
+test('H1x: Shared intermediate XML containers (<Hero><Sheet><Stats> vs <Companion><Sheet><Stats>) stay distinguishable in final model input', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const mkDeep = (a, b) =>
+    `${STATIC_SYSTEM_PREFIX}\n<Party>\n<Hero>\n<Sheet>\n<Stats>\nHP: ${a}\nMP: 30\n</Stats>\n</Sheet>\n</Hero>\n<Companion>\n<Sheet>\n<Stats>\nHP: ${b}\nMP: 30\n</Stats>\n</Sheet>\n</Companion>\n</Party>`;
+
+  const base = await processRequestTurn({
+    scopeKey: 'h1x_deep_xml',
+    currRawMessages: [{ role: 'system', content: mkDeep(100, 100) }, { role: 'user', memo: 'u1', content: 't1' }],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  const chat2 = [
+    { role: 'user', memo: 'u1', content: 't1' },
+    { role: 'assistant', memo: 'a1', content: 'r1' },
+    { role: 'user', memo: 'u2', content: 't2' },
+  ];
+  const onlyHero = await processRequestTurn({
+    scopeKey: 'h1x_deep_xml',
+    currRawMessages: [{ role: 'system', content: mkDeep(85, 100) }, ...chat2],
+    prevScopeState: structuredClone(base.nextScopeState),
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  const onlyComp = await processRequestTurn({
+    scopeKey: 'h1x_deep_xml',
+    currRawMessages: [{ role: 'system', content: mkDeep(100, 85) }, ...chat2],
+    prevScopeState: structuredClone(base.nextScopeState),
+    chatMessageIds: chatIds,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.notEqual(
+    JSON.stringify(onlyHero.messages),
+    JSON.stringify(onlyComp.messages),
+    'Final messages must distinguish <Hero><Sheet><Stats> from <Companion><Sheet><Stats>'
+  );
+  const deltaH = onlyHero.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+  const deltaC = onlyComp.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+  assert.ok(deltaH.includes('<Hero> > <Sheet> > <Stats>'), `Hero Delta must include distinguishing path, got:\n${deltaH}`);
+  assert.ok(deltaC.includes('<Companion> > <Sheet> > <Stats>'), `Companion Delta must include distinguishing path, got:\n${deltaC}`);
+  assert.ok(!deltaH.includes('Companion') && !deltaC.includes('Hero'));
+});

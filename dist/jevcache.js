@@ -4352,26 +4352,44 @@ function parseAllXmlBlocks(text, lineStarts, lines) {
     }
     b.instanceId = ancestorInstanceIds[0];
     b.ancestorInstanceIds = ancestorInstanceIds;
+    b._rawAncestors = rawAncestors;
+    b.displayPath = b.localDisplay;
+  }
 
-    // Human-readable display path: keep simple `<Tag>` when top-level or globally unique without
-    // distinct ancestors; include parent tags when disambiguating nested/repeated tags (e.g. `<Hero> > <Stats>`).
-    const needsParentDisplay =
-      rawAncestors.length > 1 &&
-      ((tagTotalCounts.get(b.tag.toLowerCase()) || 0) > 1 ||
-        rawAncestors.slice(0, -1).some((anc) => anc.isDistinctInstance));
-    if (needsParentDisplay) {
-      // Omit a single outermost wrapper if the immediate parent already distinguishes (e.g. <Hero> > <Stats>)
-      // or show all distinct + immediate parent tags up to 3 levels for clarity.
-      const relevant = rawAncestors.filter(
-        (anc, idx) =>
-          idx === rawAncestors.length - 1 ||
-          idx === rawAncestors.length - 2 ||
-          anc.isDistinctInstance
-      );
-      b.displayPath = relevant.slice(-3).map((anc) => anc.localDisplay).join(' > ');
-    } else {
-      b.displayPath = b.localDisplay;
+  // Compute minimal distinguishing displayPath across ALL blocks so shared intermediate containers
+  // (e.g. `Party/Hero/Sheet/Stats` vs `Party/Companion/Sheet/Stats`) ALWAYS remain distinguishable
+  // in final Delta `origin` and headings at any nesting depth!
+  const maxDepth = blocks.reduce((m, b) => Math.max(m, b._rawAncestors.length), 1);
+  for (let suffixLen = 1; suffixLen <= maxDepth; suffixLen++) {
+    const pathCounts = new Map();
+    for (const b of blocks) {
+      pathCounts.set(b.displayPath, (pathCounts.get(b.displayPath) || 0) + 1);
     }
+    let expandedAny = false;
+    for (const b of blocks) {
+      if ((pathCounts.get(b.displayPath) || 0) > 1 && b._rawAncestors.length > suffixLen) {
+        b.displayPath = b._rawAncestors
+          .slice(-(suffixLen + 1))
+          .map((anc) => anc.localDisplay)
+          .join(' > ');
+        expandedAny = true;
+      }
+    }
+    if (!expandedAny) break;
+  }
+  // If any block still has distinct ancestors (e.g. `<Member id="Alice"><Stats>` vs a single `<Stats>`),
+  // ensure distinct ancestor identity is preserved in displayPath too.
+  for (const b of blocks) {
+    if (b._rawAncestors.length > 1) {
+      const hasDistinctAnc = b._rawAncestors.slice(0, -1).some((anc) => anc.isDistinctInstance);
+      if (hasDistinctAnc && !b.displayPath.includes(' > ')) {
+        const distinctAnc = b._rawAncestors.slice(0, -1).filter((anc) => anc.isDistinctInstance).at(-1);
+        if (distinctAnc) {
+          b.displayPath = `${distinctAnc.localDisplay} > ${b.displayPath}`;
+        }
+      }
+    }
+    delete b._rawAncestors;
   }
 
   return blocks;
@@ -4469,6 +4487,7 @@ function createTextStructureIndex(text) {
     const lineOwner = new Map();
     const ownerDisplayByKey = new Map();
     const ownerHeaderCounts = new Map();
+    const ownerHeaderFirstLine = new Map();
     const ownerFieldCounts = new Map();
     let currentOwner = null;
     let currentOwnerKind = null;
@@ -4488,6 +4507,9 @@ function createTextStructureIndex(text) {
           sawBlankSinceHeader = false;
           if (!ownerDisplayByKey.has(ownerHdr.key)) {
             ownerDisplayByKey.set(ownerHdr.key, ownerHdr.display);
+          }
+          if (!ownerHeaderFirstLine.has(ownerHdr.key)) {
+            ownerHeaderFirstLine.set(ownerHdr.key, li);
           }
           ownerHeaderCounts.set(ownerHdr.key, (ownerHeaderCounts.get(ownerHdr.key) || 0) + 1);
         }
@@ -4514,6 +4536,7 @@ function createTextStructureIndex(text) {
       lineOwner,
       ownerDisplayByKey,
       ownerHeaderCounts,
+      ownerHeaderFirstLine,
       ownerFieldCounts,
     };
     containerStatsCache.set(cKey, stats);
@@ -4709,21 +4732,23 @@ function describeFieldAtLine(lineIdx, fieldId, containerStats, scopeStartLine = 
   const ow = containerStats.lineOwner.get(lineIdx) || null;
   const owDisplay = ow ? containerStats.ownerDisplayByKey.get(ow) || ow : null;
   const count = containerStats.fieldCounts.get(fieldId) || 0;
-  if (count <= 1) {
+  // Whenever a reliable owner header uniquely scopes this field, ALWAYS use the owner-prefixed
+  // canonical key regardless of whether another owner currently has the same field name (H1-R10).
+  if (ow && (containerStats.ownerFieldCounts.get(`${ow}\0${fieldId}`) || 0) === 1) {
     return {
       fieldId,
-      canonicalSuffix: `field:${encFid}`,
-      uniqueness: 'unique',
+      canonicalSuffix: `owner:${encodeFieldToken(ow)}:field:${encFid}`,
+      uniqueness: count > 1 ? 'duplicate' : 'unique',
       ownerLabel: ow,
       ownerDisplayLabel: owDisplay,
       ambiguous: false,
     };
   }
-  if (ow && (containerStats.ownerFieldCounts.get(`${ow}\0${fieldId}`) || 0) === 1) {
+  if (count <= 1) {
     return {
       fieldId,
-      canonicalSuffix: `owner:${encodeFieldToken(ow)}:field:${encFid}`,
-      uniqueness: 'duplicate',
+      canonicalSuffix: `field:${encFid}`,
+      uniqueness: 'unique',
       ownerLabel: ow,
       ownerDisplayLabel: owDisplay,
       ambiguous: false,
@@ -4900,17 +4925,22 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
     let ownerDisplayLabel = null;
     let ownerFieldUnique = false;
     let ownerUniqueInContainer = false;
+    let ownerHeaderInSpan = false;
+    let ownerSubParaOrdinal = null;
     let fieldOccurrenceOrdinal = null;
     let coveredFieldIds = null;
     let coveredFieldSpecs = null;
+    let coverageComplete = false;
 
     if (isSubContainer) {
       // Extract structural owner independently of field parsing so owner-headed L1 paragraphs
-      // (e.g. `[Alice]\nHP: 85\nRole: Knight`) preserve their entity identity across shifts.
+      // (e.g. `[Alice]\nHP: 85\nRole: Knight`) preserve their entity identity across shifts, while
+      // subsequent inherited-owner paragraphs (`Inventory\nGold: 100`) keep distinct sub-keys!
       if (containerStats.status === 'indexed') {
         const spanOwners = new Set();
         for (let li = lineStart; li <= lineEnd; li++) {
-          if (!String(structureIndex.lines[li] || '').trim()) continue;
+          const trimmed = String(structureIndex.lines[li] || '').trim();
+          if (!trimmed) continue;
           const ow = containerStats.lineOwner.get(li);
           if (ow) spanOwners.add(ow);
         }
@@ -4919,6 +4949,30 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
           ownerLabel = soleOwner;
           ownerDisplayLabel = containerStats.ownerDisplayByKey.get(soleOwner) || soleOwner;
           ownerUniqueInContainer = (containerStats.ownerHeaderCounts.get(soleOwner) || 0) === 1;
+          for (let li = lineStart; li <= lineEnd; li++) {
+            const hdr = extractOwnerHeaderInfo(structureIndex.lines[li]);
+            if (hdr && hdr.key === soleOwner) {
+              ownerHeaderInSpan = true;
+              break;
+            }
+          }
+          if (!ownerHeaderInSpan && ownerUniqueInContainer) {
+            const hdrLine = containerStats.ownerHeaderFirstLine.get(soleOwner);
+            if (Number.isInteger(hdrLine) && hdrLine < lineStart) {
+              let paraOrd = 0;
+              let inPara = true;
+              for (let li = hdrLine + 1; li <= lineStart; li++) {
+                const isBlank = !String(structureIndex.lines[li] || '').trim();
+                if (isBlank) {
+                  inPara = false;
+                } else if (!inPara) {
+                  paraOrd += 1;
+                  inPara = true;
+                }
+              }
+              ownerSubParaOrdinal = Math.max(1, paraOrd);
+            }
+          }
         }
       }
 
@@ -4965,18 +5019,25 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
     }
 
     // Collect exact canonical per-field coverage specs for this candidate (using the SAME
-    // describeFieldAtLine function used by standalone L0 fields!) so compound/L1/L2/L3 updates
-    // invalidate every covered field cleanly regardless of mixed unique/duplicate fields.
+    // describeFieldAtLine function used by standalone L0 fields!) AND record `coverageComplete`
+    // so blocks exceeding the 64-field / 200-line cap conservatively invalidate container children.
     if (containerStats.status === 'indexed' && lineEnd - lineStart <= 200) {
       const covIds = new Set();
       const covSpecs = new Set();
-      for (let li = lineStart; li <= lineEnd && covSpecs.size < 64; li++) {
+      let capped = false;
+      for (let li = lineStart; li <= lineEnd; li++) {
         const fid = structureIndex.getLineFieldId(li, scopeEncTag);
         if (fid) {
+          const spec = describeFieldAtLine(li, fid, containerStats, scopeStartLine).canonicalSuffix;
+          if (!covSpecs.has(spec) && covSpecs.size >= 64) {
+            capped = true;
+            break;
+          }
           covIds.add(fid);
-          covSpecs.add(describeFieldAtLine(li, fid, containerStats, scopeStartLine).canonicalSuffix);
+          covSpecs.add(spec);
         }
       }
+      coverageComplete = !capped;
       if (covIds.size > 0) coveredFieldIds = [...covIds];
       if (covSpecs.size > 0) coveredFieldSpecs = [...covSpecs];
     }
@@ -4999,10 +5060,20 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
       ...(fieldCanonicalSuffixes ? { fieldCanonicalSuffixes } : {}),
       ...(fieldUniqueness ? { fieldUniqueness } : {}),
       ...(fieldUniqueness === 'duplicate' ? { fieldDuplicateInContainer: true } : {}),
-      ...(ownerLabel ? { ownerLabel, ownerDisplayLabel, ownerFieldUnique, ownerUniqueInContainer } : {}),
+      ...(ownerLabel
+        ? {
+            ownerLabel,
+            ownerDisplayLabel,
+            ownerFieldUnique,
+            ownerUniqueInContainer,
+            ownerHeaderInSpan,
+            ...(ownerSubParaOrdinal !== null ? { ownerSubParaOrdinal } : {}),
+          }
+        : {}),
       ...(fieldOccurrenceOrdinal !== null ? { fieldOccurrenceOrdinal } : {}),
       ...(coveredFieldIds ? { coveredFieldIds } : {}),
       ...(coveredFieldSpecs ? { coveredFieldSpecs } : {}),
+      coverageComplete,
     };
     const existing = bySpan.get(spanKey);
     if (!existing || (priorityRank[candidate.level] || 0) > (priorityRank[existing.level] || 0)) {
@@ -7109,6 +7180,22 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
     return [...new Set(out)];
   };
 
+  // Whole-message granularity (`L4_message`) MUST always use its own dedicated `wholeMessageKey`
+  // so it NEVER collides with an `L2_section` child key (`L2` editing Alice must never emit
+  // `supersedes` for an `L4` entry that also carried Bob's state!).
+  if (selectedCandidate?.level === 'L4_message') {
+    return {
+      key: wholeMessageKey,
+      containerKey: wholeMessageKey,
+      ancestorContainerKeys: [wholeMessageKey],
+      isWholeMessage: true,
+      wholeMessageKey,
+      coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs) || buildLegacyCoveredKeys(rawCovered),
+      coverageIncomplete: selectedCandidate.coverageComplete === false,
+      allowCrossKeyContentRef: Boolean(hunk.isFrozenTailSlot || decision.sourceCategory === 'memory_summary'),
+    };
+  }
+
   // Sub-container granularity (L0_line / L1_paragraph): differentiate independent fields/lines
   // inside the same enclosing tag/heading/lorebook with canonical per-field or owner stability
   // that never depends on which sibling fields changed in the current turn.
@@ -7129,6 +7216,7 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         : Number.isInteger(hunk.bLineStart)
           ? `line${hunk.bLineStart}`
           : null;
+    const coverageIncomplete = selectedCandidate.coverageComplete === false;
 
     if (canonicalSuffixes && canonicalSuffixes.length > 0) {
       const uniqueness = selectedCandidate.fieldUniqueness || 'unique';
@@ -7141,6 +7229,8 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         containerKey,
         ancestorContainerKeys,
         coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs || canonicalSuffixes),
+        coverageIncomplete,
+        ownerLabel: selectedCandidate.ownerLabel || null,
         ambiguousFieldKey: uniqueness === 'unknown',
         allowCrossKeyContentRef: false,
       };
@@ -7176,23 +7266,41 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         coveredFieldKeys:
           buildCoveredKeysFromSpecs(rawCoveredSpecs) ||
           buildLegacyCoveredKeys(rawCovered || fieldIds, ownerPrefix, occSuffix),
+        coverageIncomplete,
+        ownerLabel: selectedCandidate.ownerLabel || null,
         ambiguousFieldKey: uniqueness === 'unknown',
         allowCrossKeyContentRef: false,
       };
     }
 
-    // Owner-headed L1 paragraph (e.g. `[Alice]\nHP: 85\nRole: Knight`): key by unique structural owner
-    // so inserting lines above `[Alice]` never causes Alice to supersede `[Bob]`'s positional slot!
+    // Owner-scoped L1 paragraph: distinguish the owner's primary header paragraph
+    // (`[Alice]\nHP: 85\nRole: Knight` -> `para:owner:alice`) from independent subsequent
+    // inherited-owner paragraphs (`Inventory\nGold: 40\nKeys: 2` -> `para:owner:alice:subfields:...`,
+    // or unlabeled prose -> `para:owner:alice:sub<N>`) so sibling paragraphs under the same owner
+    // NEVER overwrite or supersede each other (H1-R9)!
     if (
       selectedCandidate.level === 'L1_paragraph' &&
       selectedCandidate.ownerLabel &&
       selectedCandidate.ownerUniqueInContainer
     ) {
+      const encOwner = encodeFieldToken(selectedCandidate.ownerLabel);
+      let paraKey;
+      if (selectedCandidate.ownerHeaderInSpan !== false) {
+        paraKey = `${scopePrefix}:para:owner:${encOwner}`;
+      } else if (Array.isArray(rawCovered) && rawCovered.length > 0 && !coverageIncomplete) {
+        paraKey = `${scopePrefix}:para:owner:${encOwner}:subfields:${rawCovered.map(encodeFieldToken).join(',')}`;
+      } else if (Number.isInteger(selectedCandidate.ownerSubParaOrdinal)) {
+        paraKey = `${scopePrefix}:para:owner:${encOwner}:sub${selectedCandidate.ownerSubParaOrdinal}`;
+      } else {
+        paraKey = `${scopePrefix}:para:owner:${encOwner}:${relPos || hunk.id}`;
+      }
       return {
-        key: `${scopePrefix}:para:owner:${encodeFieldToken(selectedCandidate.ownerLabel)}`,
+        key: paraKey,
         containerKey,
         ancestorContainerKeys,
         coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs),
+        coverageIncomplete,
+        ownerLabel: selectedCandidate.ownerLabel,
         allowCrossKeyContentRef: false,
       };
     }
@@ -7204,20 +7312,22 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
         containerKey,
         ancestorContainerKeys,
         coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs) || buildLegacyCoveredKeys(rawCovered),
+        coverageIncomplete,
         positionalFallback: true,
         ownerLabel: selectedCandidate.ownerLabel || null,
         containerLineCount: Number.isInteger(selectedCandidate.containerLineCount)
           ? selectedCandidate.containerLineCount
           : null,
+        // Structurally anchored blocks (XML tags / Markdown sections / owners) NEVER cross-alias
+        // via Epoch content hash; reserve cross-key hash reuse for movable RAG memory chunks (H1-R12).
         allowCrossKeyContentRef: Boolean(
           hunk.isFrozenTailSlot ||
-            (!STRUCTURED_STATE_CATEGORIES.has(decision.sourceCategory) && !selectedCandidate.ownerLabel)
+            (decision.sourceCategory === 'memory_summary' && !structAnchor && !selectedCandidate.ownerLabel)
         ),
       };
     }
   }
 
-  const isWholeMessage = selectedCandidate?.level === 'L4_message';
   const allowCrossKeyContentRef = Boolean(
     hunk.isFrozenTailSlot ||
       (decision.sourceCategory === 'memory_summary' && !structAnchor)
@@ -7226,8 +7336,8 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
     key: `${baseScope}:${anchor}`,
     containerKey,
     ancestorContainerKeys,
-    ...(isWholeMessage ? { isWholeMessage: true, wholeMessageKey } : {}),
     coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs) || buildLegacyCoveredKeys(rawCovered),
+    coverageIncomplete: selectedCandidate?.coverageComplete === false,
     allowCrossKeyContentRef,
   };
 }
@@ -8084,6 +8194,8 @@ function buildTurnItemsFromResolvedEntries(
         ...(blockId.ancestorContainerKeys ? { ancestorContainerKeys: blockId.ancestorContainerKeys } : {}),
         ...(blockId.isWholeMessage ? { isWholeMessage: true, wholeMessageKey: blockId.wholeMessageKey } : {}),
         ...(blockId.coveredFieldKeys ? { coveredFieldKeys: blockId.coveredFieldKeys } : {}),
+        ...(blockId.coverageIncomplete ? { coverageIncomplete: true } : {}),
+        ...(blockId.ownerLabel ? { ownerLabel: blockId.ownerLabel } : {}),
         ...(blockId.allowCrossKeyContentRef ? { allowCrossKeyContentRef: true } : {}),
         ...(blockId.positionalFallback
           ? {
@@ -9843,7 +9955,14 @@ async function processRequestTurn({
   const priorLatestByKey = new Map();
   const keysCoveringField = new Map(); // coveredFieldKey -> Set<itemKey>
   const childrenByContainer = new Map(); // ancestorContainerKey -> Set<itemKey>
+  const incompleteParentsByContainer = new Map(); // containerKey -> Map<itemKey, ownerLabel|null>
   const wholeMessageKeysByScope = new Map(); // wholeMessageKey -> Set<itemKey>
+  const ownerMatchesKey = (ownerLabel, targetKey) => {
+    if (!ownerLabel) return true;
+    const ownerTag = `:owner:${encodeFieldToken(ownerLabel)}`;
+    if (!targetKey.includes(':owner:')) return true;
+    return targetKey.endsWith(ownerTag) || targetKey.includes(`${ownerTag}:`);
+  };
   const invalidatePriorKey = (k, selfKey) => {
     if (!k || k === selfKey) return;
     const prev = priorLatestByKey.get(k);
@@ -9869,7 +9988,7 @@ async function processRequestTurn({
       // Cross-granularity & nested container bidirectional invalidation:
       // 1. An outer container (L2 / L3 / L4) update invalidates every descendant field/child ref.
       // 2. A child/field/compound update invalidates every overlapping field/compound ref AND
-      //    every enclosing ancestor container (L2 / L3 / L4) ref.
+      //    every enclosing ancestor container (L2 / L3 / L4) ref AND any incomplete-coverage parent.
       if (item.mode !== 'ref') {
         const containerChildren = childrenByContainer.get(item.key);
         if (containerChildren) {
@@ -9881,6 +10000,16 @@ async function processRequestTurn({
           const msgChildren = childrenByContainer.get(item.wholeMessageKey);
           if (msgChildren) {
             for (const childKey of msgChildren) {
+              invalidatePriorKey(childKey, item.key);
+            }
+          }
+        }
+        if (item.coverageIncomplete) {
+          const scopeContainer = item.containerKey || item.wholeMessageKey || null;
+          const scopeChildren = scopeContainer ? childrenByContainer.get(scopeContainer) : null;
+          if (scopeChildren) {
+            for (const childKey of scopeChildren) {
+              if (!ownerMatchesKey(item.ownerLabel, childKey)) continue;
               invalidatePriorKey(childKey, item.key);
             }
           }
@@ -9899,6 +10028,14 @@ async function processRequestTurn({
         if (ancestors) {
           for (const ancKey of ancestors) {
             invalidatePriorKey(ancKey, item.key);
+            const incompleteParents = incompleteParentsByContainer.get(ancKey);
+            if (incompleteParents) {
+              for (const [pKey, pOwner] of incompleteParents.entries()) {
+                if (pOwner && item.ownerLabel && pOwner !== item.ownerLabel) continue;
+                if (pOwner && !item.ownerLabel && !ownerMatchesKey(pOwner, item.key)) continue;
+                invalidatePriorKey(pKey, item.key);
+              }
+            }
             const wmHolders = wholeMessageKeysByScope.get(ancKey);
             if (wmHolders) {
               for (const wmKey of wmHolders) {
@@ -9919,6 +10056,17 @@ async function processRequestTurn({
         ownerLabel: item.ownerLabel ?? null,
         containerLineCount: Number.isInteger(item.containerLineCount) ? item.containerLineCount : null,
       });
+      if (item.coverageIncomplete) {
+        const scopeContainer = item.containerKey || item.wholeMessageKey || null;
+        if (scopeContainer) {
+          let ip = incompleteParentsByContainer.get(scopeContainer);
+          if (!ip) {
+            ip = new Map();
+            incompleteParentsByContainer.set(scopeContainer, ip);
+          }
+          ip.set(item.key, item.ownerLabel || null);
+        }
+      }
       if (ancestors) {
         for (const ancKey of ancestors) {
           if (!ancKey || ancKey === item.key) continue;

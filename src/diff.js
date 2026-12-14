@@ -385,26 +385,44 @@ function parseAllXmlBlocks(text, lineStarts, lines) {
     }
     b.instanceId = ancestorInstanceIds[0];
     b.ancestorInstanceIds = ancestorInstanceIds;
+    b._rawAncestors = rawAncestors;
+    b.displayPath = b.localDisplay;
+  }
 
-    // Human-readable display path: keep simple `<Tag>` when top-level or globally unique without
-    // distinct ancestors; include parent tags when disambiguating nested/repeated tags (e.g. `<Hero> > <Stats>`).
-    const needsParentDisplay =
-      rawAncestors.length > 1 &&
-      ((tagTotalCounts.get(b.tag.toLowerCase()) || 0) > 1 ||
-        rawAncestors.slice(0, -1).some((anc) => anc.isDistinctInstance));
-    if (needsParentDisplay) {
-      // Omit a single outermost wrapper if the immediate parent already distinguishes (e.g. <Hero> > <Stats>)
-      // or show all distinct + immediate parent tags up to 3 levels for clarity.
-      const relevant = rawAncestors.filter(
-        (anc, idx) =>
-          idx === rawAncestors.length - 1 ||
-          idx === rawAncestors.length - 2 ||
-          anc.isDistinctInstance
-      );
-      b.displayPath = relevant.slice(-3).map((anc) => anc.localDisplay).join(' > ');
-    } else {
-      b.displayPath = b.localDisplay;
+  // Compute minimal distinguishing displayPath across ALL blocks so shared intermediate containers
+  // (e.g. `Party/Hero/Sheet/Stats` vs `Party/Companion/Sheet/Stats`) ALWAYS remain distinguishable
+  // in final Delta `origin` and headings at any nesting depth!
+  const maxDepth = blocks.reduce((m, b) => Math.max(m, b._rawAncestors.length), 1);
+  for (let suffixLen = 1; suffixLen <= maxDepth; suffixLen++) {
+    const pathCounts = new Map();
+    for (const b of blocks) {
+      pathCounts.set(b.displayPath, (pathCounts.get(b.displayPath) || 0) + 1);
     }
+    let expandedAny = false;
+    for (const b of blocks) {
+      if ((pathCounts.get(b.displayPath) || 0) > 1 && b._rawAncestors.length > suffixLen) {
+        b.displayPath = b._rawAncestors
+          .slice(-(suffixLen + 1))
+          .map((anc) => anc.localDisplay)
+          .join(' > ');
+        expandedAny = true;
+      }
+    }
+    if (!expandedAny) break;
+  }
+  // If any block still has distinct ancestors (e.g. `<Member id="Alice"><Stats>` vs a single `<Stats>`),
+  // ensure distinct ancestor identity is preserved in displayPath too.
+  for (const b of blocks) {
+    if (b._rawAncestors.length > 1) {
+      const hasDistinctAnc = b._rawAncestors.slice(0, -1).some((anc) => anc.isDistinctInstance);
+      if (hasDistinctAnc && !b.displayPath.includes(' > ')) {
+        const distinctAnc = b._rawAncestors.slice(0, -1).filter((anc) => anc.isDistinctInstance).at(-1);
+        if (distinctAnc) {
+          b.displayPath = `${distinctAnc.localDisplay} > ${b.displayPath}`;
+        }
+      }
+    }
+    delete b._rawAncestors;
   }
 
   return blocks;
@@ -503,6 +521,7 @@ export function createTextStructureIndex(text) {
     const lineOwner = new Map();
     const ownerDisplayByKey = new Map();
     const ownerHeaderCounts = new Map();
+    const ownerHeaderFirstLine = new Map();
     const ownerFieldCounts = new Map();
     let currentOwner = null;
     let currentOwnerKind = null;
@@ -522,6 +541,9 @@ export function createTextStructureIndex(text) {
           sawBlankSinceHeader = false;
           if (!ownerDisplayByKey.has(ownerHdr.key)) {
             ownerDisplayByKey.set(ownerHdr.key, ownerHdr.display);
+          }
+          if (!ownerHeaderFirstLine.has(ownerHdr.key)) {
+            ownerHeaderFirstLine.set(ownerHdr.key, li);
           }
           ownerHeaderCounts.set(ownerHdr.key, (ownerHeaderCounts.get(ownerHdr.key) || 0) + 1);
         }
@@ -548,6 +570,7 @@ export function createTextStructureIndex(text) {
       lineOwner,
       ownerDisplayByKey,
       ownerHeaderCounts,
+      ownerHeaderFirstLine,
       ownerFieldCounts,
     };
     containerStatsCache.set(cKey, stats);
@@ -745,21 +768,23 @@ function describeFieldAtLine(lineIdx, fieldId, containerStats, scopeStartLine = 
   const ow = containerStats.lineOwner.get(lineIdx) || null;
   const owDisplay = ow ? containerStats.ownerDisplayByKey.get(ow) || ow : null;
   const count = containerStats.fieldCounts.get(fieldId) || 0;
-  if (count <= 1) {
+  // Whenever a reliable owner header uniquely scopes this field, ALWAYS use the owner-prefixed
+  // canonical key regardless of whether another owner currently has the same field name (H1-R10).
+  if (ow && (containerStats.ownerFieldCounts.get(`${ow}\0${fieldId}`) || 0) === 1) {
     return {
       fieldId,
-      canonicalSuffix: `field:${encFid}`,
-      uniqueness: 'unique',
+      canonicalSuffix: `owner:${encodeFieldToken(ow)}:field:${encFid}`,
+      uniqueness: count > 1 ? 'duplicate' : 'unique',
       ownerLabel: ow,
       ownerDisplayLabel: owDisplay,
       ambiguous: false,
     };
   }
-  if (ow && (containerStats.ownerFieldCounts.get(`${ow}\0${fieldId}`) || 0) === 1) {
+  if (count <= 1) {
     return {
       fieldId,
-      canonicalSuffix: `owner:${encodeFieldToken(ow)}:field:${encFid}`,
-      uniqueness: 'duplicate',
+      canonicalSuffix: `field:${encFid}`,
+      uniqueness: 'unique',
       ownerLabel: ow,
       ownerDisplayLabel: owDisplay,
       ambiguous: false,
@@ -936,17 +961,22 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
     let ownerDisplayLabel = null;
     let ownerFieldUnique = false;
     let ownerUniqueInContainer = false;
+    let ownerHeaderInSpan = false;
+    let ownerSubParaOrdinal = null;
     let fieldOccurrenceOrdinal = null;
     let coveredFieldIds = null;
     let coveredFieldSpecs = null;
+    let coverageComplete = false;
 
     if (isSubContainer) {
       // Extract structural owner independently of field parsing so owner-headed L1 paragraphs
-      // (e.g. `[Alice]\nHP: 85\nRole: Knight`) preserve their entity identity across shifts.
+      // (e.g. `[Alice]\nHP: 85\nRole: Knight`) preserve their entity identity across shifts, while
+      // subsequent inherited-owner paragraphs (`Inventory\nGold: 100`) keep distinct sub-keys!
       if (containerStats.status === 'indexed') {
         const spanOwners = new Set();
         for (let li = lineStart; li <= lineEnd; li++) {
-          if (!String(structureIndex.lines[li] || '').trim()) continue;
+          const trimmed = String(structureIndex.lines[li] || '').trim();
+          if (!trimmed) continue;
           const ow = containerStats.lineOwner.get(li);
           if (ow) spanOwners.add(ow);
         }
@@ -955,6 +985,30 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
           ownerLabel = soleOwner;
           ownerDisplayLabel = containerStats.ownerDisplayByKey.get(soleOwner) || soleOwner;
           ownerUniqueInContainer = (containerStats.ownerHeaderCounts.get(soleOwner) || 0) === 1;
+          for (let li = lineStart; li <= lineEnd; li++) {
+            const hdr = extractOwnerHeaderInfo(structureIndex.lines[li]);
+            if (hdr && hdr.key === soleOwner) {
+              ownerHeaderInSpan = true;
+              break;
+            }
+          }
+          if (!ownerHeaderInSpan && ownerUniqueInContainer) {
+            const hdrLine = containerStats.ownerHeaderFirstLine.get(soleOwner);
+            if (Number.isInteger(hdrLine) && hdrLine < lineStart) {
+              let paraOrd = 0;
+              let inPara = true;
+              for (let li = hdrLine + 1; li <= lineStart; li++) {
+                const isBlank = !String(structureIndex.lines[li] || '').trim();
+                if (isBlank) {
+                  inPara = false;
+                } else if (!inPara) {
+                  paraOrd += 1;
+                  inPara = true;
+                }
+              }
+              ownerSubParaOrdinal = Math.max(1, paraOrd);
+            }
+          }
         }
       }
 
@@ -1001,18 +1055,25 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
     }
 
     // Collect exact canonical per-field coverage specs for this candidate (using the SAME
-    // describeFieldAtLine function used by standalone L0 fields!) so compound/L1/L2/L3 updates
-    // invalidate every covered field cleanly regardless of mixed unique/duplicate fields.
+    // describeFieldAtLine function used by standalone L0 fields!) AND record `coverageComplete`
+    // so blocks exceeding the 64-field / 200-line cap conservatively invalidate container children.
     if (containerStats.status === 'indexed' && lineEnd - lineStart <= 200) {
       const covIds = new Set();
       const covSpecs = new Set();
-      for (let li = lineStart; li <= lineEnd && covSpecs.size < 64; li++) {
+      let capped = false;
+      for (let li = lineStart; li <= lineEnd; li++) {
         const fid = structureIndex.getLineFieldId(li, scopeEncTag);
         if (fid) {
+          const spec = describeFieldAtLine(li, fid, containerStats, scopeStartLine).canonicalSuffix;
+          if (!covSpecs.has(spec) && covSpecs.size >= 64) {
+            capped = true;
+            break;
+          }
           covIds.add(fid);
-          covSpecs.add(describeFieldAtLine(li, fid, containerStats, scopeStartLine).canonicalSuffix);
+          covSpecs.add(spec);
         }
       }
+      coverageComplete = !capped;
       if (covIds.size > 0) coveredFieldIds = [...covIds];
       if (covSpecs.size > 0) coveredFieldSpecs = [...covSpecs];
     }
@@ -1035,10 +1096,20 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
       ...(fieldCanonicalSuffixes ? { fieldCanonicalSuffixes } : {}),
       ...(fieldUniqueness ? { fieldUniqueness } : {}),
       ...(fieldUniqueness === 'duplicate' ? { fieldDuplicateInContainer: true } : {}),
-      ...(ownerLabel ? { ownerLabel, ownerDisplayLabel, ownerFieldUnique, ownerUniqueInContainer } : {}),
+      ...(ownerLabel
+        ? {
+            ownerLabel,
+            ownerDisplayLabel,
+            ownerFieldUnique,
+            ownerUniqueInContainer,
+            ownerHeaderInSpan,
+            ...(ownerSubParaOrdinal !== null ? { ownerSubParaOrdinal } : {}),
+          }
+        : {}),
       ...(fieldOccurrenceOrdinal !== null ? { fieldOccurrenceOrdinal } : {}),
       ...(coveredFieldIds ? { coveredFieldIds } : {}),
       ...(coveredFieldSpecs ? { coveredFieldSpecs } : {}),
+      coverageComplete,
     };
     const existing = bySpan.get(spanKey);
     if (!existing || (priorityRank[candidate.level] || 0) > (priorityRank[existing.level] || 0)) {
