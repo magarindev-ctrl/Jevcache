@@ -291,6 +291,103 @@ function expandParagraphBounds(text, start, end) {
   return { start: s, end: e };
 }
 
+function countNewlines(text, start, end) {
+  let count = 0;
+  const s = Math.max(0, start);
+  const e = Math.min(text.length, end);
+  for (let i = s; i < e; i++) {
+    if (text.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
+}
+
+function normalizeFieldLabel(raw) {
+  if (!raw) return null;
+  const s = String(raw)
+    .replace(/[*_`~"'[\](){}]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s || s.length > 40) return null;
+  if (/^[\d\s.,/\\\-+!?#@$%^&*=<>|]+$/.test(s)) return null;
+  if (s.split(' ').length > 4) return null;
+  return s.toLowerCase();
+}
+
+function extractSingleLineFieldId(line, enclosingTag = '') {
+  let trimmed = String(line || '').trim();
+  if (!trimmed) return null;
+
+  // Markdown table row: | Key | Value | (separator rows like |---| are filtered by normalizeFieldLabel)
+  const tableMatch = trimmed.match(/^\|\s*([^|\r\n]{1,48}?)\s*\|/);
+  if (tableMatch) {
+    const cell = normalizeFieldLabel(tableMatch[1]);
+    if (cell) return cell;
+  }
+
+  // Inline XML subtag on the line: <hp>80/100</hp> or <stat name="HP">80</stat>
+  const xmlMatch = trimmed.match(/^<([A-Za-z_][\w.:-]{0,47})(?:\s+[^>]*)?>/);
+  if (xmlMatch) {
+    const tagLower = xmlMatch[1].toLowerCase();
+    const encLower = String(enclosingTag || '').toLowerCase();
+    if (!encLower || tagLower !== encLower) {
+      const nameAttr = trimmed.match(
+        /^<[A-Za-z_][\w.:-]{0,47}[^>]*\b(?:name|key|id)\s*=\s*["']([^"']{1,48})["']/i
+      );
+      const tagLabel = normalizeFieldLabel(nameAttr ? `${xmlMatch[1]}.${nameAttr[1]}` : xmlMatch[1]);
+      if (tagLabel) return tagLabel;
+    } else {
+      trimmed = trimmed.slice(xmlMatch[0].length).trim();
+    }
+  }
+
+  // Strip leading blockquote / bullet / numbering markers
+  const stripped = trimmed
+    .replace(/^(?:>\s*)+/, '')
+    .replace(/^(?:[-*•+▪▫◆◇▶▷]|\d+[.)])\s+/, '')
+    .trim();
+
+  // Key-value delimiter: ":", "：", "=" (avoid URLs like https://)
+  const kvMatch = stripped.match(/^([^:=\r\n|]{1,48}?)\s*(?::|：|=)(?!\/\/)/);
+  if (kvMatch) {
+    const label = normalizeFieldLabel(kvMatch[1]);
+    if (label) return label;
+  }
+
+  return null;
+}
+
+export function extractStableFieldId(text, options = {}) {
+  const enclosingTag = options?.enclosingTag || '';
+  const lines = String(text || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0 || lines.length > 4) return null;
+  const ids = [];
+  for (const line of lines) {
+    const id = extractSingleLineFieldId(line, enclosingTag);
+    if (!id) return null;
+    ids.push(id);
+  }
+  return ids.join('+');
+}
+
+function isFieldDuplicateInScope(scopeText, fieldId, enclosingTag = '') {
+  if (!fieldId || !scopeText || scopeText.length > 50000) return false;
+  const parts = fieldId.split('+');
+  const lines = String(scopeText).split(/\r?\n/);
+  for (const part of parts) {
+    let count = 0;
+    for (const line of lines) {
+      if (extractSingleLineFieldId(line, enclosingTag) === part) {
+        count += 1;
+        if (count > 1) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Build deduplicated L0..L4 deterministic candidate boundaries for a changed span in `text`.
  */
@@ -403,10 +500,33 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
   };
 
   const bySpan = new Map();
+  const innerContainer = compactStructural[0] || structural[0] || null;
+  const innerContainerText =
+    innerContainer && innerContainer.end - innerContainer.start <= 50000
+      ? text.slice(innerContainer.start, innerContainer.end)
+      : null;
   for (const c of rawCandidates) {
     const sliced = text.slice(c.start, c.end).trim();
     if (!sliced) continue;
     const spanKey = `${c.start}:${c.end}`;
+    const isSubContainer = c.level === 'L0_line' || c.level === 'L1_paragraph';
+    const lineStart = countNewlines(text, 0, c.start);
+    const relLineInContainer =
+      isSubContainer &&
+      innerContainer &&
+      innerContainer.start <= c.start &&
+      c.end <= innerContainer.end
+        ? countNewlines(text, innerContainer.start, c.start)
+        : null;
+    let fieldDuplicateInContainer = false;
+    if (isSubContainer) {
+      const encTag = innerContainer?.enclosingTag || '';
+      const fId = extractStableFieldId(sliced, { enclosingTag: encTag });
+      if (fId) {
+        const scopeText = innerContainerText !== null ? innerContainerText : text;
+        fieldDuplicateInContainer = isFieldDuplicateInScope(scopeText, fId, encTag);
+      }
+    }
     const candidate = {
       level: c.level,
       start: c.start,
@@ -415,6 +535,9 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
       description: `${c.description} (${sliced.length} chars)`,
       enclosingTag: c.enclosingTag || null,
       enclosingHeading: c.enclosingHeading || null,
+      lineStart,
+      ...(relLineInContainer !== null ? { relLineInContainer } : {}),
+      ...(fieldDuplicateInContainer ? { fieldDuplicateInContainer: true } : {}),
     };
     const existing = bySpan.get(spanKey);
     if (!existing || (priorityRank[candidate.level] || 0) > (priorityRank[existing.level] || 0)) {
@@ -1343,6 +1466,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         messageIndex: origCurrIdx,
         prevMessageIndex: origPrevIdx,
         inPreChat: origCurrIdx < currZone.preChatMessages.length,
+        bLineStart: th.bLineStart,
         role: currMsg.role || 'system',
         memo: currMsg.memo || null,
         beforeText: th.beforeText,
@@ -1404,6 +1528,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
                   description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
                   enclosingTag: null,
                   enclosingHeading: null,
+                  lineStart: th.bLineStart,
                 },
               ].filter((c) => Boolean(c.text))
             : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
@@ -1681,6 +1806,7 @@ export function extractFrozenTailSlotDiffs(
                   description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
                   enclosingTag: null,
                   enclosingHeading: null,
+                  lineStart: th.bLineStart,
                 },
               ].filter((c) => Boolean(c.text))
             : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {

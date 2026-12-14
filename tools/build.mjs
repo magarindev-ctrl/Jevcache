@@ -28,7 +28,7 @@ const MODULE_ORDER = [
 ];
 
 function stripModuleSyntax(source, filePath) {
-  let code = source;
+  let code = String(source || '').replace(/\r\n?/g, '\n');
   // Remove internal relative ESM imports (single-line or multi-line).
   code = code.replace(
     /^\s*import\s+(?:[\s\S]*?)\s+from\s+['"]\.\/[^'"]+['"];?\s*$/gm,

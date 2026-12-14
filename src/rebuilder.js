@@ -42,6 +42,7 @@ import {
   hasFrozenTailSlotChanges,
   extractFrozenTailSlotDiffs,
   findCommonPrefix,
+  extractStableFieldId,
 } from './diff.js';
 import {
   createTurnHistoryEntry,
@@ -193,7 +194,8 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
   const tag = selectedCandidate?.enclosingTag || hunk.hints?.enclosingTag || '';
   const heading = selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
   const lore = hunk.hints?.matchedLorebook || '';
-  const anchor = lore || tag || heading || hunk.hints?.stableKeySeed || hunk.id;
+  const containerAnchor = lore || tag || heading;
+  const anchor = containerAnchor || hunk.hints?.stableKeySeed || hunk.id;
   // Additive chronological entries and distinct RAG memory episodes inside a frozen rolling tail
   // slot must NOT overwrite/supersede each other merely because they landed at the same line index;
   // key them by content-prefix hash so each episode keeps its own identity and hits `mode: 'ref'`
@@ -204,8 +206,39 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
     selectedCandidate &&
     (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph')
   ) {
-    const stableAnchor = lore || tag || heading || 'mem';
+    const stableAnchor = containerAnchor || 'mem';
     return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`;
+  }
+  // Sub-container granularity (L0_line / L1_paragraph): differentiate independent fields/lines
+  // inside the same enclosing tag/heading/lorebook so independent edits (e.g. HP + Gold inside
+  // <Status>) do not collide onto the container key and silently drop one another, while
+  // repeated edits to the SAME field still resolve to the same persistent key (`supersedes`).
+  if (
+    selectedCandidate &&
+    (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph')
+  ) {
+    const fieldId = extractStableFieldId(selectedCandidate.text, { enclosingTag: tag });
+    const relPos = Number.isInteger(selectedCandidate.relLineInContainer)
+      ? `rel${selectedCandidate.relLineInContainer}`
+      : Number.isInteger(selectedCandidate.lineStart)
+        ? `line${selectedCandidate.lineStart}`
+        : Number.isInteger(hunk.bLineStart)
+          ? `line${hunk.bLineStart}`
+          : null;
+    if (fieldId) {
+      const fieldSuffix =
+        selectedCandidate.fieldDuplicateInContainer && relPos
+          ? `field:${fieldId}:${relPos}`
+          : `field:${fieldId}`;
+      if (containerAnchor) {
+        return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${containerAnchor}:${fieldSuffix}`;
+      }
+      return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${fieldSuffix}`;
+    }
+    if (containerAnchor && relPos) {
+      const subKind = selectedCandidate.level === 'L1_paragraph' ? 'para' : 'line';
+      return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${containerAnchor}:${subKind}:${relPos}`;
+    }
   }
   return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${anchor}`;
 }
@@ -917,7 +950,11 @@ function buildTurnItemsFromResolvedEntries(
     if (!blockText) continue;
 
     // Deduplicate identical or strictly contained character spans within the same message
-    if (selectedCandidate) {
+    const hasNumericSpan =
+      selectedCandidate &&
+      Number.isFinite(selectedCandidate.start) &&
+      Number.isFinite(selectedCandidate.end);
+    if (hasNumericSpan) {
       const existingSpans = selectedSpansByMsg.get(hunk.messageIndex) || [];
       const covered = existingSpans.some(
         (sp) => sp.start <= selectedCandidate.start && selectedCandidate.end <= sp.end
@@ -927,8 +964,26 @@ function buildTurnItemsFromResolvedEntries(
       selectedSpansByMsg.set(hunk.messageIndex, existingSpans);
     }
 
-    const blockKey = buildBlockKey(hunk, decision, selectedCandidate);
-    if (seenKeysThisTurn.has(blockKey)) continue;
+    let blockKey = buildBlockKey(hunk, decision, selectedCandidate);
+    if (seenKeysThisTurn.has(blockKey)) {
+      if (!selectedCandidate) continue;
+      // Independent non-overlapping span whose persistent key still collided: disambiguate
+      // deterministically instead of silently dropping the edit.
+      const spanDisambig = Number.isInteger(selectedCandidate.relLineInContainer)
+        ? `rel${selectedCandidate.relLineInContainer}`
+        : Number.isInteger(selectedCandidate.lineStart)
+          ? `line${selectedCandidate.lineStart}`
+          : hasNumericSpan
+            ? `span${selectedCandidate.start}_${selectedCandidate.end}`
+            : `hunk${idx}`;
+      let candidateKey = `${blockKey}:${spanDisambig}`;
+      let dupIdx = 2;
+      while (seenKeysThisTurn.has(candidateKey)) {
+        candidateKey = `${blockKey}:${spanDisambig}:${dupIdx}`;
+        dupIdx += 1;
+      }
+      blockKey = candidateKey;
+    }
     seenKeysThisTurn.add(blockKey);
 
     const contentHash = hashText(blockText);
@@ -2907,6 +2962,12 @@ export async function processRequestTurn({
           }
         }
         if (changedAny) {
+          resolvedEntries.sort((a, b) => {
+            if (a.hunk.messageIndex === b.hunk.messageIndex) {
+              return b.spanWidth - a.spanWidth || a.origOrder - b.origOrder;
+            }
+            return a.origOrder - b.origOrder;
+          });
           builtDelta = buildTurnItemsFromResolvedEntries(
             resolvedEntries,
             priorLatestByKey,
