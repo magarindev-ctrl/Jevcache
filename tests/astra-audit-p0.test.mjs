@@ -9093,3 +9093,455 @@ test('H6: Concurrent identical requests share in-flight Promise (1 Jev call), di
     'Completed pre-clearAllScopes in-flight request MUST NOT resurrect deleted Ledger!'
   );
 });
+
+test('Review #17 H6-R1..R4: queued reset resurrection, delayed removeItem barrier, async FIFO ordering, and insertPosition cache invalidation', async () => {
+  const localStore = new Map();
+  const pluginStore = new Map();
+  let delayRemoveGate = null;
+  let removeStartedResolve = null;
+  const makeLocalDriver = () => ({
+    async getItem(k) { return localStore.has(k) ? localStore.get(k) : null; },
+    async setItem(k, v) { localStore.set(k, v); },
+    async removeItem(k) {
+      if (delayRemoveGate) {
+        if (removeStartedResolve) removeStartedResolve();
+        await delayRemoveGate;
+      }
+      localStore.delete(k);
+    },
+  });
+  const makePluginDriver = () => ({
+    async getItem(k) { return pluginStore.has(k) ? pluginStore.get(k) : null; },
+    async setItem(k, v) { pluginStore.set(k, v); },
+    async removeItem(k) { pluginStore.delete(k); },
+  });
+
+  let delayNextCharLookupGate = null;
+  let charLookupStartedResolve = null;
+  const api = {
+    getLocalPluginStorage: async () => makeLocalDriver(),
+    pluginStorage: makePluginDriver(),
+    getCharacter: async () => {
+      if (delayNextCharLookupGate) {
+        const g = delayNextCharLookupGate;
+        delayNextCharLookupGate = null;
+        if (charLookupStartedResolve) charLookupStartedResolve();
+        await g;
+      }
+      return {
+        chaId: 'char_r17',
+        name: 'R17Char',
+        chatPage: 0,
+        chats: [{
+          id: 'chat_r17',
+          message: [
+            { chatId: 'u1', role: 'user', data: 'u1' },
+            { chatId: 'a1', role: 'char', data: 'a1' },
+            { chatId: 'u2', role: 'user', data: 'u2' },
+            { chatId: 'a2', role: 'char', data: 'a2' },
+            { chatId: 'u3', role: 'user', data: 'u3' },
+            { chatId: 'a3', role: 'char', data: 'a3' },
+            { chatId: 'u4', role: 'user', data: 'u4' },
+          ],
+        }],
+      };
+    },
+  };
+
+  let jevGate = null;
+  let jevStartResolve = null;
+  const fetchFn = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    const answers = {};
+    for (const q of Object.keys(body?.questions || {})) {
+      if (q.endsWith('_action')) answers[q] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.95 };
+      else if (q.endsWith('_boundary')) answers[q] = { type: 'choice', choice: 'L0_line', confidence: 0.95 };
+      else if (q.endsWith('_source')) answers[q] = { type: 'choice', choice: 'status_tracker', confidence: 0.95 };
+      else if (q.endsWith('_contradiction')) answers[q] = { type: 'noul', noul: 0.1 };
+      else if (q.endsWith('_priority')) answers[q] = { type: 'score', score: 1.5 };
+    }
+    const g = jevGate;
+    if (g) {
+      jevGate = null;
+      if (jevStartResolve) jevStartResolve();
+      await g;
+    }
+    const payload = JSON.stringify({ model: 'typesafe/jev-1.14-test', answers, usage: { input_tokens: 100, output_tokens: 10, cost: 0.00001 } });
+    return { ok: true, status: 200, async json() { return JSON.parse(payload); }, async text() { return payload; } };
+  };
+
+  let clock = 1000;
+  const ctrl = createJevcacheController(api, { fetchFn, nowFn: () => clock });
+  await ctrl.saveSettings({
+    ...DEFAULT_SETTINGS,
+    enabled: true,
+    apiProvider: 'openrouter',
+    insertPosition: 'before_last_user',
+    blueprintReuseEnabled: false,
+    tailOptimizationEnabled: false,
+  });
+  await ctrl.saveApiKey('sk-or-v1-test-r17', 'openrouter');
+
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const mkTurn = (hp, ids) => [
+    { role: 'system', content: `${pad}<Status>\nHP: ${hp}\n</Status>` },
+    marker,
+    ...ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', memo: id, content: id })),
+  ];
+  const t1 = mkTurn(100, 'u1');
+  const t2 = mkTurn(90, 'u1 a1 u2');
+  const t3 = mkTurn(80, 'u1 a1 u2 a2 u3');
+  const t4 = mkTurn(70, 'u1 a1 u2 a2 u3 a3 u4');
+
+  // H6-R1: Queued Turns 3 and 4 behind blocked Turn 2 MUST NOT resurrect scope after manualReset or clearAllScopes
+  for (const resetMode of ['manual', 'clearAll']) {
+    await ctrl.handleBeforeRequest(t1, 'model');
+    clock += 1000;
+    let releaseT2;
+    const t2Started = new Promise((r) => { jevStartResolve = r; });
+    jevGate = new Promise((r) => { releaseT2 = r; });
+    const p2 = ctrl.handleBeforeRequest(t2, 'model');
+    await t2Started;
+    const p3 = ctrl.handleBeforeRequest(t3, 'model');
+    const p4 = ctrl.handleBeforeRequest(t4, 'model');
+    await new Promise((r) => setTimeout(r, 10));
+    if (resetMode === 'manual') await ctrl.manualResetCurrentScope();
+    else await ctrl.clearAllScopes();
+    assert.equal(await ctrl.getCurrentScopeSummary(), null, `H6-R1 (${resetMode}): empty right after reset`);
+    releaseT2();
+    await Promise.all([p2, p3, p4]);
+    assert.equal(await ctrl.getCurrentScopeSummary(), null, `H6-R1 (${resetMode}): queued turns must NOT resurrect scope`);
+  }
+
+  // H6-R2: Request arriving during delayed removeItem() waits on reset barrier and cannot resurrect old ledger
+  clock += 1000;
+  await ctrl.handleBeforeRequest(t1, 'model');
+  clock += 1000;
+  await ctrl.handleBeforeRequest(t2, 'model');
+  assert.equal((await ctrl.getCurrentScopeSummary())?.turnsCount, 1);
+  let releaseRemove;
+  const removeStarted = new Promise((r) => { removeStartedResolve = r; });
+  delayRemoveGate = new Promise((r) => { releaseRemove = r; });
+  const pReset = ctrl.manualResetCurrentScope();
+  await removeStarted;
+  clock += 1000;
+  const pAfterReset = ctrl.handleBeforeRequest(t3, 'model');
+  await new Promise((r) => setTimeout(r, 10));
+  delayRemoveGate = null;
+  releaseRemove();
+  await Promise.all([pReset, pAfterReset]);
+  assert.equal((await ctrl.getCurrentScopeSummary())?.turnsCount, 0, 'H6-R2: Turn 3 after reset must start fresh baseline (0 ledger turns), not merge old Turn 2 ledger');
+
+  // H6-R3: Delayed getCharacter on Turn 2 cannot commit over newer Turn 3
+  await ctrl.manualResetCurrentScope();
+  clock += 1000;
+  await ctrl.handleBeforeRequest(t1, 'model');
+  let releaseCharLookup;
+  const lookupStarted = new Promise((r) => { charLookupStartedResolve = r; });
+  delayNextCharLookupGate = new Promise((r) => { releaseCharLookup = r; });
+  clock += 1000;
+  const pSlow2 = ctrl.handleBeforeRequest(t2, 'model');
+  await lookupStarted;
+  clock += 1000;
+  const pFast3 = ctrl.handleBeforeRequest(t3, 'model');
+  await new Promise((r) => setTimeout(r, 10));
+  releaseCharLookup();
+  await Promise.all([pSlow2, pFast3]);
+  assert.equal((await ctrl.getCurrentScopeSummary())?.turnsCount, 2, 'H6-R3: Turn 2 and Turn 3 must commit in FIFO order (2 ledger turns)');
+
+  // H6-R4: Changing insertPosition invalidates recent-request cache immediately
+  await ctrl.manualResetCurrentScope();
+  clock += 1000;
+  await ctrl.handleBeforeRequest(t1, 'model');
+  clock += 1000;
+  const outBefore = await ctrl.handleBeforeRequest(t2, 'model');
+  const idxDeltaBefore = outBefore.findIndex((m) => m.name === DELTA_MSG_NAME);
+  const idxU2Before = outBefore.findIndex((m) => m.memo === 'u2');
+  assert.ok(idxDeltaBefore >= 0 && idxDeltaBefore < idxU2Before, 'H6-R4: initial delta before u2');
+  await ctrl.saveSettings({
+    ...DEFAULT_SETTINGS,
+    enabled: true,
+    apiProvider: 'openrouter',
+    insertPosition: 'after_last_user',
+    blueprintReuseEnabled: false,
+    tailOptimizationEnabled: false,
+  });
+  clock += 1000;
+  const outAfter = await ctrl.handleBeforeRequest(t2, 'model');
+  assert.notDeepEqual(outAfter, outBefore, 'H6-R4: changing insertPosition must NOT return cached before_last_user output');
+  assert.ok(!outAfter.some((m) => m.name === DELTA_MSG_NAME), 'H6-R4: insertPosition change triggers clean rebase instead of replaying old delta placement');
+  assert.ok(outAfter[0].content.includes('HP: 90'), 'H6-R4: rebased prompt reflects latest HP: 90');
+  clock += 1000;
+  const outT3After = await ctrl.handleBeforeRequest(t3, 'model');
+  const idxDeltaT3 = outT3After.findIndex((m) => m.name === DELTA_MSG_NAME);
+  const idxU3 = outT3After.findIndex((m) => m.memo === 'u3');
+  assert.ok(idxDeltaT3 > idxU3, 'H6-R4: subsequent Turn 3 delta is placed after u3 under after_last_user');
+});
+
+test('Review #17 H4-R1/R2, H5-R1/R2, H2-R12, H1-R71: structured append_last_user, caption edits, ignore field isolation, v2 rejection, disappearing borrowed refs, and partial removal dedup', async () => {
+  const pad = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n`;
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const jev = makeL0Jev('status_tracker');
+
+  // H4-R1: append_last_user preserves structured multimodal content array without [object Object]
+  {
+    const structuredU2 = {
+      role: 'user',
+      memo: 'u2',
+      content: [
+        { type: 'text', text: 'look at this' },
+        { inlineData: { mimeType: 'image/png', data: 'AAAA' } },
+      ],
+    };
+    const r0 = await processRequestTurn({
+      scopeKey: 'h4r1',
+      currRawMessages: [{ role: 'system', content: `${pad}<Status>\nHP: 100\n</Status>` }, marker, { role: 'user', memo: 'u1', content: 'u1' }],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, insertPosition: 'append_last_user', blueprintReuseEnabled: false },
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+    });
+    const r1 = await processRequestTurn({
+      scopeKey: 'h4r1',
+      currRawMessages: [
+        { role: 'system', content: `${pad}<Status>\nHP: 80\n</Status>` },
+        marker,
+        { role: 'user', memo: 'u1', content: 'u1' },
+        { role: 'assistant', memo: 'a1', content: 'a1' },
+        structuredU2,
+      ],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, insertPosition: 'append_last_user', blueprintReuseEnabled: false },
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+    });
+    const outU2 = r1.messages.find((m) => m.memo === 'u2');
+    assert.ok(Array.isArray(outU2.content), 'H4-R1: structured content must remain an Array');
+    assert.equal(outU2.content[0].text, 'look at this');
+    assert.equal(outU2.content[1].inlineData.data, 'AAAA');
+    assert.ok(outU2.content[2].text.includes('HP: 80'));
+  }
+
+  // H4-R2: caption-only edit on structured content[] and parts[] forces rebase and delivers updated caption
+  for (const kind of ['content', 'parts']) {
+    const mkMsg = (caption) =>
+      kind === 'content'
+        ? { role: 'user', content: [{ type: 'text', text: caption }, { inlineData: { mimeType: 'image/png', data: 'IMG_SAME' } }] }
+        : { role: 'user', content: '', parts: [{ text: caption }, { inlineData: { mimeType: 'image/png', data: 'IMG_SAME' } }] };
+    const r0 = await processRequestTurn({
+      scopeKey: `h4r2_${kind}`,
+      currRawMessages: [{ role: 'system', content: `${pad}<Status>\nHP: 100\n</Status>` }, mkMsg('sunny'), marker, { role: 'user', memo: 'u1', content: 'u1' }],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false },
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+    });
+    const r1 = await processRequestTurn({
+      scopeKey: `h4r2_${kind}`,
+      currRawMessages: [
+        { role: 'system', content: `${pad}<Status>\nHP: 100\n</Status>` },
+        mkMsg('rainy'),
+        marker,
+        { role: 'user', memo: 'u1', content: 'u1' },
+        { role: 'assistant', memo: 'a1', content: 'a1' },
+        { role: 'user', memo: 'u2', content: 'u2' },
+      ],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false },
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+    });
+    assert.equal(r1.outcome, 'auto_rebase', `H4-R2 (${kind}): caption edit must rebase`);
+    assert.ok(JSON.stringify(r1.messages).includes('rainy') && !JSON.stringify(r1.messages).includes('sunny'));
+  }
+
+  // H5-R1: Confirmed ignore_keep_frozen on Timestamp MUST NOT suppress HP edit or Condition addition in same <Status>
+  {
+    let jevCalls = 0;
+    const selectiveJev = async ({ hunks }) => {
+      jevCalls += 1;
+      return {
+        ok: true,
+        decisions: hunks.map((h) => {
+          const isTs = h.afterText?.includes('Timestamp:');
+          return {
+            hunkId: h.id,
+            action: isTs ? 'ignore_keep_frozen' : 'relocate_to_tail',
+            actionConfidence: 0.96,
+            boundaryLevel: 'L0_line',
+            boundaryConfidence: 0.95,
+            sourceCategory: isTs ? 'noise' : 'status_tracker',
+            sourceConfidence: 0.95,
+            contradictionProb: 0.05,
+            strongOverrideWarning: false,
+            severeContradiction: false,
+            priorityScore: isTs ? 0.1 : 1.8,
+          };
+        }),
+        resolvedModel: 'typesafe/jev-1.14-test',
+        usage: { inputTokens: 100, outputTokens: 10, costUsd: 0.00001 },
+        latencyMs: 20,
+        callCount: 1,
+      };
+    };
+    const mk = (ts, hp, extra = '') => `<Status>\nTimestamp: ${ts}\nHP: ${hp}${extra ? `\n${extra}` : ''}\n</Status>`;
+    const go = (prev, doc, ids) =>
+      processRequestTurn({
+        scopeKey: 'h5r1',
+        currRawMessages: [
+          { role: 'system', content: `${pad}${doc}` },
+          marker,
+          ...ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', memo: id, content: id })),
+        ],
+        prevScopeState: prev?.nextScopeState || null,
+        chatMessageIds: chatIds,
+        liveChatMessageIds: chatIds,
+        settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: true },
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: selectiveJev,
+      });
+    let r = await go(null, mk('10:00', 90), 'u1');
+    r = await go(r, mk('10:01', 90), 'u1 a1 u2');
+    r = await go(r, mk('10:02', 90), 'u1 a1 u2 a2 u3');
+    assert.equal(jevCalls, 2);
+    // Turn 4: HP changes 90 -> 30 in the SAME <Status> container -> MUST call Jev and emit HP: 30!
+    const rHp = await go(r, mk('10:02', 30), 'u1 a1 u2 a2 u3 a3 u4');
+    assert.equal(jevCalls, 3, 'H5-R1: HP change must bypass Timestamp ignore rule and call Jev');
+    assert.ok(rHp.messages.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 30')));
+  }
+
+  // H5-R2: Legacy v2 blueprint with learnedFromTurns:3 but no consistentTransitions is rejected
+  {
+    const legacyV2 = {
+      version: 2,
+      epochId: 'ep_legacy',
+      turnsAnalyzed: 3,
+      updatedAtMs: 3000,
+      resolvedModel: 'test',
+      slots: {
+        'system:0:<Status>': {
+          slotKey: 'system:0:<Status>',
+          changeKind: 'modified',
+          action: 'relocate_to_tail',
+          boundaryLevel: 'L0_line',
+          sourceCategory: 'status_tracker',
+          confidence: 0.96,
+          learnedFromTurns: 3,
+          typicalDeltaChars: 10,
+        },
+      },
+    };
+    const m = matchHunksAgainstBlueprint(
+      [{ id: 'h0', role: 'system', messageIndex: 0, changeKind: 'modified', beforeText: 'HP: 10', afterText: 'HP: 5', hints: { enclosingTag: 'Status' }, candidates: [{ level: 'L0_line', text: 'HP: 5' }] }],
+      legacyV2,
+      DEFAULT_SETTINGS
+    );
+    assert.equal(m.reusedDecisionsByIndex.size, 0, 'H5-R2: legacy v2 blueprint must be rejected');
+  }
+
+  // H1-R71: Unrelated deletion of Alice HP does NOT suppress Alice's SP/XP transfer removal notice
+  {
+    const prevDoc = '[Alice]\nHP: 10\nMP: 50\nSP: 30\nXP: 7';
+    const currDoc = '[Alice]\nMP: 50\n[Bob]\nSP: 30\nXP: 7';
+    const r0 = await processRequestTurn({
+      scopeKey: 'h1r71',
+      currRawMessages: [{ role: 'system', content: `${pad}${prevDoc}` }, marker, { role: 'user', memo: 'u1', content: 'u1' }],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false },
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+    });
+    const r1 = await processRequestTurn({
+      scopeKey: 'h1r71',
+      currRawMessages: [
+        { role: 'system', content: `${pad}${currDoc}` },
+        marker,
+        { role: 'user', memo: 'u1', content: 'u1' },
+        { role: 'assistant', memo: 'a1', content: 'a1' },
+        { role: 'user', memo: 'u2', content: 'u2' },
+      ],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: chatIds,
+      liveChatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false },
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+    });
+    const delta = r1.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+    assert.ok(delta.includes('HP') && delta.includes('SP') && delta.includes('XP'), `H1-R71: must report HP, SP, and XP removals for Alice! Got: ${delta}`);
+  }
+
+  // H2-R12: Existing borrowed ref cannot emit jev_ref_only on the exact turn its source card disappears
+  {
+    const makeCard = (tag, label, count = 75) =>
+      `<${tag}>\n` +
+      Array.from({ length: count }, (_, i) => `- [${label} #${i + 1}] Detailed archive record ${i + 1} for ${label} world state.`).join('\n') +
+      `\n</${tag}>`;
+    const cardA = makeCard('CardAlpha', 'Alpha', 75);
+    const cardB = makeCard('CardBeta', 'Beta', 75);
+    const cardC = makeCard('CardGamma', 'Gamma', 75);
+    const longX =
+      '- [SharedEvent] ' +
+      'This is a long shared narrative paragraph detailing ancient ruins, expedition logistics, faction treaties, weather reports, and tactical assessments across the northern frontier. '.repeat(3) +
+      'END_SHARED';
+    const mockLayout = async ({ candidateSlots }) => ({
+      ok: true,
+      decisions: candidateSlots.map((s) => ({
+        negOffset: s.negOffset,
+        action: 'freeze_base_and_diff',
+        hoistRole: 'keep_role',
+        actionConfidence: 0.96,
+        recencyProb: 0.1,
+      })),
+    });
+    const tc = (n) =>
+      Array.from({ length: 2 * n - 1 }, (_, i) => (i % 2 ? 'a' : 'u') + (1 + Math.floor(i / 2))).join(' ');
+    const ids10 = new Set(tc(10).split(' '));
+    const mk = (ids) =>
+      ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', content: id, memo: id }));
+    const goTail = (prev, n, cards) =>
+      processRequestTurn({
+        scopeKey: 'h2r12',
+        currRawMessages: [
+          { role: 'system', content: `${pad}<Status>\nHP: 100\n</Status>` },
+          marker,
+          ...mk(tc(n)),
+          ...cards.map((c) => ({ role: 'system', content: c })),
+        ],
+        prevScopeState: prev?.nextScopeState || null,
+        chatMessageIds: ids10,
+        liveChatMessageIds: ids10,
+        settings: { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false },
+        apiKey: 'sk-or-v1-test1234',
+        evaluateTailLayoutFn: mockLayout,
+        evaluateJevFn: makeL0Jev('memory_summary'),
+      });
+    let r = await goTail(null, 1, [cardA, cardB, cardC]);
+    r = await goTail(r, 2, [cardA, cardB.replace('</CardBeta>', `${longX}\n</CardBeta>`), cardC]);
+    r = await goTail(r, 3, [cardA.replace('</CardAlpha>', `${longX}\n</CardAlpha>`), cardB.replace('</CardBeta>', `${longX}\n</CardBeta>`), cardC]);
+    r = await goTail(r, 4, [cardA, cardB.replace('</CardBeta>', `${longX}\n</CardBeta>`), cardC]);
+    // Turn 5: Alpha retrieves X again at the exact same turn Beta disappears!
+    r = await goTail(r, 5, [cardA.replace('</CardAlpha>', `${longX}\n</CardAlpha>`), cardC]);
+    const t5Items = r.nextScopeState.ledger.turns.at(-1).items;
+    assert.ok(
+      t5Items.some((it) => it.mode === 'full' && it.text?.includes('END_SHARED')),
+      `H2-R12: Alpha retrieving X when Beta disappears must emit full replacement, got ${JSON.stringify(t5Items)}`
+    );
+    assert.ok(
+      !t5Items.some((it) => it.mode === 'ref'),
+      `H2-R12: must NOT emit retained reference to disappearing Beta, got ${JSON.stringify(t5Items)}`
+    );
+  }
+});

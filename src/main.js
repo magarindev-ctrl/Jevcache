@@ -56,9 +56,36 @@ export function createJevcacheController(api, options = {}) {
   // Short-lived in-memory replay cache so RisuAI's internal retry loop
   // (`while(true)` in request.ts) never triggers a duplicate Jev API call.
   const recentRawCache = new Map();
-  // Per-scope FIFO execution queues and in-flight Promise deduplication (H6).
+  // Per-scope FIFO execution queues, ordered admission chain, monotonic arrival seq, and
+  // in-flight Promise deduplication (H6, H6-R1..R4).
   const scopeQueues = new Map();
   const inFlightByCacheKey = new Map();
+  const lastCommittedSeqByScope = new Map();
+  let admissionChain = Promise.resolve();
+  let nextArrivalSeq = 0;
+
+  function buildSettingsCacheSig(settings, providerSig) {
+    return [
+      providerSig,
+      settings.insertPosition || 'before_last_user',
+      settings.preChatSystemPromotion || 'smart',
+      settings.hoistSystemPreChat !== false ? '1' : '0',
+      settings.tailOptimizationEnabled !== false ? '1' : '0',
+      settings.adaptiveTailRefinement !== false ? '1' : '0',
+      settings.blueprintReuseEnabled !== false ? '1' : '0',
+      settings.maxJevCallsPerTurn || 3,
+      settings.maxChangeRatio ?? 0.3,
+      settings.maxDeltaTokens ?? 16000,
+      settings.maxFrozenTurns ?? 12,
+      settings.implicitTtlSeconds ?? 600,
+    ].join(':');
+  }
+
+  function enqueueAdmission(fn) {
+    const p = admissionChain.then(fn, fn);
+    admissionChain = p.catch(() => {});
+    return p;
+  }
 
   function enqueueScopeTask(scopeKey, taskFn) {
     const key = scopeKey || '__default__';
@@ -119,227 +146,264 @@ export function createJevcacheController(api, options = {}) {
     }
 
     const nowMs = nowFn();
+    // Capture arrival sequence & generation snapshot synchronously BEFORE any async lookup so
+    // resets or newer requests arriving later can never be overwritten by delayed older arrivals (H6-R1..R3).
+    const arrivalSeq = ++nextArrivalSeq;
+    const arrivalGenSnap = storage.captureGenerationSnapshot();
+
     try {
-      const settings = await storage.getSettings();
-      if (!settings.enabled) {
-        return messages;
-      }
+      const admitted = await enqueueAdmission(async () => {
+        const settings = await storage.getSettings();
+        if (!settings.enabled) {
+          return { passthrough: true };
+        }
+        const provider = resolveApiProvider(settings);
+        const providerSig =
+          provider === 'custom'
+            ? `${provider}:${resolveApiEndpoint(settings)}:${resolveModelSlug(settings)}`
+            : `${provider}:${resolveModelSlug(settings)}`;
+        const scope = await resolveChatScope(api, messages, settings);
+        const entryGen = storage.resolveGenerationFromSnapshot(arrivalGenSnap, scope.scopeKey);
+        if (storage.isGenerationStale(scope.scopeKey, entryGen)) {
+          return { passthrough: true };
+        }
+        const rawHash = rawMessagesHash(messages);
+        const cacheKey = `${scope.scopeKey}:${buildSettingsCacheSig(settings, providerSig)}:${rawHash}`;
 
-      const provider = resolveApiProvider(settings);
-      const providerSig =
-        provider === 'custom'
-          ? `${provider}:${resolveApiEndpoint(settings)}:${resolveModelSlug(settings)}`
-          : `${provider}:${resolveModelSlug(settings)}`;
-      const scope = await resolveChatScope(api, messages, settings);
-      const rawHash = rawMessagesHash(messages);
-      const cacheKey = `${scope.scopeKey}:${providerSig}:${settings.preChatSystemPromotion || 'smart'}:${settings.hoistSystemPreChat !== false ? '1' : '0'}:${settings.tailOptimizationEnabled !== false ? '1' : '0'}:${settings.adaptiveTailRefinement !== false ? '1' : '0'}:${settings.maxJevCallsPerTurn || 3}:${rawHash}`;
+        pruneRecentCache(nowFn());
+        const recent = recentRawCache.get(cacheKey);
+        if (
+          recent &&
+          nowFn() - recent.at <= RECENT_REQUEST_TTL_MS &&
+          !storage.isGenerationStale(scope.scopeKey, recent.gen)
+        ) {
+          return { cachedMessages: cloneMessages(recent.messages) };
+        }
 
-      pruneRecentCache(nowMs);
-      const recent = recentRawCache.get(cacheKey);
-      if (
-        recent &&
-        nowMs - recent.at <= RECENT_REQUEST_TTL_MS &&
-        !storage.isGenerationStale(scope.scopeKey, recent.gen)
-      ) {
-        return cloneMessages(recent.messages);
-      }
+        const existingInFlight = inFlightByCacheKey.get(cacheKey);
+        if (existingInFlight && !storage.isGenerationStale(scope.scopeKey, existingInFlight.gen)) {
+          return { sharedPromise: existingInFlight.promise };
+        }
 
-      const existingInFlight = inFlightByCacheKey.get(cacheKey);
-      if (existingInFlight && !storage.isGenerationStale(scope.scopeKey, existingInFlight.gen)) {
-        const sharedMessages = await existingInFlight.promise;
+        const workPromise = enqueueScopeTask(scope.scopeKey, async () => {
+          // Reject stale queued requests BEFORE reading state or calling Jev (H6-R1, H6-R3).
+          if (storage.isGenerationStale(scope.scopeKey, entryGen)) {
+            return cloneMessages(messages);
+          }
+          const lastSeq = lastCommittedSeqByScope.get(scope.scopeKey) || 0;
+          if (arrivalSeq < lastSeq) {
+            return cloneMessages(messages);
+          }
+
+          const execNowMs = nowFn();
+          pruneRecentCache(execNowMs);
+          const queuedHit = recentRawCache.get(cacheKey);
+          if (
+            queuedHit &&
+            execNowMs - queuedHit.at <= RECENT_REQUEST_TTL_MS &&
+            !storage.isGenerationStale(scope.scopeKey, queuedHit.gen)
+          ) {
+            return cloneMessages(queuedHit.messages);
+          }
+
+          const [prevScopeState, apiKey] = await Promise.all([
+            storage.getScopeState(scope.scopeKey),
+            storage.getApiKey(provider),
+          ]);
+          // Re-verify generation after waiting on storage reset barriers (H6-R2).
+          if (storage.isGenerationStale(scope.scopeKey, entryGen)) {
+            return cloneMessages(messages);
+          }
+
+          const result = await processRequestTurn({
+            scopeKey: scope.scopeKey,
+            currRawMessages: messages,
+            prevScopeState,
+            chatMessageIds: scope.chatMessageIds,
+            liveChatMessageIds: scope.liveChatMessageIds,
+            chatMeta: scope.chatMeta,
+            lorebookHints: scope.lorebookHints,
+            settings,
+            apiKey,
+            nowMs: execNowMs,
+            evaluateJevFn: ({ hunks, apiKey: key, settings: cfg, threeTurnProfile, maxBatches }) =>
+              evaluateHunksWithJev({
+                hunks,
+                apiKey: key,
+                settings: cfg,
+                threeTurnProfile,
+                maxBatches,
+                fetchFn,
+                api,
+              }),
+            evaluateTailLayoutFn: ({ candidateSlots, contextInfo, apiKey: key, settings: cfg }) =>
+              evaluateTailLayoutWithJev({
+                candidateSlots,
+                contextInfo,
+                apiKey: key,
+                settings: cfg,
+                fetchFn,
+                api,
+              }),
+            evaluateTailRefinementFn: ({ candidates, tailContext, apiKey: key, settings: cfg }) =>
+              evaluateTailRefinementWithJev({
+                candidates,
+                tailContext,
+                apiKey: key,
+                settings: cfg,
+                fetchFn,
+                api,
+              }),
+          });
+
+          const isStale =
+            storage.isGenerationStale(scope.scopeKey, entryGen) ||
+            arrivalSeq < (lastCommittedSeqByScope.get(scope.scopeKey) || 0);
+          if (result.nextScopeState && !isStale) {
+            const saved = await storage.saveScopeState(scope.scopeKey, result.nextScopeState, entryGen);
+            if (saved) {
+              lastCommittedSeqByScope.set(
+                scope.scopeKey,
+                Math.max(lastCommittedSeqByScope.get(scope.scopeKey) || 0, arrivalSeq)
+              );
+            }
+          }
+
+          if (!isStale && !storage.isGenerationStale(scope.scopeKey, entryGen)) {
+            recentRawCache.set(cacheKey, {
+              at: execNowMs,
+              gen: entryGen,
+              messages: cloneMessages(result.messages),
+            });
+          }
+
+          // Update usage.cost and cache stats
+          await storage.updateStats((st) => {
+            st.totalRequests += 1;
+            if (
+              result.outcome === 'fast_path' ||
+              result.outcome === 'fast_path_replay' ||
+              (result.outcome === 'continue_transient' && result.prefixPreserved)
+            ) {
+              st.fastPathSkips += 1;
+            }
+            if (result.summary?.blueprintReusedCount > 0 && result.summary?.jevEvaluatedCount === 0) {
+              st.blueprintReuseHits = (st.blueprintReuseHits || 0) + 1;
+            }
+            if (result.prefixPreserved) {
+              st.prefixKeptCount += 1;
+            }
+            if (result.outcome === 'auto_rebase') {
+              st.autoRebaseCount += 1;
+            }
+            if (result.summary) {
+              st.relocatedBlocksCount += result.summary.relocatedCount || 0;
+              st.refDeduplicatedCount += result.summary.refCount || 0;
+            }
+            if (result.jevResult) {
+              if (result.jevResult.ok) {
+                st.jevCalls += result.jevResult.callCount || 1;
+                st.jevInputTokens += result.jevResult.usage?.inputTokens || 0;
+                st.jevCostUsd += result.jevResult.usage?.costUsd || 0;
+                st.jevTotalLatencyMs += result.jevResult.latencyMs || 0;
+                if (result.jevResult.resolvedModel) {
+                  st.lastResolvedModel = result.jevResult.resolvedModel;
+                }
+              } else {
+                st.jevErrors += 1;
+              }
+            }
+          });
+
+          if (settings.debugLogging) {
+            const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
+            const diagPayload = {
+              ...(result.diag || {}),
+              ...(getHookOrder ? { hookOrder: getHookOrder() } : {}),
+              rawShape: summarizeMessageShape(messages),
+              outShape: summarizeMessageShape(result.messages),
+            };
+            await storage.appendLog(severity, `request.${result.outcome}`, {
+              v: VERSION,
+              scopeKey: scope.scopeKey,
+              reason: result.reason || null,
+              prefixPreserved: result.prefixPreserved,
+              error: result.error || null,
+              summary: result.summary || null,
+              diag: diagPayload,
+              jev: result.jevResult
+                ? {
+                    ok: result.jevResult.ok,
+                    provider,
+                    model: result.jevResult.resolvedModel || null,
+                    calls: result.jevResult.callCount || 0,
+                    stages: result.jevResult.stages || [],
+                    latencyMs: result.jevResult.latencyMs || 0,
+                    inputTokens: result.jevResult.usage?.inputTokens || 0,
+                    costUsd: result.jevResult.usage?.costUsd || 0,
+                    ...(result.jevResult.tailLayoutDecisions?.length
+                      ? {
+                          tailLayout: result.jevResult.tailLayoutDecisions.map((d) => ({
+                            negOffset: d.negOffset,
+                            action: d.action,
+                            role: d.hoistRole,
+                            conf: Number((d.actionConfidence || 0).toFixed(2)),
+                            recency: Number((d.recencyProb || 0).toFixed(2)),
+                          })),
+                        }
+                      : {}),
+                    decisions: (result.jevResult.decisions || []).map((d) => ({
+                      id: d.hunkId,
+                      action: d.action,
+                      actionConf: Number((d.actionConfidence || 0).toFixed(2)),
+                      boundary: d.boundaryLevel,
+                      source: d.sourceCategory,
+                      contradiction: Number((d.contradictionProb || 0).toFixed(2)),
+                    })),
+                    ...(result.jevResult.refinementDecisions?.length
+                      ? {
+                          refinement: result.jevResult.refinementDecisions.map((d) => ({
+                            id: d.hunkId,
+                            source: d.sourceCategory,
+                            action: d.action,
+                            conf: Number((d.confidence || 0).toFixed(2)),
+                          })),
+                        }
+                      : {}),
+                  }
+                : null,
+            });
+          }
+
+          if (onRequestCompleted) {
+            try {
+              onRequestCompleted();
+            } catch {
+              // Ignore post-request hook scheduling errors
+            }
+          }
+
+          return result.messages;
+        });
+
+        const inFlightEntry = { promise: workPromise, gen: entryGen, scopeKey: scope.scopeKey };
+        inFlightByCacheKey.set(cacheKey, inFlightEntry);
+        return { workPromise, cacheKey, inFlightEntry };
+      });
+
+      if (admitted.passthrough) return messages;
+      if (admitted.cachedMessages) return admitted.cachedMessages;
+      if (admitted.sharedPromise) {
+        const sharedMessages = await admitted.sharedPromise;
         return cloneMessages(sharedMessages);
       }
 
-      const entryGen = storage.getScopeGeneration(scope.scopeKey);
-      const workPromise = enqueueScopeTask(scope.scopeKey, async () => {
-        const execNowMs = nowFn();
-        pruneRecentCache(execNowMs);
-        const queuedHit = recentRawCache.get(cacheKey);
-        if (
-          queuedHit &&
-          execNowMs - queuedHit.at <= RECENT_REQUEST_TTL_MS &&
-          !storage.isGenerationStale(scope.scopeKey, queuedHit.gen)
-        ) {
-          return cloneMessages(queuedHit.messages);
-        }
-
-        const execGen = storage.getScopeGeneration(scope.scopeKey);
-        const [prevScopeState, apiKey] = await Promise.all([
-          storage.getScopeState(scope.scopeKey),
-          storage.getApiKey(provider),
-        ]);
-
-        const result = await processRequestTurn({
-          scopeKey: scope.scopeKey,
-          currRawMessages: messages,
-          prevScopeState,
-          chatMessageIds: scope.chatMessageIds,
-          liveChatMessageIds: scope.liveChatMessageIds,
-          chatMeta: scope.chatMeta,
-          lorebookHints: scope.lorebookHints,
-          settings,
-          apiKey,
-          nowMs: execNowMs,
-          evaluateJevFn: ({ hunks, apiKey: key, settings: cfg, threeTurnProfile, maxBatches }) =>
-            evaluateHunksWithJev({
-              hunks,
-              apiKey: key,
-              settings: cfg,
-              threeTurnProfile,
-              maxBatches,
-              fetchFn,
-              api,
-            }),
-          evaluateTailLayoutFn: ({ candidateSlots, contextInfo, apiKey: key, settings: cfg }) =>
-            evaluateTailLayoutWithJev({
-              candidateSlots,
-              contextInfo,
-              apiKey: key,
-              settings: cfg,
-              fetchFn,
-              api,
-            }),
-          evaluateTailRefinementFn: ({ candidates, tailContext, apiKey: key, settings: cfg }) =>
-            evaluateTailRefinementWithJev({
-              candidates,
-              tailContext,
-              apiKey: key,
-              settings: cfg,
-              fetchFn,
-              api,
-            }),
-        });
-
-        const isStale = storage.isGenerationStale(scope.scopeKey, execGen);
-        if (result.nextScopeState && !isStale) {
-          await storage.saveScopeState(scope.scopeKey, result.nextScopeState, execGen);
-        }
-
-        if (!isStale && !storage.isGenerationStale(scope.scopeKey, execGen)) {
-          recentRawCache.set(cacheKey, {
-            at: execNowMs,
-            gen: execGen,
-            messages: cloneMessages(result.messages),
-          });
-        }
-
-        // Update usage.cost and cache stats
-        await storage.updateStats((st) => {
-          st.totalRequests += 1;
-          if (
-            result.outcome === 'fast_path' ||
-            result.outcome === 'fast_path_replay' ||
-            (result.outcome === 'continue_transient' && result.prefixPreserved)
-          ) {
-            st.fastPathSkips += 1;
-          }
-          if (result.summary?.blueprintReusedCount > 0 && result.summary?.jevEvaluatedCount === 0) {
-            st.blueprintReuseHits = (st.blueprintReuseHits || 0) + 1;
-          }
-          if (result.prefixPreserved) {
-            st.prefixKeptCount += 1;
-          }
-          if (result.outcome === 'auto_rebase') {
-            st.autoRebaseCount += 1;
-          }
-          if (result.summary) {
-            st.relocatedBlocksCount += result.summary.relocatedCount || 0;
-            st.refDeduplicatedCount += result.summary.refCount || 0;
-          }
-          if (result.jevResult) {
-            if (result.jevResult.ok) {
-              st.jevCalls += result.jevResult.callCount || 1;
-              st.jevInputTokens += result.jevResult.usage?.inputTokens || 0;
-              st.jevCostUsd += result.jevResult.usage?.costUsd || 0;
-              st.jevTotalLatencyMs += result.jevResult.latencyMs || 0;
-              if (result.jevResult.resolvedModel) {
-                st.lastResolvedModel = result.jevResult.resolvedModel;
-              }
-            } else {
-              st.jevErrors += 1;
-            }
-          }
-        });
-
-        if (settings.debugLogging) {
-          const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
-          const diagPayload = {
-            ...(result.diag || {}),
-            ...(getHookOrder ? { hookOrder: getHookOrder() } : {}),
-            rawShape: summarizeMessageShape(messages),
-            outShape: summarizeMessageShape(result.messages),
-          };
-          await storage.appendLog(severity, `request.${result.outcome}`, {
-            v: VERSION,
-            scopeKey: scope.scopeKey,
-            reason: result.reason || null,
-            prefixPreserved: result.prefixPreserved,
-            error: result.error || null,
-            summary: result.summary || null,
-            diag: diagPayload,
-            jev: result.jevResult
-              ? {
-                  ok: result.jevResult.ok,
-                  provider,
-                  model: result.jevResult.resolvedModel || null,
-                  calls: result.jevResult.callCount || 0,
-                  stages: result.jevResult.stages || [],
-                  latencyMs: result.jevResult.latencyMs || 0,
-                  inputTokens: result.jevResult.usage?.inputTokens || 0,
-                  costUsd: result.jevResult.usage?.costUsd || 0,
-                  ...(result.jevResult.tailLayoutDecisions?.length
-                    ? {
-                        tailLayout: result.jevResult.tailLayoutDecisions.map((d) => ({
-                          negOffset: d.negOffset,
-                          action: d.action,
-                          role: d.hoistRole,
-                          conf: Number((d.actionConfidence || 0).toFixed(2)),
-                          recency: Number((d.recencyProb || 0).toFixed(2)),
-                        })),
-                      }
-                    : {}),
-                  decisions: (result.jevResult.decisions || []).map((d) => ({
-                    id: d.hunkId,
-                    action: d.action,
-                    actionConf: Number((d.actionConfidence || 0).toFixed(2)),
-                    boundary: d.boundaryLevel,
-                    source: d.sourceCategory,
-                    contradiction: Number((d.contradictionProb || 0).toFixed(2)),
-                  })),
-                  ...(result.jevResult.refinementDecisions?.length
-                    ? {
-                        refinement: result.jevResult.refinementDecisions.map((d) => ({
-                          id: d.hunkId,
-                          source: d.sourceCategory,
-                          action: d.action,
-                          conf: Number((d.confidence || 0).toFixed(2)),
-                        })),
-                      }
-                    : {}),
-                }
-              : null,
-          });
-        }
-
-        if (onRequestCompleted) {
-          try {
-            onRequestCompleted();
-          } catch {
-            // Ignore post-request hook scheduling errors
-          }
-        }
-
-        return result.messages;
-      });
-
-      const inFlightEntry = { promise: workPromise, gen: entryGen, scopeKey: scope.scopeKey };
-      inFlightByCacheKey.set(cacheKey, inFlightEntry);
       try {
-        const outMessages = await workPromise;
+        const outMessages = await admitted.workPromise;
         return cloneMessages(outMessages);
       } finally {
-        if (inFlightByCacheKey.get(cacheKey) === inFlightEntry) {
-          inFlightByCacheKey.delete(cacheKey);
+        if (inFlightByCacheKey.get(admitted.cacheKey) === admitted.inFlightEntry) {
+          inFlightByCacheKey.delete(admitted.cacheKey);
         }
       }
     } catch (err) {
@@ -413,7 +477,11 @@ export function createJevcacheController(api, options = {}) {
     manualResetCurrentScope,
     getCurrentScopeSummary,
     getSettings: () => storage.getSettings(),
-    saveSettings: (next) => storage.saveSettings(next),
+    saveSettings: async (next) => {
+      const saved = await storage.saveSettings(next);
+      invalidateScopeCaches(null);
+      return saved;
+    },
     getApiKey: (provider = 'openrouter') => storage.getApiKey(provider),
     saveApiKey: (key, provider = 'openrouter') => storage.setApiKey(key, provider),
     getLocalStorageKind: () => storage.getLocalStorageKind(),

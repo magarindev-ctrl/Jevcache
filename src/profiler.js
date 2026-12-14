@@ -3,7 +3,35 @@ import { messageFingerprint } from './scope.js';
 import { extractPrefixZone } from './diff.js';
 
 export const MAX_TURN_HISTORY = 3;
-export const BLUEPRINT_VERSION = 2;
+export const BLUEPRINT_VERSION = 3;
+
+function extractHunkIgnoreFieldSignature(hunk) {
+  if (!hunk || typeof hunk !== 'object') return '';
+  const collectFieldIds = (text) => {
+    const ids = new Set();
+    for (const rawLine of String(text || '').split('\n')) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const m = line.match(/^(?:[-*•]\s*)?([A-Za-z0-9가-힣_.\-/ ]{1,40})\s*[:：]\s*\S/);
+      if (m) {
+        ids.add(m[1].trim().toLowerCase().replace(/\s+/g, ' '));
+      } else {
+        // Non-field prose line inside hunk -> cannot safely restrict to a single learned noise field
+        return null;
+      }
+    }
+    return ids;
+  };
+  const beforeIds = collectFieldIds(hunk.beforeText);
+  const afterIds = collectFieldIds(hunk.afterText);
+  if (!beforeIds || !afterIds || beforeIds.size === 0 || afterIds.size === 0) return '';
+  const bSorted = [...beforeIds].sort().join(',');
+  const aSorted = [...afterIds].sort().join(',');
+  if (bSorted !== aSorted) return '';
+  const owner = String(hunk.hints?.ownerDisplayLabel || '').trim().toLowerCase();
+  const container = String(hunk.hints?.containerInstanceId || hunk.hints?.enclosingTag || '').trim().toLowerCase();
+  return `${container}|${owner}|${aSorted}`;
+}
 
 function compactPreview(text, maxChars = 160) {
   const s = typeof text === 'string' ? text.trim() : '';
@@ -332,20 +360,33 @@ export function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
       continue;
     }
 
-    // Require per-slot independent confirmation (at least 2 distinct-turn consistent Jev
-    // transitions spanning a 3-turn window, H5) before skipping Jev.
-    const effectiveConsistent = Number.isInteger(rule.consistentTransitions)
-      ? rule.consistentTransitions
-      : Number(rule.learnedFromTurns || 0) >= 3
-        ? 2
-        : 0;
+    // Require explicit per-slot independent confirmation (consistentTransitions >= 2, spanning
+    // 3 turns, H5 & H5-R2). Legacy rules without consistentTransitions are rejected.
     const confirmed =
-      effectiveConsistent >= 2 &&
+      Number.isInteger(rule.consistentTransitions) &&
+      rule.consistentTransitions >= 2 &&
       Number(rule.learnedFromTurns || 0) >= 3 &&
       Number(rule.confidence || 0) >= minActionConf;
     if (!confirmed) {
       hunksNeedingJev.push({ hunk, origIndex: i });
       continue;
+    }
+
+    // For `ignore_keep_frozen` rules, require exact field-level & container-level identity match
+    // on `modified` hunks so a learned timestamp noise rule can NEVER silently suppress unrelated
+    // gameplay edits (e.g. HP or added Condition lines) in the same container (H5-R1).
+    if (rule.action === 'ignore_keep_frozen') {
+      const currFieldSig = extractHunkIgnoreFieldSignature(hunk);
+      if (
+        hunk.changeKind !== 'modified' ||
+        rule.changeKind !== 'modified' ||
+        !rule.learnedFieldSignature ||
+        !currFieldSig ||
+        currFieldSig !== rule.learnedFieldSignature
+      ) {
+        hunksNeedingJev.push({ hunk, origIndex: i });
+        continue;
+      }
     }
 
     // Safety anomaly guard: if a known slot suddenly explodes in delta size, re-verify with Jev.
@@ -454,12 +495,15 @@ export function updateBlueprint({
       : existing
         ? Math.max(1, Number(existing.learnedFromTurns || 1) - 1)
         : 0;
+    const currFieldSig = dec.action === 'ignore_keep_frozen' ? extractHunkIgnoreFieldSignature(hunk) : '';
     const decisionMatchesPrev = Boolean(
       existing &&
         existing.action === dec.action &&
         existing.boundaryLevel === dec.boundaryLevel &&
         existing.sourceCategory === dec.sourceCategory &&
-        existing.changeKind === (hunk.changeKind || null)
+        existing.changeKind === (hunk.changeKind || null) &&
+        (dec.action !== 'ignore_keep_frozen' ||
+          (currFieldSig && existing.learnedFieldSignature === currFieldSig))
     );
     const observedTurnCount = sameTurnRepeat ? Math.max(1, prevObserved) : prevObserved + 1;
     const consistentTransitions = sameTurnRepeat
@@ -475,6 +519,7 @@ export function updateBlueprint({
     next.slots[slotKey] = {
       slotKey,
       changeKind: hunk.changeKind || null,
+      ...(currFieldSig ? { learnedFieldSignature: currFieldSig } : {}),
       positionLabel: hunk.hints?.positionLabel || `${hunk.role} #${(hunk.messageIndex ?? 0) + 1}`,
       action: dec.action,
       boundaryLevel: dec.boundaryLevel,

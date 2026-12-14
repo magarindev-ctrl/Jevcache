@@ -978,6 +978,26 @@ export function evaluatePostJevEpochReset(hunks, decisions, settings) {
 /**
  * Insert the formatted delta block into the new tail messages according to `insertPosition`.
  */
+function appendDeltaToUserMessage(target, deltaText) {
+  if (!target || typeof target !== 'object') return target;
+  if (Array.isArray(target.content)) {
+    return {
+      ...target,
+      content: [...target.content, { type: 'text', text: `\n\n${deltaText}` }],
+    };
+  }
+  if (Array.isArray(target.parts)) {
+    return {
+      ...target,
+      parts: [...target.parts, { text: `\n\n${deltaText}` }],
+    };
+  }
+  return {
+    ...target,
+    content: `${target.content || ''}\n\n${deltaText}`,
+  };
+}
+
 function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasShiftedPostSuffix = false) {
   const tail = cloneMessages(newTailMessages);
   if (!deltaText) return tail;
@@ -1007,11 +1027,7 @@ function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasSh
   }
 
   if (insertPosition === 'append_last_user' && lastUserIdx >= 0) {
-    const target = tail[lastUserIdx];
-    tail[lastUserIdx] = {
-      ...target,
-      content: `${target.content || ''}\n\n${deltaText}`,
-    };
+    tail[lastUserIdx] = appendDeltaToUserMessage(tail[lastUserIdx], deltaText);
     return tail;
   }
 
@@ -1389,7 +1405,7 @@ function assembleSlidingChatWithDeltas(
     }));
 
     if (insertPosition === 'append_last_user' && msg.role === 'user') {
-      out.push({ ...msg, content: `${msg.content || ''}\n\n${deltaList.join('\n\n')}` });
+      out.push(appendDeltaToUserMessage(msg, deltaList.join('\n\n')));
     } else if (insertPosition === 'after_last_user' || msg.role === 'assistant') {
       out.push(msg, ...deltaMsgs);
     } else {
@@ -2266,7 +2282,8 @@ function buildTurnItemsFromResolvedEntries(
   carriedEvictedItems,
   turnLabel,
   priorActiveByContentHash = null,
-  baselineRefs = []
+  baselineRefs = [],
+  disappearingScopePrefixes = null
 ) {
   const selectedSpansByMsg = new Map();
   const seenKeysThisTurn = new Set();
@@ -2275,10 +2292,12 @@ function buildTurnItemsFromResolvedEntries(
   const activeEntryIndices = [];
   let seq = 0;
 
-  // Pre-scan keys/containers actively modified or removed in this turn so cross-slot reference
-  // borrowing never attaches to a source key whose content is being superseded in the same turn (H2-R7).
+  // Pre-scan keys/containers actively modified, removed, or disappearing in this turn so
+  // cross-slot reference borrowing & existing borrowed refs never point to a dying source (H2-R7, H2-R12).
   const supersededKeysThisTurn = new Set();
-  const supersededContainerPrefixesThisTurn = new Set();
+  const supersededContainerPrefixesThisTurn = new Set(
+    disappearingScopePrefixes ? [...disappearingScopePrefixes] : []
+  );
   for (let idx = 0; idx < resolvedEntries.length; idx++) {
     const entry = resolvedEntries[idx];
     if (!entry || entry.droppedByRefinement || !entry.blockText) continue;
@@ -5363,6 +5382,8 @@ export async function processRequestTurn({
       if (!existing || existing.length === 0) return false;
       const scopeContainer = scopeRm.explicitRootScope ? null : scopeRm.containerInstanceId || null;
       const scopeOwner = scopeRm.ownerDisplayLabel || scopeRm.removedOwners?.[0]?.display || null;
+      const scopeOwnerKey = scopeRm.removedOwners?.[0]?.key || (scopeOwner ? scopeOwner.toLowerCase() : null);
+      const scopeSpecs = Array.isArray(scopeRm.removedFieldSpecs) ? scopeRm.removedFieldSpecs : [];
       return existing.some((ex) => {
         if (!ex || ex.suppressRemovalNotice) return false;
         const exContainer = ex.explicitRootScope ? null : ex.containerInstanceId || null;
@@ -5371,9 +5392,23 @@ export async function processRequestTurn({
           exContainer === scopeContainer ||
           Boolean(scopeContainer && Array.isArray(ex.ancestorContainerIds) && ex.ancestorContainerIds.includes(scopeContainer));
         if (!containerMatches) return false;
-        if (scopeOwner && exOwner && exOwner === scopeOwner) return true;
-        if (!scopeOwner && !exOwner && exContainer === scopeContainer) return true;
-        return false;
+        // Deduplicate ONLY when the existing notice deactivated the whole owner/container OR
+        // already covers every specific field specification in `scopeRm` (H1-R64, H1-R71).
+        const exDeactivatedOwner = Boolean(
+          scopeOwnerKey &&
+            exOwner === scopeOwner &&
+            ex.scopeSnapshot?.ownerCoverage === 'complete' &&
+            Array.isArray(ex.scopeSnapshot?.activeOwners) &&
+            !ex.scopeSnapshot.activeOwners.includes(scopeOwnerKey)
+        );
+        if (exDeactivatedOwner) return true;
+        if (exContainer !== scopeContainer) return false;
+        if (scopeOwner && exOwner !== scopeOwner) return false;
+        if (!scopeOwner && exOwner) return false;
+        if (scopeSpecs.length === 0) return true;
+        if (ex.removedFieldCoverage === 'overflow' || ex.removedFieldCoverage === 'unknown') return true;
+        const exSpecs = Array.isArray(ex.removedFieldSpecs) ? ex.removedFieldSpecs : [];
+        return scopeSpecs.every((sp) => exSpecs.includes(sp));
       });
     };
 
@@ -5611,7 +5646,8 @@ export async function processRequestTurn({
     carriedEvictedItems,
     turnLabel,
     priorActiveByContentHash,
-    tailBaselineRefs
+    tailBaselineRefs,
+    disappearingScopePrefixesThisTurn
   );
 
   // ============================================================================
@@ -5699,7 +5735,8 @@ export async function processRequestTurn({
             carriedEvictedItems,
             turnLabel,
             priorActiveByContentHash,
-            tailBaselineRefs
+            tailBaselineRefs,
+            disappearingScopePrefixesThisTurn
           );
         }
       }

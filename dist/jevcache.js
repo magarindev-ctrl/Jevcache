@@ -426,6 +426,21 @@ function createStorage(api) {
     };
   }
 
+  function captureGenerationSnapshot() {
+    return {
+      global: globalGeneration,
+      scopes: new Map(scopeGenerations),
+    };
+  }
+
+  function resolveGenerationFromSnapshot(snapshot, scopeKey) {
+    if (!snapshot) return getScopeGeneration(scopeKey);
+    return {
+      global: snapshot.global,
+      scope: scopeKey ? snapshot.scopes.get(scopeKey) || 0 : 0,
+    };
+  }
+
   function bumpScopeGeneration(scopeKey) {
     if (!scopeKey) return getScopeGeneration('');
     scopeGenerations.set(scopeKey, (scopeGenerations.get(scopeKey) || 0) + 1);
@@ -524,6 +539,8 @@ function createStorage(api) {
 
   return {
     getScopeGeneration,
+    captureGenerationSnapshot,
+    resolveGenerationFromSnapshot,
     bumpScopeGeneration,
     bumpGlobalGeneration,
     isGenerationStale,
@@ -584,6 +601,9 @@ function createStorage(api) {
     // --- Per-chat Scope State (Baseline Snapshot + Append Ledger) in device-local LRU ---
     async getScopeState(scopeKey) {
       if (!scopeKey) return null;
+      // Wait for any pending serialized write/delete/clearAllScopes barrier before reading so a
+      // request arriving during a slow removeItem() can never read and resurrect old state (H6-R2).
+      await writeChain;
       const data = await readLocalJson(scopeStorageKey(scopeKey), null);
       if (!data || typeof data !== 'object' || data.scopeKey !== scopeKey) return null;
       return data;
@@ -1975,6 +1995,9 @@ function multimodalFingerprint(msg) {
   });
   return hashText(partHashes.join('|'));
 }
+function hasStructuredContent(msg) {
+  return Boolean(msg && typeof msg === 'object' && (Array.isArray(msg.content) || Array.isArray(msg.parts)));
+}
 function hasMultimodal(msg) {
   return collectMultimodalParts(msg).length > 0;
 }
@@ -1982,9 +2005,10 @@ function messageFingerprint(msg) {
   if (!msg || typeof msg !== 'object') return 'null';
   const role = String(msg.role || '');
   const content = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '');
+  const parts = Array.isArray(msg.parts) ? JSON.stringify(msg.parts) : '';
   const name = typeof msg.name === 'string' ? msg.name : '';
   const mm = multimodalFingerprint(msg);
-  return hashText(`${role}\x00${name}\x00${mm}\x00${content}`);
+  return hashText(`${role}\x00${name}\x00${mm}\x00${content}\x00${parts}`);
 }
 function rawMessagesHash(messages) {
   const list = Array.isArray(messages) ? messages : [];
@@ -9571,7 +9595,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       const origCurrIdx = entry.origIdx;
       const stableMessageId = `m${msgSeq++}`;
       nextPrefixMessageIds[origCurrIdx] = stableMessageId;
-      if (hasMultimodal(msg)) {
+      if (hasMultimodal(msg) || hasStructuredContent(msg)) {
         multimodalChanged = true;
       }
       const text = String(msg?.content || '');
@@ -9624,7 +9648,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       const msg = entry.msg;
       const origPrevIdx = entry.origIdx;
       const stableMessageId = getPrevStableMsgId(origPrevIdx);
-      if (hasMultimodal(msg)) {
+      if (hasMultimodal(msg) || hasStructuredContent(msg)) {
         multimodalChanged = true;
       }
       const text = String(msg?.content || '');
@@ -9668,14 +9692,17 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     const stableMessageId = getPrevStableMsgId(origPrevIdx);
     nextPrefixMessageIds[origCurrIdx] = stableMessageId;
 
-    // Detect multimodal attachment changes unconditionally (both image-only AND simultaneous
-    // text + image edits) so stale attachments are never reused from the frozen prefix (H4).
-    const prevText = String(prevMsg?.content || '');
-    const currText = String(currMsg?.content || '');
-    if (multimodalFingerprint(prevMsg) !== multimodalFingerprint(currMsg)) {
+    // Detect multimodal attachment changes AND any structured content/parts edit (e.g. caption edits
+    // on structured multimodal messages) unconditionally so stale content is never reused (H4, H4-R2).
+    const prevText = typeof prevMsg?.content === 'string' ? prevMsg.content : '';
+    const currText = typeof currMsg?.content === 'string' ? currMsg.content : '';
+    const structuredDiff =
+      (hasStructuredContent(prevMsg) || hasStructuredContent(currMsg)) &&
+      messageFingerprint(prevMsg) !== messageFingerprint(currMsg);
+    if (structuredDiff || multimodalFingerprint(prevMsg) !== multimodalFingerprint(currMsg)) {
       multimodalChanged = true;
       changedChars += Math.ceil(totalPrevChars * 0.4);
-      if (prevText === currText) {
+      if (structuredDiff || prevText === currText) {
         continue;
       }
     }
@@ -9832,12 +9859,15 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     const stableMessageId = getPrevStableMsgId(sp.prevIdx);
     nextPrefixMessageIds[sp.currIdx] = stableMessageId;
     if (messageFingerprint(sp.prevMsg) === messageFingerprint(sp.currMsg)) continue;
-    const prevText = String(sp.prevMsg?.content || '');
-    const currText = String(sp.currMsg?.content || '');
-    if (multimodalFingerprint(sp.prevMsg) !== multimodalFingerprint(sp.currMsg)) {
+    const prevText = typeof sp.prevMsg?.content === 'string' ? sp.prevMsg.content : '';
+    const currText = typeof sp.currMsg?.content === 'string' ? sp.currMsg.content : '';
+    const structuredDiff =
+      (hasStructuredContent(sp.prevMsg) || hasStructuredContent(sp.currMsg)) &&
+      messageFingerprint(sp.prevMsg) !== messageFingerprint(sp.currMsg);
+    if (structuredDiff || multimodalFingerprint(sp.prevMsg) !== multimodalFingerprint(sp.currMsg)) {
       multimodalChanged = true;
       changedChars += Math.ceil(totalPrevChars * 0.4);
-      if (prevText === currText) {
+      if (structuredDiff || prevText === currText) {
         continue;
       }
     } else if (prevText === currText) {
@@ -10223,7 +10253,7 @@ function extractFrozenTailSlotDiffs(
     // A transient tail card that was frozen at baseline disappeared on this turn: emit a compact
     // removal notice with whole-slot invalidation metadata so historical refs are retired (H2-R2).
     if (prevPresent && !currPresent && pm) {
-      if (hasMultimodal(pm)) {
+      if (hasMultimodal(pm) || hasStructuredContent(pm)) {
         multimodalChanged = true;
       }
       const removedText = String(pm.content || '');
@@ -10268,7 +10298,11 @@ function extractFrozenTailSlotDiffs(
     }
 
     if (!pm || !cm) continue;
-    if (multimodalFingerprint(pm) !== multimodalFingerprint(cm)) {
+    if (
+      multimodalFingerprint(pm) !== multimodalFingerprint(cm) ||
+      ((hasStructuredContent(pm) || hasStructuredContent(cm)) &&
+        messageFingerprint(pm) !== messageFingerprint(cm))
+    ) {
       multimodalChanged = true;
     }
     const isReappearing = !prevPresent && currPresent;
@@ -10672,7 +10706,35 @@ function capitalizeRole(role) {
 
   // ===== src/profiler.js =====
 const MAX_TURN_HISTORY = 3;
-const BLUEPRINT_VERSION = 2;
+const BLUEPRINT_VERSION = 3;
+
+function extractHunkIgnoreFieldSignature(hunk) {
+  if (!hunk || typeof hunk !== 'object') return '';
+  const collectFieldIds = (text) => {
+    const ids = new Set();
+    for (const rawLine of String(text || '').split('\n')) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const m = line.match(/^(?:[-*•]\s*)?([A-Za-z0-9가-힣_.\-/ ]{1,40})\s*[:：]\s*\S/);
+      if (m) {
+        ids.add(m[1].trim().toLowerCase().replace(/\s+/g, ' '));
+      } else {
+        // Non-field prose line inside hunk -> cannot safely restrict to a single learned noise field
+        return null;
+      }
+    }
+    return ids;
+  };
+  const beforeIds = collectFieldIds(hunk.beforeText);
+  const afterIds = collectFieldIds(hunk.afterText);
+  if (!beforeIds || !afterIds || beforeIds.size === 0 || afterIds.size === 0) return '';
+  const bSorted = [...beforeIds].sort().join(',');
+  const aSorted = [...afterIds].sort().join(',');
+  if (bSorted !== aSorted) return '';
+  const owner = String(hunk.hints?.ownerDisplayLabel || '').trim().toLowerCase();
+  const container = String(hunk.hints?.containerInstanceId || hunk.hints?.enclosingTag || '').trim().toLowerCase();
+  return `${container}|${owner}|${aSorted}`;
+}
 
 function compactPreview(text, maxChars = 160) {
   const s = typeof text === 'string' ? text.trim() : '';
@@ -10999,20 +11061,33 @@ function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
       continue;
     }
 
-    // Require per-slot independent confirmation (at least 2 distinct-turn consistent Jev
-    // transitions spanning a 3-turn window, H5) before skipping Jev.
-    const effectiveConsistent = Number.isInteger(rule.consistentTransitions)
-      ? rule.consistentTransitions
-      : Number(rule.learnedFromTurns || 0) >= 3
-        ? 2
-        : 0;
+    // Require explicit per-slot independent confirmation (consistentTransitions >= 2, spanning
+    // 3 turns, H5 & H5-R2). Legacy rules without consistentTransitions are rejected.
     const confirmed =
-      effectiveConsistent >= 2 &&
+      Number.isInteger(rule.consistentTransitions) &&
+      rule.consistentTransitions >= 2 &&
       Number(rule.learnedFromTurns || 0) >= 3 &&
       Number(rule.confidence || 0) >= minActionConf;
     if (!confirmed) {
       hunksNeedingJev.push({ hunk, origIndex: i });
       continue;
+    }
+
+    // For `ignore_keep_frozen` rules, require exact field-level & container-level identity match
+    // on `modified` hunks so a learned timestamp noise rule can NEVER silently suppress unrelated
+    // gameplay edits (e.g. HP or added Condition lines) in the same container (H5-R1).
+    if (rule.action === 'ignore_keep_frozen') {
+      const currFieldSig = extractHunkIgnoreFieldSignature(hunk);
+      if (
+        hunk.changeKind !== 'modified' ||
+        rule.changeKind !== 'modified' ||
+        !rule.learnedFieldSignature ||
+        !currFieldSig ||
+        currFieldSig !== rule.learnedFieldSignature
+      ) {
+        hunksNeedingJev.push({ hunk, origIndex: i });
+        continue;
+      }
     }
 
     // Safety anomaly guard: if a known slot suddenly explodes in delta size, re-verify with Jev.
@@ -11121,12 +11196,15 @@ function updateBlueprint({
       : existing
         ? Math.max(1, Number(existing.learnedFromTurns || 1) - 1)
         : 0;
+    const currFieldSig = dec.action === 'ignore_keep_frozen' ? extractHunkIgnoreFieldSignature(hunk) : '';
     const decisionMatchesPrev = Boolean(
       existing &&
         existing.action === dec.action &&
         existing.boundaryLevel === dec.boundaryLevel &&
         existing.sourceCategory === dec.sourceCategory &&
-        existing.changeKind === (hunk.changeKind || null)
+        existing.changeKind === (hunk.changeKind || null) &&
+        (dec.action !== 'ignore_keep_frozen' ||
+          (currFieldSig && existing.learnedFieldSignature === currFieldSig))
     );
     const observedTurnCount = sameTurnRepeat ? Math.max(1, prevObserved) : prevObserved + 1;
     const consistentTransitions = sameTurnRepeat
@@ -11142,6 +11220,7 @@ function updateBlueprint({
     next.slots[slotKey] = {
       slotKey,
       changeKind: hunk.changeKind || null,
+      ...(currFieldSig ? { learnedFieldSignature: currFieldSig } : {}),
       positionLabel: hunk.hints?.positionLabel || `${hunk.role} #${(hunk.messageIndex ?? 0) + 1}`,
       action: dec.action,
       boundaryLevel: dec.boundaryLevel,
@@ -12096,6 +12175,26 @@ function evaluatePostJevEpochReset(hunks, decisions, settings) {
 /**
  * Insert the formatted delta block into the new tail messages according to `insertPosition`.
  */
+function appendDeltaToUserMessage(target, deltaText) {
+  if (!target || typeof target !== 'object') return target;
+  if (Array.isArray(target.content)) {
+    return {
+      ...target,
+      content: [...target.content, { type: 'text', text: `\n\n${deltaText}` }],
+    };
+  }
+  if (Array.isArray(target.parts)) {
+    return {
+      ...target,
+      parts: [...target.parts, { text: `\n\n${deltaText}` }],
+    };
+  }
+  return {
+    ...target,
+    content: `${target.content || ''}\n\n${deltaText}`,
+  };
+}
+
 function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasShiftedPostSuffix = false) {
   const tail = cloneMessages(newTailMessages);
   if (!deltaText) return tail;
@@ -12125,11 +12224,7 @@ function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasSh
   }
 
   if (insertPosition === 'append_last_user' && lastUserIdx >= 0) {
-    const target = tail[lastUserIdx];
-    tail[lastUserIdx] = {
-      ...target,
-      content: `${target.content || ''}\n\n${deltaText}`,
-    };
+    tail[lastUserIdx] = appendDeltaToUserMessage(tail[lastUserIdx], deltaText);
     return tail;
   }
 
@@ -12507,7 +12602,7 @@ function assembleSlidingChatWithDeltas(
     }));
 
     if (insertPosition === 'append_last_user' && msg.role === 'user') {
-      out.push({ ...msg, content: `${msg.content || ''}\n\n${deltaList.join('\n\n')}` });
+      out.push(appendDeltaToUserMessage(msg, deltaList.join('\n\n')));
     } else if (insertPosition === 'after_last_user' || msg.role === 'assistant') {
       out.push(msg, ...deltaMsgs);
     } else {
@@ -13384,7 +13479,8 @@ function buildTurnItemsFromResolvedEntries(
   carriedEvictedItems,
   turnLabel,
   priorActiveByContentHash = null,
-  baselineRefs = []
+  baselineRefs = [],
+  disappearingScopePrefixes = null
 ) {
   const selectedSpansByMsg = new Map();
   const seenKeysThisTurn = new Set();
@@ -13393,10 +13489,12 @@ function buildTurnItemsFromResolvedEntries(
   const activeEntryIndices = [];
   let seq = 0;
 
-  // Pre-scan keys/containers actively modified or removed in this turn so cross-slot reference
-  // borrowing never attaches to a source key whose content is being superseded in the same turn (H2-R7).
+  // Pre-scan keys/containers actively modified, removed, or disappearing in this turn so
+  // cross-slot reference borrowing & existing borrowed refs never point to a dying source (H2-R7, H2-R12).
   const supersededKeysThisTurn = new Set();
-  const supersededContainerPrefixesThisTurn = new Set();
+  const supersededContainerPrefixesThisTurn = new Set(
+    disappearingScopePrefixes ? [...disappearingScopePrefixes] : []
+  );
   for (let idx = 0; idx < resolvedEntries.length; idx++) {
     const entry = resolvedEntries[idx];
     if (!entry || entry.droppedByRefinement || !entry.blockText) continue;
@@ -16481,6 +16579,8 @@ async function processRequestTurn({
       if (!existing || existing.length === 0) return false;
       const scopeContainer = scopeRm.explicitRootScope ? null : scopeRm.containerInstanceId || null;
       const scopeOwner = scopeRm.ownerDisplayLabel || scopeRm.removedOwners?.[0]?.display || null;
+      const scopeOwnerKey = scopeRm.removedOwners?.[0]?.key || (scopeOwner ? scopeOwner.toLowerCase() : null);
+      const scopeSpecs = Array.isArray(scopeRm.removedFieldSpecs) ? scopeRm.removedFieldSpecs : [];
       return existing.some((ex) => {
         if (!ex || ex.suppressRemovalNotice) return false;
         const exContainer = ex.explicitRootScope ? null : ex.containerInstanceId || null;
@@ -16489,9 +16589,23 @@ async function processRequestTurn({
           exContainer === scopeContainer ||
           Boolean(scopeContainer && Array.isArray(ex.ancestorContainerIds) && ex.ancestorContainerIds.includes(scopeContainer));
         if (!containerMatches) return false;
-        if (scopeOwner && exOwner && exOwner === scopeOwner) return true;
-        if (!scopeOwner && !exOwner && exContainer === scopeContainer) return true;
-        return false;
+        // Deduplicate ONLY when the existing notice deactivated the whole owner/container OR
+        // already covers every specific field specification in `scopeRm` (H1-R64, H1-R71).
+        const exDeactivatedOwner = Boolean(
+          scopeOwnerKey &&
+            exOwner === scopeOwner &&
+            ex.scopeSnapshot?.ownerCoverage === 'complete' &&
+            Array.isArray(ex.scopeSnapshot?.activeOwners) &&
+            !ex.scopeSnapshot.activeOwners.includes(scopeOwnerKey)
+        );
+        if (exDeactivatedOwner) return true;
+        if (exContainer !== scopeContainer) return false;
+        if (scopeOwner && exOwner !== scopeOwner) return false;
+        if (!scopeOwner && exOwner) return false;
+        if (scopeSpecs.length === 0) return true;
+        if (ex.removedFieldCoverage === 'overflow' || ex.removedFieldCoverage === 'unknown') return true;
+        const exSpecs = Array.isArray(ex.removedFieldSpecs) ? ex.removedFieldSpecs : [];
+        return scopeSpecs.every((sp) => exSpecs.includes(sp));
       });
     };
 
@@ -16729,7 +16843,8 @@ async function processRequestTurn({
     carriedEvictedItems,
     turnLabel,
     priorActiveByContentHash,
-    tailBaselineRefs
+    tailBaselineRefs,
+    disappearingScopePrefixesThisTurn
   );
 
   // ============================================================================
@@ -16817,7 +16932,8 @@ async function processRequestTurn({
             carriedEvictedItems,
             turnLabel,
             priorActiveByContentHash,
-            tailBaselineRefs
+            tailBaselineRefs,
+            disappearingScopePrefixesThisTurn
           );
         }
       }
@@ -18403,9 +18519,36 @@ function createJevcacheController(api, options = {}) {
   // Short-lived in-memory replay cache so RisuAI's internal retry loop
   // (`while(true)` in request.ts) never triggers a duplicate Jev API call.
   const recentRawCache = new Map();
-  // Per-scope FIFO execution queues and in-flight Promise deduplication (H6).
+  // Per-scope FIFO execution queues, ordered admission chain, monotonic arrival seq, and
+  // in-flight Promise deduplication (H6, H6-R1..R4).
   const scopeQueues = new Map();
   const inFlightByCacheKey = new Map();
+  const lastCommittedSeqByScope = new Map();
+  let admissionChain = Promise.resolve();
+  let nextArrivalSeq = 0;
+
+  function buildSettingsCacheSig(settings, providerSig) {
+    return [
+      providerSig,
+      settings.insertPosition || 'before_last_user',
+      settings.preChatSystemPromotion || 'smart',
+      settings.hoistSystemPreChat !== false ? '1' : '0',
+      settings.tailOptimizationEnabled !== false ? '1' : '0',
+      settings.adaptiveTailRefinement !== false ? '1' : '0',
+      settings.blueprintReuseEnabled !== false ? '1' : '0',
+      settings.maxJevCallsPerTurn || 3,
+      settings.maxChangeRatio ?? 0.3,
+      settings.maxDeltaTokens ?? 16000,
+      settings.maxFrozenTurns ?? 12,
+      settings.implicitTtlSeconds ?? 600,
+    ].join(':');
+  }
+
+  function enqueueAdmission(fn) {
+    const p = admissionChain.then(fn, fn);
+    admissionChain = p.catch(() => {});
+    return p;
+  }
 
   function enqueueScopeTask(scopeKey, taskFn) {
     const key = scopeKey || '__default__';
@@ -18466,227 +18609,264 @@ function createJevcacheController(api, options = {}) {
     }
 
     const nowMs = nowFn();
+    // Capture arrival sequence & generation snapshot synchronously BEFORE any async lookup so
+    // resets or newer requests arriving later can never be overwritten by delayed older arrivals (H6-R1..R3).
+    const arrivalSeq = ++nextArrivalSeq;
+    const arrivalGenSnap = storage.captureGenerationSnapshot();
+
     try {
-      const settings = await storage.getSettings();
-      if (!settings.enabled) {
-        return messages;
-      }
+      const admitted = await enqueueAdmission(async () => {
+        const settings = await storage.getSettings();
+        if (!settings.enabled) {
+          return { passthrough: true };
+        }
+        const provider = resolveApiProvider(settings);
+        const providerSig =
+          provider === 'custom'
+            ? `${provider}:${resolveApiEndpoint(settings)}:${resolveModelSlug(settings)}`
+            : `${provider}:${resolveModelSlug(settings)}`;
+        const scope = await resolveChatScope(api, messages, settings);
+        const entryGen = storage.resolveGenerationFromSnapshot(arrivalGenSnap, scope.scopeKey);
+        if (storage.isGenerationStale(scope.scopeKey, entryGen)) {
+          return { passthrough: true };
+        }
+        const rawHash = rawMessagesHash(messages);
+        const cacheKey = `${scope.scopeKey}:${buildSettingsCacheSig(settings, providerSig)}:${rawHash}`;
 
-      const provider = resolveApiProvider(settings);
-      const providerSig =
-        provider === 'custom'
-          ? `${provider}:${resolveApiEndpoint(settings)}:${resolveModelSlug(settings)}`
-          : `${provider}:${resolveModelSlug(settings)}`;
-      const scope = await resolveChatScope(api, messages, settings);
-      const rawHash = rawMessagesHash(messages);
-      const cacheKey = `${scope.scopeKey}:${providerSig}:${settings.preChatSystemPromotion || 'smart'}:${settings.hoistSystemPreChat !== false ? '1' : '0'}:${settings.tailOptimizationEnabled !== false ? '1' : '0'}:${settings.adaptiveTailRefinement !== false ? '1' : '0'}:${settings.maxJevCallsPerTurn || 3}:${rawHash}`;
+        pruneRecentCache(nowFn());
+        const recent = recentRawCache.get(cacheKey);
+        if (
+          recent &&
+          nowFn() - recent.at <= RECENT_REQUEST_TTL_MS &&
+          !storage.isGenerationStale(scope.scopeKey, recent.gen)
+        ) {
+          return { cachedMessages: cloneMessages(recent.messages) };
+        }
 
-      pruneRecentCache(nowMs);
-      const recent = recentRawCache.get(cacheKey);
-      if (
-        recent &&
-        nowMs - recent.at <= RECENT_REQUEST_TTL_MS &&
-        !storage.isGenerationStale(scope.scopeKey, recent.gen)
-      ) {
-        return cloneMessages(recent.messages);
-      }
+        const existingInFlight = inFlightByCacheKey.get(cacheKey);
+        if (existingInFlight && !storage.isGenerationStale(scope.scopeKey, existingInFlight.gen)) {
+          return { sharedPromise: existingInFlight.promise };
+        }
 
-      const existingInFlight = inFlightByCacheKey.get(cacheKey);
-      if (existingInFlight && !storage.isGenerationStale(scope.scopeKey, existingInFlight.gen)) {
-        const sharedMessages = await existingInFlight.promise;
+        const workPromise = enqueueScopeTask(scope.scopeKey, async () => {
+          // Reject stale queued requests BEFORE reading state or calling Jev (H6-R1, H6-R3).
+          if (storage.isGenerationStale(scope.scopeKey, entryGen)) {
+            return cloneMessages(messages);
+          }
+          const lastSeq = lastCommittedSeqByScope.get(scope.scopeKey) || 0;
+          if (arrivalSeq < lastSeq) {
+            return cloneMessages(messages);
+          }
+
+          const execNowMs = nowFn();
+          pruneRecentCache(execNowMs);
+          const queuedHit = recentRawCache.get(cacheKey);
+          if (
+            queuedHit &&
+            execNowMs - queuedHit.at <= RECENT_REQUEST_TTL_MS &&
+            !storage.isGenerationStale(scope.scopeKey, queuedHit.gen)
+          ) {
+            return cloneMessages(queuedHit.messages);
+          }
+
+          const [prevScopeState, apiKey] = await Promise.all([
+            storage.getScopeState(scope.scopeKey),
+            storage.getApiKey(provider),
+          ]);
+          // Re-verify generation after waiting on storage reset barriers (H6-R2).
+          if (storage.isGenerationStale(scope.scopeKey, entryGen)) {
+            return cloneMessages(messages);
+          }
+
+          const result = await processRequestTurn({
+            scopeKey: scope.scopeKey,
+            currRawMessages: messages,
+            prevScopeState,
+            chatMessageIds: scope.chatMessageIds,
+            liveChatMessageIds: scope.liveChatMessageIds,
+            chatMeta: scope.chatMeta,
+            lorebookHints: scope.lorebookHints,
+            settings,
+            apiKey,
+            nowMs: execNowMs,
+            evaluateJevFn: ({ hunks, apiKey: key, settings: cfg, threeTurnProfile, maxBatches }) =>
+              evaluateHunksWithJev({
+                hunks,
+                apiKey: key,
+                settings: cfg,
+                threeTurnProfile,
+                maxBatches,
+                fetchFn,
+                api,
+              }),
+            evaluateTailLayoutFn: ({ candidateSlots, contextInfo, apiKey: key, settings: cfg }) =>
+              evaluateTailLayoutWithJev({
+                candidateSlots,
+                contextInfo,
+                apiKey: key,
+                settings: cfg,
+                fetchFn,
+                api,
+              }),
+            evaluateTailRefinementFn: ({ candidates, tailContext, apiKey: key, settings: cfg }) =>
+              evaluateTailRefinementWithJev({
+                candidates,
+                tailContext,
+                apiKey: key,
+                settings: cfg,
+                fetchFn,
+                api,
+              }),
+          });
+
+          const isStale =
+            storage.isGenerationStale(scope.scopeKey, entryGen) ||
+            arrivalSeq < (lastCommittedSeqByScope.get(scope.scopeKey) || 0);
+          if (result.nextScopeState && !isStale) {
+            const saved = await storage.saveScopeState(scope.scopeKey, result.nextScopeState, entryGen);
+            if (saved) {
+              lastCommittedSeqByScope.set(
+                scope.scopeKey,
+                Math.max(lastCommittedSeqByScope.get(scope.scopeKey) || 0, arrivalSeq)
+              );
+            }
+          }
+
+          if (!isStale && !storage.isGenerationStale(scope.scopeKey, entryGen)) {
+            recentRawCache.set(cacheKey, {
+              at: execNowMs,
+              gen: entryGen,
+              messages: cloneMessages(result.messages),
+            });
+          }
+
+          // Update usage.cost and cache stats
+          await storage.updateStats((st) => {
+            st.totalRequests += 1;
+            if (
+              result.outcome === 'fast_path' ||
+              result.outcome === 'fast_path_replay' ||
+              (result.outcome === 'continue_transient' && result.prefixPreserved)
+            ) {
+              st.fastPathSkips += 1;
+            }
+            if (result.summary?.blueprintReusedCount > 0 && result.summary?.jevEvaluatedCount === 0) {
+              st.blueprintReuseHits = (st.blueprintReuseHits || 0) + 1;
+            }
+            if (result.prefixPreserved) {
+              st.prefixKeptCount += 1;
+            }
+            if (result.outcome === 'auto_rebase') {
+              st.autoRebaseCount += 1;
+            }
+            if (result.summary) {
+              st.relocatedBlocksCount += result.summary.relocatedCount || 0;
+              st.refDeduplicatedCount += result.summary.refCount || 0;
+            }
+            if (result.jevResult) {
+              if (result.jevResult.ok) {
+                st.jevCalls += result.jevResult.callCount || 1;
+                st.jevInputTokens += result.jevResult.usage?.inputTokens || 0;
+                st.jevCostUsd += result.jevResult.usage?.costUsd || 0;
+                st.jevTotalLatencyMs += result.jevResult.latencyMs || 0;
+                if (result.jevResult.resolvedModel) {
+                  st.lastResolvedModel = result.jevResult.resolvedModel;
+                }
+              } else {
+                st.jevErrors += 1;
+              }
+            }
+          });
+
+          if (settings.debugLogging) {
+            const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
+            const diagPayload = {
+              ...(result.diag || {}),
+              ...(getHookOrder ? { hookOrder: getHookOrder() } : {}),
+              rawShape: summarizeMessageShape(messages),
+              outShape: summarizeMessageShape(result.messages),
+            };
+            await storage.appendLog(severity, `request.${result.outcome}`, {
+              v: VERSION,
+              scopeKey: scope.scopeKey,
+              reason: result.reason || null,
+              prefixPreserved: result.prefixPreserved,
+              error: result.error || null,
+              summary: result.summary || null,
+              diag: diagPayload,
+              jev: result.jevResult
+                ? {
+                    ok: result.jevResult.ok,
+                    provider,
+                    model: result.jevResult.resolvedModel || null,
+                    calls: result.jevResult.callCount || 0,
+                    stages: result.jevResult.stages || [],
+                    latencyMs: result.jevResult.latencyMs || 0,
+                    inputTokens: result.jevResult.usage?.inputTokens || 0,
+                    costUsd: result.jevResult.usage?.costUsd || 0,
+                    ...(result.jevResult.tailLayoutDecisions?.length
+                      ? {
+                          tailLayout: result.jevResult.tailLayoutDecisions.map((d) => ({
+                            negOffset: d.negOffset,
+                            action: d.action,
+                            role: d.hoistRole,
+                            conf: Number((d.actionConfidence || 0).toFixed(2)),
+                            recency: Number((d.recencyProb || 0).toFixed(2)),
+                          })),
+                        }
+                      : {}),
+                    decisions: (result.jevResult.decisions || []).map((d) => ({
+                      id: d.hunkId,
+                      action: d.action,
+                      actionConf: Number((d.actionConfidence || 0).toFixed(2)),
+                      boundary: d.boundaryLevel,
+                      source: d.sourceCategory,
+                      contradiction: Number((d.contradictionProb || 0).toFixed(2)),
+                    })),
+                    ...(result.jevResult.refinementDecisions?.length
+                      ? {
+                          refinement: result.jevResult.refinementDecisions.map((d) => ({
+                            id: d.hunkId,
+                            source: d.sourceCategory,
+                            action: d.action,
+                            conf: Number((d.confidence || 0).toFixed(2)),
+                          })),
+                        }
+                      : {}),
+                  }
+                : null,
+            });
+          }
+
+          if (onRequestCompleted) {
+            try {
+              onRequestCompleted();
+            } catch {
+              // Ignore post-request hook scheduling errors
+            }
+          }
+
+          return result.messages;
+        });
+
+        const inFlightEntry = { promise: workPromise, gen: entryGen, scopeKey: scope.scopeKey };
+        inFlightByCacheKey.set(cacheKey, inFlightEntry);
+        return { workPromise, cacheKey, inFlightEntry };
+      });
+
+      if (admitted.passthrough) return messages;
+      if (admitted.cachedMessages) return admitted.cachedMessages;
+      if (admitted.sharedPromise) {
+        const sharedMessages = await admitted.sharedPromise;
         return cloneMessages(sharedMessages);
       }
 
-      const entryGen = storage.getScopeGeneration(scope.scopeKey);
-      const workPromise = enqueueScopeTask(scope.scopeKey, async () => {
-        const execNowMs = nowFn();
-        pruneRecentCache(execNowMs);
-        const queuedHit = recentRawCache.get(cacheKey);
-        if (
-          queuedHit &&
-          execNowMs - queuedHit.at <= RECENT_REQUEST_TTL_MS &&
-          !storage.isGenerationStale(scope.scopeKey, queuedHit.gen)
-        ) {
-          return cloneMessages(queuedHit.messages);
-        }
-
-        const execGen = storage.getScopeGeneration(scope.scopeKey);
-        const [prevScopeState, apiKey] = await Promise.all([
-          storage.getScopeState(scope.scopeKey),
-          storage.getApiKey(provider),
-        ]);
-
-        const result = await processRequestTurn({
-          scopeKey: scope.scopeKey,
-          currRawMessages: messages,
-          prevScopeState,
-          chatMessageIds: scope.chatMessageIds,
-          liveChatMessageIds: scope.liveChatMessageIds,
-          chatMeta: scope.chatMeta,
-          lorebookHints: scope.lorebookHints,
-          settings,
-          apiKey,
-          nowMs: execNowMs,
-          evaluateJevFn: ({ hunks, apiKey: key, settings: cfg, threeTurnProfile, maxBatches }) =>
-            evaluateHunksWithJev({
-              hunks,
-              apiKey: key,
-              settings: cfg,
-              threeTurnProfile,
-              maxBatches,
-              fetchFn,
-              api,
-            }),
-          evaluateTailLayoutFn: ({ candidateSlots, contextInfo, apiKey: key, settings: cfg }) =>
-            evaluateTailLayoutWithJev({
-              candidateSlots,
-              contextInfo,
-              apiKey: key,
-              settings: cfg,
-              fetchFn,
-              api,
-            }),
-          evaluateTailRefinementFn: ({ candidates, tailContext, apiKey: key, settings: cfg }) =>
-            evaluateTailRefinementWithJev({
-              candidates,
-              tailContext,
-              apiKey: key,
-              settings: cfg,
-              fetchFn,
-              api,
-            }),
-        });
-
-        const isStale = storage.isGenerationStale(scope.scopeKey, execGen);
-        if (result.nextScopeState && !isStale) {
-          await storage.saveScopeState(scope.scopeKey, result.nextScopeState, execGen);
-        }
-
-        if (!isStale && !storage.isGenerationStale(scope.scopeKey, execGen)) {
-          recentRawCache.set(cacheKey, {
-            at: execNowMs,
-            gen: execGen,
-            messages: cloneMessages(result.messages),
-          });
-        }
-
-        // Update usage.cost and cache stats
-        await storage.updateStats((st) => {
-          st.totalRequests += 1;
-          if (
-            result.outcome === 'fast_path' ||
-            result.outcome === 'fast_path_replay' ||
-            (result.outcome === 'continue_transient' && result.prefixPreserved)
-          ) {
-            st.fastPathSkips += 1;
-          }
-          if (result.summary?.blueprintReusedCount > 0 && result.summary?.jevEvaluatedCount === 0) {
-            st.blueprintReuseHits = (st.blueprintReuseHits || 0) + 1;
-          }
-          if (result.prefixPreserved) {
-            st.prefixKeptCount += 1;
-          }
-          if (result.outcome === 'auto_rebase') {
-            st.autoRebaseCount += 1;
-          }
-          if (result.summary) {
-            st.relocatedBlocksCount += result.summary.relocatedCount || 0;
-            st.refDeduplicatedCount += result.summary.refCount || 0;
-          }
-          if (result.jevResult) {
-            if (result.jevResult.ok) {
-              st.jevCalls += result.jevResult.callCount || 1;
-              st.jevInputTokens += result.jevResult.usage?.inputTokens || 0;
-              st.jevCostUsd += result.jevResult.usage?.costUsd || 0;
-              st.jevTotalLatencyMs += result.jevResult.latencyMs || 0;
-              if (result.jevResult.resolvedModel) {
-                st.lastResolvedModel = result.jevResult.resolvedModel;
-              }
-            } else {
-              st.jevErrors += 1;
-            }
-          }
-        });
-
-        if (settings.debugLogging) {
-          const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
-          const diagPayload = {
-            ...(result.diag || {}),
-            ...(getHookOrder ? { hookOrder: getHookOrder() } : {}),
-            rawShape: summarizeMessageShape(messages),
-            outShape: summarizeMessageShape(result.messages),
-          };
-          await storage.appendLog(severity, `request.${result.outcome}`, {
-            v: VERSION,
-            scopeKey: scope.scopeKey,
-            reason: result.reason || null,
-            prefixPreserved: result.prefixPreserved,
-            error: result.error || null,
-            summary: result.summary || null,
-            diag: diagPayload,
-            jev: result.jevResult
-              ? {
-                  ok: result.jevResult.ok,
-                  provider,
-                  model: result.jevResult.resolvedModel || null,
-                  calls: result.jevResult.callCount || 0,
-                  stages: result.jevResult.stages || [],
-                  latencyMs: result.jevResult.latencyMs || 0,
-                  inputTokens: result.jevResult.usage?.inputTokens || 0,
-                  costUsd: result.jevResult.usage?.costUsd || 0,
-                  ...(result.jevResult.tailLayoutDecisions?.length
-                    ? {
-                        tailLayout: result.jevResult.tailLayoutDecisions.map((d) => ({
-                          negOffset: d.negOffset,
-                          action: d.action,
-                          role: d.hoistRole,
-                          conf: Number((d.actionConfidence || 0).toFixed(2)),
-                          recency: Number((d.recencyProb || 0).toFixed(2)),
-                        })),
-                      }
-                    : {}),
-                  decisions: (result.jevResult.decisions || []).map((d) => ({
-                    id: d.hunkId,
-                    action: d.action,
-                    actionConf: Number((d.actionConfidence || 0).toFixed(2)),
-                    boundary: d.boundaryLevel,
-                    source: d.sourceCategory,
-                    contradiction: Number((d.contradictionProb || 0).toFixed(2)),
-                  })),
-                  ...(result.jevResult.refinementDecisions?.length
-                    ? {
-                        refinement: result.jevResult.refinementDecisions.map((d) => ({
-                          id: d.hunkId,
-                          source: d.sourceCategory,
-                          action: d.action,
-                          conf: Number((d.confidence || 0).toFixed(2)),
-                        })),
-                      }
-                    : {}),
-                }
-              : null,
-          });
-        }
-
-        if (onRequestCompleted) {
-          try {
-            onRequestCompleted();
-          } catch {
-            // Ignore post-request hook scheduling errors
-          }
-        }
-
-        return result.messages;
-      });
-
-      const inFlightEntry = { promise: workPromise, gen: entryGen, scopeKey: scope.scopeKey };
-      inFlightByCacheKey.set(cacheKey, inFlightEntry);
       try {
-        const outMessages = await workPromise;
+        const outMessages = await admitted.workPromise;
         return cloneMessages(outMessages);
       } finally {
-        if (inFlightByCacheKey.get(cacheKey) === inFlightEntry) {
-          inFlightByCacheKey.delete(cacheKey);
+        if (inFlightByCacheKey.get(admitted.cacheKey) === admitted.inFlightEntry) {
+          inFlightByCacheKey.delete(admitted.cacheKey);
         }
       }
     } catch (err) {
@@ -18760,7 +18940,11 @@ function createJevcacheController(api, options = {}) {
     manualResetCurrentScope,
     getCurrentScopeSummary,
     getSettings: () => storage.getSettings(),
-    saveSettings: (next) => storage.saveSettings(next),
+    saveSettings: async (next) => {
+      const saved = await storage.saveSettings(next);
+      invalidateScopeCaches(null);
+      return saved;
+    },
     getApiKey: (provider = 'openrouter') => storage.getApiKey(provider),
     saveApiKey: (key, provider = 'openrouter') => storage.setApiKey(key, provider),
     getLocalStorageKind: () => storage.getLocalStorageKind(),

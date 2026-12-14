@@ -1,6 +1,7 @@
 import { estimateTokens, hashText } from './config.js';
 import {
   hasMultimodal,
+  hasStructuredContent,
   messageFingerprint,
   multimodalFingerprint,
   partitionMessages,
@@ -4701,7 +4702,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       const origCurrIdx = entry.origIdx;
       const stableMessageId = `m${msgSeq++}`;
       nextPrefixMessageIds[origCurrIdx] = stableMessageId;
-      if (hasMultimodal(msg)) {
+      if (hasMultimodal(msg) || hasStructuredContent(msg)) {
         multimodalChanged = true;
       }
       const text = String(msg?.content || '');
@@ -4754,7 +4755,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       const msg = entry.msg;
       const origPrevIdx = entry.origIdx;
       const stableMessageId = getPrevStableMsgId(origPrevIdx);
-      if (hasMultimodal(msg)) {
+      if (hasMultimodal(msg) || hasStructuredContent(msg)) {
         multimodalChanged = true;
       }
       const text = String(msg?.content || '');
@@ -4798,14 +4799,17 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     const stableMessageId = getPrevStableMsgId(origPrevIdx);
     nextPrefixMessageIds[origCurrIdx] = stableMessageId;
 
-    // Detect multimodal attachment changes unconditionally (both image-only AND simultaneous
-    // text + image edits) so stale attachments are never reused from the frozen prefix (H4).
-    const prevText = String(prevMsg?.content || '');
-    const currText = String(currMsg?.content || '');
-    if (multimodalFingerprint(prevMsg) !== multimodalFingerprint(currMsg)) {
+    // Detect multimodal attachment changes AND any structured content/parts edit (e.g. caption edits
+    // on structured multimodal messages) unconditionally so stale content is never reused (H4, H4-R2).
+    const prevText = typeof prevMsg?.content === 'string' ? prevMsg.content : '';
+    const currText = typeof currMsg?.content === 'string' ? currMsg.content : '';
+    const structuredDiff =
+      (hasStructuredContent(prevMsg) || hasStructuredContent(currMsg)) &&
+      messageFingerprint(prevMsg) !== messageFingerprint(currMsg);
+    if (structuredDiff || multimodalFingerprint(prevMsg) !== multimodalFingerprint(currMsg)) {
       multimodalChanged = true;
       changedChars += Math.ceil(totalPrevChars * 0.4);
-      if (prevText === currText) {
+      if (structuredDiff || prevText === currText) {
         continue;
       }
     }
@@ -4962,12 +4966,15 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     const stableMessageId = getPrevStableMsgId(sp.prevIdx);
     nextPrefixMessageIds[sp.currIdx] = stableMessageId;
     if (messageFingerprint(sp.prevMsg) === messageFingerprint(sp.currMsg)) continue;
-    const prevText = String(sp.prevMsg?.content || '');
-    const currText = String(sp.currMsg?.content || '');
-    if (multimodalFingerprint(sp.prevMsg) !== multimodalFingerprint(sp.currMsg)) {
+    const prevText = typeof sp.prevMsg?.content === 'string' ? sp.prevMsg.content : '';
+    const currText = typeof sp.currMsg?.content === 'string' ? sp.currMsg.content : '';
+    const structuredDiff =
+      (hasStructuredContent(sp.prevMsg) || hasStructuredContent(sp.currMsg)) &&
+      messageFingerprint(sp.prevMsg) !== messageFingerprint(sp.currMsg);
+    if (structuredDiff || multimodalFingerprint(sp.prevMsg) !== multimodalFingerprint(sp.currMsg)) {
       multimodalChanged = true;
       changedChars += Math.ceil(totalPrevChars * 0.4);
-      if (prevText === currText) {
+      if (structuredDiff || prevText === currText) {
         continue;
       }
     } else if (prevText === currText) {
@@ -5353,7 +5360,7 @@ export function extractFrozenTailSlotDiffs(
     // A transient tail card that was frozen at baseline disappeared on this turn: emit a compact
     // removal notice with whole-slot invalidation metadata so historical refs are retired (H2-R2).
     if (prevPresent && !currPresent && pm) {
-      if (hasMultimodal(pm)) {
+      if (hasMultimodal(pm) || hasStructuredContent(pm)) {
         multimodalChanged = true;
       }
       const removedText = String(pm.content || '');
@@ -5398,7 +5405,11 @@ export function extractFrozenTailSlotDiffs(
     }
 
     if (!pm || !cm) continue;
-    if (multimodalFingerprint(pm) !== multimodalFingerprint(cm)) {
+    if (
+      multimodalFingerprint(pm) !== multimodalFingerprint(cm) ||
+      ((hasStructuredContent(pm) || hasStructuredContent(cm)) &&
+        messageFingerprint(pm) !== messageFingerprint(cm))
+    ) {
       multimodalChanged = true;
     }
     const isReappearing = !prevPresent && currPresent;

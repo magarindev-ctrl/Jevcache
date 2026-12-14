@@ -109,6 +109,21 @@ export function createStorage(api) {
     };
   }
 
+  function captureGenerationSnapshot() {
+    return {
+      global: globalGeneration,
+      scopes: new Map(scopeGenerations),
+    };
+  }
+
+  function resolveGenerationFromSnapshot(snapshot, scopeKey) {
+    if (!snapshot) return getScopeGeneration(scopeKey);
+    return {
+      global: snapshot.global,
+      scope: scopeKey ? snapshot.scopes.get(scopeKey) || 0 : 0,
+    };
+  }
+
   function bumpScopeGeneration(scopeKey) {
     if (!scopeKey) return getScopeGeneration('');
     scopeGenerations.set(scopeKey, (scopeGenerations.get(scopeKey) || 0) + 1);
@@ -207,6 +222,8 @@ export function createStorage(api) {
 
   return {
     getScopeGeneration,
+    captureGenerationSnapshot,
+    resolveGenerationFromSnapshot,
     bumpScopeGeneration,
     bumpGlobalGeneration,
     isGenerationStale,
@@ -267,6 +284,9 @@ export function createStorage(api) {
     // --- Per-chat Scope State (Baseline Snapshot + Append Ledger) in device-local LRU ---
     async getScopeState(scopeKey) {
       if (!scopeKey) return null;
+      // Wait for any pending serialized write/delete/clearAllScopes barrier before reading so a
+      // request arriving during a slow removeItem() can never read and resurrect old state (H6-R2).
+      await writeChain;
       const data = await readLocalJson(scopeStorageKey(scopeKey), null);
       if (!data || typeof data !== 'object' || data.scopeKey !== scopeKey) return null;
       return data;

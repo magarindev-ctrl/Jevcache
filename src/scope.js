@@ -175,6 +175,10 @@ export function multimodalFingerprint(msg) {
   return hashText(partHashes.join('|'));
 }
 
+export function hasStructuredContent(msg) {
+  return Boolean(msg && typeof msg === 'object' && (Array.isArray(msg.content) || Array.isArray(msg.parts)));
+}
+
 export function hasMultimodal(msg) {
   return collectMultimodalParts(msg).length > 0;
 }
@@ -183,9 +187,10 @@ export function messageFingerprint(msg) {
   if (!msg || typeof msg !== 'object') return 'null';
   const role = String(msg.role || '');
   const content = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '');
+  const parts = Array.isArray(msg.parts) ? JSON.stringify(msg.parts) : '';
   const name = typeof msg.name === 'string' ? msg.name : '';
   const mm = multimodalFingerprint(msg);
-  return hashText(`${role}\x00${name}\x00${mm}\x00${content}`);
+  return hashText(`${role}\x00${name}\x00${mm}\x00${content}\x00${parts}`);
 }
 
 export function rawMessagesHash(messages) {
