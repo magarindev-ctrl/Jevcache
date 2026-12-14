@@ -1868,15 +1868,28 @@ function alignChatEntrySequences(prevList, currList) {
   let inPlaceMatches = 0;
   let inPlaceUniqueMatches = 0;
   const minLen = Math.min(P, C);
+  const inPlacePrefixMatches = new Int32Array(minLen + 1);
+  const inPlacePrefixUnique = new Int32Array(minLen + 1);
   for (let i = 0; i < minLen; i++) {
+    let matched = 0;
+    let unique = 0;
     if (matchesEntry(i, i)) {
+      matched = 1;
       inPlaceMatches += 1;
-      if (isUnambiguousMatch(i, i)) inPlaceUniqueMatches += 1;
+      if (isUnambiguousMatch(i, i)) {
+        unique = 1;
+        inPlaceUniqueMatches += 1;
+      }
     }
+    inPlacePrefixMatches[i + 1] = inPlacePrefixMatches[i] + matched;
+    inPlacePrefixUnique[i + 1] = inPlacePrefixUnique[i] + unique;
   }
 
   let best = null;
   for (let pinLen = 0; pinLen <= maxPin; pinLen++) {
+    const suffixInPlaceMatches = inPlaceMatches - inPlacePrefixMatches[Math.min(pinLen, minLen)];
+    const suffixInPlaceUniqueMatches =
+      inPlaceUniqueMatches - inPlacePrefixUnique[Math.min(pinLen, minLen)];
     for (let k = pinLen + 1; k < P; k++) {
       let mLen = 0;
       while (k + mLen < P && pinLen + mLen < C && matchesEntry(k + mLen, pinLen + mLen)) {
@@ -1887,20 +1900,23 @@ function alignChatEntrySequences(prevList, currList) {
       const hasNewTail = C > pinLen + mLen;
       if (hasSplitGap && !hasNewTail) continue;
 
-      let slideUniqueMatches = 0;
+      let pinUniqueMatches = 0;
       for (let i = 0; i < pinLen; i++) {
-        if (isUnambiguousMatch(i, i)) slideUniqueMatches += 1;
+        if (isUnambiguousMatch(i, i)) pinUniqueMatches += 1;
       }
+      let suffixSlideUniqueMatches = 0;
       for (let j = 0; j < mLen; j++) {
-        if (isUnambiguousMatch(k + j, pinLen + j)) slideUniqueMatches += 1;
+        if (isUnambiguousMatch(k + j, pinLen + j)) suffixSlideUniqueMatches += 1;
       }
+      const slideUniqueMatches = pinUniqueMatches + suffixSlideUniqueMatches;
       const totalMatched = pinLen + mLen;
 
-      // Reject ambiguous sliding interpretations that are weaker than or contradicted by
-      // an unshifted in-place history-edit interpretation (H3-R6).
+      // Reject ambiguous sliding interpretations independently within the moving suffix (so
+      // unchanged opening turns cannot mask an ambiguous history-edit suffix, H3-R6, H3-R10).
       if (slideUniqueMatches < inPlaceUniqueMatches) continue;
-      if (slideUniqueMatches === 0 && totalMatched <= inPlaceMatches) continue;
-      if (mLen === 1 && slideUniqueMatches === 0 && inPlaceMatches > 0) continue;
+      if (suffixSlideUniqueMatches < suffixInPlaceUniqueMatches) continue;
+      if (suffixSlideUniqueMatches === 0 && mLen <= suffixInPlaceMatches) continue;
+      if (mLen === 1 && suffixSlideUniqueMatches === 0 && suffixInPlaceMatches > 0) continue;
 
       if (
         !best ||
@@ -1958,26 +1974,22 @@ function alignChatEntrySequences(prevList, currList) {
 }
 
 /**
- * Filter a raw chat slice down to true chat-turn entries (matching `partitionMessages`'s
- * exclusion of non-chat inline `role: 'system'` cards) while preserving each turn's
- * 0-based same-ID occurrence ordinal across the slice (H3-R5).
+ * Filter a raw chat slice down to true chat-turn entries using the canonical `partitionMessages`
+ * membership logic (shared with `detectRewrittenHistory`), excluding inline system cards,
+ * `NON_CHAT_MEMOS` user cards (e.g. `supaMemory`), unmarked non-chat cards in explicitly marked
+ * chats, and removable system cards, while preserving each turn's 0-based same-ID occurrence
+ * ordinal across the slice (H3-R5, H3-R11).
  */
-function extractFilteredChatAlignEntries(chatMessages, startOffset, chatMessageIds = null) {
+function extractFilteredChatAlignEntries(chatMessages, startOffset, chatMessageIds = null, chatMeta = null) {
   const arr = Array.isArray(chatMessages) ? chatMessages : [];
-  const hasExplicitSet = Boolean(chatMessageIds && chatMessageIds.size > 0);
+  const part = partitionMessages(arr, chatMessageIds, chatMeta);
   const occByPos = [];
   const idCounts = new Map();
   const entries = [];
-  for (let i = 0; i < arr.length; i++) {
+  for (const i of part.chatIndices) {
     const m = arr[i];
     if (!m || isDeltaMessage(m)) continue;
-    const isExplicitChat = Boolean(
-      (hasExplicitSet && m.memo && chatMessageIds.has(m.memo)) || m.removable === true
-    );
-    // Exclude non-chat inline system cards (e.g. `[InlineOld]` -> `[InlineNew]`) unless explicitly
-    // marked as chat turns, matching `detectRewrittenHistory` (H3-R5).
-    if (m.role === 'system' && !isExplicitChat) continue;
-    const baseId = getTurnMessageId(m, startOffset + i);
+    const baseId = part.rescuedAnchors?.get(i) || getTurnMessageId(m, startOffset + i);
     const occ = idCounts.get(baseId) || 0;
     idCounts.set(baseId, occ + 1);
     occByPos.push(occ);
@@ -1988,18 +2000,19 @@ function extractFilteredChatAlignEntries(chatMessages, startOffset, chatMessageI
 
 /**
  * Compute exact order-preserving previous-to-current occurrence correspondence between two
- * chat windows (`prevChatMessages` -> `currChatMessages`), filtering out non-chat inline
- * system cards so changed inline cards never trigger false evictions (H3-R4, H3-R5).
+ * chat windows (`prevChatMessages` -> `currChatMessages`), using canonical partitioned chat
+ * membership so changed inline cards never trigger false evictions (H3-R4, H3-R5, H3-R11).
  */
 export function alignSlidingChatCorrespondence(
   prevChatMessages,
   prevStartOffset,
   currChatMessages,
   currStartOffset,
-  chatMessageIds = null
+  chatMessageIds = null,
+  chatMeta = null
 ) {
-  const prevFiltered = extractFilteredChatAlignEntries(prevChatMessages, prevStartOffset, chatMessageIds);
-  const currFiltered = extractFilteredChatAlignEntries(currChatMessages, currStartOffset, chatMessageIds);
+  const prevFiltered = extractFilteredChatAlignEntries(prevChatMessages, prevStartOffset, chatMessageIds, chatMeta);
+  const currFiltered = extractFilteredChatAlignEntries(currChatMessages, currStartOffset, chatMessageIds, chatMeta);
 
   const aligned = alignChatEntrySequences(prevFiltered.entries, currFiltered.entries);
   const occMapById = new Map();
@@ -2086,11 +2099,14 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
   }
 
   const currById = new Map();
+  const currPosById = new Map();
   let hasNewTailTurns = false;
   let minCurrStoreIdx = Infinity;
-  for (const ce of currEntries) {
+  for (let ci = 0; ci < currEntries.length; ci++) {
+    const ce = currEntries[ci];
     if (!prevById.has(ce.id)) hasNewTailTurns = true;
     currById.set(ce.id, ce);
+    currPosById.set(ce.id, ci);
     if (chatIdToIndex && chatIdToIndex.has(ce.id)) {
       const sIdx = chatIdToIndex.get(ce.id);
       if (sIdx < minCurrStoreIdx) minCurrStoreIdx = sIdx;
@@ -2243,8 +2259,13 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
         missingAfterPositions.push(p);
       }
     }
+    const lastSurvivingCurrPos =
+      lastSurvivingPos >= 0 ? currPosById.get(prevEntries[lastSurvivingPos].id) : -1;
+    const survivingTailShiftedLeft =
+      lastSurvivingPos >= 0 && lastSurvivingCurrPos >= 0 && lastSurvivingCurrPos < lastSurvivingPos;
     const isContiguousSplitSlide =
       hasNewTailTurns &&
+      survivingTailShiftedLeft &&
       missingAfterPositions.length > 0 &&
       missingAfterPositions[missingAfterPositions.length - 1] < lastSurvivingPos &&
       missingAfterPositions.every(
@@ -2264,6 +2285,11 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
             // Trailing `anon:` message AFTER `lastSurvivingPos` mutated in place while the chat
             // grew (e.g. previous active turn reformatted by a sibling plugin). It is NOT a
             // sliding-window front trim and NOT a deletion — let normal append-only diff handle it!
+          } else if (p < lastSurvivingPos && !survivingTailShiftedLeft && currEntries[p]) {
+            // An `anon:` turn strictly between surviving turns that did NOT shift left was edited
+            // in place (changing its content hash), NOT front-trimmed (H3-R10).
+            rewrittenCount += 1;
+            rewrittenIndices.push(currEntries[p].index);
           } else if (hasNewTailTurns || isContiguousSplitSlide) {
             markTrimmed(pe);
           } else {

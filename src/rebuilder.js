@@ -1019,15 +1019,29 @@ function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasSh
  * inside `chatMessages`, so duplicate resolved turn IDs (e.g. repeated anonymous `"Continue"` turns)
  * stay pinned to their exact original occurrence across subsequent sliding turns & Continue (H3-R3).
  */
-function computeAnchorSameIdOrdinal(chatMessages, chatStartOffset, targetTurnId) {
+function computeAnchorSameIdOrdinal(chatMessages, chatStartOffset, targetTurnId, chatMessageIds = null) {
   const baseTargetId = normalizeTurnBaseId(targetTurnId);
   if (!baseTargetId || !Array.isArray(chatMessages) || chatMessages.length === 0) return null;
+  const part = partitionMessages(chatMessages, chatMessageIds);
+  const indices = part.chatIndices.length > 0 ? part.chatIndices : null;
   let lastIdx = -1;
   let count = 0;
-  for (let i = 0; i < chatMessages.length; i++) {
-    if (getTurnMessageId(chatMessages[i], chatStartOffset + i) === baseTargetId) {
-      lastIdx = i;
-      count += 1;
+  if (indices) {
+    for (const i of indices) {
+      const m = chatMessages[i];
+      if (!m || isDeltaMessage(m)) continue;
+      const id = part.rescuedAnchors?.get(i) || getTurnMessageId(m, chatStartOffset + i);
+      if (id === baseTargetId) {
+        lastIdx = i;
+        count += 1;
+      }
+    }
+  } else {
+    for (let i = 0; i < chatMessages.length; i++) {
+      if (getTurnMessageId(chatMessages[i], chatStartOffset + i) === baseTargetId) {
+        lastIdx = i;
+        count += 1;
+      }
     }
   }
   return lastIdx >= 0 ? count - 1 : null;
@@ -1048,7 +1062,8 @@ function assembleSlidingChatWithDeltas(
   anchoredTurns,
   activeUserId,
   currentDeltaText,
-  insertPosition
+  insertPosition,
+  chatMessageIds = null
 ) {
   const out = [];
 
@@ -1062,15 +1077,31 @@ function assembleSlidingChatWithDeltas(
     }
   }
 
+  const part = partitionMessages(currChatMessages, chatMessageIds);
+  const chatTurnIndices = part.chatIndices.length > 0 ? part.chatIndices : null;
   const indicesById = new Map();
-  for (let i = 0; i < currChatMessages.length; i++) {
-    const id = getTurnMessageId(currChatMessages[i], chatStartOffset + i);
-    let arr = indicesById.get(id);
-    if (!arr) {
-      arr = [];
-      indicesById.set(id, arr);
+  if (chatTurnIndices) {
+    for (const i of chatTurnIndices) {
+      const m = currChatMessages[i];
+      if (!m || isDeltaMessage(m)) continue;
+      const id = part.rescuedAnchors?.get(i) || getTurnMessageId(m, chatStartOffset + i);
+      let arr = indicesById.get(id);
+      if (!arr) {
+        arr = [];
+        indicesById.set(id, arr);
+      }
+      arr.push(i);
     }
-    arr.push(i);
+  } else {
+    for (let i = 0; i < currChatMessages.length; i++) {
+      const id = getTurnMessageId(currChatMessages[i], chatStartOffset + i);
+      let arr = indicesById.get(id);
+      if (!arr) {
+        arr = [];
+        indicesById.set(id, arr);
+      }
+      arr.push(i);
+    }
   }
 
   const anchoredByTurnId = new Map();
@@ -1178,13 +1209,79 @@ function assembleSlidingChatWithDeltas(
   return out;
 }
 
-function buildSlidingActiveTurnIds(currChatMessages, chatStartOffset) {
+function buildSlidingActiveTurnIds(currChatMessages, chatStartOffset, chatMessageIds = null) {
   const ids = new Set();
   const list = Array.isArray(currChatMessages) ? currChatMessages : [];
-  for (let i = 0; i < list.length; i++) {
-    ids.add(getTurnMessageId(list[i], chatStartOffset + i));
+  const part = partitionMessages(list, chatMessageIds);
+  if (part.chatIndices.length > 0) {
+    for (const i of part.chatIndices) {
+      const m = list[i];
+      if (!m || isDeltaMessage(m)) continue;
+      ids.add(part.rescuedAnchors?.get(i) || getTurnMessageId(m, chatStartOffset + i));
+    }
+  } else {
+    for (let i = 0; i < list.length; i++) {
+      ids.add(getTurnMessageId(list[i], chatStartOffset + i));
+    }
   }
   return ids;
+}
+
+/**
+ * Compute the persisted raw start index of the active unbaked chat window (`lastChatWindowStartIdx`).
+ * When a previous split-range turn baked retained early chat turns (`raw[base..prevWindowStart)`)
+ * into `workingFrozenPreChat`, subsequent append-only turns MUST preserve `prevWindowStart` so a
+ * later split-range trim recognizes those turns as already baked and never duplicates them (H3-R9).
+ */
+function resolveNextChatWindowStartIdx(workingPrev, rawList, currZone, isSlidingWindow) {
+  const currPreLen = currZone.preChatMessages.length;
+  if (isSlidingWindow) return currPreLen;
+  const prevWindowStart = workingPrev?.lastChatWindowStartIdx;
+  if (
+    !Number.isInteger(prevWindowStart) ||
+    prevWindowStart <= currPreLen ||
+    !Array.isArray(workingPrev?.lastRawMessages) ||
+    workingPrev.lastRawMessages.length < prevWindowStart ||
+    rawList.length < prevWindowStart
+  ) {
+    return currPreLen;
+  }
+  for (let i = currPreLen; i < prevWindowStart; i++) {
+    if (messageFingerprint(rawList[i]) !== messageFingerprint(workingPrev.lastRawMessages[i])) {
+      return currPreLen;
+    }
+  }
+  return prevWindowStart;
+}
+
+/**
+ * Verify that `frozenPreChat` and the reconstructed sliding `currChatMessages` represent disjoint
+ * conversation ranges before assembly so retained early turns can never be emitted twice (H3-R9).
+ */
+function hasFrozenPreChatOverlap(frozenPreChat, currChatMessages, chatMessageIds, splitDisjointOk = true) {
+  if (!splitDisjointOk) return true;
+  if (!Array.isArray(frozenPreChat) || frozenPreChat.length === 0) return false;
+  if (!Array.isArray(currChatMessages) || currChatMessages.length === 0) return false;
+  const bakedPart = partitionMessages(frozenPreChat, chatMessageIds);
+  if (bakedPart.chatIndices.length === 0) return false;
+  const bakedExplicitIds = new Set();
+  for (const idx of bakedPart.chatIndices) {
+    const m = frozenPreChat[idx];
+    if (!m || isDeltaMessage(m)) continue;
+    const id = getTurnMessageId(m, idx);
+    if (id && !id.startsWith('anon:') && !id.startsWith('idx:')) {
+      bakedExplicitIds.add(id);
+    }
+  }
+  if (bakedExplicitIds.size === 0) return false;
+  const currPart = partitionMessages(currChatMessages, chatMessageIds);
+  for (const idx of currPart.chatIndices) {
+    const m = currChatMessages[idx];
+    if (!m || isDeltaMessage(m)) continue;
+    const id = currPart.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx);
+    if (bakedExplicitIds.has(id)) return true;
+  }
+  return false;
 }
 
 /**
@@ -1224,27 +1321,44 @@ function resolveSplitRangeFrozenPreChat({
     !Array.isArray(prevState.lastRawMessages) ||
     !Array.isArray(prevState.frozenSentPrefix)
   ) {
-    return { frozenPreChat: basePreChat, currSplitIdx: defaultCurrSplit, bakedDeltaTexts: emptyBaked };
+    return {
+      frozenPreChat: basePreChat,
+      currSplitIdx: defaultCurrSplit,
+      bakedDeltaTexts: emptyBaked,
+      disjointOk: true,
+    };
   }
 
+  const baseRawPreLen = extractPrefixZone(
+    prevState.lastRawMessages,
+    chatMessageIds,
+    null,
+    null,
+    prevState.detectedPostCount || postCountOverride || null
+  ).preChatMessages.length;
   const prevWindowStart = Number.isInteger(prevState.lastChatWindowStartIdx)
     ? prevState.lastChatWindowStartIdx
-    : extractPrefixZone(
-        prevState.lastRawMessages,
-        chatMessageIds,
-        null,
-        null,
-        prevState.detectedPostCount || postCountOverride || null
-      ).preChatMessages.length;
+    : baseRawPreLen;
 
-  // No retained early chat messages before `firstTrimmedPrevIdx` -> standard front-trim.
+  // No additional retained early chat messages before `firstTrimmedPrevIdx` beyond what
+  // `basePreChat` already baked -> standard front-trim / already-baked split-range trim.
   if (historyInfo.firstTrimmedPrevIdx <= prevWindowStart) {
-    return { frozenPreChat: basePreChat, currSplitIdx: defaultCurrSplit, bakedDeltaTexts: emptyBaked };
+    return {
+      frozenPreChat: basePreChat,
+      currSplitIdx: defaultCurrSplit,
+      bakedDeltaTexts: emptyBaked,
+      disjointOk: true,
+    };
   }
 
   const prevRetained = prevState.lastRawMessages.slice(prevWindowStart, historyInfo.firstTrimmedPrevIdx);
   if (prevRetained.length === 0) {
-    return { frozenPreChat: basePreChat, currSplitIdx: defaultCurrSplit, bakedDeltaTexts: emptyBaked };
+    return {
+      frozenPreChat: basePreChat,
+      currSplitIdx: defaultCurrSplit,
+      bakedDeltaTexts: emptyBaked,
+      disjointOk: true,
+    };
   }
 
   const frozen = prevState.frozenSentPrefix;
@@ -1318,15 +1432,18 @@ function resolveSplitRangeFrozenPreChat({
       frozenPreChat: cloneMessages(frozen.slice(0, cursor)),
       currSplitIdx: defaultCurrSplit,
       bakedDeltaTexts,
+      disjointOk: true,
     };
   }
 
   // Conservative fallback: keep retained early messages inside `currZone.chatMessages` so no
-  // conversation turns are ever silently dropped.
+  // conversation turns are ever silently dropped, and flag `disjointOk: false` if `basePreChat`
+  // already baked earlier chat turns that `currSplitIdx: null` would duplicate (H3-R9).
   return {
     frozenPreChat: basePreChat,
     currSplitIdx: null,
     bakedDeltaTexts: emptyBaked,
+    disjointOk: prevWindowStart <= baseRawPreLen,
   };
 }
 
@@ -1356,7 +1473,7 @@ function assembleSlidingWindowPrefix({
     const workingLedger = cloneLedger
       ? JSON.parse(JSON.stringify(ledger || { turns: [] }))
       : ledger;
-    const slidingIds = buildSlidingActiveTurnIds(currChatMessages, chatStartOffset);
+    const slidingIds = buildSlidingActiveTurnIds(currChatMessages, chatStartOffset, chatMessageIds);
     const occMapById = Array.isArray(prevChatMessages)
       ? alignSlidingChatCorrespondence(
           prevChatMessages,
@@ -1368,7 +1485,7 @@ function assembleSlidingWindowPrefix({
       : null;
     const activeIdForDelta = currentDeltaText ? currentActiveUserId : null;
     const currentActiveOrdinal = activeIdForDelta
-      ? computeAnchorSameIdOrdinal(currChatMessages, chatStartOffset, activeIdForDelta)
+      ? computeAnchorSameIdOrdinal(currChatMessages, chatStartOffset, activeIdForDelta, chatMessageIds)
       : null;
     const parted = partitionSlidingLedgerTurns(workingLedger, slidingIds, activeIdForDelta, {
       occMapById,
@@ -1385,7 +1502,8 @@ function assembleSlidingWindowPrefix({
     resolvedAnchored,
     currentDeltaText ? currentActiveUserId : null,
     currentDeltaText,
-    insertPosition
+    insertPosition,
+    chatMessageIds
   );
   const pinnedDyn = collectPinnedDynamicTailMessages(
     frozenTailSlots,
@@ -2463,6 +2581,7 @@ export async function processRequestTurn({
           ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
           : cloneMessages(prevScopeState.frozenSentPrefix);
         let contBakedDeltaTexts = new Set();
+        let contSplitDisjointOk = true;
         let contCurrSplitIdx =
           fast.slidingWindow &&
           Number.isInteger(contHistory.currSlidingStartIdx) &&
@@ -2480,6 +2599,7 @@ export async function processRequestTurn({
           basePrefix = splitRes.frozenPreChat;
           contCurrSplitIdx = splitRes.currSplitIdx;
           contBakedDeltaTexts = splitRes.bakedDeltaTexts;
+          contSplitDisjointOk = splitRes.disjointOk !== false;
         }
         const contPrevSplitIdx =
           fast.slidingWindow && Number.isInteger(contHistory.firstTrimmedPrevIdx)
@@ -2524,9 +2644,14 @@ export async function processRequestTurn({
             }
           );
 
+        const contHasBakedOverlap =
+          fast.slidingWindow &&
+          hasFrozenPreChatOverlap(basePrefix, contCurrZone.chatMessages, chatMessageIds, contSplitDisjointOk);
+
         const canServeFastContinue =
           !contTailLost &&
           !contTailChanged &&
+          !contHasBakedOverlap &&
           (!fast.slidingWindow || (!contHistory.chatCleared && basePrefix.length > 0));
 
         if (canServeFastContinue) {
@@ -2935,6 +3060,72 @@ export async function processRequestTurn({
   const activeTurnIds = new Set(
     currZone.part.chatIndices.map((idx) => getTurnMessageId(rawList[idx], idx))
   );
+  const nextChatWindowStartIdx = resolveNextChatWindowStartIdx(
+    workingPrev,
+    rawList,
+    currZone,
+    isSlidingWindow
+  );
+
+  // Disjointness guard (H3-R9): if `workingFrozenPreChat` and the sliding `currZone.chatMessages`
+  // would overlap on already-baked retained turns, cleanly rebase instead of duplicating history.
+  if (
+    isSlidingWindow &&
+    hasFrozenPreChatOverlap(
+      workingFrozenPreChat,
+      currZone.chatMessages,
+      chatMessageIds,
+      splitPreRes.disjointOk !== false
+    )
+  ) {
+    const fresh = buildResetState(
+      scopeKey,
+      rawList,
+      chatMessageIds,
+      nowMs,
+      'split_range_overlap_rebase',
+      workingPrev,
+      workingPrev.blueprint || null,
+      chatMeta,
+      detectedShiftedPostCount,
+      promotionMode,
+      hoistToTop,
+      tailOptEnabled,
+      null,
+      insertPosition
+    );
+    const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
+    return {
+      outcome: 'auto_rebase',
+      reason: 'split_range_overlap_rebase',
+      messages: assembleBaselineMessages(fresh),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult: finalizeJevTracker(jevTracker),
+      diag: {
+        totalMsgs: rawList.length,
+        preChatCount: fresh.frozenPreChat.length,
+        prevChatCount: rewrittenHistory.prevChatCount,
+        currChatCount: rewrittenHistory.currChatCount,
+        frontTrimmed: rewrittenHistory.frontTrimmedCount,
+        midDeleted: rewrittenHistory.midDeletedCount,
+        chatCleared: rewrittenHistory.chatCleared,
+        storeChatIds: storeChatIdsCount,
+        activeIdKind: describeIdKind(activeUser?.id),
+        activeRole: activeUser?.role || null,
+        shiftedPost: fresh.detectedPostCount || 0,
+        nativePost: 0,
+        lockedTailPost: 0,
+        promotedSystem: fresh.promotedSystemCount || 0,
+        hoistedSystem: fresh.hoistedSystemCount || 0,
+        ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
+        topSystemChars: fresh.topSystemChars || 0,
+        hoistedTailSlots: freshTailKinds.hoistedTailSlots,
+        frozenMemorySlots: freshTailKinds.frozenMemorySlots,
+        jevCallsUsed,
+      },
+    };
+  }
   const hasPriorNonSystemChat = currZone.chatMessages.some((m) => m && m.role !== 'system');
   const nativePostCount =
     detectedShiftedPostCount === 0 &&
@@ -3428,7 +3619,7 @@ export async function processRequestTurn({
         lastActiveUserId: activeUser.id,
         lastActiveUserHash: activeUser.messageHash,
         lastStoreMessageCount: currStoreCount,
-        lastChatWindowStartIdx: currZone.preChatMessages.length,
+        lastChatWindowStartIdx: nextChatWindowStartIdx,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
         turnHistory: nextTurnHistory,
@@ -3674,7 +3865,7 @@ export async function processRequestTurn({
         lastActiveUserId: activeUser.id,
         lastActiveUserHash: activeUser.messageHash,
         lastStoreMessageCount: currStoreCount,
-        lastChatWindowStartIdx: currZone.preChatMessages.length,
+        lastChatWindowStartIdx: nextChatWindowStartIdx,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
         turnHistory: nextTurnHistory,
@@ -3861,7 +4052,8 @@ export async function processRequestTurn({
   if (isSlidingWindow) {
     const slidingIds = buildSlidingActiveTurnIds(
       currZone.chatMessages,
-      currZone.preChatMessages.length
+      currZone.preChatMessages.length,
+      chatMessageIds
     );
     const { occMapById } = alignSlidingChatCorrespondence(
       prevOrdinalChatZone.chatMessages,
@@ -3873,7 +4065,8 @@ export async function processRequestTurn({
     const currentActiveOrdinal = computeAnchorSameIdOrdinal(
       currZone.chatMessages,
       currZone.preChatMessages.length,
-      activeUser.id
+      activeUser.id,
+      chatMessageIds
     );
     const parted = partitionSlidingLedgerTurns(nextLedger, slidingIds, activeUser.id, {
       occMapById,
@@ -4414,8 +4607,9 @@ export async function processRequestTurn({
         const totalFields = Number(scopeRm.removedFieldTotalCount || rmFields.length);
         let fieldDetail = ' · 일부 항목 제거됨';
         if (rmFields.length > 0) {
-          const shown = rmFields.slice(0, 8).join(', ');
-          const extra = totalFields > 8 ? ` 외 ${totalFields - 8}개` : '';
+          const shownList = rmFields.slice(0, 8);
+          const shown = shownList.join(', ');
+          const extra = totalFields > 8 ? ` 외 ${totalFields - shownList.length}개` : '';
           fieldDetail = ` · 제거된 필드: ${shown}${extra}`;
         }
         const blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.plainOrigin}${fieldDetail})`;
@@ -4463,7 +4657,7 @@ export async function processRequestTurn({
       // deleted multiple sibling containers (e.g. `<box id="A">` + `<box id="B">`, H1-R50).
       if (activeRmScopes.length > 1) {
         for (let sIdx = 0; sIdx < activeRmScopes.length; sIdx++) {
-          const sc = activeRmScopes[sIdx];
+          const { extraScopes: _dropExtra, ...sc } = activeRmScopes[sIdx];
           const scopedHunk = {
             ...hunk,
             id: `${hunk.id}:scope_${sIdx}`,
@@ -4483,8 +4677,9 @@ export async function processRequestTurn({
           const scTotal = scFields.length > 0 ? Number(sc.removedFieldTotalCount || scFields.length) : 0;
           let scDetail = '';
           if (scFields.length > 0) {
-            const shown = scFields.slice(0, 8).join(', ');
-            const extra = scTotal > 8 ? ` 외 ${scTotal - 8}개` : '';
+            const shownList = scFields.slice(0, 8);
+            const shown = shownList.join(', ');
+            const extra = scTotal > 8 ? ` 외 ${scTotal - shownList.length}개` : '';
             scDetail = ` · 제거된 필드: ${shown}${extra}`;
           }
           const scText = `(이전 컨텍스트에서 제거/비활성화됨: ${scLabel.plainOrigin}${scDetail})`;
@@ -4529,8 +4724,9 @@ export async function processRequestTurn({
       const totalFields = rmFields.length > 0 ? Number(singleScope?.removedFieldTotalCount || rmFields.length) : 0;
       let fieldDetail = '';
       if (rmFields.length > 0) {
-        const shown = rmFields.slice(0, 8).join(', ');
-        const extra = totalFields > 8 ? ` 외 ${totalFields - 8}개` : '';
+        const shownList = rmFields.slice(0, 8);
+        const shown = shownList.join(', ');
+        const extra = totalFields > 8 ? ` 외 ${totalFields - shownList.length}개` : '';
         fieldDetail = ` · 제거된 필드: ${shown}${extra}`;
       }
       blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.plainOrigin}${fieldDetail})`;
@@ -4738,6 +4934,7 @@ export async function processRequestTurn({
       basePreChat: workingFrozenPreChat,
       currChatMessages: currZone.chatMessages,
       chatStartOffset: currZone.preChatMessages.length,
+      chatMessageIds,
       pinnedTurns: slidingPinnedTurns,
       anchoredTurns: slidingAnchoredTurns,
       currentActiveUserId: activeUser.id,
@@ -4934,10 +5131,15 @@ export async function processRequestTurn({
   const turnInvalidatedSelfOnlyKeys =
     turnInvalidatedSelfOnlyKeySet.size > 0 ? [...turnInvalidatedSelfOnlyKeySet] : null;
 
+  const anchorWindowChatSlice =
+    !isSlidingWindow && nextChatWindowStartIdx > currZone.preChatMessages.length
+      ? rawList.slice(nextChatWindowStartIdx, rawList.length - currZone.postMessages.length)
+      : currZone.chatMessages;
   const anchorSameIdOrdinal = computeAnchorSameIdOrdinal(
-    currZone.chatMessages,
-    currZone.preChatMessages.length,
-    activeUser.id
+    anchorWindowChatSlice,
+    nextChatWindowStartIdx,
+    activeUser.id,
+    chatMessageIds
   );
 
   if (deltaText || hasScopeSnapshots || turnInvalidatedKeys || turnInvalidatedSelfOnlyKeys) {
@@ -5001,7 +5203,7 @@ export async function processRequestTurn({
       lastActiveUserId: activeUser.id,
       lastActiveUserHash: activeUser.messageHash,
       lastStoreMessageCount: currStoreCount,
-      lastChatWindowStartIdx: currZone.preChatMessages.length,
+      lastChatWindowStartIdx: nextChatWindowStartIdx,
       lastRequestAtMs: nowMs,
       beforeLastTurn: snapshotBeforeThisTurn,
       turnHistory: threeTurnProfile.nextTurnHistory,

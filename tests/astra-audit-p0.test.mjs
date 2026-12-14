@@ -9,7 +9,7 @@ import {
   matchHunksAgainstBlueprint,
   updateBlueprint,
 } from '../src/profiler.js';
-import { CONTINUE_SENTINEL, DELTA_MSG_NAME } from '../src/scope.js';
+import { CONTINUE_SENTINEL, DELTA_MSG_NAME, detectRewrittenHistory } from '../src/scope.js';
 
 const STATIC_SYSTEM_PREFIX =
   'You are an immersive Korean RPG narrator. Maintain world consistency, rich sensory description, and character voice at all times.\n' +
@@ -6680,4 +6680,482 @@ test('H3-R8: Clean append-only growth after a valid sliding turn preserves pinne
   });
   assert.equal(r4.outcome, 'fast_path', `Append-only growth after sliding must stay fast_path (got ${r4.outcome}/${r4.reason})`);
   assert.equal(r4.prefixPreserved, true, 'Prefix cache continuity must remain preserved after sliding');
+});
+
+test('H1-R54: Equal-cardinality duplicate field shift (A,B,C -> A,C,D -> A,B,D) retires stale occ1 ref', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const mkDoc = (tags) =>
+    `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<Status>\n${tags.map((t) => `Tag: ${t}`).join('\n')}\nHP: 10\n</Status>`;
+
+  const chatTurns = [
+    [{ role: 'user', memo: 'u1', content: 't1' }],
+    [{ role: 'user', memo: 'u1', content: 't1' }, { role: 'assistant', memo: 'a1', content: 'r1' }, { role: 'user', memo: 'u2', content: 't2' }],
+    [{ role: 'user', memo: 'u1', content: 't1' }, { role: 'assistant', memo: 'a1', content: 'r1' }, { role: 'user', memo: 'u2', content: 't2' }, { role: 'assistant', memo: 'a2', content: 'r2' }, { role: 'user', memo: 'u3', content: 't3' }],
+    [{ role: 'user', memo: 'u1', content: 't1' }, { role: 'assistant', memo: 'a1', content: 'r1' }, { role: 'user', memo: 'u2', content: 't2' }, { role: 'assistant', memo: 'a2', content: 'r2' }, { role: 'user', memo: 'u3', content: 't3' }, { role: 'assistant', memo: 'a3', content: 'r3' }, { role: 'user', memo: 'u4', content: 't4' }],
+  ];
+  const docs = [
+    mkDoc(['A', 'Z', 'C']),
+    mkDoc(['A', 'B', 'C']),
+    mkDoc(['A', 'C', 'D']),
+    mkDoc(['A', 'B', 'D']),
+  ];
+  let prev = null;
+  let last = null;
+  for (let i = 0; i < docs.length; i++) {
+    last = await processRequestTurn({
+      scopeKey: 'h1r54_eq_card_shift',
+      currRawMessages: [{ role: 'system', content: docs[i] }, ...chatTurns[i]],
+      prevScopeState: prev,
+      chatMessageIds: new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']),
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 1000 * (i + 1),
+    });
+    prev = last.nextScopeState;
+  }
+  assert.notEqual(
+    last.reason,
+    'jev_ref_only',
+    `T3 after equal-cardinality shift must emit fresh full instead of stale jev_ref_only (got ${last.reason})`
+  );
+  const t3Turn = last.nextScopeState.ledger.turns.at(-1);
+  assert.ok(
+    t3Turn.items.some((it) => it.mode === 'full' && it.text.includes('Tag: B')),
+    `T3 must emit full Tag: B (got ${JSON.stringify(t3Turn.items)})`
+  );
+});
+
+test('H1-R55: Unrelated same-name edit or many-to-one container deletion never suppresses genuine box removal notices', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+
+  // Case 1: parent HP changes (5 -> 6) while <box id="A"> (HP: 10) is deleted
+  {
+    const baseDoc = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<world>\nHP: 5\n<box id="A">\nHP: 10\n</box>\nFinal: ok\n</world>`;
+    const nextDoc = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<world>\nHP: 6\nFinal: ok\n</world>`;
+    const r0 = await processRequestTurn({
+      scopeKey: 'h1r55_case1',
+      currRawMessages: [{ role: 'system', content: baseDoc }, { role: 'user', memo: 'u1', content: 't1' }],
+      prevScopeState: null,
+      chatMessageIds: new Set(['u1', 'a1', 'u2']),
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 1000,
+    });
+    const r1 = await processRequestTurn({
+      scopeKey: 'h1r55_case1',
+      currRawMessages: [
+        { role: 'system', content: nextDoc },
+        { role: 'user', memo: 'u1', content: 't1' },
+        { role: 'assistant', memo: 'a1', content: 'r1' },
+        { role: 'user', memo: 'u2', content: 't2' },
+      ],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: new Set(['u1', 'a1', 'u2']),
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 2000,
+    });
+    const deltaText = r1.nextScopeState.ledger.turns.at(-1)?.text || '';
+    assert.ok(deltaText.includes('HP: 6'), 'Must still emit updated parent HP: 6');
+    assert.ok(
+      deltaText.includes('제거/비활성화됨') && deltaText.includes('box') && deltaText.includes('HP'),
+      `Box A deletion notice must NOT be suppressed by unrelated parent HP edit:\n${deltaText}`
+    );
+  }
+
+  // Case 2: two sibling HP containers (<box id="A">, <box id="B">) deleted while introducing one root HP: 30
+  {
+    const baseDoc = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<world>\n<box id="A">\nHP: 10\n</box>\n<box id="B">\nHP: 20\n</box>\nFinal: ok\n</world>`;
+    const nextDoc = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<world>\nHP: 30\nFinal: ok\n</world>`;
+    const r0 = await processRequestTurn({
+      scopeKey: 'h1r55_case2',
+      currRawMessages: [{ role: 'system', content: baseDoc }, { role: 'user', memo: 'u1', content: 't1' }],
+      prevScopeState: null,
+      chatMessageIds: new Set(['u1', 'a1', 'u2']),
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 1000,
+    });
+    const r1 = await processRequestTurn({
+      scopeKey: 'h1r55_case2',
+      currRawMessages: [
+        { role: 'system', content: nextDoc },
+        { role: 'user', memo: 'u1', content: 't1' },
+        { role: 'assistant', memo: 'a1', content: 'r1' },
+        { role: 'user', memo: 'u2', content: 't2' },
+      ],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: new Set(['u1', 'a1', 'u2']),
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 2000,
+    });
+    const deltaText = r1.nextScopeState.ledger.turns.at(-1)?.text || '';
+    const noticeLines = deltaText.split('\n').filter((l) => l.includes('제거/비활성화됨'));
+    assert.equal(
+      noticeLines.length,
+      2,
+      `Deleting two sibling HP containers + adding one root HP must emit BOTH removal notices:\n${deltaText}`
+    );
+  }
+});
+
+test('H1-R56: Wrapping unchanged interior after 7+ replaced preceding lines still invalidates obsolete root refs across prefix, shifted tail, and frozen tail', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const sevenLabels = Array.from({ length: 8 }, (_, i) => `Label${i + 1}: old`).join('\n');
+  const pad = STATIC_SYSTEM_PREFIX.repeat(3);
+
+  // Full end-to-end 99 -> 10 -> wrapped 10 (replacing 8 preceding labels) -> wrapped 30 -> unwrapped 10
+  const docs = [
+    `${pad}\n${sevenLabels}\nHP: 99\nFooter: ok`,
+    `${pad}\n${sevenLabels}\nHP: 10\nFooter: ok`,
+    `${pad}\n<box id="B">\nHP: 10\n</box>\nFooter: ok`,
+    `${pad}\n<box id="B">\nHP: 30\n</box>\nFooter: ok`,
+    `${pad}\nHP: 10\nFooter: ok`,
+  ];
+  const ids = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5']);
+  let prev = null;
+  let last = null;
+  for (let i = 0; i < docs.length; i++) {
+    const msgs = [{ role: 'system', content: docs[i] }];
+    for (let t = 0; t <= i; t++) {
+      msgs.push({ role: 'user', memo: `u${t + 1}`, content: `u${t + 1}` });
+      if (t < i) msgs.push({ role: 'assistant', memo: `a${t + 1}`, content: `a${t + 1}` });
+    }
+    last = await processRequestTurn({
+      scopeKey: 'h1r56_no_fixed_scan_cap',
+      currRawMessages: msgs,
+      prevScopeState: prev,
+      chatMessageIds: ids,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 1000 * (i + 1),
+    });
+    prev = last.nextScopeState;
+  }
+  assert.notEqual(
+    last.reason,
+    'jev_ref_only',
+    `Unwrapping HP: 10 after 8-line-preceded wrap must emit fresh full, not stale jev_ref_only (got ${last.reason})`
+  );
+  const finalItems = last.nextScopeState.ledger.turns.at(-1)?.items || [];
+  assert.ok(
+    finalItems.some((it) => it.mode === 'full' && it.text.includes('HP: 10')),
+    `Final turn must emit full HP: 10 (got ${JSON.stringify(finalItems)})`
+  );
+
+  // Also verify direct nonrolling frozen-tail path with 8 preceding lines replaced by <box id="B">
+  const tailDiff = extractFrozenTailSlotDiffs(
+    [{ role: 'system', content: `${sevenLabels}\nHP: 10\nFooter: ok` }],
+    [{ role: 'system', content: `<box id="B">\nHP: 10\n</box>\nFooter: ok` }],
+    [{ negOffset: 1, action: 'hoist_static_to_prefix', baseContent: `${sevenLabels}\nHP: 10\nFooter: ok`, label: 'slot' }],
+    { currPostMessages: [{ role: 'system', content: `<box id="B">\nHP: 10\n</box>\nFooter: ok` }] }
+  );
+  const allSpecs = [];
+  for (const h of tailDiff.hunks) {
+    const scopes = h.removedMeta ? [h.removedMeta, ...(h.removedMeta.extraScopes || [])] : [];
+    for (const sc of scopes) {
+      if (Array.isArray(sc.removedFieldSpecs)) allSpecs.push(...sc.removedFieldSpecs);
+    }
+  }
+  assert.ok(
+    allSpecs.some((sp) => sp.includes('hp')),
+    `Frozen-tail wrap replacing 8 preceding lines must still invalidate root hp spec (got ${JSON.stringify(allSpecs)})`
+  );
+});
+
+test('H1-R57: Removal notices count confirmed deleted occurrences separately from retired invalidation specs', async () => {
+  const mkTags = (n) =>
+    `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<Status>\n${Array.from({ length: n }, (_, i) => `Tag: item_${i}`).join('\n')}\nHP: 10\n</Status>`;
+
+  const diff70to69 = extractPrefixDiff(
+    [{ role: 'system', content: mkTags(70) }, { role: 'user', memo: 'u1', content: 't1' }],
+    [{ role: 'system', content: mkTags(69) }, { role: 'user', memo: 'u1', content: 't1' }, { role: 'assistant', memo: 'a1', content: 'r1' }, { role: 'user', memo: 'u2', content: 't2' }]
+  );
+  const rm1 = diff70to69.hunks.find((h) => h.removedMeta)?.removedMeta;
+  assert.ok(rm1, '70 -> 69 must produce removedMeta');
+  assert.equal(rm1.removedFieldTotalCount, 1, `70 -> 69 must report 1 actual deletion, not 70 (got ${rm1.removedFieldTotalCount})`);
+  assert.equal(rm1.removedFieldCoverage, 'overflow', '70 retired specs must still conservatively mark overflow for ledger invalidation');
+
+  const diff70to60 = extractPrefixDiff(
+    [{ role: 'system', content: mkTags(70) }, { role: 'user', memo: 'u1', content: 't1' }],
+    [{ role: 'system', content: mkTags(60) }, { role: 'user', memo: 'u1', content: 't1' }, { role: 'assistant', memo: 'a1', content: 'r1' }, { role: 'user', memo: 'u2', content: 't2' }]
+  );
+  const rm10 = diff70to60.hunks.find((h) => h.removedMeta)?.removedMeta;
+  assert.ok(rm10, '70 -> 60 must produce removedMeta');
+  assert.equal(rm10.removedFieldTotalCount, 10, `70 -> 60 must report 10 actual deletions, not 124 (got ${rm10.removedFieldTotalCount})`);
+});
+
+test('H1-R58: Same-line XML prolog declarations and comments preserve primary XML identity alignment', () => {
+  for (const prolog of ['<?xml version="1.0"?>', '<!-- test -->', '<?xml version="1.0"?><!-- c -->']) {
+    const prev = [
+      { role: 'system', content: `${prolog}<card id="Alice">\nHP: 10\nBio: ${'A'.repeat(120)}\n</card>` },
+      { role: 'system', content: `${prolog}<card id="Bob">\nHP: 20\nBio: ${'B'.repeat(120)}\n</card>` },
+      { role: 'user', memo: 'u1', content: 'hi' },
+    ];
+    const curr = [
+      { role: 'system', content: `${prolog}<card id="Bob">\nHP: 25\nBio: ${'B'.repeat(120)}\n</card>` },
+      { role: 'system', content: `${prolog}<card id="Carol">\nHP: 30\nBio: ${'C'.repeat(120)}\n</card>` },
+      { role: 'user', memo: 'u1', content: 'hi' },
+      { role: 'assistant', memo: 'a1', content: 'ok' },
+      { role: 'user', memo: 'u2', content: 'next' },
+    ];
+    const diff = extractPrefixDiff(prev, curr, {
+      prevPrefixMessageIds: ['m0', 'm1'],
+      nextMessageSeq: 2,
+    });
+    assert.deepEqual(
+      diff.nextPrefixMessageIds.slice(0, 2),
+      ['m1', 'm3'],
+      `Same-line prolog "${prolog}" must preserve Bob=m1 and allocate fresh Carol=m3 (got ${JSON.stringify(diff.nextPrefixMessageIds)})`
+    );
+  }
+});
+
+test('H1-R50 (low): Per-container split removal entries strip extraScopes so Box A never inherits Box B owner keys', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const baseDoc = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<world>\n<box id="A">\nHP: 10\n</box>\n<box id="B">\n[Bob]\nMP: 20\n</box>\nFooter: ok\n</world>`;
+  const nextDoc = `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<world>\nFooter: ok\n</world>`;
+  const r0 = await processRequestTurn({
+    scopeKey: 'h1r50_strip_extra',
+    currRawMessages: [{ role: 'system', content: baseDoc }, { role: 'user', memo: 'u1', content: 't1' }],
+    prevScopeState: null,
+    chatMessageIds: new Set(['u1', 'a1', 'u2']),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'h1r50_strip_extra',
+    currRawMessages: [
+      { role: 'system', content: nextDoc },
+      { role: 'user', memo: 'u1', content: 't1' },
+      { role: 'assistant', memo: 'a1', content: 'r1' },
+      { role: 'user', memo: 'u2', content: 't2' },
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: new Set(['u1', 'a1', 'u2']),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  const items = r1.nextScopeState.ledger.turns.at(-1)?.items || [];
+  const boxAItem = items.find((it) => it.text.includes('box') && it.text.includes('HP'));
+  assert.ok(boxAItem, `Expected Box A removal item (got ${JSON.stringify(items)})`);
+  assert.ok(
+    !boxAItem.key.includes('owner:bob'),
+    `Unowned Box A removal key must NOT inherit Box B's owner:bob (got ${boxAItem.key})`
+  );
+});
+
+test('H3-R9: Split -> append -> split (and sliding Continue) never duplicates retained early turns across all insertPosition modes', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const mkSys = (hp) => `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<Status>\nHP: ${hp}\nMP: 50\n</Status>`;
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5', 'a5', 'u6', 'a6', 'u7']);
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const mkTurns = (ids) =>
+    ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', memo: id, content: id }));
+
+  for (const insertPosition of ['before_last_user', 'after_last_user', 'append_last_user']) {
+    const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false, insertPosition };
+    const step = (prev, hp, ids, nowMs, cont = false) =>
+      processRequestTurn({
+        scopeKey: `h3r9_${insertPosition}`,
+        currRawMessages: [
+          { role: 'system', content: mkSys(hp) },
+          marker,
+          ...mkTurns(ids),
+          ...(cont ? [{ role: 'user', content: CONTINUE_SENTINEL }] : []),
+        ],
+        prevScopeState: prev?.nextScopeState || null,
+        chatMessageIds: chatIds,
+        liveChatMessageIds: chatIds,
+        settings: cfg,
+        apiKey: 'sk-or-v1-test1234',
+        evaluateJevFn: jev,
+        nowMs,
+      });
+
+    const r0 = await step(null, 100, 'u1', 1000);
+    const r1 = await step(r0, 90, 'u1 a1 u2', 2000);
+    const r2 = await step(r1, 80, 'u1 a1 u2 a2 u3 a3 u4', 3000);
+    // First split retaining u1 a1 u2 a2
+    const r3 = await step(r2, 80, 'u1 a1 u2 a2 u4 a4 u5', 4000);
+    // Normal append-only fast path
+    const r4 = await step(r3, 80, 'u1 a1 u2 a2 u4 a4 u5 a5 u6', 5000);
+    assert.equal(r4.nextScopeState.lastChatWindowStartIdx, 6, `${insertPosition}: append after split must preserve lastChatWindowStartIdx=6`);
+    // Second split trimming u4 a4
+    const r5 = await step(r4, 80, 'u1 a1 u2 a2 u5 a5 u6 a6 u7', 6000);
+    // Sliding Continue trimming u4 a4
+    const rCont = await step(r4, 80, 'u1 a1 u2 a2 u5 a5 u6 a6', 6500, true);
+
+    for (const [label, res] of [['second split', r5], ['sliding Continue', rCont]]) {
+      for (const retainedId of ['u1', 'a1', 'u2', 'a2']) {
+        const count = res.messages.filter((m) => m.memo === retainedId).length;
+        assert.equal(
+          count,
+          1,
+          `${insertPosition} (${label}): retained turn ${retainedId} must appear exactly once, never duplicated (count=${count})`
+        );
+      }
+      assert.equal(res.prefixPreserved, true, `${insertPosition} (${label}): prefix must remain preserved`);
+    }
+  }
+});
+
+test('H3-R10: Unchanged opening turns do not defeat duplicate-history ambiguity protection on edited Continue suffix', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const mkSys = (hp) => `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<Status>\nHP: ${hp}\nMP: 50\n</Status>`;
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const X = { role: 'user', content: 'again', removable: true };
+
+  const anchorVariants = [
+    ['unmarked', [{ role: 'user', content: 'intro' }, { role: 'assistant', content: 'start' }]],
+    ['removable', [{ role: 'user', content: 'intro', removable: true }, { role: 'assistant', content: 'start', removable: true }]],
+    ['memo', [{ role: 'user', memo: 'u1', content: 'intro' }, { role: 'assistant', memo: 'a1', content: 'start' }]],
+  ];
+
+  for (const [label, intro] of anchorVariants) {
+    const t0 = await processRequestTurn({
+      scopeKey: `h3r10_${label}`,
+      currRawMessages: [{ role: 'system', content: mkSys(100) }, marker, ...intro, X],
+      prevScopeState: null,
+      chatMessageIds: new Set(),
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 1000,
+    });
+    const t1 = await processRequestTurn({
+      scopeKey: `h3r10_${label}`,
+      currRawMessages: [
+        { role: 'system', content: mkSys(90) },
+        marker,
+        ...intro,
+        X,
+        { role: 'assistant', content: 'Reply 1', removable: true },
+        X,
+      ],
+      prevScopeState: t0.nextScopeState,
+      chatMessageIds: new Set(),
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 2000,
+    });
+
+    const contRaw = [
+      { role: 'system', content: mkSys(90) },
+      marker,
+      ...intro,
+      X,
+      { role: 'assistant', content: 'Reply 1 edited', removable: true },
+      X,
+      { role: 'assistant', content: 'Reply 2', removable: true },
+      { role: 'user', content: CONTINUE_SENTINEL },
+    ];
+    const info = detectRewrittenHistory(t1.nextScopeState.lastRawMessages, contRaw, new Set());
+    assert.equal(info.frontTrimmedCount, 0, `${label}: edited suffix after unchanged opening turns must not claim front trim (got ${info.frontTrimmedCount})`);
+    assert.equal(info.rewrittenCount, 1, `${label}: edited Reply 1 must be detected as rewrite (got ${info.rewrittenCount})`);
+
+    const rCont = await processRequestTurn({
+      scopeKey: `h3r10_${label}`,
+      currRawMessages: contRaw,
+      prevScopeState: t1.nextScopeState,
+      chatMessageIds: new Set(),
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 2500,
+    });
+    assert.equal(rCont.outcome, 'continue_transient', `${label}: must stay continue_transient`);
+    assert.equal(rCont.reason, 'continue_passthrough_unchanged_state', `${label}: must fall back to passthrough (got ${rCont.reason})`);
+  }
+});
+
+test('H3-R11: Sliding correspondence shares canonical partitionMessages membership across supaMemory, unmarked user, and removable system inline cards', async () => {
+  const jev = makeL0Jev('status_tracker');
+  const mkSys = (hp) => `${STATIC_SYSTEM_PREFIX.repeat(3)}\n<Status>\nHP: ${hp}\nMP: 50\n</Status>`;
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const cfg = { ...DEFAULT_SETTINGS, blueprintReuseEnabled: false };
+  const marker = { role: 'system', content: '[Start a new chat]' };
+  const mk = (ids) => ids.split(' ').map((id) => ({ role: id.startsWith('u') ? 'user' : 'assistant', memo: id, content: id }));
+
+  const inlineCards = [
+    { role: 'user', memo: 'supaMemory', content: 'old summary' },
+    { role: 'user', content: 'unmarked inline card old' },
+    { role: 'system', removable: true, content: 'removable system card old' },
+  ];
+
+  for (let idx = 0; idx < inlineCards.length; idx++) {
+    const card = inlineCards[idx];
+    const r0 = await processRequestTurn({
+      scopeKey: `h3r11_card_${idx}`,
+      currRawMessages: [{ role: 'system', content: mkSys(100) }, marker, ...mk('u1')],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 1000,
+    });
+    const r1 = await processRequestTurn({
+      scopeKey: `h3r11_card_${idx}`,
+      currRawMessages: [{ role: 'system', content: mkSys(90) }, marker, ...mk('u1 a1 u2')],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 2000,
+    });
+    const r2 = await processRequestTurn({
+      scopeKey: `h3r11_card_${idx}`,
+      currRawMessages: [{ role: 'system', content: mkSys(80) }, marker, ...mk('u1 a1 u2 a2'), card, ...mk('u3')],
+      prevScopeState: r1.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 3000,
+    });
+    // Slide out u1 a1 while changing inline card content
+    const r3 = await processRequestTurn({
+      scopeKey: `h3r11_card_${idx}`,
+      currRawMessages: [
+        { role: 'system', content: mkSys(80) },
+        marker,
+        ...mk('u2 a2'),
+        { ...card, content: 'changed inline content' },
+        ...mk('u3 a3 u4'),
+      ],
+      prevScopeState: r2.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: jev,
+      nowMs: 4000,
+    });
+    const u2Turn = r3.nextScopeState.ledger.turns.find((t) => t.id === 'u2');
+    const u3Turn = r3.nextScopeState.ledger.turns.find((t) => t.id === 'u3');
+    assert.equal(u2Turn?.pinnedToPrefix, false, `Card #${idx}: surviving u2 must NOT be falsely pinned`);
+    assert.equal(u3Turn?.pinnedToPrefix, false, `Card #${idx}: surviving u3 must NOT be falsely pinned`);
+    const u2Idx = r3.messages.findIndex((m) => m.memo === 'u2');
+    const u3Idx = r3.messages.findIndex((m) => m.memo === 'u3');
+    const dU3Idx = r3.messages.findIndex((m) => m.name === DELTA_MSG_NAME && m.content.includes('HP: 80'));
+    assert.ok(dU3Idx > u2Idx && dU3Idx < u3Idx, `Card #${idx}: u3 delta must remain anchored before u3 (u2=${u2Idx}, dU3=${dU3Idx}, u3=${u3Idx})`);
+  }
 });
