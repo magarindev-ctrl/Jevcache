@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.4.0
+//@display-name Jevcache v0.4.1
 //@api 3.0
-//@version 0.4.0
+//@version 0.4.1
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.4.0';
+const VERSION = '0.4.1';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -484,6 +484,20 @@ function createStorage(api) {
   const scopeGenerations = new Map();
   let globalGeneration = 0;
   let liveDebugLogging = null;
+  const diagnosticStatus = {
+    pluginWriteFailureCount: 0,
+    lastPluginWriteFailedKey: null,
+    lastPluginWriteFailedAt: null,
+    localWriteFailureCount: 0,
+    lastLocalWriteFailedKey: null,
+    lastLocalWriteFailedAt: null,
+    lastSettingsWriteFailed: false,
+    lastApiKeyWriteFailed: false,
+    lastScopeWriteFailed: false,
+    lastScopeDeleteFailed: false,
+    lastStatsWriteFailed: false,
+    lastLogsWriteFailed: false,
+  };
 
   function getScopeGeneration(scopeKey) {
     return {
@@ -581,16 +595,49 @@ function createStorage(api) {
     return safeJsonParse(raw, fallback);
   }
 
+  function recordLocalWriteFailure(key) {
+    diagnosticStatus.localWriteFailureCount += 1;
+    diagnosticStatus.lastLocalWriteFailedKey = String(key || '');
+    diagnosticStatus.lastLocalWriteFailedAt = new Date().toISOString();
+  }
+
+  function recordPluginWriteFailure(key) {
+    diagnosticStatus.pluginWriteFailureCount += 1;
+    diagnosticStatus.lastPluginWriteFailedKey = String(key || '');
+    diagnosticStatus.lastPluginWriteFailedAt = new Date().toISOString();
+  }
+
   async function writeLocalJson(key, value) {
     const { driver, structured } = await getLocalDriver();
-    await driver.setItem(key, structured ? value : JSON.stringify(value));
+    try {
+      const res = await driver.setItem(key, structured ? value : JSON.stringify(value));
+      if (res === false) {
+        recordLocalWriteFailure(key);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      recordLocalWriteFailure(key);
+      throw err;
+    }
   }
 
   async function removeLocalKey(key) {
     const { driver } = await getLocalDriver();
     if (typeof driver.removeItem === 'function') {
-      await driver.removeItem(key);
+      try {
+        const res = await driver.removeItem(key);
+        if (res === false) {
+          recordLocalWriteFailure(key);
+          return false;
+        }
+        return true;
+      } catch (err) {
+        recordLocalWriteFailure(key);
+        throw err;
+      }
     }
+    return true;
   }
 
   async function readPluginJson(key, fallback) {
@@ -601,7 +648,17 @@ function createStorage(api) {
 
   async function writePluginJson(key, value) {
     const { driver, structured } = getPluginDriver();
-    await driver.setItem(key, structured ? value : JSON.stringify(value));
+    try {
+      const res = await driver.setItem(key, structured ? value : JSON.stringify(value));
+      if (res === false) {
+        recordPluginWriteFailure(key);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      recordPluginWriteFailure(key);
+      throw err;
+    }
   }
 
   function scopeStorageKey(scopeKey) {
@@ -619,6 +676,10 @@ function createStorage(api) {
     async getLocalStorageKind() {
       const info = await getLocalDriver();
       return info.kind;
+    },
+
+    getDiagnosticStatus() {
+      return { ...diagnosticStatus };
     },
 
     // --- Provider API Keys (strictly device-local, never synced to pluginStorage) ---
@@ -646,19 +707,42 @@ function createStorage(api) {
       const trimmed = typeof apiKey === 'string' ? apiKey.trim() : '';
       return enqueue(async () => {
         if (!trimmed) {
-          await removeLocalKey(storageKey);
-          return '';
+          try {
+            const ok = await removeLocalKey(storageKey);
+            diagnosticStatus.lastApiKeyWriteFailed = !ok;
+            return '';
+          } catch (err) {
+            diagnosticStatus.lastApiKeyWriteFailed = true;
+            throw err;
+          }
         }
         const { driver, structured } = await getLocalDriver();
-        await driver.setItem(storageKey, structured ? { key: trimmed } : trimmed);
-        return trimmed;
+        try {
+          const res = await driver.setItem(storageKey, structured ? { key: trimmed } : trimmed);
+          if (res === false) {
+            recordLocalWriteFailure(storageKey);
+            diagnosticStatus.lastApiKeyWriteFailed = true;
+            return '';
+          }
+          diagnosticStatus.lastApiKeyWriteFailed = false;
+          return trimmed;
+        } catch (err) {
+          recordLocalWriteFailure(storageKey);
+          diagnosticStatus.lastApiKeyWriteFailed = true;
+          throw err;
+        }
       });
     },
 
     // --- Settings (synced pluginStorage, guaranteed API-key-free) ---
     async getSettings() {
       const raw = await readPluginJson(STORAGE_KEYS.settings, null);
-      return normalizeSettings(raw);
+      const normalized = normalizeSettings(raw);
+      // Preserve in-memory logging opt-out if settings persistence previously failed (ST-1).
+      if (liveDebugLogging === false && diagnosticStatus.lastSettingsWriteFailed) {
+        return { ...normalized, debugLogging: false };
+      }
+      return normalized;
     },
 
     async saveSettings(next) {
@@ -667,8 +751,14 @@ function createStorage(api) {
       // honor debugLogging=false even before the serialized write finishes (M8-R2).
       liveDebugLogging = normalized.debugLogging;
       return enqueue(async () => {
-        await writePluginJson(STORAGE_KEYS.settings, normalized);
-        return normalized;
+        try {
+          const ok = await writePluginJson(STORAGE_KEYS.settings, normalized);
+          diagnosticStatus.lastSettingsWriteFailed = !ok;
+          return normalized;
+        } catch (err) {
+          diagnosticStatus.lastSettingsWriteFailed = true;
+          throw err;
+        }
       });
     },
 
@@ -704,32 +794,127 @@ function createStorage(api) {
           turnCount: Array.isArray(payload.ledger?.turns) ? payload.ledger.turns.length : 0,
         };
 
-        // Enforce LRU cap (MAX_SCOPES)
+        // Compute LRU eviction list BEFORE committing, but defer irreversible payload removal
+        // until BOTH replacement payload and index writes succeed (R2-ST-2).
         const sortedKeys = Object.entries(scopes)
           .sort((a, b) => String(b[1]?.updatedAt || '').localeCompare(String(a[1]?.updatedAt || '')))
           .map(([k]) => k);
         const evicted = sortedKeys.slice(MAX_SCOPES);
+        const evictedMeta = new Map();
         for (const oldKey of evicted) {
+          evictedMeta.set(oldKey, scopes[oldKey]);
           delete scopes[oldKey];
-          await removeLocalKey(scopeStorageKey(oldKey));
         }
 
-        await writeLocalJson(scopeStorageKey(scopeKey), payload);
-        await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+        const existedInIndex = Boolean(
+          index &&
+            typeof index.scopes === 'object' &&
+            !Array.isArray(index.scopes) &&
+            Object.prototype.hasOwnProperty.call(index.scopes, scopeKey)
+        );
+        const payloadKey = scopeStorageKey(scopeKey);
+        const prevPayload = existedInIndex ? await readLocalJson(payloadKey, null) : null;
+        let payloadOk = false;
+        try {
+          payloadOk = await writeLocalJson(payloadKey, payload);
+        } catch (err) {
+          diagnosticStatus.lastScopeWriteFailed = true;
+          throw err;
+        }
+        if (!payloadOk) {
+          diagnosticStatus.lastScopeWriteFailed = true;
+          return null;
+        }
+        let indexOk = false;
+        try {
+          indexOk = await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+        } catch (err) {
+          diagnosticStatus.lastScopeWriteFailed = true;
+          try {
+            if (!existedInIndex) {
+              await removeLocalKey(payloadKey);
+            } else if (prevPayload) {
+              await writeLocalJson(payloadKey, prevPayload);
+            }
+          } catch {
+            // Best-effort rollback on index write error (ST-1)
+          }
+          throw err;
+        }
+        if (!indexOk) {
+          diagnosticStatus.lastScopeWriteFailed = true;
+          try {
+            if (!existedInIndex) {
+              await removeLocalKey(payloadKey);
+            } else if (prevPayload) {
+              await writeLocalJson(payloadKey, prevPayload);
+            }
+          } catch {
+            // Best-effort rollback of unindexed scope payload (ST-1)
+          }
+          return null;
+        }
+
+        // Now that the new scope payload AND updated index are durably committed, evict LRU
+        // overflow payloads. Keep any entry that failed to delete tracked in the index so it never
+        // becomes an undiscoverable orphan (R2-ST-1, R2-ST-2).
+        const failedEvictions = [];
+        for (const oldKey of evicted) {
+          try {
+            const removed = await removeLocalKey(scopeStorageKey(oldKey));
+            if (!removed) failedEvictions.push(oldKey);
+          } catch {
+            failedEvictions.push(oldKey);
+          }
+        }
+        if (failedEvictions.length > 0) {
+          for (const fk of failedEvictions) {
+            scopes[fk] = evictedMeta.get(fk);
+          }
+          try {
+            await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+          } catch {
+            // Best-effort index restoration for undeleted evicted keys
+          }
+        }
+        diagnosticStatus.lastScopeWriteFailed = false;
         return payload;
       });
     },
 
     async deleteScopeState(scopeKey) {
-      if (!scopeKey) return;
+      if (!scopeKey) return true;
       bumpScopeGeneration(scopeKey);
       return enqueue(async () => {
+        // Delete payload FIRST; retain entry in index if payload deletion fails so subsequent
+        // `clearAllScopes()` can still discover and purge it (R2-ST-1).
+        let removedOk = false;
+        try {
+          removedOk = await removeLocalKey(scopeStorageKey(scopeKey));
+        } catch (err) {
+          diagnosticStatus.lastScopeDeleteFailed = true;
+          throw err;
+        }
+        if (!removedOk) {
+          diagnosticStatus.lastScopeDeleteFailed = true;
+          return false;
+        }
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
         if (index && index.scopes && Object.prototype.hasOwnProperty.call(index.scopes, scopeKey)) {
           delete index.scopes[scopeKey];
-          await writeLocalJson(STORAGE_KEYS.localScopeIndex, index);
+          try {
+            const idxOk = await writeLocalJson(STORAGE_KEYS.localScopeIndex, index);
+            if (!idxOk) {
+              diagnosticStatus.lastScopeDeleteFailed = true;
+              return false;
+            }
+          } catch (err) {
+            diagnosticStatus.lastScopeDeleteFailed = true;
+            throw err;
+          }
         }
-        await removeLocalKey(scopeStorageKey(scopeKey));
+        diagnosticStatus.lastScopeDeleteFailed = false;
+        return true;
       });
     },
 
@@ -737,11 +922,35 @@ function createStorage(api) {
       bumpGlobalGeneration();
       return enqueue(async () => {
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
-        const keys = index && index.scopes ? Object.keys(index.scopes) : [];
+        const origScopes =
+          index && typeof index.scopes === 'object' && !Array.isArray(index.scopes)
+            ? index.scopes
+            : {};
+        const keys = Object.keys(origScopes);
+        const remainingScopes = {};
+        let anyDeleteFailed = false;
         for (const k of keys) {
-          await removeLocalKey(scopeStorageKey(k));
+          let removedOk = false;
+          try {
+            removedOk = await removeLocalKey(scopeStorageKey(k));
+          } catch {
+            removedOk = false;
+          }
+          if (!removedOk) {
+            anyDeleteFailed = true;
+            remainingScopes[k] = origScopes[k];
+          }
         }
-        await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
+        let idxOk = false;
+        try {
+          idxOk = await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: remainingScopes });
+        } catch (err) {
+          diagnosticStatus.lastScopeDeleteFailed = true;
+          throw err;
+        }
+        const ok = !anyDeleteFailed && idxOk;
+        diagnosticStatus.lastScopeDeleteFailed = !ok;
+        return ok;
       });
     },
 
@@ -757,7 +966,13 @@ function createStorage(api) {
         const next = { ...current };
         mutator(next);
         next.lastUpdatedAt = new Date().toISOString();
-        await writePluginJson(STORAGE_KEYS.stats, next);
+        try {
+          const ok = await writePluginJson(STORAGE_KEYS.stats, next);
+          diagnosticStatus.lastStatsWriteFailed = !ok;
+        } catch (err) {
+          diagnosticStatus.lastStatsWriteFailed = true;
+          throw err;
+        }
         return next;
       });
     },
@@ -765,7 +980,13 @@ function createStorage(api) {
     async resetStats() {
       return enqueue(async () => {
         const fresh = createDefaultStats();
-        await writePluginJson(STORAGE_KEYS.stats, fresh);
+        try {
+          const ok = await writePluginJson(STORAGE_KEYS.stats, fresh);
+          diagnosticStatus.lastStatsWriteFailed = !ok;
+        } catch (err) {
+          diagnosticStatus.lastStatsWriteFailed = true;
+          throw err;
+        }
         return fresh;
       });
     },
@@ -791,6 +1012,10 @@ function createStorage(api) {
           return null;
         }
         const logs = await this.getLogs();
+        // Re-check live consent immediately before committing after async reads (LOG-1).
+        if (liveDebugLogging === false) {
+          return null;
+        }
         const entry = {
           time: new Date().toISOString(),
           severity: String(severity || 'info'),
@@ -798,14 +1023,21 @@ function createStorage(api) {
           details: details != null ? redactObject(details) : null,
         };
         const updated = [entry, ...logs].slice(0, MAX_LOG_ENTRIES);
-        await writePluginJson(STORAGE_KEYS.logs, updated);
-        return entry;
+        const ok = await writePluginJson(STORAGE_KEYS.logs, updated);
+        return ok ? entry : null;
       });
     },
 
     async clearLogs() {
       return enqueue(async () => {
-        await writePluginJson(STORAGE_KEYS.logs, []);
+        try {
+          const ok = await writePluginJson(STORAGE_KEYS.logs, []);
+          diagnosticStatus.lastLogsWriteFailed = !ok;
+          return ok;
+        } catch (err) {
+          diagnosticStatus.lastLogsWriteFailed = true;
+          throw err;
+        }
       });
     },
   };
@@ -2817,7 +3049,14 @@ function collectMultimodalParts(msg) {
                     ? item.base64
                     : typeof item.data === 'string'
                       ? item.data
-                      : serializeMultimodalPayload(item);
+                      : serializeMultimodalPayload(
+                          Object.prototype.hasOwnProperty.call(item, 'cache_control')
+                            ? (() => {
+                                const { cache_control: _ignored, ...rest } = item;
+                                return rest;
+                              })()
+                            : item
+                        );
       const mediaType =
         inline?.mimeType ||
         inline?.mime_type ||
@@ -2850,10 +3089,75 @@ function hasStructuredContent(msg) {
 function hasMultimodal(msg) {
   return collectMultimodalParts(msg).length > 0;
 }
+function hasCacheBreakpoint(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.cachePoint === true) return true;
+  if (msg.cache_control && typeof msg.cache_control === 'object') return true;
+  if (Array.isArray(msg.content) && msg.content.some((p) => p && typeof p === 'object' && p.cache_control)) {
+    return true;
+  }
+  return false;
+}
+function messageCacheBreakpointSig(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  const cp = msg.cachePoint === true ? '1' : msg.cachePoint === false ? '0' : '';
+  const cc = msg.cache_control && typeof msg.cache_control === 'object' ? JSON.stringify(msg.cache_control) : '';
+  let partCc = '';
+  if (Array.isArray(msg.content)) {
+    const partEntries = [];
+    for (let i = 0; i < msg.content.length; i++) {
+      const p = msg.content[i];
+      if (p && typeof p === 'object' && p.cache_control && typeof p.cache_control === 'object') {
+        partEntries.push(`${i}:${JSON.stringify(p.cache_control)}`);
+      }
+    }
+    if (partEntries.length > 0) partCc = partEntries.join(',');
+  }
+  return cp || cc || partCc ? `${cp}|${cc}|${partCc}` : '';
+}
+
+const ASSISTANT_TAIL_CARD_PROTECT_MAX_CHARS = 800;
+const ASSISTANT_ARCHIVE_HEADER_RE =
+  /^(?:<(?:memory|memories|world|lore|lorebook|archive|summary|recap|rules|world_rules|setting|settings|context|reference|knowledge)\b|#{1,4}\s+(?:post\s+)?(?:world|lore|lorebook|memory|memories|rules|setting|settings|archive|summary|reference|세계관|로어북|장기기억|기억|요약|규칙|설정)\b|\[(?:memory|world|lore|lorebook|rules|archive|summary|장기기억|세계관|로어북|규칙)\b)/i;
+
+function isLargeStructuredAssistantArchive(text, chars = null) {
+  const trimmed = typeof text === 'string' ? text.trim() : '';
+  const len = chars != null && Number.isFinite(Number(chars)) ? Number(chars) : trimmed.length;
+  return len >= ASSISTANT_TAIL_CARD_PROTECT_MAX_CHARS && ASSISTANT_ARCHIVE_HEADER_RE.test(trimmed);
+}
+function getTailSlotLockReason(msg) {
+  if (!msg || typeof msg !== 'object') return null;
+  if (hasCacheBreakpoint(msg)) return 'cache_breakpoint';
+  if (msg.role === 'assistant') {
+    const content = typeof msg.content === 'string' ? msg.content.trim() : '';
+    // Protect assistant prefill / acknowledgement / OOC / <thinking> / dialogue cards from
+    // hoisting or role conversion, allowing only positively identified large structured
+    // reference/memory archives (>= 800 chars, e.g. `## Post World Rules`, `<memory>`).
+    if (!isLargeStructuredAssistantArchive(content)) {
+      return 'assistant_tail_card';
+    }
+  }
+  return null;
+}
+
+function stripContentPartCacheControl(content) {
+  if (!Array.isArray(content)) return content;
+  let mutated = false;
+  const cleaned = content.map((part) => {
+    if (part && typeof part === 'object' && Object.prototype.hasOwnProperty.call(part, 'cache_control')) {
+      mutated = true;
+      const { cache_control: _ignored, ...rest } = part;
+      return rest;
+    }
+    return part;
+  });
+  return mutated ? cleaned : content;
+}
 function messageFingerprint(msg) {
   if (!msg || typeof msg !== 'object') return 'null';
   const role = String(msg.role || '');
-  const content = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '');
+  const semanticContent = Array.isArray(msg.content) ? stripContentPartCacheControl(msg.content) : msg.content;
+  const content = typeof semanticContent === 'string' ? semanticContent : JSON.stringify(semanticContent ?? '');
   const parts = Array.isArray(msg.parts) ? JSON.stringify(msg.parts) : '';
   const name = typeof msg.name === 'string' ? msg.name : '';
   const mm = multimodalFingerprint(msg);
@@ -2861,7 +3165,349 @@ function messageFingerprint(msg) {
 }
 function rawMessagesHash(messages) {
   const list = Array.isArray(messages) ? messages : [];
-  return hashText(list.map((m) => `${m?.memo || ''}:${messageFingerprint(m)}`).join('\n'));
+  return hashText(
+    list
+      .map((m) => {
+        const rm = m?.removable === true ? '1' : m?.removable === false ? '0' : '';
+        const bp = messageCacheBreakpointSig(m);
+        return `${m?.memo || ''}:${rm}:${bp}:${messageFingerprint(m)}`;
+      })
+      .join('\n')
+  );
+}
+
+function messageContentOnlyFingerprint(msg) {
+  if (!msg || typeof msg !== 'object') return 'null';
+  const semanticContent = Array.isArray(msg.content) ? stripContentPartCacheControl(msg.content) : msg.content;
+  const content = typeof semanticContent === 'string' ? semanticContent : JSON.stringify(semanticContent ?? '');
+  const parts = Array.isArray(msg.parts) ? JSON.stringify(msg.parts) : '';
+  const mm = multimodalFingerprint(msg);
+  return hashText(`${mm}\x00${content}\x00${parts}`);
+}
+
+function extractCanonicalMemoForBp(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  if (typeof msg.memo === 'string' && msg.memo.trim() && !NON_CHAT_MEMOS.has(msg.memo)) {
+    return msg.memo.trim();
+  }
+  return '';
+}
+
+function sharesStrongPreChatOpening(aText, bText) {
+  const a = typeof aText === 'string' ? aText.replace(/\r\n?/g, '\n').trim() : '';
+  const b = typeof bText === 'string' ? bText.replace(/\r\n?/g, '\n').trim() : '';
+  if (!a || !b) return false;
+  const aFirst = a.split('\n').map((l) => l.trim()).find(Boolean) || '';
+  const bFirst = b.split('\n').map((l) => l.trim()).find(Boolean) || '';
+  if (aFirst.length >= 4 && aFirst === bFirst) return true;
+  const minLen = Math.min(a.length, b.length);
+  let common = 0;
+  while (common < minLen && a.charCodeAt(common) === b.charCodeAt(common)) common += 1;
+  return common >= 32;
+}
+
+/**
+ * Synchronize top-level `cachePoint`, `cache_control`, and content-part `cache_control` flags
+ * on reconstructed output messages against `currRawMessages` without altering semantic
+ * `messageFingerprint` or triggering unnecessary Jev diffs (BP-2, BP-3).
+ * - Pass 1 reserves exact canonical `memo` matches across the entire array first (preventing
+ *   old duplicates from stealing a newer canonical turn's breakpoint).
+ * - Pass 2 matches remaining messages by exact `messageFingerprint` (forbidding cross-memo aliasing).
+ * - Pass 3 matches promoted/sealed messages by role-agnostic `messageContentOnlyFingerprint`.
+ * - Pass 4 recovers intentionally modified targets (`append_last_user` delta-appended active user
+ *   and modified frozen preChat slots at the same opening position).
+ */
+function syncCacheBreakpointsFromRaw(outputMessages, currRawMessages) {
+  const outList = Array.isArray(outputMessages) ? outputMessages : [];
+  const rawList = Array.isArray(currRawMessages) ? currRawMessages : [];
+  if (outList.length === 0) return outList;
+
+  const hasAnyBp =
+    outList.some(
+      (m) =>
+        m &&
+        (m.cachePoint !== undefined ||
+          m.cache_control !== undefined ||
+          (Array.isArray(m.content) && m.content.some((p) => p && typeof p === 'object' && p.cache_control !== undefined)))
+    ) ||
+    rawList.some(
+      (m) =>
+        m &&
+        (m.cachePoint !== undefined ||
+          m.cache_control !== undefined ||
+          (Array.isArray(m.content) && m.content.some((p) => p && typeof p === 'object' && p.cache_control !== undefined)))
+    );
+  if (!hasAnyBp) {
+    return outList;
+  }
+
+  const rawByMemo = new Map();
+  const rawByFp = new Map();
+  const rawByContent = new Map();
+  const rawMemos = new Array(rawList.length).fill('');
+  const pushIdx = (map, key, idx) => {
+    if (!key) return;
+    let arr = map.get(key);
+    if (!arr) {
+      arr = [];
+      map.set(key, arr);
+    }
+    arr.push(idx);
+  };
+
+  for (let i = 0; i < rawList.length; i++) {
+    const rm = rawList[i];
+    if (!rm || typeof rm !== 'object' || isJevcacheSyntheticMessage(rm)) continue;
+    const memo = extractCanonicalMemoForBp(rm);
+    rawMemos[i] = memo;
+    if (memo) pushIdx(rawByMemo, memo, i);
+    pushIdx(rawByFp, messageFingerprint(rm), i);
+    pushIdx(rawByContent, messageContentOnlyFingerprint(rm), i);
+  }
+
+  const deltaStripRe = new RegExp(`\\n+<${DELTA_TAGS.envelope}[\\s\\S]*$`);
+  const stripAppendedDeltaForBp = (msg) => {
+    if (!msg || typeof msg !== 'object' || msg.role !== 'user') {
+      return { baseMsg: msg, appendedPartCount: 0 };
+    }
+    if (typeof msg.content === 'string' && msg.content.includes(`<${DELTA_TAGS.envelope}`)) {
+      const stripped = msg.content.replace(deltaStripRe, '');
+      if (stripped !== msg.content) {
+        return { baseMsg: { ...msg, content: stripped }, appendedPartCount: 0 };
+      }
+    } else if (Array.isArray(msg.content) && msg.content.length > 0) {
+      let appended = 0;
+      while (outPartIsAppendedDelta(msg.content[msg.content.length - 1 - appended])) {
+        appended += 1;
+      }
+      if (appended > 0 && appended < msg.content.length) {
+        return {
+          baseMsg: { ...msg, content: msg.content.slice(0, msg.content.length - appended) },
+          appendedPartCount: appended,
+        };
+      }
+    }
+    return { baseMsg: msg, appendedPartCount: 0 };
+  };
+  const outPartIsAppendedDelta = (part) =>
+    Boolean(
+      part &&
+        typeof part === 'object' &&
+        typeof part.text === 'string' &&
+        part.text.includes(`<${DELTA_TAGS.envelope}`)
+    );
+
+  const usedRaw = new Set();
+  const matchedRawIdxByOutIdx = new Array(outList.length).fill(-1);
+  const outMemos = outList.map((m) => extractCanonicalMemoForBp(m));
+  const outDeltaMeta = outList.map((m) => stripAppendedDeltaForBp(m));
+
+  const claimFromMap = (map, key, outMemo) => {
+    if (!key) return -1;
+    const arr = map.get(key);
+    if (!arr) return -1;
+    for (const idx of arr) {
+      if (usedRaw.has(idx)) continue;
+      // Never allow conflicting canonical memos to alias through content fingerprints (BP-2).
+      if (outMemo && rawMemos[idx] && outMemo !== rawMemos[idx]) continue;
+      if (outMemo && !rawMemos[idx]) continue;
+      if (!outMemo && rawMemos[idx]) continue;
+      usedRaw.add(idx);
+      return idx;
+    }
+    return -1;
+  };
+
+  // Pass 1: Reserve all exact canonical `memo` matches globally first.
+  for (let o = 0; o < outList.length; o++) {
+    const outMsg = outList[o];
+    if (!outMsg || typeof outMsg !== 'object' || isJevcacheSyntheticMessage(outMsg)) continue;
+    const memo = outMemos[o];
+    if (!memo) continue;
+    const arr = rawByMemo.get(memo);
+    if (!arr) continue;
+    for (const idx of arr) {
+      if (!usedRaw.has(idx)) {
+        usedRaw.add(idx);
+        matchedRawIdxByOutIdx[o] = idx;
+        break;
+      }
+    }
+  }
+
+  // Pass 2: Exact `messageFingerprint` matching in chronological order, normalizing recognized
+  // `append_last_user` deltas FIRST so repeated anonymous user turns preserve occurrence order (R2-BP-2).
+  for (let o = 0; o < outList.length; o++) {
+    if (matchedRawIdxByOutIdx[o] >= 0) continue;
+    const outMsg = outList[o];
+    if (!outMsg || typeof outMsg !== 'object' || isJevcacheSyntheticMessage(outMsg)) continue;
+    const baseMsg = outDeltaMeta[o].baseMsg;
+    matchedRawIdxByOutIdx[o] = claimFromMap(rawByFp, messageFingerprint(baseMsg), outMemos[o]);
+    if (matchedRawIdxByOutIdx[o] < 0 && baseMsg !== outMsg) {
+      matchedRawIdxByOutIdx[o] = claimFromMap(rawByFp, messageFingerprint(outMsg), outMemos[o]);
+    }
+  }
+
+  // Pass 3: Role-agnostic `messageContentOnlyFingerprint` matching (promoted/sealed roles).
+  for (let o = 0; o < outList.length; o++) {
+    if (matchedRawIdxByOutIdx[o] >= 0) continue;
+    const outMsg = outList[o];
+    if (!outMsg || typeof outMsg !== 'object' || isJevcacheSyntheticMessage(outMsg)) continue;
+    const baseMsg = outDeltaMeta[o].baseMsg;
+    matchedRawIdxByOutIdx[o] = claimFromMap(rawByContent, messageContentOnlyFingerprint(baseMsg), outMemos[o]);
+    if (matchedRawIdxByOutIdx[o] < 0 && baseMsg !== outMsg) {
+      matchedRawIdxByOutIdx[o] = claimFromMap(rawByContent, messageContentOnlyFingerprint(outMsg), outMemos[o]);
+    }
+  }
+
+  // Pass 4: Recover modified frozen preChat messages and trimmed `append_last_user` fallbacks.
+  for (let o = 0; o < outList.length; o++) {
+    if (matchedRawIdxByOutIdx[o] >= 0) continue;
+    const outMsg = outList[o];
+    if (!outMsg || typeof outMsg !== 'object' || isJevcacheSyntheticMessage(outMsg)) continue;
+    if (outMemos[o]) continue;
+
+    // 4a. Trimmed string fallback for `append_last_user` if whitespace differed slightly.
+    const baseMsg = outDeltaMeta[o].baseMsg;
+    if (outMsg.role === 'user' && baseMsg !== outMsg && typeof baseMsg.content === 'string') {
+      const strippedBase = baseMsg.content.trim();
+      if (strippedBase) {
+        for (let r = 0; r < rawList.length; r++) {
+          if (usedRaw.has(r) || rawMemos[r]) continue;
+          const rm = rawList[r];
+          if (!rm || rm.role !== 'user' || typeof rm.content !== 'string') continue;
+          if (rm.content.trim() === strippedBase) {
+            usedRaw.add(r);
+            matchedRawIdxByOutIdx[o] = r;
+            break;
+          }
+        }
+        if (matchedRawIdxByOutIdx[o] >= 0) continue;
+      }
+    }
+
+    // 4b. Modified frozen preChat message (same index first, or hoisted pre-chat slot).
+    const isCompatiblePreChatPair = (rm) =>
+      Boolean(
+        rm &&
+          !isJevcacheSyntheticMessage(rm) &&
+          (rm.role === outMsg.role ||
+            (outMsg.role === 'system' && rm.role === 'user') ||
+            (outMsg.role === 'user' && rm.role === 'system')) &&
+          typeof outMsg.content === 'string' &&
+          typeof rm.content === 'string' &&
+          sharesStrongPreChatOpening(outMsg.content, rm.content)
+      );
+    if (o < rawList.length && !usedRaw.has(o) && !rawMemos[o] && isCompatiblePreChatPair(rawList[o])) {
+      usedRaw.add(o);
+      matchedRawIdxByOutIdx[o] = o;
+    } else if (typeof outMsg.content === 'string' && (outMsg.role === 'system' || outMsg.role === 'user')) {
+      for (let r = 0; r < rawList.length; r++) {
+        if (usedRaw.has(r) || rawMemos[r]) continue;
+        const rm = rawList[r];
+        if (
+          rm &&
+          (rm.memo === 'NewChat' ||
+            (rm.role === 'system' && typeof rm.content === 'string' && rm.content.trim() === '[Start a new chat]'))
+        ) {
+          break;
+        }
+        if (isCompatiblePreChatPair(rm)) {
+          usedRaw.add(r);
+          matchedRawIdxByOutIdx[o] = r;
+          break;
+        }
+      }
+    }
+  }
+
+  let anyChanged = false;
+  const result = outList.map((outMsg, o) => {
+    if (!outMsg || typeof outMsg !== 'object' || isJevcacheSyntheticMessage(outMsg)) {
+      return outMsg;
+    }
+    const matchedIdx = matchedRawIdxByOutIdx[o];
+    const matchedRaw = matchedIdx >= 0 ? rawList[matchedIdx] : null;
+    const nextCp = matchedRaw && matchedRaw.cachePoint !== undefined ? matchedRaw.cachePoint : undefined;
+    const nextCc =
+      matchedRaw && matchedRaw.cache_control && typeof matchedRaw.cache_control === 'object'
+        ? cloneNestedValue(matchedRaw.cache_control)
+        : undefined;
+
+    const sameCp = outMsg.cachePoint === nextCp;
+    const sameCc =
+      (outMsg.cache_control === undefined && nextCc === undefined) ||
+      (outMsg.cache_control !== undefined &&
+        nextCc !== undefined &&
+        JSON.stringify(outMsg.cache_control) === JSON.stringify(nextCc));
+
+    // Synchronize nested content-part `cache_control` for structured array content (BP-3, R2-BP-3),
+    // accounting for verified appended `<turn_context_updates>` delta part(s) under `append_last_user`.
+    let contentPartsChanged = false;
+    let nextContent = outMsg.content;
+    if (Array.isArray(outMsg.content)) {
+      const appendedParts = outDeltaMeta[o]?.appendedPartCount || 0;
+      const rawParts =
+        matchedRaw &&
+        Array.isArray(matchedRaw.content) &&
+        (matchedRaw.content.length === outMsg.content.length ||
+          (appendedParts > 0 && matchedRaw.content.length + appendedParts === outMsg.content.length))
+          ? matchedRaw.content
+          : null;
+      const syncedParts = outMsg.content.map((part, pIdx) => {
+        if (!part || typeof part !== 'object') return part;
+        const targetPartCc =
+          rawParts &&
+          pIdx < rawParts.length &&
+          rawParts[pIdx] &&
+          typeof rawParts[pIdx] === 'object' &&
+          rawParts[pIdx].cache_control &&
+          typeof rawParts[pIdx].cache_control === 'object'
+            ? cloneNestedValue(rawParts[pIdx].cache_control)
+            : undefined;
+        const samePartCc =
+          (part.cache_control === undefined && targetPartCc === undefined) ||
+          (part.cache_control !== undefined &&
+            targetPartCc !== undefined &&
+            JSON.stringify(part.cache_control) === JSON.stringify(targetPartCc));
+        if (samePartCc) return part;
+        contentPartsChanged = true;
+        const clonedPart = cloneNestedValue(part);
+        if (targetPartCc !== undefined) {
+          clonedPart.cache_control = targetPartCc;
+        } else {
+          delete clonedPart.cache_control;
+        }
+        return clonedPart;
+      });
+      if (contentPartsChanged) {
+        nextContent = syncedParts;
+      }
+    }
+
+    if (sameCp && sameCc && !contentPartsChanged) {
+      return outMsg;
+    }
+
+    anyChanged = true;
+    const copy = cloneMessage(outMsg);
+    if (contentPartsChanged) {
+      copy.content = nextContent;
+    }
+    if (nextCp !== undefined) {
+      copy.cachePoint = nextCp;
+    } else {
+      delete copy.cachePoint;
+    }
+    if (nextCc !== undefined) {
+      copy.cache_control = nextCc;
+    } else {
+      delete copy.cache_control;
+    }
+    return copy;
+  });
+
+  return anyChanged ? result : outList;
 }
 function isDeltaMessage(msg) {
   if (!msg || typeof msg !== 'object') return false;
@@ -2913,6 +3559,238 @@ function hasLineBoundedText(haystack, needle) {
     pos = haystack.indexOf(needle, pos + 1);
   }
   return false;
+}
+
+function escapeRegexLiteral(s) {
+  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractPlainTextFromMsg(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  if (typeof msg.content === 'string') return msg.content.replace(/\r\n?/g, '\n').trim();
+  if (Array.isArray(msg.content)) {
+    return msg.content
+      .filter((p) => p && typeof p.text === 'string')
+      .map((p) => p.text)
+      .join('\n')
+      .replace(/\r\n?/g, '\n')
+      .trim();
+  }
+  if (Array.isArray(msg.parts)) {
+    return msg.parts
+      .filter((p) => p && typeof p.text === 'string')
+      .map((p) => p.text)
+      .join('\n')
+      .replace(/\r\n?/g, '\n')
+      .trim();
+  }
+  return '';
+}
+
+/**
+ * Verify whether an unmarked opening assistant message matches one of the character's
+ * configured greetings (`firstMessage` / `alternateGreetings`), including simple
+ * `{{char}}` / `{{user}}` CBS expansion.
+ */
+function matchesGreetingText(
+  text,
+  greetingCandidates,
+  charName = '',
+  { allowSystemizedPrefix = false } = {}
+) {
+  const norm = typeof text === 'string' ? text.replace(/\r\n?/g, '\n').trim() : '';
+  if (!norm || !Array.isArray(greetingCandidates) || greetingCandidates.length === 0) {
+    return false;
+  }
+  const cleanChar = typeof charName === 'string' ? charName.trim() : '';
+  const variants = [norm];
+  if (allowSystemizedPrefix) {
+    let cur = norm;
+    const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '').trim();
+    if (sysStripped && sysStripped !== cur) {
+      variants.push(sysStripped);
+      cur = sysStripped;
+    }
+    const roleRe = new RegExp(
+      `^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`,
+      'i'
+    );
+    const roleStripped = cur.replace(roleRe, '').trim();
+    if (roleStripped && roleStripped !== cur) {
+      variants.push(roleStripped);
+    }
+  }
+  for (const rawCand of greetingCandidates) {
+    if (typeof rawCand !== 'string') continue;
+    const cand = rawCand.replace(/\r\n?/g, '\n').trim();
+    if (!cand) continue;
+    for (const v of variants) {
+      if (v === cand) return true;
+      if (/\{\{\s*(?:char|user)\s*\}\}/i.test(cand) && cand.length <= 16000) {
+        const parts = cand.split(/(\{\{\s*(?:char|user)\s*\}\})/i);
+        let pattern = '^';
+        for (const part of parts) {
+          if (/^\{\{\s*char\s*\}\}$/i.test(part)) {
+            pattern += cleanChar ? escapeRegexLiteral(cleanChar) : '[^\\n]{1,40}';
+          } else if (/^\{\{\s*user\s*\}\}$/i.test(part)) {
+            pattern += '[^\\n]{1,40}';
+          } else {
+            pattern += escapeRegexLiteral(part);
+          }
+        }
+        pattern += '$';
+        try {
+          if (new RegExp(pattern).test(v)) return true;
+        } catch {
+          // Ignore malformed regex fallback
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function normalizeLinesTrim(text) {
+  return String(text || '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .join('\n')
+    .trim();
+}
+
+function stripOuterXmlEnvelopes(text) {
+  let cur = String(text || '').trim();
+  const xmlEnvelopeRe = /^<([A-Za-z][A-Za-z0-9_.:-]{0,31})(?:\s[^>\n]{0,120})?>\s*([\s\S]*?)\s*<\/\1>$/;
+  for (let i = 0; i < 2; i++) {
+    const m = cur.match(xmlEnvelopeRe);
+    if (!m) break;
+    cur = m[2].trim();
+  }
+  return cur;
+}
+
+function stripRoleValidatedPrefixes(text, expectedRole, { charName = '', allowSystemPrefix = false } = {}) {
+  let cur = String(text || '').trim();
+  let strippedAny = false;
+  if (allowSystemPrefix) {
+    const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '');
+    if (sysStripped !== cur) {
+      cur = sysStripped.trim();
+      strippedAny = true;
+    }
+  }
+  const cleanChar = typeof charName === 'string' ? charName.trim() : '';
+  const roleRe =
+    expectedRole === 'user'
+      ? /^(?:user)\s*[:：]\s*/i
+      : new RegExp(`^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`, 'i');
+  const roleStripped = cur.replace(roleRe, '');
+  if (roleStripped !== cur) {
+    cur = roleStripped.trim();
+    strippedAny = true;
+  }
+  return { text: cur, strippedAny };
+}
+
+/**
+ * Strict deterministic envelope matcher verifying whether an outgoing prompt message corresponds
+ * to a stored live chat turn (`seqEntry`) WITHOUT accepting appended/prepended prose paragraphs
+ * (H6-3, SYS-1):
+ * - Exact role & text equality
+ * - Exact outer XML envelope (`<story>...</story>`) and/or role-validated speaker prefix stripping
+ *   (`user:`, `assistant:`, `char:`, `<charName>:`, plus optional `system:` when `allowSystemized`),
+ *   followed by FULL-TEXT equality against the stored turn (tolerating only per-line horizontal trim).
+ */
+function matchesWrappedOrSystemizedTurn(
+  msg,
+  seqEntry,
+  { charName = '', allowSystemized = false } = {}
+) {
+  if (!msg || !seqEntry) return false;
+  const targetRaw =
+    typeof seqEntry.rawText === 'string' && seqEntry.rawText
+      ? seqEntry.rawText.replace(/\r\n?/g, '\n').trim()
+      : typeof seqEntry.fp === 'string' && seqEntry.fp.includes('\0')
+        ? seqEntry.fp.slice(seqEntry.fp.indexOf('\0') + 1).replace(/\r\n?/g, '\n').trim()
+        : '';
+  if (!targetRaw) return false;
+  const msgText = extractPlainTextFromMsg(msg);
+  if (!msgText) return false;
+
+  const targetNorm = normalizeLinesTrim(targetRaw);
+  const sameRole = msg.role === seqEntry.role;
+  if (sameRole && (msgText === targetRaw || normalizeLinesTrim(msgText) === targetNorm)) {
+    return true;
+  }
+
+  const expectedRole = seqEntry.role === 'user' ? 'user' : 'assistant';
+  const xmlEnvelopeRe = /^<([A-Za-z][A-Za-z0-9_.:-]{0,31})(?:\s[^>\n]{0,120})?>\s*([\s\S]*?)\s*<\/\1>$/;
+  const cleanChar = typeof charName === 'string' ? charName.trim() : '';
+  const roleRe =
+    expectedRole === 'user'
+      ? /^(?:user)\s*[:：]\s*/i
+      : new RegExp(`^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`, 'i');
+
+  // Helper: compare against `targetNorm` after EVERY single deterministic unwrapping step
+  // (outer XML envelope or role-validated speaker prefix), stopping as soon as exact equality is
+  // established so stored turns already containing `<story>...</story>` or `Alice: ...` still match
+  // when systemized with `assistant: ` (R2-SYS-1).
+  const unwrapMatchesExactly = (allowSystemPrefix) => {
+    const visited = new Set();
+    const queue = [{ text: msgText.trim(), depth: 0, usedSys: false }];
+    while (queue.length > 0) {
+      const { text: cur, depth, usedSys } = queue.shift();
+      if (!cur || visited.has(cur)) continue;
+      visited.add(cur);
+      if (normalizeLinesTrim(cur) === targetNorm) return true;
+      if (depth >= 4) continue;
+
+      if (allowSystemPrefix && !usedSys) {
+        const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '').trim();
+        if (sysStripped && sysStripped !== cur) {
+          queue.push({ text: sysStripped, depth: depth + 1, usedSys: true });
+        }
+      }
+      const roleStripped = cur.replace(roleRe, '').trim();
+      if (roleStripped && roleStripped !== cur) {
+        queue.push({ text: roleStripped, depth: depth + 1, usedSys });
+      }
+      const xmlMatch = cur.match(xmlEnvelopeRe);
+      if (xmlMatch) {
+        const inner = xmlMatch[2].trim();
+        if (inner && inner !== cur) {
+          queue.push({ text: inner, depth: depth + 1, usedSys });
+        }
+      }
+    }
+    return false;
+  };
+
+  if (sameRole) {
+    return unwrapMatchesExactly(false);
+  }
+
+  if (!allowSystemized) return false;
+
+  const isSystemizedMsg =
+    msg.role === 'system' ||
+    (msg.role === 'user' &&
+      expectedRole === 'assistant' &&
+      /^(?:system|assistant|char|model)\s*[:：]|^<[A-Za-z][A-Za-z0-9_.:-]*>/i.test(msgText));
+  if (!isSystemizedMsg) return false;
+
+  // Require an explicit system/role/XML envelope OR >= 8-char exact match when role differs,
+  // so short exact `user: 계속` / `assistant: 응` matches cleanly (SYS-1) while random short
+  // system directives never match a stored turn.
+  const hasExplicitEnvelope =
+    /^(?:system|assistant|char|user|model)\s*[:：]/i.test(msgText) ||
+    (charName && new RegExp(`^${escapeRegexLiteral(charName.trim())}\\s*[:：]`, 'i').test(msgText)) ||
+    /^<[A-Za-z][A-Za-z0-9_.:-]{0,31}(?:\s[^>\n]{0,120})?>[\s\S]*<\/[A-Za-z][A-Za-z0-9_.:-]{0,31}>$/.test(msgText);
+  if (!hasExplicitEnvelope && targetRaw.length < 8) {
+    return false;
+  }
+  return unwrapMatchesExactly(true);
 }
 function isChatTurnMessage(msg, chatMessageIds) {
   if (!msg || typeof msg !== 'object') return false;
@@ -2977,9 +3855,9 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         String(curLastMsg.content || '').replace(/\r\n?/g, '\n').includes(normTarget));
 
     if (!alreadyCovered) {
-      const maxWrapperLen = Math.max(1500, normTarget.length * 4);
-      let exactOrSuffixIdx = -1;
-      let boundedIdx = -1;
+      const targetSeqEntry = { role: 'user', rawText: normTarget, fp: `user\0${normTarget}` };
+      const charNameForRescue = typeof chatMeta?.charName === 'string' ? chatMeta.charName : '';
+      let chosenIdx = -1;
       for (let i = list.length - 1; i > curLastIdx; i--) {
         const m = list[i];
         if (!m || m.role !== 'user') continue;
@@ -2989,30 +3867,20 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         const normContent = String(m.content || '').replace(/\r\n?/g, '\n');
         const normTrim = normContent.trim();
         if (normTrim === normTarget) {
-          exactOrSuffixIdx = i;
+          chosenIdx = i;
           break;
         }
-        // Giant post-history memory/lore blocks (e.g. 5k-token summaries quoting short past user
-        // inputs like "다음 이어서 계속") must never be misclassified as the active user turn.
-        if (normTrim.length > maxWrapperLen) continue;
+        // Strict deterministic envelope matching only (no loose line-bounded prose containment, R2-H6-4).
         if (
-          exactOrSuffixIdx < 0 &&
-          normTarget.length >= 4 &&
-          normTrim.length > normTarget.length &&
-          normTrim.endsWith(normTarget) &&
-          normTrim[normTrim.length - normTarget.length - 1] === '\n'
+          chosenIdx < 0 &&
+          matchesWrappedOrSystemizedTurn(m, targetSeqEntry, {
+            charName: charNameForRescue,
+            allowSystemized: false,
+          })
         ) {
-          exactOrSuffixIdx = i;
-        } else if (
-          boundedIdx < 0 &&
-          normTarget.length >= 6 &&
-          normContent.length > normTarget.length &&
-          hasLineBoundedText(normContent, normTarget)
-        ) {
-          boundedIdx = i;
+          chosenIdx = i;
         }
       }
-      const chosenIdx = exactOrSuffixIdx >= 0 ? exactOrSuffixIdx : boundedIdx;
       if (chosenIdx >= 0) {
         chatIndices.push(chosenIdx);
         if (lastActiveUserChatId) {
@@ -3204,17 +4072,11 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
           }
           if (normTrim.length > maxWrapperLen) continue;
           if (
-            anchorNorm.length >= 4 &&
-            normTrim.length > anchorNorm.length &&
-            normTrim.endsWith(anchorNorm) &&
-            normTrim[normTrim.length - anchorNorm.length - 1] === '\n'
-          ) {
-            exactMatches.push(i);
-          } else if (
-            i < curLast &&
-            anchorNorm.length >= 6 &&
-            normContent.length > anchorNorm.length &&
-            hasLineBoundedText(normContent, anchorNorm)
+            matchesWrappedOrSystemizedTurn(
+              m,
+              { role: anchorRole, rawText: anchorNorm, fp: `${anchorRole}\0${anchorNorm}` },
+              { charName: typeof chatMeta?.charName === 'string' ? chatMeta.charName : '', allowSystemized: false }
+            )
           ) {
             boundedMatches.push(i);
           }
@@ -3292,6 +4154,151 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
 
     if (addedAnyHistorical) {
       chatIndices.sort((a, b) => a - b);
+    }
+  } else if (chatIndices.length === 0 && historicalRescued.length > 0 && list.length > 0) {
+    // Also recover previously-anchored `sendChatAsSystem` (`role: 'system'`) streams — plus any
+    // interleaved stripped `user`/`assistant` turns from `system_assist + marks:'none'` — on
+    // historical snapshots where `storeTurnSequence` is not attached (P0-C, SYS-1).
+    const hasSysAnchor = historicalRescued.some(
+      (a) => a && a.role === 'system' && typeof a.chatId === 'string' && a.chatId.trim() && typeof a.contentNorm === 'string' && a.contentNorm.trim()
+    );
+    if (hasSysAnchor) {
+      const replayAnchors = historicalRescued.filter(
+        (a) =>
+          a &&
+          (a.role === 'system' || a.role === 'user' || a.role === 'assistant') &&
+          typeof a.chatId === 'string' &&
+          a.chatId.trim() &&
+          typeof a.contentNorm === 'string' &&
+          a.contentNorm.trim()
+      );
+      let newChatIdx = -1;
+      for (let i = 0; i < list.length; i++) {
+        if (isNewChatMarker(list[i])) {
+          newChatIdx = i;
+          break;
+        }
+      }
+      let scanFrom = newChatIdx >= 0 ? newChatIdx + 1 : 0;
+      for (const a of replayAnchors) {
+        const targetNorm = a.contentNorm.replace(/\r\n?/g, '\n').trim();
+        for (let i = scanFrom; i < list.length; i++) {
+          const m = list[i];
+          if (!m || m.role !== a.role || isNewChatMarker(m) || isJevcacheSyntheticMessage(m)) continue;
+          const mNorm = typeof m.content === 'string' ? m.content.replace(/\r\n?/g, '\n').trim() : '';
+          if (mNorm === targetNorm) {
+            chatIndices.push(i);
+            rescuedAnchors.set(i, a.chatId.trim());
+            scanFrom = i + 1;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Recover verified `sendChatAsSystem` (`role: 'system'` / `system: `-prefixed) historical turns
+  // in strict chronological 1-to-1 order against `chatMeta.storeTurnSequence` so downstream
+  // partitioning and rewrite detection never drop systemized assistant replies (P0-C, SYS-1).
+  const storeSeqForSys = Array.isArray(chatMeta?.storeTurnSequence) ? chatMeta.storeTurnSequence : null;
+  if (storeSeqForSys && storeSeqForSys.length > 0 && list.length > 0) {
+    let newChatIdx = -1;
+    for (let i = 0; i < list.length; i++) {
+      if (isNewChatMarker(list[i])) {
+        newChatIdx = i;
+        break;
+      }
+    }
+    const existingSet = new Set(chatIndices);
+    const charNameForSys = typeof chatMeta?.charName === 'string' ? chatMeta.charName : '';
+    const hasSystemizedTurnInList = list.some(
+      (m, idx) =>
+        idx > newChatIdx &&
+        !existingSet.has(idx) &&
+        m &&
+        m.role === 'system' &&
+        m.removable !== false &&
+        !isNewChatMarker(m) &&
+        !isJevcacheSyntheticMessage(m) &&
+        !(typeof m.name === 'string' && m.name.startsWith('example_')) &&
+        !(typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) &&
+        storeSeqForSys.some((se) =>
+          matchesWrappedOrSystemizedTurn(m, se, { charName: charNameForSys, allowSystemized: true })
+        )
+    );
+    if (hasSystemizedTurnInList) {
+      // Align backward from the latest live store turn so sliding windows with repeated text
+      // (e.g. `Open the door.` -> `Open the door.`) bind to the newest occurrence rather than
+      // the oldest historical turn (R2-SYS-2).
+      const matchedSeqPosByListIdx = new Map();
+      let seqCursor = storeSeqForSys.length - 1;
+      for (let idxPos = chatIndices.length - 1; idxPos >= 0; idxPos--) {
+        const ci = chatIndices[idxPos];
+        const cm = list[ci];
+        const cmId = rescuedAnchors.get(ci) || (typeof cm?.memo === 'string' ? cm.memo.trim() : '');
+        for (let s = seqCursor; s >= 0; s--) {
+          const se = storeSeqForSys[s];
+          const hit =
+            (cmId && se.id && cmId === se.id) ||
+            matchesWrappedOrSystemizedTurn(cm, se, { charName: charNameForSys, allowSystemized: true });
+          if (hit) {
+            matchedSeqPosByListIdx.set(ci, s);
+            seqCursor = s - 1;
+            break;
+          }
+        }
+      }
+      const matchedSeqSet = new Set(matchedSeqPosByListIdx.values());
+      const scanStart = newChatIdx >= 0 ? newChatIdx + 1 : 0;
+      const scanEnd = list.length - 1;
+      let addedSystemized = false;
+      let maxSeqSearch = storeSeqForSys.length - 1;
+      for (let i = scanEnd; i >= scanStart; i--) {
+        if (matchedSeqPosByListIdx.has(i)) {
+          maxSeqSearch = Math.min(maxSeqSearch, matchedSeqPosByListIdx.get(i) - 1);
+          continue;
+        }
+        if (existingSet.has(i)) continue;
+        const m = list[i];
+        if (!m || isNewChatMarker(m) || isJevcacheSyntheticMessage(m)) continue;
+        if (m.removable === false) continue;
+        // Recover both systemized turns (`role: 'system'`) AND unmarked stripped `user`/`assistant`
+        // turns chronologically alongside them so mixed `system_assist + marks:'none'` layouts never
+        // leave the real active user out of `chatIndices` (SYS-1).
+        if (m.role !== 'system' && m.role !== 'user' && m.role !== 'assistant') continue;
+        if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
+        if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
+
+        let lowerSeqBound = 0;
+        let upperSeqBound = maxSeqSearch;
+        for (const [ci, sp] of matchedSeqPosByListIdx.entries()) {
+          if (ci < i && sp + 1 > lowerSeqBound) {
+            lowerSeqBound = sp + 1;
+          }
+          if (ci > i && sp - 1 < upperSeqBound) {
+            upperSeqBound = sp - 1;
+          }
+        }
+        for (let s = upperSeqBound; s >= lowerSeqBound; s--) {
+          if (matchedSeqSet.has(s)) continue;
+          const se = storeSeqForSys[s];
+          if (matchesWrappedOrSystemizedTurn(m, se, { charName: charNameForSys, allowSystemized: true })) {
+            chatIndices.push(i);
+            existingSet.add(i);
+            matchedSeqSet.add(s);
+            matchedSeqPosByListIdx.set(i, s);
+            if (se.id) {
+              rescuedAnchors.set(i, se.id);
+            }
+            maxSeqSearch = s - 1;
+            addedSystemized = true;
+            break;
+          }
+        }
+      }
+      if (addedSystemized) {
+        chatIndices.sort((a, b) => a - b);
+      }
     }
   }
 
@@ -4001,6 +5008,7 @@ function analyzeShiftedTailSlots(
     let lockedKeepAtTail = false;
     let lockReason = null;
 
+    const tailSlotLock = getTailSlotLockReason(cm) || getTailSlotLockReason(pm);
     if (
       (!isStatic && newTailFps.has(prevFp)) ||
       (Number.isInteger(activeTurnIndex) && activeTurnIndex === cIdx) ||
@@ -4010,6 +5018,9 @@ function analyzeShiftedTailSlots(
       lockedKeepAtTail = true;
       lockReason = 'active_turn_slot';
       activeTurnNegOffset = negOffset;
+    } else if (tailSlotLock) {
+      lockedKeepAtTail = true;
+      lockReason = tailSlotLock;
     } else if (hasMultimodal(cm) || hasMultimodal(pm)) {
       lockedKeepAtTail = true;
       lockReason = 'multimodal';
@@ -4097,6 +5108,7 @@ function analyzeSingleTurnTailSlots(
     let lockedKeepAtTail = false;
     let lockReason = null;
 
+    const tailSlotLock = getTailSlotLockReason(cm);
     if (
       (Number.isInteger(activeTurnIndex) && activeTurnIndex === cIdx) ||
       cm?.removable === true ||
@@ -4105,6 +5117,9 @@ function analyzeSingleTurnTailSlots(
       lockedKeepAtTail = true;
       lockReason = 'active_turn_slot';
       activeTurnNegOffset = negOffset;
+    } else if (tailSlotLock) {
+      lockedKeepAtTail = true;
+      lockReason = tailSlotLock;
     } else if (hasMultimodal(cm)) {
       lockedKeepAtTail = true;
       lockReason = 'multimodal';
@@ -4296,6 +5311,7 @@ function matchTailSlotsInPostMessages(tailPlan, postMessages) {
 
   const isEligibleCandidate = (slot, msg) => {
     if (!msg || msg.role !== slot.role) return false;
+    if (getTailSlotLockReason(msg)) return false;
     if (hasMultimodal(msg) || isContinueMessage(msg) || isNewChatMarker(msg) || isJevcacheSyntheticMessage(msg)) {
       return false;
     }
@@ -4349,10 +5365,45 @@ function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     matchedPostIndices.add(pair.idx);
   }
 
+  // Detect protected counterparts BEFORE permissive Pass 2.5 scale-based fallback so a newly
+  // locked slot (e.g. gaining `cachePoint` or changing role while keeping its signature) can NEVER
+  // be hidden by another similar-sized card claiming its frozen slot (BP-1, R2-BP-1).
+  let protectedConflictCount = 0;
+  const protectedConflictedSlots = new Set();
+  for (const s of unmatched) {
+    if (matchesByNegOffset.has(s.negOffset)) continue;
+    const expectedIdx = count - Number(s.preferredNegOffset || s.negOffset || 0);
+    const sigChars = Number(s.signature?.chars || 0);
+    for (let idx = 0; idx < count; idx++) {
+      if (matchedPostIndices.has(idx)) continue;
+      const msg = list[idx];
+      if (!msg || !getTailSlotLockReason(msg)) continue;
+      const hasSig = Boolean(s.signature?.headText);
+      // Allow role-agnostic strong content match when a locked card also changed role (`user -> system`).
+      const sigMatch = hasSig
+        ? scoreTailSlotSignature(s.signature, msg) >= 0.45
+        : idx === expectedIdx && msg.role === s.role;
+      const nearbyRewrittenBpMatch =
+        !sigMatch &&
+        hasCacheBreakpoint(msg) &&
+        msg.role === s.role &&
+        Math.abs(idx - expectedIdx) <= 1 &&
+        sigChars >= 400 &&
+        typeof msg.content === 'string' &&
+        msg.content.length / Math.max(1, sigChars) >= 0.35 &&
+        msg.content.length / Math.max(1, sigChars) <= 2.8;
+      if (sigMatch || nearbyRewrittenBpMatch) {
+        protectedConflictCount += 1;
+        protectedConflictedSlots.add(s.negOffset);
+        break;
+      }
+    }
+  }
+
   // Pass 2.5: role + scale + nearby-offset fallback for large (>= 1,200-char) rolling
   // `freeze_base_and_diff` cards whose opening lines were rewritten by an auxiliary LLM.
   for (const s of unmatched) {
-    if (matchesByNegOffset.has(s.negOffset)) continue;
+    if (matchesByNegOffset.has(s.negOffset) || protectedConflictedSlots.has(s.negOffset)) continue;
     if (s.action !== 'freeze_base_and_diff') continue;
     const sigChars = Number(s.signature?.chars || 0);
     if (sigChars < 1200) continue;
@@ -4384,7 +5435,7 @@ function matchTailSlotsInPostMessages(tailPlan, postMessages) {
 
   // Pass 3: legacy fallback (plans without signatures when list.length >= tailPlan.postCount)
   for (const s of unmatched) {
-    if (matchesByNegOffset.has(s.negOffset) || s.signature?.headText || s.dynamicAppend) continue;
+    if (matchesByNegOffset.has(s.negOffset) || protectedConflictedSlots.has(s.negOffset) || s.signature?.headText || s.dynamicAppend) continue;
     const idx = count - s.negOffset;
     if (idx >= 0 && idx < count && !matchedPostIndices.has(idx) && isEligibleCandidate(s, list[idx])) {
       matchesByNegOffset.set(s.negOffset, idx);
@@ -4424,6 +5475,7 @@ function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     baselineMatchedCount,
     baselineMatchedWeight,
     baselineTotalWeight,
+    protectedConflictCount,
   };
 }
 
@@ -4623,6 +5675,7 @@ function freezeHeavyKeptTailSlots(
     if (tok < minSlotTokens) continue;
     if (kIdx === activeTurnIndexInPost) continue;
     if (rawMsg.removable === true) continue;
+    if (getTailSlotLockReason(rawMsg)) continue;
     if (typeof rawMsg.memo === 'string' && chatMessageIds && chatMessageIds.has(rawMsg.memo)) {
       continue;
     }
@@ -4808,6 +5861,16 @@ function validateTailPlan(tailPlan, currRawMessages, postCount) {
   const activeSlots = tailPlan.slots.filter(
     (s) => s && (s.action === 'hoist_static_to_prefix' || s.action === 'freeze_base_and_diff')
   );
+  if (
+    activeSlots.some((s) => {
+      if (s.role !== 'assistant') return false;
+      const sigChars = Number(s.signature?.chars || 0);
+      const firstLine = String(s.signature?.firstLine || '').trim();
+      return !isLargeStructuredAssistantArchive(firstLine, sigChars);
+    })
+  ) {
+    return false;
+  }
   if (activeSlots.length === 0) return postCount >= tailPlan.postCount;
 
   const hasSignatures = activeSlots.some((s) => Boolean(s.signature?.headText));
@@ -4820,6 +5883,7 @@ function validateTailPlan(tailPlan, currRawMessages, postCount) {
       const cm = curr[curr.length - s.negOffset];
       if (!cm) return false;
       if (cm.role !== s.role) return false;
+      if (getTailSlotLockReason(cm)) return false;
       if (hasMultimodal(cm) || isContinueMessage(cm) || isNewChatMarker(cm)) return false;
     }
     return true;
@@ -4827,6 +5891,9 @@ function validateTailPlan(tailPlan, currRawMessages, postCount) {
 
   const postSlice = curr.slice(-postCount);
   const matchInfo = matchTailSlotsInPostMessages(tailPlan, postSlice);
+  if ((matchInfo.protectedConflictCount || 0) > 0) {
+    return false;
+  }
 
   // Judge structural validity primarily against baseline (non-dynamic) slots when any exist, so
   // a transient mid-Epoch card dynamically frozen on Turn T and absent on Turn T+2 never invalidates
@@ -5708,7 +6775,38 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
   };
 }
 
-function extractChatMetaFromChatObj(chatObj) {
+function extractGreetingCandidates(charObj, chatObj) {
+  const seen = new Set();
+  const out = [];
+  const add = (val) => {
+    if (typeof val !== 'string') return;
+    const trimmed = val.replace(/\r\n?/g, '\n').trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  const alt = Array.isArray(charObj?.alternateGreetings) ? charObj.alternateGreetings : [];
+  // Strictly honor explicit `chat.fmIndex` selection when provided by the host (H6-4):
+  // `-1` selects only `firstMessage`; `>= 0` selects only `alternateGreetings[fmIndex]`.
+  if (Number.isInteger(chatObj?.fmIndex)) {
+    if (chatObj.fmIndex === -1) {
+      add(charObj?.firstMessage);
+      return out;
+    }
+    if (chatObj.fmIndex >= 0 && chatObj.fmIndex < alt.length) {
+      add(alt[chatObj.fmIndex]);
+      return out;
+    }
+  }
+  add(charObj?.firstMessage);
+  for (const g of alt) {
+    if (out.length >= 32) break;
+    add(g);
+  }
+  return out;
+}
+
+function extractChatMetaFromChatObj(chatObj, charObj = null, charName = '') {
   const allChatIds = new Set();
   const disabledChatIds = new Set();
   const chatIdToIndex = new Map();
@@ -5749,7 +6847,7 @@ function extractChatMetaFromChatObj(chatObj) {
       if (fp) {
         storeTurnFingerprints.add(fp);
       }
-      storeTurnSequence.push({ id: cid, role: normRole, fp });
+      storeTurnSequence.push({ id: cid, role: normRole, fp, rawText: dataStr });
       if (entry.role === 'user' && dataStr) {
         lastActiveUserData = dataStr;
         lastActiveUserChatId = cid;
@@ -5767,6 +6865,8 @@ function extractChatMetaFromChatObj(chatObj) {
     lastActiveUserChatId,
     storeMessageCount: msgs.length,
     activeMessageCount,
+    greetingCandidates: extractGreetingCandidates(charObj, chatObj),
+    charName: typeof charName === 'string' ? charName : '',
   };
 }
 
@@ -5849,7 +6949,7 @@ async function resolveChatScope(api, messages, settings) {
       if (chat && typeof chat === 'object') {
         chatId = String(chat.id || (chatIdx >= 0 ? `chat_${chatIdx}` : 'default'));
         if (Array.isArray(chat.message)) {
-          chatMeta = extractChatMetaFromChatObj(chat);
+          chatMeta = extractChatMetaFromChatObj(chat, char, charName);
           storeMessageCount = chatMeta.storeMessageCount;
           for (const cid of chatMeta.allChatIds) {
             chatMessageIds.add(cid);
@@ -16944,7 +18044,60 @@ async function applyBaselineTailLayoutIfHeavy({
  * }} params
  * @returns {Promise<RebuildResult>}
  */
-async function processRequestTurn({
+async function processRequestTurn(params) {
+  const res = await processRequestTurnCore(params);
+  if (
+    !res ||
+    res.outcome === 'passthrough_empty' ||
+    res.outcome === 'aborted_stale' ||
+    !Array.isArray(params?.currRawMessages) ||
+    params.currRawMessages.length === 0
+  ) {
+    return res;
+  }
+  const syncedMessages = Array.isArray(res.messages)
+    ? syncCacheBreakpointsFromRaw(res.messages, params.currRawMessages)
+    : res.messages;
+  let nextState = res.nextScopeState;
+  if (nextState && nextState !== params.prevScopeState) {
+    const fPrefix = Array.isArray(nextState.frozenSentPrefix) ? nextState.frozenSentPrefix : [];
+    const fDeferred = Array.isArray(nextState.lastDeferredTailMessages)
+      ? nextState.lastDeferredTailMessages
+      : [];
+    const fPost = Array.isArray(nextState.lastPostMessages) ? nextState.lastPostMessages : [];
+    const combined = [...fPrefix, ...fDeferred, ...fPost];
+    const syncedCombined = syncCacheBreakpointsFromRaw(combined, params.currRawMessages);
+    if (syncedCombined !== combined) {
+      nextState = {
+        ...nextState,
+        frozenSentPrefix: syncedCombined.slice(0, fPrefix.length),
+        ...(Array.isArray(nextState.lastDeferredTailMessages)
+          ? {
+              lastDeferredTailMessages: syncedCombined.slice(
+                fPrefix.length,
+                fPrefix.length + fDeferred.length
+              ),
+            }
+          : {}),
+        ...(Array.isArray(nextState.lastPostMessages)
+          ? {
+              lastPostMessages: syncedCombined.slice(fPrefix.length + fDeferred.length),
+            }
+          : {}),
+      };
+    }
+  }
+  if (syncedMessages === res.messages && nextState === res.nextScopeState) {
+    return res;
+  }
+  return {
+    ...res,
+    messages: syncedMessages,
+    nextScopeState: nextState,
+  };
+}
+
+async function processRequestTurnCore({
   scopeKey,
   currRawMessages,
   prevScopeState,
@@ -21224,6 +22377,8 @@ function createSettingsUI(controller) {
       stats,
       logs,
       currentScopeInfo,
+      hookStatus,
+      diagStatus,
     ] = await Promise.all([
       controller.getSettings(),
       controller.getApiKey('openrouter'),
@@ -21233,6 +22388,8 @@ function createSettingsUI(controller) {
       controller.getStats(),
       controller.getLogs(),
       controller.getCurrentScopeSummary(),
+      typeof controller.getHookStatus === 'function' ? controller.getHookStatus() : null,
+      typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null,
     ]);
     const apiKeys = {
       openrouter: openrouterApiKey,
@@ -21271,8 +22428,18 @@ function createSettingsUI(controller) {
           type: 'button',
           text: '기준점 초기화',
           onClick: async () => {
-            const res = await controller.manualResetCurrentScope();
-            setStatus('ok', `현재 채팅(${res.scopeKey})의 캐시 기준점을 초기화했습니다.`);
+            try {
+              const res = await controller.manualResetCurrentScope();
+              const diagAfter =
+                typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+              if (res?.resetOk === false || diagAfter?.lastScopeDeleteFailed) {
+                setStatus('err', `현재 채팅(${res?.scopeKey || '-'})의 캐시 기준점 삭제에 실패했습니다.`);
+              } else {
+                setStatus('ok', `현재 채팅(${res.scopeKey})의 캐시 기준점을 초기화했습니다.`);
+              }
+            } catch {
+              setStatus('err', '현재 채팅의 캐시 기준점 초기화 중 저장소 오류가 발생했습니다.');
+            }
             await render();
           },
         }),
@@ -21331,6 +22498,30 @@ function createSettingsUI(controller) {
       );
     }
 
+    if (
+      diagStatus &&
+      (diagStatus.pluginWriteFailureCount > 0 || diagStatus.localWriteFailureCount > 0)
+    ) {
+      body.appendChild(
+        el('div', {
+          className: 'jc-status warn',
+          text: `저장소 쓰기 실패 감지: pluginStorage ${diagStatus.pluginWriteFailureCount || 0}건 / localStorage ${diagStatus.localWriteFailureCount || 0}건 (최근 키: ${diagStatus.lastPluginWriteFailedKey || diagStatus.lastLocalWriteFailedKey || '-'}). 설정, 캐시 스냅샷, 진단 로그 또는 통계가 일부 저장되지 않았을 수 있습니다.`,
+        })
+      );
+    }
+
+    if (hookStatus && (hookStatus.registrationState === 'permission_denied' || hookStatus.registrationState === 'failed')) {
+      body.appendChild(
+        el('div', {
+          className: 'jc-status err',
+          text:
+            hookStatus.registrationState === 'permission_denied'
+              ? '오류: RisuAI의 replacer 권한이 거부되어 beforeRequest 훅이 등록되지 않았습니다. 플러그인 권한 설정에서 replacer 권한을 허용한 뒤 다시 로드해 주세요.'
+              : `오류: beforeRequest 훅 등록에 실패했습니다 (${hookStatus.registrationError || '원인 미상'}).`,
+        })
+      );
+    }
+
     if (statusBanner) {
       body.appendChild(
         el('div', {
@@ -21343,9 +22534,9 @@ function createSettingsUI(controller) {
     if (activeTab === 'settings') {
       body.appendChild(buildSettingsTab(settings, apiKeys, storageKind, currentScopeInfo));
     } else if (activeTab === 'stats') {
-      body.appendChild(buildStatsTab(stats));
+      body.appendChild(buildStatsTab(stats, hookStatus));
     } else {
-      body.appendChild(buildLogsTab(logs));
+      body.appendChild(buildLogsTab(logs, hookStatus));
     }
 
     shell.appendChild(body);
@@ -21569,32 +22760,50 @@ function createSettingsUI(controller) {
             return;
           }
         }
-        await controller.saveApiKey(keyInput.value, targetProvider);
-        delete uiKeyDrafts[targetProvider];
-        uiProvider = targetProvider;
-        if (targetProvider === 'custom') {
-          await controller.saveSettings({
-            ...settings,
-            apiProvider: 'custom',
-            customApiUrl: draft.customApiUrl.trim(),
-            customModel: draft.customModel.trim(),
-          });
-          uiCustomUrlDraft = null;
-          uiCustomModelDraft = null;
-          setStatus(
-            'ok',
-            `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
-          );
-        } else {
-          if (targetProvider !== resolveApiProvider(settings)) {
-            await controller.saveSettings({ ...settings, apiProvider: targetProvider });
+        try {
+          await controller.saveApiKey(keyInput.value, targetProvider);
+          delete uiKeyDrafts[targetProvider];
+          uiProvider = targetProvider;
+          if (targetProvider === 'custom') {
+            await controller.saveSettings({
+              ...settings,
+              apiProvider: 'custom',
+              customApiUrl: draft.customApiUrl.trim(),
+              customModel: draft.customModel.trim(),
+            });
+            uiCustomUrlDraft = null;
+            uiCustomModelDraft = null;
+            const diagAfterCustom =
+              typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+            if (diagAfterCustom?.lastApiKeyWriteFailed || diagAfterCustom?.lastSettingsWriteFailed) {
+              setStatus('err', '커스텀 API 설정 또는 키 저장에 실패했습니다. 저장소 쓰기가 거부되었습니다.');
+            } else {
+              setStatus(
+                'ok',
+                `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
+              );
+            }
+          } else {
+            let changedProvider = false;
+            if (targetProvider !== resolveApiProvider(settings)) {
+              changedProvider = true;
+              await controller.saveSettings({ ...settings, apiProvider: targetProvider });
+            }
+            const diagAfterKey =
+              typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+            if (diagAfterKey?.lastApiKeyWriteFailed || (changedProvider && diagAfterKey?.lastSettingsWriteFailed)) {
+              setStatus('err', `${meta.label} 키 또는 공급자 설정 저장에 실패했습니다. 저장소 쓰기가 거부되었습니다.`);
+            } else {
+              setStatus(
+                'ok',
+                keyInput.value.trim()
+                  ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
+                  : `저장된 ${meta.label} 키를 삭제했습니다.`
+              );
+            }
           }
-          setStatus(
-            'ok',
-            keyInput.value.trim()
-              ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
-              : `저장된 ${meta.label} 키를 삭제했습니다.`
-          );
+        } catch {
+          setStatus('err', `${meta.label} 키 또는 설정 저장 중 저장소 오류가 발생했습니다.`);
         }
         await render();
       },
@@ -22138,11 +23347,21 @@ function createSettingsUI(controller) {
                   return;
                 }
               }
-              await controller.saveSettings(draft);
-              uiProvider = resolveApiProvider(draft);
-              uiCustomUrlDraft = null;
-              uiCustomModelDraft = null;
-              setStatus('ok', '설정을 저장했습니다.');
+              try {
+                await controller.saveSettings(draft);
+                uiProvider = resolveApiProvider(draft);
+                uiCustomUrlDraft = null;
+                uiCustomModelDraft = null;
+                const diagAfterSave =
+                  typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+                if (diagAfterSave?.lastSettingsWriteFailed) {
+                  setStatus('err', '설정 저장에 실패했습니다. 플러그인 저장소 쓰기가 거부되었습니다.');
+                } else {
+                  setStatus('ok', '설정을 저장했습니다.');
+                }
+              } catch {
+                setStatus('err', '설정 저장 중 저장소 오류가 발생했습니다.');
+              }
               await render();
             },
           }),
@@ -22151,11 +23370,21 @@ function createSettingsUI(controller) {
             type: 'button',
             text: '기본값 복원',
             onClick: async () => {
-              await controller.saveSettings(DEFAULT_SETTINGS);
-              uiProvider = DEFAULT_SETTINGS.apiProvider;
-              uiCustomUrlDraft = null;
-              uiCustomModelDraft = null;
-              setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
+              try {
+                await controller.saveSettings(DEFAULT_SETTINGS);
+                uiProvider = DEFAULT_SETTINGS.apiProvider;
+                uiCustomUrlDraft = null;
+                uiCustomModelDraft = null;
+                const diagAfterReset =
+                  typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+                if (diagAfterReset?.lastSettingsWriteFailed) {
+                  setStatus('err', '기본값 복원 저장에 실패했습니다. 플러그인 저장소 쓰기가 거부되었습니다.');
+                } else {
+                  setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
+                }
+              } catch {
+                setStatus('err', '기본값 복원 중 저장소 오류가 발생했습니다.');
+              }
               await render();
             },
           }),
@@ -22165,8 +23394,18 @@ function createSettingsUI(controller) {
           type: 'button',
           text: '전체 채팅 기준점 초기화',
           onClick: async () => {
-            await controller.clearAllScopes();
-            setStatus('warn', '저장된 모든 채팅의 캐시 기준점을 초기화했습니다.');
+            try {
+              const clearedOk = await controller.clearAllScopes();
+              const diagAfterClear =
+                typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+              if (clearedOk === false || diagAfterClear?.lastScopeDeleteFailed) {
+                setStatus('err', '일부 채팅 기준점 삭제에 실패했습니다. 저장소 상태를 확인해 주세요.');
+              } else {
+                setStatus('warn', '저장된 모든 채팅의 캐시 기준점을 초기화했습니다.');
+              }
+            } catch {
+              setStatus('err', '전체 채팅 기준점 초기화 중 저장소 오류가 발생했습니다.');
+            }
             await render();
           },
         }),
@@ -22177,7 +23416,41 @@ function createSettingsUI(controller) {
     return frag;
   }
 
-  function buildStatsTab(stats) {
+  function formatHookStatusSummary(hookStatus) {
+    if (!hookStatus) return '';
+    const isVerifiedSinceRegister =
+      typeof hookStatus.hookVerifiedInvoked === 'boolean'
+        ? hookStatus.hookVerifiedInvoked
+        : hookStatus.hookInvocations > 0;
+    const regLabel =
+      hookStatus.registrationState === 'registered'
+        ? isVerifiedSinceRegister
+          ? '활성 확인됨'
+          : '등록 시도됨 (호출 대기)'
+        : hookStatus.registrationState === 'permission_denied'
+          ? '권한 거부됨'
+          : hookStatus.registrationState === 'failed'
+            ? '등록 실패'
+            : hookStatus.registrationState === 'unloaded'
+              ? hookStatus.unloadCleanupFailed
+                ? '언로드됨 (정리 실패)'
+                : '언로드됨'
+              : '미등록/직접호출';
+    const parts = [
+      `훅 상태: ${regLabel} (${hookStatus.hookOrder || '-'})`,
+      `호출 ${hookStatus.hookInvocations || 0}회 (메인 ${hookStatus.mainModelInvocations || 0}회)`,
+      `패스스루 ${hookStatus.passthroughCount || 0}회`,
+    ];
+    if (hookStatus.lastModelMode) {
+      parts.push(`최근 모드: ${hookStatus.lastModelMode}`);
+    }
+    if (hookStatus.lastPassthroughReason) {
+      parts.push(`최근 패스스루: ${hookStatus.lastPassthroughReason}`);
+    }
+    return parts.join(' · ');
+  }
+
+  function buildStatsTab(stats, hookStatus = null) {
     const avgLatency =
       stats.jevCalls > 0 ? Math.round(stats.jevTotalLatencyMs / stats.jevCalls) : 0;
     const fastRate =
@@ -22214,8 +23487,18 @@ function createSettingsUI(controller) {
           type: 'button',
           text: '통계 초기화',
           onClick: async () => {
-            await controller.resetStats();
-            setStatus('warn', '통계를 초기화했습니다.');
+            try {
+              await controller.resetStats();
+              const diagAfter =
+                typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+              if (diagAfter?.lastStatsWriteFailed) {
+                setStatus('err', '통계 초기화 저장에 실패했습니다.');
+              } else {
+                setStatus('warn', '통계를 초기화했습니다.');
+              }
+            } catch {
+              setStatus('err', '통계 초기화 중 저장소 오류가 발생했습니다.');
+            }
             await render();
           },
         }),
@@ -22264,10 +23547,18 @@ function createSettingsUI(controller) {
           }),
         ]),
       ]),
+      ...(hookStatus
+        ? [
+            el('p', {
+              className: `jc-help${hookStatus.passthroughCount > 0 ? ' warn' : ''}`,
+              text: formatHookStatusSummary(hookStatus),
+            }),
+          ]
+        : []),
     ]);
   }
 
-  function buildLogsTab(logs) {
+  function buildLogsTab(logs, hookStatus = null) {
     const list = el('div', { className: 'jc-log-list' });
     if (!logs || logs.length === 0) {
       list.appendChild(el('p', { className: 'jc-help', text: '기록된 진단 로그가 없습니다.' }));
@@ -22315,8 +23606,18 @@ function createSettingsUI(controller) {
             type: 'button',
             text: '비우기',
             onClick: async () => {
-              await controller.clearLogs();
-              setStatus('warn', '진단 로그를 비웠습니다.');
+              try {
+                const cleared = await controller.clearLogs();
+                const diagAfter =
+                  typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+                if (cleared === false || diagAfter?.lastLogsWriteFailed) {
+                  setStatus('err', '진단 로그 비우기 저장에 실패했습니다.');
+                } else {
+                  setStatus('warn', '진단 로그를 비웠습니다.');
+                }
+              } catch {
+                setStatus('err', '진단 로그 비우기 중 저장소 오류가 발생했습니다.');
+              }
               await render();
             },
           }),
@@ -22326,6 +23627,14 @@ function createSettingsUI(controller) {
         className: 'jc-help',
         text: '진단 로그는 요청 메타데이터·판정 요약만 기록하며 API 키와 Authorization 헤더를 자동 마스킹합니다. 원치 않으면 설정 탭의 진단 로그 옵션을 끌 수 있습니다.',
       }),
+      ...(hookStatus
+        ? [
+            el('p', {
+              className: `jc-help${hookStatus.passthroughCount > 0 ? ' warn' : ''}`,
+              text: formatHookStatusSummary(hookStatus),
+            }),
+          ]
+        : []),
       list,
     ]);
   }
@@ -22366,6 +23675,7 @@ function summarizeMessageShape(messages) {
  *   getHookOrder?: (() => any) | null,
  *   onManualReset?: (() => any) | null,
  *   onRequestCompleted?: (() => any) | null,
+ *   isUnloaded?: (() => boolean) | null,
  * }} [options]
  */
 function createJevcacheController(api, options = {}) {
@@ -22376,6 +23686,7 @@ function createJevcacheController(api, options = {}) {
   const onManualReset = typeof options.onManualReset === 'function' ? options.onManualReset : null;
   const onRequestCompleted =
     typeof options.onRequestCompleted === 'function' ? options.onRequestCompleted : null;
+  const isUnloaded = typeof options.isUnloaded === 'function' ? options.isUnloaded : null;
 
   // Short-lived in-memory replay cache so RisuAI's internal retry loop
   // (`while(true)` in request.ts) never triggers a duplicate Jev API call.
@@ -22389,6 +23700,28 @@ function createJevcacheController(api, options = {}) {
   const lastCommittedSeqByScope = new Map();
   const knownScopeLiveIds = new Map();
   const knownScopeTurnFps = new Map();
+  // Per-scope recurring template-card proof (2 advancing turns required before admitting
+  // unverified unmarked post/pre assistant template cards, preserving H6 cross-chat isolation).
+  const pendingTemplateCardObsByScope = new Map();
+  const confirmedTemplateCardsByScope = new Map();
+  const recentPassthroughLogAt = new Map();
+  const hookTelemetry = {
+    registrationState: 'unregistered',
+    registrationError: null,
+    hookVerifiedInvoked: false,
+    unloadCleanupFailed: false,
+    rebindCount: 0,
+    rebindFailedCount: 0,
+    lastRebindError: null,
+    hookInvocations: 0,
+    mainModelInvocations: 0,
+    passthroughCount: 0,
+    lastInvocationAt: null,
+    lastModelMode: null,
+    lastPassthroughReason: null,
+    lastPassthroughAt: null,
+    lastPassthroughDetails: null,
+  };
   /** @type {Promise<void>} */
   let admissionChain = Promise.resolve();
   let nextArrivalSeq = 0;
@@ -22447,9 +23780,33 @@ function createJevcacheController(api, options = {}) {
     );
   }
 
-  function extractIncomingChatTurns(msgs) {
+  function inferSystemizedSpeakerRole(text, charName = '') {
+    let s = typeof text === 'string' ? text.replace(/\r\n?/g, '\n').trim() : '';
+    if (!s) return null;
+    // Unwrap up to 2 balanced outer XML envelopes (e.g. `<story>assistant: ...</story>`)
+    for (let depth = 0; depth < 2; depth++) {
+      const m = s.match(/^<([A-Za-z][A-Za-z0-9_.:-]{0,31})(?:\s+[^>\n]*)?>([\s\S]*)<\/\1>$/);
+      if (!m) break;
+      s = m[2].trim();
+    }
+    const colonIdx = s.indexOf(':');
+    if (colonIdx <= 0 || colonIdx > 48) return null;
+    const headRaw = s.slice(0, colonIdx).trim();
+    if (!headRaw || /\n/.test(headRaw)) return null;
+    const body = s.slice(colonIdx + 1).trim();
+    if (!body) return null;
+    const head = headRaw.replace(/\s+/g, ' ').toLowerCase();
+    if (head === 'user' || head === 'human') return 'user';
+    if (head === 'assistant' || head === 'char' || head === 'bot' || head === 'model') return 'assistant';
+    const normChar = typeof charName === 'string' ? charName.trim().replace(/\s+/g, ' ').toLowerCase() : '';
+    if (normChar && head === normChar) return 'assistant';
+    return null;
+  }
+
+  function extractIncomingChatTurns(msgs, scope = null) {
     if (!Array.isArray(msgs) || msgs.length === 0) return [];
     let startIdx = -1;
+    let firstMarkedIdx = -1;
     let lastMarkedIdx = -1;
     let markedCount = 0;
     for (let i = 0; i < msgs.length; i++) {
@@ -22469,34 +23826,113 @@ function createJevcacheController(api, options = {}) {
         !(typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) &&
         (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0))
       ) {
+        if (firstMarkedIdx < 0) firstMarkedIdx = i;
         lastMarkedIdx = i;
         markedCount += 1;
       }
     }
+    const storeSeq = Array.isArray(scope?.chatMeta?.storeTurnSequence) ? scope.chatMeta.storeTurnSequence : null;
+    const charNameForSys = scope?.charName || scope?.chatMeta?.charName || '';
+    const sysScanStart = startIdx >= 0 ? startIdx : 0;
+    const systemizedMatchesByIdx = new Map();
+    if (storeSeq && storeSeq.length > 0) {
+      // Align backward from the latest stored turn so sliding windows containing repeated text
+      // (e.g. `Open the door.` -> `Open the door.`) bind to the newest occurrence (R2-SYS-2).
+      let seqPos = storeSeq.length - 1;
+      for (let i = msgs.length - 1; i >= sysScanStart; i--) {
+        const m = msgs[i];
+        if (!m || m.role !== 'system' || m.removable === false || isJevcacheSyntheticMessage(m)) continue;
+        if (m.memo === 'NewChat' || (typeof m.content === 'string' && m.content.trim() === '[Start a new chat]')) {
+          continue;
+        }
+        if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
+        if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
+        for (let s = seqPos; s >= 0; s--) {
+          const se = storeSeq[s];
+          if (matchesWrappedOrSystemizedTurn(m, se, { charName: charNameForSys, allowSystemized: true })) {
+            systemizedMatchesByIdx.set(i, se);
+            seqPos = s - 1;
+            if (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0)) {
+              if (firstMarkedIdx < 0 || i < firstMarkedIdx) firstMarkedIdx = i;
+              if (i > lastMarkedIdx) lastMarkedIdx = i;
+              markedCount += 1;
+            }
+            break;
+          }
+        }
+      }
+    }
+    // Preserve unmatched systemized dialogue turns (e.g. `role: 'system'` with `removable: true`
+    // and/or speaker prefix `user:`/`assistant:`) as correspondence evidence so foreign systemized
+    // messages can never silently disappear during admission (H6-2, R2-H6-3).
+    const unmatchedSystemizedByIdx = new Map();
+    for (let i = sysScanStart; i < msgs.length; i++) {
+      if (systemizedMatchesByIdx.has(i)) continue;
+      const m = msgs[i];
+      if (!m || m.role !== 'system' || m.removable === false || isJevcacheSyntheticMessage(m)) continue;
+      if (m.memo === 'NewChat' || (typeof m.content === 'string' && m.content.trim() === '[Start a new chat]')) {
+        continue;
+      }
+      if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
+      if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
+      const txt = extractMessageTextForScope(m);
+      if (!txt || txt === CONTINUE_SENTINEL) continue;
+      const memo = typeof m.memo === 'string' && m.memo.trim() ? m.memo.trim() : '';
+      const inferredRole = inferSystemizedSpeakerRole(txt, charNameForSys);
+      const isMarkedSysDialogue =
+        (m.removable === true && (Boolean(inferredRole) || Boolean(memo) || systemizedMatchesByIdx.size > 0)) ||
+        Boolean(memo);
+      const isUnmarkedSysDialogueInStream = !isMarkedSysDialogue && systemizedMatchesByIdx.size > 0 && Boolean(inferredRole);
+      if (isMarkedSysDialogue || isUnmarkedSysDialogueInStream) {
+        unmatchedSystemizedByIdx.set(i, {
+          role: inferredRole || 'user',
+          marked: isMarkedSysDialogue,
+          memo,
+        });
+        if (isMarkedSysDialogue) {
+          if (firstMarkedIdx < 0 || i < firstMarkedIdx) firstMarkedIdx = i;
+          if (i > lastMarkedIdx) lastMarkedIdx = i;
+          markedCount += 1;
+        }
+      }
+    }
     const hasExplicitMarker = lastMarkedIdx >= 0;
-    // Only treat unmarked messages between `[Start a new chat]` and `lastMarkedIdx` as historical
-    // chat turns in single-marker layouts (`markedCount === 1`) where an unmarked assistant turn
-    // proves earlier dialogue exists (H6-R14), while preserving unmarked inline depth notes (e.g.
-    // Depth-1 / Depth-2 user cards) via ordered store correspondence (H6-R17, H6-R21).
+    // Preserve unmarked historical dialogue before `lastMarkedIdx`:
+    // - In single-marker layouts (`markedCount === 1`), an unmarked assistant between `[Start a new chat]`
+    //   and `lastMarkedIdx` pulls in the entire preceding dialogue span (H6-R14, H6-R17, H6-R21).
+    // - In multi-marker layouts (`markedCount >= 2`), ALWAYS preserve any unmarked `assistant` message
+    //   sitting between the chat window start and `lastMarkedIdx` so foreign unmarked assistant replies
+    //   interleaved between marked/systemized turns can NEVER vanish (R2-H6-3).
     let lastUnmarkedAssistantInWindowIdx = -1;
-    if (markedCount === 1 && startIdx >= 0 && lastMarkedIdx > startIdx) {
-      for (let i = startIdx; i < lastMarkedIdx; i++) {
+    const unmarkedAssistBetweenMarkedSet = new Set();
+    const chatWindowScanStart = startIdx >= 0 ? startIdx : firstMarkedIdx;
+    if (hasExplicitMarker && chatWindowScanStart >= 0 && lastMarkedIdx > chatWindowScanStart) {
+      for (let i = chatWindowScanStart; i < lastMarkedIdx; i++) {
         const m = msgs[i];
         if (!m || m.role !== 'assistant') continue;
         if (m.removable === false || isJevcacheSyntheticMessage(m)) continue;
         if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
         if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
+        const mMemo = typeof m.memo === 'string' && m.memo.trim() ? m.memo.trim() : '';
+        if (m.removable === true || mMemo) continue;
         const txt = extractMessageTextForScope(m);
         if (txt === CONTINUE_SENTINEL) continue;
         if (!txt && !hasUsableStructuredPayload(m)) continue;
-        lastUnmarkedAssistantInWindowIdx = i;
+        if (markedCount === 1 && startIdx >= 0) {
+          lastUnmarkedAssistantInWindowIdx = i;
+        } else {
+          unmarkedAssistBetweenMarkedSet.add(i);
+        }
       }
     }
     const fallbackStart = !hasExplicitMarker ? (startIdx >= 0 ? startIdx : 0) : -1;
     const turns = [];
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
-      if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+      if (!m) continue;
+      const sysEntry = systemizedMatchesByIdx.get(i) || null;
+      const unmatchedSys = unmatchedSystemizedByIdx.get(i) || null;
+      if (!sysEntry && !unmatchedSys && m.role !== 'user' && m.role !== 'assistant') continue;
       if (isJevcacheSyntheticMessage(m)) continue;
       if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
       if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
@@ -22504,12 +23940,13 @@ function createJevcacheController(api, options = {}) {
       if (m.removable === false) continue;
       const memo = typeof m.memo === 'string' && m.memo.trim() ? m.memo.trim() : '';
       const hasMemo = memo.length > 0;
-      const isMarkedTurn = m.removable === true || hasMemo;
+      const isMarkedTurn = m.removable === true || hasMemo || Boolean(sysEntry) || Boolean(unmatchedSys);
       const isHistoricalBetweenMarkerAndActive =
-        markedCount === 1 &&
-        lastUnmarkedAssistantInWindowIdx >= 0 &&
-        i >= startIdx &&
-        i <= lastUnmarkedAssistantInWindowIdx;
+        (markedCount === 1 &&
+          lastUnmarkedAssistantInWindowIdx >= 0 &&
+          i >= startIdx &&
+          i <= lastUnmarkedAssistantInWindowIdx) ||
+        unmarkedAssistBetweenMarkedSet.has(i);
       const isFallbackTurn = !hasExplicitMarker && i >= fallbackStart;
       if (hasExplicitMarker && !isMarkedTurn && !isHistoricalBetweenMarkerAndActive) continue;
       const isChatTurn = isMarkedTurn || isHistoricalBetweenMarkerAndActive || isFallbackTurn;
@@ -22518,13 +23955,22 @@ function createJevcacheController(api, options = {}) {
       if (txt === CONTINUE_SENTINEL) continue;
       const hasStructured = hasUsableStructuredPayload(m);
       if (!txt && !hasStructured) continue;
+      const effectiveRole = sysEntry ? sysEntry.role : unmatchedSys ? unmatchedSys.role : m.role;
+      // Keep `hasMemo` strictly for explicitly supplied canonical `m.memo` (never text-recovered
+      // `sysEntry.id`) so recovered systemized turns still undergo full chronological verification (R2-H6-3, R2-H6-5).
       turns.push({
         memo,
-        fp: txt ? `${m.role}\0${txt}` : '',
+        recoveredStoreId: sysEntry?.id || '',
+        fp: sysEntry?.fp || (txt ? `${effectiveRole}\0${txt}` : ''),
+        rawText: txt,
+        rawIdx: i,
         mmFp: hasMultimodal(m) ? multimodalFingerprint(m) : '',
-        role: m.role,
+        role: effectiveRole,
+        outgoingRole: m.role,
         removable: m.removable === true,
         hasMemo,
+        systemized: Boolean(sysEntry || unmatchedSys),
+        unmatchedSystemized: Boolean(unmatchedSys),
         inChatWindow: isHistoricalBetweenMarkerAndActive,
         fallbackTurn: isFallbackTurn,
         textlessStructured: !txt && hasStructured,
@@ -22533,10 +23979,26 @@ function createJevcacheController(api, options = {}) {
     return turns;
   }
 
+  function isVerifiedOpeningGreetingTurn(turn, scope) {
+    if (!turn || turn.role !== 'assistant' || turn.hasMemo) return false;
+    const candidates = scope?.chatMeta?.greetingCandidates;
+    if (!Array.isArray(candidates) || candidates.length === 0) return false;
+    const txt =
+      typeof turn.rawText === 'string' && turn.rawText
+        ? turn.rawText
+        : turn.fp && turn.fp.startsWith('assistant\0')
+          ? turn.fp.slice('assistant\0'.length)
+          : '';
+    return matchesGreetingText(txt, candidates, scope?.charName || scope?.chatMeta?.charName || '', {
+      allowSystemizedPrefix: turn.outgoingRole === 'system',
+    });
+  }
+
   function extractStrictChatTurnFps(turns, scope = null) {
     return turns
-      .filter((t) => {
+      .filter((t, idx) => {
         if (!t.fp) return false;
+        if (idx === 0 && isVerifiedOpeningGreetingTurn(t, scope)) return false;
         if (t.removable || t.hasMemo) return true;
         // Never register shared unmarked preset cards or trailing assistant prefills into
         // cross-scope ownership fingerprints unless positively confirmed in the store (H6-R22, H6-R25).
@@ -22555,7 +24017,18 @@ function createJevcacheController(api, options = {}) {
       return liveIds.has(turn.memo);
     }
     if (turn.fp && storeFps && storeFps.size > 0) {
-      return storeFps.has(turn.fp);
+      if (storeFps.has(turn.fp)) return true;
+      const seq = scope?.chatMeta?.storeTurnSequence;
+      if (Array.isArray(seq) && seq.length > 0 && turn.rawText) {
+        const msgView = { role: turn.outgoingRole || turn.role, content: turn.rawText };
+        const charName = scope?.charName || scope?.chatMeta?.charName || '';
+        for (const se of seq) {
+          if (matchesWrappedOrSystemizedTurn(msgView, se, { charName, allowSystemized: true })) {
+            return true;
+          }
+        }
+      }
+      return false;
     }
     if (scope?.chatMeta && scope.chatMeta.storeMessageCount === 0) {
       return false;
@@ -22563,13 +24036,20 @@ function createJevcacheController(api, options = {}) {
     return null;
   }
 
-  function turnMatchesSeqEntry(turn, entry) {
+  function turnMatchesSeqEntry(turn, entry, scope = null) {
     if (!turn || !entry) return false;
     if (turn.hasMemo && entry.id) {
       return turn.memo === entry.id;
     }
-    if (turn.fp && entry.fp) {
-      return turn.fp === entry.fp;
+    if (turn.fp && entry.fp && turn.fp === entry.fp) {
+      return true;
+    }
+    if (!turn.hasMemo && turn.rawText) {
+      const msgView = { role: turn.outgoingRole || turn.role, content: turn.rawText };
+      const charName = scope?.charName || scope?.chatMeta?.charName || '';
+      if (matchesWrappedOrSystemizedTurn(msgView, entry, { charName, allowSystemized: true })) {
+        return true;
+      }
     }
     return false;
   }
@@ -22661,13 +24141,9 @@ function createJevcacheController(api, options = {}) {
       prevMatchedStore = false,
       hasFreshLiveUserAdvance = false,
       storeEndsOnAssistant = false,
-      confirmedPostFps = null,
       charName = '',
     } = {}
   ) {
-    if (fp && confirmedPostFps && confirmedPostFps.has(fp)) {
-      return true;
-    }
     if (hasContinueSentinel || storeEndsOnAssistant) {
       return false;
     }
@@ -22687,6 +24163,311 @@ function createJevcacheController(api, options = {}) {
     return looksLikeAssistantPrefillStub(text, charName);
   }
 
+  function isFpKnownInOtherScope(fp, scopeKey) {
+    if (!fp) return false;
+    for (const [otherKey, otherFps] of knownScopeTurnFps.entries()) {
+      if (otherKey !== scopeKey && otherFps && otherFps.has(fp)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function templateCardKey(kind, fp) {
+    return `${kind}\0${fp}`;
+  }
+
+  function isValidConfirmedTemplateCard(rec) {
+    return Boolean(
+      rec &&
+        typeof rec === 'object' &&
+        rec.v === 2 &&
+        typeof rec.fp === 'string' &&
+        rec.fp.length > 0 &&
+        (rec.kind === 'post' || rec.kind === 'pre') &&
+        Number.isInteger(rec.offsetFromEnd) &&
+        Number.isInteger(rec.offsetFromStart)
+    );
+  }
+
+  function computeIncomingDialogueDigest(turns, seq, scope) {
+    const seqKeys = [];
+    const assistCountByFp = {};
+    const userCountByFp = {};
+    const explicitMemos = [];
+    if (!Array.isArray(turns) || !Array.isArray(seq) || seq.length === 0) {
+      return { sig: '', assistCountByFp, userCountByFp, explicitMemos };
+    }
+    for (const t of turns) {
+      if (!t) continue;
+      let matchedEntry = null;
+      for (let j = seq.length - 1; j >= 0; j--) {
+        if (turnMatchesSeqEntry(t, seq[j], scope)) {
+          matchedEntry = seq[j];
+          break;
+        }
+      }
+      if (!matchedEntry) continue;
+      const key = t.hasMemo ? `m:${t.memo}` : `f:${matchedEntry.fp || t.fp || ''}`;
+      seqKeys.push(key);
+      if (t.hasMemo && t.memo) explicitMemos.push(t.memo);
+      const effFp = matchedEntry.fp || t.fp || '';
+      if (matchedEntry.role === 'assistant' && effFp) {
+        assistCountByFp[effFp] = (assistCountByFp[effFp] || 0) + 1;
+      } else if (matchedEntry.role === 'user' && effFp) {
+        userCountByFp[effFp] = (userCountByFp[effFp] || 0) + 1;
+      }
+    }
+    return {
+      sig: seqKeys.length > 0 ? hashText(seqKeys.join('\n')) : '',
+      assistCountByFp,
+      userCountByFp,
+      explicitMemos,
+    };
+  }
+
+  function recordPendingTemplateCardObservations(scopeKey, candidates) {
+    if (!scopeKey || !Array.isArray(candidates) || candidates.length === 0) return;
+    let map = pendingTemplateCardObsByScope.get(scopeKey);
+    if (!map) {
+      map = new Map();
+      pendingTemplateCardObsByScope.set(scopeKey, map);
+    }
+    for (const cand of candidates) {
+      if (!cand?.fp || (cand.kind !== 'post' && cand.kind !== 'pre')) continue;
+      const key = templateCardKey(cand.kind, cand.fp);
+      const { replaceExisting, ...storedCand } = cand;
+      // Preserve earliest storeCount observation for the same card so repeated turns at the same
+      // storeCount never erase the earlier baseline storeCount — UNLESS the earlier observation
+      // was permanently invalidated by a user edit or layout shift (`replaceExisting`, R2-TEMPLATE-1).
+      const prev = map.get(key);
+      if (replaceExisting || !prev || prev.kind !== storedCand.kind || storedCand.storeCount < prev.storeCount) {
+        map.set(key, storedCand);
+      } else if (storedCand.storeCount === prev.storeCount) {
+        map.set(key, {
+          ...prev,
+          offsetFromEnd: storedCand.offsetFromEnd,
+          offsetFromStart: storedCand.offsetFromStart,
+          observedAtMs: storedCand.observedAtMs,
+        });
+      }
+    }
+    while (map.size > 16) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    if (pendingTemplateCardObsByScope.size > 64) {
+      const oldestScope = pendingTemplateCardObsByScope.keys().next().value;
+      if (oldestScope !== undefined) pendingTemplateCardObsByScope.delete(oldestScope);
+    }
+  }
+
+  function commitConfirmedTemplateCards(scopeKey, cards) {
+    if (!scopeKey || !Array.isArray(cards) || cards.length === 0) return;
+    let map = confirmedTemplateCardsByScope.get(scopeKey);
+    if (!map) {
+      map = new Map();
+      confirmedTemplateCardsByScope.set(scopeKey, map);
+    }
+    const pendingMap = pendingTemplateCardObsByScope.get(scopeKey);
+    for (const card of cards) {
+      if (!isValidConfirmedTemplateCard(card)) continue;
+      const key = templateCardKey(card.kind, card.fp);
+      map.set(key, { ...card });
+      if (pendingMap) pendingMap.delete(key);
+    }
+    while (map.size > 16) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    if (confirmedTemplateCardsByScope.size > 64) {
+      const oldestScope = confirmedTemplateCardsByScope.keys().next().value;
+      if (oldestScope !== undefined) confirmedTemplateCardsByScope.delete(oldestScope);
+    }
+  }
+
+  function matchesConfirmedTemplateCard(entry, kind, ctx) {
+    const fp = entry?.fp || '';
+    if (
+      !fp ||
+      !ctx ||
+      ctx.hasContinueSentinel ||
+      ctx.storeEndsOnAssistant ||
+      !ctx.currMatchesLatestUser ||
+      (ctx.storeFps && ctx.storeFps.has(fp)) ||
+      isFpKnownInOtherScope(fp, ctx.scopeKey)
+    ) {
+      return false;
+    }
+    const rec = ctx.confirmedTemplateCards ? ctx.confirmedTemplateCards.get(templateCardKey(kind, fp)) : null;
+    if (!isValidConfirmedTemplateCard(rec) || rec.kind !== kind || rec.fp !== fp) {
+      return false;
+    }
+    const rawIdx = Number.isInteger(entry.rawIdx) ? entry.rawIdx : -1;
+    const rawLen = Number(ctx.rawLen || 0);
+    const offsetFromEnd = rawIdx >= 0 && rawLen > 0 ? rawLen - 1 - rawIdx : -1;
+    const offsetFromStart = rawIdx;
+    return kind === 'post'
+      ? offsetFromEnd >= 0 && rec.offsetFromEnd >= 0 && Math.abs(offsetFromEnd - rec.offsetFromEnd) <= 2
+      : offsetFromStart >= 0 && rec.offsetFromStart >= 0 && Math.abs(offsetFromStart - rec.offsetFromStart) <= 2;
+  }
+
+  function checkOrObserveRecurringTemplateCard(entry, kind, ctx) {
+    const fp = entry?.fp || '';
+    if (!fp || !ctx) return { allowed: false, observeCandidate: null };
+    // Always enforce Continue, storeEndsOnAssistant, live-user, store-membership, and other-scope
+    // guards BEFORE accepting any confirmed or candidate recurring card (H6-1).
+    if (
+      ctx.hasContinueSentinel ||
+      ctx.storeEndsOnAssistant ||
+      !ctx.currMatchesLatestUser ||
+      (ctx.storeFps && ctx.storeFps.has(fp)) ||
+      isFpKnownInOtherScope(fp, ctx.scopeKey)
+    ) {
+      return { allowed: false, observeCandidate: null };
+    }
+    if (matchesConfirmedTemplateCard(entry, kind, ctx)) {
+      return { allowed: true, newlyConfirmed: false, confirmedCard: null, observeCandidate: null };
+    }
+    // Preserve H6-R41: never auto-confirm or learn an unseen card on a warmed scope whose live
+    // chat store has NOT genuinely advanced to a brand-new user turn.
+    if (ctx.hasPrev && ctx.prevMatchedStore && !ctx.hasFreshLiveUserAdvance) {
+      return { allowed: false, observeCandidate: null };
+    }
+    const rawIdx = Number.isInteger(entry.rawIdx) ? entry.rawIdx : -1;
+    const rawLen = Number(ctx.rawLen || 0);
+    const offsetFromEnd = rawIdx >= 0 && rawLen > 0 ? rawLen - 1 - rawIdx : -1;
+    const offsetFromStart = rawIdx;
+    const currStoreCount = Number(ctx.currStoreCount || 0);
+    const seq = Array.isArray(ctx.seq) ? ctx.seq : [];
+    const latestUserSeqIdx = Number.isInteger(ctx.latestUserSeqIdx) ? ctx.latestUserSeqIdx : -1;
+    const latestUserId = ctx.latestStoreUser?.id || '';
+    const latestUserFp = ctx.latestStoreUser?.fp || '';
+
+    const currDigest = computeIncomingDialogueDigest(ctx.incomingTurns, seq, ctx.scope);
+    const pendingMap = pendingTemplateCardObsByScope.get(ctx.scopeKey);
+    const obs = pendingMap ? pendingMap.get(templateCardKey(kind, fp)) : null;
+    let shouldReplaceInvalidatedObs = false;
+    if (obs && obs.kind === kind && obs.fp === fp) {
+      const storeAdvancedEnough =
+        currStoreCount >= obs.storeCount + 2 &&
+        seq.length > obs.seqLen &&
+        latestUserSeqIdx > obs.latestUserSeqIdx;
+      const prevObsEntry =
+        obs.latestUserSeqIdx >= 0 && obs.latestUserSeqIdx < seq.length
+          ? seq[obs.latestUserSeqIdx]
+          : null;
+      const prevObsStillIntact = Boolean(
+        prevObsEntry &&
+          prevObsEntry.role === 'user' &&
+          (!obs.latestUserId || prevObsEntry.id === obs.latestUserId) &&
+          (!obs.latestUserFp || prevObsEntry.fp === obs.latestUserFp)
+      );
+      const hasNewUserIdentity =
+        !latestUserId || !obs.latestUserId || latestUserId !== obs.latestUserId;
+      const interveningStoredAssists = [];
+      if (obs.latestUserSeqIdx >= 0 && latestUserSeqIdx > obs.latestUserSeqIdx) {
+        for (let s = obs.latestUserSeqIdx + 1; s < latestUserSeqIdx; s++) {
+          if (seq[s]?.role === 'assistant') {
+            interveningStoredAssists.push(seq[s]);
+          }
+        }
+      }
+      const hasInterveningStoredAssist = interveningStoredAssists.length > 0;
+      const posStable =
+        kind === 'post'
+          ? offsetFromEnd >= 0 && obs.offsetFromEnd >= 0 && Math.abs(offsetFromEnd - obs.offsetFromEnd) <= 2
+          : offsetFromStart >= 0 && obs.offsetFromStart >= 0 && Math.abs(offsetFromStart - obs.offsetFromStart) <= 2;
+
+      // Require request-side dialogue advancement distinct from the original observation so
+      // resubmitting an identical request with repeated dialogue (e.g. `...` / `계속`) can NEVER
+      // confirm a foreign card solely from destination-store growth (R2-H6-1).
+      const dialogueChanged = Boolean(currDigest.sig && obs.incomingDialogueSig && currDigest.sig !== obs.incomingDialogueSig);
+      const prevExplicitSet = new Set(Array.isArray(obs.incomingExplicitMemos) ? obs.incomingExplicitMemos : []);
+      const currExplicitSet = new Set(currDigest.explicitMemos);
+      const hasVerifiedCanonicalAdvance = Boolean(
+        dialogueChanged &&
+          ctx.currLatestUserHasVerifiedMemo &&
+          obs.latestUserId &&
+          latestUserId &&
+          latestUserId !== obs.latestUserId &&
+          !prevExplicitSet.has(latestUserId)
+      );
+      const prevAssistCounts = obs.incomingAssistCounts || {};
+      const prevUserCounts = obs.incomingUserCounts || {};
+      const hasNewAssistOccurrence =
+        dialogueChanged &&
+        interveningStoredAssists.some((ae) => {
+          if (ae.id && currExplicitSet.has(ae.id) && !prevExplicitSet.has(ae.id)) return true;
+          if (!ae.fp) return false;
+          const currCnt = currDigest.assistCountByFp[ae.fp] || 0;
+          const prevCnt = prevAssistCounts[ae.fp] || 0;
+          return currCnt > prevCnt;
+        });
+      const userOccurrenceAdvanced =
+        !latestUserFp ||
+        !(prevUserCounts[latestUserFp] > 0) ||
+        (currDigest.userCountByFp[latestUserFp] || 0) > (prevUserCounts[latestUserFp] || 0) ||
+        interveningStoredAssists.some((ae) => ae.fp && (currDigest.assistCountByFp[ae.fp] || 0) > 0 && !(prevAssistCounts[ae.fp] > 0));
+      const hasRequestAdvancement =
+        hasVerifiedCanonicalAdvance || (hasNewAssistOccurrence && userOccurrenceAdvanced);
+
+      if (
+        storeAdvancedEnough &&
+        prevObsStillIntact &&
+        hasNewUserIdentity &&
+        hasInterveningStoredAssist &&
+        hasRequestAdvancement &&
+        posStable
+      ) {
+        return {
+          allowed: true,
+          newlyConfirmed: true,
+          confirmedCard: {
+            v: 2,
+            fp,
+            kind,
+            offsetFromEnd,
+            offsetFromStart,
+            confirmedAtMs: nowFn(),
+          },
+          observeCandidate: null,
+        };
+      }
+      // If the earlier observation became permanently invalidated (user edited Turn 1 or changed
+      // trailing template layout), replace it with the current independently verified observation so
+      // future advancing turns can recover cleanly (R2-TEMPLATE-1).
+      if (!prevObsStillIntact || !posStable) {
+        shouldReplaceInvalidatedObs = true;
+      }
+    }
+
+    if (rawIdx >= 0 && currStoreCount >= 1 && latestUserSeqIdx >= 0 && currDigest.sig) {
+      return {
+        allowed: false,
+        observeCandidate: {
+          fp,
+          role: entry.role || 'assistant',
+          kind,
+          offsetFromEnd,
+          offsetFromStart,
+          storeCount: currStoreCount,
+          seqLen: seq.length,
+          latestUserSeqIdx,
+          latestUserId,
+          latestUserFp,
+          incomingDialogueSig: currDigest.sig,
+          incomingAssistCounts: currDigest.assistCountByFp,
+          incomingUserCounts: currDigest.userCountByFp,
+          incomingExplicitMemos: currDigest.explicitMemos,
+          replaceExisting: shouldReplaceInvalidatedObs,
+          observedAtMs: nowFn(),
+        },
+      };
+    }
+    return { allowed: false, observeCandidate: null };
+  }
+
   /**
    * Ordered chronological store alignment for single-marker, memo-stripped multi-turn, and unmarked
    * fallback chats (H6-R14, H6-R21, H6-R27, H6-R28, H6-R29).
@@ -22701,10 +24482,13 @@ function createJevcacheController(api, options = {}) {
     strictTurns,
     scope,
     confirmedPostFps = null,
-    prefillCtx = null
+    prefillCtx = null,
+    templateCtx = null
   ) {
     const seq = scope?.chatMeta?.storeTurnSequence;
-    if (!Array.isArray(seq) || seq.length < 2) return false;
+    if (!Array.isArray(seq) || seq.length < 2) {
+      return { matched: false, reason: 'ordered_store_too_short', newlyConfirmedCards: [], observeCandidates: [] };
+    }
     const storeEndsOnAssistant = seq[seq.length - 1]?.role === 'assistant';
     let lastUserSeqIdx = -1;
     for (let j = seq.length - 1; j >= 0; j--) {
@@ -22713,62 +24497,160 @@ function createJevcacheController(api, options = {}) {
         break;
       }
     }
-    if (lastUserSeqIdx < 0) return false;
+    if (lastUserSeqIdx < 0) {
+      return { matched: false, reason: 'ordered_store_no_user', newlyConfirmedCards: [], observeCandidates: [] };
+    }
+
+    // Exclude a verified opening character greeting (`firstMessage` / selected `alternateGreetings[fmIndex]`)
+    // when absent from `chat.message` so cold-start fallback/memo-stripped chats align cleanly.
+    const workingTurns =
+      strictTurns.length >= 2 &&
+      isVerifiedOpeningGreetingTurn(strictTurns[0], scope) &&
+      turnMatchesScopeStore(strictTurns[0], scope) !== true
+        ? strictTurns.slice(1)
+        : strictTurns;
 
     const matched = [];
     const skippedUnmarkedUserTurnPositions = [];
+    const newlyConfirmedCards = [];
+    const observeCandidates = [];
+    let unconfirmedPostStubCount = 0;
+    let firstRejectReason = null;
+    let firstRejectDetails = null;
     let cursor = seq.length - 1;
 
-    for (let k = strictTurns.length - 1; k >= 0; k--) {
-      const t = strictTurns[k];
-      // Treat an unmatched trailing unmarked assistant message as a prefill ONLY when validated
-      // by `isAllowedTrailingAssistantPrefill` (never on Continue, never when store ends on
-      // assistant without prior confirmation, never for foreign prose replies on cold/warm chats,
-      // H6-R31, H6-R33, H6-R38).
-      const isTrailingUnmarkedAssist =
-        k === strictTurns.length - 1 &&
-        !t.removable &&
-        !t.hasMemo &&
-        t.role === 'assistant' &&
-        isAllowedTrailingAssistantPrefill(t.fp, '', {
-          hasContinueSentinel: Boolean(prefillCtx?.hasContinueSentinel),
-          hasPrev: Boolean(prefillCtx?.hasPrev),
-          prevMatchedStore: Boolean(prefillCtx?.prevMatchedStore),
-          hasFreshLiveUserAdvance: Boolean(prefillCtx?.hasFreshLiveUserAdvance),
-          storeEndsOnAssistant,
-          confirmedPostFps,
-          charName: prefillCtx?.charName || scope?.charName || '',
-        });
-      const isUnmarkedUserCandidate =
-        !t.removable && !t.hasMemo && t.role === 'user' && (t.inChatWindow || t.fallbackTurn);
-
+    for (let k = workingTurns.length - 1; k >= 0; k--) {
+      const t = workingTurns[k];
       let found = -1;
       for (let j = cursor; j >= 0; j--) {
-        if (turnMatchesSeqEntry(t, seq[j])) {
+        if (turnMatchesSeqEntry(t, seq[j], scope)) {
           found = j;
           break;
         }
       }
       if (found >= 0) {
-        matched.push({ turnPos: k, seqIdx: found, role: t.role });
+        matched.push({ turnPos: k, seqIdx: found, role: seq[found].role || t.role });
         cursor = found - 1;
-      } else if (isTrailingUnmarkedAssist) {
         continue;
-      } else if (isUnmarkedUserCandidate) {
+      }
+
+      const isPostChatZone = matched.length === 0;
+      const isPreChatZone = matched.length > 0 && cursor < 0;
+      const isUnmarkedAssist = !t.removable && !t.hasMemo && t.role === 'assistant';
+      const isUnmarkedUserCandidate =
+        !t.removable && !t.hasMemo && t.role === 'user' && (t.inChatWindow || t.fallbackTurn);
+
+      if (isPostChatZone && isUnmarkedAssist) {
+        if (templateCtx && matchesConfirmedTemplateCard(t, 'post', templateCtx)) {
+          continue;
+        }
+        const allowedStub =
+          unconfirmedPostStubCount === 0 &&
+          isAllowedTrailingAssistantPrefill(t.fp, t.rawText || '', {
+            hasContinueSentinel: Boolean(prefillCtx?.hasContinueSentinel),
+            hasPrev: Boolean(prefillCtx?.hasPrev),
+            prevMatchedStore: Boolean(prefillCtx?.prevMatchedStore),
+            hasFreshLiveUserAdvance: Boolean(prefillCtx?.hasFreshLiveUserAdvance),
+            storeEndsOnAssistant,
+            charName: prefillCtx?.charName || scope?.charName || '',
+          });
+        if (allowedStub) {
+          unconfirmedPostStubCount += 1;
+          continue;
+        }
+        if (templateCtx) {
+          const recurring = checkOrObserveRecurringTemplateCard(t, 'post', templateCtx);
+          if (recurring.allowed) {
+            if (recurring.newlyConfirmed && recurring.confirmedCard) {
+              newlyConfirmedCards.push(recurring.confirmedCard);
+            }
+            continue;
+          }
+          if (recurring.observeCandidate) {
+            observeCandidates.push(recurring.observeCandidate);
+            if (!firstRejectReason) {
+              firstRejectReason =
+                skippedUnmarkedUserTurnPositions.length > 0
+                  ? 'unverified_assistant_before_trailing_user'
+                  : 'unrecognized_assistant_prefill';
+              firstRejectDetails = {
+                assistantIndex: Number.isInteger(t.rawIdx) ? t.rawIdx + 1 : null,
+                assistantChars: (t.rawText || '').length,
+                trailingUserCountAfterAssistant: skippedUnmarkedUserTurnPositions.length,
+              };
+            }
+            // Continue scanning remaining turns solely to verify whether history aligns cleanly
+            // before recording a safe observation (still returns matched: false below).
+            continue;
+          }
+        }
+        return {
+          matched: false,
+          reason:
+            skippedUnmarkedUserTurnPositions.length > 0
+              ? 'unverified_assistant_before_trailing_user'
+              : 'unrecognized_assistant_prefill',
+          details: {
+            assistantIndex: Number.isInteger(t.rawIdx) ? t.rawIdx + 1 : null,
+            assistantChars: (t.rawText || '').length,
+            trailingUserCountAfterAssistant: skippedUnmarkedUserTurnPositions.length,
+          },
+          newlyConfirmedCards: [],
+          observeCandidates: [],
+        };
+      }
+
+      if (isPreChatZone && isUnmarkedAssist && templateCtx) {
+        const recurring = checkOrObserveRecurringTemplateCard(t, 'pre', templateCtx);
+        if (recurring.allowed) {
+          if (recurring.newlyConfirmed && recurring.confirmedCard) {
+            newlyConfirmedCards.push(recurring.confirmedCard);
+          }
+          continue;
+        }
+        if (recurring.observeCandidate) {
+          observeCandidates.push(recurring.observeCandidate);
+          if (!firstRejectReason) {
+            firstRejectReason = 'unverified_pre_chat_assistant_card';
+            firstRejectDetails = {
+              assistantIndex: Number.isInteger(t.rawIdx) ? t.rawIdx + 1 : null,
+              assistantChars: (t.rawText || '').length,
+            };
+          }
+          continue;
+        }
+      }
+
+      if (isUnmarkedUserCandidate) {
         skippedUnmarkedUserTurnPositions.push(k);
       } else {
-        return false;
+        return {
+          matched: false,
+          reason: 'ordered_store_mismatch',
+          details: {
+            unmatchedRole: t.role,
+            unmatchedIndex: Number.isInteger(t.rawIdx) ? t.rawIdx + 1 : null,
+          },
+          newlyConfirmedCards: [],
+          observeCandidates: [],
+        };
       }
     }
 
-    if (matched.length < 2) return false;
+    if (matched.length < 2) {
+      return { matched: false, reason: 'ordered_store_insufficient_matches', newlyConfirmedCards: [], observeCandidates: [] };
+    }
     matched.reverse();
     const firstMatch = matched[0];
     const lastMatch = matched[matched.length - 1];
     const hasAssistant = matched.some((m) => m.role === 'assistant');
     const hasUser = matched.some((m) => m.role === 'user');
-    if (!hasAssistant || !hasUser) return false;
-    if (lastMatch.seqIdx < lastUserSeqIdx) return false;
+    if (!hasAssistant || !hasUser) {
+      return { matched: false, reason: 'ordered_store_missing_role', newlyConfirmedCards: [], observeCandidates: [] };
+    }
+    if (lastMatch.seqIdx < lastUserSeqIdx) {
+      return { matched: false, reason: 'ordered_store_stale_tail', newlyConfirmedCards: [], observeCandidates: [] };
+    }
 
     // Reject unconfirmed new user turn extending past a stored trailing assistant reply (H6-R27 at-fork),
     // while allowing previously confirmed recurring post-chat user instructions (H6-R32).
@@ -22776,11 +24658,11 @@ function createJevcacheController(api, options = {}) {
       seq[lastMatch.seqIdx]?.role === 'assistant' &&
       skippedUnmarkedUserTurnPositions.some((pos) => {
         if (pos <= lastMatch.turnPos) return false;
-        const fp = strictTurns[pos]?.fp || '';
+        const fp = workingTurns[pos]?.fp || '';
         return !(fp && confirmedPostFps && confirmedPostFps.has(fp));
       })
     ) {
-      return false;
+      return { matched: false, reason: 'unconfirmed_trailing_user', newlyConfirmedCards: [], observeCandidates: [] };
     }
 
     // Per-interval check: allow pure split-range sliding gaps (`sB - sA > 1` with zero unmatched
@@ -22791,7 +24673,7 @@ function createJevcacheController(api, options = {}) {
       const b = matched[p + 1];
       if (b.seqIdx - a.seqIdx > 1) {
         if (skippedUnmarkedUserTurnPositions.some((pos) => pos > a.turnPos && pos < b.turnPos)) {
-          return false;
+          return { matched: false, reason: 'ordered_store_replaced_gap_turn', newlyConfirmedCards: [], observeCandidates: [] };
         }
       }
     }
@@ -22803,9 +24685,23 @@ function createJevcacheController(api, options = {}) {
       seq[firstMatch.seqIdx - 1]?.role === 'user' &&
       skippedUnmarkedUserTurnPositions.some((pos) => pos < firstMatch.turnPos)
     ) {
-      return false;
+      return { matched: false, reason: 'ordered_store_replaced_leading_user', newlyConfirmedCards: [], observeCandidates: [] };
     }
-    return true;
+
+    // If history aligned cleanly EXCEPT for unverified post/pre assistant template card(s),
+    // return `matched: false` with safe `observeCandidates` so the caller rejects this turn
+    // cleanly without touching ScopeState while enabling 2-turn confirmation on the next turn.
+    if (firstRejectReason) {
+      return {
+        matched: false,
+        reason: firstRejectReason,
+        details: firstRejectDetails,
+        newlyConfirmedCards: [],
+        observeCandidates,
+      };
+    }
+
+    return { matched: true, reason: null, newlyConfirmedCards, observeCandidates: [] };
   }
 
   function turnMatchesPrevLookup(turn, prevMemoSet, prevFpSet) {
@@ -22818,12 +24714,26 @@ function createJevcacheController(api, options = {}) {
     return false;
   }
 
-  function turnMatchesTarget(turn, targetId, targetFp) {
+  function turnMatchesTarget(turn, targetId, targetFp, scope = null) {
     if (targetId && turn.hasMemo) {
       return turn.memo === targetId;
     }
     if (targetFp && turn.fp) {
-      return turn.fp === targetFp;
+      if (turn.fp === targetFp) return true;
+      if (!turn.hasMemo && turn.rawText && targetFp.includes('\0')) {
+        const sep = targetFp.indexOf('\0');
+        const targetRole = targetFp.slice(0, sep);
+        const targetRaw = targetFp.slice(sep + 1);
+        if (
+          matchesWrappedOrSystemizedTurn(
+            { role: turn.outgoingRole || turn.role, content: turn.rawText },
+            { role: targetRole, fp: targetFp, rawText: targetRaw },
+            { charName: scope?.charName || '', allowSystemized: true }
+          )
+        ) {
+          return true;
+        }
+      }
     }
     return false;
   }
@@ -22861,25 +24771,42 @@ function createJevcacheController(api, options = {}) {
     }
   }
 
-  function hasKnownOtherScopeMismatch(explicitMemos, incomingTurns, scope) {
-    if (!scope?.scopeKey) return false;
+  function evaluateKnownOtherScopeMismatch(explicitMemos, incomingTurns, scope) {
+    if (!scope?.scopeKey) return { mismatch: false, reason: null, details: null };
 
     // 1. Switch into an empty chat while carrying existing multi-turn conversation history (H6-R7).
     if (scope.chatMeta && scope.chatMeta.storeMessageCount === 0) {
-      const hasAssistantTurn = incomingTurns.some((t) => t.role === 'assistant');
-      const removableCount = incomingTurns.filter((t) => t.removable).length;
+      const nonGreetingTurns = incomingTurns.filter(
+        (t, idx) => !(idx === 0 && isVerifiedOpeningGreetingTurn(t, scope))
+      );
+      const hasAssistantTurn = nonGreetingTurns.some((t) => t.role === 'assistant');
+      const removableCount = nonGreetingTurns.filter((t) => t.removable).length;
       if (hasAssistantTurn || removableCount >= 2 || explicitMemos.length >= 2) {
-        return true;
+        return {
+          mismatch: true,
+          reason: 'empty_store_with_history',
+          details: {
+            storeMessageCount: 0,
+            incomingTurnCount: incomingTurns.length,
+            explicitMemoCount: explicitMemos.length,
+          },
+        };
       }
     }
 
     // 2. Unified per-turn cross-scope ownership check (canonical IDs where present, text fingerprints otherwise, H6-R5..R13).
-    for (const turn of incomingTurns) {
+    for (let idx = 0; idx < incomingTurns.length; idx++) {
+      const turn = incomingTurns[idx];
+      if (idx === 0 && isVerifiedOpeningGreetingTurn(turn, scope)) continue;
       if (turnMatchesScopeStore(turn, scope) === true) continue;
       if (turn.hasMemo) {
         for (const [otherKey, otherIds] of knownScopeLiveIds.entries()) {
           if (otherKey !== scope.scopeKey && otherIds.has(turn.memo)) {
-            return true;
+            return {
+              mismatch: true,
+              reason: 'known_other_scope_memo',
+              details: { turnRole: turn.role, turnIndex: Number.isInteger(turn.rawIdx) ? turn.rawIdx + 1 : null },
+            };
           }
         }
       }
@@ -22891,69 +24818,83 @@ function createJevcacheController(api, options = {}) {
           // when canonical IDs exist on both sides and do not match (H6-R16).
           if (turn.hasMemo && otherIds && otherIds.size > 0) continue;
           if (otherFps.has(turn.fp)) {
-            return true;
+            return {
+              mismatch: true,
+              reason: 'known_other_scope_fp',
+              details: { turnRole: turn.role, turnIndex: Number.isInteger(turn.rawIdx) ? turn.rawIdx + 1 : null },
+            };
           }
         }
       }
     }
-    return false;
+    return { mismatch: false, reason: null, details: null };
   }
 
-  function matchesLineBoundedTextForScope(haystack, needle) {
-    let pos = haystack.indexOf(needle);
-    while (pos >= 0) {
-      const end = pos + needle.length;
-      if ((pos === 0 || haystack[pos - 1] === '\n') && (end === haystack.length || haystack[end] === '\n')) {
-        return true;
-      }
-      pos = haystack.indexOf(needle, pos + 1);
-    }
-    return false;
-  }
-
-  function unmarkedUserMatchesLiveTarget(msg, targetData) {
+  function unmarkedUserMatchesLiveTarget(msg, targetData, charName = '') {
     if (!msg || msg.role !== 'user' || !targetData) return false;
     const rawText = extractMessageTextForScope(msg);
     if (!rawText) return false;
     const normTarget = targetData.replace(/\r\n?/g, '\n').trim();
     if (!normTarget) return false;
-    const normContent = rawText.replace(/\r\n?/g, '\n');
-    const normTrim = normContent.trim();
+    const normTrim = rawText.replace(/\r\n?/g, '\n').trim();
     if (normTrim === normTarget) return true;
-    const maxWrapperLen = Math.max(1500, normTarget.length * 4);
-    if (normTrim.length > maxWrapperLen) return false;
-    if (
-      normTarget.length >= 4 &&
-      normTrim.length > normTarget.length &&
-      normTrim.endsWith(normTarget) &&
-      normTrim[normTrim.length - normTarget.length - 1] === '\n'
-    ) {
-      return true;
-    }
-    if (normTarget.length >= 6 && normContent.length > normTarget.length) {
-      return matchesLineBoundedTextForScope(normContent, normTarget);
-    }
-    return false;
+    // Strict deterministic envelope matching only (no loose line-bounded prose containment, R2-H6-4).
+    return matchesWrappedOrSystemizedTurn(
+      msg,
+      { role: 'user', rawText: normTarget, fp: `user\0${normTarget}` },
+      { charName, allowSystemized: false }
+    );
   }
 
-  function hasScopeStoreCorrespondenceMismatch(incomingTurns, scope, prevScopeState, rawMessages = null) {
-    if (!scope?.scopeKey || !scope.chatMeta) return false;
-    const strictTurns = incomingTurns.filter(
-      (t) => t.removable || t.hasMemo || t.inChatWindow || t.fallbackTurn || t.role === 'assistant'
+  function evaluateScopeStoreCorrespondenceMismatch(incomingTurns, scope, prevScopeState, rawMessages = null) {
+    const okResult = (newlyConfirmedCards = []) => ({
+      mismatch: false,
+      reason: null,
+      details: null,
+      newlyConfirmedCards,
+      observeCandidates: [],
+    });
+    const failResult = (reason, details = null, observeCandidates = []) => ({
+      mismatch: true,
+      reason,
+      details,
+      newlyConfirmedCards: [],
+      observeCandidates,
+    });
+
+    if (!scope?.scopeKey || !scope.chatMeta) return okResult();
+    const rawStrictTurns = incomingTurns.filter(
+      (t) => t.removable || t.hasMemo || t.inChatWindow || t.fallbackTurn || t.role === 'assistant' || t.systemized
     );
-    if (strictTurns.length === 0) return false;
+    if (rawStrictTurns.length === 0) return okResult();
 
     // Empty chat cannot positively confirm any incoming chat turn — preserve raw request without
     // committing an unverified baseline until chat.message confirms correspondence (H6-R7, H6-R15, H6-R18).
     if (scope.chatMeta.storeMessageCount === 0) {
-      return true;
+      return failResult('empty_store', {
+        storeMessageCount: 0,
+        strictTurnCount: rawStrictTurns.length,
+        messageCount: Array.isArray(rawMessages) ? rawMessages.length : 0,
+      });
     }
+
+    // Strip verified opening character greeting (`firstMessage` / selected `alternateGreetings[fmIndex]`)
+    // absent from `chat.message` ONCE up front so all remaining turn(s) undergo full single-user /
+    // multi-turn / fallback / trailing correspondence checks identically (H6-4).
+    const strictTurns =
+      rawStrictTurns.length >= 2 &&
+      isVerifiedOpeningGreetingTurn(rawStrictTurns[0], scope) &&
+      turnMatchesScopeStore(rawStrictTurns[0], scope) !== true
+        ? rawStrictTurns.slice(1)
+        : rawStrictTurns;
 
     const seq = Array.isArray(scope.chatMeta.storeTurnSequence) ? scope.chatMeta.storeTurnSequence : [];
     let latestStoreUser = null;
+    let latestUserSeqIdx = -1;
     for (let j = seq.length - 1; j >= 0; j--) {
       if (seq[j].role === 'user') {
         latestStoreUser = seq[j];
+        latestUserSeqIdx = j;
         break;
       }
     }
@@ -22962,7 +24903,7 @@ function createJevcacheController(api, options = {}) {
       (!latestStoreUser && scope.chatMeta.lastActiveUserData ? `user\0${scope.chatMeta.lastActiveUserData}` : '');
 
     const hasPrev = Boolean(prevScopeState?.lastRawMessages);
-    const prevRawTurns = hasPrev ? extractIncomingChatTurns(prevScopeState.lastRawMessages) : [];
+    const prevRawTurns = hasPrev ? extractIncomingChatTurns(prevScopeState.lastRawMessages, scope) : [];
     // Exclude non-store unmarked preset/post cards from previous-turn lookup evidence so shared preset
     // cards (e.g. `[End] Reply now.`) can never authorize an unrelated chat (H6-R22).
     const prevTurns = prevRawTurns.filter(
@@ -22980,14 +24921,31 @@ function createJevcacheController(api, options = {}) {
       }
     }
 
-    // Collect previously confirmed recurring post-chat instructions & prefills belonging to THIS
-    // resolved scope (H6-R31, H6-R32) so empty-input Generate with recurring `[End] Reply now.` or
-    // `Narrator prefill:` keeps caching while unknown trailing extensions remain rejected.
+    // Collect previously confirmed recurring post-chat USER instructions (H6-R32), plus structured
+    // v2 recurring assistant template cards (H6-1, R2-H6-2). Assistant cards from `lastPostMessages`
+    // are strictly routed through v2 positional/ownership/store-state validation (never bare fps).
     const confirmedPostFps = new Set();
+    const confirmedTemplateCards = new Map();
+    const storeFps = scope?.chatMeta?.storeTurnFingerprints;
+    const scopeMemConfirmed = confirmedTemplateCardsByScope.get(scope.scopeKey);
+    if (scopeMemConfirmed) {
+      for (const [k, rec] of scopeMemConfirmed.entries()) {
+        if (isValidConfirmedTemplateCard(rec) && !(storeFps && storeFps.has(rec.fp))) {
+          confirmedTemplateCards.set(k, rec);
+        }
+      }
+    }
     if (hasPrev && prevMatchedStore) {
-      const storeFps = scope?.chatMeta?.storeTurnFingerprints;
-      const isUnmarkedNonStorePost = (m) => {
+      if (Array.isArray(prevScopeState.confirmedTemplateCards)) {
+        for (const rec of prevScopeState.confirmedTemplateCards) {
+          if (isValidConfirmedTemplateCard(rec) && !(storeFps && storeFps.has(rec.fp))) {
+            confirmedTemplateCards.set(templateCardKey(rec.kind, rec.fp), rec);
+          }
+        }
+      }
+      const isUnmarkedNonStorePost = (m, roleFilter = null) => {
         if (!m || (m.role !== 'user' && m.role !== 'assistant')) return false;
+        if (roleFilter && m.role !== roleFilter) return false;
         if (m.removable === true || isJevcacheSyntheticMessage(m)) return false;
         if (typeof m.name === 'string' && m.name.startsWith('example_')) return false;
         const memo = typeof m.memo === 'string' ? m.memo.trim() : '';
@@ -22999,9 +24957,34 @@ function createJevcacheController(api, options = {}) {
         return fp;
       };
       if (Array.isArray(prevScopeState.lastPostMessages)) {
-        for (const m of prevScopeState.lastPostMessages) {
-          const fp = isUnmarkedNonStorePost(m);
-          if (fp) confirmedPostFps.add(fp);
+        const postList = prevScopeState.lastPostMessages;
+        const prevRawLen = Array.isArray(prevScopeState.lastRawMessages)
+          ? prevScopeState.lastRawMessages.length
+          : postList.length;
+        for (let pIdx = 0; pIdx < postList.length; pIdx++) {
+          const m = postList[pIdx];
+          if (!m) continue;
+          if (m.role === 'user') {
+            const fp = isUnmarkedNonStorePost(m, 'user');
+            if (fp) confirmedPostFps.add(fp);
+          } else if (m.role === 'assistant') {
+            const fp = isUnmarkedNonStorePost(m, 'assistant');
+            if (fp) {
+              const key = templateCardKey('post', fp);
+              if (!confirmedTemplateCards.has(key)) {
+                const offsetFromEnd = postList.length - 1 - pIdx;
+                const offsetFromStart = Math.max(0, prevRawLen - postList.length + pIdx);
+                confirmedTemplateCards.set(key, {
+                  v: 2,
+                  fp,
+                  kind: 'post',
+                  offsetFromEnd,
+                  offsetFromStart,
+                  confirmedAtMs: 0,
+                });
+              }
+            }
+          }
         }
       }
       // On fully stripped requests where recurring trailing unmarked `user` instructions (e.g.
@@ -23090,7 +25073,19 @@ function createJevcacheController(api, options = {}) {
       // When the resolved live store has a current active user, validate strictly against it — never let
       // a stale cached `prevLastUser` override contradictory live history (H6-R20, H6-R23).
       if (latestStoreUser || liveCurrentUserFp) {
-        return Boolean(sole.fp && liveCurrentUserFp && sole.fp === liveCurrentUserFp);
+        if (sole.fp && liveCurrentUserFp && sole.fp === liveCurrentUserFp) return true;
+        if (
+          sole.rawText &&
+          latestStoreUser &&
+          matchesWrappedOrSystemizedTurn(
+            { role: sole.outgoingRole || sole.role, content: sole.rawText },
+            latestStoreUser,
+            { charName: scope?.charName || '', allowSystemized: true }
+          )
+        ) {
+          return true;
+        }
+        return false;
       }
       return false;
     };
@@ -23123,13 +25118,21 @@ function createJevcacheController(api, options = {}) {
     );
     const prevHadLatestFp = Boolean(
       latestStoreUser?.fp &&
-        (prevTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp)) ||
+        (prevTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp, scope)) ||
           (prevScopeState?.lastRescuedChatMeta?.lastActiveUserData &&
             `user\0${prevScopeState.lastRescuedChatMeta.lastActiveUserData.trim()}` === latestStoreUser.fp))
     );
+    const currLatestUserInStrict = Boolean(
+      latestStoreUser &&
+        strictTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp, scope))
+    );
+    const currLatestUserHasVerifiedMemo = Boolean(
+      latestStoreUser?.id &&
+        strictTurns.some((t) => t.hasMemo && t.memo === latestStoreUser.id)
+    );
     const currMatchesLatestUser = Boolean(
       latestStoreUser &&
-        (strictTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp)) ||
+        (currLatestUserInStrict ||
           (latestStoreUser.fp &&
             latestStoreUser.fp.startsWith('user\0') &&
             Array.isArray(rawMessages) &&
@@ -23137,7 +25140,11 @@ function createJevcacheController(api, options = {}) {
               (m) =>
                 m &&
                 m.role === 'user' &&
-                unmarkedUserMatchesLiveTarget(m, latestStoreUser.fp.slice('user\0'.length))
+                unmarkedUserMatchesLiveTarget(
+                  m,
+                  latestStoreUser.fp.slice('user\0'.length),
+                  scope?.charName || ''
+                )
             )))
     );
     const hasFreshLiveUserAdvance = Boolean(
@@ -23155,25 +25162,51 @@ function createJevcacheController(api, options = {}) {
       prevMatchedStore,
       hasFreshLiveUserAdvance,
       storeEndsOnAssistant,
-      confirmedPostFps,
       charName: scope?.charName || '',
     };
+    const templateCtx = {
+      scopeKey: scope.scopeKey,
+      scope,
+      rawLen: Array.isArray(rawMessages) ? rawMessages.length : 0,
+      currStoreCount,
+      seq,
+      latestStoreUser,
+      latestUserSeqIdx,
+      currMatchesLatestUser: currLatestUserInStrict,
+      currLatestUserHasVerifiedMemo,
+      incomingTurns: strictTurns,
+      storeFps,
+      storeEndsOnAssistant,
+      hasContinueSentinel: requestHasContinueSentinel,
+      hasPrev,
+      prevMatchedStore,
+      hasFreshLiveUserAdvance,
+      confirmedTemplateCards,
+    };
+    const baseDiag = {
+      messageCount: Array.isArray(rawMessages) ? rawMessages.length : 0,
+      strictTurnCount: strictTurns.length,
+      storeMessageCount: currStoreCount,
+      storeEndsOnAssistant,
+      hasPreviousBaseline: hasPrev,
+    };
 
-    // Shared trailing-unmarked-turn correspondence check (H6-R24, H6-R27, H6-R31..R33, H6-R35..R38):
-    // When historical turns keep canonical/removable markers and newer turn(s) lose both `memo` and
-    // `removable` (single-marker or multi-marker), independently validate BOTH:
+    // Shared trailing-unmarked-turn correspondence check (H6-R24, H6-R27, H6-R31..R33, H6-R35..R38, P0-B):
+    // When historical turns keep canonical/removable markers and newer turn(s) or template cards
+    // lack `memo` and `removable`, independently validate BOTH:
     //  1) unmarked trailing user turns (must match `latestStoreUser` when absent from `strictTurns`,
     //     or belong to `confirmedPostFps` when extending past a stored assistant without Continue), AND
-    //  2) unmarked trailing assistant turns (validated independently of trailing-user rescue AND
-    //     independently of `CONTINUE_SENTINEL` so divergent/foreign assistant dialogue can never slip through).
-    const hasTrailingUnmarkedMismatch = () => {
+    //  2) unmarked trailing assistant turns: distinguish genuine pre-latest-user historical dialogue
+    //     from post-chat template cards sitting strictly AFTER the confirmed/rescued latest user turn.
+    const evaluateTrailingUnmarkedMismatch = () => {
       if (!Array.isArray(rawMessages) || rawMessages.length === 0 || !latestStoreUser) {
-        return false;
+        return okResult();
       }
       const hasLatestUserInStrict = strictTurns.some((t) =>
-        turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp)
+        turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp, scope)
       );
       let lastMarkedIdx = -1;
+      let lastMarkedRole = null;
       for (let i = 0; i < rawMessages.length; i++) {
         const m = rawMessages[i];
         if (
@@ -23186,9 +25219,23 @@ function createJevcacheController(api, options = {}) {
           (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0))
         ) {
           lastMarkedIdx = i;
+          lastMarkedRole = m.role;
         }
       }
-      if (lastMarkedIdx < 0) return false;
+      // Include recognized systemized/marked turns from `strictTurns` so fully systemized history
+      // (`role: 'system'`) establishes the true trailing boundary (H6-2), excluding unmatched
+      // unmarked systemized cards so they cannot mask themselves from trailing validation (R2-H6-3).
+      for (const t of strictTurns) {
+        if (
+          Number.isInteger(t.rawIdx) &&
+          (t.removable || t.hasMemo || (t.systemized && !t.unmatchedSystemized)) &&
+          t.rawIdx >= lastMarkedIdx
+        ) {
+          lastMarkedIdx = t.rawIdx;
+          lastMarkedRole = t.role;
+        }
+      }
+      if (lastMarkedIdx < 0) return okResult();
 
       const hasContinueSentinel = requestHasContinueSentinel;
       const trailingUnmarkedUsers = [];
@@ -23207,10 +25254,11 @@ function createJevcacheController(api, options = {}) {
           trailingUnmarkedUsers.push({ msg: m, fp: txt ? `user\0${txt}` : '', rawIdx: i });
           lastTrailingUserRawIdx = i;
         } else {
-          trailingUnmarkedAssists.push({ msg: m, text: txt, fp: txt ? `assistant\0${txt}` : '', rawIdx: i });
+          trailingUnmarkedAssists.push({ msg: m, text: txt, fp: txt ? `assistant\0${txt}` : '', rawIdx: i, role: 'assistant' });
         }
       }
 
+      let rescuedLatestUserRawIdx = -1;
       // (1) Unmarked trailing user validation
       if (trailingUnmarkedUsers.length > 0) {
         if (!hasLatestUserInStrict) {
@@ -23218,78 +25266,195 @@ function createJevcacheController(api, options = {}) {
             latestStoreUser.fp && latestStoreUser.fp.startsWith('user\0')
               ? latestStoreUser.fp.slice('user\0'.length)
               : (scope.chatMeta.lastActiveUserData || '');
-          const matchedTrailingUser = liveTargetData
-            ? trailingUnmarkedUsers.some(({ msg }) => unmarkedUserMatchesLiveTarget(msg, liveTargetData))
-            : false;
-          if (!matchedTrailingUser) {
-            return true;
+          if (liveTargetData) {
+            for (const entry of trailingUnmarkedUsers) {
+              if (unmarkedUserMatchesLiveTarget(entry.msg, liveTargetData, scope?.charName || '')) {
+                rescuedLatestUserRawIdx = entry.rawIdx;
+              }
+            }
+          }
+          if (rescuedLatestUserRawIdx < 0) {
+            return failResult('latest_user_missing', {
+              ...baseDiag,
+              lastMarkedIndex: lastMarkedIdx + 1,
+              trailingUserCount: trailingUnmarkedUsers.length,
+            });
           }
         } else if (
           storeEndsOnAssistant &&
-          rawMessages[lastMarkedIdx]?.role === 'assistant' &&
+          lastMarkedRole === 'assistant' &&
           !hasContinueSentinel
         ) {
           const hasUnconfirmedUser = trailingUnmarkedUsers.some(
             ({ fp }) => !(fp && confirmedPostFps.has(fp))
           );
           if (hasUnconfirmedUser) {
-            return true;
+            return failResult('unconfirmed_trailing_user', {
+              ...baseDiag,
+              lastMarkedIndex: lastMarkedIdx + 1,
+              trailingUserCount: trailingUnmarkedUsers.length,
+            });
           }
         }
       }
 
+      // On user-ended destinations, require the live current active user to be present either in
+      // `strictTurns` OR rescued from `trailingUnmarkedUsers` — preventing stale historical canonical
+      // requests (e.g. `[Hi Alice, U1(memo)]` or `[U1(memo), A1(memo)]` when B is at `[U1, A1, U2]`)
+      // from bypassing latest-user correspondence (R2-H6-5).
+      if (
+        !storeEndsOnAssistant &&
+        !hasLatestUserInStrict &&
+        rescuedLatestUserRawIdx < 0 &&
+        Boolean(latestStoreUser.id || latestStoreUser.fp)
+      ) {
+        return failResult('latest_user_missing', {
+          ...baseDiag,
+          lastMarkedIndex: lastMarkedIdx + 1,
+          trailingUserCount: trailingUnmarkedUsers.length,
+          trailingAssistantCount: trailingUnmarkedAssists.length,
+        });
+      }
+
       // (2) Independent unmarked trailing assistant validation (runs EVEN AFTER trailing-user rescue
-      //     AND EVEN WHEN `CONTINUE_SENTINEL` is present, H6-R35, H6-R36, H6-R38)
+      //     AND EVEN WHEN `CONTINUE_SENTINEL` is present, H6-R35, H6-R36, H6-R38, P0-B, R2-H6-2)
       if (trailingUnmarkedAssists.length > 0) {
-        const storeFps = scope?.chatMeta?.storeTurnFingerprints;
         if (storeEndsOnAssistant) {
           const latestStoreAssistFp = seq.length > 0 ? seq[seq.length - 1]?.fp || '' : '';
-          const nonPrefillAssists = trailingUnmarkedAssists.filter(
-            ({ fp }) => !(fp && confirmedPostFps.has(fp))
-          );
+          const nonPrefillAssists = trailingUnmarkedAssists;
           if (nonPrefillAssists.length > 0) {
             const lastAssist = nonPrefillAssists[nonPrefillAssists.length - 1];
             if (!lastAssist.fp || lastAssist.fp !== latestStoreAssistFp) {
-              return true;
+              return failResult('unmatched_trailing_assistant', {
+                ...baseDiag,
+                lastMarkedIndex: lastMarkedIdx + 1,
+                assistantIndex: lastAssist.rawIdx + 1,
+                assistantChars: lastAssist.text.length,
+              });
             }
             for (let k = 0; k < nonPrefillAssists.length - 1; k++) {
-              const fp = nonPrefillAssists[k].fp;
-              if (!fp || !storeFps || !storeFps.has(fp)) {
-                return true;
+              const aEntry = nonPrefillAssists[k];
+              if (!aEntry.fp || !storeFps || !storeFps.has(aEntry.fp)) {
+                return failResult('unmatched_historical_assistant', {
+                  ...baseDiag,
+                  lastMarkedIndex: lastMarkedIdx + 1,
+                  assistantIndex: aEntry.rawIdx + 1,
+                  assistantChars: aEntry.text.length,
+                });
               }
             }
           }
         } else {
-          // Store ends on a user turn:
-          // - Any unmarked assistant BEFORE `lastTrailingUserRawIdx` is historical dialogue -> must exist in store.
-          // - Any unmarked assistant AFTER `lastTrailingUserRawIdx` (or trailing after marked user) must either
-          //   be a confirmed recurring prefill or a cold structural prefill stub (never Continue or foreign prose, H6-R38).
+          const effectiveLatestUserRawIdx = hasLatestUserInStrict
+            ? lastMarkedIdx
+            : rescuedLatestUserRawIdx;
+
+          const newlyConfirmedCards = [];
+          const observeCandidates = [];
+          const validatedHistoricalAssists = [];
+          let firstPostReject = null;
+          let unconfirmedStubCount = 0;
+
           for (let k = 0; k < trailingUnmarkedAssists.length; k++) {
             const aEntry = trailingUnmarkedAssists[k];
-            const isVeryLastAssist =
-              k === trailingUnmarkedAssists.length - 1 && aEntry.rawIdx > lastTrailingUserRawIdx;
-            if (!isVeryLastAssist) {
-              if (!aEntry.fp || !storeFps || !storeFps.has(aEntry.fp)) {
-                return true;
+            const isPostChatAssist = aEntry.rawIdx > effectiveLatestUserRawIdx;
+            if (!isPostChatAssist) {
+              const matchesStore =
+                Boolean(aEntry.fp && storeFps && storeFps.has(aEntry.fp)) ||
+                seq.some((se) =>
+                  matchesWrappedOrSystemizedTurn(aEntry.msg, se, {
+                    charName: scope?.charName || '',
+                    allowSystemized: false,
+                  })
+                );
+              if (!matchesStore) {
+                return failResult('unmatched_historical_assistant', {
+                  ...baseDiag,
+                  lastMarkedIndex: lastMarkedIdx + 1,
+                  assistantIndex: aEntry.rawIdx + 1,
+                  assistantChars: aEntry.text.length,
+                  effectiveLatestUserIndex: effectiveLatestUserRawIdx + 1,
+                });
               }
-            } else if (!isAllowedTrailingAssistantPrefill(aEntry.fp, aEntry.text, prefillCtx)) {
-              return true;
+              validatedHistoricalAssists.push({
+                memo: '',
+                fp: aEntry.fp,
+                rawText: aEntry.text,
+                rawIdx: aEntry.rawIdx,
+                role: 'assistant',
+                outgoingRole: 'assistant',
+                hasMemo: false,
+                removable: false,
+              });
+              continue;
             }
+
+            const trailingTemplateCtx = {
+              ...templateCtx,
+              currMatchesLatestUser: hasLatestUserInStrict || rescuedLatestUserRawIdx >= 0,
+              incomingTurns:
+                validatedHistoricalAssists.length > 0
+                  ? [...strictTurns, ...validatedHistoricalAssists]
+                  : strictTurns,
+            };
+            if (matchesConfirmedTemplateCard(aEntry, 'post', trailingTemplateCtx)) {
+              continue;
+            }
+            if (
+              unconfirmedStubCount === 0 &&
+              isAllowedTrailingAssistantPrefill(aEntry.fp, aEntry.text, prefillCtx)
+            ) {
+              unconfirmedStubCount += 1;
+              continue;
+            }
+            const recurring = checkOrObserveRecurringTemplateCard(aEntry, 'post', trailingTemplateCtx);
+            if (recurring.allowed) {
+              if (recurring.newlyConfirmed && recurring.confirmedCard) {
+                newlyConfirmedCards.push(recurring.confirmedCard);
+              }
+              continue;
+            }
+            if (recurring.observeCandidate) {
+              observeCandidates.push(recurring.observeCandidate);
+            }
+            if (!firstPostReject) {
+              firstPostReject = {
+                reason:
+                  aEntry.rawIdx < lastTrailingUserRawIdx
+                    ? 'unverified_assistant_before_trailing_user'
+                    : 'unrecognized_assistant_prefill',
+                details: {
+                  ...baseDiag,
+                  lastMarkedIndex: lastMarkedIdx + 1,
+                  assistantIndex: aEntry.rawIdx + 1,
+                  assistantChars: aEntry.text.length,
+                  lastTrailingUserIndex: lastTrailingUserRawIdx >= 0 ? lastTrailingUserRawIdx + 1 : null,
+                  observingTemplateCard: Boolean(recurring.observeCandidate),
+                },
+              };
+            }
+          }
+
+          if (firstPostReject) {
+            return failResult(firstPostReject.reason, firstPostReject.details, observeCandidates);
+          }
+          if (newlyConfirmedCards.length > 0) {
+            return okResult(newlyConfirmedCards);
           }
         }
       }
 
-      return false;
+      return okResult();
     };
 
     if (!isMultiTurnOrAssistant) {
       if (!matchesSingleUserTurn(strictTurns[0])) {
-        return true;
+        return failResult('single_user_mismatch', baseDiag);
       }
-      if (strictTurns[0].hasMemo || strictTurns[0].removable) {
-        return hasTrailingUnmarkedMismatch();
+      if (strictTurns[0].hasMemo || strictTurns[0].removable || strictTurns[0].systemized) {
+        return evaluateTrailingUnmarkedMismatch();
       }
-      return false;
+      return okResult();
     }
 
     // Unified per-turn store correspondence for multi-turn / assistant-bearing requests (covers
@@ -23303,10 +25468,10 @@ function createJevcacheController(api, options = {}) {
           prevMatchedStore &&
           strictTurns.some((t) => t.mmFp && prevMmFpSet.has(t.mmFp));
         if (!hasSelfMmMatch) {
-          return true;
+          return failResult('textless_multimodal_unverified', baseDiag);
         }
       }
-      return false;
+      return okResult();
     }
 
     // Fully stripped fallback layout (`!hasExplicitMarker` — no `removable`/`memo` markers anywhere):
@@ -23314,6 +25479,12 @@ function createJevcacheController(api, options = {}) {
     // (`[End] Reply now.`, `[Depth-1 Note]`, `Narrator prefill:`) can never authorize unrelated chats (H6-R18, H6-R22, H6-R25).
     const isFallbackOnly = strictTurns.every((t) => t.fallbackTurn);
     if (isFallbackOnly) {
+      if (strictTurns.length === 1 && strictTurns[0].role === 'user') {
+        return matchesSingleUserTurn(strictTurns[0])
+          ? okResult()
+          : failResult('single_user_mismatch', baseDiag);
+      }
+
       const hasAnyAssistant = strictTurns.some((t) => t.role === 'assistant');
       // Single unmarked user + trailing unmatched assistant prefill -> validate sole user turn strictly
       // ONLY when the trailing assistant qualifies as a legitimate prefill (H6-R33, H6-R38).
@@ -23321,34 +25492,96 @@ function createJevcacheController(api, options = {}) {
         strictTurns.length === 2 &&
         strictTurns[0].role === 'user' &&
         strictTurns[1].role === 'assistant' &&
-        turnMatchesScopeStore(strictTurns[1], scope) === false &&
-        isAllowedTrailingAssistantPrefill(strictTurns[1].fp, '', prefillCtx)
+        turnMatchesScopeStore(strictTurns[1], scope) === false
       ) {
-        return !matchesSingleUserTurn(strictTurns[0]);
+        if (isAllowedTrailingAssistantPrefill(strictTurns[1].fp, strictTurns[1].rawText || '', prefillCtx)) {
+          return matchesSingleUserTurn(strictTurns[0])
+            ? okResult()
+            : failResult('single_user_mismatch', baseDiag);
+        }
+        if (matchesSingleUserTurn(strictTurns[0])) {
+          const recurring = checkOrObserveRecurringTemplateCard(strictTurns[1], 'post', templateCtx);
+          if (recurring.allowed) {
+            return okResult(recurring.newlyConfirmed && recurring.confirmedCard ? [recurring.confirmedCard] : []);
+          }
+          return failResult(
+            'unrecognized_assistant_prefill',
+            {
+              ...baseDiag,
+              assistantIndex: Number.isInteger(strictTurns[1].rawIdx)
+                ? strictTurns[1].rawIdx + 1
+                : null,
+              assistantChars: (strictTurns[1].rawText || '').length,
+              observingTemplateCard: Boolean(recurring.observeCandidate),
+            },
+            recurring.observeCandidate ? [recurring.observeCandidate] : []
+          );
+        }
       }
       if (hasAnyAssistant) {
         // Multi-turn with assistant reply(s): require ordered chronological store correspondence reaching the live active user.
-        if (matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps, prefillCtx)) {
-          return false;
+        const orderedRes = matchesOrderedStoreWithUnmarkedDepthCards(
+          strictTurns,
+          scope,
+          confirmedPostFps,
+          prefillCtx,
+          templateCtx
+        );
+        if (orderedRes.matched) {
+          return okResult(orderedRes.newlyConfirmedCards);
         }
-        // Special case: Turn 1 (single user + post-chat cards + trailing unmatched assistant prefill, no stored assistant yet).
-        const nonTrailingAssist = strictTurns.slice(0, -1).some((t) => t.role === 'assistant');
-        const lastIsUnmatchedAssist =
-          strictTurns[strictTurns.length - 1].role === 'assistant' &&
-          turnMatchesScopeStore(strictTurns[strictTurns.length - 1], scope) === false;
-        if (
-          !nonTrailingAssist &&
-          lastIsUnmatchedAssist &&
-          isAllowedTrailingAssistantPrefill(strictTurns[strictTurns.length - 1].fp, '', prefillCtx)
-        ) {
-          const userTurns = strictTurns.slice(0, -1).filter((t) => t.role === 'user');
-          return !userTurns.some((t) => matchesSingleUserTurn(t));
+        // Special case: strictly Turn 1 (live store has ONLY its initial user and zero stored
+        // assistants, with zero prior incoming assistants and exactly one trailing unmatched
+        // assistant template/prefill card, H6-5). Never override a failed chronological check on
+        // an established multi-turn chat.
+        const isStrictTurn1NoStoredAssist =
+          seq.length === 1 && seq[0]?.role === 'user' && !storeEndsOnAssistant;
+        if (isStrictTurn1NoStoredAssist) {
+          const matchedUserIdx = strictTurns.findIndex(
+            (t) => t.role === 'user' && matchesSingleUserTurn(t)
+          );
+          if (matchedUserIdx >= 0) {
+            const priorAssist = strictTurns.slice(0, matchedUserIdx).some((t) => t.role === 'assistant');
+            const allPostAssists = strictTurns.slice(matchedUserIdx + 1).filter((t) => t.role === 'assistant');
+            if (
+              !priorAssist &&
+              allPostAssists.length === 1 &&
+              turnMatchesScopeStore(allPostAssists[0], scope) === false
+            ) {
+              const pa = allPostAssists[0];
+              if (isAllowedTrailingAssistantPrefill(pa.fp, pa.rawText || '', prefillCtx)) {
+                return okResult();
+              }
+              const recurring = checkOrObserveRecurringTemplateCard(pa, 'post', templateCtx);
+              if (recurring.allowed) {
+                return okResult(recurring.newlyConfirmed && recurring.confirmedCard ? [recurring.confirmedCard] : []);
+              }
+              return failResult(
+                pa.rawIdx < strictTurns[strictTurns.length - 1].rawIdx
+                  ? 'unverified_assistant_before_trailing_user'
+                  : 'unrecognized_assistant_prefill',
+                {
+                  ...baseDiag,
+                  assistantIndex: Number.isInteger(pa.rawIdx) ? pa.rawIdx + 1 : null,
+                  assistantChars: (pa.rawText || '').length,
+                  observingTemplateCard: Boolean(recurring.observeCandidate),
+                },
+                recurring.observeCandidate ? [recurring.observeCandidate] : []
+              );
+            }
+          }
         }
-        return true;
+        return failResult(
+          orderedRes.reason || 'ordered_store_mismatch',
+          { ...baseDiag, ...(orderedRes.details || {}), observingTemplateCard: orderedRes.observeCandidates.length > 0 },
+          orderedRes.observeCandidates
+        );
       }
       // Unmarked user cards only (e.g. Turn 0 `[Depth-1 Note], activeUser, staticCard, <memory>, [End]`):
       // Require the destination's CURRENT active user (`matchesSingleUserTurn`) to be present (H6-R22, H6-R23).
-      return !strictTurns.some((t) => t.role === 'user' && matchesSingleUserTurn(t));
+      return strictTurns.some((t) => t.role === 'user' && matchesSingleUserTurn(t))
+        ? okResult()
+        : failResult('latest_user_missing', baseDiag);
     }
 
     // Check ordered chronological store correspondence first when unmarked inline depth cards (Depth-1, Depth-2, ...)
@@ -23357,24 +25590,43 @@ function createJevcacheController(api, options = {}) {
     const hasUnmarkedUserInWindow = strictTurns.some(
       (t) => !t.removable && !t.hasMemo && t.role === 'user' && t.inChatWindow
     );
-    if (
-      hasUnmarkedUserInWindow &&
-      matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps, prefillCtx)
-    ) {
-      return hasTrailingUnmarkedMismatch();
+    if (hasUnmarkedUserInWindow) {
+      const orderedWindowRes = matchesOrderedStoreWithUnmarkedDepthCards(
+        strictTurns,
+        scope,
+        confirmedPostFps,
+        prefillCtx,
+        templateCtx
+      );
+      if (orderedWindowRes.matched) {
+        const trailingRes = evaluateTrailingUnmarkedMismatch();
+        if (trailingRes.mismatch) return trailingRes;
+        return okResult([...orderedWindowRes.newlyConfirmedCards, ...trailingRes.newlyConfirmedCards]);
+      }
     }
 
     // 1. Every non-final turn must correspond to the resolved live chat store (or persisted history of this scope).
+    //    Verified opening character greetings (`firstMessage` / `alternateGreetings`) absent from
+    //    `chat.message` are safely allowed at position 0 (P0-C).
     for (let i = 0; i < strictTurns.length - 1; i++) {
       const t = strictTurns[i];
       const storeHit = turnMatchesScopeStore(t, scope);
       if (storeHit === false) {
+        if (i === 0 && isVerifiedOpeningGreetingTurn(t, scope)) {
+          continue;
+        }
         if (!hasPrev || !turnMatchesPrevLookup(t, prevMemoSet, prevFpSet)) {
-          return true;
+          return failResult('historical_store_mismatch', {
+            ...baseDiag,
+            mismatchTurnPosition: i,
+            mismatchRole: t.role,
+            mismatchIndex: Number.isInteger(t.rawIdx) ? t.rawIdx + 1 : null,
+            mismatchHasMemo: Boolean(t.hasMemo),
+          });
         }
       } else if (storeHit === null && t.textlessStructured) {
         if (!(t.mmFp && hasPrev && prevMatchedStore && prevMmFpSet.has(t.mmFp))) {
-          return true;
+          return failResult('textless_multimodal_unverified', baseDiag);
         }
       }
     }
@@ -23383,54 +25635,76 @@ function createJevcacheController(api, options = {}) {
     //    (H6-R6..R12, H6-R27, H6-R28, H6-R31):
     const lastTurn = strictTurns[strictTurns.length - 1];
     const lastStoreHit = turnMatchesScopeStore(lastTurn, scope);
+    let orderedConfirmedCards = [];
     if (lastStoreHit === false) {
       // An incoming active user turn OR marked assistant turn (`removable: true` / `memo`) that
       // does not exist in the resolved chat store extends the chat beyond its confirmed history
       // (e.g. parent chat at fork point `[u1, a1]` receiving `a-u2` or empty-input `a2`, H6-R27, H6-R31).
       if (
         lastTurn.role === 'user' ||
-        (lastTurn.role === 'assistant' && (lastTurn.hasMemo || lastTurn.removable))
+        (lastTurn.role === 'assistant' && (lastTurn.hasMemo || lastTurn.removable || lastTurn.unmatchedSystemized))
       ) {
         if (!hasPrev || !prevMatchedStore || !turnMatchesPrevLookup(lastTurn, prevMemoSet, prevFpSet)) {
-          return true;
+          return failResult('final_turn_store_mismatch', {
+            ...baseDiag,
+            finalTurnRole: lastTurn.role,
+            finalTurnIndex: Number.isInteger(lastTurn.rawIdx) ? lastTurn.rawIdx + 1 : null,
+            finalTurnHasMemo: Boolean(lastTurn.hasMemo),
+          });
         }
       }
       const liveLastId = scope.chatMeta.lastActiveUserChatId || '';
       const liveLastFp = scope.chatMeta.lastActiveUserData ? `user\0${scope.chatMeta.lastActiveUserData}` : '';
-      const hasLiveLast = strictTurns.some((t) => turnMatchesTarget(t, liveLastId, liveLastFp));
+      const hasLiveLast = strictTurns.some((t) => turnMatchesTarget(t, liveLastId, liveLastFp, scope));
       if ((liveLastId || liveLastFp) && !hasLiveLast) {
-        return true;
+        return failResult('latest_user_missing', baseDiag);
       }
       if (hasPrev && prevMatchedStore && prevTurns.length > 0) {
         const prevLast = prevTurns[prevTurns.length - 1];
         const hasPrevLast = strictTurns.some((t) =>
-          turnMatchesTarget(t, prevLast.hasMemo ? prevLast.memo : '', prevLast.fp)
+          turnMatchesTarget(t, prevLast.hasMemo ? prevLast.memo : '', prevLast.fp, scope)
         );
-        if (!hasPrevLast) return true;
+        if (!hasPrevLast) return failResult('prev_last_turn_missing', baseDiag);
       }
     } else if (lastStoreHit === null && lastTurn.textlessStructured) {
       if (!(lastTurn.mmFp && hasPrev && prevMatchedStore && prevMmFpSet.has(lastTurn.mmFp))) {
-        return true;
+        return failResult('textless_multimodal_unverified', baseDiag);
       }
     } else if (lastStoreHit === true && !lastTurn.hasMemo && seq.length >= 2) {
       // Memo-stripped multi-turn requests (`removable: true`, no memo): enforce ordered chronological
       // correspondence reaching the live active turn so repeated RP inputs ("Keep going." or repeated
       // assistant text) matching an older turn cannot bypass validation (H6-R27, H6-R28, H6-R31).
       if (strictTurns.length >= 2) {
-        if (!matchesOrderedStoreWithUnmarkedDepthCards(strictTurns, scope, confirmedPostFps, prefillCtx)) {
-          return true;
+        const orderedStripRes = matchesOrderedStoreWithUnmarkedDepthCards(
+          strictTurns,
+          scope,
+          confirmedPostFps,
+          prefillCtx,
+          templateCtx
+        );
+        if (!orderedStripRes.matched) {
+          return failResult(
+            orderedStripRes.reason || 'ordered_store_mismatch',
+            { ...baseDiag, ...(orderedStripRes.details || {}) },
+            orderedStripRes.observeCandidates
+          );
         }
-      } else if (lastTurn.role === 'assistant' && !turnMatchesSeqEntry(lastTurn, seq[seq.length - 1])) {
-        return true;
+        orderedConfirmedCards = orderedStripRes.newlyConfirmedCards;
+      } else if (
+        lastTurn.role === 'assistant' &&
+        !turnMatchesSeqEntry(lastTurn, seq[seq.length - 1], scope)
+      ) {
+        return failResult('ordered_store_mismatch', baseDiag);
       }
     }
 
-    // 3. Shared trailing-unmarked-turn correspondence check (H6-R24, H6-R27, H6-R31..R33, H6-R35, H6-R36)
-    if (hasTrailingUnmarkedMismatch()) {
-      return true;
+    // 3. Shared trailing-unmarked-turn correspondence check (H6-R24, H6-R27, H6-R31..R33, H6-R35, H6-R36, P0-B)
+    const trailingRes = evaluateTrailingUnmarkedMismatch();
+    if (trailingRes.mismatch) {
+      return trailingRes;
     }
 
-    return false;
+    return okResult([...orderedConfirmedCards, ...trailingRes.newlyConfirmedCards]);
   }
 
   function buildSettingsCacheSig(settings, providerSig) {
@@ -23540,18 +25814,26 @@ function createJevcacheController(api, options = {}) {
     return runPromise;
   }
 
-  function invalidateScopeCaches(scopeKey) {
+  function invalidateScopeCaches(scopeKey, { clearConfirmedTemplates = false } = {}) {
     if (!scopeKey) {
       recentRawCache.clear();
       inFlightByCacheKey.clear();
       lastAdmittedCacheKeyByScope.clear();
       knownScopeLiveIds.clear();
       knownScopeTurnFps.clear();
+      pendingTemplateCardObsByScope.clear();
+      if (clearConfirmedTemplates) {
+        confirmedTemplateCardsByScope.clear();
+      }
       return;
     }
     knownScopeLiveIds.delete(scopeKey);
     knownScopeTurnFps.delete(scopeKey);
     lastAdmittedCacheKeyByScope.delete(scopeKey);
+    pendingTemplateCardObsByScope.delete(scopeKey);
+    if (clearConfirmedTemplates) {
+      confirmedTemplateCardsByScope.delete(scopeKey);
+    }
     const prefix = `${scopeKey}:`;
     for (const k of [...recentRawCache.keys()]) {
       if (k.startsWith(prefix)) recentRawCache.delete(k);
@@ -23560,6 +25842,35 @@ function createJevcacheController(api, options = {}) {
       if (entry?.scopeKey === scopeKey || k.startsWith(prefix)) {
         inFlightByCacheKey.delete(k);
       }
+    }
+  }
+
+  async function recordPassthrough(phase, reason, details, debugLoggingEnabled, severity = 'warn') {
+    const nowIso = new Date(nowFn()).toISOString();
+    hookTelemetry.passthroughCount += 1;
+    hookTelemetry.lastPassthroughReason = String(reason || 'unknown');
+    hookTelemetry.lastPassthroughAt = nowIso;
+    hookTelemetry.lastPassthroughDetails = details ? { phase, ...details } : { phase };
+    if (!debugLoggingEnabled) return;
+    const rateKey = `${phase}:${reason}:${details?.scopeKey || ''}:${details?.rawHash || ''}`;
+    const lastAt = recentPassthroughLogAt.get(rateKey) || 0;
+    const nowMsVal = nowFn();
+    if (nowMsVal - lastAt < 2500) return;
+    recentPassthroughLogAt.set(rateKey, nowMsVal);
+    if (recentPassthroughLogAt.size > 64) {
+      const oldest = recentPassthroughLogAt.keys().next().value;
+      if (oldest !== undefined) recentPassthroughLogAt.delete(oldest);
+    }
+    try {
+      await storage.appendLog(severity, 'request.passthrough', {
+        v: VERSION,
+        phase,
+        reason,
+        ...(getHookOrder ? { hookOrder: getHookOrder() } : {}),
+        ...(details || {}),
+      });
+    } catch {
+      // Never block request passthrough on diagnostic logging errors
     }
   }
 
@@ -23576,15 +25887,26 @@ function createJevcacheController(api, options = {}) {
   }
 
   async function handleBeforeRequest(messages, modelMode) {
+    // Lifecycle guard: if the plugin was unloaded (even when host `removeRisuReplacer()` failed
+    // or threw), immediately return original messages untouched without mutating state (R2-HOOK-1).
+    if (isUnloaded && isUnloaded()) {
+      return messages;
+    }
+    const nowMs = nowFn();
+    hookTelemetry.hookInvocations += 1;
+    hookTelemetry.hookVerifiedInvoked = true;
+    hookTelemetry.lastInvocationAt = new Date(nowMs).toISOString();
+    hookTelemetry.lastModelMode = modelMode == null ? 'null' : String(modelMode);
+
     // Only optimize RisuAI main model requests; pass through submodel/memory/emotion/translate/otherAx/empty.
     if (modelMode !== 'model') {
       return messages;
     }
+    hookTelemetry.mainModelInvocations += 1;
     if (!Array.isArray(messages) || messages.length === 0) {
       return messages;
     }
 
-    const nowMs = nowFn();
     // Capture arrival sequence, generation snapshot, provider config revision, and start chat-scope
     // lookup IMMEDIATELY upon hook invocation (before awaiting admission order) so switching chats
     // or updating API keys/settings while earlier requests are pending can never bind to the wrong
@@ -23603,18 +25925,29 @@ function createJevcacheController(api, options = {}) {
     // Attach no-op rejection handlers so queued requests never emit UnhandledPromiseRejection before awaiting.
     settingsPromise.catch(() => {});
     scopePromise.catch(() => {});
-    const explicitMemos = extractExplicitChatMemos(messages);
-    const incomingTurns = extractIncomingChatTurns(messages);
 
     try {
+      const explicitMemos = extractExplicitChatMemos(messages);
       const admitted = await enqueueAdmission(async () => {
         const settings = await settingsPromise;
         debugLoggingEnabled = settings.debugLogging !== false;
         if (!settings.enabled) {
-          return { passthrough: true };
+          return {
+            passthrough: true,
+            phase: 'admission',
+            reason: 'disabled',
+            severity: 'info',
+            details: { modelMode, messageCount: messages.length },
+          };
         }
         if (entryConfigRev !== configRevision) {
-          return { passthrough: true };
+          return {
+            passthrough: true,
+            phase: 'admission',
+            reason: 'config_changed',
+            severity: 'info',
+            details: { modelMode, messageCount: messages.length },
+          };
         }
         const provider = resolveApiProvider(settings);
         const providerSig =
@@ -23622,13 +25955,41 @@ function createJevcacheController(api, options = {}) {
             ? `${provider}:${resolveApiEndpoint(settings)}:${resolveModelSlug(settings)}`
             : `${provider}:${resolveModelSlug(settings)}`;
         const scope = await scopePromise;
-        if (!scope || hasKnownOtherScopeMismatch(explicitMemos, incomingTurns, scope)) {
-          return { passthrough: true };
+        if (!scope) {
+          return {
+            passthrough: true,
+            phase: 'admission',
+            reason: 'scope_unavailable',
+            severity: 'warn',
+            details: { modelMode, messageCount: messages.length },
+          };
+        }
+        const incomingTurns = extractIncomingChatTurns(messages, scope);
+        const otherScopeCheck = evaluateKnownOtherScopeMismatch(explicitMemos, incomingTurns, scope);
+        if (otherScopeCheck.mismatch) {
+          return {
+            passthrough: true,
+            phase: 'known_other_scope',
+            reason: otherScopeCheck.reason || 'known_other_scope',
+            severity: 'warn',
+            details: {
+              scopeKey: scope.scopeKey,
+              modelMode,
+              messageCount: messages.length,
+              ...(otherScopeCheck.details || {}),
+            },
+          };
         }
         recordKnownScopeSnapshot(scope);
         const entryGen = storage.resolveGenerationFromSnapshot(arrivalGenSnap, scope.scopeKey);
         if (storage.isGenerationStale(scope.scopeKey, entryGen) || entryConfigRev !== configRevision) {
-          return { passthrough: true };
+          return {
+            passthrough: true,
+            phase: 'admission',
+            reason: entryConfigRev !== configRevision ? 'config_changed' : 'generation_stale',
+            severity: 'info',
+            details: { scopeKey: scope.scopeKey, modelMode, messageCount: messages.length },
+          };
         }
         const rawHash = rawMessagesHash(messages);
         const cacheKey = `${scope.scopeKey}:${buildSettingsCacheSig(settings, providerSig)}:${rawHash}`;
@@ -23680,10 +26041,24 @@ function createJevcacheController(api, options = {}) {
           try {
           // Reject stale queued requests BEFORE reading state or calling Jev (H6-R1, H6-R3, M5-R1).
           if (storage.isGenerationStale(scope.scopeKey, entryGen) || entryConfigRev !== configRevision) {
+            await recordPassthrough(
+              'queue',
+              entryConfigRev !== configRevision ? 'config_changed' : 'generation_stale',
+              { scopeKey: scope.scopeKey, modelMode, messageCount: messages.length, rawHash },
+              debugLoggingEnabled,
+              'info'
+            );
             return cloneMessages(messages);
           }
           const lastSeq = lastCommittedSeqByScope.get(scope.scopeKey) || 0;
           if (arrivalSeq < lastSeq) {
+            await recordPassthrough(
+              'queue',
+              'superseded_arrival_seq',
+              { scopeKey: scope.scopeKey, modelMode, messageCount: messages.length, rawHash },
+              debugLoggingEnabled,
+              'info'
+            );
             return cloneMessages(messages);
           }
 
@@ -23704,13 +26079,43 @@ function createJevcacheController(api, options = {}) {
             storage.getApiKey(provider),
           ]);
           // Re-verify generation & config revision after waiting on storage reset barriers (H6-R2, M5-R1),
-          // and guard against cross-chat scope mismatch via unified per-turn store correspondence (H6-R5..R25).
-          if (
-            storage.isGenerationStale(scope.scopeKey, entryGen) ||
-            entryConfigRev !== configRevision ||
-            hasScopeStoreCorrespondenceMismatch(incomingTurns, scope, prevScopeState, messages)
-          ) {
+          // and guard against cross-chat scope mismatch via unified per-turn store correspondence (H6-R5..R45, P0-B/C).
+          if (storage.isGenerationStale(scope.scopeKey, entryGen) || entryConfigRev !== configRevision) {
+            await recordPassthrough(
+              'scope_correspondence',
+              entryConfigRev !== configRevision ? 'config_changed' : 'generation_stale',
+              { scopeKey: scope.scopeKey, modelMode, messageCount: messages.length, rawHash },
+              debugLoggingEnabled,
+              'info'
+            );
             return cloneMessages(messages);
+          }
+          const correspondence = evaluateScopeStoreCorrespondenceMismatch(
+            incomingTurns,
+            scope,
+            prevScopeState,
+            messages
+          );
+          if (correspondence.mismatch) {
+            if (correspondence.observeCandidates.length > 0) {
+              recordPendingTemplateCardObservations(scope.scopeKey, correspondence.observeCandidates);
+            }
+            await recordPassthrough(
+              'scope_correspondence',
+              correspondence.reason || 'scope_store_mismatch',
+              {
+                scopeKey: scope.scopeKey,
+                modelMode,
+                rawHash,
+                ...(correspondence.details || {}),
+              },
+              debugLoggingEnabled,
+              'warn'
+            );
+            return cloneMessages(messages);
+          }
+          if (correspondence.newlyConfirmedCards.length > 0) {
+            commitConfirmedTemplateCards(scope.scopeKey, correspondence.newlyConfirmedCards);
           }
           recordKnownScopeSnapshot(scope, explicitMemos, extractStrictChatTurnFps(incomingTurns, scope));
 
@@ -23781,10 +26186,38 @@ function createJevcacheController(api, options = {}) {
             result.outcome === 'aborted_stale' ||
             isStaleNow() ||
             arrivalSeq < (lastCommittedSeqByScope.get(scope.scopeKey) || 0);
-          const outputMessages = isStale ? cloneMessages(messages) : result.messages;
+          let scopePersistFailed = false;
+          let scopePersistError = null;
 
           if (result.nextScopeState && result.nextScopeState !== prevScopeState && !isStale) {
-            const saved = await storage.saveScopeState(scope.scopeKey, result.nextScopeState, entryGen);
+            const mergedConfirmedMap = new Map();
+            if (Array.isArray(prevScopeState?.confirmedTemplateCards)) {
+              for (const rec of prevScopeState.confirmedTemplateCards) {
+                if (isValidConfirmedTemplateCard(rec)) {
+                  mergedConfirmedMap.set(templateCardKey(rec.kind, rec.fp), rec);
+                }
+              }
+            }
+            const scopeMemMap = confirmedTemplateCardsByScope.get(scope.scopeKey);
+            if (scopeMemMap) {
+              for (const [k, rec] of scopeMemMap.entries()) {
+                if (isValidConfirmedTemplateCard(rec)) {
+                  mergedConfirmedMap.set(k, rec);
+                }
+              }
+            }
+            const mergedConfirmedList = [...mergedConfirmedMap.values()].slice(-16);
+            const stateToSave =
+              mergedConfirmedList.length > 0
+                ? { ...result.nextScopeState, confirmedTemplateCards: mergedConfirmedList }
+                : result.nextScopeState;
+            let saved = null;
+            try {
+              saved = await storage.saveScopeState(scope.scopeKey, stateToSave, entryGen);
+            } catch (persistErr) {
+              scopePersistFailed = true;
+              scopePersistError = redactString(persistErr?.message || String(persistErr));
+            }
             if (saved) {
               lastCommittedSeqByScope.set(
                 scope.scopeKey,
@@ -23800,14 +26233,20 @@ function createJevcacheController(api, options = {}) {
                   recentRawCache.delete(k);
                 }
               }
+            } else if (!scopePersistFailed && !storage.isGenerationStale(scope.scopeKey, entryGen)) {
+              scopePersistFailed = true;
             }
           }
 
+          const outputMessages = isStale || scopePersistFailed ? cloneMessages(messages) : result.messages;
+
           // Never populate recentRawCache if config/generation changed in-flight (M5-R1/M5-R2),
-          // if the turn failed open, or if the committed ledger already reached an Epoch policy limit (M1-R1).
+          // if scope persistence failed (ST-1), if the turn failed open, or if the committed
+          // ledger already reached an Epoch policy limit (M1-R1).
           const reachedPolicyLimit = hasReachedEpochPolicyLimit(result.nextScopeState, settings);
           if (
             !isStale &&
+            !scopePersistFailed &&
             !storage.isGenerationStale(scope.scopeKey, entryGen) &&
             entryConfigRev === configRevision &&
             result.outcome !== 'fail_open' &&
@@ -23838,7 +26277,7 @@ function createJevcacheController(api, options = {}) {
             await storage.updateStats((st) => {
               const madeJevCalls = Number(result.jevResult?.callCount || 0) > 0;
               st.totalRequests += 1;
-              if (!isStale) {
+              if (!isStale && !scopePersistFailed) {
                 if (
                   !madeJevCalls &&
                   (result.outcome === 'fast_path' ||
@@ -23914,21 +26353,31 @@ function createJevcacheController(api, options = {}) {
           // logging & clearing logs while a request is in-flight never recreates logs.
           if (settings.debugLogging) {
             try {
+              const effectiveOutcome = scopePersistFailed ? 'persist_failed' : result.outcome;
               const severity =
-                result.outcome === 'fail_open' || result.outcome === 'aborted_stale' ? 'warn' : 'info';
+                scopePersistFailed || result.outcome === 'fail_open' || result.outcome === 'aborted_stale'
+                  ? 'warn'
+                  : 'info';
               const diagPayload = {
                 ...(result.diag || {}),
                 ...(getHookOrder ? { hookOrder: getHookOrder() } : {}),
                 rawShape: summarizeMessageShape(messages),
                 outShape: summarizeMessageShape(outputMessages),
               };
-              await storage.appendLog(severity, `request.${result.outcome}`, {
+              await storage.appendLog(severity, `request.${effectiveOutcome}`, {
                 v: VERSION,
                 scopeKey: scope.scopeKey,
-                reason: result.reason || null,
-                prefixPreserved: isStale ? false : result.prefixPreserved,
-                error: result.error || null,
-                summary: isStale ? null : result.summary || null,
+                reason: scopePersistFailed ? 'scope_state_write_failed' : result.reason || null,
+                ...(scopePersistFailed
+                  ? {
+                      originalOutcome: result.outcome,
+                      persistFailed: true,
+                      ...(scopePersistError ? { persistError: scopePersistError } : {}),
+                    }
+                  : {}),
+                prefixPreserved: isStale || scopePersistFailed ? false : result.prefixPreserved,
+                error: scopePersistFailed ? scopePersistError || result.error || null : result.error || null,
+                summary: isStale || scopePersistFailed ? null : result.summary || null,
                 diag: diagPayload,
                 jev: result.jevResult
                   ? {
@@ -24014,7 +26463,16 @@ function createJevcacheController(api, options = {}) {
         return { workPromise, cacheKey, inFlightEntry };
       });
 
-      if (admitted.passthrough) return messages;
+      if (admitted.passthrough) {
+        await recordPassthrough(
+          admitted.phase || 'admission',
+          admitted.reason || 'passthrough',
+          admitted.details || { modelMode, messageCount: messages.length },
+          debugLoggingEnabled,
+          admitted.severity || 'warn'
+        );
+        return messages;
+      }
       if (admitted.cachedMessages) return admitted.cachedMessages;
       if (admitted.sharedPromise) {
         const sharedMessages = await admitted.sharedPromise;
@@ -24036,13 +26494,17 @@ function createJevcacheController(api, options = {}) {
           st.totalRequests += 1;
           st.jevErrors += 1;
         });
-        if (debugLoggingEnabled) {
+      } catch {
+        // Isolate stats write failure from error logging
+      }
+      if (debugLoggingEnabled) {
+        try {
           await storage.appendLog('error', 'request.unhandled_fail_open', {
             error: redactString(err?.message || String(err)),
           });
+        } catch {
+          // Ignore secondary logging failures
         }
-      } catch {
-        // Ignore secondary logging failures
       }
       return messages;
     }
@@ -24051,31 +26513,57 @@ function createJevcacheController(api, options = {}) {
   async function manualResetCurrentScope() {
     const settings = await storage.getSettings();
     const scope = await resolveChatScope(api, [], settings);
+    // Preserve already-proven structured v2 recurring template cards for THIS exact scope across
+    // manual cache rebase (wiped on `clearAllScopes`) while deleting all cached prefix/ledger/observation state.
+    try {
+      const existing = await storage.getScopeState(scope.scopeKey);
+      if (Array.isArray(existing?.confirmedTemplateCards) && existing.confirmedTemplateCards.length > 0) {
+        commitConfirmedTemplateCards(scope.scopeKey, existing.confirmedTemplateCards);
+      }
+    } catch {
+      // Optional template carry-over only
+    }
     storage.bumpScopeGeneration(scope.scopeKey);
-    invalidateScopeCaches(scope.scopeKey);
-    await storage.deleteScopeState(scope.scopeKey);
+    invalidateScopeCaches(scope.scopeKey, { clearConfirmedTemplates: false });
+    let resetOk = false;
+    let resetError = null;
+    try {
+      resetOk = Boolean(await storage.deleteScopeState(scope.scopeKey));
+    } catch (err) {
+      resetOk = false;
+      resetError = redactString(err?.message || String(err));
+    }
     if (onManualReset) {
       try {
         await onManualReset();
       } catch {
-        // Ignore hook rebind errors during manual reset
+        // Ignore hook recovery errors during manual reset
       }
     }
-    try {
-      await storage.updateStats((st) => {
-        st.manualRebaseCount += 1;
-      });
-    } catch {
-      // Ignore secondary stats errors on manual reset
+    if (resetOk) {
+      try {
+        await storage.updateStats((st) => {
+          st.manualRebaseCount += 1;
+        });
+      } catch {
+        // Ignore secondary stats errors on manual reset
+      }
     }
     if (settings.debugLogging) {
       try {
-        await storage.appendLog('info', 'scope.manual_reset', { scopeKey: scope.scopeKey });
+        await storage.appendLog(
+          resetOk ? 'info' : 'warn',
+          resetOk ? 'scope.manual_reset' : 'scope.manual_reset_failed',
+          {
+            scopeKey: scope.scopeKey,
+            ...(resetError ? { error: resetError } : {}),
+          }
+        );
       } catch {
         // Ignore secondary log errors on manual reset
       }
     }
-    return scope;
+    return { ...scope, resetOk };
   }
 
   async function getCurrentScopeSummary() {
@@ -24135,22 +26623,54 @@ function createJevcacheController(api, options = {}) {
       return saved;
     },
     getLocalStorageKind: () => storage.getLocalStorageKind(),
+    getDiagnosticStatus: () => storage.getDiagnosticStatus(),
+    getHookStatus: () => ({
+      ...hookTelemetry,
+      hookOrder: getHookOrder ? getHookOrder() : 'direct',
+    }),
+    _updateHookTelemetry(patch) {
+      if (patch && typeof patch === 'object') {
+        Object.assign(hookTelemetry, patch);
+      }
+    },
+    async _recordHookEvent(severity, event, details = null) {
+      try {
+        const settings = await storage.getSettings();
+        if (settings.debugLogging) {
+          await storage.appendLog(severity, event, { v: VERSION, ...(details || {}) });
+        }
+      } catch {
+        // Ignore diagnostic hook log failures
+      }
+    },
     getStats: () => storage.getStats(),
     resetStats: () => storage.resetStats(),
     getLogs: () => storage.getLogs(),
     clearLogs: () => storage.clearLogs(),
     async clearAllScopes() {
       storage.bumpGlobalGeneration();
-      invalidateScopeCaches(null);
-      await storage.clearAllScopes();
+      invalidateScopeCaches(null, { clearConfirmedTemplates: true });
+      let clearedOk = false;
+      let clearError = null;
+      try {
+        clearedOk = Boolean(await storage.clearAllScopes());
+      } catch (err) {
+        clearedOk = false;
+        clearError = redactString(err?.message || String(err));
+      }
       try {
         const settings = await storage.getSettings();
         if (settings.debugLogging) {
-          await storage.appendLog('warn', 'scope.clear_all', {});
+          await storage.appendLog(
+            'warn',
+            clearedOk ? 'scope.clear_all' : 'scope.clear_all_failed',
+            clearError ? { error: clearError } : {}
+          );
         }
       } catch {
         // Ignore secondary log errors on clearAllScopes
       }
+      return clearedOk;
     },
     async testConnection(keyOverride, settingsOverride = null) {
       const savedSettings = await storage.getSettings();
@@ -24271,10 +26791,27 @@ async function initJevcachePlugin(options = {}) {
 
   let unloaded = false;
   let rebindCount = 0;
+  let rebindFailedCount = 0;
   let rebindInFlight = false;
+  let hookRegistered = false;
   let postFirstReqScheduled = false;
+  /** @type {Promise<void>} */
+  let hookOpChain = Promise.resolve();
   const activeTimers = new Set();
   let controller = null;
+
+  /**
+   * Serialize hook registration, recovery, rebind, and unload cleanup so asynchronous host calls
+   * can never overlap or resurrect a hook after unload (HOOK-1).
+   * @template T
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
+  function enqueueHookOp(fn) {
+    const p = hookOpChain.then(fn, fn);
+    hookOpChain = p.then(() => {}, () => {});
+    return p;
+  }
 
   function scheduleTimer(fn, delayMs) {
     if (unloaded || delayMs <= 0) return;
@@ -24289,6 +26826,142 @@ async function initJevcachePlugin(options = {}) {
     activeTimers.add(t);
   }
 
+  async function checkReplacerPermission() {
+    if (typeof api.requestPluginPermission !== 'function') {
+      return { granted: true, checked: false };
+    }
+    try {
+      const granted = await api.requestPluginPermission('replacer');
+      return { granted: granted !== false, checked: true };
+    } catch (err) {
+      return {
+        granted: false,
+        checked: true,
+        error: redactString(err?.message || String(err)),
+      };
+    }
+  }
+
+  async function removeHookAfterLateUnload() {
+    hookRegistered = false;
+    let cleanupFailed = false;
+    let cleanupError = null;
+    if (controller && typeof api.removeRisuReplacer === 'function') {
+      try {
+        const remRes = await api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest);
+        if (remRes === false) {
+          cleanupFailed = true;
+          cleanupError = 'removeRisuReplacer returned false';
+        }
+      } catch (err) {
+        cleanupFailed = true;
+        cleanupError = redactString(err?.message || String(err));
+      }
+    }
+    if (controller) {
+      controller._updateHookTelemetry({
+        registrationState: 'unloaded',
+        hookVerifiedInvoked: false,
+        unloadCleanupFailed: cleanupFailed,
+        ...(cleanupError ? { registrationError: cleanupError } : {}),
+      });
+    }
+  }
+
+  async function registerBeforeRequestHookUnlocked(source = 'init') {
+    if (unloaded || !controller) return false;
+    if (typeof api.addRisuReplacer !== 'function') {
+      hookRegistered = false;
+      controller._updateHookTelemetry({
+        registrationState: 'failed',
+        registrationError: 'addRisuReplacer unavailable',
+        hookVerifiedInvoked: false,
+      });
+      await controller._recordHookEvent('error', 'hook.registration_failed', {
+        source,
+        reason: 'api_unavailable',
+      });
+      return false;
+    }
+    const perm = await checkReplacerPermission();
+    if (unloaded) {
+      hookRegistered = false;
+      controller._updateHookTelemetry({ registrationState: 'unloaded', hookVerifiedInvoked: false });
+      return false;
+    }
+    if (!perm.granted) {
+      hookRegistered = false;
+      controller._updateHookTelemetry({
+        registrationState: 'permission_denied',
+        registrationError: perm.error || 'replacer permission denied',
+        hookVerifiedInvoked: false,
+      });
+      await controller._recordHookEvent('error', 'hook.registration_failed', {
+        source,
+        reason: 'permission_denied',
+        ...(perm.error ? { error: perm.error } : {}),
+      });
+      return false;
+    }
+    try {
+      const addRes = await api.addRisuReplacer('beforeRequest', controller.handleBeforeRequest);
+      if (addRes === false) {
+        hookRegistered = false;
+        controller._updateHookTelemetry({
+          registrationState: 'failed',
+          registrationError: 'addRisuReplacer returned false',
+          hookVerifiedInvoked: false,
+        });
+        await controller._recordHookEvent('error', 'hook.registration_failed', {
+          source,
+          reason: 'add_returned_false',
+        });
+        return false;
+      }
+      if (unloaded) {
+        await removeHookAfterLateUnload();
+        return false;
+      }
+      hookRegistered = true;
+      controller._updateHookTelemetry({
+        registrationState: 'registered',
+        registrationError: null,
+        hookVerifiedInvoked: false,
+      });
+      return true;
+    } catch (err) {
+      hookRegistered = false;
+      const msg = redactString(err?.message || String(err));
+      controller._updateHookTelemetry({
+        registrationState: 'failed',
+        registrationError: msg,
+        hookVerifiedInvoked: false,
+      });
+      await controller._recordHookEvent('error', 'hook.registration_failed', {
+        source,
+        reason: 'add_threw',
+        error: msg,
+      });
+      return false;
+    }
+  }
+
+  async function registerBeforeRequestHook(source = 'init') {
+    if (unloaded || !controller) return false;
+    return enqueueHookOp(() => registerBeforeRequestHookUnlocked(source));
+  }
+
+  async function ensureBeforeRequestRegistered() {
+    if (unloaded || !controller) return false;
+    // Check `hookRegistered` INSIDE the serialized operation queue so manual reset waits for any
+    // in-flight rebind to settle and recovers if that rebind lost the hook (R2-HOOK-1).
+    return enqueueHookOp(async () => {
+      if (unloaded || !controller) return false;
+      if (hookRegistered) return true;
+      return registerBeforeRequestHookUnlocked('manual_reset_recovery');
+    });
+  }
+
   async function rebindBeforeRequestToEnd() {
     if (
       unloaded ||
@@ -24299,15 +26972,123 @@ async function initJevcachePlugin(options = {}) {
     ) {
       return false;
     }
+    // Acquire rebind lock synchronously BEFORE any await so concurrent rebind triggers
+    // (e.g. overlapping startup & post-first-request timers) never double-rebind (HOOK-1).
     rebindInFlight = true;
     try {
-      await api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest);
-      if (unloaded) return false;
-      await api.addRisuReplacer('beforeRequest', controller.handleBeforeRequest);
-      rebindCount += 1;
-      return true;
-    } catch {
-      return false;
+      return await enqueueHookOp(async () => {
+        if (unloaded || !controller) return false;
+        const perm = await checkReplacerPermission();
+        if (unloaded) {
+          hookRegistered = false;
+          controller._updateHookTelemetry({ registrationState: 'unloaded', hookVerifiedInvoked: false });
+          return false;
+        }
+        if (!perm.granted) {
+          rebindFailedCount += 1;
+          controller._updateHookTelemetry({
+            rebindFailedCount,
+            lastRebindError: perm.error || 'replacer permission denied',
+            ...(hookRegistered ? {} : { registrationState: 'permission_denied', hookVerifiedInvoked: false }),
+          });
+          await controller._recordHookEvent('warn', 'hook.rebind_failed', {
+            stage: 'permission_check',
+            reason: 'permission_denied',
+            hookPreserved: hookRegistered,
+          });
+          return false;
+        }
+        let removed = false;
+        try {
+          const remRes = await api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest);
+          if (remRes === false) {
+            throw new Error('removeRisuReplacer returned false');
+          }
+          removed = true;
+          if (unloaded) {
+            hookRegistered = false;
+            controller._updateHookTelemetry({ registrationState: 'unloaded', hookVerifiedInvoked: false });
+            return false;
+          }
+          const addRes = await api.addRisuReplacer('beforeRequest', controller.handleBeforeRequest);
+          if (addRes === false) {
+            throw new Error('addRisuReplacer returned false');
+          }
+          if (unloaded) {
+            await removeHookAfterLateUnload();
+            return false;
+          }
+          hookRegistered = true;
+          rebindCount += 1;
+          // Reset `hookVerifiedInvoked` after each re-registration attempt so telemetry reflects
+          // actual invocation since the most recent registration (R2-HOOK-2).
+          controller._updateHookTelemetry({
+            registrationState: 'registered',
+            registrationError: null,
+            hookVerifiedInvoked: false,
+            rebindCount,
+            lastRebindError: null,
+          });
+          return true;
+        } catch (err) {
+          const msg = redactString(err?.message || String(err));
+          // If removal succeeded before re-add failed, attempt immediate 1-shot recovery so a working
+          // hook is never silently lost (P1-B), while honoring mid-flight unload (HOOK-1).
+          if (removed && !unloaded) {
+            try {
+              const retryRes = await api.addRisuReplacer('beforeRequest', controller.handleBeforeRequest);
+              if (retryRes === false) {
+                throw new Error('addRisuReplacer returned false');
+              }
+              if (unloaded) {
+                await removeHookAfterLateUnload();
+                return false;
+              }
+              hookRegistered = true;
+              rebindFailedCount += 1;
+              controller._updateHookTelemetry({
+                registrationState: 'registered',
+                hookVerifiedInvoked: false,
+                rebindFailedCount,
+                lastRebindError: `${msg} (recovered)`,
+              });
+              await controller._recordHookEvent('warn', 'hook.rebind_failed', {
+                stage: 'readd_recovered',
+                error: msg,
+              });
+              return false;
+            } catch (retryErr) {
+              hookRegistered = false;
+              const retryMsg = redactString(retryErr?.message || String(retryErr));
+              rebindFailedCount += 1;
+              controller._updateHookTelemetry({
+                registrationState: 'failed',
+                registrationError: retryMsg,
+                hookVerifiedInvoked: false,
+                rebindFailedCount,
+                lastRebindError: retryMsg,
+              });
+              await controller._recordHookEvent('error', 'hook.rebind_failed', {
+                stage: 'readd_lost',
+                error: msg,
+                retryError: retryMsg,
+              });
+              return false;
+            }
+          }
+          rebindFailedCount += 1;
+          controller._updateHookTelemetry({
+            rebindFailedCount,
+            lastRebindError: msg,
+          });
+          await controller._recordHookEvent('warn', 'hook.rebind_failed', {
+            stage: 'remove',
+            error: msg,
+            hookPreserved: hookRegistered,
+          });
+          return false;
+        }
+      });
     } finally {
       rebindInFlight = false;
     }
@@ -24315,8 +27096,11 @@ async function initJevcachePlugin(options = {}) {
 
   controller = createJevcacheController(api, {
     ...options,
+    isUnloaded: () => unloaded,
     getHookOrder: () => (rebindCount > 0 ? `tail_rebound_${rebindCount}` : 'initial'),
-    onManualReset: rebindBeforeRequestToEnd,
+    // Never destructively remove a working hook during manual cache reset (P1-B); only recover
+    // if initial registration failed or was denied earlier.
+    onManualReset: ensureBeforeRequestRegistered,
     onRequestCompleted: () => {
       // One-time deferred tail-rebind after the first main request settles (never during the
       // active beforeRequest Set iteration) so plugins that register hooks lazily on first chat
@@ -24377,18 +27161,16 @@ async function initJevcachePlugin(options = {}) {
     }
   }
 
-  if (typeof api.addRisuReplacer === 'function') {
-    await api.addRisuReplacer('beforeRequest', controller.handleBeforeRequest);
+  const registered = await registerBeforeRequestHook('init');
+  if (registered && typeof api.removeRisuReplacer === 'function') {
     // Because RisuAI loads v3 plugins concurrently, zero-dep Jevcache often finishes booting
     // ahead of heavier prompt-formatter or memory plugins. Re-append after startup so Jevcache
     // runs LAST in `pluginV2.replacerbeforeRequest` (Set) without creating duplicate entries.
-    if (typeof api.removeRisuReplacer === 'function') {
-      if (rebindDelayMs > 0) {
-        scheduleTimer(rebindBeforeRequestToEnd, rebindDelayMs);
-      }
-      if (secondaryRebindDelayMs > rebindDelayMs) {
-        scheduleTimer(rebindBeforeRequestToEnd, secondaryRebindDelayMs);
-      }
+    if (rebindDelayMs > 0) {
+      scheduleTimer(rebindBeforeRequestToEnd, rebindDelayMs);
+    }
+    if (secondaryRebindDelayMs > rebindDelayMs) {
+      scheduleTimer(rebindBeforeRequestToEnd, secondaryRebindDelayMs);
     }
   }
 
@@ -24399,13 +27181,9 @@ async function initJevcachePlugin(options = {}) {
         clearTimeout(t);
       }
       activeTimers.clear();
-      if (typeof api.removeRisuReplacer === 'function') {
-        try {
-          await api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest);
-        } catch {
-          // Ignore unload cleanup errors
-        }
-      }
+      await enqueueHookOp(async () => {
+        await removeHookAfterLateUnload();
+      });
       if (typeof api.unregisterUIPart === 'function') {
         for (const id of registeredUiIds) {
           try {
@@ -24423,6 +27201,12 @@ async function initJevcachePlugin(options = {}) {
 }
 
   if (typeof initJevcachePlugin === 'function') {
-    initJevcachePlugin();
+    Promise.resolve(initJevcachePlugin()).catch((err) => {
+      try {
+        console.error('[Jevcache] Plugin initialization failed:', err);
+      } catch {
+        // Ignore console errors
+      }
+    });
   }
 })();

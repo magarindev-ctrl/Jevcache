@@ -6,8 +6,8 @@ type PreChatPromotionMode = 'smart' | 'all_prechat' | 'off';
 
 interface RisuStorageDriver {
   getItem(key: string): Promise<any> | any;
-  setItem(key: string, value: any): Promise<void> | void;
-  removeItem?(key: string): Promise<void> | void;
+  setItem(key: string, value: any): Promise<boolean | void> | boolean | void;
+  removeItem?(key: string): Promise<boolean | void> | boolean | void;
 }
 
 interface RisuMessage {
@@ -82,6 +82,9 @@ interface RisuaiApi {
   getRootDocument?(): Promise<any> | any;
   nativeFetch?(url: string, options?: Record<string, any>): Promise<any>;
   risuFetch?(url: string, options?: Record<string, any>): Promise<any>;
+  getCharacterFromIndex?(charIdx: number): Promise<RisuCharacter | null> | RisuCharacter | null;
+  getCurrentLorebookEntries?(): Promise<RisuLorebookEntry[] | null> | RisuLorebookEntry[] | null;
+  requestPluginPermission?(permission: string): Promise<boolean> | boolean;
   addRisuReplacer?(type: string, fn: (content: any, mode?: string) => any): Promise<any> | any;
   removeRisuReplacer?(type: string, fn: (content: any, mode?: string) => any): Promise<any> | any;
   registerSetting?(name: string, callback: () => any, icon?: string, iconType?: string, id?: string): Promise<any> | any;
@@ -482,20 +485,34 @@ interface JevcacheStorage {
   bumpGlobalGeneration(): ScopeGeneration;
   isGenerationStale(scopeKey: string, expectedGen: ScopeGeneration | null): boolean;
   getLocalStorageKind(): Promise<string>;
+  getDiagnosticStatus(): {
+    pluginWriteFailureCount: number;
+    lastPluginWriteFailedKey: string | null;
+    lastPluginWriteFailedAt: string | null;
+    localWriteFailureCount: number;
+    lastLocalWriteFailedKey: string | null;
+    lastLocalWriteFailedAt: string | null;
+    lastSettingsWriteFailed: boolean;
+    lastApiKeyWriteFailed: boolean;
+    lastScopeWriteFailed: boolean;
+    lastScopeDeleteFailed: boolean;
+    lastStatsWriteFailed: boolean;
+    lastLogsWriteFailed: boolean;
+  };
   getApiKey(provider?: ApiProvider): Promise<string>;
   setApiKey(apiKey: string, provider?: ApiProvider): Promise<string>;
   getSettings(): Promise<JevcacheSettings>;
   saveSettings(next: Partial<JevcacheSettings>): Promise<JevcacheSettings>;
   getScopeState(scopeKey: string): Promise<ScopeState | null>;
   saveScopeState(scopeKey: string, state: ScopeState, expectedGen?: ScopeGeneration | null): Promise<ScopeState | null>;
-  deleteScopeState(scopeKey: string): Promise<void>;
-  clearAllScopes(): Promise<void>;
+  deleteScopeState(scopeKey: string): Promise<boolean>;
+  clearAllScopes(): Promise<boolean>;
   getStats(): Promise<JevcacheStats>;
   updateStats(mutator: (stats: JevcacheStats) => void): Promise<JevcacheStats>;
   resetStats(): Promise<JevcacheStats>;
   getLogs(): Promise<Array<Record<string, any>>>;
   appendLog(level: string, event: string, data?: Record<string, any> | null): Promise<Record<string, any> | null>;
-  clearLogs(): Promise<void>;
+  clearLogs(): Promise<boolean>;
 }
 
 interface Window {

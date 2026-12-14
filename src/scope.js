@@ -161,7 +161,14 @@ export function collectMultimodalParts(msg) {
                     ? item.base64
                     : typeof item.data === 'string'
                       ? item.data
-                      : serializeMultimodalPayload(item);
+                      : serializeMultimodalPayload(
+                          Object.prototype.hasOwnProperty.call(item, 'cache_control')
+                            ? (() => {
+                                const { cache_control: _ignored, ...rest } = item;
+                                return rest;
+                              })()
+                            : item
+                        );
       const mediaType =
         inline?.mimeType ||
         inline?.mime_type ||
@@ -198,10 +205,78 @@ export function hasMultimodal(msg) {
   return collectMultimodalParts(msg).length > 0;
 }
 
+export function hasCacheBreakpoint(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.cachePoint === true) return true;
+  if (msg.cache_control && typeof msg.cache_control === 'object') return true;
+  if (Array.isArray(msg.content) && msg.content.some((p) => p && typeof p === 'object' && p.cache_control)) {
+    return true;
+  }
+  return false;
+}
+
+export function messageCacheBreakpointSig(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  const cp = msg.cachePoint === true ? '1' : msg.cachePoint === false ? '0' : '';
+  const cc = msg.cache_control && typeof msg.cache_control === 'object' ? JSON.stringify(msg.cache_control) : '';
+  let partCc = '';
+  if (Array.isArray(msg.content)) {
+    const partEntries = [];
+    for (let i = 0; i < msg.content.length; i++) {
+      const p = msg.content[i];
+      if (p && typeof p === 'object' && p.cache_control && typeof p.cache_control === 'object') {
+        partEntries.push(`${i}:${JSON.stringify(p.cache_control)}`);
+      }
+    }
+    if (partEntries.length > 0) partCc = partEntries.join(',');
+  }
+  return cp || cc || partCc ? `${cp}|${cc}|${partCc}` : '';
+}
+
+const ASSISTANT_TAIL_CARD_PROTECT_MAX_CHARS = 800;
+const ASSISTANT_ARCHIVE_HEADER_RE =
+  /^(?:<(?:memory|memories|world|lore|lorebook|archive|summary|recap|rules|world_rules|setting|settings|context|reference|knowledge)\b|#{1,4}\s+(?:post\s+)?(?:world|lore|lorebook|memory|memories|rules|setting|settings|archive|summary|reference|세계관|로어북|장기기억|기억|요약|규칙|설정)\b|\[(?:memory|world|lore|lorebook|rules|archive|summary|장기기억|세계관|로어북|규칙)\b)/i;
+
+function isLargeStructuredAssistantArchive(text, chars = null) {
+  const trimmed = typeof text === 'string' ? text.trim() : '';
+  const len = chars != null && Number.isFinite(Number(chars)) ? Number(chars) : trimmed.length;
+  return len >= ASSISTANT_TAIL_CARD_PROTECT_MAX_CHARS && ASSISTANT_ARCHIVE_HEADER_RE.test(trimmed);
+}
+
+export function getTailSlotLockReason(msg) {
+  if (!msg || typeof msg !== 'object') return null;
+  if (hasCacheBreakpoint(msg)) return 'cache_breakpoint';
+  if (msg.role === 'assistant') {
+    const content = typeof msg.content === 'string' ? msg.content.trim() : '';
+    // Protect assistant prefill / acknowledgement / OOC / <thinking> / dialogue cards from
+    // hoisting or role conversion, allowing only positively identified large structured
+    // reference/memory archives (>= 800 chars, e.g. `## Post World Rules`, `<memory>`).
+    if (!isLargeStructuredAssistantArchive(content)) {
+      return 'assistant_tail_card';
+    }
+  }
+  return null;
+}
+
+function stripContentPartCacheControl(content) {
+  if (!Array.isArray(content)) return content;
+  let mutated = false;
+  const cleaned = content.map((part) => {
+    if (part && typeof part === 'object' && Object.prototype.hasOwnProperty.call(part, 'cache_control')) {
+      mutated = true;
+      const { cache_control: _ignored, ...rest } = part;
+      return rest;
+    }
+    return part;
+  });
+  return mutated ? cleaned : content;
+}
+
 export function messageFingerprint(msg) {
   if (!msg || typeof msg !== 'object') return 'null';
   const role = String(msg.role || '');
-  const content = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '');
+  const semanticContent = Array.isArray(msg.content) ? stripContentPartCacheControl(msg.content) : msg.content;
+  const content = typeof semanticContent === 'string' ? semanticContent : JSON.stringify(semanticContent ?? '');
   const parts = Array.isArray(msg.parts) ? JSON.stringify(msg.parts) : '';
   const name = typeof msg.name === 'string' ? msg.name : '';
   const mm = multimodalFingerprint(msg);
@@ -210,7 +285,349 @@ export function messageFingerprint(msg) {
 
 export function rawMessagesHash(messages) {
   const list = Array.isArray(messages) ? messages : [];
-  return hashText(list.map((m) => `${m?.memo || ''}:${messageFingerprint(m)}`).join('\n'));
+  return hashText(
+    list
+      .map((m) => {
+        const rm = m?.removable === true ? '1' : m?.removable === false ? '0' : '';
+        const bp = messageCacheBreakpointSig(m);
+        return `${m?.memo || ''}:${rm}:${bp}:${messageFingerprint(m)}`;
+      })
+      .join('\n')
+  );
+}
+
+function messageContentOnlyFingerprint(msg) {
+  if (!msg || typeof msg !== 'object') return 'null';
+  const semanticContent = Array.isArray(msg.content) ? stripContentPartCacheControl(msg.content) : msg.content;
+  const content = typeof semanticContent === 'string' ? semanticContent : JSON.stringify(semanticContent ?? '');
+  const parts = Array.isArray(msg.parts) ? JSON.stringify(msg.parts) : '';
+  const mm = multimodalFingerprint(msg);
+  return hashText(`${mm}\x00${content}\x00${parts}`);
+}
+
+function extractCanonicalMemoForBp(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  if (typeof msg.memo === 'string' && msg.memo.trim() && !NON_CHAT_MEMOS.has(msg.memo)) {
+    return msg.memo.trim();
+  }
+  return '';
+}
+
+function sharesStrongPreChatOpening(aText, bText) {
+  const a = typeof aText === 'string' ? aText.replace(/\r\n?/g, '\n').trim() : '';
+  const b = typeof bText === 'string' ? bText.replace(/\r\n?/g, '\n').trim() : '';
+  if (!a || !b) return false;
+  const aFirst = a.split('\n').map((l) => l.trim()).find(Boolean) || '';
+  const bFirst = b.split('\n').map((l) => l.trim()).find(Boolean) || '';
+  if (aFirst.length >= 4 && aFirst === bFirst) return true;
+  const minLen = Math.min(a.length, b.length);
+  let common = 0;
+  while (common < minLen && a.charCodeAt(common) === b.charCodeAt(common)) common += 1;
+  return common >= 32;
+}
+
+/**
+ * Synchronize top-level `cachePoint`, `cache_control`, and content-part `cache_control` flags
+ * on reconstructed output messages against `currRawMessages` without altering semantic
+ * `messageFingerprint` or triggering unnecessary Jev diffs (BP-2, BP-3).
+ * - Pass 1 reserves exact canonical `memo` matches across the entire array first (preventing
+ *   old duplicates from stealing a newer canonical turn's breakpoint).
+ * - Pass 2 matches remaining messages by exact `messageFingerprint` (forbidding cross-memo aliasing).
+ * - Pass 3 matches promoted/sealed messages by role-agnostic `messageContentOnlyFingerprint`.
+ * - Pass 4 recovers intentionally modified targets (`append_last_user` delta-appended active user
+ *   and modified frozen preChat slots at the same opening position).
+ */
+export function syncCacheBreakpointsFromRaw(outputMessages, currRawMessages) {
+  const outList = Array.isArray(outputMessages) ? outputMessages : [];
+  const rawList = Array.isArray(currRawMessages) ? currRawMessages : [];
+  if (outList.length === 0) return outList;
+
+  const hasAnyBp =
+    outList.some(
+      (m) =>
+        m &&
+        (m.cachePoint !== undefined ||
+          m.cache_control !== undefined ||
+          (Array.isArray(m.content) && m.content.some((p) => p && typeof p === 'object' && p.cache_control !== undefined)))
+    ) ||
+    rawList.some(
+      (m) =>
+        m &&
+        (m.cachePoint !== undefined ||
+          m.cache_control !== undefined ||
+          (Array.isArray(m.content) && m.content.some((p) => p && typeof p === 'object' && p.cache_control !== undefined)))
+    );
+  if (!hasAnyBp) {
+    return outList;
+  }
+
+  const rawByMemo = new Map();
+  const rawByFp = new Map();
+  const rawByContent = new Map();
+  const rawMemos = new Array(rawList.length).fill('');
+  const pushIdx = (map, key, idx) => {
+    if (!key) return;
+    let arr = map.get(key);
+    if (!arr) {
+      arr = [];
+      map.set(key, arr);
+    }
+    arr.push(idx);
+  };
+
+  for (let i = 0; i < rawList.length; i++) {
+    const rm = rawList[i];
+    if (!rm || typeof rm !== 'object' || isJevcacheSyntheticMessage(rm)) continue;
+    const memo = extractCanonicalMemoForBp(rm);
+    rawMemos[i] = memo;
+    if (memo) pushIdx(rawByMemo, memo, i);
+    pushIdx(rawByFp, messageFingerprint(rm), i);
+    pushIdx(rawByContent, messageContentOnlyFingerprint(rm), i);
+  }
+
+  const deltaStripRe = new RegExp(`\\n+<${DELTA_TAGS.envelope}[\\s\\S]*$`);
+  const stripAppendedDeltaForBp = (msg) => {
+    if (!msg || typeof msg !== 'object' || msg.role !== 'user') {
+      return { baseMsg: msg, appendedPartCount: 0 };
+    }
+    if (typeof msg.content === 'string' && msg.content.includes(`<${DELTA_TAGS.envelope}`)) {
+      const stripped = msg.content.replace(deltaStripRe, '');
+      if (stripped !== msg.content) {
+        return { baseMsg: { ...msg, content: stripped }, appendedPartCount: 0 };
+      }
+    } else if (Array.isArray(msg.content) && msg.content.length > 0) {
+      let appended = 0;
+      while (outPartIsAppendedDelta(msg.content[msg.content.length - 1 - appended])) {
+        appended += 1;
+      }
+      if (appended > 0 && appended < msg.content.length) {
+        return {
+          baseMsg: { ...msg, content: msg.content.slice(0, msg.content.length - appended) },
+          appendedPartCount: appended,
+        };
+      }
+    }
+    return { baseMsg: msg, appendedPartCount: 0 };
+  };
+  const outPartIsAppendedDelta = (part) =>
+    Boolean(
+      part &&
+        typeof part === 'object' &&
+        typeof part.text === 'string' &&
+        part.text.includes(`<${DELTA_TAGS.envelope}`)
+    );
+
+  const usedRaw = new Set();
+  const matchedRawIdxByOutIdx = new Array(outList.length).fill(-1);
+  const outMemos = outList.map((m) => extractCanonicalMemoForBp(m));
+  const outDeltaMeta = outList.map((m) => stripAppendedDeltaForBp(m));
+
+  const claimFromMap = (map, key, outMemo) => {
+    if (!key) return -1;
+    const arr = map.get(key);
+    if (!arr) return -1;
+    for (const idx of arr) {
+      if (usedRaw.has(idx)) continue;
+      // Never allow conflicting canonical memos to alias through content fingerprints (BP-2).
+      if (outMemo && rawMemos[idx] && outMemo !== rawMemos[idx]) continue;
+      if (outMemo && !rawMemos[idx]) continue;
+      if (!outMemo && rawMemos[idx]) continue;
+      usedRaw.add(idx);
+      return idx;
+    }
+    return -1;
+  };
+
+  // Pass 1: Reserve all exact canonical `memo` matches globally first.
+  for (let o = 0; o < outList.length; o++) {
+    const outMsg = outList[o];
+    if (!outMsg || typeof outMsg !== 'object' || isJevcacheSyntheticMessage(outMsg)) continue;
+    const memo = outMemos[o];
+    if (!memo) continue;
+    const arr = rawByMemo.get(memo);
+    if (!arr) continue;
+    for (const idx of arr) {
+      if (!usedRaw.has(idx)) {
+        usedRaw.add(idx);
+        matchedRawIdxByOutIdx[o] = idx;
+        break;
+      }
+    }
+  }
+
+  // Pass 2: Exact `messageFingerprint` matching in chronological order, normalizing recognized
+  // `append_last_user` deltas FIRST so repeated anonymous user turns preserve occurrence order (R2-BP-2).
+  for (let o = 0; o < outList.length; o++) {
+    if (matchedRawIdxByOutIdx[o] >= 0) continue;
+    const outMsg = outList[o];
+    if (!outMsg || typeof outMsg !== 'object' || isJevcacheSyntheticMessage(outMsg)) continue;
+    const baseMsg = outDeltaMeta[o].baseMsg;
+    matchedRawIdxByOutIdx[o] = claimFromMap(rawByFp, messageFingerprint(baseMsg), outMemos[o]);
+    if (matchedRawIdxByOutIdx[o] < 0 && baseMsg !== outMsg) {
+      matchedRawIdxByOutIdx[o] = claimFromMap(rawByFp, messageFingerprint(outMsg), outMemos[o]);
+    }
+  }
+
+  // Pass 3: Role-agnostic `messageContentOnlyFingerprint` matching (promoted/sealed roles).
+  for (let o = 0; o < outList.length; o++) {
+    if (matchedRawIdxByOutIdx[o] >= 0) continue;
+    const outMsg = outList[o];
+    if (!outMsg || typeof outMsg !== 'object' || isJevcacheSyntheticMessage(outMsg)) continue;
+    const baseMsg = outDeltaMeta[o].baseMsg;
+    matchedRawIdxByOutIdx[o] = claimFromMap(rawByContent, messageContentOnlyFingerprint(baseMsg), outMemos[o]);
+    if (matchedRawIdxByOutIdx[o] < 0 && baseMsg !== outMsg) {
+      matchedRawIdxByOutIdx[o] = claimFromMap(rawByContent, messageContentOnlyFingerprint(outMsg), outMemos[o]);
+    }
+  }
+
+  // Pass 4: Recover modified frozen preChat messages and trimmed `append_last_user` fallbacks.
+  for (let o = 0; o < outList.length; o++) {
+    if (matchedRawIdxByOutIdx[o] >= 0) continue;
+    const outMsg = outList[o];
+    if (!outMsg || typeof outMsg !== 'object' || isJevcacheSyntheticMessage(outMsg)) continue;
+    if (outMemos[o]) continue;
+
+    // 4a. Trimmed string fallback for `append_last_user` if whitespace differed slightly.
+    const baseMsg = outDeltaMeta[o].baseMsg;
+    if (outMsg.role === 'user' && baseMsg !== outMsg && typeof baseMsg.content === 'string') {
+      const strippedBase = baseMsg.content.trim();
+      if (strippedBase) {
+        for (let r = 0; r < rawList.length; r++) {
+          if (usedRaw.has(r) || rawMemos[r]) continue;
+          const rm = rawList[r];
+          if (!rm || rm.role !== 'user' || typeof rm.content !== 'string') continue;
+          if (rm.content.trim() === strippedBase) {
+            usedRaw.add(r);
+            matchedRawIdxByOutIdx[o] = r;
+            break;
+          }
+        }
+        if (matchedRawIdxByOutIdx[o] >= 0) continue;
+      }
+    }
+
+    // 4b. Modified frozen preChat message (same index first, or hoisted pre-chat slot).
+    const isCompatiblePreChatPair = (rm) =>
+      Boolean(
+        rm &&
+          !isJevcacheSyntheticMessage(rm) &&
+          (rm.role === outMsg.role ||
+            (outMsg.role === 'system' && rm.role === 'user') ||
+            (outMsg.role === 'user' && rm.role === 'system')) &&
+          typeof outMsg.content === 'string' &&
+          typeof rm.content === 'string' &&
+          sharesStrongPreChatOpening(outMsg.content, rm.content)
+      );
+    if (o < rawList.length && !usedRaw.has(o) && !rawMemos[o] && isCompatiblePreChatPair(rawList[o])) {
+      usedRaw.add(o);
+      matchedRawIdxByOutIdx[o] = o;
+    } else if (typeof outMsg.content === 'string' && (outMsg.role === 'system' || outMsg.role === 'user')) {
+      for (let r = 0; r < rawList.length; r++) {
+        if (usedRaw.has(r) || rawMemos[r]) continue;
+        const rm = rawList[r];
+        if (
+          rm &&
+          (rm.memo === 'NewChat' ||
+            (rm.role === 'system' && typeof rm.content === 'string' && rm.content.trim() === '[Start a new chat]'))
+        ) {
+          break;
+        }
+        if (isCompatiblePreChatPair(rm)) {
+          usedRaw.add(r);
+          matchedRawIdxByOutIdx[o] = r;
+          break;
+        }
+      }
+    }
+  }
+
+  let anyChanged = false;
+  const result = outList.map((outMsg, o) => {
+    if (!outMsg || typeof outMsg !== 'object' || isJevcacheSyntheticMessage(outMsg)) {
+      return outMsg;
+    }
+    const matchedIdx = matchedRawIdxByOutIdx[o];
+    const matchedRaw = matchedIdx >= 0 ? rawList[matchedIdx] : null;
+    const nextCp = matchedRaw && matchedRaw.cachePoint !== undefined ? matchedRaw.cachePoint : undefined;
+    const nextCc =
+      matchedRaw && matchedRaw.cache_control && typeof matchedRaw.cache_control === 'object'
+        ? cloneNestedValue(matchedRaw.cache_control)
+        : undefined;
+
+    const sameCp = outMsg.cachePoint === nextCp;
+    const sameCc =
+      (outMsg.cache_control === undefined && nextCc === undefined) ||
+      (outMsg.cache_control !== undefined &&
+        nextCc !== undefined &&
+        JSON.stringify(outMsg.cache_control) === JSON.stringify(nextCc));
+
+    // Synchronize nested content-part `cache_control` for structured array content (BP-3, R2-BP-3),
+    // accounting for verified appended `<turn_context_updates>` delta part(s) under `append_last_user`.
+    let contentPartsChanged = false;
+    let nextContent = outMsg.content;
+    if (Array.isArray(outMsg.content)) {
+      const appendedParts = outDeltaMeta[o]?.appendedPartCount || 0;
+      const rawParts =
+        matchedRaw &&
+        Array.isArray(matchedRaw.content) &&
+        (matchedRaw.content.length === outMsg.content.length ||
+          (appendedParts > 0 && matchedRaw.content.length + appendedParts === outMsg.content.length))
+          ? matchedRaw.content
+          : null;
+      const syncedParts = outMsg.content.map((part, pIdx) => {
+        if (!part || typeof part !== 'object') return part;
+        const targetPartCc =
+          rawParts &&
+          pIdx < rawParts.length &&
+          rawParts[pIdx] &&
+          typeof rawParts[pIdx] === 'object' &&
+          rawParts[pIdx].cache_control &&
+          typeof rawParts[pIdx].cache_control === 'object'
+            ? cloneNestedValue(rawParts[pIdx].cache_control)
+            : undefined;
+        const samePartCc =
+          (part.cache_control === undefined && targetPartCc === undefined) ||
+          (part.cache_control !== undefined &&
+            targetPartCc !== undefined &&
+            JSON.stringify(part.cache_control) === JSON.stringify(targetPartCc));
+        if (samePartCc) return part;
+        contentPartsChanged = true;
+        const clonedPart = cloneNestedValue(part);
+        if (targetPartCc !== undefined) {
+          clonedPart.cache_control = targetPartCc;
+        } else {
+          delete clonedPart.cache_control;
+        }
+        return clonedPart;
+      });
+      if (contentPartsChanged) {
+        nextContent = syncedParts;
+      }
+    }
+
+    if (sameCp && sameCc && !contentPartsChanged) {
+      return outMsg;
+    }
+
+    anyChanged = true;
+    const copy = cloneMessage(outMsg);
+    if (contentPartsChanged) {
+      copy.content = nextContent;
+    }
+    if (nextCp !== undefined) {
+      copy.cachePoint = nextCp;
+    } else {
+      delete copy.cachePoint;
+    }
+    if (nextCc !== undefined) {
+      copy.cache_control = nextCc;
+    } else {
+      delete copy.cache_control;
+    }
+    return copy;
+  });
+
+  return anyChanged ? result : outList;
 }
 
 export function isDeltaMessage(msg) {
@@ -266,6 +683,238 @@ function hasLineBoundedText(haystack, needle) {
     pos = haystack.indexOf(needle, pos + 1);
   }
   return false;
+}
+
+function escapeRegexLiteral(s) {
+  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractPlainTextFromMsg(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  if (typeof msg.content === 'string') return msg.content.replace(/\r\n?/g, '\n').trim();
+  if (Array.isArray(msg.content)) {
+    return msg.content
+      .filter((p) => p && typeof p.text === 'string')
+      .map((p) => p.text)
+      .join('\n')
+      .replace(/\r\n?/g, '\n')
+      .trim();
+  }
+  if (Array.isArray(msg.parts)) {
+    return msg.parts
+      .filter((p) => p && typeof p.text === 'string')
+      .map((p) => p.text)
+      .join('\n')
+      .replace(/\r\n?/g, '\n')
+      .trim();
+  }
+  return '';
+}
+
+/**
+ * Verify whether an unmarked opening assistant message matches one of the character's
+ * configured greetings (`firstMessage` / `alternateGreetings`), including simple
+ * `{{char}}` / `{{user}}` CBS expansion.
+ */
+export function matchesGreetingText(
+  text,
+  greetingCandidates,
+  charName = '',
+  { allowSystemizedPrefix = false } = {}
+) {
+  const norm = typeof text === 'string' ? text.replace(/\r\n?/g, '\n').trim() : '';
+  if (!norm || !Array.isArray(greetingCandidates) || greetingCandidates.length === 0) {
+    return false;
+  }
+  const cleanChar = typeof charName === 'string' ? charName.trim() : '';
+  const variants = [norm];
+  if (allowSystemizedPrefix) {
+    let cur = norm;
+    const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '').trim();
+    if (sysStripped && sysStripped !== cur) {
+      variants.push(sysStripped);
+      cur = sysStripped;
+    }
+    const roleRe = new RegExp(
+      `^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`,
+      'i'
+    );
+    const roleStripped = cur.replace(roleRe, '').trim();
+    if (roleStripped && roleStripped !== cur) {
+      variants.push(roleStripped);
+    }
+  }
+  for (const rawCand of greetingCandidates) {
+    if (typeof rawCand !== 'string') continue;
+    const cand = rawCand.replace(/\r\n?/g, '\n').trim();
+    if (!cand) continue;
+    for (const v of variants) {
+      if (v === cand) return true;
+      if (/\{\{\s*(?:char|user)\s*\}\}/i.test(cand) && cand.length <= 16000) {
+        const parts = cand.split(/(\{\{\s*(?:char|user)\s*\}\})/i);
+        let pattern = '^';
+        for (const part of parts) {
+          if (/^\{\{\s*char\s*\}\}$/i.test(part)) {
+            pattern += cleanChar ? escapeRegexLiteral(cleanChar) : '[^\\n]{1,40}';
+          } else if (/^\{\{\s*user\s*\}\}$/i.test(part)) {
+            pattern += '[^\\n]{1,40}';
+          } else {
+            pattern += escapeRegexLiteral(part);
+          }
+        }
+        pattern += '$';
+        try {
+          if (new RegExp(pattern).test(v)) return true;
+        } catch {
+          // Ignore malformed regex fallback
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function normalizeLinesTrim(text) {
+  return String(text || '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .join('\n')
+    .trim();
+}
+
+function stripOuterXmlEnvelopes(text) {
+  let cur = String(text || '').trim();
+  const xmlEnvelopeRe = /^<([A-Za-z][A-Za-z0-9_.:-]{0,31})(?:\s[^>\n]{0,120})?>\s*([\s\S]*?)\s*<\/\1>$/;
+  for (let i = 0; i < 2; i++) {
+    const m = cur.match(xmlEnvelopeRe);
+    if (!m) break;
+    cur = m[2].trim();
+  }
+  return cur;
+}
+
+function stripRoleValidatedPrefixes(text, expectedRole, { charName = '', allowSystemPrefix = false } = {}) {
+  let cur = String(text || '').trim();
+  let strippedAny = false;
+  if (allowSystemPrefix) {
+    const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '');
+    if (sysStripped !== cur) {
+      cur = sysStripped.trim();
+      strippedAny = true;
+    }
+  }
+  const cleanChar = typeof charName === 'string' ? charName.trim() : '';
+  const roleRe =
+    expectedRole === 'user'
+      ? /^(?:user)\s*[:：]\s*/i
+      : new RegExp(`^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`, 'i');
+  const roleStripped = cur.replace(roleRe, '');
+  if (roleStripped !== cur) {
+    cur = roleStripped.trim();
+    strippedAny = true;
+  }
+  return { text: cur, strippedAny };
+}
+
+/**
+ * Strict deterministic envelope matcher verifying whether an outgoing prompt message corresponds
+ * to a stored live chat turn (`seqEntry`) WITHOUT accepting appended/prepended prose paragraphs
+ * (H6-3, SYS-1):
+ * - Exact role & text equality
+ * - Exact outer XML envelope (`<story>...</story>`) and/or role-validated speaker prefix stripping
+ *   (`user:`, `assistant:`, `char:`, `<charName>:`, plus optional `system:` when `allowSystemized`),
+ *   followed by FULL-TEXT equality against the stored turn (tolerating only per-line horizontal trim).
+ */
+export function matchesWrappedOrSystemizedTurn(
+  msg,
+  seqEntry,
+  { charName = '', allowSystemized = false } = {}
+) {
+  if (!msg || !seqEntry) return false;
+  const targetRaw =
+    typeof seqEntry.rawText === 'string' && seqEntry.rawText
+      ? seqEntry.rawText.replace(/\r\n?/g, '\n').trim()
+      : typeof seqEntry.fp === 'string' && seqEntry.fp.includes('\0')
+        ? seqEntry.fp.slice(seqEntry.fp.indexOf('\0') + 1).replace(/\r\n?/g, '\n').trim()
+        : '';
+  if (!targetRaw) return false;
+  const msgText = extractPlainTextFromMsg(msg);
+  if (!msgText) return false;
+
+  const targetNorm = normalizeLinesTrim(targetRaw);
+  const sameRole = msg.role === seqEntry.role;
+  if (sameRole && (msgText === targetRaw || normalizeLinesTrim(msgText) === targetNorm)) {
+    return true;
+  }
+
+  const expectedRole = seqEntry.role === 'user' ? 'user' : 'assistant';
+  const xmlEnvelopeRe = /^<([A-Za-z][A-Za-z0-9_.:-]{0,31})(?:\s[^>\n]{0,120})?>\s*([\s\S]*?)\s*<\/\1>$/;
+  const cleanChar = typeof charName === 'string' ? charName.trim() : '';
+  const roleRe =
+    expectedRole === 'user'
+      ? /^(?:user)\s*[:：]\s*/i
+      : new RegExp(`^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`, 'i');
+
+  // Helper: compare against `targetNorm` after EVERY single deterministic unwrapping step
+  // (outer XML envelope or role-validated speaker prefix), stopping as soon as exact equality is
+  // established so stored turns already containing `<story>...</story>` or `Alice: ...` still match
+  // when systemized with `assistant: ` (R2-SYS-1).
+  const unwrapMatchesExactly = (allowSystemPrefix) => {
+    const visited = new Set();
+    const queue = [{ text: msgText.trim(), depth: 0, usedSys: false }];
+    while (queue.length > 0) {
+      const { text: cur, depth, usedSys } = queue.shift();
+      if (!cur || visited.has(cur)) continue;
+      visited.add(cur);
+      if (normalizeLinesTrim(cur) === targetNorm) return true;
+      if (depth >= 4) continue;
+
+      if (allowSystemPrefix && !usedSys) {
+        const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '').trim();
+        if (sysStripped && sysStripped !== cur) {
+          queue.push({ text: sysStripped, depth: depth + 1, usedSys: true });
+        }
+      }
+      const roleStripped = cur.replace(roleRe, '').trim();
+      if (roleStripped && roleStripped !== cur) {
+        queue.push({ text: roleStripped, depth: depth + 1, usedSys });
+      }
+      const xmlMatch = cur.match(xmlEnvelopeRe);
+      if (xmlMatch) {
+        const inner = xmlMatch[2].trim();
+        if (inner && inner !== cur) {
+          queue.push({ text: inner, depth: depth + 1, usedSys });
+        }
+      }
+    }
+    return false;
+  };
+
+  if (sameRole) {
+    return unwrapMatchesExactly(false);
+  }
+
+  if (!allowSystemized) return false;
+
+  const isSystemizedMsg =
+    msg.role === 'system' ||
+    (msg.role === 'user' &&
+      expectedRole === 'assistant' &&
+      /^(?:system|assistant|char|model)\s*[:：]|^<[A-Za-z][A-Za-z0-9_.:-]*>/i.test(msgText));
+  if (!isSystemizedMsg) return false;
+
+  // Require an explicit system/role/XML envelope OR >= 8-char exact match when role differs,
+  // so short exact `user: 계속` / `assistant: 응` matches cleanly (SYS-1) while random short
+  // system directives never match a stored turn.
+  const hasExplicitEnvelope =
+    /^(?:system|assistant|char|user|model)\s*[:：]/i.test(msgText) ||
+    (charName && new RegExp(`^${escapeRegexLiteral(charName.trim())}\\s*[:：]`, 'i').test(msgText)) ||
+    /^<[A-Za-z][A-Za-z0-9_.:-]{0,31}(?:\s[^>\n]{0,120})?>[\s\S]*<\/[A-Za-z][A-Za-z0-9_.:-]{0,31}>$/.test(msgText);
+  if (!hasExplicitEnvelope && targetRaw.length < 8) {
+    return false;
+  }
+  return unwrapMatchesExactly(true);
 }
 
 export function isChatTurnMessage(msg, chatMessageIds) {
@@ -331,9 +980,9 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         String(curLastMsg.content || '').replace(/\r\n?/g, '\n').includes(normTarget));
 
     if (!alreadyCovered) {
-      const maxWrapperLen = Math.max(1500, normTarget.length * 4);
-      let exactOrSuffixIdx = -1;
-      let boundedIdx = -1;
+      const targetSeqEntry = { role: 'user', rawText: normTarget, fp: `user\0${normTarget}` };
+      const charNameForRescue = typeof chatMeta?.charName === 'string' ? chatMeta.charName : '';
+      let chosenIdx = -1;
       for (let i = list.length - 1; i > curLastIdx; i--) {
         const m = list[i];
         if (!m || m.role !== 'user') continue;
@@ -343,30 +992,20 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         const normContent = String(m.content || '').replace(/\r\n?/g, '\n');
         const normTrim = normContent.trim();
         if (normTrim === normTarget) {
-          exactOrSuffixIdx = i;
+          chosenIdx = i;
           break;
         }
-        // Giant post-history memory/lore blocks (e.g. 5k-token summaries quoting short past user
-        // inputs like "다음 이어서 계속") must never be misclassified as the active user turn.
-        if (normTrim.length > maxWrapperLen) continue;
+        // Strict deterministic envelope matching only (no loose line-bounded prose containment, R2-H6-4).
         if (
-          exactOrSuffixIdx < 0 &&
-          normTarget.length >= 4 &&
-          normTrim.length > normTarget.length &&
-          normTrim.endsWith(normTarget) &&
-          normTrim[normTrim.length - normTarget.length - 1] === '\n'
+          chosenIdx < 0 &&
+          matchesWrappedOrSystemizedTurn(m, targetSeqEntry, {
+            charName: charNameForRescue,
+            allowSystemized: false,
+          })
         ) {
-          exactOrSuffixIdx = i;
-        } else if (
-          boundedIdx < 0 &&
-          normTarget.length >= 6 &&
-          normContent.length > normTarget.length &&
-          hasLineBoundedText(normContent, normTarget)
-        ) {
-          boundedIdx = i;
+          chosenIdx = i;
         }
       }
-      const chosenIdx = exactOrSuffixIdx >= 0 ? exactOrSuffixIdx : boundedIdx;
       if (chosenIdx >= 0) {
         chatIndices.push(chosenIdx);
         if (lastActiveUserChatId) {
@@ -558,17 +1197,11 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
           }
           if (normTrim.length > maxWrapperLen) continue;
           if (
-            anchorNorm.length >= 4 &&
-            normTrim.length > anchorNorm.length &&
-            normTrim.endsWith(anchorNorm) &&
-            normTrim[normTrim.length - anchorNorm.length - 1] === '\n'
-          ) {
-            exactMatches.push(i);
-          } else if (
-            i < curLast &&
-            anchorNorm.length >= 6 &&
-            normContent.length > anchorNorm.length &&
-            hasLineBoundedText(normContent, anchorNorm)
+            matchesWrappedOrSystemizedTurn(
+              m,
+              { role: anchorRole, rawText: anchorNorm, fp: `${anchorRole}\0${anchorNorm}` },
+              { charName: typeof chatMeta?.charName === 'string' ? chatMeta.charName : '', allowSystemized: false }
+            )
           ) {
             boundedMatches.push(i);
           }
@@ -646,6 +1279,151 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
 
     if (addedAnyHistorical) {
       chatIndices.sort((a, b) => a - b);
+    }
+  } else if (chatIndices.length === 0 && historicalRescued.length > 0 && list.length > 0) {
+    // Also recover previously-anchored `sendChatAsSystem` (`role: 'system'`) streams — plus any
+    // interleaved stripped `user`/`assistant` turns from `system_assist + marks:'none'` — on
+    // historical snapshots where `storeTurnSequence` is not attached (P0-C, SYS-1).
+    const hasSysAnchor = historicalRescued.some(
+      (a) => a && a.role === 'system' && typeof a.chatId === 'string' && a.chatId.trim() && typeof a.contentNorm === 'string' && a.contentNorm.trim()
+    );
+    if (hasSysAnchor) {
+      const replayAnchors = historicalRescued.filter(
+        (a) =>
+          a &&
+          (a.role === 'system' || a.role === 'user' || a.role === 'assistant') &&
+          typeof a.chatId === 'string' &&
+          a.chatId.trim() &&
+          typeof a.contentNorm === 'string' &&
+          a.contentNorm.trim()
+      );
+      let newChatIdx = -1;
+      for (let i = 0; i < list.length; i++) {
+        if (isNewChatMarker(list[i])) {
+          newChatIdx = i;
+          break;
+        }
+      }
+      let scanFrom = newChatIdx >= 0 ? newChatIdx + 1 : 0;
+      for (const a of replayAnchors) {
+        const targetNorm = a.contentNorm.replace(/\r\n?/g, '\n').trim();
+        for (let i = scanFrom; i < list.length; i++) {
+          const m = list[i];
+          if (!m || m.role !== a.role || isNewChatMarker(m) || isJevcacheSyntheticMessage(m)) continue;
+          const mNorm = typeof m.content === 'string' ? m.content.replace(/\r\n?/g, '\n').trim() : '';
+          if (mNorm === targetNorm) {
+            chatIndices.push(i);
+            rescuedAnchors.set(i, a.chatId.trim());
+            scanFrom = i + 1;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Recover verified `sendChatAsSystem` (`role: 'system'` / `system: `-prefixed) historical turns
+  // in strict chronological 1-to-1 order against `chatMeta.storeTurnSequence` so downstream
+  // partitioning and rewrite detection never drop systemized assistant replies (P0-C, SYS-1).
+  const storeSeqForSys = Array.isArray(chatMeta?.storeTurnSequence) ? chatMeta.storeTurnSequence : null;
+  if (storeSeqForSys && storeSeqForSys.length > 0 && list.length > 0) {
+    let newChatIdx = -1;
+    for (let i = 0; i < list.length; i++) {
+      if (isNewChatMarker(list[i])) {
+        newChatIdx = i;
+        break;
+      }
+    }
+    const existingSet = new Set(chatIndices);
+    const charNameForSys = typeof chatMeta?.charName === 'string' ? chatMeta.charName : '';
+    const hasSystemizedTurnInList = list.some(
+      (m, idx) =>
+        idx > newChatIdx &&
+        !existingSet.has(idx) &&
+        m &&
+        m.role === 'system' &&
+        m.removable !== false &&
+        !isNewChatMarker(m) &&
+        !isJevcacheSyntheticMessage(m) &&
+        !(typeof m.name === 'string' && m.name.startsWith('example_')) &&
+        !(typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) &&
+        storeSeqForSys.some((se) =>
+          matchesWrappedOrSystemizedTurn(m, se, { charName: charNameForSys, allowSystemized: true })
+        )
+    );
+    if (hasSystemizedTurnInList) {
+      // Align backward from the latest live store turn so sliding windows with repeated text
+      // (e.g. `Open the door.` -> `Open the door.`) bind to the newest occurrence rather than
+      // the oldest historical turn (R2-SYS-2).
+      const matchedSeqPosByListIdx = new Map();
+      let seqCursor = storeSeqForSys.length - 1;
+      for (let idxPos = chatIndices.length - 1; idxPos >= 0; idxPos--) {
+        const ci = chatIndices[idxPos];
+        const cm = list[ci];
+        const cmId = rescuedAnchors.get(ci) || (typeof cm?.memo === 'string' ? cm.memo.trim() : '');
+        for (let s = seqCursor; s >= 0; s--) {
+          const se = storeSeqForSys[s];
+          const hit =
+            (cmId && se.id && cmId === se.id) ||
+            matchesWrappedOrSystemizedTurn(cm, se, { charName: charNameForSys, allowSystemized: true });
+          if (hit) {
+            matchedSeqPosByListIdx.set(ci, s);
+            seqCursor = s - 1;
+            break;
+          }
+        }
+      }
+      const matchedSeqSet = new Set(matchedSeqPosByListIdx.values());
+      const scanStart = newChatIdx >= 0 ? newChatIdx + 1 : 0;
+      const scanEnd = list.length - 1;
+      let addedSystemized = false;
+      let maxSeqSearch = storeSeqForSys.length - 1;
+      for (let i = scanEnd; i >= scanStart; i--) {
+        if (matchedSeqPosByListIdx.has(i)) {
+          maxSeqSearch = Math.min(maxSeqSearch, matchedSeqPosByListIdx.get(i) - 1);
+          continue;
+        }
+        if (existingSet.has(i)) continue;
+        const m = list[i];
+        if (!m || isNewChatMarker(m) || isJevcacheSyntheticMessage(m)) continue;
+        if (m.removable === false) continue;
+        // Recover both systemized turns (`role: 'system'`) AND unmarked stripped `user`/`assistant`
+        // turns chronologically alongside them so mixed `system_assist + marks:'none'` layouts never
+        // leave the real active user out of `chatIndices` (SYS-1).
+        if (m.role !== 'system' && m.role !== 'user' && m.role !== 'assistant') continue;
+        if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
+        if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
+
+        let lowerSeqBound = 0;
+        let upperSeqBound = maxSeqSearch;
+        for (const [ci, sp] of matchedSeqPosByListIdx.entries()) {
+          if (ci < i && sp + 1 > lowerSeqBound) {
+            lowerSeqBound = sp + 1;
+          }
+          if (ci > i && sp - 1 < upperSeqBound) {
+            upperSeqBound = sp - 1;
+          }
+        }
+        for (let s = upperSeqBound; s >= lowerSeqBound; s--) {
+          if (matchedSeqSet.has(s)) continue;
+          const se = storeSeqForSys[s];
+          if (matchesWrappedOrSystemizedTurn(m, se, { charName: charNameForSys, allowSystemized: true })) {
+            chatIndices.push(i);
+            existingSet.add(i);
+            matchedSeqSet.add(s);
+            matchedSeqPosByListIdx.set(i, s);
+            if (se.id) {
+              rescuedAnchors.set(i, se.id);
+            }
+            maxSeqSearch = s - 1;
+            addedSystemized = true;
+            break;
+          }
+        }
+      }
+      if (addedSystemized) {
+        chatIndices.sort((a, b) => a - b);
+      }
     }
   }
 
@@ -1361,6 +2139,7 @@ export function analyzeShiftedTailSlots(
     let lockedKeepAtTail = false;
     let lockReason = null;
 
+    const tailSlotLock = getTailSlotLockReason(cm) || getTailSlotLockReason(pm);
     if (
       (!isStatic && newTailFps.has(prevFp)) ||
       (Number.isInteger(activeTurnIndex) && activeTurnIndex === cIdx) ||
@@ -1370,6 +2149,9 @@ export function analyzeShiftedTailSlots(
       lockedKeepAtTail = true;
       lockReason = 'active_turn_slot';
       activeTurnNegOffset = negOffset;
+    } else if (tailSlotLock) {
+      lockedKeepAtTail = true;
+      lockReason = tailSlotLock;
     } else if (hasMultimodal(cm) || hasMultimodal(pm)) {
       lockedKeepAtTail = true;
       lockReason = 'multimodal';
@@ -1457,6 +2239,7 @@ export function analyzeSingleTurnTailSlots(
     let lockedKeepAtTail = false;
     let lockReason = null;
 
+    const tailSlotLock = getTailSlotLockReason(cm);
     if (
       (Number.isInteger(activeTurnIndex) && activeTurnIndex === cIdx) ||
       cm?.removable === true ||
@@ -1465,6 +2248,9 @@ export function analyzeSingleTurnTailSlots(
       lockedKeepAtTail = true;
       lockReason = 'active_turn_slot';
       activeTurnNegOffset = negOffset;
+    } else if (tailSlotLock) {
+      lockedKeepAtTail = true;
+      lockReason = tailSlotLock;
     } else if (hasMultimodal(cm)) {
       lockedKeepAtTail = true;
       lockReason = 'multimodal';
@@ -1656,6 +2442,7 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
 
   const isEligibleCandidate = (slot, msg) => {
     if (!msg || msg.role !== slot.role) return false;
+    if (getTailSlotLockReason(msg)) return false;
     if (hasMultimodal(msg) || isContinueMessage(msg) || isNewChatMarker(msg) || isJevcacheSyntheticMessage(msg)) {
       return false;
     }
@@ -1709,10 +2496,45 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     matchedPostIndices.add(pair.idx);
   }
 
+  // Detect protected counterparts BEFORE permissive Pass 2.5 scale-based fallback so a newly
+  // locked slot (e.g. gaining `cachePoint` or changing role while keeping its signature) can NEVER
+  // be hidden by another similar-sized card claiming its frozen slot (BP-1, R2-BP-1).
+  let protectedConflictCount = 0;
+  const protectedConflictedSlots = new Set();
+  for (const s of unmatched) {
+    if (matchesByNegOffset.has(s.negOffset)) continue;
+    const expectedIdx = count - Number(s.preferredNegOffset || s.negOffset || 0);
+    const sigChars = Number(s.signature?.chars || 0);
+    for (let idx = 0; idx < count; idx++) {
+      if (matchedPostIndices.has(idx)) continue;
+      const msg = list[idx];
+      if (!msg || !getTailSlotLockReason(msg)) continue;
+      const hasSig = Boolean(s.signature?.headText);
+      // Allow role-agnostic strong content match when a locked card also changed role (`user -> system`).
+      const sigMatch = hasSig
+        ? scoreTailSlotSignature(s.signature, msg) >= 0.45
+        : idx === expectedIdx && msg.role === s.role;
+      const nearbyRewrittenBpMatch =
+        !sigMatch &&
+        hasCacheBreakpoint(msg) &&
+        msg.role === s.role &&
+        Math.abs(idx - expectedIdx) <= 1 &&
+        sigChars >= 400 &&
+        typeof msg.content === 'string' &&
+        msg.content.length / Math.max(1, sigChars) >= 0.35 &&
+        msg.content.length / Math.max(1, sigChars) <= 2.8;
+      if (sigMatch || nearbyRewrittenBpMatch) {
+        protectedConflictCount += 1;
+        protectedConflictedSlots.add(s.negOffset);
+        break;
+      }
+    }
+  }
+
   // Pass 2.5: role + scale + nearby-offset fallback for large (>= 1,200-char) rolling
   // `freeze_base_and_diff` cards whose opening lines were rewritten by an auxiliary LLM.
   for (const s of unmatched) {
-    if (matchesByNegOffset.has(s.negOffset)) continue;
+    if (matchesByNegOffset.has(s.negOffset) || protectedConflictedSlots.has(s.negOffset)) continue;
     if (s.action !== 'freeze_base_and_diff') continue;
     const sigChars = Number(s.signature?.chars || 0);
     if (sigChars < 1200) continue;
@@ -1744,7 +2566,7 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
 
   // Pass 3: legacy fallback (plans without signatures when list.length >= tailPlan.postCount)
   for (const s of unmatched) {
-    if (matchesByNegOffset.has(s.negOffset) || s.signature?.headText || s.dynamicAppend) continue;
+    if (matchesByNegOffset.has(s.negOffset) || protectedConflictedSlots.has(s.negOffset) || s.signature?.headText || s.dynamicAppend) continue;
     const idx = count - s.negOffset;
     if (idx >= 0 && idx < count && !matchedPostIndices.has(idx) && isEligibleCandidate(s, list[idx])) {
       matchesByNegOffset.set(s.negOffset, idx);
@@ -1784,6 +2606,7 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     baselineMatchedCount,
     baselineMatchedWeight,
     baselineTotalWeight,
+    protectedConflictCount,
   };
 }
 
@@ -1983,6 +2806,7 @@ export function freezeHeavyKeptTailSlots(
     if (tok < minSlotTokens) continue;
     if (kIdx === activeTurnIndexInPost) continue;
     if (rawMsg.removable === true) continue;
+    if (getTailSlotLockReason(rawMsg)) continue;
     if (typeof rawMsg.memo === 'string' && chatMessageIds && chatMessageIds.has(rawMsg.memo)) {
       continue;
     }
@@ -2168,6 +2992,16 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount) {
   const activeSlots = tailPlan.slots.filter(
     (s) => s && (s.action === 'hoist_static_to_prefix' || s.action === 'freeze_base_and_diff')
   );
+  if (
+    activeSlots.some((s) => {
+      if (s.role !== 'assistant') return false;
+      const sigChars = Number(s.signature?.chars || 0);
+      const firstLine = String(s.signature?.firstLine || '').trim();
+      return !isLargeStructuredAssistantArchive(firstLine, sigChars);
+    })
+  ) {
+    return false;
+  }
   if (activeSlots.length === 0) return postCount >= tailPlan.postCount;
 
   const hasSignatures = activeSlots.some((s) => Boolean(s.signature?.headText));
@@ -2180,6 +3014,7 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount) {
       const cm = curr[curr.length - s.negOffset];
       if (!cm) return false;
       if (cm.role !== s.role) return false;
+      if (getTailSlotLockReason(cm)) return false;
       if (hasMultimodal(cm) || isContinueMessage(cm) || isNewChatMarker(cm)) return false;
     }
     return true;
@@ -2187,6 +3022,9 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount) {
 
   const postSlice = curr.slice(-postCount);
   const matchInfo = matchTailSlotsInPostMessages(tailPlan, postSlice);
+  if ((matchInfo.protectedConflictCount || 0) > 0) {
+    return false;
+  }
 
   // Judge structural validity primarily against baseline (non-dynamic) slots when any exist, so
   // a transient mid-Epoch card dynamically frozen on Turn T and absent on Turn T+2 never invalidates
@@ -3070,7 +3908,38 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
   };
 }
 
-function extractChatMetaFromChatObj(chatObj) {
+function extractGreetingCandidates(charObj, chatObj) {
+  const seen = new Set();
+  const out = [];
+  const add = (val) => {
+    if (typeof val !== 'string') return;
+    const trimmed = val.replace(/\r\n?/g, '\n').trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  const alt = Array.isArray(charObj?.alternateGreetings) ? charObj.alternateGreetings : [];
+  // Strictly honor explicit `chat.fmIndex` selection when provided by the host (H6-4):
+  // `-1` selects only `firstMessage`; `>= 0` selects only `alternateGreetings[fmIndex]`.
+  if (Number.isInteger(chatObj?.fmIndex)) {
+    if (chatObj.fmIndex === -1) {
+      add(charObj?.firstMessage);
+      return out;
+    }
+    if (chatObj.fmIndex >= 0 && chatObj.fmIndex < alt.length) {
+      add(alt[chatObj.fmIndex]);
+      return out;
+    }
+  }
+  add(charObj?.firstMessage);
+  for (const g of alt) {
+    if (out.length >= 32) break;
+    add(g);
+  }
+  return out;
+}
+
+function extractChatMetaFromChatObj(chatObj, charObj = null, charName = '') {
   const allChatIds = new Set();
   const disabledChatIds = new Set();
   const chatIdToIndex = new Map();
@@ -3111,7 +3980,7 @@ function extractChatMetaFromChatObj(chatObj) {
       if (fp) {
         storeTurnFingerprints.add(fp);
       }
-      storeTurnSequence.push({ id: cid, role: normRole, fp });
+      storeTurnSequence.push({ id: cid, role: normRole, fp, rawText: dataStr });
       if (entry.role === 'user' && dataStr) {
         lastActiveUserData = dataStr;
         lastActiveUserChatId = cid;
@@ -3129,6 +3998,8 @@ function extractChatMetaFromChatObj(chatObj) {
     lastActiveUserChatId,
     storeMessageCount: msgs.length,
     activeMessageCount,
+    greetingCandidates: extractGreetingCandidates(charObj, chatObj),
+    charName: typeof charName === 'string' ? charName : '',
   };
 }
 
@@ -3211,7 +4082,7 @@ export async function resolveChatScope(api, messages, settings) {
       if (chat && typeof chat === 'object') {
         chatId = String(chat.id || (chatIdx >= 0 ? `chat_${chatIdx}` : 'default'));
         if (Array.isArray(chat.message)) {
-          chatMeta = extractChatMetaFromChatObj(chat);
+          chatMeta = extractChatMetaFromChatObj(chat, char, charName);
           storeMessageCount = chatMeta.storeMessageCount;
           for (const cid of chatMeta.allChatIds) {
             chatMessageIds.add(cid);

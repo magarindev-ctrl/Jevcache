@@ -69,7 +69,7 @@ export async function buildBundleInMemory({ lineEnding = 'LF' } = {}) {
     `//@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js`,
   ].join('\n');
 
-  const bundle = `${header}\n\n(() => {\n  'use strict';\n\n${chunks.join('\n\n')}\n\n  if (typeof initJevcachePlugin === 'function') {\n    initJevcachePlugin();\n  }\n})();\n`;
+  const bundle = `${header}\n\n(() => {\n  'use strict';\n\n${chunks.join('\n\n')}\n\n  if (typeof initJevcachePlugin === 'function') {\n    Promise.resolve(initJevcachePlugin()).catch((err) => {\n      try {\n        console.error('[Jevcache] Plugin initialization failed:', err);\n      } catch {\n        // Ignore console errors\n      }\n    });\n  }\n})();\n`;
 
   // Verify syntax before returning.
   new vm.Script(bundle, { filename: 'dist/jevcache.js' });

@@ -9926,7 +9926,10 @@ test('Review #19 regressions: H6-R6 forked chat mismatch, H6-R7 marker-stripped 
 
     // Establish Chat B (forked after u1, a1 -> other-u2) and Chat A (u1, a1, u2)
     currentChatIdx = 1;
+    const fullB = [...chatMessages[1]];
+    chatMessages[1] = fullB.slice(0, 1);
     await ctrl.handleBeforeRequest(mkForkTurn(48, ['u1']), 'model');
+    chatMessages[1] = fullB;
     await ctrl.handleBeforeRequest(mkForkTurn(41, ['u1', 'a1', 'other-u2']), 'model');
     currentChatIdx = 0;
     await ctrl.handleBeforeRequest(mkForkTurn(100, ['u1']), 'model');
@@ -10330,20 +10333,29 @@ test('Review #20 regressions: H6-R8 cold-start baseline guard, H6-R9 empty-conte
       sharedPost,
     ];
 
+    const fullShared0 = [...chatData[0].message];
+    const fullShared1 = [...chatData[1].message];
+
     currentChatIdx = 0;
+    chatData[0].message = fullShared0.slice(0, 1);
     await ctrl.handleBeforeRequest(mkShared(100, ['u1']), 'model');
+    chatData[0].message = fullShared0;
     const a2 = await ctrl.handleBeforeRequest(mkShared(90, ['u1', 'a1', 'u2']), 'model');
     assert.ok(a2.some((m) => m.name === DELTA_MSG_NAME), 'H6-R10: Chat A Turn 2 must emit delta');
 
     currentChatIdx = 1;
+    chatData[1].message = fullShared1.slice(0, 1);
     await ctrl.handleBeforeRequest(mkShared(48, ['other-u1']), 'model');
+    chatData[1].message = fullShared1;
     const b2 = await ctrl.handleBeforeRequest(mkShared(41, ['other-u1', 'other-a1', 'other-u2']), 'model');
     assert.ok(b2.some((m) => m.name === DELTA_MSG_NAME), 'H6-R10: Chat B with shared non-removable post instruction must still cache and emit delta');
 
     // Also verify clearAllScopes resets in-memory scope registries cleanly
     await ctrl.clearAllScopes();
     currentChatIdx = 1;
+    chatData[1].message = fullShared1.slice(0, 1);
     await ctrl.handleBeforeRequest(mkShared(48, ['other-u1']), 'model');
+    chatData[1].message = fullShared1;
     const b2AfterClear = await ctrl.handleBeforeRequest(mkShared(41, ['other-u1', 'other-a1', 'other-u2']), 'model');
     assert.ok(b2AfterClear.some((m) => m.name === DELTA_MSG_NAME), 'H6-R10: Chat B must cache cleanly after clearAllScopes');
   }
@@ -10505,13 +10517,20 @@ test('Review #21 regressions: H6-R11 greeting-only cold start, H6-R12 partially 
       sharedAssistantPost,
     ];
 
+    const fullAssist0 = [...chatData[0].message];
+    const fullAssist1 = [...chatData[1].message];
+
     currentChatIdx = 0;
+    chatData[0].message = fullAssist0.slice(0, 1);
     await ctrl.handleBeforeRequest(mkSharedAssist(100, ['u1']), 'model');
+    chatData[0].message = fullAssist0;
     const a2 = await ctrl.handleBeforeRequest(mkSharedAssist(90, ['u1', 'a1', 'u2']), 'model');
     assert.ok(a2.some((m) => m.name === DELTA_MSG_NAME), 'H6-R13: Chat A Turn 2 must emit delta');
 
     currentChatIdx = 1;
+    chatData[1].message = fullAssist1.slice(0, 1);
     await ctrl.handleBeforeRequest(mkSharedAssist(48, ['other-u1']), 'model');
+    chatData[1].message = fullAssist1;
     const b2 = await ctrl.handleBeforeRequest(mkSharedAssist(41, ['other-u1', 'other-a1', 'other-u2']), 'model');
     assert.ok(b2.some((m) => m.name === DELTA_MSG_NAME), 'H6-R13: Chat B with shared non-removable assistant post card must still cache and emit delta');
   }

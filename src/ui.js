@@ -194,6 +194,8 @@ export function createSettingsUI(controller) {
       stats,
       logs,
       currentScopeInfo,
+      hookStatus,
+      diagStatus,
     ] = await Promise.all([
       controller.getSettings(),
       controller.getApiKey('openrouter'),
@@ -203,6 +205,8 @@ export function createSettingsUI(controller) {
       controller.getStats(),
       controller.getLogs(),
       controller.getCurrentScopeSummary(),
+      typeof controller.getHookStatus === 'function' ? controller.getHookStatus() : null,
+      typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null,
     ]);
     const apiKeys = {
       openrouter: openrouterApiKey,
@@ -241,8 +245,18 @@ export function createSettingsUI(controller) {
           type: 'button',
           text: '기준점 초기화',
           onClick: async () => {
-            const res = await controller.manualResetCurrentScope();
-            setStatus('ok', `현재 채팅(${res.scopeKey})의 캐시 기준점을 초기화했습니다.`);
+            try {
+              const res = await controller.manualResetCurrentScope();
+              const diagAfter =
+                typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+              if (res?.resetOk === false || diagAfter?.lastScopeDeleteFailed) {
+                setStatus('err', `현재 채팅(${res?.scopeKey || '-'})의 캐시 기준점 삭제에 실패했습니다.`);
+              } else {
+                setStatus('ok', `현재 채팅(${res.scopeKey})의 캐시 기준점을 초기화했습니다.`);
+              }
+            } catch {
+              setStatus('err', '현재 채팅의 캐시 기준점 초기화 중 저장소 오류가 발생했습니다.');
+            }
             await render();
           },
         }),
@@ -301,6 +315,30 @@ export function createSettingsUI(controller) {
       );
     }
 
+    if (
+      diagStatus &&
+      (diagStatus.pluginWriteFailureCount > 0 || diagStatus.localWriteFailureCount > 0)
+    ) {
+      body.appendChild(
+        el('div', {
+          className: 'jc-status warn',
+          text: `저장소 쓰기 실패 감지: pluginStorage ${diagStatus.pluginWriteFailureCount || 0}건 / localStorage ${diagStatus.localWriteFailureCount || 0}건 (최근 키: ${diagStatus.lastPluginWriteFailedKey || diagStatus.lastLocalWriteFailedKey || '-'}). 설정, 캐시 스냅샷, 진단 로그 또는 통계가 일부 저장되지 않았을 수 있습니다.`,
+        })
+      );
+    }
+
+    if (hookStatus && (hookStatus.registrationState === 'permission_denied' || hookStatus.registrationState === 'failed')) {
+      body.appendChild(
+        el('div', {
+          className: 'jc-status err',
+          text:
+            hookStatus.registrationState === 'permission_denied'
+              ? '오류: RisuAI의 replacer 권한이 거부되어 beforeRequest 훅이 등록되지 않았습니다. 플러그인 권한 설정에서 replacer 권한을 허용한 뒤 다시 로드해 주세요.'
+              : `오류: beforeRequest 훅 등록에 실패했습니다 (${hookStatus.registrationError || '원인 미상'}).`,
+        })
+      );
+    }
+
     if (statusBanner) {
       body.appendChild(
         el('div', {
@@ -313,9 +351,9 @@ export function createSettingsUI(controller) {
     if (activeTab === 'settings') {
       body.appendChild(buildSettingsTab(settings, apiKeys, storageKind, currentScopeInfo));
     } else if (activeTab === 'stats') {
-      body.appendChild(buildStatsTab(stats));
+      body.appendChild(buildStatsTab(stats, hookStatus));
     } else {
-      body.appendChild(buildLogsTab(logs));
+      body.appendChild(buildLogsTab(logs, hookStatus));
     }
 
     shell.appendChild(body);
@@ -539,32 +577,50 @@ export function createSettingsUI(controller) {
             return;
           }
         }
-        await controller.saveApiKey(keyInput.value, targetProvider);
-        delete uiKeyDrafts[targetProvider];
-        uiProvider = targetProvider;
-        if (targetProvider === 'custom') {
-          await controller.saveSettings({
-            ...settings,
-            apiProvider: 'custom',
-            customApiUrl: draft.customApiUrl.trim(),
-            customModel: draft.customModel.trim(),
-          });
-          uiCustomUrlDraft = null;
-          uiCustomModelDraft = null;
-          setStatus(
-            'ok',
-            `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
-          );
-        } else {
-          if (targetProvider !== resolveApiProvider(settings)) {
-            await controller.saveSettings({ ...settings, apiProvider: targetProvider });
+        try {
+          await controller.saveApiKey(keyInput.value, targetProvider);
+          delete uiKeyDrafts[targetProvider];
+          uiProvider = targetProvider;
+          if (targetProvider === 'custom') {
+            await controller.saveSettings({
+              ...settings,
+              apiProvider: 'custom',
+              customApiUrl: draft.customApiUrl.trim(),
+              customModel: draft.customModel.trim(),
+            });
+            uiCustomUrlDraft = null;
+            uiCustomModelDraft = null;
+            const diagAfterCustom =
+              typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+            if (diagAfterCustom?.lastApiKeyWriteFailed || diagAfterCustom?.lastSettingsWriteFailed) {
+              setStatus('err', '커스텀 API 설정 또는 키 저장에 실패했습니다. 저장소 쓰기가 거부되었습니다.');
+            } else {
+              setStatus(
+                'ok',
+                `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
+              );
+            }
+          } else {
+            let changedProvider = false;
+            if (targetProvider !== resolveApiProvider(settings)) {
+              changedProvider = true;
+              await controller.saveSettings({ ...settings, apiProvider: targetProvider });
+            }
+            const diagAfterKey =
+              typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+            if (diagAfterKey?.lastApiKeyWriteFailed || (changedProvider && diagAfterKey?.lastSettingsWriteFailed)) {
+              setStatus('err', `${meta.label} 키 또는 공급자 설정 저장에 실패했습니다. 저장소 쓰기가 거부되었습니다.`);
+            } else {
+              setStatus(
+                'ok',
+                keyInput.value.trim()
+                  ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
+                  : `저장된 ${meta.label} 키를 삭제했습니다.`
+              );
+            }
           }
-          setStatus(
-            'ok',
-            keyInput.value.trim()
-              ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
-              : `저장된 ${meta.label} 키를 삭제했습니다.`
-          );
+        } catch {
+          setStatus('err', `${meta.label} 키 또는 설정 저장 중 저장소 오류가 발생했습니다.`);
         }
         await render();
       },
@@ -1108,11 +1164,21 @@ export function createSettingsUI(controller) {
                   return;
                 }
               }
-              await controller.saveSettings(draft);
-              uiProvider = resolveApiProvider(draft);
-              uiCustomUrlDraft = null;
-              uiCustomModelDraft = null;
-              setStatus('ok', '설정을 저장했습니다.');
+              try {
+                await controller.saveSettings(draft);
+                uiProvider = resolveApiProvider(draft);
+                uiCustomUrlDraft = null;
+                uiCustomModelDraft = null;
+                const diagAfterSave =
+                  typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+                if (diagAfterSave?.lastSettingsWriteFailed) {
+                  setStatus('err', '설정 저장에 실패했습니다. 플러그인 저장소 쓰기가 거부되었습니다.');
+                } else {
+                  setStatus('ok', '설정을 저장했습니다.');
+                }
+              } catch {
+                setStatus('err', '설정 저장 중 저장소 오류가 발생했습니다.');
+              }
               await render();
             },
           }),
@@ -1121,11 +1187,21 @@ export function createSettingsUI(controller) {
             type: 'button',
             text: '기본값 복원',
             onClick: async () => {
-              await controller.saveSettings(DEFAULT_SETTINGS);
-              uiProvider = DEFAULT_SETTINGS.apiProvider;
-              uiCustomUrlDraft = null;
-              uiCustomModelDraft = null;
-              setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
+              try {
+                await controller.saveSettings(DEFAULT_SETTINGS);
+                uiProvider = DEFAULT_SETTINGS.apiProvider;
+                uiCustomUrlDraft = null;
+                uiCustomModelDraft = null;
+                const diagAfterReset =
+                  typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+                if (diagAfterReset?.lastSettingsWriteFailed) {
+                  setStatus('err', '기본값 복원 저장에 실패했습니다. 플러그인 저장소 쓰기가 거부되었습니다.');
+                } else {
+                  setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
+                }
+              } catch {
+                setStatus('err', '기본값 복원 중 저장소 오류가 발생했습니다.');
+              }
               await render();
             },
           }),
@@ -1135,8 +1211,18 @@ export function createSettingsUI(controller) {
           type: 'button',
           text: '전체 채팅 기준점 초기화',
           onClick: async () => {
-            await controller.clearAllScopes();
-            setStatus('warn', '저장된 모든 채팅의 캐시 기준점을 초기화했습니다.');
+            try {
+              const clearedOk = await controller.clearAllScopes();
+              const diagAfterClear =
+                typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+              if (clearedOk === false || diagAfterClear?.lastScopeDeleteFailed) {
+                setStatus('err', '일부 채팅 기준점 삭제에 실패했습니다. 저장소 상태를 확인해 주세요.');
+              } else {
+                setStatus('warn', '저장된 모든 채팅의 캐시 기준점을 초기화했습니다.');
+              }
+            } catch {
+              setStatus('err', '전체 채팅 기준점 초기화 중 저장소 오류가 발생했습니다.');
+            }
             await render();
           },
         }),
@@ -1147,7 +1233,41 @@ export function createSettingsUI(controller) {
     return frag;
   }
 
-  function buildStatsTab(stats) {
+  function formatHookStatusSummary(hookStatus) {
+    if (!hookStatus) return '';
+    const isVerifiedSinceRegister =
+      typeof hookStatus.hookVerifiedInvoked === 'boolean'
+        ? hookStatus.hookVerifiedInvoked
+        : hookStatus.hookInvocations > 0;
+    const regLabel =
+      hookStatus.registrationState === 'registered'
+        ? isVerifiedSinceRegister
+          ? '활성 확인됨'
+          : '등록 시도됨 (호출 대기)'
+        : hookStatus.registrationState === 'permission_denied'
+          ? '권한 거부됨'
+          : hookStatus.registrationState === 'failed'
+            ? '등록 실패'
+            : hookStatus.registrationState === 'unloaded'
+              ? hookStatus.unloadCleanupFailed
+                ? '언로드됨 (정리 실패)'
+                : '언로드됨'
+              : '미등록/직접호출';
+    const parts = [
+      `훅 상태: ${regLabel} (${hookStatus.hookOrder || '-'})`,
+      `호출 ${hookStatus.hookInvocations || 0}회 (메인 ${hookStatus.mainModelInvocations || 0}회)`,
+      `패스스루 ${hookStatus.passthroughCount || 0}회`,
+    ];
+    if (hookStatus.lastModelMode) {
+      parts.push(`최근 모드: ${hookStatus.lastModelMode}`);
+    }
+    if (hookStatus.lastPassthroughReason) {
+      parts.push(`최근 패스스루: ${hookStatus.lastPassthroughReason}`);
+    }
+    return parts.join(' · ');
+  }
+
+  function buildStatsTab(stats, hookStatus = null) {
     const avgLatency =
       stats.jevCalls > 0 ? Math.round(stats.jevTotalLatencyMs / stats.jevCalls) : 0;
     const fastRate =
@@ -1184,8 +1304,18 @@ export function createSettingsUI(controller) {
           type: 'button',
           text: '통계 초기화',
           onClick: async () => {
-            await controller.resetStats();
-            setStatus('warn', '통계를 초기화했습니다.');
+            try {
+              await controller.resetStats();
+              const diagAfter =
+                typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+              if (diagAfter?.lastStatsWriteFailed) {
+                setStatus('err', '통계 초기화 저장에 실패했습니다.');
+              } else {
+                setStatus('warn', '통계를 초기화했습니다.');
+              }
+            } catch {
+              setStatus('err', '통계 초기화 중 저장소 오류가 발생했습니다.');
+            }
             await render();
           },
         }),
@@ -1234,10 +1364,18 @@ export function createSettingsUI(controller) {
           }),
         ]),
       ]),
+      ...(hookStatus
+        ? [
+            el('p', {
+              className: `jc-help${hookStatus.passthroughCount > 0 ? ' warn' : ''}`,
+              text: formatHookStatusSummary(hookStatus),
+            }),
+          ]
+        : []),
     ]);
   }
 
-  function buildLogsTab(logs) {
+  function buildLogsTab(logs, hookStatus = null) {
     const list = el('div', { className: 'jc-log-list' });
     if (!logs || logs.length === 0) {
       list.appendChild(el('p', { className: 'jc-help', text: '기록된 진단 로그가 없습니다.' }));
@@ -1285,8 +1423,18 @@ export function createSettingsUI(controller) {
             type: 'button',
             text: '비우기',
             onClick: async () => {
-              await controller.clearLogs();
-              setStatus('warn', '진단 로그를 비웠습니다.');
+              try {
+                const cleared = await controller.clearLogs();
+                const diagAfter =
+                  typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
+                if (cleared === false || diagAfter?.lastLogsWriteFailed) {
+                  setStatus('err', '진단 로그 비우기 저장에 실패했습니다.');
+                } else {
+                  setStatus('warn', '진단 로그를 비웠습니다.');
+                }
+              } catch {
+                setStatus('err', '진단 로그 비우기 중 저장소 오류가 발생했습니다.');
+              }
               await render();
             },
           }),
@@ -1296,6 +1444,14 @@ export function createSettingsUI(controller) {
         className: 'jc-help',
         text: '진단 로그는 요청 메타데이터·판정 요약만 기록하며 API 키와 Authorization 헤더를 자동 마스킹합니다. 원치 않으면 설정 탭의 진단 로그 옵션을 끌 수 있습니다.',
       }),
+      ...(hookStatus
+        ? [
+            el('p', {
+              className: `jc-help${hookStatus.passthroughCount > 0 ? ' warn' : ''}`,
+              text: formatHookStatusSummary(hookStatus),
+            }),
+          ]
+        : []),
       list,
     ]);
   }

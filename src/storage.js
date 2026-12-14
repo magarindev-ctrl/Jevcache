@@ -110,6 +110,20 @@ export function createStorage(api) {
   const scopeGenerations = new Map();
   let globalGeneration = 0;
   let liveDebugLogging = null;
+  const diagnosticStatus = {
+    pluginWriteFailureCount: 0,
+    lastPluginWriteFailedKey: null,
+    lastPluginWriteFailedAt: null,
+    localWriteFailureCount: 0,
+    lastLocalWriteFailedKey: null,
+    lastLocalWriteFailedAt: null,
+    lastSettingsWriteFailed: false,
+    lastApiKeyWriteFailed: false,
+    lastScopeWriteFailed: false,
+    lastScopeDeleteFailed: false,
+    lastStatsWriteFailed: false,
+    lastLogsWriteFailed: false,
+  };
 
   function getScopeGeneration(scopeKey) {
     return {
@@ -207,16 +221,49 @@ export function createStorage(api) {
     return safeJsonParse(raw, fallback);
   }
 
+  function recordLocalWriteFailure(key) {
+    diagnosticStatus.localWriteFailureCount += 1;
+    diagnosticStatus.lastLocalWriteFailedKey = String(key || '');
+    diagnosticStatus.lastLocalWriteFailedAt = new Date().toISOString();
+  }
+
+  function recordPluginWriteFailure(key) {
+    diagnosticStatus.pluginWriteFailureCount += 1;
+    diagnosticStatus.lastPluginWriteFailedKey = String(key || '');
+    diagnosticStatus.lastPluginWriteFailedAt = new Date().toISOString();
+  }
+
   async function writeLocalJson(key, value) {
     const { driver, structured } = await getLocalDriver();
-    await driver.setItem(key, structured ? value : JSON.stringify(value));
+    try {
+      const res = await driver.setItem(key, structured ? value : JSON.stringify(value));
+      if (res === false) {
+        recordLocalWriteFailure(key);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      recordLocalWriteFailure(key);
+      throw err;
+    }
   }
 
   async function removeLocalKey(key) {
     const { driver } = await getLocalDriver();
     if (typeof driver.removeItem === 'function') {
-      await driver.removeItem(key);
+      try {
+        const res = await driver.removeItem(key);
+        if (res === false) {
+          recordLocalWriteFailure(key);
+          return false;
+        }
+        return true;
+      } catch (err) {
+        recordLocalWriteFailure(key);
+        throw err;
+      }
     }
+    return true;
   }
 
   async function readPluginJson(key, fallback) {
@@ -227,7 +274,17 @@ export function createStorage(api) {
 
   async function writePluginJson(key, value) {
     const { driver, structured } = getPluginDriver();
-    await driver.setItem(key, structured ? value : JSON.stringify(value));
+    try {
+      const res = await driver.setItem(key, structured ? value : JSON.stringify(value));
+      if (res === false) {
+        recordPluginWriteFailure(key);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      recordPluginWriteFailure(key);
+      throw err;
+    }
   }
 
   function scopeStorageKey(scopeKey) {
@@ -245,6 +302,10 @@ export function createStorage(api) {
     async getLocalStorageKind() {
       const info = await getLocalDriver();
       return info.kind;
+    },
+
+    getDiagnosticStatus() {
+      return { ...diagnosticStatus };
     },
 
     // --- Provider API Keys (strictly device-local, never synced to pluginStorage) ---
@@ -272,19 +333,42 @@ export function createStorage(api) {
       const trimmed = typeof apiKey === 'string' ? apiKey.trim() : '';
       return enqueue(async () => {
         if (!trimmed) {
-          await removeLocalKey(storageKey);
-          return '';
+          try {
+            const ok = await removeLocalKey(storageKey);
+            diagnosticStatus.lastApiKeyWriteFailed = !ok;
+            return '';
+          } catch (err) {
+            diagnosticStatus.lastApiKeyWriteFailed = true;
+            throw err;
+          }
         }
         const { driver, structured } = await getLocalDriver();
-        await driver.setItem(storageKey, structured ? { key: trimmed } : trimmed);
-        return trimmed;
+        try {
+          const res = await driver.setItem(storageKey, structured ? { key: trimmed } : trimmed);
+          if (res === false) {
+            recordLocalWriteFailure(storageKey);
+            diagnosticStatus.lastApiKeyWriteFailed = true;
+            return '';
+          }
+          diagnosticStatus.lastApiKeyWriteFailed = false;
+          return trimmed;
+        } catch (err) {
+          recordLocalWriteFailure(storageKey);
+          diagnosticStatus.lastApiKeyWriteFailed = true;
+          throw err;
+        }
       });
     },
 
     // --- Settings (synced pluginStorage, guaranteed API-key-free) ---
     async getSettings() {
       const raw = await readPluginJson(STORAGE_KEYS.settings, null);
-      return normalizeSettings(raw);
+      const normalized = normalizeSettings(raw);
+      // Preserve in-memory logging opt-out if settings persistence previously failed (ST-1).
+      if (liveDebugLogging === false && diagnosticStatus.lastSettingsWriteFailed) {
+        return { ...normalized, debugLogging: false };
+      }
+      return normalized;
     },
 
     async saveSettings(next) {
@@ -293,8 +377,14 @@ export function createStorage(api) {
       // honor debugLogging=false even before the serialized write finishes (M8-R2).
       liveDebugLogging = normalized.debugLogging;
       return enqueue(async () => {
-        await writePluginJson(STORAGE_KEYS.settings, normalized);
-        return normalized;
+        try {
+          const ok = await writePluginJson(STORAGE_KEYS.settings, normalized);
+          diagnosticStatus.lastSettingsWriteFailed = !ok;
+          return normalized;
+        } catch (err) {
+          diagnosticStatus.lastSettingsWriteFailed = true;
+          throw err;
+        }
       });
     },
 
@@ -330,32 +420,127 @@ export function createStorage(api) {
           turnCount: Array.isArray(payload.ledger?.turns) ? payload.ledger.turns.length : 0,
         };
 
-        // Enforce LRU cap (MAX_SCOPES)
+        // Compute LRU eviction list BEFORE committing, but defer irreversible payload removal
+        // until BOTH replacement payload and index writes succeed (R2-ST-2).
         const sortedKeys = Object.entries(scopes)
           .sort((a, b) => String(b[1]?.updatedAt || '').localeCompare(String(a[1]?.updatedAt || '')))
           .map(([k]) => k);
         const evicted = sortedKeys.slice(MAX_SCOPES);
+        const evictedMeta = new Map();
         for (const oldKey of evicted) {
+          evictedMeta.set(oldKey, scopes[oldKey]);
           delete scopes[oldKey];
-          await removeLocalKey(scopeStorageKey(oldKey));
         }
 
-        await writeLocalJson(scopeStorageKey(scopeKey), payload);
-        await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+        const existedInIndex = Boolean(
+          index &&
+            typeof index.scopes === 'object' &&
+            !Array.isArray(index.scopes) &&
+            Object.prototype.hasOwnProperty.call(index.scopes, scopeKey)
+        );
+        const payloadKey = scopeStorageKey(scopeKey);
+        const prevPayload = existedInIndex ? await readLocalJson(payloadKey, null) : null;
+        let payloadOk = false;
+        try {
+          payloadOk = await writeLocalJson(payloadKey, payload);
+        } catch (err) {
+          diagnosticStatus.lastScopeWriteFailed = true;
+          throw err;
+        }
+        if (!payloadOk) {
+          diagnosticStatus.lastScopeWriteFailed = true;
+          return null;
+        }
+        let indexOk = false;
+        try {
+          indexOk = await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+        } catch (err) {
+          diagnosticStatus.lastScopeWriteFailed = true;
+          try {
+            if (!existedInIndex) {
+              await removeLocalKey(payloadKey);
+            } else if (prevPayload) {
+              await writeLocalJson(payloadKey, prevPayload);
+            }
+          } catch {
+            // Best-effort rollback on index write error (ST-1)
+          }
+          throw err;
+        }
+        if (!indexOk) {
+          diagnosticStatus.lastScopeWriteFailed = true;
+          try {
+            if (!existedInIndex) {
+              await removeLocalKey(payloadKey);
+            } else if (prevPayload) {
+              await writeLocalJson(payloadKey, prevPayload);
+            }
+          } catch {
+            // Best-effort rollback of unindexed scope payload (ST-1)
+          }
+          return null;
+        }
+
+        // Now that the new scope payload AND updated index are durably committed, evict LRU
+        // overflow payloads. Keep any entry that failed to delete tracked in the index so it never
+        // becomes an undiscoverable orphan (R2-ST-1, R2-ST-2).
+        const failedEvictions = [];
+        for (const oldKey of evicted) {
+          try {
+            const removed = await removeLocalKey(scopeStorageKey(oldKey));
+            if (!removed) failedEvictions.push(oldKey);
+          } catch {
+            failedEvictions.push(oldKey);
+          }
+        }
+        if (failedEvictions.length > 0) {
+          for (const fk of failedEvictions) {
+            scopes[fk] = evictedMeta.get(fk);
+          }
+          try {
+            await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+          } catch {
+            // Best-effort index restoration for undeleted evicted keys
+          }
+        }
+        diagnosticStatus.lastScopeWriteFailed = false;
         return payload;
       });
     },
 
     async deleteScopeState(scopeKey) {
-      if (!scopeKey) return;
+      if (!scopeKey) return true;
       bumpScopeGeneration(scopeKey);
       return enqueue(async () => {
+        // Delete payload FIRST; retain entry in index if payload deletion fails so subsequent
+        // `clearAllScopes()` can still discover and purge it (R2-ST-1).
+        let removedOk = false;
+        try {
+          removedOk = await removeLocalKey(scopeStorageKey(scopeKey));
+        } catch (err) {
+          diagnosticStatus.lastScopeDeleteFailed = true;
+          throw err;
+        }
+        if (!removedOk) {
+          diagnosticStatus.lastScopeDeleteFailed = true;
+          return false;
+        }
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
         if (index && index.scopes && Object.prototype.hasOwnProperty.call(index.scopes, scopeKey)) {
           delete index.scopes[scopeKey];
-          await writeLocalJson(STORAGE_KEYS.localScopeIndex, index);
+          try {
+            const idxOk = await writeLocalJson(STORAGE_KEYS.localScopeIndex, index);
+            if (!idxOk) {
+              diagnosticStatus.lastScopeDeleteFailed = true;
+              return false;
+            }
+          } catch (err) {
+            diagnosticStatus.lastScopeDeleteFailed = true;
+            throw err;
+          }
         }
-        await removeLocalKey(scopeStorageKey(scopeKey));
+        diagnosticStatus.lastScopeDeleteFailed = false;
+        return true;
       });
     },
 
@@ -363,11 +548,35 @@ export function createStorage(api) {
       bumpGlobalGeneration();
       return enqueue(async () => {
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
-        const keys = index && index.scopes ? Object.keys(index.scopes) : [];
+        const origScopes =
+          index && typeof index.scopes === 'object' && !Array.isArray(index.scopes)
+            ? index.scopes
+            : {};
+        const keys = Object.keys(origScopes);
+        const remainingScopes = {};
+        let anyDeleteFailed = false;
         for (const k of keys) {
-          await removeLocalKey(scopeStorageKey(k));
+          let removedOk = false;
+          try {
+            removedOk = await removeLocalKey(scopeStorageKey(k));
+          } catch {
+            removedOk = false;
+          }
+          if (!removedOk) {
+            anyDeleteFailed = true;
+            remainingScopes[k] = origScopes[k];
+          }
         }
-        await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
+        let idxOk = false;
+        try {
+          idxOk = await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: remainingScopes });
+        } catch (err) {
+          diagnosticStatus.lastScopeDeleteFailed = true;
+          throw err;
+        }
+        const ok = !anyDeleteFailed && idxOk;
+        diagnosticStatus.lastScopeDeleteFailed = !ok;
+        return ok;
       });
     },
 
@@ -383,7 +592,13 @@ export function createStorage(api) {
         const next = { ...current };
         mutator(next);
         next.lastUpdatedAt = new Date().toISOString();
-        await writePluginJson(STORAGE_KEYS.stats, next);
+        try {
+          const ok = await writePluginJson(STORAGE_KEYS.stats, next);
+          diagnosticStatus.lastStatsWriteFailed = !ok;
+        } catch (err) {
+          diagnosticStatus.lastStatsWriteFailed = true;
+          throw err;
+        }
         return next;
       });
     },
@@ -391,7 +606,13 @@ export function createStorage(api) {
     async resetStats() {
       return enqueue(async () => {
         const fresh = createDefaultStats();
-        await writePluginJson(STORAGE_KEYS.stats, fresh);
+        try {
+          const ok = await writePluginJson(STORAGE_KEYS.stats, fresh);
+          diagnosticStatus.lastStatsWriteFailed = !ok;
+        } catch (err) {
+          diagnosticStatus.lastStatsWriteFailed = true;
+          throw err;
+        }
         return fresh;
       });
     },
@@ -417,6 +638,10 @@ export function createStorage(api) {
           return null;
         }
         const logs = await this.getLogs();
+        // Re-check live consent immediately before committing after async reads (LOG-1).
+        if (liveDebugLogging === false) {
+          return null;
+        }
         const entry = {
           time: new Date().toISOString(),
           severity: String(severity || 'info'),
@@ -424,14 +649,21 @@ export function createStorage(api) {
           details: details != null ? redactObject(details) : null,
         };
         const updated = [entry, ...logs].slice(0, MAX_LOG_ENTRIES);
-        await writePluginJson(STORAGE_KEYS.logs, updated);
-        return entry;
+        const ok = await writePluginJson(STORAGE_KEYS.logs, updated);
+        return ok ? entry : null;
       });
     },
 
     async clearLogs() {
       return enqueue(async () => {
-        await writePluginJson(STORAGE_KEYS.logs, []);
+        try {
+          const ok = await writePluginJson(STORAGE_KEYS.logs, []);
+          diagnosticStatus.lastLogsWriteFailed = !ok;
+          return ok;
+        } catch (err) {
+          diagnosticStatus.lastLogsWriteFailed = true;
+          throw err;
+        }
       });
     },
   };

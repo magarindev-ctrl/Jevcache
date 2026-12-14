@@ -38,6 +38,7 @@ import {
   detectReroll,
   detectRewrittenHistory,
   alignSlidingChatCorrespondence,
+  syncCacheBreakpointsFromRaw,
 } from './scope.js';
 import {
   extractDynamicLorebooksFromPreChat,
@@ -3330,7 +3331,60 @@ async function applyBaselineTailLayoutIfHeavy({
  * }} params
  * @returns {Promise<RebuildResult>}
  */
-export async function processRequestTurn({
+export async function processRequestTurn(params) {
+  const res = await processRequestTurnCore(params);
+  if (
+    !res ||
+    res.outcome === 'passthrough_empty' ||
+    res.outcome === 'aborted_stale' ||
+    !Array.isArray(params?.currRawMessages) ||
+    params.currRawMessages.length === 0
+  ) {
+    return res;
+  }
+  const syncedMessages = Array.isArray(res.messages)
+    ? syncCacheBreakpointsFromRaw(res.messages, params.currRawMessages)
+    : res.messages;
+  let nextState = res.nextScopeState;
+  if (nextState && nextState !== params.prevScopeState) {
+    const fPrefix = Array.isArray(nextState.frozenSentPrefix) ? nextState.frozenSentPrefix : [];
+    const fDeferred = Array.isArray(nextState.lastDeferredTailMessages)
+      ? nextState.lastDeferredTailMessages
+      : [];
+    const fPost = Array.isArray(nextState.lastPostMessages) ? nextState.lastPostMessages : [];
+    const combined = [...fPrefix, ...fDeferred, ...fPost];
+    const syncedCombined = syncCacheBreakpointsFromRaw(combined, params.currRawMessages);
+    if (syncedCombined !== combined) {
+      nextState = {
+        ...nextState,
+        frozenSentPrefix: syncedCombined.slice(0, fPrefix.length),
+        ...(Array.isArray(nextState.lastDeferredTailMessages)
+          ? {
+              lastDeferredTailMessages: syncedCombined.slice(
+                fPrefix.length,
+                fPrefix.length + fDeferred.length
+              ),
+            }
+          : {}),
+        ...(Array.isArray(nextState.lastPostMessages)
+          ? {
+              lastPostMessages: syncedCombined.slice(fPrefix.length + fDeferred.length),
+            }
+          : {}),
+      };
+    }
+  }
+  if (syncedMessages === res.messages && nextState === res.nextScopeState) {
+    return res;
+  }
+  return {
+    ...res,
+    messages: syncedMessages,
+    nextScopeState: nextState,
+  };
+}
+
+async function processRequestTurnCore({
   scopeKey,
   currRawMessages,
   prevScopeState,
