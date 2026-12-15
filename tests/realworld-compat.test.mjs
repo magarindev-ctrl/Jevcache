@@ -2575,5 +2575,132 @@ test('v0.4.3 real RisuAI sendChatAsSystem + sendName + editprocess stripping + s
     const evBad = (await ctrl.getLogs())[0];
     assert.equal(evBad.event, 'request.passthrough');
     assert.equal(evBad.details.restFailReason, 'final_turn_store_mismatch', 'v0.4.3: Failed restTurns must expose restFailReason instead of swallowing it');
+    assert.ok(typeof evBad.details.openingShape === 'string' && !evBad.details.openingShape.includes('오프닝'), 'v0.4.4: openingShape must be strictly zero-PII');
+  }
+
+  // 4. v0.4.4: RisuAI default `groupTemplate` (`<하은's Message>...</하은's Message>`), bracket/MD/comment envelopes,
+  //    short contiguous editprocess stripping, and strict H6 opposite-role rejection
+  {
+    const seShortUser = { role: 'user', rawText: '응, 지금 갈게!', fp: 'user\0응, 지금 갈게!' };
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys("user: <진솔's Message>\n응, 지금 갈게!\n</진솔's Message>", { removable: true }),
+        seShortUser,
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      "v0.4.4: RisuAI default groupTemplate (<진솔's Message>...</진솔's Message>) must unwrap cleanly"
+    );
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys("user: <!-- turn 1 -->\n<진솔's Message>\n응, 지금 갈게!\n</진솔's Message>\n---", { removable: true }),
+        seShortUser,
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      'v0.4.4: HTML comment + horizontal rule + groupTemplate envelope must unwrap cleanly'
+    );
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys('user: ### 진솔\n응, 지금 갈게!', { removable: true }),
+        seShortUser,
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      'v0.4.4: Markdown speaker heading (### 진솔) must unwrap cleanly'
+    );
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys('user: [Day 1 · 19:20]\n응, 지금 갈게!', { removable: true }),
+        seShortUser,
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      'v0.4.4: Bracket header line ([Day 1 · 19:20]) must unwrap cleanly'
+    );
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys('user: **진솔**: 응, 지금 갈게!', { removable: true }),
+        seShortUser,
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      'v0.4.4: Bold speaker header (**진솔**:) must unwrap cleanly'
+    );
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys('user: ### 하은\n응, 지금 갈게!', { removable: true }),
+        seShortUser,
+        { charName: '하은', allowSystemized: true }
+      ),
+      false,
+      'v0.4.4: Opposite-role Markdown heading (### 하은 on user turn) must be REJECTED'
+    );
+    // Short contiguous editprocess stripping (20 non-ws Korean chars)
+    const seShortStrip = {
+      role: 'user',
+      rawText: '[OOC: 짧게 써줘]\n하은아 오늘 방과 후에 시간 괜찮아? 잠깐 볼까?',
+      fp: 'user\0[OOC: 짧게 써줘]\n하은아 오늘 방과 후에 시간 괜찮아? 잠깐 볼까?',
+    };
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys('user: 하은아 오늘 방과 후에 시간 괜찮아? 잠깐 볼까?', { removable: true }),
+        seShortStrip,
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      'v0.4.4: Short contiguous editprocess-stripped Korean user turn must match cleanly'
+    );
+
+    // End-to-end 9-turn RisuAI sendChatAsSystem + default groupTemplate (<하은's Message>) -> passes on Turn 1!
+    const local = new Map();
+    const plugin = new Map();
+    let now = 8_000_000;
+    const gProse = '창밖으로 빗방울이 하나둘 떨어지기 시작한 오후, 하은이 우산을 챙기며 진솔을 향해 고개를 돌렸다. "같이 쓰고 갈래?"';
+    const chat = {
+      id: 'cf01b9e0-gt',
+      fmIndex: -1,
+      message: [
+        usr('응, 고마워!', 'u1'),
+        asst('<Thoughts>warm reply</Thoughts>\n천만에! 자, 이쪽으로 와. 비 안 맞게 가까이 붙어.', 'a1'),
+        usr('역까지 얼마나 걸려?', 'u2'),
+        asst('걸어서 십 분 정도면 도착할 거야. 천천히 가자.', 'a2'),
+        usr('좋아, 출발하자!', 'u3'),
+      ],
+    };
+    const api = {
+      getLocalPluginStorage: async () => makeMapDriver(local),
+      pluginStorage: makeMapDriver(plugin),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getChatFromIndex: async () => chat,
+      getCharacterFromIndex: async () => ({
+        chaId: 'd6a97c8e-gt',
+        name: '하은',
+        firstMessage: `{{// init}}{{setvar::rain::1}}${gProse}`,
+        chats: [chat],
+      }),
+      getCurrentLorebookEntries: async () => [],
+    };
+    const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveApiKey('sk-or-v1-v044-gt', 'openrouter');
+
+    const pre = Array.from({ length: 10 }, (_, idx) => sys(`# World ${idx}\n${'Fixed lore.\n'.repeat(10)}`));
+    const req = [
+      ...pre,
+      marker,
+      sys(`하은: ${gProse}`, { removable: true }),
+      sys("user: <진솔's Message>\n응, 고마워!\n</진솔's Message>", { removable: true }),
+      sys("assistant: <하은's Message>\n천만에! 자, 이쪽으로 와. 비 안 맞게 가까이 붙어.\n</하은's Message>", { removable: true }),
+      sys("user: <진솔's Message>\n역까지 얼마나 걸려?\n</진솔's Message>", { removable: true }),
+      sys("assistant: <하은's Message>\n걸어서 십 분 정도면 도착할 거야. 천천히 가자.\n</하은's Message>", { removable: true }),
+      sys("user: <진솔's Message>\n좋아, 출발하자!\n</진솔's Message>", { removable: true }),
+      user('Post card'),
+    ];
+    now += 30_000;
+    await ctrl.handleBeforeRequest(req, 'model');
+    const ev = (await ctrl.getLogs())[0];
+    assert.equal(ev.event, 'request.baseline_created', "v0.4.4: RisuAI sendChatAsSystem + groupTemplate (<하은's Message>) must succeed on Turn 1");
   }
 });

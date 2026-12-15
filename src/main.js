@@ -165,12 +165,40 @@ export function createJevcacheController(api, options = {}) {
     );
   }
 
+  function summarizeTurnShape(text, targetText = '') {
+    const s = typeof text === 'string' ? text.replace(/\r\n?/g, '\n').trim() : '';
+    const t = typeof targetText === 'string' ? targetText.replace(/\r\n?/g, '\n').trim() : '';
+    const classifyChar = (ch) => {
+      if (!ch) return 'empty';
+      if (ch === '<') return '<';
+      if (ch === '>') return '>';
+      if (ch === '[' || ch === '【' || ch === '「') return '[';
+      if (ch === ']' || ch === '】' || ch === '」') return ']';
+      if (ch === '#') return '#';
+      if (ch === '*') return '*';
+      if (ch === '-') return '-';
+      return 'text';
+    };
+    let head = classifyChar(s[0] || '');
+    const colonM = s.match(/^[^\n:：]{1,40}\s*[:：]\s*([\s\S]*)$/);
+    if (colonM) {
+      head = `colon:${classifyChar((colonM[1] || '').trim()[0] || '')}`;
+    }
+    const tail = classifyChar(s[s.length - 1] || '');
+    const lines = s ? s.split('\n').length : 0;
+    const containsTarget = Boolean(t && s && s.includes(t));
+    return `len=${s.length},lines=${lines},head=${head},tail=${tail},targetLen=${t.length},containsTarget=${containsTarget}`;
+  }
+
   function inferSystemizedSpeakerRole(text, charName = '') {
     let s = typeof text === 'string' ? text.replace(/\r\n?/g, '\n').trim() : '';
     if (!s) return null;
-    // Unwrap up to 2 balanced outer XML envelopes (e.g. `<story>assistant: ...</story>`)
+    // Unwrap up to 2 balanced outer XML/groupTemplate/bracket envelopes
     for (let depth = 0; depth < 2; depth++) {
-      const m = s.match(/^<([A-Za-z][A-Za-z0-9_.:-]{0,31})(?:\s+[^>\n]*)?>([\s\S]*)<\/\1>$/);
+      const m =
+        s.match(/^<([^<>\n]{1,80})>\s*([\s\S]*?)\s*<\/\1>$/) ||
+        s.match(/^<([A-Za-z0-9_.:-\u00C0-\uFFFF]{1,48})(?:\s[^>]*)?>\s*([\s\S]*?)\s*<\/\1>$/) ||
+        s.match(/^\[([^\[\]\n]{1,64})\]\s*([\s\S]*?)\s*\[\/\1\]$/);
       if (!m) break;
       s = m[2].trim();
     }
@@ -2122,6 +2150,8 @@ export function createJevcacheController(api, options = {}) {
             mismatchUnmatchedSys: Boolean(t.unmatchedSystemized),
             strictMemoCount: activeTurns.filter((x) => x.hasMemo).length,
             strictSysCount: activeTurns.filter((x) => x.systemized).length,
+            sysMatchedCount: activeTurns.filter((x) => x.systemized && !x.unmatchedSystemized).length,
+            mismatchShape: summarizeTurnShape(t.rawText || '', seq[i]?.rawText || ''),
             storeIdCount: scope.liveChatMessageIds ? scope.liveChatMessageIds.size : 0,
             greetingCandidatesCount: Array.isArray(scope.chatMeta?.greetingCandidates)
               ? scope.chatMeta.greetingCandidates.length
@@ -2271,6 +2301,11 @@ export function createJevcacheController(api, options = {}) {
         mismatchUnmatchedSys: Boolean(openingTurn.unmatchedSystemized),
         strictMemoCount: rawStrictTurns.filter((x) => x.hasMemo).length,
         strictSysCount: rawStrictTurns.filter((x) => x.systemized).length,
+        sysMatchedCount: rawStrictTurns.filter((x) => x.systemized && !x.unmatchedSystemized).length,
+        openingShape: summarizeTurnShape(
+          openingTurn.rawText || '',
+          Array.isArray(scope.chatMeta?.greetingCandidates) ? scope.chatMeta.greetingCandidates[0] || '' : ''
+        ),
         storeIdCount: scope.liveChatMessageIds ? scope.liveChatMessageIds.size : 0,
         greetingCandidatesCount: Array.isArray(scope.chatMeta?.greetingCandidates)
           ? scope.chatMeta.greetingCandidates.length
@@ -2343,6 +2378,7 @@ export function createJevcacheController(api, options = {}) {
           null,
         restFailHasMemo:
           restRes.details?.mismatchHasMemo ?? restRes.details?.finalTurnHasMemo ?? null,
+        restFailShape: restRes.details?.mismatchShape ?? null,
         observingTemplateCard: false,
       });
     }

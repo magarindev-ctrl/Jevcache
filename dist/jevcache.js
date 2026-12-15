@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.4.3
+//@display-name Jevcache v0.4.4
 //@api 3.0
-//@version 0.4.3
+//@version 0.4.4
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.4.3';
+const VERSION = '0.4.4';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -3981,13 +3981,42 @@ function normalizeLinesTrim(text) {
     .trim();
 }
 
-function stripOuterXmlEnvelopes(text) {
+const EXACT_BALANCED_ANGLE_ENVELOPE_RE = /^<([^<>\n]{1,80})>\s*([\s\S]*?)\s*<\/\1>$/;
+const ATTRIBUTED_XML_ENVELOPE_RE = /^<([A-Za-z0-9_.:-\u00C0-\uFFFF]{1,48})(?:\s[^>]*)?>\s*([\s\S]*?)\s*<\/\1>$/;
+const BALANCED_BRACKET_ENVELOPE_RE = /^\[([^\[\]\n]{1,64})\]\s*([\s\S]*?)\s*\[\/\1\]$/;
+
+function stripLeadingTrailingStructuralDelimiters(text) {
   let cur = String(text || '').trim();
-  const xmlEnvelopeRe = /^<([A-Za-z][A-Za-z0-9_.:-]{0,31})(?:\s[^>\n]{0,120})?>\s*([\s\S]*?)\s*<\/\1>$/;
-  for (let i = 0; i < 2; i++) {
-    const m = cur.match(xmlEnvelopeRe);
-    if (!m) break;
-    cur = m[2].trim();
+  for (let i = 0; i < 4; i++) {
+    const next = cur
+      .replace(/^(?:<!--[\s\S]*?-->\s*)+/, '')
+      .replace(/(?:\s*<!--[\s\S]*?-->)+$/, '')
+      .replace(/^(?:[-*_═=]{3,}\s*\n)+/, '')
+      .replace(/(?:\n\s*[-*_═=]{3,})+$/, '')
+      .trim();
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+function unwrapOneOuterEnvelope(text) {
+  const cur = String(text || '').trim();
+  const exactAngle = cur.match(EXACT_BALANCED_ANGLE_ENVELOPE_RE);
+  if (exactAngle && exactAngle[2].trim()) return exactAngle[2].trim();
+  const attrXml = cur.match(ATTRIBUTED_XML_ENVELOPE_RE);
+  if (attrXml && attrXml[2].trim()) return attrXml[2].trim();
+  const bracket = cur.match(BALANCED_BRACKET_ENVELOPE_RE);
+  if (bracket && bracket[2].trim()) return bracket[2].trim();
+  return null;
+}
+
+function stripOuterXmlEnvelopes(text) {
+  let cur = stripLeadingTrailingStructuralDelimiters(text);
+  for (let i = 0; i < 4; i++) {
+    const inner = unwrapOneOuterEnvelope(cur);
+    if (!inner || inner === cur) break;
+    cur = stripLeadingTrailingStructuralDelimiters(inner);
   }
   return cur;
 }
@@ -4047,31 +4076,54 @@ function matchesWrappedOrSystemizedTurn(
   }
 
   const expectedRole = seqEntry.role === 'user' ? 'user' : 'assistant';
-  const xmlEnvelopeRe = /^<([A-Za-z][A-Za-z0-9_.:-]{0,31})(?:\s[^>\n]{0,120})?>\s*([\s\S]*?)\s*<\/\1>$/;
   const cleanChar = typeof charName === 'string' ? charName.trim() : '';
   const roleRe =
     expectedRole === 'user'
       ? /^(?:user|human)\s*[:：]\s*/i
       : new RegExp(`^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`, 'i');
-  // Support RisuAI `promptSettings.sendName = true` (e.g. `<PersonaName>: ...` or group speaker `<CharName>: ...`)
+  // Support RisuAI `promptSettings.sendName = true` (e.g. `<PersonaName>: ...`), Markdown headings
+  // (`### User\n...`), bold speaker tags (`**진솔**: ...`), and bracket headers (`[진솔]\n...`).
   const sendNamePrefixRe = /^([^\n:：.!?。！？"'“”‘’「」『』]{1,32})\s*[:：]\s*([\s\S]+)$/;
+  const mdHeadingSpeakerRe = /^#{1,6}\s+([^\n:：.!?。！？"'“”‘’]{1,40})\s*\n+([\s\S]+)$/;
+  const boldSpeakerRe = /^\*\*([^\n*:：.!?。！？]{1,32})\*\*\s*[:：]?\s*\n?([\s\S]+)$/;
+  const bracketSpeakerRe = /^[\[【「]([^\]】」\n.!?。！？]{1,32})[\]】」]\s*[:：]?\s*\n?([\s\S]+)$/;
+
+  const isOppositeRoleSpeaker = (rawHead) => {
+    const head = String(rawHead || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const normCharLower = cleanChar.replace(/\s+/g, ' ').toLowerCase();
+    return expectedRole === 'user'
+      ? head === 'assistant' ||
+          head === 'char' ||
+          head === 'bot' ||
+          head === 'model' ||
+          head === 'system' ||
+          (Boolean(normCharLower) && head === normCharLower)
+      : head === 'user' || head === 'human' || head === 'system';
+  };
 
   // Helper: compare against `targetNorm` after EVERY single deterministic unwrapping step
-  // (outer XML envelope, role-validated speaker prefix, or single-line `sendName` prefix),
-  // stopping as soon as exact equality is established so stored turns already containing
-  // `<story>...</story>` or `Alice: ...` still match when systemized with `assistant: ` (R2-SYS-1).
+  // (outer XML/groupTemplate/bracket envelope, structural delimiters, role-validated speaker prefix,
+  // or single-line speaker header), stopping as soon as exact equality is established (R2-SYS-1).
   const collectUnwrappedAndCheckExact = (allowSystemPrefix) => {
     const visited = new Set();
     const unwrappedList = [];
+    const strictEnvelopeList = [];
     const queue = [{ text: msgText.trim(), depth: 0, usedSys: false, usedSendName: false }];
-    while (queue.length > 0) {
+    while (queue.length > 0 && visited.size < 32) {
       const { text: cur, depth, usedSys, usedSendName } = queue.shift();
       if (!cur || visited.has(cur)) continue;
       visited.add(cur);
       unwrappedList.push(cur);
-      if (normalizeLinesTrim(cur) === targetNorm) return { exact: true, unwrappedList };
-      if (depth >= 4) continue;
+      if (!usedSendName) {
+        strictEnvelopeList.push(cur);
+      }
+      if (normalizeLinesTrim(cur) === targetNorm) return { exact: true, unwrappedList, strictEnvelopeList };
+      if (depth >= 6) continue;
 
+      const delimStripped = stripLeadingTrailingStructuralDelimiters(cur);
+      if (delimStripped && delimStripped !== cur) {
+        queue.push({ text: delimStripped, depth: depth + 1, usedSys, usedSendName });
+      }
       if (allowSystemPrefix && !usedSys) {
         const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '').trim();
         if (sysStripped && sysStripped !== cur) {
@@ -4083,40 +4135,28 @@ function matchesWrappedOrSystemizedTurn(
         queue.push({ text: roleStripped, depth: depth + 1, usedSys, usedSendName });
       }
       if (!usedSendName) {
-        const snMatch = cur.match(sendNamePrefixRe);
-        if (snMatch) {
-          const snHead = snMatch[1].trim().replace(/\s+/g, ' ').toLowerCase();
-          const normCharLower = cleanChar.replace(/\s+/g, ' ').toLowerCase();
-          const isOppositeRoleHead =
-            expectedRole === 'user'
-              ? snHead === 'assistant' ||
-                snHead === 'char' ||
-                snHead === 'bot' ||
-                snHead === 'model' ||
-                snHead === 'system' ||
-                (normCharLower && snHead === normCharLower)
-              : snHead === 'user' || snHead === 'human' || snHead === 'system';
-          const snBody = snMatch[2].trim();
-          if (!isOppositeRoleHead && snBody && snBody !== cur) {
-            queue.push({ text: snBody, depth: depth + 1, usedSys, usedSendName: true });
+        for (const speakerRe of [sendNamePrefixRe, mdHeadingSpeakerRe, boldSpeakerRe, bracketSpeakerRe]) {
+          const spMatch = cur.match(speakerRe);
+          if (spMatch) {
+            const spBody = spMatch[2].trim();
+            if (!isOppositeRoleSpeaker(spMatch[1]) && spBody && spBody !== cur) {
+              queue.push({ text: spBody, depth: depth + 1, usedSys, usedSendName: true });
+            }
           }
         }
       }
-      const xmlMatch = cur.match(xmlEnvelopeRe);
-      if (xmlMatch) {
-        const inner = xmlMatch[2].trim();
-        if (inner && inner !== cur) {
-          queue.push({ text: inner, depth: depth + 1, usedSys, usedSendName });
-        }
+      const envInner = unwrapOneOuterEnvelope(cur);
+      if (envInner && envInner !== cur) {
+        queue.push({ text: envInner, depth: depth + 1, usedSys, usedSendName });
       }
     }
-    return { exact: false, unwrappedList };
+    return { exact: false, unwrappedList, strictEnvelopeList };
   };
 
   // Fallback for real RisuAI `processScriptFull(..., 'editprocess')` & `risuChatParser` stripping
   // on stored turns (e.g. removing `<Thoughts>`, `<status>`, HTML/CSS widgets, images, or silent CBS
   // from `chat.message[i].data` while NEVER accepting appended/prepended foreign prose, H6-3/R2-H6-4).
-  const matchesEditprocessTransformedStored = (unwrappedList, allowSystemPrefix) => {
+  const matchesEditprocessTransformedStored = (unwrappedList, strictEnvelopeList, allowSystemPrefix) => {
     const strippedThoughts = stripCommonEditprocessBlocks(targetRaw, cleanChar, { thoughtsOnly: true });
     const strippedThoughtsNorm = strippedThoughts ? normalizeLinesTrim(strippedThoughts) : '';
     const strippedCommon = stripCommonEditprocessBlocks(targetRaw, cleanChar, { thoughtsOnly: false });
@@ -4153,7 +4193,9 @@ function matchesWrappedOrSystemizedTurn(
     if (storedCompact.length < 12) return false;
     const hasCbsInStored = /\{\{[\s\S]+?\}\}/.test(targetRaw);
 
-    for (const candText of unwrappedList) {
+    // Only run verbatim-subset matching on strict-envelope candidates (NEVER on generic colon-stripped
+    // prefixes like `유저의 행동 2: ...`, which could otherwise alias `유저의 행동 1: ...`!).
+    for (const candText of strictEnvelopeList) {
       const cleanedCand = stripNonProseMarkupForGreeting(candText);
       const incCompact = compactNonWs(cleanedCand);
       if (incCompact.length < 12) continue;
@@ -4162,6 +4204,17 @@ function matchesWrappedOrSystemizedTurn(
         if (matchesGreetingText(candText, [targetRaw], cleanChar, { allowSystemizedPrefix: allowSystemPrefix })) {
           return true;
         }
+      }
+
+      // Short contiguous verbatim-subset proof (e.g. a 16-39 char Korean user/assistant turn where
+      // `editprocess` stripped an inline `<OOC>`/`<img>`/markup tag while keeping 100% of remaining text verbatim).
+      if (
+        incCompact.length >= 16 &&
+        incCompact.length <= storedCompact.length &&
+        incCompact.length / storedCompact.length >= 0.45 &&
+        storedCompact.includes(incCompact)
+      ) {
+        return true;
       }
 
       // Strict verbatim-subset proof for arbitrary `editprocess` block stripping:
@@ -4207,7 +4260,7 @@ function matchesWrappedOrSystemizedTurn(
   if (sameRole) {
     const res = collectUnwrappedAndCheckExact(false);
     if (res.exact) return true;
-    return matchesEditprocessTransformedStored(res.unwrappedList, false);
+    return matchesEditprocessTransformedStored(res.unwrappedList, res.strictEnvelopeList, false);
   }
 
   if (!allowSystemized) return false;
@@ -4226,14 +4279,18 @@ function matchesWrappedOrSystemizedTurn(
   const hasExplicitEnvelope =
     /^(?:system|assistant|char|user|human|model)\s*[:：]/i.test(msgText) ||
     (cleanChar && new RegExp(`^${escapeRegexLiteral(cleanChar)}\\s*[:：]`, 'i').test(msgText)) ||
-    (msg.role === 'system' && sendNamePrefixRe.test(msgText)) ||
-    /^<[A-Za-z][A-Za-z0-9_.:-]{0,31}(?:\s[^>\n]{0,120})?>[\s\S]*<\/[A-Za-z][A-Za-z0-9_.:-]{0,31}>$/.test(msgText);
+    (msg.role === 'system' &&
+      (sendNamePrefixRe.test(msgText) ||
+        mdHeadingSpeakerRe.test(msgText) ||
+        boldSpeakerRe.test(msgText) ||
+        bracketSpeakerRe.test(msgText))) ||
+    Boolean(unwrapOneOuterEnvelope(msgText));
   if (!hasExplicitEnvelope && targetRaw.length < 8) {
     return false;
   }
   const res = collectUnwrappedAndCheckExact(true);
   if (res.exact) return true;
-  return matchesEditprocessTransformedStored(res.unwrappedList, true);
+  return matchesEditprocessTransformedStored(res.unwrappedList, res.strictEnvelopeList, true);
 }
 function isChatTurnMessage(msg, chatMessageIds) {
   if (!msg || typeof msg !== 'object') return false;
@@ -24271,12 +24328,40 @@ function createJevcacheController(api, options = {}) {
     );
   }
 
+  function summarizeTurnShape(text, targetText = '') {
+    const s = typeof text === 'string' ? text.replace(/\r\n?/g, '\n').trim() : '';
+    const t = typeof targetText === 'string' ? targetText.replace(/\r\n?/g, '\n').trim() : '';
+    const classifyChar = (ch) => {
+      if (!ch) return 'empty';
+      if (ch === '<') return '<';
+      if (ch === '>') return '>';
+      if (ch === '[' || ch === '【' || ch === '「') return '[';
+      if (ch === ']' || ch === '】' || ch === '」') return ']';
+      if (ch === '#') return '#';
+      if (ch === '*') return '*';
+      if (ch === '-') return '-';
+      return 'text';
+    };
+    let head = classifyChar(s[0] || '');
+    const colonM = s.match(/^[^\n:：]{1,40}\s*[:：]\s*([\s\S]*)$/);
+    if (colonM) {
+      head = `colon:${classifyChar((colonM[1] || '').trim()[0] || '')}`;
+    }
+    const tail = classifyChar(s[s.length - 1] || '');
+    const lines = s ? s.split('\n').length : 0;
+    const containsTarget = Boolean(t && s && s.includes(t));
+    return `len=${s.length},lines=${lines},head=${head},tail=${tail},targetLen=${t.length},containsTarget=${containsTarget}`;
+  }
+
   function inferSystemizedSpeakerRole(text, charName = '') {
     let s = typeof text === 'string' ? text.replace(/\r\n?/g, '\n').trim() : '';
     if (!s) return null;
-    // Unwrap up to 2 balanced outer XML envelopes (e.g. `<story>assistant: ...</story>`)
+    // Unwrap up to 2 balanced outer XML/groupTemplate/bracket envelopes
     for (let depth = 0; depth < 2; depth++) {
-      const m = s.match(/^<([A-Za-z][A-Za-z0-9_.:-]{0,31})(?:\s+[^>\n]*)?>([\s\S]*)<\/\1>$/);
+      const m =
+        s.match(/^<([^<>\n]{1,80})>\s*([\s\S]*?)\s*<\/\1>$/) ||
+        s.match(/^<([A-Za-z0-9_.:-\u00C0-\uFFFF]{1,48})(?:\s[^>]*)?>\s*([\s\S]*?)\s*<\/\1>$/) ||
+        s.match(/^\[([^\[\]\n]{1,64})\]\s*([\s\S]*?)\s*\[\/\1\]$/);
       if (!m) break;
       s = m[2].trim();
     }
@@ -26228,6 +26313,8 @@ function createJevcacheController(api, options = {}) {
             mismatchUnmatchedSys: Boolean(t.unmatchedSystemized),
             strictMemoCount: activeTurns.filter((x) => x.hasMemo).length,
             strictSysCount: activeTurns.filter((x) => x.systemized).length,
+            sysMatchedCount: activeTurns.filter((x) => x.systemized && !x.unmatchedSystemized).length,
+            mismatchShape: summarizeTurnShape(t.rawText || '', seq[i]?.rawText || ''),
             storeIdCount: scope.liveChatMessageIds ? scope.liveChatMessageIds.size : 0,
             greetingCandidatesCount: Array.isArray(scope.chatMeta?.greetingCandidates)
               ? scope.chatMeta.greetingCandidates.length
@@ -26377,6 +26464,11 @@ function createJevcacheController(api, options = {}) {
         mismatchUnmatchedSys: Boolean(openingTurn.unmatchedSystemized),
         strictMemoCount: rawStrictTurns.filter((x) => x.hasMemo).length,
         strictSysCount: rawStrictTurns.filter((x) => x.systemized).length,
+        sysMatchedCount: rawStrictTurns.filter((x) => x.systemized && !x.unmatchedSystemized).length,
+        openingShape: summarizeTurnShape(
+          openingTurn.rawText || '',
+          Array.isArray(scope.chatMeta?.greetingCandidates) ? scope.chatMeta.greetingCandidates[0] || '' : ''
+        ),
         storeIdCount: scope.liveChatMessageIds ? scope.liveChatMessageIds.size : 0,
         greetingCandidatesCount: Array.isArray(scope.chatMeta?.greetingCandidates)
           ? scope.chatMeta.greetingCandidates.length
@@ -26449,6 +26541,7 @@ function createJevcacheController(api, options = {}) {
           null,
         restFailHasMemo:
           restRes.details?.mismatchHasMemo ?? restRes.details?.finalTurnHasMemo ?? null,
+        restFailShape: restRes.details?.mismatchShape ?? null,
         observingTemplateCard: false,
       });
     }
