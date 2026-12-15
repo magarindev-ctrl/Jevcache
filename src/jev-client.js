@@ -42,466 +42,139 @@ const PRIORITY_CRITERIA = Object.freeze([
   'Critical current state or mandatory instruction for this turn',
 ]);
 
-const COMPACT_ACTION_CRITERIA = Object.freeze({
-  relocate_to_tail: 'Dynamic/turn-updated context: freeze prefix, relocate to tail.',
-  ignore_keep_frozen: 'Trivial noise: keep prefix frozen, omit from tail.',
-  rebase_reset: 'Major structural rewrite: reset cache baseline.',
-});
-
-const COMPACT_SOURCE_CRITERIA = Object.freeze({
-  lorebook: 'World/lorebook entry.',
-  status_tracker: 'Status/stats/tracker.',
-  memory_summary: 'Memory/recap/summary.',
-  system_directive: 'System/preset/OOC rule.',
-  persona_character: 'Character/persona profile.',
-  chat_correction: 'Edited chat history.',
-  other_dynamic: 'Other dynamic context.',
-});
-
-const COMPACT_CONTRADICTION_CRITERIA = Object.freeze({
-  true: 'Keeping old prefix causes severe confusion.',
-  false: 'Tail update safely overrides earlier block.',
-});
-
-const COMPACT_PRIORITY_CRITERIA = Object.freeze(['Low', 'Normal', 'Critical']);
-
-function utf8CodePointBytes(cp) {
-  if (cp <= 0x7f) return 1;
-  if (cp <= 0x7ff) return 2;
-  if (cp <= 0xffff) return 3;
-  return 4;
-}
-
-function sliceUtf8Prefix(text, maxBytes) {
-  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
-  if (!text || limit <= 0) return '';
-  let bytes = 0;
-  let i = 0;
-  while (i < text.length) {
-    const cp = text.codePointAt(i);
-    const charLen = cp > 0xffff ? 2 : 1;
-    const cpBytes = utf8CodePointBytes(cp);
-    if (bytes + cpBytes > limit) break;
-    bytes += cpBytes;
-    i += charLen;
-  }
-  return text.slice(0, i);
-}
-
-function sliceUtf8Suffix(text, maxBytes) {
-  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
-  if (!text || limit <= 0) return '';
-  let bytes = 0;
-  let i = text.length;
-  while (i > 0) {
-    let start = i - 1;
-    const low = text.charCodeAt(start);
-    if (low >= 0xdc00 && low <= 0xdfff && start > 0) {
-      const high = text.charCodeAt(start - 1);
-      if (high >= 0xd800 && high <= 0xdbff) {
-        start -= 1;
-      }
-    }
-    const cp = text.codePointAt(start);
-    const cpBytes = utf8CodePointBytes(cp);
-    if (bytes + cpBytes > limit) break;
-    bytes += cpBytes;
-    i = start;
-  }
-  return text.slice(i);
-}
-
-function truncatePreviewBytes(text, maxBytes) {
+function truncatePreview(text, maxChars) {
   const s = typeof text === 'string' ? text : '';
-  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
-  if (!s || limit <= 0) return '';
-  if (utf8ByteLength(s) <= limit) return s;
-  const sep = limit >= 48 ? '\n...[truncated]...\n' : '...';
-  const sepBytes = utf8ByteLength(sep);
-  if (limit <= sepBytes + 4) {
-    return sliceUtf8Prefix(s, limit);
-  }
-  const avail = limit - sepBytes;
-  const headBudget = Math.max(1, Math.floor(avail * 0.65));
-  const tailBudget = Math.max(0, avail - headBudget);
-  const head = sliceUtf8Prefix(s, headBudget);
-  const tail = tailBudget > 0 ? sliceUtf8Suffix(s, tailBudget) : '';
-  return `${head}${sep}${tail}`;
+  if (s.length <= maxChars) return s;
+  const head = Math.max(40, Math.floor(maxChars * 0.65));
+  const tail = Math.max(20, maxChars - head - 18);
+  return `${s.slice(0, head)}\n...[truncated]...\n${s.slice(-tail)}`;
 }
 
-function computeDiffBounds(a, b) {
-  const sA = typeof a === 'string' ? a : '';
-  const sB = typeof b === 'string' ? b : '';
-  const minLen = Math.min(sA.length, sB.length);
-  let p = 0;
-  while (p < minLen && sA.charCodeAt(p) === sB.charCodeAt(p)) {
-    p += 1;
-  }
-  // Never split a UTF-16 surrogate pair across the common prefix boundary.
-  if (p > 0) {
-    const prevCode = sA.charCodeAt(p - 1);
-    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
-      p -= 1;
-    }
-  }
-  const maxSuffix = minLen - p;
-  let s = 0;
-  while (s < maxSuffix && sA.charCodeAt(sA.length - 1 - s) === sB.charCodeAt(sB.length - 1 - s)) {
-    s += 1;
-  }
-  if (s > 0) {
-    const startCode = sA.charCodeAt(sA.length - s);
-    if (startCode >= 0xdc00 && startCode <= 0xdfff) {
-      s -= 1;
-    }
-  }
-  return {
-    prefix: sA.slice(0, p),
-    suffix: s > 0 ? sA.slice(sA.length - s) : '',
-    diffA: sA.slice(p, sA.length - s),
-    diffB: sB.slice(p, sB.length - s),
-  };
-}
-
-function buildCenteredDiffPreview(prefixCtx, diffCore, suffixCtx, maxBytes) {
-  const full = `${prefixCtx}${diffCore}${suffixCtx}`;
-  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
-  if (!full || limit <= 0) return '';
-  if (utf8ByteLength(full) <= limit) return full;
-
-  const leadEll = prefixCtx.length > 0 ? '...' : '';
-  const trailEll = suffixCtx.length > 0 ? '...' : '';
-  const ellBytes = utf8ByteLength(leadEll) + utf8ByteLength(trailEll);
-  const usable = Math.max(0, limit - ellBytes);
-  if (usable < 8) {
-    return truncatePreviewBytes(diffCore || full, limit);
-  }
-
-  const diffBytes = utf8ByteLength(diffCore);
-  const maxCoreBudget = Math.min(diffBytes, Math.max(Math.floor(usable * 0.65), usable - 24));
-  const coreSlice =
-    diffBytes <= maxCoreBudget ? diffCore : truncatePreviewBytes(diffCore, maxCoreBudget);
-  const coreActualBytes = utf8ByteLength(coreSlice);
-  const ctxRemain = Math.max(0, usable - coreActualBytes);
-
-  // Favor slightly more left context (e.g. "HP: ") so field labels directly before changed values survive.
-  let leftBudget = Math.floor(ctxRemain * 0.6);
-  let rightBudget = ctxRemain - leftBudget;
-  const leftFullBytes = utf8ByteLength(prefixCtx);
-  const rightFullBytes = utf8ByteLength(suffixCtx);
-  if (leftFullBytes < leftBudget) {
-    rightBudget += leftBudget - leftFullBytes;
-    leftBudget = leftFullBytes;
-  } else if (rightFullBytes < rightBudget) {
-    leftBudget += rightBudget - rightFullBytes;
-    rightBudget = rightFullBytes;
-  }
-
-  const leftSlice = leftFullBytes <= leftBudget ? prefixCtx : sliceUtf8Suffix(prefixCtx, leftBudget);
-  const rightSlice =
-    rightFullBytes <= rightBudget ? suffixCtx : sliceUtf8Prefix(suffixCtx, rightBudget);
-  const needLead = leftSlice.length < prefixCtx.length;
-  const needTrail = rightSlice.length < suffixCtx.length;
-  return `${needLead ? '...' : ''}${leftSlice}${coreSlice}${rightSlice}${needTrail ? '...' : ''}`;
-}
-
-/**
- * Truncate a (before, after) pair centered on the actual differing span so middle-of-line
- * modifications (e.g. `HP: 90/100` -> `HP: 70/100` inside a long Korean status bar) always
- * remain clearly visible and distinguishable inside the UTF-8 byte budget (M2-R3).
- */
-function truncateDiffPreviewPair(beforeText, afterText, maxBytes) {
-  const sA = typeof beforeText === 'string' ? beforeText : '';
-  const sB = typeof afterText === 'string' ? afterText : '';
-  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
-  if (limit <= 0) return { before: '', after: '', bounds: null, rawAfter: sB };
-  if (!sA || !sB || sA === sB) {
-    return {
-      before: truncatePreviewBytes(sA, limit),
-      after: truncatePreviewBytes(sB, limit),
-      bounds: null,
-      rawAfter: sB,
-    };
-  }
-  const bounds = computeDiffBounds(sA, sB);
-  const before = buildCenteredDiffPreview(bounds.prefix, bounds.diffA, bounds.suffix, limit);
-  const after = buildCenteredDiffPreview(bounds.prefix, bounds.diffB, bounds.suffix, limit);
-  return { before, after, bounds, rawAfter: sB };
-}
-
-function truncateCandidatePreview(text, maxBytes, diffPair = null) {
-  const s = typeof text === 'string' ? text : '';
-  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
-  if (!s || limit <= 0) return '';
-  if (utf8ByteLength(s) <= limit) return s;
-
-  const bounds = diffPair?.bounds || null;
-  const rawAfter = typeof diffPair?.rawAfter === 'string' ? diffPair.rawAfter : '';
-  if (bounds) {
-    // 1. Prefer locating the full contiguous `rawAfter` inside the enclosing candidate so the
-    //    exact changed span `[candDiffStart, candDiffEnd]` (including multi-field edits >32B) is
-    //    centered directly without synthesizing a non-contiguous anchor (M2-R4).
-    if (rawAfter) {
-      const afterIdx = s.indexOf(rawAfter);
-      if (afterIdx >= 0) {
-        const diffStart = afterIdx + bounds.prefix.length;
-        const diffEnd = diffStart + bounds.diffB.length;
-        return buildCenteredDiffPreview(
-          s.slice(0, diffStart),
-          s.slice(diffStart, diffEnd),
-          s.slice(diffEnd),
-          limit
-        );
-      }
-    }
-    // 2. Fallback: search for a genuinely contiguous substring from `rawAfter` covering `bounds.diffB`.
-    const leftCtx = sliceUtf8Suffix(bounds.prefix, 16);
-    const rightCtx = sliceUtf8Prefix(bounds.suffix, 16);
-    const contiguousCandidates = [
-      `${leftCtx}${bounds.diffB}${rightCtx}`,
-      `${leftCtx}${bounds.diffB}`,
-      bounds.diffB,
-      bounds.diffB ? `${leftCtx}${sliceUtf8Prefix(bounds.diffB, 32)}` : `${leftCtx}${rightCtx}`,
-    ];
-    for (const needle of contiguousCandidates) {
-      if (!needle) continue;
-      const idx = s.indexOf(needle);
-      if (idx >= 0) {
-        return buildCenteredDiffPreview(
-          s.slice(0, idx),
-          needle,
-          s.slice(idx + needle.length),
-          limit
-        );
-      }
-    }
-  }
-  return truncatePreviewBytes(s, limit);
-}
-
-function serializeHunkForState(
-  hunk,
-  previewBudget,
-  trajectory = null,
-  {
-    candRatio = 0.8,
-    ctxRatio = 0.4,
-    includeCtx = true,
-    includeHist = true,
-    includeCandPreview = true,
-    compactMeta = false,
-  } = {}
-) {
-  const diffPair = truncateDiffPreviewPair(hunk.beforeText || '', hunk.afterText || '', previewBudget);
+function serializeHunkForState(hunk, previewBudget, trajectory = null) {
   const candidatesObj = {};
   const list = Array.isArray(hunk.candidates) ? hunk.candidates : [];
-  const candBudget = Math.floor(previewBudget * candRatio);
+  const candBudget = Math.max(160, Math.floor(previewBudget * 0.8));
   for (const c of list) {
-    candidatesObj[c.level] =
-      includeCandPreview && candBudget > 0
-        ? {
-            chars: c.text.length,
-            preview: truncateCandidatePreview(c.text, candBudget, diffPair),
-          }
-        : {
-            chars: c.text.length,
-          };
+    candidatesObj[c.level] = {
+      chars: c.text.length,
+      preview: truncatePreview(c.text, candBudget),
+    };
   }
-  const histBudget = Math.min(120, Math.floor(previewBudget * 0.3));
-  const historyObj =
-    includeHist && trajectory
-      ? {
-          slotKey: compactMeta ? truncatePreviewBytes(trajectory.slotKey || '', 48) : trajectory.slotKey,
-          observedInRecentTurns: trajectory.observedInRecentTurns,
-          windowTurns: trajectory.windowTurns,
-          isHabitualVolatile: trajectory.isHabitualVolatile,
-          recentTransitions: (trajectory.recentTransitions || []).slice(-3).map((t) => {
-            const trPair = truncateDiffPreviewPair(t.before || '', t.after || '', histBudget);
-            return {
-              turnSeq: t.turnSeq,
-              changeKind: t.changeKind,
-              deltaChars: t.deltaChars,
-              before: trPair.before,
-              after: trPair.after,
-            };
-          }),
-        }
-      : null;
-
-  const ctxBudget = includeCtx ? Math.floor(previewBudget * ctxRatio) : 0;
-  const tagHint = hunk.hints?.enclosingTag || null;
-  const headHint = hunk.hints?.enclosingHeading || null;
-  const loreHint = hunk.hints?.matchedLorebook || null;
+  const historyObj = trajectory
+    ? {
+        slotKey: trajectory.slotKey,
+        observedInRecentTurns: trajectory.observedInRecentTurns,
+        windowTurns: trajectory.windowTurns,
+        isHabitualVolatile: trajectory.isHabitualVolatile,
+        recentTransitions: (trajectory.recentTransitions || []).slice(-3).map((t) => ({
+          turnSeq: t.turnSeq,
+          changeKind: t.changeKind,
+          deltaChars: t.deltaChars,
+          before: truncatePreview(t.before || '', Math.min(120, Math.floor(previewBudget * 0.3))),
+          after: truncatePreview(t.after || '', Math.min(120, Math.floor(previewBudget * 0.3))),
+        })),
+      }
+    : null;
 
   return {
     id: hunk.id,
     changeKind: hunk.changeKind,
     messageIndex: hunk.messageIndex,
     role: hunk.role,
-    memo: compactMeta ? (hunk.memo ? truncatePreviewBytes(String(hunk.memo), 32) : null) : hunk.memo || null,
+    memo: hunk.memo || null,
     hints: {
-      enclosingTag: compactMeta && tagHint ? truncatePreviewBytes(String(tagHint), 32) : tagHint,
-      enclosingHeading: compactMeta && headHint ? truncatePreviewBytes(String(headHint), 48) : headHint,
-      matchedLorebook: compactMeta && loreHint ? truncatePreviewBytes(String(loreHint), 48) : loreHint,
+      enclosingTag: hunk.hints?.enclosingTag || null,
+      enclosingHeading: hunk.hints?.enclosingHeading || null,
+      matchedLorebook: hunk.hints?.matchedLorebook || null,
     },
     prefixShare: Number((hunk.prefixShare || 0).toFixed(4)),
-    before: diffPair.before,
-    after: diffPair.after,
-    ...(includeCtx && ctxBudget > 0
-      ? {
-          contextBefore: truncatePreviewBytes(hunk.contextBefore || '', ctxBudget),
-          contextAfter: truncatePreviewBytes(hunk.contextAfter || '', ctxBudget),
-        }
-      : {}),
+    before: truncatePreview(hunk.beforeText || '', previewBudget),
+    after: truncatePreview(hunk.afterText || '', previewBudget),
+    contextBefore: truncatePreview(hunk.contextBefore || '', Math.floor(previewBudget * 0.4)),
+    contextAfter: truncatePreview(hunk.contextAfter || '', Math.floor(previewBudget * 0.4)),
     ...(historyObj ? { threeTurnHistory: historyObj } : {}),
     candidates: candidatesObj,
   };
 }
 
-// Minimum preview floor ensures every non-empty changed hunk retains real text evidence
-// (before/after + candidate previews) instead of ever being compressed to empty strings (M2-R1).
-const DECISION_PAYLOAD_PROFILES = Object.freeze([
-  { previewBytes: 680, candRatio: 0.8, ctxRatio: 0.4, includeCtx: true, includeHist: true, profileCap: 24, compactQ: false, includeCandPreview: true },
-  { previewBytes: 360, candRatio: 0.75, ctxRatio: 0.35, includeCtx: true, includeHist: true, profileCap: 16, compactQ: false, includeCandPreview: true },
-  { previewBytes: 180, candRatio: 0.7, ctxRatio: 0.3, includeCtx: true, includeHist: true, profileCap: 10, compactQ: false, includeCandPreview: true },
-  { previewBytes: 96, candRatio: 0.6, ctxRatio: 0, includeCtx: false, includeHist: true, profileCap: 6, compactQ: false, includeCandPreview: true },
-  { previewBytes: 180, candRatio: 0.65, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: true },
-  { previewBytes: 96, candRatio: 0.55, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: true },
-  { previewBytes: 64, candRatio: 0.5, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: true },
-]);
-
-function payloadHasDecisionEvidence(hunks, payload) {
-  const stateHunks = payload?.state?.hunks;
-  if (!Array.isArray(stateHunks) || stateHunks.length !== hunks.length) return false;
-  for (let i = 0; i < hunks.length; i++) {
-    const raw = hunks[i];
-    const ser = stateHunks[i];
-    if (!ser) return false;
-    const hasBefore = typeof raw?.beforeText === 'string' && raw.beforeText.trim().length > 0;
-    const hasAfter = typeof raw?.afterText === 'string' && raw.afterText.trim().length > 0;
-    if (hasBefore && (!ser.before || !ser.before.trim())) return false;
-    if (hasAfter && (!ser.after || !ser.after.trim())) return false;
-    // M2-R3: Meaningfully modified hunks must remain distinguishable after truncation so
-    // middle-of-line edits are never hidden behind identical before/after previews.
-    if (hasBefore && hasAfter && raw.beforeText.trim() !== raw.afterText.trim() && ser.before === ser.after) {
-      return false;
-    }
-    if (Array.isArray(raw?.candidates) && raw.candidates.length > 1 && raw?.changeKind !== 'removed') {
-      for (const c of raw.candidates) {
-        const hasText = typeof c?.text === 'string' && c.text.trim().length > 0;
-        if (hasText && (!ser.candidates?.[c.level]?.preview || !ser.candidates[c.level].preview.trim())) {
-          return false;
-        }
-      }
-    }
-  }
-  return true;
-}
-
 export function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = null) {
   const model = resolveModelSlug(settings);
-  const maxBytes = Math.max(1000, Math.trunc(Number(settings?.maxStateBytes) || 24000));
+  const maxBytes = settings?.maxStateBytes || 28000;
 
+  let previewBudget = 680;
   let state = null;
   let questions = null;
 
-  for (const prof of DECISION_PAYLOAD_PROFILES) {
-    const compactProfile =
-      threeTurnProfile && prof.profileCap > 0
-        ? {
-            windowTurns: threeTurnProfile.windowTurns,
-            chatWindowPattern: threeTurnProfile.chatWindowPattern,
-            preChatSegmentCount: threeTurnProfile.preChatSegmentCount,
-            chatSegmentCount: threeTurnProfile.chatSegmentCount,
-            stabilityMap: (threeTurnProfile.stabilityMap || []).slice(0, prof.profileCap),
-          }
-        : null;
+  const compactProfile = threeTurnProfile
+    ? {
+        windowTurns: threeTurnProfile.windowTurns,
+        chatWindowPattern: threeTurnProfile.chatWindowPattern,
+        preChatSegmentCount: threeTurnProfile.preChatSegmentCount,
+        chatSegmentCount: threeTurnProfile.chatSegmentCount,
+        stabilityMap: (threeTurnProfile.stabilityMap || []).slice(0, 24),
+      }
+    : null;
 
+  for (let attempt = 0; attempt < 4; attempt++) {
     state = {
-      task: prof.compactQ
-        ? 'Judge RisuAI prefix diffs to freeze cacheable prefix and choose minimal self-contained tail update blocks.'
-        : 'Optimize RisuAI prompt caching by analyzing the 3-turn prompt stability profile and judging prefix diffs to pick optimal reusable slot rules and self-contained boundary blocks.',
+      task: 'Optimize RisuAI prompt caching by analyzing the 3-turn prompt stability profile and judging prefix diffs to pick optimal reusable slot rules and self-contained boundary blocks.',
       ...(compactProfile ? { promptStability3Turns: compactProfile } : {}),
       hunks: hunks.map((h) =>
         serializeHunkForState(
           h,
-          prof.previewBytes,
-          prof.includeHist ? threeTurnProfile?.hunkTrajectories?.[h.id] || null : null,
-          {
-            candRatio: prof.candRatio,
-            ctxRatio: prof.ctxRatio,
-            includeCtx: prof.includeCtx,
-            includeHist: prof.includeHist,
-            includeCandPreview: prof.includeCandPreview,
-            compactMeta: prof.compactQ,
-          }
+          previewBudget,
+          threeTurnProfile?.hunkTrajectories?.[h.id] || null
         )
       ),
     };
     questions = {};
-
-    const actionCriteria = prof.compactQ ? COMPACT_ACTION_CRITERIA : ACTION_CRITERIA;
-    const sourceCriteria = prof.compactQ ? COMPACT_SOURCE_CRITERIA : SOURCE_CRITERIA;
-    const contradictionCriteria = prof.compactQ ? COMPACT_CONTRADICTION_CRITERIA : CONTRADICTION_CRITERIA;
-    const priorityCriteria = prof.compactQ ? COMPACT_PRIORITY_CRITERIA : PRIORITY_CRITERIA;
 
     for (let i = 0; i < hunks.length; i++) {
       const h = hunks[i];
       const prefix = `h${i}`;
       questions[`${prefix}_action`] = {
         type: 'choice',
-        instructions: prof.compactQ
-          ? `h[${i}] (${h.role},${h.changeKind}): relocate, ignore, or rebase?`
-          : `Using state.promptStability3Turns and state.hunks[${i}].threeTurnHistory (when present), for hunk "${h.id}" (role=${h.role}, changeKind=${h.changeKind}), should we freeze the prefix and relocate this change to the tail, ignore it as trivial noise, or rebase/reset the cache?`,
-        criteria: actionCriteria,
+        instructions: `Using state.promptStability3Turns and state.hunks[${i}].threeTurnHistory (when present), for hunk "${h.id}" (role=${h.role}, changeKind=${h.changeKind}), should we freeze the prefix and relocate this change to the tail, ignore it as trivial noise, or rebase/reset the cache?`,
+        criteria: ACTION_CRITERIA,
       };
 
       const cands = Array.isArray(h.candidates) ? h.candidates : [];
       if (cands.length > 1 && h.changeKind !== 'removed') {
         const boundaryCriteria = {};
         for (const c of cands) {
-          boundaryCriteria[c.level] = prof.compactQ
-            ? `${c.level} (${c.text.length}c)`
-            : c.description || `Candidate boundary ${c.level} (${c.text.length} chars)`;
+          boundaryCriteria[c.level] = c.description || `Candidate boundary ${c.level} (${c.text.length} chars)`;
         }
         questions[`${prefix}_boundary`] = {
           type: 'choice',
-          instructions: prof.compactQ
-            ? `h[${i}]: smallest self-contained candidate boundary?`
-            : `For hunk "${h.id}", choose the smallest candidate boundary in state.hunks[${i}].candidates that remains completely self-contained and understandable when relocated to a tail reference block. Strongly prefer compact blocks (L0_line / L1_paragraph / L2_section) to avoid wasting delta tokens.`,
+          instructions: `For hunk "${h.id}", choose the smallest candidate boundary in state.hunks[${i}].candidates that remains completely self-contained and understandable when relocated to a tail reference block. Strongly prefer compact blocks (L0_line / L1_paragraph / L2_section) to avoid wasting delta tokens.`,
           criteria: boundaryCriteria,
         };
       }
 
       questions[`${prefix}_source`] = {
         type: 'choice',
-        instructions: prof.compactQ
-          ? `h[${i}]: prompt source category?`
-          : `For hunk "${h.id}", what kind of prompt source did this changed content originate from?`,
-        criteria: sourceCriteria,
+        instructions: `For hunk "${h.id}", what kind of prompt source did this changed content originate from?`,
+        criteria: SOURCE_CRITERIA,
       };
 
       questions[`${prefix}_contradiction`] = {
         type: 'noul',
-        instructions: prof.compactQ
-          ? `h[${i}]: severe confusion if old stays frozen?`
-          : `For hunk "${h.id}", would keeping state.hunks[${i}].before frozen in the earlier prefix while appending state.hunks[${i}].after at the end cause severe model confusion?`,
-        criteria: contradictionCriteria,
+        instructions: `For hunk "${h.id}", would keeping state.hunks[${i}].before frozen in the earlier prefix while appending state.hunks[${i}].after at the end cause severe model confusion?`,
+        criteria: CONTRADICTION_CRITERIA,
       };
 
       questions[`${prefix}_priority`] = {
         type: 'score',
-        instructions: prof.compactQ
-          ? `h[${i}]: priority for next reply?`
-          : `For hunk "${h.id}", how critical is this changed block for generating the immediate next reply?`,
-        criteria: priorityCriteria,
+        instructions: `For hunk "${h.id}", how critical is this changed block for generating the immediate next reply?`,
+        criteria: PRIORITY_CRITERIA,
       };
     }
 
     const totalBytes = utf8ByteLength(JSON.stringify({ model, state, questions }));
-    if (totalBytes <= maxBytes) {
+    if (totalBytes <= maxBytes || previewBudget <= 120) {
       break;
     }
+    previewBudget = Math.max(120, Math.floor(previewBudget * 0.55));
   }
 
   return { model, state, questions };
@@ -525,89 +198,6 @@ export function chunkHunksForJev(hunks, settings, maxBatches = 4) {
     batches.push(list.slice(i, i + effectiveBatchSize));
   }
   return batches.slice(0, capBatches);
-}
-
-/**
- * Pack hunks into UTF-8 byte-bounded batches respecting `maxStateBytes`, provider question caps
- * (`maxPerBatch`), and `maxBatches`, explicitly reporting any overflow hunks rather than silently
- * dropping them (M2).
- */
-export function planHunkBatchesForJev(hunks, settings, threeTurnProfile = null, maxBatches = 4) {
-  const list = Array.isArray(hunks) ? hunks : [];
-  if (list.length === 0) {
-    return { batches: [], payloads: [], overflowHunks: [], overflowCount: 0, capacityExceeded: false };
-  }
-  const capBatches = Math.max(1, Math.trunc(Number(maxBatches) || 4));
-  const maxPerBatch = resolveApiProvider(settings) === 'custom' ? 12 : 16;
-  const maxBytes = Math.max(1000, Math.trunc(Number(settings?.maxStateBytes) || 24000));
-
-  const initialBatches = chunkHunksForJev(list, settings, capBatches);
-  const initialCovered = initialBatches.reduce((sum, b) => sum + b.length, 0);
-  if (initialCovered === list.length) {
-    const initialPayloads = initialBatches.map((b) =>
-      buildDecisionBatchPayload(b, settings, threeTurnProfile)
-    );
-    const allFit = initialPayloads.every(
-      (p, idx) =>
-        utf8ByteLength(JSON.stringify(p)) <= maxBytes &&
-        payloadHasDecisionEvidence(initialBatches[idx], p)
-    );
-    if (allFit) {
-      return {
-        batches: initialBatches,
-        payloads: initialPayloads,
-        overflowHunks: [],
-        overflowCount: 0,
-        capacityExceeded: false,
-      };
-    }
-  }
-
-  // Dynamic UTF-8 byte-aware greedy packing (up to `capBatches` batches, `<= maxPerBatch` hunks,
-  // strictly `<= maxBytes` serialized UTF-8 bytes per batch, AND non-empty decision evidence, M2-R1).
-  const batches = [];
-  const payloads = [];
-  let cursor = 0;
-
-  while (cursor < list.length && batches.length < capBatches) {
-    const maxTake = Math.min(maxPerBatch, list.length - cursor);
-    let bestCount = 0;
-    let bestPayload = null;
-    let lo = 1;
-    let hi = maxTake;
-
-    while (lo <= hi) {
-      const mid = Math.floor((lo + hi) / 2);
-      const slice = list.slice(cursor, cursor + mid);
-      const payload = buildDecisionBatchPayload(slice, settings, threeTurnProfile);
-      const bytes = utf8ByteLength(JSON.stringify(payload));
-      if (bytes <= maxBytes && payloadHasDecisionEvidence(slice, payload)) {
-        bestCount = mid;
-        bestPayload = payload;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
-
-    if (bestCount === 0) {
-      // Even a single hunk exceeded the configured maxStateBytes ceiling.
-      break;
-    }
-
-    batches.push(list.slice(cursor, cursor + bestCount));
-    payloads.push(bestPayload);
-    cursor += bestCount;
-  }
-
-  const overflowHunks = cursor < list.length ? list.slice(cursor) : [];
-  return {
-    batches,
-    payloads,
-    overflowHunks,
-    overflowCount: overflowHunks.length,
-    capacityExceeded: overflowHunks.length > 0,
-  };
 }
 
 function getDefaultFetch(api) {
@@ -682,15 +272,11 @@ export async function callJevDecisions({
 
   const startedAt = Date.now();
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  const effectiveTimeoutMs = Number(timeoutMs) > 0 ? Math.trunc(Number(timeoutMs)) : 0;
   let timer = null;
   let timedOut = false;
-  const timeoutSentinel = Symbol('jev_timeout');
 
-  // Enforce a host-independent wall-clock timeout via Promise.race so hosts whose nativeFetch
-  // ignores AbortSignal (or stalls while reading response text) still fail open on time (M3).
-  const timeoutPromise =
-    effectiveTimeoutMs > 0
+  const deadline =
+    timeoutMs > 0
       ? new Promise((_, reject) => {
           timer = setTimeout(() => {
             timedOut = true;
@@ -699,25 +285,11 @@ export async function callJevDecisions({
             } catch {
               // Ignore abort errors
             }
-            /** @type {Error & { code?: symbol | string }} */
-            const err = new Error('Jev request timed out');
-            err.name = 'AbortError';
-            err.code = timeoutSentinel;
-            reject(err);
-          }, effectiveTimeoutMs);
+            reject(new Error('timeout'));
+          }, timeoutMs);
         })
       : null;
-  if (timeoutPromise) {
-    // Prevent UnhandledPromiseRejection if the timer fires in a microtask gap between awaits.
-    timeoutPromise.catch(() => {});
-  }
-
-  const raceTimeout = (promise) => {
-    if (!timeoutPromise) return promise;
-    // Silence any late rejection if timeout wins the race first.
-    Promise.resolve(promise).catch(() => {});
-    return Promise.race([promise, timeoutPromise]);
-  };
+  const bounded = (p) => (deadline ? Promise.race([p, deadline]) : p);
 
   const headers =
     resolvedProvider === 'openrouter'
@@ -738,32 +310,30 @@ export async function callJevDecisions({
           };
 
   try {
-    const response = await raceTimeout(
-      Promise.resolve().then(() =>
-        fetcher(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ model: resolvedModelName, state, questions }),
-          ...(controller ? { signal: controller.signal } : {}),
-        })
-      )
+    const response = await bounded(
+      fetcher(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ model: resolvedModelName, state, questions }),
+        ...(controller ? { signal: controller.signal } : {}),
+      })
     );
 
+    const latencyMs = Math.max(0, Date.now() - startedAt);
     const status = Number(response?.status || 0);
     let data = null;
     let rawText = '';
 
     if (typeof response?.text === 'function') {
-      rawText = await raceTimeout(Promise.resolve().then(() => response.text()));
+      rawText = await bounded(response.text());
       try {
         data = rawText ? JSON.parse(rawText) : null;
       } catch {
         data = null;
       }
     } else if (typeof response?.json === 'function') {
-      data = await raceTimeout(Promise.resolve().then(() => response.json()));
+      data = await bounded(response.json());
     }
-    const latencyMs = Math.max(0, Date.now() - startedAt);
 
     if (!response?.ok) {
       const detailMsg = Array.isArray(data?.detail)
@@ -821,9 +391,6 @@ export async function callJevDecisions({
         : inputTokens * JEV_INPUT_PRICE_PER_TOKEN;
     const costEstimated = !hasExactCost && resolvedProvider !== 'custom';
 
-    const exactCostUsd = costEstimated ? 0 : costUsd;
-    const estimatedCostUsd = costEstimated ? costUsd : 0;
-
     return {
       ok: true,
       id: data.id || null,
@@ -841,19 +408,17 @@ export async function callJevDecisions({
         inputTokens,
         outputTokens,
         costUsd,
-        exactCostUsd,
-        estimatedCostUsd,
         costEstimated,
       },
       latencyMs,
     };
   } catch (err) {
     const latencyMs = Math.max(0, Date.now() - startedAt);
-    const isAbort = timedOut || err?.code === timeoutSentinel || err?.name === 'AbortError';
+    const isAbort = timedOut || err?.name === 'AbortError';
     return {
       ok: false,
       reason: isAbort ? 'timeout' : 'network_error',
-      error: redactString(isAbort ? `${providerLabel} 요청 시간 초과 (${effectiveTimeoutMs}ms)` : err?.message || String(err)),
+      error: redactString(isAbort ? `${providerLabel} 요청 시간 초과 (${timeoutMs}ms)` : err?.message || String(err)),
       latencyMs,
     };
   } finally {
@@ -980,18 +545,6 @@ export function interpretHunkDecision(hunk, answers, index, settings) {
   };
 }
 
-/**
- * @param {{
- *   hunks: DiffHunk[],
- *   apiKey: string,
- *   settings: JevcacheSettings,
- *   threeTurnProfile?: Record<string, any> | null,
- *   maxBatches?: number,
- *   fetchFn?: Function | null,
- *   api?: RisuaiApi | null,
- * }} params
- * @returns {Promise<JevEvalResult>}
- */
 export async function evaluateHunksWithJev({
   hunks,
   apiKey,
@@ -1001,59 +554,23 @@ export async function evaluateHunksWithJev({
   fetchFn = null,
   api = null,
 }) {
-  const list = Array.isArray(hunks) ? hunks : [];
-  if (list.length === 0) {
+  const batches = chunkHunksForJev(hunks, settings, maxBatches);
+  if (batches.length === 0) {
     return {
       ok: true,
       decisions: [],
       resolvedModel: resolveModelSlug(settings),
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
+      usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
       latencyMs: 0,
       callCount: 0,
-      succeededCallCount: 0,
-      failedCallCount: 0,
-      overflowCount: 0,
-    };
-  }
-
-  const plan = planHunkBatchesForJev(list, settings, threeTurnProfile, maxBatches);
-  if (plan.capacityExceeded) {
-    return {
-      ok: false,
-      reason: 'batch_capacity_exceeded',
-      httpStatus: null,
-      error: `변경 블럭 ${list.length}개가 배치 예산(${maxBatches}회 / ${settings?.maxStateBytes || 24000}B)을 초과해 ${plan.overflowCount}개를 평가할 수 없어 안전하게 리베이스합니다.`,
-      resolvedModel: resolveModelSlug(settings),
-      decisions: [],
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
-      latencyMs: 0,
-      callCount: 0,
-      succeededCallCount: 0,
-      failedCallCount: 0,
-      overflowCount: plan.overflowCount,
-      overflowHunkIds: plan.overflowHunks.map((h) => h?.id || null),
     };
   }
 
   const provider = resolveApiProvider(settings);
   const endpointUrl = resolveApiEndpoint(settings);
   const results = await Promise.all(
-    plan.batches.map((batch, batchIdx) => {
-      const payload = plan.payloads[batchIdx];
+    batches.map((batch) => {
+      const payload = buildDecisionBatchPayload(batch, settings, threeTurnProfile);
       return callJevDecisions({
         apiKey,
         provider,
@@ -1072,65 +589,29 @@ export async function evaluateHunksWithJev({
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
   let totalCostUsd = 0;
-  let exactCostUsd = 0;
-  let estimatedCostUsd = 0;
-  let hasEstimatedCost = false;
   let maxLatencyMs = 0;
-  let succeededCallCount = 0;
-  let failedCallCount = 0;
-  let firstFailure = null;
   let resolvedModel = resolveModelSlug(settings);
 
-  // Accumulate usage across ALL completed batches before returning failure so partial batch
-  // failures never drop already-billed input tokens or costUsd (M6).
   for (const { batch, res } of results) {
     maxLatencyMs = Math.max(maxLatencyMs, res.latencyMs || 0);
     if (!res.ok) {
-      failedCallCount += 1;
-      if (!firstFailure) firstFailure = res;
-      continue;
+      return {
+        ok: false,
+        reason: res.reason,
+        httpStatus: res.httpStatus || null,
+        error: res.error,
+        latencyMs: maxLatencyMs,
+        callCount: results.length,
+      };
     }
-    succeededCallCount += 1;
     resolvedModel = res.resolvedModel || resolvedModel;
     totalInputTokens += res.usage?.inputTokens || 0;
     totalOutputTokens += res.usage?.outputTokens || 0;
-    const c = res.usage?.costUsd || 0;
-    totalCostUsd += c;
-    if (res.usage?.costEstimated) {
-      estimatedCostUsd += c;
-      hasEstimatedCost = true;
-    } else {
-      exactCostUsd += c;
-    }
+    totalCostUsd += res.usage?.costUsd || 0;
 
-    if (!firstFailure) {
-      for (let i = 0; i < batch.length; i++) {
-        decisions.push(interpretHunkDecision(batch[i], res.answers, i, settings));
-      }
+    for (let i = 0; i < batch.length; i++) {
+      decisions.push(interpretHunkDecision(batch[i], res.answers, i, settings));
     }
-  }
-
-  if (firstFailure) {
-    return {
-      ok: false,
-      reason: firstFailure.reason,
-      httpStatus: firstFailure.httpStatus || null,
-      error: firstFailure.error,
-      resolvedModel,
-      usage: {
-        inputTokens: totalInputTokens,
-        outputTokens: totalOutputTokens,
-        costUsd: totalCostUsd,
-        exactCostUsd,
-        estimatedCostUsd,
-        costEstimated: hasEstimatedCost,
-      },
-      latencyMs: maxLatencyMs,
-      callCount: results.length,
-      succeededCallCount,
-      failedCallCount,
-      overflowCount: 0,
-    };
   }
 
   return {
@@ -1141,15 +622,9 @@ export async function evaluateHunksWithJev({
       inputTokens: totalInputTokens,
       outputTokens: totalOutputTokens,
       costUsd: totalCostUsd,
-      exactCostUsd,
-      estimatedCostUsd,
-      costEstimated: hasEstimatedCost,
     },
     latencyMs: maxLatencyMs,
     callCount: results.length,
-    succeededCallCount,
-    failedCallCount: 0,
-    overflowCount: 0,
   };
 }
 
@@ -1196,48 +671,18 @@ function selectTopTailCandidates(candidateSlots, limit = 8) {
     .sort((a, b) => Number(a?.slotIdx ?? 0) - Number(b?.slotIdx ?? 0));
 }
 
-const COMPACT_TAIL_STATIC_CRITERIA = Object.freeze({
-  hoist_static_to_prefix: 'Static block safe to hoist into frozen prefix.',
-  keep_at_tail: 'Recency-critical directive that must stay at tail.',
-});
-
-const COMPACT_TAIL_MUTATING_CRITERIA = Object.freeze({
-  freeze_base_and_diff: 'Growing reference/memory: freeze base and append diffs.',
-  keep_at_tail: 'Turn-specific block that must remain at tail.',
-});
-
-const COMPACT_TAIL_ROLE_CRITERIA = Object.freeze({
-  system: 'Use role="system" in prefix.',
-  keep_role: 'Keep original role in prefix.',
-});
-
-const COMPACT_TAIL_RECENCY_CRITERIA = Object.freeze({
-  true: 'Moving out of tail harms reply quality.',
-  false: 'Moving out of tail keeps quality intact.',
-});
-
-const TAIL_LAYOUT_PROFILES = Object.freeze([
-  { previewBytes: 760, prevRatio: 0.5, compactQ: false },
-  { previewBytes: 380, prevRatio: 0.45, compactQ: false },
-  { previewBytes: 180, prevRatio: 0.4, compactQ: false },
-  { previewBytes: 96, prevRatio: 0.4, compactQ: false },
-  { previewBytes: 120, prevRatio: 0.4, compactQ: true },
-  { previewBytes: 64, prevRatio: 0.4, compactQ: true },
-]);
-
 export function buildTailLayoutPayload(candidateSlots, contextInfo = {}, settings = null) {
   const model = resolveModelSlug(settings);
-  const maxBytes = Math.max(1000, Math.trunc(Number(settings?.maxStateBytes) || 24000));
-  let list = selectTopTailCandidates(candidateSlots, 8);
+  const maxBytes = settings?.maxStateBytes || 24000;
+  const list = selectTopTailCandidates(candidateSlots, 8);
 
+  let previewBudget = 760;
   let state = null;
   let questions = null;
 
-  const buildForList = (targetList, prof) => {
-    const nextState = {
-      task: prof.compactQ
-        ? 'Classify trailing post-chat slots to keep tail under 2049 tokens without harming reply quality.'
-        : 'Optimize LLM prompt caching (leading systemInstruction Checkpoint #1 and keeping trailing tail under the 2049-token implicit cache deadzone for Checkpoint #2) by classifying each shifted trailing post-chat slot.',
+  for (let attempt = 0; attempt < 4; attempt++) {
+    state = {
+      task: 'Optimize LLM prompt caching (leading systemInstruction Checkpoint #1 and keeping trailing tail under the 2049-token implicit cache deadzone for Checkpoint #2) by classifying each shifted trailing post-chat slot.',
       context: {
         totalMessages: Number(contextInfo.totalMessages || 0),
         postCount: Number(contextInfo.postCount || 0),
@@ -1246,110 +691,59 @@ export function buildTailLayoutPayload(candidateSlots, contextInfo = {}, setting
         activeTurnNegOffset: contextInfo.activeTurnNegOffset ?? null,
         ...(contextInfo.singleTurnBaseline ? { singleTurnBaseline: true } : {}),
       },
-      slots: targetList.map((slot, idx) => {
-        const isMutatingPair =
-          !slot.isStatic &&
-          slot.prevContent &&
-          slot.currContent &&
-          slot.prevContent !== slot.currContent &&
-          prof.previewBytes > 0;
-        const mutBounds = isMutatingPair
-          ? computeDiffBounds(slot.prevContent, slot.currContent)
-          : null;
-        const prevBudget = Math.floor(prof.previewBytes * prof.prevRatio);
-        return {
-          slotKey: `s${idx}`,
-          slotIndexInPost: slot.slotIdx,
-          negOffsetFromEnd: slot.negOffset,
-          role: slot.role,
-          chars: slot.chars,
-          estimatedTokens: slot.estimatedTokens,
-          isStaticAcrossTurns: Boolean(slot.isStatic),
-          isLastMessage: slot.slotIdx === Number(contextInfo.postCount || 0) - 1,
-          // Generate current preview directly from computed diff bounds at full previewBytes budget (M2-R4).
-          preview: mutBounds
-            ? buildCenteredDiffPreview(mutBounds.prefix, mutBounds.diffB, mutBounds.suffix, prof.previewBytes)
-            : truncatePreviewBytes(slot.currContent || '', prof.previewBytes),
-          ...(!slot.isStatic && slot.prevContent && prevBudget > 0
-            ? {
-                prevPreview: mutBounds
-                  ? buildCenteredDiffPreview(mutBounds.prefix, mutBounds.diffA, mutBounds.suffix, prevBudget)
-                  : truncatePreviewBytes(slot.prevContent, prevBudget),
-              }
-            : {}),
-        };
-      }),
+      slots: list.map((slot, idx) => ({
+        slotKey: `s${idx}`,
+        slotIndexInPost: slot.slotIdx,
+        negOffsetFromEnd: slot.negOffset,
+        role: slot.role,
+        chars: slot.chars,
+        estimatedTokens: slot.estimatedTokens,
+        isStaticAcrossTurns: Boolean(slot.isStatic),
+        isLastMessage: slot.slotIdx === Number(contextInfo.postCount || 0) - 1,
+        preview: truncatePreview(slot.currContent || '', previewBudget),
+        ...(!slot.isStatic && slot.prevContent
+          ? {
+              prevPreview: truncatePreview(
+                slot.prevContent,
+                Math.max(120, Math.floor(previewBudget * 0.5))
+              ),
+            }
+          : {}),
+      })),
     };
 
-    const nextQuestions = {};
-    const staticCrit = prof.compactQ ? COMPACT_TAIL_STATIC_CRITERIA : TAIL_STATIC_ACTION_CRITERIA;
-    const mutCrit = prof.compactQ ? COMPACT_TAIL_MUTATING_CRITERIA : TAIL_MUTATING_ACTION_CRITERIA;
-    const roleCrit = prof.compactQ ? COMPACT_TAIL_ROLE_CRITERIA : TAIL_ROLE_CRITERIA;
-    const recCrit = prof.compactQ ? COMPACT_TAIL_RECENCY_CRITERIA : TAIL_RECENCY_CRITERIA;
-
-    for (let i = 0; i < targetList.length; i++) {
-      const slot = targetList[i];
+    questions = {};
+    for (let i = 0; i < list.length; i++) {
+      const slot = list[i];
       const prefix = `s${i}`;
-      nextQuestions[`${prefix}_action`] = {
+      questions[`${prefix}_action`] = {
         type: 'choice',
-        instructions: prof.compactQ
-          ? `s${i} (-${slot.negOffset},${slot.role},~${slot.estimatedTokens}t): ${slot.isStatic ? 'hoist or keep?' : 'freeze_base_and_diff or keep?'}`
-          : slot.isStatic
-            ? `For static trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we hoist it into the frozen prefix to eliminate deadzone overflow, or keep it at the tail?`
-            : slot.singleTurnBaseline
-              ? `On this baseline turn, for trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we freeze its base version in the leading prefix and append only future incremental diffs to the tail (ideal for static rules/lore or growing long-term memory/summaries to prevent Turn 1 cache misses), or keep the whole message at the tail?`
-              : `For mutating trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we freeze its base version in the prefix and append only per-turn incremental diffs to the tail (ideal for growing long-term memory/summaries), or keep the whole message at the tail?`,
-        criteria: slot.isStatic ? staticCrit : mutCrit,
+        instructions: slot.isStatic
+          ? `For static trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we hoist it into the frozen prefix to eliminate deadzone overflow, or keep it at the tail?`
+          : slot.singleTurnBaseline
+            ? `On this baseline turn, for trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we freeze its base version in the leading prefix and append only future incremental diffs to the tail (ideal for static rules/lore or growing long-term memory/summaries to prevent Turn 1 cache misses), or keep the whole message at the tail?`
+            : `For mutating trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we freeze its base version in the prefix and append only per-turn incremental diffs to the tail (ideal for growing long-term memory/summaries), or keep the whole message at the tail?`,
+        criteria: slot.isStatic ? TAIL_STATIC_ACTION_CRITERIA : TAIL_MUTATING_ACTION_CRITERIA,
       };
 
-      nextQuestions[`${prefix}_role`] = {
+      questions[`${prefix}_role`] = {
         type: 'choice',
-        instructions: prof.compactQ
-          ? `s${i}: system or keep_role?`
-          : `If slot "${prefix}" is moved into the frozen prefix, should it become role="system" (to join the leading systemInstruction cache block) or keep its original role="${slot.role}"?`,
-        criteria: roleCrit,
+        instructions: `If slot "${prefix}" is moved into the frozen prefix, should it become role="system" (to join the leading systemInstruction cache block) or keep its original role="${slot.role}"?`,
+        criteria: TAIL_ROLE_CRITERIA,
       };
 
-      nextQuestions[`${prefix}_recency`] = {
+      questions[`${prefix}_recency`] = {
         type: 'noul',
-        instructions: prof.compactQ
-          ? `s${i}: harms quality if moved?`
-          : `For slot "${prefix}", would moving it out of the trailing tail noticeably harm reply quality or format adherence?`,
-        criteria: recCrit,
+        instructions: `For slot "${prefix}", would moving it out of the trailing tail noticeably harm reply quality or format adherence?`,
+        criteria: TAIL_RECENCY_CRITERIA,
       };
     }
 
-    return { state: nextState, questions: nextQuestions };
-  };
-
-  let fitted = false;
-  for (const prof of TAIL_LAYOUT_PROFILES) {
-    const built = buildForList(list, prof);
-    state = built.state;
-    questions = built.questions;
-    if (utf8ByteLength(JSON.stringify({ model, state, questions })) <= maxBytes) {
-      fitted = true;
+    const totalBytes = utf8ByteLength(JSON.stringify({ model, state, questions }));
+    if (totalBytes <= maxBytes || previewBudget <= 120) {
       break;
     }
-  }
-
-  while (!fitted && list.length > 1) {
-    list = selectTopTailCandidates(list, list.length - 1);
-    const built = buildForList(list, TAIL_LAYOUT_PROFILES[TAIL_LAYOUT_PROFILES.length - 1]);
-    state = built.state;
-    questions = built.questions;
-    if (utf8ByteLength(JSON.stringify({ model, state, questions })) <= maxBytes) {
-      fitted = true;
-    }
-  }
-
-  // If even 1 slot with minimum non-empty evidence cannot fit maxBytes, emit empty evaluatedSlots
-  // so evaluateTailLayoutWithJev conservatively keeps all tail slots with 0 API calls (M2-R1).
-  if (!fitted) {
-    list = [];
-    const built = buildForList(list, TAIL_LAYOUT_PROFILES[TAIL_LAYOUT_PROFILES.length - 1]);
-    state = built.state;
-    questions = built.questions;
+    previewBudget = Math.max(120, Math.floor(previewBudget * 0.55));
   }
 
   return { model, state, questions, evaluatedSlots: list };
@@ -1440,41 +834,13 @@ export async function evaluateTailLayoutWithJev({
       ok: true,
       decisions: [],
       resolvedModel: resolveModelSlug(settings),
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
+      usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
       latencyMs: 0,
       callCount: 0,
-      succeededCallCount: 0,
-      failedCallCount: 0,
     };
   }
 
   const payload = buildTailLayoutPayload(list, contextInfo, settings);
-  if (payload.evaluatedSlots.length === 0) {
-    return {
-      ok: true,
-      decisions: [],
-      resolvedModel: payload.model,
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
-      latencyMs: 0,
-      callCount: 0,
-      succeededCallCount: 0,
-      failedCallCount: 0,
-    };
-  }
   const res = await callJevDecisions({
     apiKey,
     provider: resolveApiProvider(settings),
@@ -1493,26 +859,14 @@ export async function evaluateTailLayoutWithJev({
       reason: res.reason,
       httpStatus: res.httpStatus || null,
       error: res.error,
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
       latencyMs: res.latencyMs || 0,
       callCount: 1,
-      succeededCallCount: 0,
-      failedCallCount: 1,
     };
   }
 
   const decisions = payload.evaluatedSlots.map((slot, idx) =>
     interpretTailLayoutDecision(slot, res.answers, idx)
   );
-  const costUsd = res.usage?.costUsd || 0;
-  const costEstimated = Boolean(res.usage?.costEstimated);
 
   return {
     ok: true,
@@ -1521,15 +875,10 @@ export async function evaluateTailLayoutWithJev({
     usage: {
       inputTokens: res.usage?.inputTokens || 0,
       outputTokens: res.usage?.outputTokens || 0,
-      costUsd,
-      exactCostUsd: costEstimated ? 0 : costUsd,
-      estimatedCostUsd: costEstimated ? costUsd : 0,
-      costEstimated,
+      costUsd: res.usage?.costUsd || 0,
     },
     latencyMs: res.latencyMs || 0,
     callCount: 1,
-    succeededCallCount: 1,
-    failedCallCount: 0,
   };
 }
 
@@ -1555,63 +904,47 @@ export function selectTopRefinementCandidates(candidates, limit = 8) {
     .map((item) => item.c);
 }
 
-const TAIL_REFINEMENT_PROFILES = Object.freeze([
-  { previewBytes: 560, minRatio: 0.6, compactQ: false },
-  { previewBytes: 300, minRatio: 0.55, compactQ: false },
-  { previewBytes: 160, minRatio: 0.5, compactQ: false },
-  { previewBytes: 80, minRatio: 0.45, compactQ: false },
-  { previewBytes: 120, minRatio: 0.5, compactQ: true },
-  { previewBytes: 64, minRatio: 0.5, compactQ: true },
-]);
-
 export function buildTailRefinementPayload(candidates, tailContext = {}, settings = null) {
   const model = resolveModelSlug(settings);
-  const maxBytes = Math.max(1000, Math.trunc(Number(settings?.maxStateBytes) || 24000));
-  let list = selectTopRefinementCandidates(candidates, 8);
+  const maxBytes = settings?.maxStateBytes || 24000;
+  const list = selectTopRefinementCandidates(candidates, 8);
 
+  let previewBudget = 560;
   let state = null;
   let questions = null;
 
-  const buildForList = (targetList, prof) => {
-    const nextState = {
-      task: prof.compactQ
-        ? 'Refine large tail delta; NEVER drop memory_summary (only keep or tighten to minimal).'
-        : 'Refine a large per-turn tail delta block to eliminate bloat and redundant noise so the prompt tail stays compact for implicit caching. CRITICAL RULE: Never drop or discard long-term memory (memory_summary) entries; memory_summary items may ONLY be kept as-is or tightened to a strictly complete minimal boundary that still contains the full newly added/changed memory content.',
+  for (let attempt = 0; attempt < 4; attempt++) {
+    state = {
+      task: 'Refine a large per-turn tail delta block to eliminate bloat and redundant noise so the prompt tail stays compact for implicit caching. CRITICAL RULE: Never drop or discard long-term memory (memory_summary) entries; memory_summary items may ONLY be kept as-is or tightened to a strictly complete minimal boundary that still contains the full newly added/changed memory content.',
       tailContext: {
         preliminaryDeltaTokens: Number(tailContext.preliminaryDeltaTokens || 0),
         keptPostTokens: Number(tailContext.keptPostTokens || 0),
         deadzoneTokenLimit: 2049,
       },
-      candidates: targetList.map((c, idx) => ({
+      candidates: list.map((c, idx) => ({
         key: `r${idx}`,
         hunkId: c.hunkId,
         sourceCategory: c.sourceCategory,
-        positionLabel: prof.compactQ && c.positionLabel
-          ? truncatePreviewBytes(String(c.positionLabel), 48)
-          : c.positionLabel || null,
+        positionLabel: c.positionLabel || null,
         selectedLevel: c.selectedLevel || null,
         selectedTokens: c.selectedTokens || 0,
-        selectedPreview: truncatePreviewBytes(c.selectedText || '', prof.previewBytes),
+        selectedPreview: truncatePreview(c.selectedText || '', previewBudget),
         ...(c.minimalText
           ? {
               minimalLevel: c.minimalLevel,
               minimalTokens: c.minimalTokens || 0,
-              ...(prof.minRatio > 0 && prof.previewBytes > 0
-                ? {
-                    minimalPreview: truncatePreviewBytes(
-                      c.minimalText,
-                      Math.floor(prof.previewBytes * prof.minRatio)
-                    ),
-                  }
-                : {}),
+              minimalPreview: truncatePreview(
+                c.minimalText,
+                Math.max(120, Math.floor(previewBudget * 0.6))
+              ),
             }
           : {}),
       })),
     };
 
-    const nextQuestions = {};
-    for (let i = 0; i < targetList.length; i++) {
-      const c = targetList[i];
+    questions = {};
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
       const prefix = `r${i}`;
       const isMemory = c.sourceCategory === 'memory_summary';
       const hasMinimal = Boolean(
@@ -1619,65 +952,32 @@ export function buildTailRefinementPayload(candidates, tailContext = {}, setting
       );
 
       const criteria = {
-        keep_selected: prof.compactQ
-          ? 'Keep full selected block.'
-          : 'The currently selected block needs its full surrounding context to remain clear and accurate; keep it unchanged.',
+        keep_selected:
+          'The currently selected block needs its full surrounding context to remain clear and accurate; keep it unchanged.',
       };
       if (hasMinimal) {
-        criteria.tighten_to_minimal = prof.compactQ
-          ? 'Tighten to self-contained minimal candidate.'
-          : 'The smaller minimal candidate already contains the complete meaningful change clearly on its own; tighten to minimal to save tail delta tokens without losing information.';
+        criteria.tighten_to_minimal =
+          'The smaller minimal candidate already contains the complete meaningful change clearly on its own; tighten to minimal to save tail delta tokens without losing information.';
       }
       if (!isMemory) {
-        criteria.drop_redundant_noise = prof.compactQ
-          ? 'Drop redundant non-memory noise.'
-          : 'This non-memory item is redundant, already covered elsewhere, or minor cosmetic/formatting churn that can be safely omitted from the tail delta.';
+        criteria.drop_redundant_noise =
+          'This non-memory item is redundant, already covered elsewhere, or minor cosmetic/formatting churn that can be safely omitted from the tail delta.';
       }
 
-      nextQuestions[`${prefix}_refine`] = {
+      questions[`${prefix}_refine`] = {
         type: 'choice',
-        instructions: prof.compactQ
-          ? isMemory
-            ? `r${i} (memory,~${c.selectedTokens}t): keep or tighten (NEVER drop)?`
-            : `r${i} (${c.sourceCategory},~${c.selectedTokens}t): keep, tighten, or drop?`
-          : isMemory
-            ? `For long-term memory entry "${prefix}" (${c.hunkId}, ~${c.selectedTokens} tok), NEVER drop it. Choose whether to keep the selected block or tighten it to the minimal candidate (~${c.minimalTokens || c.selectedTokens} tok) if the minimal block is completely self-contained.`
-            : `For tail delta entry "${prefix}" (${c.hunkId}, category=${c.sourceCategory}, ~${c.selectedTokens} tok), choose whether to keep it, tighten to minimal${hasMinimal ? ` (~${c.minimalTokens} tok)` : ''}, or drop it as redundant noise.`,
+        instructions: isMemory
+          ? `For long-term memory entry "${prefix}" (${c.hunkId}, ~${c.selectedTokens} tok), NEVER drop it. Choose whether to keep the selected block or tighten it to the minimal candidate (~${c.minimalTokens || c.selectedTokens} tok) if the minimal block is completely self-contained.`
+          : `For tail delta entry "${prefix}" (${c.hunkId}, category=${c.sourceCategory}, ~${c.selectedTokens} tok), choose whether to keep it, tighten to minimal${hasMinimal ? ` (~${c.minimalTokens} tok)` : ''}, or drop it as redundant noise.`,
         criteria,
       };
     }
 
-    return { state: nextState, questions: nextQuestions };
-  };
-
-  let fitted = false;
-  for (const prof of TAIL_REFINEMENT_PROFILES) {
-    const built = buildForList(list, prof);
-    state = built.state;
-    questions = built.questions;
-    if (utf8ByteLength(JSON.stringify({ model, state, questions })) <= maxBytes) {
-      fitted = true;
+    const totalBytes = utf8ByteLength(JSON.stringify({ model, state, questions }));
+    if (totalBytes <= maxBytes || previewBudget <= 120) {
       break;
     }
-  }
-
-  while (!fitted && list.length > 1) {
-    list = selectTopRefinementCandidates(list, list.length - 1);
-    const built = buildForList(list, TAIL_REFINEMENT_PROFILES[TAIL_REFINEMENT_PROFILES.length - 1]);
-    state = built.state;
-    questions = built.questions;
-    if (utf8ByteLength(JSON.stringify({ model, state, questions })) <= maxBytes) {
-      fitted = true;
-    }
-  }
-
-  // If even 1 candidate with minimum non-empty evidence cannot fit maxBytes, emit empty evaluatedCandidates
-  // so evaluateTailRefinementWithJev conservatively keeps all delta items with 0 API calls (M2-R1).
-  if (!fitted) {
-    list = [];
-    const built = buildForList(list, TAIL_REFINEMENT_PROFILES[TAIL_REFINEMENT_PROFILES.length - 1]);
-    state = built.state;
-    questions = built.questions;
+    previewBudget = Math.max(120, Math.floor(previewBudget * 0.55));
   }
 
   return { model, state, questions, evaluatedCandidates: list };
@@ -1743,41 +1043,13 @@ export async function evaluateTailRefinementWithJev({
       ok: true,
       decisions: [],
       resolvedModel: resolveModelSlug(settings),
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
+      usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
       latencyMs: 0,
       callCount: 0,
-      succeededCallCount: 0,
-      failedCallCount: 0,
     };
   }
 
   const payload = buildTailRefinementPayload(list, tailContext, settings);
-  if (payload.evaluatedCandidates.length === 0) {
-    return {
-      ok: true,
-      decisions: [],
-      resolvedModel: payload.model,
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
-      latencyMs: 0,
-      callCount: 0,
-      succeededCallCount: 0,
-      failedCallCount: 0,
-    };
-  }
   const res = await callJevDecisions({
     apiKey,
     provider: resolveApiProvider(settings),
@@ -1796,26 +1068,14 @@ export async function evaluateTailRefinementWithJev({
       reason: res.reason,
       httpStatus: res.httpStatus || null,
       error: res.error,
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
       latencyMs: res.latencyMs || 0,
       callCount: 1,
-      succeededCallCount: 0,
-      failedCallCount: 1,
     };
   }
 
   const decisions = payload.evaluatedCandidates.map((c, idx) =>
     interpretTailRefinementDecision(c, res.answers, idx)
   );
-  const costUsd = res.usage?.costUsd || 0;
-  const costEstimated = Boolean(res.usage?.costEstimated);
 
   return {
     ok: true,
@@ -1824,15 +1084,10 @@ export async function evaluateTailRefinementWithJev({
     usage: {
       inputTokens: res.usage?.inputTokens || 0,
       outputTokens: res.usage?.outputTokens || 0,
-      costUsd,
-      exactCostUsd: costEstimated ? 0 : costUsd,
-      estimatedCostUsd: costEstimated ? costUsd : 0,
-      costEstimated,
+      costUsd: res.usage?.costUsd || 0,
     },
     latencyMs: res.latencyMs || 0,
     callCount: 1,
-    succeededCallCount: 1,
-    failedCallCount: 0,
   };
 }
 

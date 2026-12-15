@@ -154,9 +154,6 @@ function formatUsd(usd) {
   return `$${n.toFixed(6)}`;
 }
 
-/**
- * @param {ReturnType<import('./main.js').createJevcacheController>} controller
- */
 export function createSettingsUI(controller) {
   let activeTab = 'settings';
   let statusBanner = null; // { tone: 'ok'|'err'|'warn'|'', text: string }
@@ -194,8 +191,6 @@ export function createSettingsUI(controller) {
       stats,
       logs,
       currentScopeInfo,
-      hookStatus,
-      diagStatus,
     ] = await Promise.all([
       controller.getSettings(),
       controller.getApiKey('openrouter'),
@@ -205,8 +200,6 @@ export function createSettingsUI(controller) {
       controller.getStats(),
       controller.getLogs(),
       controller.getCurrentScopeSummary(),
-      typeof controller.getHookStatus === 'function' ? controller.getHookStatus() : null,
-      typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null,
     ]);
     const apiKeys = {
       openrouter: openrouterApiKey,
@@ -245,18 +238,8 @@ export function createSettingsUI(controller) {
           type: 'button',
           text: '기준점 초기화',
           onClick: async () => {
-            try {
-              const res = await controller.manualResetCurrentScope();
-              const diagAfter =
-                typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-              if (res?.resetOk === false || diagAfter?.lastScopeDeleteFailed) {
-                setStatus('err', `현재 채팅(${res?.scopeKey || '-'})의 캐시 기준점 삭제에 실패했습니다.`);
-              } else {
-                setStatus('ok', `현재 채팅(${res.scopeKey})의 캐시 기준점을 초기화했습니다.`);
-              }
-            } catch {
-              setStatus('err', '현재 채팅의 캐시 기준점 초기화 중 저장소 오류가 발생했습니다.');
-            }
+            const res = await controller.manualResetCurrentScope();
+            setStatus('ok', `현재 채팅(${res.scopeKey})의 캐시 기준점을 초기화했습니다.`);
             await render();
           },
         }),
@@ -306,39 +289,6 @@ export function createSettingsUI(controller) {
 
     const body = el('main', { className: 'jc-body' });
 
-    if (storageKind === 'memory') {
-      body.appendChild(
-        el('div', {
-          className: 'jc-status warn',
-          text: '주의: 영구 로컬 저장소(getLocalPluginStorage / safeLocalStorage)를 사용할 수 없어 메모리 임시 저장소로 동작 중입니다. API 키와 채팅 캐시 스냅샷은 페이지 새로고침 또는 RisuAI 재시작 시 초기화됩니다.',
-        })
-      );
-    }
-
-    if (
-      diagStatus &&
-      (diagStatus.pluginWriteFailureCount > 0 || diagStatus.localWriteFailureCount > 0)
-    ) {
-      body.appendChild(
-        el('div', {
-          className: 'jc-status warn',
-          text: `저장소 쓰기 실패 감지: pluginStorage ${diagStatus.pluginWriteFailureCount || 0}건 / localStorage ${diagStatus.localWriteFailureCount || 0}건 (최근 키: ${diagStatus.lastPluginWriteFailedKey || diagStatus.lastLocalWriteFailedKey || '-'}). 설정, 캐시 스냅샷, 진단 로그 또는 통계가 일부 저장되지 않았을 수 있습니다.`,
-        })
-      );
-    }
-
-    if (hookStatus && (hookStatus.registrationState === 'permission_denied' || hookStatus.registrationState === 'failed')) {
-      body.appendChild(
-        el('div', {
-          className: 'jc-status err',
-          text:
-            hookStatus.registrationState === 'permission_denied'
-              ? '오류: RisuAI의 replacer 권한이 거부되어 beforeRequest 훅이 등록되지 않았습니다. 플러그인 권한 설정에서 replacer 권한을 허용한 뒤 다시 로드해 주세요.'
-              : `오류: beforeRequest 훅 등록에 실패했습니다 (${hookStatus.registrationError || '원인 미상'}).`,
-        })
-      );
-    }
-
     if (statusBanner) {
       body.appendChild(
         el('div', {
@@ -348,12 +298,34 @@ export function createSettingsUI(controller) {
       );
     }
 
+    const diagStatus = controller.getDiagnosticStatus?.();
+    const hookStatus = controller.getHookStatus?.();
+    if (
+      diagStatus?.pluginWriteFailureCount ||
+      diagStatus?.scopeSkipped ||
+      (hookStatus && !['registered', 'direct'].includes(hookStatus.registrationState))
+    ) {
+      body.appendChild(
+        el('div', {
+          className: 'jc-status warn',
+          text: [
+            diagStatus?.pluginWriteFailureCount ? '플러그인 저장 실패' : null,
+            diagStatus?.scopeSkipped ? '캐시 용량 초과' : null,
+            hookStatus?.registrationState,
+            hookStatus?.hookOrder,
+          ]
+            .filter(Boolean)
+            .join(' · '),
+        })
+      );
+    }
+
     if (activeTab === 'settings') {
       body.appendChild(buildSettingsTab(settings, apiKeys, storageKind, currentScopeInfo));
     } else if (activeTab === 'stats') {
-      body.appendChild(buildStatsTab(stats, hookStatus));
+      body.appendChild(buildStatsTab(stats));
     } else {
-      body.appendChild(buildLogsTab(logs, hookStatus));
+      body.appendChild(buildLogsTab(logs));
     }
 
     shell.appendChild(body);
@@ -577,50 +549,32 @@ export function createSettingsUI(controller) {
             return;
           }
         }
-        try {
-          await controller.saveApiKey(keyInput.value, targetProvider);
-          delete uiKeyDrafts[targetProvider];
-          uiProvider = targetProvider;
-          if (targetProvider === 'custom') {
-            await controller.saveSettings({
-              ...settings,
-              apiProvider: 'custom',
-              customApiUrl: draft.customApiUrl.trim(),
-              customModel: draft.customModel.trim(),
-            });
-            uiCustomUrlDraft = null;
-            uiCustomModelDraft = null;
-            const diagAfterCustom =
-              typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-            if (diagAfterCustom?.lastApiKeyWriteFailed || diagAfterCustom?.lastSettingsWriteFailed) {
-              setStatus('err', '커스텀 API 설정 또는 키 저장에 실패했습니다. 저장소 쓰기가 거부되었습니다.');
-            } else {
-              setStatus(
-                'ok',
-                `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
-              );
-            }
-          } else {
-            let changedProvider = false;
-            if (targetProvider !== resolveApiProvider(settings)) {
-              changedProvider = true;
-              await controller.saveSettings({ ...settings, apiProvider: targetProvider });
-            }
-            const diagAfterKey =
-              typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-            if (diagAfterKey?.lastApiKeyWriteFailed || (changedProvider && diagAfterKey?.lastSettingsWriteFailed)) {
-              setStatus('err', `${meta.label} 키 또는 공급자 설정 저장에 실패했습니다. 저장소 쓰기가 거부되었습니다.`);
-            } else {
-              setStatus(
-                'ok',
-                keyInput.value.trim()
-                  ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
-                  : `저장된 ${meta.label} 키를 삭제했습니다.`
-              );
-            }
+        await controller.saveApiKey(keyInput.value, targetProvider);
+        delete uiKeyDrafts[targetProvider];
+        uiProvider = targetProvider;
+        if (targetProvider === 'custom') {
+          await controller.saveSettings({
+            ...settings,
+            apiProvider: 'custom',
+            customApiUrl: draft.customApiUrl.trim(),
+            customModel: draft.customModel.trim(),
+          });
+          uiCustomUrlDraft = null;
+          uiCustomModelDraft = null;
+          setStatus(
+            'ok',
+            `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
+          );
+        } else {
+          if (targetProvider !== resolveApiProvider(settings)) {
+            await controller.saveSettings({ ...settings, apiProvider: targetProvider });
           }
-        } catch {
-          setStatus('err', `${meta.label} 키 또는 설정 저장 중 저장소 오류가 발생했습니다.`);
+          setStatus(
+            'ok',
+            keyInput.value.trim()
+              ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
+              : `저장된 ${meta.label} 키를 삭제했습니다.`
+          );
         }
         await render();
       },
@@ -671,25 +625,9 @@ export function createSettingsUI(controller) {
     );
     providerSelect.value = draft.apiProvider;
 
-    const privacyNotice = el('div', { className: 'jc-status' }, [
-      el('div', {
-        style: 'font-weight: 700; margin-bottom: 4px;',
-        text: '데이터 전송 및 로컬 저장 안내',
-      }),
-      el('p', {
-        className: 'jc-help',
-        text: '• 외부 전송 범위: 변경이 감지된 프리픽스 diff 발췌(앞뒤 소량 문맥 포함)와 후미 레이아웃/다듬기 대상 카드 미리보기(maxStateBytes 한도 내)가 선택한 판정 공급자(OpenRouter · TypeSafe · 커스텀 API)로 전송됩니다. 멀티모달 이미지는 전송되지 않습니다.',
-      }),
-      el('p', {
-        className: 'jc-help',
-        text: '• 로컬 저장 및 보존: API 키와 채팅별 스냅샷(최근 30개 채팅 LRU)은 기기 로컬 저장소에만 보관되며 세이브 동기화에 포함되지 않습니다. 진단 로그(최근 80건, 민감정보 자동 마스킹)는 설정에서 비활성화하거나 진단 로그 탭에서 즉시 삭제할 수 있습니다.',
-      }),
-    ]);
-
     const apiCard = el('section', { className: 'jc-card' }, [
       el('h2', { text: '1. API 공급자 · 키 & 판단 모델' }),
       keyHelp,
-      privacyNotice,
       el('div', { className: 'jc-grid' }, [
         el('div', { className: 'jc-field' }, [
           el('label', { text: '판단 API 공급자' }),
@@ -866,22 +804,6 @@ export function createSettingsUI(controller) {
       },
     });
 
-    const debugLoggingCheck = el('input', {
-      type: 'checkbox',
-      checked: draft.debugLogging !== false,
-      onChange: (e) => {
-        draft.debugLogging = e.target.checked;
-      },
-    });
-
-    const strictScopeGuardCheck = el('input', {
-      type: 'checkbox',
-      checked: draft.strictScopeGuard === true,
-      onChange: (e) => {
-        draft.strictScopeGuard = e.target.checked;
-      },
-    });
-
     const maxCallsSelect = el(
       'select',
       {
@@ -908,19 +830,11 @@ export function createSettingsUI(controller) {
       el('label', { className: 'jc-check' }, [loreHintCheck, '활성 로어북 이름 힌트 수집 (출처 라벨 정확도 향상)']),
       el('label', { className: 'jc-check' }, [
         dynamicLorebookCheck,
-        '동적 로어북 3계층 격리 (비활성 로어북 물리 제거 · Jev 호출 0회 · 권장)',
+        '동적 로어북 3-Tier 격리 (현재 턴에 활성화된 항목만 후미 적용 · Jev 호출 0회)',
       ]),
       el('label', { className: 'jc-check' }, [
         lorebookPoolCheck,
-        '대형 반복 로어북 참조 풀 동결 (2회차 정적 활성 시 참조 ID로 축약)',
-      ]),
-      el('label', { className: 'jc-check' }, [
-        debugLoggingCheck,
-        '진단 로그 기록 (최근 80건 마스킹 저장 · 끄면 요청/초기화/연결 테스트 로그 미기록)',
-      ]),
-      el('label', { className: 'jc-check' }, [
-        strictScopeGuardCheck,
-        '채팅방 교차 오염 엄격 검증 (고급 · 기본 꺼짐 · 멀티탭/특수 환경에서 매 턴 저장소 1:1 대조가 필요할 때만 켜기)',
+        '반복 대형 동적 로어북 콘텐츠 풀 승격 (2회 이상 발동 시 캐시 풀에 동결 · 참조 태그 재사용)',
       ]),
       el('div', { className: 'jc-field' }, [
         el('label', { text: '변경 자료 블럭 삽입 위치' }),
@@ -971,7 +885,7 @@ export function createSettingsUI(controller) {
 
     const lorebookPoolSummaryLine =
       currentScopeInfo && (currentScopeInfo.lorebookPoolEntries || 0) > 0
-        ? `동적 로어북 참조 풀: ${currentScopeInfo.lorebookPoolEntries}개 동결 · 약 ${(currentScopeInfo.lorebookPoolTokens || 0).toLocaleString()} 토큰`
+        ? `동적 로어북 풀 활성: ${currentScopeInfo.lorebookPoolEntries}개 항목 · 약 ${(currentScopeInfo.lorebookPoolTokens || 0).toLocaleString()} 토큰 동결 중`
         : null;
 
     const blueprintSummaryLine =
@@ -1113,48 +1027,26 @@ export function createSettingsUI(controller) {
               },
             }),
           ]),
-          el('div', { className: 'jc-field' }, [
-            el('label', { text: '로어북 풀 최소 토큰 (100~8000)' }),
-            el('input', {
-              className: 'jc-input',
-              type: 'number',
-              min: 100,
-              max: 8000,
-              step: 100,
-              value: draft.lorebookPoolMinTokens ?? 400,
-              onInput: (e) => {
-                draft.lorebookPoolMinTokens = Number(e.target.value);
-              },
-            }),
-          ]),
-          el('div', { className: 'jc-field' }, [
-            el('label', { text: '로어북 풀 최대 누적 토큰 (1000~100000)' }),
-            el('input', {
-              className: 'jc-input',
-              type: 'number',
-              min: 1000,
-              max: 100000,
-              step: 1000,
-              value: draft.maxLorebookPoolTokens ?? 12000,
-              onInput: (e) => {
-                draft.maxLorebookPoolTokens = Number(e.target.value);
-              },
-            }),
-          ]),
-          el('div', { className: 'jc-field' }, [
-            el('label', { text: '로어북 풀 최대 항목 수 (1~100)' }),
-            el('input', {
-              className: 'jc-input',
-              type: 'number',
-              min: 1,
-              max: 100,
-              step: 1,
-              value: draft.maxLorebookPoolEntries ?? 24,
-              onInput: (e) => {
-                draft.maxLorebookPoolEntries = Number(e.target.value);
-              },
-            }),
-          ]),
+          ...[
+            ['lorebookPoolMinTokens', '로어북 풀 최소 토큰', 100, 8000, 100],
+            ['maxLorebookPoolTokens', '로어북 풀 최대 누적 토큰', 1000, 100000, 1000],
+            ['maxLorebookPoolEntries', '로어북 풀 최대 항목 수', 1, 100, 1],
+          ].map(([field, label, min, max, step]) =>
+            el('div', { className: 'jc-field' }, [
+              el('label', { text: `${label} (${min}~${max})` }),
+              el('input', {
+                className: 'jc-input',
+                type: 'number',
+                min,
+                max,
+                step,
+                value: draft[field],
+                onInput: (e) => {
+                  draft[field] = Number(e.target.value);
+                },
+              }),
+            ])
+          ),
         ]),
       ]),
       el('div', { className: 'jc-row' }, [
@@ -1176,20 +1068,14 @@ export function createSettingsUI(controller) {
                   return;
                 }
               }
-              try {
-                await controller.saveSettings(draft);
-                uiProvider = resolveApiProvider(draft);
-                uiCustomUrlDraft = null;
-                uiCustomModelDraft = null;
-                const diagAfterSave =
-                  typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-                if (diagAfterSave?.lastSettingsWriteFailed) {
-                  setStatus('err', '설정 저장에 실패했습니다. 플러그인 저장소 쓰기가 거부되었습니다.');
-                } else {
-                  setStatus('ok', '설정을 저장했습니다.');
-                }
-              } catch {
-                setStatus('err', '설정 저장 중 저장소 오류가 발생했습니다.');
+              await controller.saveSettings(draft);
+              uiProvider = resolveApiProvider(draft);
+              uiCustomUrlDraft = null;
+              uiCustomModelDraft = null;
+              if (controller.getDiagnosticStatus?.().lastSettingsWriteFailed) {
+                setStatus('err', '설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
+              } else {
+                setStatus('ok', '설정을 저장했습니다.');
               }
               await render();
             },
@@ -1199,21 +1085,11 @@ export function createSettingsUI(controller) {
             type: 'button',
             text: '기본값 복원',
             onClick: async () => {
-              try {
-                await controller.saveSettings(DEFAULT_SETTINGS);
-                uiProvider = DEFAULT_SETTINGS.apiProvider;
-                uiCustomUrlDraft = null;
-                uiCustomModelDraft = null;
-                const diagAfterReset =
-                  typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-                if (diagAfterReset?.lastSettingsWriteFailed) {
-                  setStatus('err', '기본값 복원 저장에 실패했습니다. 플러그인 저장소 쓰기가 거부되었습니다.');
-                } else {
-                  setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
-                }
-              } catch {
-                setStatus('err', '기본값 복원 중 저장소 오류가 발생했습니다.');
-              }
+              await controller.saveSettings(DEFAULT_SETTINGS);
+              uiProvider = DEFAULT_SETTINGS.apiProvider;
+              uiCustomUrlDraft = null;
+              uiCustomModelDraft = null;
+              setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
               await render();
             },
           }),
@@ -1223,18 +1099,8 @@ export function createSettingsUI(controller) {
           type: 'button',
           text: '전체 채팅 기준점 초기화',
           onClick: async () => {
-            try {
-              const clearedOk = await controller.clearAllScopes();
-              const diagAfterClear =
-                typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-              if (clearedOk === false || diagAfterClear?.lastScopeDeleteFailed) {
-                setStatus('err', '일부 채팅 기준점 삭제에 실패했습니다. 저장소 상태를 확인해 주세요.');
-              } else {
-                setStatus('warn', '저장된 모든 채팅의 캐시 기준점을 초기화했습니다.');
-              }
-            } catch {
-              setStatus('err', '전체 채팅 기준점 초기화 중 저장소 오류가 발생했습니다.');
-            }
+            await controller.clearAllScopes();
+            setStatus('warn', '저장된 모든 채팅의 캐시 기준점을 초기화했습니다.');
             await render();
           },
         }),
@@ -1245,68 +1111,13 @@ export function createSettingsUI(controller) {
     return frag;
   }
 
-  function formatHookStatusSummary(hookStatus) {
-    if (!hookStatus) return '';
-    const isVerifiedSinceRegister =
-      typeof hookStatus.hookVerifiedInvoked === 'boolean'
-        ? hookStatus.hookVerifiedInvoked
-        : hookStatus.hookInvocations > 0;
-    const regLabel =
-      hookStatus.registrationState === 'registered'
-        ? isVerifiedSinceRegister
-          ? '활성 확인됨'
-          : '등록 시도됨 (호출 대기)'
-        : hookStatus.registrationState === 'permission_denied'
-          ? '권한 거부됨'
-          : hookStatus.registrationState === 'failed'
-            ? '등록 실패'
-            : hookStatus.registrationState === 'unloaded'
-              ? hookStatus.unloadCleanupFailed
-                ? '언로드됨 (정리 실패)'
-                : '언로드됨'
-              : '미등록/직접호출';
-    const parts = [
-      `훅 상태: ${regLabel} (${hookStatus.hookOrder || '-'})`,
-      `호출 ${hookStatus.hookInvocations || 0}회 (메인 ${hookStatus.mainModelInvocations || 0}회)`,
-      `패스스루 ${hookStatus.passthroughCount || 0}회`,
-    ];
-    if (hookStatus.lastModelMode) {
-      parts.push(`최근 모드: ${hookStatus.lastModelMode}`);
-    }
-    if (hookStatus.lastPassthroughReason) {
-      parts.push(`최근 패스스루: ${hookStatus.lastPassthroughReason}`);
-    }
-    return parts.join(' · ');
-  }
-
-  function buildStatsTab(stats, hookStatus = null) {
+  function buildStatsTab(stats) {
     const avgLatency =
       stats.jevCalls > 0 ? Math.round(stats.jevTotalLatencyMs / stats.jevCalls) : 0;
     const fastRate =
       stats.totalRequests > 0
         ? Math.round((stats.fastPathSkips / stats.totalRequests) * 100)
         : 0;
-    const totalCostUsd = Number(stats.jevCostUsd || 0);
-    const exactCostUsd = Number(stats.jevExactCostUsd || 0);
-    const estimatedCostUsd = Number(stats.jevEstimatedCostUsd || 0);
-    const unclassifiedCostUsd = Math.max(0, totalCostUsd - exactCostUsd - estimatedCostUsd);
-    const hasUnclassified = unclassifiedCostUsd > 1e-9;
-    const tokSummary = `입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok`;
-    let costBreakdown;
-    if (hasUnclassified) {
-      const parts = [];
-      if (exactCostUsd > 0) parts.push(`실제 ${formatUsd(exactCostUsd)}`);
-      if (estimatedCostUsd > 0) parts.push(`추정 ${formatUsd(estimatedCostUsd)}`);
-      parts.push(`기존 미분류 ${formatUsd(unclassifiedCostUsd)}`);
-      parts.push(tokSummary);
-      costBreakdown = parts.join(' · ');
-    } else if (estimatedCostUsd > 0) {
-      costBreakdown = `실제 ${formatUsd(exactCostUsd)} · 추정 ${formatUsd(estimatedCostUsd)} · ${tokSummary}`;
-    } else if (exactCostUsd > 0) {
-      costBreakdown = `실제 청구액 기준 · ${tokSummary} · 출력 무료`;
-    } else {
-      costBreakdown = `${tokSummary} · 출력 무료`;
-    }
 
     return el('section', { className: 'jc-card' }, [
       el('div', { className: 'jc-row' }, [
@@ -1316,18 +1127,8 @@ export function createSettingsUI(controller) {
           type: 'button',
           text: '통계 초기화',
           onClick: async () => {
-            try {
-              await controller.resetStats();
-              const diagAfter =
-                typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-              if (diagAfter?.lastStatsWriteFailed) {
-                setStatus('err', '통계 초기화 저장에 실패했습니다.');
-              } else {
-                setStatus('warn', '통계를 초기화했습니다.');
-              }
-            } catch {
-              setStatus('err', '통계 초기화 중 저장소 오류가 발생했습니다.');
-            }
+            await controller.resetStats();
+            setStatus('warn', '통계를 초기화했습니다.');
             await render();
           },
         }),
@@ -1338,7 +1139,7 @@ export function createSettingsUI(controller) {
           el('span', { className: 'jc-kpi-val', text: formatUsd(stats.jevCostUsd) }),
           el('span', {
             className: 'jc-kpi-sub',
-            text: costBreakdown,
+            text: `입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok · 출력 무료`,
           }),
         ]),
         el('div', { className: 'jc-kpi' }, [
@@ -1376,18 +1177,10 @@ export function createSettingsUI(controller) {
           }),
         ]),
       ]),
-      ...(hookStatus
-        ? [
-            el('p', {
-              className: `jc-help${hookStatus.passthroughCount > 0 ? ' warn' : ''}`,
-              text: formatHookStatusSummary(hookStatus),
-            }),
-          ]
-        : []),
     ]);
   }
 
-  function buildLogsTab(logs, hookStatus = null) {
+  function buildLogsTab(logs) {
     const list = el('div', { className: 'jc-log-list' });
     if (!logs || logs.length === 0) {
       list.appendChild(el('p', { className: 'jc-help', text: '기록된 진단 로그가 없습니다.' }));
@@ -1435,35 +1228,13 @@ export function createSettingsUI(controller) {
             type: 'button',
             text: '비우기',
             onClick: async () => {
-              try {
-                const cleared = await controller.clearLogs();
-                const diagAfter =
-                  typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-                if (cleared === false || diagAfter?.lastLogsWriteFailed) {
-                  setStatus('err', '진단 로그 비우기 저장에 실패했습니다.');
-                } else {
-                  setStatus('warn', '진단 로그를 비웠습니다.');
-                }
-              } catch {
-                setStatus('err', '진단 로그 비우기 중 저장소 오류가 발생했습니다.');
-              }
+              await controller.clearLogs();
+              setStatus('warn', '진단 로그를 비웠습니다.');
               await render();
             },
           }),
         ]),
       ]),
-      el('p', {
-        className: 'jc-help',
-        text: '진단 로그는 요청 메타데이터·판정 요약만 기록하며 API 키와 Authorization 헤더를 자동 마스킹합니다. 원치 않으면 설정 탭의 진단 로그 옵션을 끌 수 있습니다.',
-      }),
-      ...(hookStatus
-        ? [
-            el('p', {
-              className: `jc-help${hookStatus.passthroughCount > 0 ? ' warn' : ''}`,
-              text: formatHookStatusSummary(hookStatus),
-            }),
-          ]
-        : []),
       list,
     ]);
   }

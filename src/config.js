@@ -1,4 +1,4 @@
-export const VERSION = '0.4.14';
+export const VERSION = '0.5.0';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -91,7 +91,6 @@ export const SOURCE_CATEGORY_LABELS = Object.freeze({
   other_dynamic: '동적 자료',
 });
 
-/** @type {Readonly<JevcacheSettings>} */
 export const DEFAULT_SETTINGS = Object.freeze({
   enabled: true,
   apiProvider: 'openrouter',
@@ -123,7 +122,6 @@ export const DEFAULT_SETTINGS = Object.freeze({
   lorebookPoolMinTokens: 400,
   maxLorebookPoolTokens: 12000,
   maxLorebookPoolEntries: 24,
-  strictScopeGuard: false,
   debugLogging: true,
 });
 
@@ -158,10 +156,6 @@ export function normalizeCustomApiUrl(rawUrl) {
   return parsed.toString();
 }
 
-/**
- * @param {Partial<JevcacheSettings> | null | undefined} settings
- * @returns {ApiProvider}
- */
 export function resolveApiProvider(settings) {
   if (settings?.apiProvider === 'typesafe') return 'typesafe';
   if (settings?.apiProvider === 'custom') return 'custom';
@@ -174,10 +168,6 @@ export function getDefaultModelForProvider(provider) {
   return DEFAULT_OPENROUTER_MODEL;
 }
 
-/**
- * @param {Partial<JevcacheSettings> | null | undefined} settings
- * @returns {string}
- */
 export function resolveApiEndpoint(settings) {
   const provider = resolveApiProvider(settings);
   if (provider === 'typesafe') return TYPESAFE_SYSTEMONE_URL;
@@ -185,10 +175,6 @@ export function resolveApiEndpoint(settings) {
   return OPENROUTER_DECISIONS_URL;
 }
 
-/**
- * @param {Record<string, any> | null | undefined} raw
- * @returns {JevcacheSettings}
- */
 export function normalizeSettings(raw) {
   const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const apiProvider = API_PROVIDERS.includes(input.apiProvider)
@@ -309,7 +295,6 @@ export function normalizeSettings(raw) {
       100,
       true
     ),
-    strictScopeGuard: input.strictScopeGuard === true,
     debugLogging: input.debugLogging !== false,
   };
 }
@@ -385,5 +370,10 @@ export function utf8ByteLength(text) {
   if (typeof TextEncoder !== 'undefined') {
     return new TextEncoder().encode(str).byteLength;
   }
-  return str.length * 2;
+  let n = 0;
+  for (const c of str) {
+    const cp = c.codePointAt(0);
+    n += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+  }
+  return n;
 }

@@ -8,6 +8,7 @@ import {
   hashText,
 } from './config.js';
 import {
+  cacheStamp,
   cloneMessage,
   hasMultimodal,
   isChatTurnMessage,
@@ -807,6 +808,7 @@ function isPreChatMessageIsolatable(msg, chatMessageIds) {
     return false;
   }
   if (hasMultimodal(msg)) return false;
+  if (cacheStamp(msg)) return false;
   if (isJevcacheSyntheticMessage(msg)) return false;
   // Allow `role: 'system'` lorebook cards strictly inside preChat (already bounded before
   // `chatStart` / `[Start a new chat]`) even when RisuAI tags them `removable: true` for context

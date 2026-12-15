@@ -4,8 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
 import { VERSION } from '../src/config.js';
+import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
 import { DELTA_MSG_NAME } from '../src/scope.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -118,13 +118,6 @@ test('End-to-end controller: local API key isolation, main-model filter, retry c
   };
 
   const api = createMockRisuApi({ nativeFetch: mockFetch });
-  let liveMsgCount = 1;
-  const origGetChar = api.getCharacter;
-  api.getCharacter = async () => {
-    const ch = await origGetChar();
-    ch.chats[0].message = ch.chats[0].message.slice(0, liveMsgCount);
-    return ch;
-  };
   let clock = 10_000;
   const ctrl = createJevcacheController(api, { nowFn: () => clock });
 
@@ -142,7 +135,6 @@ test('End-to-end controller: local API key isolation, main-model filter, retry c
   assert.equal(jevHttpCalls, 0);
 
   // 3. Turn 1 baseline
-  liveMsgCount = 1;
   const sysBase = 'You are Aria. Keep story coherent across turns.\n'.repeat(12);
   const turn1 = [
     { role: 'system', content: `${sysBase}<Status>\nHP: 100\n</Status>` },
@@ -154,7 +146,6 @@ test('End-to-end controller: local API key isolation, main-model filter, retry c
 
   // 4. Turn 2 status change -> Jev relocates <Status> to tail while freezing prefix
   clock += 5000;
-  liveMsgCount = 3;
   const turn2 = [
     { role: 'system', content: `${sysBase}<Status>\nHP: 70\n</Status>` },
     { role: 'user', memo: 'u1', content: '안녕' },
@@ -187,11 +178,9 @@ test('End-to-end controller: local API key isolation, main-model filter, retry c
 
   // 8. Fail-Open on HTTP 500: rebuild baseline, then trigger error on next changed turn
   clock += 2000;
-  liveMsgCount = 1;
   await ctrl.handleBeforeRequest(turn1, 'model');
   shouldFail = true;
   clock += 2000;
-  liveMsgCount = 3;
   const outFailOpen = await ctrl.handleBeforeRequest(turn2, 'model');
   assert.deepEqual(outFailOpen, turn2); // Passed through untouched!
   const logs = await ctrl.getLogs();
@@ -226,32 +215,21 @@ test('Controller tracks blueprintReuseHits stat and exposes learned blueprint sl
   };
 
   const api = createMockRisuApi({ nativeFetch: mockFetch });
-  const origGetChar = api.getCharacter;
-  api.getCharacter = async () => {
-    const ch = await origGetChar();
-    ch.chats[0].message.push(
-      { chatId: 'a2', role: 'char', data: '둘째 응답' },
-      { chatId: 'u3', role: 'user', data: '셋째 턴' }
-    );
-    return ch;
-  };
-  const allBpMsgs = [
-    { chatId: 'u1', role: 'user', data: '1' },
-    { chatId: 'a1', role: 'char', data: '1r' },
-    { chatId: 'u2', role: 'user', data: '2' },
-    { chatId: 'a2', role: 'char', data: '2r' },
-    { chatId: 'u3', role: 'user', data: '3' },
-    { chatId: 'a3', role: 'char', data: '3r' },
-    { chatId: 'u4', role: 'user', data: '4' },
-  ];
-  let bpLiveCount = 1;
   api.getCharacter = async () => ({
     chaId: 'char-bp',
     name: 'Aria',
     chats: [
       {
         id: 'chat-bp',
-        message: allBpMsgs.slice(0, bpLiveCount),
+        message: [
+          { chatId: 'u1', role: 'user', data: '1' },
+          { chatId: 'a1', role: 'char', data: '1r' },
+          { chatId: 'u2', role: 'user', data: '2' },
+          { chatId: 'a2', role: 'char', data: '2r' },
+          { chatId: 'u3', role: 'user', data: '3' },
+          { chatId: 'a3', role: 'char', data: '3r' },
+          { chatId: 'u4', role: 'user', data: '4' },
+        ],
       },
     ],
   });
@@ -261,7 +239,6 @@ test('Controller tracks blueprintReuseHits stat and exposes learned blueprint sl
   await ctrl.saveApiKey('sk-or-v1-bptestsecret999');
 
   const sysBase = 'You are Aria. Keep story coherent across turns.\n'.repeat(12);
-  bpLiveCount = 1;
   const turn1 = [
     { role: 'system', content: `${sysBase}<Status>\nHP: 100\n</Status>` },
     { role: 'user', memo: 'u1', content: '1' },
@@ -270,7 +247,6 @@ test('Controller tracks blueprintReuseHits stat and exposes learned blueprint sl
   assert.equal(jevHttpCalls, 0);
 
   clock += 5000;
-  bpLiveCount = 3;
   const turn2 = [
     { role: 'system', content: `${sysBase}<Status>\nHP: 90\n</Status>` },
     { role: 'user', memo: 'u1', content: '1' },
@@ -282,7 +258,6 @@ test('Controller tracks blueprintReuseHits stat and exposes learned blueprint sl
   assert.equal(lastPayload.state.promptStability3Turns.windowTurns, 2);
 
   clock += 5000;
-  bpLiveCount = 5;
   const turn3 = [
     { role: 'system', content: `${sysBase}<Status>\nHP: 80\n</Status>` },
     ...turn2.slice(1),
@@ -295,7 +270,6 @@ test('Controller tracks blueprintReuseHits stat and exposes learned blueprint sl
 
   // Turn 4: pure blueprint hit -> 0 HTTP calls!
   clock += 5000;
-  bpLiveCount = 7;
   const turn4 = [
     { role: 'system', content: `${sysBase}<Status>\nHP: 70\n</Status>` },
     ...turn3.slice(1),
@@ -424,30 +398,19 @@ test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-ca
   };
 
   const api = createMockRisuApi({ nativeFetch: mockFetch });
-  const origGetChar = api.getCharacter;
-  api.getCharacter = async () => {
-    const ch = await origGetChar();
-    ch.chats[0].message.push(
-      { chatId: 'a2', role: 'char', data: '둘째 응답' },
-      { chatId: 'u3', role: 'user', data: '셋째 턴' }
-    );
-    return ch;
-  };
-  const allTailChatMessages = [
-    { chatId: 'm1', role: 'user', data: '첫 턴' },
-    { chatId: 'm2', role: 'char', data: '첫 응답' },
-    { chatId: 'm3', role: 'user', data: '둘째 턴' },
-    { chatId: 'm4', role: 'char', data: '둘째 응답' },
-    { chatId: 'm5', role: 'user', data: '셋째 턴' },
-  ];
-  let liveMsgCount = 1;
   api.getCharacter = async () => ({
     chaId: 'char-tail3',
     name: 'Aria',
     chats: [
       {
         id: 'chat-tail3',
-        message: allTailChatMessages.slice(0, liveMsgCount),
+        message: [
+          { chatId: 'm1', role: 'user', data: '첫 턴' },
+          { chatId: 'm2', role: 'char', data: '첫 응답' },
+          { chatId: 'm3', role: 'user', data: '둘째 턴' },
+          { chatId: 'm4', role: 'char', data: '둘째 응답' },
+          { chatId: 'm5', role: 'user', data: '셋째 턴' },
+        ],
       },
     ],
   });
@@ -469,7 +432,6 @@ test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-ca
   ];
 
   // Turn 0 baseline
-  liveMsgCount = 1;
   await ctrl.handleBeforeRequest(
     buildMsgs(100, [], '첫 턴', ['Episode 1: Arrived at the ancient gate. '.repeat(8)]),
     'model'
@@ -478,7 +440,6 @@ test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-ca
 
   // Turn 1: Call #1 (tail layout) + Call #2 (preChat diff) = 2 calls
   clock += 5000;
-  liveMsgCount = 3;
   const out1 = await ctrl.handleBeforeRequest(
     buildMsgs(
       90,
@@ -505,7 +466,6 @@ test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-ca
 
   // Turn 2: Reuses tailPlan (0 Call #1 calls!) + Call #2 diffs preChat & new Episode 3 = 1 call
   clock += 5000;
-  liveMsgCount = 5;
   const out2 = await ctrl.handleBeforeRequest(
     buildMsgs(
       80,
@@ -594,9 +554,7 @@ test('initJevcachePlugin rebinds beforeRequest behind slower sibling plugins wit
   await ctrl.handleBeforeRequest(
     [
       { role: 'system', content: 'Base system prompt\n'.repeat(10) },
-      { role: 'user', memo: 'u1', removable: true, content: '안녕' },
-      { role: 'assistant', memo: 'a1', removable: true, content: '반가워' },
-      { role: 'user', memo: 'u2', removable: true, content: '상태 확인' },
+      { role: 'user', memo: 'm1', removable: true, content: '안녕' },
     ],
     'model'
   );
@@ -656,13 +614,6 @@ test('v0.3.11: End-to-end controller supports TypeSafe Direct API with isolated 
   };
 
   const api = createMockRisuApi({ nativeFetch: mockFetch });
-  let tsLiveCount = 1;
-  const origGetChar = api.getCharacter;
-  api.getCharacter = async () => {
-    const ch = await origGetChar();
-    ch.chats[0].message = ch.chats[0].message.slice(0, tsLiveCount);
-    return ch;
-  };
   let clock = 500_000;
   const ctrl = createJevcacheController(api, { nowFn: () => clock });
 
@@ -689,23 +640,21 @@ test('v0.3.11: End-to-end controller supports TypeSafe Direct API with isolated 
   await ctrl.saveSettings({ ...(await ctrl.getSettings()), apiProvider: 'typesafe' });
 
   const baseSys = 'System rules.\n'.repeat(18);
-  tsLiveCount = 1;
   await ctrl.handleBeforeRequest(
     [
       { role: 'system', content: `${baseSys}HP: 100/100` },
-      { role: 'user', memo: 'u1', removable: true, content: '첫 턴' },
+      { role: 'user', memo: 'm1', removable: true, content: '첫 턴' },
     ],
     'model'
   );
 
   clock += 4000;
-  tsLiveCount = 3;
   const out1 = await ctrl.handleBeforeRequest(
     [
       { role: 'system', content: `${baseSys}HP: 65/100` },
-      { role: 'user', memo: 'u1', removable: true, content: '첫 턴' },
-      { role: 'assistant', memo: 'a1', removable: true, content: '첫 응답' },
-      { role: 'user', memo: 'u2', removable: true, content: '둘째 턴' },
+      { role: 'user', memo: 'm1', removable: true, content: '첫 턴' },
+      { role: 'assistant', memo: 'm2', removable: true, content: '첫 응답' },
+      { role: 'user', memo: 'm3', removable: true, content: '둘째 턴' },
     ],
     'model'
   );
@@ -766,17 +715,6 @@ test('v0.3.12: End-to-end controller supports keyless local Ollama Clef pipeline
   };
 
   const api = createMockRisuApi({ nativeFetch: mockFetch });
-  let olLiveCount = 1;
-  const origGetChar = api.getCharacter;
-  api.getCharacter = async () => {
-    const ch = await origGetChar();
-    ch.chats[0].message.push(
-      { chatId: 'a2', role: 'char', data: '둘째 응답' },
-      { chatId: 'u3', role: 'user', data: '셋째 턴' }
-    );
-    ch.chats[0].message = ch.chats[0].message.slice(0, olLiveCount);
-    return ch;
-  };
   let clock = 700_000;
   const ctrl = createJevcacheController(api, { nowFn: () => clock });
 
@@ -814,23 +752,21 @@ test('v0.3.12: End-to-end controller supports keyless local Ollama Clef pipeline
   });
 
   const baseSys = 'World bible rules.\n'.repeat(18);
-  olLiveCount = 1;
   await ctrl.handleBeforeRequest(
     [
       { role: 'system', content: `${baseSys}HP: 100/100` },
-      { role: 'user', memo: 'u1', removable: true, content: '첫 턴' },
+      { role: 'user', memo: 'm1', removable: true, content: '첫 턴' },
     ],
     'model'
   );
 
   clock += 4000;
-  olLiveCount = 3;
   const out1 = await ctrl.handleBeforeRequest(
     [
       { role: 'system', content: `${baseSys}HP: 55/100` },
-      { role: 'user', memo: 'u1', removable: true, content: '첫 턴' },
-      { role: 'assistant', memo: 'a1', removable: true, content: '첫 응답' },
-      { role: 'user', memo: 'u2', removable: true, content: '둘째 턴' },
+      { role: 'user', memo: 'm1', removable: true, content: '첫 턴' },
+      { role: 'assistant', memo: 'm2', removable: true, content: '첫 응답' },
+      { role: 'user', memo: 'm3', removable: true, content: '둘째 턴' },
     ],
     'model'
   );
@@ -856,14 +792,13 @@ test('v0.3.12: End-to-end controller supports keyless local Ollama Clef pipeline
     customModel: '',
   });
   clock += 4000;
-  olLiveCount = 5;
   const rawTurn2 = [
     { role: 'system', content: `${baseSys}HP: 30/100` },
-    { role: 'user', memo: 'u1', removable: true, content: '첫 턴' },
-    { role: 'assistant', memo: 'a1', removable: true, content: '첫 응답' },
-    { role: 'user', memo: 'u2', removable: true, content: '둘째 턴' },
-    { role: 'assistant', memo: 'a2', removable: true, content: '둘째 응답' },
-    { role: 'user', memo: 'u3', removable: true, content: '셋째 턴' },
+    { role: 'user', memo: 'm1', removable: true, content: '첫 턴' },
+    { role: 'assistant', memo: 'm2', removable: true, content: '첫 응답' },
+    { role: 'user', memo: 'm3', removable: true, content: '둘째 턴' },
+    { role: 'assistant', memo: 'm4', removable: true, content: '둘째 응답' },
+    { role: 'user', memo: 'm5', removable: true, content: '셋째 턴' },
   ];
   const out2 = await ctrl.handleBeforeRequest(rawTurn2, 'model');
   assert.equal(out2[0].content, `${baseSys}HP: 30/100`, 'Missing custom model must fail-open');

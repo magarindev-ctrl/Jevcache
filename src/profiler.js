@@ -3,74 +3,7 @@ import { messageFingerprint } from './scope.js';
 import { extractPrefixZone } from './diff.js';
 
 export const MAX_TURN_HISTORY = 3;
-export const BLUEPRINT_VERSION = 3;
-
-function isPureSingleNoiseScalar(valuePart) {
-  const v = String(valuePart || '').trim();
-  if (!v || v.length > 64) return false;
-  // Never allow compound delimiters, secondary assignments, or bracketed sub-fields (`HP=90`, `[HP 90/100]`, `|`, `,`, `;`, etc.)
-  if (/[|,;·=[\]{}()<>]/.test(v)) return false;
-  // Reject any embedded secondary `key:` pair
-  if (/\s[A-Za-z가-힣_][A-Za-z0-9가-힣_.-]{0,24}\s*[:：]/.test(v)) return false;
-  // Positive allowlist 1: single compact scalar token (no whitespace) such as `10:00`, `2026-12-14`, `42`, `Sunny`, `10:00:05Z`
-  if (/^[A-Za-z0-9가-힣._:+\-/%#°℃℉]+$/.test(v)) {
-    if (v.includes('/') && !/^\d{1,4}\/\d{1,2}(?:\/\d{1,4})?$/.test(v)) return false;
-    return true;
-  }
-  // Positive allowlist 2: multi-token date/time/turn clock expressions only (rejects `10:00 HP 90`, `HP 90/100`, etc.)
-  const tokens = v.split(/\s+/);
-  if (tokens.length > 6) return false;
-  const isTimeLikeToken = (tok) =>
-    /^\d{1,4}(?:[:./\-]\d{1,4})*(?:[Zz]|[+-]\d{2}:?\d{2})?$/.test(tok) ||
-    /^(?:AM|PM|UTC|GMT|KST|JST|EST|PST|Day|Turn|Round|Step|Week|Month|Year|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|Mon|Tue|Wed|Thu|Fri|Sat|Sun)$/i.test(tok) ||
-    /^(?:오전|오후|새벽|아침|낮|저녁|밤|월요일|화요일|수요일|목요일|금요일|토요일|일요일)$/.test(tok) ||
-    /^\d+(?:년|월|일|시|분|초|일차|턴|회차|주차)$/.test(tok);
-  return tokens.every(isTimeLikeToken);
-}
-
-function extractHunkIgnoreFieldSignature(hunk) {
-  if (!hunk || typeof hunk !== 'object') return '';
-  const collectFieldIds = (text) => {
-    const ids = new Set();
-    for (const rawLine of String(text || '').split('\n')) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const m = line.match(/^(?:[-*•]\s*)?([A-Za-z0-9가-힣_.\-/ ]{1,40})\s*[:：]\s*(.+)$/);
-      if (!m) {
-        // Non-field prose line inside hunk -> cannot safely restrict to a single learned noise field
-        return null;
-      }
-      const valuePart = m[2].trim();
-      // Positively require a pure single scalar/time noise value so compact RPG status formats
-      // (`Timestamp: 10:00 HP=90`, `Timestamp: 10:00 [HP 90/100]`, pipe/comma-separated fields)
-      // can never reuse an `ignore_keep_frozen` blueprint rule (H5-R4, H5-R5).
-      if (!isPureSingleNoiseScalar(valuePart)) {
-        return null;
-      }
-      ids.add(m[1].trim().toLowerCase().replace(/\s+/g, ' '));
-    }
-    return ids;
-  };
-  const beforeIds = collectFieldIds(hunk.beforeText);
-  const afterIds = collectFieldIds(hunk.afterText);
-  if (!beforeIds || !afterIds || beforeIds.size === 0 || afterIds.size === 0) return '';
-  const bSorted = [...beforeIds].sort().join(',');
-  const aSorted = [...afterIds].sort().join(',');
-  if (bSorted !== aSorted) return '';
-  // Derive canonical owner & sub-scope from the narrow L0 candidate (not only removal hints)
-  // so distinct owners inside the same container (e.g. [System] Time vs [Quest] Time) stay isolated (H5-R3).
-  const narrow = Array.isArray(hunk.candidates)
-    ? hunk.candidates.find((c) => c && c.level === 'L0_line') || hunk.candidates[0] || null
-    : null;
-  const owner = String(narrow?.ownerLabel ?? hunk.hints?.ownerDisplayLabel ?? '').trim().toLowerCase();
-  const subScope = String(narrow?.subParaScope ?? hunk.hints?.subSectionDisplayLabel ?? '').trim().toLowerCase();
-  const container = String(
-    narrow?.containerInstanceId ?? hunk.hints?.containerInstanceId ?? hunk.hints?.enclosingTag ?? ''
-  )
-    .trim()
-    .toLowerCase();
-  return `${container}|${owner}|${subScope}|${aSorted}`;
-}
+export const BLUEPRINT_VERSION = 1;
 
 function compactPreview(text, maxChars = 160) {
   const s = typeof text === 'string' ? text.trim() : '';
@@ -83,29 +16,17 @@ function compactPreview(text, maxChars = 160) {
 /**
  * Derive a stable slot key for a diff hunk so recurring changes at the same prompt slot
  * (e.g. user #16 <TurnMeta> or user #32 [System]) map to the same blueprint rule across turns.
- * @param {DiffHunk} hunk
- * @returns {string}
  */
 export function computeSlotKey(hunk) {
   if (!hunk || typeof hunk !== 'object') return 'unknown';
   const role = hunk.role || 'system';
   const idx = Number.isInteger(hunk.messageIndex) ? hunk.messageIndex : -1;
-  const isRemoved = hunk.changeKind === 'removed';
-  const hasHint = Boolean(
-    hunk.hints?.matchedLorebook || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading
-  );
-  const rawAnchor =
+  const anchor =
     hunk.hints?.matchedLorebook ||
     (hunk.hints?.enclosingTag ? `<${hunk.hints.enclosingTag}>` : '') ||
     (hunk.hints?.enclosingHeading ? `##${hunk.hints.enclosingHeading}` : '') ||
-    (hunk.changeKind === 'added' || isRemoved ? hunk.changeKind : 'body');
-  // Prevent a literal lorebook/hint ending in `:removed` or named `removed` from colliding
-  // with the `:removed` removal namespace (H1-R32, H5).
-  const collidesWithRemovedNs =
-    hasHint && (rawAnchor === 'removed' || rawAnchor.endsWith(':removed'));
-  const anchor = collidesWithRemovedNs ? `${rawAnchor}:hint` : rawAnchor;
-  const suffix = isRemoved && (hasHint || rawAnchor !== 'removed') ? ':removed' : '';
-  return `${role}:${idx}:${anchor}${suffix}`;
+    (hunk.changeKind === 'added' || hunk.changeKind === 'removed' ? hunk.changeKind : 'body');
+  return `${role}:${idx}:${anchor}`;
 }
 
 /**
@@ -118,7 +39,6 @@ export function createTurnHistoryEntry({
   diffSummary = null,
   slidingWindow = false,
   preChatSplitIdx = null,
-  chatMeta = null,
   postCountOverride = null,
   turnSeq = 1,
   nowMs = Date.now(),
@@ -127,7 +47,7 @@ export function createTurnHistoryEntry({
     currRawMessages,
     chatMessageIds,
     preChatSplitIdx,
-    chatMeta,
+    null,
     postCountOverride
   );
   const preChatSigs = zone.preChatMessages.map((m, idx) => {
@@ -196,7 +116,6 @@ export function buildThreeTurnProfile({
   diffSummary,
   slidingWindow = false,
   preChatSplitIdx = null,
-  chatMeta = null,
   postCountOverride = null,
   nowMs = Date.now(),
 }) {
@@ -206,7 +125,6 @@ export function buildThreeTurnProfile({
     diffSummary,
     slidingWindow,
     preChatSplitIdx,
-    chatMeta,
     postCountOverride,
     turnSeq: nextTurnSeq(prevTurnHistory),
     nowMs,
@@ -355,18 +273,10 @@ export function createEmptyBlueprint(epochId) {
  * - `reused`: hunks matching a validated (3-turn confirmed or high-confidence) blueprint slot
  *   whose size & candidate boundaries remain consistent -> 0ms, 0 Jev calls!
  * - `needsJev`: new/unvalidated/anomalous hunks that require Jev Decisions API evaluation.
- * @param {DiffHunk[]} hunks
- * @param {Record<string, any> | null | undefined} blueprint
- * @param {JevcacheSettings} settings
  */
 export function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
   const list = Array.isArray(hunks) ? hunks : [];
-  if (
-    !settings?.blueprintReuseEnabled ||
-    !blueprint ||
-    blueprint.version !== BLUEPRINT_VERSION ||
-    typeof blueprint.slots !== 'object'
-  ) {
+  if (!settings?.blueprintReuseEnabled || !blueprint || typeof blueprint.slots !== 'object') {
     return {
       reusedDecisionsByIndex: new Map(),
       hunksNeedingJev: list.map((hunk, origIndex) => ({ hunk, origIndex })),
@@ -388,49 +298,12 @@ export function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
       continue;
     }
 
-    // Never reuse a removal-learned rule for `added`/`modified` hunks, never reuse
-    // `removed + ignore_keep_frozen`, never reuse legacy rules lacking `changeKind`, and never
-    // apply a non-removal rule to a `removed` hunk (H1-R32).
-    const ruleIsRemoved =
-      rule.changeKind === 'removed' ||
-      (typeof rule.slotKey === 'string' && rule.slotKey.endsWith(':removed'));
-    if (
-      !rule.changeKind ||
-      (ruleIsRemoved && hunk.changeKind !== 'removed') ||
-      (hunk.changeKind === 'removed' && rule.action === 'ignore_keep_frozen') ||
-      (hunk.changeKind === 'removed' && rule.changeKind !== 'removed')
-    ) {
-      hunksNeedingJev.push({ hunk, origIndex: i });
-      continue;
-    }
-
-    // Require explicit per-slot independent confirmation (consistentTransitions >= 2, spanning
-    // 3 turns, H5 & H5-R2). Legacy rules without consistentTransitions are rejected.
-    const confirmed =
-      Number.isInteger(rule.consistentTransitions) &&
-      rule.consistentTransitions >= 2 &&
-      Number(rule.learnedFromTurns || 0) >= 3 &&
-      Number(rule.confidence || 0) >= minActionConf;
+    // Require 3-turn confirmation (learnedFromTurns >= 3) before skipping Jev,
+    // so Jev genuinely sees and validates the 3-turn volatility pattern first!
+    const confirmed = Number(rule.learnedFromTurns || 0) >= 3 && Number(rule.confidence || 0) >= minActionConf;
     if (!confirmed) {
       hunksNeedingJev.push({ hunk, origIndex: i });
       continue;
-    }
-
-    // For `ignore_keep_frozen` rules, require exact field-level & container-level identity match
-    // on `modified` hunks so a learned timestamp noise rule can NEVER silently suppress unrelated
-    // gameplay edits (e.g. HP or added Condition lines) in the same container (H5-R1).
-    if (rule.action === 'ignore_keep_frozen') {
-      const currFieldSig = extractHunkIgnoreFieldSignature(hunk);
-      if (
-        hunk.changeKind !== 'modified' ||
-        rule.changeKind !== 'modified' ||
-        !rule.learnedFieldSignature ||
-        !currFieldSig ||
-        currFieldSig !== rule.learnedFieldSignature
-      ) {
-        hunksNeedingJev.push({ hunk, origIndex: i });
-        continue;
-      }
     }
 
     // Safety anomaly guard: if a known slot suddenly explodes in delta size, re-verify with Jev.
@@ -484,7 +357,6 @@ export function updateBlueprint({
   hunks,
   decisions,
   windowTurns,
-  currentTurnSeq = null,
   resolvedModel,
   nowMs = Date.now(),
 }) {
@@ -505,13 +377,6 @@ export function updateBlueprint({
     if (!hunk || !dec || dec.action === 'rebase_reset') continue;
 
     const slotKey = computeSlotKey(hunk);
-    // Never learn `removed + ignore_keep_frozen` into the blueprint: silently ignoring
-    // future deletions risks stale state and must always be re-evaluated by Jev (H1-R32).
-    if (hunk.changeKind === 'removed' && dec.action === 'ignore_keep_frozen') {
-      delete next.slots[slotKey];
-      continue;
-    }
-
     const existing = next.slots[slotKey];
     const deltaChars = Math.max((hunk.beforeText || '').length, (hunk.afterText || '').length);
 
@@ -524,46 +389,9 @@ export function updateBlueprint({
       continue;
     }
 
-    // Record / upgrade slot rule with independent per-slot observation & consistency counts (H5).
-    const sameTurnRepeat =
-      Number.isInteger(currentTurnSeq) &&
-      Number.isInteger(existing?.lastObservedTurnSeq) &&
-      existing.lastObservedTurnSeq === currentTurnSeq;
-    const prevObserved = Number.isInteger(existing?.observedTurnCount)
-      ? existing.observedTurnCount
-      : existing
-        ? Math.max(1, Number(existing.learnedFromTurns || 1) - 1)
-        : 0;
-    const prevConsistent = Number.isInteger(existing?.consistentTransitions)
-      ? existing.consistentTransitions
-      : existing
-        ? Math.max(1, Number(existing.learnedFromTurns || 1) - 1)
-        : 0;
-    const currFieldSig = dec.action === 'ignore_keep_frozen' ? extractHunkIgnoreFieldSignature(hunk) : '';
-    const decisionMatchesPrev = Boolean(
-      existing &&
-        existing.action === dec.action &&
-        existing.boundaryLevel === dec.boundaryLevel &&
-        existing.sourceCategory === dec.sourceCategory &&
-        existing.changeKind === (hunk.changeKind || null) &&
-        (dec.action !== 'ignore_keep_frozen' ||
-          (currFieldSig && existing.learnedFieldSignature === currFieldSig))
-    );
-    const observedTurnCount = sameTurnRepeat ? Math.max(1, prevObserved) : prevObserved + 1;
-    const consistentTransitions = sameTurnRepeat
-      ? decisionMatchesPrev
-        ? Math.max(1, prevConsistent)
-        : 1
-      : decisionMatchesPrev
-        ? prevConsistent + 1
-        : 1;
-    // 1 consistent transition spans 2 turns (Baseline -> T2); 2 consistent transitions span 3 turns (T1->T2->T3).
-    const learnedFromTurns = Math.min(3, consistentTransitions + 1);
-
+    // Record / upgrade slot rule with Jev's latest decision
     next.slots[slotKey] = {
       slotKey,
-      changeKind: hunk.changeKind || null,
-      ...(currFieldSig ? { learnedFieldSignature: currFieldSig } : {}),
       positionLabel: hunk.hints?.positionLabel || `${hunk.role} #${(hunk.messageIndex ?? 0) + 1}`,
       action: dec.action,
       boundaryLevel: dec.boundaryLevel,
@@ -574,10 +402,7 @@ export function updateBlueprint({
       confidence: dec.actionConfidence ?? 0,
       boundaryConfidence: dec.boundaryConfidence ?? 0,
       sourceConfidence: dec.sourceConfidence ?? 0,
-      observedTurnCount,
-      consistentTransitions,
-      ...(Number.isInteger(currentTurnSeq) ? { lastObservedTurnSeq: currentTurnSeq } : {}),
-      learnedFromTurns,
+      learnedFromTurns: Math.max(Number(existing?.learnedFromTurns || 0), Number(windowTurns || 1)),
       typicalDeltaChars: existing
         ? Math.round((Number(existing.typicalDeltaChars || deltaChars) + deltaChars) / 2)
         : deltaChars,

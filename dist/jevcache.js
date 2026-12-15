@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.4.14
+//@display-name Jevcache v0.5.0
 //@api 3.0
-//@version 0.4.14
+//@version 0.5.0
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.4.14';
+const VERSION = '0.5.0';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -91,8 +91,6 @@ const SOURCE_CATEGORY_LABELS = Object.freeze({
   chat_correction: '과거 대화 보정',
   other_dynamic: '동적 자료',
 });
-
-/** @type {Readonly<JevcacheSettings>} */
 const DEFAULT_SETTINGS = Object.freeze({
   enabled: true,
   apiProvider: 'openrouter',
@@ -124,7 +122,6 @@ const DEFAULT_SETTINGS = Object.freeze({
   lorebookPoolMinTokens: 400,
   maxLorebookPoolTokens: 12000,
   maxLorebookPoolEntries: 24,
-  strictScopeGuard: false,
   debugLogging: true,
 });
 
@@ -157,11 +154,6 @@ function normalizeCustomApiUrl(rawUrl) {
   }
   return parsed.toString();
 }
-
-/**
- * @param {Partial<JevcacheSettings> | null | undefined} settings
- * @returns {ApiProvider}
- */
 function resolveApiProvider(settings) {
   if (settings?.apiProvider === 'typesafe') return 'typesafe';
   if (settings?.apiProvider === 'custom') return 'custom';
@@ -172,22 +164,12 @@ function getDefaultModelForProvider(provider) {
   if (provider === 'custom') return '';
   return DEFAULT_OPENROUTER_MODEL;
 }
-
-/**
- * @param {Partial<JevcacheSettings> | null | undefined} settings
- * @returns {string}
- */
 function resolveApiEndpoint(settings) {
   const provider = resolveApiProvider(settings);
   if (provider === 'typesafe') return TYPESAFE_SYSTEMONE_URL;
   if (provider === 'custom') return normalizeCustomApiUrl(settings?.customApiUrl);
   return OPENROUTER_DECISIONS_URL;
 }
-
-/**
- * @param {Record<string, any> | null | undefined} raw
- * @returns {JevcacheSettings}
- */
 function normalizeSettings(raw) {
   const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const apiProvider = API_PROVIDERS.includes(input.apiProvider)
@@ -308,7 +290,6 @@ function normalizeSettings(raw) {
       100,
       true
     ),
-    strictScopeGuard: input.strictScopeGuard === true,
     debugLogging: input.debugLogging !== false,
   };
 }
@@ -381,7 +362,12 @@ function utf8ByteLength(text) {
   if (typeof TextEncoder !== 'undefined') {
     return new TextEncoder().encode(str).byteLength;
   }
-  return str.length * 2;
+  let n = 0;
+  for (const c of str) {
+    const cp = c.codePointAt(0);
+    n += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+  }
+  return n;
 }
 
   // ===== src/storage.js =====
@@ -420,8 +406,6 @@ function maskApiKeyPreview(key) {
   if (s.length <= 12) return '••••••';
   return `${s.slice(0, 8)}…${s.slice(-4)}`;
 }
-
-/** @returns {JevcacheStats} */
 function createDefaultStats() {
   return {
     schemaVersion: 1,
@@ -432,8 +416,6 @@ function createDefaultStats() {
     jevErrors: 0,
     jevInputTokens: 0,
     jevCostUsd: 0,
-    jevExactCostUsd: 0,
-    jevEstimatedCostUsd: 0,
     jevTotalLatencyMs: 0,
     prefixKeptCount: 0,
     autoRebaseCount: 0,
@@ -472,83 +454,21 @@ function createMemoryDriver() {
     },
   };
 }
-
-/**
- * @param {RisuaiApi | null | undefined} api
- * @returns {JevcacheStorage}
- */
 function createStorage(api) {
   const memLocal = createMemoryDriver();
   const memPlugin = createMemoryDriver();
   let localDriverPromise = null;
-  /** @type {Promise<void>} */
   let writeChain = Promise.resolve();
-  const scopeGenerations = new Map();
-  let globalGeneration = 0;
-  let liveDebugLogging = null;
-  const diagnosticStatus = {
+  let optedOut = false;
+  const diag = {
     pluginWriteFailureCount: 0,
-    lastPluginWriteFailedKey: null,
-    lastPluginWriteFailedAt: null,
-    localWriteFailureCount: 0,
-    lastLocalWriteFailedKey: null,
-    lastLocalWriteFailedAt: null,
     lastSettingsWriteFailed: false,
-    lastApiKeyWriteFailed: false,
-    lastScopeWriteFailed: false,
-    lastScopeDeleteFailed: false,
-    lastStatsWriteFailed: false,
-    lastLogsWriteFailed: false,
+    scopeSkipped: false,
   };
 
-  function getScopeGeneration(scopeKey) {
-    return {
-      global: globalGeneration,
-      scope: scopeKey ? scopeGenerations.get(scopeKey) || 0 : 0,
-    };
-  }
-
-  function captureGenerationSnapshot() {
-    return {
-      global: globalGeneration,
-      scopes: new Map(scopeGenerations),
-    };
-  }
-
-  function resolveGenerationFromSnapshot(snapshot, scopeKey) {
-    if (!snapshot) return getScopeGeneration(scopeKey);
-    return {
-      global: snapshot.global,
-      scope: scopeKey ? snapshot.scopes.get(scopeKey) || 0 : 0,
-    };
-  }
-
-  function bumpScopeGeneration(scopeKey) {
-    if (!scopeKey) return getScopeGeneration('');
-    scopeGenerations.set(scopeKey, (scopeGenerations.get(scopeKey) || 0) + 1);
-    return getScopeGeneration(scopeKey);
-  }
-
-  function bumpGlobalGeneration() {
-    globalGeneration += 1;
-    return { global: globalGeneration, scope: 0 };
-  }
-
-  function isGenerationStale(scopeKey, expectedGen) {
-    if (!expectedGen || typeof expectedGen !== 'object') return false;
-    if (expectedGen.global !== globalGeneration) return true;
-    if (scopeKey && expectedGen.scope !== (scopeGenerations.get(scopeKey) || 0)) return true;
-    return false;
-  }
-
-  /**
-   * @template T
-   * @param {() => Promise<T>} fn
-   * @returns {Promise<T>}
-   */
   function enqueue(fn) {
     const next = writeChain.then(fn, fn);
-    writeChain = next.then(() => {}, () => {});
+    writeChain = next.catch(() => {});
     return next;
   }
 
@@ -597,49 +517,16 @@ function createStorage(api) {
     return safeJsonParse(raw, fallback);
   }
 
-  function recordLocalWriteFailure(key) {
-    diagnosticStatus.localWriteFailureCount += 1;
-    diagnosticStatus.lastLocalWriteFailedKey = String(key || '');
-    diagnosticStatus.lastLocalWriteFailedAt = new Date().toISOString();
-  }
-
-  function recordPluginWriteFailure(key) {
-    diagnosticStatus.pluginWriteFailureCount += 1;
-    diagnosticStatus.lastPluginWriteFailedKey = String(key || '');
-    diagnosticStatus.lastPluginWriteFailedAt = new Date().toISOString();
-  }
-
   async function writeLocalJson(key, value) {
     const { driver, structured } = await getLocalDriver();
-    try {
-      const res = await driver.setItem(key, structured ? value : JSON.stringify(value));
-      if (res === false) {
-        recordLocalWriteFailure(key);
-        return false;
-      }
-      return true;
-    } catch (err) {
-      recordLocalWriteFailure(key);
-      throw err;
-    }
+    await driver.setItem(key, structured ? value : JSON.stringify(value));
   }
 
   async function removeLocalKey(key) {
     const { driver } = await getLocalDriver();
     if (typeof driver.removeItem === 'function') {
-      try {
-        const res = await driver.removeItem(key);
-        if (res === false) {
-          recordLocalWriteFailure(key);
-          return false;
-        }
-        return true;
-      } catch (err) {
-        recordLocalWriteFailure(key);
-        throw err;
-      }
+      await driver.removeItem(key);
     }
-    return true;
   }
 
   async function readPluginJson(key, fallback) {
@@ -650,17 +537,9 @@ function createStorage(api) {
 
   async function writePluginJson(key, value) {
     const { driver, structured } = getPluginDriver();
-    try {
-      const res = await driver.setItem(key, structured ? value : JSON.stringify(value));
-      if (res === false) {
-        recordPluginWriteFailure(key);
-        return false;
-      }
-      return true;
-    } catch (err) {
-      recordPluginWriteFailure(key);
-      throw err;
-    }
+    const ok = (await driver.setItem(key, structured ? value : JSON.stringify(value))) !== false;
+    if (!ok) diag.pluginWriteFailureCount += 1;
+    return ok;
   }
 
   function scopeStorageKey(scopeKey) {
@@ -668,20 +547,13 @@ function createStorage(api) {
   }
 
   return {
-    getScopeGeneration,
-    captureGenerationSnapshot,
-    resolveGenerationFromSnapshot,
-    bumpScopeGeneration,
-    bumpGlobalGeneration,
-    isGenerationStale,
+    getDiagnosticStatus() {
+      return { ...diag };
+    },
 
     async getLocalStorageKind() {
       const info = await getLocalDriver();
       return info.kind;
-    },
-
-    getDiagnosticStatus() {
-      return { ...diagnosticStatus };
     },
 
     // --- Provider API Keys (strictly device-local, never synced to pluginStorage) ---
@@ -709,80 +581,45 @@ function createStorage(api) {
       const trimmed = typeof apiKey === 'string' ? apiKey.trim() : '';
       return enqueue(async () => {
         if (!trimmed) {
-          try {
-            const ok = await removeLocalKey(storageKey);
-            diagnosticStatus.lastApiKeyWriteFailed = !ok;
-            return '';
-          } catch (err) {
-            diagnosticStatus.lastApiKeyWriteFailed = true;
-            throw err;
-          }
+          await removeLocalKey(storageKey);
+          return '';
         }
         const { driver, structured } = await getLocalDriver();
-        try {
-          const res = await driver.setItem(storageKey, structured ? { key: trimmed } : trimmed);
-          if (res === false) {
-            recordLocalWriteFailure(storageKey);
-            diagnosticStatus.lastApiKeyWriteFailed = true;
-            return '';
-          }
-          diagnosticStatus.lastApiKeyWriteFailed = false;
-          return trimmed;
-        } catch (err) {
-          recordLocalWriteFailure(storageKey);
-          diagnosticStatus.lastApiKeyWriteFailed = true;
-          throw err;
-        }
+        await driver.setItem(storageKey, structured ? { key: trimmed } : trimmed);
+        return trimmed;
       });
     },
 
     // --- Settings (synced pluginStorage, guaranteed API-key-free) ---
     async getSettings() {
       const raw = await readPluginJson(STORAGE_KEYS.settings, null);
-      const normalized = normalizeSettings(raw);
-      // Preserve in-memory logging opt-out if settings persistence previously failed (ST-1).
-      if (liveDebugLogging === false && diagnosticStatus.lastSettingsWriteFailed) {
-        return { ...normalized, debugLogging: false };
-      }
-      return normalized;
+      const cfg = normalizeSettings(raw);
+      return optedOut ? { ...cfg, debugLogging: false } : cfg;
     },
 
     async saveSettings(next) {
       const normalized = normalizeSettings(next);
-      // Update live logging flag synchronously so queued or in-flight log writes immediately
-      // honor debugLogging=false even before the serialized write finishes (M8-R2).
-      liveDebugLogging = normalized.debugLogging;
+      if (!normalized.debugLogging) optedOut = true;
       return enqueue(async () => {
-        try {
-          const ok = await writePluginJson(STORAGE_KEYS.settings, normalized);
-          diagnosticStatus.lastSettingsWriteFailed = !ok;
-          return normalized;
-        } catch (err) {
-          diagnosticStatus.lastSettingsWriteFailed = true;
-          throw err;
+        diag.lastSettingsWriteFailed = !(await writePluginJson(STORAGE_KEYS.settings, normalized));
+        if (!diag.lastSettingsWriteFailed) {
+          optedOut = !normalized.debugLogging;
         }
+        return normalized;
       });
     },
 
     // --- Per-chat Scope State (Baseline Snapshot + Append Ledger) in device-local LRU ---
     async getScopeState(scopeKey) {
       if (!scopeKey) return null;
-      // Wait for any pending serialized write/delete/clearAllScopes barrier before reading so a
-      // request arriving during a slow removeItem() can never read and resurrect old state (H6-R2).
-      await writeChain;
       const data = await readLocalJson(scopeStorageKey(scopeKey), null);
       if (!data || typeof data !== 'object' || data.scopeKey !== scopeKey) return null;
       return data;
     },
 
-    async saveScopeState(scopeKey, state, expectedGen = null) {
+    async saveScopeState(scopeKey, state) {
       if (!scopeKey || !state) return null;
       return enqueue(async () => {
-        // Re-check generation INSIDE the serialized write closure so an in-flight request
-        // superseded by manual reset or clearAllScopes can NEVER resurrect deleted state (H6).
-        if (isGenerationStale(scopeKey, expectedGen)) {
-          return null;
-        }
         const nowIso = new Date().toISOString();
         const payload = { ...state, scopeKey, updatedAt: nowIso };
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
@@ -791,168 +628,60 @@ function createStorage(api) {
             ? { ...index.scopes }
             : {};
 
+        const tooLarge = () => utf8ByteLength(JSON.stringify(payload)) > 4 * 1024 * 1024;
+        diag.scopeSkipped = false;
+        if (tooLarge()) {
+          payload.beforeLastTurn = null;
+          if (tooLarge()) {
+            diag.scopeSkipped = true;
+            delete scopes[scopeKey];
+            await removeLocalKey(scopeStorageKey(scopeKey));
+            await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+            return null;
+          }
+        }
+
         scopes[scopeKey] = {
           updatedAt: nowIso,
           turnCount: Array.isArray(payload.ledger?.turns) ? payload.ledger.turns.length : 0,
         };
 
-        // Compute LRU eviction list BEFORE committing, but defer irreversible payload removal
-        // until BOTH replacement payload and index writes succeed (R2-ST-2).
+        // Enforce LRU cap (MAX_SCOPES)
         const sortedKeys = Object.entries(scopes)
           .sort((a, b) => String(b[1]?.updatedAt || '').localeCompare(String(a[1]?.updatedAt || '')))
           .map(([k]) => k);
         const evicted = sortedKeys.slice(MAX_SCOPES);
-        const evictedMeta = new Map();
         for (const oldKey of evicted) {
-          evictedMeta.set(oldKey, scopes[oldKey]);
           delete scopes[oldKey];
+          await removeLocalKey(scopeStorageKey(oldKey));
         }
 
-        const existedInIndex = Boolean(
-          index &&
-            typeof index.scopes === 'object' &&
-            !Array.isArray(index.scopes) &&
-            Object.prototype.hasOwnProperty.call(index.scopes, scopeKey)
-        );
-        const payloadKey = scopeStorageKey(scopeKey);
-        const prevPayload = existedInIndex ? await readLocalJson(payloadKey, null) : null;
-        let payloadOk = false;
-        try {
-          payloadOk = await writeLocalJson(payloadKey, payload);
-        } catch (err) {
-          diagnosticStatus.lastScopeWriteFailed = true;
-          throw err;
-        }
-        if (!payloadOk) {
-          diagnosticStatus.lastScopeWriteFailed = true;
-          return null;
-        }
-        let indexOk = false;
-        try {
-          indexOk = await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
-        } catch (err) {
-          diagnosticStatus.lastScopeWriteFailed = true;
-          try {
-            if (!existedInIndex) {
-              await removeLocalKey(payloadKey);
-            } else if (prevPayload) {
-              await writeLocalJson(payloadKey, prevPayload);
-            }
-          } catch {
-            // Best-effort rollback on index write error (ST-1)
-          }
-          throw err;
-        }
-        if (!indexOk) {
-          diagnosticStatus.lastScopeWriteFailed = true;
-          try {
-            if (!existedInIndex) {
-              await removeLocalKey(payloadKey);
-            } else if (prevPayload) {
-              await writeLocalJson(payloadKey, prevPayload);
-            }
-          } catch {
-            // Best-effort rollback of unindexed scope payload (ST-1)
-          }
-          return null;
-        }
-
-        // Now that the new scope payload AND updated index are durably committed, evict LRU
-        // overflow payloads. Keep any entry that failed to delete tracked in the index so it never
-        // becomes an undiscoverable orphan (R2-ST-1, R2-ST-2).
-        const failedEvictions = [];
-        for (const oldKey of evicted) {
-          try {
-            const removed = await removeLocalKey(scopeStorageKey(oldKey));
-            if (!removed) failedEvictions.push(oldKey);
-          } catch {
-            failedEvictions.push(oldKey);
-          }
-        }
-        if (failedEvictions.length > 0) {
-          for (const fk of failedEvictions) {
-            scopes[fk] = evictedMeta.get(fk);
-          }
-          try {
-            await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
-          } catch {
-            // Best-effort index restoration for undeleted evicted keys
-          }
-        }
-        diagnosticStatus.lastScopeWriteFailed = false;
+        await writeLocalJson(scopeStorageKey(scopeKey), payload);
+        await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
         return payload;
       });
     },
 
     async deleteScopeState(scopeKey) {
-      if (!scopeKey) return true;
-      bumpScopeGeneration(scopeKey);
+      if (!scopeKey) return;
       return enqueue(async () => {
-        // Delete payload FIRST; retain entry in index if payload deletion fails so subsequent
-        // `clearAllScopes()` can still discover and purge it (R2-ST-1).
-        let removedOk = false;
-        try {
-          removedOk = await removeLocalKey(scopeStorageKey(scopeKey));
-        } catch (err) {
-          diagnosticStatus.lastScopeDeleteFailed = true;
-          throw err;
-        }
-        if (!removedOk) {
-          diagnosticStatus.lastScopeDeleteFailed = true;
-          return false;
-        }
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
         if (index && index.scopes && Object.prototype.hasOwnProperty.call(index.scopes, scopeKey)) {
           delete index.scopes[scopeKey];
-          try {
-            const idxOk = await writeLocalJson(STORAGE_KEYS.localScopeIndex, index);
-            if (!idxOk) {
-              diagnosticStatus.lastScopeDeleteFailed = true;
-              return false;
-            }
-          } catch (err) {
-            diagnosticStatus.lastScopeDeleteFailed = true;
-            throw err;
-          }
+          await writeLocalJson(STORAGE_KEYS.localScopeIndex, index);
         }
-        diagnosticStatus.lastScopeDeleteFailed = false;
-        return true;
+        await removeLocalKey(scopeStorageKey(scopeKey));
       });
     },
 
     async clearAllScopes() {
-      bumpGlobalGeneration();
       return enqueue(async () => {
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
-        const origScopes =
-          index && typeof index.scopes === 'object' && !Array.isArray(index.scopes)
-            ? index.scopes
-            : {};
-        const keys = Object.keys(origScopes);
-        const remainingScopes = {};
-        let anyDeleteFailed = false;
+        const keys = index && index.scopes ? Object.keys(index.scopes) : [];
         for (const k of keys) {
-          let removedOk = false;
-          try {
-            removedOk = await removeLocalKey(scopeStorageKey(k));
-          } catch {
-            removedOk = false;
-          }
-          if (!removedOk) {
-            anyDeleteFailed = true;
-            remainingScopes[k] = origScopes[k];
-          }
+          await removeLocalKey(scopeStorageKey(k));
         }
-        let idxOk = false;
-        try {
-          idxOk = await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: remainingScopes });
-        } catch (err) {
-          diagnosticStatus.lastScopeDeleteFailed = true;
-          throw err;
-        }
-        const ok = !anyDeleteFailed && idxOk;
-        diagnosticStatus.lastScopeDeleteFailed = !ok;
-        return ok;
+        await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
       });
     },
 
@@ -968,13 +697,7 @@ function createStorage(api) {
         const next = { ...current };
         mutator(next);
         next.lastUpdatedAt = new Date().toISOString();
-        try {
-          const ok = await writePluginJson(STORAGE_KEYS.stats, next);
-          diagnosticStatus.lastStatsWriteFailed = !ok;
-        } catch (err) {
-          diagnosticStatus.lastStatsWriteFailed = true;
-          throw err;
-        }
+        await writePluginJson(STORAGE_KEYS.stats, next);
         return next;
       });
     },
@@ -982,13 +705,7 @@ function createStorage(api) {
     async resetStats() {
       return enqueue(async () => {
         const fresh = createDefaultStats();
-        try {
-          const ok = await writePluginJson(STORAGE_KEYS.stats, fresh);
-          diagnosticStatus.lastStatsWriteFailed = !ok;
-        } catch (err) {
-          diagnosticStatus.lastStatsWriteFailed = true;
-          throw err;
-        }
+        await writePluginJson(STORAGE_KEYS.stats, fresh);
         return fresh;
       });
     },
@@ -1000,24 +717,11 @@ function createStorage(api) {
     },
 
     async appendLog(severity, event, details = null) {
-      if (liveDebugLogging === false) {
-        return null;
-      }
       return enqueue(async () => {
-        // Re-check live logging consent inside the serialized write queue so pending requests or
-        // connection tests can never recreate logs after debugLogging is disabled & cleared (M8-R2).
-        if (liveDebugLogging === false) {
-          return null;
-        }
-        const currentSettings = normalizeSettings(await readPluginJson(STORAGE_KEYS.settings, null));
-        if (!currentSettings.debugLogging) {
+        if (optedOut || !(await this.getSettings()).debugLogging || optedOut) {
           return null;
         }
         const logs = await this.getLogs();
-        // Re-check live consent immediately before committing after async reads (LOG-1).
-        if (liveDebugLogging === false) {
-          return null;
-        }
         const entry = {
           time: new Date().toISOString(),
           severity: String(severity || 'info'),
@@ -1025,21 +729,15 @@ function createStorage(api) {
           details: details != null ? redactObject(details) : null,
         };
         const updated = [entry, ...logs].slice(0, MAX_LOG_ENTRIES);
-        const ok = await writePluginJson(STORAGE_KEYS.logs, updated);
-        return ok ? entry : null;
+        if (optedOut) return null;
+        await writePluginJson(STORAGE_KEYS.logs, updated);
+        return entry;
       });
     },
 
     async clearLogs() {
       return enqueue(async () => {
-        try {
-          const ok = await writePluginJson(STORAGE_KEYS.logs, []);
-          diagnosticStatus.lastLogsWriteFailed = !ok;
-          return ok;
-        } catch (err) {
-          diagnosticStatus.lastLogsWriteFailed = true;
-          throw err;
-        }
+        await writePluginJson(STORAGE_KEYS.logs, []);
       });
     },
   };
@@ -1079,465 +777,138 @@ const PRIORITY_CRITERIA = Object.freeze([
   'Critical current state or mandatory instruction for this turn',
 ]);
 
-const COMPACT_ACTION_CRITERIA = Object.freeze({
-  relocate_to_tail: 'Dynamic/turn-updated context: freeze prefix, relocate to tail.',
-  ignore_keep_frozen: 'Trivial noise: keep prefix frozen, omit from tail.',
-  rebase_reset: 'Major structural rewrite: reset cache baseline.',
-});
-
-const COMPACT_SOURCE_CRITERIA = Object.freeze({
-  lorebook: 'World/lorebook entry.',
-  status_tracker: 'Status/stats/tracker.',
-  memory_summary: 'Memory/recap/summary.',
-  system_directive: 'System/preset/OOC rule.',
-  persona_character: 'Character/persona profile.',
-  chat_correction: 'Edited chat history.',
-  other_dynamic: 'Other dynamic context.',
-});
-
-const COMPACT_CONTRADICTION_CRITERIA = Object.freeze({
-  true: 'Keeping old prefix causes severe confusion.',
-  false: 'Tail update safely overrides earlier block.',
-});
-
-const COMPACT_PRIORITY_CRITERIA = Object.freeze(['Low', 'Normal', 'Critical']);
-
-function utf8CodePointBytes(cp) {
-  if (cp <= 0x7f) return 1;
-  if (cp <= 0x7ff) return 2;
-  if (cp <= 0xffff) return 3;
-  return 4;
-}
-
-function sliceUtf8Prefix(text, maxBytes) {
-  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
-  if (!text || limit <= 0) return '';
-  let bytes = 0;
-  let i = 0;
-  while (i < text.length) {
-    const cp = text.codePointAt(i);
-    const charLen = cp > 0xffff ? 2 : 1;
-    const cpBytes = utf8CodePointBytes(cp);
-    if (bytes + cpBytes > limit) break;
-    bytes += cpBytes;
-    i += charLen;
-  }
-  return text.slice(0, i);
-}
-
-function sliceUtf8Suffix(text, maxBytes) {
-  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
-  if (!text || limit <= 0) return '';
-  let bytes = 0;
-  let i = text.length;
-  while (i > 0) {
-    let start = i - 1;
-    const low = text.charCodeAt(start);
-    if (low >= 0xdc00 && low <= 0xdfff && start > 0) {
-      const high = text.charCodeAt(start - 1);
-      if (high >= 0xd800 && high <= 0xdbff) {
-        start -= 1;
-      }
-    }
-    const cp = text.codePointAt(start);
-    const cpBytes = utf8CodePointBytes(cp);
-    if (bytes + cpBytes > limit) break;
-    bytes += cpBytes;
-    i = start;
-  }
-  return text.slice(i);
-}
-
-function truncatePreviewBytes(text, maxBytes) {
+function truncatePreview(text, maxChars) {
   const s = typeof text === 'string' ? text : '';
-  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
-  if (!s || limit <= 0) return '';
-  if (utf8ByteLength(s) <= limit) return s;
-  const sep = limit >= 48 ? '\n...[truncated]...\n' : '...';
-  const sepBytes = utf8ByteLength(sep);
-  if (limit <= sepBytes + 4) {
-    return sliceUtf8Prefix(s, limit);
-  }
-  const avail = limit - sepBytes;
-  const headBudget = Math.max(1, Math.floor(avail * 0.65));
-  const tailBudget = Math.max(0, avail - headBudget);
-  const head = sliceUtf8Prefix(s, headBudget);
-  const tail = tailBudget > 0 ? sliceUtf8Suffix(s, tailBudget) : '';
-  return `${head}${sep}${tail}`;
+  if (s.length <= maxChars) return s;
+  const head = Math.max(40, Math.floor(maxChars * 0.65));
+  const tail = Math.max(20, maxChars - head - 18);
+  return `${s.slice(0, head)}\n...[truncated]...\n${s.slice(-tail)}`;
 }
 
-function computeDiffBounds(a, b) {
-  const sA = typeof a === 'string' ? a : '';
-  const sB = typeof b === 'string' ? b : '';
-  const minLen = Math.min(sA.length, sB.length);
-  let p = 0;
-  while (p < minLen && sA.charCodeAt(p) === sB.charCodeAt(p)) {
-    p += 1;
-  }
-  // Never split a UTF-16 surrogate pair across the common prefix boundary.
-  if (p > 0) {
-    const prevCode = sA.charCodeAt(p - 1);
-    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
-      p -= 1;
-    }
-  }
-  const maxSuffix = minLen - p;
-  let s = 0;
-  while (s < maxSuffix && sA.charCodeAt(sA.length - 1 - s) === sB.charCodeAt(sB.length - 1 - s)) {
-    s += 1;
-  }
-  if (s > 0) {
-    const startCode = sA.charCodeAt(sA.length - s);
-    if (startCode >= 0xdc00 && startCode <= 0xdfff) {
-      s -= 1;
-    }
-  }
-  return {
-    prefix: sA.slice(0, p),
-    suffix: s > 0 ? sA.slice(sA.length - s) : '',
-    diffA: sA.slice(p, sA.length - s),
-    diffB: sB.slice(p, sB.length - s),
-  };
-}
-
-function buildCenteredDiffPreview(prefixCtx, diffCore, suffixCtx, maxBytes) {
-  const full = `${prefixCtx}${diffCore}${suffixCtx}`;
-  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
-  if (!full || limit <= 0) return '';
-  if (utf8ByteLength(full) <= limit) return full;
-
-  const leadEll = prefixCtx.length > 0 ? '...' : '';
-  const trailEll = suffixCtx.length > 0 ? '...' : '';
-  const ellBytes = utf8ByteLength(leadEll) + utf8ByteLength(trailEll);
-  const usable = Math.max(0, limit - ellBytes);
-  if (usable < 8) {
-    return truncatePreviewBytes(diffCore || full, limit);
-  }
-
-  const diffBytes = utf8ByteLength(diffCore);
-  const maxCoreBudget = Math.min(diffBytes, Math.max(Math.floor(usable * 0.65), usable - 24));
-  const coreSlice =
-    diffBytes <= maxCoreBudget ? diffCore : truncatePreviewBytes(diffCore, maxCoreBudget);
-  const coreActualBytes = utf8ByteLength(coreSlice);
-  const ctxRemain = Math.max(0, usable - coreActualBytes);
-
-  // Favor slightly more left context (e.g. "HP: ") so field labels directly before changed values survive.
-  let leftBudget = Math.floor(ctxRemain * 0.6);
-  let rightBudget = ctxRemain - leftBudget;
-  const leftFullBytes = utf8ByteLength(prefixCtx);
-  const rightFullBytes = utf8ByteLength(suffixCtx);
-  if (leftFullBytes < leftBudget) {
-    rightBudget += leftBudget - leftFullBytes;
-    leftBudget = leftFullBytes;
-  } else if (rightFullBytes < rightBudget) {
-    leftBudget += rightBudget - rightFullBytes;
-    rightBudget = rightFullBytes;
-  }
-
-  const leftSlice = leftFullBytes <= leftBudget ? prefixCtx : sliceUtf8Suffix(prefixCtx, leftBudget);
-  const rightSlice =
-    rightFullBytes <= rightBudget ? suffixCtx : sliceUtf8Prefix(suffixCtx, rightBudget);
-  const needLead = leftSlice.length < prefixCtx.length;
-  const needTrail = rightSlice.length < suffixCtx.length;
-  return `${needLead ? '...' : ''}${leftSlice}${coreSlice}${rightSlice}${needTrail ? '...' : ''}`;
-}
-
-/**
- * Truncate a (before, after) pair centered on the actual differing span so middle-of-line
- * modifications (e.g. `HP: 90/100` -> `HP: 70/100` inside a long Korean status bar) always
- * remain clearly visible and distinguishable inside the UTF-8 byte budget (M2-R3).
- */
-function truncateDiffPreviewPair(beforeText, afterText, maxBytes) {
-  const sA = typeof beforeText === 'string' ? beforeText : '';
-  const sB = typeof afterText === 'string' ? afterText : '';
-  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
-  if (limit <= 0) return { before: '', after: '', bounds: null, rawAfter: sB };
-  if (!sA || !sB || sA === sB) {
-    return {
-      before: truncatePreviewBytes(sA, limit),
-      after: truncatePreviewBytes(sB, limit),
-      bounds: null,
-      rawAfter: sB,
-    };
-  }
-  const bounds = computeDiffBounds(sA, sB);
-  const before = buildCenteredDiffPreview(bounds.prefix, bounds.diffA, bounds.suffix, limit);
-  const after = buildCenteredDiffPreview(bounds.prefix, bounds.diffB, bounds.suffix, limit);
-  return { before, after, bounds, rawAfter: sB };
-}
-
-function truncateCandidatePreview(text, maxBytes, diffPair = null) {
-  const s = typeof text === 'string' ? text : '';
-  const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
-  if (!s || limit <= 0) return '';
-  if (utf8ByteLength(s) <= limit) return s;
-
-  const bounds = diffPair?.bounds || null;
-  const rawAfter = typeof diffPair?.rawAfter === 'string' ? diffPair.rawAfter : '';
-  if (bounds) {
-    // 1. Prefer locating the full contiguous `rawAfter` inside the enclosing candidate so the
-    //    exact changed span `[candDiffStart, candDiffEnd]` (including multi-field edits >32B) is
-    //    centered directly without synthesizing a non-contiguous anchor (M2-R4).
-    if (rawAfter) {
-      const afterIdx = s.indexOf(rawAfter);
-      if (afterIdx >= 0) {
-        const diffStart = afterIdx + bounds.prefix.length;
-        const diffEnd = diffStart + bounds.diffB.length;
-        return buildCenteredDiffPreview(
-          s.slice(0, diffStart),
-          s.slice(diffStart, diffEnd),
-          s.slice(diffEnd),
-          limit
-        );
-      }
-    }
-    // 2. Fallback: search for a genuinely contiguous substring from `rawAfter` covering `bounds.diffB`.
-    const leftCtx = sliceUtf8Suffix(bounds.prefix, 16);
-    const rightCtx = sliceUtf8Prefix(bounds.suffix, 16);
-    const contiguousCandidates = [
-      `${leftCtx}${bounds.diffB}${rightCtx}`,
-      `${leftCtx}${bounds.diffB}`,
-      bounds.diffB,
-      bounds.diffB ? `${leftCtx}${sliceUtf8Prefix(bounds.diffB, 32)}` : `${leftCtx}${rightCtx}`,
-    ];
-    for (const needle of contiguousCandidates) {
-      if (!needle) continue;
-      const idx = s.indexOf(needle);
-      if (idx >= 0) {
-        return buildCenteredDiffPreview(
-          s.slice(0, idx),
-          needle,
-          s.slice(idx + needle.length),
-          limit
-        );
-      }
-    }
-  }
-  return truncatePreviewBytes(s, limit);
-}
-
-function serializeHunkForState(
-  hunk,
-  previewBudget,
-  trajectory = null,
-  {
-    candRatio = 0.8,
-    ctxRatio = 0.4,
-    includeCtx = true,
-    includeHist = true,
-    includeCandPreview = true,
-    compactMeta = false,
-  } = {}
-) {
-  const diffPair = truncateDiffPreviewPair(hunk.beforeText || '', hunk.afterText || '', previewBudget);
+function serializeHunkForState(hunk, previewBudget, trajectory = null) {
   const candidatesObj = {};
   const list = Array.isArray(hunk.candidates) ? hunk.candidates : [];
-  const candBudget = Math.floor(previewBudget * candRatio);
+  const candBudget = Math.max(160, Math.floor(previewBudget * 0.8));
   for (const c of list) {
-    candidatesObj[c.level] =
-      includeCandPreview && candBudget > 0
-        ? {
-            chars: c.text.length,
-            preview: truncateCandidatePreview(c.text, candBudget, diffPair),
-          }
-        : {
-            chars: c.text.length,
-          };
+    candidatesObj[c.level] = {
+      chars: c.text.length,
+      preview: truncatePreview(c.text, candBudget),
+    };
   }
-  const histBudget = Math.min(120, Math.floor(previewBudget * 0.3));
-  const historyObj =
-    includeHist && trajectory
-      ? {
-          slotKey: compactMeta ? truncatePreviewBytes(trajectory.slotKey || '', 48) : trajectory.slotKey,
-          observedInRecentTurns: trajectory.observedInRecentTurns,
-          windowTurns: trajectory.windowTurns,
-          isHabitualVolatile: trajectory.isHabitualVolatile,
-          recentTransitions: (trajectory.recentTransitions || []).slice(-3).map((t) => {
-            const trPair = truncateDiffPreviewPair(t.before || '', t.after || '', histBudget);
-            return {
-              turnSeq: t.turnSeq,
-              changeKind: t.changeKind,
-              deltaChars: t.deltaChars,
-              before: trPair.before,
-              after: trPair.after,
-            };
-          }),
-        }
-      : null;
-
-  const ctxBudget = includeCtx ? Math.floor(previewBudget * ctxRatio) : 0;
-  const tagHint = hunk.hints?.enclosingTag || null;
-  const headHint = hunk.hints?.enclosingHeading || null;
-  const loreHint = hunk.hints?.matchedLorebook || null;
+  const historyObj = trajectory
+    ? {
+        slotKey: trajectory.slotKey,
+        observedInRecentTurns: trajectory.observedInRecentTurns,
+        windowTurns: trajectory.windowTurns,
+        isHabitualVolatile: trajectory.isHabitualVolatile,
+        recentTransitions: (trajectory.recentTransitions || []).slice(-3).map((t) => ({
+          turnSeq: t.turnSeq,
+          changeKind: t.changeKind,
+          deltaChars: t.deltaChars,
+          before: truncatePreview(t.before || '', Math.min(120, Math.floor(previewBudget * 0.3))),
+          after: truncatePreview(t.after || '', Math.min(120, Math.floor(previewBudget * 0.3))),
+        })),
+      }
+    : null;
 
   return {
     id: hunk.id,
     changeKind: hunk.changeKind,
     messageIndex: hunk.messageIndex,
     role: hunk.role,
-    memo: compactMeta ? (hunk.memo ? truncatePreviewBytes(String(hunk.memo), 32) : null) : hunk.memo || null,
+    memo: hunk.memo || null,
     hints: {
-      enclosingTag: compactMeta && tagHint ? truncatePreviewBytes(String(tagHint), 32) : tagHint,
-      enclosingHeading: compactMeta && headHint ? truncatePreviewBytes(String(headHint), 48) : headHint,
-      matchedLorebook: compactMeta && loreHint ? truncatePreviewBytes(String(loreHint), 48) : loreHint,
+      enclosingTag: hunk.hints?.enclosingTag || null,
+      enclosingHeading: hunk.hints?.enclosingHeading || null,
+      matchedLorebook: hunk.hints?.matchedLorebook || null,
     },
     prefixShare: Number((hunk.prefixShare || 0).toFixed(4)),
-    before: diffPair.before,
-    after: diffPair.after,
-    ...(includeCtx && ctxBudget > 0
-      ? {
-          contextBefore: truncatePreviewBytes(hunk.contextBefore || '', ctxBudget),
-          contextAfter: truncatePreviewBytes(hunk.contextAfter || '', ctxBudget),
-        }
-      : {}),
+    before: truncatePreview(hunk.beforeText || '', previewBudget),
+    after: truncatePreview(hunk.afterText || '', previewBudget),
+    contextBefore: truncatePreview(hunk.contextBefore || '', Math.floor(previewBudget * 0.4)),
+    contextAfter: truncatePreview(hunk.contextAfter || '', Math.floor(previewBudget * 0.4)),
     ...(historyObj ? { threeTurnHistory: historyObj } : {}),
     candidates: candidatesObj,
   };
 }
-
-// Minimum preview floor ensures every non-empty changed hunk retains real text evidence
-// (before/after + candidate previews) instead of ever being compressed to empty strings (M2-R1).
-const DECISION_PAYLOAD_PROFILES = Object.freeze([
-  { previewBytes: 680, candRatio: 0.8, ctxRatio: 0.4, includeCtx: true, includeHist: true, profileCap: 24, compactQ: false, includeCandPreview: true },
-  { previewBytes: 360, candRatio: 0.75, ctxRatio: 0.35, includeCtx: true, includeHist: true, profileCap: 16, compactQ: false, includeCandPreview: true },
-  { previewBytes: 180, candRatio: 0.7, ctxRatio: 0.3, includeCtx: true, includeHist: true, profileCap: 10, compactQ: false, includeCandPreview: true },
-  { previewBytes: 96, candRatio: 0.6, ctxRatio: 0, includeCtx: false, includeHist: true, profileCap: 6, compactQ: false, includeCandPreview: true },
-  { previewBytes: 180, candRatio: 0.65, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: true },
-  { previewBytes: 96, candRatio: 0.55, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: true },
-  { previewBytes: 64, candRatio: 0.5, ctxRatio: 0, includeCtx: false, includeHist: false, profileCap: 0, compactQ: true, includeCandPreview: true },
-]);
-
-function payloadHasDecisionEvidence(hunks, payload) {
-  const stateHunks = payload?.state?.hunks;
-  if (!Array.isArray(stateHunks) || stateHunks.length !== hunks.length) return false;
-  for (let i = 0; i < hunks.length; i++) {
-    const raw = hunks[i];
-    const ser = stateHunks[i];
-    if (!ser) return false;
-    const hasBefore = typeof raw?.beforeText === 'string' && raw.beforeText.trim().length > 0;
-    const hasAfter = typeof raw?.afterText === 'string' && raw.afterText.trim().length > 0;
-    if (hasBefore && (!ser.before || !ser.before.trim())) return false;
-    if (hasAfter && (!ser.after || !ser.after.trim())) return false;
-    // M2-R3: Meaningfully modified hunks must remain distinguishable after truncation so
-    // middle-of-line edits are never hidden behind identical before/after previews.
-    if (hasBefore && hasAfter && raw.beforeText.trim() !== raw.afterText.trim() && ser.before === ser.after) {
-      return false;
-    }
-    if (Array.isArray(raw?.candidates) && raw.candidates.length > 1 && raw?.changeKind !== 'removed') {
-      for (const c of raw.candidates) {
-        const hasText = typeof c?.text === 'string' && c.text.trim().length > 0;
-        if (hasText && (!ser.candidates?.[c.level]?.preview || !ser.candidates[c.level].preview.trim())) {
-          return false;
-        }
-      }
-    }
-  }
-  return true;
-}
 function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = null) {
   const model = resolveModelSlug(settings);
-  const maxBytes = Math.max(1000, Math.trunc(Number(settings?.maxStateBytes) || 24000));
+  const maxBytes = settings?.maxStateBytes || 28000;
 
+  let previewBudget = 680;
   let state = null;
   let questions = null;
 
-  for (const prof of DECISION_PAYLOAD_PROFILES) {
-    const compactProfile =
-      threeTurnProfile && prof.profileCap > 0
-        ? {
-            windowTurns: threeTurnProfile.windowTurns,
-            chatWindowPattern: threeTurnProfile.chatWindowPattern,
-            preChatSegmentCount: threeTurnProfile.preChatSegmentCount,
-            chatSegmentCount: threeTurnProfile.chatSegmentCount,
-            stabilityMap: (threeTurnProfile.stabilityMap || []).slice(0, prof.profileCap),
-          }
-        : null;
+  const compactProfile = threeTurnProfile
+    ? {
+        windowTurns: threeTurnProfile.windowTurns,
+        chatWindowPattern: threeTurnProfile.chatWindowPattern,
+        preChatSegmentCount: threeTurnProfile.preChatSegmentCount,
+        chatSegmentCount: threeTurnProfile.chatSegmentCount,
+        stabilityMap: (threeTurnProfile.stabilityMap || []).slice(0, 24),
+      }
+    : null;
 
+  for (let attempt = 0; attempt < 4; attempt++) {
     state = {
-      task: prof.compactQ
-        ? 'Judge RisuAI prefix diffs to freeze cacheable prefix and choose minimal self-contained tail update blocks.'
-        : 'Optimize RisuAI prompt caching by analyzing the 3-turn prompt stability profile and judging prefix diffs to pick optimal reusable slot rules and self-contained boundary blocks.',
+      task: 'Optimize RisuAI prompt caching by analyzing the 3-turn prompt stability profile and judging prefix diffs to pick optimal reusable slot rules and self-contained boundary blocks.',
       ...(compactProfile ? { promptStability3Turns: compactProfile } : {}),
       hunks: hunks.map((h) =>
         serializeHunkForState(
           h,
-          prof.previewBytes,
-          prof.includeHist ? threeTurnProfile?.hunkTrajectories?.[h.id] || null : null,
-          {
-            candRatio: prof.candRatio,
-            ctxRatio: prof.ctxRatio,
-            includeCtx: prof.includeCtx,
-            includeHist: prof.includeHist,
-            includeCandPreview: prof.includeCandPreview,
-            compactMeta: prof.compactQ,
-          }
+          previewBudget,
+          threeTurnProfile?.hunkTrajectories?.[h.id] || null
         )
       ),
     };
     questions = {};
-
-    const actionCriteria = prof.compactQ ? COMPACT_ACTION_CRITERIA : ACTION_CRITERIA;
-    const sourceCriteria = prof.compactQ ? COMPACT_SOURCE_CRITERIA : SOURCE_CRITERIA;
-    const contradictionCriteria = prof.compactQ ? COMPACT_CONTRADICTION_CRITERIA : CONTRADICTION_CRITERIA;
-    const priorityCriteria = prof.compactQ ? COMPACT_PRIORITY_CRITERIA : PRIORITY_CRITERIA;
 
     for (let i = 0; i < hunks.length; i++) {
       const h = hunks[i];
       const prefix = `h${i}`;
       questions[`${prefix}_action`] = {
         type: 'choice',
-        instructions: prof.compactQ
-          ? `h[${i}] (${h.role},${h.changeKind}): relocate, ignore, or rebase?`
-          : `Using state.promptStability3Turns and state.hunks[${i}].threeTurnHistory (when present), for hunk "${h.id}" (role=${h.role}, changeKind=${h.changeKind}), should we freeze the prefix and relocate this change to the tail, ignore it as trivial noise, or rebase/reset the cache?`,
-        criteria: actionCriteria,
+        instructions: `Using state.promptStability3Turns and state.hunks[${i}].threeTurnHistory (when present), for hunk "${h.id}" (role=${h.role}, changeKind=${h.changeKind}), should we freeze the prefix and relocate this change to the tail, ignore it as trivial noise, or rebase/reset the cache?`,
+        criteria: ACTION_CRITERIA,
       };
 
       const cands = Array.isArray(h.candidates) ? h.candidates : [];
       if (cands.length > 1 && h.changeKind !== 'removed') {
         const boundaryCriteria = {};
         for (const c of cands) {
-          boundaryCriteria[c.level] = prof.compactQ
-            ? `${c.level} (${c.text.length}c)`
-            : c.description || `Candidate boundary ${c.level} (${c.text.length} chars)`;
+          boundaryCriteria[c.level] = c.description || `Candidate boundary ${c.level} (${c.text.length} chars)`;
         }
         questions[`${prefix}_boundary`] = {
           type: 'choice',
-          instructions: prof.compactQ
-            ? `h[${i}]: smallest self-contained candidate boundary?`
-            : `For hunk "${h.id}", choose the smallest candidate boundary in state.hunks[${i}].candidates that remains completely self-contained and understandable when relocated to a tail reference block. Strongly prefer compact blocks (L0_line / L1_paragraph / L2_section) to avoid wasting delta tokens.`,
+          instructions: `For hunk "${h.id}", choose the smallest candidate boundary in state.hunks[${i}].candidates that remains completely self-contained and understandable when relocated to a tail reference block. Strongly prefer compact blocks (L0_line / L1_paragraph / L2_section) to avoid wasting delta tokens.`,
           criteria: boundaryCriteria,
         };
       }
 
       questions[`${prefix}_source`] = {
         type: 'choice',
-        instructions: prof.compactQ
-          ? `h[${i}]: prompt source category?`
-          : `For hunk "${h.id}", what kind of prompt source did this changed content originate from?`,
-        criteria: sourceCriteria,
+        instructions: `For hunk "${h.id}", what kind of prompt source did this changed content originate from?`,
+        criteria: SOURCE_CRITERIA,
       };
 
       questions[`${prefix}_contradiction`] = {
         type: 'noul',
-        instructions: prof.compactQ
-          ? `h[${i}]: severe confusion if old stays frozen?`
-          : `For hunk "${h.id}", would keeping state.hunks[${i}].before frozen in the earlier prefix while appending state.hunks[${i}].after at the end cause severe model confusion?`,
-        criteria: contradictionCriteria,
+        instructions: `For hunk "${h.id}", would keeping state.hunks[${i}].before frozen in the earlier prefix while appending state.hunks[${i}].after at the end cause severe model confusion?`,
+        criteria: CONTRADICTION_CRITERIA,
       };
 
       questions[`${prefix}_priority`] = {
         type: 'score',
-        instructions: prof.compactQ
-          ? `h[${i}]: priority for next reply?`
-          : `For hunk "${h.id}", how critical is this changed block for generating the immediate next reply?`,
-        criteria: priorityCriteria,
+        instructions: `For hunk "${h.id}", how critical is this changed block for generating the immediate next reply?`,
+        criteria: PRIORITY_CRITERIA,
       };
     }
 
     const totalBytes = utf8ByteLength(JSON.stringify({ model, state, questions }));
-    if (totalBytes <= maxBytes) {
+    if (totalBytes <= maxBytes || previewBudget <= 120) {
       break;
     }
+    previewBudget = Math.max(120, Math.floor(previewBudget * 0.55));
   }
 
   return { model, state, questions };
@@ -1560,89 +931,6 @@ function chunkHunksForJev(hunks, settings, maxBatches = 4) {
     batches.push(list.slice(i, i + effectiveBatchSize));
   }
   return batches.slice(0, capBatches);
-}
-
-/**
- * Pack hunks into UTF-8 byte-bounded batches respecting `maxStateBytes`, provider question caps
- * (`maxPerBatch`), and `maxBatches`, explicitly reporting any overflow hunks rather than silently
- * dropping them (M2).
- */
-function planHunkBatchesForJev(hunks, settings, threeTurnProfile = null, maxBatches = 4) {
-  const list = Array.isArray(hunks) ? hunks : [];
-  if (list.length === 0) {
-    return { batches: [], payloads: [], overflowHunks: [], overflowCount: 0, capacityExceeded: false };
-  }
-  const capBatches = Math.max(1, Math.trunc(Number(maxBatches) || 4));
-  const maxPerBatch = resolveApiProvider(settings) === 'custom' ? 12 : 16;
-  const maxBytes = Math.max(1000, Math.trunc(Number(settings?.maxStateBytes) || 24000));
-
-  const initialBatches = chunkHunksForJev(list, settings, capBatches);
-  const initialCovered = initialBatches.reduce((sum, b) => sum + b.length, 0);
-  if (initialCovered === list.length) {
-    const initialPayloads = initialBatches.map((b) =>
-      buildDecisionBatchPayload(b, settings, threeTurnProfile)
-    );
-    const allFit = initialPayloads.every(
-      (p, idx) =>
-        utf8ByteLength(JSON.stringify(p)) <= maxBytes &&
-        payloadHasDecisionEvidence(initialBatches[idx], p)
-    );
-    if (allFit) {
-      return {
-        batches: initialBatches,
-        payloads: initialPayloads,
-        overflowHunks: [],
-        overflowCount: 0,
-        capacityExceeded: false,
-      };
-    }
-  }
-
-  // Dynamic UTF-8 byte-aware greedy packing (up to `capBatches` batches, `<= maxPerBatch` hunks,
-  // strictly `<= maxBytes` serialized UTF-8 bytes per batch, AND non-empty decision evidence, M2-R1).
-  const batches = [];
-  const payloads = [];
-  let cursor = 0;
-
-  while (cursor < list.length && batches.length < capBatches) {
-    const maxTake = Math.min(maxPerBatch, list.length - cursor);
-    let bestCount = 0;
-    let bestPayload = null;
-    let lo = 1;
-    let hi = maxTake;
-
-    while (lo <= hi) {
-      const mid = Math.floor((lo + hi) / 2);
-      const slice = list.slice(cursor, cursor + mid);
-      const payload = buildDecisionBatchPayload(slice, settings, threeTurnProfile);
-      const bytes = utf8ByteLength(JSON.stringify(payload));
-      if (bytes <= maxBytes && payloadHasDecisionEvidence(slice, payload)) {
-        bestCount = mid;
-        bestPayload = payload;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
-
-    if (bestCount === 0) {
-      // Even a single hunk exceeded the configured maxStateBytes ceiling.
-      break;
-    }
-
-    batches.push(list.slice(cursor, cursor + bestCount));
-    payloads.push(bestPayload);
-    cursor += bestCount;
-  }
-
-  const overflowHunks = cursor < list.length ? list.slice(cursor) : [];
-  return {
-    batches,
-    payloads,
-    overflowHunks,
-    overflowCount: overflowHunks.length,
-    capacityExceeded: overflowHunks.length > 0,
-  };
 }
 
 function getDefaultFetch(api) {
@@ -1716,15 +1004,11 @@ async function callJevDecisions({
 
   const startedAt = Date.now();
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  const effectiveTimeoutMs = Number(timeoutMs) > 0 ? Math.trunc(Number(timeoutMs)) : 0;
   let timer = null;
   let timedOut = false;
-  const timeoutSentinel = Symbol('jev_timeout');
 
-  // Enforce a host-independent wall-clock timeout via Promise.race so hosts whose nativeFetch
-  // ignores AbortSignal (or stalls while reading response text) still fail open on time (M3).
-  const timeoutPromise =
-    effectiveTimeoutMs > 0
+  const deadline =
+    timeoutMs > 0
       ? new Promise((_, reject) => {
           timer = setTimeout(() => {
             timedOut = true;
@@ -1733,25 +1017,11 @@ async function callJevDecisions({
             } catch {
               // Ignore abort errors
             }
-            /** @type {Error & { code?: symbol | string }} */
-            const err = new Error('Jev request timed out');
-            err.name = 'AbortError';
-            err.code = timeoutSentinel;
-            reject(err);
-          }, effectiveTimeoutMs);
+            reject(new Error('timeout'));
+          }, timeoutMs);
         })
       : null;
-  if (timeoutPromise) {
-    // Prevent UnhandledPromiseRejection if the timer fires in a microtask gap between awaits.
-    timeoutPromise.catch(() => {});
-  }
-
-  const raceTimeout = (promise) => {
-    if (!timeoutPromise) return promise;
-    // Silence any late rejection if timeout wins the race first.
-    Promise.resolve(promise).catch(() => {});
-    return Promise.race([promise, timeoutPromise]);
-  };
+  const bounded = (p) => (deadline ? Promise.race([p, deadline]) : p);
 
   const headers =
     resolvedProvider === 'openrouter'
@@ -1772,32 +1042,30 @@ async function callJevDecisions({
           };
 
   try {
-    const response = await raceTimeout(
-      Promise.resolve().then(() =>
-        fetcher(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ model: resolvedModelName, state, questions }),
-          ...(controller ? { signal: controller.signal } : {}),
-        })
-      )
+    const response = await bounded(
+      fetcher(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ model: resolvedModelName, state, questions }),
+        ...(controller ? { signal: controller.signal } : {}),
+      })
     );
 
+    const latencyMs = Math.max(0, Date.now() - startedAt);
     const status = Number(response?.status || 0);
     let data = null;
     let rawText = '';
 
     if (typeof response?.text === 'function') {
-      rawText = await raceTimeout(Promise.resolve().then(() => response.text()));
+      rawText = await bounded(response.text());
       try {
         data = rawText ? JSON.parse(rawText) : null;
       } catch {
         data = null;
       }
     } else if (typeof response?.json === 'function') {
-      data = await raceTimeout(Promise.resolve().then(() => response.json()));
+      data = await bounded(response.json());
     }
-    const latencyMs = Math.max(0, Date.now() - startedAt);
 
     if (!response?.ok) {
       const detailMsg = Array.isArray(data?.detail)
@@ -1855,9 +1123,6 @@ async function callJevDecisions({
         : inputTokens * JEV_INPUT_PRICE_PER_TOKEN;
     const costEstimated = !hasExactCost && resolvedProvider !== 'custom';
 
-    const exactCostUsd = costEstimated ? 0 : costUsd;
-    const estimatedCostUsd = costEstimated ? costUsd : 0;
-
     return {
       ok: true,
       id: data.id || null,
@@ -1875,19 +1140,17 @@ async function callJevDecisions({
         inputTokens,
         outputTokens,
         costUsd,
-        exactCostUsd,
-        estimatedCostUsd,
         costEstimated,
       },
       latencyMs,
     };
   } catch (err) {
     const latencyMs = Math.max(0, Date.now() - startedAt);
-    const isAbort = timedOut || err?.code === timeoutSentinel || err?.name === 'AbortError';
+    const isAbort = timedOut || err?.name === 'AbortError';
     return {
       ok: false,
       reason: isAbort ? 'timeout' : 'network_error',
-      error: redactString(isAbort ? `${providerLabel} 요청 시간 초과 (${effectiveTimeoutMs}ms)` : err?.message || String(err)),
+      error: redactString(isAbort ? `${providerLabel} 요청 시간 초과 (${timeoutMs}ms)` : err?.message || String(err)),
       latencyMs,
     };
   } finally {
@@ -2012,19 +1275,6 @@ function interpretHunkDecision(hunk, answers, index, settings) {
     priorityScore,
   };
 }
-
-/**
- * @param {{
- *   hunks: DiffHunk[],
- *   apiKey: string,
- *   settings: JevcacheSettings,
- *   threeTurnProfile?: Record<string, any> | null,
- *   maxBatches?: number,
- *   fetchFn?: Function | null,
- *   api?: RisuaiApi | null,
- * }} params
- * @returns {Promise<JevEvalResult>}
- */
 async function evaluateHunksWithJev({
   hunks,
   apiKey,
@@ -2034,59 +1284,23 @@ async function evaluateHunksWithJev({
   fetchFn = null,
   api = null,
 }) {
-  const list = Array.isArray(hunks) ? hunks : [];
-  if (list.length === 0) {
+  const batches = chunkHunksForJev(hunks, settings, maxBatches);
+  if (batches.length === 0) {
     return {
       ok: true,
       decisions: [],
       resolvedModel: resolveModelSlug(settings),
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
+      usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
       latencyMs: 0,
       callCount: 0,
-      succeededCallCount: 0,
-      failedCallCount: 0,
-      overflowCount: 0,
-    };
-  }
-
-  const plan = planHunkBatchesForJev(list, settings, threeTurnProfile, maxBatches);
-  if (plan.capacityExceeded) {
-    return {
-      ok: false,
-      reason: 'batch_capacity_exceeded',
-      httpStatus: null,
-      error: `변경 블럭 ${list.length}개가 배치 예산(${maxBatches}회 / ${settings?.maxStateBytes || 24000}B)을 초과해 ${plan.overflowCount}개를 평가할 수 없어 안전하게 리베이스합니다.`,
-      resolvedModel: resolveModelSlug(settings),
-      decisions: [],
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
-      latencyMs: 0,
-      callCount: 0,
-      succeededCallCount: 0,
-      failedCallCount: 0,
-      overflowCount: plan.overflowCount,
-      overflowHunkIds: plan.overflowHunks.map((h) => h?.id || null),
     };
   }
 
   const provider = resolveApiProvider(settings);
   const endpointUrl = resolveApiEndpoint(settings);
   const results = await Promise.all(
-    plan.batches.map((batch, batchIdx) => {
-      const payload = plan.payloads[batchIdx];
+    batches.map((batch) => {
+      const payload = buildDecisionBatchPayload(batch, settings, threeTurnProfile);
       return callJevDecisions({
         apiKey,
         provider,
@@ -2105,65 +1319,29 @@ async function evaluateHunksWithJev({
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
   let totalCostUsd = 0;
-  let exactCostUsd = 0;
-  let estimatedCostUsd = 0;
-  let hasEstimatedCost = false;
   let maxLatencyMs = 0;
-  let succeededCallCount = 0;
-  let failedCallCount = 0;
-  let firstFailure = null;
   let resolvedModel = resolveModelSlug(settings);
 
-  // Accumulate usage across ALL completed batches before returning failure so partial batch
-  // failures never drop already-billed input tokens or costUsd (M6).
   for (const { batch, res } of results) {
     maxLatencyMs = Math.max(maxLatencyMs, res.latencyMs || 0);
     if (!res.ok) {
-      failedCallCount += 1;
-      if (!firstFailure) firstFailure = res;
-      continue;
+      return {
+        ok: false,
+        reason: res.reason,
+        httpStatus: res.httpStatus || null,
+        error: res.error,
+        latencyMs: maxLatencyMs,
+        callCount: results.length,
+      };
     }
-    succeededCallCount += 1;
     resolvedModel = res.resolvedModel || resolvedModel;
     totalInputTokens += res.usage?.inputTokens || 0;
     totalOutputTokens += res.usage?.outputTokens || 0;
-    const c = res.usage?.costUsd || 0;
-    totalCostUsd += c;
-    if (res.usage?.costEstimated) {
-      estimatedCostUsd += c;
-      hasEstimatedCost = true;
-    } else {
-      exactCostUsd += c;
-    }
+    totalCostUsd += res.usage?.costUsd || 0;
 
-    if (!firstFailure) {
-      for (let i = 0; i < batch.length; i++) {
-        decisions.push(interpretHunkDecision(batch[i], res.answers, i, settings));
-      }
+    for (let i = 0; i < batch.length; i++) {
+      decisions.push(interpretHunkDecision(batch[i], res.answers, i, settings));
     }
-  }
-
-  if (firstFailure) {
-    return {
-      ok: false,
-      reason: firstFailure.reason,
-      httpStatus: firstFailure.httpStatus || null,
-      error: firstFailure.error,
-      resolvedModel,
-      usage: {
-        inputTokens: totalInputTokens,
-        outputTokens: totalOutputTokens,
-        costUsd: totalCostUsd,
-        exactCostUsd,
-        estimatedCostUsd,
-        costEstimated: hasEstimatedCost,
-      },
-      latencyMs: maxLatencyMs,
-      callCount: results.length,
-      succeededCallCount,
-      failedCallCount,
-      overflowCount: 0,
-    };
   }
 
   return {
@@ -2174,15 +1352,9 @@ async function evaluateHunksWithJev({
       inputTokens: totalInputTokens,
       outputTokens: totalOutputTokens,
       costUsd: totalCostUsd,
-      exactCostUsd,
-      estimatedCostUsd,
-      costEstimated: hasEstimatedCost,
     },
     latencyMs: maxLatencyMs,
     callCount: results.length,
-    succeededCallCount,
-    failedCallCount: 0,
-    overflowCount: 0,
   };
 }
 
@@ -2228,48 +1400,18 @@ function selectTopTailCandidates(candidateSlots, limit = 8) {
     .slice(0, limit)
     .sort((a, b) => Number(a?.slotIdx ?? 0) - Number(b?.slotIdx ?? 0));
 }
-
-const COMPACT_TAIL_STATIC_CRITERIA = Object.freeze({
-  hoist_static_to_prefix: 'Static block safe to hoist into frozen prefix.',
-  keep_at_tail: 'Recency-critical directive that must stay at tail.',
-});
-
-const COMPACT_TAIL_MUTATING_CRITERIA = Object.freeze({
-  freeze_base_and_diff: 'Growing reference/memory: freeze base and append diffs.',
-  keep_at_tail: 'Turn-specific block that must remain at tail.',
-});
-
-const COMPACT_TAIL_ROLE_CRITERIA = Object.freeze({
-  system: 'Use role="system" in prefix.',
-  keep_role: 'Keep original role in prefix.',
-});
-
-const COMPACT_TAIL_RECENCY_CRITERIA = Object.freeze({
-  true: 'Moving out of tail harms reply quality.',
-  false: 'Moving out of tail keeps quality intact.',
-});
-
-const TAIL_LAYOUT_PROFILES = Object.freeze([
-  { previewBytes: 760, prevRatio: 0.5, compactQ: false },
-  { previewBytes: 380, prevRatio: 0.45, compactQ: false },
-  { previewBytes: 180, prevRatio: 0.4, compactQ: false },
-  { previewBytes: 96, prevRatio: 0.4, compactQ: false },
-  { previewBytes: 120, prevRatio: 0.4, compactQ: true },
-  { previewBytes: 64, prevRatio: 0.4, compactQ: true },
-]);
 function buildTailLayoutPayload(candidateSlots, contextInfo = {}, settings = null) {
   const model = resolveModelSlug(settings);
-  const maxBytes = Math.max(1000, Math.trunc(Number(settings?.maxStateBytes) || 24000));
-  let list = selectTopTailCandidates(candidateSlots, 8);
+  const maxBytes = settings?.maxStateBytes || 24000;
+  const list = selectTopTailCandidates(candidateSlots, 8);
 
+  let previewBudget = 760;
   let state = null;
   let questions = null;
 
-  const buildForList = (targetList, prof) => {
-    const nextState = {
-      task: prof.compactQ
-        ? 'Classify trailing post-chat slots to keep tail under 2049 tokens without harming reply quality.'
-        : 'Optimize LLM prompt caching (leading systemInstruction Checkpoint #1 and keeping trailing tail under the 2049-token implicit cache deadzone for Checkpoint #2) by classifying each shifted trailing post-chat slot.',
+  for (let attempt = 0; attempt < 4; attempt++) {
+    state = {
+      task: 'Optimize LLM prompt caching (leading systemInstruction Checkpoint #1 and keeping trailing tail under the 2049-token implicit cache deadzone for Checkpoint #2) by classifying each shifted trailing post-chat slot.',
       context: {
         totalMessages: Number(contextInfo.totalMessages || 0),
         postCount: Number(contextInfo.postCount || 0),
@@ -2278,110 +1420,59 @@ function buildTailLayoutPayload(candidateSlots, contextInfo = {}, settings = nul
         activeTurnNegOffset: contextInfo.activeTurnNegOffset ?? null,
         ...(contextInfo.singleTurnBaseline ? { singleTurnBaseline: true } : {}),
       },
-      slots: targetList.map((slot, idx) => {
-        const isMutatingPair =
-          !slot.isStatic &&
-          slot.prevContent &&
-          slot.currContent &&
-          slot.prevContent !== slot.currContent &&
-          prof.previewBytes > 0;
-        const mutBounds = isMutatingPair
-          ? computeDiffBounds(slot.prevContent, slot.currContent)
-          : null;
-        const prevBudget = Math.floor(prof.previewBytes * prof.prevRatio);
-        return {
-          slotKey: `s${idx}`,
-          slotIndexInPost: slot.slotIdx,
-          negOffsetFromEnd: slot.negOffset,
-          role: slot.role,
-          chars: slot.chars,
-          estimatedTokens: slot.estimatedTokens,
-          isStaticAcrossTurns: Boolean(slot.isStatic),
-          isLastMessage: slot.slotIdx === Number(contextInfo.postCount || 0) - 1,
-          // Generate current preview directly from computed diff bounds at full previewBytes budget (M2-R4).
-          preview: mutBounds
-            ? buildCenteredDiffPreview(mutBounds.prefix, mutBounds.diffB, mutBounds.suffix, prof.previewBytes)
-            : truncatePreviewBytes(slot.currContent || '', prof.previewBytes),
-          ...(!slot.isStatic && slot.prevContent && prevBudget > 0
-            ? {
-                prevPreview: mutBounds
-                  ? buildCenteredDiffPreview(mutBounds.prefix, mutBounds.diffA, mutBounds.suffix, prevBudget)
-                  : truncatePreviewBytes(slot.prevContent, prevBudget),
-              }
-            : {}),
-        };
-      }),
+      slots: list.map((slot, idx) => ({
+        slotKey: `s${idx}`,
+        slotIndexInPost: slot.slotIdx,
+        negOffsetFromEnd: slot.negOffset,
+        role: slot.role,
+        chars: slot.chars,
+        estimatedTokens: slot.estimatedTokens,
+        isStaticAcrossTurns: Boolean(slot.isStatic),
+        isLastMessage: slot.slotIdx === Number(contextInfo.postCount || 0) - 1,
+        preview: truncatePreview(slot.currContent || '', previewBudget),
+        ...(!slot.isStatic && slot.prevContent
+          ? {
+              prevPreview: truncatePreview(
+                slot.prevContent,
+                Math.max(120, Math.floor(previewBudget * 0.5))
+              ),
+            }
+          : {}),
+      })),
     };
 
-    const nextQuestions = {};
-    const staticCrit = prof.compactQ ? COMPACT_TAIL_STATIC_CRITERIA : TAIL_STATIC_ACTION_CRITERIA;
-    const mutCrit = prof.compactQ ? COMPACT_TAIL_MUTATING_CRITERIA : TAIL_MUTATING_ACTION_CRITERIA;
-    const roleCrit = prof.compactQ ? COMPACT_TAIL_ROLE_CRITERIA : TAIL_ROLE_CRITERIA;
-    const recCrit = prof.compactQ ? COMPACT_TAIL_RECENCY_CRITERIA : TAIL_RECENCY_CRITERIA;
-
-    for (let i = 0; i < targetList.length; i++) {
-      const slot = targetList[i];
+    questions = {};
+    for (let i = 0; i < list.length; i++) {
+      const slot = list[i];
       const prefix = `s${i}`;
-      nextQuestions[`${prefix}_action`] = {
+      questions[`${prefix}_action`] = {
         type: 'choice',
-        instructions: prof.compactQ
-          ? `s${i} (-${slot.negOffset},${slot.role},~${slot.estimatedTokens}t): ${slot.isStatic ? 'hoist or keep?' : 'freeze_base_and_diff or keep?'}`
-          : slot.isStatic
-            ? `For static trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we hoist it into the frozen prefix to eliminate deadzone overflow, or keep it at the tail?`
-            : slot.singleTurnBaseline
-              ? `On this baseline turn, for trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we freeze its base version in the leading prefix and append only future incremental diffs to the tail (ideal for static rules/lore or growing long-term memory/summaries to prevent Turn 1 cache misses), or keep the whole message at the tail?`
-              : `For mutating trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we freeze its base version in the prefix and append only per-turn incremental diffs to the tail (ideal for growing long-term memory/summaries), or keep the whole message at the tail?`,
-        criteria: slot.isStatic ? staticCrit : mutCrit,
+        instructions: slot.isStatic
+          ? `For static trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we hoist it into the frozen prefix to eliminate deadzone overflow, or keep it at the tail?`
+          : slot.singleTurnBaseline
+            ? `On this baseline turn, for trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we freeze its base version in the leading prefix and append only future incremental diffs to the tail (ideal for static rules/lore or growing long-term memory/summaries to prevent Turn 1 cache misses), or keep the whole message at the tail?`
+            : `For mutating trailing slot "${prefix}" (negOffset=-${slot.negOffset}, role=${slot.role}, ~${slot.estimatedTokens} tok), should we freeze its base version in the prefix and append only per-turn incremental diffs to the tail (ideal for growing long-term memory/summaries), or keep the whole message at the tail?`,
+        criteria: slot.isStatic ? TAIL_STATIC_ACTION_CRITERIA : TAIL_MUTATING_ACTION_CRITERIA,
       };
 
-      nextQuestions[`${prefix}_role`] = {
+      questions[`${prefix}_role`] = {
         type: 'choice',
-        instructions: prof.compactQ
-          ? `s${i}: system or keep_role?`
-          : `If slot "${prefix}" is moved into the frozen prefix, should it become role="system" (to join the leading systemInstruction cache block) or keep its original role="${slot.role}"?`,
-        criteria: roleCrit,
+        instructions: `If slot "${prefix}" is moved into the frozen prefix, should it become role="system" (to join the leading systemInstruction cache block) or keep its original role="${slot.role}"?`,
+        criteria: TAIL_ROLE_CRITERIA,
       };
 
-      nextQuestions[`${prefix}_recency`] = {
+      questions[`${prefix}_recency`] = {
         type: 'noul',
-        instructions: prof.compactQ
-          ? `s${i}: harms quality if moved?`
-          : `For slot "${prefix}", would moving it out of the trailing tail noticeably harm reply quality or format adherence?`,
-        criteria: recCrit,
+        instructions: `For slot "${prefix}", would moving it out of the trailing tail noticeably harm reply quality or format adherence?`,
+        criteria: TAIL_RECENCY_CRITERIA,
       };
     }
 
-    return { state: nextState, questions: nextQuestions };
-  };
-
-  let fitted = false;
-  for (const prof of TAIL_LAYOUT_PROFILES) {
-    const built = buildForList(list, prof);
-    state = built.state;
-    questions = built.questions;
-    if (utf8ByteLength(JSON.stringify({ model, state, questions })) <= maxBytes) {
-      fitted = true;
+    const totalBytes = utf8ByteLength(JSON.stringify({ model, state, questions }));
+    if (totalBytes <= maxBytes || previewBudget <= 120) {
       break;
     }
-  }
-
-  while (!fitted && list.length > 1) {
-    list = selectTopTailCandidates(list, list.length - 1);
-    const built = buildForList(list, TAIL_LAYOUT_PROFILES[TAIL_LAYOUT_PROFILES.length - 1]);
-    state = built.state;
-    questions = built.questions;
-    if (utf8ByteLength(JSON.stringify({ model, state, questions })) <= maxBytes) {
-      fitted = true;
-    }
-  }
-
-  // If even 1 slot with minimum non-empty evidence cannot fit maxBytes, emit empty evaluatedSlots
-  // so evaluateTailLayoutWithJev conservatively keeps all tail slots with 0 API calls (M2-R1).
-  if (!fitted) {
-    list = [];
-    const built = buildForList(list, TAIL_LAYOUT_PROFILES[TAIL_LAYOUT_PROFILES.length - 1]);
-    state = built.state;
-    questions = built.questions;
+    previewBudget = Math.max(120, Math.floor(previewBudget * 0.55));
   }
 
   return { model, state, questions, evaluatedSlots: list };
@@ -2470,41 +1561,13 @@ async function evaluateTailLayoutWithJev({
       ok: true,
       decisions: [],
       resolvedModel: resolveModelSlug(settings),
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
+      usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
       latencyMs: 0,
       callCount: 0,
-      succeededCallCount: 0,
-      failedCallCount: 0,
     };
   }
 
   const payload = buildTailLayoutPayload(list, contextInfo, settings);
-  if (payload.evaluatedSlots.length === 0) {
-    return {
-      ok: true,
-      decisions: [],
-      resolvedModel: payload.model,
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
-      latencyMs: 0,
-      callCount: 0,
-      succeededCallCount: 0,
-      failedCallCount: 0,
-    };
-  }
   const res = await callJevDecisions({
     apiKey,
     provider: resolveApiProvider(settings),
@@ -2523,26 +1586,14 @@ async function evaluateTailLayoutWithJev({
       reason: res.reason,
       httpStatus: res.httpStatus || null,
       error: res.error,
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
       latencyMs: res.latencyMs || 0,
       callCount: 1,
-      succeededCallCount: 0,
-      failedCallCount: 1,
     };
   }
 
   const decisions = payload.evaluatedSlots.map((slot, idx) =>
     interpretTailLayoutDecision(slot, res.answers, idx)
   );
-  const costUsd = res.usage?.costUsd || 0;
-  const costEstimated = Boolean(res.usage?.costEstimated);
 
   return {
     ok: true,
@@ -2551,15 +1602,10 @@ async function evaluateTailLayoutWithJev({
     usage: {
       inputTokens: res.usage?.inputTokens || 0,
       outputTokens: res.usage?.outputTokens || 0,
-      costUsd,
-      exactCostUsd: costEstimated ? 0 : costUsd,
-      estimatedCostUsd: costEstimated ? costUsd : 0,
-      costEstimated,
+      costUsd: res.usage?.costUsd || 0,
     },
     latencyMs: res.latencyMs || 0,
     callCount: 1,
-    succeededCallCount: 1,
-    failedCallCount: 0,
   };
 }
 
@@ -2583,63 +1629,47 @@ function selectTopRefinementCandidates(candidates, limit = 8) {
     .slice(0, limit)
     .map((item) => item.c);
 }
-
-const TAIL_REFINEMENT_PROFILES = Object.freeze([
-  { previewBytes: 560, minRatio: 0.6, compactQ: false },
-  { previewBytes: 300, minRatio: 0.55, compactQ: false },
-  { previewBytes: 160, minRatio: 0.5, compactQ: false },
-  { previewBytes: 80, minRatio: 0.45, compactQ: false },
-  { previewBytes: 120, minRatio: 0.5, compactQ: true },
-  { previewBytes: 64, minRatio: 0.5, compactQ: true },
-]);
 function buildTailRefinementPayload(candidates, tailContext = {}, settings = null) {
   const model = resolveModelSlug(settings);
-  const maxBytes = Math.max(1000, Math.trunc(Number(settings?.maxStateBytes) || 24000));
-  let list = selectTopRefinementCandidates(candidates, 8);
+  const maxBytes = settings?.maxStateBytes || 24000;
+  const list = selectTopRefinementCandidates(candidates, 8);
 
+  let previewBudget = 560;
   let state = null;
   let questions = null;
 
-  const buildForList = (targetList, prof) => {
-    const nextState = {
-      task: prof.compactQ
-        ? 'Refine large tail delta; NEVER drop memory_summary (only keep or tighten to minimal).'
-        : 'Refine a large per-turn tail delta block to eliminate bloat and redundant noise so the prompt tail stays compact for implicit caching. CRITICAL RULE: Never drop or discard long-term memory (memory_summary) entries; memory_summary items may ONLY be kept as-is or tightened to a strictly complete minimal boundary that still contains the full newly added/changed memory content.',
+  for (let attempt = 0; attempt < 4; attempt++) {
+    state = {
+      task: 'Refine a large per-turn tail delta block to eliminate bloat and redundant noise so the prompt tail stays compact for implicit caching. CRITICAL RULE: Never drop or discard long-term memory (memory_summary) entries; memory_summary items may ONLY be kept as-is or tightened to a strictly complete minimal boundary that still contains the full newly added/changed memory content.',
       tailContext: {
         preliminaryDeltaTokens: Number(tailContext.preliminaryDeltaTokens || 0),
         keptPostTokens: Number(tailContext.keptPostTokens || 0),
         deadzoneTokenLimit: 2049,
       },
-      candidates: targetList.map((c, idx) => ({
+      candidates: list.map((c, idx) => ({
         key: `r${idx}`,
         hunkId: c.hunkId,
         sourceCategory: c.sourceCategory,
-        positionLabel: prof.compactQ && c.positionLabel
-          ? truncatePreviewBytes(String(c.positionLabel), 48)
-          : c.positionLabel || null,
+        positionLabel: c.positionLabel || null,
         selectedLevel: c.selectedLevel || null,
         selectedTokens: c.selectedTokens || 0,
-        selectedPreview: truncatePreviewBytes(c.selectedText || '', prof.previewBytes),
+        selectedPreview: truncatePreview(c.selectedText || '', previewBudget),
         ...(c.minimalText
           ? {
               minimalLevel: c.minimalLevel,
               minimalTokens: c.minimalTokens || 0,
-              ...(prof.minRatio > 0 && prof.previewBytes > 0
-                ? {
-                    minimalPreview: truncatePreviewBytes(
-                      c.minimalText,
-                      Math.floor(prof.previewBytes * prof.minRatio)
-                    ),
-                  }
-                : {}),
+              minimalPreview: truncatePreview(
+                c.minimalText,
+                Math.max(120, Math.floor(previewBudget * 0.6))
+              ),
             }
           : {}),
       })),
     };
 
-    const nextQuestions = {};
-    for (let i = 0; i < targetList.length; i++) {
-      const c = targetList[i];
+    questions = {};
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
       const prefix = `r${i}`;
       const isMemory = c.sourceCategory === 'memory_summary';
       const hasMinimal = Boolean(
@@ -2647,65 +1677,32 @@ function buildTailRefinementPayload(candidates, tailContext = {}, settings = nul
       );
 
       const criteria = {
-        keep_selected: prof.compactQ
-          ? 'Keep full selected block.'
-          : 'The currently selected block needs its full surrounding context to remain clear and accurate; keep it unchanged.',
+        keep_selected:
+          'The currently selected block needs its full surrounding context to remain clear and accurate; keep it unchanged.',
       };
       if (hasMinimal) {
-        criteria.tighten_to_minimal = prof.compactQ
-          ? 'Tighten to self-contained minimal candidate.'
-          : 'The smaller minimal candidate already contains the complete meaningful change clearly on its own; tighten to minimal to save tail delta tokens without losing information.';
+        criteria.tighten_to_minimal =
+          'The smaller minimal candidate already contains the complete meaningful change clearly on its own; tighten to minimal to save tail delta tokens without losing information.';
       }
       if (!isMemory) {
-        criteria.drop_redundant_noise = prof.compactQ
-          ? 'Drop redundant non-memory noise.'
-          : 'This non-memory item is redundant, already covered elsewhere, or minor cosmetic/formatting churn that can be safely omitted from the tail delta.';
+        criteria.drop_redundant_noise =
+          'This non-memory item is redundant, already covered elsewhere, or minor cosmetic/formatting churn that can be safely omitted from the tail delta.';
       }
 
-      nextQuestions[`${prefix}_refine`] = {
+      questions[`${prefix}_refine`] = {
         type: 'choice',
-        instructions: prof.compactQ
-          ? isMemory
-            ? `r${i} (memory,~${c.selectedTokens}t): keep or tighten (NEVER drop)?`
-            : `r${i} (${c.sourceCategory},~${c.selectedTokens}t): keep, tighten, or drop?`
-          : isMemory
-            ? `For long-term memory entry "${prefix}" (${c.hunkId}, ~${c.selectedTokens} tok), NEVER drop it. Choose whether to keep the selected block or tighten it to the minimal candidate (~${c.minimalTokens || c.selectedTokens} tok) if the minimal block is completely self-contained.`
-            : `For tail delta entry "${prefix}" (${c.hunkId}, category=${c.sourceCategory}, ~${c.selectedTokens} tok), choose whether to keep it, tighten to minimal${hasMinimal ? ` (~${c.minimalTokens} tok)` : ''}, or drop it as redundant noise.`,
+        instructions: isMemory
+          ? `For long-term memory entry "${prefix}" (${c.hunkId}, ~${c.selectedTokens} tok), NEVER drop it. Choose whether to keep the selected block or tighten it to the minimal candidate (~${c.minimalTokens || c.selectedTokens} tok) if the minimal block is completely self-contained.`
+          : `For tail delta entry "${prefix}" (${c.hunkId}, category=${c.sourceCategory}, ~${c.selectedTokens} tok), choose whether to keep it, tighten to minimal${hasMinimal ? ` (~${c.minimalTokens} tok)` : ''}, or drop it as redundant noise.`,
         criteria,
       };
     }
 
-    return { state: nextState, questions: nextQuestions };
-  };
-
-  let fitted = false;
-  for (const prof of TAIL_REFINEMENT_PROFILES) {
-    const built = buildForList(list, prof);
-    state = built.state;
-    questions = built.questions;
-    if (utf8ByteLength(JSON.stringify({ model, state, questions })) <= maxBytes) {
-      fitted = true;
+    const totalBytes = utf8ByteLength(JSON.stringify({ model, state, questions }));
+    if (totalBytes <= maxBytes || previewBudget <= 120) {
       break;
     }
-  }
-
-  while (!fitted && list.length > 1) {
-    list = selectTopRefinementCandidates(list, list.length - 1);
-    const built = buildForList(list, TAIL_REFINEMENT_PROFILES[TAIL_REFINEMENT_PROFILES.length - 1]);
-    state = built.state;
-    questions = built.questions;
-    if (utf8ByteLength(JSON.stringify({ model, state, questions })) <= maxBytes) {
-      fitted = true;
-    }
-  }
-
-  // If even 1 candidate with minimum non-empty evidence cannot fit maxBytes, emit empty evaluatedCandidates
-  // so evaluateTailRefinementWithJev conservatively keeps all delta items with 0 API calls (M2-R1).
-  if (!fitted) {
-    list = [];
-    const built = buildForList(list, TAIL_REFINEMENT_PROFILES[TAIL_REFINEMENT_PROFILES.length - 1]);
-    state = built.state;
-    questions = built.questions;
+    previewBudget = Math.max(120, Math.floor(previewBudget * 0.55));
   }
 
   return { model, state, questions, evaluatedCandidates: list };
@@ -2769,41 +1766,13 @@ async function evaluateTailRefinementWithJev({
       ok: true,
       decisions: [],
       resolvedModel: resolveModelSlug(settings),
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
+      usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
       latencyMs: 0,
       callCount: 0,
-      succeededCallCount: 0,
-      failedCallCount: 0,
     };
   }
 
   const payload = buildTailRefinementPayload(list, tailContext, settings);
-  if (payload.evaluatedCandidates.length === 0) {
-    return {
-      ok: true,
-      decisions: [],
-      resolvedModel: payload.model,
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
-      latencyMs: 0,
-      callCount: 0,
-      succeededCallCount: 0,
-      failedCallCount: 0,
-    };
-  }
   const res = await callJevDecisions({
     apiKey,
     provider: resolveApiProvider(settings),
@@ -2822,26 +1791,14 @@ async function evaluateTailRefinementWithJev({
       reason: res.reason,
       httpStatus: res.httpStatus || null,
       error: res.error,
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        exactCostUsd: 0,
-        estimatedCostUsd: 0,
-        costEstimated: false,
-      },
       latencyMs: res.latencyMs || 0,
       callCount: 1,
-      succeededCallCount: 0,
-      failedCallCount: 1,
     };
   }
 
   const decisions = payload.evaluatedCandidates.map((c, idx) =>
     interpretTailRefinementDecision(c, res.answers, idx)
   );
-  const costUsd = res.usage?.costUsd || 0;
-  const costEstimated = Boolean(res.usage?.costEstimated);
 
   return {
     ok: true,
@@ -2850,15 +1807,10 @@ async function evaluateTailRefinementWithJev({
     usage: {
       inputTokens: res.usage?.inputTokens || 0,
       outputTokens: res.usage?.outputTokens || 0,
-      costUsd,
-      exactCostUsd: costEstimated ? 0 : costUsd,
-      estimatedCostUsd: costEstimated ? costUsd : 0,
-      costEstimated,
+      costUsd: res.usage?.costUsd || 0,
     },
     latencyMs: res.latencyMs || 0,
     callCount: 1,
-    succeededCallCount: 1,
-    failedCallCount: 0,
   };
 }
 async function testJevConnection({ apiKey, settings, fetchFn = null, api = null }) {
@@ -2910,38 +1862,21 @@ const NON_CHAT_MEMOS = new Set([
   'inlay',
   'example',
 ]);
-
-function cloneNestedValue(val, depth = 0) {
-  if (val === null || typeof val !== 'object' || depth > 8) return val;
-  if (Array.isArray(val)) return val.map((item) => cloneNestedValue(item, depth + 1));
-  const out = {};
-  for (const [k, v] of Object.entries(val)) {
-    out[k] = cloneNestedValue(v, depth + 1);
-  }
-  return out;
-}
-
-/**
- * @param {RisuMessage} msg
- * @returns {RisuMessage}
- */
 function cloneMessage(msg) {
   if (!msg || typeof msg !== 'object') return msg;
   const copy = { ...msg };
-  if (Array.isArray(msg.content)) {
-    copy.content = cloneNestedValue(msg.content);
-  }
-  if (Array.isArray(msg.parts)) {
-    copy.parts = cloneNestedValue(msg.parts);
-  }
-  if (msg.inlineData && typeof msg.inlineData === 'object') {
-    copy.inlineData = cloneNestedValue(msg.inlineData);
-  }
-  if (Array.isArray(msg.multimodals)) {
-    copy.multimodals = cloneNestedValue(msg.multimodals);
-  }
-  if (Array.isArray(msg.images)) {
-    copy.images = cloneNestedValue(msg.images);
+  for (const k of [
+    'multimodals',
+    'images',
+    'content',
+    'parts',
+    'inlineData',
+    'inline_data',
+    'cache_control',
+  ]) {
+    if (msg[k] && typeof msg[k] === 'object') {
+      copy[k] = JSON.parse(JSON.stringify(msg[k]));
+    }
   }
   if (Array.isArray(msg.attr)) {
     copy.attr = [...msg.attr];
@@ -2951,195 +1886,70 @@ function cloneMessage(msg) {
   }
   return copy;
 }
-
-/**
- * @param {RisuMessage[]} messages
- * @returns {RisuMessage[]}
- */
 function cloneMessages(messages) {
   return Array.isArray(messages) ? messages.map(cloneMessage) : [];
 }
 
-function serializeMultimodalPayload(obj) {
-  if (obj == null) return '';
-  if (typeof obj === 'string') return obj;
-  if (typeof obj !== 'object') return String(obj);
-  try {
-    return JSON.stringify(obj);
-  } catch {
-    return String(obj);
-  }
-}
-function collectMultimodalParts(msg) {
-  if (!msg || typeof msg !== 'object') return [];
-  const parts = [];
-  if (Array.isArray(msg.multimodals) && msg.multimodals.length > 0) {
-    for (const m of msg.multimodals) {
-      if (!m) continue;
-      const inline = m.inlineData || m.inline_data || null;
-      const payload =
-        typeof m.base64 === 'string'
-          ? m.base64
-          : typeof m.data === 'string'
-            ? m.data
-            : typeof m.url === 'string'
-              ? m.url
-              : typeof inline?.data === 'string'
-                ? inline.data
-                : serializeMultimodalPayload(m);
-      const mediaType =
-        m.mimeType || m.mime_type || m.mediaType || inline?.mimeType || inline?.mime_type || m.type || 'unknown';
-      parts.push({ kind: 'mm', mediaType: String(mediaType), id: String(m.id || ''), payload });
-    }
-  }
-  if (Array.isArray(msg.images) && msg.images.length > 0) {
-    for (const img of msg.images) {
-      if (!img) continue;
-      const inline = img.inlineData || img.inline_data || null;
-      const payload =
-        typeof img === 'string'
-          ? img
-          : typeof img.data === 'string'
-            ? img.data
-            : typeof img.url === 'string'
-              ? img.url
-              : typeof img.base64 === 'string'
-                ? img.base64
-                : typeof inline?.data === 'string'
-                  ? inline.data
-                  : serializeMultimodalPayload(img);
-      const mediaType =
-        typeof img === 'string'
-          ? 'image'
-          : img.mediaType || img.mimeType || img.mime_type || inline?.mimeType || inline?.mime_type || img.type || 'unknown';
-      parts.push({ kind: 'img', mediaType: String(mediaType), id: String(img?.id || ''), payload });
-    }
-  }
-  const topInline = msg.inlineData || msg.inline_data;
-  if (topInline && typeof topInline === 'object') {
-    const list = Array.isArray(topInline) ? topInline : [topInline];
-    for (const item of list) {
-      if (!item || typeof item !== 'object') continue;
-      const payload = typeof item.data === 'string' ? item.data : serializeMultimodalPayload(item);
-      const mediaType = item.mimeType || item.mime_type || item.type || 'inlineData';
-      parts.push({ kind: 'inlineData', mediaType: String(mediaType), id: String(item.id || ''), payload });
-    }
-  }
-  const collectContentArray = (arr, kindPrefix) => {
-    if (!Array.isArray(arr) || arr.length === 0) return;
-    for (const item of arr) {
-      if (!item || typeof item !== 'object') continue;
-      const inline = item.inlineData || item.inline_data || null;
-      const imageUrl = item.image_url || item.imageUrl || null;
-      const source = item.source && typeof item.source === 'object' ? item.source : null;
-      const isNonTextTyped = typeof item.type === 'string' && item.type !== 'text' && item.type !== 'input_text';
-      if (!inline && !imageUrl && !source && !isNonTextTyped && typeof item.base64 !== 'string') {
-        continue;
-      }
-      const payload =
-        typeof inline?.data === 'string'
-          ? inline.data
-          : typeof imageUrl === 'string'
-            ? imageUrl
-            : typeof imageUrl?.url === 'string'
-              ? imageUrl.url
-              : typeof source?.data === 'string'
-                ? source.data
-                : typeof source?.url === 'string'
-                  ? source.url
-                  : typeof item.base64 === 'string'
-                    ? item.base64
-                    : typeof item.data === 'string'
-                      ? item.data
-                      : serializeMultimodalPayload(
-                          Object.prototype.hasOwnProperty.call(item, 'cache_control')
-                            ? (() => {
-                                const { cache_control: _ignored, ...rest } = item;
-                                return rest;
-                              })()
-                            : item
-                        );
-      const mediaType =
-        inline?.mimeType ||
-        inline?.mime_type ||
-        source?.media_type ||
-        source?.mediaType ||
-        item.mimeType ||
-        item.mime_type ||
-        item.type ||
-        'unknown';
-      parts.push({ kind: kindPrefix, mediaType: String(mediaType), id: String(item.id || ''), payload });
-    }
-  };
-  collectContentArray(msg.content, 'content_part');
-  collectContentArray(msg.parts, 'part');
-  return parts;
-}
-function multimodalFingerprint(msg) {
-  const collected = collectMultimodalParts(msg);
-  if (collected.length === 0) return '';
-  const partHashes = collected.map((p) => {
-    // Hash the FULL payload (never head/tail slicing) so mid-image edits are always detected (H4).
-    const payloadHash = hashText(p.payload);
-    return `${p.kind}:${p.mediaType}:${p.id}:${p.payload.length}:${payloadHash}`;
-  });
-  return hashText(partHashes.join('|'));
-}
-function hasStructuredContent(msg) {
-  return Boolean(msg && typeof msg === 'object' && (Array.isArray(msg.content) || Array.isArray(msg.parts)));
-}
-function hasMultimodal(msg) {
-  return collectMultimodalParts(msg).length > 0;
-}
-function hasCacheBreakpoint(msg) {
-  if (!msg || typeof msg !== 'object') return false;
-  if (msg.cachePoint === true) return true;
-  if (msg.cache_control && typeof msg.cache_control === 'object') return true;
-  if (Array.isArray(msg.content) && msg.content.some((p) => p && typeof p === 'object' && p.cache_control)) {
-    return true;
-  }
-  return false;
-}
-function messageCacheBreakpointSig(msg) {
-  if (!msg || typeof msg !== 'object') return '';
-  const cp = msg.cachePoint === true ? '1' : msg.cachePoint === false ? '0' : '';
-  const cc = msg.cache_control && typeof msg.cache_control === 'object' ? JSON.stringify(msg.cache_control) : '';
-  let partCc = '';
-  if (Array.isArray(msg.content)) {
-    const partEntries = [];
-    for (let i = 0; i < msg.content.length; i++) {
-      const p = msg.content[i];
-      if (p && typeof p === 'object' && p.cache_control && typeof p.cache_control === 'object') {
-        partEntries.push(`${i}:${JSON.stringify(p.cache_control)}`);
-      }
-    }
-    if (partEntries.length > 0) partCc = partEntries.join(',');
-  }
-  return cp || cc || partCc ? `${cp}|${cc}|${partCc}` : '';
-}
-
-const ASSISTANT_TAIL_CARD_PROTECT_MAX_CHARS = 800;
 const ASSISTANT_ARCHIVE_HEADER_RE =
   /^(?:<(?:memory|memories|world|lore|lorebook|archive|summary|recap|rules|world_rules|setting|settings|context|reference|knowledge)\b|#{1,4}\s+(?:post\s+)?(?:world|lore|lorebook|memory|memories|rules|setting|settings|archive|summary|reference|세계관|로어북|장기기억|기억|요약|규칙|설정)\b|\[(?:memory|world|lore|lorebook|rules|archive|summary|장기기억|세계관|로어북|규칙)\b)/i;
 
-function isLargeStructuredAssistantArchive(text, chars = null) {
-  const trimmed = typeof text === 'string' ? text.trim() : '';
-  const len = chars != null && Number.isFinite(Number(chars)) ? Number(chars) : trimmed.length;
-  return len >= ASSISTANT_TAIL_CARD_PROTECT_MAX_CHARS && ASSISTANT_ARCHIVE_HEADER_RE.test(trimmed);
+function mediaParts(msg) {
+  if (!msg || typeof msg !== 'object') return [];
+  const parts = [];
+  for (const k of ['multimodals', 'images', 'inlineData', 'inline_data']) {
+    const v = msg[k];
+    if (Array.isArray(v) ? v.length > 0 : Boolean(v)) parts.push([k, v]);
+  }
+  for (const k of ['content', 'parts']) {
+    if (!Array.isArray(msg[k])) continue;
+    msg[k].forEach((p, i) => {
+      if (
+        p &&
+        typeof p === 'object' &&
+        (p.inlineData ||
+          p.inline_data ||
+          p.image_url ||
+          p.imageUrl ||
+          p.source ||
+          p.base64 ||
+          (p.type && !['text', 'input_text', 'output_text'].includes(p.type)))
+      ) {
+        parts.push([k, i, p]);
+      }
+    });
+  }
+  return parts;
+}
+function multimodalFingerprint(msg) {
+  const parts = mediaParts(msg);
+  return parts.length > 0 ? hashText(parts) : '';
+}
+function hasMultimodal(msg) {
+  return mediaParts(msg).length > 0;
+}
+function cacheStamp(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  const parts = Array.isArray(msg.content)
+    ? msg.content.flatMap((p, i) =>
+        p && typeof p === 'object' && p.cache_control ? [[i, p.cache_control]] : []
+      )
+    : [];
+  return msg.cachePoint != null || msg.cache_control || parts.length > 0
+    ? hashText([msg.cachePoint ?? null, msg.cache_control ?? null, parts])
+    : '';
 }
 function getTailSlotLockReason(msg) {
   if (!msg || typeof msg !== 'object') return null;
-  if (hasCacheBreakpoint(msg)) return 'cache_breakpoint';
-  if (msg.role === 'assistant') {
-    const content = typeof msg.content === 'string' ? msg.content.trim() : '';
-    // Protect assistant prefill / acknowledgement / OOC / <thinking> / dialogue cards from
-    // hoisting or role conversion, allowing only positively identified large structured
-    // reference/memory archives (>= 800 chars, e.g. `## Post World Rules`, `<memory>`).
-    if (!isLargeStructuredAssistantArchive(content)) {
-      return 'assistant_tail_card';
-    }
+  if (
+    msg.cachePoint === true ||
+    (msg.cache_control && typeof msg.cache_control === 'object') ||
+    (Array.isArray(msg.content) && msg.content.some((p) => p && typeof p === 'object' && p.cache_control))
+  ) {
+    return 'cache_breakpoint';
   }
-  return null;
+  if (msg.role !== 'assistant') return null;
+  const s = typeof msg.content === 'string' ? msg.content.trim() : '';
+  return s.length >= 800 && ASSISTANT_ARCHIVE_HEADER_RE.test(s) ? null : 'assistant_tail_card';
 }
 
 function stripContentPartCacheControl(content) {
@@ -3158,8 +1968,11 @@ function stripContentPartCacheControl(content) {
 function messageFingerprint(msg) {
   if (!msg || typeof msg !== 'object') return 'null';
   const role = String(msg.role || '');
-  const semanticContent = Array.isArray(msg.content) ? stripContentPartCacheControl(msg.content) : msg.content;
-  const content = typeof semanticContent === 'string' ? semanticContent : JSON.stringify(semanticContent ?? '');
+  const semanticContent = Array.isArray(msg.content)
+    ? stripContentPartCacheControl(msg.content)
+    : msg.content;
+  const content =
+    typeof semanticContent === 'string' ? semanticContent : JSON.stringify(semanticContent ?? '');
   const parts = Array.isArray(msg.parts) ? JSON.stringify(msg.parts) : '';
   const name = typeof msg.name === 'string' ? msg.name : '';
   const mm = multimodalFingerprint(msg);
@@ -3169,347 +1982,9 @@ function rawMessagesHash(messages) {
   const list = Array.isArray(messages) ? messages : [];
   return hashText(
     list
-      .map((m) => {
-        const rm = m?.removable === true ? '1' : m?.removable === false ? '0' : '';
-        const bp = messageCacheBreakpointSig(m);
-        return `${m?.memo || ''}:${rm}:${bp}:${messageFingerprint(m)}`;
-      })
+      .map((m) => `${m?.memo || ''}:${m?.removable === true ? '1' : ''}:${cacheStamp(m)}:${messageFingerprint(m)}`)
       .join('\n')
   );
-}
-
-function messageContentOnlyFingerprint(msg) {
-  if (!msg || typeof msg !== 'object') return 'null';
-  const semanticContent = Array.isArray(msg.content) ? stripContentPartCacheControl(msg.content) : msg.content;
-  const content = typeof semanticContent === 'string' ? semanticContent : JSON.stringify(semanticContent ?? '');
-  const parts = Array.isArray(msg.parts) ? JSON.stringify(msg.parts) : '';
-  const mm = multimodalFingerprint(msg);
-  return hashText(`${mm}\x00${content}\x00${parts}`);
-}
-
-function extractCanonicalMemoForBp(msg) {
-  if (!msg || typeof msg !== 'object') return '';
-  if (typeof msg.memo === 'string' && msg.memo.trim() && !NON_CHAT_MEMOS.has(msg.memo)) {
-    return msg.memo.trim();
-  }
-  return '';
-}
-
-function sharesStrongPreChatOpening(aText, bText) {
-  const a = typeof aText === 'string' ? aText.replace(/\r\n?/g, '\n').trim() : '';
-  const b = typeof bText === 'string' ? bText.replace(/\r\n?/g, '\n').trim() : '';
-  if (!a || !b) return false;
-  const aFirst = a.split('\n').map((l) => l.trim()).find(Boolean) || '';
-  const bFirst = b.split('\n').map((l) => l.trim()).find(Boolean) || '';
-  if (aFirst.length >= 4 && aFirst === bFirst) return true;
-  const minLen = Math.min(a.length, b.length);
-  let common = 0;
-  while (common < minLen && a.charCodeAt(common) === b.charCodeAt(common)) common += 1;
-  return common >= 32;
-}
-
-/**
- * Synchronize top-level `cachePoint`, `cache_control`, and content-part `cache_control` flags
- * on reconstructed output messages against `currRawMessages` without altering semantic
- * `messageFingerprint` or triggering unnecessary Jev diffs (BP-2, BP-3).
- * - Pass 1 reserves exact canonical `memo` matches across the entire array first (preventing
- *   old duplicates from stealing a newer canonical turn's breakpoint).
- * - Pass 2 matches remaining messages by exact `messageFingerprint` (forbidding cross-memo aliasing).
- * - Pass 3 matches promoted/sealed messages by role-agnostic `messageContentOnlyFingerprint`.
- * - Pass 4 recovers intentionally modified targets (`append_last_user` delta-appended active user
- *   and modified frozen preChat slots at the same opening position).
- */
-function syncCacheBreakpointsFromRaw(outputMessages, currRawMessages) {
-  const outList = Array.isArray(outputMessages) ? outputMessages : [];
-  const rawList = Array.isArray(currRawMessages) ? currRawMessages : [];
-  if (outList.length === 0) return outList;
-
-  const hasAnyBp =
-    outList.some(
-      (m) =>
-        m &&
-        (m.cachePoint !== undefined ||
-          m.cache_control !== undefined ||
-          (Array.isArray(m.content) && m.content.some((p) => p && typeof p === 'object' && p.cache_control !== undefined)))
-    ) ||
-    rawList.some(
-      (m) =>
-        m &&
-        (m.cachePoint !== undefined ||
-          m.cache_control !== undefined ||
-          (Array.isArray(m.content) && m.content.some((p) => p && typeof p === 'object' && p.cache_control !== undefined)))
-    );
-  if (!hasAnyBp) {
-    return outList;
-  }
-
-  const rawByMemo = new Map();
-  const rawByFp = new Map();
-  const rawByContent = new Map();
-  const rawMemos = new Array(rawList.length).fill('');
-  const pushIdx = (map, key, idx) => {
-    if (!key) return;
-    let arr = map.get(key);
-    if (!arr) {
-      arr = [];
-      map.set(key, arr);
-    }
-    arr.push(idx);
-  };
-
-  for (let i = 0; i < rawList.length; i++) {
-    const rm = rawList[i];
-    if (!rm || typeof rm !== 'object' || isJevcacheSyntheticMessage(rm)) continue;
-    const memo = extractCanonicalMemoForBp(rm);
-    rawMemos[i] = memo;
-    if (memo) pushIdx(rawByMemo, memo, i);
-    pushIdx(rawByFp, messageFingerprint(rm), i);
-    pushIdx(rawByContent, messageContentOnlyFingerprint(rm), i);
-  }
-
-  const deltaStripRe = new RegExp(`\\n+<${DELTA_TAGS.envelope}[\\s\\S]*$`);
-  const stripAppendedDeltaForBp = (msg) => {
-    if (!msg || typeof msg !== 'object' || msg.role !== 'user') {
-      return { baseMsg: msg, appendedPartCount: 0 };
-    }
-    if (typeof msg.content === 'string' && msg.content.includes(`<${DELTA_TAGS.envelope}`)) {
-      const stripped = msg.content.replace(deltaStripRe, '');
-      if (stripped !== msg.content) {
-        return { baseMsg: { ...msg, content: stripped }, appendedPartCount: 0 };
-      }
-    } else if (Array.isArray(msg.content) && msg.content.length > 0) {
-      let appended = 0;
-      while (outPartIsAppendedDelta(msg.content[msg.content.length - 1 - appended])) {
-        appended += 1;
-      }
-      if (appended > 0 && appended < msg.content.length) {
-        return {
-          baseMsg: { ...msg, content: msg.content.slice(0, msg.content.length - appended) },
-          appendedPartCount: appended,
-        };
-      }
-    }
-    return { baseMsg: msg, appendedPartCount: 0 };
-  };
-  const outPartIsAppendedDelta = (part) =>
-    Boolean(
-      part &&
-        typeof part === 'object' &&
-        typeof part.text === 'string' &&
-        part.text.includes(`<${DELTA_TAGS.envelope}`)
-    );
-
-  const usedRaw = new Set();
-  const matchedRawIdxByOutIdx = new Array(outList.length).fill(-1);
-  const outMemos = outList.map((m) => extractCanonicalMemoForBp(m));
-  const outDeltaMeta = outList.map((m) => stripAppendedDeltaForBp(m));
-
-  const claimFromMap = (map, key, outMemo) => {
-    if (!key) return -1;
-    const arr = map.get(key);
-    if (!arr) return -1;
-    for (const idx of arr) {
-      if (usedRaw.has(idx)) continue;
-      // Never allow conflicting canonical memos to alias through content fingerprints (BP-2).
-      if (outMemo && rawMemos[idx] && outMemo !== rawMemos[idx]) continue;
-      if (outMemo && !rawMemos[idx]) continue;
-      if (!outMemo && rawMemos[idx]) continue;
-      usedRaw.add(idx);
-      return idx;
-    }
-    return -1;
-  };
-
-  // Pass 1: Reserve all exact canonical `memo` matches globally first.
-  for (let o = 0; o < outList.length; o++) {
-    const outMsg = outList[o];
-    if (!outMsg || typeof outMsg !== 'object' || isJevcacheSyntheticMessage(outMsg)) continue;
-    const memo = outMemos[o];
-    if (!memo) continue;
-    const arr = rawByMemo.get(memo);
-    if (!arr) continue;
-    for (const idx of arr) {
-      if (!usedRaw.has(idx)) {
-        usedRaw.add(idx);
-        matchedRawIdxByOutIdx[o] = idx;
-        break;
-      }
-    }
-  }
-
-  // Pass 2: Exact `messageFingerprint` matching in chronological order, normalizing recognized
-  // `append_last_user` deltas FIRST so repeated anonymous user turns preserve occurrence order (R2-BP-2).
-  for (let o = 0; o < outList.length; o++) {
-    if (matchedRawIdxByOutIdx[o] >= 0) continue;
-    const outMsg = outList[o];
-    if (!outMsg || typeof outMsg !== 'object' || isJevcacheSyntheticMessage(outMsg)) continue;
-    const baseMsg = outDeltaMeta[o].baseMsg;
-    matchedRawIdxByOutIdx[o] = claimFromMap(rawByFp, messageFingerprint(baseMsg), outMemos[o]);
-    if (matchedRawIdxByOutIdx[o] < 0 && baseMsg !== outMsg) {
-      matchedRawIdxByOutIdx[o] = claimFromMap(rawByFp, messageFingerprint(outMsg), outMemos[o]);
-    }
-  }
-
-  // Pass 3: Role-agnostic `messageContentOnlyFingerprint` matching (promoted/sealed roles).
-  for (let o = 0; o < outList.length; o++) {
-    if (matchedRawIdxByOutIdx[o] >= 0) continue;
-    const outMsg = outList[o];
-    if (!outMsg || typeof outMsg !== 'object' || isJevcacheSyntheticMessage(outMsg)) continue;
-    const baseMsg = outDeltaMeta[o].baseMsg;
-    matchedRawIdxByOutIdx[o] = claimFromMap(rawByContent, messageContentOnlyFingerprint(baseMsg), outMemos[o]);
-    if (matchedRawIdxByOutIdx[o] < 0 && baseMsg !== outMsg) {
-      matchedRawIdxByOutIdx[o] = claimFromMap(rawByContent, messageContentOnlyFingerprint(outMsg), outMemos[o]);
-    }
-  }
-
-  // Pass 4: Recover modified frozen preChat messages and trimmed `append_last_user` fallbacks.
-  for (let o = 0; o < outList.length; o++) {
-    if (matchedRawIdxByOutIdx[o] >= 0) continue;
-    const outMsg = outList[o];
-    if (!outMsg || typeof outMsg !== 'object' || isJevcacheSyntheticMessage(outMsg)) continue;
-    if (outMemos[o]) continue;
-
-    // 4a. Trimmed string fallback for `append_last_user` if whitespace differed slightly.
-    const baseMsg = outDeltaMeta[o].baseMsg;
-    if (outMsg.role === 'user' && baseMsg !== outMsg && typeof baseMsg.content === 'string') {
-      const strippedBase = baseMsg.content.trim();
-      if (strippedBase) {
-        for (let r = 0; r < rawList.length; r++) {
-          if (usedRaw.has(r) || rawMemos[r]) continue;
-          const rm = rawList[r];
-          if (!rm || rm.role !== 'user' || typeof rm.content !== 'string') continue;
-          if (rm.content.trim() === strippedBase) {
-            usedRaw.add(r);
-            matchedRawIdxByOutIdx[o] = r;
-            break;
-          }
-        }
-        if (matchedRawIdxByOutIdx[o] >= 0) continue;
-      }
-    }
-
-    // 4b. Modified frozen preChat message (same index first, or hoisted pre-chat slot).
-    const isCompatiblePreChatPair = (rm) =>
-      Boolean(
-        rm &&
-          !isJevcacheSyntheticMessage(rm) &&
-          (rm.role === outMsg.role ||
-            (outMsg.role === 'system' && rm.role === 'user') ||
-            (outMsg.role === 'user' && rm.role === 'system')) &&
-          typeof outMsg.content === 'string' &&
-          typeof rm.content === 'string' &&
-          sharesStrongPreChatOpening(outMsg.content, rm.content)
-      );
-    if (o < rawList.length && !usedRaw.has(o) && !rawMemos[o] && isCompatiblePreChatPair(rawList[o])) {
-      usedRaw.add(o);
-      matchedRawIdxByOutIdx[o] = o;
-    } else if (typeof outMsg.content === 'string' && (outMsg.role === 'system' || outMsg.role === 'user')) {
-      for (let r = 0; r < rawList.length; r++) {
-        if (usedRaw.has(r) || rawMemos[r]) continue;
-        const rm = rawList[r];
-        if (
-          rm &&
-          (rm.memo === 'NewChat' ||
-            (rm.role === 'system' && typeof rm.content === 'string' && rm.content.trim() === '[Start a new chat]'))
-        ) {
-          break;
-        }
-        if (isCompatiblePreChatPair(rm)) {
-          usedRaw.add(r);
-          matchedRawIdxByOutIdx[o] = r;
-          break;
-        }
-      }
-    }
-  }
-
-  let anyChanged = false;
-  const result = outList.map((outMsg, o) => {
-    if (!outMsg || typeof outMsg !== 'object' || isJevcacheSyntheticMessage(outMsg)) {
-      return outMsg;
-    }
-    const matchedIdx = matchedRawIdxByOutIdx[o];
-    const matchedRaw = matchedIdx >= 0 ? rawList[matchedIdx] : null;
-    const nextCp = matchedRaw && matchedRaw.cachePoint !== undefined ? matchedRaw.cachePoint : undefined;
-    const nextCc =
-      matchedRaw && matchedRaw.cache_control && typeof matchedRaw.cache_control === 'object'
-        ? cloneNestedValue(matchedRaw.cache_control)
-        : undefined;
-
-    const sameCp = outMsg.cachePoint === nextCp;
-    const sameCc =
-      (outMsg.cache_control === undefined && nextCc === undefined) ||
-      (outMsg.cache_control !== undefined &&
-        nextCc !== undefined &&
-        JSON.stringify(outMsg.cache_control) === JSON.stringify(nextCc));
-
-    // Synchronize nested content-part `cache_control` for structured array content (BP-3, R2-BP-3),
-    // accounting for verified appended `<turn_context_updates>` delta part(s) under `append_last_user`.
-    let contentPartsChanged = false;
-    let nextContent = outMsg.content;
-    if (Array.isArray(outMsg.content)) {
-      const appendedParts = outDeltaMeta[o]?.appendedPartCount || 0;
-      const rawParts =
-        matchedRaw &&
-        Array.isArray(matchedRaw.content) &&
-        (matchedRaw.content.length === outMsg.content.length ||
-          (appendedParts > 0 && matchedRaw.content.length + appendedParts === outMsg.content.length))
-          ? matchedRaw.content
-          : null;
-      const syncedParts = outMsg.content.map((part, pIdx) => {
-        if (!part || typeof part !== 'object') return part;
-        const targetPartCc =
-          rawParts &&
-          pIdx < rawParts.length &&
-          rawParts[pIdx] &&
-          typeof rawParts[pIdx] === 'object' &&
-          rawParts[pIdx].cache_control &&
-          typeof rawParts[pIdx].cache_control === 'object'
-            ? cloneNestedValue(rawParts[pIdx].cache_control)
-            : undefined;
-        const samePartCc =
-          (part.cache_control === undefined && targetPartCc === undefined) ||
-          (part.cache_control !== undefined &&
-            targetPartCc !== undefined &&
-            JSON.stringify(part.cache_control) === JSON.stringify(targetPartCc));
-        if (samePartCc) return part;
-        contentPartsChanged = true;
-        const clonedPart = cloneNestedValue(part);
-        if (targetPartCc !== undefined) {
-          clonedPart.cache_control = targetPartCc;
-        } else {
-          delete clonedPart.cache_control;
-        }
-        return clonedPart;
-      });
-      if (contentPartsChanged) {
-        nextContent = syncedParts;
-      }
-    }
-
-    if (sameCp && sameCc && !contentPartsChanged) {
-      return outMsg;
-    }
-
-    anyChanged = true;
-    const copy = cloneMessage(outMsg);
-    if (contentPartsChanged) {
-      copy.content = nextContent;
-    }
-    if (nextCp !== undefined) {
-      copy.cachePoint = nextCp;
-    } else {
-      delete copy.cachePoint;
-    }
-    if (nextCc !== undefined) {
-      copy.cache_control = nextCc;
-    } else {
-      delete copy.cache_control;
-    }
-    return copy;
-  });
-
-  return anyChanged ? result : outList;
 }
 function isDeltaMessage(msg) {
   if (!msg || typeof msg !== 'object') return false;
@@ -3541,7 +2016,6 @@ function isLorebookPoolMessage(msg) {
 function isJevcacheSyntheticMessage(msg) {
   return isDeltaMessage(msg) || isActiveLorebookMessage(msg) || isLorebookPoolMessage(msg);
 }
-
 function isNewChatMarker(msg) {
   if (!msg || typeof msg !== 'object') return false;
   if (msg.memo === 'NewChat') return true;
@@ -3561,1470 +2035,6 @@ function hasLineBoundedText(haystack, needle) {
     pos = haystack.indexOf(needle, pos + 1);
   }
   return false;
-}
-
-function escapeRegexLiteral(s) {
-  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function extractPlainTextFromMsg(msg) {
-  if (!msg || typeof msg !== 'object') return '';
-  if (typeof msg.content === 'string') return msg.content.replace(/\r\n?/g, '\n').trim();
-  if (Array.isArray(msg.content)) {
-    return msg.content
-      .filter((p) => p && typeof p.text === 'string')
-      .map((p) => p.text)
-      .join('\n')
-      .replace(/\r\n?/g, '\n')
-      .trim();
-  }
-  if (Array.isArray(msg.parts)) {
-    return msg.parts
-      .filter((p) => p && typeof p.text === 'string')
-      .map((p) => p.text)
-      .join('\n')
-      .replace(/\r\n?/g, '\n')
-      .trim();
-  }
-  return '';
-}
-
-const SILENT_CBS_MACRO_PREFIXES = [
-  '//',
-  'comment::',
-  'setvar::',
-  'addvar::',
-  'settempvar::',
-  'setdefaultvar::',
-  'setglobalvar::',
-  'calc::',
-  'button::',
-  'hidden_key::',
-  'metadata::',
-];
-
-/**
- * Linear O(n) tokenizer splitting a RisuAI CBS template into literal text spans and balanced
- * `{{...}}` macro tokens (supporting nested `{{...}}` without regex backtracking).
- */
-function tokenizeCbsTemplate(input) {
-  const s = String(input || '');
-  const tokens = [];
-  let litStart = 0;
-  let i = 0;
-  while (i < s.length) {
-    if (s[i] === '{' && s[i + 1] === '{') {
-      let depth = 1;
-      let j = i + 2;
-      while (j < s.length && depth > 0) {
-        if (s[j] === '{' && s[j + 1] === '{') {
-          depth += 1;
-          j += 2;
-        } else if (s[j] === '}' && s[j + 1] === '}') {
-          depth -= 1;
-          j += 2;
-        } else {
-          j += 1;
-        }
-      }
-      if (depth === 0) {
-        if (i > litStart) {
-          tokens.push({ type: 'text', value: s.slice(litStart, i) });
-        }
-        tokens.push({ type: 'macro', raw: s.slice(i, j), inner: s.slice(i + 2, j - 2).trim() });
-        i = j;
-        litStart = j;
-        continue;
-      }
-    }
-    i += 1;
-  }
-  if (litStart < s.length) {
-    tokens.push({ type: 'text', value: s.slice(litStart) });
-  }
-  return tokens;
-}
-
-function isSilentCbsMacro(inner) {
-  const lower = String(inner || '').trim().toLowerCase();
-  if (!lower) return true;
-  if (lower.startsWith('//')) return true;
-  for (const prefix of SILENT_CBS_MACRO_PREFIXES) {
-    if (lower.startsWith(prefix)) return true;
-  }
-  return false;
-}
-
-function isConditionalOrBranchCbsMacro(inner) {
-  const lower = String(inner || '').trim().toLowerCase();
-  return (
-    lower.startsWith('#') ||
-    lower.startsWith('/') ||
-    lower.startsWith(':') ||
-    lower.startsWith('random::') ||
-    lower.startsWith('pick::') ||
-    lower.startsWith('roll::')
-  );
-}
-
-function stripNonProseMarkupForGreeting(text) {
-  let s = String(text || '').replace(/\r\n?/g, '\n');
-  s = s.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '\n');
-  s = s.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '\n');
-  s = s.replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, '\n');
-  s = s.replace(/<!--[\s\S]*?-->/g, '\n');
-  s = s.replace(/!\[[^\]]*\]\([^)]*\)/g, '\n');
-  // Strip HTML/XML tags of any attribute length (linear negated-class scan; handles huge inline CSS `style="..."`)
-  s = s.replace(/<\/?[A-Za-z][A-Za-z0-9_.:-]*(?:\s[^>]*)?\/?>/g, '\n');
-  s = s
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&amp;/gi, '&');
-  return s;
-}
-
-function stripCommonEditprocessBlocks(text, cleanChar = '', { thoughtsOnly = false } = {}) {
-  const tokens = tokenizeCbsTemplate(String(text || '').replace(/\r\n?/g, '\n'));
-  const parts = [];
-  for (const tok of tokens) {
-    if (tok.type === 'text') {
-      parts.push(tok.value);
-    } else if (isSilentCbsMacro(tok.inner)) {
-      continue;
-    } else if (/^char$/i.test(tok.inner) && cleanChar) {
-      parts.push(cleanChar);
-    } else {
-      parts.push(tok.raw);
-    }
-  }
-  let s = parts.join('');
-  if (thoughtsOnly) {
-    s = s.replace(/<(?:thoughts?|thinking|cot|reasoning)\b[^>]*>[\s\S]*?<\/(?:thoughts?|thinking|cot|reasoning)>/gi, '\n');
-  } else {
-    s = s.replace(/<(?:thoughts?|thinking|cot|reasoning|status|style|script|svg)\b[^>]*>[\s\S]*?<\/(?:thoughts?|thinking|cot|reasoning|status|style|script|svg)>/gi, '\n');
-  }
-  s = s.replace(/<!--[\s\S]*?-->/g, '\n');
-  return s.trim();
-}
-
-function compactNonWs(text) {
-  return String(text || '').replace(/\s+/g, '');
-}
-
-/**
- * Normalize harmless inline formatting differences (smart quotes, ellipsis, inline Markdown
- * emphasis delimiters) symmetrically on both stored and outgoing prose for comparison.
- */
-function normalizeInlineFormattingForMatch(text) {
-  return String(text || '')
-    .replace(/[\u201C\u201D]/g, '"')
-    .replace(/[\u2018\u2019]/g, "'")
-    .replace(/\u2026/g, '...')
-    .replace(/\u00A0/g, ' ')
-    .replace(/\*{1,3}|_{2,3}|~~|`/g, '');
-}
-
-function compactNormalizedProse(text) {
-  return compactNonWs(normalizeInlineFormattingForMatch(stripNonProseMarkupForGreeting(text)));
-}
-
-/**
- * Strip non-word punctuation/brackets/quotes/symbols while keeping every Unicode letter and digit
- * verbatim in exact order, for short turns where `editprocess` only altered quotes/brackets/symbols.
- */
-function compactWordCore(text) {
-  return String(text || '').replace(/[^\p{L}\p{N}]+/gu, '');
-}
-
-/**
- * Compute Levenshtein edit distance bounded by `maxDist` (returns `maxDist + 1` on exceed),
- * used exclusively for short 8..19 compact-char turns with 1-2 inline `editprocess` edits.
- */
-function boundedEditDistance(a, b, maxDist) {
-  const m = a.length;
-  const n = b.length;
-  if (Math.abs(m - n) > maxDist) return maxDist + 1;
-  let prev = new Int16Array(n + 1);
-  let curr = new Int16Array(n + 1);
-  for (let j = 0; j <= n; j++) prev[j] = j;
-  for (let i = 1; i <= m; i++) {
-    curr[0] = i;
-    let rowMin = curr[0];
-    const ca = a.charCodeAt(i - 1);
-    for (let j = 1; j <= n; j++) {
-      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
-      let v = prev[j] + 1;
-      const ins = curr[j - 1] + 1;
-      const sub = prev[j - 1] + cost;
-      if (ins < v) v = ins;
-      if (sub < v) v = sub;
-      curr[j] = v;
-      if (v < rowMin) rowMin = v;
-    }
-    if (rowMin > maxDist) return maxDist + 1;
-    const tmp = prev;
-    prev = curr;
-    curr = tmp;
-  }
-  return prev[n];
-}
-
-/**
- * Detect equal-length strings whose ONLY differing characters are non-case-only ASCII alphanumerics
- * (e.g. `어시스턴트 응답 1: ...` vs `2`, or `Chat A` vs `Chat B`), preventing numbered/labeled turns
- * from ever cross-aliasing via fuzzy run matching while still allowing punctuation/markup edits.
- */
-function isBareAlnumOnlySwap(a, b) {
-  if (!a || !b || a.length !== b.length) return false;
-  let diffCount = 0;
-  let hasNonCaseDiff = false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) {
-      diffCount += 1;
-      const ca = a.charCodeAt(i);
-      const cb = b.charCodeAt(i);
-      const isAlnumA =
-        (ca >= 48 && ca <= 57) || (ca >= 65 && ca <= 90) || (ca >= 97 && ca <= 122);
-      const isAlnumB =
-        (cb >= 48 && cb <= 57) || (cb >= 65 && cb <= 90) || (cb >= 97 && cb <= 122);
-      if (!isAlnumA || !isAlnumB) return false;
-      if (a[i].toLowerCase() !== b[i].toLowerCase()) {
-        hasNonCaseDiff = true;
-      }
-    }
-  }
-  return diffCount > 0 && hasNonCaseDiff;
-}
-
-/**
- * Sliding ordered verbatim-run matcher (bounded O(N)):
- * Finds maximal contiguous verbatim runs (>= minRunLen chars) of `incCompact` appearing in
- * strictly ascending order inside `storedCompact`. Resilient to scattered 1-3 char `editprocess`
- * regex edits (which shatter fixed 16/32-char grids) while returning exact geometric boundaries
- * (`leadingUnmatched`, `trailingUnmatched`, `firstStoredPos`, `storedTrailing`, `maxUnmatchedGap`)
- * to distinguish in-place regex edits from prepended/appended foreign prose.
- */
-function matchOrderedVerbatimRuns(
-  incCompact,
-  storedCompact,
-  { minRunLen = 6, allowLargeJumps = false } = {}
-) {
-  const incLen = incCompact.length;
-  const storedLen = storedCompact.length;
-  if (incLen < minRunLen || storedLen < minRunLen) {
-    return {
-      matchedChars: 0,
-      coverage: 0,
-      leadingUnmatched: incLen,
-      trailingUnmatched: incLen,
-      firstStoredPos: -1,
-      storedTrailing: storedLen,
-      maxInternalGap: incLen,
-      maxUnmatchedGap: incLen,
-      runCount: 0,
-    };
-  }
-  let i = 0;
-  let sCursor = 0;
-  let matchedChars = 0;
-  let firstIncStart = -1;
-  let lastIncEnd = -1;
-  let firstStoredPos = -1;
-  let lastStoredEnd = -1;
-  let maxInternalGap = 0;
-  let runCount = 0;
-  let consecutiveMisses = 0;
-  const maxJumpWindow = allowLargeJumps
-    ? storedLen
-    : Math.max(
-        256,
-        Math.abs(storedLen - incLen) + 128,
-        Math.min(1200, Math.floor(storedLen * 0.2))
-      );
-
-  while (i + minRunLen <= incLen && sCursor + minRunLen <= storedLen) {
-    const seed = incCompact.slice(i, i + minRunLen);
-    let pos = storedCompact.indexOf(seed, sCursor);
-    if (pos < 0) {
-      consecutiveMisses += 1;
-      i += consecutiveMisses > 64 ? 3 : 1;
-      continue;
-    }
-    const jump = pos - sCursor;
-    let runLen = minRunLen;
-    while (
-      i + runLen < incLen &&
-      pos + runLen < storedLen &&
-      incCompact[i + runLen] === storedCompact[pos + runLen]
-    ) {
-      runLen += 1;
-    }
-    // Require stronger anchor (>= 10 verbatim chars) before jumping far across stored text
-    // (protects against an accidental 6-char coincidence skipping over real prose regardless of allowLargeJumps).
-    if (jump > maxJumpWindow) {
-      if (firstIncStart < 0 && runLen >= 10) {
-        // Allowed for locating the initial match after a large stripped header (e.g. <Thoughts>)
-      } else {
-        consecutiveMisses += 1;
-        i += consecutiveMisses > 64 ? 3 : 1;
-        continue;
-      }
-    } else if (jump > 128 && runLen < 10) {
-      consecutiveMisses += 1;
-      i += consecutiveMisses > 64 ? 3 : 1;
-      continue;
-    }
-
-    consecutiveMisses = 0;
-    if (firstIncStart < 0) {
-      firstIncStart = i;
-      firstStoredPos = pos;
-    } else {
-      const gap = i - lastIncEnd;
-      if (gap > maxInternalGap) maxInternalGap = gap;
-    }
-    matchedChars += runLen;
-    lastIncEnd = i + runLen;
-    lastStoredEnd = pos + runLen;
-    runCount += 1;
-    i += runLen;
-    sCursor = pos + runLen;
-  }
-
-  const leadingUnmatched = firstIncStart >= 0 ? firstIncStart : incLen;
-  const trailingUnmatched = lastIncEnd >= 0 ? Math.max(0, incLen - lastIncEnd) : incLen;
-  const storedTrailing = lastStoredEnd >= 0 ? Math.max(0, storedLen - lastStoredEnd) : storedLen;
-  const maxGap = Math.max(maxInternalGap, leadingUnmatched, trailingUnmatched);
-  return {
-    matchedChars,
-    coverage: incLen > 0 ? matchedChars / incLen : 0,
-    leadingUnmatched,
-    trailingUnmatched,
-    firstStoredPos,
-    storedTrailing,
-    maxInternalGap,
-    maxUnmatchedGap: maxGap,
-    runCount,
-  };
-}
-
-/**
- * Verify whether an unmarked opening assistant message matches one of the character's
- * configured greetings (`firstMessage` / `alternateGreetings`), handling:
- * 1) Exact / line-trimmed / outer XML envelope & speaker-prefix matching,
- * 2) Silent CBS stripping (`{{//...}}`, `{{setvar::...}}`, etc.) and scalar `{{char}}`/`{{user}}`
- *    full-string expansion, and
- * 3) Deterministic ordered literal-prose anchor matching for greetings containing dynamic CBS
- *    macros (`{{getvar::...}}`, `{{#if ...}}`, `{{img::...}}`, `{{date}}`, etc.) or `editrequest`
- *    regex stripping (HTML/status/style blocks), with strict verbatim coverage thresholds so
- *    inactive alternate greetings and foreign replies never match.
- */
-function matchesGreetingText(
-  text,
-  greetingCandidates,
-  charName = '',
-  { allowSystemizedPrefix = false } = {}
-) {
-  const norm = typeof text === 'string' ? text.replace(/\r\n?/g, '\n').trim() : '';
-  if (!norm || !Array.isArray(greetingCandidates) || greetingCandidates.length === 0) {
-    return false;
-  }
-  const cleanChar = typeof charName === 'string' ? charName.trim() : '';
-  const roleRe = new RegExp(
-    `^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`,
-    'i'
-  );
-  const variantSet = new Set();
-  const variants = [];
-  const addVariant = (s) => {
-    const trimmed = typeof s === 'string' ? s.trim() : '';
-    if (!trimmed || variantSet.has(trimmed)) return;
-    variantSet.add(trimmed);
-    variants.push(trimmed);
-  };
-  addVariant(norm);
-  const unwrappedXml = stripOuterXmlEnvelopes(norm);
-  if (unwrappedXml && unwrappedXml !== norm) addVariant(unwrappedXml);
-  for (const seed of [...variants]) {
-    let cur = seed;
-    if (allowSystemizedPrefix) {
-      const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '').trim();
-      if (sysStripped && sysStripped !== cur) {
-        addVariant(sysStripped);
-        cur = sysStripped;
-      }
-    }
-    const roleStripped = cur.replace(roleRe, '').trim();
-    if (roleStripped && roleStripped !== cur) {
-      addVariant(roleStripped);
-      const innerXml = stripOuterXmlEnvelopes(roleStripped);
-      if (innerXml && innerXml !== roleStripped) addVariant(innerXml);
-    }
-  }
-
-  const testSimpleCharUserRegex = (template, candidateVariant) => {
-    if (!/\{\{\s*(?:char|user)\s*\}\}/i.test(template) || template.length > 16000) return false;
-    const parts = template.split(/(\{\{\s*(?:char|user)\s*\}\})/i);
-    let pattern = '^';
-    for (const part of parts) {
-      if (/^\{\{\s*char\s*\}\}$/i.test(part)) {
-        pattern += cleanChar ? escapeRegexLiteral(cleanChar) : '[^\\n]{1,40}';
-      } else if (/^\{\{\s*user\s*\}\}$/i.test(part)) {
-        pattern += '[^\\n]{1,40}';
-      } else {
-        pattern += escapeRegexLiteral(part);
-      }
-    }
-    pattern += '$';
-    try {
-      return new RegExp(pattern).test(candidateVariant);
-    } catch {
-      return false;
-    }
-  };
-
-  const variantMeta = variants.map((v) => ({
-    raw: v,
-    linesTrim: normalizeLinesTrim(v),
-    compactProse: compactNormalizedProse(v),
-  }));
-
-  for (const rawCand of greetingCandidates) {
-    if (typeof rawCand !== 'string') continue;
-    const cand = rawCand.replace(/\r\n?/g, '\n').trim();
-    if (!cand) continue;
-    const candLinesTrim = normalizeLinesTrim(cand);
-
-    // Stage 1: Exact or line-trimmed match
-    for (const vm of variantMeta) {
-      if (vm.raw === cand || vm.linesTrim === candLinesTrim) return true;
-      if (testSimpleCharUserRegex(cand, vm.raw) || testSimpleCharUserRegex(candLinesTrim, vm.linesTrim)) {
-        return true;
-      }
-    }
-
-    // Stage 2: Tokenize CBS macros, strip silent state/comment macros, and re-test exact/char-user match
-    const tokens = tokenizeCbsTemplate(cand);
-    let hasAnyMacro = false;
-    let hasNonCharUserOutputMacro = false;
-    let hasConditionalCbs = false;
-    const silentStrippedParts = [];
-    for (const tok of tokens) {
-      if (tok.type === 'text') {
-        silentStrippedParts.push(tok.value);
-      } else {
-        hasAnyMacro = true;
-        if (isSilentCbsMacro(tok.inner)) {
-          continue;
-        }
-        if (isConditionalOrBranchCbsMacro(tok.inner)) {
-          hasConditionalCbs = true;
-        }
-        if (!/^(?:char|user)$/i.test(tok.inner)) {
-          hasNonCharUserOutputMacro = true;
-        }
-        silentStrippedParts.push(tok.raw);
-      }
-    }
-    const silentStrippedCand = silentStrippedParts.join('').trim();
-    if (silentStrippedCand && silentStrippedCand !== cand) {
-      const strippedLinesTrim = normalizeLinesTrim(silentStrippedCand);
-      for (const vm of variantMeta) {
-        if (vm.raw === silentStrippedCand || vm.linesTrim === strippedLinesTrim) return true;
-        if (
-          !hasNonCharUserOutputMacro &&
-          (testSimpleCharUserRegex(silentStrippedCand, vm.raw) ||
-            testSimpleCharUserRegex(strippedLinesTrim, vm.linesTrim))
-        ) {
-          return true;
-        }
-      }
-    }
-
-    // Stage 3: Ordered verbatim literal-prose anchor match for dynamic CBS or `editrequest` markup stripping.
-    // Merge literal spans with known `{{char}}` expansion; split on every other output macro.
-    const rawLiteralSpans = [];
-    let currentSpan = '';
-    for (const tok of tokens) {
-      if (tok.type === 'text') {
-        currentSpan += tok.value;
-      } else if (isSilentCbsMacro(tok.inner)) {
-        continue;
-      } else if (/^char$/i.test(tok.inner) && cleanChar) {
-        currentSpan += cleanChar;
-      } else {
-        if (currentSpan) {
-          rawLiteralSpans.push(currentSpan);
-          currentSpan = '';
-        }
-      }
-    }
-    if (currentSpan) rawLiteralSpans.push(currentSpan);
-
-    const anchorFrags = [];
-    const shortScalarFrags = [];
-    let totalCandCompactChars = 0;
-    const minAnchorLen = hasAnyMacro ? 8 : 12;
-    const pushAnchorPieces = (compLine) => {
-      if (compLine.length <= 64) {
-        if (compLine.length >= minAnchorLen) anchorFrags.push(compLine);
-        return;
-      }
-      // Split long lines into verbatim 32-char chunks so a single mid-paragraph `editrequest`
-      // regex deletion/substitution (e.g. stripping `[img]` or inline markup) only affects one chunk.
-      const step = 32;
-      for (let off = 0; off < compLine.length; off += step) {
-        const chunk = compLine.slice(off, off + step);
-        if (chunk.length >= minAnchorLen) {
-          anchorFrags.push(chunk);
-        }
-      }
-    };
-    for (const span of rawLiteralSpans) {
-      const cleaned = normalizeInlineFormattingForMatch(stripNonProseMarkupForGreeting(span));
-      for (const line of cleaned.split('\n')) {
-        const comp = compactNonWs(line);
-        if (!comp) continue;
-        if (comp.length >= 4) {
-          totalCandCompactChars += comp.length;
-          shortScalarFrags.push(comp);
-        }
-        pushAnchorPieces(comp);
-      }
-    }
-    if (totalCandCompactChars < 12) continue;
-
-    for (const vm of variantMeta) {
-      const vCompact = vm.compactProse;
-      if (vCompact.length < 12) continue;
-
-      // 3a. Short scalar-CBS greeting (e.g. "안녕하세요 {{user}}님! 오늘은 {{date}}입니다."):
-      // Require ALL literal fragments (>= 4 chars) to match in strict ascending order.
-      if (hasAnyMacro && !hasConditionalCbs && shortScalarFrags.length > 0 && totalCandCompactChars < 60) {
-        let cur = 0;
-        let allMatched = true;
-        let matchedShort = 0;
-        for (const frag of shortScalarFrags) {
-          const pos = vCompact.indexOf(frag, cur);
-          if (pos < 0) {
-            allMatched = false;
-            break;
-          }
-          cur = pos + frag.length;
-          matchedShort += frag.length;
-        }
-        if (
-          allMatched &&
-          matchedShort >= 12 &&
-          matchedShort / totalCandCompactChars >= 0.9 &&
-          matchedShort / vCompact.length >= 0.4
-        ) {
-          return true;
-        }
-      }
-
-      if (anchorFrags.length === 0) continue;
-      let cursor = 0;
-      let matchedChars = 0;
-      const maxShortJump = Math.max(2000, Math.floor(vCompact.length * 0.5));
-      for (const frag of anchorFrags) {
-        const pos = vCompact.indexOf(frag, cursor);
-        if (pos >= 0) {
-          // Guard against a short fragment inside an unexecuted conditional branch jumping cursor far ahead
-          if (hasConditionalCbs && frag.length < 24 && pos - cursor > maxShortJump) {
-            continue;
-          }
-          cursor = pos + frag.length;
-          matchedChars += frag.length;
-        }
-      }
-
-      if (
-        matchedChars >= 40 &&
-        totalCandCompactChars >= 40 &&
-        matchedChars / totalCandCompactChars >= 0.55 &&
-        matchedChars / vCompact.length >= 0.45
-      ) {
-        return true;
-      }
-      if (hasConditionalCbs && matchedChars >= 80 && matchedChars / vCompact.length >= 0.7) {
-        return true;
-      }
-      // Large HTML/status widget stripped by `editrequest` regex (e.g. leaving >= 60 verbatim
-      // non-ws prose chars accounting for >= 80% of the entire incoming greeting).
-      if (
-        matchedChars >= 60 &&
-        matchedChars / vCompact.length >= 0.8 &&
-        matchedChars / totalCandCompactChars >= 0.25
-      ) {
-        return true;
-      }
-      // UI-heavy character card (`firstMessage` with large HTML/CSS/SVG/status layout stripped by
-      // `editprocess`, leaving >= 50 verbatim non-ws prose chars accounting for >= 85% of incoming).
-      if (matchedChars >= 50 && matchedChars / vCompact.length >= 0.85) {
-        return true;
-      }
-    }
-
-    // Stage 4: Sliding ordered verbatim-run match resilient to scattered 1-3 char `editprocess`
-    // regex substitutions inside large/multi-branch greetings (where fixed 32-char chunks shatter).
-    const candCompactAll = compactNormalizedProse(rawLiteralSpans.join('\n'));
-    if (candCompactAll.length >= 80 && candCompactAll.length <= 120000) {
-      const seenCompact = new Set();
-      for (let vi = variantMeta.length - 1; vi >= 0; vi--) {
-        const vCompact = variantMeta[vi]?.compactProse || '';
-        if (vCompact.length < 80 || vCompact.length > 12000 || seenCompact.has(vCompact)) continue;
-        seenCompact.add(vCompact);
-        if (isBareAlnumOnlySwap(vCompact, candCompactAll)) continue;
-        const allowLargeJumps = hasConditionalCbs || candCompactAll.length > vCompact.length * 2;
-        let run = matchOrderedVerbatimRuns(vCompact, candCompactAll, {
-          minRunLen: 6,
-          allowLargeJumps,
-        });
-        // If an opening boilerplate line accidentally matched inside a later branch of a giant
-        // multi-branch card (`firstStoredPos` far into `candCompactAll`), retry once skipping
-        // the leading slice so the true active branch is not overshot.
-        if (
-          allowLargeJumps &&
-          run.coverage < 0.78 &&
-          run.firstStoredPos > Math.floor(candCompactAll.length * 0.2)
-        ) {
-          const skipHead = Math.min(Math.floor(vCompact.length * 0.15), 120);
-          if (vCompact.length - skipHead >= 80) {
-            const retry = matchOrderedVerbatimRuns(vCompact.slice(skipHead), candCompactAll, {
-              minRunLen: 6,
-              allowLargeJumps: true,
-            });
-            const adjCov = retry.matchedChars / vCompact.length;
-            if (adjCov > run.coverage) {
-              run = {
-                ...retry,
-                coverage: adjCov,
-                leadingUnmatched: retry.leadingUnmatched + skipHead,
-                maxUnmatchedGap: Math.max(retry.maxUnmatchedGap, retry.leadingUnmatched + skipHead),
-              };
-            }
-          }
-        }
-        const maxGreetingGap = hasAnyMacro
-          ? Math.max(64, Math.floor(vCompact.length * 0.2))
-          : Math.max(32, Math.floor(vCompact.length * 0.1));
-        if (
-          run.matchedChars >= 80 &&
-          run.coverage >= 0.78 &&
-          (run.maxUnmatchedGap <= maxGreetingGap || (run.matchedChars >= 200 && run.coverage >= 0.85))
-        ) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
-/**
- * Zero-PII comparison telemetry explaining how closely an opening assistant message matched
- * `greetingCandidates` (strictly numeric counts/ratios; never logs any dialogue text).
- */
-function diagnoseGreetingMatch(
-  text,
-  greetingCandidates,
-  charName = '',
-  { allowSystemizedPrefix = false } = {}
-) {
-  const norm = typeof text === 'string' ? text.replace(/\r\n?/g, '\n').trim() : '';
-  if (!norm || !Array.isArray(greetingCandidates) || greetingCandidates.length === 0) {
-    return { matched: false, matchedChars: 0, incCov: 0, candCov: 0 };
-  }
-  if (matchesGreetingText(norm, greetingCandidates, charName, { allowSystemizedPrefix })) {
-    return { matched: true, matchedChars: compactNormalizedProse(norm).length, incCov: 1, candCov: 1 };
-  }
-  const cleanChar = typeof charName === 'string' ? charName.trim() : '';
-  let stripped = norm;
-  if (allowSystemizedPrefix) stripped = stripped.replace(/^system\s*[:：]\s*/i, '').trim();
-  const roleRe = new RegExp(
-    `^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`,
-    'i'
-  );
-  stripped = stripOuterXmlEnvelopes(stripped.replace(roleRe, '').trim());
-  const vCompact = compactNormalizedProse(stripped || norm);
-  if (!vCompact) return { matched: false, matchedChars: 0, incCov: 0, candCov: 0 };
-
-  let bestMatched = 0;
-  let bestIncCov = 0;
-  let bestCandCov = 0;
-  let bestMaxGap = vCompact.length;
-  for (const rawCand of greetingCandidates) {
-    if (typeof rawCand !== 'string') continue;
-    const tokens = tokenizeCbsTemplate(rawCand.replace(/\r\n?/g, '\n').trim());
-    const spans = [];
-    let cur = '';
-    for (const tok of tokens) {
-      if (tok.type === 'text') cur += tok.value;
-      else if (isSilentCbsMacro(tok.inner)) continue;
-      else if (/^char$/i.test(tok.inner) && cleanChar) cur += cleanChar;
-      else if (cur) {
-        spans.push(cur);
-        cur = '';
-      }
-    }
-    if (cur) spans.push(cur);
-    let totalCand = 0;
-    const frags = [];
-    for (const sp of spans) {
-      const cleaned = normalizeInlineFormattingForMatch(stripNonProseMarkupForGreeting(sp));
-      for (const line of cleaned.split('\n')) {
-        const comp = compactNonWs(line);
-        if (comp.length >= 4) totalCand += comp.length;
-        if (comp.length <= 64) {
-          if (comp.length >= 8) frags.push(comp);
-        } else {
-          for (let off = 0; off < comp.length; off += 32) {
-            const p = comp.slice(off, off + 32);
-            if (p.length >= 8) frags.push(p);
-          }
-        }
-      }
-    }
-    let cursor = 0;
-    let matchedChars = 0;
-    for (const frag of frags) {
-      const pos = vCompact.indexOf(frag, cursor);
-      if (pos >= 0) {
-        cursor = pos + frag.length;
-        matchedChars += frag.length;
-      }
-    }
-    const incCov = vCompact.length > 0 ? matchedChars / vCompact.length : 0;
-    const candCov = totalCand > 0 ? matchedChars / totalCand : 0;
-    if (incCov > bestIncCov || (incCov === bestIncCov && matchedChars > bestMatched)) {
-      bestMatched = matchedChars;
-      bestIncCov = incCov;
-      bestCandCov = candCov;
-    }
-    const candAllCompact = compactNormalizedProse(spans.join('\n'));
-    if (candAllCompact.length >= 40 && candAllCompact.length <= 120000 && vCompact.length <= 12000) {
-      const allowLargeJumps = candAllCompact.length > vCompact.length * 2;
-      let run = matchOrderedVerbatimRuns(vCompact, candAllCompact, {
-        minRunLen: 6,
-        allowLargeJumps,
-      });
-      if (
-        allowLargeJumps &&
-        run.coverage < 0.78 &&
-        run.firstStoredPos > Math.floor(candAllCompact.length * 0.2)
-      ) {
-        const skipHead = Math.min(Math.floor(vCompact.length * 0.15), 120);
-        if (vCompact.length - skipHead >= 40) {
-          const retry = matchOrderedVerbatimRuns(vCompact.slice(skipHead), candAllCompact, {
-            minRunLen: 6,
-            allowLargeJumps: true,
-          });
-          const adjCov = retry.matchedChars / vCompact.length;
-          if (adjCov > run.coverage) {
-            run = {
-              ...retry,
-              coverage: adjCov,
-              maxUnmatchedGap: Math.max(retry.maxUnmatchedGap, retry.leadingUnmatched + skipHead),
-            };
-          }
-        }
-      }
-      if (run.coverage > bestIncCov) {
-        bestMatched = run.matchedChars;
-        bestIncCov = run.coverage;
-        bestCandCov = candAllCompact.length > 0 ? run.matchedChars / candAllCompact.length : 0;
-        bestMaxGap = run.maxUnmatchedGap;
-      }
-    }
-  }
-  return {
-    matched: false,
-    matchedChars: bestMatched,
-    incCompactLen: vCompact.length,
-    incCov: Math.round(bestIncCov * 100) / 100,
-    candCov: Math.round(bestCandCov * 100) / 100,
-    maxGap: bestMaxGap,
-  };
-}
-
-function normalizeLinesTrim(text) {
-  return String(text || '')
-    .replace(/\r\n?/g, '\n')
-    .split('\n')
-    .map((l) => l.trim())
-    .join('\n')
-    .trim();
-}
-
-const EXACT_BALANCED_ANGLE_ENVELOPE_RE = /^<([^<>\n]{1,80})>\s*([\s\S]*?)\s*<\/\1>$/;
-const ATTRIBUTED_XML_ENVELOPE_RE = /^<([A-Za-z0-9_.:-\u00C0-\uFFFF]{1,48})(?:\s[^>]*)?>\s*([\s\S]*?)\s*<\/\1>$/;
-const BALANCED_BRACKET_ENVELOPE_RE = /^\[([^\[\]\n]{1,64})\]\s*([\s\S]*?)\s*\[\/\1\]$/;
-
-function stripLeadingTrailingStructuralDelimiters(text) {
-  let cur = String(text || '').trim();
-  for (let i = 0; i < 4; i++) {
-    const next = cur
-      .replace(/^(?:<!--[\s\S]*?-->\s*)+/, '')
-      .replace(/(?:\s*<!--[\s\S]*?-->)+$/, '')
-      .replace(/^(?:[-*_═=]{3,}\s*\n)+/, '')
-      .replace(/(?:\n\s*[-*_═=]{3,})+$/, '')
-      .trim();
-    if (next === cur) break;
-    cur = next;
-  }
-  return cur;
-}
-
-function unwrapOneOuterEnvelope(text) {
-  const cur = String(text || '').trim();
-  const exactAngle = cur.match(EXACT_BALANCED_ANGLE_ENVELOPE_RE);
-  if (exactAngle && exactAngle[2].trim()) return exactAngle[2].trim();
-  const attrXml = cur.match(ATTRIBUTED_XML_ENVELOPE_RE);
-  if (attrXml && attrXml[2].trim()) return attrXml[2].trim();
-  const bracket = cur.match(BALANCED_BRACKET_ENVELOPE_RE);
-  if (bracket && bracket[2].trim()) return bracket[2].trim();
-  return null;
-}
-
-function stripOuterXmlEnvelopes(text) {
-  let cur = stripLeadingTrailingStructuralDelimiters(text);
-  for (let i = 0; i < 4; i++) {
-    const inner = unwrapOneOuterEnvelope(cur);
-    if (!inner || inner === cur) break;
-    cur = stripLeadingTrailingStructuralDelimiters(inner);
-  }
-  return cur;
-}
-
-function stripRoleValidatedPrefixes(text, expectedRole, { charName = '', allowSystemPrefix = false } = {}) {
-  let cur = String(text || '').trim();
-  let strippedAny = false;
-  if (allowSystemPrefix) {
-    const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '');
-    if (sysStripped !== cur) {
-      cur = sysStripped.trim();
-      strippedAny = true;
-    }
-  }
-  const cleanChar = typeof charName === 'string' ? charName.trim() : '';
-  const roleRe =
-    expectedRole === 'user'
-      ? /^(?:user)\s*[:：]\s*/i
-      : new RegExp(`^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`, 'i');
-  const roleStripped = cur.replace(roleRe, '');
-  if (roleStripped !== cur) {
-    cur = roleStripped.trim();
-    strippedAny = true;
-  }
-  return { text: cur, strippedAny };
-}
-
-/**
- * Strict deterministic envelope matcher verifying whether an outgoing prompt message corresponds
- * to a stored live chat turn (`seqEntry`) WITHOUT accepting appended/prepended prose paragraphs
- * (H6-3, SYS-1):
- * - Exact role & text equality
- * - Exact outer XML envelope (`<story>...</story>`) and/or role-validated speaker prefix stripping
- *   (`user:`, `assistant:`, `char:`, `<charName>:`, plus optional `system:` when `allowSystemized`),
- *   followed by FULL-TEXT equality against the stored turn (tolerating only per-line horizontal trim).
- */
-function matchesWrappedOrSystemizedTurn(
-  msg,
-  seqEntry,
-  { charName = '', allowSystemized = false } = {}
-) {
-  if (!msg || !seqEntry) return false;
-  const targetRaw =
-    typeof seqEntry.rawText === 'string' && seqEntry.rawText
-      ? seqEntry.rawText.replace(/\r\n?/g, '\n').trim()
-      : typeof seqEntry.fp === 'string' && seqEntry.fp.includes('\0')
-        ? seqEntry.fp.slice(seqEntry.fp.indexOf('\0') + 1).replace(/\r\n?/g, '\n').trim()
-        : '';
-  if (!targetRaw) return false;
-  const msgText = extractPlainTextFromMsg(msg);
-  if (!msgText) return false;
-
-  const targetNorm = normalizeLinesTrim(targetRaw);
-  const sameRole = msg.role === seqEntry.role;
-  if (sameRole && (msgText === targetRaw || normalizeLinesTrim(msgText) === targetNorm)) {
-    return true;
-  }
-
-  const expectedRole = seqEntry.role === 'user' ? 'user' : 'assistant';
-  const cleanChar = typeof charName === 'string' ? charName.trim() : '';
-  const roleRe =
-    expectedRole === 'user'
-      ? /^(?:user|human)\s*[:：]\s*/i
-      : new RegExp(`^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`, 'i');
-  // Support RisuAI `promptSettings.sendName = true` (e.g. `<PersonaName>: ...`), Markdown headings
-  // (`### User\n...`), bold speaker tags (`**진솔**: ...`), and bracket headers (`[진솔]\n...`).
-  const sendNamePrefixRe = /^([^\n:：.!?。！？"'“”‘’「」『』]{1,32})\s*[:：]\s*([\s\S]+)$/;
-  const mdHeadingSpeakerRe = /^#{1,6}\s+([^\n:：.!?。！？"'“”‘’]{1,40})\s*\n+([\s\S]+)$/;
-  const boldSpeakerRe = /^\*\*([^\n*:：.!?。！？]{1,32})\*\*\s*[:：]?\s*\n?([\s\S]+)$/;
-  const bracketSpeakerRe = /^[\[【「]([^\]】」\n.!?。！？]{1,32})[\]】」]\s*[:：]?\s*\n?([\s\S]+)$/;
-
-  const isOppositeRoleSpeaker = (rawHead) => {
-    const head = String(rawHead || '').trim().replace(/\s+/g, ' ').toLowerCase();
-    const normCharLower = cleanChar.replace(/\s+/g, ' ').toLowerCase();
-    return expectedRole === 'user'
-      ? head === 'assistant' ||
-          head === 'char' ||
-          head === 'bot' ||
-          head === 'model' ||
-          head === 'system' ||
-          (Boolean(normCharLower) && head === normCharLower)
-      : head === 'user' || head === 'human' || head === 'system';
-  };
-
-  const targetColonMatch = targetRaw.match(/^([^\n:：]{1,40})\s*[:：]\s*/);
-  const targetColonHeadLower = targetColonMatch ? targetColonMatch[1].trim().replace(/\s+/g, ' ').toLowerCase() : '';
-
-  const isSafePersonaSpeakerForSubset = (rawHead) => {
-    const cleanHead = String(rawHead || '').trim().replace(/\s+/g, ' ');
-    if (!cleanHead || cleanHead.length > 24) return false;
-    if (isOppositeRoleSpeaker(cleanHead)) return false;
-    const words = cleanHead.split(' ').filter(Boolean);
-    if (words.length > 2) return false;
-    const lowerHead = cleanHead.toLowerCase();
-    // Never strip a generic colon prefix for subset matching if the stored turn itself starts with
-    // a different colon label (prevents `유저의 행동 2: ...` from aliasing `유저의 행동 1: ...`, TEST-1).
-    if (targetColonHeadLower && targetColonHeadLower !== lowerHead) return false;
-    return true;
-  };
-
-  // Helper: compare against `targetNorm` after EVERY single deterministic unwrapping step
-  // (outer XML/groupTemplate/bracket envelope, structural delimiters, role-validated speaker prefix,
-  // or single-line speaker header), stopping as soon as exact equality is established (R2-SYS-1).
-  const collectUnwrappedAndCheckExact = (allowSystemPrefix) => {
-    const visited = new Set();
-    const unwrappedList = [];
-    const transformedEligibleList = [];
-    const queue = [{ text: msgText.trim(), depth: 0, usedSys: false, usedSendName: false, subsetSafe: true }];
-    while (queue.length > 0 && visited.size < 32) {
-      const { text: cur, depth, usedSys, usedSendName, subsetSafe } = queue.shift();
-      if (!cur || visited.has(cur)) continue;
-      visited.add(cur);
-      unwrappedList.push(cur);
-      if (subsetSafe) {
-        transformedEligibleList.push(cur);
-      }
-      if (normalizeLinesTrim(cur) === targetNorm) {
-        return { exact: true, unwrappedList, transformedEligibleList };
-      }
-      if (depth >= 6) continue;
-
-      const delimStripped = stripLeadingTrailingStructuralDelimiters(cur);
-      if (delimStripped && delimStripped !== cur) {
-        queue.push({ text: delimStripped, depth: depth + 1, usedSys, usedSendName, subsetSafe });
-      }
-      if (allowSystemPrefix && !usedSys) {
-        const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '').trim();
-        if (sysStripped && sysStripped !== cur) {
-          queue.push({ text: sysStripped, depth: depth + 1, usedSys: true, usedSendName, subsetSafe });
-        }
-      }
-      const roleStripped = cur.replace(roleRe, '').trim();
-      if (roleStripped && roleStripped !== cur) {
-        queue.push({ text: roleStripped, depth: depth + 1, usedSys, usedSendName, subsetSafe });
-      }
-      if (!usedSendName) {
-        for (const speakerRe of [sendNamePrefixRe, mdHeadingSpeakerRe, boldSpeakerRe, bracketSpeakerRe]) {
-          const spMatch = cur.match(speakerRe);
-          if (spMatch) {
-            const spBody = spMatch[2].trim();
-            if (!isOppositeRoleSpeaker(spMatch[1]) && spBody && spBody !== cur) {
-              const safeForSubset = subsetSafe && isSafePersonaSpeakerForSubset(spMatch[1]);
-              queue.push({
-                text: spBody,
-                depth: depth + 1,
-                usedSys,
-                usedSendName: true,
-                subsetSafe: safeForSubset,
-              });
-            }
-          }
-        }
-      }
-      const envInner = unwrapOneOuterEnvelope(cur);
-      if (envInner && envInner !== cur) {
-        queue.push({ text: envInner, depth: depth + 1, usedSys, usedSendName, subsetSafe });
-      }
-    }
-    return { exact: false, unwrappedList, transformedEligibleList };
-  };
-
-  // Fallback for real RisuAI `processScriptFull(..., 'editprocess')` & `risuChatParser` stripping
-  // on stored turns (e.g. removing `<Thoughts>`, `<status>`, HTML/CSS widgets, images, Markdown
-  // formatting, or silent CBS from `chat.message[i].data` while NEVER accepting appended/prepended
-  // foreign prose, H6-3/R2-H6-4).
-  const matchesEditprocessTransformedStored = (unwrappedList, transformedEligibleList, allowSystemPrefix) => {
-    const strippedThoughts = stripCommonEditprocessBlocks(targetRaw, cleanChar, { thoughtsOnly: true });
-    const strippedThoughtsNorm = strippedThoughts ? normalizeLinesTrim(strippedThoughts) : '';
-    const strippedCommon = stripCommonEditprocessBlocks(targetRaw, cleanChar, { thoughtsOnly: false });
-    const strippedCommonNorm = strippedCommon ? normalizeLinesTrim(strippedCommon) : '';
-    if (
-      (strippedThoughtsNorm && strippedThoughtsNorm !== targetNorm) ||
-      (strippedCommonNorm && strippedCommonNorm !== targetNorm)
-    ) {
-      for (const candText of unwrappedList) {
-        const candNorm = normalizeLinesTrim(candText);
-        if (
-          (strippedThoughtsNorm && candNorm === strippedThoughtsNorm) ||
-          (strippedCommonNorm && candNorm === strippedCommonNorm)
-        ) {
-          return true;
-        }
-      }
-    }
-
-    // Use full `targetRaw` (with silent CBS, HTML tags, and harmless inline formatting normalized,
-    // preserving `<status>`/`<Thoughts>` text as reference superset) so any combination of blocks
-    // stripped or inline-formatted by `editprocess` matches cleanly.
-    const rawStoredNoSilent = (() => {
-      const toks = tokenizeCbsTemplate(targetRaw);
-      const out = [];
-      for (const tok of toks) {
-        if (tok.type === 'text') out.push(tok.value);
-        else if (isSilentCbsMacro(tok.inner)) continue;
-        else if (/^char$/i.test(tok.inner) && cleanChar) out.push(cleanChar);
-        else out.push(tok.raw);
-      }
-      return out.join('');
-    })();
-    const storedCompact = compactNormalizedProse(rawStoredNoSilent);
-    if (storedCompact.length < 1) return false;
-    const storedCore = compactWordCore(storedCompact);
-    const hasCbsInStored = /\{\{[\s\S]+?\}\}/.test(targetRaw);
-
-    for (const candText of transformedEligibleList) {
-      const cleanedCand = normalizeInlineFormattingForMatch(stripNonProseMarkupForGreeting(candText));
-      const incCompact = compactNonWs(cleanedCand);
-      if (incCompact.length < 1) continue;
-
-      // Exact equality after symmetric inline formatting normalization (smart quotes, Markdown emphasis, HTML tags)
-      // — applies at ALL lengths (>= 1 char) so short user turns ("테스트", "응", "계속") never fail formatting edits.
-      if (incCompact === storedCompact) {
-        return true;
-      }
-
-      // Exact word-core equality (every letter/Hangul/CJK/digit verbatim identical; only punctuation/brackets/quotes
-      // differed due to `editprocess` regexes), blocking any added/changed word or digit swap (H6).
-      const incCore = compactWordCore(incCompact);
-      if (
-        incCore.length >= 2 &&
-        incCore === storedCore &&
-        incCompact.length <= storedCompact.length + 6
-      ) {
-        return true;
-      }
-
-      if (hasCbsInStored && incCompact.length <= Math.floor(storedCompact.length * 1.35) + 40) {
-        if (matchesGreetingText(candText, [targetRaw], cleanChar, { allowSystemizedPrefix: allowSystemPrefix })) {
-          return true;
-        }
-      }
-
-      if (storedCompact.length < 8 || incCompact.length < 8) continue;
-
-      // Short contiguous verbatim-subset proof (e.g. an 8-39 char Korean user/assistant turn where
-      // `editprocess` stripped an inline `<OOC>`/`<img>`/markup tag while keeping 100% of remaining text verbatim).
-      if (
-        incCompact.length >= 8 &&
-        incCompact.length <= storedCompact.length &&
-        incCompact.length / storedCompact.length >= (incCompact.length >= 16 ? 0.45 : 0.5) &&
-        storedCompact.includes(incCompact)
-      ) {
-        return true;
-      }
-
-      // Very short turn (8..19 compact chars) with 1-2 minor inline `editprocess` character edits:
-      // Rejects alnum-only swaps (`Turn 1` vs `Turn 2`), word prepends/appends, and >2-char length shifts.
-      if (
-        incCompact.length >= 8 &&
-        incCompact.length < 20 &&
-        Math.abs(incCompact.length - storedCompact.length) <= 2 &&
-        !isBareAlnumOnlySwap(incCompact, storedCompact) &&
-        !(
-          incCompact.length > storedCompact.length &&
-          (incCompact.startsWith(storedCompact) || incCompact.endsWith(storedCompact))
-        )
-      ) {
-        const maxDist = incCompact.length >= 14 ? 2 : 1;
-        if (boundedEditDistance(incCompact, storedCompact, maxDist) <= maxDist) {
-          return true;
-        }
-      }
-
-      // Short turn (20..39 compact chars) with minor `editprocess` inline edits/substitutions:
-      // high-precision sliding run guard rejecting any alnum swap or pure prepend/append.
-      if (
-        incCompact.length >= 20 &&
-        incCompact.length < 40 &&
-        incCompact.length <= storedCompact.length + 10 &&
-        !isBareAlnumOnlySwap(incCompact, storedCompact)
-      ) {
-        const shortRun = matchOrderedVerbatimRuns(incCompact, storedCompact, {
-          minRunLen: storedCompact.length <= 50 ? 4 : 6,
-        });
-        const shortHeadPos = incCompact.indexOf(storedCompact.slice(0, 10));
-        const shortTailAnchor = storedCompact.slice(-10);
-        const shortTailPos = incCompact.lastIndexOf(shortTailAnchor);
-        const shortAppended =
-          shortTailPos >= 0 ? incCompact.length - (shortTailPos + shortTailAnchor.length) : 0;
-        const shortPureEdge =
-          (shortHeadPos > 2 && shortHeadPos <= shortRun.leadingUnmatched + 2) ||
-          (shortTailPos >= 0 && shortAppended > 2 && shortAppended <= shortRun.trailingUnmatched + 2);
-        const shortLeadOk =
-          shortRun.leadingUnmatched <= 2 ||
-          (shortRun.leadingUnmatched <= 6 && shortRun.firstStoredPos > 0);
-        const shortTrailOk =
-          shortRun.trailingUnmatched <= 2 ||
-          (shortRun.trailingUnmatched <= 6 && shortRun.storedTrailing > 0);
-        const shortLockedEdges =
-          shortRun.leadingUnmatched === 0 &&
-          shortRun.trailingUnmatched === 0 &&
-          shortRun.firstStoredPos === 0 &&
-          shortRun.storedTrailing === 0;
-        const shortCovOk =
-          shortRun.coverage >= 0.8 ||
-          (shortLockedEdges &&
-            shortRun.coverage >= 0.72 &&
-            shortRun.matchedChars / storedCompact.length >= 0.85);
-        if (
-          !shortPureEdge &&
-          shortRun.matchedChars >= 16 &&
-          shortCovOk &&
-          shortRun.maxInternalGap <= 10 &&
-          shortLeadOk &&
-          shortTrailOk
-        ) {
-          return true;
-        }
-      }
-
-      // Sliding ordered verbatim-run proof for arbitrary `editprocess` block stripping, internal
-      // regex substitutions, and scattered 1-3 char inline edits:
-      // - Strictly blocks pure prepends/appends (`<= 4` chars whenever `firstStoredPos === 0` or
-      //   `storedTrailing === 0`, plus 12-char head/tail anchor checks) at ALL turn lengths so
-      //   H6-3 / R2-H6-4 stay airtight.
-      // - Bounds length expansion consistently with `coverage >= 0.8` (`<= min(400, max(20, 25%))`
-      //   for `< 350` turns so a 66->72 internal `+6` regex expansion with locked edges passes, while
-      //   pure prepends/appends and `>20%` insertions stay blocked).
-      // - Rejects equal-length bare alphanumeric swaps (`Turn 1` vs `Turn 2`, `Chat A` vs `Chat B`).
-      const maxLengthExpand =
-        storedCompact.length < 350
-          ? Math.max(20, Math.floor(storedCompact.length * 0.25))
-          : Math.min(400, Math.max(24, Math.floor(storedCompact.length * 0.08)));
-      if (incCompact.length < 40 || incCompact.length > storedCompact.length + maxLengthExpand) continue;
-      if (isBareAlnumOnlySwap(incCompact, storedCompact)) continue;
-      const run = matchOrderedVerbatimRuns(incCompact, storedCompact, { minRunLen: 6 });
-      // Guard against pure prepend before stored index 0 or pure append after stored end
-      // (even when repeated prose inside `storedCompact` could otherwise shift `firstStoredPos > 0`).
-      const storedHeadAnchor = storedCompact.slice(0, 12);
-      const headPosInInc = incCompact.indexOf(storedHeadAnchor);
-      if (headPosInInc > 4 && headPosInInc <= run.leadingUnmatched + 4) continue;
-      const storedTailAnchor = storedCompact.slice(-12);
-      const tailPosInInc = incCompact.lastIndexOf(storedTailAnchor);
-      if (tailPosInInc >= 0) {
-        const appendedAfterTail = incCompact.length - (tailPosInInc + storedTailAnchor.length);
-        if (appendedAfterTail > 4 && appendedAfterTail <= run.trailingUnmatched + 4) continue;
-      }
-      const maxEdgeSub =
-        incCompact.length < 450
-          ? 18
-          : Math.min(160, Math.max(18, Math.floor(incCompact.length * 0.05)));
-      const edgeExpandSlack =
-        incCompact.length < 450
-          ? 4
-          : Math.min(48, Math.max(4, Math.floor(incCompact.length * 0.02)));
-      const maxAllowedInternalGap =
-        incCompact.length < 350
-          ? 24
-          : Math.min(400, Math.max(24, Math.floor(incCompact.length * 0.1)));
-      const leadingOk =
-        run.leadingUnmatched <= 4 ||
-        (run.leadingUnmatched <= maxEdgeSub &&
-          run.firstStoredPos > 0 &&
-          run.firstStoredPos >= run.leadingUnmatched - edgeExpandSlack);
-      const trailingOk =
-        run.trailingUnmatched <= 4 ||
-        (run.trailingUnmatched <= maxEdgeSub &&
-          run.storedTrailing > 0 &&
-          run.storedTrailing >= run.trailingUnmatched - edgeExpandSlack);
-      if (
-        run.matchedChars >= 40 &&
-        run.coverage >= 0.8 &&
-        run.maxInternalGap <= maxAllowedInternalGap &&
-        leadingOk &&
-        trailingOk
-      ) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  if (sameRole) {
-    const res = collectUnwrappedAndCheckExact(false);
-    if (res.exact) return true;
-    return matchesEditprocessTransformedStored(res.unwrappedList, res.transformedEligibleList, false);
-  }
-
-  if (!allowSystemized) return false;
-
-  const isSystemizedMsg =
-    msg.role === 'system' ||
-    (msg.role === 'user' &&
-      expectedRole === 'assistant' &&
-      (/^(?:system|assistant|char|model)\s*[:：]|^<[A-Za-z][A-Za-z0-9_.:-]*>/i.test(msgText) ||
-        (cleanChar && new RegExp(`^${escapeRegexLiteral(cleanChar)}\\s*[:：]`, 'i').test(msgText))));
-  if (!isSystemizedMsg) return false;
-
-  // Require an explicit system/role/sendName/XML envelope OR >= 8-char match when role differs,
-  // so short exact `user: 계속` / `진솔: 계속` / `assistant: 응` matches cleanly (SYS-1) while
-  // random short system directives never match a stored turn.
-  const hasExplicitEnvelope =
-    /^(?:system|assistant|char|user|human|model)\s*[:：]/i.test(msgText) ||
-    (cleanChar && new RegExp(`^${escapeRegexLiteral(cleanChar)}\\s*[:：]`, 'i').test(msgText)) ||
-    (msg.role === 'system' &&
-      (sendNamePrefixRe.test(msgText) ||
-        mdHeadingSpeakerRe.test(msgText) ||
-        boldSpeakerRe.test(msgText) ||
-        bracketSpeakerRe.test(msgText))) ||
-    Boolean(unwrapOneOuterEnvelope(msgText));
-  if (!hasExplicitEnvelope && targetRaw.length < 8) {
-    return false;
-  }
-  const res = collectUnwrappedAndCheckExact(true);
-  if (res.exact) return true;
-  return matchesEditprocessTransformedStored(res.unwrappedList, res.transformedEligibleList, true);
-}
-
-/**
- * Zero-PII comparison-level diagnostic describing why an outgoing prompt turn did or did not
- * match a target stored entry (returns only structural enums, lengths, and ratios; zero text).
- */
-function diagnoseTurnCorrespondence(
-  msg,
-  seqEntry,
-  { charName = '', allowSystemized = true } = {}
-) {
-  const msgText = extractPlainTextFromMsg(msg);
-  const targetRaw =
-    typeof seqEntry?.rawText === 'string' && seqEntry.rawText
-      ? seqEntry.rawText.replace(/\r\n?/g, '\n').trim()
-      : '';
-  const cleanChar = typeof charName === 'string' ? charName.trim() : '';
-  let speakerKind = 'none';
-  let body = msgText;
-  const sysM = body.match(/^system\s*[:：]\s*([\s\S]+)$/i);
-  if (sysM) {
-    body = sysM[1].trim();
-  }
-  if (/^(?:user|human|assistant|char|bot|model)\s*[:：]\s*/i.test(body)) {
-    speakerKind = 'explicit_role';
-    body = body.replace(/^(?:user|human|assistant|char|bot|model)\s*[:：]\s*/i, '').trim();
-  } else if (cleanChar && new RegExp(`^${escapeRegexLiteral(cleanChar)}\\s*[:：]\\s*`, 'i').test(body)) {
-    speakerKind = 'char_name';
-    body = body.replace(new RegExp(`^${escapeRegexLiteral(cleanChar)}\\s*[:：]\\s*`, 'i'), '').trim();
-  } else {
-    const genM = body.match(/^([^\n:：.!?。！？"'“”‘’「」『』]{1,32})\s*[:：]\s*([\s\S]+)$/);
-    if (genM) {
-      speakerKind = 'generic_name';
-      body = genM[2].trim();
-    } else if (unwrapOneOuterEnvelope(body)) {
-      speakerKind = 'envelope';
-    }
-  }
-  body = stripOuterXmlEnvelopes(body);
-  const prefixLen = Math.max(0, msgText.length - body.length);
-  const incCompact = compactNormalizedProse(body);
-  const storedCompact = compactNormalizedProse(targetRaw);
-  const bodyContainedInTarget = Boolean(body && targetRaw && targetRaw.includes(body));
-  const normBodyContainedInTarget = Boolean(incCompact && storedCompact && storedCompact.includes(incCompact));
-  const targetHasCbs = /\{\{[\s\S]+?\}\}/.test(targetRaw);
-
-  const run = matchOrderedVerbatimRuns(incCompact, storedCompact, { minRunLen: 6 });
-  return {
-    speakerKind,
-    prefixLen,
-    bodyLen: body.length,
-    targetLen: targetRaw.length,
-    incCompactLen: incCompact.length,
-    storedCompactLen: storedCompact.length,
-    bodyContainedInTarget,
-    normBodyContainedInTarget,
-    targetHasCbs,
-    matchedCoverage: Math.round(run.coverage * 100) / 100,
-    leadingUnmatched: run.leadingUnmatched,
-    trailingUnmatched: run.trailingUnmatched,
-    firstStoredPos: run.firstStoredPos,
-    storedTrailing: run.storedTrailing,
-    maxInternalGap: run.maxInternalGap,
-    maxUnmatchedGap: run.maxUnmatchedGap,
-    matched: Boolean(seqEntry && matchesWrappedOrSystemizedTurn(msg, seqEntry, { charName, allowSystemized })),
-  };
-}
-
-/**
- * Unified optimal monotonic 1-to-1 alignment between rendered outgoing candidates and
- * `storeTurnSequence` (Layer B). Maximizes `(matchedPairs, qualityScore, sumOfStoreIndices)` via
- * bounded DP so:
- * - A single stray match against an older repeated turn can NEVER exhaust `seqPos` and cascade-drop
- *   subsequent valid turns,
- * - Canonical IDs (`score: 1000`) and exact matches (`score: 100`) beat transformed matches (`score: 50`),
- * - Ties prefer the newest store occurrences (preserving `R2-SYS-2` repeated-turn sliding).
- */
-function alignRenderedChatTurns(
-  candidates,
-  storeSeq,
-  { charName = '', allowSystemized = true, lockedSeqByCandIdx = null } = {}
-) {
-  const candList = Array.isArray(candidates) ? candidates : [];
-  const fullSeq = Array.isArray(storeSeq) ? storeSeq : [];
-  const assignedByRawIdx = new Map();
-  const fullStoreCountsByRawIdx = new Map();
-  if (candList.length === 0 || fullSeq.length === 0) {
-    return {
-      assignments: [],
-      assignedByRawIdx,
-      fullStoreMatchCount: 0,
-      alignedMatchCount: 0,
-      alignmentOnlyMissCount: 0,
-      fullStoreCountsByRawIdx,
-    };
-  }
-
-  // Bound DP window on massive multi-thousand-turn histories while keeping full accuracy on all active tails.
-  const maxStoreWindow = Math.max(candList.length + 80, 240);
-  const storeOffset = fullSeq.length > maxStoreWindow ? fullSeq.length - maxStoreWindow : 0;
-  const seq = storeOffset > 0 ? fullSeq.slice(storeOffset) : fullSeq;
-  const N = candList.length;
-  const M = seq.length;
-
-  // Precompute pairwise match scores + per-candidate full-store match counts
-  const scores = Array.from({ length: N }, () => new Int16Array(M));
-  let fullStoreMatchCount = 0;
-  for (let i = 0; i < N; i++) {
-    const c = candList[i];
-    const lockedGlobal = lockedSeqByCandIdx ? lockedSeqByCandIdx.get(i) : undefined;
-    const lockedLocal = Number.isInteger(lockedGlobal) ? lockedGlobal - storeOffset : -1;
-    const memo = typeof c.memo === 'string' ? c.memo.trim() : '';
-    let matchCount = 0;
-    for (let j = 0; j < M; j++) {
-      const se = seq[j];
-      if (lockedLocal >= 0) {
-        if (j === lockedLocal) {
-          scores[i][j] = 10000;
-          matchCount += 1;
-        }
-        continue;
-      }
-      if (memo && se.id) {
-        if (memo === se.id) {
-          scores[i][j] = 1000;
-          matchCount += 1;
-        }
-        continue;
-      }
-      if (matchesWrappedOrSystemizedTurn(c.msg, se, { charName, allowSystemized })) {
-        const plain = extractPlainTextFromMsg(c.msg);
-        const exactish =
-          plain === se.rawText ||
-          (se.rawText && plain.length <= se.rawText.length + 64 && plain.includes(se.rawText));
-        scores[i][j] = exactish ? 100 : 50;
-        matchCount += 1;
-      }
-    }
-    fullStoreCountsByRawIdx.set(c.rawIdx, matchCount);
-    if (matchCount > 0) fullStoreMatchCount += 1;
-  }
-
-  // 2D DP maximizing (pairs, totalScore, sumOfSeqIndices)
-  const stride = M + 1;
-  const dpPairs = new Int32Array((N + 1) * stride);
-  const dpScore = new Int32Array((N + 1) * stride);
-  const dpIdxSum = new Int32Array((N + 1) * stride);
-  const dpChoice = new Uint8Array((N + 1) * stride); // 0=skip i, 1=skip j, 2=match(i-1,j-1)
-
-  const isBetter = (pA, sA, iA, pB, sB, iB) => {
-    if (pA !== pB) return pA > pB;
-    if (sA !== sB) return sA > sB;
-    return iA > iB;
-  };
-
-  for (let i = 1; i <= N; i++) {
-    const rowScores = scores[i - 1];
-    for (let j = 1; j <= M; j++) {
-      const idx = i * stride + j;
-      const upIdx = (i - 1) * stride + j;
-      const leftIdx = i * stride + (j - 1);
-
-      let bestP = dpPairs[upIdx];
-      let bestS = dpScore[upIdx];
-      let bestI = dpIdxSum[upIdx];
-      let bestC = 0;
-
-      if (isBetter(dpPairs[leftIdx], dpScore[leftIdx], dpIdxSum[leftIdx], bestP, bestS, bestI)) {
-        bestP = dpPairs[leftIdx];
-        bestS = dpScore[leftIdx];
-        bestI = dpIdxSum[leftIdx];
-        bestC = 1;
-      }
-
-      const pairScore = rowScores[j - 1];
-      if (pairScore > 0) {
-        const diagIdx = (i - 1) * stride + (j - 1);
-        const candP = dpPairs[diagIdx] + 1;
-        const candS = dpScore[diagIdx] + pairScore;
-        const candI = dpIdxSum[diagIdx] + (storeOffset + j - 1);
-        if (isBetter(candP, candS, candI, bestP, bestS, bestI)) {
-          bestP = candP;
-          bestS = candS;
-          bestI = candI;
-          bestC = 2;
-        }
-      }
-
-      dpPairs[idx] = bestP;
-      dpScore[idx] = bestS;
-      dpIdxSum[idx] = bestI;
-      dpChoice[idx] = bestC;
-    }
-  }
-
-  const assignments = [];
-  let ci = N;
-  let si = M;
-  while (ci > 0 && si > 0) {
-    const choice = dpChoice[ci * stride + si];
-    if (choice === 2) {
-      const cand = candList[ci - 1];
-      const globalSeqIdx = storeOffset + si - 1;
-      const se = fullSeq[globalSeqIdx];
-      assignments.push({ candIdx: ci - 1, rawIdx: cand.rawIdx, seqIdx: globalSeqIdx, seqEntry: se });
-      assignedByRawIdx.set(cand.rawIdx, { seqIdx: globalSeqIdx, seqEntry: se });
-      ci -= 1;
-      si -= 1;
-    } else if (choice === 0) {
-      ci -= 1;
-    } else {
-      si -= 1;
-    }
-  }
-  assignments.reverse();
-  const alignedMatchCount = assignments.length;
-  return {
-    assignments,
-    assignedByRawIdx,
-    fullStoreMatchCount,
-    alignedMatchCount,
-    alignmentOnlyMissCount: Math.max(0, fullStoreMatchCount - alignedMatchCount),
-    fullStoreCountsByRawIdx,
-  };
 }
 function isChatTurnMessage(msg, chatMessageIds) {
   if (!msg || typeof msg !== 'object') return false;
@@ -5052,20 +2062,43 @@ function isChatTurnMessage(msg, chatMessageIds) {
  * - trailingChatStart: start of the trailing contiguous chat turn block
  * - postChatStart: index where trailing post-history instructions begin (messages.length if none)
  */
+function isSystemizedChatTurn(msg, chatMessageIds = null) {
+  if (!msg || typeof msg !== 'object' || msg.role !== 'system') return false;
+  if (isNewChatMarker(msg) || isJevcacheSyntheticMessage(msg)) return false;
+  if (typeof msg.name === 'string' && msg.name.startsWith('example_')) return false;
+  if (typeof msg.memo === 'string' && (NON_CHAT_MEMOS.has(msg.memo) || msg.memo === 'lorebook')) {
+    return false;
+  }
+  if (msg.removable === true) return true;
+  if (chatMessageIds && chatMessageIds.size > 0 && typeof msg.memo === 'string') {
+    return chatMessageIds.has(msg.memo.trim());
+  }
+  return false;
+}
+
+function cutsSystemTurn(list, count, chatMessageIds = null) {
+  const start = list.findIndex(isNewChatMarker);
+  if (start < 0) return false;
+  const from = Math.max(start + 1, list.length - count);
+  for (let i = from; i < list.length; i++) {
+    if (isSystemizedChatTurn(list[i], chatMessageIds)) return true;
+  }
+  return false;
+}
 function partitionMessages(messages, chatMessageIds, chatMeta = null) {
   const list = Array.isArray(messages) ? messages : [];
   const chatIndices = [];
   const rescuedAnchors = new Map();
+  const newChatIdx = list.findIndex(isNewChatMarker);
+  let systemHistory = false;
 
   for (let i = 0; i < list.length; i++) {
-    if (isChatTurnMessage(list[i], chatMessageIds)) {
+    const m = list[i];
+    const sysTurn = newChatIdx >= 0 && i > newChatIdx && isSystemizedChatTurn(m, chatMessageIds);
+    if (sysTurn) systemHistory = true;
+    if (sysTurn || isChatTurnMessage(m, chatMessageIds)) {
       chatIndices.push(i);
     }
-  }
-  // A lone Continue sentinel without any marked chat turns is not an explicit marker set;
-  // fall back to `[Start a new chat]` / role scanning so anonymous chat turns stay intact.
-  if (chatIndices.length > 0 && chatIndices.every((idx) => isContinueMessage(list[idx]))) {
-    chatIndices.length = 0;
   }
 
   const hasExplicitMarkers = chatIndices.length > 0;
@@ -5089,9 +2122,9 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         String(curLastMsg.content || '').replace(/\r\n?/g, '\n').includes(normTarget));
 
     if (!alreadyCovered) {
-      const targetSeqEntry = { role: 'user', rawText: normTarget, fp: `user\0${normTarget}` };
-      const charNameForRescue = typeof chatMeta?.charName === 'string' ? chatMeta.charName : '';
-      let chosenIdx = -1;
+      const maxWrapperLen = Math.max(1500, normTarget.length * 4);
+      let exactOrSuffixIdx = -1;
+      let boundedIdx = -1;
       for (let i = list.length - 1; i > curLastIdx; i--) {
         const m = list[i];
         if (!m || m.role !== 'user') continue;
@@ -5101,20 +2134,30 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         const normContent = String(m.content || '').replace(/\r\n?/g, '\n');
         const normTrim = normContent.trim();
         if (normTrim === normTarget) {
-          chosenIdx = i;
+          exactOrSuffixIdx = i;
           break;
         }
-        // Strict deterministic envelope matching only (no loose line-bounded prose containment, R2-H6-4).
+        // Giant post-history memory/lore blocks (e.g. 5k-token summaries quoting short past user
+        // inputs like "다음 이어서 계속") must never be misclassified as the active user turn.
+        if (normTrim.length > maxWrapperLen) continue;
         if (
-          chosenIdx < 0 &&
-          matchesWrappedOrSystemizedTurn(m, targetSeqEntry, {
-            charName: charNameForRescue,
-            allowSystemized: false,
-          })
+          exactOrSuffixIdx < 0 &&
+          normTarget.length >= 4 &&
+          normTrim.length > normTarget.length &&
+          normTrim.endsWith(normTarget) &&
+          normTrim[normTrim.length - normTarget.length - 1] === '\n'
         ) {
-          chosenIdx = i;
+          exactOrSuffixIdx = i;
+        } else if (
+          boundedIdx < 0 &&
+          normTarget.length >= 6 &&
+          normContent.length > normTarget.length &&
+          hasLineBoundedText(normContent, normTarget)
+        ) {
+          boundedIdx = i;
         }
       }
+      const chosenIdx = exactOrSuffixIdx >= 0 ? exactOrSuffixIdx : boundedIdx;
       if (chosenIdx >= 0) {
         chatIndices.push(chosenIdx);
         if (lastActiveUserChatId) {
@@ -5124,401 +2167,10 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     }
   }
 
-  // Carry forward surviving previously-rescued turn anchors into historical chat membership when
-  // a formatter consistently strips markers (`memo` / `removable`) across turns (H3-R17, H3-R18, H3-R19).
-  // Constrain historical rescue strictly to chronologically eligible positions using surrounding
-  // anchors (`prevAnchorId` / `nextAnchorId` / `chatIdToIndex`), never allowing an older anchor to
-  // bind past a newer active chat turn into post-chat cards, and resolve repeated identical texts
-  // via global chronological 1-to-1 correspondence.
-  const historicalRescued = Array.isArray(chatMeta?.historicalRescuedAnchors)
-    ? chatMeta.historicalRescuedAnchors
-    : [];
-  if (hasExplicitMarkers && historicalRescued.length > 0 && chatIndices.length > 0) {
-    let newChatIdx = -1;
-    for (let i = 0; i < list.length; i++) {
-      if (isNewChatMarker(list[i])) {
-        newChatIdx = i;
-        break;
-      }
-    }
-    const minHistScan = newChatIdx >= 0 ? newChatIdx + 1 : 0;
-    const chatIndexSet = new Set(chatIndices);
-    const presentExplicitMemos = new Set();
-    const storeIdToIndex = chatMeta?.chatIdToIndex instanceof Map ? chatMeta.chatIdToIndex : null;
-    const idToPlacedIndex = new Map();
-    for (let i = 0; i < list.length; i++) {
-      const mm = typeof list[i]?.memo === 'string' ? list[i].memo.trim() : '';
-      if (mm) {
-        presentExplicitMemos.add(mm);
-        if (chatIndexSet.has(i) && !idToPlacedIndex.has(mm)) {
-          idToPlacedIndex.set(mm, i);
-        }
-      }
-    }
-    for (const [rIdx, rId] of rescuedAnchors.entries()) {
-      if (rId && !idToPlacedIndex.has(rId)) idToPlacedIndex.set(rId, rIdx);
-    }
-    const boundAnchorIds = new Set(rescuedAnchors.values());
-    let addedAnyHistorical = false;
-
-    const normalizedHistorical = [];
-    for (let hIdx = 0; hIdx < historicalRescued.length; hIdx++) {
-      const anchor = historicalRescued[hIdx];
-      const anchorId = typeof anchor?.chatId === 'string' ? anchor.chatId.trim() : '';
-      const anchorNorm = typeof anchor?.contentNorm === 'string' ? anchor.contentNorm.trim() : '';
-      if (!anchorId || !anchorNorm) continue;
-      const storeIdx =
-        storeIdToIndex && storeIdToIndex.has(anchorId)
-          ? storeIdToIndex.get(anchorId)
-          : Number.isInteger(anchor?.storeIndex)
-            ? anchor.storeIndex
-            : null;
-      normalizedHistorical.push({
-        order: hIdx,
-        anchorId,
-        anchorNorm,
-        role: anchor?.role || 'user',
-        prevAnchorId: typeof anchor?.prevAnchorId === 'string' && anchor.prevAnchorId.trim() ? anchor.prevAnchorId.trim() : null,
-        nextAnchorId: typeof anchor?.nextAnchorId === 'string' && anchor.nextAnchorId.trim() ? anchor.nextAnchorId.trim() : null,
-        hadNewerTurn: Boolean(anchor?.hadNewerTurn),
-        storeIdx,
-      });
-    }
-
-    const computeChronologicalBounds = (entry, curLast) => {
-      let lower = minHistScan;
-      let upper = list.length - 1;
-
-      const curLastMsg = list[curLast];
-      const curLastId =
-        rescuedAnchors.get(curLast) ||
-        (typeof curLastMsg?.memo === 'string' ? curLastMsg.memo.trim() : '');
-      const curLastStoreIdx =
-        curLastId && storeIdToIndex && storeIdToIndex.has(curLastId)
-          ? storeIdToIndex.get(curLastId)
-          : null;
-
-      // Historical anchors come from prior turns: never allow them to capture post-chat cards
-      // beyond a newer active turn (H3-R18).
-      const canScanPastCurLast = Boolean(
-        !entry.hadNewerTurn &&
-          !entry.nextAnchorId &&
-          entry.anchorId === lastActiveUserChatId &&
-          !(curLastStoreIdx !== null && entry.storeIdx !== null && entry.storeIdx < curLastStoreIdx)
-      );
-      if (!canScanPastCurLast) {
-        upper = Math.min(upper, curLast - 1);
-      }
-
-      if (entry.prevAnchorId && idToPlacedIndex.has(entry.prevAnchorId)) {
-        lower = Math.max(lower, idToPlacedIndex.get(entry.prevAnchorId) + 1);
-      }
-      if (entry.nextAnchorId && idToPlacedIndex.has(entry.nextAnchorId)) {
-        upper = Math.min(upper, idToPlacedIndex.get(entry.nextAnchorId) - 1);
-      }
-
-      if (entry.storeIdx !== null && storeIdToIndex) {
-        for (const [placedId, placedIdx] of idToPlacedIndex.entries()) {
-          if (!storeIdToIndex.has(placedId)) continue;
-          const pStore = storeIdToIndex.get(placedId);
-          if (pStore < entry.storeIdx) {
-            lower = Math.max(lower, placedIdx + 1);
-          } else if (pStore > entry.storeIdx) {
-            upper = Math.min(upper, placedIdx - 1);
-          }
-        }
-      }
-
-      for (const other of normalizedHistorical) {
-        if (other.anchorId === entry.anchorId) continue;
-        const otherPlaced = idToPlacedIndex.get(other.anchorId);
-        if (!Number.isInteger(otherPlaced)) continue;
-        if (other.order < entry.order) {
-          lower = Math.max(lower, otherPlaced + 1);
-        } else if (other.order > entry.order) {
-          upper = Math.min(upper, otherPlaced - 1);
-        }
-      }
-
-      return { lower, upper };
-    };
-
-    // Resolve anchors iteratively so multi-turn adjacent unmarked chains expand contiguously
-    // while strictly honoring chronological bounds and 1-to-1 ordered correspondence (H3-R18, H3-R19).
-    let progress = true;
-    let passes = 0;
-    while (progress && passes < 6) {
-      progress = false;
-      passes += 1;
-      const curFirst = Math.min(...chatIndices);
-      const curLast = Math.max(...chatIndices);
-
-      const isRegionEligible = (idx) => {
-        if (idx < minHistScan) return false;
-        if (idx >= curFirst && idx <= curLast) return true;
-        if (idx < curFirst) {
-          for (let k = idx + 1; k < curFirst; k++) {
-            const mk = list[k];
-            if (!mk) return false;
-            if (isNewChatMarker(mk)) return false;
-            if (isJevcacheSyntheticMessage(mk)) continue;
-            if (chatIndexSet.has(k)) continue;
-            if (mk.role !== 'user' && mk.role !== 'assistant') return false;
-          }
-          return true;
-        }
-        for (let k = curLast + 1; k < idx; k++) {
-          const mk = list[k];
-          if (!mk) return false;
-          if (isJevcacheSyntheticMessage(mk)) continue;
-          if (chatIndexSet.has(k)) continue;
-          if (mk.role !== 'user' && mk.role !== 'assistant') return false;
-        }
-        return true;
-      };
-
-      const pendingCandidates = [];
-      for (const entry of normalizedHistorical) {
-        const { anchorId, anchorNorm, role: anchorRole } = entry;
-        if (presentExplicitMemos.has(anchorId) || boundAnchorIds.has(anchorId)) continue;
-        const { lower, upper } = computeChronologicalBounds(entry, curLast);
-        if (lower > upper) continue;
-
-        const maxWrapperLen = Math.max(1500, anchorNorm.length * 4);
-        const exactMatches = [];
-        const boundedMatches = [];
-        for (let i = lower; i <= upper; i++) {
-          const m = list[i];
-          if (!m || m.role !== anchorRole) continue;
-          if (isJevcacheSyntheticMessage(m)) continue;
-          if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
-          if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
-          const mMemo = typeof m.memo === 'string' ? m.memo.trim() : '';
-          if (mMemo && chatMessageIds && chatMessageIds.has(mMemo)) continue;
-          if (rescuedAnchors.has(i)) continue;
-          if (!isRegionEligible(i)) continue;
-
-          const normContent = String(m.content || '').replace(/\r\n?/g, '\n');
-          const normTrim = normContent.trim();
-          if (normTrim === anchorNorm) {
-            exactMatches.push(i);
-            continue;
-          }
-          if (normTrim.length > maxWrapperLen) continue;
-          if (
-            matchesWrappedOrSystemizedTurn(
-              m,
-              { role: anchorRole, rawText: anchorNorm, fp: `${anchorRole}\0${anchorNorm}` },
-              { charName: typeof chatMeta?.charName === 'string' ? chatMeta.charName : '', allowSystemized: false }
-            )
-          ) {
-            boundedMatches.push(i);
-          }
-        }
-
-        const chosenList = exactMatches.length > 0 ? exactMatches : boundedMatches;
-        if (chosenList.length === 0) continue;
-        pendingCandidates.push({ entry, chosenList, lower, upper });
-      }
-
-      // First bind any anchor that has a unique candidate not contested by another anchor in this pass.
-      const claimCountByIdx = new Map();
-      for (const pc of pendingCandidates) {
-        for (const idx of pc.chosenList) {
-          claimCountByIdx.set(idx, (claimCountByIdx.get(idx) || 0) + 1);
-        }
-      }
-      let boundThisPass = false;
-      for (const pc of pendingCandidates) {
-        if (pc.chosenList.length === 1 && claimCountByIdx.get(pc.chosenList[0]) === 1) {
-          const chosenIdx = pc.chosenList[0];
-          if (!chatIndexSet.has(chosenIdx)) {
-            chatIndices.push(chosenIdx);
-            chatIndexSet.add(chosenIdx);
-            addedAnyHistorical = true;
-          }
-          rescuedAnchors.set(chosenIdx, pc.entry.anchorId);
-          boundAnchorIds.add(pc.entry.anchorId);
-          idToPlacedIndex.set(pc.entry.anchorId, chosenIdx);
-          progress = true;
-          boundThisPass = true;
-        }
-      }
-      if (boundThisPass) continue;
-
-      // Second: when repeated identical-text anchors share the exact same candidate set of equal
-      // cardinality (e.g. two unmarked `"X"` turns with `k` anchors and `k` surviving candidates in
-      // chronological order), bind them 1-to-1 in chronological order; otherwise remain conservative (H3-R19).
-      const bucketsByCandKey = new Map();
-      for (const pc of pendingCandidates) {
-        const key = `${pc.entry.role}\0${pc.entry.anchorNorm}\0${pc.chosenList.join(',')}`;
-        let arr = bucketsByCandKey.get(key);
-        if (!arr) {
-          arr = [];
-          bucketsByCandKey.set(key, arr);
-        }
-        arr.push(pc);
-      }
-      for (const group of bucketsByCandKey.values()) {
-        const candIndices = group[0].chosenList;
-        if (group.length !== candIndices.length) continue;
-        const disjointFromOthers = candIndices.every((idx) => claimCountByIdx.get(idx) === group.length);
-        if (!disjointFromOthers) continue;
-        group.sort((a, b) => {
-          if (a.entry.storeIdx !== null && b.entry.storeIdx !== null && a.entry.storeIdx !== b.entry.storeIdx) {
-            return a.entry.storeIdx - b.entry.storeIdx;
-          }
-          return a.entry.order - b.entry.order;
-        });
-        for (let k = 0; k < group.length; k++) {
-          const chosenIdx = candIndices[k];
-          const aid = group[k].entry.anchorId;
-          if (!chatIndexSet.has(chosenIdx)) {
-            chatIndices.push(chosenIdx);
-            chatIndexSet.add(chosenIdx);
-            addedAnyHistorical = true;
-          }
-          rescuedAnchors.set(chosenIdx, aid);
-          boundAnchorIds.add(aid);
-          idToPlacedIndex.set(aid, chosenIdx);
-          progress = true;
-        }
-      }
-    }
-
-    if (addedAnyHistorical) {
-      chatIndices.sort((a, b) => a - b);
-    }
-  } else if (chatIndices.length === 0 && historicalRescued.length > 0 && list.length > 0) {
-    // Also recover previously-anchored `sendChatAsSystem` (`role: 'system'`) streams — plus any
-    // interleaved stripped `user`/`assistant` turns from `system_assist + marks:'none'` — on
-    // historical snapshots where `storeTurnSequence` is not attached (P0-C, SYS-1).
-    const hasSysAnchor = historicalRescued.some(
-      (a) => a && a.role === 'system' && typeof a.chatId === 'string' && a.chatId.trim() && typeof a.contentNorm === 'string' && a.contentNorm.trim()
-    );
-    if (hasSysAnchor) {
-      const replayAnchors = historicalRescued.filter(
-        (a) =>
-          a &&
-          (a.role === 'system' || a.role === 'user' || a.role === 'assistant') &&
-          typeof a.chatId === 'string' &&
-          a.chatId.trim() &&
-          typeof a.contentNorm === 'string' &&
-          a.contentNorm.trim()
-      );
-      let newChatIdx = -1;
-      for (let i = 0; i < list.length; i++) {
-        if (isNewChatMarker(list[i])) {
-          newChatIdx = i;
-          break;
-        }
-      }
-      let scanFrom = newChatIdx >= 0 ? newChatIdx + 1 : 0;
-      for (const a of replayAnchors) {
-        const targetNorm = a.contentNorm.replace(/\r\n?/g, '\n').trim();
-        for (let i = scanFrom; i < list.length; i++) {
-          const m = list[i];
-          if (!m || m.role !== a.role || isNewChatMarker(m) || isJevcacheSyntheticMessage(m)) continue;
-          const mNorm = typeof m.content === 'string' ? m.content.replace(/\r\n?/g, '\n').trim() : '';
-          if (mNorm === targetNorm) {
-            chatIndices.push(i);
-            rescuedAnchors.set(i, a.chatId.trim());
-            scanFrom = i + 1;
-            break;
-          }
-        }
-      }
-    }
-  }
-
-  // Recover verified `sendChatAsSystem` (`role: 'system'` / `system: `-prefixed) historical turns
-  // in strict chronological 1-to-1 order against `chatMeta.storeTurnSequence` so downstream
-  // partitioning and rewrite detection never drop systemized assistant replies (P0-C, SYS-1).
-  const storeSeqForSys = Array.isArray(chatMeta?.storeTurnSequence) ? chatMeta.storeTurnSequence : null;
-  if (storeSeqForSys && storeSeqForSys.length > 0 && list.length > 0) {
-    let newChatIdx = -1;
-    for (let i = 0; i < list.length; i++) {
-      if (isNewChatMarker(list[i])) {
-        newChatIdx = i;
-        break;
-      }
-    }
-    const existingSet = new Set(chatIndices);
-    const charNameForSys = typeof chatMeta?.charName === 'string' ? chatMeta.charName : '';
-    const hasSystemizedTurnInList = list.some(
-      (m, idx) =>
-        idx > newChatIdx &&
-        !existingSet.has(idx) &&
-        m &&
-        m.role === 'system' &&
-        m.removable !== false &&
-        !isNewChatMarker(m) &&
-        !isJevcacheSyntheticMessage(m) &&
-        !(typeof m.name === 'string' && m.name.startsWith('example_')) &&
-        !(typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) &&
-        storeSeqForSys.some((se) =>
-          matchesWrappedOrSystemizedTurn(m, se, { charName: charNameForSys, allowSystemized: true })
-        )
-    );
-    if (hasSystemizedTurnInList) {
-      // Unified optimal monotonic 1-to-1 alignment shared with admission (`alignRenderedChatTurns`, Layer B):
-      // Preserves existing canonical/anchored turns while optimally recovering systemized and stripped
-      // turns without greedy `seqPos` exhaustion, breaking repeated-turn ties toward newest entries (R2-SYS-2).
-      const scanStart = newChatIdx >= 0 ? newChatIdx + 1 : 0;
-      const alignCandidates = [];
-      const lockedSeqByCandIdx = new Map();
-      const seqIdxById = new Map();
-      for (let s = 0; s < storeSeqForSys.length; s++) {
-        if (storeSeqForSys[s].id) seqIdxById.set(storeSeqForSys[s].id, s);
-      }
-      for (let i = scanStart; i < list.length; i++) {
-        const m = list[i];
-        if (!m || isNewChatMarker(m) || isJevcacheSyntheticMessage(m)) continue;
-        if (m.removable === false && !existingSet.has(i)) continue;
-        if (m.role !== 'system' && m.role !== 'user' && m.role !== 'assistant') continue;
-        if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
-        if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
-        const candIdx = alignCandidates.length;
-        const cmId = rescuedAnchors.get(i) || (typeof m.memo === 'string' ? m.memo.trim() : '');
-        alignCandidates.push({ rawIdx: i, msg: m, memo: cmId });
-        if (existingSet.has(i) && cmId && seqIdxById.has(cmId)) {
-          lockedSeqByCandIdx.set(candIdx, seqIdxById.get(cmId));
-        }
-      }
-      const aligned = alignRenderedChatTurns(alignCandidates, storeSeqForSys, {
-        charName: charNameForSys,
-        allowSystemized: true,
-        lockedSeqByCandIdx,
-      });
-      let addedSystemized = false;
-      for (const asgn of aligned.assignments) {
-        if (!existingSet.has(asgn.rawIdx)) {
-          chatIndices.push(asgn.rawIdx);
-          existingSet.add(asgn.rawIdx);
-          addedSystemized = true;
-        }
-        if (asgn.seqEntry?.id && !rescuedAnchors.has(asgn.rawIdx)) {
-          rescuedAnchors.set(asgn.rawIdx, asgn.seqEntry.id);
-        }
-      }
-      if (addedSystemized) {
-        chatIndices.sort((a, b) => a - b);
-      }
-    }
-  }
-
-  let trimmedTrailingPrefillCount = 0;
   // Fallback when both `removable` and `memo` markers were stripped:
   // If a `[Start a new chat]` / `NewChat` marker exists, only scan after it so pre-chat
   // [OOC]/character/lorebook user+assistant blocks are never misclassified as chat turns.
   if (chatIndices.length === 0) {
-    let newChatIdx = -1;
-    for (let i = 0; i < list.length; i++) {
-      if (isNewChatMarker(list[i])) {
-        newChatIdx = i;
-        break;
-      }
-    }
     const startScan = newChatIdx >= 0 ? newChatIdx + 1 : 0;
     let sawNonSystem = newChatIdx >= 0;
     for (let i = startScan; i < list.length; i++) {
@@ -5532,74 +2184,6 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         chatIndices.push(i);
       } else if (sawNonSystem && m.role === 'system') {
         // Inline or trailing system message — do not push as chat turn
-      }
-    }
-    // Exclude confirmed trailing unmarked assistant prefills (e.g. `Narrator prefill:`) and
-    // trailing unmarked post-chat user instructions (e.g. `[End] Reply now.`) that do not exist in
-    // the live chat store when preceded by the confirmed latest chat turn (H6-R25, H6-R26, H6-R30, H6-R32).
-    // When `chatMeta.trimmedTrailingPrefillCount` is explicitly recorded (including `0` for historical
-    // partitions), treat that recorded boundary as authoritative and NEVER re-evaluate against the
-    // current live store (so edited or deleted historical dialogue remains visible to rewrite detection).
-    const storeFps = chatMeta?.storeTurnFingerprints;
-    const storeSeq = Array.isArray(chatMeta?.storeTurnSequence) ? chatMeta.storeTurnSequence : null;
-    const lastStoreSeqFp =
-      storeSeq && storeSeq.length > 0 ? storeSeq[storeSeq.length - 1]?.fp || '' : '';
-    const hasAuthoritativePrefillCount = Number.isInteger(chatMeta?.trimmedTrailingPrefillCount);
-    const savedPrefillCount = hasAuthoritativePrefillCount
-      ? Math.max(0, chatMeta.trimmedTrailingPrefillCount)
-      : 0;
-    if (
-      chatIndices.length >= 2 &&
-      (hasAuthoritativePrefillCount ? savedPrefillCount > 0 : Boolean(storeFps && storeFps.size > 0))
-    ) {
-      while (chatIndices.length >= 2) {
-        const tailIdx = chatIndices[chatIndices.length - 1];
-        const tailMsg = list[tailIdx];
-        if (
-          !tailMsg ||
-          (tailMsg.role !== 'assistant' && tailMsg.role !== 'user') ||
-          isContinueMessage(tailMsg)
-        ) {
-          break;
-        }
-        const tailText = typeof tailMsg.content === 'string' ? tailMsg.content.trim() : '';
-        if (!tailText) break;
-        if (hasAuthoritativePrefillCount) {
-          if (trimmedTrailingPrefillCount >= savedPrefillCount) break;
-        } else if (tailMsg.role === 'assistant') {
-          const shouldTrimByStore = Boolean(
-            storeFps &&
-              storeFps.size > 0 &&
-              !storeFps.has(`assistant\0${tailText}`) &&
-              chatIndices.slice(0, -1).some((prevIdx) => {
-                const pm = list[prevIdx];
-                if (!pm || (pm.role !== 'user' && pm.role !== 'assistant')) return false;
-                const pt = typeof pm.content === 'string' ? pm.content.trim() : '';
-                return Boolean(pt && storeFps.has(`${pm.role}\0${pt}`));
-              })
-          );
-          if (!shouldTrimByStore) break;
-        } else {
-          // Trailing unmarked `user` post-chat card (e.g. `[End] Reply now.`): trim ONLY when not
-          // in the live store, non-multimodal, AND the live store's latest turn is already present
-          // earlier in `chatIndices` (so a modified active user turn is never misclassified).
-          const shouldTrimPostUser = Boolean(
-            storeFps &&
-              storeFps.size > 0 &&
-              lastStoreSeqFp &&
-              !hasMultimodal(tailMsg) &&
-              !storeFps.has(`user\0${tailText}`) &&
-              chatIndices.slice(0, -1).some((prevIdx) => {
-                const pm = list[prevIdx];
-                if (!pm || (pm.role !== 'user' && pm.role !== 'assistant')) return false;
-                const pt = typeof pm.content === 'string' ? pm.content.trim() : '';
-                return Boolean(pt && `${pm.role}\0${pt}` === lastStoreSeqFp);
-              })
-          );
-          if (!shouldTrimPostUser) break;
-        }
-        chatIndices.pop();
-        trimmedTrailingPrefillCount += 1;
       }
     }
   }
@@ -5620,6 +2204,17 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     trailingChatStart = chatIndices[k];
   }
 
+  const card = chatEnd >= 1 ? list[chatEnd - 1] : null;
+  const depthOne = Boolean(
+    card &&
+      card.role === 'assistant' &&
+      !card.memo &&
+      card.removable !== true &&
+      !chatIndices.includes(chatEnd - 1) &&
+      getTailSlotLockReason(card) === 'assistant_tail_card'
+  );
+  const fixedPostCount = systemHistory ? (depthOne ? list.length - chatEnd + 1 : 0) : null;
+
   return {
     chatIndices,
     chatStart,
@@ -5629,7 +2224,7 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     rescuedAnchors,
     chatEnd,
     postChatStart,
-    trimmedTrailingPrefillCount,
+    fixedPostCount,
     firstChatId:
       chatIndices.length > 0
         ? rescuedAnchors.get(chatIndices[0]) || getTurnMessageId(list[chatIndices[0]], chatIndices[0])
@@ -5644,6 +2239,24 @@ function getTurnMessageId(msg, fallbackIndex) {
     return `anon:${msg.role || 'user'}:${hashText(msg.content.trim())}`;
   }
   return `idx:${fallbackIndex}`;
+}
+function findActiveUserTurn(messages, chatMessageIds, chatMeta = null) {
+  const list = Array.isArray(messages) ? messages : [];
+  const part = partitionMessages(list, chatMessageIds, chatMeta);
+  for (let i = part.chatIndices.length - 1; i >= 0; i--) {
+    const idx = part.chatIndices[i];
+    const m = list[idx];
+    if (m && m.role === 'user' && !isContinueMessage(m)) {
+      return {
+        index: idx,
+        id: part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx),
+        role: 'user',
+        message: m,
+        messageHash: messageFingerprint(m),
+      };
+    }
+  }
+  return null;
 }
 
 /**
@@ -5676,38 +2289,22 @@ function isContinueMessage(msg) {
   if (!msg || typeof msg.content !== 'string') return false;
   return msg.content.trim() === CONTINUE_SENTINEL;
 }
-function detectContinueRequest(
-  messages,
-  prevRawMessages,
-  chatMessageIds,
-  chatMeta = null,
-  prevChatMeta = null
-) {
+function detectContinueRequest(messages, prevRawMessages, chatMessageIds, chatMeta = null) {
   const list = Array.isArray(messages) ? messages : [];
   if (list.length === 0) return false;
-  // Explicit RisuAI continue sentinel (check both trailing tail and `part.chatEnd` so
-  // presets with 3+ post-chat system/memory cards after CONTINUE_SENTINEL are still detected).
+  // Explicit RisuAI continue sentinel
   for (let i = list.length - 1; i >= Math.max(0, list.length - 3); i--) {
     if (isContinueMessage(list[i])) return true;
   }
-  const part = partitionMessages(list, chatMessageIds, chatMeta);
-  if (part.chatEnd >= 0 && isContinueMessage(list[part.chatEnd])) return true;
   // Trailing chat message is assistant ONLY when it is the exact same assistant turn as before
   // (true "Continue" on the same response, NOT a brand new turn in empty-input RP).
+  const part = partitionMessages(list, chatMessageIds, chatMeta);
   if (part.chatEnd >= 0 && list[part.chatEnd]?.role === 'assistant') {
     if (Array.isArray(prevRawMessages) && prevRawMessages.length > 0) {
-      const prevPart = partitionMessages(
-        prevRawMessages,
-        chatMessageIds,
-        prevChatMeta !== null ? prevChatMeta : chatMeta
-      );
+      const prevPart = partitionMessages(prevRawMessages, chatMessageIds, chatMeta);
       const prevEnd = prevPart.chatEnd;
-      const currEndId =
-        part.rescuedAnchors?.get(part.chatEnd) || getTurnMessageId(list[part.chatEnd], part.chatEnd);
-      const prevEndId =
-        prevEnd >= 0
-          ? prevPart.rescuedAnchors?.get(prevEnd) || getTurnMessageId(prevRawMessages[prevEnd], prevEnd)
-          : null;
+      const currEndId = getTurnMessageId(list[part.chatEnd], part.chatEnd);
+      const prevEndId = prevEnd >= 0 ? getTurnMessageId(prevRawMessages[prevEnd], prevEnd) : null;
       if (prevEnd >= 0 && prevEndId === currEndId) {
         return true;
       }
@@ -5824,6 +2421,9 @@ function detectShiftedPostSuffix(prevRawMessages, currRawMessages, chatMessageId
     ((exactMatchCount >= 2 && (hasSystemInSuffix || totalExactChars >= 120)) ||
       (k === 1 && prev[prevLen - 1]?.role === 'system'))
   ) {
+    if (cutsSystemTurn(prev, k, chatMessageIds) || cutsSystemTurn(curr, k, chatMessageIds)) {
+      return { postCount: 0, exactMatchCount: 0 };
+    }
     return { postCount: k, exactMatchCount };
   }
 
@@ -5841,6 +2441,7 @@ function validateDetectedPostCount(prevRawMessages, currRawMessages, detectedPos
   const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
   if (prev.length <= count + 1 || curr.length <= count + 1) return 0;
+  if (cutsSystemTurn(prev, count, chatMessageIds) || cutsSystemTurn(curr, count, chatMessageIds)) return 0;
 
   let exactMatches = 0;
   let hasSystem = false;
@@ -6215,9 +2816,8 @@ function analyzeShiftedTailSlots(
     totalEstimatedTokens += estimatedTokens;
 
     let lockedKeepAtTail = false;
-    let lockReason = null;
+    let lockReason = getTailSlotLockReason(cm) || getTailSlotLockReason(pm);
 
-    const tailSlotLock = getTailSlotLockReason(cm) || getTailSlotLockReason(pm);
     if (
       (!isStatic && newTailFps.has(prevFp)) ||
       (Number.isInteger(activeTurnIndex) && activeTurnIndex === cIdx) ||
@@ -6227,16 +2827,15 @@ function analyzeShiftedTailSlots(
       lockedKeepAtTail = true;
       lockReason = 'active_turn_slot';
       activeTurnNegOffset = negOffset;
-    } else if (tailSlotLock) {
+    } else if (lockReason) {
       lockedKeepAtTail = true;
-      lockReason = tailSlotLock;
     } else if (hasMultimodal(cm) || hasMultimodal(pm)) {
       lockedKeepAtTail = true;
       lockReason = 'multimodal';
     } else if (isContinueMessage(cm) || isContinueMessage(pm)) {
       lockedKeepAtTail = true;
       lockReason = 'continue_sentinel';
-    } else if (isDeltaMessage(cm) || isNewChatMarker(cm)) {
+    } else if (isJevcacheSyntheticMessage(cm) || isNewChatMarker(cm)) {
       lockedKeepAtTail = true;
       lockReason = 'structural_marker';
     } else if (currContent.trim().length < MIN_TAIL_OPTIMIZE_CHARS) {
@@ -6315,9 +2914,8 @@ function analyzeSingleTurnTailSlots(
     totalEstimatedTokens += estimatedTokens;
 
     let lockedKeepAtTail = false;
-    let lockReason = null;
+    let lockReason = getTailSlotLockReason(cm);
 
-    const tailSlotLock = getTailSlotLockReason(cm);
     if (
       (Number.isInteger(activeTurnIndex) && activeTurnIndex === cIdx) ||
       cm?.removable === true ||
@@ -6326,16 +2924,15 @@ function analyzeSingleTurnTailSlots(
       lockedKeepAtTail = true;
       lockReason = 'active_turn_slot';
       activeTurnNegOffset = negOffset;
-    } else if (tailSlotLock) {
+    } else if (lockReason) {
       lockedKeepAtTail = true;
-      lockReason = tailSlotLock;
     } else if (hasMultimodal(cm)) {
       lockedKeepAtTail = true;
       lockReason = 'multimodal';
     } else if (isContinueMessage(cm)) {
       lockedKeepAtTail = true;
       lockReason = 'continue_sentinel';
-    } else if (isDeltaMessage(cm) || isNewChatMarker(cm)) {
+    } else if (isJevcacheSyntheticMessage(cm) || isNewChatMarker(cm)) {
       lockedKeepAtTail = true;
       lockReason = 'structural_marker';
     } else if (currContent.trim().length < MIN_TAIL_OPTIMIZE_CHARS) {
@@ -6574,45 +3171,10 @@ function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     matchedPostIndices.add(pair.idx);
   }
 
-  // Detect protected counterparts BEFORE permissive Pass 2.5 scale-based fallback so a newly
-  // locked slot (e.g. gaining `cachePoint` or changing role while keeping its signature) can NEVER
-  // be hidden by another similar-sized card claiming its frozen slot (BP-1, R2-BP-1).
-  let protectedConflictCount = 0;
-  const protectedConflictedSlots = new Set();
-  for (const s of unmatched) {
-    if (matchesByNegOffset.has(s.negOffset)) continue;
-    const expectedIdx = count - Number(s.preferredNegOffset || s.negOffset || 0);
-    const sigChars = Number(s.signature?.chars || 0);
-    for (let idx = 0; idx < count; idx++) {
-      if (matchedPostIndices.has(idx)) continue;
-      const msg = list[idx];
-      if (!msg || !getTailSlotLockReason(msg)) continue;
-      const hasSig = Boolean(s.signature?.headText);
-      // Allow role-agnostic strong content match when a locked card also changed role (`user -> system`).
-      const sigMatch = hasSig
-        ? scoreTailSlotSignature(s.signature, msg) >= 0.45
-        : idx === expectedIdx && msg.role === s.role;
-      const nearbyRewrittenBpMatch =
-        !sigMatch &&
-        hasCacheBreakpoint(msg) &&
-        msg.role === s.role &&
-        Math.abs(idx - expectedIdx) <= 1 &&
-        sigChars >= 400 &&
-        typeof msg.content === 'string' &&
-        msg.content.length / Math.max(1, sigChars) >= 0.35 &&
-        msg.content.length / Math.max(1, sigChars) <= 2.8;
-      if (sigMatch || nearbyRewrittenBpMatch) {
-        protectedConflictCount += 1;
-        protectedConflictedSlots.add(s.negOffset);
-        break;
-      }
-    }
-  }
-
   // Pass 2.5: role + scale + nearby-offset fallback for large (>= 1,200-char) rolling
   // `freeze_base_and_diff` cards whose opening lines were rewritten by an auxiliary LLM.
   for (const s of unmatched) {
-    if (matchesByNegOffset.has(s.negOffset) || protectedConflictedSlots.has(s.negOffset)) continue;
+    if (matchesByNegOffset.has(s.negOffset)) continue;
     if (s.action !== 'freeze_base_and_diff') continue;
     const sigChars = Number(s.signature?.chars || 0);
     if (sigChars < 1200) continue;
@@ -6644,7 +3206,7 @@ function matchTailSlotsInPostMessages(tailPlan, postMessages) {
 
   // Pass 3: legacy fallback (plans without signatures when list.length >= tailPlan.postCount)
   for (const s of unmatched) {
-    if (matchesByNegOffset.has(s.negOffset) || protectedConflictedSlots.has(s.negOffset) || s.signature?.headText || s.dynamicAppend) continue;
+    if (matchesByNegOffset.has(s.negOffset) || s.signature?.headText || s.dynamicAppend) continue;
     const idx = count - s.negOffset;
     if (idx >= 0 && idx < count && !matchedPostIndices.has(idx) && isEligibleCandidate(s, list[idx])) {
       matchesByNegOffset.set(s.negOffset, idx);
@@ -6684,7 +3246,6 @@ function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     baselineMatchedCount,
     baselineMatchedWeight,
     baselineTotalWeight,
-    protectedConflictCount,
   };
 }
 
@@ -6883,8 +3444,8 @@ function freezeHeavyKeptTailSlots(
     const tok = estimateTokens(content);
     if (tok < minSlotTokens) continue;
     if (kIdx === activeTurnIndexInPost) continue;
-    if (rawMsg.removable === true) continue;
     if (getTailSlotLockReason(rawMsg)) continue;
+    if (rawMsg.removable === true) continue;
     if (typeof rawMsg.memo === 'string' && chatMessageIds && chatMessageIds.has(rawMsg.memo)) {
       continue;
     }
@@ -7066,20 +3627,11 @@ function validateTailPlan(tailPlan, currRawMessages, postCount) {
   }
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
   if (curr.length <= postCount + 1) return false;
+  if (cutsSystemTurn(curr, postCount)) return false;
 
   const activeSlots = tailPlan.slots.filter(
     (s) => s && (s.action === 'hoist_static_to_prefix' || s.action === 'freeze_base_and_diff')
   );
-  if (
-    activeSlots.some((s) => {
-      if (s.role !== 'assistant') return false;
-      const sigChars = Number(s.signature?.chars || 0);
-      const firstLine = String(s.signature?.firstLine || '').trim();
-      return !isLargeStructuredAssistantArchive(firstLine, sigChars);
-    })
-  ) {
-    return false;
-  }
   if (activeSlots.length === 0) return postCount >= tailPlan.postCount;
 
   const hasSignatures = activeSlots.some((s) => Boolean(s.signature?.headText));
@@ -7092,17 +3644,13 @@ function validateTailPlan(tailPlan, currRawMessages, postCount) {
       const cm = curr[curr.length - s.negOffset];
       if (!cm) return false;
       if (cm.role !== s.role) return false;
-      if (getTailSlotLockReason(cm)) return false;
-      if (hasMultimodal(cm) || isContinueMessage(cm) || isNewChatMarker(cm)) return false;
+      if (getTailSlotLockReason(cm) || hasMultimodal(cm) || isContinueMessage(cm) || isNewChatMarker(cm)) return false;
     }
     return true;
   }
 
   const postSlice = curr.slice(-postCount);
   const matchInfo = matchTailSlotsInPostMessages(tailPlan, postSlice);
-  if ((matchInfo.protectedConflictCount || 0) > 0) {
-    return false;
-  }
 
   // Judge structural validity primarily against baseline (non-dynamic) slots when any exist, so
   // a transient mid-Epoch card dynamically frozen on Turn T and absent on Turn T+2 never invalidates
@@ -7150,23 +3698,7 @@ function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null)
       return { isReroll: false, sameUserContent: false };
     }
 
-    // Partition previous raw request using its own saved rescued/prefill boundary (never the current
-    // live store fingerprints, so deleted/edited historical replies are never misclassified as prefills, H6-R30).
-    const prevPartMeta = {
-      ...(prevScopeState.lastRescuedChatMeta && typeof prevScopeState.lastRescuedChatMeta === 'object'
-        ? prevScopeState.lastRescuedChatMeta
-        : {}),
-      trimmedTrailingPrefillCount: Number.isInteger(
-        prevScopeState.lastRescuedChatMeta?.trimmedTrailingPrefillCount
-      )
-        ? prevScopeState.lastRescuedChatMeta.trimmedTrailingPrefillCount
-        : 0,
-      ...(Array.isArray(prevScopeState.historicalRescuedAnchors) &&
-      prevScopeState.historicalRescuedAnchors.length > 0
-        ? { historicalRescuedAnchors: prevScopeState.historicalRescuedAnchors }
-        : {}),
-    };
-    const prevPart = partitionMessages(prevScopeState.lastRawMessages, chatMessageIds, prevPartMeta);
+    const prevPart = partitionMessages(prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
     const currPart = partitionMessages(messages, chatMessageIds, chatMeta);
     const prevEntries = buildDisambiguatedEntries(prevScopeState.lastRawMessages, prevPart);
     const currEntries = buildDisambiguatedEntries(messages, currPart);
@@ -7233,247 +3765,8 @@ function buildDisambiguatedEntries(rawMessages, part) {
       seenCounts.set(baseId, cnt);
       id = cnt === 1 ? baseId : `${baseId}#${cnt}`;
     }
-    return { index: idx, baseId, id, fp: messageFingerprint(m), msg: m };
+    return { index: idx, id, fp: messageFingerprint(m), msg: m };
   });
-}
-
-function alignChatEntrySequences(prevList, currList) {
-  const P = prevList.length;
-  const C = currList.length;
-  const matchesEntry = (p, c) => {
-    const pe = prevList[p];
-    const ce = currList[c];
-    if (pe.baseId === ce.baseId && pe.fp === ce.fp) return true;
-    if (
-      !pe.baseId.startsWith('anon:') &&
-      !pe.baseId.startsWith('idx:') &&
-      pe.baseId === ce.baseId
-    ) {
-      return true;
-    }
-    return false;
-  };
-
-  let maxPin = 0;
-  while (maxPin < P && maxPin < C && matchesEntry(maxPin, maxPin)) {
-    maxPin += 1;
-  }
-  if (maxPin === P) {
-    const matchedPairs = [];
-    for (let i = 0; i < P; i++) matchedPairs.push({ prevPos: i, currPos: i });
-    return {
-      matchedPairs,
-      pinLen: P,
-      slidePrevStart: P,
-      suffixMatchLen: 0,
-      matchedFullSuffix: true,
-    };
-  }
-
-  // Track baseId multiplicity so ambiguous repeated anonymous messages (e.g. two identical
-  // `"again"` turns) cannot disguise an in-place history rewrite as front-trimming (H3-R6).
-  const prevBaseCounts = new Map();
-  for (let i = 0; i < P; i++) {
-    const id = prevList[i].baseId;
-    prevBaseCounts.set(id, (prevBaseCounts.get(id) || 0) + 1);
-  }
-  const currBaseCounts = new Map();
-  for (let i = 0; i < C; i++) {
-    const id = currList[i].baseId;
-    currBaseCounts.set(id, (currBaseCounts.get(id) || 0) + 1);
-  }
-  const isUnambiguousMatch = (p, c) => {
-    const id = prevList[p].baseId;
-    if (!id.startsWith('anon:') && !id.startsWith('idx:')) return true;
-    return prevBaseCounts.get(id) === 1 && currBaseCounts.get(id) === 1;
-  };
-
-  let inPlaceMatches = 0;
-  let inPlaceUniqueMatches = 0;
-  const minLen = Math.min(P, C);
-  const inPlacePrefixMatches = new Int32Array(minLen + 1);
-  const inPlacePrefixUnique = new Int32Array(minLen + 1);
-  for (let i = 0; i < minLen; i++) {
-    let matched = 0;
-    let unique = 0;
-    if (matchesEntry(i, i)) {
-      matched = 1;
-      inPlaceMatches += 1;
-      if (isUnambiguousMatch(i, i)) {
-        unique = 1;
-        inPlaceUniqueMatches += 1;
-      }
-    }
-    inPlacePrefixMatches[i + 1] = inPlacePrefixMatches[i] + matched;
-    inPlacePrefixUnique[i + 1] = inPlacePrefixUnique[i] + unique;
-  }
-
-  let best = null;
-  for (let pinLen = 0; pinLen <= maxPin; pinLen++) {
-    const suffixInPlaceMatches = inPlaceMatches - inPlacePrefixMatches[Math.min(pinLen, minLen)];
-    const suffixInPlaceUniqueMatches =
-      inPlaceUniqueMatches - inPlacePrefixUnique[Math.min(pinLen, minLen)];
-    for (let k = pinLen + 1; k < P; k++) {
-      let mLen = 0;
-      while (k + mLen < P && pinLen + mLen < C && matchesEntry(k + mLen, pinLen + mLen)) {
-        mLen += 1;
-      }
-      if (mLen === 0 || k + mLen !== P) continue;
-      const hasSplitGap = pinLen > 0;
-      const hasNewTail = C > pinLen + mLen;
-      if (hasSplitGap && !hasNewTail) continue;
-
-      let pinUniqueMatches = 0;
-      for (let i = 0; i < pinLen; i++) {
-        if (isUnambiguousMatch(i, i)) pinUniqueMatches += 1;
-      }
-      let suffixSlideUniqueMatches = 0;
-      for (let j = 0; j < mLen; j++) {
-        if (isUnambiguousMatch(k + j, pinLen + j)) suffixSlideUniqueMatches += 1;
-      }
-      const slideUniqueMatches = pinUniqueMatches + suffixSlideUniqueMatches;
-      const totalMatched = pinLen + mLen;
-
-      // Reject ambiguous sliding interpretations independently within the moving suffix (so
-      // unchanged opening turns cannot mask an ambiguous history-edit suffix, H3-R6, H3-R10).
-      if (slideUniqueMatches < inPlaceUniqueMatches) continue;
-      if (suffixSlideUniqueMatches < suffixInPlaceUniqueMatches) continue;
-      if (suffixSlideUniqueMatches === 0 && mLen <= suffixInPlaceMatches) continue;
-      if (mLen === 1 && suffixSlideUniqueMatches === 0 && suffixInPlaceMatches > 0) continue;
-
-      if (
-        !best ||
-        slideUniqueMatches > best.slideUniqueMatches ||
-        (slideUniqueMatches === best.slideUniqueMatches && totalMatched > best.totalMatched) ||
-        (slideUniqueMatches === best.slideUniqueMatches &&
-          totalMatched === best.totalMatched &&
-          !hasSplitGap &&
-          best.hasSplitGap) ||
-        (slideUniqueMatches === best.slideUniqueMatches &&
-          totalMatched === best.totalMatched &&
-          hasSplitGap === best.hasSplitGap &&
-          k < best.slidePrevStart)
-      ) {
-        best = {
-          pinLen,
-          slidePrevStart: k,
-          suffixMatchLen: mLen,
-          totalMatched,
-          slideUniqueMatches,
-          hasSplitGap,
-        };
-      }
-    }
-  }
-
-  if (best) {
-    const matchedPairs = [];
-    for (let i = 0; i < best.pinLen; i++) {
-      matchedPairs.push({ prevPos: i, currPos: i });
-    }
-    for (let j = 0; j < best.suffixMatchLen; j++) {
-      matchedPairs.push({ prevPos: best.slidePrevStart + j, currPos: best.pinLen + j });
-    }
-    return {
-      matchedPairs,
-      pinLen: best.pinLen,
-      slidePrevStart: best.slidePrevStart,
-      suffixMatchLen: best.suffixMatchLen,
-      matchedFullSuffix: true,
-    };
-  }
-
-  const matchedPairs = [];
-  for (let i = 0; i < maxPin; i++) {
-    matchedPairs.push({ prevPos: i, currPos: i });
-  }
-  return {
-    matchedPairs,
-    pinLen: maxPin,
-    slidePrevStart: P,
-    suffixMatchLen: 0,
-    matchedFullSuffix: false,
-  };
-}
-
-/**
- * Filter a raw chat slice down to true chat-turn entries using the canonical `partitionMessages`
- * membership logic (shared with `detectRewrittenHistory`), excluding inline system cards,
- * `NON_CHAT_MEMOS` user cards (e.g. `supaMemory`), unmarked non-chat cards in explicitly marked
- * chats, and removable system cards, while preserving each turn's 0-based same-ID occurrence
- * ordinal across the slice (H3-R5, H3-R11).
- */
-function extractFilteredChatAlignEntries(
-  chatMessages,
-  startOffset,
-  chatMessageIds = null,
-  chatMeta = null,
-  canonicalPart = null
-) {
-  const arr = Array.isArray(chatMessages) ? chatMessages : [];
-  const part = canonicalPart || partitionMessages(arr, chatMessageIds, chatMeta);
-  const occByPos = [];
-  const idCounts = new Map();
-  const entries = [];
-  for (const i of part.chatIndices) {
-    const m = arr[i];
-    if (!m || isJevcacheSyntheticMessage(m)) continue;
-    const baseId = part.rescuedAnchors?.get(i) || getTurnMessageId(m, startOffset + i);
-    const occ = idCounts.get(baseId) || 0;
-    idCounts.set(baseId, occ + 1);
-    occByPos.push(occ);
-    entries.push({ baseId, fp: messageFingerprint(m), sliceIdx: i });
-  }
-  return { entries, occByPos, idCounts };
-}
-
-/**
- * Compute exact order-preserving previous-to-current occurrence correspondence between two
- * chat windows (`prevChatMessages` -> `currChatMessages`), using canonical partitioned chat
- * membership so changed inline cards never trigger false evictions (H3-R4, H3-R5, H3-R11, H3-R14).
- */
-function alignSlidingChatCorrespondence(
-  prevChatMessages,
-  prevStartOffset,
-  currChatMessages,
-  currStartOffset,
-  chatMessageIds = null,
-  chatMeta = null,
-  { prevChatMeta = undefined, prevCanonicalPart = null, currCanonicalPart = null } = {}
-) {
-  const effectivePrevMeta = prevChatMeta !== undefined ? prevChatMeta : chatMeta;
-  const prevFiltered = extractFilteredChatAlignEntries(
-    prevChatMessages,
-    prevStartOffset,
-    chatMessageIds,
-    effectivePrevMeta,
-    prevCanonicalPart
-  );
-  const currFiltered = extractFilteredChatAlignEntries(
-    currChatMessages,
-    currStartOffset,
-    chatMessageIds,
-    chatMeta,
-    currCanonicalPart
-  );
-
-  const aligned = alignChatEntrySequences(prevFiltered.entries, currFiltered.entries);
-  const occMapById = new Map();
-  for (const { prevPos, currPos } of aligned.matchedPairs) {
-    const id = prevFiltered.entries[prevPos].baseId;
-    let mp = occMapById.get(id);
-    if (!mp) {
-      mp = new Map();
-      occMapById.set(id, mp);
-    }
-    mp.set(prevFiltered.occByPos[prevPos], currFiltered.occByPos[currPos]);
-  }
-  return {
-    ...aligned,
-    occMapById,
-    prevIdCounts: prevFiltered.idCounts,
-    currIdCounts: currFiltered.idCounts,
-  };
 }
 function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds, options = {}) {
   const empty = {
@@ -7495,7 +3788,6 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
   }
 
   const chatMeta = options?.chatMeta || null;
-  const prevChatMeta = options?.prevChatMeta !== undefined ? options.prevChatMeta : chatMeta;
   const allStoreIds = chatMeta?.allChatIds || options?.liveChatMessageIds || null;
   const disabledStoreIds = chatMeta?.disabledChatIds || null;
   const chatIdToIndex = chatMeta?.chatIdToIndex || null;
@@ -7506,6 +3798,7 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
       : 0;
 
   const trimPostFromPart = (part, len) => {
+    if (part.fixedPostCount != null) return part;
     if (!postCountOverride || len <= postCountOverride) return part;
     const cutoff = len - postCountOverride;
     const filtered = part.chatIndices.filter((idx) => idx < cutoff);
@@ -7525,7 +3818,7 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
   };
 
   const prevPart = trimPostFromPart(
-    partitionMessages(prevRawMessages, chatMessageIds, prevChatMeta),
+    partitionMessages(prevRawMessages, chatMessageIds, chatMeta),
     prevRawMessages.length
   );
   const currPart = trimPostFromPart(
@@ -7535,22 +3828,6 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
 
   const prevEntries = buildDisambiguatedEntries(prevRawMessages, prevPart);
   const currEntries = buildDisambiguatedEntries(currRawMessages, currPart);
-  const isContinue =
-    Boolean(options?.isContinue) ||
-    (currEntries.length > 0 && isContinueMessage(currRawMessages[currEntries[currEntries.length - 1].index]));
-  let lastNonContinueCurrPos = currEntries.length - 1;
-  while (
-    lastNonContinueCurrPos >= 0 &&
-    isContinueMessage(currRawMessages[currEntries[lastNonContinueCurrPos].index])
-  ) {
-    lastNonContinueCurrPos -= 1;
-  }
-  // During Continue, require exact fingerprint match for ALL surviving history including the
-  // previously active turn (which is now historical before the new partial reply + Continue).
-  // During normal (non-Continue) turns, retain the last-turn exemption for reroll/edit and
-  // sibling-plugin reformatting of the previous active turn (H3-R16).
-  const isExemptActiveTurnEdit = (prevPos, _currPos) =>
-    !isContinue && prevPos === prevEntries.length - 1;
 
   const prevById = new Map();
   for (const pe of prevEntries) {
@@ -7558,168 +3835,15 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
   }
 
   const currById = new Map();
-  const currPosById = new Map();
   let hasNewTailTurns = false;
   let minCurrStoreIdx = Infinity;
-  for (let ci = 0; ci < currEntries.length; ci++) {
-    const ce = currEntries[ci];
+  for (const ce of currEntries) {
     if (!prevById.has(ce.id)) hasNewTailTurns = true;
     currById.set(ce.id, ce);
-    currPosById.set(ce.id, ci);
     if (chatIdToIndex && chatIdToIndex.has(ce.id)) {
       const sIdx = chatIdToIndex.get(ce.id);
       if (sIdx < minCurrStoreIdx) minCurrStoreIdx = sIdx;
     }
-  }
-
-  const frontTrimmedIds = new Set();
-  const survivingChatIds = new Set();
-  const rewrittenIndices = [];
-  const rewrittenIndexSet = new Set();
-  let rewrittenCount = 0;
-  let midDeletedCount = 0;
-  let anonAssistantHistoryMutated = false;
-  let chatCleared = false;
-  let growingMarkerShift = false;
-  let firstTrimmedPrevIdx = -1;
-
-  const markRewritten = (currIdx) => {
-    if (Number.isInteger(currIdx) && rewrittenIndexSet.has(currIdx)) return;
-    if (Number.isInteger(currIdx)) {
-      rewrittenIndexSet.add(currIdx);
-      rewrittenIndices.push(currIdx);
-    }
-    rewrittenCount += 1;
-  };
-
-  const markTrimmed = (pe) => {
-    frontTrimmedIds.add(pe.id);
-    if (firstTrimmedPrevIdx === -1 || pe.index < firstTrimmedPrevIdx) {
-      firstTrimmedPrevIdx = pe.index;
-    }
-  };
-
-  // Verify that no raw messages (including unmarked user/assistant turns not in `chatMessageIds`)
-  // were inserted, removed, or mutated between immediately consecutive surviving chat turns
-  // (e.g. `U2 A2 [inserted-user inserted-reply] U3 A3` during Continue — H3-R16).
-  const checkRawInterTurnGap = (prevPairA, prevPairB, currPairA, currPairB) => {
-    if (!prevPairA || !prevPairB || !currPairA || !currPairB) return;
-    if (prevPairB.p !== prevPairA.p + 1) return;
-    const prevGap = [];
-    for (let i = prevPairA.index + 1; i < prevPairB.index; i++) {
-      const m = prevRawMessages[i];
-      if (m && !isDeltaMessage(m)) prevGap.push(m);
-    }
-    const currGap = [];
-    for (let i = currPairA.index + 1; i < currPairB.index; i++) {
-      const m = currRawMessages[i];
-      if (m && !isDeltaMessage(m)) currGap.push(m);
-    }
-    if (prevGap.length === currGap.length) {
-      let same = true;
-      for (let i = 0; i < prevGap.length; i++) {
-        if (messageFingerprint(prevGap[i]) !== messageFingerprint(currGap[i])) {
-          same = false;
-          break;
-        }
-      }
-      if (same) return;
-    }
-    // Flag inserted/removed/mutated `user`/`assistant` chat turns between immediately consecutive
-    // surviving chat turns, while preserving inline `system` status messages (H3-R5, H3-R16).
-    const hasChatRoleDiff =
-      currGap.some((m) => m.role === 'user' || m.role === 'assistant') ||
-      prevGap.some((m) => m.role === 'user' || m.role === 'assistant');
-    if (hasChatRoleDiff) {
-      markRewritten(currPairA.index + 1);
-    }
-  };
-
-  // Order-preserving full-suffix sliding alignment handles duplicate anonymous turn IDs
-  // (e.g. `[X1, A1, X2, A2, X3]` -> `[X2, A2, X3, A3, X4]`) without misaligning `X1` onto `X2`
-  // or corrupting `firstTrimmedPrevIdx` / `currSlidingStartIdx` (H3-R4).
-  const seqSlide =
-    prevEntries.length > 0 && currEntries.length > 0
-      ? alignChatEntrySequences(prevEntries, currEntries)
-      : null;
-  if (
-    seqSlide &&
-    seqSlide.matchedFullSuffix &&
-    seqSlide.slidePrevStart > seqSlide.pinLen &&
-    seqSlide.slidePrevStart < prevEntries.length
-  ) {
-    for (let p = 0; p < seqSlide.pinLen; p++) {
-      const pe = prevEntries[p];
-      const ce = currEntries[p];
-      survivingChatIds.add(pe.id);
-      if (!isExemptActiveTurnEdit(p, p) && ce.fp !== pe.fp) {
-        markRewritten(ce.index);
-      }
-      if (p > 0) {
-        checkRawInterTurnGap(
-          { p: p - 1, index: prevEntries[p - 1].index },
-          { p, index: pe.index },
-          currEntries[p - 1],
-          ce
-        );
-      }
-    }
-    for (let p = seqSlide.pinLen; p < seqSlide.slidePrevStart; p++) {
-      const pe = prevEntries[p];
-      if (
-        seqSlide.pinLen > 0 &&
-        hasLiveStore &&
-        !pe.baseId.startsWith('anon:') &&
-        !pe.baseId.startsWith('idx:')
-      ) {
-        const existsInStore = allStoreIds.has(pe.baseId);
-        const isDisabled = Boolean(disabledStoreIds && disabledStoreIds.has(pe.baseId));
-        const storeIdx = chatIdToIndex && chatIdToIndex.has(pe.baseId) ? chatIdToIndex.get(pe.baseId) : null;
-        if (existsInStore && (!isDisabled || (storeIdx !== null && storeIdx < minCurrStoreIdx))) {
-          markTrimmed(pe);
-        } else {
-          midDeletedCount += 1;
-        }
-      } else {
-        markTrimmed(pe);
-      }
-    }
-    for (let j = 0; j < seqSlide.suffixMatchLen; j++) {
-      const p = seqSlide.slidePrevStart + j;
-      const c = seqSlide.pinLen + j;
-      const pe = prevEntries[p];
-      const ce = currEntries[c];
-      survivingChatIds.add(pe.id);
-      if (!isExemptActiveTurnEdit(p, c) && ce.fp !== pe.fp) {
-        markRewritten(ce.index);
-      }
-      if (j > 0) {
-        checkRawInterTurnGap(
-          { p: p - 1, index: prevEntries[p - 1].index },
-          { p, index: pe.index },
-          currEntries[c - 1],
-          ce
-        );
-      }
-    }
-    return {
-      rewrittenCount,
-      deletedCount: midDeletedCount,
-      midDeletedCount,
-      frontTrimmedCount: frontTrimmedIds.size,
-      frontTrimmedIds,
-      survivingChatIds,
-      chatCleared: false,
-      growingMarkerShift: false,
-      rewrittenIndices,
-      prevChatCount: prevEntries.length,
-      currChatCount: currPart.chatIndices.length,
-      firstTrimmedPrevIdx,
-      currSlidingStartIdx:
-        frontTrimmedIds.size > 0
-          ? currEntries[seqSlide.pinLen]?.index ?? currPart.trailingChatStart
-          : -1,
-    };
   }
 
   // Find first and last surviving previous chat positions.
@@ -7731,6 +3855,22 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
       lastSurvivingPos = p;
     }
   }
+
+  const frontTrimmedIds = new Set();
+  const survivingChatIds = new Set();
+  const rewrittenIndices = [];
+  let rewrittenCount = 0;
+  let midDeletedCount = 0;
+  let chatCleared = false;
+  let growingMarkerShift = false;
+  let firstTrimmedPrevIdx = -1;
+
+  const markTrimmed = (pe) => {
+    frontTrimmedIds.add(pe.id);
+    if (firstTrimmedPrevIdx === -1 || pe.index < firstTrimmedPrevIdx) {
+      firstTrimmedPrevIdx = pe.index;
+    }
+  };
 
   if (firstSurvivingPos === -1) {
     if (prevEntries.length > 0) {
@@ -7779,14 +3919,8 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
         missingAfterPositions.push(p);
       }
     }
-    const lastSurvivingCurrPos =
-      lastSurvivingPos >= 0 ? currPosById.get(prevEntries[lastSurvivingPos].id) : -1;
-    const survivingTailShiftedLeft =
-      lastSurvivingPos >= 0 && lastSurvivingCurrPos >= 0 && lastSurvivingCurrPos < lastSurvivingPos;
     const isContiguousSplitSlide =
-      firstSurvivingPos === 0 &&
       hasNewTailTurns &&
-      survivingTailShiftedLeft &&
       missingAfterPositions.length > 0 &&
       missingAfterPositions[missingAfterPositions.length - 1] < lastSurvivingPos &&
       missingAfterPositions.every(
@@ -7799,78 +3933,13 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
       const pe = prevEntries[p];
       const currEntry = currById.get(pe.id);
       if (!currEntry) {
-        if (isContinue && p > lastSurvivingPos) {
-          // During Continue, any missing/replaced previous trailing turn AFTER `lastSurvivingPos`
-          // (whether anonymous, removable-only, or formerly marked whose marker disappeared)
-          // means the previously active turn was edited or deleted — never treat as a front trim (H3-R20).
-          const approxIdx =
-            lastSurvivingCurrPos >= 0 && currEntries[lastSurvivingCurrPos + 1]
-              ? currEntries[lastSurvivingCurrPos + 1].index
-              : currEntries[currEntries.length - 1]?.index;
-          markRewritten(approxIdx);
-          continue;
-        }
         if (pe.id.startsWith('idx:')) {
           markTrimmed(pe);
         } else if (pe.id.startsWith('anon:')) {
-          // Distinguish genuine anonymous assistant-history edits/deletions from harmless marker
-          // changes (where the same assistant text survives in `currEntries` or the live store, H6-R34).
-          const isAnonAssistant = pe.msg?.role === 'assistant';
-          const currHasSameFp = isAnonAssistant && currEntries.some((ce) => ce.fp === pe.fp);
-          const storeFps = chatMeta?.storeTurnFingerprints;
-          const peTrimmed =
-            isAnonAssistant && typeof pe.msg?.content === 'string' ? pe.msg.content.trim() : '';
-          const stillInLiveStore = Boolean(
-            isAnonAssistant &&
-              peTrimmed &&
-              storeFps &&
-              storeFps.size > 0 &&
-              storeFps.has(`assistant\0${peTrimmed}`)
-          );
-          const isGenuineAnonAssistantLoss = isAnonAssistant && !currHasSameFp && !stillInLiveStore;
-
-          if (p > lastSurvivingPos && isGenuineAnonAssistantLoss) {
-            anonAssistantHistoryMutated = true;
-            const offset = p - lastSurvivingPos;
-            const candidateCurr =
-              lastSurvivingCurrPos >= 0 ? currEntries[lastSurvivingCurrPos + offset] : null;
-            if (candidateCurr?.msg?.role === 'assistant') {
-              markRewritten(candidateCurr.index);
-            } else {
-              midDeletedCount += 1;
-            }
-          } else if (p > lastSurvivingPos && isGrowingChat) {
-            // Trailing `anon:` user turn AFTER `lastSurvivingPos` mutated in place while the chat
-            // grew (e.g. previous active user turn reformatted by a sibling plugin). It is NOT a
+          if (p > lastSurvivingPos && isGrowingChat) {
+            // Trailing `anon:` message AFTER `lastSurvivingPos` mutated in place while the chat
+            // grew (e.g. previous active turn reformatted by a sibling plugin). It is NOT a
             // sliding-window front trim and NOT a deletion — let normal append-only diff handle it!
-          } else if (p < lastSurvivingPos) {
-            // Classify each missing anonymous entry relative to its IMMEDIATE surrounding surviving
-            // anchors `(leftP -> leftC, rightP -> rightC)` so a genuine front trim (`U1 A1` slid out)
-            // NEVER masks an in-place edit (`Reply2 -> Reply2-edited` between surviving `U2` and `U3`)
-            // or a mid-chat deletion as another eviction (H3-R10, H3-R13).
-            let leftP = p - 1;
-            while (leftP >= firstSurvivingPos && !currPosById.has(prevEntries[leftP].id)) {
-              leftP -= 1;
-            }
-            let rightP = p + 1;
-            while (rightP <= lastSurvivingPos && !currPosById.has(prevEntries[rightP].id)) {
-              rightP += 1;
-            }
-            const leftC = leftP >= firstSurvivingPos ? currPosById.get(prevEntries[leftP].id) : -1;
-            const rightC = rightP <= lastSurvivingPos ? currPosById.get(prevEntries[rightP].id) : -1;
-            const currGap = leftC >= 0 && rightC >= 0 ? rightC - leftC - 1 : -1;
-            if (leftC >= 0 && rightC >= 0 && (rightC <= leftC || currGap > 0)) {
-              const approxCurrPos =
-                rightC > leftC ? Math.min(rightC - 1, leftC + (p - leftP)) : leftC;
-              markRewritten(currEntries[approxCurrPos]?.index);
-              if (isGenuineAnonAssistantLoss) {
-                anonAssistantHistoryMutated = true;
-              }
-            } else if (isContiguousSplitSlide && currGap === 0) {
-              markTrimmed(pe);
-            } else {
-              midDeletedCount += 1;
-            }
           } else if (hasNewTailTurns || isContiguousSplitSlide) {
             markTrimmed(pe);
           } else {
@@ -7900,52 +3969,11 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
         }
       } else {
         survivingChatIds.add(pe.id);
-        const currPos = currPosById.get(pe.id);
-        // Check historical edits (only exempt genuine reroll/edit of the still-active last turn, H3-R16)
-        if (!isExemptActiveTurnEdit(p, currPos) && currEntry.fp !== pe.fp) {
-          markRewritten(currEntry.index);
+        // Check historical edits (ignore the very last turn if it's being rerolled/edited)
+        if (p < prevEntries.length - 1 && currEntry.fp !== pe.fp) {
+          rewrittenCount += 1;
+          rewrittenIndices.push(currEntry.index);
         }
-      }
-    }
-
-    // Require complete, strictly ordered, gap-free correspondence across surviving historical turns
-    // so inserted interior turns (`U2 A2 inserted-user inserted-reply U3 A3`), reordered turns, or
-    // leading unexpected turns before the first surviving turn are never accepted as clean sliding (H3-R16).
-    const survivingPairs = [];
-    for (let p = firstSurvivingPos; p < prevEntries.length; p++) {
-      const pe = prevEntries[p];
-      const c = currPosById.get(pe.id);
-      if (c !== undefined) {
-        survivingPairs.push({ p, c, ce: currEntries[c] });
-      }
-    }
-    if (survivingPairs.length > 0 && firstSurvivingPos > 0 && survivingPairs[0].c > 0) {
-      for (let ci = 0; ci < survivingPairs[0].c; ci++) {
-        const ce = currEntries[ci];
-        if (ce && !isContinueMessage(currRawMessages[ce.index])) {
-          markRewritten(ce.index);
-        }
-      }
-    }
-    for (let si = 1; si < survivingPairs.length; si++) {
-      const prevPair = survivingPairs[si - 1];
-      const nextPair = survivingPairs[si];
-      if (nextPair.c <= prevPair.c) {
-        markRewritten(nextPair.ce.index);
-      } else if (nextPair.c - prevPair.c > 1) {
-        for (let ci = prevPair.c + 1; ci < nextPair.c; ci++) {
-          const ce = currEntries[ci];
-          if (ce && !isContinueMessage(currRawMessages[ce.index])) {
-            markRewritten(ce.index);
-          }
-        }
-      } else {
-        checkRawInterTurnGap(
-          { p: prevPair.p, index: prevEntries[prevPair.p].index },
-          { p: nextPair.p, index: prevEntries[nextPair.p].index },
-          prevPair.ce,
-          nextPair.ce
-        );
       }
     }
   }
@@ -7970,7 +3998,6 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
     rewrittenCount,
     deletedCount: midDeletedCount,
     midDeletedCount,
-    anonAssistantHistoryMutated,
     frontTrimmedCount: frontTrimmedIds.size,
     frontTrimmedIds,
     survivingChatIds,
@@ -7984,55 +4011,14 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
   };
 }
 
-function extractGreetingCandidates(charObj, chatObj) {
-  const seen = new Set();
-  const out = [];
-  const add = (val) => {
-    if (typeof val !== 'string') return;
-    const trimmed = val.replace(/\r\n?/g, '\n').trim();
-    if (!trimmed || seen.has(trimmed)) return;
-    seen.add(trimmed);
-    out.push(trimmed);
-  };
-  const alt = Array.isArray(charObj?.alternateGreetings) ? charObj.alternateGreetings : [];
-  // Strictly honor explicit `chat.fmIndex` selection when provided by the host (H6-4):
-  // `-1` selects only `firstMessage`; `>= 0` selects only `alternateGreetings[fmIndex]`.
-  if (Number.isInteger(chatObj?.fmIndex)) {
-    if (chatObj.fmIndex === -1) {
-      add(charObj?.firstMessage);
-      return out;
-    }
-    if (chatObj.fmIndex >= 0 && chatObj.fmIndex < alt.length) {
-      add(alt[chatObj.fmIndex]);
-      return out;
-    }
-  }
-  add(charObj?.firstMessage);
-  for (const g of alt) {
-    if (out.length >= 32) break;
-    add(g);
-  }
-  if (Array.isArray(charObj?.group_only_greetings)) {
-    for (const g of charObj.group_only_greetings) {
-      if (out.length >= 32) break;
-      add(g);
-    }
-  }
-  if (typeof chatObj?.greeting === 'string') {
-    add(chatObj.greeting);
-  }
-  return out;
-}
-
-function extractChatMetaFromChatObj(chatObj, charObj = null, charName = '') {
+function extractChatMetaFromChatObj(chatObj) {
   const allChatIds = new Set();
   const disabledChatIds = new Set();
-  const chatIdToIndex = new Map();
   const storeTurnFingerprints = new Set();
-  const storeTurnSequence = [];
+  const chatIdToIndex = new Map();
+  const recentTexts = [];
   let lastActiveUserData = '';
   let lastActiveUserChatId = '';
-  let activeMessageCount = 0;
 
   const msgs = Array.isArray(chatObj?.message) ? chatObj.message : [];
   let allBeforeIdx = -1;
@@ -8057,17 +4043,16 @@ function extractChatMetaFromChatObj(chatObj, charObj = null, charName = '') {
       chatIdToIndex.set(cid, i);
       if (isDis) disabledChatIds.add(cid);
     }
-    if (!isDis) {
-      activeMessageCount += 1;
-      const normRole = entry.role === 'user' ? 'user' : 'assistant';
-      const dataStr = typeof entry.data === 'string' ? entry.data.trim() : '';
-      const fp = dataStr ? `${normRole}\0${dataStr}` : '';
-      if (fp) {
-        storeTurnFingerprints.add(fp);
+    if (!isDis && typeof entry.data === 'string' && entry.data.trim()) {
+      const trimmedData = entry.data.trim();
+      const role = entry.role === 'char' ? 'assistant' : entry.role;
+      if (role === 'user' || role === 'assistant') {
+        storeTurnFingerprints.add(`${role}\0${trimmedData}`);
       }
-      storeTurnSequence.push({ id: cid, role: normRole, fp, rawText: dataStr });
-      if (entry.role === 'user' && dataStr) {
-        lastActiveUserData = dataStr;
+      recentTexts.push(trimmedData);
+      if (recentTexts.length > 2) recentTexts.shift();
+      if (entry.role === 'user') {
+        lastActiveUserData = trimmedData;
         lastActiveUserChatId = cid;
       }
     }
@@ -8076,25 +4061,14 @@ function extractChatMetaFromChatObj(chatObj, charObj = null, charName = '') {
   return {
     allChatIds,
     disabledChatIds,
-    chatIdToIndex,
     storeTurnFingerprints,
-    storeTurnSequence,
+    chatIdToIndex,
+    recentTexts,
     lastActiveUserData,
     lastActiveUserChatId,
     storeMessageCount: msgs.length,
-    activeMessageCount,
-    greetingCandidates: extractGreetingCandidates(charObj, chatObj),
-    chatFmIndex: Number.isInteger(chatObj?.fmIndex) ? chatObj.fmIndex : null,
-    charName: typeof charName === 'string' ? charName : '',
   };
 }
-
-/**
- * @param {RisuaiApi | null | undefined} api
- * @param {RisuMessage[]} messages
- * @param {JevcacheSettings} settings
- * @returns {Promise<ChatScope>}
- */
 async function resolveChatScope(api, messages, settings) {
   let charId = 'default';
   let chatId = 'default';
@@ -8106,10 +4080,10 @@ async function resolveChatScope(api, messages, settings) {
   const lorebookEntries = [];
   let lorebookCatalogLoaded = false;
   let lorebookCatalogFailed = false;
+  let charGlobalLoreRef = null;
+  let chatLocalLoreRef = null;
 
   if (api) {
-    let charGlobalLoreRef = null;
-    let chatLocalLoreRef = null;
     try {
       const charIdx =
         typeof api.getCurrentCharacterIndex === 'function'
@@ -8136,74 +4110,26 @@ async function resolveChatScope(api, messages, settings) {
       }
 
       // 2. Fetch character metadata (chaId/name) and fallback chat object if needed.
-      // Prefer index-bound `getCharacterFromIndex(charIdx)` when available so switching characters
-      // during an async lookup never mixes charIdx's chat with a different character's chaId (H6-R5).
       let char = null;
-      if (charIdx >= 0 && typeof api.getCharacterFromIndex === 'function') {
-        try {
-          char = await api.getCharacterFromIndex(charIdx);
-        } catch {
-          char = null;
-        }
-      }
-      if (!char && typeof api.getCharacter === 'function') {
+      if (typeof api.getCharacter === 'function') {
         try {
           char = await api.getCharacter();
         } catch {
           char = null;
         }
       }
-      // If `getCharacterFromIndex` returned a lightweight character projection without greeting
-      // or lorebook fields, safely supplement ONLY `firstMessage` / `alternateGreetings` /
-      // `globalLore` from `getCharacter()` when `chaId` matches identically (never crossing
-      // characters, H6-R5).
-      const hasAnyGreetingFields = (c) =>
-        Boolean(
-          c &&
-            typeof c === 'object' &&
-            ((typeof c.firstMessage === 'string' && c.firstMessage.trim()) ||
-              (Array.isArray(c.alternateGreetings) &&
-                c.alternateGreetings.some((g) => typeof g === 'string' && g.trim())))
-        );
-      const hasGlobalLoreField = (c) => Boolean(c && typeof c === 'object' && Array.isArray(c.globalLore));
-      if (
-        char &&
-        (!hasAnyGreetingFields(char) || !hasGlobalLoreField(char)) &&
-        char.chaId &&
-        typeof api.getCharacter === 'function'
-      ) {
+      if (!char && charIdx >= 0 && typeof api.getCharacterFromIndex === 'function') {
         try {
-          const liveChar = await api.getCharacter();
-          if (
-            liveChar &&
-            typeof liveChar === 'object' &&
-            liveChar.chaId &&
-            String(liveChar.chaId) === String(char.chaId) &&
-            (hasAnyGreetingFields(liveChar) || hasGlobalLoreField(liveChar))
-          ) {
-            char = {
-              ...char,
-              firstMessage: char.firstMessage || liveChar.firstMessage,
-              alternateGreetings:
-                Array.isArray(char.alternateGreetings) && char.alternateGreetings.length > 0
-                  ? char.alternateGreetings
-                  : liveChar.alternateGreetings,
-              group_only_greetings:
-                Array.isArray(char.group_only_greetings) && char.group_only_greetings.length > 0
-                  ? char.group_only_greetings
-                  : liveChar.group_only_greetings,
-              globalLore: Array.isArray(char.globalLore) ? char.globalLore : liveChar.globalLore,
-            };
-          }
+          char = await api.getCharacterFromIndex(charIdx);
         } catch {
-          // Keep index-bound char untouched
+          char = null;
         }
       }
 
       if (char && typeof char === 'object') {
         charId = String(char.chaId || (charIdx >= 0 ? `idx_${charIdx}` : 'default'));
         charName = String(char.nickname || char.name || '');
-        if (Array.isArray(char.globalLore)) {
+        if (Array.isArray(char.globalLore) && char.globalLore.length > 0) {
           charGlobalLoreRef = char.globalLore;
         }
         if (!chat && chatIdx >= 0 && Array.isArray(char.chats) && char.chats[chatIdx]) {
@@ -8218,11 +4144,11 @@ async function resolveChatScope(api, messages, settings) {
 
       if (chat && typeof chat === 'object') {
         chatId = String(chat.id || (chatIdx >= 0 ? `chat_${chatIdx}` : 'default'));
-        if (Array.isArray(chat.localLore)) {
+        if (Array.isArray(chat.localLore) && chat.localLore.length > 0) {
           chatLocalLoreRef = chat.localLore;
         }
         if (Array.isArray(chat.message)) {
-          chatMeta = extractChatMetaFromChatObj(chat, char, charName);
+          chatMeta = extractChatMetaFromChatObj(chat);
           storeMessageCount = chatMeta.storeMessageCount;
           for (const cid of chatMeta.allChatIds) {
             chatMessageIds.add(cid);
@@ -8238,57 +4164,31 @@ async function resolveChatScope(api, messages, settings) {
     const needLorebookHints = settings?.useLorebookHints !== false;
     const needDynamicLorebooks = settings?.dynamicLorebookIsolation !== false;
     if (needLorebookHints || needDynamicLorebooks) {
-      const mergedRawEntries = [];
-      const seenEntrySig = new Set();
-      const pushLoreEntry = (e) => {
-        if (!e || typeof e !== 'object') return;
-        const body = typeof e.content === 'string' ? e.content : '';
-        const sig = `${e.id ?? ''}\x00${e.comment ?? ''}\x00${e.key ?? ''}\x00${body}`;
-        if (seenEntrySig.has(sig)) return;
-        seenEntrySig.add(sig);
-        mergedRawEntries.push(e);
-      };
-
+      let primary = null;
       if (typeof api.getCurrentLorebookEntries === 'function') {
         try {
-          const entries = await api.getCurrentLorebookEntries();
-          if (Array.isArray(entries)) {
-            lorebookCatalogLoaded = true;
-            for (const e of entries) pushLoreEntry(e);
-          }
+          primary = await api.getCurrentLorebookEntries();
         } catch {
-          // Optional metadata only — mark outage so isolated scopes can fail open cleanly (P1-LB-R8)
           lorebookCatalogFailed = true;
         }
       }
-
-      // Supplement from `char.globalLore` and `chat.localLore` when `getCurrentLorebookEntries`
-      // is unavailable or omits character/chat lorebooks (never masking an explicit API outage).
-      if (!lorebookCatalogFailed) {
-        if (Array.isArray(charGlobalLoreRef)) {
-          lorebookCatalogLoaded = true;
-          for (const e of charGlobalLoreRef) pushLoreEntry(e);
-        }
-        if (Array.isArray(chatLocalLoreRef)) {
-          lorebookCatalogLoaded = true;
-          for (const e of chatLocalLoreRef) pushLoreEntry(e);
-        }
-      }
-
-      for (const e of mergedRawEntries) {
-        if (needDynamicLorebooks) {
-          lorebookEntries.push(e);
-        }
-        if (needLorebookHints) {
-          const body = typeof e.content === 'string' ? e.content.trim() : '';
-          if (!body || body.length < 12) continue;
+      // An explicit API outage must not leave us with a partial catalog.
+      const seenEntrySig = new Set();
+      const sources = lorebookCatalogFailed ? [] : [primary, charGlobalLoreRef, chatLocalLoreRef];
+      for (const source of sources) {
+        if (!Array.isArray(source)) continue;
+        lorebookCatalogLoaded = true;
+        for (const e of source) {
+          if (typeof e?.content !== 'string') continue;
+          const sig = JSON.stringify([e.id ?? null, e.comment ?? null, e.key ?? null, e.content]);
+          if (seenEntrySig.has(sig)) continue;
+          seenEntrySig.add(sig);
+          if (needDynamicLorebooks) lorebookEntries.push(e);
+          if (!needLorebookHints) continue;
+          const body = e.content.trim();
           const name = String(e.comment || e.key || '').trim();
-          if (!name) continue;
-          lorebookHints.push({
-            name,
-            snippet: body.slice(0, 120),
-            alwaysActive: Boolean(e.alwaysActive),
-          });
+          if (!name || body.length < 12) continue;
+          lorebookHints.push({ name, snippet: body.slice(0, 120), alwaysActive: Boolean(e.alwaysActive) });
         }
       }
     }
@@ -9118,6 +5018,7 @@ function isPreChatMessageIsolatable(msg, chatMessageIds) {
     return false;
   }
   if (hasMultimodal(msg)) return false;
+  if (cacheStamp(msg)) return false;
   if (isJevcacheSyntheticMessage(msg)) return false;
   // Allow `role: 'system'` lorebook cards strictly inside preChat (already bounded before
   // `chatStart` / `[Start a new chat]`) even when RisuAI tags them `removable: true` for context
@@ -9830,9 +5731,7 @@ function checkFastPath(
   currRawMessages,
   chatMessageIds,
   historyInfo = null,
-  postCountOverride = null,
-  chatMeta = null,
-  prevChatMeta = undefined
+  postCountOverride = null
 ) {
   const hasSlidingSplit = Boolean(
     historyInfo &&
@@ -9840,12 +5739,11 @@ function checkFastPath(
       Number.isInteger(historyInfo.firstTrimmedPrevIdx) &&
       historyInfo.firstTrimmedPrevIdx >= 0
   );
-  const effectivePrevMeta = prevChatMeta !== undefined ? prevChatMeta : chatMeta;
   const prevZone = extractPrefixZone(
     prevRawMessages,
     chatMessageIds,
     hasSlidingSplit ? historyInfo.firstTrimmedPrevIdx : null,
-    effectivePrevMeta,
+    null,
     postCountOverride
   );
   const currZone = extractPrefixZone(
@@ -9854,7 +5752,7 @@ function checkFastPath(
     hasSlidingSplit && Number.isInteger(historyInfo.currSlidingStartIdx) && historyInfo.currSlidingStartIdx >= 0
       ? historyInfo.currSlidingStartIdx
       : null,
-    chatMeta,
+    null,
     postCountOverride
   );
 
@@ -9923,567 +5821,39 @@ function checkFastPath(
   };
 }
 
-const MAX_INDEXED_LINES = 50_000;
-function encodeFieldToken(raw) {
-  return String(raw || '').replace(/[%+,:|/[\]]/g, (ch) =>
-    `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`
-  );
-}
-
-function buildLineStarts(text) {
-  const starts = [0];
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) === 10) starts.push(i + 1);
-  }
-  return starts;
-}
-
-function offsetToLineIndex(lineStarts, offset) {
-  let lo = 0;
-  let hi = lineStarts.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (lineStarts[mid] <= offset) lo = mid;
-    else hi = mid - 1;
-  }
-  return lo;
-}
-
-function extractXmlAttrInfo(attrChunk, allowedKeys = null) {
-  if (!attrChunk) return null;
-  const attrs = new Map();
-  const attrRe = /\b([A-Za-z_][\w:-]*)\s*=\s*(?:"([^"]{1,64})"|'([^']{1,64})'|([^\s"'=<>`]{1,64}))/g;
-  let m;
-  while ((m = attrRe.exec(attrChunk)) !== null) {
-    const rawKey = m[1];
-    const k = rawKey.toLowerCase();
-    const rawVal = String(m[2] ?? m[3] ?? m[4] ?? '').trim();
-    const normVal = normalizeFieldLabel(rawVal, { allowPureNumber: true });
-    if (normVal && !attrs.has(k)) {
-      attrs.set(k, {
-        attrId: `${k}=${normVal}`,
-        attrDisplay: `${rawKey}="${rawVal.replace(/["<>]/g, '')}"`,
-      });
-    }
-  }
-  const priority =
-    Array.isArray(allowedKeys) && allowedKeys.length > 0
-      ? allowedKeys
-      : ['id', 'name', 'key', 'char', 'character', 'entity', 'label', 'slot', 'type'];
-  for (const key of priority) {
-    if (attrs.has(key)) return attrs.get(key);
-  }
-  return null;
-}
-
-function extractOwnerHeaderInfo(line) {
-  const trimmed = String(line || '').trim();
-  if (!trimmed || trimmed.length > 96) return null;
-  // Bracketed entity header: [Alice], [파티원 A]
-  const br = trimmed.match(/^\[([^\[\]\r\n]{1,48})\]\s*:?\s*$/);
-  if (br) {
-    const display = br[1].trim();
-    const key = normalizeFieldLabel(display);
-    return key ? { key, display, kind: 'section' } : null;
-  }
-  // Markdown subheading: ### Alice
-  const md = trimmed.match(/^#{1,6}\s+(.{1,60})$/);
-  if (md) {
-    const display = md[1].trim();
-    const key = normalizeFieldLabel(display);
-    return key ? { key, display, kind: 'section' } : null;
-  }
-  // Bold-only entity header: **Alice** or **Alice**:
-  const bold = trimmed.match(/^\*\*([^*\r\n]{1,48})\*\*\s*:?\s*$/);
-  if (bold) {
-    const display = bold[1].trim();
-    const key = normalizeFieldLabel(display);
-    return key ? { key, display, kind: 'section' } : null;
-  }
-  // Explicit entity name line: Name: Alice / 이름: 앨리스 / Character: Bob
-  // Deliberately excludes mutable attributes like Title/Class/Role/대상(target) so changing
-  // an interaction target or title never mutates the persistent owner key of sibling fields (H1-R15, H1-R27).
-  const named = trimmed.match(
-    /^(?:[-*•+▪▫◆◇▶▷]\s+)?(name|이름|character|캐릭터|캐릭|인물|member|npc|pc)\s*[:：=]\s*([^\r\n]{1,48})$/i
-  );
-  if (named) {
-    const fieldKey = named[1].toLowerCase();
-    const display = named[2].trim();
-    const key = normalizeFieldLabel(display);
-    return key ? { key, display, kind: 'named_field', fieldKey } : null;
-  }
-  return null;
-}
-
-function extractSubSectionHeaderInfo(line) {
-  const trimmed = String(line || '').trim();
-  if (!trimmed || trimmed.length > 28) return null;
-  if (/^<\/?[A-Za-z가-힣_]/.test(trimmed)) return null;
-  if (/[:：=]/.test(trimmed)) return null;
-  if (/[.!?。！？,]$/.test(trimmed)) return null;
-  if (trimmed.split(/\s+/).length > 3) return null;
-  if (extractOwnerHeaderInfo(trimmed)) return null;
-  const key = normalizeFieldLabel(trimmed);
-  if (!key || /^\d+$/.test(key)) return null;
-  return { key, display: trimmed };
-}
-
-function extractOwnerHeaderLabel(line) {
-  return extractOwnerHeaderInfo(line)?.key || null;
-}
-
-function parseAllXmlBlocks(text, lineStarts, lines) {
-  /** @type {XmlBlock[]} */
+/**
+ * Find enclosing balanced XML/HTML tags around a character span [start, end].
+ */
+function findEnclosingXmlBlocks(text, start, end) {
   const blocks = [];
-  const tagRe = /<(\/?)([A-Za-z가-힣_][A-Za-z0-9가-힣_:-]*)(\s[^<>]*)?(\/?)>/g;
+  const tagRe = /<(\/?)([A-Za-z가-힣_][A-Za-z0-9가-힣_:-]*)(?:\s[^<>]*)?(\/?)>/g;
   const stack = [];
   let match;
   while ((match = tagRe.exec(text)) !== null) {
     const isClose = match[1] === '/';
     const name = match[2];
-    const attrChunk = match[3] || '';
-    const isSelfClose = match[4] === '/';
+    const isSelfClose = match[3] === '/';
     if (isSelfClose) continue;
     if (!isClose) {
-      const attrInfo = extractXmlAttrInfo(attrChunk);
-      stack.push({
-        name,
-        attrId: attrInfo?.attrId || null,
-        attrDisplay: attrInfo?.attrDisplay || null,
-        openStart: match.index,
-        openEnd: match.index + match[0].length,
-        parentOpenStart: stack.length > 0 ? stack[stack.length - 1].openStart : -1,
-      });
+      stack.push({ name, openStart: match.index, openEnd: match.index + match[0].length });
     } else {
       for (let s = stack.length - 1; s >= 0; s--) {
         if (stack[s].name.toLowerCase() === name.toLowerCase()) {
           const open = stack.splice(s, 1)[0];
           const closeEnd = match.index + match[0].length;
-          blocks.push({
-            tag: open.name,
-            attrId: open.attrId,
-            attrDisplay: open.attrDisplay,
-            start: open.openStart,
-            end: closeEnd,
-            startLine: offsetToLineIndex(lineStarts, open.openStart),
-            endLine: offsetToLineIndex(lineStarts, Math.max(open.openStart, closeEnd - 1)),
-            parentOpenStart: open.parentOpenStart,
-          });
+          if (open.openStart <= start && closeEnd >= end) {
+            blocks.push({
+              tag: open.name,
+              start: open.openStart,
+              end: closeEnd,
+            });
+          }
           break;
         }
       }
     }
   }
-  // Sort by opening offset so sibling ordinals are deterministic
-  blocks.sort((a, b) => a.start - b.start || b.end - a.end);
-
-  const byOpenStart = new Map();
-  const byParentAndTag = new Map();
-  const tagTotalCounts = new Map();
-  for (let i = 0; i < blocks.length; i++) {
-    const b = blocks[i];
-    byOpenStart.set(b.start, b);
-    const tl = b.tag.toLowerCase();
-    tagTotalCounts.set(tl, (tagTotalCounts.get(tl) || 0) + 1);
-    const gk = `${b.parentOpenStart}:${tl}`;
-    const grp = byParentAndTag.get(gk) || [];
-    grp.push(b);
-    byParentAndTag.set(gk, grp);
-  }
-
-  // Assign stable local instance IDs & human-readable display labels for repeated/attributed tags
-  for (const grp of byParentAndTag.values()) {
-    const isMulti = grp.length > 1;
-    const ownerCandidates = isMulti
-      ? grp.map((b) => {
-          if (b.attrId) return null;
-          let checked = 0;
-          for (let li = b.startLine + 1; li <= b.endLine && checked < 3; li++) {
-            const t = String(lines[li] || '').trim();
-            if (!t || /^<\//.test(t)) continue;
-            checked += 1;
-            const ow = extractOwnerHeaderInfo(t);
-            if (ow) return ow;
-          }
-          return null;
-        })
-      : [];
-    const ownerCounts = new Map();
-    for (const ow of ownerCandidates) {
-      if (ow) ownerCounts.set(ow.key, (ownerCounts.get(ow.key) || 0) + 1);
-    }
-    const localSeen = new Map();
-    for (let i = 0; i < grp.length; i++) {
-      const b = grp[i];
-      let localId;
-      let localDisplay;
-      if (b.attrId) {
-        localId = `${b.tag}[${encodeFieldToken(b.attrId)}]`;
-        localDisplay = `<${b.tag} ${b.attrDisplay}>`;
-      } else if (isMulti) {
-        const ow = ownerCandidates[i];
-        if (ow && ownerCounts.get(ow.key) === 1) {
-          localId = `${b.tag}[owner=${encodeFieldToken(ow.key)}]`;
-          localDisplay = `<${b.tag} (${ow.display})>`;
-        } else {
-          localId = `${b.tag}#${i}`;
-          localDisplay = `<${b.tag} #${i + 1}>`;
-        }
-      } else {
-        localId = b.tag;
-        localDisplay = `<${b.tag}>`;
-      }
-      const seenCount = localSeen.get(localId) || 0;
-      localSeen.set(localId, seenCount + 1);
-      b.localInstanceId = seenCount > 0 ? `${localId}#${seenCount}` : localId;
-      b.localDisplay = seenCount > 0 ? `${localDisplay} #${seenCount + 1}` : localDisplay;
-      b.isDistinctInstance = Boolean(b.attrId || isMulti);
-    }
-  }
-
-  // Build full structural XML ancestor path (`Party/Hero/Stats` vs `Party/Companion/Stats`,
-  // `Party/Member[id=alice]` vs `Party/Member[id=bob]`) AND track ancestor instance IDs
-  // so nested containers never collide and L0/L1/L2/L3 bidirectional invalidation stays exact.
-  for (const b of blocks) {
-    const rawAncestors = [];
-    let cur = b;
-    let depth = 0;
-    while (cur && depth < 64) {
-      rawAncestors.unshift(cur);
-      cur = cur.parentOpenStart >= 0 ? byOpenStart.get(cur.parentOpenStart) : null;
-      depth += 1;
-    }
-    const pathIds = [];
-    const ancestorInstanceIds = [];
-    for (let i = 0; i < rawAncestors.length; i++) {
-      pathIds.push(rawAncestors[i].localInstanceId);
-      ancestorInstanceIds.unshift(pathIds.join('/'));
-    }
-    b.instanceId = ancestorInstanceIds[0];
-    b.ancestorInstanceIds = ancestorInstanceIds;
-    b._rawAncestors = rawAncestors;
-    b.displayPath = b.localDisplay;
-  }
-
-  // Compute minimal distinguishing displayPath across ALL blocks so shared intermediate containers
-  // (e.g. `Party/Hero/Sheet/Stats` vs `Party/Companion/Sheet/Stats`) ALWAYS remain distinguishable
-  // in final Delta `origin` and headings at any nesting depth!
-  const maxDepth = blocks.reduce((m, b) => Math.max(m, b._rawAncestors.length), 1);
-  for (let suffixLen = 1; suffixLen <= maxDepth; suffixLen++) {
-    const pathCounts = new Map();
-    for (const b of blocks) {
-      pathCounts.set(b.displayPath, (pathCounts.get(b.displayPath) || 0) + 1);
-    }
-    let expandedAny = false;
-    for (const b of blocks) {
-      if ((pathCounts.get(b.displayPath) || 0) > 1 && b._rawAncestors.length > suffixLen) {
-        b.displayPath = b._rawAncestors
-          .slice(-(suffixLen + 1))
-          .map((anc) => anc.localDisplay)
-          .join(' > ');
-        expandedAny = true;
-      }
-    }
-    if (!expandedAny) break;
-  }
-  // If any block still has distinct ancestors (e.g. `<Member id="Alice"><Stats>` vs a single `<Stats>`),
-  // ensure distinct ancestor identity is preserved in displayPath too.
-  for (const b of blocks) {
-    if (b._rawAncestors.length > 1) {
-      const hasDistinctAnc = b._rawAncestors.slice(0, -1).some((anc) => anc.isDistinctInstance);
-      if (hasDistinctAnc && !b.displayPath.includes(' > ')) {
-        const distinctAnc = b._rawAncestors.slice(0, -1).filter((anc) => anc.isDistinctInstance).at(-1);
-        if (distinctAnc) {
-          b.displayPath = `${distinctAnc.localDisplay} > ${b.displayPath}`;
-        }
-      }
-    }
-    delete b._rawAncestors;
-  }
-
-  return blocks;
-}
-
-function parseAllMarkdownSections(text, lineStarts, lines) {
-  const headings = [];
-  for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(/^(#{1,4})\s+(.+)$/);
-    if (m) {
-      headings.push({ lineIdx: i, level: m[1].length, title: m[2].trim(), start: lineStarts[i] });
-    }
-  }
-  if (headings.length === 0) return [];
-
-  const titleCounts = new Map();
-  for (const h of headings) {
-    const k = h.title.toLowerCase();
-    titleCounts.set(k, (titleCounts.get(k) || 0) + 1);
-  }
-  const titleSeen = new Map();
-  const sections = [];
-  for (let h = 0; h < headings.length; h++) {
-    const cur = headings[h];
-    let secEnd = text.length;
-    let endLine = lines.length - 1;
-    for (let next = h + 1; next < headings.length; next++) {
-      if (headings[next].level <= cur.level) {
-        secEnd = headings[next].start;
-        endLine = Math.max(cur.lineIdx, headings[next].lineIdx - 1);
-        while (secEnd > cur.start && (text[secEnd - 1] === '\n' || text[secEnd - 1] === '\r')) {
-          secEnd -= 1;
-        }
-        break;
-      }
-    }
-    const normTitle = cur.title.toLowerCase();
-    const ord = titleSeen.get(normTitle) || 0;
-    titleSeen.set(normTitle, ord + 1);
-    const instanceId =
-      (titleCounts.get(normTitle) || 0) > 1 ? `${cur.title}#${ord}` : cur.title;
-    sections.push({
-      heading: cur.title,
-      level: cur.level,
-      start: cur.start,
-      end: secEnd,
-      startLine: cur.lineIdx,
-      endLine,
-      instanceId,
-    });
-  }
-  return sections;
-}
-function createTextStructureIndex(text) {
-  const str = String(text || '');
-  const lines = str.split('\n');
-  const lineStarts = buildLineStarts(str);
-  const xmlBlocks = parseAllXmlBlocks(str, lineStarts, lines);
-  const mdSections = parseAllMarkdownSections(str, lineStarts, lines);
-  const lineFieldCache = new Map(); // enclosingTagLower -> Array(lines.length)
-  const containerStatsCache = new Map();
-
-  const getLineFieldArray = (enclosingTag = '') => {
-    const key = String(enclosingTag || '').toLowerCase();
-    let arr = lineFieldCache.get(key);
-    if (!arr) {
-      arr = new Array(lines.length);
-      lineFieldCache.set(key, arr);
-    }
-    return arr;
-  };
-
-  const getLineFieldId = (lineIdx, enclosingTag = '') => {
-    if (lineIdx < 0 || lineIdx >= lines.length) return null;
-    const arr = getLineFieldArray(enclosingTag);
-    if (arr[lineIdx] === undefined) {
-      arr[lineIdx] = extractSingleLineFieldId(lines[lineIdx], enclosingTag);
-    }
-    return arr[lineIdx];
-  };
-
-  const getContainerStats = (startLine, endLine, enclosingTag = '') => {
-    const sLine = Math.max(0, startLine);
-    const eLine = Math.min(lines.length - 1, endLine);
-    const cKey = `${sLine}:${eLine}:${String(enclosingTag || '').toLowerCase()}`;
-    const cached = containerStatsCache.get(cKey);
-    if (cached) return cached;
-    if (eLine - sLine + 1 > MAX_INDEXED_LINES) {
-      const unknown = { status: 'unknown' };
-      containerStatsCache.set(cKey, unknown);
-      return unknown;
-    }
-    const fieldCounts = new Map();
-    const fieldLines = new Map();
-    const lineOwner = new Map();
-    const lineOwnerKind = new Map();
-    const lineSubParaOrdinal = new Map();
-    const lineSubSection = new Map();
-    const ownerDisplayByKey = new Map();
-    const ownerHeaderCounts = new Map();
-    const ownerHeaderFirstLine = new Map();
-    const ownerSubLabelCounts = new Map();
-    const ownerFieldCounts = new Map();
-    const paraHasField = new Map(); // `${owner}\0${paraOrd}` -> boolean
-    const paraSubCandidate = new Map(); // `${owner}\0${paraOrd}` -> { key, display, lineIdx }
-    const subSectionHeaderLines = new Set();
-    let currentOwner = null;
-    let currentOwnerKind = null;
-    let currentOwnerFieldKey = null;
-    let currentOwnerParaOrd = 0;
-    let sawBlankSinceHeader = false;
-    for (let li = sLine; li <= eLine; li++) {
-      const raw = lines[li];
-      const trimmed = raw.trim();
-      if (!trimmed) {
-        sawBlankSinceHeader = true;
-        continue;
-      }
-      // Skip pure opening/closing container XML tags (`<Party>`, `</Party>`, `<Member id="Alice">`)
-      // so a closing tag after a blank line never gets counted as a phantom owner sub-paragraph (H1-R29).
-      if (/^<\/?[A-Za-z가-힣_][A-Za-z0-9가-힣_:-]*(?:\s[^<>]*)?\/?>$/.test(trimmed)) {
-        continue;
-      }
-      const ownerHdr = extractOwnerHeaderInfo(trimmed);
-      let switchedOwner = false;
-      if (ownerHdr) {
-        // Section headers ([Alice], ### Alice, **Alice**) always establish a new owner.
-        // Explicit entity-name lines (`Name: Alice`, `Name: Bob`) start a new owner at the start
-        // of a container, after a blank line, OR when the SAME record-opening field keyword repeats
-        // consecutively without a blank line (H1-R21), while NEVER letting a different attribute
-        // hijack an existing `Name:`/`이름:` record mid-paragraph (H1-R27).
-        const sameNamedRecordKey =
-          currentOwnerKind === 'named_field' &&
-          ownerHdr.kind === 'named_field' &&
-          ownerHdr.fieldKey &&
-          ownerHdr.fieldKey === currentOwnerFieldKey;
-        if (
-          ownerHdr.kind === 'section' ||
-          !currentOwner ||
-          sawBlankSinceHeader ||
-          sameNamedRecordKey
-        ) {
-          currentOwner = ownerHdr.key;
-          currentOwnerKind = ownerHdr.kind;
-          currentOwnerFieldKey = ownerHdr.fieldKey || null;
-          currentOwnerParaOrd = 0;
-          sawBlankSinceHeader = false;
-          switchedOwner = true;
-          if (!ownerDisplayByKey.has(ownerHdr.key)) {
-            ownerDisplayByKey.set(ownerHdr.key, ownerHdr.display);
-          }
-          if (!ownerHeaderFirstLine.has(ownerHdr.key)) {
-            ownerHeaderFirstLine.set(ownerHdr.key, li);
-          }
-          ownerHeaderCounts.set(ownerHdr.key, (ownerHeaderCounts.get(ownerHdr.key) || 0) + 1);
-        }
-      }
-      const fId = getLineFieldId(li, enclosingTag);
-      if (currentOwner && !switchedOwner && sawBlankSinceHeader) {
-        currentOwnerParaOrd += 1;
-        sawBlankSinceHeader = false;
-        const subHdr = !fId ? extractSubSectionHeaderInfo(trimmed) : null;
-        if (subHdr) {
-          paraSubCandidate.set(`${currentOwner}\0${currentOwnerParaOrd}`, { ...subHdr, lineIdx: li });
-        }
-      }
-      if (currentOwner) {
-        lineOwner.set(li, currentOwner);
-        lineOwnerKind.set(li, currentOwnerKind);
-        lineSubParaOrdinal.set(li, currentOwnerParaOrd);
-      }
-      if (fId) {
-        fieldCounts.set(fId, (fieldCounts.get(fId) || 0) + 1);
-        const list = fieldLines.get(fId);
-        if (list) list.push(li);
-        else fieldLines.set(fId, [li]);
-        if (currentOwner) {
-          const ok = `${currentOwner}\0${fId}`;
-          ownerFieldCounts.set(ok, (ownerFieldCounts.get(ok) || 0) + 1);
-          paraHasField.set(`${currentOwner}\0${currentOwnerParaOrd}`, true);
-        }
-      }
-    }
-    // Only promote a sub-paragraph first line to a named sub-section (`sub:inventory`, `sub:bank`,
-    // `sub:pet`) when that sub-paragraph actually contains structured `Key: Value` fields, AND
-    // record exact confirmed header line indices for coverage completeness checks (H1-R24).
-    const validParaSubSection = new Map();
-    for (const [pk, subHdr] of paraSubCandidate.entries()) {
-      if (!paraHasField.get(pk)) continue;
-      validParaSubSection.set(pk, subHdr);
-      subSectionHeaderLines.add(subHdr.lineIdx);
-      const ow = pk.slice(0, pk.indexOf('\0'));
-      const sk = `${ow}\0${subHdr.key}`;
-      ownerSubLabelCounts.set(sk, (ownerSubLabelCounts.get(sk) || 0) + 1);
-    }
-    for (const [li, ow] of lineOwner.entries()) {
-      const ord = lineSubParaOrdinal.get(li) || 0;
-      if (ord > 0) {
-        const subHdr = validParaSubSection.get(`${ow}\0${ord}`);
-        if (subHdr) lineSubSection.set(li, subHdr);
-      }
-    }
-    const getLineSubScope = (li) => {
-      const ow = lineOwner.get(li);
-      if (!ow) return null;
-      const ord = lineSubParaOrdinal.get(li) || 0;
-      if (ord === 0) return 'main';
-      const sub = lineSubSection.get(li);
-      if (sub && (ownerSubLabelCounts.get(`${ow}\0${sub.key}`) || 0) === 1) {
-        return `sub:${encodeFieldToken(sub.key)}`;
-      }
-      return `sub#${ord}`;
-    };
-    const ownerActiveSubScopes = new Map();
-    for (const [li, ow] of lineOwner.entries()) {
-      const ss = getLineSubScope(li);
-      if (ss && ss !== 'main') {
-        let s = ownerActiveSubScopes.get(ow);
-        if (!s) {
-          s = new Set();
-          ownerActiveSubScopes.set(ow, s);
-        }
-        s.add(ss);
-      }
-    }
-    const ownerSubScopeFieldCounts = new Map();
-    const ownerSubScopeFieldLines = new Map();
-    for (const [fId, linesForField] of fieldLines.entries()) {
-      for (const li of linesForField) {
-        const ow = lineOwner.get(li);
-        if (!ow) continue;
-        const subScope = getLineSubScope(li);
-        const key = `${ow}\0${subScope}\0${fId}`;
-        ownerSubScopeFieldCounts.set(key, (ownerSubScopeFieldCounts.get(key) || 0) + 1);
-        const arr = ownerSubScopeFieldLines.get(key);
-        if (arr) arr.push(li);
-        else ownerSubScopeFieldLines.set(key, [li]);
-      }
-    }
-    const stats = {
-      status: 'indexed',
-      fieldCounts,
-      fieldLines,
-      lineOwner,
-      lineOwnerKind,
-      lineSubParaOrdinal,
-      lineSubSection,
-      subSectionHeaderLines,
-      getLineSubScope,
-      ownerDisplayByKey,
-      ownerHeaderCounts,
-      ownerHeaderFirstLine,
-      ownerSubLabelCounts,
-      ownerActiveSubScopes,
-      ownerFieldCounts,
-      ownerSubScopeFieldCounts,
-      ownerSubScopeFieldLines,
-    };
-    containerStatsCache.set(cKey, stats);
-    return stats;
-  };
-
-  return {
-    text: str,
-    lines,
-    lineStarts,
-    xmlBlocks,
-    mdSections,
-    offsetToLine: (offset) => offsetToLineIndex(lineStarts, offset),
-    getLineFieldId,
-    getContainerStats,
-  };
-}
-
-/**
- * Find enclosing balanced XML/HTML tags around a character span [start, end].
- */
-function findEnclosingXmlBlocks(text, start, end, structureIndex = null) {
-  const idx = structureIndex || createTextStructureIndex(text);
-  const blocks = [];
-  for (const b of idx.xmlBlocks) {
-    if (b.start <= start && b.end >= end) {
-      blocks.push(b);
-    }
-  }
+  // Sort innermost to outermost
   blocks.sort((a, b) => (a.end - a.start) - (b.end - b.start));
   return blocks;
 }
@@ -10491,15 +5861,48 @@ function findEnclosingXmlBlocks(text, start, end, structureIndex = null) {
 /**
  * Find enclosing Markdown heading sections around [start, end].
  */
-function findEnclosingMarkdownSections(text, start, end, structureIndex = null) {
-  const idx = structureIndex || createTextStructureIndex(text);
-  const sections = [];
-  for (const s of idx.mdSections) {
-    if (s.start > start) break;
-    if (s.start <= start && s.end >= end) {
-      sections.push(s);
+function findEnclosingMarkdownSections(text, start, end) {
+  const lines = [];
+  let offset = 0;
+  for (const rawLine of text.split('\n')) {
+    lines.push({ text: rawLine, start: offset, end: offset + rawLine.length });
+    offset += rawLine.length + 1;
+  }
+
+  const headings = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].text.match(/^(#{1,4})\s+(.+)$/);
+    if (m) {
+      headings.push({ lineIdx: i, level: m[1].length, title: m[2].trim(), start: lines[i].start });
     }
   }
+  if (headings.length === 0) return [];
+
+  const sections = [];
+  for (let h = 0; h < headings.length; h++) {
+    const cur = headings[h];
+    if (cur.start > start) break;
+    let secEnd = text.length;
+    for (let next = h + 1; next < headings.length; next++) {
+      if (headings[next].level <= cur.level) {
+        secEnd = headings[next].start;
+        // Trim trailing newlines before next heading
+        while (secEnd > cur.start && (text[secEnd - 1] === '\n' || text[secEnd - 1] === '\r')) {
+          secEnd -= 1;
+        }
+        break;
+      }
+    }
+    if (cur.start <= start && secEnd >= end) {
+      sections.push({
+        heading: cur.title,
+        level: cur.level,
+        start: cur.start,
+        end: secEnd,
+      });
+    }
+  }
+  // Sort innermost (deepest heading level / smallest span) first
   sections.sort((a, b) => (a.end - a.start) - (b.end - b.start));
   return sections;
 }
@@ -10542,178 +5945,6 @@ function expandParagraphBounds(text, start, end) {
   return { start: s, end: e };
 }
 
-function normalizeFieldLabel(raw, { allowPureNumber = false } = {}) {
-  if (!raw) return null;
-  const rawTrimmed = String(raw).trim();
-  if (!rawTrimmed) return null;
-  // Reject URLs, schemes, and ISO date/timestamps before stripping punctuation
-  if (/:\/\//.test(rawTrimmed) || /^https?:/i.test(rawTrimmed)) return null;
-  if (/^\d{4}-\d{2}-\d{2}(?:[tT\s]\d{1,2}(?::\d{2}(?::\d{2})?)?)?Z?$/i.test(rawTrimmed)) return null;
-  const s = rawTrimmed
-    .replace(/[*_`~"'[\](){}]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!s || s.length > 40) return null;
-  if (!allowPureNumber && /^[\d\s.,/\\\-+!?#@$%^&*=<>|:;~]+$/.test(s)) return null;
-  if (/^[\s.,/\\\-+!?#@$%^&*=<>|:;~]+$/.test(s)) return null;
-  if (s.split(' ').length > 4) return null;
-  return s.toLowerCase();
-}
-
-function extractSingleLineFieldId(line, enclosingTag = '') {
-  let trimmed = String(line || '').trim();
-  if (!trimmed) return null;
-
-  // Markdown table row: | Key | Value | (timestamps, alignment rows :---, and URLs are rejected)
-  const tableMatch = trimmed.match(/^\|\s*([^|\r\n]{1,48}?)\s*\|/);
-  if (tableMatch) {
-    const cell = normalizeFieldLabel(tableMatch[1]);
-    if (cell) return cell;
-    return null;
-  }
-
-  // Inline XML subtag on the line: <hp>80/100</hp> or <stat name="HP">80</stat>
-  const xmlMatch = trimmed.match(/^<([A-Za-z_][\w.:-]{0,47})(\s+[^>]*)?>/);
-  if (xmlMatch) {
-    const tagLower = xmlMatch[1].toLowerCase();
-    const encLower = String(enclosingTag || '').toLowerCase();
-    if (!encLower || tagLower !== encLower) {
-      const nameAttr = trimmed.match(
-        /^<[A-Za-z_][\w.:-]{0,47}[^>]*\b(?:name|key|id)\s*=\s*["']([^"']{1,48})["']/i
-      );
-      const tagLabel = normalizeFieldLabel(nameAttr ? `${xmlMatch[1]}.${nameAttr[1]}` : xmlMatch[1]);
-      if (tagLabel) return tagLabel;
-    } else {
-      trimmed = trimmed.slice(xmlMatch[0].length).trim();
-    }
-  }
-
-  // Strip leading blockquote / bullet / numbering markers
-  const stripped = trimmed
-    .replace(/^(?:>\s*)+/, '')
-    .replace(/^(?:[-*•+▪▫◆◇▶▷]|\d+[.)])\s+/, '')
-    .trim();
-
-  // Reject standalone URLs or ISO timestamps before key-value split
-  if (/^https?:\/\//i.test(stripped)) return null;
-  if (/^\d{4}-\d{2}-\d{2}[tT ]\d{2}:\d{2}/.test(stripped)) return null;
-
-  // Key-value delimiter: ":", "：", "=" (avoid URLs like https://)
-  const kvMatch = stripped.match(/^([^:=\r\n|]{1,48}?)\s*(?::|：|=)(?!\/\/)/);
-  if (kvMatch) {
-    const label = normalizeFieldLabel(kvMatch[1]);
-    if (label) return label;
-  }
-
-  return null;
-}
-function extractStableFieldIds(text, options = {}) {
-  const enclosingTag = options?.enclosingTag || '';
-  const lines = String(text || '')
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length === 0 || lines.length > 4) return null;
-  const ids = [];
-  for (const line of lines) {
-    const id = extractSingleLineFieldId(line, enclosingTag);
-    if (!id) return null;
-    ids.push(id);
-  }
-  return ids;
-}
-function extractStableFieldId(text, options = {}) {
-  const ids = extractStableFieldIds(text, options);
-  if (!ids) return null;
-  if (ids.length === 1) return encodeFieldToken(ids[0]);
-  return `multi:${ids.map(encodeFieldToken).join(',')}`;
-}
-
-/**
- * Single canonical per-field identifier generator shared by L0 single fields, L0 compound edits,
- * L1 paragraphs, and L2/L3 coverage keys so a logical field ALWAYS produces the exact same suffix
- * regardless of which sibling fields changed or which boundary level was chosen.
- */
-function describeFieldAtLine(lineIdx, fieldId, containerStats, scopeStartLine = 0) {
-  const encFid = encodeFieldToken(fieldId);
-  if (!containerStats || containerStats.status !== 'indexed') {
-    const rel = Math.max(0, lineIdx - scopeStartLine);
-    return {
-      fieldId,
-      canonicalSuffix: `field:${encFid}:rel${rel}`,
-      uniqueness: 'unknown',
-      ownerLabel: null,
-      ownerDisplayLabel: null,
-      ambiguous: true,
-    };
-  }
-  const ow = containerStats.lineOwner.get(lineIdx) || null;
-  const owKind = ow ? containerStats.lineOwnerKind.get(lineIdx) || null : null;
-  const owDisplay = ow ? containerStats.ownerDisplayByKey.get(ow) || ow : null;
-  const subScope = ow ? containerStats.getLineSubScope(lineIdx) : null;
-  const subSection = ow ? containerStats.lineSubSection.get(lineIdx) || null : null;
-  const count = containerStats.fieldCounts.get(fieldId) || 0;
-  // Always scope fields by their structural owner (`[Alice]`, `### Alice`, `**Alice**`, or
-  // `Name: Alice`) regardless of whether the enclosing XML container carries an attribute
-  // (e.g. `<Party id="red">` is a group container holding multiple `Name:` records, H1-R26).
-  if (ow && subScope) {
-    const encOwner = encodeFieldToken(ow);
-    const scopePrefix = subScope === 'main' ? `owner:${encOwner}` : `owner:${encOwner}:${subScope}`;
-    const subKey = `${ow}\0${subScope}\0${fieldId}`;
-    const subCount = containerStats.ownerSubScopeFieldCounts.get(subKey) || 0;
-    if (subCount === 1) {
-      return {
-        fieldId,
-        canonicalSuffix: `${scopePrefix}:field:${encFid}`,
-        uniqueness: count > 1 ? 'duplicate' : 'unique',
-        ownerLabel: ow,
-        ownerDisplayLabel: owDisplay,
-        subParaScope: subScope,
-        subSectionDisplayLabel: subSection?.display || null,
-        ambiguous: false,
-      };
-    }
-    const subLines = containerStats.ownerSubScopeFieldLines.get(subKey) || [];
-    const subOrd = subLines.indexOf(lineIdx);
-    const occTag = subOrd >= 0 ? `occ${subOrd}` : `rel${Math.max(0, lineIdx - scopeStartLine)}`;
-    return {
-      fieldId,
-      canonicalSuffix: `${scopePrefix}:field:${encFid}:${occTag}`,
-      uniqueness: 'duplicate',
-      ownerLabel: ow,
-      ownerDisplayLabel: owDisplay,
-      subParaScope: subScope,
-      subSectionDisplayLabel: subSection?.display || null,
-      ambiguous: false,
-    };
-  }
-  if (count <= 1) {
-    return {
-      fieldId,
-      canonicalSuffix: `field:${encFid}`,
-      uniqueness: 'unique',
-      ownerLabel: ow,
-      ownerDisplayLabel: owDisplay,
-      subParaScope: subScope,
-      subSectionDisplayLabel: subSection?.display || null,
-      ambiguous: false,
-    };
-  }
-  const occList = containerStats.fieldLines.get(fieldId) || [];
-  const ordIdx = occList.indexOf(lineIdx);
-  const occTag = ordIdx >= 0 ? `occ${ordIdx}` : `rel${Math.max(0, lineIdx - scopeStartLine)}`;
-  return {
-    fieldId,
-    canonicalSuffix: `field:${encFid}:${occTag}`,
-    uniqueness: 'duplicate',
-    ownerLabel: ow,
-    ownerDisplayLabel: owDisplay,
-    subParaScope: subScope,
-    subSectionDisplayLabel: subSection?.display || null,
-    ambiguous: false,
-  };
-}
-
 /**
  * Build deduplicated L0..L4 deterministic candidate boundaries for a changed span in `text`.
  */
@@ -10722,38 +5953,26 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
   if (fullLen === 0) return [];
 
   const forFrozenTailSlot = Boolean(options?.forFrozenTailSlot);
-  const structureIndex = options?.structureIndex || createTextStructureIndex(text);
   const lineB = expandLineBounds(text, spanStart, spanEnd);
   const paraB = expandParagraphBounds(text, spanStart, spanEnd);
-  const xmlBlocks = findEnclosingXmlBlocks(text, lineB.start, lineB.end, structureIndex);
-  const mdSections = findEnclosingMarkdownSections(text, lineB.start, lineB.end, structureIndex);
+  const xmlBlocks = findEnclosingXmlBlocks(text, lineB.start, lineB.end);
+  const mdSections = findEnclosingMarkdownSections(text, lineB.start, lineB.end);
 
   // Merge structural containers (XML tags & Markdown sections) ordered smallest -> largest
   const structural = [
     ...xmlBlocks.map((b) => ({
       start: b.start,
       end: b.end,
-      startLine: b.startLine,
-      endLine: b.endLine,
       label: `<${b.tag}>`,
       enclosingTag: b.tag,
       enclosingHeading: null,
-      instanceId: b.instanceId || b.tag,
-      ancestorInstanceIds: b.ancestorInstanceIds || [b.instanceId || b.tag],
-      displayPath: b.displayPath || `<${b.tag}>`,
-      isDistinctInstance: Boolean(b.isDistinctInstance),
     })),
     ...mdSections.map((s) => ({
       start: s.start,
       end: s.end,
-      startLine: s.startLine,
-      endLine: s.endLine,
       label: `## ${s.heading}`,
       enclosingTag: null,
       enclosingHeading: s.heading,
-      instanceId: s.instanceId || s.heading,
-      ancestorInstanceIds: [s.instanceId || s.heading],
-      displayPath: s.heading,
     })),
   ].sort((a, b) => (a.end - a.start) - (b.end - b.start));
 
@@ -10798,9 +6017,6 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
       description: `Enclosing structural section (${compactStructural[0].label})`,
       enclosingTag: compactStructural[0].enclosingTag,
       enclosingHeading: compactStructural[0].enclosingHeading,
-      containerInstanceId: compactStructural[0].instanceId,
-      ancestorContainerIds: compactStructural[0].ancestorInstanceIds,
-      containerDisplayPath: compactStructural[0].displayPath,
     });
   }
 
@@ -10812,9 +6028,6 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
       description: `Outer parent container (${compactStructural[1].label})`,
       enclosingTag: compactStructural[1].enclosingTag,
       enclosingHeading: compactStructural[1].enclosingHeading,
-      containerInstanceId: compactStructural[1].instanceId,
-      ancestorContainerIds: compactStructural[1].ancestorInstanceIds,
-      containerDisplayPath: compactStructural[1].displayPath,
     });
   }
 
@@ -10844,204 +6057,10 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
   };
 
   const bySpan = new Map();
-  const innerContainer = compactStructural[0] || structural[0] || null;
-  const scopeStartLine = innerContainer ? innerContainer.startLine : 0;
-  const scopeEndLine = innerContainer ? innerContainer.endLine : structureIndex.lines.length - 1;
-  const scopeEncTag = innerContainer?.enclosingTag || '';
-  const containerStats = structureIndex.getContainerStats(scopeStartLine, scopeEndLine, scopeEncTag);
-  const innerAncestors = innerContainer?.ancestorInstanceIds || (innerContainer ? [innerContainer.instanceId] : null);
-
   for (const c of rawCandidates) {
     const sliced = text.slice(c.start, c.end).trim();
     if (!sliced) continue;
     const spanKey = `${c.start}:${c.end}`;
-    const isSubContainer = c.level === 'L0_line' || c.level === 'L1_paragraph';
-    const lineStart = structureIndex.offsetToLine(c.start);
-    const lineEnd = structureIndex.offsetToLine(Math.max(c.start, c.end - 1));
-    const relLineInContainer =
-      isSubContainer &&
-      innerContainer &&
-      innerContainer.start <= c.start &&
-      c.end <= innerContainer.end
-        ? lineStart - innerContainer.startLine
-        : null;
-
-    let fieldIds = null;
-    let fieldCanonicalSuffixes = null;
-    let fieldUniqueness = null;
-    let ownerLabel = null;
-    let ownerDisplayLabel = null;
-    let ownerFieldUnique = false;
-    let ownerUniqueInContainer = false;
-    let ownerHeaderInSpan = false;
-    let ownerSubParaOrdinal = null;
-    let subParaScope = null;
-    let subSectionDisplayLabel = null;
-    let fieldOccurrenceOrdinal = null;
-    let coveredFieldIds = null;
-    let coveredFieldSpecs = null;
-    let coverageComplete = false;
-
-    if (isSubContainer) {
-      // Extract structural owner + precomputed sub-paragraph scope in O(1) per line so owner-headed
-      // L1 paragraphs (`[Alice]`) and independent sub-paragraphs (`Inventory`, `Bank`, `Pet`, prose)
-      // stay completely isolated without any O(N^2) rescanning (H1-R9, H1-R16, H1-R17).
-      if (containerStats.status === 'indexed') {
-        const spanOwners = new Set();
-        const spanSubScopes = new Set();
-        for (let li = lineStart; li <= lineEnd; li++) {
-          const trimmed = String(structureIndex.lines[li] || '').trim();
-          if (!trimmed) continue;
-          const ow = containerStats.lineOwner.get(li);
-          if (ow) {
-            spanOwners.add(ow);
-            const ss = containerStats.getLineSubScope(li);
-            if (ss) spanSubScopes.add(ss);
-          }
-        }
-        if (spanOwners.size === 1) {
-          const soleOwner = [...spanOwners][0];
-          ownerLabel = soleOwner;
-          ownerDisplayLabel = containerStats.ownerDisplayByKey.get(soleOwner) || soleOwner;
-          ownerUniqueInContainer = (containerStats.ownerHeaderCounts.get(soleOwner) || 0) === 1;
-          for (let li = lineStart; li <= lineEnd; li++) {
-            const hdr = extractOwnerHeaderInfo(structureIndex.lines[li]);
-            if (hdr && hdr.key === soleOwner) {
-              ownerHeaderInSpan = true;
-              break;
-            }
-          }
-          if (spanSubScopes.size === 1) {
-            subParaScope = [...spanSubScopes][0];
-            const firstOrd = containerStats.lineSubParaOrdinal.get(lineStart);
-            if (!ownerHeaderInSpan && Number.isInteger(firstOrd) && firstOrd >= 1) {
-              ownerSubParaOrdinal = firstOrd;
-            }
-            const subObj = containerStats.lineSubSection.get(lineStart);
-            if (subObj?.display) subSectionDisplayLabel = subObj.display;
-          }
-        }
-      }
-
-      fieldIds = extractStableFieldIds(sliced, { enclosingTag: scopeEncTag });
-      if (fieldIds && fieldIds.length > 0) {
-        // Match each non-empty line in [lineStart..lineEnd] to its exact canonical field descriptor
-        const specs = [];
-        for (let li = lineStart; li <= lineEnd; li++) {
-          const tLine = String(structureIndex.lines[li] || '').trim();
-          if (!tLine) continue;
-          const fid = structureIndex.getLineFieldId(li, scopeEncTag);
-          if (fid) {
-            specs.push({
-              lineIdx: li,
-              ...describeFieldAtLine(li, fid, containerStats, scopeStartLine),
-            });
-          }
-        }
-        if (specs.length === fieldIds.length) {
-          fieldCanonicalSuffixes = specs.map((s) => s.canonicalSuffix);
-          if (containerStats.status !== 'indexed') {
-            fieldUniqueness = 'unknown';
-          } else {
-            const anyDup = specs.some((s) => s.uniqueness === 'duplicate');
-            fieldUniqueness = anyDup ? 'duplicate' : 'unique';
-            if (anyDup) {
-              const firstDup = specs.find((s) => s.uniqueness === 'duplicate') || specs[0];
-              if (firstDup.ownerLabel) {
-                ownerLabel = firstDup.ownerLabel;
-                ownerDisplayLabel = firstDup.ownerDisplayLabel || firstDup.ownerLabel;
-                ownerFieldUnique = specs
-                  .filter((s) => s.uniqueness === 'duplicate')
-                  .every((s) => (containerStats.ownerFieldCounts.get(`${s.ownerLabel}\0${s.fieldId}`) || 0) === 1);
-              }
-              const occList = containerStats.fieldLines.get(firstDup.fieldId) || [];
-              const ordIdx = occList.indexOf(firstDup.lineIdx);
-              if (ordIdx >= 0) fieldOccurrenceOrdinal = ordIdx;
-            }
-          }
-        } else {
-          fieldUniqueness = containerStats.status !== 'indexed' ? 'unknown' : 'unique';
-        }
-      }
-    }
-
-    // Collect exact canonical per-field coverage specs for this candidate (using the SAME
-    // describeFieldAtLine function used by standalone L0 fields!) AND record `coverageComplete`:
-    // multi-line / enclosing candidates with >64 fields, >200 lines, OR unlabeled prose lines
-    // mark `coverageComplete = false` so L0 <-> L1 transitions conservatively invalidate (H1-R13, H1-R18).
-    if (containerStats.status === 'indexed' && lineEnd - lineStart <= 200) {
-      const covIds = new Set();
-      const covSpecs = new Set();
-      let capped = false;
-      let hasUnlabeledContentLine = false;
-      for (let li = lineStart; li <= lineEnd; li++) {
-        const trimmed = String(structureIndex.lines[li] || '').trim();
-        if (!trimmed) continue;
-        const fid = structureIndex.getLineFieldId(li, scopeEncTag);
-        if (fid) {
-          const spec = describeFieldAtLine(
-            li,
-            fid,
-            containerStats,
-            scopeStartLine
-          ).canonicalSuffix;
-          if (!covSpecs.has(spec) && covSpecs.size >= 64) {
-            capped = true;
-            break;
-          }
-          covIds.add(fid);
-          covSpecs.add(spec);
-        } else if (
-          !extractOwnerHeaderInfo(trimmed) &&
-          !containerStats.subSectionHeaderLines?.has(li) &&
-          !/^<\/?[A-Za-z가-힣_]/.test(trimmed)
-        ) {
-          hasUnlabeledContentLine = true;
-        }
-      }
-      const isEnclosingOrMultiLine = c.level !== 'L0_line' || lineEnd > lineStart;
-      coverageComplete = !capped && (!isEnclosingOrMultiLine || (covIds.size > 0 && !hasUnlabeledContentLine));
-      if (covIds.size > 0) coveredFieldIds = [...covIds];
-      if (covSpecs.size > 0) coveredFieldSpecs = [...covSpecs];
-    }
-
-    let scopeSnapshot = null;
-    if (isSubContainer) {
-      if (containerStats.status !== 'indexed') {
-        scopeSnapshot = {
-          containerInstanceId: innerContainer?.instanceId || null,
-          ownerCoverage: 'unknown',
-          activeOwners: null,
-          ...(ownerLabel ? { ownerLabel, subScopeCoverage: 'unknown', activeOwnerSubScopes: null } : {}),
-        };
-      } else {
-        const ownerCoverage = containerStats.ownerDisplayByKey.size <= 64 ? 'complete' : 'overflow';
-        const activeOwners =
-          ownerCoverage === 'complete' ? [...containerStats.ownerDisplayByKey.keys()] : null;
-        let subScopeCoverage = null;
-        let activeOwnerSubScopes = null;
-        if (ownerLabel) {
-          const subSet = containerStats.ownerActiveSubScopes?.get(ownerLabel);
-          if (!subSet) {
-            subScopeCoverage = 'complete';
-            activeOwnerSubScopes = [];
-          } else if (subSet.size <= 64) {
-            subScopeCoverage = 'complete';
-            activeOwnerSubScopes = [...subSet];
-          } else {
-            subScopeCoverage = 'overflow';
-            activeOwnerSubScopes = null;
-          }
-        }
-        scopeSnapshot = {
-          containerInstanceId: innerContainer?.instanceId || null,
-          ownerCoverage,
-          activeOwners,
-          ...(ownerLabel ? { ownerLabel, subScopeCoverage, activeOwnerSubScopes } : {}),
-        };
-      }
-    }
-
     const candidate = {
       level: c.level,
       start: c.start,
@@ -11050,33 +6069,6 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
       description: `${c.description} (${sliced.length} chars)`,
       enclosingTag: c.enclosingTag || null,
       enclosingHeading: c.enclosingHeading || null,
-      containerInstanceId: c.containerInstanceId || (isSubContainer ? innerContainer?.instanceId || null : null),
-      ancestorContainerIds: c.ancestorContainerIds || (isSubContainer ? innerAncestors : null),
-      containerDisplayPath: c.containerDisplayPath || (isSubContainer ? innerContainer?.displayPath || null : null),
-      containerLineCount: scopeEndLine - scopeStartLine + 1,
-      lineStart,
-      ...(relLineInContainer !== null ? { relLineInContainer } : {}),
-      ...(fieldIds ? { fieldIds } : {}),
-      ...(fieldCanonicalSuffixes ? { fieldCanonicalSuffixes } : {}),
-      ...(fieldUniqueness ? { fieldUniqueness } : {}),
-      ...(fieldUniqueness === 'duplicate' ? { fieldDuplicateInContainer: true } : {}),
-      ...(scopeSnapshot ? { scopeSnapshot } : {}),
-      ...(ownerLabel
-        ? {
-            ownerLabel,
-            ownerDisplayLabel,
-            ownerFieldUnique,
-            ownerUniqueInContainer,
-            ownerHeaderInSpan,
-            ...(ownerSubParaOrdinal !== null ? { ownerSubParaOrdinal } : {}),
-            ...(subParaScope ? { subParaScope } : {}),
-            ...(subSectionDisplayLabel ? { subSectionDisplayLabel } : {}),
-          }
-        : {}),
-      ...(fieldOccurrenceOrdinal !== null ? { fieldOccurrenceOrdinal } : {}),
-      ...(coveredFieldIds ? { coveredFieldIds } : {}),
-      ...(coveredFieldSpecs ? { coveredFieldSpecs } : {}),
-      coverageComplete,
     };
     const existing = bySpan.get(spanKey);
     if (!existing || (priorityRank[candidate.level] || 0) > (priorityRank[existing.level] || 0)) {
@@ -11192,8 +6184,6 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
         afterText: bLines.slice(sB, eB).join('\n'),
         afterStart: startOff,
         afterEnd: endOff,
-        aLineStart: sA,
-        aLineEnd: eA,
         bLineStart: sB,
         bLineEnd: eB,
       },
@@ -11233,8 +6223,6 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
         afterText: bLines.slice(sB, eB).join('\n'),
         afterStart: startOff,
         afterEnd: endOff,
-        aLineStart: sA,
-        aLineEnd: eA,
         bLineStart: sB,
         bLineEnd: eB,
       },
@@ -11281,29 +6269,19 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
   // Group consecutive non-eq ops (merging hunks separated by <= 1 blank/eq line to avoid fragmentation)
   const hunks = [];
   let k = 0;
-  let curA = sA;
-  let curB = sB;
   while (k < ops.length) {
     if (ops[k].type === 'eq') {
-      curA = ops[k].aIdx + 1;
-      curB = ops[k].bIdx + 1;
       k += 1;
       continue;
     }
-    const hunkStartA = curA;
-    const hunkStartB = curB;
     const delLines = [];
-    const delIndices = [];
     const insIndices = [];
     while (k < ops.length) {
       if (ops[k].type === 'del') {
         delLines.push(aLines[ops[k].aIdx]);
-        delIndices.push(ops[k].aIdx);
-        curA = ops[k].aIdx + 1;
         k += 1;
       } else if (ops[k].type === 'ins') {
         insIndices.push(ops[k].bIdx);
-        curB = ops[k].bIdx + 1;
         k += 1;
       } else if (
         k + 1 < ops.length &&
@@ -11312,19 +6290,14 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
       ) {
         // Bridge single blank line between adjacent changes
         delLines.push(aLines[ops[k].aIdx]);
-        delIndices.push(ops[k].aIdx);
         insIndices.push(ops[k].bIdx);
-        curA = ops[k].aIdx + 1;
-        curB = ops[k].bIdx + 1;
         k += 1;
       } else {
         break;
       }
     }
 
-    const aStartLine = delIndices.length > 0 ? delIndices[0] : Math.min(aLines.length, hunkStartA);
-    const aEndLine = delIndices.length > 0 ? delIndices[delIndices.length - 1] + 1 : aStartLine;
-    const bStartLine = insIndices.length > 0 ? insIndices[0] : Math.min(bLines.length, hunkStartB);
+    const bStartLine = insIndices.length > 0 ? insIndices[0] : Math.min(bLines.length, sB);
     const bEndLine = insIndices.length > 0 ? insIndices[insIndices.length - 1] + 1 : bStartLine;
     const afterStart =
       insIndices.length > 0
@@ -11340,8 +6313,6 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
       afterText: insIndices.map((idx) => bLines[idx]).join('\n'),
       afterStart,
       afterEnd,
-      aLineStart: aStartLine,
-      aLineEnd: aEndLine,
       bLineStart: bStartLine,
       bLineEnd: bEndLine,
     });
@@ -11384,2583 +6355,61 @@ function matchLorebookHint(text, lorebookHints) {
   return null;
 }
 
-function findInnermostStructuralContainer(text, idx, startOff, endOff) {
-  const xmls = findEnclosingXmlBlocks(text, startOff, endOff, idx);
-  const mds = findEnclosingMarkdownSections(text, startOff, endOff, idx);
-  const list = [
-    ...xmls.map((b) => ({
-      start: b.start,
-      end: b.end,
-      startLine: b.startLine,
-      endLine: b.endLine,
-      enclosingTag: b.tag,
-      enclosingHeading: null,
-      instanceId: b.instanceId || b.tag,
-      ancestorInstanceIds: b.ancestorInstanceIds || [b.instanceId || b.tag],
-      displayPath: b.displayPath || `<${b.tag}>`,
-    })),
-    ...mds.map((s) => ({
-      start: s.start,
-      end: s.end,
-      startLine: s.startLine,
-      endLine: s.endLine,
-      enclosingTag: null,
-      enclosingHeading: s.heading,
-      instanceId: s.instanceId || s.heading,
-      ancestorInstanceIds: [s.instanceId || s.heading],
-      displayPath: s.heading,
-    })),
-  ].sort((a, b) => (a.end - a.start) - (b.end - b.start));
-  return list[0] || null;
-}
-
-function extractFieldDisplayName(line, fallbackFid) {
-  const trimmed = String(line || '').trim();
-  const kv = trimmed.match(/^(?:[-*•+]\s*)?(?:\*\*|__)?([A-Za-z가-힣_][^:=<>]{0,36}?)(?:\*\*|__)?\s*[:=]/);
-  if (kv && kv[1]) return kv[1].trim();
-  const xmlAttr = trimmed.match(/^<([A-Za-z가-힣_][\w가-힣.-]*)\b[^>]*\b(?:name|id|key)\s*=\s*["']([^"']{1,40})["']/i);
-  if (xmlAttr && xmlAttr[2]) return `${xmlAttr[1]}[${xmlAttr[2].trim()}]`;
-  return fallbackFid;
-}
-
 /**
- * Build (lazily memoized on `structureIndex`) the complete map of container-scoped field
- * canonical suffixes across an entire message so cross-hunk field moves (`-MP: 20` ... `+MP: 21`)
- * are distinguished from true field deletions (H1-R44).
- */
-function getMessageScopedFieldSet(text, structureIndex) {
-  if (!structureIndex) {
-    return {
-      scopedSpecs: new Set(),
-      unindexedScopes: new Set(),
-      fieldBaseCounts: new Map(),
-      specsByBaseKey: new Map(),
-      linesByBaseKey: new Map(),
-      trimmedLines: new Set(),
-      trimmedLinesByOwnerSubScope: new Map(),
-      ownersByScope: new Map(),
-    };
-  }
-  if (structureIndex._fullScopedFieldSet) return structureIndex._fullScopedFieldSet;
-  const scopedSpecs = new Set();
-  const unindexedScopes = new Set();
-  const fieldBaseCounts = new Map();
-  const specsByBaseKey = new Map();
-  const linesByBaseKey = new Map();
-  const trimmedLines = new Set();
-  const trimmedLinesByOwnerSubScope = new Map();
-  const ownersByScope = new Map();
-  for (let li = 0; li < structureIndex.lines.length; li++) {
-    const trimmed = String(structureIndex.lines[li] || '').trim();
-    if (!trimmed) continue;
-    trimmedLines.add(trimmed);
-    const cont = findLineStructuralContainer(text, structureIndex, li);
-    const scopeId = cont?.instanceId || '';
-    const sLine = cont ? cont.startLine : 0;
-    const eLine = cont ? cont.endLine : structureIndex.lines.length - 1;
-    const encTag = cont?.enclosingTag || '';
-    const stats = structureIndex.getContainerStats(sLine, eLine, encTag);
-    if (stats.status !== 'indexed') {
-      unindexedScopes.add(scopeId);
-      continue;
-    }
-    const lineOw = stats.lineOwner.get(li) || '';
-    if (lineOw) {
-      let owSet = ownersByScope.get(scopeId);
-      if (!owSet) {
-        owSet = new Set();
-        ownersByScope.set(scopeId, owSet);
-      }
-      owSet.add(lineOw);
-    }
-    const fid = structureIndex.getLineFieldId(li, encTag);
-    if (fid) {
-      const spec = describeFieldAtLine(li, fid, stats, sLine).canonicalSuffix;
-      scopedSpecs.add(`${scopeId}\0${spec}`);
-      const ow = lineOw;
-      const ss = ow ? stats.getLineSubScope(li) || '' : '';
-      const baseKey = `${scopeId}\0${ow}\0${ss}\0${fid}`;
-      fieldBaseCounts.set(baseKey, (fieldBaseCounts.get(baseKey) || 0) + 1);
-      let spSet = specsByBaseKey.get(baseKey);
-      if (!spSet) {
-        spSet = new Set();
-        specsByBaseKey.set(baseKey, spSet);
-      }
-      spSet.add(spec);
-      let lineArr = linesByBaseKey.get(baseKey);
-      if (!lineArr) {
-        lineArr = [];
-        linesByBaseKey.set(baseKey, lineArr);
-      }
-      lineArr.push({ spec, trimmed, lineIdx: li, fid, scopeId, ow, ss });
-      const ownerSubTrimKey = `${ow}\0${ss}\0${trimmed}`;
-      let ownerSubScopes = trimmedLinesByOwnerSubScope.get(ownerSubTrimKey);
-      if (!ownerSubScopes) {
-        ownerSubScopes = new Set();
-        trimmedLinesByOwnerSubScope.set(ownerSubTrimKey, ownerSubScopes);
-      }
-      ownerSubScopes.add(scopeId);
-    }
-  }
-  const result = {
-    scopedSpecs,
-    unindexedScopes,
-    fieldBaseCounts,
-    specsByBaseKey,
-    linesByBaseKey,
-    trimmedLines,
-    trimmedLinesByOwnerSubScope,
-    ownersByScope,
-  };
-  structureIndex._fullScopedFieldSet = result;
-  return result;
-}
-
-/**
- * Produce a concise excerpt for a removed narrative or repeated-field line that stays guaranteed
- * distinct from any surviving/sibling line sharing the same prefix & suffix (H1-R68, H2-R10).
- */
-function buildDistinguishingLineExcerpt(rawLine, comparisonIterable = null, maxLen = 120) {
-  const clean = String(rawLine || '').replace(/\s+/g, ' ').trim();
-  if (clean.length <= maxLen) return clean;
-  const defaultExcerpt = `${clean.slice(0, 84)}…${clean.slice(-28)}`;
-  if (!comparisonIterable) return defaultExcerpt;
-  const colliders = [];
-  for (const rawOther of comparisonIterable) {
-    const other = String(rawOther || '').replace(/\s+/g, ' ').trim();
-    if (!other || other === clean || other.length <= maxLen) continue;
-    const otherDefault = `${other.slice(0, 84)}…${other.slice(-28)}`;
-    if (otherDefault === defaultExcerpt) {
-      colliders.push(other);
-      if (colliders.length >= 8) break;
-    }
-  }
-  if (colliders.length === 0) return defaultExcerpt;
-  if (clean.length <= 220) return clean;
-  let firstDiff = clean.length;
-  let lastDiff = 0;
-  for (const other of colliders) {
-    const minLen = Math.min(clean.length, other.length);
-    let dStart = 0;
-    while (dStart < minLen && clean.charCodeAt(dStart) === other.charCodeAt(dStart)) dStart += 1;
-    let dEndFromRight = 0;
-    while (
-      dEndFromRight < minLen - dStart &&
-      clean.charCodeAt(clean.length - 1 - dEndFromRight) ===
-        other.charCodeAt(other.length - 1 - dEndFromRight)
-    ) {
-      dEndFromRight += 1;
-    }
-    if (dStart < firstDiff) firstDiff = dStart;
-    const curEnd = clean.length - dEndFromRight;
-    if (curEnd > lastDiff) lastDiff = curEnd;
-  }
-  const midStart = Math.max(24, firstDiff - 14);
-  const midEnd = Math.min(clean.length - 20, Math.max(midStart + 24, lastDiff + 14));
-  const midSlice = clean.slice(midStart, Math.min(midEnd, midStart + 72));
-  return `${clean.slice(0, 24)}…${midSlice}…${clean.slice(-20)}`;
-}
-
-function extractLeadingNarrativeToken(line) {
-  const m = String(line || '')
-    .trim()
-    .match(/^(?:[-*•]\s+)?(\[[^\[\]]{1,48}\]|\([^()]{1,48}\)|#?\d+[.)]|\w{1,24}:)/);
-  return m ? m[1].toLowerCase() : '';
-}
-
-function narrativeLineSimilarity(a, b) {
-  const sa = String(a || '').trim();
-  const sb = String(b || '').trim();
-  if (!sa || !sb) return 0;
-  if (sa === sb) return 1000;
-  const tokA = extractLeadingNarrativeToken(sa);
-  const tokB = extractLeadingNarrativeToken(sb);
-  let score = 0;
-  if (tokA && tokB && tokA === tokB) score += 200;
-  const wa = new Set(sa.toLowerCase().split(/\s+/).filter(Boolean));
-  const wb = new Set(sb.toLowerCase().split(/\s+/).filter(Boolean));
-  let shared = 0;
-  for (const w of wa) if (wb.has(w)) shared += 1;
-  const denom = wa.size + wb.size;
-  if (denom > 0) score += Math.round((100 * 2 * shared) / denom);
-  return score;
-}
-
-/**
- * Detect in O(n) time whether repeated occurrences of the same `(scope, owner, subScope, fid)`
- * field shifted correspondence even when net cardinality stayed equal (e.g. `Tag: A, B, C` ->
- * `Tag: A, C, D` or `Tag: A, B, C` -> `Tag: B, A, C`), so stale `occN` ledger refs are retired
- * without cubic scaling on large repeated field lists (H1-R54, H1-R61).
- */
-function hasDuplicateCorrespondenceShift(prevList, currList) {
-  if (!Array.isArray(prevList) || !Array.isArray(currList)) return false;
-  if (prevList.length !== currList.length) {
-    return prevList.length > 1 || currList.length > 1;
-  }
-  const n = prevList.length;
-  if (n <= 1) return false;
-  let anyMismatch = false;
-  for (let i = 0; i < n; i++) {
-    if (prevList[i].trimmed !== currList[i].trimmed) {
-      anyMismatch = true;
-      break;
-    }
-  }
-  if (!anyMismatch) return false;
-  const prevSet = new Set();
-  const currSet = new Set();
-  for (let i = 0; i < n; i++) {
-    prevSet.add(prevList[i].trimmed);
-    currSet.add(currList[i].trimmed);
-  }
-  // Because `pTxt !== cTxt` whenever index `i` differs, `currList[i].trimmed !== pTxt` and
-  // `prevList[i].trimmed !== cTxt`, so membership in `currSet`/`prevSet` guarantees a match at `j !== i`.
-  for (let i = 0; i < n; i++) {
-    const pTxt = prevList[i].trimmed;
-    const cTxt = currList[i].trimmed;
-    if (pTxt === cTxt) continue;
-    if (currSet.has(pTxt) || prevSet.has(cTxt)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Memoized O(1)-amortized correspondence-shift lookup per `(prevStructureIndex, currStructureIndex, baseKey)`
- * so 500+ repeated field lines evaluate `hasDuplicateCorrespondenceShift` once per logical base key (H1-R61).
- */
-function isDuplicateBaseKeyShifted(prevStructureIndex, currStructureIndex, prevMsgFields, currMsgFields, baseCountKey) {
-  let byCurr = prevStructureIndex._dupShiftCache;
-  if (!byCurr) {
-    byCurr = new WeakMap();
-    prevStructureIndex._dupShiftCache = byCurr;
-  }
-  let keyCache = byCurr.get(currStructureIndex);
-  if (!keyCache) {
-    keyCache = new Map();
-    byCurr.set(currStructureIndex, keyCache);
-  }
-  if (keyCache.has(baseCountKey)) {
-    return keyCache.get(baseCountKey);
-  }
-  const shifted = hasDuplicateCorrespondenceShift(
-    prevMsgFields.linesByBaseKey.get(baseCountKey),
-    currMsgFields.linesByBaseKey.get(baseCountKey)
-  );
-  keyCache.set(baseCountKey, shifted);
-  return shifted;
-}
-
-function getStructureScopeIdSet(structureIndex) {
-  if (!structureIndex) return new Set();
-  if (structureIndex._scopeIdSet) return structureIndex._scopeIdSet;
-  const s = new Set();
-  for (const b of structureIndex.xmlBlocks || []) s.add(b.instanceId || b.tag);
-  for (const md of structureIndex.mdSections || []) s.add(md.instanceId || md.heading);
-  structureIndex._scopeIdSet = s;
-  return s;
-}
-
-function mergeRemovedMetas(primary, secondary) {
-  if (!primary) return secondary || null;
-  if (!secondary) return primary;
-  const pScopes = [primary, ...(Array.isArray(primary.extraScopes) ? primary.extraScopes : [])];
-  const sScopes = [secondary, ...(Array.isArray(secondary.extraScopes) ? secondary.extraScopes : [])];
-  const combined = [...pScopes, ...sScopes].map((s) => {
-    const { extraScopes, ...rest } = s;
-    return rest;
-  });
-  if (combined.length === 1) return combined[0];
-  return { ...combined[0], extraScopes: combined.slice(1) };
-}
-
-/**
- * Reconcile confirmed net deletion counts ONCE per `(message, baseCountKey)` across ALL hunks
- * of a single modified message so split deletion+edit hunks (e.g. `-Tag: A` + `Tag: C -> Tag: C2`,
- * or two `-Tag` hunks with one `+Tag` elsewhere) never double-claim the same message-level
- * net deletion allowance (H1-R62).
- */
-function reconcileMessageHunkRemovalCounts(msgHunks) {
-  if (!Array.isArray(msgHunks) || msgHunks.length === 0) return;
-
-  const trackedScopes = [];
-  const remainingBudget = new Map(); // baseCountKey -> net message deletion cap
-
-  for (let hIdx = 0; hIdx < msgHunks.length; hIdx++) {
-    const hunk = msgHunks[hIdx];
-    const rm = hunk?.removedMeta;
-    if (!rm) continue;
-    const scopeList = [rm, ...(Array.isArray(rm.extraScopes) ? rm.extraScopes : [])];
-    for (let sIdx = 0; sIdx < scopeList.length; sIdx++) {
-      const sc = scopeList[sIdx];
-      if (!sc || !Array.isArray(sc._deletionClaims)) continue;
-      if (!sc.suppressRemovalNotice) {
-        for (const cl of sc._deletionClaims) {
-          if (cl.msgNetDelCap > 0 && !remainingBudget.has(cl.baseCountKey)) {
-            remainingBudget.set(cl.baseCountKey, cl.msgNetDelCap);
-          }
-          cl.allocated = 0;
-        }
-      }
-      trackedScopes.push({
-        hIdx,
-        sIdx,
-        isPureRemoved: hunk.changeKind === 'removed',
-        sc,
-      });
-    }
-  }
-
-  if (trackedScopes.length === 0) return;
-
-  // Allocate pure `removed` hunks first, then `modified` hunks with positive local net deletion
-  const ordered = [...trackedScopes].sort(
-    (a, b) => Number(b.isPureRemoved) - Number(a.isPureRemoved) || a.hIdx - b.hIdx || a.sIdx - b.sIdx
-  );
-
-  // Pass 1: Strict local net deletion allocation (`localNetDel > 0`)
-  for (const entry of ordered) {
-    if (entry.sc.suppressRemovalNotice) continue;
-    for (const cl of entry.sc._deletionClaims) {
-      if (cl.localNetDel <= 0) continue;
-      const rem = remainingBudget.get(cl.baseCountKey) || 0;
-      if (rem <= 0) continue;
-      const alloc = Math.min(cl.localNetDel, rem);
-      cl.allocated += alloc;
-      remainingBudget.set(cl.baseCountKey, rem - alloc);
-    }
-  }
-
-  // Pass 2: Fallback allocation when an owner/container header shift left positive message-level
-  // net deletion budget that exceeded individual hunks' local net shrink
-  for (const entry of ordered) {
-    if (entry.sc.suppressRemovalNotice) continue;
-    for (const cl of entry.sc._deletionClaims) {
-      const rem = remainingBudget.get(cl.baseCountKey) || 0;
-      const avail = Math.max(0, cl.prevHunkCount - cl.allocated);
-      if (rem <= 0 || avail <= 0) continue;
-      const alloc = Math.min(avail, rem);
-      cl.allocated += alloc;
-      remainingBudget.set(cl.baseCountKey, rem - alloc);
-    }
-  }
-
-  // Finalize per-scope totals, field names, and suppression flags; strip transient claim fields
-  for (const { sc } of trackedScopes) {
-    const claims = sc._deletionClaims;
-    const sawOtherNonField = Boolean(sc._sawOtherNonFieldRemoval);
-    delete sc._deletionClaims;
-    delete sc._sawOtherNonFieldRemoval;
-    if (sc.suppressRemovalNotice) continue;
-
-    let totalAllocated = 0;
-    const names = [];
-    const seenLabels = new Set();
-    for (const cl of claims) {
-      if (cl.allocated <= 0) continue;
-      totalAllocated += cl.allocated;
-      const candidateLabels =
-        Array.isArray(cl.repeatedDisplayNames) && cl.repeatedDisplayNames.length > 0
-          ? cl.repeatedDisplayNames
-          : [cl.displayName];
-      for (const lbl of candidateLabels) {
-        if (!lbl || seenLabels.has(lbl)) continue;
-        seenLabels.add(lbl);
-        if (names.length < 12) names.push(lbl);
-      }
-    }
-
-    sc.removedFieldTotalCount = totalAllocated;
-    sc.removedFieldNames = names.length > 0 ? names : null;
-    if (totalAllocated === 0 && !sawOtherNonField && sc.removedFieldCoverage !== 'unknown') {
-      sc.suppressRemovalNotice = true;
-    }
-  }
-}
-
-function buildCurrContainerScopeSnapshot(currText, currStructureIndex, pCont, removedOwnersMap, fallbackCurrPos) {
-  let currCont = null;
-  if (pCont?.instanceId) {
-    const matchXml = currStructureIndex.xmlBlocks.find(
-      (b) => (b.instanceId || b.tag) === pCont.instanceId
-    );
-    if (matchXml) {
-      currCont = {
-        startLine: matchXml.startLine,
-        endLine: matchXml.endLine,
-        enclosingTag: matchXml.tag,
-        instanceId: matchXml.instanceId || matchXml.tag,
-      };
-    } else {
-      const matchMd = currStructureIndex.mdSections.find(
-        (s) => (s.instanceId || s.heading) === pCont.instanceId
-      );
-      if (matchMd) {
-        currCont = {
-          startLine: matchMd.startLine,
-          endLine: matchMd.endLine,
-          enclosingTag: null,
-          instanceId: matchMd.instanceId || matchMd.heading,
-        };
-      }
-    }
-  } else if (!pCont) {
-    const pos = Math.max(0, Math.min(currText.length, Number(fallbackCurrPos) || 0));
-    currCont = findInnermostStructuralContainer(currText, currStructureIndex, pos, pos);
-  }
-  const cStartLine = currCont ? currCont.startLine : 0;
-  const cEndLine = currCont ? currCont.endLine : Math.max(0, currStructureIndex.lines.length - 1);
-  const cEncTag = currCont?.enclosingTag || '';
-  const currStats = currStructureIndex.getContainerStats(cStartLine, cEndLine, cEncTag);
-  const snapContainerId = pCont?.instanceId || currCont?.instanceId || null;
-  if (currStats.status !== 'indexed') {
-    return {
-      containerInstanceId: snapContainerId,
-      ownerCoverage: 'unknown',
-      activeOwners: null,
-    };
-  }
-  const ownerCoverage = currStats.ownerDisplayByKey.size <= 64 ? 'complete' : 'overflow';
-  const activeOwners =
-    ownerCoverage === 'complete' ? [...currStats.ownerDisplayByKey.keys()] : null;
-  const subScopesByOwner = {};
-  for (const ow of removedOwnersMap.keys()) {
-    const subSet = currStats.ownerActiveSubScopes?.get(ow);
-    if (!subSet) {
-      subScopesByOwner[ow] = { coverage: 'complete', activeSubScopes: [] };
-    } else if (subSet.size <= 64) {
-      subScopesByOwner[ow] = { coverage: 'complete', activeSubScopes: [...subSet] };
-    } else {
-      subScopesByOwner[ow] = { coverage: 'overflow', activeSubScopes: null };
-    }
-  }
-  return {
-    containerInstanceId: snapContainerId,
-    ownerCoverage,
-    activeOwners,
-    ...(Object.keys(subScopesByOwner).length > 0 ? { subScopesByOwner } : {}),
-  };
-}
-
-function isPureStructuralDelimiterLine(trimmed) {
-  if (!trimmed) return true;
-  if (/^<\/?[A-Za-z가-힣_][\w가-힣.:-]*(?:\s+[^<>]*)?\/?>$/.test(trimmed)) return true;
-  if (/^\[([^\[\]\r\n]{1,48})\]\s*:?\s*$/.test(trimmed)) return true;
-  return false;
-}
-
-function inspectRemovedSpan(prevText, prevStructureIndex, currText, currStructureIndex, th, options = null) {
-  if (!prevStructureIndex || !currStructureIndex) return null;
-  const aStartLine = Number.isInteger(th.aLineStart) ? Math.max(0, th.aLineStart) : 0;
-  const aEndLineExcl = Number.isInteger(th.aLineEnd) ? Math.max(aStartLine + 1, th.aLineEnd) : aStartLine + 1;
-  const aEndLine = Math.min(prevStructureIndex.lines.length - 1, aEndLineExcl - 1);
-  if (aStartLine > aEndLine || prevStructureIndex.lines.length === 0) return null;
-
-  const prevMsgFields = getMessageScopedFieldSet(prevText, prevStructureIndex);
-  const currMsgFields = getMessageScopedFieldSet(currText, currStructureIndex);
-  const currScopeIds = getStructureScopeIdSet(currStructureIndex);
-  const claimedDisappearedContainerIds = options?.claimedDisappearedContainerIds || null;
-  const groupsByContainer = new Map();
-  const getOrCreateContainerGroup = (pCont) => {
-    const scopeKey = pCont?.instanceId || '';
-    let g = groupsByContainer.get(scopeKey);
-    if (!g) {
-      g = {
-        pCont: pCont || null,
-        enclosingTag: pCont?.enclosingTag || null,
-        enclosingHeading: pCont?.enclosingHeading || null,
-        containerInstanceId: pCont?.instanceId || null,
-        explicitRootScope: !pCont,
-        ancestorContainerIds: pCont?.ancestorInstanceIds || null,
-        containerDisplayPath: pCont?.displayPath || null,
-        removedOwnersMap: new Map(),
-        removedSubLabels: new Set(),
-        removedSubScopes: new Set(),
-        removedFieldSpecs: new Set(),
-        retiredBaseKeys: new Set(),
-        removedFieldNamesSet: new Set(),
-        removedFieldNames: [],
-        removedNarrativeLines: [],
-        removedNarrativeTotalCount: 0,
-        removedNarrativeAmbiguous: false,
-        hunkDeletedLinesByBaseKey: new Map(),
-        netDeletedCapByBaseKey: new Map(),
-        claimMetaByBaseKey: new Map(),
-        overflow: false,
-        unindexed: false,
-        sawAnyRemovedLine: false,
-        sawAnyUnsurvivedLine: false,
-        sawNonFieldRemovedLine: false,
-        survivedMovedFieldCount: 0,
-        onlyAlreadyClaimedWrapper: false,
-      };
-      groupsByContainer.set(scopeKey, g);
-    }
-    return g;
-  };
-
-  const inspectedLines = new Set();
-  const disappearedContainers = new Map();
-  const inspectLine = (li, { fromWrapperBoundary = false } = {}) => {
-    if (inspectedLines.has(li)) return;
-    inspectedLines.add(li);
-    const trimmed = String(prevStructureIndex.lines[li] || '').trim();
-    if (!trimmed) return;
-    const pCont = findLineStructuralContainer(prevText, prevStructureIndex, li);
-    if (
-      pCont &&
-      pCont.instanceId &&
-      (li === pCont.startLine || li === pCont.endLine) &&
-      !disappearedContainers.has(pCont.instanceId)
-    ) {
-      if (!currScopeIds.has(pCont.instanceId)) {
-        if (claimedDisappearedContainerIds?.has(pCont.instanceId)) {
-          // This container's full interior was already inspected and notified by an earlier
-          // pure-removal hunk (e.g. `<box id="A">` already covered `</box>`, H1-R64).
-          const g = getOrCreateContainerGroup(pCont);
-          if (!g.sawAnyRemovedLine) {
-            g.onlyAlreadyClaimedWrapper = true;
-          }
-          return;
-        }
-        disappearedContainers.set(pCont.instanceId, pCont);
-        claimedDisappearedContainerIds?.add(pCont.instanceId);
-      }
-    }
-    const g = getOrCreateContainerGroup(pCont);
-    g.onlyAlreadyClaimedWrapper = false;
-    g.sawAnyRemovedLine = true;
-    const pScopeId = pCont?.instanceId || '';
-    const pStartLine = pCont ? pCont.startLine : 0;
-    const pEndLine = pCont ? pCont.endLine : prevStructureIndex.lines.length - 1;
-    const pEncTag = pCont?.enclosingTag || '';
-    const pStats = prevStructureIndex.getContainerStats(pStartLine, pEndLine, pEncTag);
-    if (pStats.status !== 'indexed') {
-      g.unindexed = true;
-      g.sawAnyUnsurvivedLine = true;
-      g.sawNonFieldRemovedLine = true;
-      return;
-    }
-    const fid = prevStructureIndex.getLineFieldId(li, pEncTag);
-    // Moving an existing owner header (`[Bob]`) upward/downward across fields leaves `[Bob]` active
-    // inside the same surviving container: do NOT emit a false `[Bob]` deactivation notice (H1-R66).
-    if (!fid && !fromWrapperBoundary) {
-      const movedHdr = extractOwnerHeaderInfo(trimmed);
-      if (movedHdr && currMsgFields.ownersByScope.get(pScopeId)?.has(movedHdr.key)) {
-        g.survivedMovedFieldCount += 1;
-        return;
-      }
-    }
-    const ow = pStats.lineOwner.get(li);
-    if (ow && !g.removedOwnersMap.has(ow)) {
-      g.removedOwnersMap.set(ow, pStats.ownerDisplayByKey.get(ow) || ow);
-    }
-    if (ow) {
-      const ss = pStats.getLineSubScope(li);
-      if (ss) g.removedSubScopes.add(ss);
-    }
-    const subObj = pStats.lineSubSection.get(li);
-    if (subObj?.display) g.removedSubLabels.add(subObj.display);
-    if (fid) {
-      const spec = describeFieldAtLine(li, fid, pStats, pStartLine).canonicalSuffix;
-      const ss = ow ? pStats.getLineSubScope(li) || '' : '';
-      const baseCountKey = `${pScopeId}\0${ow || ''}\0${ss}\0${fid}`;
-      const prevLogicalCount = prevMsgFields.fieldBaseCounts.get(baseCountKey) || 0;
-      const currLogicalCount = currMsgFields.fieldBaseCounts.get(baseCountKey) || 0;
-      const cardinalityChanged =
-        (prevLogicalCount > 1 || currLogicalCount > 1) && currLogicalCount !== prevLogicalCount;
-      // Any pure-removed occurrence of a repeated field (`prevLogicalCount > 1 || currLogicalCount > 1`)
-      // shifts duplicate occurrence ordinals even when another hunk re-adds an occurrence to keep
-      // net cardinality equal (e.g. `Tag: A, B, C` -> `Tag: A, C, D`, H1-R54).
-      const duplicateShifted =
-        cardinalityChanged ||
-        (!fromWrapperBoundary && (prevLogicalCount > 1 || currLogicalCount > 1));
-      // Reconcile pure-removal field survival across the whole message so moving a unique field
-      // (`-MP: 20` ... `+MP: 21`) never emits a contradictory deletion notice (H1-R51),
-      // while duplicate-field contraction or equal-cardinality shifts retire all prior occurrence
-      // keys without conflating retired specs with confirmed deletion counts (H1-R49, H1-R54, H1-R57).
-      if (
-        !duplicateShifted &&
-        currMsgFields.scopedSpecs.has(`${pScopeId}\0${spec}`) &&
-        currLogicalCount >= prevLogicalCount
-      ) {
-        if (!fromWrapperBoundary) g.survivedMovedFieldCount += 1;
-        return;
-      }
-      if (!fromWrapperBoundary && currLogicalCount < prevLogicalCount) {
-        g.sawAnyUnsurvivedLine = true;
-      }
-      // Only treat an interior line from a deleted container wrapper as migrated-in-place when
-      // a line with the SAME `(owner, subScope)` survives inside a valid ancestor container
-      // (e.g. unwrapping unowned `<box id="A">HP: 10</box>` -> root `HP: 10`, H1-R46), NEVER
-      // when ownership transferred to a different owner like `[Alice]` -> `[Bob]` (H1-R64).
-      let sameOwnerAncestorSurvived = false;
-      if (fromWrapperBoundary) {
-        const destScopes = currMsgFields.trimmedLinesByOwnerSubScope.get(`${ow || ''}\0${ss}\0${trimmed}`);
-        if (destScopes && destScopes.size > 0) {
-          const prevAncestors = Array.isArray(pCont?.ancestorInstanceIds) ? pCont.ancestorInstanceIds : [];
-          for (const dScope of destScopes) {
-            if (dScope === '' || prevAncestors.includes(dScope)) {
-              sameOwnerAncestorSurvived = true;
-              break;
-            }
-          }
-        }
-      }
-      const migratedInteriorSurvived =
-        (fromWrapperBoundary && sameOwnerAncestorSurvived) ||
-        (!fromWrapperBoundary && currLogicalCount >= prevLogicalCount && currLogicalCount > 0);
-      if (duplicateShifted) {
-        if (!g.retiredBaseKeys.has(baseCountKey)) {
-          g.retiredBaseKeys.add(baseCountKey);
-          for (const sp of prevMsgFields.specsByBaseKey.get(baseCountKey) || [spec]) {
-            if (g.removedFieldSpecs.has(sp)) continue;
-            if (g.removedFieldSpecs.size >= 64) {
-              g.overflow = true;
-              break;
-            }
-            g.removedFieldSpecs.add(sp);
-          }
-        }
-      } else if (!g.removedFieldSpecs.has(spec)) {
-        if (g.removedFieldSpecs.size >= 64) {
-          g.overflow = true;
-        } else {
-          g.removedFieldSpecs.add(spec);
-        }
-      }
-      if (!migratedInteriorSurvived) {
-        const netDeletedCap = Math.max(0, prevLogicalCount - currLogicalCount);
-        const rawDisplayName = extractFieldDisplayName(trimmed, fid);
-        let displayName = rawDisplayName;
-        const isPartialRepeatedDeletion = prevLogicalCount > 1 && currLogicalCount > 0;
-        if (isPartialRepeatedDeletion) {
-          const siblingLines = (currMsgFields.linesByBaseKey.get(baseCountKey) || []).map((x) => x.trimmed);
-          const repExcerpt = buildDistinguishingLineExcerpt(trimmed, siblingLines);
-          displayName = `${rawDisplayName} (${repExcerpt})`;
-          if (siblingLines.includes(trimmed)) {
-            g.removedNarrativeAmbiguous = true;
-          }
-        }
-        if (netDeletedCap > 0) {
-          g.hunkDeletedLinesByBaseKey.set(
-            baseCountKey,
-            (g.hunkDeletedLinesByBaseKey.get(baseCountKey) || 0) + 1
-          );
-          g.netDeletedCapByBaseKey.set(baseCountKey, netDeletedCap);
-          let meta = g.claimMetaByBaseKey.get(baseCountKey);
-          if (!meta) {
-            meta = { fid, displayName, repeatedDisplayNames: isPartialRepeatedDeletion ? [displayName] : null };
-            g.claimMetaByBaseKey.set(baseCountKey, meta);
-          } else if (isPartialRepeatedDeletion) {
-            if (!Array.isArray(meta.repeatedDisplayNames)) meta.repeatedDisplayNames = [meta.displayName];
-            if (!meta.repeatedDisplayNames.includes(displayName) && meta.repeatedDisplayNames.length < 12) {
-              meta.repeatedDisplayNames.push(displayName);
-            }
-          }
-        }
-        const nameKey = isPartialRepeatedDeletion ? `${fid}\0${displayName}` : fid;
-        if (!g.removedFieldNamesSet.has(nameKey)) {
-          g.removedFieldNamesSet.add(nameKey);
-          if (g.removedFieldNames.length < 12) {
-            g.removedFieldNames.push(displayName);
-          }
-        }
-      }
-    } else if (!fromWrapperBoundary) {
-      g.sawAnyUnsurvivedLine = true;
-      g.sawNonFieldRemovedLine = true;
-      if (!isPureStructuralDelimiterLine(trimmed)) {
-        g.removedNarrativeTotalCount += 1;
-        if (g.removedNarrativeLines.length < 12) {
-          g.removedNarrativeLines.push(buildDistinguishingLineExcerpt(trimmed, currMsgFields.trimmedLines));
-        }
-        if (currMsgFields.trimmedLines.has(trimmed)) {
-          g.removedNarrativeAmbiguous = true;
-        }
-      }
-    }
-  };
-
-  for (let li = aStartLine; li <= aEndLine; li++) {
-    inspectLine(li);
-  }
-
-  // If pure removal deleted a container wrapper (`<box id="A">` / `</box>`) while leaving interior
-  // lines unchanged, scan the disappeared container's interior so all old child field keys are
-  // retired under `box[id=a]` (H1-R46).
-  for (const pCont of disappearedContainers.values()) {
-    const endCap = Math.min(prevStructureIndex.lines.length - 1, pCont.endLine);
-    for (let li = pCont.startLine; li <= endCap; li++) {
-      inspectLine(li, { fromWrapperBoundary: true });
-    }
-  }
-
-  // When all removed lines had blank/non-container lines only, still fall back to span container
-  if (groupsByContainer.size === 0) {
-    const prevSpanStart = prevStructureIndex.lineStarts[aStartLine] ?? 0;
-    const prevSpanEnd =
-      (prevStructureIndex.lineStarts[aEndLine] ?? prevSpanStart) +
-      String(prevStructureIndex.lines[aEndLine] || '').length;
-    const fallbackCont = findInnermostStructuralContainer(prevText, prevStructureIndex, prevSpanStart, prevSpanEnd);
-    getOrCreateContainerGroup(fallbackCont);
-  }
-
-  const scopes = [];
-  for (const g of groupsByContainer.values()) {
-    const removedOwners = [...g.removedOwnersMap.entries()].map(([key, display]) => ({ key, display }));
-    const ownerDisplayLabel =
-      removedOwners.length === 1
-        ? removedOwners[0].display
-        : removedOwners.length > 3
-          ? `${removedOwners.slice(0, 3).map((o) => o.display).join(', ')} 외 ${removedOwners.length - 3}`
-          : removedOwners.length > 1
-            ? removedOwners.map((o) => o.display).join(', ')
-            : null;
-    const subSectionDisplayLabel = g.removedSubLabels.size === 1 ? [...g.removedSubLabels][0] : null;
-    const scopeSnapshot = buildCurrContainerScopeSnapshot(
-      currText,
-      currStructureIndex,
-      g.pCont,
-      g.removedOwnersMap,
-      th.afterStart
-    );
-    const suppressRemovalNotice =
-      g.onlyAlreadyClaimedWrapper ||
-      (!g.sawAnyUnsurvivedLine &&
-        g.removedFieldNames.length === 0 &&
-        (g.survivedMovedFieldCount > 0 || g.removedFieldSpecs.size > 0 || g.overflow));
-    let confirmedDeletedTotal = 0;
-    const deletionClaims = [];
-    for (const [bk, seenLines] of g.hunkDeletedLinesByBaseKey.entries()) {
-      const cap = g.netDeletedCapByBaseKey.get(bk) || 0;
-      const meta = g.claimMetaByBaseKey.get(bk);
-      confirmedDeletedTotal += Math.min(seenLines, cap);
-      if (meta && cap > 0) {
-        deletionClaims.push({
-          baseCountKey: bk,
-          fid: meta.fid,
-          displayName: meta.displayName,
-          ...(Array.isArray(meta.repeatedDisplayNames) ? { repeatedDisplayNames: meta.repeatedDisplayNames } : {}),
-          localNetDel: seenLines,
-          prevHunkCount: seenLines,
-          msgNetDelCap: cap,
-          allocated: 0,
-        });
-      }
-    }
-    scopes.push({
-      enclosingTag: g.enclosingTag,
-      enclosingHeading: g.enclosingHeading,
-      containerInstanceId: g.containerInstanceId,
-      explicitRootScope: g.explicitRootScope,
-      ancestorContainerIds: g.ancestorContainerIds,
-      containerDisplayPath: g.containerDisplayPath,
-      ownerDisplayLabel,
-      subSectionDisplayLabel,
-      removedOwners,
-      removedSubScopes: g.removedSubScopes.size > 0 ? [...g.removedSubScopes] : null,
-      removedFieldSpecs: g.unindexed ? null : g.removedFieldSpecs.size > 0 ? [...g.removedFieldSpecs] : null,
-      removedFieldNames: g.removedFieldNames.length > 0 ? g.removedFieldNames : null,
-      removedFieldTotalCount: confirmedDeletedTotal,
-      ...(g.removedNarrativeLines.length > 0
-        ? {
-            removedNarrativeLines: g.removedNarrativeLines,
-            removedNarrativeTotalCount: g.removedNarrativeTotalCount,
-            ...(g.removedNarrativeAmbiguous ? { removedNarrativeAmbiguous: true } : {}),
-          }
-        : {}),
-      removedFieldCoverage: g.unindexed ? 'unknown' : g.overflow ? 'overflow' : 'complete',
-      ...(suppressRemovalNotice ? { suppressRemovalNotice: true } : {}),
-      scopeSnapshot,
-      ...(deletionClaims.length > 0 ? { _deletionClaims: deletionClaims, _sawOtherNonFieldRemoval: g.sawNonFieldRemovedLine } : {}),
-    });
-  }
-
-  if (scopes.length === 1) return scopes[0];
-  return {
-    ...scopes[0],
-    extraScopes: scopes.slice(1),
-  };
-}
-
-/**
- * Detect textually unchanged interior field lines whose structural owner or sub-section changed
- * between `prevText` and `currText` (e.g. removing `<box id="A">\n[Alice]` and `</box>` around an
- * unchanged `HP: 10` so `HP: 10` now belongs to `[Bob]` in `<world>`, H1-R64).
- * Synthesizes contiguous destination `added` hunks for those transferred lines (and attaches old-owner
- * invalidation metadata when no pure-removal wrapper hunk already claimed the source container).
- */
-function buildStructuralTransferHunks(
-  prevText,
-  prevStructureIndex,
-  currText,
-  currStructureIndex,
-  rawTextHunks,
-  claimedDisappearedContainerIds = null
-) {
-  if (!prevStructureIndex || !currStructureIndex || !Array.isArray(rawTextHunks) || rawTextHunks.length === 0) {
-    return [];
-  }
-  const prevLines = prevStructureIndex.lines;
-  const currLines = currStructureIndex.lines;
-  const gaps = [];
-  let aCur = 0;
-  let bCur = 0;
-  for (const th of rawTextHunks) {
-    if (th.aLineStart > aCur && th.bLineStart > bCur && th.aLineStart - aCur === th.bLineStart - bCur) {
-      gaps.push({ aStart: aCur, bStart: bCur, len: th.aLineStart - aCur });
-    }
-    aCur = Math.max(aCur, Number(th.aLineEnd ?? th.aLineStart ?? aCur));
-    bCur = Math.max(bCur, Number(th.bLineEnd ?? th.bLineStart ?? bCur));
-  }
-  if (prevLines.length > aCur && currLines.length > bCur && prevLines.length - aCur === currLines.length - bCur) {
-    gaps.push({ aStart: aCur, bStart: bCur, len: prevLines.length - aCur });
-  }
-  if (gaps.length === 0) return [];
-
-  const transferred = [];
-  for (const gap of gaps) {
-    for (let k = 0; k < gap.len; k++) {
-      const pi = gap.aStart + k;
-      const ci = gap.bStart + k;
-      const lineStr = currLines[ci];
-      if (prevLines[pi] !== lineStr) continue;
-      const trimmed = String(lineStr || '').trim();
-      if (!trimmed || isPureStructuralDelimiterLine(trimmed)) continue;
-
-      const pCont = findLineStructuralContainer(prevText, prevStructureIndex, pi);
-      const cCont = findLineStructuralContainer(currText, currStructureIndex, ci);
-      const pStart = pCont ? pCont.startLine : 0;
-      const pEnd = pCont ? pCont.endLine : prevLines.length - 1;
-      const pTag = pCont?.enclosingTag || '';
-      const cStart = cCont ? cCont.startLine : 0;
-      const cEnd = cCont ? cCont.endLine : currLines.length - 1;
-      const cTag = cCont?.enclosingTag || '';
-
-      const pStats = prevStructureIndex.getContainerStats(pStart, pEnd, pTag);
-      const cStats = currStructureIndex.getContainerStats(cStart, cEnd, cTag);
-      if (pStats.status !== 'indexed' || cStats.status !== 'indexed') continue;
-
-      const pFid = prevStructureIndex.getLineFieldId(pi, pTag);
-      const cFid = currStructureIndex.getLineFieldId(ci, cTag);
-      if (!pFid && !cFid) continue;
-
-      const pOwner = pStats.lineOwner.get(pi) || '';
-      const cOwner = cStats.lineOwner.get(ci) || '';
-      const pSub = pOwner ? pStats.getLineSubScope(pi) || '' : '';
-      const cSub = cOwner ? cStats.getLineSubScope(ci) || '' : '';
-      const pScopeId = pCont?.instanceId || '';
-      const cScopeId = cCont?.instanceId || '';
-      const ownerOrSubChanged = pOwner !== cOwner || pSub !== cSub;
-      const prevAncestors = Array.isArray(pCont?.ancestorInstanceIds) ? pCont.ancestorInstanceIds : [];
-      const isUnwrapIntoAncestor = cScopeId === '' || prevAncestors.includes(cScopeId);
-      const nonAncestorContainerChanged = pScopeId !== cScopeId && !isUnwrapIntoAncestor;
-      if (!ownerOrSubChanged && !nonAncestorContainerChanged) continue;
-      const pSpec = pFid ? describeFieldAtLine(pi, pFid, pStats, pStart).canonicalSuffix : null;
-      const pOwnerDisplay = pOwner ? pStats.ownerDisplayByKey.get(pOwner) || pOwner : null;
-      const pSubDisplay = pStats.lineSubSection.get(pi)?.display || null;
-      transferred.push({
-        pi,
-        ci,
-        trimmed,
-        lineStr,
-        pCont,
-        pScopeId,
-        cScopeId,
-        pOwner,
-        pOwnerDisplay,
-        pSub,
-        pSubDisplay,
-        pFid,
-        pSpec,
-        cOwner,
-        cSub,
-      });
-    }
-  }
-  if (transferred.length === 0) return [];
-
-  const groups = [];
-  for (const tr of transferred) {
-    const prev = groups[groups.length - 1];
-    if (
-      prev &&
-      prev.endCi + 1 === tr.ci &&
-      prev.pScopeId === tr.pScopeId &&
-      prev.pOwner === tr.pOwner &&
-      prev.pSub === tr.pSub &&
-      prev.cScopeId === tr.cScopeId &&
-      prev.cOwner === tr.cOwner &&
-      prev.cSub === tr.cSub
-    ) {
-      prev.items.push(tr);
-      prev.endCi = tr.ci;
-    } else {
-      groups.push({
-        startPi: tr.pi,
-        startCi: tr.ci,
-        endCi: tr.ci,
-        pCont: tr.pCont,
-        pScopeId: tr.pScopeId,
-        pOwner: tr.pOwner,
-        pOwnerDisplay: tr.pOwnerDisplay,
-        pSub: tr.pSub,
-        pSubDisplay: tr.pSubDisplay,
-        cScopeId: tr.cScopeId,
-        cOwner: tr.cOwner,
-        cSub: tr.cSub,
-        items: [tr],
-      });
-    }
-  }
-
-  const prevMsgFields = getMessageScopedFieldSet(prevText, prevStructureIndex);
-  const currMsgFields = getMessageScopedFieldSet(currText, currStructureIndex);
-  const out = [];
-  for (const gr of groups) {
-    const afterStart = currStructureIndex.lineStarts[gr.startCi] ?? 0;
-    const endLineStr = currLines[gr.endCi] || '';
-    const afterEnd = (currStructureIndex.lineStarts[gr.endCi] ?? afterStart) + endLineStr.length;
-    const afterText = gr.items.map((x) => x.lineStr).join('\n');
-    const alreadyCoveredByWrapper =
-      Boolean(gr.pScopeId) && Boolean(claimedDisappearedContainerIds?.has(gr.pScopeId));
-    const specsSet = new Set();
-    const fieldNames = [];
-    const seenNameKeys = new Set();
-    for (const x of gr.items) {
-      if (x.pSpec) specsSet.add(x.pSpec);
-      if (x.pFid) {
-        const srcBaseKey = `${gr.pScopeId}\0${gr.pOwner || ''}\0${gr.pSub || ''}\0${x.pFid}`;
-        const srcPrevCnt = prevMsgFields.fieldBaseCounts.get(srcBaseKey) || 0;
-        const srcCurrCnt = currMsgFields.fieldBaseCounts.get(srcBaseKey) || 0;
-        if (srcPrevCnt > 1) {
-          for (const sp of prevMsgFields.specsByBaseKey.get(srcBaseKey) || []) specsSet.add(sp);
-        }
-        const rawDisplay = extractFieldDisplayName(x.trimmed, x.pFid);
-        const isPartialRepeated = srcPrevCnt > 1 && srcCurrCnt > 0;
-        const displayName = isPartialRepeated
-          ? `${rawDisplay} (${buildDistinguishingLineExcerpt(
-              x.trimmed,
-              (currMsgFields.linesByBaseKey.get(srcBaseKey) || []).map((l) => l.trimmed)
-            )})`
-          : rawDisplay;
-        const nk = isPartialRepeated ? `${x.pFid}\0${displayName}` : x.pFid;
-        if (!seenNameKeys.has(nk)) {
-          seenNameKeys.add(nk);
-          fieldNames.push(displayName);
-        }
-      }
-    }
-    const specs = [...specsSet];
-    const transferRemovedMeta =
-      !alreadyCoveredByWrapper && specs.length > 0
-        ? {
-            enclosingTag: gr.pCont?.enclosingTag || null,
-            enclosingHeading: gr.pCont?.enclosingHeading || null,
-            containerInstanceId: gr.pCont?.instanceId || null,
-            explicitRootScope: !gr.pCont,
-            ancestorContainerIds: gr.pCont?.ancestorInstanceIds || null,
-            containerDisplayPath: gr.pCont?.displayPath || null,
-            ownerDisplayLabel: gr.pOwnerDisplay || null,
-            subSectionDisplayLabel: gr.pSubDisplay || null,
-            removedOwners: gr.pOwner ? [{ key: gr.pOwner, display: gr.pOwnerDisplay || gr.pOwner }] : [],
-            removedSubScopes: gr.pSub ? [gr.pSub] : null,
-            hasUnownedDeletedField: !gr.pOwner,
-            hasUnscopedDeletedField: !gr.pSub,
-            removedFieldSpecs: specs,
-            removedFieldNames: fieldNames.length > 0 ? fieldNames : null,
-            removedFieldTotalCount: gr.items.length,
-            removedFieldCoverage: 'complete',
-          }
-        : null;
-    out.push({
-      changeKind: 'added',
-      beforeText: '',
-      afterText,
-      afterStart,
-      afterEnd,
-      aLineStart: gr.startPi,
-      aLineEnd: gr.startPi,
-      bLineStart: gr.startCi,
-      bLineEnd: gr.endCi + 1,
-      isStructuralTransfer: true,
-      ...(transferRemovedMeta ? { transferRemovedMeta } : {}),
-    });
-  }
-  return out;
-}
-
-function hasAmbiguousOrOversizedNarrativeRemoval(removedMeta) {
-  if (!removedMeta) return false;
-  const scopes = [removedMeta, ...(Array.isArray(removedMeta.extraScopes) ? removedMeta.extraScopes : [])];
-  for (const sc of scopes) {
-    if (!sc || sc.suppressRemovalNotice) continue;
-    if (sc.removedNarrativeAmbiguous) return true;
-    if (Number(sc.removedNarrativeTotalCount || 0) > 6) return true;
-  }
-  return false;
-}
-
-/**
- * Resolve the innermost structural container for a single line index inside `structureIndex`.
- */
-function findLineStructuralContainer(text, structureIndex, lineIdx) {
-  const startOff = structureIndex.lineStarts[lineIdx] ?? 0;
-  const endOff = startOff + String(structureIndex.lines[lineIdx] || '').length;
-  return findInnermostStructuralContainer(text, structureIndex, startOff, endOff);
-}
-
-/**
- * Detect fields removed inside a `modified` hunk (`prevScopedSpecs \ currFullMessageScopedSpecs`)
- * while:
- * - Comparing container-scoped field identities against the ENTIRE current message so moving a field
- *   to another hunk (`-MP: 20` ... `+MP: 21`) never triggers a false removal notice (H1-R44).
- * - Preserving each deleted field's actual `prev` container (including explicit root scope, H1-R38).
- * - Grouping deleted fields by `(container, owner, subScope)` (with explicit unowned/unscoped keys)
- *   so partial L1 replacements never suppress unrelated unowned/other-subscope removals (H1-R48),
- *   while still tracking per-container 64-field overflow (H1-R42).
- */
-function inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, currStructureIndex, th) {
-  if (!prevStructureIndex || !currStructureIndex) return null;
-  const aStartLine = Number.isInteger(th.aLineStart) ? Math.max(0, th.aLineStart) : 0;
-  const aEndLineExcl = Number.isInteger(th.aLineEnd) ? Math.max(aStartLine, th.aLineEnd) : aStartLine;
-  const aEndLine = Math.min(prevStructureIndex.lines.length - 1, aEndLineExcl - 1);
-  if (aStartLine > aEndLine || prevStructureIndex.lines.length === 0) return null;
-
-  const bStartLine = Number.isInteger(th.bLineStart) ? Math.max(0, th.bLineStart) : 0;
-  const bEndLineExcl = Number.isInteger(th.bLineEnd) ? Math.max(bStartLine, th.bLineEnd) : bStartLine;
-  const bEndLine = Math.min(currStructureIndex.lines.length - 1, bEndLineExcl - 1);
-
-  const prevMsgFields = getMessageScopedFieldSet(prevText, prevStructureIndex);
-  const currMsgFields = getMessageScopedFieldSet(currText, currStructureIndex);
-  const prevScopeIds = getStructureScopeIdSet(prevStructureIndex);
-  const currScopeIds = getStructureScopeIdSet(currStructureIndex);
-  const currContainersAtHunk = new Set();
-  const currHunkLinesByBaseKey = new Map();
-  if (bStartLine <= bEndLine && currStructureIndex.lines.length > 0) {
-    for (let li = bStartLine; li <= bEndLine; li++) {
-      const trimmed = String(currStructureIndex.lines[li] || '').trim();
-      if (!trimmed) continue;
-      const cCont = findLineStructuralContainer(currText, currStructureIndex, li);
-      if (cCont?.instanceId) currContainersAtHunk.add(cCont.instanceId);
-      const cScopeId = cCont?.instanceId || '';
-      const cStartLine = cCont ? cCont.startLine : 0;
-      const cEndLine = cCont ? cCont.endLine : currStructureIndex.lines.length - 1;
-      const cEncTag = cCont?.enclosingTag || '';
-      const cStats = currStructureIndex.getContainerStats(cStartLine, cEndLine, cEncTag);
-      if (cStats.status === 'indexed') {
-        const cFid = currStructureIndex.getLineFieldId(li, cEncTag);
-        if (cFid) {
-          const cOw = cStats.lineOwner.get(li) || '';
-          const cSs = cOw ? cStats.getLineSubScope(li) || '' : '';
-          const cBaseKey = `${cScopeId}\0${cOw}\0${cSs}\0${cFid}`;
-          const prevEntry = currHunkLinesByBaseKey.get(cBaseKey) || {
-            fid: cFid,
-            scopeId: cScopeId,
-            migKey: `${cOw}\0${cSs}\0${cFid}`,
-            count: 0,
-          };
-          prevEntry.count += 1;
-          currHunkLinesByBaseKey.set(cBaseKey, prevEntry);
-        }
-      }
-    }
-  }
-
-  // Compute genuinely net-new field targets keyed by `(owner, subScope, fid)` AND target scope
-  // so cross-owner replacements (`[Alice] HP: 10` deleted while `[Bob] HP: 20` added) or
-  // sibling-container insertions never falsely suppress genuine removal notices (H1-R55, H1-R59).
-  const msgNetNewEntriesByMigKey = new Map();
-  for (const [cBaseKey, currCnt] of currMsgFields.fieldBaseCounts.entries()) {
-    const prevCnt = prevMsgFields.fieldBaseCounts.get(cBaseKey) || 0;
-    const netAdded = Math.max(0, currCnt - prevCnt);
-    if (netAdded <= 0) continue;
-    const linesArr = currMsgFields.linesByBaseKey.get(cBaseKey) || [];
-    const first = linesArr[0];
-    if (!first?.fid) continue;
-    const migKey = `${first.ow || ''}\0${first.ss || ''}\0${first.fid}`;
-    let entryList = msgNetNewEntriesByMigKey.get(migKey);
-    if (!entryList) {
-      entryList = [];
-      msgNetNewEntriesByMigKey.set(migKey, entryList);
-    }
-    const trimmedSet = new Set();
-    for (const item of linesArr) trimmedSet.add(item.trimmed);
-    entryList.push({
-      scopeId: first.scopeId || '',
-      netAdded,
-      trimmedSet,
-    });
-  }
-  const hunkNetNewEntriesByMigKey = new Map();
-  for (const [cBaseKey, info] of currHunkLinesByBaseKey.entries()) {
-    const prevCnt = prevMsgFields.fieldBaseCounts.get(cBaseKey) || 0;
-    const currCnt = currMsgFields.fieldBaseCounts.get(cBaseKey) || 0;
-    const netAdded = Math.min(info.count, Math.max(0, currCnt - prevCnt));
-    if (netAdded > 0) {
-      let entryList = hunkNetNewEntriesByMigKey.get(info.migKey);
-      if (!entryList) {
-        entryList = [];
-        hunkNetNewEntriesByMigKey.set(info.migKey, entryList);
-      }
-      entryList.push({ scopeId: info.scopeId || '', netAdded });
-    }
-  }
-  const isValidUnwrapOrRenameTarget = (pCont, targetScopeId) => {
-    if (!targetScopeId) return true;
-    if (Array.isArray(pCont?.ancestorInstanceIds) && pCont.ancestorInstanceIds.includes(targetScopeId)) {
-      return true;
-    }
-    return !prevScopeIds.has(targetScopeId);
-  };
-
-  const containerDeletedSpecSets = new Map();
-  const containerOverflowSet = new Set();
-  const groupsByScope = new Map();
-  const getOrCreateGroup = (pCont, owKey, owDisplay, subScope, subDisplay, suppressNotice = false) => {
-    const scopeKey = `${pCont?.instanceId || ''}\0${owKey || ''}\0${subScope || ''}\0${suppressNotice ? '1' : '0'}`;
-    let g = groupsByScope.get(scopeKey);
-    if (!g) {
-      g = {
-        pScopeId: pCont?.instanceId || '',
-        containerInstanceId: pCont?.instanceId || null,
-        explicitRootScope: !pCont,
-        ancestorContainerIds: pCont?.ancestorInstanceIds || null,
-        enclosingTag: pCont?.enclosingTag || null,
-        enclosingHeading: pCont?.enclosingHeading || null,
-        containerDisplayPath: pCont?.displayPath || null,
-        ownerKey: owKey || null,
-        ownerDisplay: owDisplay || null,
-        subScope: subScope || null,
-        subDisplay: subDisplay || null,
-        suppressRemovalNotice: Boolean(suppressNotice),
-        deletedSpecs: new Set(),
-        retiredBaseKeys: new Set(),
-        removedFieldNamesSet: new Set(),
-        removedFieldNames: [],
-        removedNarrativeLines: [],
-        removedNarrativeTotalCount: 0,
-        removedNarrativeAmbiguous: false,
-        hunkDeletedLinesByBaseKey: new Map(),
-        netDeletedCapByBaseKey: new Map(),
-        claimMetaByBaseKey: new Map(),
-        overflow: false,
-        unindexed: false,
-      };
-      groupsByScope.set(scopeKey, g);
-    }
-    return g;
-  };
-
-  const inspectedPrevLines = new Set();
-  const renamedPrevContainers = new Map();
-  const pendingCandidates = [];
-  const disappearedContainerCandidatesByMigKey = new Map();
-  const prevNarrativeByScope = new Map();
-  const currNarrativeByScope = new Map();
-  for (let li = bStartLine; li <= bEndLine; li++) {
-    const trimmed = String(currStructureIndex.lines[li] || '').trim();
-    if (!trimmed || isPureStructuralDelimiterLine(trimmed)) continue;
-    const cCont = findLineStructuralContainer(currText, currStructureIndex, li);
-    const cScopeId = cCont?.instanceId || '';
-    const cStart = cCont ? cCont.startLine : 0;
-    const cEnd = cCont ? cCont.endLine : currStructureIndex.lines.length - 1;
-    const cTag = cCont?.enclosingTag || '';
-    const cStats = currStructureIndex.getContainerStats(cStart, cEnd, cTag);
-    if (cStats.status !== 'indexed') continue;
-    const cFid = currStructureIndex.getLineFieldId(li, cTag);
-    if (cFid) continue;
-    if (extractOwnerHeaderInfo(trimmed)) continue;
-    const cOw = cStats.lineOwner.get(li) || '';
-    const cSs = cOw ? cStats.getLineSubScope(li) || '' : '';
-    const nKey = `${cScopeId}\0${cOw}\0${cSs}`;
-    let arr = currNarrativeByScope.get(nKey);
-    if (!arr) {
-      arr = [];
-      currNarrativeByScope.set(nKey, arr);
-    }
-    arr.push(trimmed);
-  }
-  const collectPrevLine = (li, pContOverride = null, { fromDisappearedContainer = false } = {}) => {
-    if (inspectedPrevLines.has(li)) return;
-    inspectedPrevLines.add(li);
-    const trimmed = String(prevStructureIndex.lines[li] || '').trim();
-    if (!trimmed) return;
-    const pCont = pContOverride || findLineStructuralContainer(prevText, prevStructureIndex, li);
-    if (
-      pCont &&
-      pCont.instanceId &&
-      (li === pCont.startLine || li === pCont.endLine) &&
-      !currContainersAtHunk.has(pCont.instanceId) &&
-      !renamedPrevContainers.has(pCont.instanceId)
-    ) {
-      renamedPrevContainers.set(pCont.instanceId, pCont);
-    }
-    const pScopeId = pCont?.instanceId || '';
-    const pStartLine = pCont ? pCont.startLine : 0;
-    const pEndLine = pCont ? pCont.endLine : prevStructureIndex.lines.length - 1;
-    const pEncTag = pCont?.enclosingTag || '';
-    const pStats = prevStructureIndex.getContainerStats(pStartLine, pEndLine, pEncTag);
-
-    if (pStats.status !== 'indexed' || currMsgFields.unindexedScopes.has(pScopeId)) {
-      const g = getOrCreateGroup(pCont, null, null, null, null, false);
-      g.unindexed = true;
-      return;
-    }
-
-    const fid = prevStructureIndex.getLineFieldId(li, pEncTag);
-    if (!fid) {
-      if (!fromDisappearedContainer && !isPureStructuralDelimiterLine(trimmed)) {
-        const hdr = extractOwnerHeaderInfo(trimmed);
-        if (hdr && currMsgFields.ownersByScope.get(pScopeId)?.has(hdr.key)) return;
-        const ow = pStats.lineOwner.get(li) || null;
-        const owDisplay = ow ? pStats.ownerDisplayByKey.get(ow) || ow : null;
-        const ss = ow ? pStats.getLineSubScope(li) || null : null;
-        const subObj = pStats.lineSubSection.get(li);
-        const nKey = `${pScopeId}\0${ow || ''}\0${ss || ''}`;
-        let bucket = prevNarrativeByScope.get(nKey);
-        if (!bucket) {
-          bucket = {
-            pCont,
-            ow,
-            owDisplay,
-            ss,
-            subDisplay: subObj?.display || null,
-            lines: [],
-          };
-          prevNarrativeByScope.set(nKey, bucket);
-        }
-        bucket.lines.push(trimmed);
-      }
-      return;
-    }
-    const spec = describeFieldAtLine(li, fid, pStats, pStartLine).canonicalSuffix;
-    const ow = pStats.lineOwner.get(li) || null;
-    const owDisplay = ow ? pStats.ownerDisplayByKey.get(ow) || ow : null;
-    const ss = ow ? pStats.getLineSubScope(li) || null : null;
-    const subObj = pStats.lineSubSection.get(li);
-    const baseCountKey = `${pScopeId}\0${ow || ''}\0${ss || ''}\0${fid}`;
-    const migKey = `${ow || ''}\0${ss || ''}\0${fid}`;
-    const prevLogicalCount = prevMsgFields.fieldBaseCounts.get(baseCountKey) || 0;
-    const currLogicalCount = currMsgFields.fieldBaseCounts.get(baseCountKey) || 0;
-    const cardinalityChanged =
-      (prevLogicalCount > 1 || currLogicalCount > 1) && currLogicalCount !== prevLogicalCount;
-    const equalCardShifted =
-      prevLogicalCount > 1 &&
-      currLogicalCount === prevLogicalCount &&
-      isDuplicateBaseKeyShifted(
-        prevStructureIndex,
-        currStructureIndex,
-        prevMsgFields,
-        currMsgFields,
-        baseCountKey
-      );
-    const duplicateShifted = cardinalityChanged || equalCardShifted;
-
-    // Duplicate-field contraction/expansion or equal-cardinality shift changes occurrence ordinals
-    // (`occ2 -> occ1`), so an existing `occ1` key in `curr` does NOT prove the historical `occ1`
-    // field survived: retire all prior occurrence keys (H1-R49, H1-R54).
-    if (!duplicateShifted && currMsgFields.scopedSpecs.has(`${pScopeId}\0${spec}`)) return;
-
-    const containerDisappearedInCurr = Boolean(pScopeId) && !currScopeIds.has(pScopeId);
-    if (containerDisappearedInCurr) {
-      disappearedContainerCandidatesByMigKey.set(
-        migKey,
-        (disappearedContainerCandidatesByMigKey.get(migKey) || 0) + 1
-      );
-    }
-
-    pendingCandidates.push({
-      pCont,
-      pScopeId,
-      fid,
-      spec,
-      ow,
-      owDisplay,
-      ss,
-      subDisplay: subObj?.display || null,
-      trimmed,
-      baseCountKey,
-      migKey,
-      prevLogicalCount,
-      currLogicalCount,
-      duplicateShifted,
-      fromDisappearedContainer,
-      containerDisappearedInCurr,
-    });
-  };
-
-  for (let li = aStartLine; li <= aEndLine; li++) {
-    collectPrevLine(li);
-  }
-
-  // If the modified hunk renamed or removed a structural container boundary (e.g. `<box id="A">`
-  // -> `<box id="B">` while inner `HP: 10` lines stayed textually unchanged), also inspect the
-  // container's interior lines so all obsolete fields under `box[id=a]` are invalidated (H1-R38).
-  for (const pCont of renamedPrevContainers.values()) {
-    if (currScopeIds.has(pCont.instanceId)) continue;
-    const endCap = Math.min(prevStructureIndex.lines.length - 1, pCont.endLine);
-    for (let li = pCont.startLine; li <= endCap; li++) {
-      collectPrevLine(li, null, { fromDisappearedContainer: true });
-    }
-  }
-
-  for (const cand of pendingCandidates) {
-    const {
-      pCont,
-      pScopeId,
-      fid,
-      spec,
-      ow,
-      owDisplay,
-      ss,
-      subDisplay,
-      trimmed,
-      baseCountKey,
-      migKey,
-      prevLogicalCount,
-      currLogicalCount,
-      duplicateShifted,
-      fromDisappearedContainer,
-      containerDisappearedInCurr,
-    } = cand;
-    // Suppress model-visible removal notices (while still retiring old ledger keys) ONLY when:
-    // 1. Logical field count in the same scope did not shrink (canonical key migration or
-    //    equal-cardinality duplicate shift, H1-R44, H1-R54), OR
-    // 2. Unambiguous one-to-one container unwrap/rename migration into a net-new field occurrence
-    //    with compatible `(owner, subScope, fid)` and valid ancestor/new-container target (H1-R52, H1-R55, H1-R59).
-    const disappearedCountForMig = disappearedContainerCandidatesByMigKey.get(migKey) || 0;
-    const hunkTargets = hunkNetNewEntriesByMigKey.get(migKey) || [];
-    const msgTargets = msgNetNewEntriesByMigKey.get(migKey) || [];
-    const totalHunkNetNew = hunkTargets.reduce((sum, t) => sum + t.netAdded, 0);
-    const validHunkNetNew = hunkTargets.reduce(
-      (sum, t) => sum + (isValidUnwrapOrRenameTarget(pCont, t.scopeId) ? t.netAdded : 0),
-      0
-    );
-    const totalMsgNetNew = msgTargets.reduce((sum, t) => sum + t.netAdded, 0);
-    const validMsgNetNewMatch = msgTargets.some(
-      (t) => isValidUnwrapOrRenameTarget(pCont, t.scopeId) && t.trimmedSet.has(trimmed)
-    );
-    const unwrappedOneToOne =
-      containerDisappearedInCurr &&
-      disappearedCountForMig === 1 &&
-      ((totalHunkNetNew === 1 && validHunkNetNew === 1) ||
-        (fromDisappearedContainer && totalMsgNetNew === 1 && validMsgNetNewMatch));
-    const suppressNotice =
-      (!fromDisappearedContainer && currLogicalCount >= prevLogicalCount && currLogicalCount > 0) ||
-      unwrappedOneToOne;
-    const g = getOrCreateGroup(pCont, ow, owDisplay, ss, subDisplay, suppressNotice);
-
-    let contSet = containerDeletedSpecSets.get(pScopeId);
-    if (!contSet) {
-      contSet = new Set();
-      containerDeletedSpecSets.set(pScopeId, contSet);
-    }
-    if (duplicateShifted) {
-      if (!g.retiredBaseKeys.has(baseCountKey)) {
-        g.retiredBaseKeys.add(baseCountKey);
-        for (const sp of prevMsgFields.specsByBaseKey.get(baseCountKey) || [spec]) {
-          if (!contSet.has(sp)) {
-            if (contSet.size >= 64) {
-              containerOverflowSet.add(pScopeId);
-            } else {
-              contSet.add(sp);
-            }
-          }
-          if (!g.deletedSpecs.has(sp)) {
-            if (g.deletedSpecs.size >= 64 || containerOverflowSet.has(pScopeId)) {
-              g.overflow = true;
-            } else {
-              g.deletedSpecs.add(sp);
-            }
-          }
-          if (g.overflow && containerOverflowSet.has(pScopeId)) break;
-        }
-      }
-    } else {
-      if (!contSet.has(spec)) {
-        if (contSet.size >= 64) {
-          containerOverflowSet.add(pScopeId);
-        } else {
-          contSet.add(spec);
-        }
-      }
-      if (!g.deletedSpecs.has(spec)) {
-        if (g.deletedSpecs.size >= 64 || containerOverflowSet.has(pScopeId)) {
-          g.overflow = true;
-        } else {
-          g.deletedSpecs.add(spec);
-        }
-      }
-    }
-    if (!suppressNotice) {
-      const netDeletedCap = Math.max(0, prevLogicalCount - currLogicalCount);
-      const rawDisplayName = extractFieldDisplayName(trimmed, fid);
-      let displayName = rawDisplayName;
-      const isPartialRepeatedDeletion = prevLogicalCount > 1 && currLogicalCount > 0;
-      if (isPartialRepeatedDeletion) {
-        const siblingLines = (currMsgFields.linesByBaseKey.get(baseCountKey) || []).map((x) => x.trimmed);
-        const repExcerpt = buildDistinguishingLineExcerpt(trimmed, siblingLines);
-        displayName = `${rawDisplayName} (${repExcerpt})`;
-        if (siblingLines.includes(trimmed)) {
-          g.removedNarrativeAmbiguous = true;
-        }
-      }
-      if (netDeletedCap > 0) {
-        g.hunkDeletedLinesByBaseKey.set(
-          baseCountKey,
-          (g.hunkDeletedLinesByBaseKey.get(baseCountKey) || 0) + 1
-        );
-        g.netDeletedCapByBaseKey.set(baseCountKey, netDeletedCap);
-        let meta = g.claimMetaByBaseKey.get(baseCountKey);
-        if (!meta) {
-          meta = {
-            fid,
-            displayName,
-            repeatedDisplayNames: isPartialRepeatedDeletion ? [displayName] : null,
-            containerDisappearedInCurr,
-          };
-          g.claimMetaByBaseKey.set(baseCountKey, meta);
-        } else if (isPartialRepeatedDeletion) {
-          if (!Array.isArray(meta.repeatedDisplayNames)) meta.repeatedDisplayNames = [meta.displayName];
-          if (!meta.repeatedDisplayNames.includes(displayName) && meta.repeatedDisplayNames.length < 12) {
-            meta.repeatedDisplayNames.push(displayName);
-          }
-        }
-      }
-      const nameKey = isPartialRepeatedDeletion ? `${fid}\0${displayName}` : fid;
-      if (!g.removedFieldNamesSet.has(nameKey)) {
-        g.removedFieldNamesSet.add(nameKey);
-        if (g.removedFieldNames.length < 12) {
-          g.removedFieldNames.push(displayName);
-        }
-      }
-    }
-  }
-
-  // Reconcile mixed narrative edits + deletions inside modified hunks (e.g. record #35 edited AND
-  // adjacent record #36 deleted in the same hunk, H2-R8).
-  for (const [nKey, bucket] of prevNarrativeByScope.entries()) {
-    const afterLines = currNarrativeByScope.get(nKey) || [];
-    const afterBag = new Map();
-    for (const al of afterLines) afterBag.set(al, (afterBag.get(al) || 0) + 1);
-    const remBefore = [];
-    for (const bl of bucket.lines) {
-      const cnt = afterBag.get(bl) || 0;
-      if (cnt > 0) {
-        afterBag.set(bl, cnt - 1);
-      } else {
-        remBefore.push(bl);
-      }
-    }
-    const remAfter = [];
-    for (const [al, cnt] of afterBag.entries()) {
-      for (let k = 0; k < cnt; k++) remAfter.push(al);
-    }
-    if (remBefore.length <= remAfter.length) continue;
-
-    // Pair up `remAfter.length` edited lines greedily by leading ID/token similarity; any remaining
-    // unmatched `remBefore` lines are genuinely deleted narrative lines (and ties mark ambiguity).
-    const usedBefore = new Set();
-    let pairingAmbiguous = false;
-    for (const al of remAfter) {
-      let bestScore = -1;
-      let bestIndices = [];
-      for (let bi = 0; bi < remBefore.length; bi++) {
-        if (usedBefore.has(bi)) continue;
-        const sc = narrativeLineSimilarity(remBefore[bi], al);
-        if (sc > bestScore) {
-          bestScore = sc;
-          bestIndices = [bi];
-        } else if (sc === bestScore) {
-          bestIndices.push(bi);
-        }
-      }
-      if (bestIndices.length > 1) pairingAmbiguous = true;
-      if (bestIndices.length >= 1) usedBefore.add(bestIndices[0]);
-    }
-    const deletedNarr = [];
-    for (let bi = 0; bi < remBefore.length; bi++) {
-      if (!usedBefore.has(bi)) deletedNarr.push(remBefore[bi]);
-    }
-    if (deletedNarr.length === 0) continue;
-    const g = getOrCreateGroup(
-      bucket.pCont,
-      bucket.ow,
-      bucket.owDisplay,
-      bucket.ss,
-      bucket.subDisplay,
-      false
-    );
-    if (pairingAmbiguous) g.removedNarrativeAmbiguous = true;
-    for (const dl of deletedNarr) {
-      g.removedNarrativeTotalCount += 1;
-      if (g.removedNarrativeLines.length < 12) {
-        g.removedNarrativeLines.push(buildDistinguishingLineExcerpt(dl, currMsgFields.trimmedLines));
-      }
-      if (currMsgFields.trimmedLines.has(dl)) {
-        g.removedNarrativeAmbiguous = true;
-      }
-    }
-  }
-
-  const scopes = [];
-  for (const g of groupsByScope.values()) {
-    const isOverflow = g.overflow || containerOverflowSet.has(g.pScopeId);
-    const hasNarrativeDel = g.removedNarrativeLines.length > 0 || g.removedNarrativeTotalCount > 0;
-    if (!g.unindexed && !isOverflow && g.deletedSpecs.size === 0 && !hasNarrativeDel) continue;
-    const removedOwners = g.ownerKey ? [{ key: g.ownerKey, display: g.ownerDisplay || g.ownerKey }] : [];
-    let confirmedDeletedTotal = 0;
-    const deletionClaims = [];
-    for (const [bk, seenLines] of g.hunkDeletedLinesByBaseKey.entries()) {
-      const cap = g.netDeletedCapByBaseKey.get(bk) || 0;
-      const meta = g.claimMetaByBaseKey.get(bk);
-      const currHunkCnt = meta?.containerDisappearedInCurr
-        ? 0
-        : currHunkLinesByBaseKey.get(bk)?.count || 0;
-      const localNetDel = Math.max(0, seenLines - currHunkCnt);
-      confirmedDeletedTotal += Math.min(seenLines, cap);
-      if (meta && cap > 0) {
-        deletionClaims.push({
-          baseCountKey: bk,
-          fid: meta.fid,
-          displayName: meta.displayName,
-          ...(Array.isArray(meta.repeatedDisplayNames) ? { repeatedDisplayNames: meta.repeatedDisplayNames } : {}),
-          localNetDel,
-          prevHunkCount: seenLines,
-          msgNetDelCap: cap,
-          allocated: 0,
-        });
-      }
-    }
-    scopes.push({
-      enclosingTag: g.enclosingTag,
-      enclosingHeading: g.enclosingHeading,
-      containerInstanceId: g.containerInstanceId,
-      explicitRootScope: g.explicitRootScope,
-      ancestorContainerIds: g.ancestorContainerIds,
-      containerDisplayPath: g.containerDisplayPath,
-      ownerDisplayLabel: g.ownerDisplay || null,
-      subSectionDisplayLabel: g.subDisplay || null,
-      removedOwners,
-      removedSubScopes: g.subScope ? [g.subScope] : null,
-      hasUnownedDeletedField: !g.ownerKey,
-      hasUnscopedDeletedField: !g.subScope,
-      ...(g.suppressRemovalNotice ? { suppressRemovalNotice: true } : {}),
-      removedFieldSpecs: g.unindexed ? null : g.deletedSpecs.size > 0 ? [...g.deletedSpecs] : null,
-      removedFieldNames: g.removedFieldNames.length > 0 ? g.removedFieldNames : null,
-      removedFieldTotalCount: confirmedDeletedTotal,
-      ...(hasNarrativeDel
-        ? {
-            removedNarrativeLines: g.removedNarrativeLines,
-            removedNarrativeTotalCount: g.removedNarrativeTotalCount,
-            ...(g.removedNarrativeAmbiguous ? { removedNarrativeAmbiguous: true } : {}),
-          }
-        : {}),
-      removedFieldCoverage: g.unindexed ? 'unknown' : isOverflow ? 'overflow' : 'complete',
-      ...(deletionClaims.length > 0 ? { _deletionClaims: deletionClaims, _sawOtherNonFieldRemoval: hasNarrativeDel } : {}),
-    });
-  }
-
-  if (scopes.length === 0) return null;
-  if (scopes.length === 1) return scopes[0];
-  return {
-    ...scopes[0],
-    extraScopes: scopes.slice(1),
-  };
-}
-
-/**
- * When an `added` hunk introduces a new container wrapper around previously unchanged lines
- * (e.g. root `HP: 10` wrapped into `<box id="B">\nHP: 10\n</box>`), detect the wrapped fields'
- * original `prev` scope (including explicit root scope) so prior ledger refs are invalidated
- * without emitting a spurious deletion notice (H1-R38).
- */
-function inspectAddedContainerScopeMigration(
-  prevText,
-  prevStructureIndex,
-  currText,
-  currStructureIndex,
-  thOrList,
-  allTextHunks = null
-) {
-  if (!prevStructureIndex || !currStructureIndex) return null;
-  const targetHunks = Array.isArray(thOrList) ? thOrList : thOrList ? [thOrList] : [];
-  if (targetHunks.length === 0) return null;
-
-  const newContainers = [];
-  const seenIds = new Set();
-  const prevMsgFields = getMessageScopedFieldSet(prevText, prevStructureIndex);
-  const currMsgFields = getMessageScopedFieldSet(currText, currStructureIndex);
-  const groupsByScope = new Map();
-  const getOrCreateScopeGroup = (pCont) => {
-    const pScopeId = pCont?.instanceId || '';
-    let g = groupsByScope.get(pScopeId);
-    if (!g) {
-      g = {
-        containerInstanceId: pCont?.instanceId || null,
-        explicitRootScope: !pCont,
-        ancestorContainerIds: pCont?.ancestorInstanceIds || null,
-        enclosingTag: pCont?.enclosingTag || null,
-        enclosingHeading: pCont?.enclosingHeading || null,
-        containerDisplayPath: pCont?.displayPath || null,
-        deletedSpecs: new Set(),
-        retiredBaseKeys: new Set(),
-        overflow: false,
-        unindexed: false,
-      };
-      groupsByScope.set(pScopeId, g);
-    }
-    return g;
-  };
-
-  for (const th of targetHunks) {
-    if (!th) continue;
-    const bStartLine = Number.isInteger(th.bLineStart) ? Math.max(0, th.bLineStart) : 0;
-    const bEndLineExcl = Number.isInteger(th.bLineEnd) ? Math.max(bStartLine, th.bLineEnd) : bStartLine;
-    const bEndLine = Math.min(currStructureIndex.lines.length - 1, bEndLineExcl - 1);
-    if (bStartLine > bEndLine) continue;
-
-    for (let li = bStartLine; li <= bEndLine; li++) {
-      const cCont = findLineStructuralContainer(currText, currStructureIndex, li);
-      if (cCont && cCont.startLine === li && cCont.instanceId && !seenIds.has(cCont.instanceId)) {
-        seenIds.add(cCont.instanceId);
-        newContainers.push(cCont);
-      }
-      // Also retire shifted repeated-field occurrence keys when an added/modified line expands or
-      // shifts duplicate field correspondence (e.g. `Tag: A, B` -> `Tag: X, A, B` or
-      // `Tag: A, B, C` -> `Tag: A, C, D`) (H1-R49, H1-R54, H1-R61).
-      const cScopeId = cCont?.instanceId || '';
-      const cStartLine = cCont ? cCont.startLine : 0;
-      const cEndLine = cCont ? cCont.endLine : currStructureIndex.lines.length - 1;
-      const cEncTag = cCont?.enclosingTag || '';
-      const cStats = currStructureIndex.getContainerStats(cStartLine, cEndLine, cEncTag);
-      if (cStats.status === 'indexed') {
-        const fid = currStructureIndex.getLineFieldId(li, cEncTag);
-        if (fid) {
-          const ow = cStats.lineOwner.get(li) || '';
-          const ss = ow ? cStats.getLineSubScope(li) || '' : '';
-          const baseKey = `${cScopeId}\0${ow}\0${ss}\0${fid}`;
-          const prevCnt = prevMsgFields.fieldBaseCounts.get(baseKey) || 0;
-          const currCnt = currMsgFields.fieldBaseCounts.get(baseKey) || 0;
-          const shouldRetireDup =
-            (prevCnt >= 1 && currCnt > prevCnt && currCnt > 1) ||
-            (th.changeKind === 'added' && prevCnt > 1 && currCnt > 1) ||
-            (prevCnt > 1 &&
-              currCnt === prevCnt &&
-              isDuplicateBaseKeyShifted(
-                prevStructureIndex,
-                currStructureIndex,
-                prevMsgFields,
-                currMsgFields,
-                baseKey
-              ));
-          if (shouldRetireDup) {
-            const prevSpecs = prevMsgFields.specsByBaseKey.get(baseKey);
-            if (prevSpecs && prevSpecs.size > 0) {
-              const g = getOrCreateScopeGroup(cCont);
-              if (!g.retiredBaseKeys.has(baseKey)) {
-                g.retiredBaseKeys.add(baseKey);
-                for (const sp of prevSpecs) {
-                  if (!g.deletedSpecs.has(sp)) {
-                    if (g.deletedSpecs.size >= 64) {
-                      g.overflow = true;
-                      break;
-                    }
-                    g.deletedSpecs.add(sp);
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // Derive exact previous-line correspondence from `allTextHunks` (no fixed `+4` scan limit!)
-  // so wrapping unchanged interior lines after arbitrarily many replaced/removed preceding lines
-  // always invalidates obsolete root/container refs (H1-R56, H1-R60).
-  const prevLineCount = prevStructureIndex.lines.length;
-  const hunksForMap =
-    Array.isArray(allTextHunks) && allTextHunks.length > 0 ? allTextHunks : targetHunks;
-  const mapCurrLineToPrevLines = (ci) => {
-    let delta = 0;
-    for (const h of hunksForMap) {
-      const aS = Number.isInteger(h.aLineStart) ? h.aLineStart : 0;
-      const aE = Number.isInteger(h.aLineEnd) ? h.aLineEnd : aS;
-      const bS = Number.isInteger(h.bLineStart) ? h.bLineStart : 0;
-      const bE = Number.isInteger(h.bLineEnd) ? h.bLineEnd : bS;
-      if (ci < bS) {
-        const pli = ci + delta;
-        return pli >= 0 && pli < prevLineCount ? [pli] : [];
-      }
-      if (ci < bE) {
-        const out = [];
-        const endCap = Math.min(prevLineCount, aE);
-        for (let pli = Math.max(0, aS); pli < endCap; pli++) out.push(pli);
-        return out;
-      }
-      delta = aE - bE;
-    }
-    const pli = ci + delta;
-    return pli >= 0 && pli < prevLineCount ? [pli] : [];
-  };
-
-  for (const cCont of newContainers) {
-    const cEndCap = Math.min(currStructureIndex.lines.length - 1, cCont.endLine);
-    // Include `cEndCap` for Markdown headings (whose final content line IS `endLine`, H1-R47);
-    // XML closing tags (`</box>`) naturally produce no field match in `prev`.
-    const lastInteriorLine = cCont.enclosingTag ? cEndCap - 1 : cEndCap;
-    const seenPrevLines = new Set();
-    for (let ci = cCont.startLine + 1; ci <= lastInteriorLine; ci++) {
-      const cTrim = String(currStructureIndex.lines[ci] || '').trim();
-      if (!cTrim) continue;
-      const prevCandidates = mapCurrLineToPrevLines(ci);
-      for (const pli of prevCandidates) {
-        if (seenPrevLines.has(pli)) continue;
-        const pTrim = String(prevStructureIndex.lines[pli] || '').trim();
-        if (!pTrim || pTrim !== cTrim) continue;
-        seenPrevLines.add(pli);
-        const pCont = findLineStructuralContainer(prevText, prevStructureIndex, pli);
-        const pScopeId = pCont?.instanceId || '';
-        if (pScopeId === cCont.instanceId) continue;
-
-        const pStartLine = pCont ? pCont.startLine : 0;
-        const pEndLine = pCont ? pCont.endLine : prevStructureIndex.lines.length - 1;
-        const pEncTag = pCont?.enclosingTag || '';
-        const pStats = prevStructureIndex.getContainerStats(pStartLine, pEndLine, pEncTag);
-
-        const g = getOrCreateScopeGroup(pCont);
-
-        if (pStats.status !== 'indexed') {
-          g.unindexed = true;
-          continue;
-        }
-        const fid = prevStructureIndex.getLineFieldId(pli, pEncTag);
-        if (!fid) continue;
-        const spec = describeFieldAtLine(pli, fid, pStats, pStartLine).canonicalSuffix;
-        if (!g.deletedSpecs.has(spec)) {
-          if (g.deletedSpecs.size >= 64) g.overflow = true;
-          else g.deletedSpecs.add(spec);
-        }
-      }
-    }
-  }
-
-  const scopes = [];
-  for (const g of groupsByScope.values()) {
-    if (!g.unindexed && !g.overflow && g.deletedSpecs.size === 0) continue;
-    scopes.push({
-      enclosingTag: g.enclosingTag,
-      enclosingHeading: g.enclosingHeading,
-      containerInstanceId: g.containerInstanceId,
-      explicitRootScope: g.explicitRootScope,
-      ancestorContainerIds: g.ancestorContainerIds,
-      containerDisplayPath: g.containerDisplayPath,
-      removedOwners: [],
-      removedSubScopes: null,
-      removedFieldSpecs: g.unindexed ? null : g.deletedSpecs.size > 0 ? [...g.deletedSpecs] : null,
-      removedFieldNames: null,
-      removedFieldTotalCount: g.deletedSpecs.size,
-      removedFieldCoverage: g.unindexed ? 'unknown' : g.overflow ? 'overflow' : 'complete',
-      suppressRemovalNotice: true,
-    });
-  }
-
-  if (scopes.length === 0) return null;
-  if (scopes.length === 1) return scopes[0];
-  return { ...scopes[0], extraScopes: scopes.slice(1) };
-}
-
-function getNormalizedMemo(msg) {
-  return typeof msg?.memo === 'string' && msg.memo.trim() ? msg.memo.trim() : '';
-}
-
-function hasConflictingMemo(pm, cm) {
-  const pMemo = getNormalizedMemo(pm);
-  const cMemo = getNormalizedMemo(cm);
-  return Boolean(pMemo && cMemo && pMemo !== cMemo);
-}
-
-function diceOverlap(aSet, bSet) {
-  if (!aSet || !bSet || aSet.size === 0 || bSet.size === 0) return 0;
-  let shared = 0;
-  for (const item of aSet) {
-    if (bSet.has(item)) shared += 1;
-  }
-  return (2 * shared) / (aSet.size + bSet.size);
-}
-
-function multisetLineDice(aCounts, aTotal, bCounts, bTotal) {
-  if (!aCounts || !bCounts || aTotal === 0 || bTotal === 0) return 0;
-  let shared = 0;
-  const [smaller, larger] = aCounts.size <= bCounts.size ? [aCounts, bCounts] : [bCounts, aCounts];
-  for (const [line, cnt] of smaller.entries()) {
-    const other = larger.get(line);
-    if (other) shared += cnt < other ? cnt : other;
-  }
-  return (2 * shared) / (aTotal + bTotal);
-}
-
-const STRONG_XML_IDENTITY_KEYS = ['id', 'name', 'key', 'char', 'character', 'entity', 'slot'];
-
-/**
- * Skip leading XML prolog constructs across line boundaries: whitespace, comments (`<!-- ... -->`),
- * processing instructions (`<? ... ?>`), and DOCTYPE declarations including `[ ... ]` internal
- * subsets with quoted strings and nested comments/PIs (H1-R53, H1-R58, H1-R63).
- */
-function skipXmlPrologOffset(text) {
-  let pos = 0;
-  const len = text.length;
-  while (pos < len) {
-    while (pos < len && /\s/.test(text[pos])) pos += 1;
-    if (pos >= len) break;
-    if (text.startsWith('<!--', pos)) {
-      const end = text.indexOf('-->', pos + 4);
-      if (end < 0) return len;
-      pos = end + 3;
-      continue;
-    }
-    if (text.startsWith('<?', pos)) {
-      const end = text.indexOf('?>', pos + 2);
-      if (end < 0) return len;
-      pos = end + 2;
-      continue;
-    }
-    if (text[pos] === '<' && text[pos + 1] === '!' && /^<!DOCTYPE\b/i.test(text.slice(pos, pos + 10))) {
-      let i = pos + 9;
-      let bracketDepth = 0;
-      let quote = null;
-      let closed = false;
-      while (i < len) {
-        const ch = text[i];
-        if (quote) {
-          if (ch === quote) quote = null;
-          i += 1;
-          continue;
-        }
-        if (bracketDepth > 0) {
-          if (text.startsWith('<!--', i)) {
-            const end = text.indexOf('-->', i + 4);
-            if (end < 0) return len;
-            i = end + 3;
-            continue;
-          }
-          if (text.startsWith('<?', i)) {
-            const end = text.indexOf('?>', i + 2);
-            if (end < 0) return len;
-            i = end + 2;
-            continue;
-          }
-        }
-        if (ch === '"' || ch === "'") {
-          quote = ch;
-          i += 1;
-          continue;
-        }
-        if (ch === '[') {
-          bracketDepth += 1;
-          i += 1;
-          continue;
-        }
-        if (ch === ']' && bracketDepth > 0) {
-          bracketDepth -= 1;
-          i += 1;
-          continue;
-        }
-        if (ch === '>' && bracketDepth === 0) {
-          pos = i + 1;
-          closed = true;
-          break;
-        }
-        i += 1;
-      }
-      if (!closed) return len;
-      continue;
-    }
-    break;
-  }
-  return pos;
-}
-
-/**
- * Mask XML comments (`<!-- ... -->`), processing instructions (`<? ... ?>`), and CDATA sections
- * (`<![CDATA[ ... ]]>`) throughout a document body (preserving line breaks) so example tags or
- * headers inside comments never register as sibling entity identities (H1-R69).
- */
-function stripXmlNonElementRegions(text) {
-  let out = '';
-  let i = 0;
-  const len = text.length;
-  const maskRegion = (endPos) => {
-    for (let k = i; k < endPos; k++) {
-      out += text.charCodeAt(k) === 10 ? '\n' : ' ';
-    }
-    i = endPos;
-  };
-  while (i < len) {
-    if (text.startsWith('<!--', i)) {
-      const end = text.indexOf('-->', i + 4);
-      maskRegion(end >= 0 ? end + 3 : len);
-      continue;
-    }
-    if (text.startsWith('<![CDATA[', i)) {
-      const end = text.indexOf(']]>', i + 9);
-      maskRegion(end >= 0 ? end + 3 : len);
-      continue;
-    }
-    if (text.startsWith('<?', i)) {
-      const end = text.indexOf('?>', i + 2);
-      maskRegion(end >= 0 ? end + 2 : len);
-      continue;
-    }
-    out += text[i];
-    i += 1;
-  }
-  return out;
-}
-
-function extractPrimaryMessageIdentity(lines) {
-  if (!Array.isArray(lines) || lines.length === 0) return null;
-
-  // 1. Primary outer XML opening tag carrying a strong structural identity attribute (`id`, `name`, `key`, etc.).
-  //    Consume leading XML declarations (`<?xml ...?>`), DOCTYPE (including `[...]` internal subsets),
-  //    and comments (`<!-- ... -->`) across line boundaries (H1-R53, H1-R58, H1-R63), strip non-element
-  //    comment/PI/CDATA regions throughout the body (H1-R69), and do NOT return early so we also collect
-  //    any single-owner entity header (H1-R43).
-  let xmlIdentity = null;
-  const fullText = lines.join('\n');
-  const contentOffset = skipXmlPrologOffset(fullText);
-  const restAfterProlog = stripXmlNonElementRegions(fullText.slice(contentOffset));
-  const cleanedBodyLines = restAfterProlog.split('\n').map((l) => l.trim());
-  const firstOpen = restAfterProlog.match(/^<([A-Za-z가-힣_][\w가-힣.:-]*)(\s+[^<>]+)>/);
-  if (firstOpen && !restAfterProlog.startsWith('</')) {
-    const tag = firstOpen[1].toLowerCase();
-    const attr = extractXmlAttrInfo(firstOpen[2], STRONG_XML_IDENTITY_KEYS);
-    if (attr?.attrId) {
-      const distinctIds = new Set([attr.attrId]);
-      const afterFirstOpen = restAfterProlog.slice(firstOpen[0].length);
-      const firstNewline = afterFirstOpen.indexOf('\n');
-      const sameLineRest = firstNewline >= 0 ? afterFirstOpen.slice(0, firstNewline) : afterFirstOpen;
-      if (sameLineRest) {
-        const sameLineRe = /<([A-Za-z가-힣_][\w가-힣.:-]*)(\s+[^<>]+)>/g;
-        let sm;
-        while ((sm = sameLineRe.exec(sameLineRest)) !== null) {
-          if (sm[1].toLowerCase() === tag) {
-            const other = extractXmlAttrInfo(sm[2], STRONG_XML_IDENTITY_KEYS);
-            if (other?.attrId) distinctIds.add(other.attrId);
-          }
-        }
-      }
-      let openEndRelLine = 0;
-      for (let i = 0; i < firstOpen[0].length; i++) {
-        if (firstOpen[0].charCodeAt(i) === 10) openEndRelLine += 1;
-      }
-      for (let i = openEndRelLine + 1; i < cleanedBodyLines.length; i++) {
-        const line = cleanedBodyLines[i];
-        if (!line) continue;
-        const m = line.match(/^<([A-Za-z가-힣_][\w가-힣.:-]*)(\s+[^<>]+)>/);
-        if (m && !line.startsWith('</') && m[1].toLowerCase() === tag) {
-          const other = extractXmlAttrInfo(m[2], STRONG_XML_IDENTITY_KEYS);
-          if (other?.attrId) distinctIds.add(other.attrId);
-        }
-      }
-      if (distinctIds.size === 1) {
-        const eqIdx = attr.attrId.indexOf('=');
-        const attrKey = eqIdx >= 0 ? attr.attrId.slice(0, eqIdx) : 'id';
-        const attrVal = eqIdx >= 0 ? attr.attrId.slice(eqIdx + 1) : attr.attrId;
-        xmlIdentity = {
-          tag,
-          attrKey,
-          attrVal,
-          full: `xml:${tag}[${attr.attrId}]`,
-        };
-      }
-    }
-  }
-
-  // 2. Single-owner entity header (`[Alice]` or `Name: Alice` / `이름: 앨리스`) near the top of the message.
-  //    Deliberately excludes Markdown headings (`# Status - Day 1`) so evolving subtitles still align.
-  let ownerIdentity = null;
-  const entityOwners = new Set();
-  let firstOwnerIdx = -1;
-  for (let i = 0; i < cleanedBodyLines.length; i++) {
-    const l = cleanedBodyLines[i];
-    if (!l) continue;
-    const isBracket = /^\[([^\[\]\r\n]{1,48})\]\s*:?\s*$/.test(l);
-    const hdr = extractOwnerHeaderInfo(l);
-    if (hdr && (isBracket || hdr.kind === 'named_field')) {
-      entityOwners.add(hdr.key);
-      if (firstOwnerIdx < 0) firstOwnerIdx = i;
-    }
-  }
-  if (entityOwners.size === 1 && firstOwnerIdx >= 0 && firstOwnerIdx <= 2) {
-    ownerIdentity = [...entityOwners][0];
-  }
-
-  if (!xmlIdentity && !ownerIdentity) return null;
-  const comparableKey = ownerIdentity || xmlIdentity?.attrVal || null;
-  const anchorKey = xmlIdentity ? xmlIdentity.full : `owner:${ownerIdentity}`;
-  return {
-    xmlIdentity,
-    ownerIdentity,
-    comparableKey,
-    anchorKey,
-  };
-}
-
-function extractMessageAlignFeatures(msg) {
-  const text = String(msg?.content || '').trim();
-  const allLines = text
-    ? text
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean)
-    : [];
-  // Resolve primary XML/owner identity from the FULL original message lines before applying
-  // the 400-line similarity-feature cap so long leading XML comments/prologs never drop identity (H1-R65).
-  const primaryIdentity = extractPrimaryMessageIdentity(allLines);
-  const lines = allLines.slice(0, 400);
-  const lineCounts = new Map();
-  const xmlTags = new Set();
-  let primaryTag = primaryIdentity?.xmlIdentity?.tag || '';
-  const headings = new Set();
-  const fieldKeys = new Set();
-
-  for (const l of lines) {
-    lineCounts.set(l, (lineCounts.get(l) || 0) + 1);
-    const tagMatch = l.match(/^<([A-Za-z가-힣_][\w가-힣.-]*)(?:[\s>]|$)/);
-    if (tagMatch && !l.startsWith('</')) {
-      const t = tagMatch[1].toLowerCase();
-      if (!primaryTag) primaryTag = t;
-      xmlTags.add(t);
-    }
-    const headMatch = l.match(/^#{1,6}\s+(.+)$/);
-    if (headMatch) {
-      headings.add(headMatch[1].trim().toLowerCase());
-    }
-    const ownerMatch = l.match(/^\[([^\[\]]{1,40})\]$/);
-    if (ownerMatch) {
-      fieldKeys.add(`[${ownerMatch[1].trim().toLowerCase()}]`);
-    } else {
-      const keyMatch = l.match(/^(?:[-*•]\s*)?([A-Za-z가-힣_][\w가-힣\s-]{0,28})\s*[:=]/);
-      if (keyMatch) {
-        fieldKeys.add(keyMatch[1].trim().toLowerCase());
-      }
-    }
-  }
-
-  return {
-    role: msg?.role || '',
-    memo: getNormalizedMemo(msg),
-    empty: !text,
-    lineCounts,
-    lineTotal: lines.length,
-    xmlTags,
-    primaryTag,
-    primaryIdentity,
-    headings,
-    fieldKeys,
-  };
-}
-
-function computeMessagePairScore(fa, fb) {
-  if (!fa || !fb || fa.role !== fb.role) return -Infinity;
-  if (fa.memo && fb.memo && fa.memo !== fb.memo) return -Infinity;
-  if (fa.empty && fb.empty) return 1.0;
-  if (fa.empty || fb.empty) return fa.memo && fa.memo === fb.memo ? 1.5 : -Infinity;
-
-  // Reject conflicting primary structural identities across BOTH same-format (`<card id="Alice">` vs
-  // `<card id="Bob">`) AND mixed-format (`<card id="Bob">` vs `<card>\nName: Alice`) cards (H1-R37, H1-R43).
-  let identityBonus = 0;
-  const idA = fa.primaryIdentity;
-  const idB = fb.primaryIdentity;
-  if (idA && idB) {
-    if (idA.xmlIdentity && idB.xmlIdentity && idA.xmlIdentity.tag === idB.xmlIdentity.tag) {
-      if (idA.xmlIdentity.full !== idB.xmlIdentity.full) return -Infinity;
-      identityBonus = 1.2;
-    }
-    if (idA.ownerIdentity && idB.ownerIdentity) {
-      if (idA.ownerIdentity !== idB.ownerIdentity) return -Infinity;
-      identityBonus = 1.2;
-    }
-    if (identityBonus === 0 && idA.comparableKey && idB.comparableKey) {
-      if (idA.comparableKey !== idB.comparableKey) return -Infinity;
-      if (Boolean(idA.xmlIdentity) !== Boolean(idB.xmlIdentity)) {
-        identityBonus = 1.2;
-      }
-    }
-  }
-
-  const lineSim = multisetLineDice(fa.lineCounts, fa.lineTotal, fb.lineCounts, fb.lineTotal);
-
-  let tagBonus = 0;
-  if (fa.xmlTags.size > 0 && fb.xmlTags.size > 0) {
-    const tagSim = diceOverlap(fa.xmlTags, fb.xmlTags);
-    if (tagSim > 0) {
-      tagBonus = Math.max(0.65 * tagSim, fa.primaryTag && fa.primaryTag === fb.primaryTag ? 0.55 : 0);
-    } else {
-      tagBonus = -0.6;
-    }
-  }
-
-  let headingBonus = 0;
-  if (fa.headings.size > 0 && fb.headings.size > 0) {
-    const headSim = diceOverlap(fa.headings, fb.headings);
-    headingBonus = headSim > 0 ? 0.5 * headSim : -0.35;
-  }
-
-  let keyBonus = 0;
-  if (fa.fieldKeys.size > 0 && fb.fieldKeys.size > 0) {
-    const keySim = diceOverlap(fa.fieldKeys, fb.fieldKeys);
-    if (keySim > 0) keyBonus = 0.4 * keySim;
-  }
-
-  const sameMemoBonus = fa.memo && fb.memo && fa.memo === fb.memo ? 1.0 : 0;
-  return lineSim + tagBonus + headingBonus + keyBonus + sameMemoBonus + identityBonus;
-}
-
-const GAP_MIN_MATCH_SCORE = 0.3;
-const GAP_AMBIGUITY_MARGIN = 0.06;
-
-function solveGapMonotonicDp(gapM, gapN, scores, forbidA = -1, forbidB = -1) {
-  const cols = gapN + 1;
-  const dp = new Float64Array((gapM + 1) * cols);
-  for (let a = gapM - 1; a >= 0; a--) {
-    const rowOff = a * cols;
-    const nextRowOff = (a + 1) * cols;
-    for (let b = gapN - 1; b >= 0; b--) {
-      let best = dp[nextRowOff + b];
-      const skipB = dp[rowOff + b + 1];
-      if (skipB > best) best = skipB;
-      if (!(a === forbidA && b === forbidB)) {
-        const s = scores[a * gapN + b];
-        if (s >= GAP_MIN_MATCH_SCORE) {
-          const diag = s + dp[nextRowOff + b + 1];
-          if (diag > best) best = diag;
-        }
-      }
-      dp[rowOff + b] = best;
-    }
-  }
-  return dp;
-}
-
-/**
- * Align an unmatched gap `prevPrefix[pStart..pEnd)` vs `currPrefix[cStart..cEnd)` using
- * weighted monotonic DP with structural tag/heading/field bonuses, forbidding conflicting memos,
- * and rejecting ambiguous matches so uncertain replacements receive fresh `stableMessageId`s (H1-R34).
- */
-function alignUnmatchedGap(prevPrefix, currPrefix, pStart, pEnd, cStart, cEnd, outPairs) {
-  const gapM = pEnd - pStart;
-  const gapN = cEnd - cStart;
-  if (gapM === 0) {
-    for (let j = cStart; j < cEnd; j++) outPairs.push({ kind: 'added', prevIdx: null, currIdx: j });
-    return;
-  }
-  if (gapN === 0) {
-    for (let i = pStart; i < pEnd; i++) outPairs.push({ kind: 'removed', prevIdx: i, currIdx: null });
-    return;
-  }
-
-  // Fallback cap for pathological massive unmatched gaps
-  if (gapM * gapN > 2500) {
-    for (let i = pStart; i < pEnd; i++) outPairs.push({ kind: 'removed', prevIdx: i, currIdx: null });
-    for (let j = cStart; j < cEnd; j++) outPairs.push({ kind: 'added', prevIdx: null, currIdx: j });
-    return;
-  }
-
-  const prevFeats = [];
-  for (let a = 0; a < gapM; a++) prevFeats.push(extractMessageAlignFeatures(prevPrefix[pStart + a]));
-  const currFeats = [];
-  for (let b = 0; b < gapN; b++) currFeats.push(extractMessageAlignFeatures(currPrefix[cStart + b]));
-
-  // Reserve unique matching primary structural identity anchors (e.g. `<card id="Bob">` <-> `<card id="Bob">`)
-  // BEFORE running similarity-based DP so two unrelated/mixed-format cards can never outvote a surviving
-  // uniquely-identified entity (H1-R43).
-  const prevIdCounts = new Map();
-  const prevIdPos = new Map();
-  for (let a = 0; a < gapM; a++) {
-    const key = prevFeats[a].primaryIdentity?.anchorKey;
-    if (!key) continue;
-    const next = (prevIdCounts.get(key) || 0) + 1;
-    prevIdCounts.set(key, next);
-    if (next === 1) prevIdPos.set(key, a);
-    else prevIdPos.delete(key);
-  }
-  const currIdCounts = new Map();
-  const currIdPos = new Map();
-  for (let b = 0; b < gapN; b++) {
-    const key = currFeats[b].primaryIdentity?.anchorKey;
-    if (!key) continue;
-    const next = (currIdCounts.get(key) || 0) + 1;
-    currIdCounts.set(key, next);
-    if (next === 1) currIdPos.set(key, b);
-    else currIdPos.delete(key);
-  }
-  const idCandPairs = [];
-  for (let a = 0; a < gapM; a++) {
-    const key = prevFeats[a].primaryIdentity?.anchorKey;
-    if (!key || prevIdCounts.get(key) !== 1 || currIdCounts.get(key) !== 1) continue;
-    const b = currIdPos.get(key);
-    if (
-      b !== undefined &&
-      prevFeats[a].role === currFeats[b].role &&
-      !hasConflictingMemo(prevPrefix[pStart + a], currPrefix[cStart + b]) &&
-      computeMessagePairScore(prevFeats[a], currFeats[b]) !== -Infinity
-    ) {
-      idCandPairs.push({ a, b });
-    }
-  }
-  if (idCandPairs.length > 0) {
-    // LIS on `b`
-    const tails = [];
-    const prevLink = new Int32Array(idCandPairs.length).fill(-1);
-    for (let k = 0; k < idCandPairs.length; k++) {
-      const val = idCandPairs[k].b;
-      let lo = 0;
-      let hi = tails.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (idCandPairs[tails[mid]].b < val) lo = mid + 1;
-        else hi = mid;
-      }
-      if (lo > 0) prevLink[k] = tails[lo - 1];
-      tails[lo] = k;
-    }
-    const chosenIdAnchors = [];
-    let cur = tails.length > 0 ? tails[tails.length - 1] : -1;
-    while (cur >= 0) {
-      chosenIdAnchors.push(idCandPairs[cur]);
-      cur = prevLink[cur];
-    }
-    chosenIdAnchors.reverse();
-    let subP = pStart;
-    let subC = cStart;
-    for (const anc of chosenIdAnchors) {
-      const absP = pStart + anc.a;
-      const absC = cStart + anc.b;
-      if (subP < absP || subC < absC) {
-        alignUnmatchedGap(prevPrefix, currPrefix, subP, absP, subC, absC, outPairs);
-      }
-      outPairs.push({ kind: 'modified', prevIdx: absP, currIdx: absC });
-      subP = absP + 1;
-      subC = absC + 1;
-    }
-    if (subP < pEnd || subC < cEnd) {
-      alignUnmatchedGap(prevPrefix, currPrefix, subP, pEnd, subC, cEnd, outPairs);
-    }
-    return;
-  }
-
-  const scores = new Float64Array(gapM * gapN);
-  for (let a = 0; a < gapM; a++) {
-    for (let b = 0; b < gapN; b++) {
-      scores[a * gapN + b] = computeMessagePairScore(prevFeats[a], currFeats[b]);
-    }
-  }
-
-  const cols = gapN + 1;
-  const dp = solveGapMonotonicDp(gapM, gapN, scores);
-  const bestTotalScore = dp[0];
-
-  // Recover optimal matched pairs monotonically
-  const matched = [];
-  let a = 0;
-  let b = 0;
-  while (a < gapM && b < gapN) {
-    const s = scores[a * gapN + b];
-    const curVal = dp[a * cols + b];
-    const diagVal = s >= GAP_MIN_MATCH_SCORE ? s + dp[(a + 1) * cols + (b + 1)] : -Infinity;
-    const skipAVal = dp[(a + 1) * cols + b];
-    const skipBVal = dp[a * cols + (b + 1)];
-    if (diagVal >= curVal - 1e-9 && diagVal >= skipAVal - 1e-9 && diagVal >= skipBVal - 1e-9) {
-      matched.push({ a, b, score: s });
-      a += 1;
-      b += 1;
-    } else if (skipAVal >= skipBVal) {
-      a += 1;
-    } else {
-      b += 1;
-    }
-  }
-
-  // Reject any match that is ambiguous (an alternative alignment excluding `(a, b)` achieves
-  // within GAP_AMBIGUITY_MARGIN of `bestTotalScore`), across the ENTIRE supported gap range
-  // without exempting duplicate memos (unique memos are already anchored beforehand, H1-R34, H1-R39).
-  const confirmedMatches = [];
-  for (const m of matched) {
-    const altDp = solveGapMonotonicDp(gapM, gapN, scores, m.a, m.b);
-    if (bestTotalScore - altDp[0] <= GAP_AMBIGUITY_MARGIN) {
-      continue;
-    }
-    confirmedMatches.push(m);
-  }
-
-  // Emit removed / added / modified operations monotonically around confirmed matches
-  let curA = 0;
-  let curB = 0;
-  for (const m of confirmedMatches) {
-    while (curA < m.a) {
-      outPairs.push({ kind: 'removed', prevIdx: pStart + curA, currIdx: null });
-      curA += 1;
-    }
-    while (curB < m.b) {
-      outPairs.push({ kind: 'added', prevIdx: null, currIdx: cStart + curB });
-      curB += 1;
-    }
-    outPairs.push({ kind: 'modified', prevIdx: pStart + m.a, currIdx: cStart + m.b });
-    curA = m.a + 1;
-    curB = m.b + 1;
-  }
-  while (curA < gapM) {
-    outPairs.push({ kind: 'removed', prevIdx: pStart + curA, currIdx: null });
-    curA += 1;
-  }
-  while (curB < gapN) {
-    outPairs.push({ kind: 'added', prevIdx: null, currIdx: cStart + curB });
-    curB += 1;
-  }
-}
-
-/**
- * Align two prefix message lists using:
- * 1. Top-priority unique identical `memo` anchors + exact-fingerprint anchors (never matching
- *    conflicting non-empty memos).
- * 2. Weighted monotonic gap DP across every unmatched span (handling 2..5+ simultaneous dynamic
- *    lorebook insertions, structural tag/heading bonuses, and fresh-ID demotion on ambiguity, H1-R34).
+ * Align two prefix message lists using message fingerprints & memos so inserted/removed
+ * system or lorebook messages don't cascade into false mismatches on every subsequent message.
  */
 function alignPrefixMessages(prevPrefix, currPrefix) {
   const m = prevPrefix.length;
   const n = currPrefix.length;
 
+  // Build exact key for LCS alignment: exact fingerprint, or chat memo ID when both share a chat memo.
   const prevFps = prevPrefix.map(messageFingerprint);
   const currFps = currPrefix.map(messageFingerprint);
-  const prevMemos = prevPrefix.map(getNormalizedMemo);
-  const currMemos = currPrefix.map(getNormalizedMemo);
+
+  const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (prevFps[i] === currFps[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+      }
+    }
+  }
 
   const pairs = [];
-
-  // Trim identical leading and trailing (fingerprint + memo) runs first
-  let sP = 0;
-  let sC = 0;
-  while (sP < m && sC < n && prevFps[sP] === currFps[sC] && prevMemos[sP] === currMemos[sC]) {
-    pairs.push({ kind: 'same', prevIdx: sP, currIdx: sC });
-    sP += 1;
-    sC += 1;
-  }
-
-  let eP = m;
-  let eC = n;
-  const trailingSame = [];
-  while (
-    eP > sP &&
-    eC > sC &&
-    prevFps[eP - 1] === currFps[eC - 1] &&
-    prevMemos[eP - 1] === currMemos[eC - 1]
-  ) {
-    eP -= 1;
-    eC -= 1;
-    trailingSame.push({ kind: 'same', prevIdx: eP, currIdx: eC });
-  }
-  trailingSame.reverse();
-
-  const midM = eP - sP;
-  const midN = eC - sC;
-  if (midM === 0 && midN === 0) {
-    pairs.push(...trailingSame);
-    return pairs;
-  }
-
-  // Count non-empty memos within the active middle range so unique identical memos get top-priority anchors
-  const prevMemoCounts = new Map();
-  for (let i = sP; i < eP; i++) {
-    if (prevMemos[i]) prevMemoCounts.set(prevMemos[i], (prevMemoCounts.get(prevMemos[i]) || 0) + 1);
-  }
-  const currMemoCounts = new Map();
-  for (let j = sC; j < eC; j++) {
-    if (currMemos[j]) currMemoCounts.set(currMemos[j], (currMemoCounts.get(currMemos[j]) || 0) + 1);
-  }
-
-  const isUniqueMemoAnchor = (pi, cj) =>
-    Boolean(
-      prevMemos[pi] &&
-        prevMemos[pi] === currMemos[cj] &&
-        prevPrefix[pi]?.role === currPrefix[cj]?.role &&
-        prevMemoCounts.get(prevMemos[pi]) === 1 &&
-        currMemoCounts.get(currMemos[cj]) === 1
-    );
-
-  const lisOnCurrIdx = (candPairs) => {
-    if (!Array.isArray(candPairs) || candPairs.length === 0) return [];
-    const tails = [];
-    const prevLink = new Int32Array(candPairs.length).fill(-1);
-    for (let k = 0; k < candPairs.length; k++) {
-      const val = candPairs[k].currIdx;
-      let lo = 0;
-      let hi = tails.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (candPairs[tails[mid]].currIdx < val) lo = mid + 1;
-        else hi = mid;
-      }
-      if (lo > 0) prevLink[k] = tails[lo - 1];
-      tails[lo] = k;
-    }
-    const chosen = [];
-    let cur = tails.length > 0 ? tails[tails.length - 1] : -1;
-    while (cur >= 0) {
-      chosen.push(candPairs[cur]);
-      cur = prevLink[cur];
-    }
-    chosen.reverse();
-    return chosen;
-  };
-
-  const anchors = [];
-  if (midM > 0 && midN > 0) {
-    if (midM * midN <= 120_000) {
-      // Exact lexicographic optimization maximizing (uniqueMemoCount, exactFpCount) using
-      // Float64Array integer arithmetic (exact up to 2^53 - 1, H1-R40).
-      const cols = midN + 1;
-      const FP_WEIGHT = 1;
-      const MEMO_WEIGHT = Math.max(midM, midN) + 1;
-      const dp = new Float64Array((midM + 1) * cols);
-      for (let i = midM - 1; i >= 0; i--) {
-        const pi = sP + i;
-        const rowOff = i * cols;
-        const nextRowOff = (i + 1) * cols;
-        for (let j = midN - 1; j >= 0; j--) {
-          const cj = sC + j;
-          let weight = 0;
-          if (isUniqueMemoAnchor(pi, cj)) {
-            weight = MEMO_WEIGHT;
-          } else if (prevFps[pi] === currFps[cj] && !hasConflictingMemo(prevPrefix[pi], currPrefix[cj])) {
-            weight = FP_WEIGHT;
-          }
-          let best = dp[nextRowOff + j];
-          const skipC = dp[rowOff + j + 1];
-          if (skipC > best) best = skipC;
-          if (weight > 0) {
-            const diag = weight + dp[nextRowOff + j + 1];
-            if (diag > best) best = diag;
-          }
-          dp[rowOff + j] = best;
-        }
-      }
-
-      let i = 0;
-      let j = 0;
-      while (i < midM && j < midN) {
-        const pi = sP + i;
-        const cj = sC + j;
-        let weight = 0;
-        let kind = null;
-        if (isUniqueMemoAnchor(pi, cj)) {
-          weight = MEMO_WEIGHT;
-          kind = prevFps[pi] === currFps[cj] ? 'same' : 'modified';
-        } else if (prevFps[pi] === currFps[cj] && !hasConflictingMemo(prevPrefix[pi], currPrefix[cj])) {
-          weight = FP_WEIGHT;
-          kind = 'same';
-        }
-        const curVal = dp[i * cols + j];
-        if (weight > 0 && curVal === weight + dp[(i + 1) * cols + (j + 1)]) {
-          anchors.push({ kind, prevIdx: pi, currIdx: cj });
-          i += 1;
-          j += 1;
-        } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
-          i += 1;
-        } else {
-          j += 1;
-        }
-      }
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (prevFps[i] === currFps[j]) {
+      pairs.push({ kind: 'same', prevIdx: i, currIdx: j });
+      i += 1;
+      j += 1;
+    } else if (
+      prevPrefix[i]?.role === currPrefix[j]?.role &&
+      ((prevPrefix[i]?.memo && prevPrefix[i].memo === currPrefix[j]?.memo) ||
+        dp[i + 1][j + 1] >= Math.max(dp[i + 1][j], dp[i][j + 1]))
+    ) {
+      pairs.push({ kind: 'modified', prevIdx: i, currIdx: j });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      pairs.push({ kind: 'removed', prevIdx: i, currIdx: null });
+      i += 1;
     } else {
-      // Large-chat O(k log k) two-stage priority LIS: lock maximum unique memo anchors FIRST,
-      // then run unique exact-fp LIS inside each gap between chosen memo anchors (H1-R40).
-      const currUniqueMemoPos = new Map();
-      for (let j = sC; j < eC; j++) {
-        if (currMemos[j] && currMemoCounts.get(currMemos[j]) === 1) {
-          currUniqueMemoPos.set(currMemos[j], j);
-        }
-      }
-      const memoCands = [];
-      for (let i = sP; i < eP; i++) {
-        if (prevMemos[i] && prevMemoCounts.get(prevMemos[i]) === 1 && currUniqueMemoPos.has(prevMemos[i])) {
-          const cj = currUniqueMemoPos.get(prevMemos[i]);
-          if (prevPrefix[i]?.role === currPrefix[cj]?.role) {
-            memoCands.push({
-              kind: prevFps[i] === currFps[cj] ? 'same' : 'modified',
-              prevIdx: i,
-              currIdx: cj,
-            });
-          }
-        }
-      }
-      const chosenMemos = lisOnCurrIdx(memoCands);
-
-      const prevFpCounts = new Map();
-      for (let i = sP; i < eP; i++) prevFpCounts.set(prevFps[i], (prevFpCounts.get(prevFps[i]) || 0) + 1);
-      const currFpCounts = new Map();
-      const currUniqueFpPos = new Map();
-      for (let j = sC; j < eC; j++) {
-        const next = (currFpCounts.get(currFps[j]) || 0) + 1;
-        currFpCounts.set(currFps[j], next);
-        if (next === 1) currUniqueFpPos.set(currFps[j], j);
-        else currUniqueFpPos.delete(currFps[j]);
-      }
-
-      const bounds = [
-        { prevIdx: sP - 1, currIdx: sC - 1, isSentinel: true },
-        ...chosenMemos,
-        { prevIdx: eP, currIdx: eC, isSentinel: true },
-      ];
-      for (let bIdx = 0; bIdx < bounds.length - 1; bIdx++) {
-        const left = bounds[bIdx];
-        const right = bounds[bIdx + 1];
-        const pLo = left.prevIdx + 1;
-        const pHi = right.prevIdx;
-        const cLo = left.currIdx + 1;
-        const cHi = right.currIdx;
-        if (pLo < pHi && cLo < cHi) {
-          const fpCands = [];
-          for (let i = pLo; i < pHi; i++) {
-            if (prevFpCounts.get(prevFps[i]) === 1 && currUniqueFpPos.has(prevFps[i])) {
-              const cj = currUniqueFpPos.get(prevFps[i]);
-              if (cj >= cLo && cj < cHi && !hasConflictingMemo(prevPrefix[i], currPrefix[cj])) {
-                fpCands.push({ kind: 'same', prevIdx: i, currIdx: cj });
-              }
-            }
-          }
-          if (fpCands.length > 0) {
-            anchors.push(...lisOnCurrIdx(fpCands));
-          }
-        }
-        if (!right.isSentinel) {
-          anchors.push(right);
-        }
-      }
+      pairs.push({ kind: 'added', prevIdx: null, currIdx: j });
+      j += 1;
     }
   }
-
-  // Align every unmatched gap between consecutive hard anchors
-  let curP = sP;
-  let curC = sC;
-  for (const anc of anchors) {
-    if (anc.prevIdx > curP || anc.currIdx > curC) {
-      alignUnmatchedGap(prevPrefix, currPrefix, curP, anc.prevIdx, curC, anc.currIdx, pairs);
-    }
-    pairs.push(anc);
-    curP = anc.prevIdx + 1;
-    curC = anc.currIdx + 1;
+  while (i < m) {
+    pairs.push({ kind: 'removed', prevIdx: i, currIdx: null });
+    i += 1;
   }
-  if (eP > curP || eC > curC) {
-    alignUnmatchedGap(prevPrefix, currPrefix, curP, eP, curC, eC, pairs);
+  while (j < n) {
+    pairs.push({ kind: 'added', prevIdx: null, currIdx: j });
+    j += 1;
   }
-
-  pairs.push(...trailingSame);
   return pairs;
 }
 
@@ -14272,17 +6721,11 @@ function filterReorderedFrozenTailHunks(
 /**
  * Extract all prefix diff hunks between previous raw messages and current raw messages,
  * with L0..L4 candidate boundaries and zero-cost structural source hints.
- * @param {RisuMessage[]} prevRawMessages
- * @param {RisuMessage[]} currRawMessages
- * @param {Record<string, any>} [options]
- * @returns {DiffSummary}
  */
 function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   const chatMessageIds = options.chatMessageIds || new Set();
   const lorebookHints = options.lorebookHints || [];
   const frontTrimmedIds = options.frontTrimmedIds || new Set();
-  const chatMeta = options.chatMeta || null;
-  const prevChatMeta = options.prevChatMeta !== undefined ? options.prevChatMeta : null;
   const postCountOverride =
     Number.isInteger(options.postCountOverride) && options.postCountOverride > 0
       ? options.postCountOverride
@@ -14293,14 +6736,14 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     prevRawMessages,
     chatMessageIds,
     isSlidingWindow && Number.isInteger(options.prevPreChatSplitIdx) ? options.prevPreChatSplitIdx : null,
-    prevChatMeta,
+    null,
     postCountOverride
   );
   const currZone = extractPrefixZone(
     currRawMessages,
     chatMessageIds,
     isSlidingWindow && Number.isInteger(options.currPreChatSplitIdx) ? options.currPreChatSplitIdx : null,
-    chatMeta,
+    null,
     postCountOverride
   );
 
@@ -14329,8 +6772,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         ? prevRawMessages[prevZone.part.chatEnd]
         : null;
     const prevLastChatId = prevLastChat
-      ? prevZone.part.rescuedAnchors?.get(prevZone.part.chatEnd) ||
-        getTurnMessageId(prevLastChat, prevZone.part.chatEnd)
+      ? getTurnMessageId(prevLastChat, prevZone.part.chatEnd)
       : null;
 
     let currOverlapEnd = Math.min(currZone.prefixMessages.length, prevPrefixEnd);
@@ -14341,8 +6783,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
 
     if (hasUniquePrevLastChatId) {
       const foundIdx = currZone.prefixMessages.findIndex(
-        (m, idx) =>
-          (currZone.part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx)) === prevLastChatId
+        (m, idx) => getTurnMessageId(m, idx) === prevLastChatId
       );
       if (foundIdx >= 0) {
         currOverlapEnd = foundIdx + 1;
@@ -14351,9 +6792,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       }
     } else if (isSlidingWindow && prevLastChatId) {
       const foundIdx = currZone.prefixMessages.findIndex(
-        (m, idx) =>
-          idx < prevPrefixEnd &&
-          (currZone.part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx)) === prevLastChatId
+        (m, idx) => idx < prevPrefixEnd && getTurnMessageId(m, idx) === prevLastChatId
       );
       if (foundIdx >= 0) {
         currOverlapEnd = foundIdx + 1;
@@ -14407,7 +6846,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       for (let idx = 0; idx < prevZone.prefixMessages.length; idx++) {
         const m = prevZone.prefixMessages[idx];
         if (isSlidingWindow) {
-          const id = prevZone.part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx);
+          const id = getTurnMessageId(m, idx);
           if (frontTrimmedIds.has(id)) continue;
         }
         prevCompareEntries.push({ origIdx: idx, msg: m });
@@ -14428,40 +6867,17 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     prevCompareMsgs.reduce((sum, m) => sum + String(m?.content || '').length, 0) + shiftedPrevChars
   );
 
-  const prevPrefixMessageIds = Array.isArray(options.prevPrefixMessageIds)
-    ? options.prevPrefixMessageIds
-    : null;
-  let msgSeq = Number.isInteger(options.nextMessageSeq)
-    ? Math.max(options.nextMessageSeq, prevZone.prefixMessages.length)
-    : prevZone.prefixMessages.length;
-  const getPrevStableMsgId = (origPrevIdx) =>
-    (prevPrefixMessageIds && typeof prevPrefixMessageIds[origPrevIdx] === 'string' && prevPrefixMessageIds[origPrevIdx]) ||
-    `m${origPrevIdx}`;
-  const nextPrefixMessageIds = new Array(currZone.prefixMessages.length).fill(null);
-
   const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs);
-  /** @type {DiffHunk[]} */
   const hunks = [];
   let changedChars = 0;
-  let multimodalChanged = false;
 
   for (const pair of alignments) {
-    if (pair.kind === 'same') {
-      const pOrig = prevCompareEntries[pair.prevIdx].origIdx;
-      const cOrig = currCompareEntries[pair.currIdx].origIdx;
-      nextPrefixMessageIds[cOrig] = getPrevStableMsgId(pOrig);
-      continue;
-    }
+    if (pair.kind === 'same') continue;
 
     if (pair.kind === 'added') {
       const entry = currCompareEntries[pair.currIdx];
       const msg = entry.msg;
       const origCurrIdx = entry.origIdx;
-      const stableMessageId = `m${msgSeq++}`;
-      nextPrefixMessageIds[origCurrIdx] = stableMessageId;
-      if (hasMultimodal(msg) || hasStructuredContent(msg)) {
-        multimodalChanged = true;
-      }
       const text = String(msg?.content || '');
       if (!text.trim()) continue;
       changedChars += text.length;
@@ -14476,7 +6892,6 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         id: hunkId,
         changeKind: 'added',
         messageIndex: origCurrIdx,
-        stableMessageId,
         inPreChat: origCurrIdx < currZone.preChatMessages.length,
         role: msg.role || 'system',
         memo: msg.memo || null,
@@ -14501,7 +6916,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           enclosingHeading,
           matchedLorebook,
           positionLabel: `${capitalizeRole(msg.role)} #${origCurrIdx + 1}`,
-          stableKeySeed: `${msg.role || 'system'}:${stableMessageId}:${enclosingTag || enclosingHeading || matchedLorebook || hashText(text.slice(0, 64))}`,
+          stableKeySeed: `${msg.role || 'system'}:${origCurrIdx}:${enclosingTag || enclosingHeading || matchedLorebook || hashText(text.slice(0, 64))}`,
         },
       });
       continue;
@@ -14511,10 +6926,6 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       const entry = prevCompareEntries[pair.prevIdx];
       const msg = entry.msg;
       const origPrevIdx = entry.origIdx;
-      const stableMessageId = getPrevStableMsgId(origPrevIdx);
-      if (hasMultimodal(msg) || hasStructuredContent(msg)) {
-        multimodalChanged = true;
-      }
       const text = String(msg?.content || '');
       if (!text.trim()) continue;
       changedChars += text.length;
@@ -14522,10 +6933,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       hunks.push({
         id: `msg_${origPrevIdx}_removed_${hunks.length}`,
         changeKind: 'removed',
-        isWholeMessageRemoved: true,
         messageIndex: origPrevIdx,
-        prevMessageIndex: origPrevIdx,
-        stableMessageId,
         inPreChat: origPrevIdx < prevZone.preChatMessages.length,
         role: msg.role || 'system',
         memo: msg.memo || null,
@@ -14540,7 +6948,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           enclosingHeading: null,
           matchedLorebook,
           positionLabel: `${capitalizeRole(msg.role)} #${origPrevIdx + 1}`,
-          stableKeySeed: `${msg.role || 'system'}:${stableMessageId}:${matchedLorebook || hashText(text.slice(0, 64))}`,
+          stableKeySeed: `${msg.role || 'system'}:${origPrevIdx}:${matchedLorebook || hashText(text.slice(0, 64))}`,
         },
       });
       continue;
@@ -14553,123 +6961,28 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     const currMsg = currEntry.msg;
     const origPrevIdx = prevEntry.origIdx;
     const origCurrIdx = currEntry.origIdx;
-    const stableMessageId = getPrevStableMsgId(origPrevIdx);
-    nextPrefixMessageIds[origCurrIdx] = stableMessageId;
 
-    // Detect multimodal attachment changes AND any structured content/parts edit (e.g. caption edits
-    // on structured multimodal messages) unconditionally so stale content is never reused (H4, H4-R2).
-    const prevText = typeof prevMsg?.content === 'string' ? prevMsg.content : '';
-    const currText = typeof currMsg?.content === 'string' ? currMsg.content : '';
-    const structuredDiff =
-      (hasStructuredContent(prevMsg) || hasStructuredContent(currMsg)) &&
-      messageFingerprint(prevMsg) !== messageFingerprint(currMsg);
-    if (structuredDiff || multimodalFingerprint(prevMsg) !== multimodalFingerprint(currMsg)) {
-      multimodalChanged = true;
+    // If only multimodal attachment changed while text is identical, skip text slicing
+    // and let prefix change ratio account for it safely.
+    const prevText = String(prevMsg?.content || '');
+    const currText = String(currMsg?.content || '');
+    if (prevText === currText && multimodalFingerprint(prevMsg) !== multimodalFingerprint(currMsg)) {
       changedChars += Math.ceil(totalPrevChars * 0.4);
-      if (structuredDiff || prevText === currText) {
-        continue;
-      }
+      continue;
     }
 
-    const rawTextHunks = diffTextHunks(prevText, currText);
-    const msgStructureIndex = rawTextHunks.length > 0 ? createTextStructureIndex(currText) : null;
-    const prevStructureIndex = rawTextHunks.length > 0 ? createTextStructureIndex(prevText) : null;
-    const claimedDisappearedContainerIds = new Set();
-    const removedMetaByRawIdx = new Map();
-    if (prevStructureIndex) {
-      for (let hi = 0; hi < rawTextHunks.length; hi++) {
-        if (rawTextHunks[hi].changeKind === 'removed') {
-          removedMetaByRawIdx.set(
-            hi,
-            inspectRemovedSpan(prevText, prevStructureIndex, currText, msgStructureIndex, rawTextHunks[hi], {
-              claimedDisappearedContainerIds,
-            })
-          );
-        }
-      }
-    }
-    const transferHunks = prevStructureIndex
-      ? buildStructuralTransferHunks(
-          prevText,
-          prevStructureIndex,
-          currText,
-          msgStructureIndex,
-          rawTextHunks,
-          claimedDisappearedContainerIds
-        )
-      : [];
-    const textHunks = transferHunks.length > 0 ? [...rawTextHunks, ...transferHunks] : rawTextHunks;
-    const msgHunksStart = hunks.length;
-    for (let hi = 0; hi < textHunks.length; hi++) {
-      const th = textHunks[hi];
+    const textHunks = diffTextHunks(prevText, currText);
+    for (const th of textHunks) {
       const deltaLen = Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
-      const isRemoved = th.changeKind === 'removed';
-      const removedMeta = isRemoved
-        ? removedMetaByRawIdx.get(hi) ??
-          inspectRemovedSpan(prevText, prevStructureIndex, currText, msgStructureIndex, th, {
-            claimedDisappearedContainerIds,
-          })
-        : th.isStructuralTransfer
-          ? mergeRemovedMetas(
-              th.transferRemovedMeta || null,
-              prevStructureIndex
-                ? inspectAddedContainerScopeMigration(
-                    prevText,
-                    prevStructureIndex,
-                    currText,
-                    msgStructureIndex,
-                    th,
-                    rawTextHunks
-                  )
-                : null
-            )
-          : th.changeKind === 'modified' && prevStructureIndex
-            ? mergeRemovedMetas(
-                inspectModifiedDeletedFields(prevText, prevStructureIndex, currText, msgStructureIndex, th),
-                inspectAddedContainerScopeMigration(prevText, prevStructureIndex, currText, msgStructureIndex, th, rawTextHunks)
-              )
-            : th.changeKind === 'added' && prevStructureIndex
-              ? inspectAddedContainerScopeMigration(prevText, prevStructureIndex, currText, msgStructureIndex, th, rawTextHunks)
-              : null;
-      const ambiguousNarrativeRemoval =
-        (isRemoved || th.changeKind === 'modified') &&
-        hasAmbiguousOrOversizedNarrativeRemoval(removedMeta) &&
-        currText.trim().length > 0 &&
-        currText.length <= 64000;
-      const candidates = ambiguousNarrativeRemoval
-        ? [
-            {
-              level: 'L4_message',
-              start: 0,
-              end: currText.length,
-              text: currText.trim(),
-              description: `Complete current message replacement (${currText.trim().length} chars)`,
-              enclosingTag: removedMeta?.enclosingTag || null,
-              enclosingHeading: removedMeta?.enclosingHeading || null,
-              containerInstanceId: removedMeta?.containerInstanceId || null,
-              containerDisplayPath: removedMeta?.containerDisplayPath || null,
-              lineStart: 0,
-            },
-          ]
-        : isRemoved
+      const candidates =
+        th.changeKind === 'removed'
           ? []
-        : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
-            structureIndex: msgStructureIndex,
-          });
+          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd);
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
-      // Keep previous-scope deletion metadata strictly separate from current replacement hints
-      // so unwrapping `<box id="B">\nHP: 30\n</box>` -> root `HP: 10` never leaks the obsolete
-      // `<box id="B">` identity onto the new uncontained root replacement (H1-R52).
-      const enclosingTag = isRemoved ? removedMeta?.enclosingTag || null : sectionCand?.enclosingTag || null;
-      const enclosingHeading = isRemoved ? removedMeta?.enclosingHeading || null : sectionCand?.enclosingHeading || null;
-      const containerInstanceId = isRemoved
-        ? removedMeta?.containerInstanceId || null
-        : sectionCand?.containerInstanceId || null;
-      const containerDisplayPath = isRemoved
-        ? removedMeta?.containerDisplayPath || null
-        : sectionCand?.containerDisplayPath || null;
+      const enclosingTag = sectionCand?.enclosingTag || null;
+      const enclosingHeading = sectionCand?.enclosingHeading || null;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -14683,10 +6996,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         changeKind: th.changeKind,
         messageIndex: origCurrIdx,
         prevMessageIndex: origPrevIdx,
-        stableMessageId,
         inPreChat: origCurrIdx < currZone.preChatMessages.length,
-        aLineStart: th.aLineStart,
-        bLineStart: th.bLineStart,
         role: currMsg.role || 'system',
         memo: currMsg.memo || null,
         beforeText: th.beforeText,
@@ -14697,44 +7007,26 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         contextAfter: ctxAfter,
         prefixShare: deltaLen / totalPrevChars,
         candidates,
-        ...(ambiguousNarrativeRemoval ? { ambiguousNarrativeRemoval: true } : {}),
-        ...(th.isStructuralTransfer ? { isStructuralTransfer: true } : {}),
-        ...(removedMeta ? { removedMeta } : {}),
         hints: {
           enclosingTag,
           enclosingHeading,
-          containerInstanceId,
-          containerDisplayPath,
-          ...(isRemoved && removedMeta?.ownerDisplayLabel ? { ownerDisplayLabel: removedMeta.ownerDisplayLabel } : {}),
-          ...(isRemoved && removedMeta?.subSectionDisplayLabel ? { subSectionDisplayLabel: removedMeta.subSectionDisplayLabel } : {}),
           matchedLorebook,
           positionLabel: `${capitalizeRole(currMsg.role)} #${origCurrIdx + 1}`,
-          stableKeySeed: `${currMsg.role || 'system'}:${stableMessageId}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
+          stableKeySeed: `${currMsg.role || 'system'}:${origCurrIdx}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
         },
       });
-    }
-    if (hunks.length > msgHunksStart) {
-      reconcileMessageHunkRemovalCounts(hunks.slice(msgHunksStart));
     }
   }
 
   // Pairwise diff any shifted trailing cards/memory blocks right after the inserted chat turns
   for (const sp of shiftedTailPairs) {
-    const stableMessageId = getPrevStableMsgId(sp.prevIdx);
-    nextPrefixMessageIds[sp.currIdx] = stableMessageId;
     if (messageFingerprint(sp.prevMsg) === messageFingerprint(sp.currMsg)) continue;
-    const prevText = typeof sp.prevMsg?.content === 'string' ? sp.prevMsg.content : '';
-    const currText = typeof sp.currMsg?.content === 'string' ? sp.currMsg.content : '';
-    const structuredDiff =
-      (hasStructuredContent(sp.prevMsg) || hasStructuredContent(sp.currMsg)) &&
-      messageFingerprint(sp.prevMsg) !== messageFingerprint(sp.currMsg);
-    if (structuredDiff || multimodalFingerprint(sp.prevMsg) !== multimodalFingerprint(sp.currMsg)) {
-      multimodalChanged = true;
-      changedChars += Math.ceil(totalPrevChars * 0.4);
-      if (structuredDiff || prevText === currText) {
-        continue;
+    const prevText = String(sp.prevMsg?.content || '');
+    const currText = String(sp.currMsg?.content || '');
+    if (prevText === currText) {
+      if (multimodalFingerprint(sp.prevMsg) !== multimodalFingerprint(sp.currMsg)) {
+        changedChars += Math.ceil(totalPrevChars * 0.4);
       }
-    } else if (prevText === currText) {
       continue;
     }
 
@@ -14748,161 +7040,33 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       textHunks = coalesceFrozenTailTextHunks(filtered.hunks, currText, 8);
     }
 
-    const shiftedStructureIndex = textHunks.length > 0 ? createTextStructureIndex(currText) : null;
-    const shiftedPrevStructureIndex = textHunks.length > 0 ? createTextStructureIndex(prevText) : null;
-    const shiftedClaimedDisappeared = new Set();
-    const shiftedRemovedByIdx = new Map();
-    if (shiftedPrevStructureIndex) {
-      for (let hi = 0; hi < textHunks.length; hi++) {
-        if (!textHunks[hi].compactCombined && textHunks[hi].changeKind === 'removed') {
-          shiftedRemovedByIdx.set(
-            hi,
-            inspectRemovedSpan(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, textHunks[hi], {
-              claimedDisappearedContainerIds: shiftedClaimedDisappeared,
-            })
-          );
-        }
-      }
-    }
-    const shiftedTransfers =
-      !isLargeRolling && shiftedPrevStructureIndex
-        ? buildStructuralTransferHunks(
-            prevText,
-            shiftedPrevStructureIndex,
-            currText,
-            shiftedStructureIndex,
-            rawTextHunks,
-            shiftedClaimedDisappeared
-          )
-        : [];
-    const finalShiftedHunks = shiftedTransfers.length > 0 ? [...textHunks, ...shiftedTransfers] : textHunks;
-    const shiftedHunksStart = hunks.length;
-    for (let hi = 0; hi < finalShiftedHunks.length; hi++) {
-      const th = finalShiftedHunks[hi];
+    for (const th of textHunks) {
       const deltaLen = th.compactCombined
         ? Math.max(1, String(th.afterText || '').length)
         : Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
-      const isRemoved = th.changeKind === 'removed';
-      const candidates = isRemoved
-        ? []
-        : th.compactCombined
-          ? [
-              {
-                level: 'L0_line',
-                start: th.afterStart,
-                end: th.afterEnd,
-                text: String(th.afterText || '').trim(),
-                description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
-                enclosingTag: null,
-                enclosingHeading: null,
-                lineStart: th.bLineStart,
-              },
-            ].filter((c) => Boolean(c.text))
-          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
-              forFrozenTailSlot: isLargeRolling,
-              structureIndex: shiftedStructureIndex,
-            });
-      const compactMigrationMeta =
-        th.compactCombined && shiftedPrevStructureIndex
-          ? inspectAddedContainerScopeMigration(
-              prevText,
-              shiftedPrevStructureIndex,
-              currText,
-              shiftedStructureIndex,
-              Array.isArray(th.sourceHunks) ? th.sourceHunks : th,
-              rawTextHunks
-            )
-          : null;
-      let compactDerivedMeta = null;
-      if (th.compactCombined && shiftedPrevStructureIndex && !isLargeRolling && Array.isArray(th.sourceHunks) && th.sourceHunks.length > 0) {
-        for (const srcHunk of th.sourceHunks) {
-          let srcMeta = null;
-          if (srcHunk.changeKind === 'removed') {
-            srcMeta = inspectRemovedSpan(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, srcHunk, {
-              claimedDisappearedContainerIds: shiftedClaimedDisappeared,
-            });
-          } else if (srcHunk.changeKind === 'modified') {
-            srcMeta = inspectModifiedDeletedFields(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, srcHunk);
-          }
-          if (srcMeta) compactDerivedMeta = mergeRemovedMetas(compactDerivedMeta, srcMeta);
-        }
-      }
-      const compactUnknownMeta =
-        th.compactCombined && !compactDerivedMeta && (isRemoved || String(th.beforeText || '').trim())
-          ? {
-              containerInstanceId: null,
-              explicitRootScope: true,
-              ancestorContainerIds: null,
-              removedFieldSpecs: null,
-              removedFieldCoverage: 'unknown',
-              ...(isLargeRolling && !isRemoved ? { suppressRemovalNotice: true } : {}),
-            }
-          : null;
-      const removedMeta = th.compactCombined
-        ? mergeRemovedMetas(compactDerivedMeta || compactUnknownMeta, compactMigrationMeta)
-        : th.isStructuralTransfer
-          ? mergeRemovedMetas(
-              th.transferRemovedMeta || null,
-              shiftedPrevStructureIndex
-                ? inspectAddedContainerScopeMigration(
-                    prevText,
-                    shiftedPrevStructureIndex,
-                    currText,
-                    shiftedStructureIndex,
-                    th,
-                    rawTextHunks
-                  )
-                : null
-            )
-          : shiftedPrevStructureIndex
-            ? isRemoved
-              ? shiftedRemovedByIdx.get(hi) ??
-                inspectRemovedSpan(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th, {
-                  claimedDisappearedContainerIds: shiftedClaimedDisappeared,
-                })
-              : th.changeKind === 'modified'
-                ? mergeRemovedMetas(
-                    inspectModifiedDeletedFields(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th),
-                    inspectAddedContainerScopeMigration(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th, rawTextHunks)
-                  )
-                : th.changeKind === 'added'
-                  ? inspectAddedContainerScopeMigration(prevText, shiftedPrevStructureIndex, currText, shiftedStructureIndex, th, rawTextHunks)
-                  : null
-            : null;
+      const candidates =
+        th.changeKind === 'removed'
+          ? []
+          : th.compactCombined
+            ? [
+                {
+                  level: 'L0_line',
+                  start: th.afterStart,
+                  end: th.afterEnd,
+                  text: String(th.afterText || '').trim(),
+                  description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
+                  enclosingTag: null,
+                  enclosingHeading: null,
+                },
+              ].filter((c) => Boolean(c.text))
+            : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
+                forFrozenTailSlot: isLargeRolling,
+              });
 
-      const ambiguousNarrativeRemoval =
-        (isRemoved || th.changeKind === 'modified') &&
-        hasAmbiguousOrOversizedNarrativeRemoval(removedMeta) &&
-        currText.trim().length > 0 &&
-        currText.length <= 64000;
-      const finalCandidates =
-        ambiguousNarrativeRemoval
-          ? [
-              {
-                level: 'L4_message',
-                start: 0,
-                end: currText.length,
-                text: currText.trim(),
-                description: `Complete current trailing message replacement (${currText.trim().length} chars)`,
-                enclosingTag: removedMeta?.enclosingTag || null,
-                enclosingHeading: removedMeta?.enclosingHeading || null,
-                containerInstanceId: removedMeta?.containerInstanceId || null,
-                containerDisplayPath: removedMeta?.containerDisplayPath || null,
-                lineStart: 0,
-              },
-            ]
-          : candidates;
-
-      const sectionCand = finalCandidates.find((c) => c.level === 'L2_section') || finalCandidates[0] || null;
-      const enclosingTag = isRemoved ? removedMeta?.enclosingTag || null : sectionCand?.enclosingTag || null;
-      const enclosingHeading = isRemoved ? removedMeta?.enclosingHeading || null : sectionCand?.enclosingHeading || null;
-      const containerInstanceId = isRemoved
-        ? removedMeta?.containerInstanceId || null
-        : sectionCand?.containerInstanceId || null;
-      const containerDisplayPath = isRemoved
-        ? removedMeta?.containerDisplayPath || null
-        : sectionCand?.containerDisplayPath || null;
+      const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
+      const enclosingTag = sectionCand?.enclosingTag || null;
+      const enclosingHeading = sectionCand?.enclosingHeading || null;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -14915,11 +7079,9 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         changeKind: th.changeKind,
         messageIndex: sp.currIdx,
         prevMessageIndex: sp.prevIdx,
-        stableMessageId,
         inPreChat: false,
         isFrozenTailSlot: isLargeRolling,
         shiftedPrefixTailOffset: sp.shiftedTailOffset,
-        aLineStart: th.aLineStart,
         bLineStart: th.bLineStart,
         role: sp.currMsg.role || 'user',
         memo: sp.currMsg.memo || null,
@@ -14930,32 +7092,15 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         contextBefore: ctxBefore,
         contextAfter: ctxAfter,
         prefixShare: deltaLen / totalPrevChars,
-        candidates: finalCandidates,
-        ...(ambiguousNarrativeRemoval ? { ambiguousNarrativeRemoval: true } : {}),
-        ...(th.isStructuralTransfer ? { isStructuralTransfer: true } : {}),
-        ...(removedMeta ? { removedMeta } : {}),
+        candidates,
         hints: {
           enclosingTag,
           enclosingHeading,
-          containerInstanceId,
-          containerDisplayPath,
-          ...(isRemoved && removedMeta?.ownerDisplayLabel ? { ownerDisplayLabel: removedMeta.ownerDisplayLabel } : {}),
-          ...(isRemoved && removedMeta?.subSectionDisplayLabel ? { subSectionDisplayLabel: removedMeta.subSectionDisplayLabel } : {}),
           matchedLorebook,
           positionLabel: `Trailing-Slot -${sp.shiftedTailOffset} (${capitalizeRole(sp.currMsg.role)})`,
-          stableKeySeed: `shifted_tail:${sp.shiftedTailOffset}:${sp.currMsg.role || 'user'}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
+          stableKeySeed: `shifted_tail:${sp.shiftedTailOffset}:${sp.currMsg.role || 'user'}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
         },
       });
-    }
-    if (hunks.length > shiftedHunksStart) {
-      reconcileMessageHunkRemovalCounts(hunks.slice(shiftedHunksStart));
-    }
-  }
-
-  // Assign fresh stable IDs to newly appended tail messages so future turns track them consistently
-  for (let idx = 0; idx < nextPrefixMessageIds.length; idx++) {
-    if (!nextPrefixMessageIds[idx]) {
-      nextPrefixMessageIds[idx] = `m${msgSeq++}`;
     }
   }
 
@@ -14964,7 +7109,6 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     changedChars,
     totalPrevChars,
     changeRatio: changedChars / totalPrevChars,
-    multimodalChanged,
     slidingWindow: isSlidingWindow,
     shiftedTailInPrefix,
     prevPrefixLength: prevZone.prefixMessages.length,
@@ -14972,8 +7116,6 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     currChatMessages: currZone.chatMessages,
     newTailMessages,
     postMessages: currZone.postMessages,
-    nextPrefixMessageIds,
-    nextMessageSeq: msgSeq,
   };
 }
 
@@ -15049,7 +7191,7 @@ function hasFrozenTailSlotChanges(
       currMatch
     );
     if (!prevPresent && !currPresent) continue;
-    if (prevPresent !== currPresent) return true;
+    if (prevPresent && !currPresent) return true;
     if (pm && cm && messageFingerprint(pm) !== messageFingerprint(cm)) {
       return true;
     }
@@ -15079,15 +7221,13 @@ function extractFrozenTailSlotDiffs(
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
   const slots = Array.isArray(frozenTailSlots) ? frozenTailSlots : [];
   const denom = Math.max(1, Number(totalPrevChars) || 1);
-  /** @type {DiffHunk[]} */
   const hunks = [];
   const baselineRefs = [];
   const slotStats = [];
   let changedChars = 0;
-  let multimodalChanged = false;
 
   if (slots.length === 0) {
-    return { hunks, changedChars, multimodalChanged, baselineRefs, slotStats };
+    return { hunks, changedChars, baselineRefs, slotStats };
   }
 
   const prevMatch =
@@ -15116,11 +7256,8 @@ function extractFrozenTailSlotDiffs(
     if (!prevPresent && !currPresent) continue;
 
     // A transient tail card that was frozen at baseline disappeared on this turn: emit a compact
-    // removal notice with whole-slot invalidation metadata so historical refs are retired (H2-R2).
+    // removal notice without breaking `#1 system` or mis-comparing adjacent cards.
     if (prevPresent && !currPresent && pm) {
-      if (hasMultimodal(pm) || hasStructuredContent(pm)) {
-        multimodalChanged = true;
-      }
       const removedText = String(pm.content || '');
       if (!removedText.trim()) continue;
       changedChars += Math.min(removedText.length, 400);
@@ -15128,10 +7265,8 @@ function extractFrozenTailSlotDiffs(
       hunks.push({
         id: `tail_neg${neg}_removed_${hunks.length}`,
         changeKind: 'removed',
-        isWholeMessageRemoved: true,
         messageIndex: -neg,
         prevMessageIndex: -neg,
-        stableMessageId: `slot${neg}`,
         inPreChat: false,
         isFrozenTailSlot: true,
         tailNegOffset: neg,
@@ -15144,13 +7279,6 @@ function extractFrozenTailSlotDiffs(
         contextAfter: '',
         prefixShare: Math.min(removedText.length, 400) / denom,
         candidates: [],
-        removedMeta: {
-          containerInstanceId: null,
-          explicitRootScope: true,
-          ancestorContainerIds: null,
-          removedFieldSpecs: null,
-          removedFieldCoverage: 'unknown',
-        },
         hints: {
           enclosingTag: null,
           enclosingHeading: null,
@@ -15163,40 +7291,10 @@ function extractFrozenTailSlotDiffs(
     }
 
     if (!pm || !cm) continue;
-    if (
-      multimodalFingerprint(pm) !== multimodalFingerprint(cm) ||
-      ((hasStructuredContent(pm) || hasStructuredContent(cm)) &&
-        messageFingerprint(pm) !== messageFingerprint(cm))
-    ) {
-      multimodalChanged = true;
-    }
-    const isReappearing = !prevPresent && currPresent;
+    if (messageFingerprint(pm) === messageFingerprint(cm)) continue;
+
     const prevText = String(pm.content || '');
     const currText = String(cm.content || '');
-    const slotMetaChanges = [];
-    if ((pm.name || '') !== (cm.name || '')) {
-      slotMetaChanges.push(`name=${cm.name || '(none)'}`);
-    }
-    if ((pm.role || '') !== (cm.role || '')) {
-      slotMetaChanges.push(`role=${cm.role || 'system'}`);
-    }
-    const slotMetaNote = slotMetaChanges.length > 0 ? slotMetaChanges.join(', ') : null;
-    // Handle verbatim reappearance AND metadata-only transitions (`name` / `role` added, changed,
-    // or removed on an otherwise unchanged slot) BEFORE text-equality early exit (H2-R6, H2-R11).
-    if (prevText === currText && (isReappearing || slotMetaNote)) {
-      const reappearedText = currText;
-      if (reappearedText.trim()) {
-        baselineRefs.push({
-          slotNeg: neg,
-          hash: hashText(slotMetaNote ? `${reappearedText}\0meta:${slotMetaNote}` : reappearedText),
-          chars: reappearedText.length,
-          snippet: reappearedText.trim().slice(0, 72),
-          ...(slotMetaNote ? { metadataNote: slotMetaNote } : {}),
-        });
-      }
-      continue;
-    }
-    if (messageFingerprint(pm) === messageFingerprint(cm)) continue;
     if (prevText === currText) continue;
 
     const isRollingMemory = (slot.action || 'freeze_base_and_diff') === 'freeze_base_and_diff';
@@ -15209,8 +7307,7 @@ function extractFrozenTailSlotDiffs(
     const filtered = filterReorderedFrozenTailHunks(rawTextHunks, currText, {
       baseText,
       slotNeg: neg,
-      // On reappearance after prior absence, never silently discard deleted fragments (H2-R1).
-      suppressRemovedFragments: isRollingMemory && !isReappearing,
+      suppressRemovedFragments: isRollingMemory,
     });
     if (filtered.baselineRefs.length > 0) {
       baselineRefs.push(...filtered.baselineRefs);
@@ -15219,166 +7316,34 @@ function extractFrozenTailSlotDiffs(
     const textHunks = coalesceFrozenTailTextHunks(filtered.hunks, currText, 8);
     let slotNetTokens = 0;
 
-    const tailStructureIndex = textHunks.length > 0 ? createTextStructureIndex(currText) : null;
-    const tailPrevStructureIndex = textHunks.length > 0 ? createTextStructureIndex(prevText) : null;
-    const tailClaimedDisappeared = new Set();
-    const tailRemovedByIdx = new Map();
-    if (tailPrevStructureIndex) {
-      for (let hi = 0; hi < textHunks.length; hi++) {
-        if (!textHunks[hi].compactCombined && (!isRollingMemory || isReappearing) && textHunks[hi].changeKind === 'removed') {
-          tailRemovedByIdx.set(
-            hi,
-            inspectRemovedSpan(prevText, tailPrevStructureIndex, currText, tailStructureIndex, textHunks[hi], {
-              claimedDisappearedContainerIds: tailClaimedDisappeared,
-            })
-          );
-        }
-      }
-    }
-    const tailTransfers =
-      (!isRollingMemory || isReappearing) && tailPrevStructureIndex
-        ? buildStructuralTransferHunks(
-            prevText,
-            tailPrevStructureIndex,
-            currText,
-            tailStructureIndex,
-            rawTextHunks,
-            tailClaimedDisappeared
-          )
-        : [];
-    const finalTailHunks = tailTransfers.length > 0 ? [...textHunks, ...tailTransfers] : textHunks;
-    let slotHasFullReplacement = false;
-    const slotHunksStart = hunks.length;
-    for (let hi = 0; hi < finalTailHunks.length; hi++) {
-      const th = finalTailHunks[hi];
+    for (const th of textHunks) {
       const deltaLen = th.compactCombined
         ? Math.max(1, String(th.afterText || '').length)
         : Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
       slotNetTokens += estimateTokens(String(th.afterText || ''));
-      const isRemoved = th.changeKind === 'removed';
-      const compactMigrationMeta =
-        th.compactCombined && tailPrevStructureIndex
-          ? inspectAddedContainerScopeMigration(
-              prevText,
-              tailPrevStructureIndex,
-              currText,
-              tailStructureIndex,
-              Array.isArray(th.sourceHunks) ? th.sourceHunks : th,
-              rawTextHunks
-            )
-          : null;
-      // Derive exact deletion evidence from original `sourceHunks` before Pass 2 compaction so
-      // 9+ scattered changes never bypass field or narrative deletion reporting (H2-R4, H2-R9).
-      let compactDerivedMeta = null;
-      if (th.compactCombined && tailPrevStructureIndex && (!isRollingMemory || isReappearing) && Array.isArray(th.sourceHunks) && th.sourceHunks.length > 0) {
-        for (const srcHunk of th.sourceHunks) {
-          let srcMeta = null;
-          if (srcHunk.changeKind === 'removed') {
-            srcMeta = inspectRemovedSpan(prevText, tailPrevStructureIndex, currText, tailStructureIndex, srcHunk, {
-              claimedDisappearedContainerIds: tailClaimedDisappeared,
-            });
-          } else if (srcHunk.changeKind === 'modified') {
-            srcMeta = inspectModifiedDeletedFields(prevText, tailPrevStructureIndex, currText, tailStructureIndex, srcHunk);
-          }
-          if (srcMeta) compactDerivedMeta = mergeRemovedMetas(compactDerivedMeta, srcMeta);
-        }
-      }
-      const compactUnknownMeta =
-        th.compactCombined && !compactDerivedMeta && (isRemoved || String(th.beforeText || '').trim())
-          ? {
-              containerInstanceId: null,
-              explicitRootScope: true,
-              ancestorContainerIds: null,
-              removedFieldSpecs: null,
-              removedFieldCoverage: 'unknown',
-              ...(isRollingMemory && !isRemoved && !isReappearing ? { suppressRemovalNotice: true } : {}),
-            }
-          : null;
-      const removedMeta = th.compactCombined
-        ? mergeRemovedMetas(compactDerivedMeta || compactUnknownMeta, compactMigrationMeta)
-        : th.isStructuralTransfer
-          ? mergeRemovedMetas(
-              th.transferRemovedMeta || null,
-              tailPrevStructureIndex
-                ? inspectAddedContainerScopeMigration(
-                    prevText,
-                    tailPrevStructureIndex,
-                    currText,
-                    tailStructureIndex,
-                    th,
-                    rawTextHunks
-                  )
-                : null
-            )
-          : tailPrevStructureIndex
-            ? (!isRollingMemory || isReappearing) && isRemoved
-              ? tailRemovedByIdx.get(hi) ??
-                inspectRemovedSpan(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th, {
-                  claimedDisappearedContainerIds: tailClaimedDisappeared,
-                })
-              : (!isRollingMemory || isReappearing) && th.changeKind === 'modified'
-                ? mergeRemovedMetas(
-                    inspectModifiedDeletedFields(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th),
-                    inspectAddedContainerScopeMigration(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th, rawTextHunks)
-                  )
-                : th.changeKind === 'added' || (isRollingMemory && !isReappearing && th.changeKind === 'modified')
-                  ? inspectAddedContainerScopeMigration(prevText, tailPrevStructureIndex, currText, tailStructureIndex, th, rawTextHunks)
-                  : null
-            : null;
-
-      const ambiguousNarrativeRemoval =
-        (isRemoved || th.changeKind === 'modified') &&
-        hasAmbiguousOrOversizedNarrativeRemoval(removedMeta) &&
-        currText.trim().length > 0 &&
-        currText.length <= 64000;
-      if (ambiguousNarrativeRemoval || (!isRemoved && th.afterStart === 0 && th.afterEnd >= currText.length)) {
-        slotHasFullReplacement = true;
-      }
-      const candidates = ambiguousNarrativeRemoval
-        ? [
-            {
-              level: 'L4_message',
-              start: 0,
-              end: currText.length,
-              text: currText.trim(),
-              description: `Complete current slot replacement (${currText.trim().length} chars)`,
-              enclosingTag: removedMeta?.enclosingTag || null,
-              enclosingHeading: removedMeta?.enclosingHeading || null,
-              containerInstanceId: removedMeta?.containerInstanceId || null,
-              containerDisplayPath: removedMeta?.containerDisplayPath || null,
-              lineStart: 0,
-            },
-          ]
-        : isRemoved
+      const candidates =
+        th.changeKind === 'removed'
           ? []
           : th.compactCombined
-          ? [
-              {
-                level: 'L0_line',
-                start: th.afterStart,
-                end: th.afterEnd,
-                text: String(th.afterText || '').trim(),
-                description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
-                enclosingTag: null,
-                enclosingHeading: null,
-                lineStart: th.bLineStart,
-              },
-            ].filter((c) => Boolean(c.text))
-          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
-              forFrozenTailSlot: true,
-              structureIndex: tailStructureIndex,
-            });
+            ? [
+                {
+                  level: 'L0_line',
+                  start: th.afterStart,
+                  end: th.afterEnd,
+                  text: String(th.afterText || '').trim(),
+                  description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
+                  enclosingTag: null,
+                  enclosingHeading: null,
+                },
+              ].filter((c) => Boolean(c.text))
+            : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
+                forFrozenTailSlot: true,
+              });
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
-      const enclosingTag = isRemoved ? removedMeta?.enclosingTag || null : sectionCand?.enclosingTag || null;
-      const enclosingHeading = isRemoved ? removedMeta?.enclosingHeading || null : sectionCand?.enclosingHeading || null;
-      const containerInstanceId = isRemoved
-        ? removedMeta?.containerInstanceId || null
-        : sectionCand?.containerInstanceId || null;
-      const containerDisplayPath = isRemoved
-        ? removedMeta?.containerDisplayPath || null
-        : sectionCand?.containerDisplayPath || null;
+      const enclosingTag = sectionCand?.enclosingTag || null;
+      const enclosingHeading = sectionCand?.enclosingHeading || null;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -15392,12 +7357,10 @@ function extractFrozenTailSlotDiffs(
         changeKind: th.changeKind,
         messageIndex: -neg,
         prevMessageIndex: -neg,
-        stableMessageId: `slot${neg}`,
         inPreChat: false,
         isFrozenTailSlot: true,
         tailNegOffset: neg,
         tailSlotAction: slot.action || 'freeze_base_and_diff',
-        aLineStart: th.aLineStart,
         bLineStart: th.bLineStart,
         role: cm.role || 'system',
         memo: cm.memo || null,
@@ -15409,36 +7372,14 @@ function extractFrozenTailSlotDiffs(
         contextAfter: ctxAfter,
         prefixShare: deltaLen / denom,
         candidates,
-        ...(ambiguousNarrativeRemoval ? { ambiguousNarrativeRemoval: true } : {}),
-        ...(th.isStructuralTransfer ? { isStructuralTransfer: true } : {}),
-        ...(removedMeta ? { removedMeta } : {}),
         hints: {
           enclosingTag,
           enclosingHeading,
-          containerInstanceId,
-          containerDisplayPath,
-          ...(isRemoved && removedMeta?.ownerDisplayLabel ? { ownerDisplayLabel: removedMeta.ownerDisplayLabel } : {}),
-          ...(isRemoved && removedMeta?.subSectionDisplayLabel ? { subSectionDisplayLabel: removedMeta.subSectionDisplayLabel } : {}),
           matchedLorebook,
           positionLabel: `Post-Slot -${neg} (${capitalizeRole(cm.role)})`,
-          stableKeySeed: `tail:${neg}:${cm.role || 'system'}:${containerInstanceId || enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
+          stableKeySeed: `tail:${neg}:${cm.role || 'system'}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
         },
       });
-    }
-    // Emit reactivation / metadata transition baseline_ref whenever a previously absent slot
-    // reappears OR slot metadata (`name`/`role`) changed alongside text updates (H2-R1, H2-R3, H2-R11).
-    if (currText.trim() && ((isReappearing && !slotHasFullReplacement) || slotMetaNote)) {
-      baselineRefs.push({
-        slotNeg: neg,
-        hash: hashText(slotMetaNote ? `${currText}\0meta:${slotMetaNote}` : currText),
-        chars: currText.length,
-        snippet: currText.trim().slice(0, 72),
-        ...(isReappearing && finalTailHunks.length > 0 ? { modifiedReappearance: true } : {}),
-        ...(slotMetaNote ? { metadataNote: slotMetaNote } : {}),
-      });
-    }
-    if (hunks.length > slotHunksStart) {
-      reconcileMessageHunkRemovalCounts(hunks.slice(slotHunksStart));
     }
 
     slotStats.push({
@@ -15451,7 +7392,7 @@ function extractFrozenTailSlotDiffs(
     });
   }
 
-  return { hunks, changedChars, multimodalChanged, baselineRefs, slotStats };
+  return { hunks, changedChars, baselineRefs, slotStats };
 }
 
 /**
@@ -15487,16 +7428,6 @@ function coalesceFrozenTailTextHunks(textHunks, currText, maxHunks = 8) {
       prev.afterStart = Math.min(prev.afterStart, h.afterStart);
       prev.afterEnd = Math.max(prev.afterEnd, h.afterEnd);
       prev.afterText = currText.slice(prev.afterStart, prev.afterEnd);
-      if (Number.isInteger(h.aLineStart)) {
-        prev.aLineStart = Number.isInteger(prev.aLineStart)
-          ? Math.min(prev.aLineStart, h.aLineStart)
-          : h.aLineStart;
-      }
-      if (Number.isInteger(h.aLineEnd)) {
-        prev.aLineEnd = Number.isInteger(prev.aLineEnd)
-          ? Math.max(prev.aLineEnd, h.aLineEnd)
-          : h.aLineEnd;
-      }
       prev.bLineEnd = Math.max(prev.bLineEnd, h.bLineEnd);
     } else {
       merged.push({ ...h });
@@ -15524,20 +7455,15 @@ function coalesceFrozenTailTextHunks(textHunks, currText, maxHunks = 8) {
       }
       const first = slice[0];
       const last = slice[slice.length - 1];
-      const aStarts = slice.map((s) => s.aLineStart).filter(Number.isInteger);
-      const aEnds = slice.map((s) => s.aLineEnd).filter(Number.isInteger);
       out.push({
         changeKind: slice.every((s) => s.changeKind === 'added') ? 'added' : 'modified',
         beforeText: slice.map((s) => s.beforeText).filter(Boolean).join('\n'),
         afterText: slice.map((s) => String(s.afterText || '').trim()).filter(Boolean).join('\n'),
         afterStart: first.afterStart,
         afterEnd: last.afterEnd,
-        ...(aStarts.length > 0 ? { aLineStart: Math.min(...aStarts) } : {}),
-        ...(aEnds.length > 0 ? { aLineEnd: Math.max(...aEnds) } : {}),
         bLineStart: first.bLineStart,
         bLineEnd: last.bLineEnd,
         compactCombined: true,
-        sourceHunks: slice,
       });
     }
   }
@@ -15545,19 +7471,14 @@ function coalesceFrozenTailTextHunks(textHunks, currText, maxHunks = 8) {
   if (removedOnly.length > 0) {
     const firstRem = removedOnly[0];
     const lastRem = removedOnly[removedOnly.length - 1];
-    const remAStarts = removedOnly.map((s) => s.aLineStart).filter(Number.isInteger);
-    const remAEnds = removedOnly.map((s) => s.aLineEnd).filter(Number.isInteger);
     out.push({
       changeKind: 'removed',
       beforeText: removedOnly.map((s) => s.beforeText).filter(Boolean).join('\n'),
       afterText: '',
       afterStart: firstRem.afterStart,
       afterEnd: firstRem.afterStart,
-      ...(remAStarts.length > 0 ? { aLineStart: Math.min(...remAStarts) } : {}),
-      ...(remAEnds.length > 0 ? { aLineEnd: Math.max(...remAEnds) } : {}),
       bLineStart: firstRem.bLineStart,
       bLineEnd: lastRem.bLineEnd,
-      ...(removedOnly.length > 1 ? { compactCombined: true, sourceHunks: removedOnly } : {}),
     });
   }
 
@@ -15571,74 +7492,7 @@ function capitalizeRole(role) {
 
   // ===== src/profiler.js =====
 const MAX_TURN_HISTORY = 3;
-const BLUEPRINT_VERSION = 3;
-
-function isPureSingleNoiseScalar(valuePart) {
-  const v = String(valuePart || '').trim();
-  if (!v || v.length > 64) return false;
-  // Never allow compound delimiters, secondary assignments, or bracketed sub-fields (`HP=90`, `[HP 90/100]`, `|`, `,`, `;`, etc.)
-  if (/[|,;·=[\]{}()<>]/.test(v)) return false;
-  // Reject any embedded secondary `key:` pair
-  if (/\s[A-Za-z가-힣_][A-Za-z0-9가-힣_.-]{0,24}\s*[:：]/.test(v)) return false;
-  // Positive allowlist 1: single compact scalar token (no whitespace) such as `10:00`, `2026-12-14`, `42`, `Sunny`, `10:00:05Z`
-  if (/^[A-Za-z0-9가-힣._:+\-/%#°℃℉]+$/.test(v)) {
-    if (v.includes('/') && !/^\d{1,4}\/\d{1,2}(?:\/\d{1,4})?$/.test(v)) return false;
-    return true;
-  }
-  // Positive allowlist 2: multi-token date/time/turn clock expressions only (rejects `10:00 HP 90`, `HP 90/100`, etc.)
-  const tokens = v.split(/\s+/);
-  if (tokens.length > 6) return false;
-  const isTimeLikeToken = (tok) =>
-    /^\d{1,4}(?:[:./\-]\d{1,4})*(?:[Zz]|[+-]\d{2}:?\d{2})?$/.test(tok) ||
-    /^(?:AM|PM|UTC|GMT|KST|JST|EST|PST|Day|Turn|Round|Step|Week|Month|Year|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|Mon|Tue|Wed|Thu|Fri|Sat|Sun)$/i.test(tok) ||
-    /^(?:오전|오후|새벽|아침|낮|저녁|밤|월요일|화요일|수요일|목요일|금요일|토요일|일요일)$/.test(tok) ||
-    /^\d+(?:년|월|일|시|분|초|일차|턴|회차|주차)$/.test(tok);
-  return tokens.every(isTimeLikeToken);
-}
-
-function extractHunkIgnoreFieldSignature(hunk) {
-  if (!hunk || typeof hunk !== 'object') return '';
-  const collectFieldIds = (text) => {
-    const ids = new Set();
-    for (const rawLine of String(text || '').split('\n')) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const m = line.match(/^(?:[-*•]\s*)?([A-Za-z0-9가-힣_.\-/ ]{1,40})\s*[:：]\s*(.+)$/);
-      if (!m) {
-        // Non-field prose line inside hunk -> cannot safely restrict to a single learned noise field
-        return null;
-      }
-      const valuePart = m[2].trim();
-      // Positively require a pure single scalar/time noise value so compact RPG status formats
-      // (`Timestamp: 10:00 HP=90`, `Timestamp: 10:00 [HP 90/100]`, pipe/comma-separated fields)
-      // can never reuse an `ignore_keep_frozen` blueprint rule (H5-R4, H5-R5).
-      if (!isPureSingleNoiseScalar(valuePart)) {
-        return null;
-      }
-      ids.add(m[1].trim().toLowerCase().replace(/\s+/g, ' '));
-    }
-    return ids;
-  };
-  const beforeIds = collectFieldIds(hunk.beforeText);
-  const afterIds = collectFieldIds(hunk.afterText);
-  if (!beforeIds || !afterIds || beforeIds.size === 0 || afterIds.size === 0) return '';
-  const bSorted = [...beforeIds].sort().join(',');
-  const aSorted = [...afterIds].sort().join(',');
-  if (bSorted !== aSorted) return '';
-  // Derive canonical owner & sub-scope from the narrow L0 candidate (not only removal hints)
-  // so distinct owners inside the same container (e.g. [System] Time vs [Quest] Time) stay isolated (H5-R3).
-  const narrow = Array.isArray(hunk.candidates)
-    ? hunk.candidates.find((c) => c && c.level === 'L0_line') || hunk.candidates[0] || null
-    : null;
-  const owner = String(narrow?.ownerLabel ?? hunk.hints?.ownerDisplayLabel ?? '').trim().toLowerCase();
-  const subScope = String(narrow?.subParaScope ?? hunk.hints?.subSectionDisplayLabel ?? '').trim().toLowerCase();
-  const container = String(
-    narrow?.containerInstanceId ?? hunk.hints?.containerInstanceId ?? hunk.hints?.enclosingTag ?? ''
-  )
-    .trim()
-    .toLowerCase();
-  return `${container}|${owner}|${subScope}|${aSorted}`;
-}
+const BLUEPRINT_VERSION = 1;
 
 function compactPreview(text, maxChars = 160) {
   const s = typeof text === 'string' ? text.trim() : '';
@@ -15651,29 +7505,17 @@ function compactPreview(text, maxChars = 160) {
 /**
  * Derive a stable slot key for a diff hunk so recurring changes at the same prompt slot
  * (e.g. user #16 <TurnMeta> or user #32 [System]) map to the same blueprint rule across turns.
- * @param {DiffHunk} hunk
- * @returns {string}
  */
 function computeSlotKey(hunk) {
   if (!hunk || typeof hunk !== 'object') return 'unknown';
   const role = hunk.role || 'system';
   const idx = Number.isInteger(hunk.messageIndex) ? hunk.messageIndex : -1;
-  const isRemoved = hunk.changeKind === 'removed';
-  const hasHint = Boolean(
-    hunk.hints?.matchedLorebook || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading
-  );
-  const rawAnchor =
+  const anchor =
     hunk.hints?.matchedLorebook ||
     (hunk.hints?.enclosingTag ? `<${hunk.hints.enclosingTag}>` : '') ||
     (hunk.hints?.enclosingHeading ? `##${hunk.hints.enclosingHeading}` : '') ||
-    (hunk.changeKind === 'added' || isRemoved ? hunk.changeKind : 'body');
-  // Prevent a literal lorebook/hint ending in `:removed` or named `removed` from colliding
-  // with the `:removed` removal namespace (H1-R32, H5).
-  const collidesWithRemovedNs =
-    hasHint && (rawAnchor === 'removed' || rawAnchor.endsWith(':removed'));
-  const anchor = collidesWithRemovedNs ? `${rawAnchor}:hint` : rawAnchor;
-  const suffix = isRemoved && (hasHint || rawAnchor !== 'removed') ? ':removed' : '';
-  return `${role}:${idx}:${anchor}${suffix}`;
+    (hunk.changeKind === 'added' || hunk.changeKind === 'removed' ? hunk.changeKind : 'body');
+  return `${role}:${idx}:${anchor}`;
 }
 
 /**
@@ -15686,7 +7528,6 @@ function createTurnHistoryEntry({
   diffSummary = null,
   slidingWindow = false,
   preChatSplitIdx = null,
-  chatMeta = null,
   postCountOverride = null,
   turnSeq = 1,
   nowMs = Date.now(),
@@ -15695,7 +7536,7 @@ function createTurnHistoryEntry({
     currRawMessages,
     chatMessageIds,
     preChatSplitIdx,
-    chatMeta,
+    null,
     postCountOverride
   );
   const preChatSigs = zone.preChatMessages.map((m, idx) => {
@@ -15763,7 +7604,6 @@ function buildThreeTurnProfile({
   diffSummary,
   slidingWindow = false,
   preChatSplitIdx = null,
-  chatMeta = null,
   postCountOverride = null,
   nowMs = Date.now(),
 }) {
@@ -15773,7 +7613,6 @@ function buildThreeTurnProfile({
     diffSummary,
     slidingWindow,
     preChatSplitIdx,
-    chatMeta,
     postCountOverride,
     turnSeq: nextTurnSeq(prevTurnHistory),
     nowMs,
@@ -15921,18 +7760,10 @@ function createEmptyBlueprint(epochId) {
  * - `reused`: hunks matching a validated (3-turn confirmed or high-confidence) blueprint slot
  *   whose size & candidate boundaries remain consistent -> 0ms, 0 Jev calls!
  * - `needsJev`: new/unvalidated/anomalous hunks that require Jev Decisions API evaluation.
- * @param {DiffHunk[]} hunks
- * @param {Record<string, any> | null | undefined} blueprint
- * @param {JevcacheSettings} settings
  */
 function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
   const list = Array.isArray(hunks) ? hunks : [];
-  if (
-    !settings?.blueprintReuseEnabled ||
-    !blueprint ||
-    blueprint.version !== BLUEPRINT_VERSION ||
-    typeof blueprint.slots !== 'object'
-  ) {
+  if (!settings?.blueprintReuseEnabled || !blueprint || typeof blueprint.slots !== 'object') {
     return {
       reusedDecisionsByIndex: new Map(),
       hunksNeedingJev: list.map((hunk, origIndex) => ({ hunk, origIndex })),
@@ -15954,49 +7785,12 @@ function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
       continue;
     }
 
-    // Never reuse a removal-learned rule for `added`/`modified` hunks, never reuse
-    // `removed + ignore_keep_frozen`, never reuse legacy rules lacking `changeKind`, and never
-    // apply a non-removal rule to a `removed` hunk (H1-R32).
-    const ruleIsRemoved =
-      rule.changeKind === 'removed' ||
-      (typeof rule.slotKey === 'string' && rule.slotKey.endsWith(':removed'));
-    if (
-      !rule.changeKind ||
-      (ruleIsRemoved && hunk.changeKind !== 'removed') ||
-      (hunk.changeKind === 'removed' && rule.action === 'ignore_keep_frozen') ||
-      (hunk.changeKind === 'removed' && rule.changeKind !== 'removed')
-    ) {
-      hunksNeedingJev.push({ hunk, origIndex: i });
-      continue;
-    }
-
-    // Require explicit per-slot independent confirmation (consistentTransitions >= 2, spanning
-    // 3 turns, H5 & H5-R2). Legacy rules without consistentTransitions are rejected.
-    const confirmed =
-      Number.isInteger(rule.consistentTransitions) &&
-      rule.consistentTransitions >= 2 &&
-      Number(rule.learnedFromTurns || 0) >= 3 &&
-      Number(rule.confidence || 0) >= minActionConf;
+    // Require 3-turn confirmation (learnedFromTurns >= 3) before skipping Jev,
+    // so Jev genuinely sees and validates the 3-turn volatility pattern first!
+    const confirmed = Number(rule.learnedFromTurns || 0) >= 3 && Number(rule.confidence || 0) >= minActionConf;
     if (!confirmed) {
       hunksNeedingJev.push({ hunk, origIndex: i });
       continue;
-    }
-
-    // For `ignore_keep_frozen` rules, require exact field-level & container-level identity match
-    // on `modified` hunks so a learned timestamp noise rule can NEVER silently suppress unrelated
-    // gameplay edits (e.g. HP or added Condition lines) in the same container (H5-R1).
-    if (rule.action === 'ignore_keep_frozen') {
-      const currFieldSig = extractHunkIgnoreFieldSignature(hunk);
-      if (
-        hunk.changeKind !== 'modified' ||
-        rule.changeKind !== 'modified' ||
-        !rule.learnedFieldSignature ||
-        !currFieldSig ||
-        currFieldSig !== rule.learnedFieldSignature
-      ) {
-        hunksNeedingJev.push({ hunk, origIndex: i });
-        continue;
-      }
     }
 
     // Safety anomaly guard: if a known slot suddenly explodes in delta size, re-verify with Jev.
@@ -16050,7 +7844,6 @@ function updateBlueprint({
   hunks,
   decisions,
   windowTurns,
-  currentTurnSeq = null,
   resolvedModel,
   nowMs = Date.now(),
 }) {
@@ -16071,13 +7864,6 @@ function updateBlueprint({
     if (!hunk || !dec || dec.action === 'rebase_reset') continue;
 
     const slotKey = computeSlotKey(hunk);
-    // Never learn `removed + ignore_keep_frozen` into the blueprint: silently ignoring
-    // future deletions risks stale state and must always be re-evaluated by Jev (H1-R32).
-    if (hunk.changeKind === 'removed' && dec.action === 'ignore_keep_frozen') {
-      delete next.slots[slotKey];
-      continue;
-    }
-
     const existing = next.slots[slotKey];
     const deltaChars = Math.max((hunk.beforeText || '').length, (hunk.afterText || '').length);
 
@@ -16090,46 +7876,9 @@ function updateBlueprint({
       continue;
     }
 
-    // Record / upgrade slot rule with independent per-slot observation & consistency counts (H5).
-    const sameTurnRepeat =
-      Number.isInteger(currentTurnSeq) &&
-      Number.isInteger(existing?.lastObservedTurnSeq) &&
-      existing.lastObservedTurnSeq === currentTurnSeq;
-    const prevObserved = Number.isInteger(existing?.observedTurnCount)
-      ? existing.observedTurnCount
-      : existing
-        ? Math.max(1, Number(existing.learnedFromTurns || 1) - 1)
-        : 0;
-    const prevConsistent = Number.isInteger(existing?.consistentTransitions)
-      ? existing.consistentTransitions
-      : existing
-        ? Math.max(1, Number(existing.learnedFromTurns || 1) - 1)
-        : 0;
-    const currFieldSig = dec.action === 'ignore_keep_frozen' ? extractHunkIgnoreFieldSignature(hunk) : '';
-    const decisionMatchesPrev = Boolean(
-      existing &&
-        existing.action === dec.action &&
-        existing.boundaryLevel === dec.boundaryLevel &&
-        existing.sourceCategory === dec.sourceCategory &&
-        existing.changeKind === (hunk.changeKind || null) &&
-        (dec.action !== 'ignore_keep_frozen' ||
-          (currFieldSig && existing.learnedFieldSignature === currFieldSig))
-    );
-    const observedTurnCount = sameTurnRepeat ? Math.max(1, prevObserved) : prevObserved + 1;
-    const consistentTransitions = sameTurnRepeat
-      ? decisionMatchesPrev
-        ? Math.max(1, prevConsistent)
-        : 1
-      : decisionMatchesPrev
-        ? prevConsistent + 1
-        : 1;
-    // 1 consistent transition spans 2 turns (Baseline -> T2); 2 consistent transitions span 3 turns (T1->T2->T3).
-    const learnedFromTurns = Math.min(3, consistentTransitions + 1);
-
+    // Record / upgrade slot rule with Jev's latest decision
     next.slots[slotKey] = {
       slotKey,
-      changeKind: hunk.changeKind || null,
-      ...(currFieldSig ? { learnedFieldSignature: currFieldSig } : {}),
       positionLabel: hunk.hints?.positionLabel || `${hunk.role} #${(hunk.messageIndex ?? 0) + 1}`,
       action: dec.action,
       boundaryLevel: dec.boundaryLevel,
@@ -16140,10 +7889,7 @@ function updateBlueprint({
       confidence: dec.actionConfidence ?? 0,
       boundaryConfidence: dec.boundaryConfidence ?? 0,
       sourceConfidence: dec.sourceConfidence ?? 0,
-      observedTurnCount,
-      consistentTransitions,
-      ...(Number.isInteger(currentTurnSeq) ? { lastObservedTurnSeq: currentTurnSeq } : {}),
-      learnedFromTurns,
+      learnedFromTurns: Math.max(Number(existing?.learnedFromTurns || 0), Number(windowTurns || 1)),
       typicalDeltaChars: existing
         ? Math.round((Number(existing.typicalDeltaChars || deltaChars) + deltaChars) / 2)
         : deltaChars,
@@ -16181,7 +7927,7 @@ function createEmptyLedger(firstChatId, staticHash, epochId = createEpochId()) {
 /**
  * Verify that all turns referenced via `ref` or `replaces` still exist in the active context.
  */
-function validateLedgerIntegrity(ledger, activeChatIds, { frozenSentPrefix = null } = {}) {
+function validateLedgerIntegrity(ledger, activeChatIds) {
   if (!ledger || ledger.version !== LEDGER_VERSION || !Array.isArray(ledger.turns)) {
     return { valid: false, reason: 'ledger_schema_invalid' };
   }
@@ -16189,18 +7935,9 @@ function validateLedgerIntegrity(ledger, activeChatIds, { frozenSentPrefix = nul
     return { valid: true, reason: null };
   }
 
-  // Filter turns whose anchored user message is still inside the active prompt window,
-  // OR whose delta remains verified verbatim inside `frozenSentPrefix` (prefix-pinned evicted
-  // sliding turns or split-range baked early turns, H3-R7, H3-R8).
-  const hasPrefixVerify = Array.isArray(frozenSentPrefix);
-  const isPinnedOrBakedPresent = (t) => {
-    if (!t || !(t.pinnedToPrefix || t.bakedInFrozenPreChat)) return false;
-    if (!t.text) return true;
-    if (!hasPrefixVerify) return true;
-    return frozenSentPrefix.some((m) => m && typeof m.content === 'string' && m.content.includes(t.text));
-  };
+  // Filter turns whose anchored user message is still inside the active prompt window.
   const survivingTurns = activeChatIds
-    ? ledger.turns.filter((t) => t && t.id && (activeChatIds.has(t.id) || isPinnedOrBakedPresent(t)))
+    ? ledger.turns.filter((t) => t && t.id && activeChatIds.has(t.id))
     : ledger.turns;
 
   if (survivingTurns.length !== ledger.turns.length) {
@@ -16275,7 +8012,7 @@ function priorityTier(score) {
 /**
  * Build a human/LLM-friendly source label combining Jev's category + deterministic structural hints.
  */
-function buildSourceLabel(hunk, decision, selectedCandidate = null) {
+function buildSourceLabel(hunk, decision) {
   const catLabel = SOURCE_CATEGORY_LABELS[decision.sourceCategory] || SOURCE_CATEGORY_LABELS.other_dynamic;
   const mdParts = [];
   const plainParts = [];
@@ -16283,34 +8020,12 @@ function buildSourceLabel(hunk, decision, selectedCandidate = null) {
     mdParts.push(`\`${hunk.hints.matchedLorebook}\``);
     plainParts.push(hunk.hints.matchedLorebook);
   }
-  const structDisplay =
-    selectedCandidate?.containerDisplayPath ||
-    hunk.hints?.containerDisplayPath ||
-    (selectedCandidate?.enclosingTag
-      ? `<${selectedCandidate.enclosingTag}>`
-      : hunk.hints?.enclosingTag
-        ? `<${hunk.hints.enclosingTag}>`
-        : selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '');
-  if (structDisplay) {
-    mdParts.push(`\`${structDisplay}\``);
-    plainParts.push(structDisplay);
-  }
-  const ownerDisplay =
-    selectedCandidate?.ownerDisplayLabel ||
-    selectedCandidate?.ownerLabel ||
-    hunk.hints?.ownerDisplayLabel ||
-    '';
-  const subSectionDisplay =
-    selectedCandidate?.subSectionDisplayLabel ||
-    hunk.hints?.subSectionDisplayLabel ||
-    '';
-  if (ownerDisplay && !structDisplay.toLowerCase().includes(ownerDisplay.toLowerCase())) {
-    const labelWithSub = subSectionDisplay ? `${ownerDisplay} > ${subSectionDisplay}` : ownerDisplay;
-    mdParts.push(`[${labelWithSub}]`);
-    plainParts.push(`[${labelWithSub}]`);
-  } else if (subSectionDisplay && !structDisplay.toLowerCase().includes(subSectionDisplay.toLowerCase())) {
-    mdParts.push(`[${subSectionDisplay}]`);
-    plainParts.push(`[${subSectionDisplay}]`);
+  if (hunk.hints?.enclosingTag) {
+    mdParts.push(`\`<${hunk.hints.enclosingTag}>\``);
+    plainParts.push(`<${hunk.hints.enclosingTag}>`);
+  } else if (hunk.hints?.enclosingHeading) {
+    mdParts.push(`\`${hunk.hints.enclosingHeading}\``);
+    plainParts.push(hunk.hints.enclosingHeading);
   }
   if (hunk.hints?.positionLabel) {
     mdParts.push(hunk.hints.positionLabel);
@@ -16325,134 +8040,15 @@ function buildSourceLabel(hunk, decision, selectedCandidate = null) {
   };
 }
 
-const STRUCTURED_STATE_CATEGORIES = new Set([
-  'status_tracker',
-  'character_state',
-  'world_state',
-  'rules_constraint',
-]);
-
 /**
  * Build a stable ledger key for a relocated block so future updates to the same block
- * produce `update` + `replaces` instead of duplicates, while keeping every distinct
- * owner/container/field isolated and maintaining exact cross-granularity coverage links.
+ * produce `update` + `replaces` instead of duplicates.
  */
-function buildBlockIdentity(hunk, decision, selectedCandidate) {
-  const isExplicitRootRemoval = Boolean(
-    hunk.changeKind === 'removed' &&
-      hunk.removedMeta?.explicitRootScope &&
-      !hunk.removedMeta?.containerInstanceId
-  );
-  const tag = isExplicitRootRemoval ? '' : selectedCandidate?.enclosingTag || hunk.hints?.enclosingTag || '';
-  const heading = isExplicitRootRemoval
-    ? ''
-    : selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
-  const instanceId = isExplicitRootRemoval
-    ? ''
-    : selectedCandidate?.containerInstanceId || hunk.hints?.containerInstanceId || '';
+function buildBlockKey(hunk, decision, selectedCandidate) {
+  const tag = selectedCandidate?.enclosingTag || hunk.hints?.enclosingTag || '';
+  const heading = selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
   const lore = hunk.hints?.matchedLorebook || '';
-  const structAnchor = instanceId || tag || heading;
-  // Combine lorebook hint with structural container instance path so two distinct instances
-  // (`Member[id=alice]` vs `Member[id=bob]`) matching the same Lorebook never collapse!
-  const containerAnchor =
-    lore && structAnchor
-      ? lore === structAnchor
-        ? structAnchor
-        : `lore:${encodeFieldToken(lore)}:${structAnchor}`
-      : lore || structAnchor;
-  const anchor = containerAnchor || hunk.hints?.stableKeySeed || hunk.id;
-  // Persistent identity uses Epoch-stable message identity (`stableMessageId`) and excludes volatile
-  // Jev `sourceCategory` so dynamic lorebook insertion shifts (`2 -> 3 -> 2`) and Jev category flips
-  // (`status_tracker -> persona_character -> status_tracker`) keep continuous history (H1-R31).
-  const stableMsgId =
-    hunk.stableMessageId ||
-    (hunk.isFrozenTailSlot ? `slot${Math.abs(hunk.messageIndex)}` : `idx${hunk.messageIndex}`);
-  const baseScope = `msg:${hunk.role}:${stableMsgId}`;
-  const wholeMessageKey = `${baseScope}:__msg__`;
-  const scopePrefix = containerAnchor ? `${baseScope}:${containerAnchor}` : baseScope;
-  const containerKey = containerAnchor ? scopePrefix : null;
-
-  // Collect all enclosing ancestor container keys (for L0/L1 <-> L2 <-> L3 <-> L4 bidirectional invalidation)
-  const rawAncestors = Array.isArray(selectedCandidate?.ancestorContainerIds)
-    ? selectedCandidate.ancestorContainerIds
-    : structAnchor
-      ? [structAnchor]
-      : [];
-  const ancestorSet = new Set();
-  if (containerKey) ancestorSet.add(containerKey);
-  for (const ancId of rawAncestors) {
-    if (!ancId) continue;
-    ancestorSet.add(`${baseScope}:${ancId}`);
-    if (lore && lore !== ancId) {
-      ancestorSet.add(`${baseScope}:lore:${encodeFieldToken(lore)}:${ancId}`);
-    }
-  }
-  ancestorSet.add(wholeMessageKey);
-  const ancestorContainerKeys = [...ancestorSet];
-
-  // Dedicated removal event identity (`${scopePrefix}:removed:...`): NEVER share L2/L3/L4
-  // container keys, keep distinct removed owners/fields isolated in the same turn, forbid
-  // past removal-notice `ref` reuse, and prevent partial deletions from superseding a parent
-  // container (H1-R33).
-  if (hunk.changeKind === 'removed') {
-    const rm = hunk.removedMeta || null;
-    const allScopes = rm
-      ? [rm, ...(Array.isArray(rm.extraScopes) ? rm.extraScopes : [])]
-      : [];
-    const removedOwners = [];
-    const seenOwnerKeys = new Set();
-    const removedSpecs = [];
-    const removedSubs = [];
-    const seenSubs = new Set();
-    let anyOverflow = false;
-    for (const s of allScopes) {
-      if (!s) continue;
-      if (s.removedFieldCoverage === 'overflow') anyOverflow = true;
-      for (const o of Array.isArray(s.removedOwners) ? s.removedOwners : []) {
-        if (o?.key && !seenOwnerKeys.has(o.key)) {
-          seenOwnerKeys.add(o.key);
-          removedOwners.push(o);
-        }
-      }
-      for (const sp of Array.isArray(s.removedFieldSpecs) ? s.removedFieldSpecs : []) {
-        removedSpecs.push(s.containerInstanceId ? `${s.containerInstanceId}:${sp}` : sp);
-      }
-      for (const ss of Array.isArray(s.removedSubScopes) ? s.removedSubScopes : []) {
-        if (!seenSubs.has(ss)) {
-          seenSubs.add(ss);
-          removedSubs.push(ss);
-        }
-      }
-    }
-    const detailTok =
-      removedSpecs.length > 0 && !anyOverflow
-        ? `:f:${hashText(removedSpecs.join('|'))}`
-        : `:h:${hashText(String(hunk.beforeText || '').trim().slice(0, 200))}`;
-    let remKey;
-    if (hunk.isWholeMessageRemoved) {
-      remKey = `${wholeMessageKey}:removed:${hashText(String(hunk.beforeText || '').slice(0, 200))}`;
-    } else if (removedOwners.length === 1) {
-      const owTok = encodeFieldToken(removedOwners[0].key);
-      const subTok = removedSubs.length === 1 ? `:sub:${encodeFieldToken(removedSubs[0])}` : '';
-      remKey = `${scopePrefix}:removed:owner:${owTok}${subTok}${detailTok}`;
-    } else if (removedOwners.length > 1) {
-      const owToks = removedOwners.map((o) => encodeFieldToken(o.key)).join(',');
-      remKey = `${scopePrefix}:removed:owners:${owToks}${detailTok}`;
-    } else if (removedSpecs.length > 0) {
-      remKey = `${scopePrefix}:removed:fields:${hashText(removedSpecs.join('|'))}`;
-    } else {
-      remKey = `${scopePrefix}:removed:span:${hashText(String(hunk.beforeText || '').trim().slice(0, 200))}`;
-    }
-    return {
-      key: remKey,
-      containerKey: null,
-      ancestorContainerKeys,
-      coveredFieldKeys: null,
-      isRemovalNotice: true,
-      allowCrossKeyContentRef: false,
-    };
-  }
-
+  const anchor = lore || tag || heading || hunk.hints?.stableKeySeed || hunk.id;
   // Additive chronological entries and distinct RAG memory episodes inside a frozen rolling tail
   // slot must NOT overwrite/supersede each other merely because they landed at the same line index;
   // key them by content-prefix hash so each episode keeps its own identity and hits `mode: 'ref'`
@@ -16463,223 +8059,10 @@ function buildBlockIdentity(hunk, decision, selectedCandidate) {
     selectedCandidate &&
     (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph')
   ) {
-    const stableAnchor = containerAnchor || 'mem';
-    return {
-      key: `${baseScope}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`,
-      containerKey: null,
-      ancestorContainerKeys: decision.sourceCategory === 'memory_summary' ? null : ancestorContainerKeys,
-      coveredFieldKeys: null,
-      allowCrossKeyContentRef: decision.sourceCategory === 'memory_summary',
-    };
+    const stableAnchor = lore || tag || heading || 'mem';
+    return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`;
   }
-
-  const rawCoveredSpecs = Array.isArray(selectedCandidate?.coveredFieldSpecs)
-    ? selectedCandidate.coveredFieldSpecs
-    : null;
-  const rawCovered = Array.isArray(selectedCandidate?.coveredFieldIds)
-    ? selectedCandidate.coveredFieldIds
-    : null;
-  const buildCoveredKeysFromSpecs = (specs) => {
-    if (!Array.isArray(specs) || specs.length === 0) return null;
-    const out = [];
-    for (const suf of specs) {
-      out.push(`${scopePrefix}:${suf}`);
-      if (lore && structAnchor && lore !== structAnchor) {
-        out.push(`${baseScope}:${structAnchor}:${suf}`);
-      }
-    }
-    return [...new Set(out)];
-  };
-  const buildLegacyCoveredKeys = (ids, ownerPrefix = '', occSuffix = '') => {
-    if (!Array.isArray(ids) || ids.length === 0) return null;
-    const out = [];
-    for (const fid of ids) {
-      const tok = encodeFieldToken(fid);
-      out.push(`${scopePrefix}${ownerPrefix}:field:${tok}${occSuffix}`);
-    }
-    return [...new Set(out)];
-  };
-
-  // Whole-message granularity (`L4_message`) MUST always use its own dedicated `wholeMessageKey`
-  // so it NEVER collides with an `L2_section` child key (`L2` editing Alice must never emit
-  // `supersedes` for an `L4` entry that also carried Bob's state!).
-  if (selectedCandidate?.level === 'L4_message') {
-    return {
-      key: wholeMessageKey,
-      containerKey: wholeMessageKey,
-      ancestorContainerKeys: [wholeMessageKey],
-      isWholeMessage: true,
-      wholeMessageKey,
-      coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs) || buildLegacyCoveredKeys(rawCovered),
-      coverageIncomplete: selectedCandidate.coverageComplete === false,
-      allowCrossKeyContentRef: Boolean(hunk.isFrozenTailSlot || decision.sourceCategory === 'memory_summary'),
-    };
-  }
-
-  // Sub-container granularity (L0_line / L1_paragraph): differentiate independent fields/lines
-  // inside the same enclosing tag/heading/lorebook with canonical per-field or owner stability
-  // that never depends on which sibling fields changed in the current turn.
-  if (
-    selectedCandidate &&
-    (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph')
-  ) {
-    const canonicalSuffixes = Array.isArray(selectedCandidate.fieldCanonicalSuffixes)
-      ? selectedCandidate.fieldCanonicalSuffixes
-      : null;
-    const fieldIds = Array.isArray(selectedCandidate.fieldIds)
-      ? selectedCandidate.fieldIds
-      : extractStableFieldIds(selectedCandidate.text, { enclosingTag: tag });
-    const relPos = Number.isInteger(selectedCandidate.relLineInContainer)
-      ? `rel${selectedCandidate.relLineInContainer}`
-      : Number.isInteger(selectedCandidate.lineStart)
-        ? `line${selectedCandidate.lineStart}`
-        : Number.isInteger(hunk.bLineStart)
-          ? `line${hunk.bLineStart}`
-          : null;
-    const coverageIncomplete = selectedCandidate.coverageComplete === false;
-
-    if (canonicalSuffixes && canonicalSuffixes.length > 0) {
-      const uniqueness = selectedCandidate.fieldUniqueness || 'unique';
-      const key =
-        canonicalSuffixes.length === 1
-          ? `${scopePrefix}:${canonicalSuffixes[0]}`
-          : `${scopePrefix}:fields:${canonicalSuffixes.join('|')}`;
-      return {
-        key,
-        containerKey,
-        ancestorContainerKeys,
-        coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs || canonicalSuffixes),
-        coverageIncomplete,
-        ownerLabel: selectedCandidate.ownerLabel || null,
-        subParaScope: selectedCandidate.subParaScope || null,
-        ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
-          ? selectedCandidate.ownerSubParaOrdinal
-          : null,
-        ambiguousFieldKey: uniqueness === 'unknown',
-        allowCrossKeyContentRef: false,
-      };
-    }
-
-    if (fieldIds && fieldIds.length > 0) {
-      const uniqueness =
-        selectedCandidate.fieldUniqueness ||
-        (selectedCandidate.fieldDuplicateInContainer ? 'duplicate' : 'unique');
-      const ownerPrefix =
-        uniqueness === 'duplicate' && selectedCandidate.ownerLabel && selectedCandidate.ownerFieldUnique
-          ? `:owner:${encodeFieldToken(selectedCandidate.ownerLabel)}`
-          : '';
-      const occSuffix =
-        uniqueness === 'duplicate' && !ownerPrefix
-          ? Number.isInteger(selectedCandidate.fieldOccurrenceOrdinal)
-            ? `:occ${selectedCandidate.fieldOccurrenceOrdinal}`
-            : relPos
-              ? `:${relPos}`
-              : `:${hunk.id}`
-          : uniqueness === 'unknown'
-            ? `:${relPos || hunk.id}`
-            : '';
-
-      const key =
-        fieldIds.length === 1
-          ? `${scopePrefix}${ownerPrefix}:field:${encodeFieldToken(fieldIds[0])}${occSuffix}`
-          : `${scopePrefix}${ownerPrefix}:fields:${fieldIds.map(encodeFieldToken).join(',')}${occSuffix}`;
-      return {
-        key,
-        containerKey,
-        ancestorContainerKeys,
-        coveredFieldKeys:
-          buildCoveredKeysFromSpecs(rawCoveredSpecs) ||
-          buildLegacyCoveredKeys(rawCovered || fieldIds, ownerPrefix, occSuffix),
-        coverageIncomplete,
-        ownerLabel: selectedCandidate.ownerLabel || null,
-        subParaScope: selectedCandidate.subParaScope || null,
-        ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
-          ? selectedCandidate.ownerSubParaOrdinal
-          : null,
-        ambiguousFieldKey: uniqueness === 'unknown',
-        allowCrossKeyContentRef: false,
-      };
-    }
-
-    // Owner-scoped L1 paragraph: distinguish the owner's primary header paragraph
-    // (`[Alice]\nHP: 85\nRole: Knight` -> `para:owner:alice`) from independent subsequent
-    // sub-paragraphs using their structural sub-scope (`sub:inventory`, `sub:bank`, `sub#1`, etc.)
-    // so sibling paragraphs with identical field shapes NEVER overwrite or supersede each other (H1-R9, H1-R16)!
-    if (
-      selectedCandidate.level === 'L1_paragraph' &&
-      selectedCandidate.ownerLabel &&
-      selectedCandidate.ownerUniqueInContainer
-    ) {
-      const encOwner = encodeFieldToken(selectedCandidate.ownerLabel);
-      const subScope = selectedCandidate.subParaScope || null;
-      let paraKey;
-      if (selectedCandidate.ownerHeaderInSpan !== false || subScope === 'main') {
-        paraKey = `${scopePrefix}:para:owner:${encOwner}`;
-      } else if (subScope) {
-        paraKey = `${scopePrefix}:para:owner:${encOwner}:${subScope}`;
-      } else if (Number.isInteger(selectedCandidate.ownerSubParaOrdinal)) {
-        paraKey = `${scopePrefix}:para:owner:${encOwner}:sub#${selectedCandidate.ownerSubParaOrdinal}`;
-      } else {
-        paraKey = `${scopePrefix}:para:owner:${encOwner}:${relPos || hunk.id}`;
-      }
-      return {
-        key: paraKey,
-        containerKey,
-        ancestorContainerKeys,
-        coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs),
-        coverageIncomplete,
-        ownerLabel: selectedCandidate.ownerLabel,
-        subParaScope: subScope || (selectedCandidate.ownerHeaderInSpan !== false ? 'main' : null),
-        ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
-          ? selectedCandidate.ownerSubParaOrdinal
-          : null,
-        allowCrossKeyContentRef: false,
-      };
-    }
-
-    if (containerAnchor && relPos) {
-      const subKind = selectedCandidate.level === 'L1_paragraph' ? 'para' : 'line';
-      return {
-        key: `${scopePrefix}:${subKind}:${relPos}`,
-        containerKey,
-        ancestorContainerKeys,
-        coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs) || buildLegacyCoveredKeys(rawCovered),
-        coverageIncomplete,
-        positionalFallback: true,
-        ownerLabel: selectedCandidate.ownerLabel || null,
-        subParaScope: selectedCandidate.subParaScope || null,
-        ownerSubParaOrdinal: Number.isInteger(selectedCandidate.ownerSubParaOrdinal)
-          ? selectedCandidate.ownerSubParaOrdinal
-          : null,
-        containerLineCount: Number.isInteger(selectedCandidate.containerLineCount)
-          ? selectedCandidate.containerLineCount
-          : null,
-        // Structurally anchored blocks (XML tags / Markdown sections / owners) NEVER cross-alias
-        // via Epoch content hash; reserve cross-key hash reuse for movable RAG memory chunks (H1-R12).
-        allowCrossKeyContentRef: Boolean(
-          hunk.isFrozenTailSlot ||
-            (decision.sourceCategory === 'memory_summary' && !structAnchor && !selectedCandidate.ownerLabel)
-        ),
-      };
-    }
-  }
-
-  const allowCrossKeyContentRef = Boolean(
-    hunk.isFrozenTailSlot ||
-      (decision.sourceCategory === 'memory_summary' && !structAnchor)
-  );
-  return {
-    key: `${baseScope}:${anchor}`,
-    containerKey,
-    ancestorContainerKeys,
-    coveredFieldKeys: buildCoveredKeysFromSpecs(rawCoveredSpecs) || buildLegacyCoveredKeys(rawCovered),
-    coverageIncomplete: selectedCandidate?.coverageComplete === false,
-    allowCrossKeyContentRef,
-  };
-}
-
-function buildBlockKey(hunk, decision, selectedCandidate) {
-  return buildBlockIdentity(hunk, decision, selectedCandidate).key;
+  return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${anchor}`;
 }
 
 /**
@@ -16737,18 +8120,10 @@ function formatDeltaMarkdown(turnLabel, items) {
   }
 
   if (refItems.length > 0) {
-    const retainedRefs = refItems.filter((r) => !r.modifiedReappearance);
-    const reactivatedRefs = refItems.filter((r) => r.modifiedReappearance);
+    const refs = refItems.map((r) => `\`${r.contentLabel}\` (${r.shortLabel})`).join(', ');
     lines.push('');
     lines.push(`<${DELTA_TAGS.retained}>`);
-    if (retainedRefs.length > 0) {
-      const refs = retainedRefs.map((r) => `\`${r.contentLabel}\` (${r.shortLabel})`).join(', ');
-      lines.push(`Still active from earlier updates without change (do not discard): ${refs}`);
-    }
-    if (reactivatedRefs.length > 0) {
-      const refs = reactivatedRefs.map((r) => `\`${r.contentLabel}\` (${r.shortLabel})`).join(', ');
-      lines.push(`Reactivated from baseline with the updates above applied (do not treat as removed): ${refs}`);
-    }
+    lines.push(`Still active from earlier updates without change (do not discard): ${refs}`);
     lines.push(`</${DELTA_TAGS.retained}>`);
   }
 
@@ -16772,196 +8147,24 @@ function getFrozenPreChat(scopeState, chatMessageIds) {
  * Once a turn is marked `pinnedToPrefix`, it stays at its exact chronological prefix position
  * for the rest of the Epoch so Turn 1..K deltas remain 100% byte-identical and cacheable.
  */
-/**
- * Strip the occurrence-disambiguation suffix (`#2`, `#3`, ...) that `findActiveTurn` appends
- * to duplicate `anon:` turn IDs so occurrence tracking and `occMapById` consistently key by
- * the canonical base turn ID returned by `getTurnMessageId` (H3-R4).
- */
-function normalizeTurnBaseId(turnId) {
-  if (typeof turnId !== 'string') return '';
-  return turnId.startsWith('anon:') ? turnId.replace(/#\d+$/, '') : turnId;
-}
-
-function partitionSlidingLedgerTurns(
-  ledger,
-  activeTurnIds,
-  currentActiveUserId = null,
-  { occMapById = null, currentActiveOrdinal = null, bakedDeltaTexts = null } = {}
-) {
+function partitionSlidingLedgerTurns(ledger, activeTurnIds, currentActiveUserId = null) {
   const turns = Array.isArray(ledger?.turns) ? ledger.turns : [];
   const pinnedTurns = [];
   const anchoredTurns = [];
-  const currActiveBaseId = currentActiveUserId ? normalizeTurnBaseId(currentActiveUserId) : null;
 
-  // First pass: remap ordinal-bearing turns using exact previous-to-current occurrence mapping
-  // (`occMapById`) so evicted duplicate occurrences (e.g. X1 when X2/X3 survive) become pinned
-  // and surviving occurrences update their window-relative ordinal (e.g. X2: 1 -> 0) (H3-R4).
-  // Turns already baked verbatim inside a split-range `workingFrozenPreChat` are marked
-  // `bakedInFrozenPreChat` and omitted from both pinned and anchored lists so they are never
-  // emitted twice (H3-R7).
-  const occupiedCurrOccsById = new Map();
-  const reserveOcc = (id, occ) => {
-    let s = occupiedCurrOccsById.get(id);
-    if (!s) {
-      s = new Set();
-      occupiedCurrOccsById.set(id, s);
-    }
-    s.add(occ);
-  };
-  if (currActiveBaseId && Number.isInteger(currentActiveOrdinal) && currentActiveOrdinal >= 0) {
-    reserveOcc(currActiveBaseId, currentActiveOrdinal);
-  }
-
-  const decisionByIdx = new Map();
-  const legacyIndicesById = new Map();
-
-  for (let i = 0; i < turns.length; i++) {
-    const t = turns[i];
+  for (const t of turns) {
     if (!t || !t.text) continue;
-    if (t.bakedInFrozenPreChat || (bakedDeltaTexts && bakedDeltaTexts.has(t.text))) {
-      t.bakedInFrozenPreChat = true;
-      decisionByIdx.set(i, 'baked');
-      continue;
-    }
-    if (t.pinnedToPrefix) {
-      decisionByIdx.set(i, 'pin');
-      continue;
-    }
-    const baseId = normalizeTurnBaseId(t.id);
-    const stillActive = Boolean(
-      baseId && activeTurnIds && (activeTurnIds.has(t.id) || activeTurnIds.has(baseId))
-    );
-    if (!stillActive) {
+    const collidesWithCurrent = Boolean(currentActiveUserId && t.id === currentActiveUserId);
+    const stillActive = Boolean(t.id && activeTurnIds && activeTurnIds.has(t.id));
+    if (t.pinnedToPrefix || !stillActive || collidesWithCurrent) {
       t.pinnedToPrefix = true;
-      decisionByIdx.set(i, 'pin');
-      continue;
-    }
-
-    const hasOrdinal = Number.isInteger(t.anchorSameIdOrdinal) && t.anchorSameIdOrdinal >= 0;
-    if (hasOrdinal) {
-      let nextOrdinal = t.anchorSameIdOrdinal;
-      if (occMapById) {
-        const idMap = occMapById.get(baseId);
-        if (!idMap || !idMap.has(t.anchorSameIdOrdinal)) {
-          t.pinnedToPrefix = true;
-          decisionByIdx.set(i, 'pin');
-          continue;
-        }
-        nextOrdinal = idMap.get(t.anchorSameIdOrdinal);
-      }
-      const collidesWithCurrent = Boolean(
-        currActiveBaseId &&
-          baseId === currActiveBaseId &&
-          (!Number.isInteger(currentActiveOrdinal) || nextOrdinal === currentActiveOrdinal)
-      );
-      if (collidesWithCurrent) {
-        t.pinnedToPrefix = true;
-        decisionByIdx.set(i, 'pin');
-      } else {
-        t.anchorSameIdOrdinal = nextOrdinal;
-        reserveOcc(baseId, nextOrdinal);
-        decisionByIdx.set(i, 'anchor');
-      }
+      pinnedTurns.push(t);
     } else {
-      let arr = legacyIndicesById.get(baseId);
-      if (!arr) {
-        arr = [];
-        legacyIndicesById.set(baseId, arr);
-      }
-      arr.push(i);
+      anchoredTurns.push(t);
     }
-  }
-
-  // Second pass: resolve legacy turns (without stored ordinal) against unoccupied surviving
-  // occurrences so evicted legacy occurrences pin cleanly instead of colliding with ordinal turns.
-  for (const [turnBaseId, idxList] of legacyIndicesById.entries()) {
-    if (occMapById) {
-      const idMap = occMapById.get(turnBaseId);
-      const occOccupied = occupiedCurrOccsById.get(turnBaseId) || new Set();
-      const freeSurviving = idMap
-        ? [...idMap.values()].filter((occ) => !occOccupied.has(occ)).sort((a, b) => a - b)
-        : [];
-      const evictCount = Math.max(0, idxList.length - freeSurviving.length);
-      for (let k = 0; k < idxList.length; k++) {
-        const turnIdx = idxList[k];
-        const t = turns[turnIdx];
-        if (k < evictCount) {
-          t.pinnedToPrefix = true;
-          decisionByIdx.set(turnIdx, 'pin');
-        } else {
-          const assignedOcc = freeSurviving[freeSurviving.length - (idxList.length - k)];
-          t.anchorSameIdOrdinal = assignedOcc;
-          reserveOcc(turnBaseId, assignedOcc);
-          decisionByIdx.set(turnIdx, 'anchor');
-        }
-      }
-    } else {
-      for (const turnIdx of idxList) {
-        const t = turns[turnIdx];
-        const collidesWithCurrent = Boolean(
-          currActiveBaseId &&
-            turnBaseId === currActiveBaseId &&
-            (!Number.isInteger(currentActiveOrdinal) || currentActiveOrdinal === 0)
-        );
-        if (collidesWithCurrent) {
-          t.pinnedToPrefix = true;
-          decisionByIdx.set(turnIdx, 'pin');
-        } else {
-          decisionByIdx.set(turnIdx, 'anchor');
-        }
-      }
-    }
-  }
-
-  for (let i = 0; i < turns.length; i++) {
-    const d = decisionByIdx.get(i);
-    if (d === 'pin') pinnedTurns.push(turns[i]);
-    else if (d === 'anchor') anchoredTurns.push(turns[i]);
   }
 
   return { pinnedTurns, anchoredTurns };
-}
-
-function evaluateCommonEpochPolicyReset(prevScopeState, settings, nowMs) {
-  const ledger = prevScopeState?.ledger;
-  if (!ledger) return { shouldReset: false, reason: null };
-  const hasAccumulatedTurns = Array.isArray(ledger.turns) && ledger.turns.length > 0;
-  const hasPooledLorebooks = Number(prevScopeState?.lorebookPool?.totalPoolEntries || 0) > 0;
-
-  // Inactivity TTL expired AND accumulated delta or pooled lorebooks exist (implicit cache already expired on server)
-  const ttlMs = Math.max(0, Number(settings?.implicitTtlSeconds || 0)) * 1000;
-  if (
-    ttlMs > 0 &&
-    (hasAccumulatedTurns || hasPooledLorebooks) &&
-    Number.isFinite(prevScopeState.lastRequestAtMs) &&
-    nowMs - prevScopeState.lastRequestAtMs >= ttlMs
-  ) {
-    return { shouldReset: true, reason: 'implicit_ttl_expired' };
-  }
-
-  // Break-even thresholds: accumulated delta tokens or consecutive frozen turns exceeded
-  const maxDeltaTokens = settings?.maxDeltaTokens ?? 16000;
-  if (hasAccumulatedTurns && ledger.totalDeltaTokens >= maxDeltaTokens) {
-    return { shouldReset: true, reason: 'delta_tokens_limit' };
-  }
-
-  const maxFrozenTurns = settings?.maxFrozenTurns ?? 12;
-  if (hasAccumulatedTurns && ledger.frozenTurnCount >= maxFrozenTurns) {
-    return { shouldReset: true, reason: 'frozen_turns_limit' };
-  }
-
-  // P1-LB-R5: Enforce lowered Lorebook Reference Pool ceilings against an existing Epoch pool.
-  const poolTokens = Number(prevScopeState?.lorebookPool?.totalPoolTokens || 0);
-  const poolEntries = Number(prevScopeState?.lorebookPool?.totalPoolEntries || 0);
-  const maxPoolTokens =
-    settings?.maxLorebookPoolTokens ?? DEFAULT_SETTINGS.maxLorebookPoolTokens;
-  const maxPoolEntries =
-    settings?.maxLorebookPoolEntries ?? DEFAULT_SETTINGS.maxLorebookPoolEntries;
-  if (poolEntries > 0 && (poolTokens > maxPoolTokens || poolEntries > maxPoolEntries)) {
-    return { shouldReset: true, reason: 'lorebook_pool_limit' };
-  }
-
-  return { shouldReset: false, reason: null };
 }
 
 /**
@@ -16973,7 +8176,6 @@ function evaluatePreJevEpochReset({
   diffSummary,
   rewrittenHistory,
   chatMessageIds,
-  chatMeta = null,
   settings,
   postCountOverride = null,
   nowMs = Date.now(),
@@ -16983,25 +8185,12 @@ function evaluatePreJevEpochReset({
   }
 
   const ledger = prevScopeState.ledger;
-  const currZone = extractPrefixZone(currRawMessages, chatMessageIds, null, chatMeta, postCountOverride);
+  const currZone = extractPrefixZone(currRawMessages, chatMessageIds, null, null, postCountOverride);
   const frozenPreChat = getFrozenPreChat(prevScopeState, chatMessageIds);
 
-  // Genuine mid-chat deletion, chat clear, or edited/deleted anonymous assistant dialogue always
-  // triggers a clean rebase so stale/edited assistant replies never survive in frozenSentPrefix or
-  // get relocated into user-role deltas (H6-R30, H6-R34).
-  if (
-    rewrittenHistory &&
-    (rewrittenHistory.midDeletedCount > 0 ||
-      rewrittenHistory.chatCleared ||
-      rewrittenHistory.anonAssistantHistoryMutated)
-  ) {
-    return {
-      shouldReset: true,
-      reason:
-        rewrittenHistory.midDeletedCount > 0 || rewrittenHistory.chatCleared
-          ? 'past_chat_deleted'
-          : 'past_chat_rewritten',
-    };
+  // Genuine mid-chat deletion or chat clear always triggers reset.
+  if (rewrittenHistory && (rewrittenHistory.midDeletedCount > 0 || rewrittenHistory.chatCleared)) {
+    return { shouldReset: true, reason: 'past_chat_deleted' };
   }
 
   const isSlidingWindow = Boolean(
@@ -17013,9 +8202,7 @@ function evaluatePreJevEpochReset({
   );
 
   const activeTurnIds = new Set(
-    currZone.part.chatIndices.map(
-      (idx) => currZone.part.rescuedAnchors?.get(idx) || getTurnMessageId(currRawMessages[idx], idx)
-    )
+    currZone.part.chatIndices.map((idx) => getTurnMessageId(currRawMessages[idx], idx))
   );
 
   // In append-only mode with stripped `memo` (`anon:` content-hash IDs), a sibling plugin may
@@ -17057,9 +8244,7 @@ function evaluatePreJevEpochReset({
     ) {
       return { shouldReset: true, reason: 'context_window_shifted' };
     }
-    const integrity = validateLedgerIntegrity(ledger, activeTurnIds, {
-      frozenSentPrefix: prevScopeState.frozenSentPrefix,
-    });
+    const integrity = validateLedgerIntegrity(ledger, activeTurnIds);
     if (!integrity.valid) {
       return { shouldReset: true, reason: integrity.reason };
     }
@@ -17072,18 +8257,29 @@ function evaluatePreJevEpochReset({
     }
   }
 
-  // 2 & 3. Common Epoch policy checks (inactivity TTL, accumulated delta tokens, consecutive frozen turns)
-  const policyReset = evaluateCommonEpochPolicyReset(prevScopeState, settings, nowMs);
-  if (policyReset.shouldReset) {
-    return policyReset;
+  // 2. Inactivity TTL expired AND accumulated delta exists (implicit cache already expired on server)
+  const ttlMs = Math.max(0, Number(settings?.implicitTtlSeconds || 0)) * 1000;
+  if (
+    ttlMs > 0 &&
+    ledger.turns.length > 0 &&
+    Number.isFinite(prevScopeState.lastRequestAtMs) &&
+    nowMs - prevScopeState.lastRequestAtMs >= ttlMs
+  ) {
+    return { shouldReset: true, reason: 'implicit_ttl_expired' };
   }
 
-  // 4. Multimodal attachment mutation forces clean rebase (cannot be faithfully represented as text delta, H4)
-  if (diffSummary?.multimodalChanged) {
-    return { shouldReset: true, reason: 'multimodal_changed' };
+  // 3. Break-even thresholds: accumulated delta tokens or consecutive frozen turns exceeded
+  const maxDeltaTokens = settings?.maxDeltaTokens ?? 16000;
+  if (ledger.totalDeltaTokens >= maxDeltaTokens && ledger.turns.length > 0) {
+    return { shouldReset: true, reason: 'delta_tokens_limit' };
   }
 
-  // 5. Prefix change ratio exceeded threshold
+  const maxFrozenTurns = settings?.maxFrozenTurns ?? 12;
+  if (ledger.frozenTurnCount >= maxFrozenTurns && ledger.turns.length > 0) {
+    return { shouldReset: true, reason: 'frozen_turns_limit' };
+  }
+
+  // 4. Prefix change ratio exceeded threshold
   const maxChangeRatio = settings?.maxChangeRatio ?? 0.3;
   if (diffSummary && diffSummary.changeRatio > maxChangeRatio) {
     return { shouldReset: true, reason: 'change_ratio_exceeded' };
@@ -17123,26 +8319,6 @@ function evaluatePostJevEpochReset(hunks, decisions, settings) {
 /**
  * Insert the formatted delta block into the new tail messages according to `insertPosition`.
  */
-function appendDeltaToUserMessage(target, deltaText) {
-  if (!target || typeof target !== 'object') return target;
-  if (Array.isArray(target.content)) {
-    return {
-      ...target,
-      content: [...target.content, { type: 'text', text: `\n\n${deltaText}` }],
-    };
-  }
-  if (Array.isArray(target.parts)) {
-    return {
-      ...target,
-      parts: [...target.parts, { text: `\n\n${deltaText}` }],
-    };
-  }
-  return {
-    ...target,
-    content: `${target.content || ''}\n\n${deltaText}`,
-  };
-}
-
 function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasShiftedPostSuffix = false) {
   const tail = cloneMessages(newTailMessages);
   if (!deltaText) return tail;
@@ -17162,17 +8338,21 @@ function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasSh
     return tail;
   }
 
-  // Find the last actual user message inside the newly added tail.
+  // Find the last user message inside the newly added tail.
   let lastUserIdx = -1;
   for (let i = tail.length - 1; i >= 0; i--) {
-    if (tail[i] && tail[i].role === 'user' && !isJevcacheSyntheticMessage(tail[i])) {
+    if (tail[i] && tail[i].role === 'user') {
       lastUserIdx = i;
       break;
     }
   }
 
   if (insertPosition === 'append_last_user' && lastUserIdx >= 0) {
-    tail[lastUserIdx] = appendDeltaToUserMessage(tail[lastUserIdx], deltaText);
+    const target = tail[lastUserIdx];
+    tail[lastUserIdx] = {
+      ...target,
+      content: `${target.content || ''}\n\n${deltaText}`,
+    };
     return tail;
   }
 
@@ -17192,247 +8372,10 @@ function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasSh
 }
 
 /**
- * Project a canonical full-request `partitionMessages` result onto a `[startOffset, endOffset)`
- * chat slice so rescued active-user anchors and chat membership remain 100% consistent across
- * diffing, ordinal computation, sliding alignment, and assembly (H3-R14).
- */
-function slicePartitionForChatRange(fullPart, startOffset, endOffset) {
-  if (!fullPart || !Array.isArray(fullPart.chatIndices)) return null;
-  const chatIndices = [];
-  const rescuedAnchors = new Map();
-  for (const idx of fullPart.chatIndices) {
-    if (idx >= startOffset && idx < endOffset) {
-      const rel = idx - startOffset;
-      chatIndices.push(rel);
-      if (fullPart.rescuedAnchors?.has(idx)) {
-        rescuedAnchors.set(rel, fullPart.rescuedAnchors.get(idx));
-      }
-    }
-  }
-  return { chatIndices, rescuedAnchors };
-}
-
-function buildSavedRescuedChatMeta(rawList, part, chatMessageIds, chatMeta) {
-  if (!part) return null;
-  const trimmedPrefills =
-    Number.isInteger(part.trimmedTrailingPrefillCount) && part.trimmedTrailingPrefillCount > 0
-      ? part.trimmedTrailingPrefillCount
-      : 0;
-  const data = typeof chatMeta?.lastActiveUserData === 'string' ? chatMeta.lastActiveUserData.trim() : '';
-  const lastIdx = part.chatEnd;
-  const lastMsg = lastIdx >= 0 ? rawList[lastIdx] : null;
-  const lastMemo = typeof lastMsg?.memo === 'string' ? lastMsg.memo.trim() : '';
-  const wasRescued = Boolean(
-    data &&
-      (part.rescuedAnchors?.size > 0 ||
-        (part.hasExplicitMarkers &&
-          lastMsg &&
-          lastMsg.role === 'user' &&
-          lastMsg.removable !== true &&
-          !(lastMemo && chatMessageIds && chatMessageIds.has(lastMemo))))
-  );
-  // Always persist authoritative `trimmedTrailingPrefillCount` (including `0`) so historical
-  // partitioning never re-classifies edited/deleted assistant dialogue as a trailing prefill (H6-R30).
-  return {
-    ...(wasRescued
-      ? {
-          lastActiveUserData: data,
-          lastActiveUserChatId:
-            typeof chatMeta?.lastActiveUserChatId === 'string' ? chatMeta.lastActiveUserChatId.trim() : '',
-        }
-      : {}),
-    trimmedTrailingPrefillCount: trimmedPrefills,
-  };
-}
-
-/**
- * Maintain a bounded chronological list of previously-rescued turn anchors (`{ chatId, contentNorm, role }`)
- * so stripped-marker messages retain their historical turn correspondence across subsequent sliding turns
- * and Continue requests (H3-R17).
- */
-function buildUpdatedHistoricalRescuedAnchors(prevAnchors, rawList, part, chatMessageIds, chatMeta) {
-  const byId = new Map();
-  const storeIdToIndex = chatMeta?.chatIdToIndex instanceof Map ? chatMeta.chatIdToIndex : null;
-  if (Array.isArray(prevAnchors)) {
-    for (const a of prevAnchors) {
-      if (a && typeof a.chatId === 'string' && a.chatId.trim() && typeof a.contentNorm === 'string' && a.contentNorm.trim()) {
-        const id = a.chatId.trim();
-        byId.set(id, {
-          chatId: id,
-          contentNorm: a.contentNorm.trim(),
-          role: a.role || 'user',
-          ...(typeof a.prevAnchorId === 'string' && a.prevAnchorId.trim() ? { prevAnchorId: a.prevAnchorId.trim() } : {}),
-          ...(typeof a.nextAnchorId === 'string' && a.nextAnchorId.trim() ? { nextAnchorId: a.nextAnchorId.trim() } : {}),
-          ...(a.hadNewerTurn ? { hadNewerTurn: true } : {}),
-          ...(storeIdToIndex && storeIdToIndex.has(id)
-            ? { storeIndex: storeIdToIndex.get(id) }
-            : Number.isInteger(a.storeIndex)
-              ? { storeIndex: a.storeIndex }
-              : {}),
-        });
-      }
-    }
-  }
-
-  // Build ordered chat ID list for the current turn so every rescued anchor records its exact
-  // surrounding chronological anchors (`prevAnchorId` / `nextAnchorId`) and whether any newer turn
-  // has appeared after it (H3-R18, H3-R19).
-  const orderedIndices = Array.isArray(part?.chatIndices) ? part.chatIndices : [];
-  const orderedIds = orderedIndices.map((idx) => {
-    const rId = part?.rescuedAnchors?.get(idx);
-    if (typeof rId === 'string' && rId.trim()) return rId.trim();
-    const mm = typeof rawList?.[idx]?.memo === 'string' ? rawList[idx].memo.trim() : '';
-    return mm || null;
-  });
-  const posByIdx = new Map();
-  for (let p = 0; p < orderedIndices.length; p++) posByIdx.set(orderedIndices[p], p);
-
-  const lastOrderedId = orderedIds.length > 0 ? orderedIds[orderedIds.length - 1] : null;
-  if (lastOrderedId) {
-    for (const [aid, entry] of byId.entries()) {
-      if (aid !== lastOrderedId && !entry.hadNewerTurn) {
-        entry.hadNewerTurn = true;
-      }
-    }
-  }
-
-  if (part?.rescuedAnchors && part.rescuedAnchors.size > 0) {
-    for (const [idx, anchorId] of part.rescuedAnchors.entries()) {
-      const m = rawList?.[idx];
-      const id = typeof anchorId === 'string' ? anchorId.trim() : '';
-      const norm = typeof m?.content === 'string' ? m.content.replace(/\r\n?/g, '\n').trim() : '';
-      if (!id || !norm) continue;
-      const existing = byId.get(id) || {};
-      const pos = posByIdx.get(idx);
-      let prevAnchorId = existing.prevAnchorId || null;
-      let nextAnchorId = existing.nextAnchorId || null;
-      let hadNewerTurn = Boolean(existing.hadNewerTurn);
-      if (Number.isInteger(pos)) {
-        for (let k = pos - 1; k >= 0; k--) {
-          if (orderedIds[k]) {
-            prevAnchorId = orderedIds[k];
-            break;
-          }
-        }
-        for (let k = pos + 1; k < orderedIds.length; k++) {
-          if (orderedIds[k]) {
-            nextAnchorId = orderedIds[k];
-            hadNewerTurn = true;
-            break;
-          }
-        }
-        if (pos < orderedIndices.length - 1) hadNewerTurn = true;
-      }
-      const storeIndex =
-        storeIdToIndex && storeIdToIndex.has(id)
-          ? storeIdToIndex.get(id)
-          : Number.isInteger(existing.storeIndex)
-            ? existing.storeIndex
-            : null;
-      byId.set(id, {
-        chatId: id,
-        contentNorm: norm,
-        role: m.role || 'user',
-        ...(prevAnchorId ? { prevAnchorId } : {}),
-        ...(nextAnchorId ? { nextAnchorId } : {}),
-        ...(hadNewerTurn ? { hadNewerTurn: true } : {}),
-        ...(storeIndex !== null ? { storeIndex } : {}),
-      });
-    }
-  }
-  const savedActive = buildSavedRescuedChatMeta(rawList, part, chatMessageIds, chatMeta);
-  if (savedActive?.lastActiveUserChatId && savedActive?.lastActiveUserData) {
-    const id = savedActive.lastActiveUserChatId.trim();
-    const norm = savedActive.lastActiveUserData.replace(/\r\n?/g, '\n').trim();
-    if (id && norm && !byId.has(id)) {
-      const storeIndex = storeIdToIndex && storeIdToIndex.has(id) ? storeIdToIndex.get(id) : null;
-      let prevAnchorId = null;
-      for (let k = orderedIds.length - 1; k >= 0; k--) {
-        if (orderedIds[k] && orderedIds[k] !== id) {
-          prevAnchorId = orderedIds[k];
-          break;
-        }
-      }
-      byId.set(id, {
-        chatId: id,
-        contentNorm: norm,
-        role: 'user',
-        ...(prevAnchorId ? { prevAnchorId } : {}),
-        ...(storeIndex !== null ? { storeIndex } : {}),
-      });
-    }
-  }
-  const list = [...byId.values()];
-  return list.length > 32 ? list.slice(-32) : list;
-}
-
-function withHistoricalRescuedAnchors(meta, historicalAnchors, { historical = false } = {}) {
-  const hasAnchors = Array.isArray(historicalAnchors) && historicalAnchors.length > 0;
-  if (!hasAnchors && !historical) {
-    return meta || null;
-  }
-  const base = meta && typeof meta === 'object' ? { ...meta } : {};
-  if (historical) {
-    // Historical partitions must rely solely on their own recorded prefill count (never live store
-    // fingerprints, which lose edited/deleted historical assistant turns, H6-R30).
-    delete base.storeTurnFingerprints;
-    if (!Number.isInteger(base.trimmedTrailingPrefillCount)) {
-      base.trimmedTrailingPrefillCount = 0;
-    }
-  }
-  if (hasAnchors) {
-    base.historicalRescuedAnchors = historicalAnchors;
-  }
-  return base;
-}
-
-/**
- * Compute the 0-based same-ID occurrence ordinal of the latest message matching `targetTurnId`
- * inside `chatMessages`, so duplicate resolved turn IDs (e.g. repeated anonymous `"Continue"` turns)
- * stay pinned to their exact original occurrence across subsequent sliding turns & Continue (H3-R3, H3-R14).
- */
-function computeAnchorSameIdOrdinal(
-  chatMessages,
-  chatStartOffset,
-  targetTurnId,
-  chatMessageIds = null,
-  chatMeta = null,
-  canonicalPart = null
-) {
-  const baseTargetId = normalizeTurnBaseId(targetTurnId);
-  if (!baseTargetId || !Array.isArray(chatMessages) || chatMessages.length === 0) return null;
-  const part = canonicalPart || partitionMessages(chatMessages, chatMessageIds, chatMeta);
-  const indices = part.chatIndices.length > 0 ? part.chatIndices : null;
-  let lastIdx = -1;
-  let count = 0;
-  if (indices) {
-    for (const i of indices) {
-      const m = chatMessages[i];
-      if (!m || isDeltaMessage(m)) continue;
-      const id = part.rescuedAnchors?.get(i) || getTurnMessageId(m, chatStartOffset + i);
-      if (id === baseTargetId) {
-        lastIdx = i;
-        count += 1;
-      }
-    }
-  } else {
-    for (let i = 0; i < chatMessages.length; i++) {
-      if (getTurnMessageId(chatMessages[i], chatStartOffset + i) === baseTargetId) {
-        lastIdx = i;
-        count += 1;
-      }
-    }
-  }
-  return lastIdx >= 0 ? count - 1 : null;
-}
-
-/**
  * Reassemble the sliding chat tail (after frozenPreChat) by:
  * 1. Emitting previously pinned (evicted) sliding-window deltas verbatim in chronological order
  *    right after `workingFrozenPreChat` so prior deltas stay 100% byte-identical and cacheable.
- * 2. Re-attaching still-in-window ledger deltas to their exact occurrence index (preventing
- *    duplicate resolved turn IDs from jumping backward onto earlier occurrences, H3-R3) and
- *    placing the current turn's delta according to `insertPosition`.
+ * 2. Re-attaching still-in-window ledger deltas and placing the current turn's delta according to `insertPosition`.
  */
 function assembleSlidingChatWithDeltas(
   currChatMessages,
@@ -17441,10 +8384,7 @@ function assembleSlidingChatWithDeltas(
   anchoredTurns,
   activeUserId,
   currentDeltaText,
-  insertPosition,
-  chatMessageIds = null,
-  chatMeta = null,
-  canonicalPart = null
+  insertPosition
 ) {
   const out = [];
 
@@ -17458,128 +8398,43 @@ function assembleSlidingChatWithDeltas(
     }
   }
 
-  const part = canonicalPart || partitionMessages(currChatMessages, chatMessageIds, chatMeta);
-  const chatTurnIndices = part.chatIndices.length > 0 ? part.chatIndices : null;
-  const indicesById = new Map();
-  if (chatTurnIndices) {
-    for (const i of chatTurnIndices) {
-      const m = currChatMessages[i];
-      if (!m || isDeltaMessage(m)) continue;
-      const id = part.rescuedAnchors?.get(i) || getTurnMessageId(m, chatStartOffset + i);
-      let arr = indicesById.get(id);
-      if (!arr) {
-        arr = [];
-        indicesById.set(id, arr);
-      }
-      arr.push(i);
-    }
-  } else {
-    for (let i = 0; i < currChatMessages.length; i++) {
-      const id = getTurnMessageId(currChatMessages[i], chatStartOffset + i);
-      let arr = indicesById.get(id);
-      if (!arr) {
-        arr = [];
-        indicesById.set(id, arr);
-      }
-      arr.push(i);
-    }
-  }
-
-  const anchoredByTurnId = new Map();
+  const deltaByTurnId = new Map();
   for (const t of Array.isArray(anchoredTurns) ? anchoredTurns : []) {
     if (t && t.id && t.text) {
-      const baseId = normalizeTurnBaseId(t.id);
-      let arr = anchoredByTurnId.get(baseId);
-      if (!arr) {
-        arr = [];
-        anchoredByTurnId.set(baseId, arr);
-      }
-      arr.push(t);
+      deltaByTurnId.set(t.id, t.text);
     }
   }
-
-  const deltasByChatIdx = new Map();
-  const pushDeltaAtIdx = (chatIdx, text) => {
-    let arr = deltasByChatIdx.get(chatIdx);
-    if (!arr) {
-      arr = [];
-      deltasByChatIdx.set(chatIdx, arr);
-    }
-    arr.push(text);
-  };
-
-  const activeBaseId = activeUserId ? normalizeTurnBaseId(activeUserId) : null;
-  for (const [turnId, turnList] of anchoredByTurnId.entries()) {
-    const occList = indicesById.get(turnId);
-    if (!occList || occList.length === 0) continue;
-    const occupiedPositions = new Set();
-    if (activeBaseId && currentDeltaText && turnId === activeBaseId) {
-      occupiedPositions.add(occList.length - 1);
-    }
-    const ordinalTurns = [];
-    const legacyTurns = [];
-    for (const t of turnList) {
-      if (Number.isInteger(t.anchorSameIdOrdinal) && t.anchorSameIdOrdinal >= 0) {
-        ordinalTurns.push(t);
-      } else {
-        legacyTurns.push(t);
-      }
-    }
-    for (const t of ordinalTurns) {
-      const occPos = Math.min(t.anchorSameIdOrdinal, occList.length - 1);
-      occupiedPositions.add(occPos);
-      pushDeltaAtIdx(occList[occPos], t.text);
-    }
-    if (legacyTurns.length > 0) {
-      const freePositions = [];
-      for (let pos = 0; pos < occList.length; pos++) {
-        if (!occupiedPositions.has(pos)) freePositions.push(pos);
-      }
-      const targetPool = freePositions.length > 0 ? freePositions : occList.map((_, pos) => pos);
-      for (let lIdx = 0; lIdx < legacyTurns.length; lIdx++) {
-        const remaining = legacyTurns.length - lIdx;
-        const poolPos = Math.max(0, targetPool.length - remaining);
-        const occPos = targetPool[poolPos];
-        pushDeltaAtIdx(occList[occPos], legacyTurns[lIdx].text);
-      }
-    }
-  }
-
-  let currentAnchorIdx = -1;
-  if (activeBaseId && currentDeltaText) {
-    const occList = indicesById.get(activeBaseId);
-    if (occList && occList.length > 0) {
-      currentAnchorIdx = occList[occList.length - 1];
-      pushDeltaAtIdx(currentAnchorIdx, currentDeltaText);
-    }
+  if (activeUserId && currentDeltaText) {
+    deltaByTurnId.set(activeUserId, currentDeltaText);
   }
 
   for (let i = 0; i < currChatMessages.length; i++) {
     const msg = cloneMessage(currChatMessages[i]);
-    const deltaList = deltasByChatIdx.get(i) || [];
+    const id = getTurnMessageId(msg, chatStartOffset + i);
+    const deltaText = deltaByTurnId.get(id);
 
-    if (deltaList.length === 0) {
+    if (!deltaText) {
       out.push(msg);
       continue;
     }
 
-    const deltaMsgs = deltaList.map((text) => ({
+    const deltaMsg = {
       role: 'user',
       name: DELTA_MSG_NAME,
-      content: text,
-    }));
+      content: deltaText,
+    };
 
     if (insertPosition === 'append_last_user' && msg.role === 'user') {
-      out.push(appendDeltaToUserMessage(msg, deltaList.join('\n\n')));
+      out.push({ ...msg, content: `${msg.content || ''}\n\n${deltaText}` });
     } else if (insertPosition === 'after_last_user' || msg.role === 'assistant') {
-      out.push(msg, ...deltaMsgs);
+      out.push(msg, deltaMsg);
     } else {
-      out.push(...deltaMsgs, msg);
+      out.push(deltaMsg, msg);
     }
   }
 
   // If currentDeltaText wasn't anchored (no matching turn ID), append safely at end.
-  if (currentDeltaText && currentAnchorIdx < 0) {
+  if (currentDeltaText && (!activeUserId || !currChatMessages.some((m, i) => getTurnMessageId(m, chatStartOffset + i) === activeUserId))) {
     out.push({
       role: 'user',
       name: DELTA_MSG_NAME,
@@ -17590,583 +8445,6 @@ function assembleSlidingChatWithDeltas(
   return out;
 }
 
-function buildSlidingActiveTurnIds(
-  currChatMessages,
-  chatStartOffset,
-  chatMessageIds = null,
-  chatMeta = null,
-  canonicalPart = null
-) {
-  const ids = new Set();
-  const list = Array.isArray(currChatMessages) ? currChatMessages : [];
-  const part = canonicalPart || partitionMessages(list, chatMessageIds, chatMeta);
-  if (part.chatIndices.length > 0) {
-    for (const i of part.chatIndices) {
-      const m = list[i];
-      if (!m || isDeltaMessage(m)) continue;
-      ids.add(part.rescuedAnchors?.get(i) || getTurnMessageId(m, chatStartOffset + i));
-    }
-  } else {
-    for (let i = 0; i < list.length; i++) {
-      ids.add(getTurnMessageId(list[i], chatStartOffset + i));
-    }
-  }
-  return ids;
-}
-
-/**
- * Extract lightweight identity+fingerprint records for chat turns baked into `frozenPreChat`
- * so retained-range validity never depends on fragile absolute raw offsets when pre-chat
- * system/lore messages are inserted, removed, or reordered (H3-R15).
- */
-function extractBakedChatTurnsFromRawRange(rawList, startIdx, endIdx, chatMessageIds, chatMeta = null, canonicalPart = null) {
-  if (!Array.isArray(rawList) || rawList.length === 0 || endIdx <= startIdx) return [];
-  const part = canonicalPart || partitionMessages(rawList, chatMessageIds, chatMeta);
-  const out = [];
-  for (const idx of part.chatIndices) {
-    if (idx >= startIdx && idx < endIdx) {
-      const m = rawList[idx];
-      if (!m || isDeltaMessage(m)) continue;
-      out.push({
-        id: part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx),
-        fp: messageFingerprint(m),
-      });
-    }
-  }
-  return out;
-}
-
-function extractBakedChatTurnsFromFrozenPreChat(frozenPreChat, chatMessageIds) {
-  if (!Array.isArray(frozenPreChat) || frozenPreChat.length === 0) return [];
-  const bakedPart = partitionMessages(frozenPreChat, chatMessageIds);
-  const out = [];
-  for (const idx of bakedPart.chatIndices) {
-    const m = frozenPreChat[idx];
-    if (!m || isDeltaMessage(m)) continue;
-    out.push({
-      id: getTurnMessageId(m, idx),
-      fp: messageFingerprint(m),
-    });
-  }
-  return out;
-}
-
-/**
- * Compute the persisted raw start index of the active unbaked chat window (`lastChatWindowStartIdx`).
- * When a previous split-range turn baked retained early chat turns into `workingFrozenPreChat`,
- * subsequent append-only turns preserve the post-baked window offset by matching persisted
- * `bakedChatTurns` against the leading chat turns — even when pre-chat system/lore cards are
- * inserted, removed, or reordered before `[Start a new chat]` (H3-R9, H3-R15).
- */
-function resolveNextChatWindowStartIdx(workingPrev, rawList, currZone, isSlidingWindow, bakedChatTurns = null) {
-  const currPreLen = currZone.preChatMessages.length;
-  if (isSlidingWindow) return currPreLen;
-  const effectiveBaked = Array.isArray(bakedChatTurns) && bakedChatTurns.length > 0
-    ? bakedChatTurns
-    : Array.isArray(workingPrev?.bakedChatTurns) && workingPrev.bakedChatTurns.length > 0
-      ? workingPrev.bakedChatTurns
-      : null;
-  if (effectiveBaked && effectiveBaked.length > 0) {
-    const chatIndices = Array.isArray(currZone?.part?.chatIndices) ? currZone.part.chatIndices : [];
-    if (chatIndices.length >= effectiveBaked.length) {
-      let allMatch = true;
-      for (let i = 0; i < effectiveBaked.length; i++) {
-        const m = rawList[chatIndices[i]];
-        if (!m || messageFingerprint(m) !== effectiveBaked[i].fp) {
-          allMatch = false;
-          break;
-        }
-      }
-      if (allMatch) {
-        return chatIndices[effectiveBaked.length - 1] + 1;
-      }
-    }
-    return currPreLen;
-  }
-  const prevWindowStart = workingPrev?.lastChatWindowStartIdx;
-  if (
-    !Number.isInteger(prevWindowStart) ||
-    prevWindowStart <= currPreLen ||
-    !Array.isArray(workingPrev?.lastRawMessages) ||
-    workingPrev.lastRawMessages.length < prevWindowStart ||
-    rawList.length < prevWindowStart
-  ) {
-    return currPreLen;
-  }
-  for (let i = currPreLen; i < prevWindowStart; i++) {
-    if (messageFingerprint(rawList[i]) !== messageFingerprint(workingPrev.lastRawMessages[i])) {
-      return currPreLen;
-    }
-  }
-  return prevWindowStart;
-}
-
-/**
- * Verify that `frozenPreChat` and the reconstructed sliding `currChatMessages` represent disjoint
- * conversation ranges before assembly so retained early turns can never be emitted twice (H3-R9).
- */
-function hasFrozenPreChatOverlap(
-  frozenPreChat,
-  currChatMessages,
-  chatMessageIds,
-  splitDisjointOk = true,
-  chatMeta = null,
-  currChatPart = null
-) {
-  if (!splitDisjointOk) return true;
-  if (!Array.isArray(frozenPreChat) || frozenPreChat.length === 0) return false;
-  if (!Array.isArray(currChatMessages) || currChatMessages.length === 0) return false;
-  const bakedPart = partitionMessages(frozenPreChat, chatMessageIds);
-  if (bakedPart.chatIndices.length === 0) return false;
-  const bakedExplicitIds = new Set();
-  for (const idx of bakedPart.chatIndices) {
-    const m = frozenPreChat[idx];
-    if (!m || isDeltaMessage(m)) continue;
-    const id = getTurnMessageId(m, idx);
-    if (id && !id.startsWith('anon:') && !id.startsWith('idx:')) {
-      bakedExplicitIds.add(id);
-    }
-  }
-  if (bakedExplicitIds.size === 0) return false;
-  const currPart = currChatPart || partitionMessages(currChatMessages, chatMessageIds, chatMeta);
-  for (const idx of currPart.chatIndices) {
-    const m = currChatMessages[idx];
-    if (!m || isDeltaMessage(m)) continue;
-    const id = currPart.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx);
-    if (bakedExplicitIds.has(id)) return true;
-  }
-  return false;
-}
-
-/**
- * Verify BOTH disjointness (H3-R9) AND exact retained-range correspondence (H3-R12) whenever
- * `frozenPreChat` carries baked early chat turns: if any previously baked turn was evicted or
- * mutated in `currRawMessages`, refuse to reuse stale baked dialogue so normal turns rebase
- * cleanly and Continue falls back to immutable passthrough.
- */
-function checkFrozenPreChatRangeValidity({
-  prevState,
-  frozenPreChat,
-  currRawMessages,
-  currZone,
-  chatMessageIds,
-  splitPreRes,
-  postCountOverride = null,
-  chatMeta = null,
-  prevChatMeta = null,
-}) {
-  const currChatPart = slicePartitionForChatRange(
-    currZone.part,
-    currZone.preChatMessages.length,
-    currZone.prefixMessages.length
-  );
-  if (
-    hasFrozenPreChatOverlap(
-      frozenPreChat,
-      currZone.chatMessages,
-      chatMessageIds,
-      splitPreRes?.disjointOk !== false,
-      chatMeta,
-      currChatPart
-    )
-  ) {
-    return { valid: false, reason: 'split_range_overlap_rebase' };
-  }
-  if (!prevState || !Array.isArray(prevState.lastRawMessages)) {
-    return { valid: true, reason: null };
-  }
-
-  // Prefer persisted offset-independent baked chat membership (H3-R15, H3-R21) — distinguishing an
-  // explicitly persisted empty list `[]` (zero baked chat turns) from a legacy missing field — so
-  // ordinary pre-chat unmarked user/assistant preset cards never trigger false baked-eviction rebases.
-  let expectedBakedFps = null;
-  if (Array.isArray(splitPreRes?.bakedChatTurns)) {
-    expectedBakedFps = splitPreRes.bakedChatTurns.map((t) => t.fp);
-  } else if (Array.isArray(prevState.bakedChatTurns)) {
-    expectedBakedFps = prevState.bakedChatTurns.map((t) => t.fp);
-  } else {
-    const prevFullZone = extractPrefixZone(
-      prevState.lastRawMessages,
-      chatMessageIds,
-      null,
-      prevChatMeta,
-      prevState.detectedPostCount || postCountOverride || null
-    );
-    const baseRawPreLen = prevFullZone.preChatMessages.length;
-    const prevWindowStart = Number.isInteger(prevState.lastChatWindowStartIdx)
-      ? prevState.lastChatWindowStartIdx
-      : baseRawPreLen;
-    const effectiveBakedRawEnd = Number.isInteger(splitPreRes?.bakedRawEnd)
-      ? splitPreRes.bakedRawEnd
-      : prevWindowStart;
-    if (effectiveBakedRawEnd > baseRawPreLen) {
-      const derived = [];
-      for (const idx of prevFullZone.part.chatIndices) {
-        if (idx < effectiveBakedRawEnd) {
-          derived.push(messageFingerprint(prevState.lastRawMessages[idx]));
-        }
-      }
-      if (derived.length > 0) expectedBakedFps = derived;
-    }
-    if (!expectedBakedFps) {
-      const fromFrozen = extractBakedChatTurnsFromFrozenPreChat(frozenPreChat, chatMessageIds);
-      if (fromFrozen.length > 0) {
-        expectedBakedFps = fromFrozen.map((t) => t.fp);
-      }
-    }
-  }
-
-  if (!expectedBakedFps || expectedBakedFps.length === 0) {
-    return { valid: true, reason: null };
-  }
-
-  const currPreEnd = currZone.preChatMessages.length;
-  const currPreTurns = [];
-  for (const idx of currZone.part.chatIndices) {
-    if (idx < currPreEnd) {
-      currPreTurns.push(currRawMessages[idx]);
-    }
-  }
-  if (currPreTurns.length !== expectedBakedFps.length) {
-    return { valid: false, reason: 'split_range_baked_evicted_rebase' };
-  }
-  for (let i = 0; i < expectedBakedFps.length; i++) {
-    if (messageFingerprint(currPreTurns[i]) !== expectedBakedFps[i]) {
-      return { valid: false, reason: 'split_range_baked_evicted_rebase' };
-    }
-  }
-  return { valid: true, reason: null };
-}
-
-/**
- * Unified sliding-window prefix reassembly shared by normal sliding turns, fast-path sliding turns,
- * zero-hunk sliding turns, and transient sliding Continue requests (`cloneLedger: true`).
- * Guarantees every ledger turn is either anchored inside `currChatMessages` or pinned verbatim
- * immediately after `basePreChat` — never dropped and never mutating `prevScopeState.ledger` when
- * `cloneLedger` is enabled (H3).
- */
-/**
- * Explicitly preserve retained early chat messages (and any deltas already attached to them)
- * across split-range sliding transitions (`U1 A1 U2 A2 U3 A3 U4` -> `U1 A1 U2 A2 U4 A4 U5`)
- * by matching retained raw messages directly against `prevState.frozenSentPrefix` instead of
- * relying on raw-vs-frozen index arithmetic or rejecting slices containing delta messages.
- * Falls back to keeping `currSplitIdx = null` if retained messages cannot be matched cleanly
- * so retained conversation turns are NEVER silently discarded (H3-R7).
- */
-function resolveSplitRangeFrozenPreChat({
-  prevState,
-  historyInfo,
-  basePreChat,
-  chatMessageIds,
-  postCountOverride = null,
-  prevChatMeta = null,
-}) {
-  const defaultCurrSplit =
-    Number.isInteger(historyInfo?.currSlidingStartIdx) && historyInfo.currSlidingStartIdx >= 0
-      ? historyInfo.currSlidingStartIdx
-      : null;
-  const emptyBaked = new Set();
-  const prevPersistedBaked = Array.isArray(prevState?.bakedChatTurns)
-    ? prevState.bakedChatTurns
-    : extractBakedChatTurnsFromFrozenPreChat(basePreChat, chatMessageIds);
-  if (
-    !prevState ||
-    !historyInfo ||
-    !(historyInfo.frontTrimmedCount > 0) ||
-    historyInfo.midDeletedCount > 0 ||
-    historyInfo.chatCleared ||
-    !Number.isInteger(historyInfo.firstTrimmedPrevIdx) ||
-    !Array.isArray(prevState.lastRawMessages) ||
-    !Array.isArray(prevState.frozenSentPrefix)
-  ) {
-    return {
-      frozenPreChat: basePreChat,
-      currSplitIdx: defaultCurrSplit,
-      bakedDeltaTexts: emptyBaked,
-      disjointOk: true,
-      bakedRawEnd: prevState?.lastChatWindowStartIdx ?? null,
-      bakedChatTurns: prevPersistedBaked,
-    };
-  }
-
-  const prevFullZone = extractPrefixZone(
-    prevState.lastRawMessages,
-    chatMessageIds,
-    null,
-    prevChatMeta,
-    prevState.detectedPostCount || postCountOverride || null
-  );
-  const baseRawPreLen = prevFullZone.preChatMessages.length;
-  const prevWindowStart = Number.isInteger(prevState.lastChatWindowStartIdx)
-    ? prevState.lastChatWindowStartIdx
-    : baseRawPreLen;
-
-  // No additional retained early chat messages before `firstTrimmedPrevIdx` beyond what
-  // `basePreChat` already baked -> standard front-trim / already-baked split-range trim.
-  if (historyInfo.firstTrimmedPrevIdx <= prevWindowStart) {
-    return {
-      frozenPreChat: basePreChat,
-      currSplitIdx: defaultCurrSplit,
-      bakedDeltaTexts: emptyBaked,
-      disjointOk: true,
-      bakedRawEnd: prevWindowStart,
-      bakedChatTurns: prevPersistedBaked,
-    };
-  }
-
-  const prevRetained = prevState.lastRawMessages.slice(prevWindowStart, historyInfo.firstTrimmedPrevIdx);
-  if (prevRetained.length === 0) {
-    return {
-      frozenPreChat: basePreChat,
-      currSplitIdx: defaultCurrSplit,
-      bakedDeltaTexts: emptyBaked,
-      disjointOk: true,
-      bakedRawEnd: prevWindowStart,
-      bakedChatTurns: prevPersistedBaked,
-    };
-  }
-
-  const frozen = prevState.frozenSentPrefix;
-  const ledgerTurns = Array.isArray(prevState.ledger?.turns) ? prevState.ledger.turns : [];
-  const retainedTurnIds = new Set();
-  for (let i = 0; i < prevRetained.length; i++) {
-    retainedTurnIds.add(normalizeTurnBaseId(getTurnMessageId(prevRetained[i], prevWindowStart + i)));
-  }
-
-  const matchesFrozenMsg = (fm, rm) => {
-    if (!fm || !rm || isJevcacheSyntheticMessage(fm)) return false;
-    const roleCompat =
-      fm.role === rm.role || (rm.role === 'system' && fm.role === 'user');
-    if (!roleCompat) return false;
-    // Recognize structured `content[]` and `parts[]` messages with appended delta text parts (H4-R3).
-    if (Array.isArray(fm.content) !== Array.isArray(rm.content)) return false;
-    if (Array.isArray(fm.content) && Array.isArray(rm.content)) {
-      if (JSON.stringify(fm.content) === JSON.stringify(rm.content)) {
-        return { ok: true, appendedDelta: false };
-      }
-      if (
-        fm.content.length > rm.content.length &&
-        JSON.stringify(fm.content.slice(0, rm.content.length)) === JSON.stringify(rm.content)
-      ) {
-        const trailing = fm.content.slice(rm.content.length);
-        if (trailing.every((p) => p && typeof p.text === 'string')) {
-          return { ok: true, appendedDelta: true, appendedText: trailing.map((p) => p.text).join('\n') };
-        }
-      }
-      return false;
-    }
-    if (Array.isArray(fm.parts) !== Array.isArray(rm.parts)) return false;
-    if (Array.isArray(fm.parts) && Array.isArray(rm.parts)) {
-      if (JSON.stringify(fm.parts) === JSON.stringify(rm.parts)) {
-        return { ok: true, appendedDelta: false };
-      }
-      if (
-        fm.parts.length > rm.parts.length &&
-        JSON.stringify(fm.parts.slice(0, rm.parts.length)) === JSON.stringify(rm.parts)
-      ) {
-        const trailing = fm.parts.slice(rm.parts.length);
-        if (trailing.every((p) => p && typeof p.text === 'string')) {
-          return { ok: true, appendedDelta: true, appendedText: trailing.map((p) => p.text).join('\n') };
-        }
-      }
-      return false;
-    }
-    const fc = String(fm.content || '');
-    const rc = String(rm.content || '');
-    if (fc === rc) return { ok: true, appendedDelta: false };
-    if (fm.memo && rm.memo && fm.memo === rm.memo) {
-      return { ok: true, appendedDelta: fc.length > rc.length && fc.startsWith(`${rc}\n\n`), appendedText: fc };
-    }
-    if (rm.role === 'user' && fm.role === 'user' && rc.length > 0 && fc.startsWith(`${rc}\n\n`)) {
-      return { ok: true, appendedDelta: true, appendedText: fc };
-    }
-    return false;
-  };
-
-  let cursor = basePreChat.length;
-  const bakedDeltaTexts = new Set();
-  let matchedAll = true;
-
-  for (let ri = 0; ri < prevRetained.length; ri++) {
-    const rm = prevRetained[ri];
-    while (
-      cursor < frozen.length &&
-      (isDeltaMessage(frozen[cursor]) || isLorebookPoolMessage(frozen[cursor]))
-    ) {
-      if (isDeltaMessage(frozen[cursor]) && frozen[cursor].content) {
-        bakedDeltaTexts.add(frozen[cursor].content);
-      }
-      cursor += 1;
-    }
-    if (cursor >= frozen.length) {
-      matchedAll = false;
-      break;
-    }
-    const hit = matchesFrozenMsg(frozen[cursor], rm);
-    if (!hit) {
-      matchedAll = false;
-      break;
-    }
-    if (hit.appendedDelta) {
-      const searchText = typeof hit.appendedText === 'string' ? hit.appendedText : String(frozen[cursor].content || '');
-      for (const t of ledgerTurns) {
-        if (t && t.text && searchText.includes(t.text)) {
-          bakedDeltaTexts.add(t.text);
-        }
-      }
-    }
-    cursor += 1;
-  }
-
-  if (matchedAll) {
-    // Include any immediately trailing `after_last_user` delta belonging specifically to a
-    // retained early turn (never swallowing a `before_last_user` delta belonging to the first trimmed turn!).
-    while (cursor < frozen.length && isDeltaMessage(frozen[cursor])) {
-      const dText = frozen[cursor].content || '';
-      const ownerTurn = ledgerTurns.find((t) => t && t.text === dText);
-      if (ownerTurn && retainedTurnIds.has(normalizeTurnBaseId(ownerTurn.id))) {
-        bakedDeltaTexts.add(dText);
-        cursor += 1;
-      } else {
-        break;
-      }
-    }
-    const newlyBakedTurns = extractBakedChatTurnsFromRawRange(
-      prevState.lastRawMessages,
-      prevWindowStart,
-      historyInfo.firstTrimmedPrevIdx,
-      chatMessageIds,
-      prevChatMeta,
-      prevFullZone.part
-    );
-    return {
-      frozenPreChat: cloneMessages(frozen.slice(0, cursor)),
-      currSplitIdx: defaultCurrSplit,
-      bakedDeltaTexts,
-      disjointOk: true,
-      bakedRawEnd: historyInfo.firstTrimmedPrevIdx,
-      bakedChatTurns: [...prevPersistedBaked, ...newlyBakedTurns],
-    };
-  }
-
-  // Conservative fallback: keep retained early messages inside `currZone.chatMessages` so no
-  // conversation turns are ever silently dropped, and flag `disjointOk: false` if `basePreChat`
-  // already baked earlier chat turns that `currSplitIdx: null` would duplicate (H3-R9).
-  return {
-    frozenPreChat: basePreChat,
-    currSplitIdx: null,
-    bakedDeltaTexts: emptyBaked,
-    disjointOk: prevWindowStart <= baseRawPreLen && prevPersistedBaked.length === 0,
-    bakedRawEnd: prevWindowStart,
-    bakedChatTurns: prevPersistedBaked,
-  };
-}
-
-function assembleSlidingWindowPrefix({
-  basePreChat,
-  prevChatMessages = null,
-  prevChatStartOffset = 0,
-  prevChatPart = null,
-  currChatMessages,
-  chatStartOffset,
-  currChatPart = null,
-  chatMessageIds = null,
-  chatMeta = null,
-  prevChatMeta = null,
-  bakedDeltaTexts = null,
-  ledger = null,
-  pinnedTurns = null,
-  anchoredTurns = null,
-  currentActiveUserId = null,
-  currentDeltaText = '',
-  insertPosition = 'before_last_user',
-  frozenTailSlots = [],
-  pinnedPoolMessages = [],
-  hoistToTop = true,
-  excludeDynamicNegOffsets = null,
-  extraDynamicAppended = [],
-  cloneLedger = false,
-}) {
-  let resolvedPinned = pinnedTurns;
-  let resolvedAnchored = anchoredTurns;
-  if (!Array.isArray(resolvedPinned) || !Array.isArray(resolvedAnchored)) {
-    const workingLedger = cloneLedger
-      ? JSON.parse(JSON.stringify(ledger || { turns: [] }))
-      : ledger;
-    const slidingIds = buildSlidingActiveTurnIds(
-      currChatMessages,
-      chatStartOffset,
-      chatMessageIds,
-      chatMeta,
-      currChatPart
-    );
-    const occMapById = Array.isArray(prevChatMessages)
-      ? alignSlidingChatCorrespondence(
-          prevChatMessages,
-          prevChatStartOffset,
-          currChatMessages,
-          chatStartOffset,
-          chatMessageIds,
-          chatMeta,
-          {
-            prevChatMeta,
-            prevCanonicalPart: prevChatPart,
-            currCanonicalPart: currChatPart,
-          }
-        ).occMapById
-      : null;
-    const activeIdForDelta = currentDeltaText ? currentActiveUserId : null;
-    const currentActiveOrdinal = activeIdForDelta
-      ? computeAnchorSameIdOrdinal(
-          currChatMessages,
-          chatStartOffset,
-          activeIdForDelta,
-          chatMessageIds,
-          chatMeta,
-          currChatPart
-        )
-      : null;
-    const parted = partitionSlidingLedgerTurns(workingLedger, slidingIds, activeIdForDelta, {
-      occMapById,
-      currentActiveOrdinal,
-      bakedDeltaTexts,
-    });
-    resolvedPinned = parted.pinnedTurns;
-    resolvedAnchored = parted.anchoredTurns;
-  }
-  const slidingChat = assembleSlidingChatWithDeltas(
-    currChatMessages,
-    chatStartOffset,
-    resolvedPinned,
-    resolvedAnchored,
-    currentDeltaText ? currentActiveUserId : null,
-    currentDeltaText,
-    insertPosition,
-    chatMessageIds,
-    chatMeta,
-    currChatPart
-  );
-  const pinnedDyn = collectPinnedDynamicTailMessages(
-    frozenTailSlots,
-    hoistToTop,
-    excludeDynamicNegOffsets
-  );
-  const sealedSliding = sealPostPreChatSystemRoles(slidingChat, hoistToTop);
-  const messages = [
-    ...cloneMessages(basePreChat),
-    ...cloneMessages(pinnedPoolMessages),
-    ...pinnedDyn.messages,
-    ...sealedSliding.messages,
-    ...cloneMessages(extraDynamicAppended),
-  ];
-  return {
-    messages,
-    pinnedTurns: resolvedPinned,
-    anchoredTurns: resolvedAnchored,
-    sealedCount: sealedSliding.demotedCount + pinnedDyn.demotedCount,
-  };
-}
-
 const ROUTINE_RESET_REASONS = new Set([
   'implicit_ttl_expired',
   'delta_tokens_limit',
@@ -18174,11 +8452,11 @@ const ROUTINE_RESET_REASONS = new Set([
   'delta_tokens_limit_projected',
   'promotion_mode_changed',
   'tail_optimization_toggled',
+  'hook_order_stabilized',
+  'dynamic_lorebook_baseline_upgrade',
+  'dynamic_lorebook_toggled',
   'insert_position_changed',
   'lorebook_pool_limit',
-  'dynamic_lorebook_toggled',
-  'dynamic_lorebook_baseline_upgrade',
-  'hook_order_stabilized',
 ]);
 
 function describeIdKind(id) {
@@ -18202,14 +8480,6 @@ function resolveHoistToTop(settings) {
 function resolveTailOptEnabled(settings) {
   if (typeof settings?.tailOptimizationEnabled === 'boolean') return settings.tailOptimizationEnabled;
   return DEFAULT_SETTINGS.tailOptimizationEnabled;
-}
-
-function resolveInsertPosition(settings) {
-  const pos = settings?.insertPosition;
-  if (pos === 'before_last_user' || pos === 'append_last_user' || pos === 'after_last_user') {
-    return pos;
-  }
-  return DEFAULT_SETTINGS.insertPosition || 'before_last_user';
 }
 
 function resolveMaxJevCalls(settings) {
@@ -18351,14 +8621,9 @@ function createJevTracker() {
   return {
     stages: [],
     callCount: 0,
-    succeededCallCount: 0,
-    failedCallCount: 0,
     inputTokens: 0,
     outputTokens: 0,
     costUsd: 0,
-    exactCostUsd: 0,
-    estimatedCostUsd: 0,
-    hasEstimatedCost: false,
     latencyMs: 0,
     resolvedModel: null,
     decisions: [],
@@ -18370,54 +8635,19 @@ function createJevTracker() {
 
 function recordJevStage(tracker, stageName, res, { fatal = false } = {}) {
   if (!res) return;
-  const calls = Number.isFinite(Number(res.callCount))
-    ? Math.max(0, Math.trunc(Number(res.callCount)))
-    : res.ok
-      ? 1
-      : 0;
+  const calls = Number(res.callCount || (res.ok ? 1 : 0));
   const lat = Number(res.latencyMs || 0);
   const inTok = Number(res.usage?.inputTokens || 0);
   const outTok = Number(res.usage?.outputTokens || 0);
   const cost = Number(res.usage?.costUsd || 0);
-  const costEstimated = Boolean(res.usage?.costEstimated);
-  const exactCost = Number.isFinite(Number(res.usage?.exactCostUsd))
-    ? Number(res.usage.exactCostUsd)
-    : costEstimated
-      ? 0
-      : cost;
-  const estimatedCost = Number.isFinite(Number(res.usage?.estimatedCostUsd))
-    ? Number(res.usage.estimatedCostUsd)
-    : costEstimated
-      ? cost
-      : 0;
-  const succeededCalls = Number.isFinite(Number(res.succeededCallCount))
-    ? Math.max(0, Math.trunc(Number(res.succeededCallCount)))
-    : res.ok
-      ? calls
-      : 0;
-  const failedCalls = Number.isFinite(Number(res.failedCallCount))
-    ? Math.max(0, Math.trunc(Number(res.failedCallCount)))
-    : res.ok
-      ? 0
-      : Math.max(1, calls - succeededCalls);
 
   tracker.callCount += calls;
-  tracker.succeededCallCount += succeededCalls;
-  tracker.failedCallCount += failedCalls;
   tracker.latencyMs += lat;
-
-  // Always accumulate already-billed usage/tokens/cost even on partial batch failure (M6).
-  tracker.inputTokens += inTok;
-  tracker.outputTokens += outTok;
-  tracker.costUsd += cost;
-  tracker.exactCostUsd += exactCost;
-  tracker.estimatedCostUsd += estimatedCost;
-  if (costEstimated || estimatedCost > 0) {
-    tracker.hasEstimatedCost = true;
-  }
-  if (res.resolvedModel) tracker.resolvedModel = res.resolvedModel;
-
   if (res.ok) {
+    tracker.inputTokens += inTok;
+    tracker.outputTokens += outTok;
+    tracker.costUsd += cost;
+    if (res.resolvedModel) tracker.resolvedModel = res.resolvedModel;
     if (stageName === 'diff_decisions' && Array.isArray(res.decisions)) {
       tracker.decisions = res.decisions;
     } else if (stageName === 'tail_layout' && Array.isArray(res.decisions)) {
@@ -18437,26 +8667,15 @@ function recordJevStage(tracker, stageName, res, { fatal = false } = {}) {
     stage: stageName,
     ok: Boolean(res.ok),
     calls,
-    succeededCalls,
-    failedCalls,
     latencyMs: lat,
     inputTokens: inTok,
     costUsd: cost,
-    costEstimated,
     ...(res.ok ? {} : { reason: res.reason || 'jev_error' }),
   });
 }
 
 function finalizeJevTracker(tracker) {
   if (!tracker || tracker.stages.length === 0) return null;
-  const usage = {
-    inputTokens: tracker.inputTokens,
-    outputTokens: tracker.outputTokens,
-    costUsd: tracker.costUsd,
-    exactCostUsd: tracker.exactCostUsd,
-    estimatedCostUsd: tracker.estimatedCostUsd,
-    costEstimated: tracker.hasEstimatedCost,
-  };
   if (tracker.fatalError) {
     return {
       ok: false,
@@ -18466,9 +8685,11 @@ function finalizeJevTracker(tracker) {
       resolvedModel: tracker.resolvedModel,
       latencyMs: tracker.latencyMs,
       callCount: tracker.callCount,
-      succeededCallCount: tracker.succeededCallCount,
-      failedCallCount: tracker.failedCallCount,
-      usage,
+      usage: {
+        inputTokens: tracker.inputTokens,
+        outputTokens: tracker.outputTokens,
+        costUsd: tracker.costUsd,
+      },
       stages: tracker.stages,
       decisions: tracker.decisions,
       tailLayoutDecisions: tracker.tailLayoutDecisions,
@@ -18480,9 +8701,11 @@ function finalizeJevTracker(tracker) {
     resolvedModel: tracker.resolvedModel,
     latencyMs: tracker.latencyMs,
     callCount: tracker.callCount,
-    succeededCallCount: tracker.succeededCallCount,
-    failedCallCount: tracker.failedCallCount,
-    usage,
+    usage: {
+      inputTokens: tracker.inputTokens,
+      outputTokens: tracker.outputTokens,
+      costUsd: tracker.costUsd,
+    },
     stages: tracker.stages,
     decisions: tracker.decisions,
     tailLayoutDecisions: tracker.tailLayoutDecisions,
@@ -18499,7 +8722,7 @@ function makeOverflowFallbackDecision(hunk) {
       : levels[0] || 'L4_message';
   return {
     hunkId: hunk?.id || 'overflow',
-    action: hunk?.changeKind === 'removed' ? 'ignore_keep_frozen' : 'relocate_to_tail',
+    action: 'relocate_to_tail',
     actionConfidence: 0.5,
     lowActionConfidenceFallback: true,
     boundaryLevel,
@@ -18538,8 +8761,7 @@ function buildTurnItemsFromResolvedEntries(
   carriedEvictedItems,
   turnLabel,
   priorActiveByContentHash = null,
-  baselineRefs = [],
-  disappearingScopePrefixes = null
+  baselineRefs = []
 ) {
   const selectedSpansByMsg = new Map();
   const seenKeysThisTurn = new Set();
@@ -18548,43 +8770,6 @@ function buildTurnItemsFromResolvedEntries(
   const activeEntryIndices = [];
   let seq = 0;
 
-  // Pre-scan keys/containers actively modified, removed, or disappearing in this turn so
-  // cross-slot reference borrowing & existing borrowed refs never point to a dying source (H2-R7, H2-R12).
-  const supersededKeysThisTurn = new Set();
-  const supersededContainerPrefixesThisTurn = new Set(
-    disappearingScopePrefixes ? [...disappearingScopePrefixes] : []
-  );
-  for (let idx = 0; idx < resolvedEntries.length; idx++) {
-    const entry = resolvedEntries[idx];
-    if (!entry || entry.droppedByRefinement || !entry.blockText) continue;
-    const preId = buildBlockIdentity(entry.hunk, entry.decision, entry.selectedCandidate);
-    const prePrior = priorLatestByKey.get(preId.key);
-    if (preId.isRemovalNotice || (prePrior && prePrior.hash !== hashText(entry.blockText))) {
-      supersededKeysThisTurn.add(preId.key);
-      if (preId.isWholeMessage && preId.wholeMessageKey) {
-        supersededKeysThisTurn.add(preId.wholeMessageKey);
-        const msgPref = preId.wholeMessageKey.replace(/:__msg__$/, ':');
-        if (msgPref !== preId.wholeMessageKey) supersededContainerPrefixesThisTurn.add(msgPref);
-      } else if (
-        preId.containerKey &&
-        (entry.selectedCandidate?.level === 'L2_section' ||
-          entry.selectedCandidate?.level === 'L3_parent' ||
-          entry.selectedCandidate?.level === 'L4_message')
-      ) {
-        supersededKeysThisTurn.add(preId.containerKey);
-        supersededContainerPrefixesThisTurn.add(`${preId.containerKey}:`);
-      }
-    }
-  }
-  const isSupersededThisTurn = (k) => {
-    if (!k) return false;
-    if (supersededKeysThisTurn.has(k)) return true;
-    for (const pref of supersededContainerPrefixesThisTurn) {
-      if (k.startsWith(pref)) return true;
-    }
-    return false;
-  };
-
   for (let idx = 0; idx < resolvedEntries.length; idx++) {
     const entry = resolvedEntries[idx];
     if (!entry || entry.droppedByRefinement) continue;
@@ -18592,11 +8777,7 @@ function buildTurnItemsFromResolvedEntries(
     if (!blockText) continue;
 
     // Deduplicate identical or strictly contained character spans within the same message
-    const hasNumericSpan =
-      selectedCandidate &&
-      Number.isFinite(selectedCandidate.start) &&
-      Number.isFinite(selectedCandidate.end);
-    if (hasNumericSpan) {
+    if (selectedCandidate) {
       const existingSpans = selectedSpansByMsg.get(hunk.messageIndex) || [];
       const covered = existingSpans.some(
         (sp) => sp.start <= selectedCandidate.start && selectedCandidate.end <= sp.end
@@ -18606,80 +8787,24 @@ function buildTurnItemsFromResolvedEntries(
       selectedSpansByMsg.set(hunk.messageIndex, existingSpans);
     }
 
-    const blockId = buildBlockIdentity(hunk, decision, selectedCandidate);
-    let blockKey = blockId.key;
-    let disambiguatedThisTurn = false;
-    if (seenKeysThisTurn.has(blockKey)) {
-      // Independent non-overlapping span (or distinct removal notice) whose persistent key still
-      // collided: disambiguate deterministically instead of silently dropping the edit (H1-R33).
-      const spanDisambig =
-        selectedCandidate && Number.isInteger(selectedCandidate.relLineInContainer)
-          ? `rel${selectedCandidate.relLineInContainer}`
-          : selectedCandidate && Number.isInteger(selectedCandidate.lineStart)
-            ? `line${selectedCandidate.lineStart}`
-            : hasNumericSpan
-              ? `span${selectedCandidate.start}_${selectedCandidate.end}`
-              : Number.isInteger(hunk.aLineStart)
-                ? `aline${hunk.aLineStart}`
-                : `hunk${idx}`;
-      let candidateKey = `${blockKey}:${spanDisambig}`;
-      let dupIdx = 2;
-      while (seenKeysThisTurn.has(candidateKey)) {
-        candidateKey = `${blockKey}:${spanDisambig}:${dupIdx}`;
-        dupIdx += 1;
-      }
-      blockKey = candidateKey;
-      disambiguatedThisTurn = true;
-    }
+    const blockKey = buildBlockKey(hunk, decision, selectedCandidate);
+    if (seenKeysThisTurn.has(blockKey)) continue;
     seenKeysThisTurn.add(blockKey);
 
     const contentHash = hashText(blockText);
     const blockTokens = estimateTokens(blockText);
-    const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(hunk, decision, selectedCandidate);
+    const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(hunk, decision);
     const prior = priorLatestByKey.get(blockKey);
-    const ownerMismatch = Boolean(
-      prior?.ownerLabel && blockId.ownerLabel && prior.ownerLabel !== blockId.ownerLabel
-    );
-    const positionalPriorMatch =
-      !blockId.positionalFallback ||
-      Boolean(
-        prior &&
-          (prior.ownerLabel || null) === (blockId.ownerLabel || null) &&
-          Number.isInteger(prior.containerLineCount) &&
-          prior.containerLineCount === blockId.containerLineCount
-      );
-    const allowPriorRef = Boolean(
-      !blockId.isRemovalNotice &&
-        prior &&
-        !prior.refInvalidated &&
-        !(prior.borrowedRef && prior.refSourceKey && isSupersededThisTurn(prior.refSourceKey)) &&
-        !ownerMismatch &&
-        prior.hash &&
-        prior.hash === contentHash &&
-        !blockId.ambiguousFieldKey &&
-        !disambiguatedThisTurn &&
-        positionalPriorMatch
-    );
-    const activeByHashCand =
-      !blockId.isRemovalNotice &&
-      !prior &&
-      blockId.allowCrossKeyContentRef === true &&
-      !blockId.ambiguousFieldKey &&
-      !disambiguatedThisTurn &&
-      blockTokens >= MIN_EPOCH_CONTENT_REF_TOKENS &&
-      priorActiveByContentHash
+    const activeByHash =
+      !prior && blockTokens >= MIN_EPOCH_CONTENT_REF_TOKENS && priorActiveByContentHash
         ? priorActiveByContentHash.get(contentHash)
         : null;
-    const activeByHash =
-      activeByHashCand && !isSupersededThisTurn(activeByHashCand.key) ? activeByHashCand : null;
 
-    if (allowPriorRef) {
+    if (prior && prior.hash === contentHash) {
       if (!seenRefLabelsThisTurn.has(prior.contentLabel)) {
         seenRefLabelsThisTurn.add(prior.contentLabel);
         turnItems.push({
           key: blockKey,
-          ...(prior.refSourceKey ? { refSourceKey: prior.refSourceKey } : {}),
-          ...(prior.borrowedRef ? { borrowedRef: true } : {}),
           hash: contentHash,
           textLen: prior.textLen || blockText.length,
           textTokens: prior.textTokens || blockTokens,
@@ -18691,27 +8816,13 @@ function buildTurnItemsFromResolvedEntries(
           plainOrigin,
           priority: decision.priorityScore,
           strongOverrideWarning: false,
-          ...(blockId.containerKey ? { containerKey: blockId.containerKey } : {}),
-          ...(blockId.ancestorContainerKeys ? { ancestorContainerKeys: blockId.ancestorContainerKeys } : {}),
-          ...(blockId.isWholeMessage ? { isWholeMessage: true, wholeMessageKey: blockId.wholeMessageKey } : {}),
-          ...(blockId.coveredFieldKeys ? { coveredFieldKeys: blockId.coveredFieldKeys } : {}),
-          ...(blockId.ownerLabel ? { ownerLabel: blockId.ownerLabel } : {}),
-          ...(blockId.subParaScope ? { subParaScope: blockId.subParaScope } : {}),
-          ...(Number.isInteger(blockId.ownerSubParaOrdinal) ? { ownerSubParaOrdinal: blockId.ownerSubParaOrdinal } : {}),
-          ...(Number.isInteger(blockId.containerLineCount) ? { containerLineCount: blockId.containerLineCount } : {}),
-          ...(blockId.allowCrossKeyContentRef ? { allowCrossKeyContentRef: true } : {}),
         });
       }
     } else if (activeByHash) {
       if (!seenRefLabelsThisTurn.has(activeByHash.contentLabel)) {
         seenRefLabelsThisTurn.add(activeByHash.contentLabel);
-        // Key cross-slot content refs under the DESTINATION `blockKey` (recording `refSourceKey`
-        // separately) so ledger replay can NEVER resurrect an invalidated source key and future
-        // disappearance of the destination slot invalidates this ref cleanly (H2-R5).
         turnItems.push({
-          key: blockKey,
-          refSourceKey: activeByHash.key || null,
-          borrowedRef: true,
+          key: activeByHash.key || blockKey,
           hash: contentHash,
           textLen: activeByHash.textLen || blockText.length,
           textTokens: activeByHash.textTokens || blockTokens,
@@ -18723,34 +8834,20 @@ function buildTurnItemsFromResolvedEntries(
           plainOrigin,
           priority: decision.priorityScore,
           strongOverrideWarning: false,
-          ...(blockId.containerKey ? { containerKey: blockId.containerKey } : {}),
-          ...(blockId.ancestorContainerKeys ? { ancestorContainerKeys: blockId.ancestorContainerKeys } : {}),
-          ...(blockId.isWholeMessage ? { isWholeMessage: true, wholeMessageKey: blockId.wholeMessageKey } : {}),
-          allowCrossKeyContentRef: true,
         });
       }
     } else {
       seq += 1;
       const contentLabel = `T${turnLabel}-${seq}`;
-      const canSupersedePrior = Boolean(
-        !blockId.isRemovalNotice &&
-          prior &&
-          !prior.refInvalidated &&
-          !prior.borrowedRef &&
-          !ownerMismatch &&
-          !blockId.ambiguousFieldKey &&
-          positionalPriorMatch
-      );
       activeEntryIndices.push(idx);
       turnItems.push({
         key: blockKey,
         hash: contentHash,
         textLen: blockText.length,
         textTokens: blockTokens,
-        mode: canSupersedePrior ? 'update' : 'full',
+        mode: prior ? 'update' : 'full',
         contentLabel,
-        ...(canSupersedePrior ? { replaces: prior.contentLabel } : {}),
-        ...(blockId.isRemovalNotice ? { isRemovalNotice: true } : {}),
+        ...(prior ? { replaces: prior.contentLabel } : {}),
         sourceCategory: decision.sourceCategory,
         sourceLabel: fullLabel,
         shortLabel,
@@ -18758,21 +8855,6 @@ function buildTurnItemsFromResolvedEntries(
         priority: decision.priorityScore,
         strongOverrideWarning: Boolean(decision.strongOverrideWarning),
         text: blockText,
-        ...(blockId.containerKey ? { containerKey: blockId.containerKey } : {}),
-        ...(blockId.ancestorContainerKeys ? { ancestorContainerKeys: blockId.ancestorContainerKeys } : {}),
-        ...(blockId.isWholeMessage ? { isWholeMessage: true, wholeMessageKey: blockId.wholeMessageKey } : {}),
-        ...(blockId.coveredFieldKeys ? { coveredFieldKeys: blockId.coveredFieldKeys } : {}),
-        ...(blockId.coverageIncomplete ? { coverageIncomplete: true } : {}),
-        ...(blockId.ownerLabel ? { ownerLabel: blockId.ownerLabel } : {}),
-        ...(blockId.subParaScope ? { subParaScope: blockId.subParaScope } : {}),
-        ...(Number.isInteger(blockId.ownerSubParaOrdinal) ? { ownerSubParaOrdinal: blockId.ownerSubParaOrdinal } : {}),
-        ...(blockId.allowCrossKeyContentRef ? { allowCrossKeyContentRef: true } : {}),
-        ...(blockId.positionalFallback
-          ? {
-              ownerLabel: blockId.ownerLabel || null,
-              containerLineCount: blockId.containerLineCount,
-            }
-          : {}),
       });
     }
   }
@@ -18798,18 +8880,15 @@ function buildTurnItemsFromResolvedEntries(
     if (seenKeysThisTurn.has(bKey)) continue;
     seenKeysThisTurn.add(bKey);
     const label = `Baseline-Slot-${bref.slotNeg}`;
-    const metaSuffix = bref.metadataNote ? ` [${bref.metadataNote}]` : '';
     turnItems.push({
       key: bKey,
       hash: bref.hash,
       textLen: Number(bref.chars || 0),
       mode: 'baseline_ref',
-      ...(bref.modifiedReappearance ? { modifiedReappearance: true } : {}),
-      ...(bref.metadataNote ? { metadataNote: bref.metadataNote } : {}),
       contentLabel: label,
       sourceCategory: 'memory_summary',
-      sourceLabel: `기억·요약 · 출처: Post-Slot -${bref.slotNeg}${metaSuffix}`,
-      shortLabel: `"${String(bref.snippet || '').trim()}…"${metaSuffix}`,
+      sourceLabel: `기억·요약 · 출처: Post-Slot -${bref.slotNeg}`,
+      shortLabel: `"${String(bref.snippet || '').trim()}…"`,
       plainOrigin: `Post-Slot -${bref.slotNeg}`,
       priority: 1,
       strongOverrideWarning: false,
@@ -18821,230 +8900,13 @@ function buildTurnItemsFromResolvedEntries(
   return { turnItems, deltaText, deltaTokens, activeEntryIndices };
 }
 
-/**
- * Locate the trailing active `user` message ONLY when the message slice genuinely ends on a
- * non-synthetic `user` turn. Never jumps backward across a trailing `assistant` reply in
- * empty-input Generate requests (P1-LB-R11).
- */
-function findTrailingActiveUserIndex(messages) {
-  if (!Array.isArray(messages)) return -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (!m || isJevcacheSyntheticMessage(m)) continue;
-    return m.role === 'user' ? i : -1;
-  }
-  return -1;
-}
-
-function buildTieredOutgoingMessages({
-  frozenSentPrefix = [],
-  activeLorebookMsg = null,
-  deferredTailMessages = [],
-  keptPostMessages = [],
-}) {
-  return [
-    ...cloneMessages(frozenSentPrefix),
-    ...(activeLorebookMsg ? [cloneMessage(activeLorebookMsg)] : []),
-    ...cloneMessages(deferredTailMessages),
-    ...cloneMessages(keptPostMessages),
-  ];
-}
-
 function assembleBaselineMessages(state) {
-  return buildTieredOutgoingMessages({
-    frozenSentPrefix: state?.frozenSentPrefix || [],
-    activeLorebookMsg: state?.lastActiveLorebookMsg || null,
-    deferredTailMessages: state?.lastDeferredTailMessages || [],
-    keptPostMessages: state?.lastPostMessages || [],
-  });
-}
-
-function finalizeBaselineWithLorebooks({
-  state,
-  origRawHash,
-  extractedEntries = [],
-  settings = null,
-  dynamicLorebookEnabled = false,
-  lorebookPoolEnabled = false,
-  recordDynamicSetting = dynamicLorebookEnabled,
-  recordPoolSetting = lorebookPoolEnabled,
-  isolatedBaseline = false,
-  insertPosition = DEFAULT_SETTINGS.insertPosition,
-}) {
-  if (!state) return state;
-  const emptyPool = createEmptyLorebookPool(state.epochId);
-  state.lastRawHash = origRawHash;
-  state.dynamicLorebookIsolation = Boolean(recordDynamicSetting);
-  state.lorebookPoolEnabled = Boolean(recordPoolSetting);
-  state.lorebookIsolationVersion = LOREBOOK_ISOLATION_VERSION;
-  state.lorebookIsolatedBaseline = Boolean(isolatedBaseline);
-  state.lastActiveLorebookMsg = null;
-  state.lastDeferredTailMessages = [];
-  state.lorebookPool = emptyPool;
-
-  if (!dynamicLorebookEnabled || !Array.isArray(extractedEntries) || extractedEntries.length === 0) {
-    return state;
-  }
-
-  const poolRes = evaluateLorebookPoolTransition(emptyPool, extractedEntries, settings, {
-    epochId: state.epochId,
-  });
-  state.lorebookPool = poolRes.nextPool;
-  state.lastActiveLorebookMsg = poolRes.activeLorebookMsg || null;
-
-  if (
-    poolRes.activeLorebookMsg &&
-    insertPosition === 'before_last_user' &&
-    !(state.detectedPostCount > 0)
-  ) {
-    const preLen = Array.isArray(state.frozenPreChat) ? state.frozenPreChat.length : 0;
-    const chatPortion = Array.isArray(state.frozenSentPrefix)
-      ? state.frozenSentPrefix.slice(preLen)
-      : [];
-    const relUserIdx = findTrailingActiveUserIndex(chatPortion);
-    if (relUserIdx >= 0) {
-      const splitIdx = preLen + relUserIdx;
-      state.lastDeferredTailMessages = cloneMessages(state.frozenSentPrefix.slice(splitIdx));
-      state.frozenSentPrefix = state.frozenSentPrefix.slice(0, splitIdx);
-    }
-  }
-
-  return state;
-}
-
-/**
- * Assemble a non-sliding turn into strict 3-Tier layout:
- * [Tier 1: Frozen Prefix + prior chat]
- *   -> [Tier 1.5: Newly promoted Lorebook Reference Pool + newly dynamically frozen tail slots]
- *   -> [Tier 2: Persistent State Delta Ledger]
- *   -> [Tier 3: Non-Persistent Active Dynamic Lorebook Zone (NOT stored in frozenSentPrefix)]
- *   -> [Deferred Latest User Message (for before_last_user) / Kept Post Messages]
- */
-function assembleTieredNonSlidingTurn({
-  workingFrozenSentPrefix,
-  workingDeferredTail = [],
-  baseNewTailMessages = [],
-  deltaText = '',
-  newlyPooledMsg = null,
-  activeLorebookMsg = null,
-  dynamicAppendedMessages = [],
-  insertPosition = DEFAULT_SETTINGS.insertPosition,
-  hasShiftedPostSuffix = false,
-  hoistToTop = true,
-}) {
-  // P1-LB-R6: Commit the PREVIOUS turn's deferred tail onto `workingFrozenSentPrefix` FIRST,
-  // then run `assembleTailWithDelta` and active-user target detection strictly on the CURRENT
-  // turn's `baseNewTailMessages`. This ensures empty-input Generate (`baseNewTailMessages = [A1]`,
-  // no new user message) appends the current delta & Tier 3 AFTER `[U1, A1]` instead of jumping
-  // backward before historical `U1`.
-  const committedDeferred = sealPostPreChatSystemRoles(
-    cloneMessages(workingDeferredTail),
-    hoistToTop
-  );
-  const basePrefixWithDeferred = [
-    ...cloneMessages(workingFrozenSentPrefix),
-    ...committedDeferred.messages,
+  return [
+    ...cloneMessages(state?.frozenSentPrefix || []),
+    ...(state?.lastActiveLorebookMsg ? [cloneMessage(state.lastActiveLorebookMsg)] : []),
+    ...cloneMessages(state?.lastDeferredTailMessages || []),
+    ...cloneMessages(state?.lastPostMessages || []),
   ];
-  const tailWithDelta = assembleTailWithDelta(
-    cloneMessages(baseNewTailMessages),
-    deltaText,
-    insertPosition,
-    hasShiftedPostSuffix
-  );
-  const sealedTail = sealPostPreChatSystemRoles(tailWithDelta, hoistToTop);
-  const sealedMsgs = sealedTail.messages;
-  const totalSealedCount = committedDeferred.demotedCount + sealedTail.demotedCount;
-  const dynMsgs = cloneMessages(dynamicAppendedMessages);
-
-  if (activeLorebookMsg && insertPosition === 'before_last_user' && !hasShiftedPostSuffix) {
-    const splitUserIdx = findTrailingActiveUserIndex(sealedMsgs);
-    if (splitUserIdx >= 0) {
-      const prefixPart = sealedMsgs.slice(0, splitUserIdx);
-      let beforeDelta = prefixPart;
-      let trailingDelta = [];
-      if (
-        deltaText &&
-        prefixPart.length > 0 &&
-        isDeltaMessage(prefixPart[prefixPart.length - 1])
-      ) {
-        beforeDelta = prefixPart.slice(0, -1);
-        trailingDelta = [prefixPart[prefixPart.length - 1]];
-      }
-      const nextFrozenPrefix = [
-        ...basePrefixWithDeferred,
-        ...beforeDelta,
-        ...(newlyPooledMsg ? [cloneMessage(newlyPooledMsg)] : []),
-        ...dynMsgs,
-        ...trailingDelta,
-      ];
-      return {
-        nextFrozenPrefix,
-        deferredTailMessages: sealedMsgs.slice(splitUserIdx),
-        activeLorebookMsg: cloneMessage(activeLorebookMsg),
-        sealedCount: totalSealedCount,
-      };
-    }
-  }
-
-  let beforeEndDelta = sealedMsgs;
-  let endDelta = [];
-  if (
-    deltaText &&
-    newlyPooledMsg &&
-    sealedMsgs.length > 0 &&
-    isDeltaMessage(sealedMsgs[sealedMsgs.length - 1])
-  ) {
-    beforeEndDelta = sealedMsgs.slice(0, -1);
-    endDelta = [sealedMsgs[sealedMsgs.length - 1]];
-  }
-  const nextFrozenPrefix = [
-    ...basePrefixWithDeferred,
-    ...beforeEndDelta,
-    ...(newlyPooledMsg ? [cloneMessage(newlyPooledMsg)] : []),
-    ...dynMsgs,
-    ...endDelta,
-  ];
-  return {
-    nextFrozenPrefix,
-    deferredTailMessages: [],
-    activeLorebookMsg: activeLorebookMsg ? cloneMessage(activeLorebookMsg) : null,
-    sealedCount: totalSealedCount,
-  };
-}
-
-function splitSlidingPrefixForActiveLorebook({
-  slidingMessages,
-  basePreChatLen = 0,
-  extraDynamicCount = 0,
-  activeLorebookMsg = null,
-  insertPosition = DEFAULT_SETTINGS.insertPosition,
-  hasShiftedPostSuffix = false,
-}) {
-  if (!activeLorebookMsg || insertPosition !== 'before_last_user' || hasShiftedPostSuffix) {
-    return {
-      nextFrozenPrefix: slidingMessages,
-      deferredTailMessages: [],
-      activeLorebookMsg: activeLorebookMsg ? cloneMessage(activeLorebookMsg) : null,
-    };
-  }
-  const safeExtra = Math.max(0, Math.min(extraDynamicCount, slidingMessages.length));
-  const mainPart = slidingMessages.slice(0, slidingMessages.length - safeExtra);
-  const extraPart = safeExtra > 0 ? slidingMessages.slice(slidingMessages.length - safeExtra) : [];
-  const chatSlice = mainPart.slice(basePreChatLen);
-  const relUserIdx = findTrailingActiveUserIndex(chatSlice);
-  if (relUserIdx < 0) {
-    return {
-      nextFrozenPrefix: slidingMessages,
-      deferredTailMessages: [],
-      activeLorebookMsg: cloneMessage(activeLorebookMsg),
-    };
-  }
-  const splitIdx = basePreChatLen + relUserIdx;
-  return {
-    nextFrozenPrefix: [...mainPart.slice(0, splitIdx), ...extraPart],
-    deferredTailMessages: mainPart.slice(splitIdx),
-    activeLorebookMsg: cloneMessage(activeLorebookMsg),
-  };
 }
 
 /**
@@ -19064,9 +8926,10 @@ function buildBaselineState(
   promotionMode = DEFAULT_SETTINGS.preChatSystemPromotion,
   hoistToTop = DEFAULT_SETTINGS.hoistSystemPreChat,
   tailOptEnabled = DEFAULT_SETTINGS.tailOptimizationEnabled,
-  preservedTailPlan = null,
-  insertPosition = DEFAULT_SETTINGS.insertPosition || 'before_last_user'
+  preservedTailPlan = null
 ) {
+  detectedPostCount =
+    partitionMessages(currRawMessages, chatMessageIds, chatMeta).fixedPostCount ?? detectedPostCount;
   const postOverride =
     Number.isInteger(detectedPostCount) && detectedPostCount > 0 ? detectedPostCount : null;
   const zone = extractPrefixZone(currRawMessages, chatMessageIds, null, chatMeta, postOverride);
@@ -19128,7 +8991,6 @@ function buildBaselineState(
     chatMessageIds,
     diffSummary: null,
     slidingWindow: false,
-    chatMeta,
     postCountOverride: postOverride,
     turnSeq: nextTurnSeq(baseHistory),
     nowMs,
@@ -19136,18 +8998,6 @@ function buildBaselineState(
   const blueprint = preservedBlueprint
     ? { ...JSON.parse(JSON.stringify(preservedBlueprint)), epochId }
     : createEmptyBlueprint(epochId);
-
-  const initLedger = createEmptyLedger(zone.part.firstChatId, staticHash, epochId);
-  initLedger.prefixMessageIds = zone.prefixMessages.map((_, idx) => `m${idx}`);
-  initLedger.nextMessageSeq = zone.prefixMessages.length;
-  const savedRescuedMeta = buildSavedRescuedChatMeta(currRawMessages, zone.part, chatMessageIds, chatMeta);
-  const initialHistoricalRescuedAnchors = buildUpdatedHistoricalRescuedAnchors(
-    chatMeta?.historicalRescuedAnchors || null,
-    currRawMessages,
-    zone.part,
-    chatMessageIds,
-    chatMeta
-  );
 
   return {
     scopeKey,
@@ -19157,7 +9007,6 @@ function buildBaselineState(
     preChatPromotionMode: promotionMode,
     hoistSystemPreChat: effectiveHoist,
     tailOptimizationEnabled: Boolean(tailOptEnabled),
-    insertPosition: insertPosition || DEFAULT_SETTINGS.insertPosition || 'before_last_user',
     tailPlan,
     frozenTailSlots,
     promotedSystemCount: promoted.promotedCount,
@@ -19172,17 +9021,11 @@ function buildBaselineState(
     lastActiveUserId: activeTurn?.id || null,
     lastActiveUserHash: activeTurn?.messageHash || null,
     lastStoreMessageCount: Number(chatMeta?.storeMessageCount || 0),
-    lastChatWindowStartIdx: zone.preChatMessages.length,
-    bakedChatTurns: [],
-    ...(savedRescuedMeta ? { lastRescuedChatMeta: savedRescuedMeta } : {}),
-    ...(initialHistoricalRescuedAnchors.length > 0
-      ? { historicalRescuedAnchors: initialHistoricalRescuedAnchors }
-      : {}),
     lastRequestAtMs: nowMs,
     beforeLastTurn: null,
     turnHistory: appendTurnHistory(baseHistory, entry),
     blueprint,
-    ledger: initLedger,
+    ledger: createEmptyLedger(zone.part.firstChatId, staticHash, epochId),
   };
 }
 
@@ -19199,22 +9042,17 @@ function buildResetState(
   promotionMode = DEFAULT_SETTINGS.preChatSystemPromotion,
   hoistToTop = DEFAULT_SETTINGS.hoistSystemPreChat,
   tailOptEnabled = DEFAULT_SETTINGS.tailOptimizationEnabled,
-  tailPlanOverride = null,
-  insertPosition = DEFAULT_SETTINGS.insertPosition || 'before_last_user'
+  tailPlanOverride = null
 ) {
   const keepBlueprint =
     ROUTINE_RESET_REASONS.has(reason) && Boolean(blueprintOverride || prevState?.blueprint);
   let carriedPostCount = 0;
   let carriedTailPlan = null;
 
-  const dropPrevTailPlan =
-    reason === 'tail_optimization_toggled' || reason === 'frozen_tail_slots_lost';
   const candidatePost =
     Number.isInteger(detectedPostCountOverride) && detectedPostCountOverride > 0
       ? detectedPostCountOverride
-      : dropPrevTailPlan
-        ? 0
-        : Number(prevState?.detectedPostCount || 0);
+      : Number(prevState?.detectedPostCount || 0);
   if (candidatePost > 0 && Array.isArray(prevState?.lastRawMessages)) {
     carriedPostCount = validateDetectedPostCount(
       prevState.lastRawMessages,
@@ -19224,17 +9062,17 @@ function buildResetState(
     );
   }
 
-  // Carry any structurally validated tailPlan across routine/rewrite resets (except explicit
-  // toggle-off or `frozen_tail_slots_lost`, where stale `prevState.tailPlan` MUST be dropped, H2)
-  // so the new Epoch starts cleanly with `#1 system` frozen tail slots and `< 2,049 tok` tail!
-  const candidatePlan = tailPlanOverride || (dropPrevTailPlan ? null : prevState?.tailPlan || null);
+  // Carry any structurally validated tailPlan across ALL reset reasons (including
+  // `change_ratio_exceeded` and `past_chat_deleted`, except explicit toggle-off) so the new
+  // Epoch starts immediately with `#1 system` frozen tail slots and `< 2,049 tok` tail!
+  const candidatePlan = tailPlanOverride || prevState?.tailPlan || null;
   const planPostCount =
     carriedPostCount > 0
       ? carriedPostCount
       : extractPrefixZone(currRawMessages, chatMessageIds, null, chatMeta, null).postMessages.length;
   if (
     tailOptEnabled &&
-    !dropPrevTailPlan &&
+    reason !== 'tail_optimization_toggled' &&
     planPostCount > 0 &&
     candidatePlan &&
     validateTailPlan(candidatePlan, currRawMessages, planPostCount)
@@ -19254,8 +9092,7 @@ function buildResetState(
     promotionMode,
     hoistToTop,
     tailOptEnabled,
-    carriedTailPlan,
-    insertPosition
+    carriedTailPlan
   );
 }
 
@@ -19278,11 +9115,7 @@ async function applyBaselineTailLayoutIfHeavy({
   jevTracker = null,
   jevCallsUsed = 0,
   nowMs = Date.now(),
-  isStaleFn = null,
 }) {
-  if (typeof isStaleFn === 'function' && isStaleFn()) {
-    return { state: baselineState, jevTracker, jevCallsUsed, keptTailTokens: null, abortedStale: true };
-  }
   if (
     !baselineState ||
     baselineState.tailPlan ||
@@ -19310,9 +9143,6 @@ async function applyBaselineTailLayoutIfHeavy({
   }
 
   const tracker = jevTracker || createJevTracker();
-  if (typeof isStaleFn === 'function' && isStaleFn()) {
-    return { state: baselineState, jevTracker: tracker, jevCallsUsed, keptTailTokens: null, abortedStale: true };
-  }
   const layoutRes = await evaluateTailLayoutFn({
     candidateSlots: analysis.candidateSlots,
     contextInfo: {
@@ -19325,12 +9155,8 @@ async function applyBaselineTailLayoutIfHeavy({
     apiKey,
     settings,
   });
-  const nextCallsUsed =
-    jevCallsUsed + (Number.isFinite(Number(layoutRes?.callCount)) ? Number(layoutRes.callCount) : 1);
+  const nextCallsUsed = jevCallsUsed + (layoutRes?.callCount || 1);
   recordJevStage(tracker, 'tail_layout', layoutRes, { fatal: false });
-  if (typeof isStaleFn === 'function' && isStaleFn()) {
-    return { state: baselineState, jevTracker: tracker, jevCallsUsed: nextCallsUsed, keptTailTokens: null, abortedStale: true };
-  }
 
   if (!layoutRes || !layoutRes.ok) {
     return { state: baselineState, jevTracker: tracker, jevCallsUsed: nextCallsUsed, keptTailTokens: null };
@@ -19408,81 +9234,419 @@ async function applyBaselineTailLayoutIfHeavy({
  * - Frozen Prefix byte-exact preservation + Ledger (full/update/ref/replaces) + Auto Epoch Reset
  * - Sliding-window preChat freezing & active delta carry-forward
  * - Fail-Open pass-through on any Jev error/timeout
- * @param {{
- *   scopeKey: string,
- *   currRawMessages: RisuMessage[],
- *   prevScopeState: ScopeState | null,
- *   chatMessageIds: Set<string>,
- *   liveChatMessageIds?: Set<string> | null,
- *   chatMeta?: Record<string, any> | null,
- *   lorebookHints?: LorebookHint[],
- *   lorebookEntries?: RisuLorebookEntry[],
- *   lorebookCatalogLoaded?: boolean,
- *   hookOrderShifted?: boolean,
- *   settings: JevcacheSettings,
- *   apiKey: string,
- *   evaluateJevFn: Function,
- *   evaluateTailLayoutFn?: Function | null,
- *   evaluateTailRefinementFn?: Function | null,
- *   nowMs?: number,
- *   isStaleFn?: (() => boolean) | null,
- * }} params
- * @returns {Promise<RebuildResult>}
  */
-async function processRequestTurn(params) {
-  const res = await processRequestTurnCore(params);
-  if (
-    !res ||
-    res.outcome === 'passthrough_empty' ||
-    res.outcome === 'aborted_stale' ||
-    !Array.isArray(params?.currRawMessages) ||
-    params.currRawMessages.length === 0
-  ) {
-    return res;
+function changedSlots(a, b, stamp) {
+  const key = (list) =>
+    JSON.stringify(
+      list.flatMap((m, i) => {
+        const v = stamp(m);
+        return v ? [[i, m.role, m.memo || '', v]] : [];
+      })
+    );
+  return key(a) !== key(b);
+}
+
+function hasFrozenMultimodalChange(oldList, newList, prevChatStart, currChatStart) {
+  if (changedSlots(oldList.slice(0, prevChatStart), newList.slice(0, currChatStart), multimodalFingerprint)) {
+    return true;
   }
-  const syncedMessages = Array.isArray(res.messages)
-    ? syncCacheBreakpointsFromRaw(res.messages, params.currRawMessages)
-    : res.messages;
-  let nextState = res.nextScopeState;
-  if (nextState && nextState !== params.prevScopeState) {
-    const fPrefix = Array.isArray(nextState.frozenSentPrefix) ? nextState.frozenSentPrefix : [];
-    const fDeferred = Array.isArray(nextState.lastDeferredTailMessages)
-      ? nextState.lastDeferredTailMessages
-      : [];
-    const fPost = Array.isArray(nextState.lastPostMessages) ? nextState.lastPostMessages : [];
-    const combined = [...fPrefix, ...fDeferred, ...fPost];
-    const syncedCombined = syncCacheBreakpointsFromRaw(combined, params.currRawMessages);
-    if (syncedCombined !== combined) {
-      nextState = {
-        ...nextState,
-        frozenSentPrefix: syncedCombined.slice(0, fPrefix.length),
-        ...(Array.isArray(nextState.lastDeferredTailMessages)
-          ? {
-              lastDeferredTailMessages: syncedCombined.slice(
-                fPrefix.length,
-                fPrefix.length + fDeferred.length
-              ),
-            }
-          : {}),
-        ...(Array.isArray(nextState.lastPostMessages)
-          ? {
-              lastPostMessages: syncedCombined.slice(fPrefix.length + fDeferred.length),
-            }
-          : {}),
-      };
+  const sharedLen = Math.min(oldList.length, newList.length);
+  for (let i = Math.min(prevChatStart, currChatStart); i < sharedLen; i++) {
+    const prevMm = multimodalFingerprint(oldList[i]);
+    const currMm = multimodalFingerprint(newList[i]);
+    if (prevMm && prevMm !== currMm) return true;
+  }
+  return false;
+}
+
+function stripPartCacheControlInPlace(content) {
+  if (!Array.isArray(content)) return false;
+  let changed = false;
+  for (const part of content) {
+    if (part && typeof part === 'object' && Object.prototype.hasOwnProperty.call(part, 'cache_control')) {
+      delete part.cache_control;
+      changed = true;
     }
   }
-  if (syncedMessages === res.messages && nextState === res.nextScopeState) {
-    return res;
+  return changed;
+}
+
+function applyCacheMetaFromSource(target, source) {
+  let changed = false;
+  const srcHasPoint = Boolean(source && source.cachePoint !== undefined);
+  if (srcHasPoint) {
+    if (target.cachePoint !== source.cachePoint) {
+      target.cachePoint = source.cachePoint;
+      changed = true;
+    }
+  } else if (Object.prototype.hasOwnProperty.call(target, 'cachePoint')) {
+    delete target.cachePoint;
+    changed = true;
   }
+
+  const srcHasCc = Boolean(source && source.cache_control && typeof source.cache_control === 'object');
+  if (srcHasCc) {
+    const nextCc = JSON.stringify(source.cache_control);
+    if (JSON.stringify(target.cache_control ?? null) !== nextCc) {
+      target.cache_control = JSON.parse(nextCc);
+      changed = true;
+    }
+  } else if (Object.prototype.hasOwnProperty.call(target, 'cache_control')) {
+    delete target.cache_control;
+    changed = true;
+  }
+
+  if (Array.isArray(target.content)) {
+    if (Array.isArray(source?.content) && source.content.length === target.content.length) {
+      for (let k = 0; k < target.content.length; k++) {
+        const tp = target.content[k];
+        const sp = source.content[k];
+        if (!tp || typeof tp !== 'object') continue;
+        if (sp && typeof sp === 'object' && sp.cache_control && typeof sp.cache_control === 'object') {
+          const nextPcc = JSON.stringify(sp.cache_control);
+          if (JSON.stringify(tp.cache_control ?? null) !== nextPcc) {
+            tp.cache_control = JSON.parse(nextPcc);
+            changed = true;
+          }
+        } else if (Object.prototype.hasOwnProperty.call(tp, 'cache_control')) {
+          delete tp.cache_control;
+          changed = true;
+        }
+      }
+    } else if (stripPartCacheControlInPlace(target.content)) {
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function syncRetainedChatCacheBreakpoints(prefix, preLen, currRawMessages, chatMessageIds, chatMeta) {
+  if (!Array.isArray(prefix) || prefix.length <= preLen || !Array.isArray(currRawMessages)) {
+    return false;
+  }
+  const part = partitionMessages(currRawMessages, chatMessageIds, chatMeta);
+  const byMemo = new Map();
+  const byContent = new Map();
+  const pushQ = (map, k, v) => {
+    let q = map.get(k);
+    if (!q) {
+      q = [];
+      map.set(k, q);
+    }
+    q.push(v);
+  };
+  const contentKey = (m) => {
+    if (!m) return '';
+    if (typeof m.content === 'string') return m.content;
+    if (Array.isArray(m.content)) {
+      return JSON.stringify(
+        m.content.map((p) => {
+          if (p && typeof p === 'object' && Object.prototype.hasOwnProperty.call(p, 'cache_control')) {
+            const { cache_control: _ignored, ...rest } = p;
+            return rest;
+          }
+          return p;
+        })
+      );
+    }
+    return JSON.stringify(m.content ?? '');
+  };
+
+  for (let i = part.chatStart; i < currRawMessages.length; i++) {
+    const cm = currRawMessages[i];
+    if (!cm || isJevcacheSyntheticMessage(cm)) continue;
+    const memo = typeof cm.memo === 'string' ? cm.memo.trim() : '';
+    if (memo) pushQ(byMemo, memo, cm);
+    pushQ(byContent, contentKey(cm), cm);
+  }
+
+  const used = new Set();
+  const takeUnused = (queue) => {
+    while (queue && queue.length > 0) {
+      const cand = queue.shift();
+      if (!used.has(cand)) {
+        used.add(cand);
+        return cand;
+      }
+    }
+    return null;
+  };
+
+  let changed = false;
+  for (let i = Math.max(0, preLen); i < prefix.length; i++) {
+    const pm = prefix[i];
+    if (!pm || isJevcacheSyntheticMessage(pm)) continue;
+    const memo = typeof pm.memo === 'string' ? pm.memo.trim() : '';
+    const src = (memo ? takeUnused(byMemo.get(memo)) : null) || takeUnused(byContent.get(contentKey(pm)));
+    if (applyCacheMetaFromSource(pm, src)) {
+      changed = true;
+    }
+  }
+  return changed;
+}
+async function processRequestTurn(args) {
+  const {
+    currRawMessages: raw,
+    prevScopeState: prev,
+    settings: cfg = DEFAULT_SETTINGS,
+    chatMessageIds,
+    chatMeta = null,
+    lorebookEntries = [],
+    scopeKey,
+    nowMs = Date.now(),
+  } = args || {};
+  if (!Array.isArray(raw) || raw.length === 0) return processTurnCore(args);
+
+  const ready = hasUsableProviderConfig(cfg, args.apiKey);
+  const enabled = cfg.dynamicLorebookIsolation !== false && ready;
+  const loaded = args.lorebookCatalogLoaded ?? lorebookEntries.length > 0;
+  const wasIsolated = prev?.lorebookIsolatedBaseline === true;
+  const isolated = enabled && loaded && (lorebookEntries.length > 0 || wasIsolated);
+
+  if (wasIsolated && !ready) {
+    return {
+      outcome: 'fail_open',
+      reason: resolveApiProvider(cfg) === 'custom' ? 'missing_custom_config' : 'missing_api_key',
+      messages: cloneMessages(raw),
+      nextScopeState: prev,
+      prefixPreserved: false,
+      jevResult: null,
+    };
+  }
+  if (enabled && wasIsolated && !loaded) {
+    return {
+      outcome: 'fail_open',
+      reason: 'lorebook_catalog_unavailable',
+      messages: cloneMessages(raw),
+      nextScopeState: prev,
+      prefixPreserved: false,
+      jevResult: null,
+    };
+  }
+  if (!wasIsolated && !isolated) {
+    const result = await processTurnCore(args);
+    if (result.nextScopeState && result.nextScopeState !== prev) {
+      result.nextScopeState.lorebookIsolatedBaseline = false;
+      if (
+        result.outcome !== 'fail_open' &&
+        result.outcome !== 'fast_path_replay' &&
+        result.outcome !== 'continue_transient' &&
+        syncRetainedChatCacheBreakpoints(
+          result.nextScopeState.frozenSentPrefix,
+          result.nextScopeState.frozenPreChat?.length || 0,
+          raw,
+          chatMessageIds,
+          chatMeta
+        )
+      ) {
+        return { ...result, messages: assembleBaselineMessages(result.nextScopeState) };
+      }
+    }
+    return result;
+  }
+
+  const ext = extractDynamicLorebooksFromPreChat(raw, isolated ? lorebookEntries : [], {
+    chatMessageIds,
+    chatMeta,
+  });
+  const clean = ext.strippedMessages;
+  const position = cfg.insertPosition || DEFAULT_SETTINGS.insertPosition;
+  const pool = prev?.lorebookPool;
+  const reset = (reason) => {
+    const mode = resolvePromotionMode(cfg);
+    const fresh = buildResetState(
+      scopeKey,
+      clean,
+      chatMessageIds,
+      nowMs,
+      reason,
+      prev,
+      null,
+      chatMeta,
+      null,
+      mode,
+      mode !== 'off' && resolveHoistToTop(cfg),
+      resolveTailOptEnabled(cfg)
+    );
+    return {
+      outcome: 'auto_rebase',
+      reason,
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult: null,
+    };
+  };
+
+  let reason = null;
+  if (
+    prev &&
+    isolated &&
+    ext.catalogSize > 0 &&
+    (!wasIsolated || prev.lorebookIsolationVersion !== LOREBOOK_ISOLATION_VERSION)
+  ) {
+    reason = 'dynamic_lorebook_baseline_upgrade';
+  } else if (
+    wasIsolated &&
+    (!enabled ||
+      prev.insertPosition !== position ||
+      (cfg.lorebookPoolEnabled === false && pool?.totalPoolEntries))
+  ) {
+    reason = prev.insertPosition !== position ? 'insert_position_changed' : 'dynamic_lorebook_toggled';
+  } else if (
+    pool?.totalPoolTokens > cfg.maxLorebookPoolTokens ||
+    pool?.totalPoolEntries > cfg.maxLorebookPoolEntries
+  ) {
+    reason = 'lorebook_pool_limit';
+  }
+
+  // Commit the previous deferred active user exactly once before the core appends new history.
+  const committed = prev?.lastDeferredTailMessages?.length
+    ? { ...prev, frozenSentPrefix: [...prev.frozenSentPrefix, ...prev.lastDeferredTailMessages] }
+    : prev;
+  const originalHash = rawMessagesHash(raw);
+  const signature = hashText(
+    ext.extractedEntries.map((e) => [
+      e.logicalKey,
+      e.renderedHash,
+      e.poolEligible,
+      e.hasDynamicCbs,
+      e.name,
+    ])
+  );
+
+  let result = reason
+    ? reset(reason)
+    : await processTurnCore({
+        ...args,
+        nowMs,
+        currRawMessages: clean,
+        prevScopeState: committed,
+        originalHash,
+        signature,
+        isolated,
+        extractedEntries: ext.extractedEntries,
+        originalMessages: raw,
+      });
+
+  if (result.outcome === 'fail_open' && isolated) {
+    return {
+      ...result,
+      messages: cloneMessages(raw),
+      nextScopeState: {
+        ...buildBaselineState(
+          scopeKey,
+          raw,
+          chatMessageIds,
+          nowMs,
+          null,
+          [],
+          chatMeta,
+          0,
+          'off',
+          false,
+          false
+        ),
+        lorebookIsolatedBaseline: false,
+      },
+    };
+  }
+  if (result.outcome === 'fast_path_replay') {
+    return {
+      ...result,
+      messages: assembleBaselineMessages(prev),
+      nextScopeState: { ...prev, lastRequestAtMs: nowMs },
+    };
+  }
+  if (result.outcome === 'continue_transient') {
+    return { ...result, nextScopeState: prev };
+  }
+
+  let state = result.nextScopeState;
+  if (!isolated) {
+    state.lorebookIsolatedBaseline = false;
+    return { ...result, messages: result.messages || assembleBaselineMessages(state) };
+  }
+
+  const transition = () =>
+    evaluateLorebookPoolTransition(
+      state.beforeLastTurn?.lorebookPool ?? createEmptyLorebookPool(state.epochId),
+      ext.extractedEntries,
+      cfg,
+      { epochId: state.epochId }
+    );
+  let tr = transition();
+  if (tr.poolLimitExceeded) {
+    const { jevResult } = result;
+    result = { ...reset('lorebook_pool_limit'), jevResult };
+    state = result.nextScopeState;
+    tr = transition();
+  }
+
+  const prefix = state.frozenSentPrefix;
+  const preLen = state.frozenPreChat.length;
+  const oldPool = state.beforeLastTurn?.lorebookPool;
+  const pins = collectPinnedLorebookPoolMessages(oldPool, prefix);
+  if (pins.length > 0) {
+    prefix.splice(preLen, 0, ...pins);
+  }
+
+  const deferred = [];
+  if (tr.activeLorebookMsg && position === 'before_last_user' && !state.detectedPostCount) {
+    const active = findActiveTurn(clean, chatMessageIds, chatMeta);
+    const target = active?.message;
+    if (
+      target &&
+      (target.role === 'user' ||
+        (target.role === 'system' && !/^assistant:/i.test(String(target.content).trimStart())))
+    ) {
+      const idx = prefix.findLastIndex(
+        (m, i) =>
+          i >= preLen &&
+          !isJevcacheSyntheticMessage(m) &&
+          m.memo === target.memo &&
+          m.content === target.content
+      );
+      if (idx >= preLen) deferred.push(...prefix.splice(idx, 1));
+    }
+  }
+  if (tr.newlyPooledMsg) {
+    const index = isDeltaMessage(prefix.at(-1)) ? prefix.length - 1 : prefix.length;
+    prefix.splice(index, 0, tr.newlyPooledMsg);
+  }
+
+  syncRetainedChatCacheBreakpoints(prefix, preLen, clean, chatMessageIds, chatMeta);
+
+  Object.assign(state, {
+    lastRawHash: originalHash,
+    lastLorebookSignature: signature,
+    insertPosition: position,
+    lorebookIsolatedBaseline: true,
+    lorebookIsolationVersion: LOREBOOK_ISOLATION_VERSION,
+    lorebookPool: tr.nextPool,
+    lastActiveLorebookMsg: tr.activeLorebookMsg,
+    lastDeferredTailMessages: deferred,
+  });
+
   return {
-    ...res,
-    messages: syncedMessages,
-    nextScopeState: nextState,
+    ...result,
+    messages: assembleBaselineMessages(state),
+    diag: {
+      ...(result.diag || {}),
+      lorebookPatternA: ext.patternACount,
+      lorebookPatternB: ext.patternBCount,
+      lorebookPoolPromoted: tr.promotedCount,
+      lorebookPoolRefs: tr.pooledRefCount,
+    },
   };
 }
 
-async function processRequestTurnCore({
+async function processTurnCore({
+  originalHash = null,
+  signature = null,
+  isolated = false,
+  extractedEntries = [],
+  originalMessages = null,
+  hookOrderShifted = false,
   scopeKey,
   currRawMessages,
   prevScopeState,
@@ -19490,161 +9654,60 @@ async function processRequestTurnCore({
   liveChatMessageIds = null,
   chatMeta = null,
   lorebookHints = [],
-  lorebookEntries = [],
-  lorebookCatalogLoaded = undefined,
-  hookOrderShifted = false,
   settings,
   apiKey,
   evaluateJevFn,
   evaluateTailLayoutFn = null,
   evaluateTailRefinementFn = null,
   nowMs = Date.now(),
-  isStaleFn = null,
 }) {
-  const origRawList = Array.isArray(currRawMessages) ? currRawMessages : [];
-  if (origRawList.length === 0) {
+  const rawList = Array.isArray(currRawMessages) ? currRawMessages : [];
+  if (rawList.length === 0) {
     return {
       outcome: 'passthrough_empty',
-      messages: origRawList,
+      messages: rawList,
       nextScopeState: prevScopeState || null,
       prefixPreserved: false,
       jevResult: null,
     };
   }
 
-  const isAborted = () => typeof isStaleFn === 'function' && Boolean(isStaleFn());
-  const makeAbortedResult = (tracker = null) => ({
-    outcome: 'aborted_stale',
-    reason: 'config_or_scope_changed',
-    messages: cloneMessages(origRawList),
-    nextScopeState: null,
-    prefixPreserved: false,
-    jevResult: finalizeJevTracker(tracker),
-  });
-  if (isAborted()) {
-    return makeAbortedResult(null);
-  }
-
-  // M7: Never mutate roles (system promotion/hoisting/tail optimization) on first request or while
-  // staying unconfigured; if a previously configured scope loses its provider config, preserve
-  // `layoutSettingChanged = false` so Step 8 cleanly reaches `fail_open` (`missing_api_key` /
-  // `missing_custom_config`) rather than silently auto-rebasing.
-  const providerReady = hasUsableProviderConfig(settings, apiKey);
-  const preserveUnconfiguredLayout =
-    !providerReady && (!prevScopeState || prevScopeState.preChatPromotionMode === 'off');
-  const promotionMode = preserveUnconfiguredLayout ? 'off' : resolvePromotionMode(settings);
-  const hoistToTop =
-    !preserveUnconfiguredLayout && promotionMode !== 'off' && resolveHoistToTop(settings);
-  const tailOptEnabled = !preserveUnconfiguredLayout && resolveTailOptEnabled(settings);
-  const dynamicLorebookEnabled =
-    !preserveUnconfiguredLayout && providerReady && settings?.dynamicLorebookIsolation !== false;
-  const lorebookPoolEnabled = dynamicLorebookEnabled && settings?.lorebookPoolEnabled !== false;
-  const insertPosition = resolveInsertPosition(settings);
+  const ready = hasUsableProviderConfig(settings, apiKey);
+  const promotionMode = ready ? resolvePromotionMode(settings) : 'off';
+  const hoistToTop = promotionMode !== 'off' && resolveHoistToTop(settings);
+  const tailOptEnabled = ready && resolveTailOptEnabled(settings);
   const maxJevCalls = resolveMaxJevCalls(settings);
-  // Always hash the ORIGINAL unstripped request so lorebook activation/deactivation skips
-  // identical-request replay and enters fast_path to update Tier 3 cleanly.
-  const currRawHash = rawMessagesHash(origRawList);
-  const initialChatMeta = withHistoricalRescuedAnchors(chatMeta, prevScopeState?.historicalRescuedAnchors);
-
-  // Pre-Diff Dynamic Lorebook Isolation (Pattern A standalone + Pattern B lossless in-message split).
-  // Executes strictly BEFORE promotePreChatMessages, checkFastPath, extractPrefixDiff,
-  // buildThreeTurnProfile, matchHunksAgainstBlueprint, and changeRatio.
-  const lorebookExtract = dynamicLorebookEnabled
-    ? extractDynamicLorebooksFromPreChat(origRawList, lorebookEntries, {
-        chatMessageIds,
-        chatMeta: initialChatMeta,
-      })
-    : {
-        strippedMessages: origRawList,
-        extractedEntries: [],
-        patternACount: 0,
-        patternBCount: 0,
-        verifiedSplits: 0,
-        abortedSplits: 0,
-        catalogSize: 0,
-      };
-  const rawList =
-    lorebookExtract.extractedEntries.length > 0 ? lorebookExtract.strippedMessages : origRawList;
-  const catalogVerifiedAvailable = Boolean(
-    lorebookCatalogLoaded === true ||
-      (lorebookCatalogLoaded === undefined && Array.isArray(lorebookEntries) && lorebookEntries.length > 0)
-  );
-
-  const finalizeFreshBaseline = (
-    freshState,
-    {
-      enabled = dynamicLorebookEnabled,
-      recordDynamicSetting = enabled,
-      recordPoolSetting = enabled && lorebookPoolEnabled,
-      isolatedBaseline = Boolean(enabled && catalogVerifiedAvailable),
-    } = {}
-  ) =>
-    finalizeBaselineWithLorebooks({
-      state: freshState,
-      origRawHash: currRawHash,
-      extractedEntries: enabled ? lorebookExtract.extractedEntries : [],
-      settings,
-      dynamicLorebookEnabled: enabled,
-      lorebookPoolEnabled: enabled && lorebookPoolEnabled,
-      recordDynamicSetting,
-      recordPoolSetting,
-      isolatedBaseline,
-      insertPosition,
-    });
-
-  const buildLorebookDiag = (poolState = null, poolRes = null) => {
-    const diagExtra = {};
-    if (lorebookExtract.catalogSize > 0) {
-      diagExtra.lbCatalog = lorebookExtract.catalogSize;
-    }
-    if (lorebookExtract.extractedEntries.length > 0) {
-      diagExtra.dynamicLorebooks = lorebookExtract.extractedEntries.length;
-    }
-    if (lorebookExtract.patternACount > 0) {
-      diagExtra.lorebookPatternA = lorebookExtract.patternACount;
-    }
-    if (lorebookExtract.patternBCount > 0) {
-      diagExtra.lorebookPatternB = lorebookExtract.patternBCount;
-    }
-    if (lorebookExtract.abortedSplits > 0) {
-      diagExtra.lorebookAbortedSplits = lorebookExtract.abortedSplits;
-    }
-    const totalPoolEntries = Number(poolState?.totalPoolEntries || 0);
-    const totalPoolTokens = Number(poolState?.totalPoolTokens || 0);
-    if (totalPoolEntries > 0) {
-      diagExtra.lorebookPoolEntries = totalPoolEntries;
-      diagExtra.lorebookPoolTokens = totalPoolTokens;
-    }
-    if (poolRes && poolRes.pooledRefCount > 0) {
-      diagExtra.lorebookPoolRefs = poolRes.pooledRefCount;
-    }
-    if (poolRes && poolRes.promotedCount > 0) {
-      diagExtra.lorebookPoolPromoted = poolRes.promotedCount;
-    }
-    return diagExtra;
-  };
-
-  const activeUser = findActiveTurn(rawList, chatMessageIds, initialChatMeta);
+  const currRawHash = originalHash ?? rawMessagesHash(rawList);
+  const activeUser = findActiveTurn(rawList, chatMessageIds, chatMeta);
   const storeChatIdsCount = chatMeta?.allChatIds ? chatMeta.allChatIds.size : liveChatMessageIds ? liveChatMessageIds.size : 0;
   const currStoreCount = Number(chatMeta?.storeMessageCount || storeChatIdsCount || 0);
   const prevStoreCount = Number(prevScopeState?.lastStoreMessageCount || 0);
 
+  if (!ready && prevScopeState) {
+    return {
+      outcome: 'fail_open',
+      reason: resolveApiProvider(settings) === 'custom' ? 'missing_custom_config' : 'missing_api_key',
+      messages: cloneMessages(rawList),
+      prefixPreserved: false,
+      jevResult: null,
+      nextScopeState: buildBaselineState(
+        scopeKey,
+        rawList,
+        chatMessageIds,
+        nowMs,
+        null,
+        [],
+        chatMeta,
+        0,
+        'off',
+        false,
+        false
+      ),
+    };
+  }
+
   // 1. First request protection (no previous baseline or no chat turn yet)
   if (!prevScopeState || !Array.isArray(prevScopeState.lastRawMessages) || !activeUser) {
-    // Never seed a cold baseline from a transient Continue request containing CONTINUE_SENTINEL (H6-R35, H6-R38).
-    if (
-      !prevScopeState &&
-      detectContinueRequest(rawList, null, chatMessageIds, initialChatMeta)
-    ) {
-      return {
-        outcome: 'continue_transient',
-        reason: 'continue_cold_passthrough',
-        messages: cloneMessages(origRawList),
-        nextScopeState: null,
-        prefixPreserved: false,
-        jevResult: null,
-      };
-    }
     const baseFresh = buildBaselineState(
       scopeKey,
       rawList,
@@ -19657,39 +9720,33 @@ async function processRequestTurnCore({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      null,
-      insertPosition
+      null
     );
-    const opt =
-      providerReady && activeUser
-        ? await applyBaselineTailLayoutIfHeavy({
-            baselineState: baseFresh,
-            rawList,
-            chatMessageIds,
-            activeUser,
-            tailOptEnabled,
-            apiKey,
-            settings,
-            evaluateTailLayoutFn,
-            maxJevCalls,
-            nowMs,
-            isStaleFn,
-          })
-        : { state: baseFresh, jevTracker: null, jevCallsUsed: 0, keptTailTokens: null };
-    if (opt.abortedStale || isAborted()) {
-      return makeAbortedResult(opt.jevTracker);
-    }
-    const fresh = finalizeFreshBaseline(opt.state, { enabled: providerReady && dynamicLorebookEnabled });
+    const opt = activeUser
+      ? await applyBaselineTailLayoutIfHeavy({
+          baselineState: baseFresh,
+          rawList,
+          chatMessageIds,
+          activeUser,
+          tailOptEnabled,
+          apiKey,
+          settings,
+          evaluateTailLayoutFn,
+          maxJevCalls,
+          nowMs,
+        })
+      : { state: baseFresh, jevTracker: null, jevCallsUsed: 0, keptTailTokens: null };
+    const fresh = opt.state;
     const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(fresh.frozenTailSlots);
     return {
       outcome: 'baseline_created',
       reason: prevScopeState ? 'first_request_blank' : 'no_previous_baseline',
-      messages: providerReady ? assembleBaselineMessages(fresh) : cloneMessages(origRawList),
+      messages: assembleBaselineMessages(fresh),
       nextScopeState: fresh,
       prefixPreserved: false,
       jevResult: finalizeJevTracker(opt.jevTracker),
       diag: {
-        totalMsgs: origRawList.length,
+        totalMsgs: rawList.length,
         preChatCount: fresh.frozenPreChat.length,
         storeChatIds: storeChatIdsCount,
         activeIdKind: describeIdKind(activeUser?.id),
@@ -19701,7 +9758,6 @@ async function processRequestTurnCore({
         hoistedTailSlots,
         frozenMemorySlots,
         ...(opt.keptTailTokens !== null ? { keptTailTokens: opt.keptTailTokens } : {}),
-        ...buildLorebookDiag(fresh.lorebookPool),
         jevCallsUsed: opt.jevCallsUsed,
         ...(opt.jevTracker?.stages?.length
           ? { jevStages: opt.jevTracker.stages.map((s) => s.stage) }
@@ -19710,85 +9766,9 @@ async function processRequestTurnCore({
     };
   }
 
-  // 1.25. Unavailable provider config after an existing scope was created (M7-R1):
-  //       Never serve transformed messages (replayed deltas, converted roles, frozen tail slots,
-  //       dynamic lorebook isolation, or blueprint reuse) once the API key / custom provider
-  //       config is removed or invalidated.
-  //       Preserve cold/transient Continue semantics without mutating persistent state.
-  if (!providerReady) {
-    const unconfPrevMeta = withHistoricalRescuedAnchors(
-      prevScopeState.lastRescuedChatMeta,
-      prevScopeState.historicalRescuedAnchors,
-      { historical: true }
-    );
-    if (
-      detectContinueRequest(
-        origRawList,
-        prevScopeState.lastRawMessages,
-        chatMessageIds,
-        initialChatMeta,
-        unconfPrevMeta
-      )
-    ) {
-      return {
-        outcome: 'continue_transient',
-        reason: 'continue_passthrough_unchanged_state',
-        messages: cloneMessages(origRawList),
-        nextScopeState: prevScopeState,
-        prefixPreserved: false,
-        jevResult: null,
-      };
-    }
-
-    const prevWasTransformed =
-      (prevScopeState.preChatPromotionMode || 'off') !== 'off' ||
-      Boolean(prevScopeState.hoistSystemPreChat) ||
-      Boolean(prevScopeState.tailOptimizationEnabled) ||
-      Boolean(prevScopeState.lastActiveLorebookMsg) ||
-      Number(prevScopeState.lorebookPool?.totalPoolEntries || 0) > 0 ||
-      (Array.isArray(prevScopeState.ledger?.turns) && prevScopeState.ledger.turns.length > 0) ||
-      (Array.isArray(prevScopeState.frozenTailSlots) && prevScopeState.frozenTailSlots.length > 0);
-    if (prevWasTransformed) {
-      const fresh = finalizeFreshBaseline(
-        buildBaselineState(
-          scopeKey,
-          origRawList,
-          chatMessageIds,
-          nowMs,
-          prevScopeState.blueprint || null,
-          prevScopeState.turnHistory || [],
-          chatMeta,
-          0,
-          'off',
-          false,
-          false,
-          null,
-          insertPosition
-        ),
-        { enabled: false }
-      );
-      return {
-        outcome: 'fail_open',
-        reason: resolveApiProvider(settings) === 'custom' ? 'missing_custom_config' : 'missing_api_key',
-        messages: cloneMessages(origRawList),
-        nextScopeState: fresh,
-        prefixPreserved: false,
-        jevResult: null,
-        diag: {
-          totalMsgs: origRawList.length,
-          preChatCount: fresh.frozenPreChat.length,
-          storeChatIds: storeChatIdsCount,
-          activeIdKind: describeIdKind(activeUser?.id),
-          activeRole: activeUser?.role || null,
-          jevCallsUsed: 0,
-        },
-      };
-    }
-  }
-
-  // 1.5. Role-promotion, top-hoisting, tail-optimization, or dynamic-lorebook setting changed
-  //      (or upgraded from an older snapshot with a shifted post suffix): perform a clean routine
-  //      rebase preserving the learned blueprint and shifted post count so the new layout warms immediately.
+  // 1.5. Role-promotion, top-hoisting, or tail-optimization setting changed (or upgraded from an
+  //      older snapshot with a shifted post suffix): perform a clean routine rebase preserving the
+  //      learned blueprint and shifted post count so the new layout warms immediately.
   const prevPromotionMode = prevScopeState.preChatPromotionMode || 'off';
   const prevHoistToTop = Boolean(prevScopeState.hoistSystemPreChat);
   const prevTailOptEnabled =
@@ -19797,431 +9777,48 @@ async function processRequestTurnCore({
       : prevScopeState.detectedPostCount > 0
         ? false
         : DEFAULT_SETTINGS.tailOptimizationEnabled;
-  const prevInsertPosition =
-    prevScopeState.insertPosition || DEFAULT_SETTINGS.insertPosition || 'before_last_user';
-  const prevDynamicLorebook =
-    typeof prevScopeState.dynamicLorebookIsolation === 'boolean'
-      ? prevScopeState.dynamicLorebookIsolation
-      : DEFAULT_SETTINGS.dynamicLorebookIsolation;
-  const prevLorebookPoolEnabled =
-    typeof prevScopeState.lorebookPoolEnabled === 'boolean'
-      ? prevScopeState.lorebookPoolEnabled
-      : DEFAULT_SETTINGS.lorebookPoolEnabled;
-  // P1-LB-R2: Rebase legacy (v0.3.13) or unisolated fallback baselines (catalog-unavailable /
-  // Jev fail_open raw baselines) before replay or diffing as soon as a dynamic lorebook catalog
-  // is present, so deactivated lorebooks can never linger in frozenPreChat or duplicate in Tier 3.
-  const prevBaselineIsolated =
-    prevScopeState.lorebookIsolationVersion === LOREBOOK_ISOLATION_VERSION &&
-    prevScopeState.lorebookIsolatedBaseline === true;
 
-  // P1-LB-R8: If a previously isolated Epoch temporarily loses lorebook catalog availability
-  // mid-epoch (`lorebookCatalogLoaded === false`), fail open with a state-immutable raw
-  // passthrough instead of diffing unidentified dynamic lorebooks into persistent deltas or Jev.
-  if (dynamicLorebookEnabled && prevBaselineIsolated && lorebookCatalogLoaded === false) {
-    return {
-      outcome: 'fail_open',
-      reason: 'lorebook_catalog_unavailable',
-      messages: cloneMessages(origRawList),
-      nextScopeState: prevScopeState,
-      prefixPreserved: false,
-      jevResult: null,
-      diag: {
-        totalMsgs: origRawList.length,
-        preChatCount: Array.isArray(prevScopeState.frozenPreChat)
-          ? prevScopeState.frozenPreChat.length
-          : 0,
-        storeChatIds: storeChatIdsCount,
-        activeIdKind: describeIdKind(activeUser?.id),
-        activeRole: activeUser?.role || null,
-        jevCallsUsed: 0,
-      },
-    };
-  }
-
-  const needsLorebookBaselineUpgrade = Boolean(
-    dynamicLorebookEnabled && !prevBaselineIsolated && lorebookExtract.catalogSize > 0
+  const rawCurrPart = partitionMessages(rawList, chatMessageIds, chatMeta);
+  const fixed = rawCurrPart.fixedPostCount;
+  const prevRawPart = partitionMessages(prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
+  const old = prevScopeState.lastRawMessages;
+  const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
+  const multimodalChanged = hasFrozenMultimodalChange(old, rawList, prevRawPart.chatStart, rawCurrPart.chatStart);
+  const preChatCacheBreakpointChanged = changedSlots(
+    old.slice(0, prevRawPart.chatStart),
+    rawList.slice(0, rawCurrPart.chatStart),
+    cacheStamp
   );
-  const dynamicLorebookSettingChanged =
-    prevDynamicLorebook !== dynamicLorebookEnabled ||
-    (dynamicLorebookEnabled &&
-      prevLorebookPoolEnabled &&
-      !lorebookPoolEnabled &&
-      Number(prevScopeState.lorebookPool?.totalPoolEntries || 0) > 0);
+  const earlyReason = multimodalChanged
+    ? 'multimodal_changed'
+    : preChatCacheBreakpointChanged
+      ? 'cache_breakpoint_changed'
+      : !isContinue && fixed != null && fixed !== (prevScopeState.detectedPostCount || 0)
+        ? 'depth_layout_changed'
+        : hookOrderShifted
+          ? 'hook_order_stabilized'
+          : prevPromotionMode !== promotionMode || prevHoistToTop !== hoistToTop
+            ? 'promotion_mode_changed'
+            : prevTailOptEnabled !== tailOptEnabled
+              ? 'tail_optimization_toggled'
+              : null;
 
-  const layoutSettingChanged =
-    prevPromotionMode !== promotionMode ||
-    prevHoistToTop !== hoistToTop ||
-    prevTailOptEnabled !== tailOptEnabled ||
-    prevInsertPosition !== insertPosition ||
-    dynamicLorebookSettingChanged ||
-    needsLorebookBaselineUpgrade ||
-    Boolean(hookOrderShifted);
-
-  // 2. Identical raw retry / exact reroll (when layout settings are unchanged) -> enforce common
-  //    Epoch policy (TTL / maxDeltaTokens / maxFrozenTurns, M1) before returning exact replay.
-  if (!layoutSettingChanged && prevScopeState.lastRawHash && prevScopeState.lastRawHash === currRawHash) {
-    const replayPolicy = evaluateCommonEpochPolicyReset(prevScopeState, settings, nowMs);
-    if (replayPolicy.shouldReset) {
-      const baseFresh = buildResetState(
-        scopeKey,
-        rawList,
-        chatMessageIds,
-        nowMs,
-        replayPolicy.reason,
-        prevScopeState,
-        null,
-        chatMeta,
-        prevScopeState.detectedPostCount || 0,
-        promotionMode,
-        hoistToTop,
-        tailOptEnabled,
-        prevScopeState.tailPlan || null,
-        insertPosition
-      );
-      const opt = await applyBaselineTailLayoutIfHeavy({
-        baselineState: baseFresh,
-        rawList,
-        chatMessageIds,
-        activeUser,
-        tailOptEnabled,
-        apiKey,
-        settings,
-        evaluateTailLayoutFn,
-        maxJevCalls,
-        nowMs,
-        isStaleFn,
-      });
-      if (opt.abortedStale || isAborted()) {
-        return makeAbortedResult(opt.jevTracker);
-      }
-      const fresh = finalizeFreshBaseline(opt.state);
-      const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
-      return {
-        outcome: 'auto_rebase',
-        reason: replayPolicy.reason,
-        messages: assembleBaselineMessages(fresh),
-        nextScopeState: fresh,
-        prefixPreserved: false,
-        jevResult: finalizeJevTracker(opt.jevTracker),
-        diag: {
-          totalMsgs: origRawList.length,
-          preChatCount: fresh.frozenPreChat.length,
-          storeChatIds: storeChatIdsCount,
-          activeIdKind: describeIdKind(activeUser?.id),
-          activeRole: activeUser?.role || null,
-          shiftedPost: fresh.detectedPostCount || 0,
-          promotedSystem: fresh.promotedSystemCount || 0,
-          hoistedSystem: fresh.hoistedSystemCount || 0,
-          ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
-          topSystemChars: fresh.topSystemChars || 0,
-          hoistedTailSlots: freshTailKinds.hoistedTailSlots,
-          frozenMemorySlots: freshTailKinds.frozenMemorySlots,
-          ...buildLorebookDiag(fresh.lorebookPool),
-          jevCallsUsed: opt.jevCallsUsed,
-        },
-      };
-    }
-    const replayed = assembleBaselineMessages(prevScopeState);
-    return {
-      outcome: 'fast_path_replay',
-      reason: 'identical_request_replay',
-      messages: replayed,
-      nextScopeState: { ...prevScopeState, lastRequestAtMs: nowMs },
-      prefixPreserved: true,
-      jevResult: null,
-    };
-  }
-
-  // 3. Continue request detection -> transient pass keeping frozen prefix intact with zero ledger
-  //    mutation on fast path, OR state-immutable raw passthrough when non-fast-path (H3).
-  const contPrevMeta = withHistoricalRescuedAnchors(
-    prevScopeState.lastRescuedChatMeta,
-    prevScopeState.historicalRescuedAnchors,
-    { historical: true }
-  );
-  const isContinue = detectContinueRequest(
-    rawList,
-    prevScopeState.lastRawMessages,
-    chatMessageIds,
-    initialChatMeta,
-    contPrevMeta
-  );
-  if (isContinue) {
-    if (!layoutSettingChanged) {
-      const contPostCount = validateDetectedPostCount(
-        prevScopeState.lastRawMessages,
-        rawList,
-        prevScopeState.detectedPostCount || 0,
-        chatMessageIds
-      );
-      const contHistory = detectRewrittenHistory(
-        prevScopeState.lastRawMessages,
-        rawList,
-        chatMessageIds,
-        {
-          liveChatMessageIds,
-          chatMeta: initialChatMeta,
-          prevChatMeta: contPrevMeta,
-          postCountOverride: contPostCount || null,
-          isContinue: true,
-        }
-      );
-      const fast = checkFastPath(
-        prevScopeState.lastRawMessages,
-        rawList,
-        chatMessageIds,
-        contHistory,
-        contPostCount || null,
-        initialChatMeta,
-        contPrevMeta
-      );
-      if (fast.isFastPath) {
-        let basePrefix = fast.slidingWindow
-          ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
-          : cloneMessages(prevScopeState.frozenSentPrefix);
-        let contBakedDeltaTexts = new Set();
-        let contSplitRes = {
-          frozenPreChat: basePrefix,
-          currSplitIdx:
-            fast.slidingWindow &&
-            Number.isInteger(contHistory.currSlidingStartIdx) &&
-            contHistory.currSlidingStartIdx >= 0
-              ? contHistory.currSlidingStartIdx
-              : null,
-          bakedDeltaTexts: contBakedDeltaTexts,
-          disjointOk: true,
-          bakedRawEnd: prevScopeState.lastChatWindowStartIdx ?? null,
-        };
-        if (fast.slidingWindow) {
-          contSplitRes = resolveSplitRangeFrozenPreChat({
-            prevState: prevScopeState,
-            historyInfo: contHistory,
-            basePreChat: basePrefix,
-            chatMessageIds,
-            postCountOverride: contPostCount || null,
-            prevChatMeta: contPrevMeta,
-          });
-          basePrefix = contSplitRes.frozenPreChat;
-          contBakedDeltaTexts = contSplitRes.bakedDeltaTexts;
-        }
-        const contCurrSplitIdx = contSplitRes.currSplitIdx;
-        const contPrevSplitIdx =
-          fast.slidingWindow && Number.isInteger(contHistory.firstTrimmedPrevIdx)
-            ? contHistory.firstTrimmedPrevIdx
-            : null;
-        const contPrevZone = extractPrefixZone(
-          prevScopeState.lastRawMessages,
-          chatMessageIds,
-          contPrevSplitIdx,
-          contPrevMeta,
-          contPostCount || null
-        );
-        const contCurrZone = extractPrefixZone(
-          rawList,
-          chatMessageIds,
-          contCurrSplitIdx,
-          initialChatMeta,
-          contPostCount || null
-        );
-        const prevHadFrozenTailSlots =
-          Array.isArray(prevScopeState.frozenTailSlots) && prevScopeState.frozenTailSlots.length > 0;
-        const contTailPostCount = contPostCount || contCurrZone.postMessages.length;
-        const contPlan =
-          tailOptEnabled &&
-          contTailPostCount > 0 &&
-          prevScopeState.tailPlan &&
-          validateTailPlan(prevScopeState.tailPlan, rawList, contTailPostCount)
-            ? prevScopeState.tailPlan
-            : null;
-        const contTailLost = prevHadFrozenTailSlots && !contPlan;
-        const contTailChanged =
-          prevHadFrozenTailSlots &&
-          Boolean(contPlan) &&
-          hasFrozenTailSlotChanges(
-            prevScopeState.lastRawMessages,
-            rawList,
-            prevScopeState.frozenTailSlots,
-            {
-              tailPlan: contPlan,
-              prevPostMessages: contPrevZone.postMessages,
-              currPostMessages: contCurrZone.postMessages,
-            }
-          );
-
-        const contRangeCheck = fast.slidingWindow
-          ? checkFrozenPreChatRangeValidity({
-              prevState: prevScopeState,
-              frozenPreChat: basePrefix,
-              currRawMessages: rawList,
-              currZone: contCurrZone,
-              chatMessageIds,
-              splitPreRes: contSplitRes,
-              postCountOverride: contPostCount || null,
-              chatMeta: initialChatMeta,
-              prevChatMeta: contPrevMeta,
-            })
-          : { valid: true, reason: null };
-
-        const canServeFastContinue =
-          !contTailLost &&
-          !contTailChanged &&
-          contRangeCheck.valid &&
-          (!fast.slidingWindow || (!contHistory.chatCleared && basePrefix.length > 0));
-
-        if (canServeFastContinue) {
-          const contPoolRes = dynamicLorebookEnabled
-            ? evaluateLorebookPoolTransition(
-                prevScopeState.lorebookPool,
-                lorebookExtract.extractedEntries,
-                settings,
-                { epochId: prevScopeState.epochId, readOnly: true }
-              )
-            : { activeLorebookMsg: null };
-          const contActiveLoreMsg = contPoolRes.activeLorebookMsg || null;
-          const contHasPriorNonSystem = fast.slidingWindow
-            ? contCurrZone.chatMessages.some((m) => m && m.role !== 'system')
-            : [...(prevScopeState.lastDeferredTailMessages || []), ...fast.newTailMessages].some(
-                (m) => m && m.role !== 'system'
-              );
-          const rawContPost = partitionPostMessagesByTailPlan(fast.postMessages, contPlan, {
-            hasPriorNonSystem: contHasPriorNonSystem,
-          }).keptPostMessages;
-          const contPost = sealPostPreChatSystemRoles(rawContPost, hoistToTop).messages;
-
-          let contOutMessages;
-          if (fast.slidingWindow) {
-            const contPrevOrdZone = extractPrefixZone(
-              prevScopeState.lastRawMessages,
-              chatMessageIds,
-              Number.isInteger(prevScopeState.lastChatWindowStartIdx)
-                ? prevScopeState.lastChatWindowStartIdx
-                : null,
-              contPrevMeta,
-              prevScopeState.detectedPostCount || contPostCount || null
-            );
-            const contPrevChatPart = slicePartitionForChatRange(
-              contPrevOrdZone.part,
-              contPrevOrdZone.preChatMessages.length,
-              contPrevOrdZone.prefixMessages.length
-            );
-            const contCurrChatPart = slicePartitionForChatRange(
-              contCurrZone.part,
-              contCurrZone.preChatMessages.length,
-              contCurrZone.prefixMessages.length
-            );
-            const assembled = assembleSlidingWindowPrefix({
-              basePreChat: basePrefix,
-              prevChatMessages: contPrevOrdZone.chatMessages,
-              prevChatStartOffset: contPrevOrdZone.preChatMessages.length,
-              prevChatPart: contPrevChatPart,
-              currChatMessages: contCurrZone.chatMessages,
-              chatStartOffset: contCurrZone.preChatMessages.length,
-              currChatPart: contCurrChatPart,
-              chatMessageIds,
-              chatMeta: initialChatMeta,
-              prevChatMeta: contPrevMeta,
-              bakedDeltaTexts: contBakedDeltaTexts,
-              ledger: prevScopeState.ledger,
-              currentActiveUserId: null,
-              currentDeltaText: '',
-              insertPosition,
-              frozenTailSlots: prevScopeState.frozenTailSlots,
-              pinnedPoolMessages: collectPinnedLorebookPoolMessages(
-                prevScopeState.lorebookPool,
-                basePrefix
-              ),
-              hoistToTop,
-              cloneLedger: true,
-            });
-            const splitCont = splitSlidingPrefixForActiveLorebook({
-              slidingMessages: assembled.messages,
-              basePreChatLen: basePrefix.length,
-              activeLorebookMsg: contActiveLoreMsg,
-              insertPosition,
-              hasShiftedPostSuffix: contPostCount > 0,
-            });
-            contOutMessages = buildTieredOutgoingMessages({
-              frozenSentPrefix: splitCont.nextFrozenPrefix,
-              activeLorebookMsg: splitCont.activeLorebookMsg,
-              deferredTailMessages: splitCont.deferredTailMessages,
-              keptPostMessages: contPost,
-            });
-          } else {
-            const contTiered = assembleTieredNonSlidingTurn({
-              workingFrozenSentPrefix: basePrefix,
-              workingDeferredTail: prevScopeState.lastDeferredTailMessages || [],
-              baseNewTailMessages: fast.newTailMessages,
-              deltaText: '',
-              newlyPooledMsg: null,
-              activeLorebookMsg: contActiveLoreMsg,
-              dynamicAppendedMessages: [],
-              insertPosition,
-              hasShiftedPostSuffix: contPostCount > 0,
-              hoistToTop,
-            });
-            contOutMessages = buildTieredOutgoingMessages({
-              frozenSentPrefix: contTiered.nextFrozenPrefix,
-              activeLorebookMsg: contTiered.activeLorebookMsg,
-              deferredTailMessages: contTiered.deferredTailMessages,
-              keptPostMessages: contPost,
-            });
-          }
-
-          return {
-            outcome: 'continue_transient',
-            reason: 'continue_prefix_preserved',
-            messages: contOutMessages,
-            nextScopeState: { ...prevScopeState, lastRequestAtMs: nowMs },
-            prefixPreserved: true,
-            jevResult: null,
-          };
-        }
-      }
-    }
-
-    // Non-fast-path Continue (e.g. system prompt/status mutated, frozen tail slots changed/lost,
-    // layout toggled, or history rewritten): pass through raw messages verbatim WITHOUT mutating
-    // persistent scope state, ledger, or turnHistory (H3).
-    return {
-      outcome: 'continue_transient',
-      reason: 'continue_passthrough_unchanged_state',
-      messages: cloneMessages(origRawList),
-      nextScopeState: prevScopeState,
-      prefixPreserved: false,
-      jevResult: null,
-    };
-  }
-
-  if (layoutSettingChanged) {
-    const reason =
-      prevPromotionMode !== promotionMode || prevHoistToTop !== hoistToTop
-        ? 'promotion_mode_changed'
-        : prevTailOptEnabled !== tailOptEnabled
-          ? 'tail_optimization_toggled'
-          : dynamicLorebookSettingChanged
-            ? 'dynamic_lorebook_toggled'
-            : needsLorebookBaselineUpgrade
-              ? 'dynamic_lorebook_baseline_upgrade'
-              : hookOrderShifted
-                ? 'hook_order_stabilized'
-                : 'insert_position_changed';
-    const fresh = finalizeFreshBaseline(
-      buildResetState(
-        scopeKey,
-        rawList,
-        chatMessageIds,
-        nowMs,
-        reason,
-        prevScopeState,
-        null,
-        chatMeta,
-        prevScopeState.detectedPostCount || 0,
-        promotionMode,
-        hoistToTop,
-        tailOptEnabled,
-        needsLorebookBaselineUpgrade || hookOrderShifted ? prevScopeState.tailPlan || null : null,
-        insertPosition
-      )
+  if (earlyReason) {
+    const reason = earlyReason;
+    const fresh = buildResetState(
+      scopeKey,
+      rawList,
+      chatMessageIds,
+      nowMs,
+      reason,
+      prevScopeState,
+      null,
+      chatMeta,
+      fixed ?? (prevScopeState.detectedPostCount || 0),
+      promotionMode,
+      hoistToTop,
+      tailOptEnabled,
+      null
     );
     const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(fresh.frozenTailSlots);
     return {
@@ -20232,7 +9829,7 @@ async function processRequestTurnCore({
       prefixPreserved: false,
       jevResult: null,
       diag: {
-        totalMsgs: origRawList.length,
+        totalMsgs: rawList.length,
         preChatCount: fresh.frozenPreChat.length,
         storeChatIds: storeChatIdsCount,
         activeIdKind: describeIdKind(activeUser?.id),
@@ -20243,81 +9840,141 @@ async function processRequestTurnCore({
         topSystemChars: fresh.topSystemChars || 0,
         hoistedTailSlots,
         frozenMemorySlots,
-        ...buildLorebookDiag(fresh.lorebookPool),
         jevCallsUsed: 0,
       },
     };
   }
 
-  // 3.5. Enforce inactivity TTL even if the incoming non-Continue turn would otherwise be a reroll (M1).
-  {
-    const ttlMs = Math.max(0, Number(settings?.implicitTtlSeconds || 0)) * 1000;
-    const hasTtlAccumulatedState =
-      (Array.isArray(prevScopeState.ledger?.turns) && prevScopeState.ledger.turns.length > 0) ||
-      Number(prevScopeState.lorebookPool?.totalPoolEntries || 0) > 0;
-    if (
-      ttlMs > 0 &&
-      hasTtlAccumulatedState &&
-      Number.isFinite(prevScopeState.lastRequestAtMs) &&
-      nowMs - prevScopeState.lastRequestAtMs >= ttlMs
-    ) {
-      const baseFresh = buildResetState(
-        scopeKey,
+  // 2. Identical raw retry / exact reroll -> return exact same transformed output, 0 Jev calls
+  if (
+    prevScopeState.lastRawHash &&
+    prevScopeState.lastRawHash === currRawHash &&
+    (!isolated || prevScopeState.lastLorebookSignature === signature)
+  ) {
+    const replayed = [
+      ...cloneMessages(prevScopeState.frozenSentPrefix),
+      ...cloneMessages(prevScopeState.lastPostMessages || []),
+    ];
+    return {
+      outcome: 'fast_path_replay',
+      reason: 'identical_request_replay',
+      messages: replayed,
+      nextScopeState: { ...prevScopeState, lastRequestAtMs: nowMs },
+      prefixPreserved: true,
+      jevResult: null,
+    };
+  }
+
+  // 3. Continue request detection -> transient pass keeping frozen prefix intact, zero ledger mutation
+  if (isContinue) {
+    const contPostCount =
+      (fixed > 0 ? fixed : null) ??
+      validateDetectedPostCount(
+        prevScopeState.lastRawMessages,
         rawList,
-        chatMessageIds,
-        nowMs,
-        'implicit_ttl_expired',
-        prevScopeState,
-        null,
-        chatMeta,
         prevScopeState.detectedPostCount || 0,
-        promotionMode,
-        hoistToTop,
-        tailOptEnabled,
-        prevScopeState.tailPlan || null,
-        insertPosition
+        chatMessageIds
       );
-      const opt = await applyBaselineTailLayoutIfHeavy({
-        baselineState: baseFresh,
-        rawList,
-        chatMessageIds,
-        activeUser,
-        tailOptEnabled,
-        apiKey,
-        settings,
-        evaluateTailLayoutFn,
-        maxJevCalls,
-        nowMs,
-        isStaleFn,
-      });
-      if (opt.abortedStale || isAborted()) {
-        return makeAbortedResult(opt.jevTracker);
+    const contHistory = detectRewrittenHistory(
+      prevScopeState.lastRawMessages,
+      rawList,
+      chatMessageIds,
+      { liveChatMessageIds, chatMeta, postCountOverride: contPostCount || null }
+    );
+    const fast = checkFastPath(
+      prevScopeState.lastRawMessages,
+      rawList,
+      chatMessageIds,
+      contHistory,
+      contPostCount || null
+    );
+    if (fast.isFastPath) {
+      let basePrefix = fast.slidingWindow
+        ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
+        : cloneMessages(prevScopeState.frozenSentPrefix);
+      const contInsertedTailCount = countPreChatInsertedTailSlots(prevScopeState.frozenTailSlots);
+      const contFrozenSplitIdx = Number.isInteger(contHistory.firstTrimmedPrevIdx)
+        ? contHistory.firstTrimmedPrevIdx + contInsertedTailCount
+        : -1;
+      if (
+        fast.slidingWindow &&
+        contFrozenSplitIdx > basePrefix.length &&
+        Array.isArray(prevScopeState.frozenSentPrefix) &&
+        prevScopeState.frozenSentPrefix.length >= contFrozenSplitIdx
+      ) {
+        const cand = prevScopeState.frozenSentPrefix.slice(0, contFrozenSplitIdx);
+        if (!cand.some(isJevcacheSyntheticMessage)) basePrefix = cloneMessages(cand);
       }
-      const fresh = finalizeFreshBaseline(opt.state);
-      const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
+      const contTailPostCount = contPostCount || fast.postMessages.length;
+      const contPlan =
+        tailOptEnabled &&
+        contTailPostCount > 0 &&
+        prevScopeState.tailPlan &&
+        validateTailPlan(prevScopeState.tailPlan, rawList, contTailPostCount)
+          ? prevScopeState.tailPlan
+          : null;
+      const contHasPriorNonSystem = fast.newTailMessages.some((m) => m && m.role !== 'system');
+      const rawContPost = partitionPostMessagesByTailPlan(fast.postMessages, contPlan, {
+        hasPriorNonSystem: contHasPriorNonSystem,
+      }).keptPostMessages;
+      const contTailSealed = sealPostPreChatSystemRoles(fast.newTailMessages, hoistToTop).messages;
+      const contPost = sealPostPreChatSystemRoles(rawContPost, hoistToTop).messages;
+      const pinnedContDyn = fast.slidingWindow
+        ? collectPinnedDynamicTailMessages(prevScopeState.frozenTailSlots, hoistToTop).messages
+        : [];
+      const pinnedContDeltas = fast.slidingWindow
+        ? (prevScopeState.ledger?.turns || [])
+            .filter((t) => t && t.pinnedToPrefix && t.text)
+            .map((t) => ({ role: 'user', name: DELTA_MSG_NAME, content: t.text }))
+        : [];
+      const contLore = isolated
+        ? evaluateLorebookPoolTransition(prevScopeState.lorebookPool, extractedEntries, settings, {
+            epochId: prevScopeState.epochId,
+            readOnly: true,
+          }).activeLorebookMsg
+        : null;
+      if (contLore) {
+        const beforeUser =
+          settings?.insertPosition !== 'after_last_user' &&
+          settings?.insertPosition !== 'append_last_user' &&
+          !contPostCount &&
+          contTailSealed.at(-1)?.role === 'user';
+        contTailSealed.splice(contTailSealed.length - Number(beforeUser), 0, contLore);
+      }
+      if (!fast.slidingWindow) {
+        syncRetainedChatCacheBreakpoints(
+          basePrefix,
+          prevScopeState.frozenPreChat?.length || 0,
+          rawList,
+          chatMessageIds,
+          chatMeta
+        );
+      }
+      const out = [
+        ...basePrefix,
+        ...collectPinnedLorebookPoolMessages(prevScopeState.lorebookPool, basePrefix),
+        ...pinnedContDyn,
+        ...pinnedContDeltas,
+        ...contTailSealed,
+        ...contPost,
+      ];
       return {
-        outcome: 'auto_rebase',
-        reason: 'implicit_ttl_expired',
-        messages: assembleBaselineMessages(fresh),
-        nextScopeState: fresh,
+        outcome: 'continue_transient',
+        reason: 'continue_prefix_preserved',
+        messages: out,
+        nextScopeState: { ...prevScopeState, lastRequestAtMs: nowMs },
+        prefixPreserved: true,
+        jevResult: null,
+      };
+    }
+    if (isolated) {
+      return {
+        outcome: 'continue_transient',
+        reason: 'continue_passthrough_unchanged_state',
+        messages: cloneMessages(originalMessages || rawList),
+        nextScopeState: prevScopeState,
         prefixPreserved: false,
-        jevResult: finalizeJevTracker(opt.jevTracker),
-        diag: {
-          totalMsgs: origRawList.length,
-          preChatCount: fresh.frozenPreChat.length,
-          storeChatIds: storeChatIdsCount,
-          activeIdKind: describeIdKind(activeUser?.id),
-          activeRole: activeUser?.role || null,
-          shiftedPost: fresh.detectedPostCount || 0,
-          promotedSystem: fresh.promotedSystemCount || 0,
-          hoistedSystem: fresh.hoistedSystemCount || 0,
-          ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
-          topSystemChars: fresh.topSystemChars || 0,
-          hoistedTailSlots: freshTailKinds.hoistedTailSlots,
-          frozenMemorySlots: freshTailKinds.frozenMemorySlots,
-          ...buildLorebookDiag(fresh.lorebookPool),
-          jevCallsUsed: opt.jevCallsUsed,
-        },
+        jevResult: null,
       };
     }
   }
@@ -20339,8 +9996,7 @@ async function processRequestTurnCore({
         promotionMode,
         hoistToTop,
         tailOptEnabled,
-        null,
-        insertPosition
+        null
       );
       const opt = await applyBaselineTailLayoutIfHeavy({
         baselineState: baseFresh,
@@ -20353,12 +10009,8 @@ async function processRequestTurnCore({
         evaluateTailLayoutFn,
         maxJevCalls,
         nowMs,
-        isStaleFn,
       });
-      if (opt.abortedStale || isAborted()) {
-        return makeAbortedResult(opt.jevTracker);
-      }
-      const fresh = finalizeFreshBaseline(opt.state);
+      const fresh = opt.state;
       const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(fresh.frozenTailSlots);
       return {
         outcome: 'baseline_created',
@@ -20368,7 +10020,7 @@ async function processRequestTurnCore({
         prefixPreserved: false,
         jevResult: finalizeJevTracker(opt.jevTracker),
         diag: {
-          totalMsgs: origRawList.length,
+          totalMsgs: rawList.length,
           preChatCount: fresh.frozenPreChat.length,
           storeChatIds: storeChatIdsCount,
           prevStoreChatIds: prevStoreCount,
@@ -20380,7 +10032,6 @@ async function processRequestTurnCore({
           hoistedTailSlots,
           frozenMemorySlots,
           ...(opt.keptTailTokens !== null ? { keptTailTokens: opt.keptTailTokens } : {}),
-          ...buildLorebookDiag(fresh.lorebookPool),
           jevCallsUsed: opt.jevCallsUsed,
           ...(opt.jevTracker?.stages?.length
             ? { jevStages: opt.jevTracker.stages.map((s) => s.stage) }
@@ -20401,18 +10052,6 @@ async function processRequestTurnCore({
         typeof prevScopeState.beforeLastTurn.tailOptimizationEnabled === 'boolean'
           ? prevScopeState.beforeLastTurn.tailOptimizationEnabled
           : tailOptEnabled,
-      dynamicLorebookIsolation:
-        typeof prevScopeState.beforeLastTurn.dynamicLorebookIsolation === 'boolean'
-          ? prevScopeState.beforeLastTurn.dynamicLorebookIsolation
-          : dynamicLorebookEnabled,
-      lorebookPoolEnabled:
-        typeof prevScopeState.beforeLastTurn.lorebookPoolEnabled === 'boolean'
-          ? prevScopeState.beforeLastTurn.lorebookPoolEnabled
-          : lorebookPoolEnabled,
-      lorebookIsolationVersion:
-        prevScopeState.beforeLastTurn.lorebookIsolationVersion ?? LOREBOOK_ISOLATION_VERSION,
-      lorebookIsolatedBaseline: Boolean(prevScopeState.beforeLastTurn.lorebookIsolatedBaseline),
-      insertPosition: prevScopeState.beforeLastTurn.insertPosition || insertPosition,
       tailPlan: prevScopeState.beforeLastTurn.tailPlan
         ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.tailPlan))
         : null,
@@ -20426,36 +10065,18 @@ async function processRequestTurnCore({
       lastRawMessages: cloneMessages(prevScopeState.beforeLastTurn.lastRawMessages),
       lastRawHash: prevScopeState.beforeLastTurn.lastRawHash,
       lastPostMessages: cloneMessages(prevScopeState.beforeLastTurn.lastPostMessages || []),
-      lastActiveLorebookMsg: prevScopeState.beforeLastTurn.lastActiveLorebookMsg
-        ? cloneMessage(prevScopeState.beforeLastTurn.lastActiveLorebookMsg)
-        : null,
-      lastDeferredTailMessages: cloneMessages(
-        prevScopeState.beforeLastTurn.lastDeferredTailMessages || []
-      ),
-      lorebookPool: prevScopeState.beforeLastTurn.lorebookPool
-        ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.lorebookPool))
-        : createEmptyLorebookPool(prevScopeState.epochId),
       lastActiveUserId: prevScopeState.beforeLastTurn.lastActiveUserId,
       lastActiveUserHash: prevScopeState.beforeLastTurn.lastActiveUserHash,
       lastStoreMessageCount: Number(prevScopeState.beforeLastTurn.lastStoreMessageCount || 0),
-      ...(Number.isInteger(prevScopeState.beforeLastTurn.lastChatWindowStartIdx)
-        ? { lastChatWindowStartIdx: prevScopeState.beforeLastTurn.lastChatWindowStartIdx }
-        : {}),
-      ...(Array.isArray(prevScopeState.beforeLastTurn.bakedChatTurns)
-        ? { bakedChatTurns: JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.bakedChatTurns)) }
-        : { bakedChatTurns: [] }),
-      ...(prevScopeState.beforeLastTurn.lastRescuedChatMeta
-        ? { lastRescuedChatMeta: prevScopeState.beforeLastTurn.lastRescuedChatMeta }
-        : { lastRescuedChatMeta: null }),
-      ...(Array.isArray(prevScopeState.beforeLastTurn.historicalRescuedAnchors)
-        ? { historicalRescuedAnchors: JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.historicalRescuedAnchors)) }
-        : { historicalRescuedAnchors: [] }),
       turnHistory: Array.isArray(prevScopeState.beforeLastTurn.turnHistory)
         ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.turnHistory))
         : [],
       blueprint: prevScopeState.beforeLastTurn.blueprint
         ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.blueprint))
         : createEmptyBlueprint(prevScopeState.epochId),
+      lorebookPool: prevScopeState.beforeLastTurn.lorebookPool
+        ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.lorebookPool))
+        : null,
       ledger: JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.ledger)),
       beforeLastTurn: prevScopeState.beforeLastTurn,
     };
@@ -20463,6 +10084,9 @@ async function processRequestTurnCore({
 
   let workingFrozenPreChat = cloneMessages(getFrozenPreChat(workingPrev, chatMessageIds));
   const snapshotBeforeThisTurn = {
+    lorebookPool: workingPrev.lorebookPool
+      ? JSON.parse(JSON.stringify(workingPrev.lorebookPool))
+      : null,
     frozenPreChat: cloneMessages(workingFrozenPreChat),
     frozenSentPrefix: cloneMessages(workingPrev.frozenSentPrefix),
     preChatPromotionMode: workingPrev.preChatPromotionMode || promotionMode,
@@ -20471,18 +10095,6 @@ async function processRequestTurnCore({
       typeof workingPrev.tailOptimizationEnabled === 'boolean'
         ? workingPrev.tailOptimizationEnabled
         : tailOptEnabled,
-    dynamicLorebookIsolation:
-      typeof workingPrev.dynamicLorebookIsolation === 'boolean'
-        ? workingPrev.dynamicLorebookIsolation
-        : dynamicLorebookEnabled,
-    lorebookPoolEnabled:
-      typeof workingPrev.lorebookPoolEnabled === 'boolean'
-        ? workingPrev.lorebookPoolEnabled
-        : lorebookPoolEnabled,
-    lorebookIsolationVersion:
-      workingPrev.lorebookIsolationVersion ?? LOREBOOK_ISOLATION_VERSION,
-    lorebookIsolatedBaseline: Boolean(workingPrev.lorebookIsolatedBaseline),
-    insertPosition: workingPrev.insertPosition || insertPosition,
     tailPlan: workingPrev.tailPlan ? JSON.parse(JSON.stringify(workingPrev.tailPlan)) : null,
     frozenTailSlots: Array.isArray(workingPrev.frozenTailSlots)
       ? JSON.parse(JSON.stringify(workingPrev.frozenTailSlots))
@@ -20494,28 +10106,9 @@ async function processRequestTurnCore({
     lastRawMessages: cloneMessages(workingPrev.lastRawMessages),
     lastRawHash: workingPrev.lastRawHash,
     lastPostMessages: cloneMessages(workingPrev.lastPostMessages || []),
-    lastActiveLorebookMsg: workingPrev.lastActiveLorebookMsg
-      ? cloneMessage(workingPrev.lastActiveLorebookMsg)
-      : null,
-    lastDeferredTailMessages: cloneMessages(workingPrev.lastDeferredTailMessages || []),
-    lorebookPool: workingPrev.lorebookPool
-      ? JSON.parse(JSON.stringify(workingPrev.lorebookPool))
-      : createEmptyLorebookPool(workingPrev.epochId),
     lastActiveUserId: workingPrev.lastActiveUserId,
     lastActiveUserHash: workingPrev.lastActiveUserHash,
     lastStoreMessageCount: Number(workingPrev.lastStoreMessageCount || 0),
-    ...(Number.isInteger(workingPrev.lastChatWindowStartIdx)
-      ? { lastChatWindowStartIdx: workingPrev.lastChatWindowStartIdx }
-      : {}),
-    ...(Array.isArray(workingPrev.bakedChatTurns) && workingPrev.bakedChatTurns.length > 0
-      ? { bakedChatTurns: JSON.parse(JSON.stringify(workingPrev.bakedChatTurns)) }
-      : {}),
-    ...(workingPrev.lastRescuedChatMeta
-      ? { lastRescuedChatMeta: workingPrev.lastRescuedChatMeta }
-      : {}),
-    ...(Array.isArray(workingPrev.historicalRescuedAnchors) && workingPrev.historicalRescuedAnchors.length > 0
-      ? { historicalRescuedAnchors: JSON.parse(JSON.stringify(workingPrev.historicalRescuedAnchors)) }
-      : {}),
     turnHistory: Array.isArray(workingPrev.turnHistory)
       ? JSON.parse(JSON.stringify(workingPrev.turnHistory))
       : [],
@@ -20528,9 +10121,8 @@ async function processRequestTurnCore({
   // Compute natural post-chat count first so a partial shifted-suffix match (e.g. only the last 2
   // trailing cards matching byte-for-byte while earlier rolling memory cards mutated) can NEVER
   // shrink a larger native postMessages zone (e.g. 9 -> 2) or destroy a validated Baseline tailPlan!
-  const rawCurrPart = partitionMessages(rawList, chatMessageIds, chatMeta);
   const naturalPostCount =
-    rawCurrPart.chatEnd >= 0 ? Math.max(0, rawList.length - (rawCurrPart.chatEnd + 1)) : 0;
+    fixed || (rawCurrPart.chatEnd >= 0 ? Math.max(0, rawList.length - (rawCurrPart.chatEnd + 1)) : 0);
 
   const hasExistingNativeTailPlan = Boolean(
     tailOptEnabled &&
@@ -20552,8 +10144,8 @@ async function processRequestTurnCore({
   // Detect or validate a shifted trailing post-chat suffix ONLY when no active `native_post`
   // tailPlan already governs the tail AND only when it strictly extends beyond `naturalPostCount`.
   const prevDetectedPost = Number(workingPrev.detectedPostCount || 0);
-  let detectedShiftedPostCount = 0;
-  if (!hasActiveNativeTailPlan) {
+  let detectedShiftedPostCount = fixed ?? 0;
+  if (fixed == null && !hasActiveNativeTailPlan) {
     if (prevDetectedPost > 0) {
       detectedShiftedPostCount = validateDetectedPostCount(
         workingPrev.lastRawMessages,
@@ -20594,65 +10186,55 @@ async function processRequestTurnCore({
     }
   }
 
-  const effectivePostCount = Math.max(detectedShiftedPostCount, lockedTailPlanPostCount);
+  const effectivePostCount =
+    fixed > 0 ? fixed : Math.max(detectedShiftedPostCount, lockedTailPlanPostCount);
   const postCountOverride = effectivePostCount > 0 ? effectivePostCount : null;
-
-  const workingChatMeta = withHistoricalRescuedAnchors(chatMeta, workingPrev.historicalRescuedAnchors);
-  const prevRescuedChatMeta = withHistoricalRescuedAnchors(
-    workingPrev.lastRescuedChatMeta,
-    workingPrev.historicalRescuedAnchors,
-    { historical: true }
-  );
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
   const rewrittenHistory = detectRewrittenHistory(
     workingPrev.lastRawMessages,
     rawList,
     chatMessageIds,
-    { liveChatMessageIds, chatMeta: workingChatMeta, prevChatMeta: prevRescuedChatMeta, postCountOverride }
+    { liveChatMessageIds, chatMeta, postCountOverride }
   );
 
   // In split-range templates (pinned early chat turns + non-chat summaries + sliding recent window),
-  // explicitly preserve retained early chat turns (and any deltas already baked into them) inside
-  // `workingFrozenPreChat` by matching against `workingPrev.frozenSentPrefix` (H3-R7).
+  // upgrade workingFrozenPreChat to include everything up to the first trimmed sliding-window message
+  // so all pinned segments stay byte-exact frozen! Offset by `frozenTailSlots.length` because frozen
+  // tail slots were inserted ahead of the chat boundary inside `frozenSentPrefix`.
   const prevInsertedTailCount = countPreChatInsertedTailSlots(workingPrev.frozenTailSlots);
-  const splitPreRes = resolveSplitRangeFrozenPreChat({
-    prevState: workingPrev,
-    historyInfo: rewrittenHistory,
-    basePreChat: workingFrozenPreChat,
-    chatMessageIds,
-    postCountOverride,
-    prevChatMeta: prevRescuedChatMeta,
-  });
-  workingFrozenPreChat = splitPreRes.frozenPreChat;
-  const splitBakedDeltaTexts = splitPreRes.bakedDeltaTexts;
+  const frozenSplitIdx = Number.isInteger(rewrittenHistory.firstTrimmedPrevIdx)
+    ? rewrittenHistory.firstTrimmedPrevIdx + prevInsertedTailCount
+    : -1;
+  if (
+    rewrittenHistory.frontTrimmedCount > 0 &&
+    rewrittenHistory.midDeletedCount === 0 &&
+    !rewrittenHistory.chatCleared &&
+    frozenSplitIdx > workingFrozenPreChat.length &&
+    Array.isArray(workingPrev.frozenSentPrefix) &&
+    workingPrev.frozenSentPrefix.length >= frozenSplitIdx
+  ) {
+    const candidatePre = workingPrev.frozenSentPrefix.slice(0, frozenSplitIdx);
+    if (!candidatePre.some(isJevcacheSyntheticMessage)) {
+      workingFrozenPreChat = cloneMessages(candidatePre);
+    }
+  }
 
   let workingFrozenSentPrefix = cloneMessages(workingPrev.frozenSentPrefix);
-  let workingDeferredTail = cloneMessages(workingPrev.lastDeferredTailMessages || []);
   // On the baseline -> Turn 1 transition when a shifted post-chat suffix is first detected,
-  // trim those trailing suffix messages off the baseline `[frozenSentPrefix, deferredTail]`
-  // so they stay cleanly in `postMessages` and never sit frozen in the middle of subsequent turns!
-  const prevPostLen = workingPrev.lastPostMessages?.length || 0;
-  const combinedBaselineLen = workingFrozenSentPrefix.length + workingDeferredTail.length;
+  // trim those trailing suffix messages off the baseline frozenSentPrefix so they stay cleanly
+  // in `postMessages` and never sit frozen in the middle of subsequent turns!
   if (
     detectedShiftedPostCount > 0 &&
     workingPrev.ledger.turns.length === 0 &&
-    prevPostLen < detectedShiftedPostCount &&
-    combinedBaselineLen + prevPostLen === workingPrev.lastRawMessages.length &&
-    combinedBaselineLen > detectedShiftedPostCount - prevPostLen
+    (workingPrev.lastPostMessages?.length || 0) < detectedShiftedPostCount &&
+    workingFrozenSentPrefix.length === workingPrev.lastRawMessages.length &&
+    workingFrozenSentPrefix.length > detectedShiftedPostCount
   ) {
-    let remainingTrim = detectedShiftedPostCount - prevPostLen;
-    if (workingDeferredTail.length > 0) {
-      const trimDeferred = Math.min(workingDeferredTail.length, remainingTrim);
-      workingDeferredTail = workingDeferredTail.slice(0, workingDeferredTail.length - trimDeferred);
-      remainingTrim -= trimDeferred;
-    }
-    if (remainingTrim > 0) {
-      workingFrozenSentPrefix = workingFrozenSentPrefix.slice(
-        0,
-        Math.max(0, workingFrozenSentPrefix.length - remainingTrim)
-      );
-    }
+    workingFrozenSentPrefix = workingFrozenSentPrefix.slice(
+      0,
+      workingPrev.lastRawMessages.length - detectedShiftedPostCount
+    );
     if (workingFrozenPreChat.length > workingFrozenSentPrefix.length) {
       workingFrozenPreChat = workingFrozenPreChat.slice(0, workingFrozenSentPrefix.length);
     }
@@ -20665,7 +10247,12 @@ async function processRequestTurnCore({
       workingFrozenPreChat.length > 0
   );
 
-  const currPreChatSplitIdx = isSlidingWindow ? splitPreRes.currSplitIdx : null;
+  const currPreChatSplitIdx =
+    isSlidingWindow &&
+    Number.isInteger(rewrittenHistory.currSlidingStartIdx) &&
+    rewrittenHistory.currSlidingStartIdx >= 0
+      ? rewrittenHistory.currSlidingStartIdx
+      : null;
 
   const prevZone = extractPrefixZone(
     workingPrev.lastRawMessages,
@@ -20673,138 +10260,19 @@ async function processRequestTurnCore({
     isSlidingWindow && Number.isInteger(rewrittenHistory.firstTrimmedPrevIdx)
       ? rewrittenHistory.firstTrimmedPrevIdx
       : null,
-    prevRescuedChatMeta,
+    null,
     postCountOverride
-  );
-  const prevOrdinalChatZone = extractPrefixZone(
-    workingPrev.lastRawMessages,
-    chatMessageIds,
-    Number.isInteger(workingPrev.lastChatWindowStartIdx)
-      ? workingPrev.lastChatWindowStartIdx
-      : null,
-    prevRescuedChatMeta,
-    workingPrev.detectedPostCount || postCountOverride || null
   );
   const currZone = extractPrefixZone(
     rawList,
     chatMessageIds,
     currPreChatSplitIdx,
-    workingChatMeta,
+    chatMeta,
     postCountOverride
   );
-  const currSavedRescuedMeta = buildSavedRescuedChatMeta(
-    rawList,
-    currZone.part,
-    chatMessageIds,
-    workingChatMeta
-  );
-  const currHistoricalRescuedAnchors = buildUpdatedHistoricalRescuedAnchors(
-    workingPrev.historicalRescuedAnchors,
-    rawList,
-    currZone.part,
-    chatMessageIds,
-    workingChatMeta
-  );
-  const nextBakedChatTurns = Array.isArray(splitPreRes?.bakedChatTurns)
-    ? splitPreRes.bakedChatTurns
-    : Array.isArray(workingPrev.bakedChatTurns)
-      ? workingPrev.bakedChatTurns
-      : [];
-  const prevOrdinalChatPart = slicePartitionForChatRange(
-    prevOrdinalChatZone.part,
-    prevOrdinalChatZone.preChatMessages.length,
-    prevOrdinalChatZone.prefixMessages.length
-  );
-  const currChatPart = slicePartitionForChatRange(
-    currZone.part,
-    currZone.preChatMessages.length,
-    currZone.prefixMessages.length
-  );
   const activeTurnIds = new Set(
-    currZone.part.chatIndices.map(
-      (idx) => currZone.part.rescuedAnchors?.get(idx) || getTurnMessageId(rawList[idx], idx)
-    )
+    currZone.part.chatIndices.map((idx) => getTurnMessageId(rawList[idx], idx))
   );
-  const nextChatWindowStartIdx = resolveNextChatWindowStartIdx(
-    workingPrev,
-    rawList,
-    currZone,
-    isSlidingWindow,
-    nextBakedChatTurns
-  );
-
-  const jevTracker = createJevTracker();
-  let jevCallsUsed = 0;
-
-  // Disjointness & retained-range guard (H3-R9, H3-R12, H3-R15): if `workingFrozenPreChat` and the sliding
-  // `currZone.chatMessages` overlap on already-baked retained turns OR previously baked turns were
-  // evicted/shrunk out of `rawList`, cleanly rebase instead of duplicating or retaining obsolete history.
-  const bakedRangeCheck = isSlidingWindow
-    ? checkFrozenPreChatRangeValidity({
-        prevState: workingPrev,
-        frozenPreChat: workingFrozenPreChat,
-        currRawMessages: rawList,
-        currZone,
-        chatMessageIds,
-        splitPreRes,
-        postCountOverride,
-        chatMeta: workingChatMeta,
-        prevChatMeta: prevRescuedChatMeta,
-      })
-    : { valid: true, reason: null };
-  if (isSlidingWindow && !bakedRangeCheck.valid) {
-    const rebaseReason = bakedRangeCheck.reason || 'split_range_overlap_rebase';
-    const fresh = finalizeFreshBaseline(
-      buildResetState(
-        scopeKey,
-        rawList,
-        chatMessageIds,
-        nowMs,
-        rebaseReason,
-        workingPrev,
-        workingPrev.blueprint || null,
-        chatMeta,
-        detectedShiftedPostCount,
-        promotionMode,
-        hoistToTop,
-        tailOptEnabled,
-        null,
-        insertPosition
-      )
-    );
-    const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
-    return {
-      outcome: 'auto_rebase',
-      reason: rebaseReason,
-      messages: assembleBaselineMessages(fresh),
-      nextScopeState: fresh,
-      prefixPreserved: false,
-      jevResult: finalizeJevTracker(jevTracker),
-      diag: {
-        totalMsgs: origRawList.length,
-        preChatCount: fresh.frozenPreChat.length,
-        prevChatCount: rewrittenHistory.prevChatCount,
-        currChatCount: rewrittenHistory.currChatCount,
-        frontTrimmed: rewrittenHistory.frontTrimmedCount,
-        midDeleted: rewrittenHistory.midDeletedCount,
-        chatCleared: rewrittenHistory.chatCleared,
-        storeChatIds: storeChatIdsCount,
-        activeIdKind: describeIdKind(activeUser?.id),
-        activeRole: activeUser?.role || null,
-        shiftedPost: fresh.detectedPostCount || 0,
-        nativePost: 0,
-        lockedTailPost: 0,
-        promotedSystem: fresh.promotedSystemCount || 0,
-        hoistedSystem: fresh.hoistedSystemCount || 0,
-        ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
-        topSystemChars: fresh.topSystemChars || 0,
-        hoistedTailSlots: freshTailKinds.hoistedTailSlots,
-        frozenMemorySlots: freshTailKinds.frozenMemorySlots,
-        ...buildLorebookDiag(fresh.lorebookPool),
-        jevCallsUsed,
-      },
-    };
-  }
   const hasPriorNonSystemChat = currZone.chatMessages.some((m) => m && m.role !== 'system');
   const nativePostCount =
     detectedShiftedPostCount === 0 &&
@@ -20821,105 +10289,26 @@ async function processRequestTurnCore({
     rawList,
     chatMessageIds,
     rewrittenHistory,
-    postCountOverride,
-    workingChatMeta,
-    prevRescuedChatMeta
+    postCountOverride
   );
 
   // ============================================================================
   // Step 4.5 — Call #1: Epoch Tail Layout Planner (cached in scopeState.tailPlan)
   //            Runs on BOTH shifted post-suffixes AND native postMessages (even in sliding window!)
   // ============================================================================
+  const jevTracker = createJevTracker();
+  let jevCallsUsed = 0;
   let activeTailPlan = null;
   let activeFrozenTailSlots = [];
   let tailPlanJustCreated = false;
   let workingTopSystemChars = Number(workingPrev.topSystemChars || 0);
 
-  const prevHadFrozenTailSlots =
-    Array.isArray(workingPrev.frozenTailSlots) && workingPrev.frozenTailSlots.length > 0;
-  const prevTailPlanValid = Boolean(
-    tailOptEnabled &&
+  if (tailOptEnabled && (currTailCheckCount > 0 || tailPlanPostCount > 0)) {
+    if (
       workingPrev.tailPlan &&
       currTailCheckCount > 0 &&
       validateTailPlan(workingPrev.tailPlan, rawList, currTailCheckCount)
-  );
-
-  // H2: When previously frozen tail slots (already baked into frozenPreChat/frozenSentPrefix)
-  // are completely lost or invalidated by `validateTailPlan`, immediately auto_rebase WITHOUT
-  // reusing stale `workingPrev.tailPlan` so ghost cards never persist or duplicate on return.
-  if (tailOptEnabled && prevHadFrozenTailSlots && !prevTailPlanValid) {
-    const baseFresh = buildResetState(
-      scopeKey,
-      rawList,
-      chatMessageIds,
-      nowMs,
-      'frozen_tail_slots_lost',
-      workingPrev,
-      null,
-      chatMeta,
-      detectedShiftedPostCount,
-      promotionMode,
-      hoistToTop,
-      tailOptEnabled,
-      null,
-      insertPosition
-    );
-    const opt = await applyBaselineTailLayoutIfHeavy({
-      baselineState: baseFresh,
-      rawList,
-      chatMessageIds,
-      activeUser,
-      tailOptEnabled,
-      apiKey,
-      settings,
-      evaluateTailLayoutFn,
-      maxJevCalls,
-      jevTracker,
-      jevCallsUsed,
-      nowMs,
-      isStaleFn,
-    });
-    if (opt.abortedStale || isAborted()) {
-      return makeAbortedResult(opt.jevTracker || jevTracker);
-    }
-    const fresh = finalizeFreshBaseline(opt.state);
-    jevCallsUsed = opt.jevCallsUsed;
-    const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
-    return {
-      outcome: 'auto_rebase',
-      reason: 'frozen_tail_slots_lost',
-      messages: assembleBaselineMessages(fresh),
-      nextScopeState: fresh,
-      prefixPreserved: false,
-      jevResult: finalizeJevTracker(opt.jevTracker || jevTracker),
-      diag: {
-        totalMsgs: origRawList.length,
-        preChatCount: fresh.frozenPreChat.length,
-        prevChatCount: rewrittenHistory.prevChatCount,
-        currChatCount: rewrittenHistory.currChatCount,
-        frontTrimmed: rewrittenHistory.frontTrimmedCount,
-        midDeleted: rewrittenHistory.midDeletedCount,
-        chatCleared: rewrittenHistory.chatCleared,
-        storeChatIds: storeChatIdsCount,
-        activeIdKind: describeIdKind(activeUser?.id),
-        activeRole: activeUser?.role || null,
-        shiftedPost: fresh.detectedPostCount || 0,
-        nativePost: nativePostCount,
-        lockedTailPost: 0,
-        promotedSystem: fresh.promotedSystemCount || 0,
-        hoistedSystem: fresh.hoistedSystemCount || 0,
-        ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
-        topSystemChars: fresh.topSystemChars || 0,
-        hoistedTailSlots: freshTailKinds.hoistedTailSlots,
-        frozenMemorySlots: freshTailKinds.frozenMemorySlots,
-        ...buildLorebookDiag(fresh.lorebookPool),
-        jevCallsUsed,
-      },
-    };
-  }
-
-  if (tailOptEnabled && (currTailCheckCount > 0 || tailPlanPostCount > 0)) {
-    if (prevTailPlanValid) {
+    ) {
       // Reuse existing validated Epoch tail layout (0 Jev calls!)
       activeTailPlan = workingPrev.tailPlan;
       activeFrozenTailSlots = Array.isArray(workingPrev.frozenTailSlots)
@@ -20951,9 +10340,6 @@ async function processRequestTurnCore({
       );
 
       if (analysis.candidateSlots.length > 0) {
-        if (isAborted()) {
-          return makeAbortedResult(jevTracker);
-        }
         const layoutRes = await evaluateTailLayoutFn({
           candidateSlots: analysis.candidateSlots,
           contextInfo: {
@@ -20965,13 +10351,8 @@ async function processRequestTurnCore({
           apiKey,
           settings,
         });
-        jevCallsUsed += Number.isFinite(Number(layoutRes?.callCount))
-          ? Number(layoutRes.callCount)
-          : 1;
+        jevCallsUsed += layoutRes?.callCount || 1;
         recordJevStage(jevTracker, 'tail_layout', layoutRes, { fatal: false });
-        if (isAborted()) {
-          return makeAbortedResult(jevTracker);
-        }
 
         if (layoutRes && layoutRes.ok) {
           const planned = buildTailPlanFromDecisions(
@@ -21068,14 +10449,7 @@ async function processRequestTurnCore({
       ? { ...workingPrev, frozenPreChat: workingFrozenPreChat }
       : workingPrev;
 
-  const buildDiag = (
-    diffSum = null,
-    extraPostPart = null,
-    pinnedCount = 0,
-    sealedTailCount = 0,
-    poolState = null,
-    poolRes = null
-  ) => {
+  const buildDiag = (diffSum = null, extraPostPart = null, pinnedCount = 0, sealedTailCount = 0) => {
     const { hoistedTailSlots, frozenMemorySlots, dynamicFrozenSlots } =
       countTailSlotKinds(activeFrozenTailSlots);
     const totalSealedSystem =
@@ -21083,7 +10457,7 @@ async function processRequestTurnCore({
       (extraPostPart?.dynamicSealedCount || 0) +
       Number(sealedTailCount || 0);
     return {
-      totalMsgs: origRawList.length,
+      totalMsgs: rawList.length,
       preChatCount: workingFrozenPreChat.length,
       prevChatCount: rewrittenHistory.prevChatCount,
       currChatCount: rewrittenHistory.currChatCount,
@@ -21107,7 +10481,6 @@ async function processRequestTurnCore({
       ...(newlyDynamicFrozenCount > 0 ? { newlyDynamicFrozen: newlyDynamicFrozenCount } : {}),
       pinnedSlidingTurns: pinnedCount,
       ...(extraPostPart ? { keptTailTokens: extraPostPart.keptEstimatedTokens } : {}),
-      ...buildLorebookDiag(poolState || workingPrev.lorebookPool, poolRes),
       jevCallsUsed,
       ...(jevTracker.stages.length > 0
         ? { jevStages: jevTracker.stages.map((s) => s.stage) }
@@ -21124,88 +10497,6 @@ async function processRequestTurnCore({
               : {}),
           }
         : {}),
-    };
-  };
-
-  const evaluateActiveLorebookPool = () =>
-    dynamicLorebookEnabled
-      ? evaluateLorebookPoolTransition(
-          workingPrev.lorebookPool,
-          lorebookExtract.extractedEntries,
-          settings,
-          { epochId: workingPrev.epochId }
-        )
-      : {
-          nextPool: workingPrev.lorebookPool || createEmptyLorebookPool(workingPrev.epochId),
-          activeRenderItems: [],
-          newlyPooledItems: [],
-          newlyPooledMsg: null,
-          activeLorebookMsg: null,
-          poolLimitExceeded: false,
-          pooledRefCount: 0,
-          promotedCount: 0,
-        };
-
-  const runLorebookPoolLimitRebase = async ({
-    blueprintOverride = null,
-    diffSum = null,
-    extraPostPart = null,
-    pinnedCount = 0,
-  } = {}) => {
-    const baseFresh = buildResetState(
-      scopeKey,
-      rawList,
-      chatMessageIds,
-      nowMs,
-      'lorebook_pool_limit',
-      workingPrev,
-      blueprintOverride,
-      chatMeta,
-      detectedShiftedPostCount,
-      promotionMode,
-      hoistToTop,
-      tailOptEnabled,
-      activeTailPlan,
-      insertPosition
-    );
-    const opt = await applyBaselineTailLayoutIfHeavy({
-      baselineState: baseFresh,
-      rawList,
-      chatMessageIds,
-      activeUser,
-      tailOptEnabled,
-      apiKey,
-      settings,
-      evaluateTailLayoutFn,
-      maxJevCalls,
-      jevTracker,
-      jevCallsUsed,
-      nowMs,
-      isStaleFn,
-    });
-    if (opt.abortedStale || isAborted()) {
-      return makeAbortedResult(opt.jevTracker || jevTracker);
-    }
-    const fresh = finalizeFreshBaseline(opt.state);
-    jevCallsUsed = opt.jevCallsUsed;
-    const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
-    return {
-      outcome: 'auto_rebase',
-      reason: 'lorebook_pool_limit',
-      messages: assembleBaselineMessages(fresh),
-      nextScopeState: fresh,
-      prefixPreserved: false,
-      jevResult: finalizeJevTracker(opt.jevTracker || jevTracker),
-      diag: {
-        ...buildDiag(diffSum, extraPostPart, pinnedCount, 0, fresh.lorebookPool),
-        promotedSystem: fresh.promotedSystemCount || 0,
-        hoistedSystem: fresh.hoistedSystemCount || 0,
-        ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
-        topSystemChars: fresh.topSystemChars || 0,
-        hoistedTailSlots: freshTailKinds.hoistedTailSlots,
-        frozenMemorySlots: freshTailKinds.frozenMemorySlots,
-        jevCallsUsed,
-      },
     };
   };
 
@@ -21226,7 +10517,6 @@ async function processRequestTurnCore({
       diffSummary: null,
       rewrittenHistory,
       chatMessageIds,
-      chatMeta: workingChatMeta,
       settings,
       postCountOverride,
       nowMs,
@@ -21245,8 +10535,7 @@ async function processRequestTurnCore({
         promotionMode,
         hoistToTop,
         tailOptEnabled,
-        activeTailPlan,
-        insertPosition
+        activeTailPlan
       );
       const opt = await applyBaselineTailLayoutIfHeavy({
         baselineState: baseFresh,
@@ -21261,12 +10550,8 @@ async function processRequestTurnCore({
         jevTracker,
         jevCallsUsed,
         nowMs,
-        isStaleFn,
       });
-      if (opt.abortedStale || isAborted()) {
-        return makeAbortedResult(opt.jevTracker || jevTracker);
-      }
-      const fresh = finalizeFreshBaseline(opt.state);
+      const fresh = opt.state;
       jevCallsUsed = opt.jevCallsUsed;
       const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
       return {
@@ -21277,7 +10562,7 @@ async function processRequestTurnCore({
         prefixPreserved: false,
         jevResult: finalizeJevTracker(opt.jevTracker || jevTracker),
         diag: {
-          ...buildDiag(null, null, 0, 0, fresh.lorebookPool),
+          ...buildDiag(),
           promotedSystem: fresh.promotedSystemCount || 0,
           hoistedSystem: fresh.hoistedSystemCount || 0,
           ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
@@ -21289,28 +10574,7 @@ async function processRequestTurnCore({
       };
     }
 
-    const poolRes = evaluateActiveLorebookPool();
-    if (poolRes.poolLimitExceeded) {
-      return runLorebookPoolLimitRebase();
-    }
-
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
-    {
-      const prevIds = Array.isArray(nextLedger.prefixMessageIds)
-        ? nextLedger.prefixMessageIds
-        : [];
-      const targetLen = currZone.prefixMessages.length;
-      let seq = Number.isInteger(nextLedger.nextMessageSeq)
-        ? nextLedger.nextMessageSeq
-        : prevIds.length;
-      const keepLen = fastPath.slidingWindow
-        ? Math.min(prevIds.length, currZone.preChatMessages.length)
-        : Math.min(prevIds.length, targetLen);
-      const nextIds = prevIds.slice(0, keepLen);
-      while (nextIds.length < targetLen) nextIds.push(`m${seq++}`);
-      nextLedger.prefixMessageIds = nextIds;
-      nextLedger.nextMessageSeq = seq;
-    }
     if (
       ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
         rewrittenHistory.growingMarkerShift) &&
@@ -21320,77 +10584,54 @@ async function processRequestTurnCore({
     }
     const postPart = partitionOutPost(fastPath.postMessages, { allowDynamicFreeze: true });
     let nextFrozenPrefix;
-    let nextDeferredTail = [];
-    let nextActiveLorebookMsg = null;
     let verify;
     let pinnedCount = 0;
     let fastSealedTailCount = 0;
 
     if (fastPath.slidingWindow) {
-      const assembled = assembleSlidingWindowPrefix({
-        basePreChat: workingFrozenPreChat,
-        prevChatMessages: prevOrdinalChatZone.chatMessages,
-        prevChatStartOffset: prevOrdinalChatZone.preChatMessages.length,
-        prevChatPart: prevOrdinalChatPart,
-        currChatMessages: currZone.chatMessages,
-        chatStartOffset: currZone.preChatMessages.length,
-        currChatPart,
-        chatMessageIds,
-        chatMeta: workingChatMeta,
-        prevChatMeta: prevRescuedChatMeta,
-        bakedDeltaTexts: splitBakedDeltaTexts,
-        ledger: nextLedger,
-        currentActiveUserId: null,
-        currentDeltaText: '',
-        insertPosition,
-        frozenTailSlots: activeFrozenTailSlots,
-        pinnedPoolMessages: collectPinnedLorebookPoolMessages(
-          poolRes.nextPool,
-          workingFrozenPreChat
-        ),
-        hoistToTop,
-        excludeDynamicNegOffsets: postPart.newlyDynamicNegOffsets,
-        extraDynamicAppended: postPart.dynamicAppendedMessages,
-        cloneLedger: false,
-      });
-      pinnedCount = assembled.pinnedTurns.length;
+      const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
+        nextLedger,
+        activeTurnIds,
+        activeUser.id
+      );
+      pinnedCount = pinnedTurns.length;
       nextLedger.firstChatId = currZone.part.firstChatId;
-      fastSealedTailCount = assembled.sealedCount;
-      const splitSliding = splitSlidingPrefixForActiveLorebook({
-        slidingMessages: assembled.messages,
-        basePreChatLen: workingFrozenPreChat.length,
-        extraDynamicCount: postPart.dynamicAppendedMessages.length,
-        activeLorebookMsg: poolRes.activeLorebookMsg,
-        insertPosition,
-        hasShiftedPostSuffix: detectedShiftedPostCount > 0,
-      });
-      nextFrozenPrefix = splitSliding.nextFrozenPrefix;
-      nextDeferredTail = splitSliding.deferredTailMessages;
-      nextActiveLorebookMsg = splitSliding.activeLorebookMsg;
+
+      const slidingChat = assembleSlidingChatWithDeltas(
+        currZone.chatMessages,
+        currZone.preChatMessages.length,
+        pinnedTurns,
+        anchoredTurns,
+        activeUser.id,
+        '',
+        settings?.insertPosition || 'before_last_user'
+      );
+      const pinnedDyn = collectPinnedDynamicTailMessages(
+        activeFrozenTailSlots,
+        hoistToTop,
+        postPart.newlyDynamicNegOffsets
+      );
+      const sealedSliding = sealPostPreChatSystemRoles(slidingChat, hoistToTop);
+      fastSealedTailCount = sealedSliding.demotedCount + pinnedDyn.demotedCount;
+      nextFrozenPrefix = [
+        ...workingFrozenPreChat,
+        ...pinnedDyn.messages,
+        ...sealedSliding.messages,
+        ...postPart.dynamicAppendedMessages,
+      ];
       verify = findCommonPrefix(workingFrozenPreChat, nextFrozenPrefix);
     } else {
-      const tiered = assembleTieredNonSlidingTurn({
-        workingFrozenSentPrefix,
-        workingDeferredTail,
-        baseNewTailMessages: fastPath.newTailMessages,
-        deltaText: '',
-        newlyPooledMsg: poolRes.newlyPooledMsg,
-        activeLorebookMsg: poolRes.activeLorebookMsg,
-        dynamicAppendedMessages: postPart.dynamicAppendedMessages,
-        insertPosition,
-        hasShiftedPostSuffix: detectedShiftedPostCount > 0,
-        hoistToTop,
-      });
-      fastSealedTailCount = tiered.sealedCount;
-      nextFrozenPrefix = tiered.nextFrozenPrefix;
-      nextDeferredTail = tiered.deferredTailMessages;
-      nextActiveLorebookMsg = tiered.activeLorebookMsg;
+      const sealedNewTail = sealPostPreChatSystemRoles(fastPath.newTailMessages, hoistToTop);
+      fastSealedTailCount = sealedNewTail.demotedCount;
+      nextFrozenPrefix = [
+        ...cloneMessages(workingFrozenSentPrefix),
+        ...sealedNewTail.messages,
+        ...postPart.dynamicAppendedMessages,
+      ];
       verify = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
     }
 
-    // On a reroll, workingPrev already restored beforeLastTurn (pre-turn count), so adding +1
-    // preserves exactly one contribution from this turn instead of decrementing the count (M1-R2).
-    if (nextLedger.turns.length > 0) {
+    if (nextLedger.turns.length > 0 && !reroll.isReroll) {
       nextLedger.frozenTurnCount += 1;
     }
 
@@ -21402,19 +10643,13 @@ async function processRequestTurnCore({
         diffSummary: null,
         slidingWindow: Boolean(fastPath.slidingWindow),
         preChatSplitIdx: currPreChatSplitIdx,
-        chatMeta,
         postCountOverride,
         turnSeq: nextTurnSeq(workingPrev.turnHistory),
         nowMs,
       })
     );
 
-    const outMessages = buildTieredOutgoingMessages({
-      frozenSentPrefix: nextFrozenPrefix,
-      activeLorebookMsg: nextActiveLorebookMsg,
-      deferredTailMessages: nextDeferredTail,
-      keptPostMessages: postPart.keptPostMessages,
-    });
+    const outMessages = [...nextFrozenPrefix, ...postPart.keptPostMessages];
     const finalizedJev = finalizeJevTracker(jevTracker);
     const tailOptimizedNow = tailPlanJustCreated && activeFrozenTailSlots.length > 0;
     const { hoistedTailSlots, frozenMemorySlots, dynamicFrozenSlots } =
@@ -21437,9 +10672,6 @@ async function processRequestTurnCore({
         frozenPreChat: workingFrozenPreChat,
         frozenSentPrefix: nextFrozenPrefix,
         tailOptimizationEnabled: tailOptEnabled,
-        dynamicLorebookIsolation: dynamicLorebookEnabled,
-        lorebookPoolEnabled,
-        insertPosition,
         tailPlan: activeTailPlan,
         frozenTailSlots: activeFrozenTailSlots,
         topSystemChars: workingTopSystemChars,
@@ -21447,16 +10679,9 @@ async function processRequestTurnCore({
         lastRawMessages: cloneMessages(rawList),
         lastRawHash: currRawHash,
         lastPostMessages: postPart.keptPostMessages,
-        lastActiveLorebookMsg: nextActiveLorebookMsg,
-        lastDeferredTailMessages: nextDeferredTail,
-        lorebookPool: poolRes.nextPool,
         lastActiveUserId: activeUser.id,
         lastActiveUserHash: activeUser.messageHash,
         lastStoreMessageCount: currStoreCount,
-        lastChatWindowStartIdx: nextChatWindowStartIdx,
-        bakedChatTurns: nextBakedChatTurns,
-        lastRescuedChatMeta: currSavedRescuedMeta,
-        historicalRescuedAnchors: currHistoricalRescuedAnchors,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
         turnHistory: nextTurnHistory,
@@ -21465,7 +10690,7 @@ async function processRequestTurnCore({
       },
       prefixPreserved: verify.preserved,
       jevResult: finalizedJev,
-      diag: buildDiag(null, postPart, pinnedCount, fastSealedTailCount, poolRes.nextPool, poolRes),
+      diag: buildDiag(null, postPart, pinnedCount, fastSealedTailCount),
       ...(tailOptimizedNow
         ? {
             summary: {
@@ -21497,15 +10722,11 @@ async function processRequestTurnCore({
   // 6. Hierarchical prefix diff + frozen rolling tail-slot diff
   const diffSummary = extractPrefixDiff(workingPrev.lastRawMessages, rawList, {
     chatMessageIds,
-    chatMeta: workingChatMeta,
-    prevChatMeta: prevRescuedChatMeta,
     lorebookHints,
     frontTrimmedIds: isSlidingWindow ? rewrittenHistory.frontTrimmedIds : new Set(),
     prevPreChatSplitIdx: isSlidingWindow ? rewrittenHistory.firstTrimmedPrevIdx : null,
     currPreChatSplitIdx,
     postCountOverride,
-    prevPrefixMessageIds: workingPrev.ledger?.prefixMessageIds || null,
-    nextMessageSeq: workingPrev.ledger?.nextMessageSeq ?? null,
   });
 
   if (!tailPlanJustCreated && activeFrozenTailSlots.length > 0) {
@@ -21526,9 +10747,6 @@ async function processRequestTurnCore({
         currPostMessages: currZone.postMessages,
       }
     );
-    if (tailSlotDiff.multimodalChanged) {
-      diffSummary.multimodalChanged = true;
-    }
     if (tailSlotDiff.hunks.length > 0) {
       diffSummary.hunks.push(...tailSlotDiff.hunks);
       diffSummary.changedChars += tailSlotDiff.changedChars;
@@ -21550,7 +10768,6 @@ async function processRequestTurnCore({
     diffSummary,
     rewrittenHistory,
     chatMessageIds,
-    chatMeta: workingChatMeta,
     settings,
     postCountOverride,
     nowMs,
@@ -21570,8 +10787,7 @@ async function processRequestTurnCore({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      activeTailPlan,
-      insertPosition
+      activeTailPlan
     );
     const opt = await applyBaselineTailLayoutIfHeavy({
       baselineState: baseFresh,
@@ -21586,12 +10802,8 @@ async function processRequestTurnCore({
       jevTracker,
       jevCallsUsed,
       nowMs,
-      isStaleFn,
     });
-    if (opt.abortedStale || isAborted()) {
-      return makeAbortedResult(opt.jevTracker || jevTracker);
-    }
-    const fresh = finalizeFreshBaseline(opt.state);
+    const fresh = opt.state;
     jevCallsUsed = opt.jevCallsUsed;
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
     return {
@@ -21606,7 +10818,7 @@ async function processRequestTurnCore({
         changeRatio: diffSummary.changeRatio,
       },
       diag: {
-        ...buildDiag(diffSummary, null, 0, 0, fresh.lorebookPool),
+        ...buildDiag(diffSummary),
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
         topSystemChars: fresh.topSystemChars || 0,
@@ -21620,18 +10832,7 @@ async function processRequestTurnCore({
   // If diff yielded zero hunks and zero baseline re-activation refs (e.g., only RAG re-ranking
   // or trailing post-chat instruction changed while semantic prefix stayed identical)
   if (diffSummary.hunks.length === 0 && !(diffSummary.baselineRefs?.length > 0)) {
-    const poolRes = evaluateActiveLorebookPool();
-    if (poolRes.poolLimitExceeded) {
-      return runLorebookPoolLimitRebase({ diffSum: diffSummary });
-    }
-
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
-    if (Array.isArray(diffSummary.nextPrefixMessageIds)) {
-      nextLedger.prefixMessageIds = diffSummary.nextPrefixMessageIds;
-    }
-    if (Number.isInteger(diffSummary.nextMessageSeq)) {
-      nextLedger.nextMessageSeq = diffSummary.nextMessageSeq;
-    }
     if (
       ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
         rewrittenHistory.growingMarkerShift) &&
@@ -21641,74 +10842,49 @@ async function processRequestTurnCore({
     }
     const postPart = partitionOutPost(diffSummary.postMessages, { allowDynamicFreeze: true });
     let nextFrozenPrefix;
-    let nextDeferredTail = [];
-    let nextActiveLorebookMsg = null;
     let verify;
     let pinnedCount = 0;
     let zeroHunkSealedTailCount = 0;
     if (isSlidingWindow) {
-      const assembled = assembleSlidingWindowPrefix({
-        basePreChat: workingFrozenPreChat,
-        prevChatMessages: prevOrdinalChatZone.chatMessages,
-        prevChatStartOffset: prevOrdinalChatZone.preChatMessages.length,
-        prevChatPart: prevOrdinalChatPart,
-        currChatMessages: currZone.chatMessages,
-        chatStartOffset: currZone.preChatMessages.length,
-        currChatPart,
-        chatMessageIds,
-        chatMeta: workingChatMeta,
-        prevChatMeta: prevRescuedChatMeta,
-        bakedDeltaTexts: splitBakedDeltaTexts,
-        ledger: nextLedger,
-        currentActiveUserId: null,
-        currentDeltaText: '',
-        insertPosition,
-        frozenTailSlots: activeFrozenTailSlots,
-        pinnedPoolMessages: collectPinnedLorebookPoolMessages(
-          poolRes.nextPool,
-          workingFrozenPreChat
-        ),
-        hoistToTop,
-        excludeDynamicNegOffsets: postPart.newlyDynamicNegOffsets,
-        extraDynamicAppended: postPart.dynamicAppendedMessages,
-        cloneLedger: false,
-      });
-      pinnedCount = assembled.pinnedTurns.length;
+      const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
+        nextLedger,
+        activeTurnIds,
+        activeUser.id
+      );
+      pinnedCount = pinnedTurns.length;
       nextLedger.firstChatId = currZone.part.firstChatId;
-      zeroHunkSealedTailCount = assembled.sealedCount;
-      const splitSliding = splitSlidingPrefixForActiveLorebook({
-        slidingMessages: assembled.messages,
-        basePreChatLen: workingFrozenPreChat.length,
-        extraDynamicCount: postPart.dynamicAppendedMessages.length,
-        activeLorebookMsg: poolRes.activeLorebookMsg,
-        insertPosition,
-        hasShiftedPostSuffix: detectedShiftedPostCount > 0,
-      });
-      nextFrozenPrefix = splitSliding.nextFrozenPrefix;
-      nextDeferredTail = splitSliding.deferredTailMessages;
-      nextActiveLorebookMsg = splitSliding.activeLorebookMsg;
+      const slidingChat = assembleSlidingChatWithDeltas(
+        currZone.chatMessages,
+        currZone.preChatMessages.length,
+        pinnedTurns,
+        anchoredTurns,
+        activeUser.id,
+        '',
+        settings?.insertPosition || 'before_last_user'
+      );
+      const pinnedDyn = collectPinnedDynamicTailMessages(
+        activeFrozenTailSlots,
+        hoistToTop,
+        postPart.newlyDynamicNegOffsets
+      );
+      const sealedSliding = sealPostPreChatSystemRoles(slidingChat, hoistToTop);
+      zeroHunkSealedTailCount = sealedSliding.demotedCount + pinnedDyn.demotedCount;
+      nextFrozenPrefix = [
+        ...workingFrozenPreChat,
+        ...pinnedDyn.messages,
+        ...sealedSliding.messages,
+        ...postPart.dynamicAppendedMessages,
+      ];
       verify = findCommonPrefix(workingFrozenPreChat, nextFrozenPrefix);
     } else {
-      const tiered = assembleTieredNonSlidingTurn({
-        workingFrozenSentPrefix,
-        workingDeferredTail,
-        baseNewTailMessages: diffSummary.newTailMessages,
-        deltaText: '',
-        newlyPooledMsg: poolRes.newlyPooledMsg,
-        activeLorebookMsg: poolRes.activeLorebookMsg,
-        dynamicAppendedMessages: postPart.dynamicAppendedMessages,
-        insertPosition,
-        hasShiftedPostSuffix: detectedShiftedPostCount > 0,
-        hoistToTop,
-      });
-      zeroHunkSealedTailCount = tiered.sealedCount;
-      nextFrozenPrefix = tiered.nextFrozenPrefix;
-      nextDeferredTail = tiered.deferredTailMessages;
-      nextActiveLorebookMsg = tiered.activeLorebookMsg;
+      const sealedNewTail = sealPostPreChatSystemRoles(diffSummary.newTailMessages, hoistToTop);
+      zeroHunkSealedTailCount = sealedNewTail.demotedCount;
+      nextFrozenPrefix = [
+        ...cloneMessages(workingFrozenSentPrefix),
+        ...sealedNewTail.messages,
+        ...postPart.dynamicAppendedMessages,
+      ];
       verify = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
-    }
-    if (nextLedger.turns.length > 0) {
-      nextLedger.frozenTurnCount += 1;
     }
     const nextTurnHistory = appendTurnHistory(
       workingPrev.turnHistory,
@@ -21718,18 +10894,12 @@ async function processRequestTurnCore({
         diffSummary: null,
         slidingWindow: isSlidingWindow,
         preChatSplitIdx: currPreChatSplitIdx,
-        chatMeta,
         postCountOverride,
         turnSeq: nextTurnSeq(workingPrev.turnHistory),
         nowMs,
       })
     );
-    const outMessages = buildTieredOutgoingMessages({
-      frozenSentPrefix: nextFrozenPrefix,
-      activeLorebookMsg: nextActiveLorebookMsg,
-      deferredTailMessages: nextDeferredTail,
-      keptPostMessages: postPart.keptPostMessages,
-    });
+    const outMessages = [...nextFrozenPrefix, ...postPart.keptPostMessages];
     const tailOptimizedNow = tailPlanJustCreated && activeFrozenTailSlots.length > 0;
     return {
       outcome: tailOptimizedNow ? 'relocated' : 'fast_path',
@@ -21744,9 +10914,6 @@ async function processRequestTurnCore({
         frozenPreChat: workingFrozenPreChat,
         frozenSentPrefix: nextFrozenPrefix,
         tailOptimizationEnabled: tailOptEnabled,
-        dynamicLorebookIsolation: dynamicLorebookEnabled,
-        lorebookPoolEnabled,
-        insertPosition,
         tailPlan: activeTailPlan,
         frozenTailSlots: activeFrozenTailSlots,
         topSystemChars: workingTopSystemChars,
@@ -21754,16 +10921,9 @@ async function processRequestTurnCore({
         lastRawMessages: cloneMessages(rawList),
         lastRawHash: currRawHash,
         lastPostMessages: postPart.keptPostMessages,
-        lastActiveLorebookMsg: nextActiveLorebookMsg,
-        lastDeferredTailMessages: nextDeferredTail,
-        lorebookPool: poolRes.nextPool,
         lastActiveUserId: activeUser.id,
         lastActiveUserHash: activeUser.messageHash,
         lastStoreMessageCount: currStoreCount,
-        lastChatWindowStartIdx: nextChatWindowStartIdx,
-        bakedChatTurns: nextBakedChatTurns,
-        lastRescuedChatMeta: currSavedRescuedMeta,
-        historicalRescuedAnchors: currHistoricalRescuedAnchors,
         lastRequestAtMs: nowMs,
         beforeLastTurn: snapshotBeforeThisTurn,
         turnHistory: nextTurnHistory,
@@ -21772,42 +10932,11 @@ async function processRequestTurnCore({
       },
       prefixPreserved: verify.preserved,
       jevResult: finalizeJevTracker(jevTracker),
-      diag: buildDiag(diffSummary, postPart, pinnedCount, zeroHunkSealedTailCount, poolRes.nextPool, poolRes),
+      diag: buildDiag(diffSummary, postPart, pinnedCount, zeroHunkSealedTailCount),
     };
   }
 
   // 8. Build 3-turn volatility profile & match against confirmed caching blueprint before Call #2
-  // M7-R1: Never apply learned blueprint reuse or emit relocated deltas when provider config is missing.
-  if (!providerReady) {
-    const fresh = finalizeFreshBaseline(
-      buildBaselineState(
-        scopeKey,
-        origRawList,
-        chatMessageIds,
-        nowMs,
-        workingPrev.blueprint || null,
-        workingPrev.turnHistory || [],
-        chatMeta,
-        0,
-        'off',
-        false,
-        false,
-        null,
-        insertPosition
-      ),
-      { enabled: false }
-    );
-    return {
-      outcome: 'fail_open',
-      reason: resolveApiProvider(settings) === 'custom' ? 'missing_custom_config' : 'missing_api_key',
-      messages: cloneMessages(origRawList),
-      nextScopeState: fresh,
-      prefixPreserved: false,
-      jevResult: finalizeJevTracker(jevTracker),
-      diag: buildDiag(diffSummary),
-    };
-  }
-
   const threeTurnProfile = buildThreeTurnProfile({
     prevTurnHistory: workingPrev.turnHistory,
     currRawMessages: rawList,
@@ -21815,7 +10944,6 @@ async function processRequestTurnCore({
     diffSummary,
     slidingWindow: isSlidingWindow,
     preChatSplitIdx: currPreChatSplitIdx,
-    chatMeta,
     postCountOverride,
     nowMs,
   });
@@ -21834,28 +10962,24 @@ async function processRequestTurnCore({
   if (hunksNeedingJev.length > 0) {
     // Call #2: System One decision model for unconfirmed/new/anomalous hunks — Fail-Open on error
     if (!hasUsableProviderConfig(settings, apiKey) || typeof evaluateJevFn !== 'function') {
-      const fresh = finalizeFreshBaseline(
-        buildBaselineState(
-          scopeKey,
-          origRawList,
-          chatMessageIds,
-          nowMs,
-          workingPrev.blueprint || null,
-          workingPrev.turnHistory || [],
-          chatMeta,
-          detectedShiftedPostCount,
-          'off',
-          false,
-          false,
-          null,
-          insertPosition
-        ),
-        { enabled: false }
+      const fresh = buildBaselineState(
+        scopeKey,
+        rawList,
+        chatMessageIds,
+        nowMs,
+        workingPrev.blueprint || null,
+        workingPrev.turnHistory || [],
+        chatMeta,
+        detectedShiftedPostCount,
+        'off',
+        false,
+        false,
+        null
       );
       return {
         outcome: 'fail_open',
         reason: resolveApiProvider(settings) === 'custom' ? 'missing_custom_config' : 'missing_api_key',
-        messages: cloneMessages(origRawList),
+        messages: cloneMessages(rawList),
         nextScopeState: fresh,
         prefixPreserved: false,
         jevResult: finalizeJevTracker(jevTracker),
@@ -21873,141 +10997,36 @@ async function processRequestTurnCore({
     const remainingBatchesForCall2 = shouldReserveForCall3
       ? remainingCallsBeforeCall2 - 1
       : remainingCallsBeforeCall2;
-    if (isAborted()) {
-      return makeAbortedResult(jevTracker);
-    }
-    let diffJevRes = await evaluateJevFn({
+    const diffJevRes = await evaluateJevFn({
       hunks: hunksNeedingJev.map((x) => x.hunk),
       apiKey,
       settings,
       threeTurnProfile,
       maxBatches: remainingBatchesForCall2,
     });
-    if (isAborted()) {
-      if (diffJevRes && Number(diffJevRes.callCount || 0) > 0) {
-        recordJevStage(jevTracker, 'diff_decisions', diffJevRes, { fatal: false });
-      }
-      return makeAbortedResult(jevTracker);
-    }
-    // M2-R2: If Call #3 reservation left too few batches for actual UTF-8 byte packing,
-    // release the optional refinement reservation (0 HTTP calls spent) and retry with full budget.
-    if (
-      diffJevRes &&
-      !diffJevRes.ok &&
-      diffJevRes.reason === 'batch_capacity_exceeded' &&
-      remainingBatchesForCall2 < remainingCallsBeforeCall2
-    ) {
-      if (isAborted()) {
-        return makeAbortedResult(jevTracker);
-      }
-      diffJevRes = await evaluateJevFn({
-        hunks: hunksNeedingJev.map((x) => x.hunk),
-        apiKey,
-        settings,
-        threeTurnProfile,
-        maxBatches: remainingCallsBeforeCall2,
-      });
-      if (isAborted()) {
-        if (diffJevRes && Number(diffJevRes.callCount || 0) > 0) {
-          recordJevStage(jevTracker, 'diff_decisions', diffJevRes, { fatal: false });
-        }
-        return makeAbortedResult(jevTracker);
-      }
-    }
-    if (diffJevRes && !diffJevRes.ok && diffJevRes.reason === 'batch_capacity_exceeded') {
-      // Hunks exceeded the strict per-turn batch / UTF-8 byte budget: cleanly rebase instead of
-      // silently dropping overflow hunks or burning wasted API calls (M2).
-      const baseFresh = buildResetState(
+    jevCallsUsed += diffJevRes?.callCount || 1;
+    recordJevStage(jevTracker, 'diff_decisions', diffJevRes, { fatal: true });
+
+    if (!diffJevRes || !diffJevRes.ok) {
+      const fresh = buildBaselineState(
         scopeKey,
         rawList,
         chatMessageIds,
         nowMs,
-        'jev_batch_capacity_exceeded',
-        workingPrev,
-        null,
+        workingPrev.blueprint || null,
+        workingPrev.turnHistory || [],
         chatMeta,
         detectedShiftedPostCount,
-        promotionMode,
-        hoistToTop,
-        tailOptEnabled,
-        null,
-        insertPosition
-      );
-      const opt = await applyBaselineTailLayoutIfHeavy({
-        baselineState: baseFresh,
-        rawList,
-        chatMessageIds,
-        activeUser,
-        tailOptEnabled,
-        apiKey,
-        settings,
-        evaluateTailLayoutFn,
-        maxJevCalls,
-        jevTracker,
-        jevCallsUsed,
-        nowMs,
-        isStaleFn,
-      });
-      if (opt.abortedStale || isAborted()) {
-        return makeAbortedResult(opt.jevTracker || jevTracker);
-      }
-      const fresh = finalizeFreshBaseline(opt.state);
-      jevCallsUsed = opt.jevCallsUsed;
-      const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
-      return {
-        outcome: 'auto_rebase',
-        reason: 'jev_batch_capacity_exceeded',
-        messages: assembleBaselineMessages(fresh),
-        nextScopeState: fresh,
-        prefixPreserved: false,
-        jevResult: finalizeJevTracker(opt.jevTracker || jevTracker),
-        diag: {
-          ...buildDiag(diffSummary, null, 0, 0, fresh.lorebookPool),
-          overflowCount: Number(diffJevRes.overflowCount || 0),
-          promotedSystem: fresh.promotedSystemCount || 0,
-          hoistedSystem: fresh.hoistedSystemCount || 0,
-          ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
-          topSystemChars: fresh.topSystemChars || 0,
-          hoistedTailSlots: freshTailKinds.hoistedTailSlots,
-          frozenMemorySlots: freshTailKinds.frozenMemorySlots,
-          jevCallsUsed,
-        },
-      };
-    }
-    jevCallsUsed += Number.isFinite(Number(diffJevRes?.callCount))
-      ? Number(diffJevRes.callCount)
-      : 1;
-    recordJevStage(jevTracker, 'diff_decisions', diffJevRes, { fatal: true });
-
-    if (!diffJevRes || !diffJevRes.ok) {
-      const fresh = finalizeFreshBaseline(
-        buildBaselineState(
-          scopeKey,
-          origRawList,
-          chatMessageIds,
-          nowMs,
-          workingPrev.blueprint || null,
-          workingPrev.turnHistory || [],
-          chatMeta,
-          detectedShiftedPostCount,
-          'off',
-          false,
-          false,
-          null,
-          insertPosition
-        ),
-        {
-          enabled: false,
-          recordDynamicSetting: dynamicLorebookEnabled,
-          recordPoolSetting: lorebookPoolEnabled,
-          isolatedBaseline: false,
-        }
+        'off',
+        false,
+        false,
+        null
       );
       return {
         outcome: 'fail_open',
         reason: diffJevRes?.reason || 'jev_error',
         error: diffJevRes?.error || 'Jev 호출 실패',
-        messages: cloneMessages(origRawList),
+        messages: cloneMessages(rawList),
         nextScopeState: fresh,
         prefixPreserved: false,
         jevResult: finalizeJevTracker(jevTracker),
@@ -22024,23 +11043,20 @@ async function processRequestTurnCore({
   // 9. Post-Jev Epoch Reset evaluation
   const postReset = evaluatePostJevEpochReset(diffSummary.hunks, decisions, settings);
   if (postReset.shouldReset) {
-    const fresh = finalizeFreshBaseline(
-      buildResetState(
-        scopeKey,
-        rawList,
-        chatMessageIds,
-        nowMs,
-        postReset.reason,
-        workingPrev,
-        null,
-        chatMeta,
-        detectedShiftedPostCount,
-        promotionMode,
-        hoistToTop,
-        tailOptEnabled,
-        activeTailPlan,
-        insertPosition
-      )
+    const fresh = buildResetState(
+      scopeKey,
+      rawList,
+      chatMessageIds,
+      nowMs,
+      postReset.reason,
+      workingPrev,
+      null,
+      chatMeta,
+      detectedShiftedPostCount,
+      promotionMode,
+      hoistToTop,
+      tailOptEnabled,
+      activeTailPlan
     );
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
     return {
@@ -22051,7 +11067,7 @@ async function processRequestTurnCore({
       prefixPreserved: false,
       jevResult: finalizeJevTracker(jevTracker),
       diag: {
-        ...buildDiag(diffSummary, null, 0, 0, fresh.lorebookPool),
+        ...buildDiag(diffSummary),
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
         topSystemChars: fresh.topSystemChars || 0,
@@ -22068,18 +11084,11 @@ async function processRequestTurnCore({
     hunks: diffSummary.hunks,
     decisions,
     windowTurns: threeTurnProfile.windowTurns,
-    currentTurnSeq: threeTurnProfile.currHistoryEntry?.turnSeq ?? null,
     resolvedModel: jevTracker.resolvedModel || workingPrev.blueprint?.resolvedModel || '',
     nowMs,
   });
 
   const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
-  if (Array.isArray(diffSummary.nextPrefixMessageIds)) {
-    nextLedger.prefixMessageIds = diffSummary.nextPrefixMessageIds;
-  }
-  if (Number.isInteger(diffSummary.nextMessageSeq)) {
-    nextLedger.nextMessageSeq = diffSummary.nextMessageSeq;
-  }
   if (
     ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
       rewrittenHistory.growingMarkerShift) &&
@@ -22090,39 +11099,7 @@ async function processRequestTurnCore({
   let slidingPinnedTurns = [];
   let slidingAnchoredTurns = [];
   if (isSlidingWindow) {
-    const slidingIds = buildSlidingActiveTurnIds(
-      currZone.chatMessages,
-      currZone.preChatMessages.length,
-      chatMessageIds,
-      chatMeta,
-      currChatPart
-    );
-    const { occMapById } = alignSlidingChatCorrespondence(
-      prevOrdinalChatZone.chatMessages,
-      prevOrdinalChatZone.preChatMessages.length,
-      currZone.chatMessages,
-      currZone.preChatMessages.length,
-      chatMessageIds,
-      chatMeta,
-      {
-        prevChatMeta: prevRescuedChatMeta,
-        prevCanonicalPart: prevOrdinalChatPart,
-        currCanonicalPart: currChatPart,
-      }
-    );
-    const currentActiveOrdinal = computeAnchorSameIdOrdinal(
-      currZone.chatMessages,
-      currZone.preChatMessages.length,
-      activeUser.id,
-      chatMessageIds,
-      chatMeta,
-      currChatPart
-    );
-    const parted = partitionSlidingLedgerTurns(nextLedger, slidingIds, activeUser.id, {
-      occMapById,
-      currentActiveOrdinal,
-      bakedDeltaTexts: splitBakedDeltaTexts,
-    });
+    const parted = partitionSlidingLedgerTurns(nextLedger, activeTurnIds, activeUser.id);
     slidingPinnedTurns = parted.pinnedTurns;
     slidingAnchoredTurns = parted.anchoredTurns;
     nextLedger.firstChatId = currZone.part.firstChatId;
@@ -22130,210 +11107,7 @@ async function processRequestTurnCore({
   const carriedEvictedItems = [];
 
   const priorLatestByKey = new Map();
-  const keysCoveringField = new Map(); // coveredFieldKey -> Set<itemKey>
-  const childrenByContainer = new Map(); // ancestorContainerKey -> Set<itemKey>
-  const incompleteParentsByContainer = new Map(); // containerKey -> Map<itemKey, { ownerLabel, subParaScope }>
-  const itemsByContainer = new Map(); // scopeContainer -> Map<itemKey, { ownerLabel, coveredFieldKeys }>
-  const itemsByContainerOwner = new Map(); // `${scopeContainer}\0${owner}` -> Map<itemKey, { subParaScope, coveredFieldKeys }>
-  const itemsByOwnerParaOrd = new Map(); // `${scopeContainer}\0${owner}\0${ord}` -> Map<itemKey, subParaScope>
-  const occKeysByFieldBase = new Map(); // baseFieldKey (without :occN) -> Set<occItemKey>
-  const wholeMessageKeysByScope = new Map(); // wholeMessageKey -> Set<itemKey>
-  const ownerMatchesKey = (ownerLabel, targetKey) => {
-    if (!ownerLabel) return true;
-    const ownerTag = `:owner:${encodeFieldToken(ownerLabel)}`;
-    if (!targetKey.includes(':owner:')) return true;
-    return targetKey.endsWith(ownerTag) || targetKey.includes(`${ownerTag}:`);
-  };
-  const subScopeCompatible = (aOwner, aSub, bOwner, bSub, bKey) => {
-    if (aOwner && bOwner && aOwner !== bOwner) return false;
-    if (aOwner && !bOwner && bKey && !ownerMatchesKey(aOwner, bKey)) return false;
-    if (aSub && bSub && aSub !== bSub) return false;
-    return true;
-  };
-  const borrowedRefsBySourceKey = new Map();
-  const borrowedRefsBySourceLabel = new Map();
-  const invalidateBorrowedDependents = (sourceKey, sourceLabel, selfKey) => {
-    if (sourceKey) {
-      const deps = borrowedRefsBySourceKey.get(sourceKey);
-      if (deps) {
-        for (const depKey of [...deps]) {
-          if (depKey === selfKey) continue;
-          const dep = priorLatestByKey.get(depKey);
-          if (dep && dep.borrowedRef) {
-            dep.hash = null;
-            dep.refInvalidated = true;
-          }
-        }
-        borrowedRefsBySourceKey.delete(sourceKey);
-      }
-    }
-    if (sourceLabel) {
-      const labelDeps = borrowedRefsBySourceLabel.get(sourceLabel);
-      if (labelDeps) {
-        for (const depKey of [...labelDeps]) {
-          if (depKey === selfKey) continue;
-          const dep = priorLatestByKey.get(depKey);
-          if (dep && dep.borrowedRef && dep.contentLabel === sourceLabel) {
-            dep.hash = null;
-            dep.refInvalidated = true;
-          }
-        }
-        borrowedRefsBySourceLabel.delete(sourceLabel);
-      }
-    }
-  };
-  const invalidatePriorKey = (k, selfKey) => {
-    if (!k || k === selfKey) return;
-    const prev = priorLatestByKey.get(k);
-    if (prev) {
-      const prevLabel = !prev.borrowedRef ? prev.contentLabel : null;
-      prev.hash = null;
-      prev.refInvalidated = true;
-      invalidateBorrowedDependents(k, prevLabel, selfKey);
-    } else {
-      invalidateBorrowedDependents(k, null, selfKey);
-    }
-  };
-  const invalidateKeyAndHolders = (targetKey, selfKey) => {
-    invalidatePriorKey(targetKey, selfKey);
-    const holders = keysCoveringField.get(targetKey);
-    if (holders) {
-      for (const hKey of holders) {
-        invalidatePriorKey(hKey, selfKey);
-      }
-    }
-  };
-  const registerOccKey = (k) => {
-    if (typeof k !== 'string') return;
-    const occReg = k.match(/^(.*:field:[^:]+):occ\d+$/);
-    if (occReg) {
-      let s = occKeysByFieldBase.get(occReg[1]);
-      if (!s) {
-        s = new Set();
-        occKeysByFieldBase.set(occReg[1], s);
-      }
-      s.add(k);
-    }
-  };
-  const invalidateItemWithCovered = (pKey, pInfo, selfKey = null) => {
-    invalidateKeyAndHolders(pKey, selfKey);
-    if (Array.isArray(pInfo?.coveredFieldKeys)) {
-      for (const fk of pInfo.coveredFieldKeys) {
-        invalidateKeyAndHolders(fk, selfKey);
-      }
-    }
-  };
   for (const turn of nextLedger.turns) {
-    // Step 1 (turn-level structural invalidations BEFORE replaying this turn's emitted items):
-    // Apply deduplicated `scopeSnapshots` (`complete` exact-set vs `overflow`/`unknown` conservative
-    // invalidation, H1-R29) and explicit `invalidatedKeys` from deleted owners/fields/messages (H1-R30).
-    if (turn.scopeSnapshots && typeof turn.scopeSnapshots === 'object') {
-      for (const [snapScope, snap] of Object.entries(turn.scopeSnapshots)) {
-        if (!snap || typeof snap !== 'object') continue;
-        const prevInContainer = itemsByContainer.get(snapScope);
-        if (prevInContainer) {
-          if (snap.ownerCoverage === 'overflow' || snap.ownerCoverage === 'unknown') {
-            for (const [pKey, pInfo] of prevInContainer.entries()) {
-              invalidateItemWithCovered(pKey, pInfo, null);
-            }
-          } else if (snap.ownerCoverage === 'complete' && Array.isArray(snap.activeOwners)) {
-            const activeOwners = new Set(snap.activeOwners);
-            for (const [pKey, pInfo] of prevInContainer.entries()) {
-              if (pInfo.ownerLabel && !activeOwners.has(pInfo.ownerLabel)) {
-                invalidateItemWithCovered(pKey, pInfo, null);
-              }
-            }
-          }
-        }
-        if (snap.subScopesByOwner && typeof snap.subScopesByOwner === 'object') {
-          for (const [ow, subSnap] of Object.entries(snap.subScopesByOwner)) {
-            if (!subSnap || typeof subSnap !== 'object') continue;
-            const prevForOwner = itemsByContainerOwner.get(`${snapScope}\0${ow}`);
-            if (!prevForOwner) continue;
-            if (subSnap.coverage === 'overflow' || subSnap.coverage === 'unknown') {
-              for (const [pKey, pInfo] of prevForOwner.entries()) {
-                if (pInfo.subParaScope && pInfo.subParaScope !== 'main') {
-                  invalidateItemWithCovered(pKey, pInfo, null);
-                }
-              }
-            } else if (subSnap.coverage === 'complete' && Array.isArray(subSnap.activeSubScopes)) {
-              const activeSubs = new Set(subSnap.activeSubScopes);
-              for (const [pKey, pInfo] of prevForOwner.entries()) {
-                if (
-                  pInfo.subParaScope &&
-                  pInfo.subParaScope !== 'main' &&
-                  !activeSubs.has(pInfo.subParaScope)
-                ) {
-                  invalidateItemWithCovered(pKey, pInfo, null);
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-    const turnWholeInvalidatedPrefixes = new Set();
-    const turnInvalidatedKeySet = new Set();
-    if (Array.isArray(turn.wholeMessageInvalidatedScopes)) {
-      for (const scopeBase of turn.wholeMessageInvalidatedScopes) {
-        if (typeof scopeBase !== 'string' || !scopeBase) continue;
-        const msgPrefix = `${scopeBase}:`;
-        turnWholeInvalidatedPrefixes.add(msgPrefix);
-        for (const existingKey of priorLatestByKey.keys()) {
-          if (existingKey.startsWith(msgPrefix)) {
-            invalidatePriorKey(existingKey, null);
-          }
-        }
-      }
-    }
-    if (Array.isArray(turn.invalidatedKeys)) {
-      for (const invKey of turn.invalidatedKeys) {
-        turnInvalidatedKeySet.add(invKey);
-        invalidateKeyAndHolders(invKey, null);
-        const containerChildren = childrenByContainer.get(invKey);
-        if (containerChildren) {
-          for (const childKey of containerChildren) {
-            turnInvalidatedKeySet.add(childKey);
-            invalidatePriorKey(childKey, null);
-          }
-        }
-        const incompleteParents = incompleteParentsByContainer.get(invKey);
-        if (incompleteParents) {
-          for (const pKey of incompleteParents.keys()) {
-            turnInvalidatedKeySet.add(pKey);
-            invalidatePriorKey(pKey, null);
-          }
-        }
-      }
-    }
-    if (Array.isArray(turn.invalidatedSelfOnlyKeys)) {
-      for (const selfOnlyKey of turn.invalidatedSelfOnlyKeys) {
-        turnInvalidatedKeySet.add(selfOnlyKey);
-        invalidatePriorKey(selfOnlyKey, null);
-        const incompleteParents = incompleteParentsByContainer.get(selfOnlyKey);
-        if (incompleteParents) {
-          for (const pKey of incompleteParents.keys()) {
-            turnInvalidatedKeySet.add(pKey);
-            invalidatePriorKey(pKey, null);
-          }
-        }
-        const wmHolders = wholeMessageKeysByScope.get(selfOnlyKey);
-        if (wmHolders) {
-          for (const wmKey of wmHolders) {
-            turnInvalidatedKeySet.add(wmKey);
-            invalidatePriorKey(wmKey, null);
-          }
-        }
-      }
-    }
-    const isKeyInvalidatedInTurn = (k) => {
-      if (!k) return false;
-      if (turnInvalidatedKeySet.has(k)) return true;
-      for (const pref of turnWholeInvalidatedPrefixes) {
-        if (k.startsWith(pref)) return true;
-      }
-      return false;
-    };
     for (const item of turn.items || []) {
       if (item.mode === 'baseline_ref') continue;
       const textLen = typeof item.text === 'string' ? item.text.length : Number(item.textLen || 0);
@@ -22341,337 +11115,19 @@ async function processRequestTurnCore({
         typeof item.text === 'string'
           ? estimateTokens(item.text)
           : Number(item.textTokens || Math.ceil(textLen / 4));
-      const covered = Array.isArray(item.coveredFieldKeys) ? item.coveredFieldKeys : null;
-      const ancestors = Array.isArray(item.ancestorContainerKeys)
-        ? item.ancestorContainerKeys
-        : item.containerKey
-          ? [item.containerKey]
-          : null;
-      const scopeContainer =
-        item.containerKey ||
-        item.wholeMessageKey ||
-        (Array.isArray(ancestors) ? ancestors[0] : null) ||
-        null;
-      // Shift-immune disappearance invalidation: whenever a turn observes the exact active
-      // owners in `scopeContainer` or exact active non-main sub-scopes under `(scopeContainer, owner)`,
-      // invalidate any prior owner or sub-scope that disappeared on that turn (even when sibling
-      // paragraph insertions/deletions shifted ordinals, H1-R26 / H1-R28).
-      if (scopeContainer && Array.isArray(item.activeContainerOwners)) {
-        const activeOwners = new Set(item.activeContainerOwners);
-        const prevInContainer = itemsByContainer.get(scopeContainer);
-        if (prevInContainer) {
-          for (const [pKey, pInfo] of prevInContainer.entries()) {
-            if (pInfo.ownerLabel && !activeOwners.has(pInfo.ownerLabel)) {
-              invalidateKeyAndHolders(pKey, item.key);
-              if (Array.isArray(pInfo.coveredFieldKeys)) {
-                for (const fk of pInfo.coveredFieldKeys) {
-                  invalidateKeyAndHolders(fk, item.key);
-                }
-              }
-            }
-          }
-        }
-      }
-      if (scopeContainer && item.ownerLabel && Array.isArray(item.activeOwnerSubScopes)) {
-        const activeSubs = new Set(item.activeOwnerSubScopes);
-        const coKey = `${scopeContainer}\0${item.ownerLabel}`;
-        const prevForOwner = itemsByContainerOwner.get(coKey);
-        if (prevForOwner) {
-          for (const [pKey, pInfo] of prevForOwner.entries()) {
-            if (
-              pInfo.subParaScope &&
-              pInfo.subParaScope !== 'main' &&
-              !activeSubs.has(pInfo.subParaScope)
-            ) {
-              invalidateKeyAndHolders(pKey, item.key);
-              if (Array.isArray(pInfo.coveredFieldKeys)) {
-                for (const fk of pInfo.coveredFieldKeys) {
-                  invalidateKeyAndHolders(fk, item.key);
-                }
-              }
-            }
-          }
-        }
-      }
-      // Cross-granularity & nested container bidirectional invalidation:
-      // 1. An outer container (L2 / L3 / L4) update invalidates every descendant field/child ref.
-      // 2. A child/field/compound update invalidates every overlapping field/compound ref AND
-      //    every enclosing ancestor container (L2 / L3 / L4) ref AND any incomplete-coverage parent.
-      if (item.mode !== 'ref') {
-        const containerChildren = childrenByContainer.get(item.key);
-        if (containerChildren) {
-          for (const childKey of containerChildren) {
-            invalidatePriorKey(childKey, item.key);
-          }
-        }
-        if (item.isWholeMessage && item.wholeMessageKey) {
-          const msgChildren = childrenByContainer.get(item.wholeMessageKey);
-          if (msgChildren) {
-            for (const childKey of msgChildren) {
-              invalidatePriorKey(childKey, item.key);
-            }
-          }
-        }
-        if (item.coverageIncomplete && scopeContainer) {
-          const scopeChildren = childrenByContainer.get(scopeContainer);
-          if (scopeChildren) {
-            for (const childKey of scopeChildren) {
-              const childMeta = priorLatestByKey.get(childKey);
-              if (
-                !subScopeCompatible(
-                  item.ownerLabel || null,
-                  item.subParaScope || null,
-                  childMeta?.ownerLabel || null,
-                  childMeta?.subParaScope || null,
-                  childKey
-                )
-              ) {
-                continue;
-              }
-              invalidatePriorKey(childKey, item.key);
-            }
-          }
-        }
-        // Fallback ONLY when neither per-item `activeOwnerSubScopes` nor turn-level complete
-        // `scopeSnapshots[scopeContainer].subScopesByOwner[owner]` is present (legacy/uncapped):
-        // when complete turn-level coverage exists, Step 1 already invalidated disappeared sub-scopes
-        // accurately without breaking shifted-but-present sub-scopes like `Inventory` (H1-R36).
-        const turnHasCompleteOwnerSubScopeSnap = Boolean(
-          scopeContainer &&
-            item.ownerLabel &&
-            turn.scopeSnapshots?.[scopeContainer]?.subScopesByOwner?.[item.ownerLabel]?.coverage === 'complete'
-        );
-        if (
-          !Array.isArray(item.activeOwnerSubScopes) &&
-          !turnHasCompleteOwnerSubScopeSnap &&
-          scopeContainer &&
-          item.ownerLabel &&
-          Number.isInteger(item.ownerSubParaOrdinal) &&
-          item.ownerSubParaOrdinal >= 1 &&
-          item.subParaScope
-        ) {
-          const ordKey = `${scopeContainer}\0${item.ownerLabel}\0${item.ownerSubParaOrdinal}`;
-          const prevAtOrd = itemsByOwnerParaOrd.get(ordKey);
-          if (prevAtOrd) {
-            for (const [pKey, pSub] of prevAtOrd.entries()) {
-              if (pSub && pSub !== item.subParaScope) {
-                invalidateKeyAndHolders(pKey, item.key);
-              }
-            }
-          }
-        }
-        // Invalidate across bare <-> :occN multiplicity flips for the exact same scoped field base,
-        // propagating to covering parent paragraphs too (H1-R17, H1-R25)!
-        const invalidateFieldMultiplicity = (fk) => {
-          if (typeof fk !== 'string') return;
-          const m = fk.match(/^(.*:field:[^:]+)(:occ\d+)?$/);
-          if (!m) return;
-          const baseFieldKey = m[1];
-          if (m[2]) {
-            invalidateKeyAndHolders(baseFieldKey, item.key);
-          } else {
-            const prevOccs = occKeysByFieldBase.get(baseFieldKey);
-            if (prevOccs) {
-              for (const ok of prevOccs) invalidateKeyAndHolders(ok, item.key);
-            }
-          }
-        };
-        invalidateFieldMultiplicity(item.key);
-        if (covered) {
-          for (const fk of covered) {
-            invalidateKeyAndHolders(fk, item.key);
-            invalidateFieldMultiplicity(fk);
-          }
-        }
-        if (ancestors) {
-          for (const ancKey of ancestors) {
-            invalidatePriorKey(ancKey, item.key);
-            const incompleteParents = incompleteParentsByContainer.get(ancKey);
-            if (incompleteParents) {
-              for (const [pKey, pMeta] of incompleteParents.entries()) {
-                if (
-                  !subScopeCompatible(
-                    pMeta?.ownerLabel || null,
-                    pMeta?.subParaScope || null,
-                    item.ownerLabel || null,
-                    item.subParaScope || null,
-                    item.key
-                  )
-                ) {
-                  continue;
-                }
-                invalidatePriorKey(pKey, item.key);
-              }
-            }
-            const wmHolders = wholeMessageKeysByScope.get(ancKey);
-            if (wmHolders) {
-              for (const wmKey of wmHolders) {
-                invalidatePriorKey(wmKey, item.key);
-              }
-            }
-          }
-        }
-      }
-      // Prevent reference replay from resurrecting any key invalidated in the same turn or
-      // referencing a source key/label that was invalidated or superseded (H2-R5, H2-R7).
-      if (item.mode === 'ref') {
-        const srcEntry = item.refSourceKey ? priorLatestByKey.get(item.refSourceKey) : null;
-        const refSourceInvalidated = Boolean(
-          item.refSourceKey &&
-            (isKeyInvalidatedInTurn(item.refSourceKey) ||
-              !srcEntry ||
-              srcEntry.refInvalidated ||
-              (item.contentLabel && srcEntry.contentLabel !== item.contentLabel))
-        );
-        if (isKeyInvalidatedInTurn(item.key) || refSourceInvalidated) {
-          continue;
-        }
-      } else {
-        // When an owning key emits a fresh `update` or `full` entry, invalidate any cross-slot
-        // borrowed refs that still depended on the superseded source key or label (H2-R7).
-        const prevAtItemKey = priorLatestByKey.get(item.key);
-        const oldOwnedLabel =
-          item.replaces ||
-          (prevAtItemKey && !prevAtItemKey.borrowedRef && prevAtItemKey.contentLabel !== item.contentLabel
-            ? prevAtItemKey.contentLabel
-            : null);
-        if (oldOwnedLabel || (prevAtItemKey && !prevAtItemKey.borrowedRef)) {
-          invalidateBorrowedDependents(item.key, oldOwnedLabel, item.key);
-        }
-      }
-      const isBorrowedRef = Boolean(item.mode === 'ref' && (item.refSourceKey || item.borrowedRef));
       priorLatestByKey.set(item.key, {
         hash: item.hash,
         contentLabel: item.contentLabel,
         shortLabel: item.shortLabel,
         textLen,
         textTokens,
-        refInvalidated: false,
-        borrowedRef: isBorrowedRef,
-        refSourceKey: item.refSourceKey || null,
-        allowCrossKeyContentRef: Boolean(item.allowCrossKeyContentRef),
-        ownerLabel: item.ownerLabel ?? null,
-        subParaScope: item.subParaScope ?? null,
-        containerLineCount: Number.isInteger(item.containerLineCount) ? item.containerLineCount : null,
       });
-      if (isBorrowedRef) {
-        if (item.refSourceKey) {
-          let sDeps = borrowedRefsBySourceKey.get(item.refSourceKey);
-          if (!sDeps) {
-            sDeps = new Set();
-            borrowedRefsBySourceKey.set(item.refSourceKey, sDeps);
-          }
-          sDeps.add(item.key);
-        }
-        if (item.contentLabel) {
-          let lDeps = borrowedRefsBySourceLabel.get(item.contentLabel);
-          if (!lDeps) {
-            lDeps = new Set();
-            borrowedRefsBySourceLabel.set(item.contentLabel, lDeps);
-          }
-          lDeps.add(item.key);
-        }
-      }
-      registerOccKey(item.key);
-      if (scopeContainer && item.ownerLabel) {
-        let cm = itemsByContainer.get(scopeContainer);
-        if (!cm) {
-          cm = new Map();
-          itemsByContainer.set(scopeContainer, cm);
-        }
-        cm.set(item.key, { ownerLabel: item.ownerLabel, coveredFieldKeys: covered });
-        const coKey = `${scopeContainer}\0${item.ownerLabel}`;
-        let om = itemsByContainerOwner.get(coKey);
-        if (!om) {
-          om = new Map();
-          itemsByContainerOwner.set(coKey, om);
-        }
-        om.set(item.key, { subParaScope: item.subParaScope || null, coveredFieldKeys: covered });
-      }
-      if (
-        scopeContainer &&
-        item.ownerLabel &&
-        Number.isInteger(item.ownerSubParaOrdinal) &&
-        item.ownerSubParaOrdinal >= 1 &&
-        item.subParaScope
-      ) {
-        const ordKey = `${scopeContainer}\0${item.ownerLabel}\0${item.ownerSubParaOrdinal}`;
-        let pm = itemsByOwnerParaOrd.get(ordKey);
-        if (!pm) {
-          pm = new Map();
-          itemsByOwnerParaOrd.set(ordKey, pm);
-        }
-        pm.set(item.key, item.subParaScope);
-      }
-      if (item.coverageIncomplete && scopeContainer) {
-        let ip = incompleteParentsByContainer.get(scopeContainer);
-        if (!ip) {
-          ip = new Map();
-          incompleteParentsByContainer.set(scopeContainer, ip);
-        }
-        ip.set(item.key, {
-          ownerLabel: item.ownerLabel || null,
-          subParaScope: item.subParaScope || null,
-        });
-      }
-      if (ancestors) {
-        for (const ancKey of ancestors) {
-          if (!ancKey || ancKey === item.key) continue;
-          let cs = childrenByContainer.get(ancKey);
-          if (!cs) {
-            cs = new Set();
-            childrenByContainer.set(ancKey, cs);
-          }
-          cs.add(item.key);
-        }
-      }
-      if (item.isWholeMessage && item.wholeMessageKey) {
-        let ws = wholeMessageKeysByScope.get(item.wholeMessageKey);
-        if (!ws) {
-          ws = new Set();
-          wholeMessageKeysByScope.set(item.wholeMessageKey, ws);
-        }
-        ws.add(item.key);
-      }
-      if (covered) {
-        for (const fk of covered) {
-          registerOccKey(fk);
-          let s = keysCoveringField.get(fk);
-          if (!s) {
-            s = new Set();
-            keysCoveringField.set(fk, s);
-          }
-          s.add(item.key);
-        }
-      }
     }
   }
-  // Exclude currently disappearing whole-message scopes from cross-key reference selection so
-  // a simultaneous same-turn cross-slot transfer can NEVER borrow a disappearing card's ref (H2-R5).
-  const disappearingScopePrefixesThisTurn = new Set();
-  for (const h of diffSummary.hunks) {
-    if (h.changeKind === 'removed' && h.isWholeMessageRemoved) {
-      const smid =
-        h.stableMessageId ||
-        (h.isFrozenTailSlot ? `slot${Math.abs(h.messageIndex)}` : `idx${h.messageIndex}`);
-      disappearingScopePrefixesThisTurn.add(`msg:${h.role}:${smid}:`);
-    }
-  }
-  const isDisappearingThisTurn = (k) => {
-    if (!k || disappearingScopePrefixesThisTurn.size === 0) return false;
-    for (const pref of disappearingScopePrefixesThisTurn) {
-      if (k.startsWith(pref)) return true;
-    }
-    return false;
-  };
   const priorActiveByContentHash = new Map();
   for (const [key, info] of priorLatestByKey.entries()) {
     if (
-      info.allowCrossKeyContentRef &&
       info.hash &&
-      !info.refInvalidated &&
-      !info.borrowedRef &&
-      !isDisappearingThisTurn(key) &&
       info.textTokens >= MIN_EPOCH_CONTENT_REF_TOKENS &&
       !priorActiveByContentHash.has(info.hash)
     ) {
@@ -22684,208 +11140,9 @@ async function processRequestTurnCore({
     nextLedger.turns.reduce((max, t) => Math.max(max, Number(t.label) || 0), 0) + 1;
   let ignoredCount = 0;
 
-  // Emit model-visible removal notices for fields deleted inside a `modified` hunk whenever
-  // NO active replacement in the same message unambiguously covers the deleted scope (e.g. Jev
-  // chose `L0_line`, or Call #3 tightened `L2_section` -> `L0_line`, or the deleted field belonged
-  // to a different container/root scope than the selected replacement, H1-R41).
-  const isScopeCoveredByCandidate = (scopeRm, cand) => {
-    if (!scopeRm || !cand) return false;
-    if (cand.level === 'L4_message') return true;
-    if (
-      (cand.level === 'L2_section' || cand.level === 'L3_parent') &&
-      cand.containerInstanceId &&
-      !scopeRm.explicitRootScope
-    ) {
-      if (
-        scopeRm.containerInstanceId === cand.containerInstanceId ||
-        (Array.isArray(scopeRm.ancestorContainerIds) &&
-          scopeRm.ancestorContainerIds.includes(cand.containerInstanceId))
-      ) {
-        return true;
-      }
-    }
-    if (
-      cand.level === 'L1_paragraph' &&
-      cand.ownerLabel &&
-      cand.subParaScope &&
-      !scopeRm.hasUnownedDeletedField &&
-      !scopeRm.hasUnscopedDeletedField &&
-      (scopeRm.explicitRootScope
-        ? !cand.containerInstanceId
-        : Boolean(cand.containerInstanceId) && scopeRm.containerInstanceId === cand.containerInstanceId) &&
-      Array.isArray(scopeRm.removedOwners) &&
-      scopeRm.removedOwners.length === 1 &&
-      scopeRm.removedOwners[0].key === cand.ownerLabel &&
-      Array.isArray(scopeRm.removedSubScopes) &&
-      scopeRm.removedSubScopes.length === 1 &&
-      scopeRm.removedSubScopes[0] === cand.subParaScope
-    ) {
-      return true;
-    }
-    return false;
-  };
-
-  const formatNarrativeExcerpt = (line) => {
-    const clean = String(line || '').replace(/\s+/g, ' ').trim();
-    if (clean.length <= 220) return clean;
-    return `${clean.slice(0, 84)}…${clean.slice(-28)}`;
-  };
-  const formatRemovalNoticeDetail = (scopeRm, isWholeMessageRemoved, fallbackDetail = '') => {
-    const parts = [];
-    const rmFields = Array.isArray(scopeRm?.removedFieldNames) ? scopeRm.removedFieldNames : [];
-    const totalFields = rmFields.length > 0 ? Number(scopeRm?.removedFieldTotalCount || rmFields.length) : 0;
-    if (rmFields.length > 0) {
-      const shownList = rmFields.slice(0, 8);
-      const shown = shownList.join(', ');
-      const extra = totalFields > 8 ? ` 외 ${totalFields - shownList.length}개` : '';
-      parts.push(`제거된 필드: ${shown}${extra}`);
-    }
-    const rmNarr = !isWholeMessageRemoved && Array.isArray(scopeRm?.removedNarrativeLines)
-      ? scopeRm.removedNarrativeLines
-      : [];
-    const totalNarr = rmNarr.length > 0 ? Number(scopeRm?.removedNarrativeTotalCount || rmNarr.length) : 0;
-    if (rmNarr.length > 0) {
-      const shownNarr = rmNarr.slice(0, 6).map(formatNarrativeExcerpt);
-      const extraNarr = totalNarr > shownNarr.length ? ` 외 ${totalNarr - shownNarr.length}개` : '';
-      parts.push(`제거된 항목: ${shownNarr.join(' | ')}${extraNarr}`);
-    }
-    if (parts.length > 0) return ` · ${parts.join(' · ')}`;
-    return fallbackDetail;
-  };
-
-  const makeSyntheticRemovalEntries = (baseEntries) => {
-    const activeCandidatesByMsg = new Map();
-    const existingRemovedScopesByMsg = new Map();
-    for (const e of baseEntries) {
-      if (!e || e.isSyntheticRemovalNotice || e.droppedByRefinement) continue;
-      if (e.selectedCandidate) {
-        let arr = activeCandidatesByMsg.get(e.hunk.messageIndex);
-        if (!arr) {
-          arr = [];
-          activeCandidatesByMsg.set(e.hunk.messageIndex, arr);
-        }
-        arr.push(e.selectedCandidate);
-      }
-      if (e.hunk?.changeKind === 'removed' && e.hunk.removedMeta) {
-        let rArr = existingRemovedScopesByMsg.get(e.hunk.messageIndex);
-        if (!rArr) {
-          rArr = [];
-          existingRemovedScopesByMsg.set(e.hunk.messageIndex, rArr);
-        }
-        rArr.push(e.hunk.removedMeta);
-        if (Array.isArray(e.hunk.removedMeta.extraScopes)) {
-          rArr.push(...e.hunk.removedMeta.extraScopes);
-        }
-      }
-    }
-    const isCoveredByExistingRemovedNotice = (msgIndex, scopeRm) => {
-      const existing = existingRemovedScopesByMsg.get(msgIndex);
-      if (!existing || existing.length === 0) return false;
-      const scopeContainer = scopeRm.explicitRootScope ? null : scopeRm.containerInstanceId || null;
-      const scopeOwner = scopeRm.ownerDisplayLabel || scopeRm.removedOwners?.[0]?.display || null;
-      const scopeOwnerKey = scopeRm.removedOwners?.[0]?.key || (scopeOwner ? scopeOwner.toLowerCase() : null);
-      const scopeSpecs = Array.isArray(scopeRm.removedFieldSpecs) ? scopeRm.removedFieldSpecs : [];
-      return existing.some((ex) => {
-        if (!ex || ex.suppressRemovalNotice) return false;
-        const exContainer = ex.explicitRootScope ? null : ex.containerInstanceId || null;
-        const exOwner = ex.ownerDisplayLabel || ex.removedOwners?.[0]?.display || null;
-        const containerMatches =
-          exContainer === scopeContainer ||
-          Boolean(scopeContainer && Array.isArray(ex.ancestorContainerIds) && ex.ancestorContainerIds.includes(scopeContainer));
-        if (!containerMatches) return false;
-        // Deduplicate ONLY when the existing notice deactivated the whole owner/container OR
-        // already covers every specific field specification in `scopeRm` (H1-R64, H1-R71).
-        const exDeactivatedOwner = Boolean(
-          scopeOwnerKey &&
-            exOwner === scopeOwner &&
-            ex.scopeSnapshot?.ownerCoverage === 'complete' &&
-            Array.isArray(ex.scopeSnapshot?.activeOwners) &&
-            !ex.scopeSnapshot.activeOwners.includes(scopeOwnerKey)
-        );
-        if (exDeactivatedOwner) return true;
-        if (exContainer !== scopeContainer) return false;
-        if (scopeOwner && exOwner !== scopeOwner) return false;
-        if (!scopeOwner && exOwner) return false;
-        if (scopeSpecs.length === 0) return true;
-        if (ex.removedFieldCoverage === 'overflow' || ex.removedFieldCoverage === 'unknown') return true;
-        const exSpecs = Array.isArray(ex.removedFieldSpecs) ? ex.removedFieldSpecs : [];
-        return scopeSpecs.every((sp) => exSpecs.includes(sp));
-      });
-    };
-
-    const synth = [];
-    for (const entry of baseEntries) {
-      if (!entry || entry.isSyntheticRemovalNotice) continue;
-      if (entry.selectedCandidate?.level === 'L4_message') continue;
-      const hunk = entry.hunk;
-      if (!hunk || (hunk.changeKind !== 'modified' && !hunk.isStructuralTransfer) || !hunk.removedMeta) continue;
-      const msgCands = activeCandidatesByMsg.get(hunk.messageIndex) || [];
-      const allScopes = [
-        hunk.removedMeta,
-        ...(Array.isArray(hunk.removedMeta.extraScopes) ? hunk.removedMeta.extraScopes : []),
-      ];
-      const uncoveredScopes = [];
-      for (const scopeRm of allScopes) {
-        if (!scopeRm || scopeRm.suppressRemovalNotice) continue;
-        if (hunk.isStructuralTransfer && isCoveredByExistingRemovedNotice(hunk.messageIndex, scopeRm)) {
-          continue;
-        }
-        // Require positive deletion evidence before emitting a model-visible removal notice so
-        // unindexed value-only modifications (`removedFieldCoverage === 'unknown'`) still trigger
-        // conservative ledger invalidation without fabricating a deletion claim (H1-R45, H2-R8).
-        const hasPositiveDeletionEvidence =
-          (scopeRm.removedFieldCoverage !== 'unknown' &&
-            ((Array.isArray(scopeRm.removedFieldSpecs) && scopeRm.removedFieldSpecs.length > 0) ||
-              scopeRm.removedFieldCoverage === 'overflow')) ||
-          (Array.isArray(scopeRm.removedNarrativeLines) && scopeRm.removedNarrativeLines.length > 0);
-        if (!hasPositiveDeletionEvidence) continue;
-        if (!msgCands.some((cand) => isScopeCoveredByCandidate(scopeRm, cand))) {
-          uncoveredScopes.push(scopeRm);
-        }
-      }
-      for (let sIdx = 0; sIdx < uncoveredScopes.length; sIdx++) {
-        const { extraScopes: _dropExtra, ...scopeRm } = uncoveredScopes[sIdx];
-        const syntheticHunk = {
-          ...entry.hunk,
-          id: `${entry.hunk.id}:removed_fields_${sIdx}`,
-          changeKind: 'removed',
-          isWholeMessageRemoved: false,
-          removedMeta: scopeRm,
-          hints: {
-            ...entry.hunk.hints,
-            enclosingTag: scopeRm.explicitRootScope
-              ? null
-              : scopeRm.enclosingTag || entry.hunk.hints?.enclosingTag || null,
-            enclosingHeading: scopeRm.explicitRootScope
-              ? null
-              : scopeRm.enclosingHeading || entry.hunk.hints?.enclosingHeading || null,
-            containerInstanceId: scopeRm.explicitRootScope ? null : scopeRm.containerInstanceId || null,
-            containerDisplayPath: scopeRm.explicitRootScope ? null : scopeRm.containerDisplayPath || null,
-            ownerDisplayLabel: scopeRm.ownerDisplayLabel || null,
-            subSectionDisplayLabel: scopeRm.subSectionDisplayLabel || null,
-          },
-        };
-        const label = buildSourceLabel(syntheticHunk, entry.decision);
-        const fieldDetail = formatRemovalNoticeDetail(scopeRm, false, ' · 일부 항목 제거됨');
-        const blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.plainOrigin}${fieldDetail})`;
-        synth.push({
-          origOrder: entry.origOrder + (sIdx + 1) * 0.001,
-          hunk: syntheticHunk,
-          decision: entry.decision,
-          selectedCandidate: null,
-          blockText,
-          spanWidth: 0,
-          droppedByRefinement: false,
-          isSyntheticRemovalNotice: true,
-        });
-      }
-    }
-    return synth;
-  };
-
   // Pre-resolve candidate spans and process wider spans first so a smaller hunk contained
   // inside an already-selected block from the same message is never duplicated.
-  const baseResolvedEntries = [];
+  const resolvedEntries = [];
   for (let i = 0; i < diffSummary.hunks.length; i++) {
     const hunk = diffSummary.hunks[i];
     const decision = decisions[i];
@@ -22896,123 +11153,18 @@ async function processRequestTurnCore({
     let selectedCandidate = null;
     let blockText = '';
     if (hunk.changeKind === 'removed') {
-      // When a non-whole-message narrative removal cannot be unambiguously identified by a concise
-      // excerpt (e.g. >6 deleted lines or duplicate lines), emit the complete current-state
-      // replacement so the model never has to guess which fragments disappeared (H2-R3).
-      if (!hunk.isWholeMessageRemoved && hunk.ambiguousNarrativeRemoval && Array.isArray(hunk.candidates) && hunk.candidates.length > 0) {
-        const fullCand = hunk.candidates[0];
-        if (fullCand?.text) {
-          baseResolvedEntries.push({
-            origOrder: i,
-            hunk: { ...hunk, changeKind: 'modified' },
-            decision,
-            selectedCandidate: fullCand,
-            blockText: fullCand.text,
-            spanWidth: fullCand.end - fullCand.start,
-            droppedByRefinement: false,
-          });
-          continue;
-        }
-      }
-      const rmAllScopes = hunk.removedMeta
-        ? [
-            hunk.removedMeta,
-            ...(Array.isArray(hunk.removedMeta.extraScopes) ? hunk.removedMeta.extraScopes : []),
-          ]
-        : [];
-      const activeRmScopes = rmAllScopes.filter((sc) => sc && !sc.suppressRemovalNotice);
-      // When every scope of a pure `removed` hunk had all removed fields survive elsewhere in
-      // the message (e.g. `-MP: 20` ... `+MP: 21`, H1-R51), suppress the contradictory notice.
-      if (rmAllScopes.length > 0 && activeRmScopes.length === 0) {
-        continue;
-      }
-      // Emit independently labelled removal notices per previous container when a single hunk
-      // deleted multiple sibling containers (e.g. `<box id="A">` + `<box id="B">`, H1-R50).
-      if (activeRmScopes.length > 1) {
-        for (let sIdx = 0; sIdx < activeRmScopes.length; sIdx++) {
-          const { extraScopes: _dropExtra, ...sc } = activeRmScopes[sIdx];
-          const scopedHunk = {
-            ...hunk,
-            id: `${hunk.id}:scope_${sIdx}`,
-            removedMeta: sc,
-            hints: {
-              ...hunk.hints,
-              enclosingTag: sc.explicitRootScope ? null : sc.enclosingTag || null,
-              enclosingHeading: sc.explicitRootScope ? null : sc.enclosingHeading || null,
-              containerInstanceId: sc.explicitRootScope ? null : sc.containerInstanceId || null,
-              containerDisplayPath: sc.explicitRootScope ? null : sc.containerDisplayPath || null,
-              ownerDisplayLabel: sc.ownerDisplayLabel || null,
-              subSectionDisplayLabel: sc.subSectionDisplayLabel || null,
-            },
-          };
-          const scLabel = buildSourceLabel(scopedHunk, decision);
-          const scDetail = formatRemovalNoticeDetail(sc, Boolean(hunk.isWholeMessageRemoved), '');
-          const scText = `(이전 컨텍스트에서 제거/비활성화됨: ${scLabel.plainOrigin}${scDetail})`;
-          baseResolvedEntries.push({
-            origOrder: i + sIdx * 0.001,
-            hunk: scopedHunk,
-            decision,
-            selectedCandidate: null,
-            blockText: scText,
-            spanWidth: 0,
-            droppedByRefinement: false,
-          });
-        }
-        continue;
-      }
-      const rawSingleScope = activeRmScopes[0] || hunk.removedMeta || null;
-      const singleScope = rawSingleScope
-        ? (({ extraScopes: _dropExtra, ...rest }) => rest)(rawSingleScope)
-        : null;
-      const singleHunk = singleScope
-        ? {
-            ...hunk,
-            removedMeta: singleScope,
-            hints: {
-              ...hunk.hints,
-              enclosingTag: singleScope.explicitRootScope
-                ? null
-                : singleScope.enclosingTag || hunk.hints?.enclosingTag || null,
-              enclosingHeading: singleScope.explicitRootScope
-                ? null
-                : singleScope.enclosingHeading || hunk.hints?.enclosingHeading || null,
-              containerInstanceId: singleScope.explicitRootScope
-                ? null
-                : singleScope.containerInstanceId || hunk.hints?.containerInstanceId || null,
-              containerDisplayPath: singleScope.explicitRootScope
-                ? null
-                : singleScope.containerDisplayPath || hunk.hints?.containerDisplayPath || null,
-              ownerDisplayLabel: singleScope.ownerDisplayLabel || null,
-              subSectionDisplayLabel: singleScope.subSectionDisplayLabel || null,
-            },
-          }
-        : hunk;
-      const label = buildSourceLabel(singleHunk, decision);
-      const fieldDetail = formatRemovalNoticeDetail(singleScope, Boolean(hunk.isWholeMessageRemoved), '');
-      blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.plainOrigin}${fieldDetail})`;
-      if (!blockText) continue;
-      baseResolvedEntries.push({
-        origOrder: i,
-        hunk: singleHunk,
-        decision,
-        selectedCandidate: null,
-        blockText,
-        spanWidth: 0,
-        droppedByRefinement: false,
-      });
-      continue;
+      const label = buildSourceLabel(hunk, decision);
+      blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.shortLabel})`;
     } else {
       selectedCandidate =
-        hunk.ambiguousNarrativeRemoval && hunk.candidates?.[0]?.level === 'L4_message'
-          ? hunk.candidates[0]
-          : (hunk.candidates || []).find((c) => c.level === decision.boundaryLevel) ||
-            (hunk.candidates || [])[0] ||
-            null;
+        (hunk.candidates || []).find((c) => c.level === decision.boundaryLevel) ||
+        (hunk.candidates || [])[0] ||
+        null;
       blockText = selectedCandidate ? selectedCandidate.text : String(hunk.afterText || '').trim();
     }
     if (!blockText) continue;
     const spanWidth = selectedCandidate ? selectedCandidate.end - selectedCandidate.start : 0;
-    baseResolvedEntries.push({
+    resolvedEntries.push({
       origOrder: i,
       hunk,
       decision,
@@ -23023,20 +11175,12 @@ async function processRequestTurnCore({
     });
   }
 
-  const sortResolvedEntries = (list) => {
-    list.sort((a, b) => {
-      if (a.hunk.messageIndex === b.hunk.messageIndex) {
-        return b.spanWidth - a.spanWidth || a.origOrder - b.origOrder;
-      }
-      return a.origOrder - b.origOrder;
-    });
-    return list;
-  };
-
-  let resolvedEntries = sortResolvedEntries([
-    ...baseResolvedEntries,
-    ...makeSyntheticRemovalEntries(baseResolvedEntries),
-  ]);
+  resolvedEntries.sort((a, b) => {
+    if (a.hunk.messageIndex === b.hunk.messageIndex) {
+      return b.spanWidth - a.spanWidth || a.origOrder - b.origOrder;
+    }
+    return a.origOrder - b.origOrder;
+  });
 
   const postPart = partitionOutPost(diffSummary.postMessages, { allowDynamicFreeze: true });
   const keptPostTokens = postPart.keptEstimatedTokens;
@@ -23047,8 +11191,7 @@ async function processRequestTurnCore({
     carriedEvictedItems,
     turnLabel,
     priorActiveByContentHash,
-    tailBaselineRefs,
-    disappearingScopePrefixesThisTurn
+    tailBaselineRefs
   );
 
   // ============================================================================
@@ -23068,7 +11211,7 @@ async function processRequestTurnCore({
     const refineCandidates = [];
     for (const entryIdx of builtDelta.activeEntryIndices) {
       const entry = resolvedEntries[entryIdx];
-      if (!entry || entry.isSyntheticRemovalNotice || entry.hunk.changeKind === 'removed') continue;
+      if (!entry) continue;
       const isMemory = entry.decision.sourceCategory === 'memory_summary';
       const minimalCand = findSmallestStrictCandidate(entry.hunk, entry.selectedCandidate);
       // Long-term memory entries without a smaller valid candidate are NEVER sent to Call #3.
@@ -23089,9 +11232,6 @@ async function processRequestTurnCore({
     }
 
     if (refineCandidates.length >= 2) {
-      if (isAborted()) {
-        return makeAbortedResult(jevTracker);
-      }
       const refRes = await evaluateTailRefinementFn({
         candidates: refineCandidates,
         tailContext: {
@@ -23101,13 +11241,8 @@ async function processRequestTurnCore({
         apiKey,
         settings,
       });
-      jevCallsUsed += Number.isFinite(Number(refRes?.callCount))
-        ? Number(refRes.callCount)
-        : 1;
+      jevCallsUsed += refRes?.callCount || 1;
       recordJevStage(jevTracker, 'tail_refinement', refRes, { fatal: false });
-      if (isAborted()) {
-        return makeAbortedResult(jevTracker);
-      }
 
       if (refRes && refRes.ok && Array.isArray(refRes.decisions)) {
         const candByEntryId = new Map(refineCandidates.map((c) => [c.entryId, c]));
@@ -23134,18 +11269,13 @@ async function processRequestTurnCore({
           }
         }
         if (changedAny) {
-          resolvedEntries = sortResolvedEntries([
-            ...baseResolvedEntries,
-            ...makeSyntheticRemovalEntries(baseResolvedEntries),
-          ]);
           builtDelta = buildTurnItemsFromResolvedEntries(
             resolvedEntries,
             priorLatestByKey,
             carriedEvictedItems,
             turnLabel,
             priorActiveByContentHash,
-            tailBaselineRefs,
-            disappearingScopePrefixesThisTurn
+            tailBaselineRefs
           );
         }
       }
@@ -23155,28 +11285,26 @@ async function processRequestTurnCore({
   const { turnItems, deltaText, deltaTokens } = builtDelta;
   const finalizedJev = finalizeJevTracker(jevTracker);
 
-  // Check if adding this delta would cross the break-even token ceiling right now (including first delta, M1).
+  // Check if adding this delta would cross the break-even token ceiling right now.
   if (
     deltaText &&
+    nextLedger.turns.length > 0 &&
     nextLedger.totalDeltaTokens + deltaTokens > (settings?.maxDeltaTokens ?? 16000)
   ) {
-    const fresh = finalizeFreshBaseline(
-      buildResetState(
-        scopeKey,
-        rawList,
-        chatMessageIds,
-        nowMs,
-        'delta_tokens_limit_projected',
-        workingPrev,
-        nextBlueprint,
-        chatMeta,
-        detectedShiftedPostCount,
-        promotionMode,
-        hoistToTop,
-        tailOptEnabled,
-        activeTailPlan,
-        insertPosition
-      )
+    const fresh = buildResetState(
+      scopeKey,
+      rawList,
+      chatMessageIds,
+      nowMs,
+      'delta_tokens_limit_projected',
+      workingPrev,
+      nextBlueprint,
+      chatMeta,
+      detectedShiftedPostCount,
+      promotionMode,
+      hoistToTop,
+      tailOptEnabled,
+      activeTailPlan
     );
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
     return {
@@ -23187,7 +11315,7 @@ async function processRequestTurnCore({
       prefixPreserved: false,
       jevResult: finalizedJev,
       diag: {
-        ...buildDiag(diffSummary, postPart, slidingPinnedTurns.length, 0, fresh.lorebookPool),
+        ...buildDiag(diffSummary, postPart, slidingPinnedTurns.length),
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
         ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
@@ -23198,298 +11326,64 @@ async function processRequestTurnCore({
     };
   }
 
-  const poolRes = evaluateActiveLorebookPool();
-  if (poolRes.poolLimitExceeded) {
-    return runLorebookPoolLimitRebase({
-      blueprintOverride: nextBlueprint,
-      diffSum: diffSummary,
-      extraPostPart: postPart,
-      pinnedCount: slidingPinnedTurns.length,
-    });
-  }
-
   let nextFrozenPrefix;
-  let nextDeferredTail = [];
-  let nextActiveLorebookMsg = null;
   let prefixCheck;
   let relocatedSealedTailCount = 0;
 
   if (isSlidingWindow) {
-    const assembled = assembleSlidingWindowPrefix({
-      basePreChat: workingFrozenPreChat,
-      currChatMessages: currZone.chatMessages,
-      chatStartOffset: currZone.preChatMessages.length,
-      currChatPart,
-      chatMessageIds,
-      chatMeta,
-      prevChatMeta: prevRescuedChatMeta,
-      pinnedTurns: slidingPinnedTurns,
-      anchoredTurns: slidingAnchoredTurns,
-      currentActiveUserId: activeUser.id,
-      currentDeltaText: deltaText,
-      insertPosition,
-      frozenTailSlots: activeFrozenTailSlots,
-      pinnedPoolMessages: collectPinnedLorebookPoolMessages(
-        poolRes.nextPool,
-        workingFrozenPreChat
-      ),
+    const slidingChat = assembleSlidingChatWithDeltas(
+      currZone.chatMessages,
+      currZone.preChatMessages.length,
+      slidingPinnedTurns,
+      slidingAnchoredTurns,
+      activeUser.id,
+      deltaText,
+      settings?.insertPosition || 'before_last_user'
+    );
+    const pinnedDyn = collectPinnedDynamicTailMessages(
+      activeFrozenTailSlots,
       hoistToTop,
-      excludeDynamicNegOffsets: postPart.newlyDynamicNegOffsets,
-      extraDynamicAppended: postPart.dynamicAppendedMessages,
-      cloneLedger: false,
-    });
-    relocatedSealedTailCount = assembled.sealedCount;
-    const splitSliding = splitSlidingPrefixForActiveLorebook({
-      slidingMessages: assembled.messages,
-      basePreChatLen: workingFrozenPreChat.length,
-      extraDynamicCount: postPart.dynamicAppendedMessages.length,
-      activeLorebookMsg: poolRes.activeLorebookMsg,
-      insertPosition,
-      hasShiftedPostSuffix: detectedShiftedPostCount > 0,
-    });
-    nextFrozenPrefix = splitSliding.nextFrozenPrefix;
-    nextDeferredTail = splitSliding.deferredTailMessages;
-    nextActiveLorebookMsg = splitSliding.activeLorebookMsg;
+      postPart.newlyDynamicNegOffsets
+    );
+    const sealedSliding = sealPostPreChatSystemRoles(slidingChat, hoistToTop);
+    relocatedSealedTailCount = sealedSliding.demotedCount + pinnedDyn.demotedCount;
+    nextFrozenPrefix = [
+      ...workingFrozenPreChat,
+      ...pinnedDyn.messages,
+      ...sealedSliding.messages,
+      ...postPart.dynamicAppendedMessages,
+    ];
     prefixCheck = findCommonPrefix(workingFrozenPreChat, nextFrozenPrefix);
   } else {
-    const tiered = assembleTieredNonSlidingTurn({
-      workingFrozenSentPrefix,
-      workingDeferredTail,
-      baseNewTailMessages: diffSummary.newTailMessages,
+    const tailWithDelta = assembleTailWithDelta(
+      diffSummary.newTailMessages,
       deltaText,
-      newlyPooledMsg: poolRes.newlyPooledMsg,
-      activeLorebookMsg: poolRes.activeLorebookMsg,
-      dynamicAppendedMessages: postPart.dynamicAppendedMessages,
-      insertPosition,
-      hasShiftedPostSuffix: detectedShiftedPostCount > 0,
-      hoistToTop,
-    });
-    relocatedSealedTailCount = tiered.sealedCount;
-    nextFrozenPrefix = tiered.nextFrozenPrefix;
-    nextDeferredTail = tiered.deferredTailMessages;
-    nextActiveLorebookMsg = tiered.activeLorebookMsg;
+      settings?.insertPosition || 'before_last_user',
+      detectedShiftedPostCount > 0
+    );
+    const sealedTail = sealPostPreChatSystemRoles(tailWithDelta, hoistToTop);
+    relocatedSealedTailCount = sealedTail.demotedCount;
+    nextFrozenPrefix = [
+      ...cloneMessages(workingFrozenSentPrefix),
+      ...sealedTail.messages,
+      ...postPart.dynamicAppendedMessages,
+    ];
     prefixCheck = findCommonPrefix(workingFrozenSentPrefix, nextFrozenPrefix);
   }
 
-  const outMessages = buildTieredOutgoingMessages({
-    frozenSentPrefix: nextFrozenPrefix,
-    activeLorebookMsg: nextActiveLorebookMsg,
-    deferredTailMessages: nextDeferredTail,
-    keptPostMessages: postPart.keptPostMessages,
-  });
+  const outMessages = [...nextFrozenPrefix, ...postPart.keptPostMessages];
 
-  // Build deduplicated turn-level `scopeSnapshots` and `invalidatedKeys` across ALL diff hunks
-  // (including deleted owners/fields/messages and ignored hunks) so structural consistency stays
-  // independent of Jev action choices and avoids repeating active-owner arrays on every item (H1-R29, H1-R30).
-  const turnScopeSnapshots = {};
-  const turnInvalidatedKeySet = new Set();
-  const turnInvalidatedSelfOnlyKeySet = new Set();
-  const turnWholeScopeInvalidatedSet = new Set();
-  const mergeScopeSnap = (scopeContainer, snap) => {
-    if (!scopeContainer || !snap) return;
-    let cur = turnScopeSnapshots[scopeContainer];
-    if (!cur) {
-      cur = {
-        ownerCoverage: snap.ownerCoverage || 'unknown',
-        ...(snap.ownerCoverage === 'complete' && Array.isArray(snap.activeOwners)
-          ? { activeOwners: snap.activeOwners }
-          : {}),
-      };
-      turnScopeSnapshots[scopeContainer] = cur;
-    } else if (snap.ownerCoverage === 'unknown' || snap.ownerCoverage === 'overflow') {
-      if (cur.ownerCoverage !== 'unknown') {
-        cur.ownerCoverage = snap.ownerCoverage;
-        delete cur.activeOwners;
-      }
-    }
-    const mergeSub = (ow, cov, list) => {
-      if (!ow || !cov) return;
-      if (!cur.subScopesByOwner) cur.subScopesByOwner = {};
-      const prevSub = cur.subScopesByOwner[ow];
-      if (!prevSub) {
-        cur.subScopesByOwner[ow] = {
-          coverage: cov,
-          ...(cov === 'complete' && Array.isArray(list) ? { activeSubScopes: list } : {}),
-        };
-      } else if (cov === 'unknown' || cov === 'overflow') {
-        if (prevSub.coverage !== 'unknown') {
-          prevSub.coverage = cov;
-          delete prevSub.activeSubScopes;
-        }
-      }
-    };
-    if (snap.ownerLabel && snap.subScopeCoverage) {
-      mergeSub(snap.ownerLabel, snap.subScopeCoverage, snap.activeOwnerSubScopes);
-    }
-    if (snap.subScopesByOwner && typeof snap.subScopesByOwner === 'object') {
-      for (const [ow, subObj] of Object.entries(snap.subScopesByOwner)) {
-        if (subObj) mergeSub(ow, subObj.coverage, subObj.activeSubScopes);
-      }
-    }
-  };
-
-  for (let i = 0; i < diffSummary.hunks.length; i++) {
-    const hunk = diffSummary.hunks[i];
-    if (!hunk) continue;
-    const stableMsgId =
-      hunk.stableMessageId ||
-      (hunk.isFrozenTailSlot ? `slot${Math.abs(hunk.messageIndex)}` : `idx${hunk.messageIndex}`);
-    const baseScope = `msg:${hunk.role}:${stableMsgId}`;
-    const wholeMessageKey = `${baseScope}:__msg__`;
-    const lore = hunk.hints?.matchedLorebook || '';
-    const resolveScopeContainer = (instId, { explicitRootScope = false } = {}) => {
-      const structAnchor =
-        explicitRootScope && !instId
-          ? ''
-          : instId || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading || '';
-      const containerAnchor =
-        lore && structAnchor
-          ? lore === structAnchor
-            ? structAnchor
-            : `lore:${encodeFieldToken(lore)}:${structAnchor}`
-          : lore || structAnchor;
-      return containerAnchor ? `${baseScope}:${containerAnchor}` : wholeMessageKey;
-    };
-    const recordRemovedMetaInvalidation = (rm) => {
-      if (!rm) return;
-      const scopes = [rm, ...(Array.isArray(rm.extraScopes) ? rm.extraScopes : [])];
-      for (const scopeRm of scopes) {
-        if (!scopeRm) continue;
-        const explicitRootScope = Boolean(scopeRm.explicitRootScope && !scopeRm.containerInstanceId);
-        const sc = resolveScopeContainer(scopeRm.containerInstanceId, { explicitRootScope });
-        const structAnchor = explicitRootScope
-          ? ''
-          : scopeRm.containerInstanceId || hunk.hints?.enclosingTag || hunk.hints?.enclosingHeading || '';
-        const invalidateAncestors = () => {
-          if (Array.isArray(scopeRm.ancestorContainerIds)) {
-            for (const ancId of scopeRm.ancestorContainerIds) {
-              if (!ancId) continue;
-              turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:${ancId}`);
-              if (lore && lore !== ancId) {
-                turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:lore:${encodeFieldToken(lore)}:${ancId}`);
-              }
-            }
-          }
-          turnInvalidatedSelfOnlyKeySet.add(wholeMessageKey);
-        };
-        if (scopeRm.scopeSnapshot) {
-          mergeScopeSnap(sc, scopeRm.scopeSnapshot);
-        }
-        if (scopeRm.removedFieldCoverage === 'overflow' || scopeRm.removedFieldCoverage === 'unknown') {
-          // Conservative container-wide invalidation when >64 removed fields overflowed, container
-          // exceeded index limits, or a compact shifted hunk dropped lines — while ALWAYS also
-          // invalidating enclosing ancestor containers so nested L3/L4 refs never survive (H1-R35, H1-R42).
-          turnInvalidatedKeySet.add(sc);
-          if (lore && structAnchor && lore !== structAnchor) {
-            turnInvalidatedKeySet.add(`${baseScope}:${structAnchor}`);
-          }
-          if (explicitRootScope && lore) {
-            turnInvalidatedKeySet.add(wholeMessageKey);
-          }
-          invalidateAncestors();
-          continue;
-        }
-        if (Array.isArray(scopeRm.removedFieldSpecs) && scopeRm.removedFieldSpecs.length > 0) {
-          const scopePrefix = sc === wholeMessageKey ? baseScope : sc;
-          for (const spec of scopeRm.removedFieldSpecs) {
-            turnInvalidatedKeySet.add(`${scopePrefix}:${spec}`);
-            if (lore && structAnchor && lore !== structAnchor) {
-              turnInvalidatedKeySet.add(`${baseScope}:${structAnchor}:${spec}`);
-            }
-            if (explicitRootScope && lore) {
-              turnInvalidatedKeySet.add(`${baseScope}:${spec}`);
-            }
-          }
-        }
-        if (
-          hunk.changeKind === 'removed' ||
-          (Array.isArray(scopeRm.removedFieldSpecs) && scopeRm.removedFieldSpecs.length > 0)
-        ) {
-          turnInvalidatedSelfOnlyKeySet.add(sc);
-          if (lore && structAnchor && lore !== structAnchor) {
-            turnInvalidatedSelfOnlyKeySet.add(`${baseScope}:${structAnchor}`);
-          }
-          invalidateAncestors();
-        }
-      }
-    };
-
-    if (hunk.changeKind === 'removed') {
-      if (hunk.isWholeMessageRemoved) {
-        turnInvalidatedKeySet.add(wholeMessageKey);
-        turnWholeScopeInvalidatedSet.add(baseScope);
-        continue;
-      }
-      recordRemovedMetaInvalidation(hunk.removedMeta);
-      continue;
-    }
-
-    if (hunk.removedMeta) {
-      recordRemovedMetaInvalidation(hunk.removedMeta);
-    }
-
-    const subCand =
-      (hunk.candidates || []).find((c) => c && c.scopeSnapshot && c.level === 'L0_line') ||
-      (hunk.candidates || []).find((c) => c && c.scopeSnapshot) ||
-      null;
-    if (subCand?.scopeSnapshot) {
-      const sc = resolveScopeContainer(subCand.scopeSnapshot.containerInstanceId || subCand.containerInstanceId);
-      mergeScopeSnap(sc, subCand.scopeSnapshot);
-    }
-  }
-
-  const hasScopeSnapshots = Object.keys(turnScopeSnapshots).length > 0;
-  const turnInvalidatedKeys = turnInvalidatedKeySet.size > 0 ? [...turnInvalidatedKeySet] : null;
-  const turnInvalidatedSelfOnlyKeys =
-    turnInvalidatedSelfOnlyKeySet.size > 0 ? [...turnInvalidatedSelfOnlyKeySet] : null;
-  const turnWholeScopeInvalidated =
-    turnWholeScopeInvalidatedSet.size > 0 ? [...turnWholeScopeInvalidatedSet] : null;
-
-  const anchorWindowEnd = rawList.length - currZone.postMessages.length;
-  const anchorWindowStart =
-    !isSlidingWindow && nextChatWindowStartIdx > currZone.preChatMessages.length
-      ? nextChatWindowStartIdx
-      : currZone.preChatMessages.length;
-  const anchorWindowChatSlice =
-    anchorWindowStart > currZone.preChatMessages.length
-      ? rawList.slice(anchorWindowStart, anchorWindowEnd)
-      : currZone.chatMessages;
-  const anchorWindowChatPart = slicePartitionForChatRange(
-    currZone.part,
-    anchorWindowStart,
-    anchorWindowEnd
-  );
-  const anchorSameIdOrdinal = computeAnchorSameIdOrdinal(
-    anchorWindowChatSlice,
-    anchorWindowStart,
-    activeUser.id,
-    chatMessageIds,
-    chatMeta,
-    anchorWindowChatPart
-  );
-
-  if (
-    deltaText ||
-    hasScopeSnapshots ||
-    turnInvalidatedKeys ||
-    turnInvalidatedSelfOnlyKeys ||
-    turnWholeScopeInvalidated
-  ) {
+  if (deltaText) {
     nextLedger.turns.push({
       id: activeUser.id,
-      ...(Number.isInteger(anchorSameIdOrdinal) ? { anchorSameIdOrdinal } : {}),
       label: turnLabel,
       messageHash: activeUser.messageHash,
-      text: deltaText || '',
-      tokens: deltaText ? deltaTokens : 0,
-      items: deltaText ? turnItems : [],
-      ...(hasScopeSnapshots ? { scopeSnapshots: turnScopeSnapshots } : {}),
-      ...(turnInvalidatedKeys ? { invalidatedKeys: turnInvalidatedKeys } : {}),
-      ...(turnInvalidatedSelfOnlyKeys ? { invalidatedSelfOnlyKeys: turnInvalidatedSelfOnlyKeys } : {}),
-      ...(turnWholeScopeInvalidated ? { wholeMessageInvalidatedScopes: turnWholeScopeInvalidated } : {}),
+      text: deltaText,
+      tokens: deltaTokens,
+      items: turnItems,
       pinnedToPrefix: false,
     });
-    if (deltaText) nextLedger.totalDeltaTokens += deltaTokens;
+    nextLedger.totalDeltaTokens += deltaTokens;
   }
   nextLedger.frozenTurnCount += 1;
 
@@ -23525,9 +11419,6 @@ async function processRequestTurnCore({
       frozenPreChat: workingFrozenPreChat,
       frozenSentPrefix: nextFrozenPrefix,
       tailOptimizationEnabled: tailOptEnabled,
-      dynamicLorebookIsolation: dynamicLorebookEnabled,
-      lorebookPoolEnabled,
-      insertPosition,
       tailPlan: activeTailPlan,
       frozenTailSlots: activeFrozenTailSlots,
       topSystemChars: workingTopSystemChars,
@@ -23535,16 +11426,9 @@ async function processRequestTurnCore({
       lastRawMessages: cloneMessages(rawList),
       lastRawHash: currRawHash,
       lastPostMessages: postPart.keptPostMessages,
-      lastActiveLorebookMsg: nextActiveLorebookMsg,
-      lastDeferredTailMessages: nextDeferredTail,
-      lorebookPool: poolRes.nextPool,
       lastActiveUserId: activeUser.id,
       lastActiveUserHash: activeUser.messageHash,
       lastStoreMessageCount: currStoreCount,
-      lastChatWindowStartIdx: nextChatWindowStartIdx,
-      bakedChatTurns: nextBakedChatTurns,
-      lastRescuedChatMeta: currSavedRescuedMeta,
-      historicalRescuedAnchors: currHistoricalRescuedAnchors,
       lastRequestAtMs: nowMs,
       beforeLastTurn: snapshotBeforeThisTurn,
       turnHistory: threeTurnProfile.nextTurnHistory,
@@ -23553,14 +11437,7 @@ async function processRequestTurnCore({
     },
     prefixPreserved: prefixCheck.preserved,
     jevResult: finalizedJev,
-    diag: buildDiag(
-      diffSummary,
-      postPart,
-      slidingPinnedTurns.length,
-      relocatedSealedTailCount,
-      poolRes.nextPool,
-      poolRes
-    ),
+    diag: buildDiag(diffSummary, postPart, slidingPinnedTurns.length, relocatedSealedTailCount),
     summary: {
       turnLabel: deltaText ? turnLabel : null,
       slidingWindow: isSlidingWindow,
@@ -23728,10 +11605,6 @@ function formatUsd(usd) {
   if (!Number.isFinite(n) || n <= 0) return '$0.000000';
   return `$${n.toFixed(6)}`;
 }
-
-/**
- * @param {ReturnType<import('./main.js').createJevcacheController>} controller
- */
 function createSettingsUI(controller) {
   let activeTab = 'settings';
   let statusBanner = null; // { tone: 'ok'|'err'|'warn'|'', text: string }
@@ -23769,8 +11642,6 @@ function createSettingsUI(controller) {
       stats,
       logs,
       currentScopeInfo,
-      hookStatus,
-      diagStatus,
     ] = await Promise.all([
       controller.getSettings(),
       controller.getApiKey('openrouter'),
@@ -23780,8 +11651,6 @@ function createSettingsUI(controller) {
       controller.getStats(),
       controller.getLogs(),
       controller.getCurrentScopeSummary(),
-      typeof controller.getHookStatus === 'function' ? controller.getHookStatus() : null,
-      typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null,
     ]);
     const apiKeys = {
       openrouter: openrouterApiKey,
@@ -23820,18 +11689,8 @@ function createSettingsUI(controller) {
           type: 'button',
           text: '기준점 초기화',
           onClick: async () => {
-            try {
-              const res = await controller.manualResetCurrentScope();
-              const diagAfter =
-                typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-              if (res?.resetOk === false || diagAfter?.lastScopeDeleteFailed) {
-                setStatus('err', `현재 채팅(${res?.scopeKey || '-'})의 캐시 기준점 삭제에 실패했습니다.`);
-              } else {
-                setStatus('ok', `현재 채팅(${res.scopeKey})의 캐시 기준점을 초기화했습니다.`);
-              }
-            } catch {
-              setStatus('err', '현재 채팅의 캐시 기준점 초기화 중 저장소 오류가 발생했습니다.');
-            }
+            const res = await controller.manualResetCurrentScope();
+            setStatus('ok', `현재 채팅(${res.scopeKey})의 캐시 기준점을 초기화했습니다.`);
             await render();
           },
         }),
@@ -23881,39 +11740,6 @@ function createSettingsUI(controller) {
 
     const body = el('main', { className: 'jc-body' });
 
-    if (storageKind === 'memory') {
-      body.appendChild(
-        el('div', {
-          className: 'jc-status warn',
-          text: '주의: 영구 로컬 저장소(getLocalPluginStorage / safeLocalStorage)를 사용할 수 없어 메모리 임시 저장소로 동작 중입니다. API 키와 채팅 캐시 스냅샷은 페이지 새로고침 또는 RisuAI 재시작 시 초기화됩니다.',
-        })
-      );
-    }
-
-    if (
-      diagStatus &&
-      (diagStatus.pluginWriteFailureCount > 0 || diagStatus.localWriteFailureCount > 0)
-    ) {
-      body.appendChild(
-        el('div', {
-          className: 'jc-status warn',
-          text: `저장소 쓰기 실패 감지: pluginStorage ${diagStatus.pluginWriteFailureCount || 0}건 / localStorage ${diagStatus.localWriteFailureCount || 0}건 (최근 키: ${diagStatus.lastPluginWriteFailedKey || diagStatus.lastLocalWriteFailedKey || '-'}). 설정, 캐시 스냅샷, 진단 로그 또는 통계가 일부 저장되지 않았을 수 있습니다.`,
-        })
-      );
-    }
-
-    if (hookStatus && (hookStatus.registrationState === 'permission_denied' || hookStatus.registrationState === 'failed')) {
-      body.appendChild(
-        el('div', {
-          className: 'jc-status err',
-          text:
-            hookStatus.registrationState === 'permission_denied'
-              ? '오류: RisuAI의 replacer 권한이 거부되어 beforeRequest 훅이 등록되지 않았습니다. 플러그인 권한 설정에서 replacer 권한을 허용한 뒤 다시 로드해 주세요.'
-              : `오류: beforeRequest 훅 등록에 실패했습니다 (${hookStatus.registrationError || '원인 미상'}).`,
-        })
-      );
-    }
-
     if (statusBanner) {
       body.appendChild(
         el('div', {
@@ -23923,12 +11749,34 @@ function createSettingsUI(controller) {
       );
     }
 
+    const diagStatus = controller.getDiagnosticStatus?.();
+    const hookStatus = controller.getHookStatus?.();
+    if (
+      diagStatus?.pluginWriteFailureCount ||
+      diagStatus?.scopeSkipped ||
+      (hookStatus && !['registered', 'direct'].includes(hookStatus.registrationState))
+    ) {
+      body.appendChild(
+        el('div', {
+          className: 'jc-status warn',
+          text: [
+            diagStatus?.pluginWriteFailureCount ? '플러그인 저장 실패' : null,
+            diagStatus?.scopeSkipped ? '캐시 용량 초과' : null,
+            hookStatus?.registrationState,
+            hookStatus?.hookOrder,
+          ]
+            .filter(Boolean)
+            .join(' · '),
+        })
+      );
+    }
+
     if (activeTab === 'settings') {
       body.appendChild(buildSettingsTab(settings, apiKeys, storageKind, currentScopeInfo));
     } else if (activeTab === 'stats') {
-      body.appendChild(buildStatsTab(stats, hookStatus));
+      body.appendChild(buildStatsTab(stats));
     } else {
-      body.appendChild(buildLogsTab(logs, hookStatus));
+      body.appendChild(buildLogsTab(logs));
     }
 
     shell.appendChild(body);
@@ -24152,50 +12000,32 @@ function createSettingsUI(controller) {
             return;
           }
         }
-        try {
-          await controller.saveApiKey(keyInput.value, targetProvider);
-          delete uiKeyDrafts[targetProvider];
-          uiProvider = targetProvider;
-          if (targetProvider === 'custom') {
-            await controller.saveSettings({
-              ...settings,
-              apiProvider: 'custom',
-              customApiUrl: draft.customApiUrl.trim(),
-              customModel: draft.customModel.trim(),
-            });
-            uiCustomUrlDraft = null;
-            uiCustomModelDraft = null;
-            const diagAfterCustom =
-              typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-            if (diagAfterCustom?.lastApiKeyWriteFailed || diagAfterCustom?.lastSettingsWriteFailed) {
-              setStatus('err', '커스텀 API 설정 또는 키 저장에 실패했습니다. 저장소 쓰기가 거부되었습니다.');
-            } else {
-              setStatus(
-                'ok',
-                `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
-              );
-            }
-          } else {
-            let changedProvider = false;
-            if (targetProvider !== resolveApiProvider(settings)) {
-              changedProvider = true;
-              await controller.saveSettings({ ...settings, apiProvider: targetProvider });
-            }
-            const diagAfterKey =
-              typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-            if (diagAfterKey?.lastApiKeyWriteFailed || (changedProvider && diagAfterKey?.lastSettingsWriteFailed)) {
-              setStatus('err', `${meta.label} 키 또는 공급자 설정 저장에 실패했습니다. 저장소 쓰기가 거부되었습니다.`);
-            } else {
-              setStatus(
-                'ok',
-                keyInput.value.trim()
-                  ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
-                  : `저장된 ${meta.label} 키를 삭제했습니다.`
-              );
-            }
+        await controller.saveApiKey(keyInput.value, targetProvider);
+        delete uiKeyDrafts[targetProvider];
+        uiProvider = targetProvider;
+        if (targetProvider === 'custom') {
+          await controller.saveSettings({
+            ...settings,
+            apiProvider: 'custom',
+            customApiUrl: draft.customApiUrl.trim(),
+            customModel: draft.customModel.trim(),
+          });
+          uiCustomUrlDraft = null;
+          uiCustomModelDraft = null;
+          setStatus(
+            'ok',
+            `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
+          );
+        } else {
+          if (targetProvider !== resolveApiProvider(settings)) {
+            await controller.saveSettings({ ...settings, apiProvider: targetProvider });
           }
-        } catch {
-          setStatus('err', `${meta.label} 키 또는 설정 저장 중 저장소 오류가 발생했습니다.`);
+          setStatus(
+            'ok',
+            keyInput.value.trim()
+              ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
+              : `저장된 ${meta.label} 키를 삭제했습니다.`
+          );
         }
         await render();
       },
@@ -24246,25 +12076,9 @@ function createSettingsUI(controller) {
     );
     providerSelect.value = draft.apiProvider;
 
-    const privacyNotice = el('div', { className: 'jc-status' }, [
-      el('div', {
-        style: 'font-weight: 700; margin-bottom: 4px;',
-        text: '데이터 전송 및 로컬 저장 안내',
-      }),
-      el('p', {
-        className: 'jc-help',
-        text: '• 외부 전송 범위: 변경이 감지된 프리픽스 diff 발췌(앞뒤 소량 문맥 포함)와 후미 레이아웃/다듬기 대상 카드 미리보기(maxStateBytes 한도 내)가 선택한 판정 공급자(OpenRouter · TypeSafe · 커스텀 API)로 전송됩니다. 멀티모달 이미지는 전송되지 않습니다.',
-      }),
-      el('p', {
-        className: 'jc-help',
-        text: '• 로컬 저장 및 보존: API 키와 채팅별 스냅샷(최근 30개 채팅 LRU)은 기기 로컬 저장소에만 보관되며 세이브 동기화에 포함되지 않습니다. 진단 로그(최근 80건, 민감정보 자동 마스킹)는 설정에서 비활성화하거나 진단 로그 탭에서 즉시 삭제할 수 있습니다.',
-      }),
-    ]);
-
     const apiCard = el('section', { className: 'jc-card' }, [
       el('h2', { text: '1. API 공급자 · 키 & 판단 모델' }),
       keyHelp,
-      privacyNotice,
       el('div', { className: 'jc-grid' }, [
         el('div', { className: 'jc-field' }, [
           el('label', { text: '판단 API 공급자' }),
@@ -24441,22 +12255,6 @@ function createSettingsUI(controller) {
       },
     });
 
-    const debugLoggingCheck = el('input', {
-      type: 'checkbox',
-      checked: draft.debugLogging !== false,
-      onChange: (e) => {
-        draft.debugLogging = e.target.checked;
-      },
-    });
-
-    const strictScopeGuardCheck = el('input', {
-      type: 'checkbox',
-      checked: draft.strictScopeGuard === true,
-      onChange: (e) => {
-        draft.strictScopeGuard = e.target.checked;
-      },
-    });
-
     const maxCallsSelect = el(
       'select',
       {
@@ -24483,19 +12281,11 @@ function createSettingsUI(controller) {
       el('label', { className: 'jc-check' }, [loreHintCheck, '활성 로어북 이름 힌트 수집 (출처 라벨 정확도 향상)']),
       el('label', { className: 'jc-check' }, [
         dynamicLorebookCheck,
-        '동적 로어북 3계층 격리 (비활성 로어북 물리 제거 · Jev 호출 0회 · 권장)',
+        '동적 로어북 3-Tier 격리 (현재 턴에 활성화된 항목만 후미 적용 · Jev 호출 0회)',
       ]),
       el('label', { className: 'jc-check' }, [
         lorebookPoolCheck,
-        '대형 반복 로어북 참조 풀 동결 (2회차 정적 활성 시 참조 ID로 축약)',
-      ]),
-      el('label', { className: 'jc-check' }, [
-        debugLoggingCheck,
-        '진단 로그 기록 (최근 80건 마스킹 저장 · 끄면 요청/초기화/연결 테스트 로그 미기록)',
-      ]),
-      el('label', { className: 'jc-check' }, [
-        strictScopeGuardCheck,
-        '채팅방 교차 오염 엄격 검증 (고급 · 기본 꺼짐 · 멀티탭/특수 환경에서 매 턴 저장소 1:1 대조가 필요할 때만 켜기)',
+        '반복 대형 동적 로어북 콘텐츠 풀 승격 (2회 이상 발동 시 캐시 풀에 동결 · 참조 태그 재사용)',
       ]),
       el('div', { className: 'jc-field' }, [
         el('label', { text: '변경 자료 블럭 삽입 위치' }),
@@ -24546,7 +12336,7 @@ function createSettingsUI(controller) {
 
     const lorebookPoolSummaryLine =
       currentScopeInfo && (currentScopeInfo.lorebookPoolEntries || 0) > 0
-        ? `동적 로어북 참조 풀: ${currentScopeInfo.lorebookPoolEntries}개 동결 · 약 ${(currentScopeInfo.lorebookPoolTokens || 0).toLocaleString()} 토큰`
+        ? `동적 로어북 풀 활성: ${currentScopeInfo.lorebookPoolEntries}개 항목 · 약 ${(currentScopeInfo.lorebookPoolTokens || 0).toLocaleString()} 토큰 동결 중`
         : null;
 
     const blueprintSummaryLine =
@@ -24688,48 +12478,26 @@ function createSettingsUI(controller) {
               },
             }),
           ]),
-          el('div', { className: 'jc-field' }, [
-            el('label', { text: '로어북 풀 최소 토큰 (100~8000)' }),
-            el('input', {
-              className: 'jc-input',
-              type: 'number',
-              min: 100,
-              max: 8000,
-              step: 100,
-              value: draft.lorebookPoolMinTokens ?? 400,
-              onInput: (e) => {
-                draft.lorebookPoolMinTokens = Number(e.target.value);
-              },
-            }),
-          ]),
-          el('div', { className: 'jc-field' }, [
-            el('label', { text: '로어북 풀 최대 누적 토큰 (1000~100000)' }),
-            el('input', {
-              className: 'jc-input',
-              type: 'number',
-              min: 1000,
-              max: 100000,
-              step: 1000,
-              value: draft.maxLorebookPoolTokens ?? 12000,
-              onInput: (e) => {
-                draft.maxLorebookPoolTokens = Number(e.target.value);
-              },
-            }),
-          ]),
-          el('div', { className: 'jc-field' }, [
-            el('label', { text: '로어북 풀 최대 항목 수 (1~100)' }),
-            el('input', {
-              className: 'jc-input',
-              type: 'number',
-              min: 1,
-              max: 100,
-              step: 1,
-              value: draft.maxLorebookPoolEntries ?? 24,
-              onInput: (e) => {
-                draft.maxLorebookPoolEntries = Number(e.target.value);
-              },
-            }),
-          ]),
+          ...[
+            ['lorebookPoolMinTokens', '로어북 풀 최소 토큰', 100, 8000, 100],
+            ['maxLorebookPoolTokens', '로어북 풀 최대 누적 토큰', 1000, 100000, 1000],
+            ['maxLorebookPoolEntries', '로어북 풀 최대 항목 수', 1, 100, 1],
+          ].map(([field, label, min, max, step]) =>
+            el('div', { className: 'jc-field' }, [
+              el('label', { text: `${label} (${min}~${max})` }),
+              el('input', {
+                className: 'jc-input',
+                type: 'number',
+                min,
+                max,
+                step,
+                value: draft[field],
+                onInput: (e) => {
+                  draft[field] = Number(e.target.value);
+                },
+              }),
+            ])
+          ),
         ]),
       ]),
       el('div', { className: 'jc-row' }, [
@@ -24751,20 +12519,14 @@ function createSettingsUI(controller) {
                   return;
                 }
               }
-              try {
-                await controller.saveSettings(draft);
-                uiProvider = resolveApiProvider(draft);
-                uiCustomUrlDraft = null;
-                uiCustomModelDraft = null;
-                const diagAfterSave =
-                  typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-                if (diagAfterSave?.lastSettingsWriteFailed) {
-                  setStatus('err', '설정 저장에 실패했습니다. 플러그인 저장소 쓰기가 거부되었습니다.');
-                } else {
-                  setStatus('ok', '설정을 저장했습니다.');
-                }
-              } catch {
-                setStatus('err', '설정 저장 중 저장소 오류가 발생했습니다.');
+              await controller.saveSettings(draft);
+              uiProvider = resolveApiProvider(draft);
+              uiCustomUrlDraft = null;
+              uiCustomModelDraft = null;
+              if (controller.getDiagnosticStatus?.().lastSettingsWriteFailed) {
+                setStatus('err', '설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
+              } else {
+                setStatus('ok', '설정을 저장했습니다.');
               }
               await render();
             },
@@ -24774,21 +12536,11 @@ function createSettingsUI(controller) {
             type: 'button',
             text: '기본값 복원',
             onClick: async () => {
-              try {
-                await controller.saveSettings(DEFAULT_SETTINGS);
-                uiProvider = DEFAULT_SETTINGS.apiProvider;
-                uiCustomUrlDraft = null;
-                uiCustomModelDraft = null;
-                const diagAfterReset =
-                  typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-                if (diagAfterReset?.lastSettingsWriteFailed) {
-                  setStatus('err', '기본값 복원 저장에 실패했습니다. 플러그인 저장소 쓰기가 거부되었습니다.');
-                } else {
-                  setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
-                }
-              } catch {
-                setStatus('err', '기본값 복원 중 저장소 오류가 발생했습니다.');
-              }
+              await controller.saveSettings(DEFAULT_SETTINGS);
+              uiProvider = DEFAULT_SETTINGS.apiProvider;
+              uiCustomUrlDraft = null;
+              uiCustomModelDraft = null;
+              setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
               await render();
             },
           }),
@@ -24798,18 +12550,8 @@ function createSettingsUI(controller) {
           type: 'button',
           text: '전체 채팅 기준점 초기화',
           onClick: async () => {
-            try {
-              const clearedOk = await controller.clearAllScopes();
-              const diagAfterClear =
-                typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-              if (clearedOk === false || diagAfterClear?.lastScopeDeleteFailed) {
-                setStatus('err', '일부 채팅 기준점 삭제에 실패했습니다. 저장소 상태를 확인해 주세요.');
-              } else {
-                setStatus('warn', '저장된 모든 채팅의 캐시 기준점을 초기화했습니다.');
-              }
-            } catch {
-              setStatus('err', '전체 채팅 기준점 초기화 중 저장소 오류가 발생했습니다.');
-            }
+            await controller.clearAllScopes();
+            setStatus('warn', '저장된 모든 채팅의 캐시 기준점을 초기화했습니다.');
             await render();
           },
         }),
@@ -24820,68 +12562,13 @@ function createSettingsUI(controller) {
     return frag;
   }
 
-  function formatHookStatusSummary(hookStatus) {
-    if (!hookStatus) return '';
-    const isVerifiedSinceRegister =
-      typeof hookStatus.hookVerifiedInvoked === 'boolean'
-        ? hookStatus.hookVerifiedInvoked
-        : hookStatus.hookInvocations > 0;
-    const regLabel =
-      hookStatus.registrationState === 'registered'
-        ? isVerifiedSinceRegister
-          ? '활성 확인됨'
-          : '등록 시도됨 (호출 대기)'
-        : hookStatus.registrationState === 'permission_denied'
-          ? '권한 거부됨'
-          : hookStatus.registrationState === 'failed'
-            ? '등록 실패'
-            : hookStatus.registrationState === 'unloaded'
-              ? hookStatus.unloadCleanupFailed
-                ? '언로드됨 (정리 실패)'
-                : '언로드됨'
-              : '미등록/직접호출';
-    const parts = [
-      `훅 상태: ${regLabel} (${hookStatus.hookOrder || '-'})`,
-      `호출 ${hookStatus.hookInvocations || 0}회 (메인 ${hookStatus.mainModelInvocations || 0}회)`,
-      `패스스루 ${hookStatus.passthroughCount || 0}회`,
-    ];
-    if (hookStatus.lastModelMode) {
-      parts.push(`최근 모드: ${hookStatus.lastModelMode}`);
-    }
-    if (hookStatus.lastPassthroughReason) {
-      parts.push(`최근 패스스루: ${hookStatus.lastPassthroughReason}`);
-    }
-    return parts.join(' · ');
-  }
-
-  function buildStatsTab(stats, hookStatus = null) {
+  function buildStatsTab(stats) {
     const avgLatency =
       stats.jevCalls > 0 ? Math.round(stats.jevTotalLatencyMs / stats.jevCalls) : 0;
     const fastRate =
       stats.totalRequests > 0
         ? Math.round((stats.fastPathSkips / stats.totalRequests) * 100)
         : 0;
-    const totalCostUsd = Number(stats.jevCostUsd || 0);
-    const exactCostUsd = Number(stats.jevExactCostUsd || 0);
-    const estimatedCostUsd = Number(stats.jevEstimatedCostUsd || 0);
-    const unclassifiedCostUsd = Math.max(0, totalCostUsd - exactCostUsd - estimatedCostUsd);
-    const hasUnclassified = unclassifiedCostUsd > 1e-9;
-    const tokSummary = `입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok`;
-    let costBreakdown;
-    if (hasUnclassified) {
-      const parts = [];
-      if (exactCostUsd > 0) parts.push(`실제 ${formatUsd(exactCostUsd)}`);
-      if (estimatedCostUsd > 0) parts.push(`추정 ${formatUsd(estimatedCostUsd)}`);
-      parts.push(`기존 미분류 ${formatUsd(unclassifiedCostUsd)}`);
-      parts.push(tokSummary);
-      costBreakdown = parts.join(' · ');
-    } else if (estimatedCostUsd > 0) {
-      costBreakdown = `실제 ${formatUsd(exactCostUsd)} · 추정 ${formatUsd(estimatedCostUsd)} · ${tokSummary}`;
-    } else if (exactCostUsd > 0) {
-      costBreakdown = `실제 청구액 기준 · ${tokSummary} · 출력 무료`;
-    } else {
-      costBreakdown = `${tokSummary} · 출력 무료`;
-    }
 
     return el('section', { className: 'jc-card' }, [
       el('div', { className: 'jc-row' }, [
@@ -24891,18 +12578,8 @@ function createSettingsUI(controller) {
           type: 'button',
           text: '통계 초기화',
           onClick: async () => {
-            try {
-              await controller.resetStats();
-              const diagAfter =
-                typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-              if (diagAfter?.lastStatsWriteFailed) {
-                setStatus('err', '통계 초기화 저장에 실패했습니다.');
-              } else {
-                setStatus('warn', '통계를 초기화했습니다.');
-              }
-            } catch {
-              setStatus('err', '통계 초기화 중 저장소 오류가 발생했습니다.');
-            }
+            await controller.resetStats();
+            setStatus('warn', '통계를 초기화했습니다.');
             await render();
           },
         }),
@@ -24913,7 +12590,7 @@ function createSettingsUI(controller) {
           el('span', { className: 'jc-kpi-val', text: formatUsd(stats.jevCostUsd) }),
           el('span', {
             className: 'jc-kpi-sub',
-            text: costBreakdown,
+            text: `입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok · 출력 무료`,
           }),
         ]),
         el('div', { className: 'jc-kpi' }, [
@@ -24951,18 +12628,10 @@ function createSettingsUI(controller) {
           }),
         ]),
       ]),
-      ...(hookStatus
-        ? [
-            el('p', {
-              className: `jc-help${hookStatus.passthroughCount > 0 ? ' warn' : ''}`,
-              text: formatHookStatusSummary(hookStatus),
-            }),
-          ]
-        : []),
     ]);
   }
 
-  function buildLogsTab(logs, hookStatus = null) {
+  function buildLogsTab(logs) {
     const list = el('div', { className: 'jc-log-list' });
     if (!logs || logs.length === 0) {
       list.appendChild(el('p', { className: 'jc-help', text: '기록된 진단 로그가 없습니다.' }));
@@ -25010,35 +12679,13 @@ function createSettingsUI(controller) {
             type: 'button',
             text: '비우기',
             onClick: async () => {
-              try {
-                const cleared = await controller.clearLogs();
-                const diagAfter =
-                  typeof controller.getDiagnosticStatus === 'function' ? controller.getDiagnosticStatus() : null;
-                if (cleared === false || diagAfter?.lastLogsWriteFailed) {
-                  setStatus('err', '진단 로그 비우기 저장에 실패했습니다.');
-                } else {
-                  setStatus('warn', '진단 로그를 비웠습니다.');
-                }
-              } catch {
-                setStatus('err', '진단 로그 비우기 중 저장소 오류가 발생했습니다.');
-              }
+              await controller.clearLogs();
+              setStatus('warn', '진단 로그를 비웠습니다.');
               await render();
             },
           }),
         ]),
       ]),
-      el('p', {
-        className: 'jc-help',
-        text: '진단 로그는 요청 메타데이터·판정 요약만 기록하며 API 키와 Authorization 헤더를 자동 마스킹합니다. 원치 않으면 설정 탭의 진단 로그 옵션을 끌 수 있습니다.',
-      }),
-      ...(hookStatus
-        ? [
-            el('p', {
-              className: `jc-help${hookStatus.passthroughCount > 0 ? ' warn' : ''}`,
-              text: formatHookStatusSummary(hookStatus),
-            }),
-          ]
-        : []),
       list,
     ]);
   }
@@ -25071,2748 +12718,77 @@ function summarizeMessageShape(messages) {
   };
 }
 
-/**
- * @param {RisuaiApi | null | undefined} api
- * @param {{
- *   fetchFn?: Function | null,
- *   nowFn?: () => number,
- *   getHookOrder?: (() => any) | null,
- *   onManualReset?: (() => any) | null,
- *   onRequestCompleted?: (() => any) | null,
- *   isUnloaded?: (() => boolean) | null,
- * }} [options]
- */
+function evaluateLightweightAuxiliaryGuard(list, scope, prev, mode) {
+  if (mode !== 'model' || !Array.isArray(list) || list.length === 0 || list.length > 3) {
+    return false;
+  }
+  const meta = scope?.chatMeta;
+  if (
+    !meta ||
+    (meta.storeMessageCount < 2 && !(prev?.lastRawMessages?.length >= 6))
+  ) {
+    return false;
+  }
+  const targets = [meta.lastActiveUserData, ...(Array.isArray(meta.recentTexts) ? meta.recentTexts : [])].filter(
+    Boolean
+  );
+  if (targets.length === 0) return false;
+  return !list.some(
+    (m) =>
+      !m ||
+      m.removable === true ||
+      isNewChatMarker(m) ||
+      isContinueMessage(m) ||
+      isJevcacheSyntheticMessage(m) ||
+      (typeof m.memo === 'string' && scope.chatMessageIds?.has(m.memo.trim())) ||
+      typeof m.content !== 'string' ||
+      targets.some((t) => m.content.includes(t))
+  );
+}
+
+function leadHashes(list, n) {
+  return new Set(list.slice(0, n).map((m) => hashText(String(m?.content || '').trim())));
+}
+
+function isOwnEmittedOutput(last, list, rawLeadSys, storeMessageCount, nowMs) {
+  if (list.some(isJevcacheSyntheticMessage)) return true;
+  if (
+    !last ||
+    last.storeMessageCount !== storeMessageCount ||
+    nowMs - last.at > 120_000 ||
+    last.outLeadSys <= last.rawLeadSys ||
+    rawLeadSys <= last.rawLeadSys ||
+    rawLeadSys < Math.max(3, last.outLeadSys - 2) ||
+    !last.hoistedOnlyHashSet?.size
+  ) {
+    return false;
+  }
+  const current = leadHashes(list, rawLeadSys);
+  const hashes = [...last.hoistedOnlyHashSet];
+  return hashes.filter((h) => current.has(h)).length >= Math.ceil(0.8 * hashes.length);
+}
 function createJevcacheController(api, options = {}) {
   const storage = createStorage(api);
   const fetchFn = options.fetchFn || null;
   const nowFn = options.nowFn || (() => Date.now());
   const getHookOrder = typeof options.getHookOrder === 'function' ? options.getHookOrder : null;
   const onManualReset = typeof options.onManualReset === 'function' ? options.onManualReset : null;
+  const onRequestStarted =
+    typeof options.onRequestStarted === 'function' ? options.onRequestStarted : null;
   const onRequestCompleted =
     typeof options.onRequestCompleted === 'function' ? options.onRequestCompleted : null;
-  const isUnloaded = typeof options.isUnloaded === 'function' ? options.isUnloaded : null;
 
   // Short-lived in-memory replay cache so RisuAI's internal retry loop
   // (`while(true)` in request.ts) never triggers a duplicate Jev API call.
   const recentRawCache = new Map();
-  // Per-scope FIFO execution queues, ordered admission chain, monotonic arrival seq, and
-  // in-flight Promise deduplication (H6, H6-R1..R4).
-  const scopeQueues = new Map();
-  const activeScopeQueueCount = new Map();
-  const lastAdmittedCacheKeyByScope = new Map();
-  const inFlightByCacheKey = new Map();
-  const lastCommittedSeqByScope = new Map();
-  const knownScopeLiveIds = new Map();
-  const knownScopeTurnFps = new Map();
-  // Per-scope recurring template-card proof (2 advancing turns required before admitting
-  // unverified unmarked post/pre assistant template cards, preserving H6 cross-chat isolation).
-  const pendingTemplateCardObsByScope = new Map();
-  const confirmedTemplateCardsByScope = new Map();
-  const lastEmittedTransformByScope = new Map();
-  const recentPassthroughLogAt = new Map();
-  const hookTelemetry = {
-    registrationState: 'unregistered',
-    registrationError: null,
-    hookVerifiedInvoked: false,
-    unloadCleanupFailed: false,
-    rebindCount: 0,
+  const pendingByScope = new Map();
+  const emitted = new Map();
+  const hookStatus = options.hookStatus || {
+    registrationState: 'direct',
     rebindFailedCount: 0,
-    lastRebindError: null,
-    hookInvocations: 0,
-    mainModelInvocations: 0,
     passthroughCount: 0,
-    lastInvocationAt: null,
-    lastModelMode: null,
-    lastPassthroughReason: null,
-    lastPassthroughAt: null,
-    lastPassthroughDetails: null,
   };
-  /** @type {Promise<void>} */
-  let admissionChain = Promise.resolve();
-  let nextArrivalSeq = 0;
-  let configRevision = 0;
-
-  const NON_CHAT_MEMOS_SET = new Set([
-    'NewChat',
-    'NewChatExample',
-    'supaMemory',
-    'supaPrompt',
-    'hypaMemory',
-    'inlay',
-    'example',
-  ]);
-
-  function extractExplicitChatMemos(msgs) {
-    const out = [];
-    if (!Array.isArray(msgs)) return out;
-    for (const m of msgs) {
-      if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
-      if (typeof m.memo === 'string' && m.memo.trim() && !NON_CHAT_MEMOS_SET.has(m.memo)) {
-        out.push(m.memo.trim());
-      }
-    }
-    return out;
-  }
-
-  function extractMessageTextForScope(msg) {
-    if (!msg || typeof msg !== 'object') return '';
-    if (typeof msg.content === 'string' && msg.content.trim()) return msg.content.trim();
-    if (Array.isArray(msg.content)) {
-      const joined = msg.content
-        .filter((p) => p && typeof p.text === 'string')
-        .map((p) => p.text)
-        .join('\n')
-        .trim();
-      if (joined) return joined;
-    }
-    if (Array.isArray(msg.parts)) {
-      const joined = msg.parts
-        .filter((p) => p && typeof p.text === 'string')
-        .map((p) => p.text)
-        .join('\n')
-        .trim();
-      if (joined) return joined;
-    }
-    return '';
-  }
-
-  function hasUsableStructuredPayload(msg) {
-    if (!msg || typeof msg !== 'object') return false;
-    return (
-      hasMultimodal(msg) ||
-      (Array.isArray(msg.content) && msg.content.length > 0) ||
-      (Array.isArray(msg.parts) && msg.parts.length > 0)
-    );
-  }
-
-  function summarizeTurnShape(text, targetText = '') {
-    const s = typeof text === 'string' ? text.replace(/\r\n?/g, '\n').trim() : '';
-    const t = typeof targetText === 'string' ? targetText.replace(/\r\n?/g, '\n').trim() : '';
-    const classifyChar = (ch) => {
-      if (!ch) return 'empty';
-      if (ch === '<') return '<';
-      if (ch === '>') return '>';
-      if (ch === '[' || ch === '【' || ch === '「') return '[';
-      if (ch === ']' || ch === '】' || ch === '」') return ']';
-      if (ch === '#') return '#';
-      if (ch === '*') return '*';
-      if (ch === '-') return '-';
-      return 'text';
-    };
-    let head = classifyChar(s[0] || '');
-    const colonM = s.match(/^[^\n:：]{1,40}\s*[:：]\s*([\s\S]*)$/);
-    if (colonM) {
-      head = `colon:${classifyChar((colonM[1] || '').trim()[0] || '')}`;
-    }
-    const tail = classifyChar(s[s.length - 1] || '');
-    const lines = s ? s.split('\n').length : 0;
-    const containsTarget = Boolean(t && s && s.includes(t));
-    return `len=${s.length},lines=${lines},head=${head},tail=${tail},targetLen=${t.length},containsTarget=${containsTarget}`;
-  }
-
-  function inferSystemizedSpeakerRole(text, charName = '') {
-    let s = typeof text === 'string' ? text.replace(/\r\n?/g, '\n').trim() : '';
-    if (!s) return null;
-    // Unwrap up to 2 balanced outer XML/groupTemplate/bracket envelopes
-    for (let depth = 0; depth < 2; depth++) {
-      const m =
-        s.match(/^<([^<>\n]{1,80})>\s*([\s\S]*?)\s*<\/\1>$/) ||
-        s.match(/^<([A-Za-z0-9_.:-\u00C0-\uFFFF]{1,48})(?:\s[^>]*)?>\s*([\s\S]*?)\s*<\/\1>$/) ||
-        s.match(/^\[([^\[\]\n]{1,64})\]\s*([\s\S]*?)\s*\[\/\1\]$/);
-      if (!m) break;
-      s = m[2].trim();
-    }
-    const sysStripped = s.replace(/^system\s*[:：]\s*/i, '').trim();
-    if (sysStripped && sysStripped !== s) {
-      s = sysStripped;
-    }
-    const colonMatch = s.match(/^([^\n:：]{1,48})\s*[:：]\s*([\s\S]+)$/);
-    if (!colonMatch) return null;
-    const headRaw = colonMatch[1].trim();
-    const body = colonMatch[2].trim();
-    if (!headRaw || !body) return null;
-    const head = headRaw.replace(/\s+/g, ' ').toLowerCase();
-    if (head === 'user' || head === 'human') return 'user';
-    if (head === 'assistant' || head === 'char' || head === 'bot' || head === 'model') return 'assistant';
-    const normChar = typeof charName === 'string' ? charName.trim().replace(/\s+/g, ' ').toLowerCase() : '';
-    if (normChar && head === normChar) return 'assistant';
-    return null;
-  }
-
-  function extractIncomingChatTurns(msgs, scope = null) {
-    if (!Array.isArray(msgs) || msgs.length === 0) return [];
-    let startIdx = -1;
-    let firstMarkedIdx = -1;
-    let lastMarkedIdx = -1;
-    let markedCount = 0;
-    for (let i = 0; i < msgs.length; i++) {
-      const m = msgs[i];
-      if (!m) continue;
-      if (
-        m.memo === 'NewChat' ||
-        (m.role === 'system' && typeof m.content === 'string' && m.content.trim() === '[Start a new chat]')
-      ) {
-        startIdx = i + 1;
-      }
-      if (
-        (m.role === 'user' || m.role === 'assistant') &&
-        m.removable !== false &&
-        !isJevcacheSyntheticMessage(m) &&
-        !(typeof m.name === 'string' && m.name.startsWith('example_')) &&
-        !(typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) &&
-        (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0))
-      ) {
-        if (firstMarkedIdx < 0) firstMarkedIdx = i;
-        lastMarkedIdx = i;
-        markedCount += 1;
-      }
-    }
-    const storeSeq = Array.isArray(scope?.chatMeta?.storeTurnSequence) ? scope.chatMeta.storeTurnSequence : null;
-    const charNameForSys = scope?.charName || scope?.chatMeta?.charName || '';
-    const sysScanStart = startIdx >= 0 ? startIdx : 0;
-    const systemizedMatchesByIdx = new Map();
-    const sysFullStoreCountsByIdx = new Map();
-    if (storeSeq && storeSeq.length > 0) {
-      // Unified optimal monotonic 1-to-1 alignment (`alignRenderedChatTurns`, Layer B):
-      // Maximizes total valid chronological pairs while preferring canonical > exact > transformed
-      // matches and newest repeated occurrences (R2-SYS-2), preventing greedy `seqPos` exhaustion.
-      const sysCandidates = [];
-      for (let i = sysScanStart; i < msgs.length; i++) {
-        const m = msgs[i];
-        if (!m || m.role !== 'system' || m.removable === false || isJevcacheSyntheticMessage(m)) continue;
-        if (m.memo === 'NewChat' || (typeof m.content === 'string' && m.content.trim() === '[Start a new chat]')) {
-          continue;
-        }
-        if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
-        if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
-        const mMemo = typeof m.memo === 'string' ? m.memo.trim() : '';
-        sysCandidates.push({ rawIdx: i, msg: m, memo: mMemo });
-      }
-      if (sysCandidates.length > 0) {
-        const aligned = alignRenderedChatTurns(sysCandidates, storeSeq, {
-          charName: charNameForSys,
-          allowSystemized: true,
-        });
-        for (const [rIdx, cnt] of aligned.fullStoreCountsByRawIdx.entries()) {
-          sysFullStoreCountsByIdx.set(rIdx, cnt);
-        }
-        for (const asgn of aligned.assignments) {
-          const m = msgs[asgn.rawIdx];
-          systemizedMatchesByIdx.set(asgn.rawIdx, asgn.seqEntry);
-          if (m && (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0))) {
-            if (firstMarkedIdx < 0 || asgn.rawIdx < firstMarkedIdx) firstMarkedIdx = asgn.rawIdx;
-            if (asgn.rawIdx > lastMarkedIdx) lastMarkedIdx = asgn.rawIdx;
-            markedCount += 1;
-          }
-        }
-      }
-    }
-    // Preserve unmatched systemized dialogue turns (e.g. `role: 'system'` with `removable: true`
-    // and/or speaker prefix `user:`/`assistant:`) as correspondence evidence so foreign systemized
-    // messages can never silently disappear during admission (H6-2, R2-H6-3).
-    const unmatchedSystemizedByIdx = new Map();
-    for (let i = sysScanStart; i < msgs.length; i++) {
-      if (systemizedMatchesByIdx.has(i)) continue;
-      const m = msgs[i];
-      if (!m || m.role !== 'system' || m.removable === false || isJevcacheSyntheticMessage(m)) continue;
-      if (m.memo === 'NewChat' || (typeof m.content === 'string' && m.content.trim() === '[Start a new chat]')) {
-        continue;
-      }
-      if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
-      if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
-      const txt = extractMessageTextForScope(m);
-      if (!txt || txt === CONTINUE_SENTINEL) continue;
-      const memo = typeof m.memo === 'string' && m.memo.trim() ? m.memo.trim() : '';
-      const inferredRole = inferSystemizedSpeakerRole(txt, charNameForSys);
-      const isMarkedSysDialogue =
-        (m.removable === true && (Boolean(inferredRole) || Boolean(memo) || systemizedMatchesByIdx.size > 0)) ||
-        Boolean(memo);
-      const isUnmarkedSysDialogueInStream = !isMarkedSysDialogue && systemizedMatchesByIdx.size > 0 && Boolean(inferredRole);
-      if (isMarkedSysDialogue || isUnmarkedSysDialogueInStream) {
-        unmatchedSystemizedByIdx.set(i, {
-          role: inferredRole || 'user',
-          marked: isMarkedSysDialogue,
-          memo,
-        });
-        if (isMarkedSysDialogue) {
-          if (firstMarkedIdx < 0 || i < firstMarkedIdx) firstMarkedIdx = i;
-          if (i > lastMarkedIdx) lastMarkedIdx = i;
-          markedCount += 1;
-        }
-      }
-    }
-    const hasExplicitMarker = lastMarkedIdx >= 0;
-    // Preserve unmarked historical dialogue before `lastMarkedIdx`:
-    // - In single-marker layouts (`markedCount === 1`), an unmarked assistant between `[Start a new chat]`
-    //   and `lastMarkedIdx` pulls in the entire preceding dialogue span (H6-R14, H6-R17, H6-R21).
-    // - In multi-marker layouts (`markedCount >= 2`), ALWAYS preserve any unmarked `assistant` message
-    //   sitting between the chat window start and `lastMarkedIdx` so foreign unmarked assistant replies
-    //   interleaved between marked/systemized turns can NEVER vanish (R2-H6-3).
-    let lastUnmarkedAssistantInWindowIdx = -1;
-    const unmarkedAssistBetweenMarkedSet = new Set();
-    const chatWindowScanStart = startIdx >= 0 ? startIdx : firstMarkedIdx;
-    if (hasExplicitMarker && chatWindowScanStart >= 0 && lastMarkedIdx > chatWindowScanStart) {
-      for (let i = chatWindowScanStart; i < lastMarkedIdx; i++) {
-        const m = msgs[i];
-        if (!m || m.role !== 'assistant') continue;
-        if (m.removable === false || isJevcacheSyntheticMessage(m)) continue;
-        if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
-        if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
-        const mMemo = typeof m.memo === 'string' && m.memo.trim() ? m.memo.trim() : '';
-        if (m.removable === true || mMemo) continue;
-        const txt = extractMessageTextForScope(m);
-        if (txt === CONTINUE_SENTINEL) continue;
-        if (!txt && !hasUsableStructuredPayload(m)) continue;
-        if (markedCount === 1 && startIdx >= 0) {
-          lastUnmarkedAssistantInWindowIdx = i;
-        } else {
-          unmarkedAssistBetweenMarkedSet.add(i);
-        }
-      }
-    }
-    const fallbackStart = !hasExplicitMarker ? (startIdx >= 0 ? startIdx : 0) : -1;
-    const turns = [];
-    for (let i = 0; i < msgs.length; i++) {
-      const m = msgs[i];
-      if (!m) continue;
-      const sysEntry = systemizedMatchesByIdx.get(i) || null;
-      const unmatchedSys = unmatchedSystemizedByIdx.get(i) || null;
-      if (!sysEntry && !unmatchedSys && m.role !== 'user' && m.role !== 'assistant') continue;
-      if (isJevcacheSyntheticMessage(m)) continue;
-      if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
-      if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
-      // Exclude explicit non-removable prompt/post cards (both user instructions and assistant prefills/cards, H6-R10 & H6-R13).
-      if (m.removable === false) continue;
-      const memo = typeof m.memo === 'string' && m.memo.trim() ? m.memo.trim() : '';
-      const hasMemo = memo.length > 0;
-      const isMarkedTurn = m.removable === true || hasMemo || Boolean(sysEntry) || Boolean(unmatchedSys);
-      const isHistoricalBetweenMarkerAndActive =
-        (markedCount === 1 &&
-          lastUnmarkedAssistantInWindowIdx >= 0 &&
-          i >= startIdx &&
-          i <= lastUnmarkedAssistantInWindowIdx) ||
-        unmarkedAssistBetweenMarkedSet.has(i);
-      const isFallbackTurn = !hasExplicitMarker && i >= fallbackStart;
-      if (hasExplicitMarker && !isMarkedTurn && !isHistoricalBetweenMarkerAndActive) continue;
-      const isChatTurn = isMarkedTurn || isHistoricalBetweenMarkerAndActive || isFallbackTurn;
-      if (!isChatTurn) continue;
-      const txt = extractMessageTextForScope(m);
-      if (txt === CONTINUE_SENTINEL) continue;
-      const hasStructured = hasUsableStructuredPayload(m);
-      if (!txt && !hasStructured) continue;
-      const effectiveRole = sysEntry ? sysEntry.role : unmatchedSys ? unmatchedSys.role : m.role;
-      // Keep `hasMemo` strictly for explicitly supplied canonical `m.memo` (never text-recovered
-      // `sysEntry.id`) so recovered systemized turns still undergo full chronological verification (R2-H6-3, R2-H6-5).
-      turns.push({
-        memo,
-        recoveredStoreId: sysEntry?.id || '',
-        fp: sysEntry?.fp || (txt ? `${effectiveRole}\0${txt}` : ''),
-        rawText: txt,
-        rawIdx: i,
-        mmFp: hasMultimodal(m) ? multimodalFingerprint(m) : '',
-        role: effectiveRole,
-        outgoingRole: m.role,
-        removable: m.removable === true,
-        hasMemo,
-        systemized: Boolean(sysEntry || unmatchedSys),
-        unmatchedSystemized: Boolean(unmatchedSys),
-        fullStoreCandidateCount: sysFullStoreCountsByIdx.get(i) || 0,
-        inChatWindow: isHistoricalBetweenMarkerAndActive,
-        fallbackTurn: isFallbackTurn,
-        textlessStructured: !txt && hasStructured,
-      });
-    }
-    return turns;
-  }
-
-  function isVerifiedOpeningGreetingTurn(turn, scope) {
-    if (!turn || turn.role !== 'assistant' || turn.hasMemo) return false;
-    const candidates = scope?.chatMeta?.greetingCandidates;
-    if (!Array.isArray(candidates) || candidates.length === 0) return false;
-    const txt =
-      typeof turn.rawText === 'string' && turn.rawText
-        ? turn.rawText
-        : turn.fp && turn.fp.startsWith('assistant\0')
-          ? turn.fp.slice('assistant\0'.length)
-          : '';
-    return matchesGreetingText(txt, candidates, scope?.charName || scope?.chatMeta?.charName || '', {
-      allowSystemizedPrefix: turn.outgoingRole === 'system',
-    });
-  }
-
-  function extractStrictChatTurnFps(turns, scope = null, confirmedOpeningFps = null) {
-    return turns
-      .filter((t, idx) => {
-        if (!t.fp) return false;
-        if (
-          idx === 0 &&
-          (isVerifiedOpeningGreetingTurn(t, scope) ||
-            (confirmedOpeningFps && confirmedOpeningFps.has(t.fp)))
-        ) {
-          return false;
-        }
-        if (t.removable || t.hasMemo) return true;
-        // Never register shared unmarked preset cards or trailing assistant prefills into
-        // cross-scope ownership fingerprints unless positively confirmed in the store (H6-R22, H6-R25).
-        if (scope?.chatMeta) {
-          return turnMatchesScopeStore(t, scope) === true;
-        }
-        return Boolean(t.inChatWindow || t.role === 'assistant');
-      })
-      .map((t) => t.fp);
-  }
-
-  function turnMatchesScopeStore(turn, scope) {
-    const liveIds = scope?.liveChatMessageIds;
-    const storeFps = scope?.chatMeta?.storeTurnFingerprints;
-    if (turn.hasMemo && liveIds && liveIds.size > 0) {
-      return liveIds.has(turn.memo);
-    }
-    if (turn.fp && storeFps && storeFps.size > 0) {
-      if (storeFps.has(turn.fp)) return true;
-      const seq = scope?.chatMeta?.storeTurnSequence;
-      if (Array.isArray(seq) && seq.length > 0 && turn.rawText) {
-        const msgView = { role: turn.outgoingRole || turn.role, content: turn.rawText };
-        const charName = scope?.charName || scope?.chatMeta?.charName || '';
-        for (const se of seq) {
-          if (matchesWrappedOrSystemizedTurn(msgView, se, { charName, allowSystemized: true })) {
-            return true;
-          }
-        }
-      }
-      return false;
-    }
-    if (scope?.chatMeta && scope.chatMeta.storeMessageCount === 0) {
-      return false;
-    }
-    return null;
-  }
-
-  function turnMatchesSeqEntry(turn, entry, scope = null) {
-    if (!turn || !entry) return false;
-    if (turn.hasMemo && entry.id) {
-      return turn.memo === entry.id;
-    }
-    if (turn.fp && entry.fp && turn.fp === entry.fp) {
-      return true;
-    }
-    if (!turn.hasMemo && turn.rawText) {
-      const msgView = { role: turn.outgoingRole || turn.role, content: turn.rawText };
-      const charName = scope?.charName || scope?.chatMeta?.charName || '';
-      if (matchesWrappedOrSystemizedTurn(msgView, entry, { charName, allowSystemized: true })) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  const EXACT_PREFILL_LABELS = new Set([
-    'prefill',
-    'narrator',
-    'narration',
-    'narrator prefill',
-    'assistant',
-    'assistant prefill',
-    'assistant reply',
-    'assistant response',
-    'response',
-    'reply',
-    'output',
-    'thought',
-    'thinking',
-    'ooc',
-    'draft',
-    'answer',
-    '프리필',
-    '서술',
-    '응답',
-    '답변',
-  ]);
-
-  /**
-   * Exact whole-string structural matcher for unconfirmed assistant prefill stubs (e.g.
-   * `Narrator prefill:`, `<thought>`, `### Response:`, `[Narration]`, ```` ``` ````, or exact
-   * `<charName>:` matching `scope.charName`). Strictly rejects ordinary dialogue, quoted speech,
-   * ellipsis prose, and arbitrary bracketed RPG messages (`[No answer]`, `[No response]`,
-   * `[The gate creaks open]`) so foreign assistant replies never qualify (H6-R38..R45).
-   */
-  function looksLikeAssistantPrefillStub(text, charName = '') {
-    const t = typeof text === 'string' ? text.trim() : '';
-    if (!t || t.length > 64 || /\n/.test(t)) return false;
-    // Standalone opening XML/HTML tag or comment (e.g. `<thought>`, `<response>`, `<!--`)
-    if (/^(?:<[A-Za-z][A-Za-z0-9_.:-]{0,31}(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:="[^"\n]*")?)*>|<!--)$/.test(t)) {
-      return true;
-    }
-    // Standalone code fence opening (e.g. ``` or ```json)
-    if (/^```[A-Za-z0-9_-]{0,16}$/.test(t)) {
-      return true;
-    }
-    // Exact resolved character-name colon prefill (e.g. `Alice:` when `scope.charName === 'Alice'`, H6-R45)
-    const normChar = typeof charName === 'string' ? charName.trim().replace(/\s+/g, ' ').toLowerCase() : '';
-    if (normChar && t.endsWith(':')) {
-      const colonHead = t.slice(0, -1).trim().replace(/\s+/g, ' ').toLowerCase();
-      if (colonHead === normChar) {
-        return true;
-      }
-    }
-    // Reject any quote or sentence punctuation in structural label/heading/bracket stubs
-    if (/[.!?。！？"'“”‘’「」『』…]/.test(t)) {
-      return false;
-    }
-    const normalizeLabel = (s) => s.trim().replace(/\s+/g, ' ').toLowerCase();
-    // Exact colon-terminated structural label (e.g. `Narrator prefill:`, `Assistant:`, `### Response:`)
-    if (t.endsWith(':')) {
-      const inner = normalizeLabel(t.slice(0, -1).replace(/^#{1,6}\s+/, ''));
-      if (EXACT_PREFILL_LABELS.has(inner)) {
-        return true;
-      }
-    }
-    // Exact standalone bracketed structural label (e.g. `[Narration]`, `[Response]`, `[OOC]`)
-    if (t.startsWith('[') && t.endsWith(']')) {
-      const inner = normalizeLabel(t.slice(1, -1));
-      if (EXACT_PREFILL_LABELS.has(inner)) {
-        return true;
-      }
-    }
-    // Exact markdown heading structural label (e.g. `### Response`, `## Narration`)
-    if (/^#{1,6}\s+/.test(t)) {
-      const inner = normalizeLabel(t.replace(/^#{1,6}\s+/, ''));
-      if (EXACT_PREFILL_LABELS.has(inner)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function isAllowedTrailingAssistantPrefill(
-    fp,
-    rawText,
-    {
-      hasContinueSentinel = false,
-      hasPrev = false,
-      prevMatchedStore = false,
-      hasFreshLiveUserAdvance = false,
-      storeEndsOnAssistant = false,
-      charName = '',
-    } = {}
-  ) {
-    if (hasContinueSentinel || storeEndsOnAssistant) {
-      return false;
-    }
-    // On a warmed scope, only allow an unseen prefill stub when the chat has independently
-    // advanced to a brand-new live user turn not present in `prevScopeState` (recovering mid-chat
-    // preset prefill changes like `Narrator prefill:` -> `<thought>` / `Alice:` without weakening
-    // cross-chat isolation on unchanged warmed chats, H6-R40, H6-R43, H6-R45).
-    if (hasPrev && prevMatchedStore && !hasFreshLiveUserAdvance) {
-      return false;
-    }
-    const text =
-      typeof rawText === 'string' && rawText
-        ? rawText
-        : fp && fp.startsWith('assistant\0')
-          ? fp.slice('assistant\0'.length)
-          : '';
-    return looksLikeAssistantPrefillStub(text, charName);
-  }
-
-  function isFpKnownInOtherScope(fp, scopeKey) {
-    if (!fp) return false;
-    for (const [otherKey, otherFps] of knownScopeTurnFps.entries()) {
-      if (otherKey !== scopeKey && otherFps && otherFps.has(fp)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function templateCardKey(kind, fp) {
-    return `${kind}\0${fp}`;
-  }
-
-  function isValidConfirmedTemplateCard(rec) {
-    return Boolean(
-      rec &&
-        typeof rec === 'object' &&
-        rec.v === 2 &&
-        typeof rec.fp === 'string' &&
-        rec.fp.length > 0 &&
-        (rec.kind === 'post' || rec.kind === 'pre') &&
-        Number.isInteger(rec.offsetFromEnd) &&
-        Number.isInteger(rec.offsetFromStart)
-    );
-  }
-
-  function computeIncomingDialogueDigest(turns, seq, scope) {
-    const seqKeys = [];
-    const assistCountByFp = {};
-    const userCountByFp = {};
-    const explicitMemos = [];
-    if (!Array.isArray(turns) || !Array.isArray(seq) || seq.length === 0) {
-      return { sig: '', assistCountByFp, userCountByFp, explicitMemos };
-    }
-    for (const t of turns) {
-      if (!t) continue;
-      let matchedEntry = null;
-      for (let j = seq.length - 1; j >= 0; j--) {
-        if (turnMatchesSeqEntry(t, seq[j], scope)) {
-          matchedEntry = seq[j];
-          break;
-        }
-      }
-      if (!matchedEntry) continue;
-      const key = t.hasMemo ? `m:${t.memo}` : `f:${matchedEntry.fp || t.fp || ''}`;
-      seqKeys.push(key);
-      if (t.hasMemo && t.memo) explicitMemos.push(t.memo);
-      const effFp = matchedEntry.fp || t.fp || '';
-      if (matchedEntry.role === 'assistant' && effFp) {
-        assistCountByFp[effFp] = (assistCountByFp[effFp] || 0) + 1;
-      } else if (matchedEntry.role === 'user' && effFp) {
-        userCountByFp[effFp] = (userCountByFp[effFp] || 0) + 1;
-      }
-    }
-    return {
-      sig: seqKeys.length > 0 ? hashText(seqKeys.join('\n')) : '',
-      assistCountByFp,
-      userCountByFp,
-      explicitMemos,
-    };
-  }
-
-  function recordPendingTemplateCardObservations(scopeKey, candidates) {
-    if (!scopeKey || !Array.isArray(candidates) || candidates.length === 0) return;
-    let map = pendingTemplateCardObsByScope.get(scopeKey);
-    if (!map) {
-      map = new Map();
-      pendingTemplateCardObsByScope.set(scopeKey, map);
-    }
-    for (const cand of candidates) {
-      if (!cand?.fp || (cand.kind !== 'post' && cand.kind !== 'pre')) continue;
-      const key = templateCardKey(cand.kind, cand.fp);
-      const { replaceExisting, ...storedCand } = cand;
-      // Preserve earliest storeCount observation for the same card so repeated turns at the same
-      // storeCount never erase the earlier baseline storeCount — UNLESS the earlier observation
-      // was permanently invalidated by a user edit or layout shift (`replaceExisting`, R2-TEMPLATE-1).
-      const prev = map.get(key);
-      if (replaceExisting || !prev || prev.kind !== storedCand.kind || storedCand.storeCount < prev.storeCount) {
-        map.set(key, storedCand);
-      } else if (storedCand.storeCount === prev.storeCount) {
-        map.set(key, {
-          ...prev,
-          offsetFromEnd: storedCand.offsetFromEnd,
-          offsetFromStart: storedCand.offsetFromStart,
-          ...(Number.isInteger(storedCand.offsetFromNewChat)
-            ? { offsetFromNewChat: storedCand.offsetFromNewChat }
-            : {}),
-          ...(Number.isInteger(storedCand.gapToFirstStoreTurn)
-            ? { gapToFirstStoreTurn: storedCand.gapToFirstStoreTurn }
-            : {}),
-          observedAtMs: storedCand.observedAtMs,
-        });
-      }
-    }
-    while (map.size > 16) {
-      const oldest = map.keys().next().value;
-      if (oldest !== undefined) map.delete(oldest);
-    }
-    if (pendingTemplateCardObsByScope.size > 64) {
-      const oldestScope = pendingTemplateCardObsByScope.keys().next().value;
-      if (oldestScope !== undefined) pendingTemplateCardObsByScope.delete(oldestScope);
-    }
-  }
-
-  function commitConfirmedTemplateCards(scopeKey, cards) {
-    if (!scopeKey || !Array.isArray(cards) || cards.length === 0) return;
-    let map = confirmedTemplateCardsByScope.get(scopeKey);
-    if (!map) {
-      map = new Map();
-      confirmedTemplateCardsByScope.set(scopeKey, map);
-    }
-    const pendingMap = pendingTemplateCardObsByScope.get(scopeKey);
-    for (const card of cards) {
-      if (!isValidConfirmedTemplateCard(card)) continue;
-      const key = templateCardKey(card.kind, card.fp);
-      map.set(key, { ...card });
-      if (pendingMap) pendingMap.delete(key);
-    }
-    while (map.size > 16) {
-      const oldest = map.keys().next().value;
-      if (oldest !== undefined) map.delete(oldest);
-    }
-    if (confirmedTemplateCardsByScope.size > 64) {
-      const oldestScope = confirmedTemplateCardsByScope.keys().next().value;
-      if (oldestScope !== undefined) confirmedTemplateCardsByScope.delete(oldestScope);
-    }
-  }
-
-  function computePreChatOffsets(rawIdx, ctx) {
-    const newChatStartIdx = Number.isInteger(ctx?.newChatStartIdx) ? ctx.newChatStartIdx : -1;
-    const firstMatchedRawIdx = Number.isInteger(ctx?.firstMatchedRawIdx) ? ctx.firstMatchedRawIdx : -1;
-    const offsetFromNewChat =
-      rawIdx >= 0 && newChatStartIdx >= 0 && rawIdx >= newChatStartIdx ? rawIdx - newChatStartIdx : -1;
-    const gapToFirstStoreTurn =
-      rawIdx >= 0 && firstMatchedRawIdx > rawIdx ? firstMatchedRawIdx - rawIdx : -1;
-    return { offsetFromNewChat, gapToFirstStoreTurn };
-  }
-
-  function isPreChatPositionStable(entry, rawIdx, offsets, ref) {
-    if (typeof ref.removable === 'boolean' && Boolean(entry?.removable) !== ref.removable) {
-      return false;
-    }
-    const offsetFromStartStable =
-      rawIdx >= 0 && Number.isInteger(ref.offsetFromStart) && ref.offsetFromStart >= 0 && Math.abs(rawIdx - ref.offsetFromStart) <= 2;
-    const offsetFromNewChatStable =
-      offsets.offsetFromNewChat >= 0 &&
-      Number.isInteger(ref.offsetFromNewChat) &&
-      ref.offsetFromNewChat >= 0 &&
-      Math.abs(offsets.offsetFromNewChat - ref.offsetFromNewChat) <= 2;
-    const gapToFirstStoreTurnStable =
-      offsets.gapToFirstStoreTurn >= 1 &&
-      Number.isInteger(ref.gapToFirstStoreTurn) &&
-      ref.gapToFirstStoreTurn >= 1 &&
-      Math.abs(offsets.gapToFirstStoreTurn - ref.gapToFirstStoreTurn) <= 2;
-    return offsetFromStartStable || offsetFromNewChatStable || gapToFirstStoreTurnStable;
-  }
-
-  function matchesConfirmedTemplateCard(entry, kind, ctx) {
-    const fp = entry?.fp || '';
-    if (!fp || !ctx || (ctx.storeFps && ctx.storeFps.has(fp)) || isFpKnownInOtherScope(fp, ctx.scopeKey)) {
-      return false;
-    }
-    const allowWarmedOpeningContinue = Boolean(
-      kind === 'pre' &&
-        ctx.isOpeningSlot &&
-        ctx.hasPrev &&
-        ctx.prevMatchedStore &&
-        (ctx.storeEndsOnAssistant || ctx.hasContinueSentinel)
-    );
-    if (!allowWarmedOpeningContinue) {
-      if (ctx.hasContinueSentinel || ctx.storeEndsOnAssistant || !ctx.currMatchesLatestUser) {
-        return false;
-      }
-    }
-    const rec = ctx.confirmedTemplateCards ? ctx.confirmedTemplateCards.get(templateCardKey(kind, fp)) : null;
-    if (!isValidConfirmedTemplateCard(rec) || rec.kind !== kind || rec.fp !== fp) {
-      return false;
-    }
-    const rawIdx = Number.isInteger(entry.rawIdx) ? entry.rawIdx : -1;
-    const rawLen = Number(ctx.rawLen || 0);
-    const offsetFromEnd = rawIdx >= 0 && rawLen > 0 ? rawLen - 1 - rawIdx : -1;
-    if (kind === 'post') {
-      return offsetFromEnd >= 0 && rec.offsetFromEnd >= 0 && Math.abs(offsetFromEnd - rec.offsetFromEnd) <= 2;
-    }
-    const preOffsets = computePreChatOffsets(rawIdx, ctx);
-    return isPreChatPositionStable(entry, rawIdx, preOffsets, rec);
-  }
-
-  function checkOrObserveRecurringTemplateCard(entry, kind, ctx) {
-    const fp = entry?.fp || '';
-    if (!fp || !ctx) return { allowed: false, observeCandidate: null };
-    // Always check already-confirmed cards first (with strict ownership/state guards inside
-    // `matchesConfirmedTemplateCard`), then enforce Continue/storeEndsOnAssistant/live-user guards
-    // BEFORE learning or confirming any unseen candidate card (H6-1).
-    if (matchesConfirmedTemplateCard(entry, kind, ctx)) {
-      return { allowed: true, newlyConfirmed: false, confirmedCard: null, observeCandidate: null };
-    }
-    if (
-      ctx.hasContinueSentinel ||
-      ctx.storeEndsOnAssistant ||
-      !ctx.currMatchesLatestUser ||
-      (ctx.storeFps && ctx.storeFps.has(fp)) ||
-      isFpKnownInOtherScope(fp, ctx.scopeKey)
-    ) {
-      return { allowed: false, observeCandidate: null };
-    }
-    // Preserve H6-R41: never auto-confirm or learn an unseen card on a warmed scope whose live
-    // chat store has NOT genuinely advanced to a brand-new user turn.
-    if (ctx.hasPrev && ctx.prevMatchedStore && !ctx.hasFreshLiveUserAdvance) {
-      return { allowed: false, observeCandidate: null };
-    }
-    const rawIdx = Number.isInteger(entry.rawIdx) ? entry.rawIdx : -1;
-    const rawLen = Number(ctx.rawLen || 0);
-    const offsetFromEnd = rawIdx >= 0 && rawLen > 0 ? rawLen - 1 - rawIdx : -1;
-    const offsetFromStart = rawIdx;
-    const preOffsets = kind === 'pre' ? computePreChatOffsets(rawIdx, ctx) : { offsetFromNewChat: -1, gapToFirstStoreTurn: -1 };
-    const currStoreCount = Number(ctx.currStoreCount || 0);
-    const seq = Array.isArray(ctx.seq) ? ctx.seq : [];
-    const latestUserSeqIdx = Number.isInteger(ctx.latestUserSeqIdx) ? ctx.latestUserSeqIdx : -1;
-    const latestUserId = ctx.latestStoreUser?.id || '';
-    const latestUserFp = ctx.latestStoreUser?.fp || '';
-
-    const currDigest = computeIncomingDialogueDigest(ctx.incomingTurns, seq, ctx.scope);
-    const pendingMap = pendingTemplateCardObsByScope.get(ctx.scopeKey);
-    const obs = pendingMap ? pendingMap.get(templateCardKey(kind, fp)) : null;
-    let shouldReplaceInvalidatedObs = false;
-    if (obs && obs.kind === kind && obs.fp === fp) {
-      const storeAdvancedEnough =
-        currStoreCount >= obs.storeCount + 2 &&
-        seq.length > obs.seqLen &&
-        latestUserSeqIdx > obs.latestUserSeqIdx;
-      const prevObsEntry =
-        obs.latestUserSeqIdx >= 0 && obs.latestUserSeqIdx < seq.length
-          ? seq[obs.latestUserSeqIdx]
-          : null;
-      const prevObsStillIntact = Boolean(
-        prevObsEntry &&
-          prevObsEntry.role === 'user' &&
-          (!obs.latestUserId || prevObsEntry.id === obs.latestUserId) &&
-          (!obs.latestUserFp || prevObsEntry.fp === obs.latestUserFp)
-      );
-      const hasNewUserIdentity =
-        !latestUserId || !obs.latestUserId || latestUserId !== obs.latestUserId;
-      const interveningStoredAssists = [];
-      if (obs.latestUserSeqIdx >= 0 && latestUserSeqIdx > obs.latestUserSeqIdx) {
-        for (let s = obs.latestUserSeqIdx + 1; s < latestUserSeqIdx; s++) {
-          if (seq[s]?.role === 'assistant') {
-            interveningStoredAssists.push(seq[s]);
-          }
-        }
-      }
-      const hasInterveningStoredAssist = interveningStoredAssists.length > 0;
-      const posStable =
-        kind === 'post'
-          ? offsetFromEnd >= 0 && obs.offsetFromEnd >= 0 && Math.abs(offsetFromEnd - obs.offsetFromEnd) <= 2
-          : isPreChatPositionStable(entry, offsetFromStart, preOffsets, obs);
-
-      // Require request-side dialogue advancement distinct from the original observation so
-      // resubmitting an identical request with repeated dialogue (e.g. `...` / `계속`) can NEVER
-      // confirm a foreign card solely from destination-store growth (R2-H6-1).
-      const dialogueChanged = Boolean(currDigest.sig && obs.incomingDialogueSig && currDigest.sig !== obs.incomingDialogueSig);
-      const prevExplicitSet = new Set(Array.isArray(obs.incomingExplicitMemos) ? obs.incomingExplicitMemos : []);
-      const currExplicitSet = new Set(currDigest.explicitMemos);
-      const hasVerifiedCanonicalAdvance = Boolean(
-        dialogueChanged &&
-          ctx.currLatestUserHasVerifiedMemo &&
-          obs.latestUserId &&
-          latestUserId &&
-          latestUserId !== obs.latestUserId &&
-          !prevExplicitSet.has(latestUserId)
-      );
-      const prevAssistCounts = obs.incomingAssistCounts || {};
-      const prevUserCounts = obs.incomingUserCounts || {};
-      const hasNewAssistOccurrence =
-        dialogueChanged &&
-        interveningStoredAssists.some((ae) => {
-          if (ae.id && currExplicitSet.has(ae.id) && !prevExplicitSet.has(ae.id)) return true;
-          if (!ae.fp) return false;
-          const currCnt = currDigest.assistCountByFp[ae.fp] || 0;
-          const prevCnt = prevAssistCounts[ae.fp] || 0;
-          return currCnt > prevCnt;
-        });
-      const userOccurrenceAdvanced =
-        !latestUserFp ||
-        !(prevUserCounts[latestUserFp] > 0) ||
-        (currDigest.userCountByFp[latestUserFp] || 0) > (prevUserCounts[latestUserFp] || 0) ||
-        interveningStoredAssists.some((ae) => ae.fp && (currDigest.assistCountByFp[ae.fp] || 0) > 0 && !(prevAssistCounts[ae.fp] > 0));
-      const hasRequestAdvancement =
-        hasVerifiedCanonicalAdvance || (hasNewAssistOccurrence && userOccurrenceAdvanced);
-
-      if (
-        storeAdvancedEnough &&
-        prevObsStillIntact &&
-        hasNewUserIdentity &&
-        hasInterveningStoredAssist &&
-        hasRequestAdvancement &&
-        posStable
-      ) {
-        return {
-          allowed: true,
-          newlyConfirmed: true,
-          confirmedCard: {
-            v: 2,
-            fp,
-            kind,
-            offsetFromEnd,
-            offsetFromStart,
-            ...(kind === 'pre'
-              ? {
-                  offsetFromNewChat: preOffsets.offsetFromNewChat,
-                  gapToFirstStoreTurn: preOffsets.gapToFirstStoreTurn,
-                  removable: Boolean(entry.removable),
-                }
-              : {}),
-            confirmedAtMs: nowFn(),
-          },
-          observeCandidate: null,
-        };
-      }
-      // If the earlier observation became permanently invalidated (user edited Turn 1 or changed
-      // trailing template layout), replace it with the current independently verified observation so
-      // future advancing turns can recover cleanly (R2-TEMPLATE-1).
-      if (!prevObsStillIntact || !posStable) {
-        shouldReplaceInvalidatedObs = true;
-      }
-    }
-
-    if (rawIdx >= 0 && currStoreCount >= 1 && latestUserSeqIdx >= 0 && currDigest.sig) {
-      return {
-        allowed: false,
-        observeCandidate: {
-          fp,
-          role: entry.role || 'assistant',
-          kind,
-          offsetFromEnd,
-          offsetFromStart,
-          ...(kind === 'pre'
-            ? {
-                offsetFromNewChat: preOffsets.offsetFromNewChat,
-                gapToFirstStoreTurn: preOffsets.gapToFirstStoreTurn,
-                removable: Boolean(entry.removable),
-              }
-            : {}),
-          storeCount: currStoreCount,
-          seqLen: seq.length,
-          latestUserSeqIdx,
-          latestUserId,
-          latestUserFp,
-          incomingDialogueSig: currDigest.sig,
-          incomingAssistCounts: currDigest.assistCountByFp,
-          incomingUserCounts: currDigest.userCountByFp,
-          incomingExplicitMemos: currDigest.explicitMemos,
-          replaceExisting: shouldReplaceInvalidatedObs,
-          observedAtMs: nowFn(),
-        },
-      };
-    }
-    return { allowed: false, observeCandidate: null };
-  }
-
-  /**
-   * Verify whether an unmarked non-chat `role: 'assistant'` message sitting inside the chat window
-   * is an inline Depth-1/Depth-N plugin/lorebook injection (e.g. external memory `placement_messages`
-   * injected directly between verified `assistant` turn `seq[s]` and adjacent `user` turn `seq[s+1]`)
-   * rather than a foreign reply replacing a stored assistant turn (strictly preserves R2-H6-3A/B).
-   */
-  function isVerifiedInlineDepthAssistantCard(idx, turns, seq, scope) {
-    if (!Array.isArray(turns) || !Array.isArray(seq) || seq.length < 2) return false;
-    if (idx <= 0 || idx >= turns.length - 1) return false;
-    const t = turns[idx];
-    if (
-      !t ||
-      t.hasMemo ||
-      t.removable ||
-      t.systemized ||
-      t.outgoingRole !== 'assistant' ||
-      !t.inChatWindow ||
-      isFpKnownInOtherScope(t.fp, scope?.scopeKey)
-    ) {
-      return false;
-    }
-    let prevIdx = idx - 1;
-    while (
-      prevIdx >= 0 &&
-      turns[prevIdx] &&
-      !turns[prevIdx].hasMemo &&
-      !turns[prevIdx].removable &&
-      !turns[prevIdx].systemized &&
-      turns[prevIdx].inChatWindow &&
-      turnMatchesScopeStore(turns[prevIdx], scope) === false
-    ) {
-      prevIdx -= 1;
-    }
-    let nextIdx = idx + 1;
-    while (
-      nextIdx < turns.length &&
-      turns[nextIdx] &&
-      !turns[nextIdx].hasMemo &&
-      !turns[nextIdx].removable &&
-      !turns[nextIdx].systemized &&
-      turns[nextIdx].inChatWindow &&
-      turnMatchesScopeStore(turns[nextIdx], scope) === false
-    ) {
-      nextIdx += 1;
-    }
-    if (prevIdx < 0 || nextIdx >= turns.length) return false;
-    const prevT = turns[prevIdx];
-    const nextT = turns[nextIdx];
-    for (let s = seq.length - 2; s >= 0; s--) {
-      if (
-        seq[s]?.role === 'assistant' &&
-        seq[s + 1]?.role === 'user' &&
-        turnMatchesSeqEntry(prevT, seq[s], scope) &&
-        turnMatchesSeqEntry(nextT, seq[s + 1], scope)
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /**
-   * Verify an established multi-turn chat (`seq.length >= 6`, user-ended) where a preset/plugin
-   * wraps the latest active user input inside an unmarked structured multi-line `role: 'assistant'`
-   * card (`head=[`/`<`/`#`, lines >= 2, verbatim containing `seq[last].rawText`) immediately after
-   * >= 4 verified consecutive historical turns ending on `seq[last - 1]` (`assistant`), followed by
-   * a trailing marked `user` card. Strictly rejects forked/foreign chats and skipped assistant turns.
-   */
-  function isVerifiedWrappedLatestUserTail(turns, seq, scope) {
-    if (!Array.isArray(turns) || !Array.isArray(seq) || seq.length < 6 || turns.length < 6) {
-      return false;
-    }
-    const lastStore = seq[seq.length - 1];
-    const prevStore = seq[seq.length - 2];
-    if (!lastStore || lastStore.role !== 'user' || !prevStore || prevStore.role !== 'assistant') {
-      return false;
-    }
-    const lastStoreRaw = typeof lastStore.rawText === 'string' ? lastStore.rawText.trim() : '';
-    if (!lastStoreRaw) return false;
-    const penult = turns[turns.length - 2];
-    const tailTurn = turns[turns.length - 1];
-    if (
-      !penult ||
-      penult.hasMemo ||
-      penult.removable ||
-      penult.systemized ||
-      penult.outgoingRole !== 'assistant' ||
-      !penult.inChatWindow ||
-      isFpKnownInOtherScope(penult.fp, scope?.scopeKey)
-    ) {
-      return false;
-    }
-    if (!tailTurn || tailTurn.role !== 'user') return false;
-    const penultRaw = typeof penult.rawText === 'string' ? penult.rawText.replace(/\r\n?/g, '\n').trim() : '';
-    if (!penultRaw || !penultRaw.includes('\n') || !/^[<[#]/.test(penultRaw)) return false;
-    if (!penultRaw.includes(lastStoreRaw)) return false;
-    // Require the 4 immediately preceding turns to match `seq[last - 5 .. last - 2]` with ZERO gaps!
-    for (let k = 1; k <= 4; k++) {
-      const tCheck = turns[turns.length - 2 - k];
-      const sCheck = seq[seq.length - 1 - k];
-      if (!tCheck || !sCheck || !turnMatchesSeqEntry(tCheck, sCheck, scope)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  /**
-   * Ordered chronological store alignment for single-marker, memo-stripped multi-turn, and unmarked
-   * fallback chats (H6-R14, H6-R21, H6-R27, H6-R28, H6-R29).
-   * - Every marked/assistant/historical turn must align in strictly increasing chronological order
-   *   with `storeTurnSequence` and reach the live active user turn.
-   * - Contiguous store pairs allow extra unmarked `user` depth notes (Depth-1, Depth-2, ...).
-   * - Pure split-range sliding gaps (`sB - sA > 1` with NO unmatched user turn inside the gap) are
-   *   permitted, while replaced historical turns inside a gap or unconfirmed user turns extending
-   *   past a stored trailing assistant reply are rejected.
-   */
-  function matchesOrderedStoreWithUnmarkedDepthCards(
-    strictTurns,
-    scope,
-    confirmedPostFps = null,
-    prefillCtx = null,
-    templateCtx = null
-  ) {
-    const seq = scope?.chatMeta?.storeTurnSequence;
-    if (!Array.isArray(seq) || seq.length < 2) {
-      return { matched: false, reason: 'ordered_store_too_short', newlyConfirmedCards: [], observeCandidates: [] };
-    }
-    const storeEndsOnAssistant = seq[seq.length - 1]?.role === 'assistant';
-    let lastUserSeqIdx = -1;
-    for (let j = seq.length - 1; j >= 0; j--) {
-      if (seq[j].role === 'user') {
-        lastUserSeqIdx = j;
-        break;
-      }
-    }
-    if (lastUserSeqIdx < 0) {
-      return { matched: false, reason: 'ordered_store_no_user', newlyConfirmedCards: [], observeCandidates: [] };
-    }
-
-    // Exclude a verified opening character greeting (`firstMessage` / selected `alternateGreetings[fmIndex]`)
-    // when absent from `chat.message` so cold-start fallback/memo-stripped chats align cleanly.
-    const workingTurns =
-      strictTurns.length >= 2 &&
-      isVerifiedOpeningGreetingTurn(strictTurns[0], scope) &&
-      turnMatchesScopeStore(strictTurns[0], scope) !== true
-        ? strictTurns.slice(1)
-        : strictTurns;
-
-    const matched = [];
-    const skippedUnmarkedUserTurnPositions = [];
-    const newlyConfirmedCards = [];
-    const observeCandidates = [];
-    let unconfirmedPostStubCount = 0;
-    let firstRejectReason = null;
-    let firstRejectDetails = null;
-    let cursor = seq.length - 1;
-
-    for (let k = workingTurns.length - 1; k >= 0; k--) {
-      const t = workingTurns[k];
-      let found = -1;
-      for (let j = cursor; j >= 0; j--) {
-        if (turnMatchesSeqEntry(t, seq[j], scope)) {
-          found = j;
-          break;
-        }
-      }
-      if (found >= 0) {
-        matched.push({ turnPos: k, seqIdx: found, role: seq[found].role || t.role });
-        cursor = found - 1;
-        continue;
-      }
-
-      const isPostChatZone = matched.length === 0;
-      const isPreChatZone = matched.length > 0 && cursor < 0;
-      const isUnmarkedAssist = !t.removable && !t.hasMemo && t.role === 'assistant';
-      const isUnmarkedUserCandidate =
-        !t.removable && !t.hasMemo && t.role === 'user' && (t.inChatWindow || t.fallbackTurn);
-
-      if (isPostChatZone && isUnmarkedAssist) {
-        if (templateCtx && matchesConfirmedTemplateCard(t, 'post', templateCtx)) {
-          continue;
-        }
-        const allowedStub =
-          unconfirmedPostStubCount === 0 &&
-          isAllowedTrailingAssistantPrefill(t.fp, t.rawText || '', {
-            hasContinueSentinel: Boolean(prefillCtx?.hasContinueSentinel),
-            hasPrev: Boolean(prefillCtx?.hasPrev),
-            prevMatchedStore: Boolean(prefillCtx?.prevMatchedStore),
-            hasFreshLiveUserAdvance: Boolean(prefillCtx?.hasFreshLiveUserAdvance),
-            storeEndsOnAssistant,
-            charName: prefillCtx?.charName || scope?.charName || '',
-          });
-        if (allowedStub) {
-          unconfirmedPostStubCount += 1;
-          continue;
-        }
-        if (templateCtx) {
-          const recurring = checkOrObserveRecurringTemplateCard(t, 'post', templateCtx);
-          if (recurring.allowed) {
-            if (recurring.newlyConfirmed && recurring.confirmedCard) {
-              newlyConfirmedCards.push(recurring.confirmedCard);
-            }
-            continue;
-          }
-          if (recurring.observeCandidate) {
-            observeCandidates.push(recurring.observeCandidate);
-            if (!firstRejectReason) {
-              firstRejectReason =
-                skippedUnmarkedUserTurnPositions.length > 0
-                  ? 'unverified_assistant_before_trailing_user'
-                  : 'unrecognized_assistant_prefill';
-              firstRejectDetails = {
-                assistantIndex: Number.isInteger(t.rawIdx) ? t.rawIdx + 1 : null,
-                assistantChars: (t.rawText || '').length,
-                trailingUserCountAfterAssistant: skippedUnmarkedUserTurnPositions.length,
-              };
-            }
-            // Continue scanning remaining turns solely to verify whether history aligns cleanly
-            // before recording a safe observation (still returns matched: false below).
-            continue;
-          }
-        }
-        return {
-          matched: false,
-          reason:
-            skippedUnmarkedUserTurnPositions.length > 0
-              ? 'unverified_assistant_before_trailing_user'
-              : 'unrecognized_assistant_prefill',
-          details: {
-            assistantIndex: Number.isInteger(t.rawIdx) ? t.rawIdx + 1 : null,
-            assistantChars: (t.rawText || '').length,
-            trailingUserCountAfterAssistant: skippedUnmarkedUserTurnPositions.length,
-          },
-          newlyConfirmedCards: [],
-          observeCandidates: [],
-        };
-      }
-
-      if (isPreChatZone && isUnmarkedAssist && templateCtx) {
-        const earliestMatched = matched.length > 0 ? workingTurns[matched[matched.length - 1].turnPos] : null;
-        const preCtx = {
-          ...templateCtx,
-          firstMatchedRawIdx: Number.isInteger(earliestMatched?.rawIdx)
-            ? earliestMatched.rawIdx
-            : templateCtx.firstMatchedRawIdx,
-        };
-        const recurring = checkOrObserveRecurringTemplateCard(t, 'pre', preCtx);
-        if (recurring.allowed) {
-          if (recurring.newlyConfirmed && recurring.confirmedCard) {
-            newlyConfirmedCards.push(recurring.confirmedCard);
-          }
-          continue;
-        }
-        if (recurring.observeCandidate) {
-          observeCandidates.push(recurring.observeCandidate);
-          if (!firstRejectReason) {
-            firstRejectReason = 'unverified_pre_chat_assistant_card';
-            firstRejectDetails = {
-              assistantIndex: Number.isInteger(t.rawIdx) ? t.rawIdx + 1 : null,
-              assistantChars: (t.rawText || '').length,
-            };
-          }
-          continue;
-        }
-      }
-
-      if (isUnmarkedUserCandidate) {
-        skippedUnmarkedUserTurnPositions.push(k);
-      } else if (isVerifiedInlineDepthAssistantCard(k, workingTurns, seq, scope)) {
-        continue;
-      } else {
-        return {
-          matched: false,
-          reason: 'ordered_store_mismatch',
-          details: {
-            unmatchedRole: t.role,
-            unmatchedIndex: Number.isInteger(t.rawIdx) ? t.rawIdx + 1 : null,
-          },
-          newlyConfirmedCards: [],
-          observeCandidates: [],
-        };
-      }
-    }
-
-    if (matched.length < 2) {
-      return { matched: false, reason: 'ordered_store_insufficient_matches', newlyConfirmedCards: [], observeCandidates: [] };
-    }
-    matched.reverse();
-    const firstMatch = matched[0];
-    const lastMatch = matched[matched.length - 1];
-    const hasAssistant = matched.some((m) => m.role === 'assistant');
-    const hasUser = matched.some((m) => m.role === 'user');
-    if (!hasAssistant || !hasUser) {
-      return { matched: false, reason: 'ordered_store_missing_role', newlyConfirmedCards: [], observeCandidates: [] };
-    }
-    if (lastMatch.seqIdx < lastUserSeqIdx) {
-      return { matched: false, reason: 'ordered_store_stale_tail', newlyConfirmedCards: [], observeCandidates: [] };
-    }
-
-    // Reject unconfirmed new user turn extending past a stored trailing assistant reply (H6-R27 at-fork),
-    // while allowing previously confirmed recurring post-chat user instructions (H6-R32).
-    if (
-      seq[lastMatch.seqIdx]?.role === 'assistant' &&
-      skippedUnmarkedUserTurnPositions.some((pos) => {
-        if (pos <= lastMatch.turnPos) return false;
-        const fp = workingTurns[pos]?.fp || '';
-        return !(fp && confirmedPostFps && confirmedPostFps.has(fp));
-      })
-    ) {
-      return { matched: false, reason: 'unconfirmed_trailing_user', newlyConfirmedCards: [], observeCandidates: [] };
-    }
-
-    // Per-interval check: allow pure split-range sliding gaps (`sB - sA > 1` with zero unmatched
-    // user turns inside the gap, H6-R29), while rejecting any unmatched user turn sitting inside a
-    // store gap (replaced historical turn!).
-    for (let p = 0; p < matched.length - 1; p++) {
-      const a = matched[p];
-      const b = matched[p + 1];
-      if (b.seqIdx - a.seqIdx > 1) {
-        if (skippedUnmarkedUserTurnPositions.some((pos) => pos > a.turnPos && pos < b.turnPos)) {
-          return { matched: false, reason: 'ordered_store_replaced_gap_turn', newlyConfirmedCards: [], observeCandidates: [] };
-        }
-      }
-    }
-
-    // If an unmatched unmarked user sits before the earliest matched turn while the store ALSO has an
-    // unmatched user turn immediately preceding `firstMatch.seqIdx`, treat it as a replaced user turn.
-    if (
-      firstMatch.seqIdx > 0 &&
-      seq[firstMatch.seqIdx - 1]?.role === 'user' &&
-      skippedUnmarkedUserTurnPositions.some((pos) => pos < firstMatch.turnPos)
-    ) {
-      return { matched: false, reason: 'ordered_store_replaced_leading_user', newlyConfirmedCards: [], observeCandidates: [] };
-    }
-
-    // If history aligned cleanly EXCEPT for unverified post/pre assistant template card(s),
-    // return `matched: false` with safe `observeCandidates` so the caller rejects this turn
-    // cleanly without touching ScopeState while enabling 2-turn confirmation on the next turn.
-    if (firstRejectReason) {
-      return {
-        matched: false,
-        reason: firstRejectReason,
-        details: firstRejectDetails,
-        newlyConfirmedCards: [],
-        observeCandidates,
-      };
-    }
-
-    return { matched: true, reason: null, newlyConfirmedCards, observeCandidates: [] };
-  }
-
-  function turnMatchesPrevLookup(turn, prevMemoSet, prevFpSet) {
-    // Canonical IDs take strict precedence whenever present — never let identical text
-    // (e.g. "Keep going.") override conflicting or absent canonical memos (H6-R16).
-    if (turn.hasMemo) {
-      return prevMemoSet.has(turn.memo);
-    }
-    if (turn.fp && prevFpSet.has(turn.fp)) return true;
-    return false;
-  }
-
-  function turnMatchesTarget(turn, targetId, targetFp, scope = null) {
-    if (targetId && turn.hasMemo) {
-      return turn.memo === targetId;
-    }
-    if (targetFp && turn.fp) {
-      if (turn.fp === targetFp) return true;
-      if (!turn.hasMemo && turn.rawText && targetFp.includes('\0')) {
-        const sep = targetFp.indexOf('\0');
-        const targetRole = targetFp.slice(0, sep);
-        const targetRaw = targetFp.slice(sep + 1);
-        if (
-          matchesWrappedOrSystemizedTurn(
-            { role: turn.outgoingRole || turn.role, content: turn.rawText },
-            { role: targetRole, fp: targetFp, rawText: targetRaw },
-            { charName: scope?.charName || '', allowSystemized: true }
-          )
-        ) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  function recordKnownScopeSnapshot(scope, extraMemos = [], extraStrictFps = []) {
-    if (!scope?.scopeKey) return;
-    if ((scope.liveChatMessageIds && scope.liveChatMessageIds.size > 0) || extraMemos.length > 0) {
-      const prevIds = knownScopeLiveIds.get(scope.scopeKey);
-      const nextIds = new Set(prevIds || []);
-      if (scope.liveChatMessageIds) {
-        for (const id of scope.liveChatMessageIds) nextIds.add(id);
-      }
-      for (const id of extraMemos) nextIds.add(id);
-      knownScopeLiveIds.delete(scope.scopeKey);
-      knownScopeLiveIds.set(scope.scopeKey, nextIds);
-      if (knownScopeLiveIds.size > 64) {
-        const oldest = knownScopeLiveIds.keys().next().value;
-        if (oldest !== undefined) knownScopeLiveIds.delete(oldest);
-      }
-    }
-    const storeFps = scope.chatMeta?.storeTurnFingerprints;
-    if ((storeFps && storeFps.size > 0) || extraStrictFps.length > 0) {
-      const prevFps = knownScopeTurnFps.get(scope.scopeKey);
-      const nextFps = new Set(prevFps || []);
-      if (storeFps) {
-        for (const fp of storeFps) nextFps.add(fp);
-      }
-      for (const fp of extraStrictFps) nextFps.add(fp);
-      knownScopeTurnFps.delete(scope.scopeKey);
-      knownScopeTurnFps.set(scope.scopeKey, nextFps);
-      if (knownScopeTurnFps.size > 64) {
-        const oldest = knownScopeTurnFps.keys().next().value;
-        if (oldest !== undefined) knownScopeTurnFps.delete(oldest);
-      }
-    }
-  }
-
-  function evaluateKnownOtherScopeMismatch(explicitMemos, incomingTurns, scope) {
-    if (!scope?.scopeKey) return { mismatch: false, reason: null, details: null };
-
-    // 1. Switch into an empty chat while carrying existing multi-turn conversation history (H6-R7).
-    if (scope.chatMeta && scope.chatMeta.storeMessageCount === 0) {
-      const nonGreetingTurns = incomingTurns.filter(
-        (t, idx) => !(idx === 0 && isVerifiedOpeningGreetingTurn(t, scope))
-      );
-      const hasAssistantTurn = nonGreetingTurns.some((t) => t.role === 'assistant');
-      const removableCount = nonGreetingTurns.filter((t) => t.removable).length;
-      if (hasAssistantTurn || removableCount >= 2 || explicitMemos.length >= 2) {
-        return {
-          mismatch: true,
-          reason: 'empty_store_with_history',
-          details: {
-            storeMessageCount: 0,
-            incomingTurnCount: incomingTurns.length,
-            explicitMemoCount: explicitMemos.length,
-          },
-        };
-      }
-    }
-
-    // 2. Unified per-turn cross-scope ownership check (canonical IDs where present, text fingerprints otherwise, H6-R5..R13).
-    for (let idx = 0; idx < incomingTurns.length; idx++) {
-      const turn = incomingTurns[idx];
-      if (idx === 0 && isVerifiedOpeningGreetingTurn(turn, scope)) continue;
-      if (turnMatchesScopeStore(turn, scope) === true) continue;
-      if (turn.hasMemo) {
-        for (const [otherKey, otherIds] of knownScopeLiveIds.entries()) {
-          if (otherKey !== scope.scopeKey && otherIds.has(turn.memo)) {
-            return {
-              mismatch: true,
-              reason: 'known_other_scope_memo',
-              details: { turnRole: turn.role, turnIndex: Number.isInteger(turn.rawIdx) ? turn.rawIdx + 1 : null },
-            };
-          }
-        }
-      }
-      if (turn.fp && (turn.removable || turn.hasMemo || turn.role === 'assistant')) {
-        for (const [otherKey, otherFps] of knownScopeTurnFps.entries()) {
-          if (otherKey === scope.scopeKey) continue;
-          const otherIds = knownScopeLiveIds.get(otherKey);
-          // Do not let identical short text (e.g. "Keep going.") falsely cross-attribute a turn
-          // when canonical IDs exist on both sides and do not match (H6-R16).
-          if (turn.hasMemo && otherIds && otherIds.size > 0) continue;
-          if (otherFps.has(turn.fp)) {
-            return {
-              mismatch: true,
-              reason: 'known_other_scope_fp',
-              details: { turnRole: turn.role, turnIndex: Number.isInteger(turn.rawIdx) ? turn.rawIdx + 1 : null },
-            };
-          }
-        }
-      }
-    }
-    return { mismatch: false, reason: null, details: null };
-  }
-
-  function unmarkedUserMatchesLiveTarget(msg, targetData, charName = '') {
-    if (!msg || msg.role !== 'user' || !targetData) return false;
-    const rawText = extractMessageTextForScope(msg);
-    if (!rawText) return false;
-    const normTarget = targetData.replace(/\r\n?/g, '\n').trim();
-    if (!normTarget) return false;
-    const normTrim = rawText.replace(/\r\n?/g, '\n').trim();
-    if (normTrim === normTarget) return true;
-    // Strict deterministic envelope matching only (no loose line-bounded prose containment, R2-H6-4).
-    return matchesWrappedOrSystemizedTurn(
-      msg,
-      { role: 'user', rawText: normTarget, fp: `user\0${normTarget}` },
-      { charName, allowSystemized: false }
-    );
-  }
-
-  /**
-   * Lightweight default guard (when `strictScopeGuard` is off): never blocks real RisuAI chats
-   * regardless of `sendChatAsSystem`, `editprocess`, or external memory plugins, while still
-   * safely passing through tiny auxiliary plugin requests (<= 3 messages, no chat markers, no
-   * match to active user) accidentally sent under `modelMode === 'model'`.
-   */
-  function evaluateLightweightAuxiliaryGuard(rawMessages, scope, prevScopeState) {
-    const ok = { mismatch: false, reason: null, details: null, newlyConfirmedCards: [], observeCandidates: [] };
-    if (!Array.isArray(rawMessages) || rawMessages.length === 0 || rawMessages.length > 3) {
-      return ok;
-    }
-    const chatIds = scope?.chatMessageIds;
-    const hasChatSignal = rawMessages.some(
-      (m) =>
-        m &&
-        (m.removable === true ||
-          m.memo === 'NewChat' ||
-          (m.role === 'system' && typeof m.content === 'string' && m.content.trim() === '[Start a new chat]') ||
-          (typeof m.memo === 'string' && chatIds && chatIds.has(m.memo.trim())))
-    );
-    if (hasChatSignal) return ok;
-
-    const storeCount = Number(scope?.chatMeta?.storeMessageCount || 0);
-    const prevRawLen = Array.isArray(prevScopeState?.lastRawMessages)
-      ? prevScopeState.lastRawMessages.length
-      : 0;
-    if (storeCount < 2 && prevRawLen < 6) return ok;
-
-    const lastUserData =
-      typeof scope?.chatMeta?.lastActiveUserData === 'string'
-        ? scope.chatMeta.lastActiveUserData.trim()
-        : '';
-    const seq = Array.isArray(scope?.chatMeta?.storeTurnSequence) ? scope.chatMeta.storeTurnSequence : [];
-    const charName = scope?.charName || scope?.chatMeta?.charName || '';
-    const checkTargets = [];
-    if (lastUserData) {
-      checkTargets.push({ role: 'user', rawText: lastUserData, fp: `user\0${lastUserData}` });
-    }
-    for (let i = Math.max(0, seq.length - 2); i < seq.length; i++) {
-      if (seq[i]?.rawText) checkTargets.push(seq[i]);
-    }
-    if (checkTargets.length === 0 && prevRawLen < 6) return ok;
-    if (checkTargets.length > 0) {
-      const matchesRecent = rawMessages.some((m) => {
-        if (!m) return false;
-        const txt = extractMessageTextForScope(m);
-        for (const targetSeq of checkTargets) {
-          if (txt && targetSeq.rawText && txt.includes(targetSeq.rawText)) return true;
-          if (matchesWrappedOrSystemizedTurn(m, targetSeq, { charName, allowSystemized: true })) {
-            return true;
-          }
-        }
-        return false;
-      });
-      if (matchesRecent) return ok;
-    }
-
-    return {
-      mismatch: true,
-      reason: 'auxiliary_plugin_request',
-      details: {
-        messageCount: rawMessages.length,
-        storeMessageCount: storeCount,
-        prevRawLen,
-      },
-      newlyConfirmedCards: [],
-      observeCandidates: [],
-    };
-  }
-
-  function evaluateScopeStoreCorrespondenceMismatch(incomingTurns, scope, prevScopeState, rawMessages = null) {
-    const okResult = (newlyConfirmedCards = []) => ({
-      mismatch: false,
-      reason: null,
-      details: null,
-      newlyConfirmedCards,
-      observeCandidates: [],
-    });
-    const failResult = (reason, details = null, observeCandidates = []) => ({
-      mismatch: true,
-      reason,
-      details,
-      newlyConfirmedCards: [],
-      observeCandidates,
-    });
-
-    if (!scope?.scopeKey || !scope.chatMeta) return okResult();
-    const rawStrictTurns = incomingTurns.filter(
-      (t) => t.removable || t.hasMemo || t.inChatWindow || t.fallbackTurn || t.role === 'assistant' || t.systemized
-    );
-    if (rawStrictTurns.length === 0) return okResult();
-
-    // Empty chat cannot positively confirm any incoming chat turn — preserve raw request without
-    // committing an unverified baseline until chat.message confirms correspondence (H6-R7, H6-R15, H6-R18).
-    if (scope.chatMeta.storeMessageCount === 0) {
-      return failResult('empty_store', {
-        storeMessageCount: 0,
-        strictTurnCount: rawStrictTurns.length,
-        messageCount: Array.isArray(rawMessages) ? rawMessages.length : 0,
-      });
-    }
-
-    // Strip verified opening character greeting (`firstMessage` / selected `alternateGreetings[fmIndex]`)
-    // absent from `chat.message` ONCE up front so all remaining turn(s) undergo full single-user /
-    // multi-turn / fallback / trailing correspondence checks identically (H6-4).
-    const strictTurns =
-      rawStrictTurns.length >= 2 &&
-      isVerifiedOpeningGreetingTurn(rawStrictTurns[0], scope) &&
-      turnMatchesScopeStore(rawStrictTurns[0], scope) !== true
-        ? rawStrictTurns.slice(1)
-        : rawStrictTurns;
-
-    const seq = Array.isArray(scope.chatMeta.storeTurnSequence) ? scope.chatMeta.storeTurnSequence : [];
-    let latestStoreUser = null;
-    let latestUserSeqIdx = -1;
-    for (let j = seq.length - 1; j >= 0; j--) {
-      if (seq[j].role === 'user') {
-        latestStoreUser = seq[j];
-        latestUserSeqIdx = j;
-        break;
-      }
-    }
-    const liveCurrentUserFp =
-      latestStoreUser?.fp ||
-      (!latestStoreUser && scope.chatMeta.lastActiveUserData ? `user\0${scope.chatMeta.lastActiveUserData}` : '');
-
-    const hasPrev = Boolean(prevScopeState?.lastRawMessages);
-    const prevRawTurns = hasPrev ? extractIncomingChatTurns(prevScopeState.lastRawMessages, scope) : [];
-    // Exclude non-store unmarked preset/post cards from previous-turn lookup evidence so shared preset
-    // cards (e.g. `[End] Reply now.`) can never authorize an unrelated chat (H6-R22).
-    const prevTurns = prevRawTurns.filter(
-      (t) => t.removable || t.hasMemo || turnMatchesScopeStore(t, scope) === true
-    );
-    const prevMemoSet = new Set(prevTurns.filter((t) => t.hasMemo).map((t) => t.memo));
-    const prevFpSet = new Set(prevTurns.filter((t) => t.fp).map((t) => t.fp));
-    const prevMmFpSet = new Set(prevTurns.filter((t) => t.mmFp).map((t) => t.mmFp));
-    const prevMatchedStore = prevTurns.some((t) => turnMatchesScopeStore(t, scope) === true);
-    let prevLastUser = null;
-    for (let i = prevTurns.length - 1; i >= 0; i--) {
-      if (prevTurns[i].role === 'user') {
-        prevLastUser = prevTurns[i];
-        break;
-      }
-    }
-
-    // Collect previously confirmed recurring post-chat USER instructions (H6-R32), plus structured
-    // v2 recurring assistant template cards (H6-1, R2-H6-2). Assistant cards from `lastPostMessages`
-    // are strictly routed through v2 positional/ownership/store-state validation (never bare fps).
-    const confirmedPostFps = new Set();
-    const confirmedTemplateCards = new Map();
-    const storeFps = scope?.chatMeta?.storeTurnFingerprints;
-    const scopeMemConfirmed = confirmedTemplateCardsByScope.get(scope.scopeKey);
-    if (scopeMemConfirmed) {
-      for (const [k, rec] of scopeMemConfirmed.entries()) {
-        if (isValidConfirmedTemplateCard(rec) && !(storeFps && storeFps.has(rec.fp))) {
-          confirmedTemplateCards.set(k, rec);
-        }
-      }
-    }
-    if (hasPrev && prevMatchedStore) {
-      if (Array.isArray(prevScopeState.confirmedTemplateCards)) {
-        for (const rec of prevScopeState.confirmedTemplateCards) {
-          if (isValidConfirmedTemplateCard(rec) && !(storeFps && storeFps.has(rec.fp))) {
-            confirmedTemplateCards.set(templateCardKey(rec.kind, rec.fp), rec);
-          }
-        }
-      }
-      const isUnmarkedNonStorePost = (m, roleFilter = null) => {
-        if (!m || (m.role !== 'user' && m.role !== 'assistant')) return false;
-        if (roleFilter && m.role !== roleFilter) return false;
-        if (m.removable === true || isJevcacheSyntheticMessage(m)) return false;
-        if (typeof m.name === 'string' && m.name.startsWith('example_')) return false;
-        const memo = typeof m.memo === 'string' ? m.memo.trim() : '';
-        if (memo && !NON_CHAT_MEMOS_SET.has(memo)) return false;
-        const txt = extractMessageTextForScope(m);
-        if (!txt || txt === CONTINUE_SENTINEL) return false;
-        const fp = `${m.role}\0${txt}`;
-        if (storeFps && storeFps.has(fp)) return false;
-        return fp;
-      };
-      if (Array.isArray(prevScopeState.lastPostMessages)) {
-        const postList = prevScopeState.lastPostMessages;
-        const prevRawLen = Array.isArray(prevScopeState.lastRawMessages)
-          ? prevScopeState.lastRawMessages.length
-          : postList.length;
-        for (let pIdx = 0; pIdx < postList.length; pIdx++) {
-          const m = postList[pIdx];
-          if (!m) continue;
-          if (m.role === 'user') {
-            const fp = isUnmarkedNonStorePost(m, 'user');
-            if (fp) confirmedPostFps.add(fp);
-          } else if (m.role === 'assistant') {
-            const fp = isUnmarkedNonStorePost(m, 'assistant');
-            if (fp) {
-              const key = templateCardKey('post', fp);
-              if (!confirmedTemplateCards.has(key)) {
-                const offsetFromEnd = postList.length - 1 - pIdx;
-                const offsetFromStart = Math.max(0, prevRawLen - postList.length + pIdx);
-                confirmedTemplateCards.set(key, {
-                  v: 2,
-                  fp,
-                  kind: 'post',
-                  offsetFromEnd,
-                  offsetFromStart,
-                  confirmedAtMs: 0,
-                });
-              }
-            }
-          }
-        }
-      }
-      // On fully stripped requests where recurring trailing unmarked `user` instructions (e.g.
-      // `[End] Reply now.`) have not been split into `lastPostMessages`, recognize them when they
-      // sit strictly after a store-matched `user` turn (Turn 1 baseline `[u1, [End]]`) OR recurred
-      // at the trailing tail across two consecutive committed turns (`beforeLastTurn` -> `lastRawMessages`).
-      if (
-        (!Array.isArray(prevScopeState.lastPostMessages) || prevScopeState.lastPostMessages.length === 0) &&
-        Array.isArray(prevScopeState.lastRawMessages) &&
-        prevScopeState.lastRawMessages.length > 0 &&
-        storeFps &&
-        storeFps.size > 0
-      ) {
-        const prevRawList = prevScopeState.lastRawMessages;
-        let lastStoreMatchIdx = -1;
-        let lastStoreMatchRole = null;
-        for (let i = 0; i < prevRawList.length; i++) {
-          const m = prevRawList[i];
-          if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
-          const txt = extractMessageTextForScope(m);
-          if (txt && storeFps.has(`${m.role}\0${txt}`)) {
-            lastStoreMatchIdx = i;
-            lastStoreMatchRole = m.role;
-          }
-        }
-        if (lastStoreMatchIdx >= 0) {
-          if (lastStoreMatchRole === 'user') {
-            for (let i = lastStoreMatchIdx + 1; i < prevRawList.length; i++) {
-              const m = prevRawList[i];
-              if (!m || m.role !== 'user') continue;
-              const fp = isUnmarkedNonStorePost(m);
-              if (fp) confirmedPostFps.add(fp);
-            }
-          } else if (Array.isArray(prevScopeState.beforeLastTurn?.lastRawMessages)) {
-            const earlierTailFps = new Set();
-            const earlierRaw = prevScopeState.beforeLastTurn.lastRawMessages;
-            for (let i = earlierRaw.length - 1; i >= 0; i--) {
-              const m = earlierRaw[i];
-              if (!m) continue;
-              if (m.role === 'user') {
-                const fp = isUnmarkedNonStorePost(m);
-                if (fp) {
-                  earlierTailFps.add(fp);
-                  continue;
-                }
-              }
-              if (m.role === 'system') continue;
-              break;
-            }
-            for (let i = lastStoreMatchIdx + 1; i < prevRawList.length; i++) {
-              const m = prevRawList[i];
-              if (!m || m.role !== 'user') continue;
-              const fp = isUnmarkedNonStorePost(m);
-              if (fp && earlierTailFps.has(fp)) {
-                confirmedPostFps.add(fp);
-              }
-            }
-          }
-        }
-      }
-    }
-
-    // Single incoming user turn (e.g. Turn 1, sliding-window single active-user, stripped user, or image-only turn):
-    // Live active user takes strict precedence over stale cached baselines (H6-R14, H6-R15, H6-R18..R20, H6-R23).
-    const matchesSingleUserTurn = (sole) => {
-      if (sole.hasMemo) {
-        const storeHit = turnMatchesScopeStore(sole, scope);
-        if (storeHit === true) return true;
-        if (storeHit === false) {
-          return Boolean(hasPrev && prevMatchedStore && prevMemoSet.has(sole.memo));
-        }
-        if (sole.textlessStructured) {
-          return Boolean(sole.mmFp && hasPrev && prevMatchedStore && prevLastUser?.mmFp === sole.mmFp);
-        }
-        return false;
-      }
-      if (sole.textlessStructured) {
-        if (latestStoreUser && latestStoreUser.fp) {
-          // Live active user has text while incoming turn is textless image-only -> incompatible (H6-R19, H6-R23).
-          return false;
-        }
-        return Boolean(
-          sole.mmFp && hasPrev && prevMatchedStore && prevLastUser && !prevLastUser.hasMemo && prevLastUser.mmFp === sole.mmFp
-        );
-      }
-      // When the resolved live store has a current active user, validate strictly against it — never let
-      // a stale cached `prevLastUser` override contradictory live history (H6-R20, H6-R23).
-      if (latestStoreUser || liveCurrentUserFp) {
-        if (sole.fp && liveCurrentUserFp && sole.fp === liveCurrentUserFp) return true;
-        if (
-          sole.rawText &&
-          latestStoreUser &&
-          matchesWrappedOrSystemizedTurn(
-            { role: sole.outgoingRole || sole.role, content: sole.rawText },
-            latestStoreUser,
-            { charName: scope?.charName || '', allowSystemized: true }
-          )
-        ) {
-          return true;
-        }
-        return false;
-      }
-      return false;
-    };
-
-    const isMultiTurnOrAssistant = strictTurns.length >= 2 || strictTurns.some((t) => t.role === 'assistant');
-    const storeEndsOnAssistant = seq.length > 0 && seq[seq.length - 1]?.role === 'assistant';
-    const requestHasContinueSentinel = Boolean(
-      Array.isArray(rawMessages) &&
-        rawMessages.some((m) => m && typeof m.content === 'string' && m.content.trim() === CONTINUE_SENTINEL)
-    );
-    const prevStoreCount = Number(prevScopeState?.lastStoreMessageCount || 0);
-    const currStoreCount = Number(scope?.chatMeta?.storeMessageCount || seq.length || 0);
-    const prevSavedActiveIds = new Set(
-      [
-        prevScopeState?.lastActiveUserId,
-        prevScopeState?.lastRescuedChatMeta?.lastActiveUserChatId,
-      ].filter((v) => typeof v === 'string' && v.trim().length > 0)
-    );
-    // Consult persisted canonical AND rescued active-user identities so an unchanged rescued user
-    // turn never masquerades as fresh store advancement (H6-R41), while verified chronological
-    // store growth (`currStoreCount > prevStoreCount` with a new store ID) still recovers mid-chat
-    // prefill switches even when anonymous user text repeats like `"Keep going."` (H6-R43).
-    const prevAlreadyHadLatestId = Boolean(
-      latestStoreUser?.id &&
-        (prevSavedActiveIds.has(latestStoreUser.id) ||
-          prevTurns.some((t) => t.hasMemo && t.memo === latestStoreUser.id))
-    );
-    const storeGrewChronologically = Boolean(
-      prevStoreCount > 0 && currStoreCount > prevStoreCount && !prevAlreadyHadLatestId
-    );
-    const prevHadLatestFp = Boolean(
-      latestStoreUser?.fp &&
-        (prevTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp, scope)) ||
-          (prevScopeState?.lastRescuedChatMeta?.lastActiveUserData &&
-            `user\0${prevScopeState.lastRescuedChatMeta.lastActiveUserData.trim()}` === latestStoreUser.fp))
-    );
-    const currLatestUserInStrict = Boolean(
-      latestStoreUser &&
-        strictTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp, scope))
-    );
-    const currLatestUserHasVerifiedMemo = Boolean(
-      latestStoreUser?.id &&
-        strictTurns.some((t) => t.hasMemo && t.memo === latestStoreUser.id)
-    );
-    const currMatchesLatestUser = Boolean(
-      latestStoreUser &&
-        (currLatestUserInStrict ||
-          (latestStoreUser.fp &&
-            latestStoreUser.fp.startsWith('user\0') &&
-            Array.isArray(rawMessages) &&
-            rawMessages.some(
-              (m) =>
-                m &&
-                m.role === 'user' &&
-                unmarkedUserMatchesLiveTarget(
-                  m,
-                  latestStoreUser.fp.slice('user\0'.length),
-                  scope?.charName || ''
-                )
-            )))
-    );
-    const hasFreshLiveUserAdvance = Boolean(
-      hasPrev &&
-        prevMatchedStore &&
-        !storeEndsOnAssistant &&
-        latestStoreUser &&
-        !prevAlreadyHadLatestId &&
-        currMatchesLatestUser &&
-        (storeGrewChronologically || (prevStoreCount === 0 && !prevHadLatestFp))
-    );
-    const prefillCtx = {
-      hasContinueSentinel: requestHasContinueSentinel,
-      hasPrev,
-      prevMatchedStore,
-      hasFreshLiveUserAdvance,
-      storeEndsOnAssistant,
-      charName: scope?.charName || '',
-    };
-    let newChatStartIdx = -1;
-    if (Array.isArray(rawMessages)) {
-      for (let i = 0; i < rawMessages.length; i++) {
-        const m = rawMessages[i];
-        if (
-          m &&
-          (m.memo === 'NewChat' ||
-            (m.role === 'system' && typeof m.content === 'string' && m.content.trim() === '[Start a new chat]'))
-        ) {
-          newChatStartIdx = i + 1;
-        }
-      }
-    }
-    const baseTemplateCtx = {
-      scopeKey: scope.scopeKey,
-      scope,
-      rawLen: Array.isArray(rawMessages) ? rawMessages.length : 0,
-      newChatStartIdx,
-      currStoreCount,
-      seq,
-      latestStoreUser,
-      latestUserSeqIdx,
-      storeFps,
-      storeEndsOnAssistant,
-      hasContinueSentinel: requestHasContinueSentinel,
-      hasPrev,
-      prevMatchedStore,
-      hasFreshLiveUserAdvance,
-      confirmedTemplateCards,
-    };
-
-    const validateStrictTurns = (activeTurns) => {
-      const verifiedWrappedLatestUserTail = isVerifiedWrappedLatestUserTail(activeTurns, seq, scope);
-      const activeIsMultiTurnOrAssistant =
-        activeTurns.length >= 2 || activeTurns.some((t) => t.role === 'assistant');
-      const activeLatestUserInStrict = Boolean(
-        verifiedWrappedLatestUserTail ||
-          (latestStoreUser &&
-            activeTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp, scope)))
-      );
-      const activeLatestUserHasVerifiedMemo = Boolean(
-        latestStoreUser?.id &&
-          activeTurns.some((t) => t.hasMemo && t.memo === latestStoreUser.id)
-      );
-      const firstStoreMatchedTurn = activeTurns.find(
-        (t) => Number.isInteger(t.rawIdx) && turnMatchesScopeStore(t, scope) === true
-      );
-      const templateCtx = {
-        ...baseTemplateCtx,
-        currMatchesLatestUser: activeLatestUserInStrict,
-        currLatestUserHasVerifiedMemo: activeLatestUserHasVerifiedMemo,
-        incomingTurns: activeTurns,
-        firstMatchedRawIdx: Number.isInteger(firstStoreMatchedTurn?.rawIdx)
-          ? firstStoreMatchedTurn.rawIdx
-          : Number.isInteger(activeTurns[0]?.rawIdx)
-            ? activeTurns[0].rawIdx
-            : -1,
-      };
-      const baseDiag = {
-        messageCount: Array.isArray(rawMessages) ? rawMessages.length : 0,
-        strictTurnCount: activeTurns.length,
-        storeMessageCount: currStoreCount,
-        storeEndsOnAssistant,
-        hasPreviousBaseline: hasPrev,
-      };
-
-    // Shared trailing-unmarked-turn correspondence check (H6-R24, H6-R27, H6-R31..R33, H6-R35..R38, P0-B):
-    // When historical turns keep canonical/removable markers and newer turn(s) or template cards
-    // lack `memo` and `removable`, independently validate BOTH:
-    //  1) unmarked trailing user turns (must match `latestStoreUser` when absent from `activeTurns`,
-    //     or belong to `confirmedPostFps` when extending past a stored assistant without Continue), AND
-    //  2) unmarked trailing assistant turns: distinguish genuine pre-latest-user historical dialogue
-    //     from post-chat template cards sitting strictly AFTER the confirmed/rescued latest user turn.
-    const evaluateTrailingUnmarkedMismatch = () => {
-      if (!Array.isArray(rawMessages) || rawMessages.length === 0 || !latestStoreUser) {
-        return okResult();
-      }
-      const hasLatestUserInStrict = Boolean(
-        verifiedWrappedLatestUserTail ||
-          activeTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp, scope))
-      );
-      let lastMarkedIdx = -1;
-      let lastMarkedRole = null;
-      for (let i = 0; i < rawMessages.length; i++) {
-        const m = rawMessages[i];
-        if (
-          m &&
-          (m.role === 'user' || m.role === 'assistant') &&
-          m.removable !== false &&
-          !isJevcacheSyntheticMessage(m) &&
-          !(typeof m.name === 'string' && m.name.startsWith('example_')) &&
-          !(typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) &&
-          (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0))
-        ) {
-          lastMarkedIdx = i;
-          lastMarkedRole = m.role;
-        }
-      }
-      // Include recognized systemized/marked turns from `activeTurns` so fully systemized history
-      // (`role: 'system'`) establishes the true trailing boundary (H6-2), excluding unmatched
-      // unmarked systemized cards so they cannot mask themselves from trailing validation (R2-H6-3).
-      for (const t of activeTurns) {
-        if (
-          Number.isInteger(t.rawIdx) &&
-          (t.removable || t.hasMemo || (t.systemized && !t.unmatchedSystemized)) &&
-          t.rawIdx >= lastMarkedIdx
-        ) {
-          lastMarkedIdx = t.rawIdx;
-          lastMarkedRole = t.role;
-        }
-      }
-      if (lastMarkedIdx < 0) return okResult();
-
-      const hasContinueSentinel = requestHasContinueSentinel;
-      const trailingUnmarkedUsers = [];
-      const trailingUnmarkedAssists = [];
-      let lastTrailingUserRawIdx = -1;
-      for (let i = lastMarkedIdx + 1; i < rawMessages.length; i++) {
-        const m = rawMessages[i];
-        if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
-        if (m.removable === false || isJevcacheSyntheticMessage(m)) continue;
-        if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
-        if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
-        const txt = extractMessageTextForScope(m);
-        if (txt === CONTINUE_SENTINEL) continue;
-        if (!txt && !hasUsableStructuredPayload(m)) continue;
-        if (m.role === 'user') {
-          trailingUnmarkedUsers.push({ msg: m, fp: txt ? `user\0${txt}` : '', rawIdx: i });
-          lastTrailingUserRawIdx = i;
-        } else {
-          trailingUnmarkedAssists.push({ msg: m, text: txt, fp: txt ? `assistant\0${txt}` : '', rawIdx: i, role: 'assistant' });
-        }
-      }
-
-      let rescuedLatestUserRawIdx = -1;
-      // (1) Unmarked trailing user validation
-      if (trailingUnmarkedUsers.length > 0) {
-        if (!hasLatestUserInStrict) {
-          const liveTargetData =
-            latestStoreUser.fp && latestStoreUser.fp.startsWith('user\0')
-              ? latestStoreUser.fp.slice('user\0'.length)
-              : (scope.chatMeta.lastActiveUserData || '');
-          if (liveTargetData) {
-            for (const entry of trailingUnmarkedUsers) {
-              if (unmarkedUserMatchesLiveTarget(entry.msg, liveTargetData, scope?.charName || '')) {
-                rescuedLatestUserRawIdx = entry.rawIdx;
-              }
-            }
-          }
-          if (rescuedLatestUserRawIdx < 0) {
-            return failResult('latest_user_missing', {
-              ...baseDiag,
-              lastMarkedIndex: lastMarkedIdx + 1,
-              trailingUserCount: trailingUnmarkedUsers.length,
-            });
-          }
-        } else if (
-          storeEndsOnAssistant &&
-          lastMarkedRole === 'assistant' &&
-          !hasContinueSentinel
-        ) {
-          const hasUnconfirmedUser = trailingUnmarkedUsers.some(
-            ({ fp }) => !(fp && confirmedPostFps.has(fp))
-          );
-          if (hasUnconfirmedUser) {
-            return failResult('unconfirmed_trailing_user', {
-              ...baseDiag,
-              lastMarkedIndex: lastMarkedIdx + 1,
-              trailingUserCount: trailingUnmarkedUsers.length,
-            });
-          }
-        }
-      }
-
-      // On user-ended destinations, require the live current active user to be present either in
-      // `strictTurns` OR rescued from `trailingUnmarkedUsers` — preventing stale historical canonical
-      // requests (e.g. `[Hi Alice, U1(memo)]` or `[U1(memo), A1(memo)]` when B is at `[U1, A1, U2]`)
-      // from bypassing latest-user correspondence (R2-H6-5).
-      if (
-        !storeEndsOnAssistant &&
-        !hasLatestUserInStrict &&
-        rescuedLatestUserRawIdx < 0 &&
-        Boolean(latestStoreUser.id || latestStoreUser.fp)
-      ) {
-        return failResult('latest_user_missing', {
-          ...baseDiag,
-          lastMarkedIndex: lastMarkedIdx + 1,
-          trailingUserCount: trailingUnmarkedUsers.length,
-          trailingAssistantCount: trailingUnmarkedAssists.length,
-        });
-      }
-
-      // (2) Independent unmarked trailing assistant validation (runs EVEN AFTER trailing-user rescue
-      //     AND EVEN WHEN `CONTINUE_SENTINEL` is present, H6-R35, H6-R36, H6-R38, P0-B, R2-H6-2)
-      if (trailingUnmarkedAssists.length > 0) {
-        if (storeEndsOnAssistant) {
-          const latestStoreAssistFp = seq.length > 0 ? seq[seq.length - 1]?.fp || '' : '';
-          const nonPrefillAssists = trailingUnmarkedAssists;
-          if (nonPrefillAssists.length > 0) {
-            const lastAssist = nonPrefillAssists[nonPrefillAssists.length - 1];
-            if (!lastAssist.fp || lastAssist.fp !== latestStoreAssistFp) {
-              return failResult('unmatched_trailing_assistant', {
-                ...baseDiag,
-                lastMarkedIndex: lastMarkedIdx + 1,
-                assistantIndex: lastAssist.rawIdx + 1,
-                assistantChars: lastAssist.text.length,
-              });
-            }
-            for (let k = 0; k < nonPrefillAssists.length - 1; k++) {
-              const aEntry = nonPrefillAssists[k];
-              if (!aEntry.fp || !storeFps || !storeFps.has(aEntry.fp)) {
-                return failResult('unmatched_historical_assistant', {
-                  ...baseDiag,
-                  lastMarkedIndex: lastMarkedIdx + 1,
-                  assistantIndex: aEntry.rawIdx + 1,
-                  assistantChars: aEntry.text.length,
-                });
-              }
-            }
-          }
-        } else {
-          const effectiveLatestUserRawIdx = hasLatestUserInStrict
-            ? lastMarkedIdx
-            : rescuedLatestUserRawIdx;
-
-          const newlyConfirmedCards = [];
-          const observeCandidates = [];
-          const validatedHistoricalAssists = [];
-          let firstPostReject = null;
-          let unconfirmedStubCount = 0;
-
-          for (let k = 0; k < trailingUnmarkedAssists.length; k++) {
-            const aEntry = trailingUnmarkedAssists[k];
-            const isPostChatAssist = aEntry.rawIdx > effectiveLatestUserRawIdx;
-            if (!isPostChatAssist) {
-              const matchesStore =
-                Boolean(aEntry.fp && storeFps && storeFps.has(aEntry.fp)) ||
-                seq.some((se) =>
-                  matchesWrappedOrSystemizedTurn(aEntry.msg, se, {
-                    charName: scope?.charName || '',
-                    allowSystemized: false,
-                  })
-                );
-              if (!matchesStore) {
-                return failResult('unmatched_historical_assistant', {
-                  ...baseDiag,
-                  lastMarkedIndex: lastMarkedIdx + 1,
-                  assistantIndex: aEntry.rawIdx + 1,
-                  assistantChars: aEntry.text.length,
-                  effectiveLatestUserIndex: effectiveLatestUserRawIdx + 1,
-                });
-              }
-              validatedHistoricalAssists.push({
-                memo: '',
-                fp: aEntry.fp,
-                rawText: aEntry.text,
-                rawIdx: aEntry.rawIdx,
-                role: 'assistant',
-                outgoingRole: 'assistant',
-                hasMemo: false,
-                removable: false,
-              });
-              continue;
-            }
-
-            const trailingTemplateCtx = {
-              ...templateCtx,
-              currMatchesLatestUser: hasLatestUserInStrict || rescuedLatestUserRawIdx >= 0,
-              incomingTurns:
-                validatedHistoricalAssists.length > 0
-                  ? [...activeTurns, ...validatedHistoricalAssists]
-                  : activeTurns,
-            };
-            if (matchesConfirmedTemplateCard(aEntry, 'post', trailingTemplateCtx)) {
-              continue;
-            }
-            if (
-              unconfirmedStubCount === 0 &&
-              isAllowedTrailingAssistantPrefill(aEntry.fp, aEntry.text, prefillCtx)
-            ) {
-              unconfirmedStubCount += 1;
-              continue;
-            }
-            const recurring = checkOrObserveRecurringTemplateCard(aEntry, 'post', trailingTemplateCtx);
-            if (recurring.allowed) {
-              if (recurring.newlyConfirmed && recurring.confirmedCard) {
-                newlyConfirmedCards.push(recurring.confirmedCard);
-              }
-              continue;
-            }
-            if (recurring.observeCandidate) {
-              observeCandidates.push(recurring.observeCandidate);
-            }
-            if (!firstPostReject) {
-              firstPostReject = {
-                reason:
-                  aEntry.rawIdx < lastTrailingUserRawIdx
-                    ? 'unverified_assistant_before_trailing_user'
-                    : 'unrecognized_assistant_prefill',
-                details: {
-                  ...baseDiag,
-                  lastMarkedIndex: lastMarkedIdx + 1,
-                  assistantIndex: aEntry.rawIdx + 1,
-                  assistantChars: aEntry.text.length,
-                  lastTrailingUserIndex: lastTrailingUserRawIdx >= 0 ? lastTrailingUserRawIdx + 1 : null,
-                  observingTemplateCard: Boolean(recurring.observeCandidate),
-                },
-              };
-            }
-          }
-
-          if (firstPostReject) {
-            return failResult(firstPostReject.reason, firstPostReject.details, observeCandidates);
-          }
-          if (newlyConfirmedCards.length > 0) {
-            return okResult(newlyConfirmedCards);
-          }
-        }
-      }
-
-      return okResult();
-    };
-
-    if (!activeIsMultiTurnOrAssistant) {
-      if (!matchesSingleUserTurn(activeTurns[0])) {
-        return failResult('single_user_mismatch', baseDiag);
-      }
-      if (activeTurns[0].hasMemo || activeTurns[0].removable || activeTurns[0].systemized) {
-        return evaluateTrailingUnmarkedMismatch();
-      }
-      return okResult();
-    }
-
-    // Unified per-turn store correspondence for multi-turn / assistant-bearing requests (covers
-    // cold-start, greeting-only chats, full chats, forked chats, stripped memos, and partially stripped memos, H6-R6..R12):
-    const hasUsableCheck = activeTurns.some((t) => turnMatchesScopeStore(t, scope) !== null);
-    if (!hasUsableCheck) {
-      // Conservative correspondence when structured turns carry no usable text or canonical IDs (H6-R9, H6-R19).
-      if (activeTurns.some((t) => t.textlessStructured)) {
-        const hasSelfMmMatch =
-          hasPrev &&
-          prevMatchedStore &&
-          activeTurns.some((t) => t.mmFp && prevMmFpSet.has(t.mmFp));
-        if (!hasSelfMmMatch) {
-          return failResult('textless_multimodal_unverified', baseDiag);
-        }
-      }
-      return okResult();
-    }
-
-    // Fully stripped fallback layout (`!hasExplicitMarker` — no `removable`/`memo` markers anywhere):
-    // Require live active-user correspondence and ordered gap-free store alignment so shared preset cards
-    // (`[End] Reply now.`, `[Depth-1 Note]`, `Narrator prefill:`) can never authorize unrelated chats (H6-R18, H6-R22, H6-R25).
-    const isFallbackOnly = activeTurns.every((t) => t.fallbackTurn);
-    if (isFallbackOnly) {
-      if (activeTurns.length === 1 && activeTurns[0].role === 'user') {
-        return matchesSingleUserTurn(activeTurns[0])
-          ? okResult()
-          : failResult('single_user_mismatch', baseDiag);
-      }
-
-      const hasAnyAssistant = activeTurns.some((t) => t.role === 'assistant');
-      // Single unmarked user + trailing unmatched assistant prefill -> validate sole user turn strictly
-      // ONLY when the trailing assistant qualifies as a legitimate prefill (H6-R33, H6-R38).
-      if (
-        activeTurns.length === 2 &&
-        activeTurns[0].role === 'user' &&
-        activeTurns[1].role === 'assistant' &&
-        turnMatchesScopeStore(activeTurns[1], scope) === false
-      ) {
-        if (isAllowedTrailingAssistantPrefill(activeTurns[1].fp, activeTurns[1].rawText || '', prefillCtx)) {
-          return matchesSingleUserTurn(activeTurns[0])
-            ? okResult()
-            : failResult('single_user_mismatch', baseDiag);
-        }
-        if (matchesSingleUserTurn(activeTurns[0])) {
-          const recurring = checkOrObserveRecurringTemplateCard(activeTurns[1], 'post', templateCtx);
-          if (recurring.allowed) {
-            return okResult(recurring.newlyConfirmed && recurring.confirmedCard ? [recurring.confirmedCard] : []);
-          }
-          return failResult(
-            'unrecognized_assistant_prefill',
-            {
-              ...baseDiag,
-              assistantIndex: Number.isInteger(activeTurns[1].rawIdx)
-                ? activeTurns[1].rawIdx + 1
-                : null,
-              assistantChars: (activeTurns[1].rawText || '').length,
-              observingTemplateCard: Boolean(recurring.observeCandidate),
-            },
-            recurring.observeCandidate ? [recurring.observeCandidate] : []
-          );
-        }
-      }
-      if (hasAnyAssistant) {
-        // Multi-turn with assistant reply(s): require ordered chronological store correspondence reaching the live active user.
-        const orderedRes = matchesOrderedStoreWithUnmarkedDepthCards(
-          activeTurns,
-          scope,
-          confirmedPostFps,
-          prefillCtx,
-          templateCtx
-        );
-        if (orderedRes.matched) {
-          return okResult(orderedRes.newlyConfirmedCards);
-        }
-        // Special case: strictly Turn 1 (live store has ONLY its initial user and zero stored
-        // assistants, with zero prior incoming assistants and exactly one trailing unmatched
-        // assistant template/prefill card, H6-5). Never override a failed chronological check on
-        // an established multi-turn chat.
-        const isStrictTurn1NoStoredAssist =
-          seq.length === 1 && seq[0]?.role === 'user' && !storeEndsOnAssistant;
-        if (isStrictTurn1NoStoredAssist) {
-          const matchedUserIdx = activeTurns.findIndex(
-            (t) => t.role === 'user' && matchesSingleUserTurn(t)
-          );
-          if (matchedUserIdx >= 0) {
-            const priorAssist = activeTurns.slice(0, matchedUserIdx).some((t) => t.role === 'assistant');
-            const allPostAssists = activeTurns.slice(matchedUserIdx + 1).filter((t) => t.role === 'assistant');
-            if (
-              !priorAssist &&
-              allPostAssists.length === 1 &&
-              turnMatchesScopeStore(allPostAssists[0], scope) === false
-            ) {
-              const pa = allPostAssists[0];
-              if (isAllowedTrailingAssistantPrefill(pa.fp, pa.rawText || '', prefillCtx)) {
-                return okResult();
-              }
-              const recurring = checkOrObserveRecurringTemplateCard(pa, 'post', templateCtx);
-              if (recurring.allowed) {
-                return okResult(recurring.newlyConfirmed && recurring.confirmedCard ? [recurring.confirmedCard] : []);
-              }
-              return failResult(
-                pa.rawIdx < activeTurns[activeTurns.length - 1].rawIdx
-                  ? 'unverified_assistant_before_trailing_user'
-                  : 'unrecognized_assistant_prefill',
-                {
-                  ...baseDiag,
-                  assistantIndex: Number.isInteger(pa.rawIdx) ? pa.rawIdx + 1 : null,
-                  assistantChars: (pa.rawText || '').length,
-                  observingTemplateCard: Boolean(recurring.observeCandidate),
-                },
-                recurring.observeCandidate ? [recurring.observeCandidate] : []
-              );
-            }
-          }
-        }
-        return failResult(
-          orderedRes.reason || 'ordered_store_mismatch',
-          { ...baseDiag, ...(orderedRes.details || {}), observingTemplateCard: orderedRes.observeCandidates.length > 0 },
-          orderedRes.observeCandidates
-        );
-      }
-      // Unmarked user cards only (e.g. Turn 0 `[Depth-1 Note], activeUser, staticCard, <memory>, [End]`):
-      // Require the destination's CURRENT active user (`matchesSingleUserTurn`) to be present (H6-R22, H6-R23).
-      return activeTurns.some((t) => t.role === 'user' && matchesSingleUserTurn(t))
-        ? okResult()
-        : failResult('latest_user_missing', baseDiag);
-    }
-
-    // Check ordered chronological store correspondence first when unmarked inline depth cards (Depth-1, Depth-2, ...)
-    // may appear inside a single-marker conversation window (H6-R17, H6-R21), then ALWAYS run trailing
-    // unmarked validation (H6-R37).
-    const hasUnmarkedUserInWindow = activeTurns.some(
-      (t) => !t.removable && !t.hasMemo && t.role === 'user' && t.inChatWindow
-    );
-    if (hasUnmarkedUserInWindow) {
-      const orderedWindowRes = matchesOrderedStoreWithUnmarkedDepthCards(
-        activeTurns,
-        scope,
-        confirmedPostFps,
-        prefillCtx,
-        templateCtx
-      );
-      if (orderedWindowRes.matched) {
-        const trailingRes = evaluateTrailingUnmarkedMismatch();
-        if (trailingRes.mismatch) return trailingRes;
-        return okResult([...orderedWindowRes.newlyConfirmedCards, ...trailingRes.newlyConfirmedCards]);
-      }
-    }
-
-    // 1. Every non-final turn must correspond to the resolved live chat store (or persisted history of this scope).
-    //    Verified opening character greetings (`firstMessage` / `alternateGreetings`) absent from
-    //    `chat.message` are safely allowed at position 0 (P0-C).
-    for (let i = 0; i < activeTurns.length - 1; i++) {
-      const t = activeTurns[i];
-      const storeHit = turnMatchesScopeStore(t, scope);
-      if (storeHit === false) {
-        if (i === 0 && isVerifiedOpeningGreetingTurn(t, scope)) {
-          continue;
-        }
-        if (isVerifiedInlineDepthAssistantCard(i, activeTurns, seq, scope)) {
-          continue;
-        }
-        if (verifiedWrappedLatestUserTail && i === activeTurns.length - 2) {
-          continue;
-        }
-        if (!hasPrev || !turnMatchesPrevLookup(t, prevMemoSet, prevFpSet)) {
-          const sysFullCount = activeTurns.filter((x) => x.systemized && (x.fullStoreCandidateCount > 0 || !x.unmatchedSystemized)).length;
-          const sysAlignedCount = activeTurns.filter((x) => x.systemized && !x.unmatchedSystemized).length;
-          const mismatchComp = diagnoseTurnCorrespondence(
-            { role: t.outgoingRole || t.role, content: t.rawText || '' },
-            seq[i] || null,
-            { charName: scope?.charName || '', allowSystemized: true }
-          );
-          return failResult('historical_store_mismatch', {
-            ...baseDiag,
-            mismatchTurnPosition: i,
-            mismatchRole: t.role,
-            mismatchOutgoingRole: t.outgoingRole || t.role,
-            mismatchIndex: Number.isInteger(t.rawIdx) ? t.rawIdx + 1 : null,
-            mismatchHasMemo: Boolean(t.hasMemo),
-            mismatchRemovable: Boolean(t.removable),
-            mismatchInChatWindow: Boolean(t.inChatWindow),
-            mismatchUnmatchedSys: Boolean(t.unmatchedSystemized),
-            strictMemoCount: activeTurns.filter((x) => x.hasMemo).length,
-            strictSysCount: activeTurns.filter((x) => x.systemized).length,
-            sysMatchedCount: sysAlignedCount,
-            sysFullStoreMatchCount: sysFullCount,
-            sysAlignmentOnlyMissCount: Math.max(0, sysFullCount - sysAlignedCount),
-            mismatchShape: summarizeTurnShape(t.rawText || '', seq[i]?.rawText || ''),
-            mismatchComp: { ...mismatchComp, fullStoreCandidateCount: t.fullStoreCandidateCount || 0 },
-            storeIdCount: scope.liveChatMessageIds ? scope.liveChatMessageIds.size : 0,
-            greetingCandidatesCount: Array.isArray(scope.chatMeta?.greetingCandidates)
-              ? scope.chatMeta.greetingCandidates.length
-              : 0,
-            chatFmIndex: Number.isInteger(scope.chatMeta?.chatFmIndex) ? scope.chatMeta.chatFmIndex : null,
-            observingTemplateCard: false,
-          });
-        }
-      } else if (storeHit === null && t.textlessStructured) {
-        if (!(t.mmFp && hasPrev && prevMatchedStore && prevMmFpSet.has(t.mmFp))) {
-          return failResult('textless_multimodal_unverified', baseDiag);
-        }
-      }
-    }
-
-    // 2. Final turn correspondence & parent-at-fork / repeated-text / assistant-ended fork protection
-    //    (H6-R6..R12, H6-R27, H6-R28, H6-R31):
-    const lastTurn = activeTurns[activeTurns.length - 1];
-    const lastStoreHit = turnMatchesScopeStore(lastTurn, scope);
-    let orderedConfirmedCards = [];
-    if (lastStoreHit === false) {
-      if (verifiedWrappedLatestUserTail) {
-        const trailingRes = evaluateTrailingUnmarkedMismatch();
-        if (trailingRes.mismatch) return trailingRes;
-        return okResult(trailingRes.newlyConfirmedCards);
-      }
-      // An incoming active user turn OR marked assistant turn (`removable: true` / `memo`) that
-      // does not exist in the resolved chat store extends the chat beyond its confirmed history
-      // (e.g. parent chat at fork point `[u1, a1]` receiving `a-u2` or empty-input `a2`, H6-R27, H6-R31).
-      if (
-        lastTurn.role === 'user' ||
-        (lastTurn.role === 'assistant' && (lastTurn.hasMemo || lastTurn.removable || lastTurn.unmatchedSystemized))
-      ) {
-        if (!hasPrev || !prevMatchedStore || !turnMatchesPrevLookup(lastTurn, prevMemoSet, prevFpSet)) {
-          const finalTarget = seq.length > 0 ? seq[seq.length - 1] : null;
-          const finalTurnComp = diagnoseTurnCorrespondence(
-            { role: lastTurn.outgoingRole || lastTurn.role, content: lastTurn.rawText || '' },
-            finalTarget,
-            { charName: scope?.charName || '', allowSystemized: true }
-          );
-          return failResult('final_turn_store_mismatch', {
-            ...baseDiag,
-            finalTurnRole: lastTurn.role,
-            finalTurnOutgoingRole: lastTurn.outgoingRole || lastTurn.role,
-            finalTurnIndex: Number.isInteger(lastTurn.rawIdx) ? lastTurn.rawIdx + 1 : null,
-            finalTurnHasMemo: Boolean(lastTurn.hasMemo),
-            finalTurnRemovable: Boolean(lastTurn.removable),
-            strictSysCount: activeTurns.filter((x) => x.systemized).length,
-            sysMatchedCount: activeTurns.filter((x) => x.systemized && !x.unmatchedSystemized).length,
-            finalTurnShape: summarizeTurnShape(lastTurn.rawText || '', finalTarget?.rawText || ''),
-            finalTurnComp: { ...finalTurnComp, fullStoreCandidateCount: lastTurn.fullStoreCandidateCount || 0 },
-          });
-        }
-      }
-      const liveLastId = scope.chatMeta.lastActiveUserChatId || '';
-      const liveLastFp = scope.chatMeta.lastActiveUserData ? `user\0${scope.chatMeta.lastActiveUserData}` : '';
-      const hasLiveLast = activeTurns.some((t) => turnMatchesTarget(t, liveLastId, liveLastFp, scope));
-      if ((liveLastId || liveLastFp) && !hasLiveLast) {
-        return failResult('latest_user_missing', baseDiag);
-      }
-      if (hasPrev && prevMatchedStore && prevTurns.length > 0) {
-        const prevLast = prevTurns[prevTurns.length - 1];
-        const hasPrevLast = activeTurns.some((t) =>
-          turnMatchesTarget(t, prevLast.hasMemo ? prevLast.memo : '', prevLast.fp, scope)
-        );
-        if (!hasPrevLast) return failResult('prev_last_turn_missing', baseDiag);
-      }
-    } else if (lastStoreHit === null && lastTurn.textlessStructured) {
-      if (!(lastTurn.mmFp && hasPrev && prevMatchedStore && prevMmFpSet.has(lastTurn.mmFp))) {
-        return failResult('textless_multimodal_unverified', baseDiag);
-      }
-    } else if (lastStoreHit === true && !lastTurn.hasMemo && seq.length >= 2) {
-      // Memo-stripped multi-turn requests (`removable: true`, no memo): enforce ordered chronological
-      // correspondence reaching the live active turn so repeated RP inputs ("Keep going." or repeated
-      // assistant text) matching an older turn cannot bypass validation (H6-R27, H6-R28, H6-R31).
-      if (activeTurns.length >= 2) {
-        const orderedStripRes = matchesOrderedStoreWithUnmarkedDepthCards(
-          activeTurns,
-          scope,
-          confirmedPostFps,
-          prefillCtx,
-          templateCtx
-        );
-        if (!orderedStripRes.matched) {
-          return failResult(
-            orderedStripRes.reason || 'ordered_store_mismatch',
-            { ...baseDiag, ...(orderedStripRes.details || {}) },
-            orderedStripRes.observeCandidates
-          );
-        }
-        orderedConfirmedCards = orderedStripRes.newlyConfirmedCards;
-      } else if (
-        lastTurn.role === 'assistant' &&
-        !turnMatchesSeqEntry(lastTurn, seq[seq.length - 1], scope)
-      ) {
-        return failResult('ordered_store_mismatch', baseDiag);
-      }
-    }
-
-    // 3. Shared trailing-unmarked-turn correspondence check (H6-R24, H6-R27, H6-R31..R33, H6-R35, H6-R36, P0-B)
-    const trailingRes = evaluateTrailingUnmarkedMismatch();
-    if (trailingRes.mismatch) {
-      return trailingRes;
-    }
-
-    return okResult([...orderedConfirmedCards, ...trailingRes.newlyConfirmedCards]);
-    };
-
-    // Unverified non-memo opening assistant turn (e.g. Lua/regex-rewritten character greeting,
-    // missing `firstMessage` metadata on `getCharacterFromIndex`, or pre-chat assistant card
-    // sitting immediately before `chat.message[0]`): verify ALL remaining turns cleanly first,
-    // then apply hardened v2 2-turn advancing confirmation (`kind: 'pre'`) with lorebook-shift-safe
-    // anchors (`offsetFromNewChat` / `gapToFirstStoreTurn`) so real chats recover by Turn 2 while
-    // cold-start cross-chat switches and inactive alternate greetings stay strictly rejected.
-    const canBeUnverifiedOpeningAssistant =
-      strictTurns === rawStrictTurns &&
-      rawStrictTurns.length >= 2 &&
-      rawStrictTurns[0].role === 'assistant' &&
-      !rawStrictTurns[0].hasMemo &&
-      (!rawStrictTurns[0].unmatchedSystemized || rawStrictTurns[0].removable) &&
-      Boolean(rawStrictTurns[0].fp) &&
-      turnMatchesScopeStore(rawStrictTurns[0], scope) === false &&
-      !isVerifiedOpeningGreetingTurn(rawStrictTurns[0], scope);
-
-    if (canBeUnverifiedOpeningAssistant) {
-      const openingTurn = rawStrictTurns[0];
-      const restTurns = rawStrictTurns.slice(1);
-      const restLatestUserInStrict = Boolean(
-        latestStoreUser &&
-          restTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp, scope))
-      );
-      const restLatestUserHasVerifiedMemo = Boolean(
-        latestStoreUser?.id &&
-          restTurns.some((t) => t.hasMemo && t.memo === latestStoreUser.id)
-      );
-      const firstRestStoreTurn = restTurns.find(
-        (t) => Number.isInteger(t.rawIdx) && turnMatchesScopeStore(t, scope) === true
-      );
-      const openingCtx = {
-        ...baseTemplateCtx,
-        currMatchesLatestUser: restLatestUserInStrict || currMatchesLatestUser,
-        currLatestUserHasVerifiedMemo: restLatestUserHasVerifiedMemo,
-        incomingTurns: restTurns,
-        isOpeningSlot: true,
-        firstMatchedRawIdx: Number.isInteger(firstRestStoreTurn?.rawIdx)
-          ? firstRestStoreTurn.rawIdx
-          : Number.isInteger(restTurns[0]?.rawIdx)
-            ? restTurns[0].rawIdx
-            : -1,
-      };
-      const openSysFullCount = rawStrictTurns.filter(
-        (x) => x.systemized && (x.fullStoreCandidateCount > 0 || !x.unmatchedSystemized)
-      ).length;
-      const openSysAlignedCount = rawStrictTurns.filter((x) => x.systemized && !x.unmatchedSystemized).length;
-      const greetingComp = diagnoseGreetingMatch(
-        openingTurn.rawText || '',
-        scope.chatMeta?.greetingCandidates || [],
-        scope?.charName || scope?.chatMeta?.charName || '',
-        { allowSystemizedPrefix: openingTurn.outgoingRole === 'system' }
-      );
-      const openingDiag = {
-        messageCount: Array.isArray(rawMessages) ? rawMessages.length : 0,
-        strictTurnCount: rawStrictTurns.length,
-        storeMessageCount: currStoreCount,
-        storeEndsOnAssistant,
-        hasPreviousBaseline: hasPrev,
-        mismatchTurnPosition: 0,
-        mismatchRole: openingTurn.role,
-        mismatchOutgoingRole: openingTurn.outgoingRole || openingTurn.role,
-        mismatchIndex: Number.isInteger(openingTurn.rawIdx) ? openingTurn.rawIdx + 1 : null,
-        mismatchHasMemo: Boolean(openingTurn.hasMemo),
-        mismatchRemovable: Boolean(openingTurn.removable),
-        mismatchInChatWindow: Boolean(openingTurn.inChatWindow),
-        mismatchUnmatchedSys: Boolean(openingTurn.unmatchedSystemized),
-        strictMemoCount: rawStrictTurns.filter((x) => x.hasMemo).length,
-        strictSysCount: rawStrictTurns.filter((x) => x.systemized).length,
-        sysMatchedCount: openSysAlignedCount,
-        sysFullStoreMatchCount: openSysFullCount,
-        sysAlignmentOnlyMissCount: Math.max(0, openSysFullCount - openSysAlignedCount),
-        openingShape: summarizeTurnShape(
-          openingTurn.rawText || '',
-          Array.isArray(scope.chatMeta?.greetingCandidates) ? scope.chatMeta.greetingCandidates[0] || '' : ''
-        ),
-        greetingComp,
-        storeIdCount: scope.liveChatMessageIds ? scope.liveChatMessageIds.size : 0,
-        greetingCandidatesCount: Array.isArray(scope.chatMeta?.greetingCandidates)
-          ? scope.chatMeta.greetingCandidates.length
-          : 0,
-        chatFmIndex: Number.isInteger(scope.chatMeta?.chatFmIndex) ? scope.chatMeta.chatFmIndex : null,
-      };
-
-      if (
-        matchesConfirmedTemplateCard(openingTurn, 'pre', openingCtx) ||
-        (hasPrev &&
-          prevMatchedStore &&
-          prevRawTurns.length >= 2 &&
-          prevRawTurns[0]?.fp === openingTurn.fp &&
-          !isFpKnownInOtherScope(openingTurn.fp, scope.scopeKey) &&
-          turnMatchesPrevLookup(openingTurn, prevMemoSet, prevFpSet))
-      ) {
-        return validateStrictTurns(restTurns);
-      }
-
-      const restRes = validateStrictTurns(restTurns);
-      if (!restRes.mismatch) {
-        const openingCheck = checkOrObserveRecurringTemplateCard(openingTurn, 'pre', openingCtx);
-        if (openingCheck.allowed) {
-          return okResult([
-            ...(openingCheck.confirmedCard ? [openingCheck.confirmedCard] : []),
-            ...restRes.newlyConfirmedCards,
-          ]);
-        }
-        return failResult(
-          'historical_store_mismatch',
-          {
-            ...openingDiag,
-            observingTemplateCard: Boolean(openingCheck.observeCandidate),
-          },
-          openingCheck.observeCandidate ? [openingCheck.observeCandidate] : []
-        );
-      }
-      if (restRes.observeCandidates.length > 0) {
-        const openingCheck = checkOrObserveRecurringTemplateCard(openingTurn, 'pre', openingCtx);
-        if (openingCheck.allowed) {
-          return failResult(restRes.reason, restRes.details, restRes.observeCandidates);
-        }
-        const combinedObs = [
-          ...(openingCheck.observeCandidate ? [openingCheck.observeCandidate] : []),
-          ...restRes.observeCandidates,
-        ];
-        return failResult(
-          'historical_store_mismatch',
-          {
-            ...openingDiag,
-            restFailReason: restRes.reason || null,
-            observingTemplateCard: combinedObs.length > 0,
-          },
-          combinedObs
-        );
-      }
-      return failResult('historical_store_mismatch', {
-        ...openingDiag,
-        restFailReason: restRes.reason || null,
-        restFailTurnPos: restRes.details?.mismatchTurnPosition ?? null,
-        restFailRole:
-          restRes.details?.mismatchRole ??
-          restRes.details?.finalTurnRole ??
-          restRes.details?.unmatchedRole ??
-          null,
-        restFailIndex:
-          restRes.details?.mismatchIndex ??
-          restRes.details?.finalTurnIndex ??
-          restRes.details?.unmatchedIndex ??
-          null,
-        restFailHasMemo:
-          restRes.details?.mismatchHasMemo ?? restRes.details?.finalTurnHasMemo ?? null,
-        restFailShape: restRes.details?.mismatchShape ?? null,
-        restFailComp: restRes.details?.mismatchComp ?? null,
-        observingTemplateCard: false,
-      });
-    }
-
-    return validateStrictTurns(strictTurns);
-  }
-
-  function buildSettingsCacheSig(settings, providerSig) {
-    return [
-      providerSig,
-      settings.insertPosition || 'before_last_user',
-      settings.preChatSystemPromotion || 'smart',
-      settings.hoistSystemPreChat !== false ? '1' : '0',
-      settings.tailOptimizationEnabled !== false ? '1' : '0',
-      settings.adaptiveTailRefinement !== false ? '1' : '0',
-      settings.blueprintReuseEnabled !== false ? '1' : '0',
-      settings.useLorebookHints !== false ? '1' : '0',
-      settings.dynamicLorebookIsolation !== false ? '1' : '0',
-      settings.lorebookPoolEnabled !== false ? '1' : '0',
-      settings.lorebookPoolMinTokens ?? 400,
-      settings.maxLorebookPoolTokens ?? 12000,
-      settings.maxLorebookPoolEntries ?? 24,
-      settings.maxJevCallsPerTurn || 3,
-      settings.actionConfidenceThreshold ?? 0.6,
-      settings.boundaryConfidenceThreshold ?? 0.55,
-      settings.contradictionWarningThreshold ?? 0.75,
-      settings.contradictionRebaseThreshold ?? 0.9,
-      settings.maxChangeRatio ?? 0.3,
-      settings.maxDeltaTokens ?? 16000,
-      settings.maxFrozenTurns ?? 12,
-      settings.implicitTtlSeconds ?? 600,
-      settings.maxStateBytes ?? 24000,
-      settings.maxHunksPerBatch ?? 8,
-    ].join(':');
-  }
-
-  function addUsageCostToStats(st, usage) {
-    if (!usage) return;
-    const total = Number(usage.costUsd || 0);
-    const exact = Number.isFinite(Number(usage.exactCostUsd))
-      ? Number(usage.exactCostUsd)
-      : usage.costEstimated
-        ? 0
-        : total;
-    const estimated = Number.isFinite(Number(usage.estimatedCostUsd))
-      ? Number(usage.estimatedCostUsd)
-      : usage.costEstimated
-        ? total
-        : 0;
-    st.jevCostUsd = (st.jevCostUsd || 0) + total;
-    st.jevExactCostUsd = (st.jevExactCostUsd || 0) + exact;
-    st.jevEstimatedCostUsd = (st.jevEstimatedCostUsd || 0) + estimated;
-  }
-
-  function hasReachedEpochPolicyLimit(scopeState, settings) {
-    const poolTokens = Number(scopeState?.lorebookPool?.totalPoolTokens || 0);
-    const poolEntries = Number(scopeState?.lorebookPool?.totalPoolEntries || 0);
-    const maxPoolTokens = settings?.maxLorebookPoolTokens ?? 12000;
-    const maxPoolEntries = settings?.maxLorebookPoolEntries ?? 24;
-    if (poolEntries > 0 && (poolTokens > maxPoolTokens || poolEntries > maxPoolEntries)) {
-      return true;
-    }
-    const ledger = scopeState?.ledger;
-    if (!ledger || !Array.isArray(ledger.turns) || ledger.turns.length === 0) {
-      return false;
-    }
-    const maxDeltaTokens = settings?.maxDeltaTokens ?? 16000;
-    if (ledger.totalDeltaTokens >= maxDeltaTokens) {
-      return true;
-    }
-    const maxFrozenTurns = settings?.maxFrozenTurns ?? 12;
-    if (ledger.frozenTurnCount >= maxFrozenTurns) {
-      return true;
-    }
-    return false;
-  }
-
-  /**
-   * @template T
-   * @param {() => Promise<T>} fn
-   * @returns {Promise<T>}
-   */
-  function enqueueAdmission(fn) {
-    const p = admissionChain.then(fn, fn);
-    admissionChain = p.then(() => {}, () => {});
-    return p;
-  }
-
-  /**
-   * @template T
-   * @param {string} scopeKey
-   * @param {() => Promise<T>} taskFn
-   * @returns {Promise<T>}
-   */
-  function enqueueScopeTask(scopeKey, taskFn) {
-    const key = scopeKey || '__default__';
-    const prevTail = scopeQueues.get(key) || Promise.resolve();
-    const runPromise = prevTail.then(taskFn, taskFn);
-    const tailCleanup = runPromise.then(
-      () => {
-        if (scopeQueues.get(key) === tailCleanup) {
-          scopeQueues.delete(key);
-        }
-      },
-      () => {
-        if (scopeQueues.get(key) === tailCleanup) {
-          scopeQueues.delete(key);
-        }
-      }
-    );
-    scopeQueues.set(key, tailCleanup);
-    return runPromise;
-  }
-
-  function invalidateScopeCaches(scopeKey, { clearConfirmedTemplates = false } = {}) {
-    if (!scopeKey) {
-      recentRawCache.clear();
-      inFlightByCacheKey.clear();
-      lastAdmittedCacheKeyByScope.clear();
-      knownScopeLiveIds.clear();
-      knownScopeTurnFps.clear();
-      pendingTemplateCardObsByScope.clear();
-      lastEmittedTransformByScope.clear();
-      if (clearConfirmedTemplates) {
-        confirmedTemplateCardsByScope.clear();
-      }
-      return;
-    }
-    knownScopeLiveIds.delete(scopeKey);
-    knownScopeTurnFps.delete(scopeKey);
-    lastAdmittedCacheKeyByScope.delete(scopeKey);
-    pendingTemplateCardObsByScope.delete(scopeKey);
-    lastEmittedTransformByScope.delete(scopeKey);
-    if (clearConfirmedTemplates) {
-      confirmedTemplateCardsByScope.delete(scopeKey);
-    }
-    const prefix = `${scopeKey}:`;
-    for (const k of [...recentRawCache.keys()]) {
-      if (k.startsWith(prefix)) recentRawCache.delete(k);
-    }
-    for (const [k, entry] of [...inFlightByCacheKey.entries()]) {
-      if (entry?.scopeKey === scopeKey || k.startsWith(prefix)) {
-        inFlightByCacheKey.delete(k);
-      }
-    }
-  }
-
-  async function recordPassthrough(phase, reason, details, debugLoggingEnabled, severity = 'warn') {
-    const nowIso = new Date(nowFn()).toISOString();
-    hookTelemetry.passthroughCount += 1;
-    hookTelemetry.lastPassthroughReason = String(reason || 'unknown');
-    hookTelemetry.lastPassthroughAt = nowIso;
-    hookTelemetry.lastPassthroughDetails = details ? { phase, ...details } : { phase };
-    if (!debugLoggingEnabled) return;
-    const rateKey = `${phase}:${reason}:${details?.scopeKey || ''}:${details?.rawHash || ''}`;
-    const lastAt = recentPassthroughLogAt.get(rateKey) || 0;
-    const nowMsVal = nowFn();
-    if (nowMsVal - lastAt < 2500) return;
-    recentPassthroughLogAt.set(rateKey, nowMsVal);
-    if (recentPassthroughLogAt.size > 64) {
-      const oldest = recentPassthroughLogAt.keys().next().value;
-      if (oldest !== undefined) recentPassthroughLogAt.delete(oldest);
-    }
-    try {
-      await storage.appendLog(severity, 'request.passthrough', {
-        v: VERSION,
-        phase,
-        reason,
-        ...(getHookOrder ? { hookOrder: getHookOrder() } : {}),
-        ...(details || {}),
-      });
-    } catch {
-      // Never block request passthrough on diagnostic logging errors
-    }
-  }
+  const order = () => (getHookOrder ? getHookOrder() : 'direct');
 
   function pruneRecentCache(nowMs) {
     for (const [k, v] of recentRawCache.entries()) {
@@ -27827,765 +12803,298 @@ function createJevcacheController(api, options = {}) {
   }
 
   async function handleBeforeRequest(messages, modelMode) {
-    // Lifecycle guard: if the plugin was unloaded (even when host `removeRisuReplacer()` failed
-    // or threw), immediately return original messages untouched without mutating state (R2-HOOK-1).
-    if (isUnloaded && isUnloaded()) {
+    // Only optimize RisuAI main model requests; pass through submodel/memory/emotion/translate/otherAx.
+    if (modelMode && modelMode !== 'model') {
       return messages;
     }
-    const nowMs = nowFn();
-    hookTelemetry.hookInvocations += 1;
-    hookTelemetry.hookVerifiedInvoked = true;
-    hookTelemetry.lastInvocationAt = new Date(nowMs).toISOString();
-    hookTelemetry.lastModelMode = modelMode == null ? 'null' : String(modelMode);
-
-    // Only optimize RisuAI main model requests; pass through submodel/memory/emotion/translate/otherAx/empty.
-    if (modelMode !== 'model') {
-      return messages;
-    }
-    hookTelemetry.mainModelInvocations += 1;
     if (!Array.isArray(messages) || messages.length === 0) {
       return messages;
     }
 
-    // Capture arrival sequence, generation snapshot, provider config revision, and start chat-scope
-    // lookup IMMEDIATELY upon hook invocation (before awaiting admission order) so switching chats
-    // or updating API keys/settings while earlier requests are pending can never bind to the wrong
-    // chat or republish stale cache entries (H6-R1..R3, H6-R5, M5-R1).
-    const arrivalSeq = ++nextArrivalSeq;
-    const entryConfigRev = configRevision;
-    const arrivalGenSnap = storage.captureGenerationSnapshot();
-    const settingsPromise = storage.getSettings();
-    let debugLoggingEnabled = true;
-    const scopePromise = settingsPromise.then((s) => {
-      if (s && typeof s.debugLogging === 'boolean') {
-        debugLoggingEnabled = s.debugLogging;
+    const nowMs = nowFn();
+    const hookOrder = order();
+    if (onRequestStarted) {
+      try {
+        onRequestStarted();
+      } catch {
+        // Ignore hook startup suppression errors
       }
-      return s && s.enabled ? resolveChatScope(api, messages, s) : null;
-    });
-    // Attach no-op rejection handlers so queued requests never emit UnhandledPromiseRejection before awaiting.
-    settingsPromise.catch(() => {});
-    scopePromise.catch(() => {});
-
+    }
+    let releaseScope = null;
     try {
-      const explicitMemos = extractExplicitChatMemos(messages);
-      const admitted = await enqueueAdmission(async () => {
-        const settings = await settingsPromise;
-        debugLoggingEnabled = settings.debugLogging !== false;
-        if (!settings.enabled) {
-          return {
-            passthrough: true,
-            phase: 'admission',
-            reason: 'disabled',
-            severity: 'info',
-            details: { modelMode, messageCount: messages.length },
-          };
-        }
-        if (entryConfigRev !== configRevision) {
-          return {
-            passthrough: true,
-            phase: 'admission',
-            reason: 'config_changed',
-            severity: 'info',
-            details: { modelMode, messageCount: messages.length },
-          };
-        }
-        const provider = resolveApiProvider(settings);
-        const providerSig =
-          provider === 'custom'
-            ? `${provider}:${resolveApiEndpoint(settings)}:${resolveModelSlug(settings)}`
-            : `${provider}:${resolveModelSlug(settings)}`;
-        const scope = await scopePromise;
-        if (!scope) {
-          return {
-            passthrough: true,
-            phase: 'admission',
-            reason: 'scope_unavailable',
-            severity: 'warn',
-            details: { modelMode, messageCount: messages.length },
-          };
-        }
-        const incomingTurns = extractIncomingChatTurns(messages, scope);
-        const otherScopeCheck = evaluateKnownOtherScopeMismatch(explicitMemos, incomingTurns, scope);
-        if (otherScopeCheck.mismatch) {
-          return {
-            passthrough: true,
-            phase: 'known_other_scope',
-            reason: otherScopeCheck.reason || 'known_other_scope',
-            severity: 'warn',
-            details: {
-              scopeKey: scope.scopeKey,
-              modelMode,
-              messageCount: messages.length,
-              ...(otherScopeCheck.details || {}),
-            },
-          };
-        }
-        recordKnownScopeSnapshot(scope);
-        const entryGen = storage.resolveGenerationFromSnapshot(arrivalGenSnap, scope.scopeKey);
-        if (storage.isGenerationStale(scope.scopeKey, entryGen) || entryConfigRev !== configRevision) {
-          return {
-            passthrough: true,
-            phase: 'admission',
-            reason: entryConfigRev !== configRevision ? 'config_changed' : 'generation_stale',
-            severity: 'info',
-            details: { scopeKey: scope.scopeKey, modelMode, messageCount: messages.length },
-          };
-        }
-        const rawHash = rawMessagesHash(messages);
-        const cacheKey = `${scope.scopeKey}:${buildSettingsCacheSig(settings, providerSig)}:${rawHash}`;
-        const effectiveRecentTtlMs =
-          Number(settings.implicitTtlSeconds || 0) > 0
-            ? Math.min(RECENT_REQUEST_TTL_MS, Number(settings.implicitTtlSeconds) * 1000)
-            : RECENT_REQUEST_TTL_MS;
-
-        pruneRecentCache(nowFn());
-        const pendingForScope = activeScopeQueueCount.get(scope.scopeKey) || 0;
-        const lastAdmittedKey = lastAdmittedCacheKeyByScope.get(scope.scopeKey) || null;
-        // P1-LB-R9: Only hit recentRawCache when NO task is pending for this scope, and only
-        // share an in-flight promise when no distinct intervening request was admitted after it.
-        // Consecutive identical retries still deduplicate; overlapping A -> B -> A serializes in FIFO.
-        const recent =
-          pendingForScope === 0 && !scope.lorebookCatalogFailed
-            ? recentRawCache.get(cacheKey)
-            : null;
-        if (
-          recent &&
-          recent.configRev === configRevision &&
-          nowFn() - recent.at < effectiveRecentTtlMs &&
-          !storage.isGenerationStale(scope.scopeKey, recent.gen)
-        ) {
-          return { cachedMessages: cloneMessages(recent.messages) };
-        }
-
-        const existingInFlight =
-          lastAdmittedKey === cacheKey ? inFlightByCacheKey.get(cacheKey) : null;
-        if (
-          existingInFlight &&
-          existingInFlight.configRev === configRevision &&
-          !storage.isGenerationStale(scope.scopeKey, existingInFlight.gen)
-        ) {
-          return { sharedPromise: existingInFlight.promise };
-        }
-
-        // Evict stale same-scope recentRawCache entries immediately upon admitting a distinct request.
-        const scopeCachePrefix = `${scope.scopeKey}:`;
-        for (const k of [...recentRawCache.keys()]) {
-          if (k.startsWith(scopeCachePrefix) && k !== cacheKey) {
-            recentRawCache.delete(k);
-          }
-        }
-        lastAdmittedCacheKeyByScope.set(scope.scopeKey, cacheKey);
-        activeScopeQueueCount.set(scope.scopeKey, pendingForScope + 1);
-
-        const workPromise = enqueueScopeTask(scope.scopeKey, async () => {
-          try {
-          // Reject stale queued requests BEFORE reading state or calling Jev (H6-R1, H6-R3, M5-R1).
-          if (storage.isGenerationStale(scope.scopeKey, entryGen) || entryConfigRev !== configRevision) {
-            await recordPassthrough(
-              'queue',
-              entryConfigRev !== configRevision ? 'config_changed' : 'generation_stale',
-              { scopeKey: scope.scopeKey, modelMode, messageCount: messages.length, rawHash },
-              debugLoggingEnabled,
-              'info'
-            );
-            return cloneMessages(messages);
-          }
-          const lastSeq = lastCommittedSeqByScope.get(scope.scopeKey) || 0;
-          if (arrivalSeq < lastSeq) {
-            await recordPassthrough(
-              'queue',
-              'superseded_arrival_seq',
-              { scopeKey: scope.scopeKey, modelMode, messageCount: messages.length, rawHash },
-              debugLoggingEnabled,
-              'info'
-            );
-            return cloneMessages(messages);
-          }
-
-          const execNowMs = nowFn();
-          pruneRecentCache(execNowMs);
-          const queuedHit = !scope.lorebookCatalogFailed ? recentRawCache.get(cacheKey) : null;
-          if (
-            queuedHit &&
-            queuedHit.configRev === configRevision &&
-            execNowMs - queuedHit.at < effectiveRecentTtlMs &&
-            !storage.isGenerationStale(scope.scopeKey, queuedHit.gen)
-          ) {
-            return cloneMessages(queuedHit.messages);
-          }
-
-          const [prevScopeState, apiKey] = await Promise.all([
-            storage.getScopeState(scope.scopeKey),
-            storage.getApiKey(provider),
-          ]);
-          // Re-verify generation & config revision after waiting on storage reset barriers (H6-R2, M5-R1),
-          // and guard against cross-chat scope mismatch via unified per-turn store correspondence (H6-R5..R45, P0-B/C).
-          if (storage.isGenerationStale(scope.scopeKey, entryGen) || entryConfigRev !== configRevision) {
-            await recordPassthrough(
-              'scope_correspondence',
-              entryConfigRev !== configRevision ? 'config_changed' : 'generation_stale',
-              { scopeKey: scope.scopeKey, modelMode, messageCount: messages.length, rawHash },
-              debugLoggingEnabled,
-              'info'
-            );
-            return cloneMessages(messages);
-          }
-
-          // Re-entrant self-output guard: if a slow async sibling `beforeRequest` plugin (e.g.
-          // external RAG/memory taking 5-25s) was running while a deferred `Set` rebind fired,
-          // JavaScript `Set` iteration visits Jevcache a SECOND time on its own already-transformed
-          // output. Never corrupt `ScopeState`/`lastRawMessages`; seal any trailing `role: 'system'`
-          // cards appended by that sibling plugin and return cleanly.
-          const countLeadingSys = (arr) => {
-            if (!Array.isArray(arr)) return 0;
-            let n = 0;
-            while (n < arr.length && arr[n]?.role === 'system') n += 1;
-            return n;
-          };
-          const currLeadSysCount = countLeadingSys(messages);
-          const lastEmitted = lastEmittedTransformByScope.get(scope.scopeKey) || null;
-          let reentrantMatchReason = null;
-          if (messages.some(isJevcacheSyntheticMessage)) {
-            reentrantMatchReason = 'synthetic_marker';
-          } else if (
-            lastEmitted &&
-            lastEmitted.hasTransformedLayout &&
-            lastEmitted.storeMessageCount === scope.storeMessageCount &&
-            execNowMs - lastEmitted.emittedAtMs <= 120_000 &&
-            lastEmitted.leadSysCount > lastEmitted.rawLeadSysCount &&
-            lastEmitted.hoistedOnlyHashSet.size > 0 &&
-            currLeadSysCount >= Math.max(3, lastEmitted.leadSysCount - 2) &&
-            currLeadSysCount > lastEmitted.rawLeadSysCount
-          ) {
-            let matchedHoisted = 0;
-            const seenHit = new Set();
-            for (let i = 0; i < currLeadSysCount; i++) {
-              const h = hashText(String(messages[i]?.content || '').trim());
-              if (lastEmitted.hoistedOnlyHashSet.has(h) && !seenHit.has(h)) {
-                seenHit.add(h);
-                matchedHoisted += 1;
-              }
-            }
-            if (matchedHoisted >= Math.ceil(lastEmitted.hoistedOnlyHashSet.size * 0.8)) {
-              reentrantMatchReason = 'hoisted_prefix_match';
-            }
-          }
-          if (reentrantMatchReason) {
-            const shouldSealAfterLead = Boolean(
-              lastEmitted
-                ? lastEmitted.hoistToTop
-                : settings.preChatSystemPromotion !== 'off' && settings.hoistSystemPreChat !== false
-            );
-            const headPart = cloneMessages(messages.slice(0, currLeadSysCount));
-            const tailPart = messages.slice(currLeadSysCount);
-            const sealedTail = shouldSealAfterLead
-              ? sealPostPreChatSystemRoles(tailPart, true)
-              : { messages: cloneMessages(tailPart), demotedCount: 0 };
-            await recordPassthrough(
-              'reentrant_guard',
-              'reentrant_own_output_sealed',
-              {
-                scopeKey: scope.scopeKey,
-                modelMode,
-                messageCount: messages.length,
-                rawHash,
-                matchReason: reentrantMatchReason,
-                leadSysCount: currLeadSysCount,
-                sealedAfterLeadSys: sealedTail.demotedCount,
-              },
-              debugLoggingEnabled,
-              'info'
-            );
-            return [...headPart, ...sealedTail.messages];
-          }
-          const correspondence =
-            settings.strictScopeGuard === true
-              ? evaluateScopeStoreCorrespondenceMismatch(
-                  incomingTurns,
-                  scope,
-                  prevScopeState,
-                  messages
-                )
-              : evaluateLightweightAuxiliaryGuard(messages, scope, prevScopeState);
-          if (correspondence.mismatch) {
-            if (correspondence.observeCandidates.length > 0) {
-              recordPendingTemplateCardObservations(scope.scopeKey, correspondence.observeCandidates);
-            }
-            await recordPassthrough(
-              'scope_correspondence',
-              correspondence.reason || 'scope_store_mismatch',
-              {
-                scopeKey: scope.scopeKey,
-                modelMode,
-                rawHash,
-                ...(correspondence.details || {}),
-              },
-              debugLoggingEnabled,
-              'warn'
-            );
-            // Trigger deferred one-time tail-rebind even on the first passthrough/observing turn
-            // so sibling plugins registering lazily settle BEFORE Baseline creation (prevents a
-            // mid-Epoch `tail_rebound_2 -> tail_rebound_3` flip breaking `#1 system` on Turn 1).
-            if (onRequestCompleted) {
-              try {
-                onRequestCompleted();
-              } catch {
-                // Ignore post-request hook scheduling errors
-              }
-            }
-            return cloneMessages(messages);
-          }
-          if (correspondence.newlyConfirmedCards.length > 0) {
-            commitConfirmedTemplateCards(scope.scopeKey, correspondence.newlyConfirmedCards);
-          }
-          const confirmedOpeningFps = new Set();
-          const memConfirmedForScope = confirmedTemplateCardsByScope.get(scope.scopeKey);
-          if (memConfirmedForScope) {
-            for (const rec of memConfirmedForScope.values()) {
-              if (rec?.kind === 'pre' && rec.fp) confirmedOpeningFps.add(rec.fp);
-            }
-          }
-          if (Array.isArray(prevScopeState?.confirmedTemplateCards)) {
-            for (const rec of prevScopeState.confirmedTemplateCards) {
-              if (rec?.kind === 'pre' && rec.fp) confirmedOpeningFps.add(rec.fp);
-            }
-          }
-          recordKnownScopeSnapshot(
-            scope,
-            explicitMemos,
-            extractStrictChatTurnFps(incomingTurns, scope, confirmedOpeningFps)
-          );
-
-          const isStaleNow = () =>
-            storage.isGenerationStale(scope.scopeKey, entryGen) ||
-            entryConfigRev !== configRevision;
-          const makeAbortedStageRes = () => ({
-            ok: false,
-            reason: 'aborted_stale',
-            callCount: 0,
-            succeededCallCount: 0,
-            failedCallCount: 0,
-            usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, exactCostUsd: 0, estimatedCostUsd: 0, costEstimated: false },
-            latencyMs: 0,
-          });
-
-          const currentHookOrder = getHookOrder ? getHookOrder() : null;
-          const hookOrderShifted = Boolean(
-            prevScopeState &&
-              prevScopeState.baselineHookOrder &&
-              currentHookOrder &&
-              prevScopeState.baselineHookOrder !== currentHookOrder &&
-              currLeadSysCount > countLeadingSys(prevScopeState.lastRawMessages)
-          );
-
-          const result = await processRequestTurn({
-            scopeKey: scope.scopeKey,
-            currRawMessages: messages,
-            prevScopeState,
-            chatMessageIds: scope.chatMessageIds,
-            liveChatMessageIds: scope.liveChatMessageIds,
-            chatMeta: scope.chatMeta,
-            lorebookHints: scope.lorebookHints,
-            lorebookEntries: scope.lorebookEntries,
-            lorebookCatalogLoaded: scope.lorebookCatalogLoaded,
-            hookOrderShifted,
-            settings,
-            apiKey,
-            nowMs: execNowMs,
-            isStaleFn: isStaleNow,
-            evaluateJevFn: ({ hunks, apiKey: key, settings: cfg, threeTurnProfile, maxBatches }) =>
-              isStaleNow()
-                ? Promise.resolve(makeAbortedStageRes())
-                : evaluateHunksWithJev({
-                    hunks,
-                    apiKey: key,
-                    settings: cfg,
-                    threeTurnProfile,
-                    maxBatches,
-                    fetchFn,
-                    api,
-                  }),
-            evaluateTailLayoutFn: ({ candidateSlots, contextInfo, apiKey: key, settings: cfg }) =>
-              isStaleNow()
-                ? Promise.resolve(makeAbortedStageRes())
-                : evaluateTailLayoutWithJev({
-                    candidateSlots,
-                    contextInfo,
-                    apiKey: key,
-                    settings: cfg,
-                    fetchFn,
-                    api,
-                  }),
-            evaluateTailRefinementFn: ({ candidates, tailContext, apiKey: key, settings: cfg }) =>
-              isStaleNow()
-                ? Promise.resolve(makeAbortedStageRes())
-                : evaluateTailRefinementWithJev({
-                    candidates,
-                    tailContext,
-                    apiKey: key,
-                    settings: cfg,
-                    fetchFn,
-                    api,
-                  }),
-          });
-
-          const isStale =
-            result.outcome === 'aborted_stale' ||
-            isStaleNow() ||
-            arrivalSeq < (lastCommittedSeqByScope.get(scope.scopeKey) || 0);
-          let scopePersistFailed = false;
-          let scopePersistError = null;
-
-          if (result.nextScopeState && result.nextScopeState !== prevScopeState && !isStale) {
-            const mergedConfirmedMap = new Map();
-            if (Array.isArray(prevScopeState?.confirmedTemplateCards)) {
-              for (const rec of prevScopeState.confirmedTemplateCards) {
-                if (isValidConfirmedTemplateCard(rec)) {
-                  mergedConfirmedMap.set(templateCardKey(rec.kind, rec.fp), rec);
-                }
-              }
-            }
-            const scopeMemMap = confirmedTemplateCardsByScope.get(scope.scopeKey);
-            if (scopeMemMap) {
-              for (const [k, rec] of scopeMemMap.entries()) {
-                if (isValidConfirmedTemplateCard(rec)) {
-                  mergedConfirmedMap.set(k, rec);
-                }
-              }
-            }
-            const mergedConfirmedList = [...mergedConfirmedMap.values()].slice(-16);
-            const nextBaselineHookOrder =
-              result.outcome === 'baseline_created' || result.outcome === 'auto_rebase'
-                ? currentHookOrder || null
-                : prevScopeState?.baselineHookOrder || currentHookOrder || null;
-            const stateToSave = {
-              ...result.nextScopeState,
-              ...(nextBaselineHookOrder ? { baselineHookOrder: nextBaselineHookOrder } : {}),
-              ...(mergedConfirmedList.length > 0
-                ? { confirmedTemplateCards: mergedConfirmedList }
-                : {}),
-            };
-            let saved = null;
-            try {
-              saved = await storage.saveScopeState(scope.scopeKey, stateToSave, entryGen);
-            } catch (persistErr) {
-              scopePersistFailed = true;
-              scopePersistError = redactString(persistErr?.message || String(persistErr));
-            }
-            if (saved) {
-              lastCommittedSeqByScope.set(
-                scope.scopeKey,
-                Math.max(lastCommittedSeqByScope.get(scope.scopeKey) || 0, arrivalSeq)
-              );
-              // P1-LB-R4: Evict older same-scope entries from recentRawCache whenever a new
-              // scope state commits so rapid `A -> B -> A` rerolls never return stale cached
-              // output while leaving persisted storage on `B` (consecutive identical retries
-              // remain cached via the freshly populated `cacheKey` below).
-              const scopePrefix = `${scope.scopeKey}:`;
-              for (const k of [...recentRawCache.keys()]) {
-                if (k.startsWith(scopePrefix) && k !== cacheKey) {
-                  recentRawCache.delete(k);
-                }
-              }
-            } else if (!scopePersistFailed && !storage.isGenerationStale(scope.scopeKey, entryGen)) {
-              scopePersistFailed = true;
-            }
-          }
-
-          const outputMessages = isStale || scopePersistFailed ? cloneMessages(messages) : result.messages;
-
-          if (
-            !isStale &&
-            !scopePersistFailed &&
-            result.outcome !== 'fail_open' &&
-            result.outcome !== 'passthrough_empty' &&
-            Array.isArray(outputMessages) &&
-            outputMessages.length > 0
-          ) {
-            const outLeadSys = countLeadingSys(outputMessages);
-            const rawLeadSysHashSet = new Set();
-            for (let i = 0; i < currLeadSysCount; i++) {
-              rawLeadSysHashSet.add(hashText(String(messages[i]?.content || '').trim()));
-            }
-            const hoistedOnlyHashSet = new Set();
-            for (let i = 0; i < outLeadSys; i++) {
-              const h = hashText(String(outputMessages[i]?.content || '').trim());
-              if (!rawLeadSysHashSet.has(h)) hoistedOnlyHashSet.add(h);
-            }
-            const nextSt = result.nextScopeState;
-            const hasTransformedLayout = Boolean(
-              (nextSt?.promotedSystemCount || 0) > 0 ||
-                (nextSt?.hoistedSystemCount || 0) > 0 ||
-                (nextSt?.sealedTailSystemCount || 0) > 0 ||
-                (Array.isArray(nextSt?.frozenTailSlots) && nextSt.frozenTailSlots.length > 0) ||
-                outLeadSys > currLeadSysCount ||
-                outputMessages.some(isJevcacheSyntheticMessage)
-            );
-            lastEmittedTransformByScope.set(scope.scopeKey, {
-              emittedAtMs: execNowMs,
-              storeMessageCount: scope.storeMessageCount,
-              rawLeadSysCount: currLeadSysCount,
-              leadSysCount: outLeadSys,
-              hoistedOnlyHashSet,
-              hasTransformedLayout,
-              hoistToTop: Boolean(
-                nextSt?.hoistSystemPreChat ??
-                  (settings.preChatSystemPromotion !== 'off' && settings.hoistSystemPreChat !== false)
-              ),
-            });
-            while (lastEmittedTransformByScope.size > 64) {
-              const oldestKey = lastEmittedTransformByScope.keys().next().value;
-              if (oldestKey !== undefined) lastEmittedTransformByScope.delete(oldestKey);
-            }
-          }
-
-          // Never populate recentRawCache if config/generation changed in-flight (M5-R1/M5-R2),
-          // if scope persistence failed (ST-1), if the turn failed open, or if the committed
-          // ledger already reached an Epoch policy limit (M1-R1).
-          const reachedPolicyLimit = hasReachedEpochPolicyLimit(result.nextScopeState, settings);
-          if (
-            !isStale &&
-            !scopePersistFailed &&
-            !storage.isGenerationStale(scope.scopeKey, entryGen) &&
-            entryConfigRev === configRevision &&
-            result.outcome !== 'fail_open' &&
-            !reachedPolicyLimit
-          ) {
-            recentRawCache.set(cacheKey, {
-              at: execNowMs,
-              gen: entryGen,
-              configRev: entryConfigRev,
-              messages: cloneMessages(outputMessages),
-            });
-            // Keep retry cache strictly bounded at <= 16 entries (Low #1).
-            pruneRecentCache(execNowMs);
-          } else if (entryConfigRev === configRevision) {
-            if (reachedPolicyLimit) {
-              const scopePrefix = `${scope.scopeKey}:`;
-              for (const k of [...recentRawCache.keys()]) {
-                if (k.startsWith(scopePrefix)) recentRawCache.delete(k);
-              }
-            } else {
-              recentRawCache.delete(cacheKey);
-            }
-          }
-
-          // Update usage.cost and cache stats in an isolated try/catch so post-commit telemetry
-          // errors NEVER abort or fail-open already-committed outputMessages (M4).
-          try {
-            await storage.updateStats((st) => {
-              const madeJevCalls = Number(result.jevResult?.callCount || 0) > 0;
-              st.totalRequests += 1;
-              if (!isStale && !scopePersistFailed) {
-                if (
-                  !madeJevCalls &&
-                  (result.outcome === 'fast_path' ||
-                    result.outcome === 'fast_path_replay' ||
-                    (result.outcome === 'continue_transient' && result.prefixPreserved))
-                ) {
-                  st.fastPathSkips += 1;
-                }
-                if (
-                  !madeJevCalls &&
-                  result.summary?.blueprintReusedCount > 0 &&
-                  result.summary?.jevEvaluatedCount === 0
-                ) {
-                  st.blueprintReuseHits = (st.blueprintReuseHits || 0) + 1;
-                }
-                if (result.prefixPreserved) {
-                  st.prefixKeptCount += 1;
-                }
-                if (result.outcome === 'auto_rebase') {
-                  st.autoRebaseCount += 1;
-                }
-                if (result.summary) {
-                  st.relocatedBlocksCount += result.summary.relocatedCount || 0;
-                  st.refDeduplicatedCount += result.summary.refCount || 0;
-                }
-              }
-              if (result.jevResult) {
-                const succeededCalls = Number.isFinite(Number(result.jevResult.succeededCallCount))
-                  ? Math.max(0, Math.trunc(Number(result.jevResult.succeededCallCount)))
-                  : result.jevResult.ok
-                    ? Number.isFinite(Number(result.jevResult.callCount))
-                      ? Math.max(0, Math.trunc(Number(result.jevResult.callCount)))
-                      : 1
-                    : 0;
-                const failedCalls = Number.isFinite(Number(result.jevResult.failedCallCount))
-                  ? Math.max(0, Math.trunc(Number(result.jevResult.failedCallCount)))
-                  : result.jevResult.ok
-                    ? 0
-                    : 1;
-                if (result.jevResult.ok) {
-                  st.jevCalls += succeededCalls;
-                  if (failedCalls > 0) {
-                    st.jevErrors += failedCalls;
-                  }
-                  st.jevInputTokens += result.jevResult.usage?.inputTokens || 0;
-                  addUsageCostToStats(st, result.jevResult.usage);
-                  st.jevTotalLatencyMs += result.jevResult.latencyMs || 0;
-                  if (result.jevResult.resolvedModel) {
-                    st.lastResolvedModel = result.jevResult.resolvedModel;
-                  }
-                } else {
-                  st.jevErrors += Math.max(1, failedCalls);
-                  // Preserve usage/tokens/cost from any succeeded batches in a partial failure (M6).
-                  const partialTokens = Number(result.jevResult.usage?.inputTokens || 0);
-                  const partialCost = Number(result.jevResult.usage?.costUsd || 0);
-                  if (succeededCalls > 0 || partialTokens > 0 || partialCost > 0) {
-                    st.jevCalls += succeededCalls > 0 ? succeededCalls : 1;
-                    st.jevInputTokens += partialTokens;
-                    addUsageCostToStats(st, result.jevResult.usage);
-                    st.jevTotalLatencyMs += result.jevResult.latencyMs || 0;
-                    if (result.jevResult.resolvedModel) {
-                      st.lastResolvedModel = result.jevResult.resolvedModel;
-                    }
-                  }
-                }
-              }
-            });
-          } catch {
-            // Isolate post-commit stats storage failures from main request output (M4).
-          }
-
-          // Re-check live debugLogging consent inside storage.appendLog (M8-R2) so disabling
-          // logging & clearing logs while a request is in-flight never recreates logs.
-          if (settings.debugLogging) {
-            try {
-              const effectiveOutcome = scopePersistFailed ? 'persist_failed' : result.outcome;
-              const severity =
-                scopePersistFailed || result.outcome === 'fail_open' || result.outcome === 'aborted_stale'
-                  ? 'warn'
-                  : 'info';
-              const diagPayload = {
-                ...(result.diag || {}),
-                ...(getHookOrder ? { hookOrder: getHookOrder() } : {}),
-                rawShape: summarizeMessageShape(messages),
-                outShape: summarizeMessageShape(outputMessages),
-              };
-              await storage.appendLog(severity, `request.${effectiveOutcome}`, {
-                v: VERSION,
-                scopeKey: scope.scopeKey,
-                reason: scopePersistFailed ? 'scope_state_write_failed' : result.reason || null,
-                ...(scopePersistFailed
-                  ? {
-                      originalOutcome: result.outcome,
-                      persistFailed: true,
-                      ...(scopePersistError ? { persistError: scopePersistError } : {}),
-                    }
-                  : {}),
-                prefixPreserved: isStale || scopePersistFailed ? false : result.prefixPreserved,
-                error: scopePersistFailed ? scopePersistError || result.error || null : result.error || null,
-                summary: isStale || scopePersistFailed ? null : result.summary || null,
-                diag: diagPayload,
-                jev: result.jevResult
-                  ? {
-                      ok: result.jevResult.ok,
-                      provider,
-                      model: result.jevResult.resolvedModel || null,
-                      calls: result.jevResult.callCount || 0,
-                      ...(Number.isInteger(result.jevResult.succeededCallCount)
-                        ? { succeededCalls: result.jevResult.succeededCallCount }
-                        : {}),
-                      ...(Number.isInteger(result.jevResult.failedCallCount) &&
-                      result.jevResult.failedCallCount > 0
-                        ? { failedCalls: result.jevResult.failedCallCount }
-                        : {}),
-                      stages: result.jevResult.stages || [],
-                      latencyMs: result.jevResult.latencyMs || 0,
-                      inputTokens: result.jevResult.usage?.inputTokens || 0,
-                      costUsd: result.jevResult.usage?.costUsd || 0,
-                      costEstimated: Boolean(result.jevResult.usage?.costEstimated),
-                      ...(result.jevResult.tailLayoutDecisions?.length
-                        ? {
-                            tailLayout: result.jevResult.tailLayoutDecisions.map((d) => ({
-                              negOffset: d.negOffset,
-                              action: d.action,
-                              role: d.hoistRole,
-                              conf: Number((d.actionConfidence || 0).toFixed(2)),
-                              recency: Number((d.recencyProb || 0).toFixed(2)),
-                            })),
-                          }
-                        : {}),
-                      decisions: (result.jevResult.decisions || []).map((d) => ({
-                        id: d.hunkId,
-                        action: d.action,
-                        actionConf: Number((d.actionConfidence || 0).toFixed(2)),
-                        boundary: d.boundaryLevel,
-                        source: d.sourceCategory,
-                        contradiction: Number((d.contradictionProb || 0).toFixed(2)),
-                      })),
-                      ...(result.jevResult.refinementDecisions?.length
-                        ? {
-                            refinement: result.jevResult.refinementDecisions.map((d) => ({
-                              id: d.hunkId,
-                              source: d.sourceCategory,
-                              action: d.action,
-                              conf: Number((d.confidence || 0).toFixed(2)),
-                            })),
-                          }
-                        : {}),
-                    }
-                  : null,
-              });
-            } catch {
-              // Isolate post-commit debug log storage failures from main request output (M4).
-            }
-          }
-
-          if (onRequestCompleted) {
-            try {
-              onRequestCompleted();
-            } catch {
-              // Ignore post-request hook scheduling errors
-            }
-          }
-
-          return outputMessages;
-          } finally {
-            const rem = (activeScopeQueueCount.get(scope.scopeKey) || 1) - 1;
-            if (rem <= 0) {
-              activeScopeQueueCount.delete(scope.scopeKey);
-            } else {
-              activeScopeQueueCount.set(scope.scopeKey, rem);
-            }
-          }
-        });
-
-        const inFlightEntry = {
-          promise: workPromise,
-          gen: entryGen,
-          configRev: entryConfigRev,
-          scopeKey: scope.scopeKey,
-        };
-        inFlightByCacheKey.set(cacheKey, inFlightEntry);
-        return { workPromise, cacheKey, inFlightEntry };
-      });
-
-      if (admitted.passthrough) {
-        await recordPassthrough(
-          admitted.phase || 'admission',
-          admitted.reason || 'passthrough',
-          admitted.details || { modelMode, messageCount: messages.length },
-          debugLoggingEnabled,
-          admitted.severity || 'warn'
-        );
+      const settings = await storage.getSettings();
+      if (!settings.enabled) {
         return messages;
       }
-      if (admitted.cachedMessages) return admitted.cachedMessages;
-      if (admitted.sharedPromise) {
-        const sharedMessages = await admitted.sharedPromise;
-        return cloneMessages(sharedMessages);
+
+      const provider = resolveApiProvider(settings);
+      const providerSig =
+        provider === 'custom'
+          ? `${provider}:${resolveApiEndpoint(settings)}:${resolveModelSlug(settings)}`
+          : `${provider}:${resolveModelSlug(settings)}`;
+      const scope = await resolveChatScope(api, messages, settings);
+      const key = scope.scopeKey;
+      const prior = pendingByScope.get(key);
+      let release = null;
+      const done = new Promise((resolve) => {
+        release = resolve;
+      });
+      pendingByScope.set(key, done);
+      releaseScope = () => {
+        if (pendingByScope.get(key) === done) pendingByScope.delete(key);
+        release?.();
+      };
+      if (prior) await prior;
+
+      const rawHash = rawMessagesHash(messages);
+      const rawLeadSys = summarizeMessageShape(messages).leadSys;
+      const last = emitted.get(key);
+      const pass = async (reason, out) => {
+        hookStatus.passthroughCount += 1;
+        await storage
+          .appendLog('info', 'request.passthrough', {
+            v: VERSION,
+            scopeKey: key,
+            reason,
+            hookOrder,
+          })
+          .catch(() => {});
+        return out;
+      };
+
+      const [prevScopeState, apiKey] = await Promise.all([
+        storage.getScopeState(key),
+        storage.getApiKey(provider),
+      ]);
+      const ready = hasUsableProviderConfig(settings, apiKey);
+
+      if (ready && isOwnEmittedOutput(last, messages, rawLeadSys, scope.storeMessageCount, nowMs)) {
+        const seal =
+          last?.seal ??
+          (settings.preChatSystemPromotion !== 'off' && settings.hoistSystemPreChat !== false);
+        const tail = sealPostPreChatSystemRoles(messages.slice(rawLeadSys), seal);
+        return pass('reentrant_own_output_sealed', [
+          ...cloneMessages(messages.slice(0, rawLeadSys)),
+          ...tail.messages,
+        ]);
       }
 
-      try {
-        const outMessages = await admitted.workPromise;
-        return cloneMessages(outMessages);
-      } finally {
-        if (inFlightByCacheKey.get(admitted.cacheKey) === admitted.inFlightEntry) {
-          inFlightByCacheKey.delete(admitted.cacheKey);
+      if (evaluateLightweightAuxiliaryGuard(messages, scope, prevScopeState, modelMode)) {
+        return pass('auxiliary_plugin_request', messages);
+      }
+
+      const hookOrderShifted = Boolean(
+        prevScopeState?.baselineHookOrder &&
+          prevScopeState.baselineHookOrder !== hookOrder &&
+          rawLeadSys > summarizeMessageShape(prevScopeState.lastRawMessages).leadSys
+      );
+
+      const cacheKey = hashText([
+        providerSig,
+        settings,
+        rawHash,
+        hookOrder,
+        ready,
+        scope.lorebookCatalogLoaded,
+        scope.lorebookEntries,
+      ]);
+
+      pruneRecentCache(nowMs);
+      const recent = !hookOrderShifted && !scope.lorebookCatalogFailed ? recentRawCache.get(key) : null;
+      if (recent && recent.key === cacheKey && nowMs - recent.at <= RECENT_REQUEST_TTL_MS) {
+        return cloneMessages(recent.messages);
+      }
+
+      const result = await processRequestTurn({
+        scopeKey: key,
+        currRawMessages: messages,
+        prevScopeState,
+        chatMessageIds: scope.chatMessageIds,
+        liveChatMessageIds: scope.liveChatMessageIds,
+        chatMeta: scope.chatMeta,
+        lorebookHints: scope.lorebookHints,
+        lorebookEntries: scope.lorebookEntries,
+        lorebookCatalogLoaded: scope.lorebookCatalogLoaded,
+        hookOrderShifted,
+        settings,
+        apiKey,
+        nowMs,
+        evaluateJevFn: ({ hunks, apiKey: keyVal, settings: cfg, threeTurnProfile, maxBatches }) =>
+          evaluateHunksWithJev({
+            hunks,
+            apiKey: keyVal,
+            settings: cfg,
+            threeTurnProfile,
+            maxBatches,
+            fetchFn,
+            api,
+          }),
+        evaluateTailLayoutFn: ({ candidateSlots, contextInfo, apiKey: keyVal, settings: cfg }) =>
+          evaluateTailLayoutWithJev({
+            candidateSlots,
+            contextInfo,
+            apiKey: keyVal,
+            settings: cfg,
+            fetchFn,
+            api,
+          }),
+        evaluateTailRefinementFn: ({ candidates, tailContext, apiKey: keyVal, settings: cfg }) =>
+          evaluateTailRefinementWithJev({
+            candidates,
+            tailContext,
+            apiKey: keyVal,
+            settings: cfg,
+            fetchFn,
+            api,
+          }),
+      });
+
+      if (result.nextScopeState && result.nextScopeState !== prevScopeState) {
+        const fresh = ['baseline_created', 'auto_rebase', 'fail_open'].includes(result.outcome);
+        const baselineHookOrder = fresh ? hookOrder : prevScopeState?.baselineHookOrder || hookOrder;
+        await storage.saveScopeState(key, {
+          ...result.nextScopeState,
+          baselineHookOrder,
+        });
+      }
+
+      const outLeadSys = summarizeMessageShape(result.messages).leadSys;
+      const hoistedOnlyHashSet = leadHashes(result.messages, outLeadSys);
+      for (const h of leadHashes(messages, rawLeadSys)) {
+        hoistedOnlyHashSet.delete(h);
+      }
+      emitted.delete(key);
+      if (ready && result.outcome !== 'fail_open') {
+        emitted.set(key, {
+          at: nowFn(),
+          storeMessageCount: scope.storeMessageCount,
+          rawLeadSys,
+          outLeadSys,
+          hoistedOnlyHashSet,
+          seal: result.nextScopeState?.hoistSystemPreChat,
+        });
+        if (emitted.size > 64) {
+          emitted.delete(emitted.keys().next().value);
         }
       }
+
+      recentRawCache.delete(key);
+      if (!scope.lorebookCatalogFailed && result.outcome !== 'fail_open') {
+        recentRawCache.set(key, {
+          key: cacheKey,
+          at: nowMs,
+          messages: cloneMessages(result.messages),
+        });
+      }
+
+      // Update usage.cost and cache stats
+      await storage.updateStats((st) => {
+        st.totalRequests += 1;
+        if (
+          result.outcome === 'fast_path' ||
+          result.outcome === 'fast_path_replay' ||
+          result.outcome === 'continue_transient'
+        ) {
+          st.fastPathSkips += 1;
+        }
+        if (result.summary?.blueprintReusedCount > 0 && result.summary?.jevEvaluatedCount === 0) {
+          st.blueprintReuseHits = (st.blueprintReuseHits || 0) + 1;
+        }
+        if (result.prefixPreserved) {
+          st.prefixKeptCount += 1;
+        }
+        if (result.outcome === 'auto_rebase') {
+          st.autoRebaseCount += 1;
+        }
+        if (result.summary) {
+          st.relocatedBlocksCount += result.summary.relocatedCount || 0;
+          st.refDeduplicatedCount += result.summary.refCount || 0;
+        }
+        if (result.jevResult) {
+          if (result.jevResult.ok) {
+            st.jevCalls += result.jevResult.callCount || 1;
+            st.jevInputTokens += result.jevResult.usage?.inputTokens || 0;
+            st.jevCostUsd += result.jevResult.usage?.costUsd || 0;
+            st.jevTotalLatencyMs += result.jevResult.latencyMs || 0;
+            if (result.jevResult.resolvedModel) {
+              st.lastResolvedModel = result.jevResult.resolvedModel;
+            }
+          } else {
+            st.jevErrors += 1;
+          }
+        }
+      });
+
+      if (settings.debugLogging) {
+        const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
+        const diagPayload = {
+          ...(result.diag || {}),
+          hookOrder,
+          hookStatus: { ...hookStatus },
+          rawShape: summarizeMessageShape(messages),
+          outShape: summarizeMessageShape(result.messages),
+        };
+        await storage.appendLog(severity, `request.${result.outcome}`, {
+          v: VERSION,
+          scopeKey: scope.scopeKey,
+          reason: result.reason || null,
+          prefixPreserved: result.prefixPreserved,
+          error: result.error || null,
+          summary: result.summary || null,
+          diag: diagPayload,
+          jev: result.jevResult
+            ? {
+                ok: result.jevResult.ok,
+                provider,
+                model: result.jevResult.resolvedModel || null,
+                calls: result.jevResult.callCount || 0,
+                stages: result.jevResult.stages || [],
+                latencyMs: result.jevResult.latencyMs || 0,
+                inputTokens: result.jevResult.usage?.inputTokens || 0,
+                costUsd: result.jevResult.usage?.costUsd || 0,
+                ...(result.jevResult.tailLayoutDecisions?.length
+                  ? {
+                      tailLayout: result.jevResult.tailLayoutDecisions.map((d) => ({
+                        negOffset: d.negOffset,
+                        action: d.action,
+                        role: d.hoistRole,
+                        conf: Number((d.actionConfidence || 0).toFixed(2)),
+                        recency: Number((d.recencyProb || 0).toFixed(2)),
+                      })),
+                    }
+                  : {}),
+                decisions: (result.jevResult.decisions || []).map((d) => ({
+                  id: d.hunkId,
+                  action: d.action,
+                  actionConf: Number((d.actionConfidence || 0).toFixed(2)),
+                  boundary: d.boundaryLevel,
+                  source: d.sourceCategory,
+                  contradiction: Number((d.contradictionProb || 0).toFixed(2)),
+                })),
+                ...(result.jevResult.refinementDecisions?.length
+                  ? {
+                      refinement: result.jevResult.refinementDecisions.map((d) => ({
+                        id: d.hunkId,
+                        source: d.sourceCategory,
+                        action: d.action,
+                        conf: Number((d.confidence || 0).toFixed(2)),
+                      })),
+                    }
+                  : {}),
+              }
+            : null,
+        });
+      }
+
+      if (onRequestCompleted) {
+        try {
+          onRequestCompleted();
+        } catch {
+          // Ignore post-request hook scheduling errors
+        }
+      }
+
+      return result.messages;
     } catch (err) {
       // Fail-Open: never block main model chat generation on plugin errors.
       try {
@@ -28593,76 +13102,36 @@ function createJevcacheController(api, options = {}) {
           st.totalRequests += 1;
           st.jevErrors += 1;
         });
+        await storage.appendLog('error', 'request.unhandled_fail_open', {
+          error: redactString(err?.message || String(err)),
+        });
       } catch {
-        // Isolate stats write failure from error logging
-      }
-      if (debugLoggingEnabled) {
-        try {
-          await storage.appendLog('error', 'request.unhandled_fail_open', {
-            error: redactString(err?.message || String(err)),
-          });
-        } catch {
-          // Ignore secondary logging failures
-        }
+        // Ignore secondary logging failures
       }
       return messages;
+    } finally {
+      releaseScope?.();
     }
   }
 
   async function manualResetCurrentScope() {
     const settings = await storage.getSettings();
     const scope = await resolveChatScope(api, [], settings);
-    // Preserve already-proven structured v2 recurring template cards for THIS exact scope across
-    // manual cache rebase (wiped on `clearAllScopes`) while deleting all cached prefix/ledger/observation state.
-    try {
-      const existing = await storage.getScopeState(scope.scopeKey);
-      if (Array.isArray(existing?.confirmedTemplateCards) && existing.confirmedTemplateCards.length > 0) {
-        commitConfirmedTemplateCards(scope.scopeKey, existing.confirmedTemplateCards);
-      }
-    } catch {
-      // Optional template carry-over only
-    }
-    storage.bumpScopeGeneration(scope.scopeKey);
-    invalidateScopeCaches(scope.scopeKey, { clearConfirmedTemplates: false });
-    let resetOk = false;
-    let resetError = null;
-    try {
-      resetOk = Boolean(await storage.deleteScopeState(scope.scopeKey));
-    } catch (err) {
-      resetOk = false;
-      resetError = redactString(err?.message || String(err));
-    }
+    await storage.deleteScopeState(scope.scopeKey);
+    recentRawCache.clear();
+    emitted.delete(scope.scopeKey);
     if (onManualReset) {
       try {
         await onManualReset();
       } catch {
-        // Ignore hook recovery errors during manual reset
+        // Ignore hook rebind errors during manual reset
       }
     }
-    if (resetOk) {
-      try {
-        await storage.updateStats((st) => {
-          st.manualRebaseCount += 1;
-        });
-      } catch {
-        // Ignore secondary stats errors on manual reset
-      }
-    }
-    if (settings.debugLogging) {
-      try {
-        await storage.appendLog(
-          resetOk ? 'info' : 'warn',
-          resetOk ? 'scope.manual_reset' : 'scope.manual_reset_failed',
-          {
-            scopeKey: scope.scopeKey,
-            ...(resetError ? { error: resetError } : {}),
-          }
-        );
-      } catch {
-        // Ignore secondary log errors on manual reset
-      }
-    }
-    return { ...scope, resetOk };
+    await storage.updateStats((st) => {
+      st.manualRebaseCount += 1;
+    });
+    await storage.appendLog('info', 'scope.manual_reset', { scopeKey: scope.scopeKey });
+    return scope;
   }
 
   async function getCurrentScopeSummary() {
@@ -28680,8 +13149,8 @@ function createJevcacheController(api, options = {}) {
       turnsTracked: Array.isArray(state.turnHistory) ? state.turnHistory.length : 0,
       hoistedTailSlots: frozenSlots.filter((s) => s?.action === 'hoist_static_to_prefix').length,
       frozenMemorySlots: frozenSlots.filter((s) => s?.action === 'freeze_base_and_diff').length,
-      lorebookPoolEntries: Number(state.lorebookPool?.totalPoolEntries || 0),
-      lorebookPoolTokens: Number(state.lorebookPool?.totalPoolTokens || 0),
+      lorebookPoolEntries: state.lorebookPool?.totalPoolEntries || 0,
+      lorebookPoolTokens: state.lorebookPool?.totalPoolTokens || 0,
       blueprintSlotCount: slots.length,
       blueprintSlots: slots
         .sort((a, b) => (b.hitCount || 0) - (a.hitCount || 0) || (b.lastSeenAtMs || 0) - (a.lastSeenAtMs || 0))
@@ -28701,75 +13170,27 @@ function createJevcacheController(api, options = {}) {
     manualResetCurrentScope,
     getCurrentScopeSummary,
     getSettings: () => storage.getSettings(),
-    saveSettings: async (next) => {
-      configRevision += 1;
-      const saved = await storage.saveSettings(next);
-      configRevision += 1;
-      invalidateScopeCaches(null);
-      return saved;
-    },
-    /** @param {ApiProvider} [provider] */
+    saveSettings: (next) => storage.saveSettings(next),
     getApiKey: (provider = 'openrouter') => storage.getApiKey(provider),
-    /**
-     * @param {string} key
-     * @param {ApiProvider} [provider]
-     */
-    saveApiKey: async (key, provider = 'openrouter') => {
-      configRevision += 1;
-      const saved = await storage.setApiKey(key, provider);
-      configRevision += 1;
-      invalidateScopeCaches(null);
+    async saveApiKey(keyVal, provider = 'openrouter') {
+      const saved = await storage.setApiKey(keyVal, provider);
+      recentRawCache.clear();
       return saved;
     },
     getLocalStorageKind: () => storage.getLocalStorageKind(),
     getDiagnosticStatus: () => storage.getDiagnosticStatus(),
-    getHookStatus: () => ({
-      ...hookTelemetry,
-      hookOrder: getHookOrder ? getHookOrder() : 'direct',
-    }),
-    _updateHookTelemetry(patch) {
-      if (patch && typeof patch === 'object') {
-        Object.assign(hookTelemetry, patch);
-      }
-    },
-    async _recordHookEvent(severity, event, details = null) {
-      try {
-        const settings = await storage.getSettings();
-        if (settings.debugLogging) {
-          await storage.appendLog(severity, event, { v: VERSION, ...(details || {}) });
-        }
-      } catch {
-        // Ignore diagnostic hook log failures
-      }
-    },
+    getHookStatus: () => ({ ...hookStatus, hookOrder: order() }),
+    logHook: (event, reason) =>
+      storage.appendLog('warn', event, { reason, hookOrder: order() }).catch(() => {}),
     getStats: () => storage.getStats(),
     resetStats: () => storage.resetStats(),
     getLogs: () => storage.getLogs(),
     clearLogs: () => storage.clearLogs(),
     async clearAllScopes() {
-      storage.bumpGlobalGeneration();
-      invalidateScopeCaches(null, { clearConfirmedTemplates: true });
-      let clearedOk = false;
-      let clearError = null;
-      try {
-        clearedOk = Boolean(await storage.clearAllScopes());
-      } catch (err) {
-        clearedOk = false;
-        clearError = redactString(err?.message || String(err));
-      }
-      try {
-        const settings = await storage.getSettings();
-        if (settings.debugLogging) {
-          await storage.appendLog(
-            'warn',
-            clearedOk ? 'scope.clear_all' : 'scope.clear_all_failed',
-            clearError ? { error: clearError } : {}
-          );
-        }
-      } catch {
-        // Ignore secondary log errors on clearAllScopes
-      }
-      return clearedOk;
+      await storage.clearAllScopes();
+      recentRawCache.clear();
+      emitted.clear();
+      await storage.appendLog('warn', 'scope.clear_all', {});
     },
     async testConnection(keyOverride, settingsOverride = null) {
       const savedSettings = await storage.getSettings();
@@ -28796,33 +13217,24 @@ function createJevcacheController(api, options = {}) {
         api,
       });
       if (res.ok) {
-        try {
-          await storage.updateStats((st) => {
-            st.jevCalls += 1;
-            st.jevInputTokens += res.usage?.inputTokens || 0;
-            addUsageCostToStats(st, res.usage);
-            st.jevTotalLatencyMs += res.latencyMs || 0;
-            st.lastResolvedModel = res.resolvedModel || st.lastResolvedModel;
-          });
-        } catch {
-          // Ignore secondary stats errors on connection test
-        }
+        await storage.updateStats((st) => {
+          st.jevCalls += 1;
+          st.jevInputTokens += res.usage?.inputTokens || 0;
+          st.jevCostUsd += res.usage?.costUsd || 0;
+          st.jevTotalLatencyMs += res.latencyMs || 0;
+          st.lastResolvedModel = res.resolvedModel || st.lastResolvedModel;
+        });
         if (effectiveSettings.debugLogging) {
-          try {
-            await storage.appendLog('info', 'connection.test_ok', {
-              provider,
-              ...(customEndpoint ? { endpoint: customEndpoint } : {}),
-              model: res.resolvedModel,
-              latencyMs: res.latencyMs,
-              costUsd: res.usage?.costUsd || 0,
-              costEstimated: Boolean(res.usage?.costEstimated),
-            });
-          } catch {
-            // Ignore secondary log errors on connection test
-          }
+          await storage.appendLog('info', 'connection.test_ok', {
+            provider,
+            ...(customEndpoint ? { endpoint: customEndpoint } : {}),
+            model: res.resolvedModel,
+            latencyMs: res.latencyMs,
+            costUsd: res.usage?.costUsd || 0,
+          });
         }
-      } else if (effectiveSettings.debugLogging) {
-        try {
+      } else {
+        if (effectiveSettings.debugLogging) {
           await storage.appendLog('error', 'connection.test_failed', {
             provider,
             ...(customEndpoint ? { endpoint: customEndpoint } : {}),
@@ -28830,8 +13242,6 @@ function createJevcacheController(api, options = {}) {
             httpStatus: res.httpStatus || null,
             error: res.error,
           });
-        } catch {
-          // Ignore secondary log errors on connection test
         }
       }
       return res;
@@ -28855,18 +13265,7 @@ function createJevcacheController(api, options = {}) {
 
 const DEFAULT_LATE_REBIND_DELAY_MS = 2500;
 const DEFAULT_SECONDARY_REBIND_DELAY_MS = 8000;
-const DEFAULT_POST_FIRST_REQ_REBIND_DELAY_MS = 30000;
-
-/**
- * @param {{
- *   api?: RisuaiApi,
- *   rebindDelayMs?: number,
- *   secondaryRebindDelayMs?: number,
- *   postFirstReqDelayMs?: number,
- *   nowFn?: () => number,
- *   fetchFn?: Function | null,
- * }} [options]
- */
+const DEFAULT_POST_FIRST_REQ_REBIND_DELAY_MS = 30_000;
 async function initJevcachePlugin(options = {}) {
   const api = options.api || globalThis.Risuai || globalThis.risuai;
   if (!api) return null;
@@ -28890,31 +13289,13 @@ async function initJevcachePlugin(options = {}) {
 
   let unloaded = false;
   let rebindCount = 0;
-  let rebindFailedCount = 0;
   let rebindInFlight = false;
-  let hookRegistered = false;
   let postFirstReqScheduled = false;
-  /** @type {Promise<void>} */
-  let hookOpChain = Promise.resolve();
   const activeTimers = new Set();
   let controller = null;
 
-  /**
-   * Serialize hook registration, recovery, rebind, and unload cleanup so asynchronous host calls
-   * can never overlap or resurrect a hook after unload (HOOK-1).
-   * @template T
-   * @param {() => Promise<T>} fn
-   * @returns {Promise<T>}
-   */
-  function enqueueHookOp(fn) {
-    const p = hookOpChain.then(fn, fn);
-    hookOpChain = p.then(() => {}, () => {});
-    return p;
-  }
-
   function scheduleTimer(fn, delayMs) {
     if (unloaded || delayMs <= 0) return;
-    /** @type {any} */
     const t = setTimeout(() => {
       activeTimers.delete(t);
       if (!unloaded) void fn();
@@ -28925,281 +13306,76 @@ async function initJevcachePlugin(options = {}) {
     activeTimers.add(t);
   }
 
-  async function checkReplacerPermission() {
-    if (typeof api.requestPluginPermission !== 'function') {
-      return { granted: true, checked: false };
-    }
-    try {
-      const granted = await api.requestPluginPermission('replacer');
-      return { granted: granted !== false, checked: true };
-    } catch (err) {
-      return {
-        granted: false,
-        checked: true,
-        error: redactString(err?.message || String(err)),
-      };
-    }
-  }
+  const hookStatus = {
+    registrationState: 'unavailable',
+    rebindFailedCount: 0,
+    passthroughCount: 0,
+  };
+  let started = false;
 
-  async function removeHookAfterLateUnload() {
-    hookRegistered = false;
-    let cleanupFailed = false;
-    let cleanupError = null;
-    if (controller && typeof api.removeRisuReplacer === 'function') {
-      try {
-        const remRes = await api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest);
-        if (remRes === false) {
-          cleanupFailed = true;
-          cleanupError = 'removeRisuReplacer returned false';
-        }
-      } catch (err) {
-        cleanupFailed = true;
-        cleanupError = redactString(err?.message || String(err));
-      }
-    }
-    if (controller) {
-      controller._updateHookTelemetry({
-        registrationState: 'unloaded',
-        hookVerifiedInvoked: false,
-        unloadCleanupFailed: cleanupFailed,
-        ...(cleanupError ? { registrationError: cleanupError } : {}),
-      });
-    }
-  }
-
-  async function registerBeforeRequestHookUnlocked(source = 'init') {
-    if (unloaded || !controller) return false;
-    if (typeof api.addRisuReplacer !== 'function') {
-      hookRegistered = false;
-      controller._updateHookTelemetry({
-        registrationState: 'failed',
-        registrationError: 'addRisuReplacer unavailable',
-        hookVerifiedInvoked: false,
-      });
-      await controller._recordHookEvent('error', 'hook.registration_failed', {
-        source,
-        reason: 'api_unavailable',
-      });
+  async function bind(move = false) {
+    if (unloaded || rebindInFlight || !controller || typeof api.addRisuReplacer !== 'function') {
       return false;
     }
-    const perm = await checkReplacerPermission();
-    if (unloaded) {
-      hookRegistered = false;
-      controller._updateHookTelemetry({ registrationState: 'unloaded', hookVerifiedInvoked: false });
+    const live = hookStatus.registrationState === 'registered';
+    if (live && (!move || typeof api.removeRisuReplacer !== 'function')) {
       return false;
     }
-    if (!perm.granted) {
-      hookRegistered = false;
-      controller._updateHookTelemetry({
-        registrationState: 'permission_denied',
-        registrationError: perm.error || 'replacer permission denied',
-        hookVerifiedInvoked: false,
-      });
-      await controller._recordHookEvent('error', 'hook.registration_failed', {
-        source,
-        reason: 'permission_denied',
-        ...(perm.error ? { error: perm.error } : {}),
-      });
-      return false;
-    }
-    try {
-      const addRes = await api.addRisuReplacer('beforeRequest', controller.handleBeforeRequest);
-      if (addRes === false) {
-        hookRegistered = false;
-        controller._updateHookTelemetry({
-          registrationState: 'failed',
-          registrationError: 'addRisuReplacer returned false',
-          hookVerifiedInvoked: false,
-        });
-        await controller._recordHookEvent('error', 'hook.registration_failed', {
-          source,
-          reason: 'add_returned_false',
-        });
-        return false;
-      }
-      if (unloaded) {
-        await removeHookAfterLateUnload();
-        return false;
-      }
-      hookRegistered = true;
-      controller._updateHookTelemetry({
-        registrationState: 'registered',
-        registrationError: null,
-        hookVerifiedInvoked: false,
-      });
-      return true;
-    } catch (err) {
-      hookRegistered = false;
-      const msg = redactString(err?.message || String(err));
-      controller._updateHookTelemetry({
-        registrationState: 'failed',
-        registrationError: msg,
-        hookVerifiedInvoked: false,
-      });
-      await controller._recordHookEvent('error', 'hook.registration_failed', {
-        source,
-        reason: 'add_threw',
-        error: msg,
-      });
-      return false;
-    }
-  }
-
-  async function registerBeforeRequestHook(source = 'init') {
-    if (unloaded || !controller) return false;
-    return enqueueHookOp(() => registerBeforeRequestHookUnlocked(source));
-  }
-
-  async function ensureBeforeRequestRegistered() {
-    if (unloaded || !controller) return false;
-    // Check `hookRegistered` INSIDE the serialized operation queue so manual reset waits for any
-    // in-flight rebind to settle and recovers if that rebind lost the hook (R2-HOOK-1).
-    return enqueueHookOp(async () => {
-      if (unloaded || !controller) return false;
-      if (hookRegistered) return true;
-      return registerBeforeRequestHookUnlocked('manual_reset_recovery');
-    });
-  }
-
-  async function rebindBeforeRequestToEnd() {
-    if (
-      unloaded ||
-      rebindInFlight ||
-      !controller ||
-      typeof api.addRisuReplacer !== 'function' ||
-      typeof api.removeRisuReplacer !== 'function'
-    ) {
-      return false;
-    }
-    // Acquire rebind lock synchronously BEFORE any await so concurrent rebind triggers
-    // (e.g. overlapping startup & post-first-request timers) never double-rebind (HOOK-1).
     rebindInFlight = true;
+    const fn = controller.handleBeforeRequest;
+    const add = async () => {
+      if (unloaded || (await api.addRisuReplacer('beforeRequest', fn)) === false) return false;
+      if (unloaded) {
+        await api.removeRisuReplacer?.('beforeRequest', fn);
+        return false;
+      }
+      hookStatus.registrationState = 'registered';
+      if (live) rebindCount += 1;
+      return true;
+    };
+    let reason = 'permission_denied';
     try {
-      return await enqueueHookOp(async () => {
-        if (unloaded || !controller) return false;
-        const perm = await checkReplacerPermission();
-        if (unloaded) {
-          hookRegistered = false;
-          controller._updateHookTelemetry({ registrationState: 'unloaded', hookVerifiedInvoked: false });
-          return false;
+      if (typeof api.requestPluginPermission === 'function') {
+        if ((await api.requestPluginPermission('replacer')) === false) {
+          throw new Error(reason);
         }
-        if (!perm.granted) {
-          rebindFailedCount += 1;
-          controller._updateHookTelemetry({
-            rebindFailedCount,
-            lastRebindError: perm.error || 'replacer permission denied',
-            ...(hookRegistered ? {} : { registrationState: 'permission_denied', hookVerifiedInvoked: false }),
-          });
-          await controller._recordHookEvent('warn', 'hook.rebind_failed', {
-            stage: 'permission_check',
-            reason: 'permission_denied',
-            hookPreserved: hookRegistered,
-          });
-          return false;
+      }
+      if (unloaded) return false;
+      reason = 'registration_failed';
+      if (live) {
+        if ((await api.removeRisuReplacer('beforeRequest', fn)) === false) {
+          throw new Error(reason);
         }
-        let removed = false;
-        try {
-          const remRes = await api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest);
-          if (remRes === false) {
-            throw new Error('removeRisuReplacer returned false');
-          }
-          removed = true;
-          if (unloaded) {
-            hookRegistered = false;
-            controller._updateHookTelemetry({ registrationState: 'unloaded', hookVerifiedInvoked: false });
-            return false;
-          }
-          const addRes = await api.addRisuReplacer('beforeRequest', controller.handleBeforeRequest);
-          if (addRes === false) {
-            throw new Error('addRisuReplacer returned false');
-          }
-          if (unloaded) {
-            await removeHookAfterLateUnload();
-            return false;
-          }
-          hookRegistered = true;
-          rebindCount += 1;
-          // Reset `hookVerifiedInvoked` after each re-registration attempt so telemetry reflects
-          // actual invocation since the most recent registration (R2-HOOK-2).
-          controller._updateHookTelemetry({
-            registrationState: 'registered',
-            registrationError: null,
-            hookVerifiedInvoked: false,
-            rebindCount,
-            lastRebindError: null,
-          });
-          return true;
-        } catch (err) {
-          const msg = redactString(err?.message || String(err));
-          // If removal succeeded before re-add failed, attempt immediate 1-shot recovery so a working
-          // hook is never silently lost (P1-B), while honoring mid-flight unload (HOOK-1).
-          if (removed && !unloaded) {
-            try {
-              const retryRes = await api.addRisuReplacer('beforeRequest', controller.handleBeforeRequest);
-              if (retryRes === false) {
-                throw new Error('addRisuReplacer returned false');
-              }
-              if (unloaded) {
-                await removeHookAfterLateUnload();
-                return false;
-              }
-              hookRegistered = true;
-              rebindFailedCount += 1;
-              controller._updateHookTelemetry({
-                registrationState: 'registered',
-                hookVerifiedInvoked: false,
-                rebindFailedCount,
-                lastRebindError: `${msg} (recovered)`,
-              });
-              await controller._recordHookEvent('warn', 'hook.rebind_failed', {
-                stage: 'readd_recovered',
-                error: msg,
-              });
-              return false;
-            } catch (retryErr) {
-              hookRegistered = false;
-              const retryMsg = redactString(retryErr?.message || String(retryErr));
-              rebindFailedCount += 1;
-              controller._updateHookTelemetry({
-                registrationState: 'failed',
-                registrationError: retryMsg,
-                hookVerifiedInvoked: false,
-                rebindFailedCount,
-                lastRebindError: retryMsg,
-              });
-              await controller._recordHookEvent('error', 'hook.rebind_failed', {
-                stage: 'readd_lost',
-                error: msg,
-                retryError: retryMsg,
-              });
-              return false;
-            }
-          }
-          rebindFailedCount += 1;
-          controller._updateHookTelemetry({
-            rebindFailedCount,
-            lastRebindError: msg,
-          });
-          await controller._recordHookEvent('warn', 'hook.rebind_failed', {
-            stage: 'remove',
-            error: msg,
-            hookPreserved: hookRegistered,
-          });
-          return false;
-        }
-      });
+        hookStatus.registrationState = 'detached';
+      }
+      if (!(await add())) throw new Error(reason);
+      return true;
+    } catch {
+      if (live) hookStatus.rebindFailedCount += 1;
+      if (hookStatus.registrationState === 'detached') {
+        await add().catch(() => false);
+      }
+      if (hookStatus.registrationState !== 'registered') {
+        hookStatus.registrationState = reason;
+      }
+      await controller.logHook(live ? 'hook.rebind_failed' : 'hook.registration_failed', reason);
+      return false;
     } finally {
       rebindInFlight = false;
     }
   }
 
+  const rebindBeforeRequestToEnd = () => bind(true);
+  const startupRebind = () => (!started ? bind(true) : false);
+
   controller = createJevcacheController(api, {
     ...options,
-    isUnloaded: () => unloaded,
+    hookStatus,
     getHookOrder: () => (rebindCount > 0 ? `tail_rebound_${rebindCount}` : 'initial'),
-    // Never destructively remove a working hook during manual cache reset (P1-B); only recover
-    // if initial registration failed or was denied earlier.
-    onManualReset: ensureBeforeRequestRegistered,
+    onRequestStarted: () => {
+      started = true;
+    },
+    onManualReset: () => bind(false),
     onRequestCompleted: () => {
       // One-time deferred tail-rebind after the first main request settles (never during the
       // active beforeRequest Set iteration) so plugins that register hooks lazily on first chat
@@ -29260,16 +13436,15 @@ async function initJevcachePlugin(options = {}) {
     }
   }
 
-  const registered = await registerBeforeRequestHook('init');
-  if (registered && typeof api.removeRisuReplacer === 'function') {
+  if (await bind(false)) {
     // Because RisuAI loads v3 plugins concurrently, zero-dep Jevcache often finishes booting
     // ahead of heavier prompt-formatter or memory plugins. Re-append after startup so Jevcache
     // runs LAST in `pluginV2.replacerbeforeRequest` (Set) without creating duplicate entries.
     if (rebindDelayMs > 0) {
-      scheduleTimer(rebindBeforeRequestToEnd, rebindDelayMs);
+      scheduleTimer(startupRebind, rebindDelayMs);
     }
     if (secondaryRebindDelayMs > rebindDelayMs) {
-      scheduleTimer(rebindBeforeRequestToEnd, secondaryRebindDelayMs);
+      scheduleTimer(startupRebind, secondaryRebindDelayMs);
     }
   }
 
@@ -29280,9 +13455,13 @@ async function initJevcachePlugin(options = {}) {
         clearTimeout(t);
       }
       activeTimers.clear();
-      await enqueueHookOp(async () => {
-        await removeHookAfterLateUnload();
-      });
+      if (typeof api.removeRisuReplacer === 'function') {
+        try {
+          await api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest);
+        } catch {
+          // Ignore unload cleanup errors
+        }
+      }
       if (typeof api.unregisterUIPart === 'function') {
         for (const id of registeredUiIds) {
           try {
@@ -29300,12 +13479,6 @@ async function initJevcachePlugin(options = {}) {
 }
 
   if (typeof initJevcachePlugin === 'function') {
-    Promise.resolve(initJevcachePlugin()).catch((err) => {
-      try {
-        console.error('[Jevcache] Plugin initialization failed:', err);
-      } catch {
-        // Ignore console errors
-      }
-    });
+    initJevcachePlugin();
   }
 })();

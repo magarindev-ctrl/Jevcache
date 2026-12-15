@@ -2,7 +2,7 @@
 
 > 대상 저장소: `magarindev-ctrl/Jevcache`  
 > 기반 플랫폼: RisuAI Plugin API v3.0 (`addRisuReplacer('beforeRequest', ...)`)  
-> 핵심 판정 엔진: System One 호환 결정 모델 — OpenRouter (`~typesafe/jev-latest`), TypeSafe 공식 API (`jev-latest`), 커스텀 API (Ollama `clef` / `clef-flash` 등)
+> 핵심 판정 엔진: OpenRouter · TypeSafe Jev (`~typesafe/jev-latest`, 현재 `typesafe/jev-1.14`)
 
 ---
 
@@ -27,14 +27,14 @@
    Jev(`~typesafe/jev-latest`)는 자유 텍스트를 생성하지 않는 System One 결정(Decision) 모델입니다. 원문 요약·재작성을 시키지 않으므로 할루시네이션이나 프롬프트 훼손이 구조적으로 불가능합니다. 텍스트 슬라이싱·동결·마크다운 조립은 100% 결정적 JS 코드가 수행합니다.
 2. **프리픽스 바이트 불변성(Byte-Exact Prefix Freezing).**  
    캐시 히트를 위해 앞쪽 동결 영역(시스템 프롬프트, 캐릭터 설정, 이전 턴 대화, 이전 턴의 말미 변경 자료 블럭)은 단 1바이트도 수정하지 않습니다. 모든 신규 변화는 오직 뒤쪽(Append-only)에만 붙입니다.
-3. **변경이 없으면 Jev 호출 0회 (Fast Path).**
-   직전 턴 송신 전문이 이번 턴의 앞쪽과 100% 일치하고 말미에 새 대화만 추가된 정상 턴은 외부 판정 API를 호출하지 않고 로컬에서 즉시 통과(`외부 판정 호출 0회 · $0`)합니다.
-4. **Fail-Open 안전성.**
-   API 키/커스텀 설정 미등록(첫 요청 원문 역할 보존 포함), 네트워크 오류, 호스트 독립 `Promise.race` 타임아웃(기본 4초), Jev 응답 이상 시 절대 메인 모델 전송을 중단하지 않습니다. 원본 송신 전문을 그대로 통과시키고 마스킹된 진단 로그만 남깁니다.
-5. **Jev Fast-Mode UTF-8 바이트 예산 준수.**
-   수십만 토큰의 전체 프롬프트를 Jev에 보내지 않습니다. **변경된 Hunk + 앞뒤 소량 문맥 + 후보 경계 3~5개만 `maxStateBytes`(기본 `24,000B`, 최대 `32,000B`) UTF-8 바이트 예산 내**로 압축·분할해 보내 70~500ms 응답 속도와 높은 정확도, 턴당 약 `$0.0001` 이하 비용을 유지합니다.
-6. **보안 · 데이터 전송 범위 및 저장소 분리.**
-   공급자별 API 키와 채팅별 스냅샷(최근 30개 채팅 LRU)은 기기 로컬 저장소(`getLocalPluginStorage`, 불가 시 `safeLocalStorage`)에 분리 저장(세이브 파일 동기화 제외)하고, 모든 진단 로그에서 키와 민감 헤더를 자동 마스킹합니다. 변경 diff 발췌와 후미 카드 미리보기만 선택한 판정 공급자로 전송되며 멀티모달 이미지는 전송하지 않습니다.
+3. **변경이 없으면 Jev 호출 0회 (Fast Path).**  
+   직전 턴 송신 전문이 이번 턴의 앞쪽과 100% 일치하고 말미에 새 대화만 추가된 정상 턴은 Jev API를 호출하지 않고 `0ms · $0`으로 즉시 통과합니다.
+4. **Fail-Open 안전성.**  
+   OpenRouter API 키 미등록, 네트워크 오류, 타임아웃(기본 4초), Jev 응답 이상 시 절대 메인 모델 전송을 중단하지 않습니다. 원본 송신 전문을 그대로 통과시키고 마스킹된 진단 로그만 남깁니다.
+5. **Jev Fast-Mode 예산 준수.**  
+   수십만 토큰의 전체 프롬프트를 Jev에 보내지 않습니다. **변경된 Hunk + 앞뒤 소량 문맥 + 후보 경계 3~5개만 32KB 이내(일반적으로 1~4KB)**로 압축해 보내 70~500ms 응답 속도와 높은 정확도, 턴당 약 `$0.0001` 이하 비용을 유지합니다.
+6. **보안 및 저장소 분리.**  
+   OpenRouter API 키는 기기 로컬 저장소(`getLocalPluginStorage`)에 분리 저장(세이브 파일 동기화 제외)하고, 모든 진단 로그에서 키와 민감 헤더를 자동 마스킹합니다.
 
 ---
 
@@ -101,17 +101,17 @@
         │          - 첫 요청 / 기준 스냅샷 없음 ──► 스냅샷 저장 후 원본 통과
         │          - 리롤 / 수정 / Continue 감지 ──► 해당 턴 슬롯 재정렬 (5.2절)
         ▼
-[3. 1차 계층적 Diff (JS · 로컬 즉시 처리)]
+[3. 1차 계층적 Diff (JS · 0ms)]
         │          메시지 단위 공통 프리픽스 스캔 → 불일치 지점 탐지
-        │          - 앞쪽 100% 일치 + 말미 신규 대화만 추가 ──► Fast Path (외부 판정 호출 0회)
+        │          - 앞쪽 100% 일치 + 말미 신규 대화만 추가 ──► Fast Path (Jev 0회 · 즉시 통과)
         │          - 변경 비율 상한 초과 / 누적 델타·TTL 초과 ──► 자동 Epoch Reset (5.3절)
         ▼
 [4. 세그먼트 Diff & 후보 경계 생성 (JS)]
         │          불일치 메시지 내부를 XML태그/마크다운헤더/문단/줄 단위로 Diff
         │          → 변경 Hunk 목록 + 각 Hunk별 L0~L4 후보 경계 + 출처 메타 힌트 생성
         ▼
-[5. Jev 의미 판정 (System One Decisions API · 70~500ms)]
-        │          UTF-8 maxStateBytes(기본 24,000B) 예산 내 병렬 배치 호출
+[5. Jev 의미 판정 (OpenRouter Decisions API · 70~500ms)]
+        │          ~typesafe/jev-latest 1회 병렬 호출 (32KB 예산 내 압축 state)
         │          → 각 Hunk의 action / boundary / source / contradiction_risk / priority 수신
         │          ※ 오류·타임아웃 시 Fail-Open (원본 그대로 통과)
         ▼
@@ -199,15 +199,15 @@ Still active from earlier updates without change (do not discard): `T3-1` (로�
 앞쪽을 영원히 동결하면 말미 `<turn_context_updates>` 블럭이 계속 쌓여 **누적 델타 토큰 비용 > 캐시 리베이스 1회 비용**이 되는 지점이 옵니다. 이를 자동으로 제어합니다.
 - **자동 리베이스 조건** (어느 하나라도 충족 시 새 기준점으로 리셋):
   1. **변경 비율 상한 초과**: 앞쪽 동결 영역 대비 변경량 비율이 설정 상한(기본 `30%`)을 초과하거나 Jev가 `rebase_reset` 판정.
-  2. **누적 델타 토큰 / 턴 상한 초과**: 말미에 누적된 변경 블럭(첫 델타 포함)의 총 추정 토큰(`maxDeltaTokens`, 기본 `16,000 tokens`) 또는 연속 동결 턴 수(`maxFrozenTurns`, 기본 `12턴`)가 임계치를 초과.
-  3. **비활성 시간(암시적 캐시 TTL 만료 추정) 초과**: 직전 요청 이후 설정 시간(`implicitTtlSeconds`, 기본 `600초`)이 지났고 누적 델타가 존재하면 동일 재요청(`fast_path_replay`) 및 리롤을 포함해 깨끗하게 리베이스.
-  4. **참조 무결성 붕괴 / 배치 예산 초과**: `firstChatId` 이동 등으로 기존 `ref` / `supersedes` 대상 턴이 컨텍스트에서 사라지거나, 단일 턴 변경 Hunk가 배치·UTF-8 바이트 상한(`jev_batch_capacity_exceeded`)을 초과한 경우.
+  2. **누적 델타 토큰 / 턴 상한 초과**: 말미에 누적된 변경 블럭의 총 추정 토큰(기본 예: `8,000 tokens`) 또는 연속 동결 턴 수(기본 예: `12턴`)가 임계치를 초과.
+  3. **비활성 시간(암시적 캐시 TTL 만료 추정) 초과**: 직전 요청 이후 설정 시간(기본 `5~10분`)이 지났고 누적 델타가 존재하면 어차피 서버 암시적 캐시가 만료되었으므로 깨끗하게 리베이스.
+  4. **참조 무결성 붕괴**: `firstChatId` 이동 등으로 기존 `ref` / `supersedes` 대상 턴이 컨텍스트에서 사라진 경우.
 - **수동 초기화 버튼**: 채팅 메뉴 또는 플러그인 설정에 **"캐시 기준점 초기화"** 버튼을 두어 언제든 즉시 수동 리베이스 가능.
 
 ### 5.4 비용 통계 · 마스킹 로그 · API 키 로컬 분리
-- **`usage.cost` 비용 통계**: 판정 API 응답의 `usage.input_tokens`와 `usage.cost`(USD)를 집계해 총 호출 횟수, Fast Path 스킵 횟수(Jev 0회 호출만 집계), 평균 지연(ms), 누적 Jev 비용(실제 청구액 vs 추정 비용 구분, 부분 배치 실패 시 성공 배치 비용 보존)을 설정 화면에 표시.
-- **민감정보 마스킹 진단 로그**: 최근 80건 순환 저장, API 키(`sk-or-...`)·`Authorization` 헤더·민감 URL 쿼리를 자동 마스킹, 복사·비우기 버튼 제공. 통계·로그 저장 실패는 메인 요청 결과와 격리.
-- **공급자별 API 키 기기 로컬 저장소 분리**: OpenRouter · TypeSafe · 커스텀 API 키는 `Risuai.getLocalPluginStorage()`(기기 로컬 전용)에만 보관하고 세이브 파일과 동기화되는 `pluginStorage`에는 절대 저장하지 않음(영구 저장소 부재 시 메모리 폴백 경고 표시).
+- **`usage.cost` 비용 통계**: OpenRouter Jev 응답의 `usage.input_tokens`와 `usage.cost`(USD)를 집계해 총 호출 횟수, Fast Path 스킵 횟수, 평균 지연(ms), 누적 Jev 비용을 설정 화면에 표시.
+- **민감정보 마스킹 진단 로그**: 최근 80건 순환 저장, API 키(`sk-or-...`)·`Authorization` 헤더·민감 URL 쿼리를 자동 마스킹, 복사·비우기 버튼 제공.
+- **OpenRouter API 키 기기 로컬 저장소 분리**: API 키는 `Risuai.getLocalPluginStorage()`(기기 로컬 전용)에만 보관하고 세이브 파일과 동기화되는 `pluginStorage`에는 절대 저장하지 않음.
 
 ---
 
@@ -225,7 +225,6 @@ Jevcache/
 │   ├── config.js           # 기본 설정, 임계값, 모델 슬러그(~typesafe/jev-latest), 정규화
 │   ├── storage.js          # pluginStorage / getLocalPluginStorage 분리(API 키 로컬), Ledger LRU, 로그 마스킹
 │   ├── scope.js            # 캐릭터·채팅 scopeKey 식별, 첫 요청/리롤/수정/Continue 감지
-│   ├── lorebook.js         # 동적 로어북 Pre-Diff 패턴 A/B 무손실 분할, 3계층 활성 영역, Content-Addressed Pool
 │   ├── diff.js             # 메시지 공통 프리픽스 스캔, 세그먼트 분할(XML/MD/문단/줄), Hunk 및 L0~L4 후보 경계 생성
 │   ├── profiler.js         # 최근 3턴 변동 프로파일 압축(stabilityMap·궤적) 및 채팅별 캐싱 청사진(Blueprint) 학습·재사용
 │   ├── jev-client.js       # OpenRouter Decisions API 클라이언트, 3턴 프로파일 직렬화, 타임아웃·Fail-Open, usage.cost 집계
@@ -240,8 +239,7 @@ Jevcache/
     ├── profiler.test.mjs   # 3턴 변동 프로파일 압축, 청사진 3턴 확정·재사용·이상치 가드 테스트
     ├── rebuilder.test.mjs  # 프리픽스 바이트 동결, 슬라이딩 윈도우, 청사진 학습·재사용, Ledger·Epoch Reset 테스트
     ├── jev-client.test.mjs # Decisions API 요청/응답 파싱, 3턴 프로파일 28KB 예산, 저신뢰 폴백, 타임아웃 Fail-Open 테스트
-    ├── pipeline.test.mjs   # 로어북·상태창·리롤·수정·멀티모달·슬라이딩 윈도우·청사진 재사용 종단간(E2E) 시나리오 테스트
-    └── lorebook-3tier.test.mjs # 동적 로어북 3계층(패턴 A/B, CBS, 슬라이딩/Continue/Reroll, Content-Addressed Pool) 회귀 테스트
+    └── pipeline.test.mjs   # 로어북·상태창·리롤·수정·멀티모달·슬라이딩 윈도우·청사진 재사용 종단간(E2E) 시나리오 테스트
 ```
 
 ---
@@ -278,43 +276,17 @@ Jevcache/
 
 ## 8. 다중 Hunk 호출 전략
 
-- 기본 배치 크기(`maxHunksPerBatch`, 기본 `8`개) 단위로 **단일 Decisions 요청**의 `questions`에 `h0_action`, `h0_boundary`, `h0_source`, `h1_action`, ... 형태로 묶어 호출합니다.
-- 변경 Hunk가 배치 크기보다 많으면 `maxJevCallsPerTurn`(기본 `3`회) 한도 내에서 배치당 최대 `16`개(커스텀 공급자/Ollama Cloud는 64문항 상한 준수를 위해 최대 `12`개)까지 자동 확장하며, UTF-8 `maxStateBytes`(기본 `24,000B`) 예산을 초과하면 자동으로 바이트 기반 배치 분할을 수행합니다.
-- 모든 가용 배치 및 UTF-8 바이트 예산을 초과하는 대량 변경(예: 49개 이상 동시 변경)은 초과분을 조용히 버리지 않고 `jev_batch_capacity_exceeded`로 안전하게 자동 리베이스합니다.
+- 한 턴에 변경 Hunk가 1~5개일 때 **단일 Decisions 요청**의 `questions`에 `h0_action`, `h0_boundary`, `h0_source`, `h1_action`, ... 형태로 묶어 1회 왕복(70~500ms)으로 끝냅니다.
+- 6개 이상 다수 Hunk 또는 state > 28KB 초과 시 최대 3개 배치로 병렬 분할 호출합니다.
 
 ---
 
 ## 9. 3턴 변동 프로파일 & 캐싱 청사진(Blueprint) 학습 구조 (v0.2.0)
 
 - **왜 3턴 원문 통째 전송 대신 "3턴 변동 프로파일"인가?**  
-  실전 장문 채팅(예: 84K 토큰 × 3턴 ≈ 252K 토큰 / 1MB)을 원문 그대로 Jev에 보내면 32KB 고속·고정밀 구간을 크게 초과합니다. 대신 `src/profiler.js`가 최근 3턴의 세그먼트 지문을 링 버퍼로 유지하며 연속 고정 구간(`#1..#15: stable_3of3`)과 상습 변동 슬롯(`#16: mutated_every_turn_2of2`), Hunk별 3턴 변화 궤적을 압축해 `maxStateBytes`(기본 `24,000B`) 예산 안에서 Jev의 `state.promptStability3Turns`에 함께 전달합니다.
-- **3턴 독립 관측 확정 → 4턴째부터 외부 판정 호출 0회 재사용**:
-  1. **1~3턴 (학습 단계)**: 동일 슬롯(`slotKey = role:index:anchor`)이 서로 다른 턴에서 3회 독립 관측·일관 판정되면 최적 `action` / `boundaryLevel` / `sourceCategory` / `priority`를 채팅별 청사진(`blueprint.slots`)에 확정 저장합니다.
-  2. **4턴 이후 (재사용 단계)**: 동일 슬롯에 예상 크기 범위 내의 변경만 발생하면 외부 판정 API를 호출하지 않고(`외부 판정 호출 0회 · $0 · 로컬 즉시 처리`) 청사진 규칙을 적용합니다.
+  실전 장문 채팅(예: 84K 토큰 × 3턴 ≈ 252K 토큰 / 1MB)을 원문 그대로 Jev에 보내면 32KB 고속·고정밀 구간을 크게 초과합니다. 대신 `src/profiler.js`가 최근 3턴의 세그먼트 지문을 링 버퍼로 유지하며 연속 고정 구간(`#1..#15: stable_3of3`)과 상습 변동 슬롯(`#16: mutated_every_turn_2of2`), Hunk별 3턴 변화 궤적을 **2~6KB 이내**로 압축해 Jev의 `state.promptStability3Turns`에 함께 전달합니다.
+- **3턴 확정 → 4턴째부터 Jev 0회 재사용**:
+  1. **1~3턴 (학습 단계)**: Jev가 3턴의 변동 패턴을 보고 각 상습 변동 슬롯(`slotKey = role:index:anchor`)의 최적 `action` / `boundaryLevel` / `sourceCategory` / `priority`를 확정해 채팅별 청사진(`blueprint.slots`)에 저장합니다.
+  2. **4턴 이후 (재사용 단계)**: 동일 슬롯에 예상 크기 범위 내의 변경만 발생하면 Jev를 호출하지 않고(`0ms · $0`) 청사진 규칙을 즉시 적용합니다.
   3. **안전 이상치 가드**: 처음 보는 신규 슬롯(새 로어북 발동 등), 변경 크기가 기존 평균 대비 4배 이상 급증한 경우, 또는 학습된 경계 레벨이 사라진 경우에만 해당 Hunk만 Jev로 재검증합니다.
   4. **루틴 리베이스 보존**: 비활성 TTL 만료나 누적 델타 상한 등 루틴 리베이스 시에는 학습된 청사진을 유지하고, 프리셋 전면 교체·과거 대화 삭제·수동 초기화 시에만 청사진을 초기화합니다.
-
----
-
-## 10. 동적 로어북 3계층 아키텍처 & Content-Addressed Pool (v0.4.0)
-
-조건부 키워드로 수시 발동/비활성화되는 동적 로어북을 영속 상태 델타 원장(`<turn_context_updates>`)에 굽지 않고 물리적으로 분리해, 비활성화 시 잔류 문맥 오염과 불필요한 Jev 호출·`changeRatio` 리베이스를 근본 제거합니다.
-
-```text
-[Tier 1: Frozen Prefix (정적 preChat + 상시 활성 로어북 + 이전 대화)]
-  -> [Tier 1.5: 선택적 Lorebook Reference Pool (<lorebook_reference_pool>, 대형 정적 반복 항목 1회 동결)]
-  -> [Tier 2: 영속 상태 Delta Ledger (<turn_context_updates>, 상태창·장기기억 등 영속 변화)]
-  -> [Tier 3: 비영속 현재 활성 동적 로어북 영역 (<active_lorebook_context>, 현재 턴 전용 · 비활성 시 물리 제거)]
-  -> [최신 유저 메시지 (before_last_user 기준, deferredTail로 다음 턴에 바이트-정확 편입)]
-  -> [Kept Post Messages]
-```
-
-- **Pre-Diff 결정적 분할 (`src/lorebook.js`)**:
-  - **패턴 A (독립 메시지)**: `preChat`의 동적 로어북 단일 메시지를 diff·`promotePreChatMessages`·Blueprint·`changeRatio` 계산 전에 분리.
-  - **패턴 B (단일 메시지 내 무손실 분할)**: 단일 `preChat` 메시지에 합쳐진 1개 이상 동적 로어북을 인접 구분선 최대 1개 단위로 분할하고, 매 분할마다 `reconstructPatternBMessage(residualPieces, extractedSpans) === originalContent`를 자가 검증(불일치 시 분할 중단 후 원문 유지).
-  - **CBS 안전 가드**: 선형 시간(`O(n)`) 리터럴 앵커 매칭(`>= 24` 비공백 문자 & `>= 40%` 정적 비율)을 요구하며, 순수 CBS(`{{getvar::...}}`)는 무리하게 분리하지 않고 기존 Jev diff 경로로 안전 폴백.
-- **선택적 Content-Addressed Pool**:
-  - `logicalKey`(항목 고유 ID), `renderedHash`(실제 렌더링 해시), `contentLabel`(단조 증가 `LP-k` / `LD-m`)을 엄격 분리.
-  - 2회 이상 동일 `renderedHash`로 활성화된 비-CBS 대형 항목(`>= lorebookPoolMinTokens`, 기본 `400` 토큰)만 1회 동결하고 이후 `<active_lorebook_ref id="LP-k" />`로 축약. 슬라이딩 윈도우에서도 참조 무결성을 위해 `frozenPreChat` 직후에 풀 메시지를 고정 유지.
-  - CBS/내용 변이(`A -> B -> A` 포함) 감지 시 해당 `logicalKey`는 Epoch 동안 영구 `mutated` 처리하고 기존 `LP-k`를 무효화하여 `mode="update"` + `supersedes` 전문만 출력(stale `ref` 금지).
-  - 풀 토큰/항목 상한(`maxLorebookPoolTokens` 기본 `12,000`, `maxLorebookPoolEntries` 기본 `24`) 초과 시 루틴 자동 리베이스(`lorebook_pool_limit`)로 Blueprint와 `tailPlan`을 보존한 채 정리.
