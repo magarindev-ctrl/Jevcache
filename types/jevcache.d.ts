@@ -461,6 +461,7 @@ interface ScopeState {
   lorebookIsolatedBaseline?: boolean;
   lorebookPool?: LorebookPoolState;
   lorebookPoolEnabled?: boolean;
+  baselineHookOrder?: string | null;
   [key: string]: any;
 }
 

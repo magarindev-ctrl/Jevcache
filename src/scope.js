@@ -2828,8 +2828,12 @@ export function detectContinueRequest(
         prevChatMeta !== null ? prevChatMeta : chatMeta
       );
       const prevEnd = prevPart.chatEnd;
-      const currEndId = getTurnMessageId(list[part.chatEnd], part.chatEnd);
-      const prevEndId = prevEnd >= 0 ? getTurnMessageId(prevRawMessages[prevEnd], prevEnd) : null;
+      const currEndId =
+        part.rescuedAnchors?.get(part.chatEnd) || getTurnMessageId(list[part.chatEnd], part.chatEnd);
+      const prevEndId =
+        prevEnd >= 0
+          ? prevPart.rescuedAnchors?.get(prevEnd) || getTurnMessageId(prevRawMessages[prevEnd], prevEnd)
+          : null;
       if (prevEnd >= 0 && prevEndId === currEndId) {
         return true;
       }
@@ -5235,6 +5239,8 @@ export async function resolveChatScope(api, messages, settings) {
   let lorebookCatalogFailed = false;
 
   if (api) {
+    let charGlobalLoreRef = null;
+    let chatLocalLoreRef = null;
     try {
       const charIdx =
         typeof api.getCurrentCharacterIndex === 'function'
@@ -5279,8 +5285,9 @@ export async function resolveChatScope(api, messages, settings) {
         }
       }
       // If `getCharacterFromIndex` returned a lightweight character projection without greeting
-      // fields, safely supplement ONLY `firstMessage` / `alternateGreetings` from `getCharacter()`
-      // when `chaId` matches identically (never crossing characters, H6-R5).
+      // or lorebook fields, safely supplement ONLY `firstMessage` / `alternateGreetings` /
+      // `globalLore` from `getCharacter()` when `chaId` matches identically (never crossing
+      // characters, H6-R5).
       const hasAnyGreetingFields = (c) =>
         Boolean(
           c &&
@@ -5289,7 +5296,13 @@ export async function resolveChatScope(api, messages, settings) {
               (Array.isArray(c.alternateGreetings) &&
                 c.alternateGreetings.some((g) => typeof g === 'string' && g.trim())))
         );
-      if (char && !hasAnyGreetingFields(char) && char.chaId && typeof api.getCharacter === 'function') {
+      const hasGlobalLoreField = (c) => Boolean(c && typeof c === 'object' && Array.isArray(c.globalLore));
+      if (
+        char &&
+        (!hasAnyGreetingFields(char) || !hasGlobalLoreField(char)) &&
+        char.chaId &&
+        typeof api.getCharacter === 'function'
+      ) {
         try {
           const liveChar = await api.getCharacter();
           if (
@@ -5297,7 +5310,7 @@ export async function resolveChatScope(api, messages, settings) {
             typeof liveChar === 'object' &&
             liveChar.chaId &&
             String(liveChar.chaId) === String(char.chaId) &&
-            hasAnyGreetingFields(liveChar)
+            (hasAnyGreetingFields(liveChar) || hasGlobalLoreField(liveChar))
           ) {
             char = {
               ...char,
@@ -5310,6 +5323,7 @@ export async function resolveChatScope(api, messages, settings) {
                 Array.isArray(char.group_only_greetings) && char.group_only_greetings.length > 0
                   ? char.group_only_greetings
                   : liveChar.group_only_greetings,
+              globalLore: Array.isArray(char.globalLore) ? char.globalLore : liveChar.globalLore,
             };
           }
         } catch {
@@ -5320,6 +5334,9 @@ export async function resolveChatScope(api, messages, settings) {
       if (char && typeof char === 'object') {
         charId = String(char.chaId || (charIdx >= 0 ? `idx_${charIdx}` : 'default'));
         charName = String(char.nickname || char.name || '');
+        if (Array.isArray(char.globalLore)) {
+          charGlobalLoreRef = char.globalLore;
+        }
         if (!chat && chatIdx >= 0 && Array.isArray(char.chats) && char.chats[chatIdx]) {
           const candChat = char.chats[chatIdx];
           if (candChat && typeof candChat === 'object' && candChat._placeholder !== true) {
@@ -5332,6 +5349,9 @@ export async function resolveChatScope(api, messages, settings) {
 
       if (chat && typeof chat === 'object') {
         chatId = String(chat.id || (chatIdx >= 0 ? `chat_${chatIdx}` : 'default'));
+        if (Array.isArray(chat.localLore)) {
+          chatLocalLoreRef = chat.localLore;
+        }
         if (Array.isArray(chat.message)) {
           chatMeta = extractChatMetaFromChatObj(chat, char, charName);
           storeMessageCount = chatMeta.storeMessageCount;
@@ -5348,35 +5368,59 @@ export async function resolveChatScope(api, messages, settings) {
 
     const needLorebookHints = settings?.useLorebookHints !== false;
     const needDynamicLorebooks = settings?.dynamicLorebookIsolation !== false;
-    if (
-      (needLorebookHints || needDynamicLorebooks) &&
-      typeof api.getCurrentLorebookEntries === 'function'
-    ) {
-      try {
-        const entries = await api.getCurrentLorebookEntries();
-        if (Array.isArray(entries)) {
-          lorebookCatalogLoaded = true;
-          for (const e of entries) {
-            if (!e || typeof e !== 'object') continue;
-            if (needDynamicLorebooks) {
-              lorebookEntries.push(e);
-            }
-            if (needLorebookHints) {
-              const body = typeof e.content === 'string' ? e.content.trim() : '';
-              if (!body || body.length < 12) continue;
-              const name = String(e.comment || e.key || '').trim();
-              if (!name) continue;
-              lorebookHints.push({
-                name,
-                snippet: body.slice(0, 120),
-                alwaysActive: Boolean(e.alwaysActive),
-              });
-            }
+    if (needLorebookHints || needDynamicLorebooks) {
+      const mergedRawEntries = [];
+      const seenEntrySig = new Set();
+      const pushLoreEntry = (e) => {
+        if (!e || typeof e !== 'object') return;
+        const body = typeof e.content === 'string' ? e.content : '';
+        const sig = `${e.id ?? ''}\x00${e.comment ?? ''}\x00${e.key ?? ''}\x00${body}`;
+        if (seenEntrySig.has(sig)) return;
+        seenEntrySig.add(sig);
+        mergedRawEntries.push(e);
+      };
+
+      if (typeof api.getCurrentLorebookEntries === 'function') {
+        try {
+          const entries = await api.getCurrentLorebookEntries();
+          if (Array.isArray(entries)) {
+            lorebookCatalogLoaded = true;
+            for (const e of entries) pushLoreEntry(e);
           }
+        } catch {
+          // Optional metadata only — mark outage so isolated scopes can fail open cleanly (P1-LB-R8)
+          lorebookCatalogFailed = true;
         }
-      } catch {
-        // Optional metadata only — mark outage so isolated scopes can fail open cleanly
-        lorebookCatalogFailed = true;
+      }
+
+      // Supplement from `char.globalLore` and `chat.localLore` when `getCurrentLorebookEntries`
+      // is unavailable or omits character/chat lorebooks (never masking an explicit API outage).
+      if (!lorebookCatalogFailed) {
+        if (Array.isArray(charGlobalLoreRef)) {
+          lorebookCatalogLoaded = true;
+          for (const e of charGlobalLoreRef) pushLoreEntry(e);
+        }
+        if (Array.isArray(chatLocalLoreRef)) {
+          lorebookCatalogLoaded = true;
+          for (const e of chatLocalLoreRef) pushLoreEntry(e);
+        }
+      }
+
+      for (const e of mergedRawEntries) {
+        if (needDynamicLorebooks) {
+          lorebookEntries.push(e);
+        }
+        if (needLorebookHints) {
+          const body = typeof e.content === 'string' ? e.content.trim() : '';
+          if (!body || body.length < 12) continue;
+          const name = String(e.comment || e.key || '').trim();
+          if (!name) continue;
+          lorebookHints.push({
+            name,
+            snippet: body.slice(0, 120),
+            alwaysActive: Boolean(e.alwaysActive),
+          });
+        }
       }
     }
   }

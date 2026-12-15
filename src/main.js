@@ -2840,6 +2840,16 @@ export function createJevcacheController(api, options = {}) {
               debugLoggingEnabled,
               'warn'
             );
+            // Trigger deferred one-time tail-rebind even on the first passthrough/observing turn
+            // so sibling plugins registering lazily settle BEFORE Baseline creation (prevents a
+            // mid-Epoch `tail_rebound_2 -> tail_rebound_3` flip breaking `#1 system` on Turn 1).
+            if (onRequestCompleted) {
+              try {
+                onRequestCompleted();
+              } catch {
+                // Ignore post-request hook scheduling errors
+              }
+            }
             return cloneMessages(messages);
           }
           if (correspondence.newlyConfirmedCards.length > 0) {
@@ -2876,6 +2886,21 @@ export function createJevcacheController(api, options = {}) {
             latencyMs: 0,
           });
 
+          const currentHookOrder = getHookOrder ? getHookOrder() : null;
+          const countLeadingSys = (arr) => {
+            if (!Array.isArray(arr)) return 0;
+            let n = 0;
+            while (n < arr.length && arr[n]?.role === 'system') n += 1;
+            return n;
+          };
+          const hookOrderShifted = Boolean(
+            prevScopeState &&
+              prevScopeState.baselineHookOrder &&
+              currentHookOrder &&
+              prevScopeState.baselineHookOrder !== currentHookOrder &&
+              countLeadingSys(messages) > countLeadingSys(prevScopeState.lastRawMessages)
+          );
+
           const result = await processRequestTurn({
             scopeKey: scope.scopeKey,
             currRawMessages: messages,
@@ -2886,6 +2911,7 @@ export function createJevcacheController(api, options = {}) {
             lorebookHints: scope.lorebookHints,
             lorebookEntries: scope.lorebookEntries,
             lorebookCatalogLoaded: scope.lorebookCatalogLoaded,
+            hookOrderShifted,
             settings,
             apiKey,
             nowMs: execNowMs,
@@ -2951,10 +2977,17 @@ export function createJevcacheController(api, options = {}) {
               }
             }
             const mergedConfirmedList = [...mergedConfirmedMap.values()].slice(-16);
-            const stateToSave =
-              mergedConfirmedList.length > 0
-                ? { ...result.nextScopeState, confirmedTemplateCards: mergedConfirmedList }
-                : result.nextScopeState;
+            const nextBaselineHookOrder =
+              result.outcome === 'baseline_created' || result.outcome === 'auto_rebase'
+                ? currentHookOrder || null
+                : prevScopeState?.baselineHookOrder || currentHookOrder || null;
+            const stateToSave = {
+              ...result.nextScopeState,
+              ...(nextBaselineHookOrder ? { baselineHookOrder: nextBaselineHookOrder } : {}),
+              ...(mergedConfirmedList.length > 0
+                ? { confirmedTemplateCards: mergedConfirmedList }
+                : {}),
+            };
             let saved = null;
             try {
               saved = await storage.saveScopeState(scope.scopeKey, stateToSave, entryGen);

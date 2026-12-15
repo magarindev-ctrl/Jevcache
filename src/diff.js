@@ -4582,7 +4582,8 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         ? prevRawMessages[prevZone.part.chatEnd]
         : null;
     const prevLastChatId = prevLastChat
-      ? getTurnMessageId(prevLastChat, prevZone.part.chatEnd)
+      ? prevZone.part.rescuedAnchors?.get(prevZone.part.chatEnd) ||
+        getTurnMessageId(prevLastChat, prevZone.part.chatEnd)
       : null;
 
     let currOverlapEnd = Math.min(currZone.prefixMessages.length, prevPrefixEnd);
@@ -4593,7 +4594,8 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
 
     if (hasUniquePrevLastChatId) {
       const foundIdx = currZone.prefixMessages.findIndex(
-        (m, idx) => getTurnMessageId(m, idx) === prevLastChatId
+        (m, idx) =>
+          (currZone.part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx)) === prevLastChatId
       );
       if (foundIdx >= 0) {
         currOverlapEnd = foundIdx + 1;
@@ -4602,7 +4604,9 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       }
     } else if (isSlidingWindow && prevLastChatId) {
       const foundIdx = currZone.prefixMessages.findIndex(
-        (m, idx) => idx < prevPrefixEnd && getTurnMessageId(m, idx) === prevLastChatId
+        (m, idx) =>
+          idx < prevPrefixEnd &&
+          (currZone.part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx)) === prevLastChatId
       );
       if (foundIdx >= 0) {
         currOverlapEnd = foundIdx + 1;
@@ -4656,7 +4660,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       for (let idx = 0; idx < prevZone.prefixMessages.length; idx++) {
         const m = prevZone.prefixMessages[idx];
         if (isSlidingWindow) {
-          const id = getTurnMessageId(m, idx);
+          const id = prevZone.part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx);
           if (frontTrimmedIds.has(id)) continue;
         }
         prevCompareEntries.push({ origIdx: idx, msg: m });

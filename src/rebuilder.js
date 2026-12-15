@@ -2082,6 +2082,7 @@ const ROUTINE_RESET_REASONS = new Set([
   'lorebook_pool_limit',
   'dynamic_lorebook_toggled',
   'dynamic_lorebook_baseline_upgrade',
+  'hook_order_stabilized',
 ]);
 
 function describeIdKind(id) {
@@ -3321,6 +3322,7 @@ async function applyBaselineTailLayoutIfHeavy({
  *   lorebookHints?: LorebookHint[],
  *   lorebookEntries?: RisuLorebookEntry[],
  *   lorebookCatalogLoaded?: boolean,
+ *   hookOrderShifted?: boolean,
  *   settings: JevcacheSettings,
  *   apiKey: string,
  *   evaluateJevFn: Function,
@@ -3394,6 +3396,7 @@ async function processRequestTurnCore({
   lorebookHints = [],
   lorebookEntries = [],
   lorebookCatalogLoaded = undefined,
+  hookOrderShifted = false,
   settings,
   apiKey,
   evaluateJevFn,
@@ -3495,6 +3498,9 @@ async function processRequestTurnCore({
 
   const buildLorebookDiag = (poolState = null, poolRes = null) => {
     const diagExtra = {};
+    if (lorebookExtract.catalogSize > 0) {
+      diagExtra.lbCatalog = lorebookExtract.catalogSize;
+    }
     if (lorebookExtract.extractedEntries.length > 0) {
       diagExtra.dynamicLorebooks = lorebookExtract.extractedEntries.length;
     }
@@ -3752,7 +3758,8 @@ async function processRequestTurnCore({
     prevTailOptEnabled !== tailOptEnabled ||
     prevInsertPosition !== insertPosition ||
     dynamicLorebookSettingChanged ||
-    needsLorebookBaselineUpgrade;
+    needsLorebookBaselineUpgrade ||
+    Boolean(hookOrderShifted);
 
   // 2. Identical raw retry / exact reroll (when layout settings are unchanged) -> enforce common
   //    Epoch policy (TTL / maxDeltaTokens / maxFrozenTurns, M1) before returning exact replay.
@@ -4099,7 +4106,9 @@ async function processRequestTurnCore({
             ? 'dynamic_lorebook_toggled'
             : needsLorebookBaselineUpgrade
               ? 'dynamic_lorebook_baseline_upgrade'
-              : 'insert_position_changed';
+              : hookOrderShifted
+                ? 'hook_order_stabilized'
+                : 'insert_position_changed';
     const fresh = finalizeFreshBaseline(
       buildResetState(
         scopeKey,
@@ -4114,7 +4123,7 @@ async function processRequestTurnCore({
         promotionMode,
         hoistToTop,
         tailOptEnabled,
-        needsLorebookBaselineUpgrade ? prevScopeState.tailPlan || null : null,
+        needsLorebookBaselineUpgrade || hookOrderShifted ? prevScopeState.tailPlan || null : null,
         insertPosition
       )
     );

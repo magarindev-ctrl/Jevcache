@@ -17,7 +17,10 @@ import {
   matchesWrappedOrSystemizedTurn,
   alignRenderedChatTurns,
   diagnoseTurnCorrespondence,
+  resolveChatScope,
 } from '../src/scope.js';
+import { extractPrefixDiff } from '../src/diff.js';
+import { extractDynamicLorebooksFromPreChat } from '../src/lorebook.js';
 import { processRequestTurn } from '../src/rebuilder.js';
 import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
 import { createSettingsUI } from '../src/ui.js';
@@ -3197,6 +3200,162 @@ test('v0.4.5 Astra Layer A + Layer B: persona+editprocess, start/end Markdown/fo
       ),
       false,
       'v0.4.9 H6: +6 pure append on 66-char turn must remain strictly REJECTED'
+    );
+  }
+});
+
+test('v0.4.10: rescuedAnchors chat overlap under sendChatAsSystem, globalLore + silent-CBS lorebook isolation, and passthrough tail_rebound + hook_order_stabilized', async () => {
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const user = (content, extra = {}) => ({ role: 'user', content, ...extra });
+
+  // 1. `extractPrefixDiff` MUST use `rescuedAnchors` when `sendChatAsSystem = true` deletes `memo`:
+  //    when 2 dynamic lorebooks disappear from `preChat` (-2) AND 2 new chat turns arrive (+2),
+  //    the 2 brand-new chat turns must go into `newTailMessages` with ZERO fake `chat_correction` hunks!
+  {
+    const lore1 = sys('# Lore A\nDynamic NPC profile A details for testing prefix shrinking.');
+    const lore2 = sys('# Lore B\nDynamic NPC profile B details for testing prefix shrinking.');
+    const u1 = sys('user: 첫 번째 유저 메시지입니다.', { removable: true });
+    const a1 = sys('assistant: 첫 번째 어시스턴트 답변입니다.', { removable: true });
+    const u2 = sys('user: 두 번째 유저 메시지입니다.', { removable: true });
+    const a2 = sys('assistant: 두 번째 어시스턴트 답변입니다.', { removable: true });
+    const u3 = sys('user: 세 번째 새로 입력된 유저 메시지입니다.', { removable: true });
+    const post = user('Post instruction');
+
+    const storeSeqPrev = [
+      { id: 'c1', role: 'user', rawText: '첫 번째 유저 메시지입니다.', fp: 'user\0첫 번째 유저 메시지입니다.' },
+      { id: 'c2', role: 'assistant', rawText: '첫 번째 어시스턴트 답변입니다.', fp: 'assistant\0첫 번째 어시스턴트 답변입니다.' },
+      { id: 'c3', role: 'user', rawText: '두 번째 유저 메시지입니다.', fp: 'user\0두 번째 유저 메시지입니다.' },
+    ];
+    const storeSeqCurr = [
+      ...storeSeqPrev,
+      { id: 'c4', role: 'assistant', rawText: '두 번째 어시스턴트 답변입니다.', fp: 'assistant\0두 번째 어시스턴트 답변입니다.' },
+      { id: 'c5', role: 'user', rawText: '세 번째 새로 입력된 유저 메시지입니다.', fp: 'user\0세 번째 새로 입력된 유저 메시지입니다.' },
+    ];
+    const prevRaw = [sys(STATIC_SYSTEM_PREFIX), lore1, lore2, u1, a1, u2, post];
+    const currRaw = [sys(STATIC_SYSTEM_PREFIX), u1, a1, u2, a2, u3, post];
+    const diff = extractPrefixDiff(prevRaw, currRaw, {
+      chatMessageIds: new Set(['c1', 'c2', 'c3', 'c4', 'c5']),
+      prevChatMeta: { charName: '하은', storeTurnSequence: storeSeqPrev },
+      chatMeta: { charName: '하은', storeTurnSequence: storeSeqCurr },
+    });
+    assert.equal(diff.newTailMessages.length, 2, 'v0.4.10: Exactly [a2, u3] must route to newTailMessages');
+    assert.ok(
+      diff.newTailMessages[0].content.includes('두 번째 어시스턴트'),
+      'v0.4.10: newTailMessages[0] must be a2'
+    );
+    assert.ok(
+      diff.newTailMessages[1].content.includes('세 번째 새로 입력'),
+      'v0.4.10: newTailMessages[1] must be u3'
+    );
+    assert.ok(
+      !diff.hunks.some((h) => (h.newText || h.oldText || '').includes('세 번째 새로 입력')),
+      'v0.4.10: New active user turn must NEVER leak into prefix diff hunks'
+    );
+  }
+
+  // 2. `resolveChatScope` supplements `char.globalLore` & `chat.localLore` when `getCurrentLorebookEntries`
+  //    is missing/empty, AND `extractDynamicLorebooksFromPreChat` isolates lorebooks starting with silent
+  //    CBS (`{{// comment}}\n{{setvar::...}}\n`) and `role: 'system', removable: true` preChat lorebooks!
+  {
+    const dynamicLoreRaw =
+      '{{// 키워드 로어북 주석}}\n{{setvar::seen_cafe::1}}\n# 역 앞 카페 설정\n비 오는 저녁이면 항상 재즈 음악이 흐르는 조용한 카페이다.';
+    const dynamicLoreRendered =
+      '# 역 앞 카페 설정\n비 오는 저녁이면 항상 재즈 음악이 흐르는 조용한 카페이다.';
+    const fakeApi = {
+      async getCurrentCharacterIndex() {
+        return 0;
+      },
+      async getCurrentChatIndex() {
+        return 0;
+      },
+      async getCharacterFromIndex() {
+        // Lightweight projection omitting `globalLore`
+        return { chaId: 'char-lb', name: '하은', firstMessage: '안녕!' };
+      },
+      async getCharacter() {
+        return {
+          chaId: 'char-lb',
+          name: '하은',
+          firstMessage: '안녕!',
+          globalLore: [
+            { id: 'lb-cafe', comment: '역 앞 카페', key: '카페', alwaysActive: false, content: dynamicLoreRaw },
+          ],
+        };
+      },
+      async getChatFromIndex() {
+        return {
+          id: 'chat-lb',
+          message: [{ role: 'user', data: '카페에 가자.', chatId: 'u1' }],
+          localLore: [
+            { id: 'lb-local', comment: '로컬 메모', key: '메모', alwaysActive: false, content: '# 로컬 이벤트\n오늘은 특별한 축제가 열리는 날이다.' },
+          ],
+        };
+      },
+    };
+    const scope = await resolveChatScope(fakeApi, [], DEFAULT_SETTINGS);
+    assert.equal(scope.lorebookCatalogLoaded, true, 'v0.4.10: char.globalLore/chat.localLore must mark catalog loaded');
+    assert.equal(scope.lorebookEntries.length, 2, 'v0.4.10: Both globalLore and localLore entries must be loaded');
+
+    const rawMsgs = [
+      sys(STATIC_SYSTEM_PREFIX),
+      sys(dynamicLoreRendered, { removable: true, memo: 'lorebook' }),
+      user('카페에 가자.', { memo: 'u1', removable: true }),
+    ];
+    const ext = extractDynamicLorebooksFromPreChat(rawMsgs, scope.lorebookEntries, {
+      chatMessageIds: scope.chatMessageIds,
+      chatMeta: scope.chatMeta,
+    });
+    assert.equal(ext.extractedEntries.length, 1, 'v0.4.10: Silent-CBS + removable system lorebook in preChat must be isolated');
+    assert.equal(ext.extractedEntries[0].name, '역 앞 카페');
+    assert.equal(ext.strippedMessages.length, 2, 'v0.4.10: Isolated lorebook must be stripped cleanly from preChat');
+  }
+
+  // 3. `onRequestCompleted` fires on passthrough (`observingTemplateCard`) so `tail_rebound` settles
+  //    before Baseline, AND `hookOrderShifted` with a new leading system block triggers a clean
+  //    `hook_order_stabilized` routine rebase (preserving tailPlan) instead of a permanent delta!
+  {
+    const raw1 = [
+      sys(STATIC_SYSTEM_PREFIX),
+      user('첫 번째 질문입니다.', { memo: 'u1', removable: true }),
+    ];
+    const r1 = await processRequestTurn({
+      scopeKey: 's_hook_shift',
+      currRawMessages: raw1,
+      prevScopeState: null,
+      chatMessageIds: new Set(['u1', 'a1', 'u2']),
+      settings: DEFAULT_SETTINGS,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: async () => ({ ok: true, decisions: [], callCount: 0 }),
+      nowMs: 1000,
+    });
+    assert.equal(r1.outcome, 'baseline_created');
+
+    // Sibling plugin shifted before Jevcache -> new leading system block appears on Turn 2
+    const raw2 = [
+      sys(STATIC_SYSTEM_PREFIX),
+      sys('# Sibling Plugin System Directive\nInjected by another plugin after hook order stabilized.'),
+      user('첫 번째 질문입니다.', { memo: 'u1', removable: true }),
+      { role: 'assistant', memo: 'a1', removable: true, content: '첫 번째 답변입니다.' },
+      user('두 번째 질문입니다.', { memo: 'u2', removable: true }),
+    ];
+    const r2 = await processRequestTurn({
+      scopeKey: 's_hook_shift',
+      currRawMessages: raw2,
+      prevScopeState: r1.nextScopeState,
+      chatMessageIds: new Set(['u1', 'a1', 'u2']),
+      hookOrderShifted: true,
+      settings: DEFAULT_SETTINGS,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: async () => {
+        throw new Error('Should rebase cleanly without burning Jev diff calls');
+      },
+      nowMs: 30_000,
+    });
+    assert.equal(r2.outcome, 'auto_rebase');
+    assert.equal(r2.reason, 'hook_order_stabilized', 'v0.4.10: hookOrder shift must cleanly rebase once into #1 system');
+    assert.ok(
+      r2.nextScopeState.frozenPreChat.some((m) => String(m.content || '').includes('Sibling Plugin System Directive')),
+      'v0.4.10: Sibling plugin system directive must be baked into frozenPreChat after hook_order_stabilized'
     );
   }
 });

@@ -52,12 +52,79 @@ function countNonWsChars(str) {
   return count;
 }
 
+const SILENT_LOREBOOK_CBS_PREFIXES = [
+  '//',
+  'comment::',
+  'hidden_key::',
+  'setvar::',
+  'settempvar::',
+  'addvar::',
+  'setdefaultvar::',
+  'setglobalvar::',
+  'setvar_::',
+];
+
+function isSilentLorebookCbs(inner) {
+  const lower = String(inner || '').trim().toLowerCase();
+  if (!lower) return true;
+  for (const p of SILENT_LOREBOOK_CBS_PREFIXES) {
+    if (lower.startsWith(p)) return true;
+  }
+  return false;
+}
+
+/**
+ * Strip zero-output silent CBS macros (`{{// ...}}`, `{{setvar::...}}`, etc.) in linear O(n)
+ * time without regex backtracking so lorebooks with leading/trailing comment or variable lines
+ * keep clean literal start/end anchors for Pre-Diff isolation.
+ */
+function stripSilentCbsMacros(src) {
+  if (!src || !src.includes('{{')) return src;
+  const len = src.length;
+  const parts = [];
+  let litStart = 0;
+  let i = 0;
+  while (i < len) {
+    if (src[i] === '{' && i + 1 < len && src[i + 1] === '{') {
+      let depth = 1;
+      let j = i + 2;
+      while (j < len && depth > 0) {
+        if (src[j] === '{' && j + 1 < len && src[j + 1] === '{') {
+          depth += 1;
+          j += 2;
+        } else if (src[j] === '}' && j + 1 < len && src[j + 1] === '}') {
+          depth -= 1;
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      if (depth === 0) {
+        const inner = src.slice(i + 2, j - 2).trim();
+        if (isSilentLorebookCbs(inner)) {
+          if (i > litStart) parts.push(src.slice(litStart, i));
+          i = j;
+          litStart = j;
+          continue;
+        }
+        i = j;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (parts.length === 0) return src;
+  if (litStart < len) parts.push(src.slice(litStart));
+  return parts.join('');
+}
+
 /**
  * Strip RisuAI lorebook decorator lines (`@@depth ...`, `@@position ...`, `@@role ...`, etc.)
- * and detect any `@@probability <n>` directive that makes an entry probabilistic.
+ * and zero-output silent CBS macros (`{{// ...}}`, `{{setvar::...}}`), and detect any
+ * `@@probability <n>` directive that makes an entry probabilistic.
  */
 export function stripLorebookDecorators(rawContent) {
-  const normalized = String(rawContent || '').replace(/\r\n?/g, '\n');
+  const normalized = stripSilentCbsMacros(String(rawContent || '').replace(/\r\n?/g, '\n'));
   const lines = normalized.split('\n');
   const kept = [];
   let hasProbabilisticDecorator = false;
@@ -458,6 +525,14 @@ function isValidCbsEdgeSlice(slice) {
   return true;
 }
 
+function normalizeLinesTrimForLorebook(text) {
+  return String(text || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .join('\n')
+    .trim();
+}
+
 /**
  * Pattern A: match a standalone preChat message against the dynamic lorebook catalog.
  */
@@ -469,10 +544,14 @@ export function matchStandaloneLorebookMessage(content, catalog) {
   if (!normalized || normalized.length < MIN_LOREBOOK_TEMPLATE_CHARS) {
     return null;
   }
+  const normalizedLinesTrim = normalizeLinesTrimForLorebook(normalized);
 
   for (const entry of catalog) {
     if (!entry.hasCbs) {
-      if (normalized === entry.cleanedTemplate) {
+      if (
+        normalized === entry.cleanedTemplate ||
+        normalizedLinesTrim === normalizeLinesTrimForLorebook(entry.cleanedTemplate)
+      ) {
         return {
           entry,
           renderedText: normalized,
@@ -729,7 +808,10 @@ function isPreChatMessageIsolatable(msg, chatMessageIds) {
   }
   if (hasMultimodal(msg)) return false;
   if (isJevcacheSyntheticMessage(msg)) return false;
-  if (msg.removable === true) return false;
+  // Allow `role: 'system'` lorebook cards strictly inside preChat (already bounded before
+  // `chatStart` / `[Start a new chat]`) even when RisuAI tags them `removable: true` for context
+  // trimming, while keeping all `user`/`assistant` removable messages strictly protected.
+  if (msg.removable === true && msg.role !== 'system') return false;
   if (isChatTurnMessage(msg, chatMessageIds)) return false;
   if (typeof msg.name === 'string' && msg.name.startsWith('example_')) return false;
   if (typeof msg.memo === 'string' && NON_ISOLATABLE_PRECHAT_MEMOS.has(msg.memo)) return false;

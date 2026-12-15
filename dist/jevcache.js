@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.4.9
+//@display-name Jevcache v0.4.10
 //@api 3.0
-//@version 0.4.9
+//@version 0.4.10
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.4.9';
+const VERSION = '0.4.10';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -5700,8 +5700,12 @@ function detectContinueRequest(
         prevChatMeta !== null ? prevChatMeta : chatMeta
       );
       const prevEnd = prevPart.chatEnd;
-      const currEndId = getTurnMessageId(list[part.chatEnd], part.chatEnd);
-      const prevEndId = prevEnd >= 0 ? getTurnMessageId(prevRawMessages[prevEnd], prevEnd) : null;
+      const currEndId =
+        part.rescuedAnchors?.get(part.chatEnd) || getTurnMessageId(list[part.chatEnd], part.chatEnd);
+      const prevEndId =
+        prevEnd >= 0
+          ? prevPart.rescuedAnchors?.get(prevEnd) || getTurnMessageId(prevRawMessages[prevEnd], prevEnd)
+          : null;
       if (prevEnd >= 0 && prevEndId === currEndId) {
         return true;
       }
@@ -8102,6 +8106,8 @@ async function resolveChatScope(api, messages, settings) {
   let lorebookCatalogFailed = false;
 
   if (api) {
+    let charGlobalLoreRef = null;
+    let chatLocalLoreRef = null;
     try {
       const charIdx =
         typeof api.getCurrentCharacterIndex === 'function'
@@ -8146,8 +8152,9 @@ async function resolveChatScope(api, messages, settings) {
         }
       }
       // If `getCharacterFromIndex` returned a lightweight character projection without greeting
-      // fields, safely supplement ONLY `firstMessage` / `alternateGreetings` from `getCharacter()`
-      // when `chaId` matches identically (never crossing characters, H6-R5).
+      // or lorebook fields, safely supplement ONLY `firstMessage` / `alternateGreetings` /
+      // `globalLore` from `getCharacter()` when `chaId` matches identically (never crossing
+      // characters, H6-R5).
       const hasAnyGreetingFields = (c) =>
         Boolean(
           c &&
@@ -8156,7 +8163,13 @@ async function resolveChatScope(api, messages, settings) {
               (Array.isArray(c.alternateGreetings) &&
                 c.alternateGreetings.some((g) => typeof g === 'string' && g.trim())))
         );
-      if (char && !hasAnyGreetingFields(char) && char.chaId && typeof api.getCharacter === 'function') {
+      const hasGlobalLoreField = (c) => Boolean(c && typeof c === 'object' && Array.isArray(c.globalLore));
+      if (
+        char &&
+        (!hasAnyGreetingFields(char) || !hasGlobalLoreField(char)) &&
+        char.chaId &&
+        typeof api.getCharacter === 'function'
+      ) {
         try {
           const liveChar = await api.getCharacter();
           if (
@@ -8164,7 +8177,7 @@ async function resolveChatScope(api, messages, settings) {
             typeof liveChar === 'object' &&
             liveChar.chaId &&
             String(liveChar.chaId) === String(char.chaId) &&
-            hasAnyGreetingFields(liveChar)
+            (hasAnyGreetingFields(liveChar) || hasGlobalLoreField(liveChar))
           ) {
             char = {
               ...char,
@@ -8177,6 +8190,7 @@ async function resolveChatScope(api, messages, settings) {
                 Array.isArray(char.group_only_greetings) && char.group_only_greetings.length > 0
                   ? char.group_only_greetings
                   : liveChar.group_only_greetings,
+              globalLore: Array.isArray(char.globalLore) ? char.globalLore : liveChar.globalLore,
             };
           }
         } catch {
@@ -8187,6 +8201,9 @@ async function resolveChatScope(api, messages, settings) {
       if (char && typeof char === 'object') {
         charId = String(char.chaId || (charIdx >= 0 ? `idx_${charIdx}` : 'default'));
         charName = String(char.nickname || char.name || '');
+        if (Array.isArray(char.globalLore)) {
+          charGlobalLoreRef = char.globalLore;
+        }
         if (!chat && chatIdx >= 0 && Array.isArray(char.chats) && char.chats[chatIdx]) {
           const candChat = char.chats[chatIdx];
           if (candChat && typeof candChat === 'object' && candChat._placeholder !== true) {
@@ -8199,6 +8216,9 @@ async function resolveChatScope(api, messages, settings) {
 
       if (chat && typeof chat === 'object') {
         chatId = String(chat.id || (chatIdx >= 0 ? `chat_${chatIdx}` : 'default'));
+        if (Array.isArray(chat.localLore)) {
+          chatLocalLoreRef = chat.localLore;
+        }
         if (Array.isArray(chat.message)) {
           chatMeta = extractChatMetaFromChatObj(chat, char, charName);
           storeMessageCount = chatMeta.storeMessageCount;
@@ -8215,35 +8235,59 @@ async function resolveChatScope(api, messages, settings) {
 
     const needLorebookHints = settings?.useLorebookHints !== false;
     const needDynamicLorebooks = settings?.dynamicLorebookIsolation !== false;
-    if (
-      (needLorebookHints || needDynamicLorebooks) &&
-      typeof api.getCurrentLorebookEntries === 'function'
-    ) {
-      try {
-        const entries = await api.getCurrentLorebookEntries();
-        if (Array.isArray(entries)) {
-          lorebookCatalogLoaded = true;
-          for (const e of entries) {
-            if (!e || typeof e !== 'object') continue;
-            if (needDynamicLorebooks) {
-              lorebookEntries.push(e);
-            }
-            if (needLorebookHints) {
-              const body = typeof e.content === 'string' ? e.content.trim() : '';
-              if (!body || body.length < 12) continue;
-              const name = String(e.comment || e.key || '').trim();
-              if (!name) continue;
-              lorebookHints.push({
-                name,
-                snippet: body.slice(0, 120),
-                alwaysActive: Boolean(e.alwaysActive),
-              });
-            }
+    if (needLorebookHints || needDynamicLorebooks) {
+      const mergedRawEntries = [];
+      const seenEntrySig = new Set();
+      const pushLoreEntry = (e) => {
+        if (!e || typeof e !== 'object') return;
+        const body = typeof e.content === 'string' ? e.content : '';
+        const sig = `${e.id ?? ''}\x00${e.comment ?? ''}\x00${e.key ?? ''}\x00${body}`;
+        if (seenEntrySig.has(sig)) return;
+        seenEntrySig.add(sig);
+        mergedRawEntries.push(e);
+      };
+
+      if (typeof api.getCurrentLorebookEntries === 'function') {
+        try {
+          const entries = await api.getCurrentLorebookEntries();
+          if (Array.isArray(entries)) {
+            lorebookCatalogLoaded = true;
+            for (const e of entries) pushLoreEntry(e);
           }
+        } catch {
+          // Optional metadata only — mark outage so isolated scopes can fail open cleanly (P1-LB-R8)
+          lorebookCatalogFailed = true;
         }
-      } catch {
-        // Optional metadata only — mark outage so isolated scopes can fail open cleanly
-        lorebookCatalogFailed = true;
+      }
+
+      // Supplement from `char.globalLore` and `chat.localLore` when `getCurrentLorebookEntries`
+      // is unavailable or omits character/chat lorebooks (never masking an explicit API outage).
+      if (!lorebookCatalogFailed) {
+        if (Array.isArray(charGlobalLoreRef)) {
+          lorebookCatalogLoaded = true;
+          for (const e of charGlobalLoreRef) pushLoreEntry(e);
+        }
+        if (Array.isArray(chatLocalLoreRef)) {
+          lorebookCatalogLoaded = true;
+          for (const e of chatLocalLoreRef) pushLoreEntry(e);
+        }
+      }
+
+      for (const e of mergedRawEntries) {
+        if (needDynamicLorebooks) {
+          lorebookEntries.push(e);
+        }
+        if (needLorebookHints) {
+          const body = typeof e.content === 'string' ? e.content.trim() : '';
+          if (!body || body.length < 12) continue;
+          const name = String(e.comment || e.key || '').trim();
+          if (!name) continue;
+          lorebookHints.push({
+            name,
+            snippet: body.slice(0, 120),
+            alwaysActive: Boolean(e.alwaysActive),
+          });
+        }
       }
     }
   }
@@ -8317,12 +8361,79 @@ function countNonWsChars(str) {
   return count;
 }
 
+const SILENT_LOREBOOK_CBS_PREFIXES = [
+  '//',
+  'comment::',
+  'hidden_key::',
+  'setvar::',
+  'settempvar::',
+  'addvar::',
+  'setdefaultvar::',
+  'setglobalvar::',
+  'setvar_::',
+];
+
+function isSilentLorebookCbs(inner) {
+  const lower = String(inner || '').trim().toLowerCase();
+  if (!lower) return true;
+  for (const p of SILENT_LOREBOOK_CBS_PREFIXES) {
+    if (lower.startsWith(p)) return true;
+  }
+  return false;
+}
+
+/**
+ * Strip zero-output silent CBS macros (`{{// ...}}`, `{{setvar::...}}`, etc.) in linear O(n)
+ * time without regex backtracking so lorebooks with leading/trailing comment or variable lines
+ * keep clean literal start/end anchors for Pre-Diff isolation.
+ */
+function stripSilentCbsMacros(src) {
+  if (!src || !src.includes('{{')) return src;
+  const len = src.length;
+  const parts = [];
+  let litStart = 0;
+  let i = 0;
+  while (i < len) {
+    if (src[i] === '{' && i + 1 < len && src[i + 1] === '{') {
+      let depth = 1;
+      let j = i + 2;
+      while (j < len && depth > 0) {
+        if (src[j] === '{' && j + 1 < len && src[j + 1] === '{') {
+          depth += 1;
+          j += 2;
+        } else if (src[j] === '}' && j + 1 < len && src[j + 1] === '}') {
+          depth -= 1;
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      if (depth === 0) {
+        const inner = src.slice(i + 2, j - 2).trim();
+        if (isSilentLorebookCbs(inner)) {
+          if (i > litStart) parts.push(src.slice(litStart, i));
+          i = j;
+          litStart = j;
+          continue;
+        }
+        i = j;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (parts.length === 0) return src;
+  if (litStart < len) parts.push(src.slice(litStart));
+  return parts.join('');
+}
+
 /**
  * Strip RisuAI lorebook decorator lines (`@@depth ...`, `@@position ...`, `@@role ...`, etc.)
- * and detect any `@@probability <n>` directive that makes an entry probabilistic.
+ * and zero-output silent CBS macros (`{{// ...}}`, `{{setvar::...}}`), and detect any
+ * `@@probability <n>` directive that makes an entry probabilistic.
  */
 function stripLorebookDecorators(rawContent) {
-  const normalized = String(rawContent || '').replace(/\r\n?/g, '\n');
+  const normalized = stripSilentCbsMacros(String(rawContent || '').replace(/\r\n?/g, '\n'));
   const lines = normalized.split('\n');
   const kept = [];
   let hasProbabilisticDecorator = false;
@@ -8723,6 +8834,14 @@ function isValidCbsEdgeSlice(slice) {
   return true;
 }
 
+function normalizeLinesTrimForLorebook(text) {
+  return String(text || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .join('\n')
+    .trim();
+}
+
 /**
  * Pattern A: match a standalone preChat message against the dynamic lorebook catalog.
  */
@@ -8734,10 +8853,14 @@ function matchStandaloneLorebookMessage(content, catalog) {
   if (!normalized || normalized.length < MIN_LOREBOOK_TEMPLATE_CHARS) {
     return null;
   }
+  const normalizedLinesTrim = normalizeLinesTrimForLorebook(normalized);
 
   for (const entry of catalog) {
     if (!entry.hasCbs) {
-      if (normalized === entry.cleanedTemplate) {
+      if (
+        normalized === entry.cleanedTemplate ||
+        normalizedLinesTrim === normalizeLinesTrimForLorebook(entry.cleanedTemplate)
+      ) {
         return {
           entry,
           renderedText: normalized,
@@ -8994,7 +9117,10 @@ function isPreChatMessageIsolatable(msg, chatMessageIds) {
   }
   if (hasMultimodal(msg)) return false;
   if (isJevcacheSyntheticMessage(msg)) return false;
-  if (msg.removable === true) return false;
+  // Allow `role: 'system'` lorebook cards strictly inside preChat (already bounded before
+  // `chatStart` / `[Start a new chat]`) even when RisuAI tags them `removable: true` for context
+  // trimming, while keeping all `user`/`assistant` removable messages strictly protected.
+  if (msg.removable === true && msg.role !== 'system') return false;
   if (isChatTurnMessage(msg, chatMessageIds)) return false;
   if (typeof msg.name === 'string' && msg.name.startsWith('example_')) return false;
   if (typeof msg.memo === 'string' && NON_ISOLATABLE_PRECHAT_MEMOS.has(msg.memo)) return false;
@@ -14201,7 +14327,8 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         ? prevRawMessages[prevZone.part.chatEnd]
         : null;
     const prevLastChatId = prevLastChat
-      ? getTurnMessageId(prevLastChat, prevZone.part.chatEnd)
+      ? prevZone.part.rescuedAnchors?.get(prevZone.part.chatEnd) ||
+        getTurnMessageId(prevLastChat, prevZone.part.chatEnd)
       : null;
 
     let currOverlapEnd = Math.min(currZone.prefixMessages.length, prevPrefixEnd);
@@ -14212,7 +14339,8 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
 
     if (hasUniquePrevLastChatId) {
       const foundIdx = currZone.prefixMessages.findIndex(
-        (m, idx) => getTurnMessageId(m, idx) === prevLastChatId
+        (m, idx) =>
+          (currZone.part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx)) === prevLastChatId
       );
       if (foundIdx >= 0) {
         currOverlapEnd = foundIdx + 1;
@@ -14221,7 +14349,9 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       }
     } else if (isSlidingWindow && prevLastChatId) {
       const foundIdx = currZone.prefixMessages.findIndex(
-        (m, idx) => idx < prevPrefixEnd && getTurnMessageId(m, idx) === prevLastChatId
+        (m, idx) =>
+          idx < prevPrefixEnd &&
+          (currZone.part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx)) === prevLastChatId
       );
       if (foundIdx >= 0) {
         currOverlapEnd = foundIdx + 1;
@@ -14275,7 +14405,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       for (let idx = 0; idx < prevZone.prefixMessages.length; idx++) {
         const m = prevZone.prefixMessages[idx];
         if (isSlidingWindow) {
-          const id = getTurnMessageId(m, idx);
+          const id = prevZone.part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx);
           if (frontTrimmedIds.has(id)) continue;
         }
         prevCompareEntries.push({ origIdx: idx, msg: m });
@@ -18046,6 +18176,7 @@ const ROUTINE_RESET_REASONS = new Set([
   'lorebook_pool_limit',
   'dynamic_lorebook_toggled',
   'dynamic_lorebook_baseline_upgrade',
+  'hook_order_stabilized',
 ]);
 
 function describeIdKind(id) {
@@ -19285,6 +19416,7 @@ async function applyBaselineTailLayoutIfHeavy({
  *   lorebookHints?: LorebookHint[],
  *   lorebookEntries?: RisuLorebookEntry[],
  *   lorebookCatalogLoaded?: boolean,
+ *   hookOrderShifted?: boolean,
  *   settings: JevcacheSettings,
  *   apiKey: string,
  *   evaluateJevFn: Function,
@@ -19358,6 +19490,7 @@ async function processRequestTurnCore({
   lorebookHints = [],
   lorebookEntries = [],
   lorebookCatalogLoaded = undefined,
+  hookOrderShifted = false,
   settings,
   apiKey,
   evaluateJevFn,
@@ -19459,6 +19592,9 @@ async function processRequestTurnCore({
 
   const buildLorebookDiag = (poolState = null, poolRes = null) => {
     const diagExtra = {};
+    if (lorebookExtract.catalogSize > 0) {
+      diagExtra.lbCatalog = lorebookExtract.catalogSize;
+    }
     if (lorebookExtract.extractedEntries.length > 0) {
       diagExtra.dynamicLorebooks = lorebookExtract.extractedEntries.length;
     }
@@ -19716,7 +19852,8 @@ async function processRequestTurnCore({
     prevTailOptEnabled !== tailOptEnabled ||
     prevInsertPosition !== insertPosition ||
     dynamicLorebookSettingChanged ||
-    needsLorebookBaselineUpgrade;
+    needsLorebookBaselineUpgrade ||
+    Boolean(hookOrderShifted);
 
   // 2. Identical raw retry / exact reroll (when layout settings are unchanged) -> enforce common
   //    Epoch policy (TTL / maxDeltaTokens / maxFrozenTurns, M1) before returning exact replay.
@@ -20063,7 +20200,9 @@ async function processRequestTurnCore({
             ? 'dynamic_lorebook_toggled'
             : needsLorebookBaselineUpgrade
               ? 'dynamic_lorebook_baseline_upgrade'
-              : 'insert_position_changed';
+              : hookOrderShifted
+                ? 'hook_order_stabilized'
+                : 'insert_position_changed';
     const fresh = finalizeFreshBaseline(
       buildResetState(
         scopeKey,
@@ -20078,7 +20217,7 @@ async function processRequestTurnCore({
         promotionMode,
         hoistToTop,
         tailOptEnabled,
-        needsLorebookBaselineUpgrade ? prevScopeState.tailPlan || null : null,
+        needsLorebookBaselineUpgrade || hookOrderShifted ? prevScopeState.tailPlan || null : null,
         insertPosition
       )
     );
@@ -27703,6 +27842,16 @@ function createJevcacheController(api, options = {}) {
               debugLoggingEnabled,
               'warn'
             );
+            // Trigger deferred one-time tail-rebind even on the first passthrough/observing turn
+            // so sibling plugins registering lazily settle BEFORE Baseline creation (prevents a
+            // mid-Epoch `tail_rebound_2 -> tail_rebound_3` flip breaking `#1 system` on Turn 1).
+            if (onRequestCompleted) {
+              try {
+                onRequestCompleted();
+              } catch {
+                // Ignore post-request hook scheduling errors
+              }
+            }
             return cloneMessages(messages);
           }
           if (correspondence.newlyConfirmedCards.length > 0) {
@@ -27739,6 +27888,21 @@ function createJevcacheController(api, options = {}) {
             latencyMs: 0,
           });
 
+          const currentHookOrder = getHookOrder ? getHookOrder() : null;
+          const countLeadingSys = (arr) => {
+            if (!Array.isArray(arr)) return 0;
+            let n = 0;
+            while (n < arr.length && arr[n]?.role === 'system') n += 1;
+            return n;
+          };
+          const hookOrderShifted = Boolean(
+            prevScopeState &&
+              prevScopeState.baselineHookOrder &&
+              currentHookOrder &&
+              prevScopeState.baselineHookOrder !== currentHookOrder &&
+              countLeadingSys(messages) > countLeadingSys(prevScopeState.lastRawMessages)
+          );
+
           const result = await processRequestTurn({
             scopeKey: scope.scopeKey,
             currRawMessages: messages,
@@ -27749,6 +27913,7 @@ function createJevcacheController(api, options = {}) {
             lorebookHints: scope.lorebookHints,
             lorebookEntries: scope.lorebookEntries,
             lorebookCatalogLoaded: scope.lorebookCatalogLoaded,
+            hookOrderShifted,
             settings,
             apiKey,
             nowMs: execNowMs,
@@ -27814,10 +27979,17 @@ function createJevcacheController(api, options = {}) {
               }
             }
             const mergedConfirmedList = [...mergedConfirmedMap.values()].slice(-16);
-            const stateToSave =
-              mergedConfirmedList.length > 0
-                ? { ...result.nextScopeState, confirmedTemplateCards: mergedConfirmedList }
-                : result.nextScopeState;
+            const nextBaselineHookOrder =
+              result.outcome === 'baseline_created' || result.outcome === 'auto_rebase'
+                ? currentHookOrder || null
+                : prevScopeState?.baselineHookOrder || currentHookOrder || null;
+            const stateToSave = {
+              ...result.nextScopeState,
+              ...(nextBaselineHookOrder ? { baselineHookOrder: nextBaselineHookOrder } : {}),
+              ...(mergedConfirmedList.length > 0
+                ? { confirmedTemplateCards: mergedConfirmedList }
+                : {}),
+            };
             let saved = null;
             try {
               saved = await storage.saveScopeState(scope.scopeKey, stateToSave, entryGen);
