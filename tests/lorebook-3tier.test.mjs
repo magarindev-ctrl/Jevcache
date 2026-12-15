@@ -4,6 +4,7 @@ import {
   ACTIVE_LOREBOOK_MSG_NAME,
   DEFAULT_SETTINGS,
   LOREBOOK_POOL_MSG_NAME,
+  estimateTokens,
 } from '../src/config.js';
 import {
   normalizeLorebookEntry,
@@ -12,6 +13,7 @@ import {
   splitPatternBLorebooksInMessage,
   extractDynamicLorebooksFromPreChat,
   escapeLorebookTagContent,
+  formatActiveLorebookMessage,
 } from '../src/lorebook.js';
 import { DELTA_MSG_NAME, CONTINUE_SENTINEL } from '../src/scope.js';
 import { processRequestTurn } from '../src/rebuilder.js';
@@ -2485,4 +2487,19 @@ test('T23 (P1-LB-R11): Sliding-window and cold baseline empty-input Generate pla
     u3Idx >= 0 && a3Idx === u3Idx + 1 && deltaIdx === a3Idx + 1 && activeIdx === deltaIdx + 1,
     `Expected ... -> U3 -> A3 -> Delta -> Tier 3, got ${JSON.stringify({ u3Idx, a3Idx, deltaIdx, activeIdx })}`
   );
+});
+
+test('v0.5.7: formatActiveLorebookMessage keeps 8 pooled refs compact (<180 tok) to stay safely under Gemini 4 tail deadzone', () => {
+  const items = Array.from({ length: 8 }, (_, i) => ({
+    mode: 'pool_ref',
+    contentLabel: `LP-${i + 1}`,
+    name: `Hibiki Amane (히비키 아마네) / Celesphonia Character Profile Entry ${i + 1}`,
+  }));
+  const msg = formatActiveLorebookMessage(items);
+  assert.ok(msg && msg.name === ACTIVE_LOREBOOK_MSG_NAME);
+  for (let i = 1; i <= 8; i++) {
+    assert.ok(msg.content.includes(`<active_lorebook_ref id="LP-${i}" />`));
+  }
+  assert.ok(msg.content.length < 500, `expected <500 chars for 8 refs, got ${msg.content.length}`);
+  assert.ok(estimateTokens(msg.content) < 180, `expected <180 est tokens, got ${estimateTokens(msg.content)}`);
 });
