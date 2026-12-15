@@ -15,6 +15,8 @@ import {
   syncCacheBreakpointsFromRaw,
   matchesGreetingText,
   matchesWrappedOrSystemizedTurn,
+  alignRenderedChatTurns,
+  diagnoseTurnCorrespondence,
 } from '../src/scope.js';
 import { processRequestTurn } from '../src/rebuilder.js';
 import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
@@ -2702,5 +2704,202 @@ test('v0.4.3 real RisuAI sendChatAsSystem + sendName + editprocess stripping + s
     await ctrl.handleBeforeRequest(req, 'model');
     const ev = (await ctrl.getLogs())[0];
     assert.equal(ev.event, 'request.baseline_created', "v0.4.4: RisuAI sendChatAsSystem + groupTemplate (<하은's Message>) must succeed on Turn 1");
+  }
+});
+
+test('v0.4.5 Astra Layer A + Layer B: persona+editprocess, start/end Markdown/formatting edits, DP monotonic alignment, and zero-PII comparison diagnostics', async () => {
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const user = (content, extra = {}) => ({ role: 'user', content, ...extra });
+  const marker = sys('[Start a new chat]', { memo: 'NewChat' });
+  const usr = (data, chatId) => ({ role: 'user', data, chatId });
+  const asst = (data, chatId) => ({ role: 'char', data, chatId });
+
+  // 1. Astra Reproduction #1 & #2 (exact len=425 / targetLen=425 cases!)
+  {
+    const p = 'Mira looks down the old stone path toward the gate, listening for the soft footsteps behind her. ';
+    const body = [
+      p.repeat(2).slice(0, 130).trimEnd().padEnd(130, '.'),
+      p.repeat(2).slice(0, 141).trimEnd().padEnd(141, '.'),
+      p.repeat(2).slice(0, 146).trimEnd().padEnd(146, '.'),
+    ].join('\n');
+    const storedMd = body.replace('Mira looks', '**Mira** *looks*');
+    const storedOoc = `[OOC] ${body}`;
+    assert.equal(storedMd.length, 425);
+    assert.equal((`user: ${body}`).length, 425);
+    assert.equal((`Alex: ${body}`).length, 425);
+
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(sys(`Alex: ${body}`, { removable: true }), { role: 'user', rawText: storedOoc }, {
+        charName: 'Mira',
+        allowSystemized: true,
+      }),
+      true,
+      'Astra Repro #1: Generic persona prefix (Alex:) + editprocess-stripped [OOC] body must match'
+    );
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(sys(`user: ${body}`, { removable: true }), { role: 'user', rawText: storedMd }, {
+        charName: 'Mira',
+        allowSystemized: true,
+      }),
+      true,
+      'Astra Repro #2: Markdown emphasis stripping at start (**Mira** *looks* -> Mira looks) must match'
+    );
+    // Edge edit tolerance (<= 16 compact chars changed at start/end of 419-char turn)
+    const storedEdge = `IntroTag ${body}`;
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(sys(`진솔: ${body}`, { removable: true }), { role: 'user', rawText: storedEdge }, {
+        charName: '하은',
+        allowSystemized: true,
+      }),
+      true,
+      'v0.4.5: Persona prefix + small leading editprocess strip must match cleanly'
+    );
+    // H6 guard: differing multi-word colon labels MUST NEVER alias (`TEST-1`)
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys('유저의 행동 2: 조심스럽게 문 너머를 살피며 주변의 기척을 확인한다.', { removable: true }),
+        { role: 'user', rawText: '유저의 행동 1: 조심스럽게 문 너머를 살피며 주변의 기척을 확인한다.' },
+        { charName: '하은', allowSystemized: true }
+      ),
+      false,
+      'v0.4.5 H6: Conflicting colon-prefixed dialogue labels must NEVER cross-alias'
+    );
+    // H6 guard: appended foreign sentence MUST still be strictly rejected!
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys(`user: ${body}\nRun away into a different room right now.`, { removable: true }),
+        { role: 'user', rawText: body },
+        { charName: 'Mira', allowSystemized: true }
+      ),
+      false,
+      'v0.4.5 H6-3: Appended foreign sentence on 425-char turn must remain strictly REJECTED'
+    );
+  }
+
+  // 2. Astra Reproduction #3 (Layer B — Optimal DP alignment prevents greedy seqPos collapse & preserves R2-SYS-2 newest tie-break)
+  {
+    const storeSeq = Array.from({ length: 11 }, (_, i) => ({
+      id: `m${i}`,
+      role: i % 2 ? 'assistant' : 'user',
+      rawText: `Unique turn ${i}: walking down the quiet corridor number ${i}.`,
+      fp: `${i % 2 ? 'assistant' : 'user'}\0Unique turn ${i}: walking down the quiet corridor number ${i}.`,
+    }));
+    // Incoming turn #7 accidentally repeats storeSeq[1] instead of storeSeq[7], while turns 0..6 & 8..10 match 1-to-1!
+    const candidates = storeSeq.map((se, i) => ({
+      rawIdx: 40 + i,
+      memo: '',
+      msg: sys(
+        i === 7
+          ? `assistant: ${storeSeq[1].rawText}`
+          : `${se.role === 'assistant' ? 'assistant' : 'user'}: ${se.rawText}`,
+        { removable: true }
+      ),
+    }));
+    const aligned = alignRenderedChatTurns(candidates, storeSeq, { charName: 'Mira', allowSystemized: true });
+    assert.equal(
+      aligned.alignedMatchCount,
+      10,
+      'v0.4.5 Layer B: Optimal monotonic DP must preserve all 10 valid pairs instead of collapsing to 4 via greedy seqPos'
+    );
+    assert.equal(aligned.fullStoreMatchCount, 11);
+    assert.equal(aligned.alignmentOnlyMissCount, 1);
+
+    // R2-SYS-2 tie-break: single sliding repeated turn binds to newest occurrence (index 2, not 0)
+    const repSeq = [
+      { id: 'u1', role: 'user', rawText: 'Open the door.', fp: 'user\0Open the door.' },
+      { id: 'a1', role: 'assistant', rawText: 'It creaks.', fp: 'assistant\0It creaks.' },
+      { id: 'u2', role: 'user', rawText: 'Open the door.', fp: 'user\0Open the door.' },
+    ];
+    const repAligned = alignRenderedChatTurns(
+      [{ rawIdx: 10, memo: '', msg: sys('user: Open the door.', { removable: true }) }],
+      repSeq,
+      { charName: 'Alice', allowSystemized: true }
+    );
+    assert.equal(repAligned.assignments.length, 1);
+    assert.equal(repAligned.assignments[0].seqIdx, 2, 'v0.4.5 Layer B: Repeated turn must tie-break to newest store index (R2-SYS-2)');
+  }
+
+  // 3. End-to-end controller test combining 46k->2k Lua opening + persona-prefixed/Markdown-stripped 425-char turn #1
+  //    Turn 1 observes opening cleanly (observingTemplateCard: true), Turn 2 confirms baseline!
+  {
+    const local = new Map();
+    const plugin = new Map();
+    let now = 9_000_000;
+    const p = '하은은 비 내리는 창밖을 바라보며 조용히 따뜻한 차를 한 모금 마셨다. 이내 진솔을 향해 고개를 돌렸다. ';
+    const body = [p.slice(0, 60), p.slice(0, 65), p.slice(0, 70)].join('\n');
+    const storedU1 = `[OOC] ${body.replace('하은은', '**하은은**')}`;
+    const a1Body = '좋아, 오늘 비도 오는데 따뜻한 차 마시면서 천천히 이야기하자. 네가 하고 싶은 말이 많았잖아.';
+    const u2Body = '응, 사실 어제 있었던 일에 대해서 상의하고 싶었어.';
+    const a2Body = '그래, 무슨 일이었는지 처음부터 차근차근 들려줘. 내가 잘 들어줄게.';
+    const u3Body = '고마워 하은아, 그럼 시작할게.';
+    const chat = {
+      id: 'v045-e2e',
+      fmIndex: -1,
+      message: [
+        usr(storedU1, 'u1'),
+        asst(`<Thoughts>reasoning</Thoughts>\n${a1Body.replace('이야기하자', '*이야기하자*')}`, 'a1'),
+        usr(u2Body, 'u2'),
+      ],
+    };
+    const api = {
+      getLocalPluginStorage: async () => makeMapDriver(local),
+      pluginStorage: makeMapDriver(plugin),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getChatFromIndex: async () => chat,
+      getCharacterFromIndex: async () => ({
+        chaId: 'char-v045',
+        name: '하은',
+        firstMessage: `{{lua::${'x'.repeat(46000)}}}`,
+        chats: [chat],
+      }),
+      getCurrentLorebookEntries: async () => [],
+    };
+    const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveApiKey('sk-or-v1-v045-e2e', 'openrouter');
+
+    const pre = Array.from({ length: 8 }, (_, i) => sys(`# Pre ${i}\n${'Lore.\n'.repeat(10)}`));
+    const luaOpening = sys(`하은: ${'동적 루아 오프닝 문단입니다.\n'.repeat(20)}[상태]`, { removable: true });
+    const req1 = [
+      ...pre,
+      marker,
+      luaOpening,
+      sys(`진솔: ${body}`, { removable: true }),
+      sys(`하은: ${a1Body}`, { removable: true }),
+      sys(`진솔: ${u2Body}`, { removable: true }),
+      user('Post card'),
+    ];
+    now += 30_000;
+    await ctrl.handleBeforeRequest(req1, 'model');
+    const ev1 = (await ctrl.getLogs())[0];
+    assert.equal(ev1.event, 'request.passthrough');
+    assert.equal(ev1.details.sysMatchedCount, 3, 'v0.4.5 E2E: All 3 dialogue turns must align cleanly');
+    assert.equal(ev1.details.observingTemplateCard, true, 'v0.4.5 E2E: Opening must now enter 2-turn observation instead of stalling on #44');
+    assert.ok(ev1.details.greetingComp && typeof ev1.details.greetingComp.incCov === 'number', 'v0.4.5 E2E: Zero-PII greetingComp populated');
+
+    // Turn 2: store advances -> baseline created!
+    chat.message.push(asst(a2Body, 'a2'), usr(u3Body, 'u3'));
+    const req2 = [
+      ...pre,
+      sys('# Dyn Lore\nExtra lore.'),
+      marker,
+      luaOpening,
+      sys(`진솔: ${body}`, { removable: true }),
+      sys(`하은: ${a1Body}`, { removable: true }),
+      sys(`진솔: ${u2Body}`, { removable: true }),
+      sys(`하은: ${a2Body}`, { removable: true }),
+      sys(`진솔: ${u3Body}`, { removable: true }),
+      user('Post card'),
+    ];
+    now += 30_000;
+    await ctrl.handleBeforeRequest(req2, 'model');
+    const ev2 = (await ctrl.getLogs())[0];
+    assert.equal(ev2.event, 'request.baseline_created', 'v0.4.5 E2E: Turn 2 must auto-confirm opening and establish baseline');
+
+    // Zero-PII check on diagnoseTurnCorrespondence
+    const diag = diagnoseTurnCorrespondence(sys('진솔: 비밀 메시지 본문입니다.'), { role: 'user', rawText: '다른 비밀 본문' }, { charName: '하은' });
+    assert.equal(diag.speakerKind, 'generic_name');
+    assert.ok(!JSON.stringify(diag).includes('비밀'), 'v0.4.5: diagnoseTurnCorrespondence must contain zero dialogue text');
   }
 });

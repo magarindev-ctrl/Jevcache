@@ -836,6 +836,23 @@ function compactNonWs(text) {
 }
 
 /**
+ * Normalize harmless inline formatting differences (smart quotes, ellipsis, inline Markdown
+ * emphasis delimiters) symmetrically on both stored and outgoing prose for comparison.
+ */
+function normalizeInlineFormattingForMatch(text) {
+  return String(text || '')
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/\u2026/g, '...')
+    .replace(/\u00A0/g, ' ')
+    .replace(/\*{1,3}|_{2,3}|~~|`/g, '');
+}
+
+function compactNormalizedProse(text) {
+  return compactNonWs(normalizeInlineFormattingForMatch(stripNonProseMarkupForGreeting(text)));
+}
+
+/**
  * Verify whether an unmarked opening assistant message matches one of the character's
  * configured greetings (`firstMessage` / `alternateGreetings`), handling:
  * 1) Exact / line-trimmed / outer XML envelope & speaker-prefix matching,
@@ -913,7 +930,7 @@ export function matchesGreetingText(
   const variantMeta = variants.map((v) => ({
     raw: v,
     linesTrim: normalizeLinesTrim(v),
-    compactProse: compactNonWs(stripNonProseMarkupForGreeting(v)),
+    compactProse: compactNormalizedProse(v),
   }));
 
   for (const rawCand of greetingCandidates) {
@@ -1008,7 +1025,7 @@ export function matchesGreetingText(
       }
     };
     for (const span of rawLiteralSpans) {
-      const cleaned = stripNonProseMarkupForGreeting(span);
+      const cleaned = normalizeInlineFormattingForMatch(stripNonProseMarkupForGreeting(span));
       for (const line of cleaned.split('\n')) {
         const comp = compactNonWs(line);
         if (!comp) continue;
@@ -1094,6 +1111,94 @@ export function matchesGreetingText(
     }
   }
   return false;
+}
+
+/**
+ * Zero-PII comparison telemetry explaining how closely an opening assistant message matched
+ * `greetingCandidates` (strictly numeric counts/ratios; never logs any dialogue text).
+ */
+export function diagnoseGreetingMatch(
+  text,
+  greetingCandidates,
+  charName = '',
+  { allowSystemizedPrefix = false } = {}
+) {
+  const norm = typeof text === 'string' ? text.replace(/\r\n?/g, '\n').trim() : '';
+  if (!norm || !Array.isArray(greetingCandidates) || greetingCandidates.length === 0) {
+    return { matched: false, matchedChars: 0, incCov: 0, candCov: 0 };
+  }
+  if (matchesGreetingText(norm, greetingCandidates, charName, { allowSystemizedPrefix })) {
+    return { matched: true, matchedChars: compactNormalizedProse(norm).length, incCov: 1, candCov: 1 };
+  }
+  const cleanChar = typeof charName === 'string' ? charName.trim() : '';
+  let stripped = norm;
+  if (allowSystemizedPrefix) stripped = stripped.replace(/^system\s*[:：]\s*/i, '').trim();
+  const roleRe = new RegExp(
+    `^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`,
+    'i'
+  );
+  stripped = stripOuterXmlEnvelopes(stripped.replace(roleRe, '').trim());
+  const vCompact = compactNormalizedProse(stripped || norm);
+  if (!vCompact) return { matched: false, matchedChars: 0, incCov: 0, candCov: 0 };
+
+  let bestMatched = 0;
+  let bestIncCov = 0;
+  let bestCandCov = 0;
+  for (const rawCand of greetingCandidates) {
+    if (typeof rawCand !== 'string') continue;
+    const tokens = tokenizeCbsTemplate(rawCand.replace(/\r\n?/g, '\n').trim());
+    const spans = [];
+    let cur = '';
+    for (const tok of tokens) {
+      if (tok.type === 'text') cur += tok.value;
+      else if (isSilentCbsMacro(tok.inner)) continue;
+      else if (/^char$/i.test(tok.inner) && cleanChar) cur += cleanChar;
+      else if (cur) {
+        spans.push(cur);
+        cur = '';
+      }
+    }
+    if (cur) spans.push(cur);
+    let totalCand = 0;
+    const frags = [];
+    for (const sp of spans) {
+      const cleaned = normalizeInlineFormattingForMatch(stripNonProseMarkupForGreeting(sp));
+      for (const line of cleaned.split('\n')) {
+        const comp = compactNonWs(line);
+        if (comp.length >= 4) totalCand += comp.length;
+        if (comp.length <= 64) {
+          if (comp.length >= 8) frags.push(comp);
+        } else {
+          for (let off = 0; off < comp.length; off += 32) {
+            const p = comp.slice(off, off + 32);
+            if (p.length >= 8) frags.push(p);
+          }
+        }
+      }
+    }
+    let cursor = 0;
+    let matchedChars = 0;
+    for (const frag of frags) {
+      const pos = vCompact.indexOf(frag, cursor);
+      if (pos >= 0) {
+        cursor = pos + frag.length;
+        matchedChars += frag.length;
+      }
+    }
+    const incCov = vCompact.length > 0 ? matchedChars / vCompact.length : 0;
+    const candCov = totalCand > 0 ? matchedChars / totalCand : 0;
+    if (incCov > bestIncCov || (incCov === bestIncCov && matchedChars > bestMatched)) {
+      bestMatched = matchedChars;
+      bestIncCov = incCov;
+      bestCandCov = candCov;
+    }
+  }
+  return {
+    matched: false,
+    matchedChars: bestMatched,
+    incCov: Math.round(bestIncCov * 100) / 100,
+    candCov: Math.round(bestCandCov * 100) / 100,
+  };
 }
 
 function normalizeLinesTrim(text) {
@@ -1225,38 +1330,56 @@ export function matchesWrappedOrSystemizedTurn(
       : head === 'user' || head === 'human' || head === 'system';
   };
 
+  const targetColonMatch = targetRaw.match(/^([^\n:：]{1,40})\s*[:：]\s*/);
+  const targetColonHeadLower = targetColonMatch ? targetColonMatch[1].trim().replace(/\s+/g, ' ').toLowerCase() : '';
+
+  const isSafePersonaSpeakerForSubset = (rawHead) => {
+    const cleanHead = String(rawHead || '').trim().replace(/\s+/g, ' ');
+    if (!cleanHead || cleanHead.length > 24) return false;
+    if (isOppositeRoleSpeaker(cleanHead)) return false;
+    const words = cleanHead.split(' ').filter(Boolean);
+    if (words.length > 2) return false;
+    const lowerHead = cleanHead.toLowerCase();
+    // Never strip a generic colon prefix for subset matching if the stored turn itself starts with
+    // a different colon label (prevents `유저의 행동 2: ...` from aliasing `유저의 행동 1: ...`, TEST-1).
+    if (targetColonHeadLower && targetColonHeadLower !== lowerHead) return false;
+    return true;
+  };
+
   // Helper: compare against `targetNorm` after EVERY single deterministic unwrapping step
   // (outer XML/groupTemplate/bracket envelope, structural delimiters, role-validated speaker prefix,
   // or single-line speaker header), stopping as soon as exact equality is established (R2-SYS-1).
   const collectUnwrappedAndCheckExact = (allowSystemPrefix) => {
     const visited = new Set();
     const unwrappedList = [];
-    const strictEnvelopeList = [];
-    const queue = [{ text: msgText.trim(), depth: 0, usedSys: false, usedSendName: false }];
+    const transformedEligibleList = [];
+    const queue = [{ text: msgText.trim(), depth: 0, usedSys: false, usedSendName: false, subsetSafe: true }];
     while (queue.length > 0 && visited.size < 32) {
-      const { text: cur, depth, usedSys, usedSendName } = queue.shift();
+      const { text: cur, depth, usedSys, usedSendName, subsetSafe } = queue.shift();
       if (!cur || visited.has(cur)) continue;
       visited.add(cur);
       unwrappedList.push(cur);
-      if (!usedSendName) {
-        strictEnvelopeList.push(cur);
+      if (subsetSafe) {
+        transformedEligibleList.push(cur);
       }
-      if (normalizeLinesTrim(cur) === targetNorm) return { exact: true, unwrappedList, strictEnvelopeList };
+      if (normalizeLinesTrim(cur) === targetNorm) {
+        return { exact: true, unwrappedList, transformedEligibleList };
+      }
       if (depth >= 6) continue;
 
       const delimStripped = stripLeadingTrailingStructuralDelimiters(cur);
       if (delimStripped && delimStripped !== cur) {
-        queue.push({ text: delimStripped, depth: depth + 1, usedSys, usedSendName });
+        queue.push({ text: delimStripped, depth: depth + 1, usedSys, usedSendName, subsetSafe });
       }
       if (allowSystemPrefix && !usedSys) {
         const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '').trim();
         if (sysStripped && sysStripped !== cur) {
-          queue.push({ text: sysStripped, depth: depth + 1, usedSys: true, usedSendName });
+          queue.push({ text: sysStripped, depth: depth + 1, usedSys: true, usedSendName, subsetSafe });
         }
       }
       const roleStripped = cur.replace(roleRe, '').trim();
       if (roleStripped && roleStripped !== cur) {
-        queue.push({ text: roleStripped, depth: depth + 1, usedSys, usedSendName });
+        queue.push({ text: roleStripped, depth: depth + 1, usedSys, usedSendName, subsetSafe });
       }
       if (!usedSendName) {
         for (const speakerRe of [sendNamePrefixRe, mdHeadingSpeakerRe, boldSpeakerRe, bracketSpeakerRe]) {
@@ -1264,23 +1387,31 @@ export function matchesWrappedOrSystemizedTurn(
           if (spMatch) {
             const spBody = spMatch[2].trim();
             if (!isOppositeRoleSpeaker(spMatch[1]) && spBody && spBody !== cur) {
-              queue.push({ text: spBody, depth: depth + 1, usedSys, usedSendName: true });
+              const safeForSubset = subsetSafe && isSafePersonaSpeakerForSubset(spMatch[1]);
+              queue.push({
+                text: spBody,
+                depth: depth + 1,
+                usedSys,
+                usedSendName: true,
+                subsetSafe: safeForSubset,
+              });
             }
           }
         }
       }
       const envInner = unwrapOneOuterEnvelope(cur);
       if (envInner && envInner !== cur) {
-        queue.push({ text: envInner, depth: depth + 1, usedSys, usedSendName });
+        queue.push({ text: envInner, depth: depth + 1, usedSys, usedSendName, subsetSafe });
       }
     }
-    return { exact: false, unwrappedList, strictEnvelopeList };
+    return { exact: false, unwrappedList, transformedEligibleList };
   };
 
   // Fallback for real RisuAI `processScriptFull(..., 'editprocess')` & `risuChatParser` stripping
-  // on stored turns (e.g. removing `<Thoughts>`, `<status>`, HTML/CSS widgets, images, or silent CBS
-  // from `chat.message[i].data` while NEVER accepting appended/prepended foreign prose, H6-3/R2-H6-4).
-  const matchesEditprocessTransformedStored = (unwrappedList, strictEnvelopeList, allowSystemPrefix) => {
+  // on stored turns (e.g. removing `<Thoughts>`, `<status>`, HTML/CSS widgets, images, Markdown
+  // formatting, or silent CBS from `chat.message[i].data` while NEVER accepting appended/prepended
+  // foreign prose, H6-3/R2-H6-4).
+  const matchesEditprocessTransformedStored = (unwrappedList, transformedEligibleList, allowSystemPrefix) => {
     const strippedThoughts = stripCommonEditprocessBlocks(targetRaw, cleanChar, { thoughtsOnly: true });
     const strippedThoughtsNorm = strippedThoughts ? normalizeLinesTrim(strippedThoughts) : '';
     const strippedCommon = stripCommonEditprocessBlocks(targetRaw, cleanChar, { thoughtsOnly: false });
@@ -1300,8 +1431,9 @@ export function matchesWrappedOrSystemizedTurn(
       }
     }
 
-    // Use full `targetRaw` (with silent CBS and HTML tags stripped, preserving `<status>`/`<Thoughts>`
-    // text as the reference superset) so any combination of blocks stripped by `editprocess` matches.
+    // Use full `targetRaw` (with silent CBS, HTML tags, and harmless inline formatting normalized,
+    // preserving `<status>`/`<Thoughts>` text as reference superset) so any combination of blocks
+    // stripped or inline-formatted by `editprocess` matches cleanly.
     const rawStoredNoSilent = (() => {
       const toks = tokenizeCbsTemplate(targetRaw);
       const out = [];
@@ -1313,16 +1445,19 @@ export function matchesWrappedOrSystemizedTurn(
       }
       return out.join('');
     })();
-    const storedCompact = compactNonWs(stripNonProseMarkupForGreeting(rawStoredNoSilent));
+    const storedCompact = compactNormalizedProse(rawStoredNoSilent);
     if (storedCompact.length < 12) return false;
     const hasCbsInStored = /\{\{[\s\S]+?\}\}/.test(targetRaw);
 
-    // Only run verbatim-subset matching on strict-envelope candidates (NEVER on generic colon-stripped
-    // prefixes like `유저의 행동 2: ...`, which could otherwise alias `유저의 행동 1: ...`!).
-    for (const candText of strictEnvelopeList) {
-      const cleanedCand = stripNonProseMarkupForGreeting(candText);
+    for (const candText of transformedEligibleList) {
+      const cleanedCand = normalizeInlineFormattingForMatch(stripNonProseMarkupForGreeting(candText));
       const incCompact = compactNonWs(cleanedCand);
       if (incCompact.length < 12) continue;
+
+      // Exact equality after symmetric inline formatting normalization (smart quotes, Markdown emphasis, HTML tags)
+      if (incCompact === storedCompact) {
+        return true;
+      }
 
       if (hasCbsInStored && incCompact.length <= Math.floor(storedCompact.length * 1.35) + 40) {
         if (matchesGreetingText(candText, [targetRaw], cleanChar, { allowSystemizedPrefix: allowSystemPrefix })) {
@@ -1341,40 +1476,51 @@ export function matchesWrappedOrSystemizedTurn(
         return true;
       }
 
-      // Strict verbatim-subset proof for arbitrary `editprocess` block stripping:
-      // Incoming MUST NOT extend beyond stored length (+16 tolerance), MUST match both its first
-      // and last substantial chunk inside stored text (blocking prepended/appended foreign prose),
-      // and >= 88% of incoming non-ws characters (>= 40 chars) must appear verbatim in order.
-      if (incCompact.length < 40 || incCompact.length > storedCompact.length + 16) continue;
+      // Edge-resilient verbatim-subset proof for arbitrary `editprocess` block stripping:
+      // Incoming MUST NOT exceed stored length (strictly blocking prepended/appended foreign prose,
+      // H6-3/R2-H6-4), MUST cover >= 88% of incoming non-ws characters (>= 40 chars) verbatim in
+      // ascending order, and MUST leave at most 8 compact chars unmatched at the start or end.
+      if (incCompact.length < 40 || incCompact.length > storedCompact.length) continue;
       const chunks = [];
+      let incOffset = 0;
       for (const line of cleanedCand.split('\n')) {
         const comp = compactNonWs(line);
-        if (comp.length < 10) continue;
-        if (comp.length <= 36) {
-          chunks.push(comp);
-        } else {
-          for (let off = 0; off < comp.length; off += 24) {
-            const piece = comp.slice(off, off + 24);
-            if (piece.length >= 10) chunks.push(piece);
+        if (!comp) continue;
+        if (comp.length >= 8 && comp.length <= 24) {
+          chunks.push({ text: comp, start: incOffset, end: incOffset + comp.length });
+        } else if (comp.length > 24) {
+          for (let off = 0; off < comp.length; off += 16) {
+            const piece = comp.slice(off, off + 16);
+            if (piece.length >= 8) {
+              chunks.push({ text: piece, start: incOffset + off, end: incOffset + off + piece.length });
+            }
           }
         }
+        incOffset += comp.length;
       }
       if (chunks.length === 0) continue;
       let cursor = 0;
       let matchedChars = 0;
-      let firstMatched = false;
-      let lastMatched = false;
+      let firstMatchStart = -1;
+      let lastMatchEnd = -1;
       for (let ci = 0; ci < chunks.length; ci++) {
         const chunk = chunks[ci];
-        const pos = storedCompact.indexOf(chunk, cursor);
+        const pos = storedCompact.indexOf(chunk.text, cursor);
         if (pos >= 0) {
-          cursor = pos + chunk.length;
-          matchedChars += chunk.length;
-          if (ci === 0) firstMatched = true;
-          if (ci === chunks.length - 1) lastMatched = true;
+          cursor = pos + chunk.text.length;
+          matchedChars += chunk.text.length;
+          if (firstMatchStart < 0) firstMatchStart = chunk.start;
+          lastMatchEnd = chunk.end;
         }
       }
-      if (firstMatched && lastMatched && matchedChars >= 40 && matchedChars / incCompact.length >= 0.88) {
+      const leadingUnmatched = firstMatchStart >= 0 ? firstMatchStart : incCompact.length;
+      const trailingUnmatched = lastMatchEnd >= 0 ? Math.max(0, incCompact.length - lastMatchEnd) : incCompact.length;
+      if (
+        matchedChars >= 40 &&
+        matchedChars / incCompact.length >= 0.88 &&
+        leadingUnmatched <= 8 &&
+        trailingUnmatched <= 8
+      ) {
         return true;
       }
     }
@@ -1384,7 +1530,7 @@ export function matchesWrappedOrSystemizedTurn(
   if (sameRole) {
     const res = collectUnwrappedAndCheckExact(false);
     if (res.exact) return true;
-    return matchesEditprocessTransformedStored(res.unwrappedList, res.strictEnvelopeList, false);
+    return matchesEditprocessTransformedStored(res.unwrappedList, res.transformedEligibleList, false);
   }
 
   if (!allowSystemized) return false;
@@ -1414,7 +1560,244 @@ export function matchesWrappedOrSystemizedTurn(
   }
   const res = collectUnwrappedAndCheckExact(true);
   if (res.exact) return true;
-  return matchesEditprocessTransformedStored(res.unwrappedList, res.strictEnvelopeList, true);
+  return matchesEditprocessTransformedStored(res.unwrappedList, res.transformedEligibleList, true);
+}
+
+/**
+ * Zero-PII comparison-level diagnostic describing why an outgoing prompt turn did or did not
+ * match a target stored entry (returns only structural enums, lengths, and ratios; zero text).
+ */
+export function diagnoseTurnCorrespondence(
+  msg,
+  seqEntry,
+  { charName = '', allowSystemized = true } = {}
+) {
+  const msgText = extractPlainTextFromMsg(msg);
+  const targetRaw =
+    typeof seqEntry?.rawText === 'string' && seqEntry.rawText
+      ? seqEntry.rawText.replace(/\r\n?/g, '\n').trim()
+      : '';
+  const cleanChar = typeof charName === 'string' ? charName.trim() : '';
+  let speakerKind = 'none';
+  let body = msgText;
+  const sysM = body.match(/^system\s*[:：]\s*([\s\S]+)$/i);
+  if (sysM) {
+    body = sysM[1].trim();
+  }
+  if (/^(?:user|human|assistant|char|bot|model)\s*[:：]\s*/i.test(body)) {
+    speakerKind = 'explicit_role';
+    body = body.replace(/^(?:user|human|assistant|char|bot|model)\s*[:：]\s*/i, '').trim();
+  } else if (cleanChar && new RegExp(`^${escapeRegexLiteral(cleanChar)}\\s*[:：]\\s*`, 'i').test(body)) {
+    speakerKind = 'char_name';
+    body = body.replace(new RegExp(`^${escapeRegexLiteral(cleanChar)}\\s*[:：]\\s*`, 'i'), '').trim();
+  } else {
+    const genM = body.match(/^([^\n:：.!?。！？"'“”‘’「」『』]{1,32})\s*[:：]\s*([\s\S]+)$/);
+    if (genM) {
+      speakerKind = 'generic_name';
+      body = genM[2].trim();
+    } else if (unwrapOneOuterEnvelope(body)) {
+      speakerKind = 'envelope';
+    }
+  }
+  body = stripOuterXmlEnvelopes(body);
+  const prefixLen = Math.max(0, msgText.length - body.length);
+  const incCompact = compactNormalizedProse(body);
+  const storedCompact = compactNormalizedProse(targetRaw);
+  const bodyContainedInTarget = Boolean(body && targetRaw && targetRaw.includes(body));
+  const normBodyContainedInTarget = Boolean(incCompact && storedCompact && storedCompact.includes(incCompact));
+  const targetHasCbs = /\{\{[\s\S]+?\}\}/.test(targetRaw);
+
+  let matchedChars = 0;
+  let firstMatchStart = -1;
+  let lastMatchEnd = -1;
+  if (incCompact.length >= 8 && storedCompact.length >= 8) {
+    let cursor = 0;
+    for (let off = 0; off < incCompact.length; off += 16) {
+      const piece = incCompact.slice(off, off + 16);
+      if (piece.length < 8) continue;
+      const pos = storedCompact.indexOf(piece, cursor);
+      if (pos >= 0) {
+        cursor = pos + piece.length;
+        matchedChars += piece.length;
+        if (firstMatchStart < 0) firstMatchStart = off;
+        lastMatchEnd = off + piece.length;
+      }
+    }
+  }
+  const matchedCoverage = incCompact.length > 0 ? Math.round((matchedChars / incCompact.length) * 100) / 100 : 0;
+  const leadingUnmatched = firstMatchStart >= 0 ? firstMatchStart : incCompact.length;
+  const trailingUnmatched = lastMatchEnd >= 0 ? Math.max(0, incCompact.length - lastMatchEnd) : incCompact.length;
+  return {
+    speakerKind,
+    prefixLen,
+    bodyLen: body.length,
+    targetLen: targetRaw.length,
+    bodyContainedInTarget,
+    normBodyContainedInTarget,
+    targetHasCbs,
+    matchedCoverage,
+    leadingUnmatched,
+    trailingUnmatched,
+    matched: Boolean(seqEntry && matchesWrappedOrSystemizedTurn(msg, seqEntry, { charName, allowSystemized })),
+  };
+}
+
+/**
+ * Unified optimal monotonic 1-to-1 alignment between rendered outgoing candidates and
+ * `storeTurnSequence` (Layer B). Maximizes `(matchedPairs, qualityScore, sumOfStoreIndices)` via
+ * bounded DP so:
+ * - A single stray match against an older repeated turn can NEVER exhaust `seqPos` and cascade-drop
+ *   subsequent valid turns,
+ * - Canonical IDs (`score: 1000`) and exact matches (`score: 100`) beat transformed matches (`score: 50`),
+ * - Ties prefer the newest store occurrences (preserving `R2-SYS-2` repeated-turn sliding).
+ */
+export function alignRenderedChatTurns(
+  candidates,
+  storeSeq,
+  { charName = '', allowSystemized = true, lockedSeqByCandIdx = null } = {}
+) {
+  const candList = Array.isArray(candidates) ? candidates : [];
+  const fullSeq = Array.isArray(storeSeq) ? storeSeq : [];
+  const assignedByRawIdx = new Map();
+  const fullStoreCountsByRawIdx = new Map();
+  if (candList.length === 0 || fullSeq.length === 0) {
+    return {
+      assignments: [],
+      assignedByRawIdx,
+      fullStoreMatchCount: 0,
+      alignedMatchCount: 0,
+      alignmentOnlyMissCount: 0,
+      fullStoreCountsByRawIdx,
+    };
+  }
+
+  // Bound DP window on massive multi-thousand-turn histories while keeping full accuracy on all active tails.
+  const maxStoreWindow = Math.max(candList.length + 80, 240);
+  const storeOffset = fullSeq.length > maxStoreWindow ? fullSeq.length - maxStoreWindow : 0;
+  const seq = storeOffset > 0 ? fullSeq.slice(storeOffset) : fullSeq;
+  const N = candList.length;
+  const M = seq.length;
+
+  // Precompute pairwise match scores + per-candidate full-store match counts
+  const scores = Array.from({ length: N }, () => new Int16Array(M));
+  let fullStoreMatchCount = 0;
+  for (let i = 0; i < N; i++) {
+    const c = candList[i];
+    const lockedGlobal = lockedSeqByCandIdx ? lockedSeqByCandIdx.get(i) : undefined;
+    const lockedLocal = Number.isInteger(lockedGlobal) ? lockedGlobal - storeOffset : -1;
+    const memo = typeof c.memo === 'string' ? c.memo.trim() : '';
+    let matchCount = 0;
+    for (let j = 0; j < M; j++) {
+      const se = seq[j];
+      if (lockedLocal >= 0) {
+        if (j === lockedLocal) {
+          scores[i][j] = 10000;
+          matchCount += 1;
+        }
+        continue;
+      }
+      if (memo && se.id) {
+        if (memo === se.id) {
+          scores[i][j] = 1000;
+          matchCount += 1;
+        }
+        continue;
+      }
+      if (matchesWrappedOrSystemizedTurn(c.msg, se, { charName, allowSystemized })) {
+        const plain = extractPlainTextFromMsg(c.msg);
+        const exactish =
+          plain === se.rawText ||
+          (se.rawText && plain.length <= se.rawText.length + 64 && plain.includes(se.rawText));
+        scores[i][j] = exactish ? 100 : 50;
+        matchCount += 1;
+      }
+    }
+    fullStoreCountsByRawIdx.set(c.rawIdx, matchCount);
+    if (matchCount > 0) fullStoreMatchCount += 1;
+  }
+
+  // 2D DP maximizing (pairs, totalScore, sumOfSeqIndices)
+  const stride = M + 1;
+  const dpPairs = new Int32Array((N + 1) * stride);
+  const dpScore = new Int32Array((N + 1) * stride);
+  const dpIdxSum = new Int32Array((N + 1) * stride);
+  const dpChoice = new Uint8Array((N + 1) * stride); // 0=skip i, 1=skip j, 2=match(i-1,j-1)
+
+  const isBetter = (pA, sA, iA, pB, sB, iB) => {
+    if (pA !== pB) return pA > pB;
+    if (sA !== sB) return sA > sB;
+    return iA > iB;
+  };
+
+  for (let i = 1; i <= N; i++) {
+    const rowScores = scores[i - 1];
+    for (let j = 1; j <= M; j++) {
+      const idx = i * stride + j;
+      const upIdx = (i - 1) * stride + j;
+      const leftIdx = i * stride + (j - 1);
+
+      let bestP = dpPairs[upIdx];
+      let bestS = dpScore[upIdx];
+      let bestI = dpIdxSum[upIdx];
+      let bestC = 0;
+
+      if (isBetter(dpPairs[leftIdx], dpScore[leftIdx], dpIdxSum[leftIdx], bestP, bestS, bestI)) {
+        bestP = dpPairs[leftIdx];
+        bestS = dpScore[leftIdx];
+        bestI = dpIdxSum[leftIdx];
+        bestC = 1;
+      }
+
+      const pairScore = rowScores[j - 1];
+      if (pairScore > 0) {
+        const diagIdx = (i - 1) * stride + (j - 1);
+        const candP = dpPairs[diagIdx] + 1;
+        const candS = dpScore[diagIdx] + pairScore;
+        const candI = dpIdxSum[diagIdx] + (storeOffset + j - 1);
+        if (isBetter(candP, candS, candI, bestP, bestS, bestI)) {
+          bestP = candP;
+          bestS = candS;
+          bestI = candI;
+          bestC = 2;
+        }
+      }
+
+      dpPairs[idx] = bestP;
+      dpScore[idx] = bestS;
+      dpIdxSum[idx] = bestI;
+      dpChoice[idx] = bestC;
+    }
+  }
+
+  const assignments = [];
+  let ci = N;
+  let si = M;
+  while (ci > 0 && si > 0) {
+    const choice = dpChoice[ci * stride + si];
+    if (choice === 2) {
+      const cand = candList[ci - 1];
+      const globalSeqIdx = storeOffset + si - 1;
+      const se = fullSeq[globalSeqIdx];
+      assignments.push({ candIdx: ci - 1, rawIdx: cand.rawIdx, seqIdx: globalSeqIdx, seqEntry: se });
+      assignedByRawIdx.set(cand.rawIdx, { seqIdx: globalSeqIdx, seqEntry: se });
+      ci -= 1;
+      si -= 1;
+    } else if (choice === 0) {
+      ci -= 1;
+    } else {
+      si -= 1;
+    }
+  }
+  assignments.reverse();
+  const alignedMatchCount = assignments.length;
+  return {
+    assignments,
+    assignedByRawIdx,
+    fullStoreMatchCount,
+    alignedMatchCount,
+    alignmentOnlyMissCount: Math.max(0, fullStoreMatchCount - alignedMatchCount),
+    fullStoreCountsByRawIdx,
+  };
 }
 
 export function isChatTurnMessage(msg, chatMessageIds) {
@@ -1852,73 +2235,44 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
         )
     );
     if (hasSystemizedTurnInList) {
-      // Align backward from the latest live store turn so sliding windows with repeated text
-      // (e.g. `Open the door.` -> `Open the door.`) bind to the newest occurrence rather than
-      // the oldest historical turn (R2-SYS-2).
-      const matchedSeqPosByListIdx = new Map();
-      let seqCursor = storeSeqForSys.length - 1;
-      for (let idxPos = chatIndices.length - 1; idxPos >= 0; idxPos--) {
-        const ci = chatIndices[idxPos];
-        const cm = list[ci];
-        const cmId = rescuedAnchors.get(ci) || (typeof cm?.memo === 'string' ? cm.memo.trim() : '');
-        for (let s = seqCursor; s >= 0; s--) {
-          const se = storeSeqForSys[s];
-          const hit =
-            (cmId && se.id && cmId === se.id) ||
-            matchesWrappedOrSystemizedTurn(cm, se, { charName: charNameForSys, allowSystemized: true });
-          if (hit) {
-            matchedSeqPosByListIdx.set(ci, s);
-            seqCursor = s - 1;
-            break;
-          }
-        }
-      }
-      const matchedSeqSet = new Set(matchedSeqPosByListIdx.values());
+      // Unified optimal monotonic 1-to-1 alignment shared with admission (`alignRenderedChatTurns`, Layer B):
+      // Preserves existing canonical/anchored turns while optimally recovering systemized and stripped
+      // turns without greedy `seqPos` exhaustion, breaking repeated-turn ties toward newest entries (R2-SYS-2).
       const scanStart = newChatIdx >= 0 ? newChatIdx + 1 : 0;
-      const scanEnd = list.length - 1;
-      let addedSystemized = false;
-      let maxSeqSearch = storeSeqForSys.length - 1;
-      for (let i = scanEnd; i >= scanStart; i--) {
-        if (matchedSeqPosByListIdx.has(i)) {
-          maxSeqSearch = Math.min(maxSeqSearch, matchedSeqPosByListIdx.get(i) - 1);
-          continue;
-        }
-        if (existingSet.has(i)) continue;
+      const alignCandidates = [];
+      const lockedSeqByCandIdx = new Map();
+      const seqIdxById = new Map();
+      for (let s = 0; s < storeSeqForSys.length; s++) {
+        if (storeSeqForSys[s].id) seqIdxById.set(storeSeqForSys[s].id, s);
+      }
+      for (let i = scanStart; i < list.length; i++) {
         const m = list[i];
         if (!m || isNewChatMarker(m) || isJevcacheSyntheticMessage(m)) continue;
-        if (m.removable === false) continue;
-        // Recover both systemized turns (`role: 'system'`) AND unmarked stripped `user`/`assistant`
-        // turns chronologically alongside them so mixed `system_assist + marks:'none'` layouts never
-        // leave the real active user out of `chatIndices` (SYS-1).
+        if (m.removable === false && !existingSet.has(i)) continue;
         if (m.role !== 'system' && m.role !== 'user' && m.role !== 'assistant') continue;
         if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
         if (typeof m.memo === 'string' && NON_CHAT_MEMOS.has(m.memo)) continue;
-
-        let lowerSeqBound = 0;
-        let upperSeqBound = maxSeqSearch;
-        for (const [ci, sp] of matchedSeqPosByListIdx.entries()) {
-          if (ci < i && sp + 1 > lowerSeqBound) {
-            lowerSeqBound = sp + 1;
-          }
-          if (ci > i && sp - 1 < upperSeqBound) {
-            upperSeqBound = sp - 1;
-          }
+        const candIdx = alignCandidates.length;
+        const cmId = rescuedAnchors.get(i) || (typeof m.memo === 'string' ? m.memo.trim() : '');
+        alignCandidates.push({ rawIdx: i, msg: m, memo: cmId });
+        if (existingSet.has(i) && cmId && seqIdxById.has(cmId)) {
+          lockedSeqByCandIdx.set(candIdx, seqIdxById.get(cmId));
         }
-        for (let s = upperSeqBound; s >= lowerSeqBound; s--) {
-          if (matchedSeqSet.has(s)) continue;
-          const se = storeSeqForSys[s];
-          if (matchesWrappedOrSystemizedTurn(m, se, { charName: charNameForSys, allowSystemized: true })) {
-            chatIndices.push(i);
-            existingSet.add(i);
-            matchedSeqSet.add(s);
-            matchedSeqPosByListIdx.set(i, s);
-            if (se.id) {
-              rescuedAnchors.set(i, se.id);
-            }
-            maxSeqSearch = s - 1;
-            addedSystemized = true;
-            break;
-          }
+      }
+      const aligned = alignRenderedChatTurns(alignCandidates, storeSeqForSys, {
+        charName: charNameForSys,
+        allowSystemized: true,
+        lockedSeqByCandIdx,
+      });
+      let addedSystemized = false;
+      for (const asgn of aligned.assignments) {
+        if (!existingSet.has(asgn.rawIdx)) {
+          chatIndices.push(asgn.rawIdx);
+          existingSet.add(asgn.rawIdx);
+          addedSystemized = true;
+        }
+        if (asgn.seqEntry?.id && !rescuedAnchors.has(asgn.rawIdx)) {
+          rescuedAnchors.set(asgn.rawIdx, asgn.seqEntry.id);
         }
       }
       if (addedSystemized) {

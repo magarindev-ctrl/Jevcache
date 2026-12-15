@@ -19,7 +19,10 @@ import {
 import {
   DELTA_MSG_NAME,
   CONTINUE_SENTINEL,
+  alignRenderedChatTurns,
   cloneMessages,
+  diagnoseGreetingMatch,
+  diagnoseTurnCorrespondence,
   hasMultimodal,
   isJevcacheSyntheticMessage,
   matchesGreetingText,
@@ -251,11 +254,13 @@ export function createJevcacheController(api, options = {}) {
     const charNameForSys = scope?.charName || scope?.chatMeta?.charName || '';
     const sysScanStart = startIdx >= 0 ? startIdx : 0;
     const systemizedMatchesByIdx = new Map();
+    const sysFullStoreCountsByIdx = new Map();
     if (storeSeq && storeSeq.length > 0) {
-      // Align backward from the latest stored turn so sliding windows containing repeated text
-      // (e.g. `Open the door.` -> `Open the door.`) bind to the newest occurrence (R2-SYS-2).
-      let seqPos = storeSeq.length - 1;
-      for (let i = msgs.length - 1; i >= sysScanStart; i--) {
+      // Unified optimal monotonic 1-to-1 alignment (`alignRenderedChatTurns`, Layer B):
+      // Maximizes total valid chronological pairs while preferring canonical > exact > transformed
+      // matches and newest repeated occurrences (R2-SYS-2), preventing greedy `seqPos` exhaustion.
+      const sysCandidates = [];
+      for (let i = sysScanStart; i < msgs.length; i++) {
         const m = msgs[i];
         if (!m || m.role !== 'system' || m.removable === false || isJevcacheSyntheticMessage(m)) continue;
         if (m.memo === 'NewChat' || (typeof m.content === 'string' && m.content.trim() === '[Start a new chat]')) {
@@ -263,17 +268,24 @@ export function createJevcacheController(api, options = {}) {
         }
         if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
         if (typeof m.memo === 'string' && NON_CHAT_MEMOS_SET.has(m.memo)) continue;
-        for (let s = seqPos; s >= 0; s--) {
-          const se = storeSeq[s];
-          if (matchesWrappedOrSystemizedTurn(m, se, { charName: charNameForSys, allowSystemized: true })) {
-            systemizedMatchesByIdx.set(i, se);
-            seqPos = s - 1;
-            if (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0)) {
-              if (firstMarkedIdx < 0 || i < firstMarkedIdx) firstMarkedIdx = i;
-              if (i > lastMarkedIdx) lastMarkedIdx = i;
-              markedCount += 1;
-            }
-            break;
+        const mMemo = typeof m.memo === 'string' ? m.memo.trim() : '';
+        sysCandidates.push({ rawIdx: i, msg: m, memo: mMemo });
+      }
+      if (sysCandidates.length > 0) {
+        const aligned = alignRenderedChatTurns(sysCandidates, storeSeq, {
+          charName: charNameForSys,
+          allowSystemized: true,
+        });
+        for (const [rIdx, cnt] of aligned.fullStoreCountsByRawIdx.entries()) {
+          sysFullStoreCountsByIdx.set(rIdx, cnt);
+        }
+        for (const asgn of aligned.assignments) {
+          const m = msgs[asgn.rawIdx];
+          systemizedMatchesByIdx.set(asgn.rawIdx, asgn.seqEntry);
+          if (m && (m.removable === true || (typeof m.memo === 'string' && m.memo.trim().length > 0))) {
+            if (firstMarkedIdx < 0 || asgn.rawIdx < firstMarkedIdx) firstMarkedIdx = asgn.rawIdx;
+            if (asgn.rawIdx > lastMarkedIdx) lastMarkedIdx = asgn.rawIdx;
+            markedCount += 1;
           }
         }
       }
@@ -387,6 +399,7 @@ export function createJevcacheController(api, options = {}) {
         hasMemo,
         systemized: Boolean(sysEntry || unmatchedSys),
         unmatchedSystemized: Boolean(unmatchedSys),
+        fullStoreCandidateCount: sysFullStoreCountsByIdx.get(i) || 0,
         inChatWindow: isHistoricalBetweenMarkerAndActive,
         fallbackTurn: isFallbackTurn,
         textlessStructured: !txt && hasStructured,
@@ -2138,6 +2151,13 @@ export function createJevcacheController(api, options = {}) {
           continue;
         }
         if (!hasPrev || !turnMatchesPrevLookup(t, prevMemoSet, prevFpSet)) {
+          const sysFullCount = activeTurns.filter((x) => x.systemized && (x.fullStoreCandidateCount > 0 || !x.unmatchedSystemized)).length;
+          const sysAlignedCount = activeTurns.filter((x) => x.systemized && !x.unmatchedSystemized).length;
+          const mismatchComp = diagnoseTurnCorrespondence(
+            { role: t.outgoingRole || t.role, content: t.rawText || '' },
+            seq[i] || null,
+            { charName: scope?.charName || '', allowSystemized: true }
+          );
           return failResult('historical_store_mismatch', {
             ...baseDiag,
             mismatchTurnPosition: i,
@@ -2150,8 +2170,11 @@ export function createJevcacheController(api, options = {}) {
             mismatchUnmatchedSys: Boolean(t.unmatchedSystemized),
             strictMemoCount: activeTurns.filter((x) => x.hasMemo).length,
             strictSysCount: activeTurns.filter((x) => x.systemized).length,
-            sysMatchedCount: activeTurns.filter((x) => x.systemized && !x.unmatchedSystemized).length,
+            sysMatchedCount: sysAlignedCount,
+            sysFullStoreMatchCount: sysFullCount,
+            sysAlignmentOnlyMissCount: Math.max(0, sysFullCount - sysAlignedCount),
             mismatchShape: summarizeTurnShape(t.rawText || '', seq[i]?.rawText || ''),
+            mismatchComp: { ...mismatchComp, fullStoreCandidateCount: t.fullStoreCandidateCount || 0 },
             storeIdCount: scope.liveChatMessageIds ? scope.liveChatMessageIds.size : 0,
             greetingCandidatesCount: Array.isArray(scope.chatMeta?.greetingCandidates)
               ? scope.chatMeta.greetingCandidates.length
@@ -2285,6 +2308,16 @@ export function createJevcacheController(api, options = {}) {
             ? restTurns[0].rawIdx
             : -1,
       };
+      const openSysFullCount = rawStrictTurns.filter(
+        (x) => x.systemized && (x.fullStoreCandidateCount > 0 || !x.unmatchedSystemized)
+      ).length;
+      const openSysAlignedCount = rawStrictTurns.filter((x) => x.systemized && !x.unmatchedSystemized).length;
+      const greetingComp = diagnoseGreetingMatch(
+        openingTurn.rawText || '',
+        scope.chatMeta?.greetingCandidates || [],
+        scope?.charName || scope?.chatMeta?.charName || '',
+        { allowSystemizedPrefix: openingTurn.outgoingRole === 'system' }
+      );
       const openingDiag = {
         messageCount: Array.isArray(rawMessages) ? rawMessages.length : 0,
         strictTurnCount: rawStrictTurns.length,
@@ -2301,11 +2334,14 @@ export function createJevcacheController(api, options = {}) {
         mismatchUnmatchedSys: Boolean(openingTurn.unmatchedSystemized),
         strictMemoCount: rawStrictTurns.filter((x) => x.hasMemo).length,
         strictSysCount: rawStrictTurns.filter((x) => x.systemized).length,
-        sysMatchedCount: rawStrictTurns.filter((x) => x.systemized && !x.unmatchedSystemized).length,
+        sysMatchedCount: openSysAlignedCount,
+        sysFullStoreMatchCount: openSysFullCount,
+        sysAlignmentOnlyMissCount: Math.max(0, openSysFullCount - openSysAlignedCount),
         openingShape: summarizeTurnShape(
           openingTurn.rawText || '',
           Array.isArray(scope.chatMeta?.greetingCandidates) ? scope.chatMeta.greetingCandidates[0] || '' : ''
         ),
+        greetingComp,
         storeIdCount: scope.liveChatMessageIds ? scope.liveChatMessageIds.size : 0,
         greetingCandidatesCount: Array.isArray(scope.chatMeta?.greetingCandidates)
           ? scope.chatMeta.greetingCandidates.length
@@ -2379,6 +2415,7 @@ export function createJevcacheController(api, options = {}) {
         restFailHasMemo:
           restRes.details?.mismatchHasMemo ?? restRes.details?.finalTurnHasMemo ?? null,
         restFailShape: restRes.details?.mismatchShape ?? null,
+        restFailComp: restRes.details?.mismatchComp ?? null,
         observingTemplateCard: false,
       });
     }
