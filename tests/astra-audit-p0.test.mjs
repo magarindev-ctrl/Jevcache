@@ -10166,6 +10166,7 @@ test('Review #20 regressions: H6-R8 cold-start baseline guard, H6-R9 empty-conte
     const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 11000 });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -10242,6 +10243,7 @@ test('Review #20 regressions: H6-R8 cold-start baseline guard, H6-R9 empty-conte
     const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 12000 });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -10317,6 +10319,7 @@ test('Review #20 regressions: H6-R8 cold-start baseline guard, H6-R9 empty-conte
     const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 13000 });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -10429,6 +10432,7 @@ test('Review #21 regressions: H6-R11 greeting-only cold start, H6-R12 partially 
       const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 14000 });
       await ctrl.saveSettings({
         ...DEFAULT_SETTINGS,
+        strictScopeGuard: true,
         enabled: true,
         apiProvider: 'openrouter',
         insertPosition: 'before_last_user',
@@ -10501,6 +10505,7 @@ test('Review #21 regressions: H6-R11 greeting-only cold start, H6-R12 partially 
     const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 15000 });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -10602,6 +10607,7 @@ test('Review #22 regression: H6-R14 single-marker and single active-user layouts
       const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 16000 });
       await ctrl.saveSettings({
         ...DEFAULT_SETTINGS,
+        strictScopeGuard: true,
         enabled: true,
         apiProvider: 'openrouter',
         insertPosition: 'before_last_user',
@@ -10727,6 +10733,7 @@ test('Review #23 regressions: H6-R15 empty/greeting single-turn cold start, H6-R
         const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 17000 });
         await ctrl.saveSettings({
           ...DEFAULT_SETTINGS,
+          strictScopeGuard: true,
           enabled: true,
           apiProvider: 'openrouter',
           insertPosition: 'before_last_user',
@@ -10829,6 +10836,7 @@ test('Review #23 regressions: H6-R15 empty/greeting single-turn cold start, H6-R
     const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 17500 });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -10908,6 +10916,7 @@ test('Review #23 regressions: H6-R15 empty/greeting single-turn cold start, H6-R
     const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 18000 });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -11035,6 +11044,7 @@ test('Review #24 regressions: H6-R18 fully stripped & image-only multimodals, H6
         const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 19000 });
         await ctrl.saveSettings({
           ...DEFAULT_SETTINGS,
+          strictScopeGuard: true,
           enabled: true,
           apiProvider: 'openrouter',
           insertPosition: 'before_last_user',
@@ -11132,6 +11142,7 @@ test('Review #24 regressions: H6-R18 fully stripped & image-only multimodals, H6
     const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 19500 });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -11220,6 +11231,7 @@ test('Review #24 regressions: H6-R18 fully stripped & image-only multimodals, H6
     const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 20000 });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -11287,6 +11299,7 @@ test('Review #24 regressions: H6-R18 fully stripped & image-only multimodals, H6
     const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => 20500 });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -11409,6 +11422,7 @@ test('Review #25 regressions: H6-R22 shared preset cards & stripped forks, H6-R2
     const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -11587,6 +11601,7 @@ test('Review #25 regressions: H6-R22 shared preset cards & stripped forks, H6-R2
     const ctrl = createJevcacheController(api, { fetchFn: spyingFetch, nowFn: () => clock });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -11761,6 +11776,7 @@ test('Review #26 regressions: H6-R27 parent-at-fork isolation, H6-R28 repeated a
     const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -11880,6 +11896,7 @@ test('Review #26 regressions: H6-R27 parent-at-fork isolation, H6-R28 repeated a
     const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -12001,6 +12018,7 @@ test('Review #27 regressions: H6-R30 edited/deleted assistant dialogue integrity
       const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
       await ctrl.saveSettings({
         ...DEFAULT_SETTINGS,
+        strictScopeGuard: true,
         enabled: true,
         apiProvider: 'openrouter',
         insertPosition: 'before_last_user',
@@ -12098,6 +12116,7 @@ test('Review #27 regressions: H6-R30 edited/deleted assistant dialogue integrity
         const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
         await ctrl.saveSettings({
           ...DEFAULT_SETTINGS,
+          strictScopeGuard: true,
           enabled: true,
           apiProvider: 'openrouter',
           insertPosition: 'before_last_user',
@@ -12176,6 +12195,7 @@ test('Review #27 regressions: H6-R30 edited/deleted assistant dialogue integrity
       const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(capturedJev), nowFn: () => clock });
       await ctrl.saveSettings({
         ...DEFAULT_SETTINGS,
+        strictScopeGuard: true,
         enabled: true,
         apiProvider: 'openrouter',
         insertPosition: 'before_last_user',
@@ -12312,6 +12332,7 @@ test('Review #28 regressions: H6-R33 divergent unmarked assistant reply isolatio
           const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
           await ctrl.saveSettings({
             ...DEFAULT_SETTINGS,
+            strictScopeGuard: true,
             enabled: true,
             apiProvider: 'openrouter',
             insertPosition: 'before_last_user',
@@ -12396,6 +12417,7 @@ test('Review #28 regressions: H6-R33 divergent unmarked assistant reply isolatio
         });
         await ctrl.saveSettings({
           ...DEFAULT_SETTINGS,
+          strictScopeGuard: true,
           enabled: true,
           apiProvider: 'openrouter',
           insertPosition: 'before_last_user',
@@ -12544,6 +12566,7 @@ test('Review #29 regressions: H6-R35 Continue sentinel divergent assistant isola
     const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -12709,6 +12732,7 @@ test('Review #30 regressions: H6-R37 single-marker trailing validation, H6-R38 u
     const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -12944,6 +12968,7 @@ test('Review #31 regressions: H6-R39 quoted/ellipsis dialogue isolation, H6-R40 
             const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
             await ctrl.saveSettings({
               ...DEFAULT_SETTINGS,
+              strictScopeGuard: true,
               enabled: true,
               apiProvider: 'openrouter',
               insertPosition: 'before_last_user',
@@ -13023,6 +13048,7 @@ test('Review #31 regressions: H6-R39 quoted/ellipsis dialogue isolation, H6-R40 
       const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
       await ctrl.saveSettings({
         ...DEFAULT_SETTINGS,
+        strictScopeGuard: true,
         enabled: true,
         apiProvider: 'openrouter',
         insertPosition: 'before_last_user',
@@ -13135,6 +13161,7 @@ test('Review #32 regressions: H6-R41 unchanged rescued user isolation, H6-R42 br
     const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
     await ctrl.saveSettings({
       ...DEFAULT_SETTINGS,
+      strictScopeGuard: true,
       enabled: true,
       apiProvider: 'openrouter',
       insertPosition: 'before_last_user',
@@ -13241,6 +13268,7 @@ test('Review #32 regressions: H6-R41 unchanged rescued user isolation, H6-R42 br
           const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
           await ctrl.saveSettings({
             ...DEFAULT_SETTINGS,
+            strictScopeGuard: true,
             enabled: true,
             apiProvider: 'openrouter',
             insertPosition: 'before_last_user',
@@ -13319,6 +13347,7 @@ test('Review #32 regressions: H6-R41 unchanged rescued user isolation, H6-R42 br
       const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
       await ctrl.saveSettings({
         ...DEFAULT_SETTINGS,
+        strictScopeGuard: true,
         enabled: true,
         apiProvider: 'openrouter',
         insertPosition: 'before_last_user',
@@ -13451,6 +13480,7 @@ test('Review #33 regressions: H6-R44 exact structural prefill labels rejecting [
           const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
           await ctrl.saveSettings({
             ...DEFAULT_SETTINGS,
+            strictScopeGuard: true,
             enabled: true,
             apiProvider: 'openrouter',
             insertPosition: 'before_last_user',
@@ -13530,6 +13560,7 @@ test('Review #33 regressions: H6-R44 exact structural prefill labels rejecting [
         const ctrl = createJevcacheController(api, { fetchFn: makeMockFetch(), nowFn: () => clock });
         await ctrl.saveSettings({
           ...DEFAULT_SETTINGS,
+          strictScopeGuard: true,
           enabled: true,
           apiProvider: 'openrouter',
           insertPosition: 'before_last_user',

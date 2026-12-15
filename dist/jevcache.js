@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.4.13
+//@display-name Jevcache v0.4.14
 //@api 3.0
-//@version 0.4.13
+//@version 0.4.14
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.4.13';
+const VERSION = '0.4.14';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -124,7 +124,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   lorebookPoolMinTokens: 400,
   maxLorebookPoolTokens: 12000,
   maxLorebookPoolEntries: 24,
-  strictScopeGuard: true,
+  strictScopeGuard: false,
   debugLogging: true,
 });
 
@@ -308,7 +308,7 @@ function normalizeSettings(raw) {
       100,
       true
     ),
-    strictScopeGuard: input.strictScopeGuard !== false,
+    strictScopeGuard: input.strictScopeGuard === true,
     debugLogging: input.debugLogging !== false,
   };
 }
@@ -24451,7 +24451,7 @@ function createSettingsUI(controller) {
 
     const strictScopeGuardCheck = el('input', {
       type: 'checkbox',
-      checked: draft.strictScopeGuard !== false,
+      checked: draft.strictScopeGuard === true,
       onChange: (e) => {
         draft.strictScopeGuard = e.target.checked;
       },
@@ -24495,7 +24495,7 @@ function createSettingsUI(controller) {
       ]),
       el('label', { className: 'jc-check' }, [
         strictScopeGuardCheck,
-        '채팅방 교차 오염 엄격 검증 (권장 · 외부 메모리/특수 프리셋과 충돌해 패스스루가 반복되면 끌 수 있음)',
+        '채팅방 교차 오염 엄격 검증 (고급 · 기본 꺼짐 · 멀티탭/특수 환경에서 매 턴 저장소 1:1 대조가 필요할 때만 켜기)',
       ]),
       el('div', { className: 'jc-field' }, [
         el('label', { text: '변경 자료 블럭 삽입 위치' }),
@@ -26470,6 +26470,76 @@ function createJevcacheController(api, options = {}) {
     );
   }
 
+  /**
+   * Lightweight default guard (when `strictScopeGuard` is off): never blocks real RisuAI chats
+   * regardless of `sendChatAsSystem`, `editprocess`, or external memory plugins, while still
+   * safely passing through tiny auxiliary plugin requests (<= 3 messages, no chat markers, no
+   * match to active user) accidentally sent under `modelMode === 'model'`.
+   */
+  function evaluateLightweightAuxiliaryGuard(rawMessages, scope, prevScopeState) {
+    const ok = { mismatch: false, reason: null, details: null, newlyConfirmedCards: [], observeCandidates: [] };
+    if (!Array.isArray(rawMessages) || rawMessages.length === 0 || rawMessages.length > 3) {
+      return ok;
+    }
+    const chatIds = scope?.chatMessageIds;
+    const hasChatSignal = rawMessages.some(
+      (m) =>
+        m &&
+        (m.removable === true ||
+          m.memo === 'NewChat' ||
+          (m.role === 'system' && typeof m.content === 'string' && m.content.trim() === '[Start a new chat]') ||
+          (typeof m.memo === 'string' && chatIds && chatIds.has(m.memo.trim())))
+    );
+    if (hasChatSignal) return ok;
+
+    const storeCount = Number(scope?.chatMeta?.storeMessageCount || 0);
+    const prevRawLen = Array.isArray(prevScopeState?.lastRawMessages)
+      ? prevScopeState.lastRawMessages.length
+      : 0;
+    if (storeCount < 2 && prevRawLen < 6) return ok;
+
+    const lastUserData =
+      typeof scope?.chatMeta?.lastActiveUserData === 'string'
+        ? scope.chatMeta.lastActiveUserData.trim()
+        : '';
+    const seq = Array.isArray(scope?.chatMeta?.storeTurnSequence) ? scope.chatMeta.storeTurnSequence : [];
+    const charName = scope?.charName || scope?.chatMeta?.charName || '';
+    const checkTargets = [];
+    if (lastUserData) {
+      checkTargets.push({ role: 'user', rawText: lastUserData, fp: `user\0${lastUserData}` });
+    }
+    for (let i = Math.max(0, seq.length - 2); i < seq.length; i++) {
+      if (seq[i]?.rawText) checkTargets.push(seq[i]);
+    }
+    if (checkTargets.length === 0 && prevRawLen < 6) return ok;
+    if (checkTargets.length > 0) {
+      const matchesRecent = rawMessages.some((m) => {
+        if (!m) return false;
+        const txt = extractMessageTextForScope(m);
+        for (const targetSeq of checkTargets) {
+          if (txt && targetSeq.rawText && txt.includes(targetSeq.rawText)) return true;
+          if (matchesWrappedOrSystemizedTurn(m, targetSeq, { charName, allowSystemized: true })) {
+            return true;
+          }
+        }
+        return false;
+      });
+      if (matchesRecent) return ok;
+    }
+
+    return {
+      mismatch: true,
+      reason: 'auxiliary_plugin_request',
+      details: {
+        messageCount: rawMessages.length,
+        storeMessageCount: storeCount,
+        prevRawLen,
+      },
+      newlyConfirmedCards: [],
+      observeCandidates: [],
+    };
+  }
+
   function evaluateScopeStoreCorrespondenceMismatch(incomingTurns, scope, prevScopeState, rawMessages = null) {
     const okResult = (newlyConfirmedCards = []) => ({
       mismatch: false,
@@ -28029,14 +28099,14 @@ function createJevcacheController(api, options = {}) {
             return [...headPart, ...sealedTail.messages];
           }
           const correspondence =
-            settings.strictScopeGuard === false
-              ? { mismatch: false, reason: null, details: null, newlyConfirmedCards: [], observeCandidates: [] }
-              : evaluateScopeStoreCorrespondenceMismatch(
+            settings.strictScopeGuard === true
+              ? evaluateScopeStoreCorrespondenceMismatch(
                   incomingTurns,
                   scope,
                   prevScopeState,
                   messages
-                );
+                )
+              : evaluateLightweightAuxiliaryGuard(messages, scope, prevScopeState);
           if (correspondence.mismatch) {
             if (correspondence.observeCandidates.length > 0) {
               recordPendingTemplateCardObservations(scope.scopeKey, correspondence.observeCandidates);

@@ -219,6 +219,7 @@ test('P0-A & P0-B: 36-segment RisuAI preset with unmarked 333-char #31 assistant
     apiProvider: 'openrouter',
     blueprintReuseEnabled: false,
     tailOptimizationEnabled: true,
+    strictScopeGuard: true,
   });
   await ctrl.saveApiKey('sk-or-v1-test-36seg', 'openrouter');
   await ctrl.manualResetCurrentScope();
@@ -301,7 +302,7 @@ test('P0-B: #31 structural stub (<thought>) followed by #32..#36 user cards work
       getCurrentLorebookEntries: async () => [],
     };
     const ctrl = createJevcacheController(api, { fetchFn: makeMockJevFetch(), nowFn: () => 50_000 });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
     await ctrl.saveApiKey('sk-or-v1-test-stub', 'openrouter');
     await ctrl.handleBeforeRequest(t1.messages, 'model');
     assert.equal((await ctrl.getLogs())[0].event, 'request.baseline_created');
@@ -334,7 +335,7 @@ test('P0-B: #31 structural stub (<thought>) followed by #32..#36 user cards work
       getCurrentLorebookEntries: async () => [],
     };
     const ctrl = createJevcacheController(api, { fetchFn: makeMockJevFetch(), nowFn: () => clock });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
     await ctrl.saveApiKey('sk-or-v1-test-fork', 'openrouter');
 
     const getBState = () =>
@@ -408,7 +409,7 @@ test('P0-C: Character firstMessage / alternateGreetings with CBS expansion pass 
   };
 
   const ctrl = createJevcacheController(api, { fetchFn: makeMockJevFetch(), nowFn: () => clock });
-  await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+  await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
   await ctrl.saveApiKey('sk-or-v1-test-greet', 'openrouter');
 
   // Chat 1 with character greeting (`removable: true`, NO memo, absent from `chat.message`) -> baseline_created!
@@ -469,7 +470,7 @@ test('P0-C: Wrapped assistant history, sendChatAsSystem history, and stripped pr
       getCurrentLorebookEntries: async () => [],
     };
     const ctrl = createJevcacheController(api, { fetchFn: makeMockJevFetch(), nowFn: () => 300_000 });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
     await ctrl.saveApiKey('sk-or-v1-test-wrap', 'openrouter');
     await ctrl.handleBeforeRequest(t1.messages, 'model');
     assert.equal(
@@ -628,7 +629,7 @@ test('P0-C: Wrapped assistant history, sendChatAsSystem history, and stripped pr
       getCurrentLorebookEntries: async () => [],
     };
     const ctrl = createJevcacheController(api, { fetchFn: makeMockJevFetch(), nowFn: () => clock });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
     await ctrl.saveApiKey('sk-or-v1-test-stripped', 'openrouter');
 
     const t1 = build36SegPreset({ turnNum: 2, hp: 100, marks: 'none', includeNewChatMarker: false, includeEarlyAssistant: true });
@@ -843,7 +844,7 @@ test('P1-B & P0-A: Hook permission denial, non-destructive manualResetCurrentSco
       getCurrentLorebookEntries: async () => [],
     };
     const ctrl = createJevcacheController(api, { fetchFn: makeMockJevFetch(), nowFn: () => 500_000 });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, debugLogging: false });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, debugLogging: false });
     await ctrl.clearLogs();
     await ctrl.handleBeforeRequest(t1.messages, 'model');
     assert.deepEqual(await ctrl.getLogs(), [], 'debugLogging=false must write ZERO passthrough logs');
@@ -940,7 +941,7 @@ test('TEST-1: Exact 36-segment production layout (#31 assistant at index 30, 333
       getCurrentLorebookEntries: async () => [],
     };
     const ctrl = createJevcacheController(api, { fetchFn: makeMockJevFetch(), nowFn: () => clock });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
     await ctrl.saveApiKey('sk-or-v1-test-exact36', 'openrouter');
 
     const t2 = build36SegPreset({ turnNum: 2, hp: 100, extraPreLoreCount: 13, marks: mode.marks, historyTransform: mode.historyTransform });
@@ -1028,7 +1029,7 @@ test('Review #1 P0 regressions (H6-1..H6-5): cross-chat isolation holds against 
         return makeMockJevFetch()(url, opts);
       },
     });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false, ...cfg });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false, ...cfg });
     await ctrl.saveApiKey('sk-or-v1-h6-test', 'openrouter');
     const getState = () => [...local.values()].find((v) => v?.scopeKey?.endsWith('chat:B'));
     const send = async (messages) => {
@@ -1641,7 +1642,7 @@ test('Review #2 regressions (R2-H6-1..5, R2-BP-1..3, R2-SYS-1..2, R2-TEMPLATE-1,
         return makeMockJevFetch()(url, opts);
       },
     });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false, ...cfg });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false, ...cfg });
     await ctrl.saveApiKey('sk-or-v1-r2-test', 'openrouter');
     const getState = () => [...local.values()].find((v) => v?.scopeKey?.endsWith('chat:B'));
     const send = async (messages) => {
@@ -2059,7 +2060,7 @@ test('v0.4.2 live opening-greeting recovery: CBS/editrequest matching, lorebook-
       getCurrentLorebookEntries: async () => [],
     };
     const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
     await ctrl.saveApiKey('sk-or-v1-v042-cbs', 'openrouter');
 
     const staticPre = Array.from({ length: 10 }, (_, idx) => sys(`# Static World Block ${idx}\n${'Fixed lore.\n'.repeat(15)}`));
@@ -2112,7 +2113,7 @@ test('v0.4.2 live opening-greeting recovery: CBS/editrequest matching, lorebook-
       getCurrentLorebookEntries: async () => [],
     };
     const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
     await ctrl.saveApiKey('sk-or-v1-v042-lua', 'openrouter');
 
     const pre32 = Array.from({ length: 32 }, (_, idx) => sys(`# Pre ${idx}\n${'Stable world context.\n'.repeat(8)}`));
@@ -2247,7 +2248,7 @@ test('v0.4.2 live opening-greeting recovery: CBS/editrequest matching, lorebook-
       getCurrentLorebookEntries: async () => [],
     };
     const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
     await ctrl.saveApiKey('sk-or-v1-v042-dual', 'openrouter');
 
     const head = sys(`# System\n${'Static prompt.\n'.repeat(20)}`);
@@ -2307,7 +2308,7 @@ test('v0.4.2 live opening-greeting recovery: CBS/editrequest matching, lorebook-
       getCurrentLorebookEntries: async () => [],
     };
     const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
     await ctrl.saveApiKey('sk-or-v1-v042-h6', 'openrouter');
 
     const head = sys(`# System\n${'World.\n'.repeat(20)}`);
@@ -2466,7 +2467,7 @@ test('v0.4.3 real RisuAI sendChatAsSystem + sendName + editprocess stripping + s
       getCurrentLorebookEntries: async () => [],
     };
     const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
     await ctrl.saveApiKey('sk-or-v1-v043-sys', 'openrouter');
 
     const pre = Array.from({ length: 12 }, (_, idx) => sys(`# World ${idx}\n${'Lore line.\n'.repeat(10)}`));
@@ -2525,7 +2526,7 @@ test('v0.4.3 real RisuAI sendChatAsSystem + sendName + editprocess stripping + s
       getCurrentLorebookEntries: async () => [],
     };
     const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
     await ctrl.saveApiKey('sk-or-v1-v043-luasys', 'openrouter');
 
     const pre = Array.from({ length: 10 }, (_, idx) => sys(`# Pre ${idx}\n${'World.\n'.repeat(10)}`));
@@ -2688,7 +2689,7 @@ test('v0.4.3 real RisuAI sendChatAsSystem + sendName + editprocess stripping + s
       getCurrentLorebookEntries: async () => [],
     };
     const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
     await ctrl.saveApiKey('sk-or-v1-v044-gt', 'openrouter');
 
     const pre = Array.from({ length: 10 }, (_, idx) => sys(`# World ${idx}\n${'Fixed lore.\n'.repeat(10)}`));
@@ -2859,7 +2860,7 @@ test('v0.4.5 Astra Layer A + Layer B: persona+editprocess, start/end Markdown/fo
       getCurrentLorebookEntries: async () => [],
     };
     const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
-    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, strictScopeGuard: true, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
     await ctrl.saveApiKey('sk-or-v1-v045-e2e', 'openrouter');
 
     const pre = Array.from({ length: 8 }, (_, i) => sys(`# Pre ${i}\n${'Lore.\n'.repeat(10)}`));
@@ -3670,8 +3671,8 @@ test('v0.4.13: wrapped active user inside structured Depth-1 assistant card + tr
     'v0.4.13: Wrapped active user inside structured Depth-1 assistant card after 4+ verified turns must pass immediately with strictScopeGuard=true'
   );
 
-  // Verify `strictScopeGuard: false` allows opting out of strict correspondence passthrough
-  assert.equal(DEFAULT_SETTINGS.strictScopeGuard, true, 'v0.4.13: strictScopeGuard must default to true');
+  // Verify `strictScopeGuard` defaults to `false` (v0.4.14) and bypasses strict correspondence cleanly
+  assert.equal(DEFAULT_SETTINGS.strictScopeGuard, false, 'v0.4.14: strictScopeGuard must default to false');
   await ctrl.manualResetCurrentScope();
   await ctrl.saveSettings({
     ...DEFAULT_SETTINGS,
@@ -3690,5 +3691,103 @@ test('v0.4.13: wrapped active user inside structured Depth-1 assistant card + tr
     log2.event,
     'request.baseline_created',
     'v0.4.13: strictScopeGuard=false must bypass scope_correspondence passthrough cleanly'
+  );
+});
+
+test('v0.4.14: default strictScopeGuard=false never blocks exotic real chats on Turn 1 while lightweight guard still isolates tiny non-chat auxiliary plugin requests', async () => {
+  const local = new Map();
+  const plugin = new Map();
+  let clock = 1_780_000_000_000;
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const user = (content, extra = {}) => ({ role: 'user', content, ...extra });
+  const bot = (content, extra = {}) => ({ role: 'assistant', content, ...extra });
+
+  const chat = {
+    id: 'chat-v414',
+    message: [
+      { role: 'user', data: '첫 번째 입력', chatId: 'u1' },
+      { role: 'assistant', data: '첫 번째 답변', chatId: 'a1' },
+      { role: 'user', data: '두 번째 입력', chatId: 'u2' },
+    ],
+  };
+  const api = {
+    getCurrentCharacterIndex: async () => 0,
+    getCurrentChatIndex: async () => 0,
+    getCharacterFromIndex: async () => ({ chaId: 'char-v414', name: '하은', chats: [chat] }),
+    getChatFromIndex: async () => chat,
+    getCurrentLorebookEntries: async () => [],
+    getLocalPluginStorage: async () => makeMapDriver(local),
+    pluginStorage: makeMapDriver(plugin),
+  };
+
+  const ctrl = createJevcacheController(api, { fetchFn: makeMockJevFetch(), nowFn: () => clock });
+  // Use pure DEFAULT_SETTINGS (strictScopeGuard defaults to false)
+  await ctrl.saveSettings({
+    ...DEFAULT_SETTINGS,
+    enabled: true,
+    debugLogging: true,
+    tailOptimizationEnabled: false,
+    blueprintReuseEnabled: false,
+  });
+  await ctrl.saveApiKey('sk-or-v1-test-v414', 'openrouter');
+
+  // 1. Exotic real chat with unmarked Depth-1 assistant card + 333-char post-chat assistant card ->
+  //    MUST create baseline IMMEDIATELY on Turn 1 (zero passthroughs)!
+  const exoticRealChat = [
+    sys(STATIC_SYSTEM_PREFIX),
+    sys('하은: 루아가 생성한 오프닝입니다.', { removable: true }),
+    sys('user: 편집된 첫 번째 입력', { removable: true }),
+    sys('assistant: 편집된 첫 번째 답변', { removable: true }),
+    bot('[External Memory Plugin]\n현재 입력 래핑: 전혀 다른 형태로 변형된 입력\n장면: 교실\n시간: 저녁'),
+    bot('알겠습니다. 서술 지침과 캐릭터 성격을 유지하며 다음 장면을 자연스럽게 이어서 작성하겠습니다. '.repeat(4).trim()),
+    user('Post directive card'),
+  ];
+  await ctrl.handleBeforeRequest(exoticRealChat, 'model');
+  const ev1 = (await ctrl.getLogs())[0];
+  assert.equal(
+    ev1.event,
+    'request.baseline_created',
+    'v0.4.14: Default settings must immediately create baseline on Turn 1 without strict passthrough'
+  );
+  const scopeStateBeforeAux = [...local.values()]
+    .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+    .find((x) => x && x.scopeKey?.endsWith('chat-v414'));
+  assert.ok(scopeStateBeforeAux, 'Baseline ScopeState must exist after Turn 1');
+
+  // 2. Stray 2-message non-chat auxiliary plugin request sent mistakenly under `modelMode === "model"` ->
+  //    lightweight guard MUST passthrough with `auxiliary_plugin_request` without touching ScopeState!
+  clock += 30_000;
+  const auxReq = [
+    sys('Translate the following paragraph into natural English. Return only the translation.'),
+    user('오늘 날씨가 정말 좋네요.'),
+  ];
+  const auxOut = await ctrl.handleBeforeRequest(auxReq, 'model');
+  assert.deepEqual(auxOut, auxReq, 'v0.4.14: Stray 2-message auxiliary plugin call must pass through untouched');
+  const evAux = (await ctrl.getLogs())[0];
+  assert.equal(evAux.event, 'request.passthrough');
+  assert.equal(evAux.details.reason, 'auxiliary_plugin_request');
+  const scopeStateAfterAux = [...local.values()]
+    .map((v) => (typeof v === 'string' && v.startsWith('{') ? JSON.parse(v) : v))
+    .find((x) => x && x.scopeKey?.endsWith('chat-v414'));
+  assert.deepEqual(
+    scopeStateAfterAux,
+    scopeStateBeforeAux,
+    'v0.4.14: Auxiliary plugin passthrough must leave ScopeState completely untouched'
+  );
+
+  // 3. Real short chat (<= 3 messages) that contains active user text OR removable/NewChat marker ->
+  //    MUST NEVER be blocked by lightweight guard!
+  await ctrl.manualResetCurrentScope();
+  clock += 30_000;
+  const shortRealChat = [
+    sys(STATIC_SYSTEM_PREFIX),
+    user('두 번째 입력'),
+  ];
+  await ctrl.handleBeforeRequest(shortRealChat, 'model');
+  const evShort = (await ctrl.getLogs())[0];
+  assert.equal(
+    evShort.event,
+    'request.baseline_created',
+    'v0.4.14: Real short chat matching active user text must NEVER be blocked by lightweight guard'
   );
 });

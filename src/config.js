@@ -1,4 +1,4 @@
-export const VERSION = '0.4.13';
+export const VERSION = '0.4.14';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -123,7 +123,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   lorebookPoolMinTokens: 400,
   maxLorebookPoolTokens: 12000,
   maxLorebookPoolEntries: 24,
-  strictScopeGuard: true,
+  strictScopeGuard: false,
   debugLogging: true,
 });
 
@@ -309,7 +309,7 @@ export function normalizeSettings(raw) {
       100,
       true
     ),
-    strictScopeGuard: input.strictScopeGuard !== false,
+    strictScopeGuard: input.strictScopeGuard === true,
     debugLogging: input.debugLogging !== false,
   };
 }

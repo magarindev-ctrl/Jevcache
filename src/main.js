@@ -1455,6 +1455,76 @@ export function createJevcacheController(api, options = {}) {
     );
   }
 
+  /**
+   * Lightweight default guard (when `strictScopeGuard` is off): never blocks real RisuAI chats
+   * regardless of `sendChatAsSystem`, `editprocess`, or external memory plugins, while still
+   * safely passing through tiny auxiliary plugin requests (<= 3 messages, no chat markers, no
+   * match to active user) accidentally sent under `modelMode === 'model'`.
+   */
+  function evaluateLightweightAuxiliaryGuard(rawMessages, scope, prevScopeState) {
+    const ok = { mismatch: false, reason: null, details: null, newlyConfirmedCards: [], observeCandidates: [] };
+    if (!Array.isArray(rawMessages) || rawMessages.length === 0 || rawMessages.length > 3) {
+      return ok;
+    }
+    const chatIds = scope?.chatMessageIds;
+    const hasChatSignal = rawMessages.some(
+      (m) =>
+        m &&
+        (m.removable === true ||
+          m.memo === 'NewChat' ||
+          (m.role === 'system' && typeof m.content === 'string' && m.content.trim() === '[Start a new chat]') ||
+          (typeof m.memo === 'string' && chatIds && chatIds.has(m.memo.trim())))
+    );
+    if (hasChatSignal) return ok;
+
+    const storeCount = Number(scope?.chatMeta?.storeMessageCount || 0);
+    const prevRawLen = Array.isArray(prevScopeState?.lastRawMessages)
+      ? prevScopeState.lastRawMessages.length
+      : 0;
+    if (storeCount < 2 && prevRawLen < 6) return ok;
+
+    const lastUserData =
+      typeof scope?.chatMeta?.lastActiveUserData === 'string'
+        ? scope.chatMeta.lastActiveUserData.trim()
+        : '';
+    const seq = Array.isArray(scope?.chatMeta?.storeTurnSequence) ? scope.chatMeta.storeTurnSequence : [];
+    const charName = scope?.charName || scope?.chatMeta?.charName || '';
+    const checkTargets = [];
+    if (lastUserData) {
+      checkTargets.push({ role: 'user', rawText: lastUserData, fp: `user\0${lastUserData}` });
+    }
+    for (let i = Math.max(0, seq.length - 2); i < seq.length; i++) {
+      if (seq[i]?.rawText) checkTargets.push(seq[i]);
+    }
+    if (checkTargets.length === 0 && prevRawLen < 6) return ok;
+    if (checkTargets.length > 0) {
+      const matchesRecent = rawMessages.some((m) => {
+        if (!m) return false;
+        const txt = extractMessageTextForScope(m);
+        for (const targetSeq of checkTargets) {
+          if (txt && targetSeq.rawText && txt.includes(targetSeq.rawText)) return true;
+          if (matchesWrappedOrSystemizedTurn(m, targetSeq, { charName, allowSystemized: true })) {
+            return true;
+          }
+        }
+        return false;
+      });
+      if (matchesRecent) return ok;
+    }
+
+    return {
+      mismatch: true,
+      reason: 'auxiliary_plugin_request',
+      details: {
+        messageCount: rawMessages.length,
+        storeMessageCount: storeCount,
+        prevRawLen,
+      },
+      newlyConfirmedCards: [],
+      observeCandidates: [],
+    };
+  }
+
   function evaluateScopeStoreCorrespondenceMismatch(incomingTurns, scope, prevScopeState, rawMessages = null) {
     const okResult = (newlyConfirmedCards = []) => ({
       mismatch: false,
@@ -3014,14 +3084,14 @@ export function createJevcacheController(api, options = {}) {
             return [...headPart, ...sealedTail.messages];
           }
           const correspondence =
-            settings.strictScopeGuard === false
-              ? { mismatch: false, reason: null, details: null, newlyConfirmedCards: [], observeCandidates: [] }
-              : evaluateScopeStoreCorrespondenceMismatch(
+            settings.strictScopeGuard === true
+              ? evaluateScopeStoreCorrespondenceMismatch(
                   incomingTurns,
                   scope,
                   prevScopeState,
                   messages
-                );
+                )
+              : evaluateLightweightAuxiliaryGuard(messages, scope, prevScopeState);
           if (correspondence.mismatch) {
             if (correspondence.observeCandidates.length > 0) {
               recordPendingTemplateCardObservations(scope.scopeKey, correspondence.observeCandidates);

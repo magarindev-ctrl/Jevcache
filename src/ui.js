@@ -876,7 +876,7 @@ export function createSettingsUI(controller) {
 
     const strictScopeGuardCheck = el('input', {
       type: 'checkbox',
-      checked: draft.strictScopeGuard !== false,
+      checked: draft.strictScopeGuard === true,
       onChange: (e) => {
         draft.strictScopeGuard = e.target.checked;
       },
@@ -920,7 +920,7 @@ export function createSettingsUI(controller) {
       ]),
       el('label', { className: 'jc-check' }, [
         strictScopeGuardCheck,
-        '채팅방 교차 오염 엄격 검증 (권장 · 외부 메모리/특수 프리셋과 충돌해 패스스루가 반복되면 끌 수 있음)',
+        '채팅방 교차 오염 엄격 검증 (고급 · 기본 꺼짐 · 멀티탭/특수 환경에서 매 턴 저장소 1:1 대조가 필요할 때만 켜기)',
       ]),
       el('div', { className: 'jc-field' }, [
         el('label', { text: '변경 자료 블럭 삽입 위치' }),
