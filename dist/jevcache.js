@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.5.4
+//@display-name Jevcache v0.5.5
 //@api 3.0
-//@version 0.5.4
+//@version 0.5.5
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.5.4';
+const VERSION = '0.5.5';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -74,7 +74,7 @@ const DELTA_TAGS = Object.freeze({
 });
 const ACTIVE_LOREBOOK_MSG_NAME = '__jevcache_active_lorebook__';
 const LOREBOOK_POOL_MSG_NAME = '__jevcache_lorebook_pool__';
-const LOREBOOK_ISOLATION_VERSION = 2;
+const LOREBOOK_ISOLATION_VERSION = 3;
 const LOREBOOK_TAGS = Object.freeze({
   activeEnvelope: 'active_lorebook_context',
   activeEntry: 'active_lorebook',
@@ -4968,6 +4968,88 @@ function countMatchedAnchorsInOrder(text, anchors) {
   return matched;
 }
 
+function commonEdgeChars(a, b) {
+  const minLen = Math.min(a.length, b.length);
+  let pre = 0;
+  while (pre < minLen && a.charCodeAt(pre) === b.charCodeAt(pre)) pre += 1;
+  let suf = 0;
+  while (
+    suf < minLen - pre &&
+    a.charCodeAt(a.length - 1 - suf) === b.charCodeAt(b.length - 1 - suf)
+  ) {
+    suf += 1;
+  }
+  return pre + suf;
+}
+
+/**
+ * Conservative Pattern A matcher for standalone plain-text lorebooks that had a small in-place
+ * edit or tag injection (e.g. RisuAI `editprocess` regex or sibling plugin `[...]` insertion)
+ * while keeping the exact opening/closing boundaries and >= 85% ordered content intact.
+ */
+function matchesEditedPlainStandaloneLorebook(msg, needle) {
+  if (needle.length < 200) return false;
+  if (msg.length < needle.length * 0.75 || msg.length > needle.length * 1.35) return false;
+
+  const tplLines = needle.split('\n');
+  const msgLines = msg.split('\n');
+  if (tplLines.length === 1 && msgLines.length === 1) {
+    if (needle.length < 400) return false;
+    if (!msg.startsWith(needle.slice(0, 24)) || !msg.endsWith(needle.slice(-24))) return false;
+    return commonEdgeChars(needle, msg) / Math.max(needle.length, msg.length) >= 0.85;
+  }
+
+  if (msgLines[0] !== tplLines[0]) return false;
+  const lastLineSame = msgLines[msgLines.length - 1] === tplLines[tplLines.length - 1];
+  if (!lastLineSame && !(needle.length >= 400 && msg.endsWith(needle.slice(-24)))) return false;
+
+  let ti = 0;
+  let mi = 0;
+  let matchedChars = 0;
+  const maxLookahead = 8;
+
+  while (ti < tplLines.length && mi < msgLines.length) {
+    if (tplLines[ti] === msgLines[mi]) {
+      matchedChars += tplLines[ti].length;
+      ti += 1;
+      mi += 1;
+      continue;
+    }
+    let bestDt = -1;
+    let bestDm = -1;
+    let bestCost = Infinity;
+    const dtMax = Math.min(maxLookahead, tplLines.length - 1 - ti);
+    const dmMax = Math.min(maxLookahead, msgLines.length - 1 - mi);
+    for (let dt = 0; dt <= dtMax; dt++) {
+      for (let dm = 0; dm <= dmMax; dm++) {
+        if (dt === 0 && dm === 0) continue;
+        if (dt + dm >= bestCost) continue;
+        if (tplLines[ti + dt] === msgLines[mi + dm]) {
+          bestDt = dt;
+          bestDm = dm;
+          bestCost = dt + dm;
+        }
+      }
+    }
+    if (bestDt === 1 && bestDm === 1) {
+      matchedChars += commonEdgeChars(tplLines[ti], msgLines[mi]);
+      ti += 1;
+      mi += 1;
+    } else if (bestCost < Infinity) {
+      ti += bestDt;
+      mi += bestDm;
+    } else {
+      matchedChars += commonEdgeChars(tplLines[ti], msgLines[mi]);
+      ti += 1;
+      mi += 1;
+    }
+  }
+
+  const tplChars = Math.max(1, needle.length - (tplLines.length - 1));
+  const msgChars = Math.max(1, msg.length - (msgLines.length - 1));
+  return matchedChars / tplChars >= 0.85 && matchedChars / msgChars >= 0.85;
+}
+
 /**
  * Pattern A: match a standalone preChat message against the dynamic lorebook catalog.
  */
@@ -4984,7 +5066,11 @@ function matchStandaloneLorebookMessage(content, catalog, scanDiag = null) {
   for (const entry of catalog) {
     if (!entry.hasCbs) {
       const needle = normalizeLinesTrimForLorebook(entry.cleanedTemplate);
-      if (normalized === entry.cleanedTemplate || normalizedLinesTrim === needle) {
+      if (
+        normalized === entry.cleanedTemplate ||
+        normalizedLinesTrim === needle ||
+        matchesEditedPlainStandaloneLorebook(normalizedLinesTrim, needle)
+      ) {
         return {
           entry,
           renderedText: normalized,
