@@ -2902,4 +2902,119 @@ test('v0.4.5 Astra Layer A + Layer B: persona+editprocess, start/end Markdown/fo
     assert.equal(diag.speakerKind, 'generic_name');
     assert.ok(!JSON.stringify(diag).includes('비밀'), 'v0.4.5: diagnoseTurnCorrespondence must contain zero dialogue text');
   }
+
+  // 4. v0.4.6: Scattered 1-2 char `editprocess` regex edits across a 425-char turn (`425 -> 419`,
+  //    previously 0.72 on fixed 16-char chunks!) AND scattered edits in a 46k->2k greeting, while
+  //    blocking bare-digit swaps, prepends, appends, and 25-char foreign sentence replacements!
+  {
+    // Build a 425-char Korean user turn with 6 scattered `editprocess` 1-char removals (net -6 -> 419 body, +6 "user: " -> 425 total!)
+    const stored425 =
+      '진솔(PC)은 비가 부슬부슬 내리는 교실 창가에서 조용히 바깥 풍경을 내려다보았다. 복도 끝에서는 종소리가 울리고 있었고, 학생들의 발걸음 소리가 점점 멀어졌다.\n' +
+      '"하은아, 오늘 방과 후에 [카페]에 들렀다가 (서점)에도 같이 갈래?" 진솔(PC)이 가방을 챙기며 부드럽게 물었다. 창밖의 가로등이 하나둘 켜지며 어둑해진 하늘을 비추고 있었다.\n' +
+      '하은의 대답을 기다리며 진솔은 책상 위에 놓인 우산을 손에 쥐었다. (조금 긴장되는 기분이지만 자연스럽게 웃어 보였다.) 오늘 하루가 오래 기억에 남을 것 같았다. 천천히 발걸음을 떼며 복도로 나설 준비를 마쳤다. 이제 곧 약속 시간이 다가온다!';
+    // Strip 6 scattered parens/brackets across all 3 lines (6 scattered 1-char edits -> shatters 16-char grid to ~0.72!)
+    const editedBody = stored425
+      .replace('(PC)', 'PC')
+      .replace('[카페]', '카페')
+      .replace('(서점)', '서점')
+      .replace('(PC)', 'PC')
+      .replace('(조금', '조금')
+      .replace('보였다.)', '보였다.');
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys(`user: ${editedBody}`, { removable: true }),
+        { role: 'user', rawText: stored425 },
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      'v0.4.6: 6 scattered inline editprocess removals across 3 lines must match via sliding verbatim runs'
+    );
+
+    // Also test scattered inline edits inside a 46k->2k multi-branch greeting!
+    const greetingPara =
+      '어스름한 저녁 노을이 교실 창문 너머로 길게 드리워진 가운데, 하은은 [창가]에 기대어 서서 조용히 진솔을 바라보며 미소 지었다. "오늘 하루도 정말 수고 많았어, 잠깐 같이 걸을까?"\n';
+    const rendered2k = greetingPara.replace(/\[창가\]/g, '창가').repeat(12).trim();
+    const raw46k = `{{// giant card}}${'{{#if {{? {{getvar::s}}=9}}}}다른 분기 텍스트입니다.{{/if}}\n'.repeat(1200)}${greetingPara.repeat(12)}`;
+    assert.equal(
+      matchesGreetingText(`assistant: ${rendered2k}`, [raw46k], '하은', { allowSystemizedPrefix: true }),
+      true,
+      'v0.4.6: Scattered inline edits inside a huge 46k->2k greeting must match via sliding verbatim runs'
+    );
+
+    // H6 negative check 1: Bare digit swap (`어시스턴트 응답 1` vs `2`) MUST stay REJECTED!
+    const numA = `어시스턴트 응답 1: 복도 끝에서 희미한 등불 빛이 흔들리며 천천히 발소리가 다가온다. ${'서술 '.repeat(30)}`;
+    const numB = `어시스턴트 응답 2: 복도 끝에서 희미한 등불 빛이 흔들리며 천천히 발소리가 다가온다. ${'서술 '.repeat(30)}`;
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys(`assistant: ${numB}`, { removable: true }),
+        { role: 'assistant', rawText: numA },
+        { charName: '하은', allowSystemized: true }
+      ),
+      false,
+      'v0.4.6 H6: Bare digit swap (Turn 1 vs Turn 2) must remain strictly REJECTED'
+    );
+
+    // H6 negative check 2: Equal-length 28-char foreign sentence replacement at the end MUST stay REJECTED!
+    const replacedTail = `${stored425.slice(0, -30)}완전히 다른 채팅방의 새로운 결말 문장으로 바꿔치기합니다!`;
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys(`user: ${replacedTail}`, { removable: true }),
+        { role: 'user', rawText: stored425 },
+        { charName: '하은', allowSystemized: true }
+      ),
+      false,
+      'v0.4.6 H6: Replaced trailing foreign sentence must remain strictly REJECTED'
+    );
+
+    // Short 26-compact-char turn with 1 mid-sentence editprocess bracket edit MUST match!
+    const shortStored = '하은아, 오늘 [카페]에서 저녁 같이 먹을래? 먼저 들어가 있을게.';
+    const shortEdited = '하은아, 오늘 카페에서 저녁 같이 먹을래? 먼저 들어가 있을게.';
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys(`user: ${shortEdited}`, { removable: true }),
+        { role: 'user', rawText: shortStored },
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      'v0.4.6: Short 20..39 compact-char turn with minor mid-sentence editprocess edit must match'
+    );
+
+    // Giant 46k->2k multi-branch greeting with BOTH scattered edits, a 45-char CBS `[status]` footer
+    // (`tail=]`), AND a shared opening line appearing in a later branch (branch-overshoot recovery)!
+    const branchOvershootHeader = '공통도입부헤더라인입니다.';
+    const cbsStatusFooter = '\n[현재상태: 호감도 85 / 장소: 교실 창가 / 날씨: 저녁 노을 / 이벤트: 진행중]';
+    const renderedWithFooter = `${branchOvershootHeader}\n${rendered2k}${cbsStatusFooter}`;
+    const raw46kWithFooter = `{{// giant card}}${'{{#if {{? {{getvar::s}}=9}}}}다른 분기 텍스트입니다.{{/if}}\n'.repeat(600)}${greetingPara.repeat(12)}{{getvar::footer}}${'{{#if {{? {{getvar::s}}=8}}}}뒤쪽 분기 텍스트입니다.{{/if}}\n'.repeat(400)}${branchOvershootHeader}`;
+    assert.equal(
+      matchesGreetingText(`system: assistant: ${renderedWithFooter}`, [raw46kWithFooter], '하은', {
+        allowSystemizedPrefix: true,
+      }),
+      true,
+      'v0.4.6: 46k->2k greeting with 45-char CBS [status] footer and late-branch header overshoot must match'
+    );
+
+    // H6 negative check 3: Equal-length ASCII letter swap (`Chat A` vs `Chat B`) MUST stay REJECTED!
+    const alphaA = 'Chat A: 오늘 저녁 방과 후에 교실 창가에서 하은과 같이 도서관에 가기로 약속했다.';
+    const alphaB = 'Chat B: 오늘 저녁 방과 후에 교실 창가에서 하은과 같이 도서관에 가기로 약속했다.';
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys(`user: ${alphaB}`, { removable: true }),
+        { role: 'user', rawText: alphaA },
+        { charName: '하은', allowSystemized: true }
+      ),
+      false,
+      'v0.4.6 H6: Equal-length ASCII alphanumeric swap (Chat A vs Chat B) must remain strictly REJECTED'
+    );
+
+    // H6 negative check 4: Short 6-compact-char pure prepend before index 0 MUST stay REJECTED!
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys(`user: 다른채팅내용${stored425}`, { removable: true }),
+        { role: 'user', rawText: stored425 },
+        { charName: '하은', allowSystemized: true }
+      ),
+      false,
+      'v0.4.6 H6: Pure 6-compact-char prepend before stored index 0 must remain strictly REJECTED'
+    );
+  }
 });

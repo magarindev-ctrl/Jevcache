@@ -853,6 +853,139 @@ function compactNormalizedProse(text) {
 }
 
 /**
+ * Detect equal-length strings whose ONLY differing characters are non-case-only ASCII alphanumerics
+ * (e.g. `어시스턴트 응답 1: ...` vs `2`, or `Chat A` vs `Chat B`), preventing numbered/labeled turns
+ * from ever cross-aliasing via fuzzy run matching while still allowing punctuation/markup edits.
+ */
+function isBareAlnumOnlySwap(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diffCount = 0;
+  let hasNonCaseDiff = false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      diffCount += 1;
+      const ca = a.charCodeAt(i);
+      const cb = b.charCodeAt(i);
+      const isAlnumA =
+        (ca >= 48 && ca <= 57) || (ca >= 65 && ca <= 90) || (ca >= 97 && ca <= 122);
+      const isAlnumB =
+        (cb >= 48 && cb <= 57) || (cb >= 65 && cb <= 90) || (cb >= 97 && cb <= 122);
+      if (!isAlnumA || !isAlnumB) return false;
+      if (a[i].toLowerCase() !== b[i].toLowerCase()) {
+        hasNonCaseDiff = true;
+      }
+    }
+  }
+  return diffCount > 0 && hasNonCaseDiff;
+}
+
+/**
+ * Sliding ordered verbatim-run matcher (bounded O(N)):
+ * Finds maximal contiguous verbatim runs (>= minRunLen chars) of `incCompact` appearing in
+ * strictly ascending order inside `storedCompact`. Resilient to scattered 1-3 char `editprocess`
+ * regex edits (which shatter fixed 16/32-char grids) while returning exact geometric boundaries
+ * (`leadingUnmatched`, `trailingUnmatched`, `firstStoredPos`, `storedTrailing`, `maxUnmatchedGap`)
+ * to distinguish in-place regex edits from prepended/appended foreign prose.
+ */
+function matchOrderedVerbatimRuns(
+  incCompact,
+  storedCompact,
+  { minRunLen = 6, allowLargeJumps = false } = {}
+) {
+  const incLen = incCompact.length;
+  const storedLen = storedCompact.length;
+  if (incLen < minRunLen || storedLen < minRunLen) {
+    return {
+      matchedChars: 0,
+      coverage: 0,
+      leadingUnmatched: incLen,
+      trailingUnmatched: incLen,
+      firstStoredPos: -1,
+      storedTrailing: storedLen,
+      maxUnmatchedGap: incLen,
+      runCount: 0,
+    };
+  }
+  let i = 0;
+  let sCursor = 0;
+  let matchedChars = 0;
+  let firstIncStart = -1;
+  let lastIncEnd = -1;
+  let firstStoredPos = -1;
+  let lastStoredEnd = -1;
+  let maxUnmatchedGap = 0;
+  let runCount = 0;
+  let consecutiveMisses = 0;
+  const maxJumpWindow = allowLargeJumps
+    ? storedLen
+    : Math.max(256, Math.abs(storedLen - incLen) + 128);
+
+  while (i + minRunLen <= incLen && sCursor + minRunLen <= storedLen) {
+    const seed = incCompact.slice(i, i + minRunLen);
+    let pos = storedCompact.indexOf(seed, sCursor);
+    if (pos < 0) {
+      consecutiveMisses += 1;
+      i += consecutiveMisses > 64 ? 3 : 1;
+      continue;
+    }
+    const jump = pos - sCursor;
+    let runLen = minRunLen;
+    while (
+      i + runLen < incLen &&
+      pos + runLen < storedLen &&
+      incCompact[i + runLen] === storedCompact[pos + runLen]
+    ) {
+      runLen += 1;
+    }
+    // Require stronger anchor (>= 10 verbatim chars) before jumping far across stored text
+    // (protects against an accidental 6-char coincidence skipping over real prose regardless of allowLargeJumps).
+    if (jump > maxJumpWindow) {
+      if (firstIncStart < 0 && runLen >= 10) {
+        // Allowed for locating the initial match after a large stripped header (e.g. <Thoughts>)
+      } else {
+        consecutiveMisses += 1;
+        i += consecutiveMisses > 64 ? 3 : 1;
+        continue;
+      }
+    } else if (jump > 128 && runLen < 10) {
+      consecutiveMisses += 1;
+      i += consecutiveMisses > 64 ? 3 : 1;
+      continue;
+    }
+
+    consecutiveMisses = 0;
+    if (firstIncStart < 0) {
+      firstIncStart = i;
+      firstStoredPos = pos;
+    } else {
+      const gap = i - lastIncEnd;
+      if (gap > maxUnmatchedGap) maxUnmatchedGap = gap;
+    }
+    matchedChars += runLen;
+    lastIncEnd = i + runLen;
+    lastStoredEnd = pos + runLen;
+    runCount += 1;
+    i += runLen;
+    sCursor = pos + runLen;
+  }
+
+  const leadingUnmatched = firstIncStart >= 0 ? firstIncStart : incLen;
+  const trailingUnmatched = lastIncEnd >= 0 ? Math.max(0, incLen - lastIncEnd) : incLen;
+  const storedTrailing = lastStoredEnd >= 0 ? Math.max(0, storedLen - lastStoredEnd) : storedLen;
+  const maxGap = Math.max(maxUnmatchedGap, leadingUnmatched, trailingUnmatched);
+  return {
+    matchedChars,
+    coverage: incLen > 0 ? matchedChars / incLen : 0,
+    leadingUnmatched,
+    trailingUnmatched,
+    firstStoredPos,
+    storedTrailing,
+    maxUnmatchedGap: maxGap,
+    runCount,
+  };
+}
+
+/**
  * Verify whether an unmarked opening assistant message matches one of the character's
  * configured greetings (`firstMessage` / `alternateGreetings`), handling:
  * 1) Exact / line-trimmed / outer XML envelope & speaker-prefix matching,
@@ -1109,6 +1242,59 @@ export function matchesGreetingText(
         return true;
       }
     }
+
+    // Stage 4: Sliding ordered verbatim-run match resilient to scattered 1-3 char `editprocess`
+    // regex substitutions inside large/multi-branch greetings (where fixed 32-char chunks shatter).
+    const candCompactAll = compactNormalizedProse(rawLiteralSpans.join('\n'));
+    if (candCompactAll.length >= 80 && candCompactAll.length <= 120000) {
+      const seenCompact = new Set();
+      for (let vi = variantMeta.length - 1; vi >= 0; vi--) {
+        const vCompact = variantMeta[vi]?.compactProse || '';
+        if (vCompact.length < 80 || vCompact.length > 12000 || seenCompact.has(vCompact)) continue;
+        seenCompact.add(vCompact);
+        if (isBareAlnumOnlySwap(vCompact, candCompactAll)) continue;
+        const allowLargeJumps = hasConditionalCbs || candCompactAll.length > vCompact.length * 2;
+        let run = matchOrderedVerbatimRuns(vCompact, candCompactAll, {
+          minRunLen: 6,
+          allowLargeJumps,
+        });
+        // If an opening boilerplate line accidentally matched inside a later branch of a giant
+        // multi-branch card (`firstStoredPos` far into `candCompactAll`), retry once skipping
+        // the leading slice so the true active branch is not overshot.
+        if (
+          allowLargeJumps &&
+          run.coverage < 0.78 &&
+          run.firstStoredPos > Math.floor(candCompactAll.length * 0.2)
+        ) {
+          const skipHead = Math.min(Math.floor(vCompact.length * 0.15), 120);
+          if (vCompact.length - skipHead >= 80) {
+            const retry = matchOrderedVerbatimRuns(vCompact.slice(skipHead), candCompactAll, {
+              minRunLen: 6,
+              allowLargeJumps: true,
+            });
+            const adjCov = retry.matchedChars / vCompact.length;
+            if (adjCov > run.coverage) {
+              run = {
+                ...retry,
+                coverage: adjCov,
+                leadingUnmatched: retry.leadingUnmatched + skipHead,
+                maxUnmatchedGap: Math.max(retry.maxUnmatchedGap, retry.leadingUnmatched + skipHead),
+              };
+            }
+          }
+        }
+        const maxGreetingGap = hasAnyMacro
+          ? Math.max(64, Math.floor(vCompact.length * 0.2))
+          : Math.max(32, Math.floor(vCompact.length * 0.1));
+        if (
+          run.matchedChars >= 80 &&
+          run.coverage >= 0.78 &&
+          (run.maxUnmatchedGap <= maxGreetingGap || (run.matchedChars >= 200 && run.coverage >= 0.85))
+        ) {
+          return true;
+        }
+      }
+    }
   }
   return false;
 }
@@ -1144,6 +1330,7 @@ export function diagnoseGreetingMatch(
   let bestMatched = 0;
   let bestIncCov = 0;
   let bestCandCov = 0;
+  let bestMaxGap = vCompact.length;
   for (const rawCand of greetingCandidates) {
     if (typeof rawCand !== 'string') continue;
     const tokens = tokenizeCbsTemplate(rawCand.replace(/\r\n?/g, '\n').trim());
@@ -1192,12 +1379,49 @@ export function diagnoseGreetingMatch(
       bestIncCov = incCov;
       bestCandCov = candCov;
     }
+    const candAllCompact = compactNormalizedProse(spans.join('\n'));
+    if (candAllCompact.length >= 40 && candAllCompact.length <= 120000 && vCompact.length <= 12000) {
+      const allowLargeJumps = candAllCompact.length > vCompact.length * 2;
+      let run = matchOrderedVerbatimRuns(vCompact, candAllCompact, {
+        minRunLen: 6,
+        allowLargeJumps,
+      });
+      if (
+        allowLargeJumps &&
+        run.coverage < 0.78 &&
+        run.firstStoredPos > Math.floor(candAllCompact.length * 0.2)
+      ) {
+        const skipHead = Math.min(Math.floor(vCompact.length * 0.15), 120);
+        if (vCompact.length - skipHead >= 40) {
+          const retry = matchOrderedVerbatimRuns(vCompact.slice(skipHead), candAllCompact, {
+            minRunLen: 6,
+            allowLargeJumps: true,
+          });
+          const adjCov = retry.matchedChars / vCompact.length;
+          if (adjCov > run.coverage) {
+            run = {
+              ...retry,
+              coverage: adjCov,
+              maxUnmatchedGap: Math.max(retry.maxUnmatchedGap, retry.leadingUnmatched + skipHead),
+            };
+          }
+        }
+      }
+      if (run.coverage > bestIncCov) {
+        bestMatched = run.matchedChars;
+        bestIncCov = run.coverage;
+        bestCandCov = candAllCompact.length > 0 ? run.matchedChars / candAllCompact.length : 0;
+        bestMaxGap = run.maxUnmatchedGap;
+      }
+    }
   }
   return {
     matched: false,
     matchedChars: bestMatched,
+    incCompactLen: vCompact.length,
     incCov: Math.round(bestIncCov * 100) / 100,
     candCov: Math.round(bestCandCov * 100) / 100,
+    maxGap: bestMaxGap,
   };
 }
 
@@ -1476,50 +1700,59 @@ export function matchesWrappedOrSystemizedTurn(
         return true;
       }
 
-      // Edge-resilient verbatim-subset proof for arbitrary `editprocess` block stripping:
-      // Incoming MUST NOT exceed stored length (strictly blocking prepended/appended foreign prose,
-      // H6-3/R2-H6-4), MUST cover >= 88% of incoming non-ws characters (>= 40 chars) verbatim in
-      // ascending order, and MUST leave at most 8 compact chars unmatched at the start or end.
-      if (incCompact.length < 40 || incCompact.length > storedCompact.length) continue;
-      const chunks = [];
-      let incOffset = 0;
-      for (const line of cleanedCand.split('\n')) {
-        const comp = compactNonWs(line);
-        if (!comp) continue;
-        if (comp.length >= 8 && comp.length <= 24) {
-          chunks.push({ text: comp, start: incOffset, end: incOffset + comp.length });
-        } else if (comp.length > 24) {
-          for (let off = 0; off < comp.length; off += 16) {
-            const piece = comp.slice(off, off + 16);
-            if (piece.length >= 8) {
-              chunks.push({ text: piece, start: incOffset + off, end: incOffset + off + piece.length });
-            }
-          }
-        }
-        incOffset += comp.length;
-      }
-      if (chunks.length === 0) continue;
-      let cursor = 0;
-      let matchedChars = 0;
-      let firstMatchStart = -1;
-      let lastMatchEnd = -1;
-      for (let ci = 0; ci < chunks.length; ci++) {
-        const chunk = chunks[ci];
-        const pos = storedCompact.indexOf(chunk.text, cursor);
-        if (pos >= 0) {
-          cursor = pos + chunk.text.length;
-          matchedChars += chunk.text.length;
-          if (firstMatchStart < 0) firstMatchStart = chunk.start;
-          lastMatchEnd = chunk.end;
-        }
-      }
-      const leadingUnmatched = firstMatchStart >= 0 ? firstMatchStart : incCompact.length;
-      const trailingUnmatched = lastMatchEnd >= 0 ? Math.max(0, incCompact.length - lastMatchEnd) : incCompact.length;
+      // Short turn (20..39 compact chars) with 1-2 minor `editprocess` inline edits (e.g. stripping
+      // quotes/brackets mid-sentence): high-precision sliding run guard rejecting any alnum swap or prepend/append.
       if (
-        matchedChars >= 40 &&
-        matchedChars / incCompact.length >= 0.88 &&
-        leadingUnmatched <= 8 &&
-        trailingUnmatched <= 8
+        incCompact.length >= 20 &&
+        incCompact.length < 40 &&
+        incCompact.length <= storedCompact.length + 2 &&
+        !isBareAlnumOnlySwap(incCompact, storedCompact)
+      ) {
+        const shortRun = matchOrderedVerbatimRuns(incCompact, storedCompact, { minRunLen: 6 });
+        const shortLeadOk =
+          shortRun.leadingUnmatched <= 2 ||
+          (shortRun.leadingUnmatched <= 4 && shortRun.firstStoredPos > 0);
+        const shortTrailOk =
+          shortRun.trailingUnmatched <= 2 ||
+          (shortRun.trailingUnmatched <= 4 && shortRun.storedTrailing > 0);
+        if (
+          shortRun.matchedChars >= 18 &&
+          shortRun.coverage >= 0.85 &&
+          shortRun.maxUnmatchedGap <= 4 &&
+          shortLeadOk &&
+          shortTrailOk
+        ) {
+          return true;
+        }
+      }
+
+      // Sliding ordered verbatim-run proof for arbitrary `editprocess` block stripping and scattered
+      // 1-3 char inline regex substitutions (resilient where fixed 16-char chunks drop to ~72%):
+      // - Strictly bounds length expansion (`<= min(12, 3% of stored)`) so appended/prepended foreign
+      //   prose sentences are rejected (H6-3/R2-H6-4).
+      // - Requires geometric substitution proof at edges: pure prepends/appends >4 chars are rejected,
+      //   while in-place substitutions up to 18 chars require replaced stored chars at that edge.
+      // - Rejects equal-length bare alphanumeric swaps (`Turn 1` vs `Turn 2`, `Chat A` vs `Chat B`).
+      const maxLengthExpand = Math.min(12, Math.floor(storedCompact.length * 0.03));
+      if (incCompact.length < 40 || incCompact.length > storedCompact.length + maxLengthExpand) continue;
+      if (isBareAlnumOnlySwap(incCompact, storedCompact)) continue;
+      const run = matchOrderedVerbatimRuns(incCompact, storedCompact, { minRunLen: 6 });
+      const leadingOk =
+        run.leadingUnmatched <= 4 ||
+        (run.leadingUnmatched <= 18 &&
+          run.firstStoredPos > 0 &&
+          run.firstStoredPos >= run.leadingUnmatched - 4);
+      const trailingOk =
+        run.trailingUnmatched <= 4 ||
+        (run.trailingUnmatched <= 18 &&
+          run.storedTrailing > 0 &&
+          run.storedTrailing >= run.trailingUnmatched - 4);
+      if (
+        run.matchedChars >= 40 &&
+        run.coverage >= 0.8 &&
+        run.maxUnmatchedGap <= 24 &&
+        leadingOk &&
+        trailingOk
       ) {
         return true;
       }
@@ -1607,26 +1840,7 @@ export function diagnoseTurnCorrespondence(
   const normBodyContainedInTarget = Boolean(incCompact && storedCompact && storedCompact.includes(incCompact));
   const targetHasCbs = /\{\{[\s\S]+?\}\}/.test(targetRaw);
 
-  let matchedChars = 0;
-  let firstMatchStart = -1;
-  let lastMatchEnd = -1;
-  if (incCompact.length >= 8 && storedCompact.length >= 8) {
-    let cursor = 0;
-    for (let off = 0; off < incCompact.length; off += 16) {
-      const piece = incCompact.slice(off, off + 16);
-      if (piece.length < 8) continue;
-      const pos = storedCompact.indexOf(piece, cursor);
-      if (pos >= 0) {
-        cursor = pos + piece.length;
-        matchedChars += piece.length;
-        if (firstMatchStart < 0) firstMatchStart = off;
-        lastMatchEnd = off + piece.length;
-      }
-    }
-  }
-  const matchedCoverage = incCompact.length > 0 ? Math.round((matchedChars / incCompact.length) * 100) / 100 : 0;
-  const leadingUnmatched = firstMatchStart >= 0 ? firstMatchStart : incCompact.length;
-  const trailingUnmatched = lastMatchEnd >= 0 ? Math.max(0, incCompact.length - lastMatchEnd) : incCompact.length;
+  const run = matchOrderedVerbatimRuns(incCompact, storedCompact, { minRunLen: 6 });
   return {
     speakerKind,
     prefixLen,
@@ -1635,9 +1849,12 @@ export function diagnoseTurnCorrespondence(
     bodyContainedInTarget,
     normBodyContainedInTarget,
     targetHasCbs,
-    matchedCoverage,
-    leadingUnmatched,
-    trailingUnmatched,
+    matchedCoverage: Math.round(run.coverage * 100) / 100,
+    leadingUnmatched: run.leadingUnmatched,
+    trailingUnmatched: run.trailingUnmatched,
+    firstStoredPos: run.firstStoredPos,
+    storedTrailing: run.storedTrailing,
+    maxUnmatchedGap: run.maxUnmatchedGap,
     matched: Boolean(seqEntry && matchesWrappedOrSystemizedTurn(msg, seqEntry, { charName, allowSystemized })),
   };
 }
