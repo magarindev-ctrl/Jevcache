@@ -2503,3 +2503,211 @@ test('v0.5.7: formatActiveLorebookMessage keeps 8 pooled refs compact (<180 tok)
   assert.ok(msg.content.length < 500, `expected <500 chars for 8 refs, got ${msg.content.length}`);
   assert.ok(estimateTokens(msg.content) < 180, `expected <180 est tokens, got ${estimateTokens(msg.content)}`);
 });
+
+test('v0.5.8: routine rebase warm-promotes verified unchanged pooled lorebooks on Turn 0 so Turn 1 preserves prefix immediately while rejecting mutated/unseen/inactive entries', async () => {
+  const loreA = makeLargeLoreText('WarmStaticA', 30);
+  const loreB = makeLargeLoreText('WarmStaticB', 30);
+  const loreInactive = makeLargeLoreText('WarmInactive', 30);
+  const loreMutatedV1 = makeLargeLoreText('WarmMutate', 30);
+  const loreMutatedV2 = `${loreMutatedV1}\nStatus changed right on rebase turn.`;
+  const loreBrandNew = makeLargeLoreText('WarmBrandNew', 30);
+
+  const catalogBase = [
+    { id: 'warm-a', comment: 'WarmStaticA', content: loreA, alwaysActive: false },
+    { id: 'warm-b', comment: 'WarmStaticB', content: loreB, alwaysActive: false },
+    { id: 'warm-inactive', comment: 'WarmInactive', content: loreInactive, alwaysActive: false },
+    { id: 'warm-mut', comment: 'WarmMutate', content: loreMutatedV1, alwaysActive: false },
+    { id: 'warm-new', comment: 'WarmBrandNew', content: loreBrandNew, alwaysActive: false },
+  ];
+  const catalogRebase = catalogBase.map((e) =>
+    e.id === 'warm-mut' ? { ...e, content: loreMutatedV2 } : e
+  );
+
+  const sysMsg = (hp) => ({
+    role: 'system',
+    content: `${'Static world rules and narrator baseline paragraph. '.repeat(25)}\nStatus HP=${hp}/100.`,
+  });
+  const turns = [{ role: 'user', memo: 'u1', removable: true, content: 'turn 1' }];
+  for (let n = 2; n <= 6; n++) {
+    turns.push(
+      { role: 'assistant', memo: `a${n - 1}`, removable: true, content: `reply ${n - 1}` },
+      { role: 'user', memo: `u${n}`, removable: true, content: `turn ${n}` }
+    );
+  }
+  const allIds = new Set(turns.map((t) => t.memo));
+  const slice = (u) => turns.slice(0, 1 + (u - 1) * 2);
+  const settings = makeSettings({
+    lorebookPoolMinTokens: 200,
+    maxLorebookPoolTokens: 20000,
+    maxLorebookPoolEntries: 12,
+    implicitTtlSeconds: 60,
+  });
+
+  // Turn 0 (baseline): 1st observation of A, B, Inactive, MutV1
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v058_warm_pool',
+    currRawMessages: [
+      sysMsg(100),
+      { role: 'system', content: loreA },
+      { role: 'system', content: loreB },
+      { role: 'system', content: loreInactive },
+      { role: 'system', content: loreMutatedV1 },
+      ...slice(1),
+    ],
+    prevScopeState: null,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta(slice(1)),
+    lorebookEntries: catalogBase,
+    settings,
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: makeStatusJevMock(),
+    nowMs: 1000,
+  });
+  assert.equal(r0.diag.lorebookPoolPromoted, 0);
+
+  // Turn 1: 2nd unchanged observation + small status delta -> promotes all 4 into prev epoch pool
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v058_warm_pool',
+    currRawMessages: [
+      sysMsg(90),
+      { role: 'system', content: loreA },
+      { role: 'system', content: loreB },
+      { role: 'system', content: loreInactive },
+      { role: 'system', content: loreMutatedV1 },
+      ...slice(2),
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta(slice(2)),
+    lorebookEntries: catalogBase,
+    settings,
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: makeStatusJevMock(),
+    nowMs: 2000,
+  });
+  assert.equal(r1.diag.lorebookPoolPromoted, 4);
+  assert.equal(r1.nextScopeState.lorebookPool.totalPoolEntries, 4);
+
+  // Turn 2 (TTL routine rebase): A & B unchanged (warm-promoted immediately!), Inactive absent (reclaimed!),
+  // MutatedV2 hash changed (NOT warm-promoted!), BrandNew unseen (NOT warm-promoted!).
+  const rRebase = await processRequestTurn({
+    scopeKey: 's_v058_warm_pool',
+    currRawMessages: [
+      sysMsg(90),
+      { role: 'system', content: loreA },
+      { role: 'system', content: loreB },
+      { role: 'system', content: loreMutatedV2 },
+      { role: 'system', content: loreBrandNew },
+      ...slice(3),
+    ],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta(slice(3)),
+    lorebookEntries: catalogRebase,
+    settings,
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: makeStatusJevMock(),
+    nowMs: 200_000,
+  });
+  assert.equal(rRebase.outcome, 'auto_rebase');
+  assert.equal(rRebase.reason, 'implicit_ttl_expired');
+  assert.equal(rRebase.diag.lorebookPoolPromoted, 2, 'only unchanged verified A & B warm-promote on rebase turn');
+  assert.equal(rRebase.diag.lorebookPoolRefs, 2);
+  assert.equal(rRebase.nextScopeState.lorebookPool.totalPoolEntries, 2);
+
+  const rebasePoolMsg = rRebase.messages.find((m) => m.name === LOREBOOK_POOL_MSG_NAME);
+  assert.ok(rebasePoolMsg && rebasePoolMsg.content.includes(loreA) && rebasePoolMsg.content.includes(loreB));
+  assert.equal(rebasePoolMsg.content.includes(loreInactive), false, 'inactive entry must not carry over');
+  assert.equal(rebasePoolMsg.content.includes(loreMutatedV2), false, 'mutated entry must not warm-promote');
+  assert.equal(rebasePoolMsg.content.includes(loreBrandNew), false, 'unseen entry must not warm-promote');
+
+  const rebaseActiveMsg = rRebase.messages.find((m) => m.name === ACTIVE_LOREBOOK_MSG_NAME);
+  assert.ok(rebaseActiveMsg.content.includes('<active_lorebook_ref id="LP-1" />'));
+  assert.ok(rebaseActiveMsg.content.includes('<active_lorebook_ref id="LP-2" />'));
+  assert.ok(rebaseActiveMsg.content.includes(loreMutatedV2), 'mutated entry stays verbatim in Tier 3');
+  assert.ok(rebaseActiveMsg.content.includes(loreBrandNew), 'unseen entry stays verbatim in Tier 3');
+
+  // Turn 3 (immediately after rebase): A & B stay in frozenSentPrefix byte-identically with 0 extra promotion turn!
+  const rAfter = await processRequestTurn({
+    scopeKey: 's_v058_warm_pool',
+    currRawMessages: [
+      sysMsg(90),
+      { role: 'system', content: loreA },
+      { role: 'system', content: loreB },
+      ...slice(4),
+    ],
+    prevScopeState: rRebase.nextScopeState,
+    chatMessageIds: allIds,
+    chatMeta: makeChatMeta(slice(4)),
+    lorebookEntries: catalogRebase,
+    settings,
+    apiKey: TEST_API_KEY,
+    evaluateJevFn: makeStatusJevMock(),
+    nowMs: 205_000,
+  });
+  assert.equal(rAfter.outcome, 'fast_path');
+  assert.equal(rAfter.prefixPreserved, true);
+  assert.equal(rAfter.diag.lorebookPoolPromoted, 0);
+  assert.equal(rAfter.diag.lorebookPoolRefs, 2);
+  const rAfterPrefix = rRebase.nextScopeState.frozenSentPrefix;
+  for (let i = 0; i < rAfterPrefix.length; i++) {
+    assert.deepEqual(rAfter.messages[i], rAfterPrefix[i], `prefix message #${i} must stay byte-identical right after rebase`);
+  }
+
+  // Shifted-post + warm TTL rebase + baseline_turn_rerolled + next normal turn MUST NOT duplicate suffix cards!
+  const spLore = makeLargeLoreText('ShiftedCrystal', 30);
+  const spCatalog = [{ id: 'sp-lb', comment: 'ShiftedCrystal', content: spLore, alwaysActive: false }];
+  const spNewChat = { role: 'system', content: '[Start a new chat]', memo: 'NewChat' };
+  const spDepth = { role: 'user', content: '[Depth-1 Note] Maintain vivid pacing.' };
+  const spPost1 = { role: 'user', content: '[Rule Card] Never break character perspective.' };
+  const spPost2 = { role: 'user', content: '[Style Card] Keep dialogue crisp and grounded.' };
+  const spPost3 = { role: 'user', content: '[End] Write the next scene.' };
+  const spTurns = [
+    { role: 'user', content: 'Enter cave.' },
+    { role: 'assistant', content: 'Torch flickers.' },
+    { role: 'user', content: 'Cast light.' },
+    { role: 'assistant', content: 'Crystals glow.' },
+    { role: 'user', content: 'Step forward.' },
+    { role: 'assistant', content: 'Sunlight ahead.' },
+    { role: 'user', content: 'Walk home.' },
+    { role: 'assistant', content: 'Safe arrival.' },
+    { role: 'user', content: 'Sleep.' },
+  ];
+  let spPrev = null;
+  let spLast = null;
+  for (const [n, time, hp] of [
+    [2, 1000, 100],
+    [4, 2000, 80],
+    [6, 200_000, 80], // TTL warm rebase (detectedPostCount=5 preserved, warm-promotes LP-1)
+    [6, 201_000, 60], // baseline_turn_rerolled (must NOT warm-promote & break suffix trim)
+    [8, 202_000, 60], // subsequent normal turn -> suffix must appear exactly ONCE
+  ]) {
+    spLast = await processRequestTurn({
+      scopeKey: 's_v058_shifted_reroll',
+      currRawMessages: [
+        { role: 'system', content: `${'Rules and prompts. '.repeat(100)}\nHP=${hp}` },
+        { role: 'system', content: spLore },
+        spNewChat,
+        ...spTurns.slice(0, n),
+        spDepth,
+        spTurns[n],
+        spPost1,
+        spPost2,
+        spPost3,
+      ],
+      prevScopeState: spPrev,
+      chatMessageIds: new Set(),
+      lorebookEntries: spCatalog,
+      settings: makeSettings({ implicitTtlSeconds: 60 }),
+      apiKey: TEST_API_KEY,
+      evaluateJevFn: makeStatusJevMock(),
+      nowMs: time,
+    });
+    spPrev = spLast.nextScopeState;
+  }
+  assert.equal(spLast.messages.filter((m) => m.content === spDepth.content).length, 1, 'depth card must appear once');
+  assert.equal(spLast.messages.filter((m) => m.content === 'Walk home.').length, 1, 'prior user turn must appear once');
+  assert.equal(spLast.messages.filter((m) => m.content === spPost1.content).length, 1, 'post1 must appear once');
+  assert.equal(spLast.messages.filter((m) => m.content === spPost2.content).length, 1, 'post2 must appear once');
+  assert.equal(spLast.messages.filter((m) => m.content === spPost3.content).length, 1, 'post3 must appear once');
+});
