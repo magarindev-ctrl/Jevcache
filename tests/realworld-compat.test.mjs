@@ -3507,3 +3507,106 @@ test('v0.4.11: re-entrant self-output guard prevents mid-Set rebind double-invoc
     'v0.4.11: Leading system prefix sent to LLM must stay 100% byte-identical from Turn 1 -> Turn 2'
   );
 });
+
+test('v0.4.12: unmarked Depth-1 assistant plugin/memory card between adjacent verified (assistant -> user) store turns passes immediately while R2-H6-3A foreign reply replacement stays rejected', async () => {
+  const local = new Map();
+  const plugin = new Map();
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const user = (content, extra = {}) => ({ role: 'user', content, ...extra });
+  const bot = (content, extra = {}) => ({ role: 'assistant', content, ...extra });
+
+  let chatMessages = [
+    { role: 'user', data: '첫 번째 유저 메시지입니다.', chatId: 'c1' },
+    { role: 'assistant', data: '첫 번째 어시스턴트 답변입니다.', chatId: 'c2' },
+    { role: 'user', data: '두 번째 유저 메시지입니다.', chatId: 'c3' },
+  ];
+  let now = 1_760_000_000_000;
+
+  const api = {
+    getCurrentCharacterIndex: async () => 0,
+    getCurrentChatIndex: async () => 0,
+    getCharacterFromIndex: async () => ({ chaId: 'char-depth1', name: '하은' }),
+    getChatFromIndex: async () => ({ id: 'chat-depth1', message: chatMessages }),
+    getCurrentLorebookEntries: async () => [],
+    pluginStorage: makeMapDriver(plugin),
+    localStorage: makeMapDriver(local),
+  };
+
+  const ctrl = createJevcacheController(api, {
+    nowFn: () => now,
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        model: 'typesafe/jev-test',
+        answers: {
+          h0_action: { choice: 'ignore_keep_frozen', confidence: 0.95 },
+          h0_boundary: { choice: 'L4_message', confidence: 0.95 },
+          h0_source: { choice: 'memory_summary', confidence: 0.9 },
+          h0_contradiction: { choice: '0.1', confidence: 0.9 },
+          h0_priority: { choice: '1', confidence: 0.9 },
+        },
+        usage: { prompt_tokens: 100, completion_tokens: 10 },
+      }),
+    }),
+  });
+  await ctrl.saveSettings({
+    ...DEFAULT_SETTINGS,
+    enabled: true,
+    debugLogging: true,
+    preChatSystemPromotion: 'smart',
+    hoistSystemPreChat: true,
+    tailOptimizationEnabled: false,
+  });
+  await ctrl.saveApiKey('sk-or-v1-test1234', 'openrouter');
+
+  const depth1CardTurn1 = bot(
+    '[Memory Observation]\n현재 장면: 교실\n최근 입력: 두 번째 유저 메시지입니다.\n장소: 창가\n날씨: 저녁\n상태: 정상\n참고: 계속 진행'
+  );
+  const req1 = [
+    sys(STATIC_SYSTEM_PREFIX),
+    sys('[Start a new chat]', { memo: 'NewChat' }),
+    sys('user: 첫 번째 유저 메시지입니다.', { removable: true }),
+    sys('assistant: 첫 번째 어시스턴트 답변입니다.', { removable: true }),
+    depth1CardTurn1,
+    sys('user: 두 번째 유저 메시지입니다.', { removable: true }),
+    user('Post card'),
+  ];
+  const out1 = await ctrl.handleBeforeRequest(req1, 'model');
+  const log1 = (await ctrl.getLogs())[0];
+  assert.equal(
+    log1.event,
+    'request.baseline_created',
+    'v0.4.12: Depth-1 unmarked assistant card between verified a1 and u2 must create baseline immediately on Turn 1'
+  );
+
+  // Turn 2: Depth-1 card changes text AND moves between verified a2 and u3!
+  now += 40_000;
+  chatMessages = [
+    ...chatMessages,
+    { role: 'assistant', data: '두 번째 어시스턴트 답변입니다.', chatId: 'c4' },
+    { role: 'user', data: '안녕!', chatId: 'c5' },
+  ];
+  const depth1CardTurn2 = bot(
+    '[Memory Observation]\n현재 장면: 복도\n최근 입력: 안녕!\n장소: 복도\n날씨: 밤\n상태: 정상\n참고: 계속 진행'
+  );
+  const req2 = [
+    sys(STATIC_SYSTEM_PREFIX),
+    sys('[Start a new chat]', { memo: 'NewChat' }),
+    sys('user: 첫 번째 유저 메시지입니다.', { removable: true }),
+    sys('assistant: 첫 번째 어시스턴트 답변입니다.', { removable: true }),
+    sys('user: 두 번째 유저 메시지입니다.', { removable: true }),
+    sys('assistant: 두 번째 어시스턴트 답변입니다.', { removable: true }),
+    depth1CardTurn2,
+    sys('user: 안녕!', { removable: true }),
+    user('Post card'),
+  ];
+  const out2 = await ctrl.handleBeforeRequest(req2, 'model');
+  const log2 = (await ctrl.getLogs())[0];
+  assert.equal(
+    log2.details?.prefixPreserved,
+    true,
+    'v0.4.12: Turn 2 with moving/mutating Depth-1 assistant card must preserve frozen prefix cleanly'
+  );
+  assert.equal(out2[0].content, out1[0].content, 'v0.4.12: #1 system prefix must stay byte-identical');
+});

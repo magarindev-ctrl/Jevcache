@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.4.11
+//@display-name Jevcache v0.4.12
 //@api 3.0
-//@version 0.4.11
+//@version 0.4.12
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.4.11';
+const VERSION = '0.4.12';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -25963,6 +25963,67 @@ function createJevcacheController(api, options = {}) {
   }
 
   /**
+   * Verify whether an unmarked non-chat `role: 'assistant'` message sitting inside the chat window
+   * is an inline Depth-1/Depth-N plugin/lorebook injection (e.g. external memory `placement_messages`
+   * injected directly between verified `assistant` turn `seq[s]` and adjacent `user` turn `seq[s+1]`)
+   * rather than a foreign reply replacing a stored assistant turn (strictly preserves R2-H6-3A/B).
+   */
+  function isVerifiedInlineDepthAssistantCard(idx, turns, seq, scope) {
+    if (!Array.isArray(turns) || !Array.isArray(seq) || seq.length < 2) return false;
+    if (idx <= 0 || idx >= turns.length - 1) return false;
+    const t = turns[idx];
+    if (
+      !t ||
+      t.hasMemo ||
+      t.removable ||
+      t.systemized ||
+      t.outgoingRole !== 'assistant' ||
+      !t.inChatWindow ||
+      isFpKnownInOtherScope(t.fp, scope?.scopeKey)
+    ) {
+      return false;
+    }
+    let prevIdx = idx - 1;
+    while (
+      prevIdx >= 0 &&
+      turns[prevIdx] &&
+      !turns[prevIdx].hasMemo &&
+      !turns[prevIdx].removable &&
+      !turns[prevIdx].systemized &&
+      turns[prevIdx].inChatWindow &&
+      turnMatchesScopeStore(turns[prevIdx], scope) === false
+    ) {
+      prevIdx -= 1;
+    }
+    let nextIdx = idx + 1;
+    while (
+      nextIdx < turns.length &&
+      turns[nextIdx] &&
+      !turns[nextIdx].hasMemo &&
+      !turns[nextIdx].removable &&
+      !turns[nextIdx].systemized &&
+      turns[nextIdx].inChatWindow &&
+      turnMatchesScopeStore(turns[nextIdx], scope) === false
+    ) {
+      nextIdx += 1;
+    }
+    if (prevIdx < 0 || nextIdx >= turns.length) return false;
+    const prevT = turns[prevIdx];
+    const nextT = turns[nextIdx];
+    for (let s = seq.length - 2; s >= 0; s--) {
+      if (
+        seq[s]?.role === 'assistant' &&
+        seq[s + 1]?.role === 'user' &&
+        turnMatchesSeqEntry(prevT, seq[s], scope) &&
+        turnMatchesSeqEntry(nextT, seq[s + 1], scope)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Ordered chronological store alignment for single-marker, memo-stripped multi-turn, and unmarked
    * fallback chats (H6-R14, H6-R21, H6-R27, H6-R28, H6-R29).
    * - Every marked/assistant/historical turn must align in strictly increasing chronological order
@@ -26124,6 +26185,8 @@ function createJevcacheController(api, options = {}) {
 
       if (isUnmarkedUserCandidate) {
         skippedUnmarkedUserTurnPositions.push(k);
+      } else if (isVerifiedInlineDepthAssistantCard(k, workingTurns, seq, scope)) {
+        continue;
       } else {
         return {
           matched: false,
@@ -27153,6 +27216,9 @@ function createJevcacheController(api, options = {}) {
         if (i === 0 && isVerifiedOpeningGreetingTurn(t, scope)) {
           continue;
         }
+        if (isVerifiedInlineDepthAssistantCard(i, activeTurns, seq, scope)) {
+          continue;
+        }
         if (!hasPrev || !turnMatchesPrevLookup(t, prevMemoSet, prevFpSet)) {
           const sysFullCount = activeTurns.filter((x) => x.systemized && (x.fullStoreCandidateCount > 0 || !x.unmatchedSystemized)).length;
           const sysAlignedCount = activeTurns.filter((x) => x.systemized && !x.unmatchedSystemized).length;
@@ -27843,21 +27909,23 @@ function createJevcacheController(api, options = {}) {
           } else if (
             lastEmitted &&
             lastEmitted.hasTransformedLayout &&
+            lastEmitted.storeMessageCount === scope.storeMessageCount &&
             execNowMs - lastEmitted.emittedAtMs <= 120_000 &&
+            lastEmitted.leadSysCount > lastEmitted.rawLeadSysCount &&
+            lastEmitted.hoistedOnlyHashSet.size > 0 &&
             currLeadSysCount >= Math.max(3, lastEmitted.leadSysCount - 2) &&
-            currLeadSysCount > lastEmitted.rawLeadSysCount &&
-            lastEmitted.leadSysHashSet.size > 0
+            currLeadSysCount > lastEmitted.rawLeadSysCount
           ) {
-            let matchedHashes = 0;
+            let matchedHoisted = 0;
             const seenHit = new Set();
             for (let i = 0; i < currLeadSysCount; i++) {
               const h = hashText(String(messages[i]?.content || '').trim());
-              if (lastEmitted.leadSysHashSet.has(h) && !seenHit.has(h)) {
+              if (lastEmitted.hoistedOnlyHashSet.has(h) && !seenHit.has(h)) {
                 seenHit.add(h);
-                matchedHashes += 1;
+                matchedHoisted += 1;
               }
             }
-            if (matchedHashes >= Math.ceil(lastEmitted.leadSysHashSet.size * 0.8)) {
+            if (matchedHoisted >= Math.ceil(lastEmitted.hoistedOnlyHashSet.size * 0.8)) {
               reentrantMatchReason = 'hoisted_prefix_match';
             }
           }
@@ -28091,9 +28159,14 @@ function createJevcacheController(api, options = {}) {
             outputMessages.length > 0
           ) {
             const outLeadSys = countLeadingSys(outputMessages);
-            const leadSysHashSet = new Set();
+            const rawLeadSysHashSet = new Set();
+            for (let i = 0; i < currLeadSysCount; i++) {
+              rawLeadSysHashSet.add(hashText(String(messages[i]?.content || '').trim()));
+            }
+            const hoistedOnlyHashSet = new Set();
             for (let i = 0; i < outLeadSys; i++) {
-              leadSysHashSet.add(hashText(String(outputMessages[i]?.content || '').trim()));
+              const h = hashText(String(outputMessages[i]?.content || '').trim());
+              if (!rawLeadSysHashSet.has(h)) hoistedOnlyHashSet.add(h);
             }
             const nextSt = result.nextScopeState;
             const hasTransformedLayout = Boolean(
@@ -28106,9 +28179,10 @@ function createJevcacheController(api, options = {}) {
             );
             lastEmittedTransformByScope.set(scope.scopeKey, {
               emittedAtMs: execNowMs,
+              storeMessageCount: scope.storeMessageCount,
               rawLeadSysCount: currLeadSysCount,
               leadSysCount: outLeadSys,
-              leadSysHashSet,
+              hoistedOnlyHashSet,
               hasTransformedLayout,
               hoistToTop: Boolean(
                 nextSt?.hoistSystemPreChat ??
