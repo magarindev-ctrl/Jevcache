@@ -1023,6 +1023,52 @@ export function createJevcacheController(api, options = {}) {
   }
 
   /**
+   * Verify an established multi-turn chat (`seq.length >= 6`, user-ended) where a preset/plugin
+   * wraps the latest active user input inside an unmarked structured multi-line `role: 'assistant'`
+   * card (`head=[`/`<`/`#`, lines >= 2, verbatim containing `seq[last].rawText`) immediately after
+   * >= 4 verified consecutive historical turns ending on `seq[last - 1]` (`assistant`), followed by
+   * a trailing marked `user` card. Strictly rejects forked/foreign chats and skipped assistant turns.
+   */
+  function isVerifiedWrappedLatestUserTail(turns, seq, scope) {
+    if (!Array.isArray(turns) || !Array.isArray(seq) || seq.length < 6 || turns.length < 6) {
+      return false;
+    }
+    const lastStore = seq[seq.length - 1];
+    const prevStore = seq[seq.length - 2];
+    if (!lastStore || lastStore.role !== 'user' || !prevStore || prevStore.role !== 'assistant') {
+      return false;
+    }
+    const lastStoreRaw = typeof lastStore.rawText === 'string' ? lastStore.rawText.trim() : '';
+    if (!lastStoreRaw) return false;
+    const penult = turns[turns.length - 2];
+    const tailTurn = turns[turns.length - 1];
+    if (
+      !penult ||
+      penult.hasMemo ||
+      penult.removable ||
+      penult.systemized ||
+      penult.outgoingRole !== 'assistant' ||
+      !penult.inChatWindow ||
+      isFpKnownInOtherScope(penult.fp, scope?.scopeKey)
+    ) {
+      return false;
+    }
+    if (!tailTurn || tailTurn.role !== 'user') return false;
+    const penultRaw = typeof penult.rawText === 'string' ? penult.rawText.replace(/\r\n?/g, '\n').trim() : '';
+    if (!penultRaw || !penultRaw.includes('\n') || !/^[<[#]/.test(penultRaw)) return false;
+    if (!penultRaw.includes(lastStoreRaw)) return false;
+    // Require the 4 immediately preceding turns to match `seq[last - 5 .. last - 2]` with ZERO gaps!
+    for (let k = 1; k <= 4; k++) {
+      const tCheck = turns[turns.length - 2 - k];
+      const sCheck = seq[seq.length - 1 - k];
+      if (!tCheck || !sCheck || !turnMatchesSeqEntry(tCheck, sCheck, scope)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
    * Ordered chronological store alignment for single-marker, memo-stripped multi-turn, and unmarked
    * fallback chats (H6-R14, H6-R21, H6-R27, H6-R28, H6-R29).
    * - Every marked/assistant/historical turn must align in strictly increasing chronological order
@@ -1759,11 +1805,13 @@ export function createJevcacheController(api, options = {}) {
     };
 
     const validateStrictTurns = (activeTurns) => {
+      const verifiedWrappedLatestUserTail = isVerifiedWrappedLatestUserTail(activeTurns, seq, scope);
       const activeIsMultiTurnOrAssistant =
         activeTurns.length >= 2 || activeTurns.some((t) => t.role === 'assistant');
       const activeLatestUserInStrict = Boolean(
-        latestStoreUser &&
-          activeTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp, scope))
+        verifiedWrappedLatestUserTail ||
+          (latestStoreUser &&
+            activeTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp, scope)))
       );
       const activeLatestUserHasVerifiedMemo = Boolean(
         latestStoreUser?.id &&
@@ -1802,8 +1850,9 @@ export function createJevcacheController(api, options = {}) {
       if (!Array.isArray(rawMessages) || rawMessages.length === 0 || !latestStoreUser) {
         return okResult();
       }
-      const hasLatestUserInStrict = activeTurns.some((t) =>
-        turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp, scope)
+      const hasLatestUserInStrict = Boolean(
+        verifiedWrappedLatestUserTail ||
+          activeTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp, scope))
       );
       let lastMarkedIdx = -1;
       let lastMarkedRole = null;
@@ -2218,6 +2267,9 @@ export function createJevcacheController(api, options = {}) {
         if (isVerifiedInlineDepthAssistantCard(i, activeTurns, seq, scope)) {
           continue;
         }
+        if (verifiedWrappedLatestUserTail && i === activeTurns.length - 2) {
+          continue;
+        }
         if (!hasPrev || !turnMatchesPrevLookup(t, prevMemoSet, prevFpSet)) {
           const sysFullCount = activeTurns.filter((x) => x.systemized && (x.fullStoreCandidateCount > 0 || !x.unmatchedSystemized)).length;
           const sysAlignedCount = activeTurns.filter((x) => x.systemized && !x.unmatchedSystemized).length;
@@ -2264,6 +2316,11 @@ export function createJevcacheController(api, options = {}) {
     const lastStoreHit = turnMatchesScopeStore(lastTurn, scope);
     let orderedConfirmedCards = [];
     if (lastStoreHit === false) {
+      if (verifiedWrappedLatestUserTail) {
+        const trailingRes = evaluateTrailingUnmarkedMismatch();
+        if (trailingRes.mismatch) return trailingRes;
+        return okResult(trailingRes.newlyConfirmedCards);
+      }
       // An incoming active user turn OR marked assistant turn (`removable: true` / `memo`) that
       // does not exist in the resolved chat store extends the chat beyond its confirmed history
       // (e.g. parent chat at fork point `[u1, a1]` receiving `a-u2` or empty-input `a2`, H6-R27, H6-R31).
@@ -2956,12 +3013,15 @@ export function createJevcacheController(api, options = {}) {
             );
             return [...headPart, ...sealedTail.messages];
           }
-          const correspondence = evaluateScopeStoreCorrespondenceMismatch(
-            incomingTurns,
-            scope,
-            prevScopeState,
-            messages
-          );
+          const correspondence =
+            settings.strictScopeGuard === false
+              ? { mismatch: false, reason: null, details: null, newlyConfirmedCards: [], observeCandidates: [] }
+              : evaluateScopeStoreCorrespondenceMismatch(
+                  incomingTurns,
+                  scope,
+                  prevScopeState,
+                  messages
+                );
           if (correspondence.mismatch) {
             if (correspondence.observeCandidates.length > 0) {
               recordPendingTemplateCardObservations(scope.scopeKey, correspondence.observeCandidates);

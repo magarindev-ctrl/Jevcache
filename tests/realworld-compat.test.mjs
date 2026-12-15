@@ -3610,3 +3610,85 @@ test('v0.4.12: unmarked Depth-1 assistant plugin/memory card between adjacent ve
   );
   assert.equal(out2[0].content, out1[0].content, 'v0.4.12: #1 system prefix must stay byte-identical');
 });
+
+test('v0.4.13: wrapped active user inside structured Depth-1 assistant card + trailing removable user card passes with strictScopeGuard=true, and strictScopeGuard=false bypasses correspondence cleanly', async () => {
+  const local = new Map();
+  const plugin = new Map();
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const user = (content, extra = {}) => ({ role: 'user', content, ...extra });
+  const bot = (content, extra = {}) => ({ role: 'assistant', content, ...extra });
+
+  const chatMessages = [
+    { role: 'user', data: '첫 번째 유저 입력', chatId: 'c1' },
+    { role: 'assistant', data: '첫 번째 응답', chatId: 'c2' },
+    { role: 'user', data: '두 번째 유저 입력', chatId: 'c3' },
+    { role: 'assistant', data: '두 번째 응답', chatId: 'c4' },
+    { role: 'user', data: '세 번째 유저 입력', chatId: 'c5' },
+    { role: 'assistant', data: '세 번째 응답', chatId: 'c6' },
+    { role: 'user', data: '안녕하세여', chatId: 'c7' },
+  ];
+  const api = {
+    getCurrentCharacterIndex: async () => 0,
+    getCurrentChatIndex: async () => 0,
+    getCharacterFromIndex: async () => ({ chaId: 'char-v413', name: '하은' }),
+    getChatFromIndex: async () => ({ id: 'chat-v413', message: chatMessages }),
+    getCurrentLorebookEntries: async () => [],
+    pluginStorage: makeMapDriver(plugin),
+    localStorage: makeMapDriver(local),
+  };
+
+  const ctrl = createJevcacheController(api, { nowFn: () => 1_770_000_000_000 });
+  await ctrl.saveSettings({
+    ...DEFAULT_SETTINGS,
+    enabled: true,
+    debugLogging: true,
+    strictScopeGuard: true,
+    tailOptimizationEnabled: false,
+  });
+  await ctrl.saveApiKey('sk-or-v1-test1234', 'openrouter');
+
+  // Exact reproduction of `02:41:30`: 6/6 prior systemized turns matched, #77 is a 7-line `[...]`
+  // unmarked assistant card verbatim containing `store[6]` (`안녕하세여`), followed by a trailing
+  // `role: 'user', removable: true` card (`#78`) that does NOT match `store[6]`.
+  const req = [
+    sys(STATIC_SYSTEM_PREFIX),
+    sys('[Start a new chat]', { memo: 'NewChat' }),
+    sys('user: 첫 번째 유저 입력', { removable: true }),
+    sys('assistant: 첫 번째 응답', { removable: true }),
+    sys('user: 두 번째 유저 입력', { removable: true }),
+    sys('assistant: 두 번째 응답', { removable: true }),
+    sys('user: 세 번째 유저 입력', { removable: true }),
+    sys('assistant: 세 번째 응답', { removable: true }),
+    bot('[Memory Context]\n장면: 교실\n현재 유저 입력: 안녕하세여\n상태: 정상\n시간: 저녁\n위치: 창가\n진행: 계속'),
+    user('Post removable user directive card', { removable: true }),
+  ];
+  await ctrl.handleBeforeRequest(req, 'model');
+  const log1 = (await ctrl.getLogs())[0];
+  assert.equal(
+    log1.event,
+    'request.baseline_created',
+    'v0.4.13: Wrapped active user inside structured Depth-1 assistant card after 4+ verified turns must pass immediately with strictScopeGuard=true'
+  );
+
+  // Verify `strictScopeGuard: false` allows opting out of strict correspondence passthrough
+  assert.equal(DEFAULT_SETTINGS.strictScopeGuard, true, 'v0.4.13: strictScopeGuard must default to true');
+  await ctrl.manualResetCurrentScope();
+  await ctrl.saveSettings({
+    ...DEFAULT_SETTINGS,
+    enabled: true,
+    debugLogging: true,
+    strictScopeGuard: false,
+    tailOptimizationEnabled: false,
+  });
+  const exoticReq = [
+    sys(STATIC_SYSTEM_PREFIX),
+    user('완전히 다른 외부 플러그인 래핑 입력입니다.', { removable: true }),
+  ];
+  await ctrl.handleBeforeRequest(exoticReq, 'model');
+  const log2 = (await ctrl.getLogs())[0];
+  assert.equal(
+    log2.event,
+    'request.baseline_created',
+    'v0.4.13: strictScopeGuard=false must bypass scope_correspondence passthrough cleanly'
+  );
+});

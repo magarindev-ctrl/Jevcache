@@ -127,6 +127,7 @@ interface JevcacheSettings {
   lorebookPoolMinTokens: number;
   maxLorebookPoolTokens: number;
   maxLorebookPoolEntries: number;
+  strictScopeGuard?: boolean;
   debugLogging: boolean;
 }
 

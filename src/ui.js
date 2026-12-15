@@ -874,6 +874,14 @@ export function createSettingsUI(controller) {
       },
     });
 
+    const strictScopeGuardCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.strictScopeGuard !== false,
+      onChange: (e) => {
+        draft.strictScopeGuard = e.target.checked;
+      },
+    });
+
     const maxCallsSelect = el(
       'select',
       {
@@ -909,6 +917,10 @@ export function createSettingsUI(controller) {
       el('label', { className: 'jc-check' }, [
         debugLoggingCheck,
         '진단 로그 기록 (최근 80건 마스킹 저장 · 끄면 요청/초기화/연결 테스트 로그 미기록)',
+      ]),
+      el('label', { className: 'jc-check' }, [
+        strictScopeGuardCheck,
+        '채팅방 교차 오염 엄격 검증 (권장 · 외부 메모리/특수 프리셋과 충돌해 패스스루가 반복되면 끌 수 있음)',
       ]),
       el('div', { className: 'jc-field' }, [
         el('label', { text: '변경 자료 블럭 삽입 위치' }),
