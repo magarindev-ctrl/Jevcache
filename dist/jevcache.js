@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.5.2
+//@display-name Jevcache v0.5.3
 //@api 3.0
-//@version 0.5.2
+//@version 0.5.3
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.5.2';
+const VERSION = '0.5.3';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -92,6 +92,7 @@ const SOURCE_CATEGORY_LABELS = Object.freeze({
   other_dynamic: '동적 자료',
 });
 const DEFAULT_SETTINGS = Object.freeze({
+  settingsVersion: 2,
   enabled: true,
   apiProvider: 'openrouter',
   model: DEFAULT_JEV_MODEL,
@@ -113,7 +114,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   maxChangeRatio: 0.3,
   maxDeltaTokens: 16000,
   maxFrozenTurns: 12,
-  implicitTtlSeconds: 600,
+  implicitTtlSeconds: 3600,
   maxStateBytes: 24000,
   maxHunksPerBatch: 8,
   useLorebookHints: true,
@@ -123,6 +124,34 @@ const DEFAULT_SETTINGS = Object.freeze({
   maxLorebookPoolTokens: 12000,
   maxLorebookPoolEntries: 24,
   debugLogging: true,
+});
+
+// Recommended tuning preset for large-context sessions (300K input / 60K output).
+const RECOMMENDED_300K_SETTINGS = Object.freeze({
+  timeoutMs: 4000,
+  insertPosition: 'before_last_user',
+  preChatSystemPromotion: 'smart',
+  hoistSystemPreChat: true,
+  tailOptimizationEnabled: true,
+  adaptiveTailRefinement: true,
+  maxJevCallsPerTurn: 3,
+  blueprintReuseEnabled: true,
+  actionConfidenceThreshold: 0.6,
+  boundaryConfidenceThreshold: 0.55,
+  contradictionWarningThreshold: 0.75,
+  contradictionRebaseThreshold: 0.9,
+  maxChangeRatio: 0.3,
+  maxDeltaTokens: 28000,
+  maxFrozenTurns: 24,
+  implicitTtlSeconds: 3600,
+  maxStateBytes: 24000,
+  maxHunksPerBatch: 8,
+  useLorebookHints: true,
+  dynamicLorebookIsolation: true,
+  lorebookPoolEnabled: true,
+  lorebookPoolMinTokens: 400,
+  maxLorebookPoolTokens: 24000,
+  maxLorebookPoolEntries: 36,
 });
 
 function clampNumber(value, fallback, min, max, integer = false) {
@@ -185,7 +214,13 @@ function normalizeSettings(raw) {
     ? input.preChatSystemPromotion
     : DEFAULT_SETTINGS.preChatSystemPromotion;
 
+  const legacyTtlMigrated =
+    (Number(input.settingsVersion) || 1) < 2 && Number(input.implicitTtlSeconds) === 600
+      ? DEFAULT_SETTINGS.implicitTtlSeconds
+      : input.implicitTtlSeconds;
+
   return {
+    settingsVersion: DEFAULT_SETTINGS.settingsVersion,
     enabled: input.enabled !== false,
     apiProvider,
     model: apiProvider === 'custom' ? customModel : getDefaultModelForProvider(apiProvider),
@@ -246,7 +281,7 @@ function normalizeSettings(raw) {
       true
     ),
     implicitTtlSeconds: clampNumber(
-      input.implicitTtlSeconds,
+      legacyTtlMigrated,
       DEFAULT_SETTINGS.implicitTtlSeconds,
       0,
       86400,
@@ -2109,9 +2144,34 @@ function cutsSystemTurn(list, count, chatMessageIds = null) {
   }
   return false;
 }
+
+const REMOVABLE_MEMORY_HEADER_RE = /^\s*(?:\[Memory\]|<memories?>|<memory_summary>)/i;
+
+function isRemovableMemoryCard(msg, chatMeta = null) {
+  if (!msg || msg.role !== 'user' || msg.removable !== true || typeof msg.content !== 'string') {
+    return false;
+  }
+  const hasNonChatMemo = typeof msg.memo === 'string' && NON_CHAT_MEMOS.has(msg.memo);
+  if (msg.memo && !hasNonChatMemo) return false;
+  if (!hasNonChatMemo && !REMOVABLE_MEMORY_HEADER_RE.test(msg.content)) return false;
+  const last = typeof chatMeta?.lastActiveUserData === 'string' ? chatMeta.lastActiveUserData : '';
+  return (
+    !last ||
+    msg.content.trim().replace(/\r\n?/g, '\n') !== last.trim().replace(/\r\n?/g, '\n')
+  );
+}
+
+function isProtectedTailTurn(msg, neg, ctx = null) {
+  if (!msg) return false;
+  if (ctx && Number.isInteger(ctx.activeNeg) && neg === ctx.activeNeg) return true;
+  if (typeof msg.memo === 'string' && ctx?.chatMessageIds && ctx.chatMessageIds.has(msg.memo)) {
+    return true;
+  }
+  return msg.removable === true && !isRemovableMemoryCard(msg, ctx?.chatMeta);
+}
 function partitionMessages(messages, chatMessageIds, chatMeta = null) {
   const list = Array.isArray(messages) ? messages : [];
-  const chatIndices = [];
+  let chatIndices = [];
   const rescuedAnchors = new Map();
   const newChatIdx = list.findIndex(isNewChatMarker);
   const start = systemStart(list, chatMessageIds, newChatIdx);
@@ -2124,6 +2184,13 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     if (sysTurn || isChatTurnMessage(m, chatMessageIds)) {
       chatIndices.push(i);
     }
+  }
+
+  // Keep removable `[Memory]` cards out of `chatIndices` whenever real chat turns already exist
+  // (while preserving single-marker templates where `[Memory]` is the only marked message).
+  const realTurns = chatIndices.filter((i) => !isRemovableMemoryCard(list[i], chatMeta));
+  if (realTurns.length > 0) {
+    chatIndices = realTurns;
   }
 
   const hasExplicitMarkers = chatIndices.length > 0;
@@ -2152,6 +2219,7 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
       let boundedIdx = -1;
       for (let i = list.length - 1; i > curLastIdx; i--) {
         const m = list[i];
+        if (isRemovableMemoryCard(m, chatMeta)) continue;
         if (!m || m.role !== 'user') continue;
         if (isJevcacheSyntheticMessage(m)) continue;
         if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
@@ -2235,6 +2303,7 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
   const card = cardIdx > prior ? list[cardIdx] : null;
   const depthOne = Boolean(
     card &&
+      (chatIndices.length > 1 || list[cardIdx - 1]?.role !== 'user') &&
       card.role === 'assistant' &&
       !card.memo &&
       card.removable !== true &&
@@ -2803,7 +2872,7 @@ function analyzeShiftedTailSlots(
   currRawMessages,
   postCount,
   newTailMessages = [],
-  { chatMessageIds = null, activeTurnIndex = -1 } = {}
+  { chatMessageIds = null, chatMeta = null, activeTurnIndex = -1 } = {}
 ) {
   const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
@@ -2848,7 +2917,7 @@ function analyzeShiftedTailSlots(
     if (
       (!isStatic && newTailFps.has(prevFp)) ||
       (Number.isInteger(activeTurnIndex) && activeTurnIndex === cIdx) ||
-      cm?.removable === true ||
+      (cm?.removable === true && !isRemovableMemoryCard(cm, chatMeta)) ||
       (typeof cm?.memo === 'string' && chatMessageIds && chatMessageIds.has(cm.memo))
     ) {
       lockedKeepAtTail = true;
@@ -2911,7 +2980,7 @@ function analyzeShiftedTailSlots(
 function analyzeSingleTurnTailSlots(
   currRawMessages,
   postCount,
-  { chatMessageIds = null, activeTurnIndex = -1 } = {}
+  { chatMessageIds = null, chatMeta = null, activeTurnIndex = -1 } = {}
 ) {
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
   const count = Number(postCount) || 0;
@@ -2945,7 +3014,7 @@ function analyzeSingleTurnTailSlots(
 
     if (
       (Number.isInteger(activeTurnIndex) && activeTurnIndex === cIdx) ||
-      cm?.removable === true ||
+      (cm?.removable === true && !isRemovableMemoryCard(cm, chatMeta)) ||
       (typeof cm?.memo === 'string' && chatMessageIds && chatMessageIds.has(cm.memo))
     ) {
       lockedKeepAtTail = true;
@@ -3099,7 +3168,7 @@ function countPreChatInsertedTailSlots(frozenTailSlots) {
  * 2.5. Role + scale + nearby-offset fallback for large (>= 1,200-char) rolling `freeze_base_and_diff`
  *      cards whose opening prose was rewritten by an auxiliary model.
  */
-function matchTailSlotsInPostMessages(tailPlan, postMessages) {
+function matchTailSlotsInPostMessages(tailPlan, postMessages, ctx = null) {
   const list = Array.isArray(postMessages) ? postMessages : [];
   const matchesByNegOffset = new Map();
   const matchedPostIndices = new Set();
@@ -3142,14 +3211,14 @@ function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     };
   }
 
-  const isEligibleCandidate = (slot, msg) => {
+  const isEligibleCandidate = (slot, idx) => {
+    const msg = list[idx];
     if (!msg || msg.role !== slot.role) return false;
     if (getTailSlotLockReason(msg)) return false;
     if (hasMultimodal(msg) || isContinueMessage(msg) || isNewChatMarker(msg) || isJevcacheSyntheticMessage(msg)) {
       return false;
     }
-    if (msg.removable === true) return false;
-    return true;
+    return !isProtectedTailTurn(msg, list.length - idx, ctx);
   };
 
   const count = list.length;
@@ -3162,7 +3231,7 @@ function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     const idx = count - expectedNeg;
     if (!s.dynamicAppend && samePostCount && idx >= 0 && idx < count && !matchedPostIndices.has(idx)) {
       const msg = list[idx];
-      if (isEligibleCandidate(s, msg)) {
+      if (isEligibleCandidate(s, idx)) {
         const hasSig = Boolean(s.signature?.headText);
         const sigScore = hasSig ? scoreTailSlotSignature(s.signature, msg) : 1;
         if (!hasSig || sigScore >= 0.35) {
@@ -3183,7 +3252,7 @@ function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     for (let idx = 0; idx < count; idx++) {
       if (matchedPostIndices.has(idx)) continue;
       const msg = list[idx];
-      if (!isEligibleCandidate(s, msg)) continue;
+      if (!isEligibleCandidate(s, idx)) continue;
       const score = scoreTailSlotSignature(s.signature, msg);
       if (score >= 0.45) {
         const distPenalty = Math.abs(idx - expectedIdx) * 0.01;
@@ -3210,7 +3279,7 @@ function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     for (let idx = 0; idx < count; idx++) {
       if (matchedPostIndices.has(idx)) continue;
       const msg = list[idx];
-      if (!isEligibleCandidate(s, msg)) continue;
+      if (!isEligibleCandidate(s, idx)) continue;
       const currChars = typeof msg?.content === 'string' ? msg.content.length : 0;
       if (currChars < 1200) continue;
       const scaleRatio = currChars / Math.max(1, sigChars);
@@ -3235,7 +3304,7 @@ function matchTailSlotsInPostMessages(tailPlan, postMessages) {
   for (const s of unmatched) {
     if (matchesByNegOffset.has(s.negOffset) || s.signature?.headText || s.dynamicAppend) continue;
     const idx = count - s.negOffset;
-    if (idx >= 0 && idx < count && !matchedPostIndices.has(idx) && isEligibleCandidate(s, list[idx])) {
+    if (idx >= 0 && idx < count && !matchedPostIndices.has(idx) && isEligibleCandidate(s, idx)) {
       matchesByNegOffset.set(s.negOffset, idx);
       matchedPostIndices.add(idx);
     }
@@ -3284,7 +3353,7 @@ function matchTailSlotsInPostMessages(tailPlan, postMessages) {
 function partitionPostMessagesByTailPlan(
   postMessages,
   tailPlan,
-  { hasPriorNonSystem = false } = {}
+  { hasPriorNonSystem = false, ctx = null } = {}
 ) {
   const list = Array.isArray(postMessages) ? postMessages : [];
   if (
@@ -3307,7 +3376,7 @@ function partitionPostMessagesByTailPlan(
     };
   }
 
-  const matchInfo = matchTailSlotsInPostMessages(tailPlan, list);
+  const matchInfo = matchTailSlotsInPostMessages(tailPlan, list, ctx);
   const strippedPostIndices = new Set(matchInfo.matchedPostIndices);
   const negByPostIdx = new Map();
   for (const [negOffset, postIdx] of matchInfo.matchesByNegOffset.entries()) {
@@ -3403,6 +3472,7 @@ function freezeHeavyKeptTailSlots(
     activeFrozenTailSlots = [],
     hasPriorNonSystem = false,
     chatMessageIds = null,
+    chatMeta = null,
     activeTurnIndexInPost = -1,
     hoistToTop = true,
     nowMs = Date.now(),
@@ -3447,6 +3517,7 @@ function freezeHeavyKeptTailSlots(
     const currChars = typeof rawMsg?.content === 'string' ? rawMsg.content.length : 0;
     const rawNeg = rawList.length - kIdx;
     for (const ks of explicitKeepSlots) {
+      if (ks.lockReason === 'active_turn_slot' && isRemovableMemoryCard(rawMsg, chatMeta)) continue;
       if (ks.role && rawMsg.role !== ks.role) continue;
       let matched = false;
       if (ks.signature?.headText) {
@@ -3472,7 +3543,7 @@ function freezeHeavyKeptTailSlots(
     if (tok < minSlotTokens) continue;
     if (kIdx === activeTurnIndexInPost) continue;
     if (getTailSlotLockReason(rawMsg)) continue;
-    if (rawMsg.removable === true) continue;
+    if (rawMsg.removable === true && !isRemovableMemoryCard(rawMsg, chatMeta)) continue;
     if (typeof rawMsg.memo === 'string' && chatMessageIds && chatMessageIds.has(rawMsg.memo)) {
       continue;
     }
@@ -3640,7 +3711,7 @@ function freezeHeavyKeptTailSlots(
  * strictly preserving exact-offset validation for legacy plans without signatures.
  * Transient `dynamicAppend` slots disappearing later never invalidate a valid baseline `tailPlan`.
  */
-function validateTailPlan(tailPlan, currRawMessages, postCount) {
+function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = null) {
   if (
     !tailPlan ||
     tailPlan.version !== TAIL_PLAN_VERSION ||
@@ -3669,7 +3740,7 @@ function validateTailPlan(tailPlan, currRawMessages, postCount) {
         return false;
       }
       const cm = curr[curr.length - s.negOffset];
-      if (!cm) return false;
+      if (!cm || isProtectedTailTurn(cm, s.negOffset, ctx)) return false;
       if (cm.role !== s.role) return false;
       if (getTailSlotLockReason(cm) || hasMultimodal(cm) || isContinueMessage(cm) || isNewChatMarker(cm)) return false;
     }
@@ -3677,7 +3748,22 @@ function validateTailPlan(tailPlan, currRawMessages, postCount) {
   }
 
   const postSlice = curr.slice(-postCount);
-  const matchInfo = matchTailSlotsInPostMessages(tailPlan, postSlice);
+  const matchInfo = matchTailSlotsInPostMessages(tailPlan, postSlice, ctx);
+
+  // If a previously frozen slot is still present in `postSlice` but newly carries a cache
+  // breakpoint (`cachePoint`/`cache_control`), invalidate the plan so it rebases cleanly
+  // instead of duplicating the frozen `#1 system` copy alongside the live tail copy.
+  for (const s of activeSlots) {
+    if (matchInfo.matchesByNegOffset.has(s.negOffset)) continue;
+    const lockedStillPresent = postSlice.some(
+      (m, idx) =>
+        !matchInfo.matchedPostIndices.has(idx) &&
+        m?.role === s.role &&
+        getTailSlotLockReason(m) === 'cache_breakpoint' &&
+        (!s.signature?.headText || scoreTailSlotSignature(s.signature, m) >= 0.45)
+    );
+    if (lockedStillPresent) return false;
+  }
 
   // Judge structural validity primarily against baseline (non-dynamic) slots when any exist, so
   // a transient mid-Epoch card dynamically frozen on Turn T and absent on Turn T+2 never invalidates
@@ -4857,7 +4943,7 @@ function matchesStandaloneForm(text, form, anchors = form.anchors) {
 /**
  * Pattern A: match a standalone preChat message against the dynamic lorebook catalog.
  */
-function matchStandaloneLorebookMessage(content, catalog) {
+function matchStandaloneLorebookMessage(content, catalog, scanDiag = null) {
   if (typeof content !== 'string' || !Array.isArray(catalog) || catalog.length === 0) {
     return null;
   }
@@ -4869,10 +4955,18 @@ function matchStandaloneLorebookMessage(content, catalog) {
 
   for (const entry of catalog) {
     if (!entry.hasCbs) {
-      if (
-        normalized === entry.cleanedTemplate ||
-        normalizedLinesTrim === normalizeLinesTrimForLorebook(entry.cleanedTemplate)
-      ) {
+      const needle = normalizeLinesTrimForLorebook(entry.cleanedTemplate);
+      if (scanDiag && needle.length > scanDiag.lbMaxPrefixMatch) {
+        let lo = scanDiag.lbMaxPrefixMatch;
+        let hi = Math.min(needle.length, normalizedLinesTrim.length);
+        while (lo < hi) {
+          const mid = Math.ceil((lo + hi) / 2);
+          if (normalizedLinesTrim.includes(needle.slice(0, mid))) lo = mid;
+          else hi = mid - 1;
+        }
+        scanDiag.lbMaxPrefixMatch = lo;
+      }
+      if (normalized === entry.cleanedTemplate || normalizedLinesTrim === needle) {
         return {
           entry,
           renderedText: normalized,
@@ -4918,16 +5012,29 @@ function findPatternBMatchInText(normText, entry, occupiedIntervals) {
     occupiedIntervals.some((iv) => start < iv.end && end > iv.start);
 
   if (!entry.hasCbs) {
-    const needle = entry.cleanedTemplate;
-    let searchFrom = 0;
-    while (searchFrom <= normText.length - needle.length) {
-      const pos = normText.indexOf(needle, searchFrom);
-      if (pos < 0) break;
-      const end = pos + needle.length;
-      if (isCleanMatchStart(normText, pos) && isCleanMatchEnd(normText, end) && !overlapsOccupied(pos, end)) {
-        return { start: pos, end };
+    const lines = normalizeLinesTrimForLorebook(entry.cleanedTemplate).split('\n');
+    if (!lines[0]) return null;
+    const gap = /[^\S\n]*\n\s*/y;
+    for (let pos = normText.indexOf(lines[0]); pos >= 0; pos = normText.indexOf(lines[0], pos + 1)) {
+      let start = pos;
+      while (start > 0 && (normText[start - 1] === ' ' || normText[start - 1] === '\t')) {
+        start -= 1;
       }
-      searchFrom = pos + 1;
+      if (!isCleanMatchStart(normText, start)) continue;
+      let end = pos + lines[0].length;
+      let i = 1;
+      for (; i < lines.length; i++) {
+        gap.lastIndex = end;
+        if (!gap.test(normText) || !normText.startsWith(lines[i], gap.lastIndex)) break;
+        end = gap.lastIndex + lines[i].length;
+      }
+      if (i !== lines.length) continue;
+      while (end < normText.length && (normText[end] === ' ' || normText[end] === '\t')) {
+        end += 1;
+      }
+      if (isCleanMatchEnd(normText, end) && !overlapsOccupied(start, end)) {
+        return { start, end };
+      }
     }
     return null;
   }
@@ -5149,8 +5256,14 @@ function isPreChatMessageIsolatable(msg, chatMessageIds) {
 function extractDynamicLorebooksFromPreChat(
   rawMessages,
   lorebookEntries,
-  { chatMessageIds = null, chatMeta = null, diag = null } = {}
+  { chatMessageIds = null, chatMeta = null, diag = null, scanDiag = null } = {}
 ) {
+  if (scanDiag) {
+    scanDiag.lbPreChatEnd = 0;
+    scanDiag.lbScanned = 0;
+    scanDiag.lbSkipped = 0;
+    scanDiag.lbMaxPrefixMatch = 0;
+  }
   const list = Array.isArray(rawMessages) ? rawMessages : [];
   if (list.length === 0 || !Array.isArray(lorebookEntries) || lorebookEntries.length === 0) {
     return {
@@ -5209,6 +5322,7 @@ function extractDynamicLorebooksFromPreChat(
     }
   }
 
+  if (scanDiag) scanDiag.lbPreChatEnd = preChatEnd;
   if (preChatEnd <= 0) {
     return {
       strippedMessages: list,
@@ -5231,12 +5345,14 @@ function extractDynamicLorebooksFromPreChat(
   for (let i = 0; i < list.length; i++) {
     const msg = list[i];
     if (i >= preChatEnd || !isPreChatMessageIsolatable(msg, chatMessageIds)) {
+      if (scanDiag && i < preChatEnd) scanDiag.lbSkipped += 1;
       strippedMessages.push(cloneMessage(msg));
       continue;
     }
+    if (scanDiag) scanDiag.lbScanned += 1;
 
     // 1. Pattern A: standalone dynamic lorebook message
-    const standalone = matchStandaloneLorebookMessage(msg.content, catalog);
+    const standalone = matchStandaloneLorebookMessage(msg.content, catalog, scanDiag);
     if (standalone) {
       patternACount += 1;
       extractedEntries.push({
@@ -7276,20 +7392,21 @@ function hasFrozenTailSlotChanges(
   prevRawMessages,
   currRawMessages,
   frozenTailSlots,
-  { tailPlan = null, prevPostMessages = null, currPostMessages = null } = {}
+  { tailPlan = null, prevPostMessages = null, currPostMessages = null, ctx = null } = {}
 ) {
   const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
   const slots = Array.isArray(frozenTailSlots) ? frozenTailSlots : [];
   if (slots.length === 0) return false;
 
+  const prevCtx = ctx ? { chatMessageIds: ctx.chatMessageIds, chatMeta: ctx.chatMeta } : undefined;
   const prevMatch =
     tailPlan && Array.isArray(prevPostMessages)
-      ? matchTailSlotsInPostMessages(tailPlan, prevPostMessages).matchesByNegOffset
+      ? matchTailSlotsInPostMessages(tailPlan, prevPostMessages, prevCtx).matchesByNegOffset
       : null;
   const currMatch =
     tailPlan && Array.isArray(currPostMessages)
-      ? matchTailSlotsInPostMessages(tailPlan, currPostMessages).matchesByNegOffset
+      ? matchTailSlotsInPostMessages(tailPlan, currPostMessages, ctx || undefined).matchesByNegOffset
       : null;
 
   for (const slot of slots) {
@@ -7327,6 +7444,7 @@ function extractFrozenTailSlotDiffs(
     tailPlan = null,
     prevPostMessages = null,
     currPostMessages = null,
+    ctx = null,
   } = {}
 ) {
   const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
@@ -7342,13 +7460,14 @@ function extractFrozenTailSlotDiffs(
     return { hunks, changedChars, baselineRefs, slotStats };
   }
 
+  const prevCtx = ctx ? { chatMessageIds: ctx.chatMessageIds, chatMeta: ctx.chatMeta } : undefined;
   const prevMatch =
     tailPlan && Array.isArray(prevPostMessages)
-      ? matchTailSlotsInPostMessages(tailPlan, prevPostMessages).matchesByNegOffset
+      ? matchTailSlotsInPostMessages(tailPlan, prevPostMessages, prevCtx).matchesByNegOffset
       : null;
   const currMatch =
     tailPlan && Array.isArray(currPostMessages)
-      ? matchTailSlotsInPostMessages(tailPlan, currPostMessages).matchesByNegOffset
+      ? matchTailSlotsInPostMessages(tailPlan, currPostMessages, ctx || undefined).matchesByNegOffset
       : null;
 
   const ordered = [...slots].sort((a, b) => Number(b?.negOffset || 0) - Number(a?.negOffset || 0));
@@ -8668,7 +8787,7 @@ function buildTailPlanFromDecisions(
 function buildFrozenTailSlotsFromPlan(
   tailPlan,
   currRawMessages,
-  { rawPostMessages = null, hasPriorNonSystem = false } = {}
+  { rawPostMessages = null, hasPriorNonSystem = false, ctx = null } = {}
 ) {
   const list = Array.isArray(currRawMessages) ? currRawMessages : [];
   const rawPost = Array.isArray(rawPostMessages)
@@ -8681,7 +8800,7 @@ function buildFrozenTailSlotsFromPlan(
       keptEstimatedTokens: 0,
     };
   }
-  const part = partitionPostMessagesByTailPlan(rawPost, tailPlan, { hasPriorNonSystem });
+  const part = partitionPostMessagesByTailPlan(rawPost, tailPlan, { hasPriorNonSystem, ctx });
   const strippedSet = new Set(part.strippedNegOffsets);
   const matchedByNeg = part.matchedByNegOffset || new Map();
   const frozenTailSlots = [];
@@ -9032,6 +9151,21 @@ function assembleBaselineMessages(state) {
   ];
 }
 
+function makeTailContext(
+  raw,
+  chatMessageIds,
+  chatMeta,
+  active = findActiveTurn(raw, chatMessageIds, chatMeta)
+) {
+  const activeTurnIndex = Number.isInteger(active?.index) ? active.index : -1;
+  return {
+    chatMessageIds,
+    chatMeta,
+    activeTurnIndex,
+    activeNeg: activeTurnIndex >= 0 ? raw.length - activeTurnIndex : -1,
+  };
+}
+
 /**
  * Build a fresh Epoch 0 baseline state from current raw messages.
  * Optionally preserves a learned caching blueprint, rolling 3-turn history, and validated tailPlan
@@ -9057,6 +9191,7 @@ function buildBaselineState(
     Number.isInteger(detectedPostCount) && detectedPostCount > 0 ? detectedPostCount : null;
   const zone = extractPrefixZone(currRawMessages, chatMessageIds, null, chatMeta, postOverride);
   const activeTurn = findActiveTurn(currRawMessages, chatMessageIds, chatMeta);
+  const ctx = makeTailContext(currRawMessages, chatMessageIds, chatMeta, activeTurn);
   const hasLaterNonSystem = [...zone.chatMessages, ...zone.postMessages].some(
     (m) => m && m.role !== 'system'
   );
@@ -9080,12 +9215,13 @@ function buildBaselineState(
     tailOptEnabled &&
     baselineTailPostCount > 0 &&
     preservedTailPlan &&
-    validateTailPlan(preservedTailPlan, currRawMessages, baselineTailPostCount)
+    validateTailPlan(preservedTailPlan, currRawMessages, baselineTailPostCount, ctx)
   ) {
     tailPlan = JSON.parse(JSON.stringify(preservedTailPlan));
     const built = buildFrozenTailSlotsFromPlan(tailPlan, currRawMessages, {
       rawPostMessages: zone.postMessages,
       hasPriorNonSystem: hasPriorNonSystemChat,
+      ctx,
     });
     frozenTailSlots = built.frozenTailSlots;
     outPostMessages = built.keptPostMessages;
@@ -9198,7 +9334,12 @@ function buildResetState(
     reason !== 'tail_optimization_toggled' &&
     planPostCount > 0 &&
     candidatePlan &&
-    validateTailPlan(candidatePlan, currRawMessages, planPostCount)
+    validateTailPlan(
+      candidatePlan,
+      currRawMessages,
+      planPostCount,
+      makeTailContext(currRawMessages, chatMessageIds, chatMeta)
+    )
   ) {
     carriedTailPlan = candidatePlan;
   }
@@ -9229,6 +9370,7 @@ async function applyBaselineTailLayoutIfHeavy({
   baselineState,
   rawList,
   chatMessageIds,
+  chatMeta = null,
   activeUser,
   tailOptEnabled,
   apiKey,
@@ -9253,10 +9395,8 @@ async function applyBaselineTailLayoutIfHeavy({
   }
 
   const postCount = baselineState.lastPostMessages.length;
-  const analysis = analyzeSingleTurnTailSlots(rawList, postCount, {
-    chatMessageIds,
-    activeTurnIndex: activeUser?.index ?? -1,
-  });
+  const ctx = makeTailContext(rawList, chatMessageIds, chatMeta, activeUser);
+  const analysis = analyzeSingleTurnTailSlots(rawList, postCount, ctx);
 
   if (
     analysis.candidateSlots.length === 0 ||
@@ -9300,6 +9440,7 @@ async function applyBaselineTailLayoutIfHeavy({
   const built = buildFrozenTailSlotsFromPlan(planned, rawList, {
     rawPostMessages: rawPostSlice,
     hasPriorNonSystem,
+    ctx,
   });
   const sealedKeptPost = sealPostPreChatSystemRoles(
     built.keptPostMessages,
@@ -9573,6 +9714,7 @@ async function processRequestTurn(args) {
     chatMessageIds,
     chatMeta,
     diag: catalogDiag,
+    scanDiag: catalogDiag,
   });
   const clean = ext.strippedMessages;
   const position = cfg.insertPosition || DEFAULT_SETTINGS.insertPosition;
@@ -9806,6 +9948,7 @@ async function processTurnCore({
   const maxJevCalls = resolveMaxJevCalls(settings);
   const currRawHash = originalHash ?? rawMessagesHash(rawList);
   const activeUser = findActiveTurn(rawList, chatMessageIds, chatMeta);
+  const ctx = makeTailContext(rawList, chatMessageIds, chatMeta, activeUser);
   const storeChatIdsCount = chatMeta?.allChatIds ? chatMeta.allChatIds.size : liveChatMessageIds ? liveChatMessageIds.size : 0;
   const currStoreCount = Number(chatMeta?.storeMessageCount || storeChatIdsCount || 0);
   const prevStoreCount = Number(prevScopeState?.lastStoreMessageCount || 0);
@@ -9854,6 +9997,7 @@ async function processTurnCore({
           baselineState: baseFresh,
           rawList,
           chatMessageIds,
+          chatMeta,
           activeUser,
           tailOptEnabled,
           apiKey,
@@ -9987,6 +10131,7 @@ async function processTurnCore({
           baselineState: baseFresh,
           rawList,
           chatMessageIds,
+          chatMeta,
           activeUser,
           tailOptEnabled,
           apiKey,
@@ -10091,12 +10236,13 @@ async function processTurnCore({
         tailOptEnabled &&
         contTailPostCount > 0 &&
         prevScopeState.tailPlan &&
-        validateTailPlan(prevScopeState.tailPlan, rawList, contTailPostCount)
+        validateTailPlan(prevScopeState.tailPlan, rawList, contTailPostCount, ctx)
           ? prevScopeState.tailPlan
           : null;
       const contHasPriorNonSystem = fast.newTailMessages.some((m) => m && m.role !== 'system');
       const rawContPost = partitionPostMessagesByTailPlan(fast.postMessages, contPlan, {
         hasPriorNonSystem: contHasPriorNonSystem,
+        ctx,
       }).keptPostMessages;
       const contTailSealed = sealPostPreChatSystemRoles(fast.newTailMessages, hoistToTop).messages;
       const contPost = sealPostPreChatSystemRoles(rawContPost, hoistToTop).messages;
@@ -10183,6 +10329,7 @@ async function processTurnCore({
         baselineState: baseFresh,
         rawList,
         chatMessageIds,
+        chatMeta,
         activeUser,
         tailOptEnabled,
         apiKey,
@@ -10315,11 +10462,11 @@ async function processTurnCore({
   const nativeTailPlanValidNatural =
     hasExistingNativeTailPlan &&
     naturalPostCount > 0 &&
-    validateTailPlan(workingPrev.tailPlan, rawList, naturalPostCount);
+    validateTailPlan(workingPrev.tailPlan, rawList, naturalPostCount, ctx);
   const nativeTailPlanValidFallback =
     hasExistingNativeTailPlan &&
     !nativeTailPlanValidNatural &&
-    validateTailPlan(workingPrev.tailPlan, rawList, workingPrev.tailPlan.postCount);
+    validateTailPlan(workingPrev.tailPlan, rawList, workingPrev.tailPlan.postCount, ctx);
   const hasActiveNativeTailPlan = nativeTailPlanValidNatural || nativeTailPlanValidFallback;
 
   // Detect or validate a shifted trailing post-chat suffix ONLY when no active `native_post`
@@ -10359,7 +10506,7 @@ async function processTurnCore({
     workingPrev.tailPlan.postCount > 0
   ) {
     if (workingPrev.tailPlan.source === 'shifted_post') {
-      if (validateTailPlan(workingPrev.tailPlan, rawList, workingPrev.tailPlan.postCount)) {
+      if (validateTailPlan(workingPrev.tailPlan, rawList, workingPrev.tailPlan.postCount, ctx)) {
         lockedTailPlanPostCount = workingPrev.tailPlan.postCount;
       }
     } else if (nativeTailPlanValidFallback) {
@@ -10488,13 +10635,75 @@ async function processTurnCore({
     if (
       workingPrev.tailPlan &&
       currTailCheckCount > 0 &&
-      validateTailPlan(workingPrev.tailPlan, rawList, currTailCheckCount)
+      validateTailPlan(workingPrev.tailPlan, rawList, currTailCheckCount, ctx)
     ) {
       // Reuse existing validated Epoch tail layout (0 Jev calls!)
       activeTailPlan = workingPrev.tailPlan;
       activeFrozenTailSlots = Array.isArray(workingPrev.frozenTailSlots)
         ? workingPrev.frozenTailSlots
         : [];
+    } else if (workingPrev.tailPlan && prevInsertedTailCount > 0) {
+      // A previously baked `#1 system` tailPlan is no longer valid (e.g. a frozen slot gained
+      // a cache breakpoint or changed role): rebase cleanly instead of duplicating frozen + live cards.
+      const baseFresh = buildResetState(
+        scopeKey,
+        rawList,
+        chatMessageIds,
+        nowMs,
+        'tail_plan_invalidated',
+        workingPrev,
+        null,
+        chatMeta,
+        detectedShiftedPostCount,
+        promotionMode,
+        hoistToTop,
+        tailOptEnabled,
+        null
+      );
+      const opt = await applyBaselineTailLayoutIfHeavy({
+        baselineState: baseFresh,
+        rawList,
+        chatMessageIds,
+        chatMeta,
+        activeUser,
+        tailOptEnabled,
+        apiKey,
+        settings,
+        evaluateTailLayoutFn,
+        maxJevCalls,
+        jevTracker,
+        jevCallsUsed,
+        nowMs,
+      });
+      const fresh = opt.state;
+      const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
+      return {
+        outcome: 'auto_rebase',
+        reason: 'tail_plan_invalidated',
+        messages: assembleBaselineMessages(fresh),
+        nextScopeState: fresh,
+        prefixPreserved: false,
+        jevResult: finalizeJevTracker(opt.jevTracker),
+        diag: {
+          totalMsgs: rawList.length,
+          preChatCount: fresh.frozenPreChat.length,
+          storeChatIds: storeChatIdsCount,
+          activeIdKind: describeIdKind(activeUser?.id),
+          activeRole: activeUser?.role || null,
+          shiftedPost: fresh.detectedPostCount || 0,
+          promotedSystem: fresh.promotedSystemCount || 0,
+          hoistedSystem: fresh.hoistedSystemCount || 0,
+          ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
+          topSystemChars: fresh.topSystemChars || 0,
+          hoistedTailSlots: freshTailKinds.hoistedTailSlots,
+          frozenMemorySlots: freshTailKinds.frozenMemorySlots,
+          ...(opt.keptTailTokens !== null ? { keptTailTokens: opt.keptTailTokens } : {}),
+          jevCallsUsed: opt.jevCallsUsed,
+          ...(opt.jevTracker?.stages?.length
+            ? { jevStages: opt.jevTracker.stages.map((s) => s.stage) }
+            : {}),
+        },
+      };
     } else if (
       tailPlanPostCount > 0 &&
       workingPrev.ledger.turns.length === 0 &&
@@ -10514,10 +10723,7 @@ async function processTurnCore({
         rawList,
         tailPlanPostCount,
         tentativeNewTail,
-        {
-          chatMessageIds,
-          activeTurnIndex: activeUser?.index ?? -1,
-        }
+        ctx
       );
 
       if (analysis.candidateSlots.length > 0) {
@@ -10546,6 +10752,7 @@ async function processTurnCore({
           const built = buildFrozenTailSlotsFromPlan(planned, rawList, {
             rawPostMessages: currZone.postMessages,
             hasPriorNonSystem: hasPriorNonSystemChat,
+            ctx,
           });
           activeTailPlan = planned;
           activeFrozenTailSlots = built.frozenTailSlots;
@@ -10573,6 +10780,7 @@ async function processTurnCore({
   const partitionOutPost = (rawPost, { allowDynamicFreeze = false } = {}) => {
     const parted = partitionPostMessagesByTailPlan(rawPost, activeTailPlan, {
       hasPriorNonSystem: hasPriorNonSystemChat,
+      ctx,
     });
     const postStartInRaw = rawList.length - (Array.isArray(rawPost) ? rawPost.length : 0);
     const activeIdxInPost =
@@ -10593,6 +10801,7 @@ async function processTurnCore({
         activeFrozenTailSlots,
         hasPriorNonSystem: hasPriorNonSystemChat,
         chatMessageIds,
+        chatMeta,
         activeTurnIndexInPost: activeIdxInPost,
         hoistToTop,
         nowMs,
@@ -10689,6 +10898,7 @@ async function processTurnCore({
       tailPlan: activeTailPlan,
       prevPostMessages: prevZone.postMessages,
       currPostMessages: currZone.postMessages,
+      ctx,
     });
 
   if (fastPath.isFastPath && !frozenTailChanged) {
@@ -10722,6 +10932,7 @@ async function processTurnCore({
         baselineState: baseFresh,
         rawList,
         chatMessageIds,
+        chatMeta,
         activeUser,
         tailOptEnabled,
         apiKey,
@@ -10926,6 +11137,7 @@ async function processTurnCore({
         tailPlan: activeTailPlan,
         prevPostMessages: prevZone.postMessages,
         currPostMessages: currZone.postMessages,
+        ctx,
       }
     );
     if (tailSlotDiff.hunks.length > 0) {
@@ -12708,6 +12920,45 @@ function createSettingsUI(controller) {
                 setStatus('err', '설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
               } else {
                 setStatus('ok', '설정을 저장했습니다.');
+              }
+              await render();
+            },
+          }),
+          el('button', {
+            className: 'jc-btn',
+            type: 'button',
+            text: '추천 설정 초기화 (300K/60K)',
+            onClick: async () => {
+              const {
+                enabled,
+                apiProvider,
+                model,
+                pinnedModel,
+                customApiUrl,
+                customModel,
+                debugLogging,
+              } = settings;
+              await controller.saveSettings({
+                ...DEFAULT_SETTINGS,
+                ...RECOMMENDED_300K_SETTINGS,
+                enabled,
+                apiProvider,
+                model,
+                pinnedModel,
+                customApiUrl,
+                customModel,
+                debugLogging,
+              });
+              uiProvider = apiProvider;
+              uiCustomUrlDraft = null;
+              uiCustomModelDraft = null;
+              if (controller.getDiagnosticStatus?.().lastSettingsWriteFailed) {
+                setStatus('err', '추천 설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
+              } else {
+                setStatus(
+                  'ok',
+                  '300K 입력 · 60K 출력 추천 설정으로 초기화했습니다. (TTL 1시간 · 델타 28k · 최대 24턴 · 로어북 풀 24k, API 키·프로바이더 유지)'
+                );
               }
               await render();
             },

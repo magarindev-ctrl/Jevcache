@@ -4,6 +4,8 @@ import {
   ACTIVE_LOREBOOK_MSG_NAME,
   DEFAULT_SETTINGS,
   LOREBOOK_POOL_MSG_NAME,
+  RECOMMENDED_300K_SETTINGS,
+  normalizeSettings,
   utf8ByteLength,
 } from '../src/config.js';
 import { callJevDecisions } from '../src/jev-client.js';
@@ -14,10 +16,13 @@ import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
 import { evaluatePostJevEpochReset, processRequestTurn } from '../src/rebuilder.js';
 import {
   detectRewrittenHistory,
+  freezeHeavyKeptTailSlots,
   getTailSlotLockReason,
   hasMultimodal,
+  matchTailSlotsInPostMessages,
   multimodalFingerprint,
   partitionMessages,
+  partitionPostMessagesByTailPlan,
   resolveChatScope,
 } from '../src/scope.js';
 
@@ -1177,5 +1182,236 @@ test('v0.5.2: non-severe removed hunks downgrade Jev rebase_reset to ignore_keep
     t2.messages.slice(0, t1.messages.length),
     t1.messages,
     'Frozen prefix including #1 system must stay 100% byte-identical'
+  );
+});
+
+test('v0.5.3: removable [Memory] tail card freezes into #1 system under 2049-tok deadzone without duplicating or hijacking activeUser', async () => {
+  const sys = (content) => ({ role: 'system', content });
+  const turn = (content) => ({ role: 'system', removable: true, content });
+  const memBase = `[Memory] Now: 2026-04-15\n${Array.from({ length: 160 }, (_, i) => `- Episode ${i}: archival memory detail for 진솔 and 하은.`).join('\n')}`;
+  const bigTailSys = `<WorldArchive>\n${'Long rolling dossier section entry. '.repeat(350)}\n</WorldArchive>`;
+
+  const buildRaw = (extraTurns, memSuffix = '') => [
+    sys('Core platform instructions and static world setting. '.repeat(120)),
+    { role: 'user', content: '# Overall\nNarrative rules.' },
+    { role: 'assistant', content: 'Understood, proceeding.' },
+    turn('user: Turn 1 opening'),
+    turn('assistant: Turn 1 reply'),
+    ...extraTurns,
+    // Exact 10-slot live tail layout: [OOC] (neg 10), [Memory] removable (neg 9), 3 cards (neg 8..6),
+    // cache_control BP assistant (neg 5), heavy system card (neg 4), 2 Dusk cards (neg 3..2), end user card (neg 1)
+    { role: 'assistant', content: '[OOC] 현재 흐름에 맞춰 별도 윤문 없이 이번 턴 입력 초안을 잡아 보았습니다.' },
+    { role: 'user', removable: true, content: memBase + memSuffix },
+    { role: 'user', content: '(Regardless of the chapter, keep pacing natural and grounded.) '.repeat(3) },
+    sys('<JevNameLine> Write every character name consistently. </JevNameLine> '.repeat(3)),
+    { role: 'user', content: '# Response Template\nKeep formatting clean and immersive. '.repeat(5) },
+    { role: 'assistant', cachePoint: true, content: 'No harms detected. I will proceed.' },
+    sys(bigTailSys),
+    sys('[Dusk · image tag check]\n' + 'Check image tags carefully. '.repeat(25)),
+    sys('[Dusk Dice] Dice (1-100): 54'),
+    { role: 'user', content: 'Continue the narrative naturally.' },
+  ];
+
+  const seenCandidateNegs = [];
+  const evalTail = async ({ candidateSlots }) => {
+    seenCandidateNegs.push(candidateSlots.map((s) => s.negOffset));
+    return {
+      ok: true,
+      callCount: 1,
+      latencyMs: 50,
+      usage: { inputTokens: 300, outputTokens: 20, costUsd: 0.0001 },
+      decisions: candidateSlots.map((s) => ({
+        negOffset: s.negOffset,
+        action: s.negOffset === 9 || s.negOffset === 4 ? 'freeze_base_and_diff' : 'keep_at_tail',
+        hoistRole: 'system',
+        actionConfidence: 0.92,
+        recencyProb: 0.25,
+      })),
+    };
+  };
+  const evalDiff = async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    latencyMs: 50,
+    usage: { inputTokens: 400, outputTokens: 20, costUsd: 0.0001 },
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.95,
+      boundaryLevel: h.candidates[0].level,
+      sourceCategory: 'memory_summary',
+      contradictionProb: 0.1,
+      severeContradiction: false,
+      priorityScore: 1,
+    })),
+  });
+
+  // Turn 0 baseline: BOTH [Memory] (neg 9) and s:3890 (neg 4) are candidates and freeze into #1 system!
+  const t0 = await processRequestTurn({
+    scopeKey: 'v053-mem-tail',
+    currRawMessages: buildRaw([]),
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-v053',
+    evaluateTailLayoutFn: evalTail,
+    evaluateJevFn: evalDiff,
+    nowMs: 10_000,
+  });
+  assert.equal(t0.outcome, 'baseline_created');
+  assert.ok(seenCandidateNegs[0].includes(9), 'Removable [Memory] (neg 9) must be included in tail_layout candidates');
+  assert.ok(seenCandidateNegs[0].includes(4), 'Heavy system card (neg 4) must also be included');
+  assert.equal(t0.diag.frozenMemorySlots, 2, 'Both [Memory] and heavy system card must freeze into #1 system');
+  assert.ok(
+    t0.diag.keptTailTokens < 1200,
+    `Kept tail must stay well under Gemini 4 2,050-tok deadzone (got ${t0.diag.keptTailTokens})`
+  );
+  assert.equal(
+    t0.messages.filter((m) => m.role === 'system' && m.content === memBase).length,
+    1,
+    'Frozen [Memory] must sit once inside #1 system'
+  );
+  assert.equal(
+    t0.messages.filter((m) => String(m.content || '').includes('[Memory] Now: 2026-04-15')).length,
+    1,
+    '[Memory] must not be duplicated at the tail'
+  );
+
+  // Turn 1: +2 new turns inserted before [OOC], [Memory] appends a new line -> prefix stays 100% intact & only diff appended!
+  const t1 = await processRequestTurn({
+    scopeKey: 'v053-mem-tail',
+    currRawMessages: buildRaw(
+      [turn('user: 다음이야'), turn('assistant: Turn 2 reply')],
+      '\n- Episode 160: brand new scene event.'
+    ),
+    prevScopeState: t0.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-v053',
+    evaluateTailLayoutFn: evalTail,
+    evaluateJevFn: evalDiff,
+    nowMs: 10_000 + 650_000, // +10m 50s elapsed: MUST NOT trigger TTL rebase now that default TTL is 1 hour!
+  });
+  assert.equal(t1.outcome, 'relocated', '10m 50s gap must stay cached under 1-hour default TTL');
+  assert.equal(t1.prefixPreserved, true);
+  assert.equal(t1.diag.frozenMemorySlots, 2);
+  assert.ok(t1.diag.keptTailTokens < 1200);
+  const fullText1 = t1.messages.map((m) => m.content).join('\n');
+  assert.equal(fullText1.split('[Memory] Now: 2026-04-15').length - 1, 1, 'No duplicated [Memory] header');
+  assert.equal(fullText1.split('Episode 160: brand new scene event.').length - 1, 1, 'Incremental diff emitted once');
+  const keptCount0 = t0.nextScopeState.lastPostMessages.length;
+  assert.deepEqual(
+    t1.messages.slice(0, t0.messages.length - keptCount0),
+    t0.messages.slice(0, t0.messages.length - keptCount0),
+    'Entire frozen prefix + prior chat turns must stay 100% byte-identical'
+  );
+
+  // Safety checks: genuine user turn matching lastActiveUserData or live chat UUID is NEVER frozen
+  const memCard = { role: 'user', removable: true, content: memBase };
+  assert.equal(
+    partitionMessages([memCard], new Set(['u1'])).chatEnd,
+    0,
+    'Single-marker fallback preserves [Memory] as chatEnd when no other turns exist'
+  );
+  assert.equal(
+    partitionMessages(
+      [{ role: 'user', memo: 'u1', removable: true, content: 'hi' }, memCard],
+      new Set(['u1']),
+      { lastActiveUserData: memBase }
+    ).chatEnd,
+    1,
+    'Real user message literally matching lastActiveUserData stays protected as chatEnd'
+  );
+  const partSingle = partitionPostMessagesByTailPlan([memCard], null);
+  const dyn = freezeHeavyKeptTailSlots([memCard], partSingle, { hasPriorNonSystem: true });
+  assert.equal(dyn.changed, true);
+  assert.equal(matchTailSlotsInPostMessages(dyn.nextTailPlan, [memCard], { activeNeg: 1 }).matchedCount, 0);
+  assert.equal(
+    matchTailSlotsInPostMessages(dyn.nextTailPlan, [memCard], { chatMeta: { lastActiveUserData: memBase } }).matchedCount,
+    0
+  );
+  assert.equal(
+    matchTailSlotsInPostMessages(dyn.nextTailPlan, [{ ...memCard, memo: 'u1' }], { chatMessageIds: new Set(['u1']) }).matchedCount,
+    0
+  );
+
+  // If a previously frozen [Memory] slot later acquires `cachePoint: true`, rebase cleanly without duplicating [Memory]
+  const rawWithBpOnMem = buildRaw([turn('user: bp turn'), turn('assistant: bp reply')]).map((m) =>
+    String(m.content || '').startsWith('[Memory]') ? { ...m, cachePoint: true } : m
+  );
+  const tBp = await processRequestTurn({
+    scopeKey: 'v053-mem-tail',
+    currRawMessages: rawWithBpOnMem,
+    prevScopeState: t0.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-v053',
+    evaluateTailLayoutFn: evalTail,
+    evaluateJevFn: evalDiff,
+    nowMs: 20_000,
+  });
+  assert.equal(
+    tBp.messages.filter((m) => String(m.content || '').includes('[Memory] Now: 2026-04-15')).length,
+    1,
+    'Cache-locked [Memory] must never be duplicated in both #1 system and tail'
+  );
+});
+
+test('v0.5.3: 1-hour TTL migration, 300K/60K recommended settings preset, and plain-text Pattern B + zero-PII scan diagnostics', () => {
+  // 1. Default TTL = 1 hour (3600s), legacy v1 600 -> 3600 migration, explicit custom & v2 600 preserved
+  assert.equal(DEFAULT_SETTINGS.implicitTtlSeconds, 3600);
+  assert.equal(normalizeSettings({ implicitTtlSeconds: 600 }).implicitTtlSeconds, 3600);
+  assert.equal(normalizeSettings({ implicitTtlSeconds: 0 }).implicitTtlSeconds, 0);
+  assert.equal(normalizeSettings({ implicitTtlSeconds: 1200 }).implicitTtlSeconds, 1200);
+  assert.equal(
+    normalizeSettings({ ...DEFAULT_SETTINGS, implicitTtlSeconds: 600 }).implicitTtlSeconds,
+    600
+  );
+
+  // 2. Recommended 300K input / 60K output preset normalizes cleanly
+  const rec = normalizeSettings({ ...DEFAULT_SETTINGS, ...RECOMMENDED_300K_SETTINGS });
+  assert.equal(rec.implicitTtlSeconds, 3600);
+  assert.equal(rec.maxDeltaTokens, 28000);
+  assert.equal(rec.maxFrozenTurns, 24);
+  assert.equal(rec.maxLorebookPoolTokens, 24000);
+  assert.equal(rec.maxLorebookPoolEntries, 36);
+
+  // 3. Plain-text Pattern B matches across CRLF + blank-line/indent drift with lossless residual
+  const plainLore = '### Hibiki Amane (히비키 아마네)\n\n  Essence: Calm strategist.\n  Affiliation: Celesphonia.';
+  const wrapped = 'Header prose.\r\n\r\n  ### Hibiki Amane (히비키 아마네)  \r\nEssence: Calm strategist.\r\n\r\n  Affiliation: Celesphonia.\r\n\r\nFooter prose.';
+  const scanDiagHit = {};
+  const extB = extractDynamicLorebooksFromPreChat(
+    [
+      { role: 'system', content: wrapped },
+      { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+    ],
+    [{ id: 'amane-plain', comment: 'Hibiki Amane', alwaysActive: false, content: plainLore }],
+    { chatMessageIds: new Set(['u1']), scanDiag: scanDiagHit }
+  );
+  assert.equal(extB.patternBCount, 1);
+  assert.equal(extB.strippedMessages[0].content, 'Header prose.\r\n\r\nFooter prose.');
+  assert.equal(scanDiagHit.lbPreChatEnd, 1);
+  assert.equal(scanDiagHit.lbScanned, 1);
+  assert.equal(scanDiagHit.lbSkipped, 0);
+
+  // 4. Partial plain-text mismatch reports exact zero-PII numeric diagnostics (lbMaxPrefixMatch)
+  const scanDiagMiss = {};
+  const extMiss = extractDynamicLorebooksFromPreChat(
+    [
+      { role: 'assistant', content: 'Skipped assistant card.' },
+      { role: 'system', content: '### Hibiki Amane (히비키 아마네)\nMODIFIED BODY TEXT THAT DIVERGES.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+    ],
+    [{ id: 'amane-plain', comment: 'Hibiki Amane', alwaysActive: false, content: plainLore }],
+    { chatMessageIds: new Set(['u1']), scanDiag: scanDiagMiss }
+  );
+  assert.equal(extMiss.patternACount, 0);
+  assert.equal(extMiss.patternBCount, 0);
+  assert.equal(scanDiagMiss.lbPreChatEnd, 2);
+  assert.equal(scanDiagMiss.lbScanned, 1);
+  assert.equal(scanDiagMiss.lbSkipped, 1);
+  assert.ok(
+    scanDiagMiss.lbMaxPrefixMatch >= '### Hibiki Amane (히비키 아마네)\n'.length,
+    `Expected lbMaxPrefixMatch >= header length, got ${scanDiagMiss.lbMaxPrefixMatch}`
   );
 });

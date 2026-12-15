@@ -620,7 +620,7 @@ function matchesStandaloneForm(text, form, anchors = form.anchors) {
 /**
  * Pattern A: match a standalone preChat message against the dynamic lorebook catalog.
  */
-export function matchStandaloneLorebookMessage(content, catalog) {
+export function matchStandaloneLorebookMessage(content, catalog, scanDiag = null) {
   if (typeof content !== 'string' || !Array.isArray(catalog) || catalog.length === 0) {
     return null;
   }
@@ -632,10 +632,18 @@ export function matchStandaloneLorebookMessage(content, catalog) {
 
   for (const entry of catalog) {
     if (!entry.hasCbs) {
-      if (
-        normalized === entry.cleanedTemplate ||
-        normalizedLinesTrim === normalizeLinesTrimForLorebook(entry.cleanedTemplate)
-      ) {
+      const needle = normalizeLinesTrimForLorebook(entry.cleanedTemplate);
+      if (scanDiag && needle.length > scanDiag.lbMaxPrefixMatch) {
+        let lo = scanDiag.lbMaxPrefixMatch;
+        let hi = Math.min(needle.length, normalizedLinesTrim.length);
+        while (lo < hi) {
+          const mid = Math.ceil((lo + hi) / 2);
+          if (normalizedLinesTrim.includes(needle.slice(0, mid))) lo = mid;
+          else hi = mid - 1;
+        }
+        scanDiag.lbMaxPrefixMatch = lo;
+      }
+      if (normalized === entry.cleanedTemplate || normalizedLinesTrim === needle) {
         return {
           entry,
           renderedText: normalized,
@@ -681,16 +689,29 @@ function findPatternBMatchInText(normText, entry, occupiedIntervals) {
     occupiedIntervals.some((iv) => start < iv.end && end > iv.start);
 
   if (!entry.hasCbs) {
-    const needle = entry.cleanedTemplate;
-    let searchFrom = 0;
-    while (searchFrom <= normText.length - needle.length) {
-      const pos = normText.indexOf(needle, searchFrom);
-      if (pos < 0) break;
-      const end = pos + needle.length;
-      if (isCleanMatchStart(normText, pos) && isCleanMatchEnd(normText, end) && !overlapsOccupied(pos, end)) {
-        return { start: pos, end };
+    const lines = normalizeLinesTrimForLorebook(entry.cleanedTemplate).split('\n');
+    if (!lines[0]) return null;
+    const gap = /[^\S\n]*\n\s*/y;
+    for (let pos = normText.indexOf(lines[0]); pos >= 0; pos = normText.indexOf(lines[0], pos + 1)) {
+      let start = pos;
+      while (start > 0 && (normText[start - 1] === ' ' || normText[start - 1] === '\t')) {
+        start -= 1;
       }
-      searchFrom = pos + 1;
+      if (!isCleanMatchStart(normText, start)) continue;
+      let end = pos + lines[0].length;
+      let i = 1;
+      for (; i < lines.length; i++) {
+        gap.lastIndex = end;
+        if (!gap.test(normText) || !normText.startsWith(lines[i], gap.lastIndex)) break;
+        end = gap.lastIndex + lines[i].length;
+      }
+      if (i !== lines.length) continue;
+      while (end < normText.length && (normText[end] === ' ' || normText[end] === '\t')) {
+        end += 1;
+      }
+      if (isCleanMatchEnd(normText, end) && !overlapsOccupied(start, end)) {
+        return { start, end };
+      }
     }
     return null;
   }
@@ -912,8 +933,14 @@ function isPreChatMessageIsolatable(msg, chatMessageIds) {
 export function extractDynamicLorebooksFromPreChat(
   rawMessages,
   lorebookEntries,
-  { chatMessageIds = null, chatMeta = null, diag = null } = {}
+  { chatMessageIds = null, chatMeta = null, diag = null, scanDiag = null } = {}
 ) {
+  if (scanDiag) {
+    scanDiag.lbPreChatEnd = 0;
+    scanDiag.lbScanned = 0;
+    scanDiag.lbSkipped = 0;
+    scanDiag.lbMaxPrefixMatch = 0;
+  }
   const list = Array.isArray(rawMessages) ? rawMessages : [];
   if (list.length === 0 || !Array.isArray(lorebookEntries) || lorebookEntries.length === 0) {
     return {
@@ -972,6 +999,7 @@ export function extractDynamicLorebooksFromPreChat(
     }
   }
 
+  if (scanDiag) scanDiag.lbPreChatEnd = preChatEnd;
   if (preChatEnd <= 0) {
     return {
       strippedMessages: list,
@@ -994,12 +1022,14 @@ export function extractDynamicLorebooksFromPreChat(
   for (let i = 0; i < list.length; i++) {
     const msg = list[i];
     if (i >= preChatEnd || !isPreChatMessageIsolatable(msg, chatMessageIds)) {
+      if (scanDiag && i < preChatEnd) scanDiag.lbSkipped += 1;
       strippedMessages.push(cloneMessage(msg));
       continue;
     }
+    if (scanDiag) scanDiag.lbScanned += 1;
 
     // 1. Pattern A: standalone dynamic lorebook message
-    const standalone = matchStandaloneLorebookMessage(msg.content, catalog);
+    const standalone = matchStandaloneLorebookMessage(msg.content, catalog, scanDiag);
     if (standalone) {
       patternACount += 1;
       extractedEntries.push({
