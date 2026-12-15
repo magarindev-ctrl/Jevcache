@@ -1332,20 +1332,11 @@ export function formatActiveLorebookMessage(activeRenderItems) {
 
   const lines = [
     `<${LOREBOOK_TAGS.activeEnvelope}>`,
-    '[Active Dynamic Lorebook Context — Current Turn Only]',
-    `Apply ONLY the dynamic lorebook entries listed below for this turn. Any previously active dynamic lorebook or <${LOREBOOK_TAGS.poolEnvelope}> entry NOT listed here is currently INACTIVE.`,
+    `Apply ONLY these entries for this turn (any other <${LOREBOOK_TAGS.poolEnvelope}> entry is INACTIVE):`,
   ];
 
-  if (refItems.length > 0) {
-    lines.push('');
-    for (const ref of refItems) {
-      lines.push(
-        `<${LOREBOOK_TAGS.activeRef} id="${escapeAttr(ref.contentLabel)}" name="${escapeAttr(ref.name)}" />`
-      );
-      lines.push(
-        `- Active pooled lorebook: \`${ref.contentLabel}\` (\`${ref.name}\`) — apply verbatim from <${LOREBOOK_TAGS.poolEnvelope}>.`
-      );
-    }
+  for (const ref of refItems) {
+    lines.push(`<${LOREBOOK_TAGS.activeRef} id="${escapeAttr(ref.contentLabel)}" />`);
   }
 
   for (const item of fullItems) {

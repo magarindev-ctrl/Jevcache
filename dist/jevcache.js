@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.5.6
+//@display-name Jevcache v0.5.7
 //@api 3.0
-//@version 0.5.6
+//@version 0.5.7
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.5.6';
+const VERSION = '0.5.7';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -5861,20 +5861,11 @@ function formatActiveLorebookMessage(activeRenderItems) {
 
   const lines = [
     `<${LOREBOOK_TAGS.activeEnvelope}>`,
-    '[Active Dynamic Lorebook Context — Current Turn Only]',
-    `Apply ONLY the dynamic lorebook entries listed below for this turn. Any previously active dynamic lorebook or <${LOREBOOK_TAGS.poolEnvelope}> entry NOT listed here is currently INACTIVE.`,
+    `Apply ONLY these entries for this turn (any other <${LOREBOOK_TAGS.poolEnvelope}> entry is INACTIVE):`,
   ];
 
-  if (refItems.length > 0) {
-    lines.push('');
-    for (const ref of refItems) {
-      lines.push(
-        `<${LOREBOOK_TAGS.activeRef} id="${escapeAttr(ref.contentLabel)}" name="${escapeAttr(ref.name)}" />`
-      );
-      lines.push(
-        `- Active pooled lorebook: \`${ref.contentLabel}\` (\`${ref.name}\`) — apply verbatim from <${LOREBOOK_TAGS.poolEnvelope}>.`
-      );
-    }
+  for (const ref of refItems) {
+    lines.push(`<${LOREBOOK_TAGS.activeRef} id="${escapeAttr(ref.contentLabel)}" />`);
   }
 
   for (const item of fullItems) {
