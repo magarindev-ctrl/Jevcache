@@ -2250,7 +2250,10 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
       }
     }
     if (currSlidingStartIdx === -1) {
-      currSlidingStartIdx = currPart.trailingChatStart;
+      currSlidingStartIdx =
+        firstSurvivingPos === -1 && currPart.chatIndices[0] === firstTrimmedPrevIdx
+          ? firstTrimmedPrevIdx
+          : currPart.trailingChatStart;
     }
   }
 
