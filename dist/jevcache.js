@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.5.8
+//@display-name Jevcache v0.5.9
 //@api 3.0
-//@version 0.5.8
+//@version 0.5.9
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.5.8';
+const VERSION = '0.5.9';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -4106,7 +4106,10 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
       }
     }
     if (currSlidingStartIdx === -1) {
-      currSlidingStartIdx = currPart.trailingChatStart;
+      currSlidingStartIdx =
+        firstSurvivingPos === -1 && currPart.chatIndices[0] === firstTrimmedPrevIdx
+          ? firstTrimmedPrevIdx
+          : currPart.trailingChatStart;
     }
   }
 

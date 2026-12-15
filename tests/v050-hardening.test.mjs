@@ -1567,3 +1567,113 @@ test('v0.5.5: standalone plain-text lorebook with mid-body editprocess/[...] tag
   assert.equal(t2.reason, 'dynamic_lorebook_baseline_upgrade');
   assert.equal(t2.diag.lorebookPatternA, 1);
 });
+
+
+test('v0.5.9: discontinuous no-survivor sliding fallback keeps symmetric preChat boundary instead of false 231% change_ratio_exceeded', async () => {
+  const pre0 = { role: 'system', content: 'A'.repeat(24_000) };
+  const pre1Base = { role: 'system', content: 'P'.repeat(20_000) };
+  const makePrompt = (turn, { pre1 = pre1Base } = {}) => {
+    const ids = new Set(Array.from({ length: 141 + turn * 2 }, (_, j) => `c${j + 1}`));
+    const activeMemo = `c${ids.size}`;
+    const raw = [
+      pre0,
+      pre1,
+      { role: 'system', removable: true, content: `${'X'.repeat(30_000)}_${turn}` }, // chatIdx 2
+      { role: 'system', removable: true, content: `${'Y'.repeat(30_000)}_${turn}` }, // chatIdx 3
+      { role: 'user', content: `${'R'.repeat(35_000)}` }, // intervening non-marked 4
+      { role: 'system', content: 'W'.repeat(3_000) }, // intervening 5
+      { role: 'system', removable: true, content: `${'Z'.repeat(3_000)}_${turn}` }, // chatIdx 6
+      { role: 'user', content: `${'Q'.repeat(3_500)}_${turn}` }, // intervening 7
+      { role: 'user', content: `${'U'.repeat(200)}_${turn}` }, // intervening 8
+      { role: 'user', memo: activeMemo, removable: true, content: `user input ${turn}` }, // chatIdx 9 (trailingChatStart=9)
+      { role: 'system', content: 'Tail card 1. '.repeat(20) },
+      { role: 'system', content: `[Memory]\n${'Shared line\n'.repeat(200)}Turn=${turn}` },
+      { role: 'system', content: 'Tail directive.' },
+    ];
+    const chatMeta = {
+      allChatIds: ids,
+      disabledChatIds: new Set(),
+      storeMessageCount: ids.size,
+      chatIdToIndex: new Map([...ids].map((m, idx) => [m, idx])),
+      lastActiveUserData: raw[9].content,
+      lastActiveUserChatId: activeMemo,
+    };
+    return { raw, ids, chatMeta };
+  };
+
+  const p0 = makePrompt(0);
+  const p1 = makePrompt(1);
+  const h = detectRewrittenHistory(p0.raw, p1.raw, p1.ids, { chatMeta: p1.chatMeta });
+  assert.equal(h.frontTrimmedCount, 4);
+  assert.equal(h.firstTrimmedPrevIdx, 2);
+  assert.equal(
+    h.currSlidingStartIdx,
+    2,
+    'no-survivor fallback must preserve symmetric split index 2 instead of jumping to trailingChatStart=9'
+  );
+
+  const mockJev = async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    latencyMs: 10,
+    resolvedModel: 'typesafe/jev-test',
+    usage: { inputTokens: 300, outputTokens: 20, costUsd: 0.0001 },
+    decisions: hunks.map((hk) => ({
+      hunkId: hk.hunkId,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.9,
+      boundary: 'L0_line',
+      boundaryConfidence: 0.9,
+      sourceCategory: 'memory_summary',
+      contradictionScore: 0.2,
+    })),
+  });
+  const settings = { ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, dynamicLorebookIsolation: false };
+
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v059_asym_slide',
+    currRawMessages: p0.raw,
+    prevScopeState: null,
+    chatMessageIds: p0.ids,
+    liveChatMessageIds: p0.ids,
+    chatMeta: p0.chatMeta,
+    settings,
+    apiKey: 'sk-or-v1-v059',
+    evaluateJevFn: mockJev,
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v059_asym_slide',
+    currRawMessages: p1.raw,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: p1.ids,
+    liveChatMessageIds: p1.ids,
+    chatMeta: p1.chatMeta,
+    settings,
+    apiKey: 'sk-or-v1-v059',
+    evaluateJevFn: mockJev,
+    nowMs: 2000,
+  });
+  assert.notEqual(r1.reason, 'change_ratio_exceeded', 'unchanged preChat must NOT trigger false 231% rebase');
+  assert.equal(r1.prefixPreserved, true);
+  assert.deepEqual(r1.messages.slice(0, 2), r0.nextScopeState.frozenPreChat);
+
+  // Genuine large rewrite of preChat (>30%) must STILL trigger change_ratio_exceeded!
+  const p2 = makePrompt(2, { pre1: { role: 'system', content: 'N'.repeat(20_000) } });
+  const r2 = await processRequestTurn({
+    scopeKey: 's_v059_asym_slide',
+    currRawMessages: p2.raw,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: p2.ids,
+    liveChatMessageIds: p2.ids,
+    chatMeta: p2.chatMeta,
+    settings,
+    apiKey: 'sk-or-v1-v059',
+    evaluateJevFn: mockJev,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'auto_rebase');
+  assert.equal(r2.reason, 'change_ratio_exceeded');
+});
