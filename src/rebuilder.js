@@ -1788,6 +1788,7 @@ export async function processRequestTurn(args) {
     messages: assembleBaselineMessages(state),
     diag: {
       ...(result.diag || {}),
+      lbDynamicCatalog: ext.catalogSize,
       lorebookPatternA: ext.patternACount,
       lorebookPatternB: ext.patternBCount,
       lorebookPoolPromoted: tr.promotedCount,
@@ -1940,16 +1941,51 @@ async function processTurnCore({
   const old = prevScopeState.lastRawMessages;
   const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
   const multimodalChanged = hasFrozenMultimodalChange(old, rawList, prevRawPart.chatStart, rawCurrPart.chatStart);
-  const preChatCacheBreakpointChanged = changedSlots(
+  let preChatCacheBreakpointChanged = changedSlots(
     old.slice(0, prevRawPart.chatStart),
     rawList.slice(0, rawCurrPart.chatStart),
     cacheStamp
   );
+  if (preChatCacheBreakpointChanged) {
+    const syncPins = (st) => {
+      if (!st || !Array.isArray(st.frozenPreChat) || !Array.isArray(st.frozenSentPrefix)) return null;
+      const pre = st.frozenPreChat.slice();
+      const prefix = st.frozenSentPrefix.slice();
+      const before = old.slice(0, prevRawPart.chatStart);
+      const after = rawList.slice(0, rawCurrPart.chatStart);
+      const pins = [...before, ...after].filter(cacheStamp);
+      const synced = pins.every((pin) => {
+        const key = messageFingerprint(pin);
+        const matches = (m) => m && m.memo === pin.memo && messageFingerprint(m) === key;
+        const src = after.find(matches);
+        const idx = pre.findIndex((m) => m && matches({ ...m, role: pin.role }));
+        if (!src || idx < 0 || !before.some(matches)) return false;
+        pre[idx] = cloneMessage(pre[idx]);
+        applyCacheMetaFromSource(pre[idx], src);
+        prefix[idx] = cloneMessage(pre[idx]);
+        return true;
+      });
+      return synced ? { ...st, frozenPreChat: pre, frozenSentPrefix: prefix } : null;
+    };
+    const synced = syncPins(prevScopeState);
+    if (synced) {
+      prevScopeState = {
+        ...synced,
+        beforeLastTurn: synced.beforeLastTurn
+          ? syncPins(synced.beforeLastTurn) ?? synced.beforeLastTurn
+          : synced.beforeLastTurn,
+      };
+      preChatCacheBreakpointChanged = false;
+    }
+  }
+  const prevHasFixedDepth = Boolean(prevRawPart.fixedPostCount > 0);
+  const currHasFixedDepth = Boolean(fixed > 0);
+  const depthLayoutChanged = !isContinue && fixed != null && prevHasFixedDepth !== currHasFixedDepth;
   const earlyReason = multimodalChanged
     ? 'multimodal_changed'
     : preChatCacheBreakpointChanged
       ? 'cache_breakpoint_changed'
-      : !isContinue && fixed != null && fixed !== (prevScopeState.detectedPostCount || 0)
+      : depthLayoutChanged
         ? 'depth_layout_changed'
         : hookOrderShifted
           ? 'hook_order_stabilized'
@@ -1961,7 +1997,7 @@ async function processTurnCore({
 
   if (earlyReason) {
     const reason = earlyReason;
-    const fresh = buildResetState(
+    const baseFresh = buildResetState(
       scopeKey,
       rawList,
       chatMessageIds,
@@ -1976,6 +2012,21 @@ async function processTurnCore({
       tailOptEnabled,
       null
     );
+    const opt = activeUser
+      ? await applyBaselineTailLayoutIfHeavy({
+          baselineState: baseFresh,
+          rawList,
+          chatMessageIds,
+          activeUser,
+          tailOptEnabled,
+          apiKey,
+          settings,
+          evaluateTailLayoutFn,
+          maxJevCalls,
+          nowMs,
+        })
+      : { state: baseFresh, jevTracker: null, jevCallsUsed: 0, keptTailTokens: null };
+    const fresh = opt.state;
     const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(fresh.frozenTailSlots);
     return {
       outcome: 'auto_rebase',
@@ -1983,7 +2034,7 @@ async function processTurnCore({
       messages: assembleBaselineMessages(fresh),
       nextScopeState: fresh,
       prefixPreserved: false,
-      jevResult: null,
+      jevResult: finalizeJevTracker(opt.jevTracker),
       diag: {
         totalMsgs: rawList.length,
         preChatCount: fresh.frozenPreChat.length,
@@ -1996,7 +2047,11 @@ async function processTurnCore({
         topSystemChars: fresh.topSystemChars || 0,
         hoistedTailSlots,
         frozenMemorySlots,
-        jevCallsUsed: 0,
+        ...(opt.keptTailTokens !== null ? { keptTailTokens: opt.keptTailTokens } : {}),
+        jevCallsUsed: opt.jevCallsUsed,
+        ...(opt.jevTracker?.stages?.length
+          ? { jevStages: opt.jevTracker.stages.map((s) => s.stage) }
+          : {}),
       },
     };
   }

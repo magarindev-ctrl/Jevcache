@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.5.0
+//@display-name Jevcache v0.5.1
 //@api 3.0
-//@version 0.5.0
+//@version 0.5.1
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.5.0';
+const VERSION = '0.5.1';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -2076,10 +2076,34 @@ function isSystemizedChatTurn(msg, chatMessageIds = null) {
   return false;
 }
 
+function systemStart(list, ids, marker) {
+  if (marker >= 0) return marker + 1;
+  const turn = (m) => isSystemizedChatTurn(m, ids);
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (isChatTurnMessage(m, ids)) return i + 1;
+    if (!turn(m)) continue;
+    const next = list[i + 1];
+    if (
+      (typeof m.memo === 'string' && ids?.has(m.memo.trim())) ||
+      !next ||
+      turn(next) ||
+      isChatTurnMessage(next, ids) ||
+      (next.role === 'assistant' &&
+        !next.memo &&
+        next.removable !== true &&
+        list[i + 2] &&
+        (turn(list[i + 2]) || isChatTurnMessage(list[i + 2], ids)))
+    ) {
+      return i;
+    }
+  }
+  return list.length;
+}
+
 function cutsSystemTurn(list, count, chatMessageIds = null) {
-  const start = list.findIndex(isNewChatMarker);
-  if (start < 0) return false;
-  const from = Math.max(start + 1, list.length - count);
+  const start = systemStart(list, chatMessageIds, list.findIndex(isNewChatMarker));
+  const from = Math.max(start, list.length - count);
   for (let i = from; i < list.length; i++) {
     if (isSystemizedChatTurn(list[i], chatMessageIds)) return true;
   }
@@ -2090,11 +2114,12 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
   const chatIndices = [];
   const rescuedAnchors = new Map();
   const newChatIdx = list.findIndex(isNewChatMarker);
+  const start = systemStart(list, chatMessageIds, newChatIdx);
   let systemHistory = false;
 
   for (let i = 0; i < list.length; i++) {
     const m = list[i];
-    const sysTurn = newChatIdx >= 0 && i > newChatIdx && isSystemizedChatTurn(m, chatMessageIds);
+    const sysTurn = i >= start && isSystemizedChatTurn(m, chatMessageIds);
     if (sysTurn) systemHistory = true;
     if (sysTurn || isChatTurnMessage(m, chatMessageIds)) {
       chatIndices.push(i);
@@ -2117,7 +2142,7 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     const curLastMsg = list[curLastIdx];
     const alreadyCovered =
       curLastMsg &&
-      curLastMsg.role === 'user' &&
+      (curLastMsg.role === 'user' || systemHistory) &&
       ((lastActiveUserChatId && curLastMsg.memo === lastActiveUserChatId) ||
         String(curLastMsg.content || '').replace(/\r\n?/g, '\n').includes(normTarget));
 
@@ -2204,16 +2229,18 @@ function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     trailingChatStart = chatIndices[k];
   }
 
-  const card = chatEnd >= 1 ? list[chatEnd - 1] : null;
+  let cardIdx = chatEnd - 1;
+  const prior = chatIndices.at(-2) ?? chatEnd - 2;
+  while (cardIdx > prior && list[cardIdx]?.role === 'system') cardIdx -= 1;
+  const card = cardIdx > prior ? list[cardIdx] : null;
   const depthOne = Boolean(
     card &&
       card.role === 'assistant' &&
       !card.memo &&
       card.removable !== true &&
-      !chatIndices.includes(chatEnd - 1) &&
       getTailSlotLockReason(card) === 'assistant_tail_card'
   );
-  const fixedPostCount = systemHistory ? (depthOne ? list.length - chatEnd + 1 : 0) : null;
+  const fixedPostCount = systemHistory ? (depthOne ? list.length - cardIdx : 0) : null;
 
   return {
     chatIndices,
@@ -5069,8 +5096,7 @@ function extractDynamicLorebooksFromPreChat(
   }
 
   const part = partitionMessages(list, chatMessageIds, chatMeta);
-  const chatBoundary = part.chatEnd >= 0 ? part.chatEnd + 1 : list.length;
-  let preChatEnd = Math.min(part.chatStart, chatBoundary);
+  let preChatEnd = part.chatStart;
 
   // P1-LB-R1: Protect historical dialogue in single-marker / stripped-marker layouts where
   // earlier turns follow `[Start a new chat]` or match live store turn fingerprints (`chatMeta`).
@@ -5696,9 +5722,13 @@ function extractPrefixZone(
   const list = Array.isArray(rawMessages) ? rawMessages : [];
   const part = partitionMessages(list, chatMessageIds, chatMeta);
   const defaultEnd = part.chatEnd >= 0 ? part.chatEnd + 1 : list.length;
+  const effectivePostOverride =
+    part.fixedPostCount > 0 ? part.fixedPostCount : postCountOverride;
   const end =
-    Number.isInteger(postCountOverride) && postCountOverride > 0 && list.length - postCountOverride >= 1
-      ? Math.min(defaultEnd, list.length - postCountOverride)
+    Number.isInteger(effectivePostOverride) &&
+    effectivePostOverride > 0 &&
+    list.length - effectivePostOverride >= 1
+      ? Math.min(defaultEnd, list.length - effectivePostOverride)
       : defaultEnd;
   const defaultPreEnd = Math.min(part.chatStart, end);
   const preChatEnd =
@@ -9632,6 +9662,7 @@ async function processRequestTurn(args) {
     messages: assembleBaselineMessages(state),
     diag: {
       ...(result.diag || {}),
+      lbDynamicCatalog: ext.catalogSize,
       lorebookPatternA: ext.patternACount,
       lorebookPatternB: ext.patternBCount,
       lorebookPoolPromoted: tr.promotedCount,
@@ -9784,16 +9815,51 @@ async function processTurnCore({
   const old = prevScopeState.lastRawMessages;
   const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
   const multimodalChanged = hasFrozenMultimodalChange(old, rawList, prevRawPart.chatStart, rawCurrPart.chatStart);
-  const preChatCacheBreakpointChanged = changedSlots(
+  let preChatCacheBreakpointChanged = changedSlots(
     old.slice(0, prevRawPart.chatStart),
     rawList.slice(0, rawCurrPart.chatStart),
     cacheStamp
   );
+  if (preChatCacheBreakpointChanged) {
+    const syncPins = (st) => {
+      if (!st || !Array.isArray(st.frozenPreChat) || !Array.isArray(st.frozenSentPrefix)) return null;
+      const pre = st.frozenPreChat.slice();
+      const prefix = st.frozenSentPrefix.slice();
+      const before = old.slice(0, prevRawPart.chatStart);
+      const after = rawList.slice(0, rawCurrPart.chatStart);
+      const pins = [...before, ...after].filter(cacheStamp);
+      const synced = pins.every((pin) => {
+        const key = messageFingerprint(pin);
+        const matches = (m) => m && m.memo === pin.memo && messageFingerprint(m) === key;
+        const src = after.find(matches);
+        const idx = pre.findIndex((m) => m && matches({ ...m, role: pin.role }));
+        if (!src || idx < 0 || !before.some(matches)) return false;
+        pre[idx] = cloneMessage(pre[idx]);
+        applyCacheMetaFromSource(pre[idx], src);
+        prefix[idx] = cloneMessage(pre[idx]);
+        return true;
+      });
+      return synced ? { ...st, frozenPreChat: pre, frozenSentPrefix: prefix } : null;
+    };
+    const synced = syncPins(prevScopeState);
+    if (synced) {
+      prevScopeState = {
+        ...synced,
+        beforeLastTurn: synced.beforeLastTurn
+          ? syncPins(synced.beforeLastTurn) ?? synced.beforeLastTurn
+          : synced.beforeLastTurn,
+      };
+      preChatCacheBreakpointChanged = false;
+    }
+  }
+  const prevHasFixedDepth = Boolean(prevRawPart.fixedPostCount > 0);
+  const currHasFixedDepth = Boolean(fixed > 0);
+  const depthLayoutChanged = !isContinue && fixed != null && prevHasFixedDepth !== currHasFixedDepth;
   const earlyReason = multimodalChanged
     ? 'multimodal_changed'
     : preChatCacheBreakpointChanged
       ? 'cache_breakpoint_changed'
-      : !isContinue && fixed != null && fixed !== (prevScopeState.detectedPostCount || 0)
+      : depthLayoutChanged
         ? 'depth_layout_changed'
         : hookOrderShifted
           ? 'hook_order_stabilized'
@@ -9805,7 +9871,7 @@ async function processTurnCore({
 
   if (earlyReason) {
     const reason = earlyReason;
-    const fresh = buildResetState(
+    const baseFresh = buildResetState(
       scopeKey,
       rawList,
       chatMessageIds,
@@ -9820,6 +9886,21 @@ async function processTurnCore({
       tailOptEnabled,
       null
     );
+    const opt = activeUser
+      ? await applyBaselineTailLayoutIfHeavy({
+          baselineState: baseFresh,
+          rawList,
+          chatMessageIds,
+          activeUser,
+          tailOptEnabled,
+          apiKey,
+          settings,
+          evaluateTailLayoutFn,
+          maxJevCalls,
+          nowMs,
+        })
+      : { state: baseFresh, jevTracker: null, jevCallsUsed: 0, keptTailTokens: null };
+    const fresh = opt.state;
     const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(fresh.frozenTailSlots);
     return {
       outcome: 'auto_rebase',
@@ -9827,7 +9908,7 @@ async function processTurnCore({
       messages: assembleBaselineMessages(fresh),
       nextScopeState: fresh,
       prefixPreserved: false,
-      jevResult: null,
+      jevResult: finalizeJevTracker(opt.jevTracker),
       diag: {
         totalMsgs: rawList.length,
         preChatCount: fresh.frozenPreChat.length,
@@ -9840,7 +9921,11 @@ async function processTurnCore({
         topSystemChars: fresh.topSystemChars || 0,
         hoistedTailSlots,
         frozenMemorySlots,
-        jevCallsUsed: 0,
+        ...(opt.keptTailTokens !== null ? { keptTailTokens: opt.keptTailTokens } : {}),
+        jevCallsUsed: opt.jevCallsUsed,
+        ...(opt.jevTracker?.stages?.length
+          ? { jevStages: opt.jevTracker.stages.map((s) => s.stage) }
+          : {}),
       },
     };
   }
@@ -13029,6 +13114,8 @@ function createJevcacheController(api, options = {}) {
         const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
         const diagPayload = {
           ...(result.diag || {}),
+          lbCatalog: scope.lorebookEntries.length,
+          ...(scope.lorebookCatalogFailed ? { lbFailed: true } : {}),
           hookOrder,
           hookStatus: { ...hookStatus },
           rawShape: summarizeMessageShape(messages),

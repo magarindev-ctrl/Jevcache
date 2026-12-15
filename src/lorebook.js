@@ -859,8 +859,7 @@ export function extractDynamicLorebooksFromPreChat(
   }
 
   const part = partitionMessages(list, chatMessageIds, chatMeta);
-  const chatBoundary = part.chatEnd >= 0 ? part.chatEnd + 1 : list.length;
-  let preChatEnd = Math.min(part.chatStart, chatBoundary);
+  let preChatEnd = part.chatStart;
 
   // P1-LB-R1: Protect historical dialogue in single-marker / stripped-marker layouts where
   // earlier turns follow `[Start a new chat]` or match live store turn fingerprints (`chatMeta`).

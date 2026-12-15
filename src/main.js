@@ -362,6 +362,8 @@ export function createJevcacheController(api, options = {}) {
         const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
         const diagPayload = {
           ...(result.diag || {}),
+          lbCatalog: scope.lorebookEntries.length,
+          ...(scope.lorebookCatalogFailed ? { lbFailed: true } : {}),
           hookOrder,
           hookStatus: { ...hookStatus },
           rawShape: summarizeMessageShape(messages),
