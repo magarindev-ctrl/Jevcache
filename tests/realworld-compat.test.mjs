@@ -3150,4 +3150,53 @@ test('v0.4.5 Astra Layer A + Layer B: persona+editprocess, start/end Markdown/fo
       'v0.4.8 H6: Short turn appended English clause must stay strictly REJECTED'
     );
   }
+
+  // 7. v0.4.9: Exact live `finalTurnComp` reproduction (`storedCompactLen=66 -> incCompactLen=72`,
+  //    +6 internal `editprocess` expansion, 89% coverage, locked start/end, `maxInternalGap=8`)
+  //    MUST match, while pure prepend/append on the same 66-char turn stays strictly REJECTED!
+  {
+    const stored82 =
+      '진솔은 조용히 우산을 접으며 하은에게 시선을 돌렸다. 오늘 저녁은 PC와 함께 역 앞 카페에서 따뜻한 차를 마시며 천천히 이야기를 나누자고 제안했다.';
+    const edited88 = stored82.replace('PC와', '진솔(PC)과'); // +6 chars internal expansion!
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys(`user: ${edited88}`, { removable: true }),
+        { role: 'user', rawText: stored82 },
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      'v0.4.9: 66->72 (+6 internal expansion, locked edges, 89% coverage) must match cleanly'
+    );
+    // Short 26->32 (+6 internal expansion) must also match
+    const stored30 = '오늘 저녁에 PC와 카페에서 차 한잔 마시며 이야기할까?';
+    const edited36 = stored30.replace('PC와', '진솔(PC)과');
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys(`user: ${edited36}`, { removable: true }),
+        { role: 'user', rawText: stored30 },
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      'v0.4.9: 26->32 (+6 internal expansion, locked edges) must match cleanly'
+    );
+    // H6 negatives on the exact same 66-char turn: pure prepend or append (+6 chars) MUST stay REJECTED!
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys(`user: 다른채팅내용${stored82}`, { removable: true }),
+        { role: 'user', rawText: stored82 },
+        { charName: '하은', allowSystemized: true }
+      ),
+      false,
+      'v0.4.9 H6: +6 pure prepend on 66-char turn must remain strictly REJECTED'
+    );
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys(`user: ${stored82}다른채팅내용`, { removable: true }),
+        { role: 'user', rawText: stored82 },
+        { charName: '하은', allowSystemized: true }
+      ),
+      false,
+      'v0.4.9 H6: +6 pure append on 66-char turn must remain strictly REJECTED'
+    );
+  }
 });

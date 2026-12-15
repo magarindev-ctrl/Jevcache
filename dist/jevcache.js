@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.4.8
+//@display-name Jevcache v0.4.9
 //@api 3.0
-//@version 0.4.8
+//@version 0.4.9
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.4.8';
+const VERSION = '0.4.9';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -4656,15 +4656,17 @@ function matchesWrappedOrSystemizedTurn(
         }
       }
 
-      // Short turn (20..39 compact chars) with 1-2 minor `editprocess` inline edits (e.g. stripping
-      // quotes/brackets mid-sentence): high-precision sliding run guard rejecting any alnum swap or prepend/append.
+      // Short turn (20..39 compact chars) with minor `editprocess` inline edits/substitutions:
+      // high-precision sliding run guard rejecting any alnum swap or pure prepend/append.
       if (
         incCompact.length >= 20 &&
         incCompact.length < 40 &&
-        incCompact.length <= storedCompact.length + 4 &&
+        incCompact.length <= storedCompact.length + 10 &&
         !isBareAlnumOnlySwap(incCompact, storedCompact)
       ) {
-        const shortRun = matchOrderedVerbatimRuns(incCompact, storedCompact, { minRunLen: 6 });
+        const shortRun = matchOrderedVerbatimRuns(incCompact, storedCompact, {
+          minRunLen: storedCompact.length <= 50 ? 4 : 6,
+        });
         const shortHeadPos = incCompact.indexOf(storedCompact.slice(0, 10));
         const shortTailAnchor = storedCompact.slice(-10);
         const shortTailPos = incCompact.lastIndexOf(shortTailAnchor);
@@ -4679,11 +4681,21 @@ function matchesWrappedOrSystemizedTurn(
         const shortTrailOk =
           shortRun.trailingUnmatched <= 2 ||
           (shortRun.trailingUnmatched <= 6 && shortRun.storedTrailing > 0);
+        const shortLockedEdges =
+          shortRun.leadingUnmatched === 0 &&
+          shortRun.trailingUnmatched === 0 &&
+          shortRun.firstStoredPos === 0 &&
+          shortRun.storedTrailing === 0;
+        const shortCovOk =
+          shortRun.coverage >= 0.8 ||
+          (shortLockedEdges &&
+            shortRun.coverage >= 0.72 &&
+            shortRun.matchedChars / storedCompact.length >= 0.85);
         if (
           !shortPureEdge &&
-          shortRun.matchedChars >= 18 &&
-          shortRun.coverage >= 0.85 &&
-          shortRun.maxInternalGap <= 6 &&
+          shortRun.matchedChars >= 16 &&
+          shortCovOk &&
+          shortRun.maxInternalGap <= 10 &&
           shortLeadOk &&
           shortTrailOk
         ) {
@@ -4694,16 +4706,16 @@ function matchesWrappedOrSystemizedTurn(
       // Sliding ordered verbatim-run proof for arbitrary `editprocess` block stripping, internal
       // regex substitutions, and scattered 1-3 char inline edits:
       // - Strictly blocks pure prepends/appends (`<= 4` chars whenever `firstStoredPos === 0` or
-      //   `storedTrailing === 0`) at ALL turn lengths so H6-3 / R2-H6-4 stay airtight.
-      // - Scales internal-gap (`maxInternalGap`), length-expansion, and in-place edge-substitution
-      //   bounds proportionally on long turns (>= 350..450 compact chars, e.g. 5k-10k assistant
-      //   turns with 97% verbatim coverage and a 28-char internal regex replacement) while keeping
-      //   short/medium turns locked to strict H6 bounds.
+      //   `storedTrailing === 0`, plus 12-char head/tail anchor checks) at ALL turn lengths so
+      //   H6-3 / R2-H6-4 stay airtight.
+      // - Bounds length expansion consistently with `coverage >= 0.8` (`<= min(400, max(20, 25%))`
+      //   for `< 350` turns so a 66->72 internal `+6` regex expansion with locked edges passes, while
+      //   pure prepends/appends and `>20%` insertions stay blocked).
       // - Rejects equal-length bare alphanumeric swaps (`Turn 1` vs `Turn 2`, `Chat A` vs `Chat B`).
       const maxLengthExpand =
         storedCompact.length < 350
-          ? Math.min(12, Math.floor(storedCompact.length * 0.03))
-          : Math.min(400, Math.max(12, Math.floor(storedCompact.length * 0.08)));
+          ? Math.max(20, Math.floor(storedCompact.length * 0.25))
+          : Math.min(400, Math.max(24, Math.floor(storedCompact.length * 0.08)));
       if (incCompact.length < 40 || incCompact.length > storedCompact.length + maxLengthExpand) continue;
       if (isBareAlnumOnlySwap(incCompact, storedCompact)) continue;
       const run = matchOrderedVerbatimRuns(incCompact, storedCompact, { minRunLen: 6 });
