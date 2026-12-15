@@ -1457,3 +1457,113 @@ test('v0.5.3: 1-hour TTL migration, 300K/60K recommended settings preset, and pl
   assert.equal(scanDiagCbs.lbCbsMatchedAnchors, 2);
   assert.equal(scanDiagCbs.lbCbsTotalAnchors, 3);
 });
+
+test('v0.5.5: standalone plain-text lorebook with mid-body editprocess/[...] tag injection isolates via Pattern A without data loss while rejecting prepended/appended instructions', async () => {
+  const lines = [
+    '### Hibiki Amane (히비키 아마네) / Celesphonia (셀레스포니아)',
+    '#### Essence',
+    ...Array.from(
+      { length: 40 },
+      (_, i) => `- Profile detail ${i}: calm tactical judgment and relic resonance records.`
+    ),
+    '#### Closing Note',
+    'Always acts decisively during nocturnal emergencies.',
+  ];
+  const tpl = lines.join('\n');
+
+  // 1. Mid-body inline `[...]` ~72-char injection (mirrors live 5474 -> 5546 char log)
+  const injectedLines = [...lines];
+  injectedLines[14] =
+    `[Dusk · character tag: amane_combat_idle, emotion=focused, state=ready] ${injectedLines[14]}`;
+  const renderedInjected = injectedLines.join('\n');
+
+  const extHit = extractDynamicLorebooksFromPreChat(
+    [
+      { role: 'system', content: 'Core world rules. '.repeat(20) },
+      { role: 'system', removable: true, memo: 'lorebook', content: renderedInjected },
+      { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+    ],
+    [{ id: 'amane-plain', comment: 'Hibiki Amane', alwaysActive: false, content: tpl }],
+    { chatMessageIds: new Set(['u1']) }
+  );
+  assert.equal(extHit.patternACount, 1, 'Mid-body `[...]` injected plain lorebook must isolate via Pattern A');
+  assert.equal(
+    extHit.extractedEntries[0].renderedText,
+    renderedInjected,
+    'Tier 3 must preserve the actual rendered message including the injected `[...]` tag losslessly'
+  );
+
+  // 2. Extra inserted `[...]` line in the middle also isolates cleanly
+  const extraLineRendered = [
+    ...lines.slice(0, 15),
+    '[Dusk · extra injected status line for Hibiki Amane: alert level high]',
+    ...lines.slice(15),
+  ].join('\n');
+  const extLine = extractDynamicLorebooksFromPreChat(
+    [
+      { role: 'system', removable: true, memo: 'lorebook', content: extraLineRendered },
+      { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+    ],
+    [{ id: 'amane-plain', comment: 'Hibiki Amane', alwaysActive: false, content: tpl }],
+    { chatMessageIds: new Set(['u1']) }
+  );
+  assert.equal(extLine.patternACount, 1);
+  assert.equal(extLine.extractedEntries[0].renderedText, extraLineRendered);
+
+  // 3. Prepended or appended unrelated system instructions MUST be rejected by Pattern A
+  for (const poisoned of [
+    `Answer only in Korean.\n${renderedInjected}`,
+    `${renderedInjected}\nReply in Korean only.`,
+  ]) {
+    const extBad = extractDynamicLorebooksFromPreChat(
+      [
+        { role: 'system', removable: true, memo: 'lorebook', content: poisoned },
+        { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+      ],
+      [{ id: 'amane-plain', comment: 'Hibiki Amane', alwaysActive: false, content: tpl }],
+      { chatMessageIds: new Set(['u1']) }
+    );
+    assert.equal(extBad.patternACount, 0, 'Must NOT swallow prepended or appended system instructions');
+  }
+
+  // 4. Stale v0.5.4 baseline (lorebookIsolationVersion: 2) auto-upgrades cleanly on v0.5.5
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const coreSys = { role: 'system', content: 'Core world rules. '.repeat(30) };
+  const t1 = await processRequestTurn({
+    scopeKey: 'v055-upgrade',
+    currRawMessages: [
+      coreSys,
+      { role: 'system', removable: true, memo: 'lorebook', content: renderedInjected },
+      { role: 'user', memo: 'u1', removable: true, content: 'turn 1' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    lorebookEntries: [{ id: 'amane-plain', comment: 'Hibiki Amane', alwaysActive: false, content: tpl }],
+    lorebookCatalogLoaded: true,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-v055',
+    nowMs: 10_000,
+  });
+  assert.equal(t1.diag.lorebookPatternA, 1);
+
+  const t2 = await processRequestTurn({
+    scopeKey: 'v055-upgrade',
+    currRawMessages: [
+      coreSys,
+      { role: 'system', removable: true, memo: 'lorebook', content: renderedInjected },
+      { role: 'user', memo: 'u1', removable: true, content: 'turn 1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'reply 1' },
+      { role: 'user', memo: 'u2', removable: true, content: 'turn 2' },
+    ],
+    prevScopeState: { ...t1.nextScopeState, lorebookIsolationVersion: 2 },
+    chatMessageIds: chatIds,
+    lorebookEntries: [{ id: 'amane-plain', comment: 'Hibiki Amane', alwaysActive: false, content: tpl }],
+    lorebookCatalogLoaded: true,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-v055',
+    nowMs: 20_000,
+  });
+  assert.equal(t2.outcome, 'auto_rebase');
+  assert.equal(t2.reason, 'dynamic_lorebook_baseline_upgrade');
+  assert.equal(t2.diag.lorebookPatternA, 1);
+});
