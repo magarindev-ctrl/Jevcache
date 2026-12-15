@@ -174,12 +174,15 @@ export function createJevcacheController(api, options = {}) {
       if (!m) break;
       s = m[2].trim();
     }
-    const colonIdx = s.indexOf(':');
-    if (colonIdx <= 0 || colonIdx > 48) return null;
-    const headRaw = s.slice(0, colonIdx).trim();
-    if (!headRaw || /\n/.test(headRaw)) return null;
-    const body = s.slice(colonIdx + 1).trim();
-    if (!body) return null;
+    const sysStripped = s.replace(/^system\s*[:：]\s*/i, '').trim();
+    if (sysStripped && sysStripped !== s) {
+      s = sysStripped;
+    }
+    const colonMatch = s.match(/^([^\n:：]{1,48})\s*[:：]\s*([\s\S]+)$/);
+    if (!colonMatch) return null;
+    const headRaw = colonMatch[1].trim();
+    const body = colonMatch[2].trim();
+    if (!headRaw || !body) return null;
     const head = headRaw.replace(/\s+/g, ' ').toLowerCase();
     if (head === 'user' || head === 'human') return 'user';
     if (head === 'assistant' || head === 'char' || head === 'bot' || head === 'model') return 'assistant';
@@ -2111,10 +2114,15 @@ export function createJevcacheController(api, options = {}) {
             ...baseDiag,
             mismatchTurnPosition: i,
             mismatchRole: t.role,
+            mismatchOutgoingRole: t.outgoingRole || t.role,
             mismatchIndex: Number.isInteger(t.rawIdx) ? t.rawIdx + 1 : null,
             mismatchHasMemo: Boolean(t.hasMemo),
             mismatchRemovable: Boolean(t.removable),
             mismatchInChatWindow: Boolean(t.inChatWindow),
+            mismatchUnmatchedSys: Boolean(t.unmatchedSystemized),
+            strictMemoCount: activeTurns.filter((x) => x.hasMemo).length,
+            strictSysCount: activeTurns.filter((x) => x.systemized).length,
+            storeIdCount: scope.liveChatMessageIds ? scope.liveChatMessageIds.size : 0,
             greetingCandidatesCount: Array.isArray(scope.chatMeta?.greetingCandidates)
               ? scope.chatMeta.greetingCandidates.length
               : 0,
@@ -2216,7 +2224,7 @@ export function createJevcacheController(api, options = {}) {
       rawStrictTurns.length >= 2 &&
       rawStrictTurns[0].role === 'assistant' &&
       !rawStrictTurns[0].hasMemo &&
-      !rawStrictTurns[0].unmatchedSystemized &&
+      (!rawStrictTurns[0].unmatchedSystemized || rawStrictTurns[0].removable) &&
       Boolean(rawStrictTurns[0].fp) &&
       turnMatchesScopeStore(rawStrictTurns[0], scope) === false &&
       !isVerifiedOpeningGreetingTurn(rawStrictTurns[0], scope);
@@ -2255,10 +2263,15 @@ export function createJevcacheController(api, options = {}) {
         hasPreviousBaseline: hasPrev,
         mismatchTurnPosition: 0,
         mismatchRole: openingTurn.role,
+        mismatchOutgoingRole: openingTurn.outgoingRole || openingTurn.role,
         mismatchIndex: Number.isInteger(openingTurn.rawIdx) ? openingTurn.rawIdx + 1 : null,
         mismatchHasMemo: Boolean(openingTurn.hasMemo),
         mismatchRemovable: Boolean(openingTurn.removable),
         mismatchInChatWindow: Boolean(openingTurn.inChatWindow),
+        mismatchUnmatchedSys: Boolean(openingTurn.unmatchedSystemized),
+        strictMemoCount: rawStrictTurns.filter((x) => x.hasMemo).length,
+        strictSysCount: rawStrictTurns.filter((x) => x.systemized).length,
+        storeIdCount: scope.liveChatMessageIds ? scope.liveChatMessageIds.size : 0,
         greetingCandidatesCount: Array.isArray(scope.chatMeta?.greetingCandidates)
           ? scope.chatMeta.greetingCandidates.length
           : 0,
@@ -2308,6 +2321,7 @@ export function createJevcacheController(api, options = {}) {
           'historical_store_mismatch',
           {
             ...openingDiag,
+            restFailReason: restRes.reason || null,
             observingTemplateCard: combinedObs.length > 0,
           },
           combinedObs
@@ -2315,6 +2329,20 @@ export function createJevcacheController(api, options = {}) {
       }
       return failResult('historical_store_mismatch', {
         ...openingDiag,
+        restFailReason: restRes.reason || null,
+        restFailTurnPos: restRes.details?.mismatchTurnPosition ?? null,
+        restFailRole:
+          restRes.details?.mismatchRole ??
+          restRes.details?.finalTurnRole ??
+          restRes.details?.unmatchedRole ??
+          null,
+        restFailIndex:
+          restRes.details?.mismatchIndex ??
+          restRes.details?.finalTurnIndex ??
+          restRes.details?.unmatchedIndex ??
+          null,
+        restFailHasMemo:
+          restRes.details?.mismatchHasMemo ?? restRes.details?.finalTurnHasMemo ?? null,
         observingTemplateCard: false,
       });
     }

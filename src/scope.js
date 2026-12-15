@@ -793,9 +793,11 @@ function stripNonProseMarkupForGreeting(text) {
   let s = String(text || '').replace(/\r\n?/g, '\n');
   s = s.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '\n');
   s = s.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '\n');
+  s = s.replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, '\n');
   s = s.replace(/<!--[\s\S]*?-->/g, '\n');
   s = s.replace(/!\[[^\]]*\]\([^)]*\)/g, '\n');
-  s = s.replace(/<\/?[A-Za-z][A-Za-z0-9_.:-]*(?:\s[^>\n]{0,200})?\/?>/g, '\n');
+  // Strip HTML/XML tags of any attribute length (linear negated-class scan; handles huge inline CSS `style="..."`)
+  s = s.replace(/<\/?[A-Za-z][A-Za-z0-9_.:-]*(?:\s[^>]*)?\/?>/g, '\n');
   s = s
     .replace(/&nbsp;/gi, ' ')
     .replace(/&lt;/gi, '<')
@@ -803,6 +805,30 @@ function stripNonProseMarkupForGreeting(text) {
     .replace(/&quot;/gi, '"')
     .replace(/&amp;/gi, '&');
   return s;
+}
+
+function stripCommonEditprocessBlocks(text, cleanChar = '', { thoughtsOnly = false } = {}) {
+  const tokens = tokenizeCbsTemplate(String(text || '').replace(/\r\n?/g, '\n'));
+  const parts = [];
+  for (const tok of tokens) {
+    if (tok.type === 'text') {
+      parts.push(tok.value);
+    } else if (isSilentCbsMacro(tok.inner)) {
+      continue;
+    } else if (/^char$/i.test(tok.inner) && cleanChar) {
+      parts.push(cleanChar);
+    } else {
+      parts.push(tok.raw);
+    }
+  }
+  let s = parts.join('');
+  if (thoughtsOnly) {
+    s = s.replace(/<(?:thoughts?|thinking|cot|reasoning)\b[^>]*>[\s\S]*?<\/(?:thoughts?|thinking|cot|reasoning)>/gi, '\n');
+  } else {
+    s = s.replace(/<(?:thoughts?|thinking|cot|reasoning|status|style|script|svg)\b[^>]*>[\s\S]*?<\/(?:thoughts?|thinking|cot|reasoning|status|style|script|svg)>/gi, '\n');
+  }
+  s = s.replace(/<!--[\s\S]*?-->/g, '\n');
+  return s.trim();
 }
 
 function compactNonWs(text) {
@@ -1060,6 +1086,11 @@ export function matchesGreetingText(
       ) {
         return true;
       }
+      // UI-heavy character card (`firstMessage` with large HTML/CSS/SVG/status layout stripped by
+      // `editprocess`, leaving >= 50 verbatim non-ws prose chars accounting for >= 85% of incoming).
+      if (matchedChars >= 50 && matchedChars / vCompact.length >= 0.85) {
+        return true;
+      }
     }
   }
   return false;
@@ -1144,46 +1175,163 @@ export function matchesWrappedOrSystemizedTurn(
   const cleanChar = typeof charName === 'string' ? charName.trim() : '';
   const roleRe =
     expectedRole === 'user'
-      ? /^(?:user)\s*[:：]\s*/i
+      ? /^(?:user|human)\s*[:：]\s*/i
       : new RegExp(`^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`, 'i');
+  // Support RisuAI `promptSettings.sendName = true` (e.g. `<PersonaName>: ...` or group speaker `<CharName>: ...`)
+  const sendNamePrefixRe = /^([^\n:：.!?。！？"'“”‘’「」『』]{1,32})\s*[:：]\s*([\s\S]+)$/;
 
   // Helper: compare against `targetNorm` after EVERY single deterministic unwrapping step
-  // (outer XML envelope or role-validated speaker prefix), stopping as soon as exact equality is
-  // established so stored turns already containing `<story>...</story>` or `Alice: ...` still match
-  // when systemized with `assistant: ` (R2-SYS-1).
-  const unwrapMatchesExactly = (allowSystemPrefix) => {
+  // (outer XML envelope, role-validated speaker prefix, or single-line `sendName` prefix),
+  // stopping as soon as exact equality is established so stored turns already containing
+  // `<story>...</story>` or `Alice: ...` still match when systemized with `assistant: ` (R2-SYS-1).
+  const collectUnwrappedAndCheckExact = (allowSystemPrefix) => {
     const visited = new Set();
-    const queue = [{ text: msgText.trim(), depth: 0, usedSys: false }];
+    const unwrappedList = [];
+    const queue = [{ text: msgText.trim(), depth: 0, usedSys: false, usedSendName: false }];
     while (queue.length > 0) {
-      const { text: cur, depth, usedSys } = queue.shift();
+      const { text: cur, depth, usedSys, usedSendName } = queue.shift();
       if (!cur || visited.has(cur)) continue;
       visited.add(cur);
-      if (normalizeLinesTrim(cur) === targetNorm) return true;
+      unwrappedList.push(cur);
+      if (normalizeLinesTrim(cur) === targetNorm) return { exact: true, unwrappedList };
       if (depth >= 4) continue;
 
       if (allowSystemPrefix && !usedSys) {
         const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '').trim();
         if (sysStripped && sysStripped !== cur) {
-          queue.push({ text: sysStripped, depth: depth + 1, usedSys: true });
+          queue.push({ text: sysStripped, depth: depth + 1, usedSys: true, usedSendName });
         }
       }
       const roleStripped = cur.replace(roleRe, '').trim();
       if (roleStripped && roleStripped !== cur) {
-        queue.push({ text: roleStripped, depth: depth + 1, usedSys });
+        queue.push({ text: roleStripped, depth: depth + 1, usedSys, usedSendName });
+      }
+      if (!usedSendName) {
+        const snMatch = cur.match(sendNamePrefixRe);
+        if (snMatch) {
+          const snHead = snMatch[1].trim().replace(/\s+/g, ' ').toLowerCase();
+          const normCharLower = cleanChar.replace(/\s+/g, ' ').toLowerCase();
+          const isOppositeRoleHead =
+            expectedRole === 'user'
+              ? snHead === 'assistant' ||
+                snHead === 'char' ||
+                snHead === 'bot' ||
+                snHead === 'model' ||
+                snHead === 'system' ||
+                (normCharLower && snHead === normCharLower)
+              : snHead === 'user' || snHead === 'human' || snHead === 'system';
+          const snBody = snMatch[2].trim();
+          if (!isOppositeRoleHead && snBody && snBody !== cur) {
+            queue.push({ text: snBody, depth: depth + 1, usedSys, usedSendName: true });
+          }
+        }
       }
       const xmlMatch = cur.match(xmlEnvelopeRe);
       if (xmlMatch) {
         const inner = xmlMatch[2].trim();
         if (inner && inner !== cur) {
-          queue.push({ text: inner, depth: depth + 1, usedSys });
+          queue.push({ text: inner, depth: depth + 1, usedSys, usedSendName });
         }
+      }
+    }
+    return { exact: false, unwrappedList };
+  };
+
+  // Fallback for real RisuAI `processScriptFull(..., 'editprocess')` & `risuChatParser` stripping
+  // on stored turns (e.g. removing `<Thoughts>`, `<status>`, HTML/CSS widgets, images, or silent CBS
+  // from `chat.message[i].data` while NEVER accepting appended/prepended foreign prose, H6-3/R2-H6-4).
+  const matchesEditprocessTransformedStored = (unwrappedList, allowSystemPrefix) => {
+    const strippedThoughts = stripCommonEditprocessBlocks(targetRaw, cleanChar, { thoughtsOnly: true });
+    const strippedThoughtsNorm = strippedThoughts ? normalizeLinesTrim(strippedThoughts) : '';
+    const strippedCommon = stripCommonEditprocessBlocks(targetRaw, cleanChar, { thoughtsOnly: false });
+    const strippedCommonNorm = strippedCommon ? normalizeLinesTrim(strippedCommon) : '';
+    if (
+      (strippedThoughtsNorm && strippedThoughtsNorm !== targetNorm) ||
+      (strippedCommonNorm && strippedCommonNorm !== targetNorm)
+    ) {
+      for (const candText of unwrappedList) {
+        const candNorm = normalizeLinesTrim(candText);
+        if (
+          (strippedThoughtsNorm && candNorm === strippedThoughtsNorm) ||
+          (strippedCommonNorm && candNorm === strippedCommonNorm)
+        ) {
+          return true;
+        }
+      }
+    }
+
+    // Use full `targetRaw` (with silent CBS and HTML tags stripped, preserving `<status>`/`<Thoughts>`
+    // text as the reference superset) so any combination of blocks stripped by `editprocess` matches.
+    const rawStoredNoSilent = (() => {
+      const toks = tokenizeCbsTemplate(targetRaw);
+      const out = [];
+      for (const tok of toks) {
+        if (tok.type === 'text') out.push(tok.value);
+        else if (isSilentCbsMacro(tok.inner)) continue;
+        else if (/^char$/i.test(tok.inner) && cleanChar) out.push(cleanChar);
+        else out.push(tok.raw);
+      }
+      return out.join('');
+    })();
+    const storedCompact = compactNonWs(stripNonProseMarkupForGreeting(rawStoredNoSilent));
+    if (storedCompact.length < 12) return false;
+    const hasCbsInStored = /\{\{[\s\S]+?\}\}/.test(targetRaw);
+
+    for (const candText of unwrappedList) {
+      const cleanedCand = stripNonProseMarkupForGreeting(candText);
+      const incCompact = compactNonWs(cleanedCand);
+      if (incCompact.length < 12) continue;
+
+      if (hasCbsInStored && incCompact.length <= Math.floor(storedCompact.length * 1.35) + 40) {
+        if (matchesGreetingText(candText, [targetRaw], cleanChar, { allowSystemizedPrefix: allowSystemPrefix })) {
+          return true;
+        }
+      }
+
+      // Strict verbatim-subset proof for arbitrary `editprocess` block stripping:
+      // Incoming MUST NOT extend beyond stored length (+16 tolerance), MUST match both its first
+      // and last substantial chunk inside stored text (blocking prepended/appended foreign prose),
+      // and >= 88% of incoming non-ws characters (>= 40 chars) must appear verbatim in order.
+      if (incCompact.length < 40 || incCompact.length > storedCompact.length + 16) continue;
+      const chunks = [];
+      for (const line of cleanedCand.split('\n')) {
+        const comp = compactNonWs(line);
+        if (comp.length < 10) continue;
+        if (comp.length <= 36) {
+          chunks.push(comp);
+        } else {
+          for (let off = 0; off < comp.length; off += 24) {
+            const piece = comp.slice(off, off + 24);
+            if (piece.length >= 10) chunks.push(piece);
+          }
+        }
+      }
+      if (chunks.length === 0) continue;
+      let cursor = 0;
+      let matchedChars = 0;
+      let firstMatched = false;
+      let lastMatched = false;
+      for (let ci = 0; ci < chunks.length; ci++) {
+        const chunk = chunks[ci];
+        const pos = storedCompact.indexOf(chunk, cursor);
+        if (pos >= 0) {
+          cursor = pos + chunk.length;
+          matchedChars += chunk.length;
+          if (ci === 0) firstMatched = true;
+          if (ci === chunks.length - 1) lastMatched = true;
+        }
+      }
+      if (firstMatched && lastMatched && matchedChars >= 40 && matchedChars / incCompact.length >= 0.88) {
+        return true;
       }
     }
     return false;
   };
 
   if (sameRole) {
-    return unwrapMatchesExactly(false);
+    const res = collectUnwrappedAndCheckExact(false);
+    if (res.exact) return true;
+    return matchesEditprocessTransformedStored(res.unwrappedList, false);
   }
 
   if (!allowSystemized) return false;
@@ -1192,20 +1340,24 @@ export function matchesWrappedOrSystemizedTurn(
     msg.role === 'system' ||
     (msg.role === 'user' &&
       expectedRole === 'assistant' &&
-      /^(?:system|assistant|char|model)\s*[:：]|^<[A-Za-z][A-Za-z0-9_.:-]*>/i.test(msgText));
+      (/^(?:system|assistant|char|model)\s*[:：]|^<[A-Za-z][A-Za-z0-9_.:-]*>/i.test(msgText) ||
+        (cleanChar && new RegExp(`^${escapeRegexLiteral(cleanChar)}\\s*[:：]`, 'i').test(msgText))));
   if (!isSystemizedMsg) return false;
 
-  // Require an explicit system/role/XML envelope OR >= 8-char exact match when role differs,
-  // so short exact `user: 계속` / `assistant: 응` matches cleanly (SYS-1) while random short
-  // system directives never match a stored turn.
+  // Require an explicit system/role/sendName/XML envelope OR >= 8-char match when role differs,
+  // so short exact `user: 계속` / `진솔: 계속` / `assistant: 응` matches cleanly (SYS-1) while
+  // random short system directives never match a stored turn.
   const hasExplicitEnvelope =
-    /^(?:system|assistant|char|user|model)\s*[:：]/i.test(msgText) ||
-    (charName && new RegExp(`^${escapeRegexLiteral(charName.trim())}\\s*[:：]`, 'i').test(msgText)) ||
+    /^(?:system|assistant|char|user|human|model)\s*[:：]/i.test(msgText) ||
+    (cleanChar && new RegExp(`^${escapeRegexLiteral(cleanChar)}\\s*[:：]`, 'i').test(msgText)) ||
+    (msg.role === 'system' && sendNamePrefixRe.test(msgText)) ||
     /^<[A-Za-z][A-Za-z0-9_.:-]{0,31}(?:\s[^>\n]{0,120})?>[\s\S]*<\/[A-Za-z][A-Za-z0-9_.:-]{0,31}>$/.test(msgText);
   if (!hasExplicitEnvelope && targetRaw.length < 8) {
     return false;
   }
-  return unwrapMatchesExactly(true);
+  const res = collectUnwrappedAndCheckExact(true);
+  if (res.exact) return true;
+  return matchesEditprocessTransformedStored(res.unwrappedList, true);
 }
 
 export function isChatTurnMessage(msg, chatMessageIds) {

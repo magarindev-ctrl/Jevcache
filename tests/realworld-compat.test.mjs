@@ -14,6 +14,7 @@ import {
   getTailSlotLockReason,
   syncCacheBreakpointsFromRaw,
   matchesGreetingText,
+  matchesWrappedOrSystemizedTurn,
 } from '../src/scope.js';
 import { processRequestTurn } from '../src/rebuilder.js';
 import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
@@ -2329,5 +2330,250 @@ test('v0.4.2 live opening-greeting recovery: CBS/editrequest matching, lorebook-
     assert.deepEqual(outRep2, repeatedForeign, 'D2: Identical repeated-dialogue replay must NOT confirm unverified opening turn');
     assert.equal((await ctrl.getLogs())[0].event, 'request.passthrough');
     assert.equal(await ctrl.getCurrentScopeSummary(), null, 'D2: Destination B must remain untouched');
+  }
+});
+
+test('v0.4.3 real RisuAI sendChatAsSystem + sendName + editprocess stripping + systemized opening confirmation + H6 anti-extension', async () => {
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const user = (content, extra = {}) => ({ role: 'user', content, ...extra });
+  const bot = (content, extra = {}) => ({ role: 'assistant', content, ...extra });
+  const marker = sys('[Start a new chat]', { memo: 'NewChat' });
+  const usr = (data, chatId) => ({ role: 'user', data, chatId });
+  const asst = (data, chatId) => ({ role: 'char', data, chatId });
+
+  // 1. Direct unit checks: editprocess stripping (CoT + status + custom HTML) vs appended/prepended foreign prose
+  {
+    const longProse =
+      '비 오는 저녁, 하은이 우산을 접으며 조용히 카페 문을 열었다. 창가 자리에 앉아 있던 진솔을 발견한 그녀는 살짝 놀란 듯 눈을 크게 떴다가 이내 반갑게 웃으며 다가왔다. "정말 오래 기다렸지? 미안해, 버스가 조금 막혔어."';
+    const storedWithCotAndStatus = [
+      '<Thoughts>The user arrived early. Haeun should apologize warmly and sit across from Jinsol.</Thoughts>',
+      longProse,
+      '<div class="status-ui" style="display:flex;flex-direction:column;gap:8px;padding:16px;border-radius:12px;background:linear-gradient(135deg,#1a1a2e,#16213e);color:#eaeaea;box-shadow:0 4px 20px rgba(0,0,0,0.4);font-family:Pretendard,sans-serif;border:1px solid rgba(255,255,255,0.12);">호감도: 35 | 위치: 역 앞 카페 | 시간: 19:20 | 기분: 반가움</div>',
+    ].join('\n');
+    const se = { role: 'assistant', rawText: storedWithCotAndStatus, fp: `assistant\0${storedWithCotAndStatus}` };
+
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(sys(`하은: ${longProse}`, { removable: true }), se, {
+        charName: '하은',
+        allowSystemized: true,
+      }),
+      true,
+      'editprocess-stripped CoT + huge inline-style HTML status must match under sendChatAsSystem + sendName'
+    );
+
+    // Partial strip: ONLY <Thoughts> stripped while <status> kept!
+    const storedShort = '<Thoughts>Thinking about coffee.</Thoughts>\n짧은 대답이야!\n<status>HP: 100</status>';
+    const seShort = { role: 'assistant', rawText: storedShort, fp: `assistant\0${storedShort}` };
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(bot('짧은 대답이야!\n<status>HP: 100</status>'), seShort, {
+        charName: '하은',
+        allowSystemized: false,
+      }),
+      true,
+      'Short reply with ONLY <Thoughts> stripped (keeping <status>) must match cleanly'
+    );
+
+    // sendName on user turn (persona name `진솔:`)
+    const seUser = { role: 'user', rawText: '오늘 저녁에 같이 밥 먹을래?', fp: 'user\0오늘 저녁에 같이 밥 먹을래?' };
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(sys('진솔: 오늘 저녁에 같이 밥 먹을래?', { removable: true }), seUser, {
+        charName: '하은',
+        allowSystemized: true,
+      }),
+      true,
+      'sendName user persona prefix (진솔:) must match under sendChatAsSystem'
+    );
+
+    // H6 anti-extension & opposite-role rejections
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(bot(`${longProse}\n갑자기 다른 채팅방의 비밀 문장을 덧붙입니다.`), { role: 'assistant', rawText: longProse, fp: `assistant\0${longProse}` }, {
+        charName: '하은',
+        allowSystemized: false,
+      }),
+      false,
+      'Appended foreign sentence on long reply must be strictly REJECTED (H6-3)'
+    );
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(bot(`다른 채팅의 도입부입니다.\n${longProse}`), { role: 'assistant', rawText: longProse, fp: `assistant\0${longProse}` }, {
+        charName: '하은',
+        allowSystemized: false,
+      }),
+      false,
+      'Prepended foreign sentence on long reply must be strictly REJECTED (H6-3)'
+    );
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(sys('assistant: 오늘 저녁에 같이 밥 먹을래?'), seUser, {
+        charName: '하은',
+        allowSystemized: true,
+      }),
+      false,
+      'Opposite-role prefix (assistant:) must NEVER match a stored user turn'
+    );
+  }
+
+  // 2. Full RisuAI sendChatAsSystem + sendName + editprocess pipeline (7 stored turns + 1 UI-heavy firstMessage = 8 strict turns)
+  //    Passes IMMEDIATELY on Turn 1!
+  {
+    const local = new Map();
+    const plugin = new Map();
+    let now = 6_000_000;
+    const hugeStyleAttr = `style="${'background:#111;color:#fff;padding:10px;border:1px solid #333;'.repeat(8)}"`;
+    const firstMsgProse =
+      '창밖으로 노을이 붉게 물들어 가던 교실, 하은이 책상 위에 턱을 괸 채 조용히 진솔을 바라보며 말했다. "오늘 방과 후에 시간 괜찮아? 잠깐 들를 곳이 있는데 같이 가 줄 수 있어?"';
+    const rawFirstMsg = [
+      '{{// 초기 상태 설정}}{{setvar::affection::10}}',
+      `<svg viewBox="0 0 100 100"><path d="M0 0 L100 100" fill="none"/></svg>`,
+      `<div class="card" ${hugeStyleAttr}>${'UI 상태 위젯 헤더 설명 텍스트. '.repeat(35)}</div>`,
+      firstMsgProse.replace('하은', '{{char}}').replace('진솔', '{{user}}'),
+    ].join('\n');
+
+    const mkAsstRaw = (body, idx) =>
+      `<Thoughts>Internal reasoning turn ${idx} with lots of hidden analysis.</Thoughts>\n${body}\n<status>턴: ${idx} | 호감도: ${10 + idx * 5}</status>`;
+    const a1Body = '좋아, 그럼 역 앞 새로 생긴 카페에 먼저 들렀다가 서점으로 가자. 요즘 읽고 싶던 책이 들어왔거든!';
+    const a2Body = '카페 창가 자리가 마침 비어 있네. 진솔은 따뜻한 아메리카노로 할래? 난 바닐라 라떼 시킬게.';
+    const a3Body = '음료 나왔다! 아, 그러고 보니 아까 말하려던 게 있었는데, 다음 주 축제 부스 준비 같이 도와줄 수 있어?';
+
+    const chat = {
+      id: 'cf01b9e0-sys',
+      fmIndex: -1,
+      message: [
+        usr('응, 당연히 괜찮지! 어디 갈 건데?', 'u1'),
+        asst(mkAsstRaw(a1Body, 1), 'a1'),
+        usr('오, 서점 좋다. 지금 바로 출발하자.', 'u2'),
+        asst(mkAsstRaw(a2Body, 2), 'a2'),
+        usr('응, 나도 아메리카노로 부탁해.', 'u3'),
+        asst(mkAsstRaw(a3Body, 3), 'a3'),
+        usr('무슨 부스 준비인데? 자세히 말해 줘.', 'u4'),
+      ],
+    };
+    const api = {
+      getLocalPluginStorage: async () => makeMapDriver(local),
+      pluginStorage: makeMapDriver(plugin),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getChatFromIndex: async () => chat,
+      getCharacterFromIndex: async () => ({
+        chaId: 'd6a97c8e-sys',
+        name: '하은',
+        firstMessage: rawFirstMsg,
+        chats: [chat],
+      }),
+      getCurrentLorebookEntries: async () => [],
+    };
+    const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveApiKey('sk-or-v1-v043-sys', 'openrouter');
+
+    const pre = Array.from({ length: 12 }, (_, idx) => sys(`# World ${idx}\n${'Lore line.\n'.repeat(10)}`));
+    const req1 = [
+      ...pre,
+      marker,
+      sys(`하은: ${firstMsgProse}`, { removable: true }),
+      sys('진솔: 응, 당연히 괜찮지! 어디 갈 건데?', { removable: true }),
+      sys(`하은: ${a1Body}`, { removable: true }),
+      sys('진솔: 오, 서점 좋다. 지금 바로 출발하자.', { removable: true }),
+      sys(`하은: ${a2Body}`, { removable: true }),
+      sys('진솔: 응, 나도 아메리카노로 부탁해.', { removable: true }),
+      sys(`하은: ${a3Body}`, { removable: true }),
+      sys('진솔: 무슨 부스 준비인데? 자세히 말해 줘.', { removable: true }),
+      user('Post instruction card'),
+    ];
+    now += 30_000;
+    await ctrl.handleBeforeRequest(req1, 'model');
+    const ev1 = (await ctrl.getLogs())[0];
+    assert.equal(
+      ev1.event,
+      'request.baseline_created',
+      'v0.4.3: sendChatAsSystem + sendName + editprocess CoT/status/HTML stripping must succeed IMMEDIATELY on Turn 1'
+    );
+  }
+
+  // 3. Systemized Lua-rewritten opening greeting (`unmatchedSystemized: true, removable: true`) ->
+  //    Turn 1 observes (`observingTemplateCard: true`), Turn 2 auto-confirms despite lorebook shift!
+  {
+    const local = new Map();
+    const plugin = new Map();
+    let now = 7_000_000;
+    const a1Body = '첫 번째 응답 본문입니다. 충분히 긴 서술로 구성되어 있습니다.';
+    const a2Body = '두 번째 응답 본문입니다. 이야기가 자연스럽게 이어집니다.';
+    const chat = {
+      id: 'cf01b9e0-lua-sys',
+      fmIndex: -1,
+      message: [
+        usr('첫 질문이야.', 'u1'),
+        asst(`<Thoughts>hidden</Thoughts>\n${a1Body}`, 'a1'),
+        usr('두 번째 질문이야.', 'u2'),
+      ],
+    };
+    const api = {
+      getLocalPluginStorage: async () => makeMapDriver(local),
+      pluginStorage: makeMapDriver(plugin),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getChatFromIndex: async () => chat,
+      getCharacterFromIndex: async () => ({
+        chaId: 'd6a97c8e-lua-sys',
+        name: '하은',
+        firstMessage: '{{lua::dynamic_opening_script}}',
+        chats: [chat],
+      }),
+      getCurrentLorebookEntries: async () => [],
+    };
+    const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveApiKey('sk-or-v1-v043-luasys', 'openrouter');
+
+    const pre = Array.from({ length: 10 }, (_, idx) => sys(`# Pre ${idx}\n${'World.\n'.repeat(10)}`));
+    const luaSysOpening = sys('하은: 루아가 완전히 새로 생성한 시스템화 오프닝입니다.', { removable: true });
+    const req1 = [
+      ...pre,
+      marker,
+      luaSysOpening,
+      sys('진솔: 첫 질문이야.', { removable: true }),
+      sys(`하은: ${a1Body}`, { removable: true }),
+      sys('진솔: 두 번째 질문이야.', { removable: true }),
+      user('Post card'),
+    ];
+    now += 30_000;
+    await ctrl.handleBeforeRequest(req1, 'model');
+    const ev1 = (await ctrl.getLogs())[0];
+    assert.equal(ev1.event, 'request.passthrough');
+    assert.equal(ev1.details.mismatchOutgoingRole, 'system');
+    assert.equal(ev1.details.mismatchUnmatchedSys, true);
+    assert.equal(ev1.details.observingTemplateCard, true, 'v0.4.3: Systemized Lua opening must observe on Turn 1');
+
+    // Turn 2: +6 dynamic lorebooks shift index forward -> auto-confirms!
+    chat.message.push(asst(`<Thoughts>hidden2</Thoughts>\n${a2Body}`, 'a2'), usr('세 번째 질문이야.', 'u3'));
+    const dyn6 = Array.from({ length: 6 }, (_, idx) => sys(`# Dyn ${idx}\nDynamic lore ${idx}.`));
+    const req2 = [
+      ...pre,
+      ...dyn6,
+      marker,
+      luaSysOpening,
+      sys('진솔: 첫 질문이야.', { removable: true }),
+      sys(`하은: ${a1Body}`, { removable: true }),
+      sys('진솔: 두 번째 질문이야.', { removable: true }),
+      sys(`하은: ${a2Body}`, { removable: true }),
+      sys('진솔: 세 번째 질문이야.', { removable: true }),
+      user('Post card'),
+    ];
+    now += 30_000;
+    await ctrl.handleBeforeRequest(req2, 'model');
+    const ev2 = (await ctrl.getLogs())[0];
+    assert.equal(ev2.event, 'request.baseline_created', 'v0.4.3: Systemized Lua opening must auto-confirm on Turn 2');
+
+    // Verify `restFailReason` is surfaced explicitly if remaining turns fail
+    const badReq = [
+      ...pre,
+      marker,
+      sys('하은: 또 다른 오프닝', { removable: true }),
+      sys('진솔: 첫 질문이야.', { removable: true }),
+      sys('진솔: 없는 메시지', { removable: true }),
+    ];
+    now += 30_000;
+    await ctrl.handleBeforeRequest(badReq, 'model');
+    const evBad = (await ctrl.getLogs())[0];
+    assert.equal(evBad.event, 'request.passthrough');
+    assert.equal(evBad.details.restFailReason, 'final_turn_store_mismatch', 'v0.4.3: Failed restTurns must expose restFailReason instead of swallowing it');
   }
 });
