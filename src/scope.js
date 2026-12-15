@@ -853,6 +853,47 @@ function compactNormalizedProse(text) {
 }
 
 /**
+ * Strip non-word punctuation/brackets/quotes/symbols while keeping every Unicode letter and digit
+ * verbatim in exact order, for short turns where `editprocess` only altered quotes/brackets/symbols.
+ */
+function compactWordCore(text) {
+  return String(text || '').replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+/**
+ * Compute Levenshtein edit distance bounded by `maxDist` (returns `maxDist + 1` on exceed),
+ * used exclusively for short 8..19 compact-char turns with 1-2 inline `editprocess` edits.
+ */
+function boundedEditDistance(a, b, maxDist) {
+  const m = a.length;
+  const n = b.length;
+  if (Math.abs(m - n) > maxDist) return maxDist + 1;
+  let prev = new Int16Array(n + 1);
+  let curr = new Int16Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      let v = prev[j] + 1;
+      const ins = curr[j - 1] + 1;
+      const sub = prev[j - 1] + cost;
+      if (ins < v) v = ins;
+      if (sub < v) v = sub;
+      curr[j] = v;
+      if (v < rowMin) rowMin = v;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[n];
+}
+
+/**
  * Detect equal-length strings whose ONLY differing characters are non-case-only ASCII alphanumerics
  * (e.g. `어시스턴트 응답 1: ...` vs `2`, or `Chat A` vs `Chat B`), preventing numbered/labeled turns
  * from ever cross-aliasing via fuzzy run matching while still allowing punctuation/markup edits.
@@ -1676,16 +1717,29 @@ export function matchesWrappedOrSystemizedTurn(
       return out.join('');
     })();
     const storedCompact = compactNormalizedProse(rawStoredNoSilent);
-    if (storedCompact.length < 12) return false;
+    if (storedCompact.length < 1) return false;
+    const storedCore = compactWordCore(storedCompact);
     const hasCbsInStored = /\{\{[\s\S]+?\}\}/.test(targetRaw);
 
     for (const candText of transformedEligibleList) {
       const cleanedCand = normalizeInlineFormattingForMatch(stripNonProseMarkupForGreeting(candText));
       const incCompact = compactNonWs(cleanedCand);
-      if (incCompact.length < 12) continue;
+      if (incCompact.length < 1) continue;
 
       // Exact equality after symmetric inline formatting normalization (smart quotes, Markdown emphasis, HTML tags)
+      // — applies at ALL lengths (>= 1 char) so short user turns ("테스트", "응", "계속") never fail formatting edits.
       if (incCompact === storedCompact) {
+        return true;
+      }
+
+      // Exact word-core equality (every letter/Hangul/CJK/digit verbatim identical; only punctuation/brackets/quotes
+      // differed due to `editprocess` regexes), blocking any added/changed word or digit swap (H6).
+      const incCore = compactWordCore(incCompact);
+      if (
+        incCore.length >= 2 &&
+        incCore === storedCore &&
+        incCompact.length <= storedCompact.length + 6
+      ) {
         return true;
       }
 
@@ -1695,15 +1749,35 @@ export function matchesWrappedOrSystemizedTurn(
         }
       }
 
-      // Short contiguous verbatim-subset proof (e.g. a 16-39 char Korean user/assistant turn where
+      if (storedCompact.length < 8 || incCompact.length < 8) continue;
+
+      // Short contiguous verbatim-subset proof (e.g. an 8-39 char Korean user/assistant turn where
       // `editprocess` stripped an inline `<OOC>`/`<img>`/markup tag while keeping 100% of remaining text verbatim).
       if (
-        incCompact.length >= 16 &&
+        incCompact.length >= 8 &&
         incCompact.length <= storedCompact.length &&
-        incCompact.length / storedCompact.length >= 0.45 &&
+        incCompact.length / storedCompact.length >= (incCompact.length >= 16 ? 0.45 : 0.5) &&
         storedCompact.includes(incCompact)
       ) {
         return true;
+      }
+
+      // Very short turn (8..19 compact chars) with 1-2 minor inline `editprocess` character edits:
+      // Rejects alnum-only swaps (`Turn 1` vs `Turn 2`), word prepends/appends, and >2-char length shifts.
+      if (
+        incCompact.length >= 8 &&
+        incCompact.length < 20 &&
+        Math.abs(incCompact.length - storedCompact.length) <= 2 &&
+        !isBareAlnumOnlySwap(incCompact, storedCompact) &&
+        !(
+          incCompact.length > storedCompact.length &&
+          (incCompact.startsWith(storedCompact) || incCompact.endsWith(storedCompact))
+        )
+      ) {
+        const maxDist = incCompact.length >= 14 ? 2 : 1;
+        if (boundedEditDistance(incCompact, storedCompact, maxDist) <= maxDist) {
+          return true;
+        }
       }
 
       // Short turn (20..39 compact chars) with 1-2 minor `editprocess` inline edits (e.g. stripping
@@ -1711,20 +1785,29 @@ export function matchesWrappedOrSystemizedTurn(
       if (
         incCompact.length >= 20 &&
         incCompact.length < 40 &&
-        incCompact.length <= storedCompact.length + 2 &&
+        incCompact.length <= storedCompact.length + 4 &&
         !isBareAlnumOnlySwap(incCompact, storedCompact)
       ) {
         const shortRun = matchOrderedVerbatimRuns(incCompact, storedCompact, { minRunLen: 6 });
+        const shortHeadPos = incCompact.indexOf(storedCompact.slice(0, 10));
+        const shortTailAnchor = storedCompact.slice(-10);
+        const shortTailPos = incCompact.lastIndexOf(shortTailAnchor);
+        const shortAppended =
+          shortTailPos >= 0 ? incCompact.length - (shortTailPos + shortTailAnchor.length) : 0;
+        const shortPureEdge =
+          (shortHeadPos > 2 && shortHeadPos <= shortRun.leadingUnmatched + 2) ||
+          (shortTailPos >= 0 && shortAppended > 2 && shortAppended <= shortRun.trailingUnmatched + 2);
         const shortLeadOk =
           shortRun.leadingUnmatched <= 2 ||
-          (shortRun.leadingUnmatched <= 4 && shortRun.firstStoredPos > 0);
+          (shortRun.leadingUnmatched <= 6 && shortRun.firstStoredPos > 0);
         const shortTrailOk =
           shortRun.trailingUnmatched <= 2 ||
-          (shortRun.trailingUnmatched <= 4 && shortRun.storedTrailing > 0);
+          (shortRun.trailingUnmatched <= 6 && shortRun.storedTrailing > 0);
         if (
+          !shortPureEdge &&
           shortRun.matchedChars >= 18 &&
           shortRun.coverage >= 0.85 &&
-          shortRun.maxUnmatchedGap <= 4 &&
+          shortRun.maxInternalGap <= 6 &&
           shortLeadOk &&
           shortTrailOk
         ) {

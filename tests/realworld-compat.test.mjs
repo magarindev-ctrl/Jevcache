@@ -3080,4 +3080,74 @@ test('v0.4.5 Astra Layer A + Layer B: persona+editprocess, start/end Markdown/fo
       'v0.4.7 H6: Pure appended foreign sentence on 7k-char assistant turn must remain strictly REJECTED'
     );
   }
+
+  // 6. v0.4.8: Short active user turns (1..19 compact chars, e.g. quick RP replies or test prompts)
+  //    touched by `editprocess` formatting/punctuation/1-2 char edits MUST match, while H6 digit/letter
+  //    swaps and word extensions on short turns MUST stay strictly REJECTED!
+  {
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys('user: *테스트*<!-- meta -->', { removable: true }),
+        { role: 'user', rawText: '테스트' },
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      'v0.4.8: 3-char user turn with Markdown/HTML comment normalization must match'
+    );
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys('user: 고개를 끄덕이며 응.', { removable: true }),
+        { role: 'user', rawText: '(고개를 끄덕이며) "응!"' },
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      'v0.4.8: 8-char user turn with stripped brackets/quotes (identical word core) must match'
+    );
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys('user: 하은아 오늘 카페에서 같이 밥 먹을래?', { removable: true }),
+        { role: 'user', rawText: '하은아, 오늘 [카페]에서 같이 밥 먹을래?' },
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      'v0.4.8: 15-compact-char user turn with editprocess bracket stripping must match'
+    );
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys('user: 오늘 저녁은 같이 먹자요', { removable: true }),
+        { role: 'user', rawText: '오늘 저녁은 같이 먹자~' },
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      'v0.4.8: 10-compact-char user turn with 1-char editprocess substitution must match'
+    );
+    // H6 negatives on short turns
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys('user: 응답 2번입니다 확인', { removable: true }),
+        { role: 'user', rawText: '응답 1번입니다 확인' },
+        { charName: '하은', allowSystemized: true }
+      ),
+      false,
+      'v0.4.8 H6: Short turn bare digit swap (1 vs 2) must stay strictly REJECTED'
+    );
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys('user: 테스트입니다 다른말', { removable: true }),
+        { role: 'user', rawText: '테스트입니다' },
+        { charName: '하은', allowSystemized: true }
+      ),
+      false,
+      'v0.4.8 H6: Short turn appended word must stay strictly REJECTED'
+    );
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys('user: Keep walking.\nRun away.', { removable: true }),
+        { role: 'user', rawText: 'Keep walking.' },
+        { charName: '하은', allowSystemized: true }
+      ),
+      false,
+      'v0.4.8 H6: Short turn appended English clause must stay strictly REJECTED'
+    );
+  }
 });

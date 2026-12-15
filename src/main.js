@@ -2204,11 +2204,23 @@ export function createJevcacheController(api, options = {}) {
         (lastTurn.role === 'assistant' && (lastTurn.hasMemo || lastTurn.removable || lastTurn.unmatchedSystemized))
       ) {
         if (!hasPrev || !prevMatchedStore || !turnMatchesPrevLookup(lastTurn, prevMemoSet, prevFpSet)) {
+          const finalTarget = seq.length > 0 ? seq[seq.length - 1] : null;
+          const finalTurnComp = diagnoseTurnCorrespondence(
+            { role: lastTurn.outgoingRole || lastTurn.role, content: lastTurn.rawText || '' },
+            finalTarget,
+            { charName: scope?.charName || '', allowSystemized: true }
+          );
           return failResult('final_turn_store_mismatch', {
             ...baseDiag,
             finalTurnRole: lastTurn.role,
+            finalTurnOutgoingRole: lastTurn.outgoingRole || lastTurn.role,
             finalTurnIndex: Number.isInteger(lastTurn.rawIdx) ? lastTurn.rawIdx + 1 : null,
             finalTurnHasMemo: Boolean(lastTurn.hasMemo),
+            finalTurnRemovable: Boolean(lastTurn.removable),
+            strictSysCount: activeTurns.filter((x) => x.systemized).length,
+            sysMatchedCount: activeTurns.filter((x) => x.systemized && !x.unmatchedSystemized).length,
+            finalTurnShape: summarizeTurnShape(lastTurn.rawText || '', finalTarget?.rawText || ''),
+            finalTurnComp: { ...finalTurnComp, fullStoreCandidateCount: lastTurn.fullStoreCandidateCount || 0 },
           });
         }
       }
