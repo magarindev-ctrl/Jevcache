@@ -711,6 +711,13 @@ export function createSettingsUI(controller) {
         draft.enabled = e.target.checked;
       },
     });
+    const historyCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.historyCutoffEnabled !== false,
+      onChange: (e) => {
+        draft.historyCutoffEnabled = e.target.checked;
+      },
+    });
     const loreHintCheck = el('input', {
       type: 'checkbox',
       checked: draft.useLorebookHints,
@@ -824,6 +831,10 @@ export function createSettingsUI(controller) {
     const rebuildCard = el('section', { className: 'jc-card' }, [
       el('h2', { text: '2. 송신 전문 재구성 설정' }),
       el('label', { className: 'jc-check' }, [enabledCheck, 'Jevcache 활성화 (메인 모델 요청 캐싱 최적화)']),
+      el('label', { className: 'jc-check' }, [
+        historyCheck,
+        '컨텍스트 한도에 가까워지면 최근 대화 약 20%부터 다시 누적 (저장된 대화는 유지)',
+      ]),
       el('label', { className: 'jc-check' }, [
         blueprintCheck,
         '3턴 변동 청사진 학습·재사용 (확정된 상습 변동 슬롯은 Jev 호출 0회)',
@@ -1098,6 +1109,7 @@ export function createSettingsUI(controller) {
               await controller.saveSettings({
                 ...DEFAULT_SETTINGS,
                 ...RECOMMENDED_300K_SETTINGS,
+                historyCutoffEnabled: settings.historyCutoffEnabled,
                 enabled,
                 apiProvider,
                 model,

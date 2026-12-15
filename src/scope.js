@@ -1,6 +1,7 @@
 import {
   ACTIVE_LOREBOOK_MSG_NAME,
   DELTA_TAGS,
+  HISTORY_CUTOFF_KEEP_RATIO,
   LOREBOOK_POOL_MSG_NAME,
   LOREBOOK_TAGS,
   estimateTokens,
@@ -2268,6 +2269,214 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     firstTrimmedPrevIdx,
     currSlidingStartIdx,
   };
+}
+
+function messageContentTokens(msg) {
+  const c = msg?.content;
+  if (typeof c === 'string') return estimateTokens(c);
+  if (Array.isArray(c)) {
+    let n = 0;
+    for (const part of c) {
+      if (typeof part === 'string') n += estimateTokens(part);
+      else if (part && typeof part.text === 'string') n += estimateTokens(part.text);
+    }
+    return n;
+  }
+  return 0;
+}
+
+export function historyTokens(list) {
+  let n = 0;
+  for (const m of list || []) n += messageContentTokens(m);
+  return n;
+}
+
+function historyRun(list, ids, meta, post) {
+  const p = partitionMessages(list, ids, meta);
+  const end = list.length - (p.fixedPostCount ?? post);
+  const indices = p.chatIndices.filter((i) => i < end && !isContinueMessage(list[i]));
+  const last = indices.at(-1);
+
+  // Protect the active input, including systemized chat.
+  if (
+    last === p.chatEnd &&
+    list[last]?.role !== 'assistant' &&
+    !/^assistant:/i.test(String(list[last]?.content || '').trimStart())
+  ) {
+    indices.pop();
+  }
+
+  return indices;
+}
+
+function detectPinnedOpeningCount(list, run, meta) {
+  const maxOpening = Math.min(8, run.length - 1);
+  if (maxOpening <= 0) return 0;
+  const idToIdx = meta?.chatIdToIndex;
+  let pinned = 0;
+
+  for (let k = 1; k <= maxOpening; k += 1) {
+    const prevIdx = run[k - 1];
+    const currIdx = run[k];
+    if (idToIdx instanceof Map) {
+      const sPrev = idToIdx.get(list[prevIdx]?.memo);
+      const sCurr = idToIdx.get(list[currIdx]?.memo);
+      if (Number.isInteger(sPrev) && Number.isInteger(sCurr) && sCurr - sPrev >= 4) {
+        pinned = k;
+        continue;
+      }
+    }
+    if (currIdx > prevIdx + 1) {
+      for (let g = prevIdx + 1; g < currIdx; g += 1) {
+        const gm = list[g];
+        if (
+          gm &&
+          (gm.memo === 'supaMemory' ||
+            gm.memo === 'hypaMemory' ||
+            (typeof gm.content === 'string' && REMOVABLE_MEMORY_HEADER_RE.test(gm.content)))
+        ) {
+          pinned = k;
+          break;
+        }
+      }
+    }
+  }
+  return pinned;
+}
+
+export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash) {
+  const old = prev?.historyCutoff ?? null;
+  const prior = prev?.lastRawMessages || [];
+  const rawSize = enabled && budget ? historyTokens(raw) : 0;
+  const reactive =
+    Boolean(budget) &&
+    (rawSize > budget * 1.15 ||
+      (prev?.historyBudgetKey === budget && prev.historyBudgetReactiveOnly === true));
+
+  const state = {
+    historyBudgetKey: budget ?? prev?.historyBudgetKey ?? null,
+    historyBudgetReactiveOnly: budget ? reactive : Boolean(prev?.historyBudgetReactiveOnly),
+  };
+
+  const strip = (list, dropIndices) => {
+    if (!dropIndices || dropIndices.length === 0) return list;
+    const offset = list.length - clean.length;
+    const drop = new Set();
+    for (const idx of dropIndices) {
+      const shifted = idx + offset;
+      if (shifted >= 0 && shifted < list.length) drop.add(shifted);
+    }
+    return drop.size > 0 ? list.filter((_, i) => !drop.has(i)) : list;
+  };
+
+  const done = (anchor = null, dropIndices = []) => ({
+    clean: strip(clean, dropIndices),
+    original: raw,
+    state: { ...state, historyCutoff: anchor },
+    changed: anchor !== old,
+    removedCount: dropIndices.length,
+    sourceTokens: rawSize
+      ? rawSize - dropIndices.reduce((n, idx) => n + messageContentTokens(clean[idx]), 0)
+      : 0,
+  });
+
+  if (!enabled) return done();
+
+  const post = validateDetectedPostCount(prior, clean, prev?.detectedPostCount, ids);
+  const run = historyRun(clean, ids, meta, post);
+  if (!old && run.length < 12) return done();
+
+  const fp = run.map((i) => messageFingerprint(clean[i]));
+  const keys = run.map((i, j) =>
+    ids?.has(clean[i].memo) ? `id:${clean[i].memo}` : `${fp[j]}/${fp[j + 1]}`
+  );
+
+  const unique = (key) =>
+    keys.indexOf(key) === keys.lastIndexOf(key) ? keys.indexOf(key) : -1;
+
+  const found = old ? unique(old.key) : -1;
+  let pinned = found >= 0 ? Math.min(found, old.pinned) : 0;
+  let from = found >= 0 ? found : 0;
+  const keep = () =>
+    found >= 0 ? done(old, run.slice(pinned, from)) : done();
+
+  if (detectContinueRequest(clean, prior, ids, meta)) {
+    const original = found >= 0 ? strip(raw, run.slice(pinned, from)) : raw;
+    return { ...keep(), original, changed: false, transient: true };
+  }
+
+  if (hash === prev?.lastRawHash) return keep();
+  if (run.length - from < 12) return keep();
+
+  let slide = false;
+  if (found < 0 && prior.length) {
+    const h = detectRewrittenHistory(prior, clean, ids, {
+      chatMeta: meta,
+      postCountOverride: post,
+    });
+    if (h.chatCleared || h.midDeletedCount) return done();
+
+    if ((old || h.frontTrimmedCount) && !h.growingMarkerShift) {
+      const before = historyRun(prior, ids, meta, post).map((i) =>
+        messageFingerprint(prior[i])
+      );
+      const j = fp.findIndex(
+        (f, i) => f === before.at(-2) && fp[i + 1] === before.at(-1)
+      );
+      const shift = before.length - j - 2;
+
+      if (j >= 0 && shift > 0 && j + 2 < fp.length) {
+        // Preserve adjacent pinned opening messages before the sliding suffix.
+        let k = 0;
+        while (k < j && before[k] === fp[k] && before[k + shift] !== fp[k]) k += 1;
+        slide = before.slice(k + shift).every((f, i) => f === fp[k + i]);
+        if (slide) from = pinned = k;
+      }
+    }
+  }
+
+  if (old && found < 0 && !slide) return done();
+
+  if (!slide) {
+    const view = keep();
+    const projected = view.sourceTokens + (prev?.historyTokenDelta || 0);
+    if (!budget || reactive || projected < budget * 0.95) return view;
+    if (prev && detectReroll(view.clean, prev, ids, meta).isReroll) return view;
+    if (found < 0) {
+      const opening = detectPinnedOpeningCount(clean, run, meta);
+      if (opening > 0) from = pinned = opening;
+    }
+  }
+
+  const sizes = run.map((i) => messageContentTokens(clean[i]));
+  const total = sizes.slice(from).reduce((n, x) => n + x, 0);
+  if (run.length - from < 12 || total < 8000) return keep();
+
+  let cut = run.length;
+  let retained = 0;
+  while (
+    cut > from &&
+    (run.length - cut < 8 || retained < total * HISTORY_CUTOFF_KEEP_RATIO)
+  ) {
+    retained += sizes[--cut];
+  }
+
+  while (cut - from >= 4) {
+    const m = clean[run[cut]];
+    const trimmed = typeof m?.content === 'string' ? m.content.trimStart() : '';
+    const boundary =
+      m.role === 'user' ||
+      (m.role === 'system' &&
+        (/^user:/i.test(trimmed) ||
+          (!/^assistant:/i.test(trimmed) && (run.length - cut) % 2 === 0)));
+
+    if (boundary && unique(keys[cut]) === cut) {
+      return done({ key: keys[cut], pinned }, run.slice(pinned, cut));
+    }
+    cut -= 1;
+  }
+
+  return keep();
 }
 
 function extractChatMetaFromChatObj(chatObj) {

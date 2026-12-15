@@ -123,6 +123,39 @@ export function createJevcacheController(api, options = {}) {
   };
   const order = () => (getHookOrder ? getHookOrder() : 'direct');
 
+  let budgetRead;
+  let refreshAt = 0;
+  const budgetTimeoutMs = Number.isFinite(options.budgetTimeoutMs) ? options.budgetTimeoutMs : 150;
+
+  async function readHostContextBudget(hostApi) {
+    if (typeof hostApi?.getDatabase !== 'function') return null;
+    if (nowFn() >= refreshAt) {
+      refreshAt = Infinity;
+      budgetRead = Promise.resolve()
+        .then(async () => {
+          const db = await hostApi.getDatabase(['maxContext', 'maxResponse']);
+          const { maxContext: c, maxResponse: r } = db || {};
+          if (!Number.isFinite(c) || !Number.isFinite(r) || r < 0 || c <= r) {
+            return null;
+          }
+          refreshAt = nowFn() + 300_000;
+          return c - r;
+        })
+        .catch(() => null);
+    }
+
+    // Never block chat generation waiting for a host permission dialog.
+    let timer = null;
+    return Promise.race([
+      budgetRead,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), budgetTimeoutMs);
+      }),
+    ]).finally(() => {
+      if (timer !== null) clearTimeout(timer);
+    });
+  }
+
   function pruneRecentCache(nowMs) {
     for (const [k, v] of recentRawCache.entries()) {
       if (nowMs - v.at > RECENT_REQUEST_TTL_MS) {
@@ -219,7 +252,9 @@ export function createJevcacheController(api, options = {}) {
       const hookOrderShifted = Boolean(
         prevScopeState?.baselineHookOrder &&
           prevScopeState.baselineHookOrder !== hookOrder &&
-          rawLeadSys > summarizeMessageShape(prevScopeState.lastRawMessages).leadSys
+          rawLeadSys >
+            (prevScopeState.lastRawLeadSys ??
+              summarizeMessageShape(prevScopeState.lastRawMessages).leadSys)
       );
 
       const cacheKey = hashText([
@@ -242,6 +277,10 @@ export function createJevcacheController(api, options = {}) {
         scopeKey: key,
         currRawMessages: messages,
         prevScopeState,
+        hostContextBudget:
+          ready && settings.historyCutoffEnabled !== false
+            ? await readHostContextBudget(api)
+            : null,
         chatMessageIds: scope.chatMessageIds,
         liveChatMessageIds: scope.liveChatMessageIds,
         chatMeta: scope.chatMeta,
@@ -288,6 +327,7 @@ export function createJevcacheController(api, options = {}) {
         await storage.saveScopeState(key, {
           ...result.nextScopeState,
           baselineHookOrder,
+          lastRawLeadSys: rawLeadSys,
         });
       }
 
