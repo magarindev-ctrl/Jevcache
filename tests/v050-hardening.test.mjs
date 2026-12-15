@@ -424,7 +424,7 @@ test('A5: Multimodal middle-byte change triggers multimodal_changed, preChat bre
   assert.ok(bp2.messages.some((m) => m.cachePoint === true && m.content === 'second'));
   assert.ok(bp2.messages.some((m) => m.role === 'assistant' && m.cache_control?.type === 'ephemeral'));
 
-  // Toggling cache_control inside preChat DOES trigger cache_breakpoint_changed
+  // Toggling cache_control inside an unchanged preChat block syncs in-place WITHOUT destructive auto_rebase!
   const bp3 = await processRequestTurn({
     scopeKey: 'bp-roll',
     currRawMessages: [
@@ -442,9 +442,9 @@ test('A5: Multimodal middle-byte change triggers multimodal_changed, preChat bre
     apiKey: 'sk-or-v1-bp',
     nowMs: 3000,
   });
-  assert.equal(bp3.outcome, 'auto_rebase');
-  assert.equal(bp3.reason, 'cache_breakpoint_changed');
+  assert.equal(bp3.prefixPreserved, true, 'Toggling cache_control on an unchanged preChat block must sync in-place without rebasing');
   assert.deepEqual(bp3.messages[0].cache_control, { type: 'ephemeral' });
+  assert.deepEqual(bp3.nextScopeState.frozenPreChat[0].cache_control, { type: 'ephemeral' });
 });
 
 test('A6: Lightweight auxiliary guard isolates stray 2-message non-chat plugin calls under modelMode=model while never blocking real short chats', async () => {
@@ -779,4 +779,174 @@ test('R1-R3 (Astra review fixes): rolling cache_control never accumulates across
     assert.equal(r2.outcome, 'auto_rebase');
     assert.equal(r2.reason, 'cache_breakpoint_changed');
   }
+});
+
+test('v0.5.1: markerless sendChatAsSystem (no NewChat) separates preChat vs chat cleanly, survives transient tail cards (s:4132 disappearing) without depth_layout_changed/cache_breakpoint_changed, and runs tail_layout on early resets', async () => {
+  const turn = (content, props = {}) => sys(content, { removable: true, ...props });
+  const loreText = 'The northern station opens at dawn and closes at sunset.';
+  const loreEntry = { id: 'station', content: loreText };
+  const preLoreUnmarked = turn(loreText);
+  const preRules = sys('Fixed world rules. '.repeat(30));
+  const preLoreMarked = sys(loreText, { removable: true, memo: 'lorebook' });
+  const pre = [preLoreUnmarked, preRules, preLoreMarked];
+
+  // Exact markerless live shape: NO NewChat marker, inline system card inside history, Depth-1 assistant card + rolling cache_control + transient trailing card!
+  const history = [turn('진솔: one'), turn('하은: two'), sys('inline note'), turn(`하은: ${loreText}`)];
+  const depthCard = bot('depth card');
+  const memCard = sys('[External Memory]\n기억 내용입니다.');
+  const transientCard = sys('[Transient Tail Card]\n일시적 후미 카드');
+
+  const raw1 = [
+    ...pre,
+    ...history,
+    depthCard,
+    memCard,
+    usr('진솔: three', { removable: true, cache_control: { type: 'ephemeral' } }),
+    transientCard,
+  ];
+  const raw2 = [
+    ...pre,
+    ...history,
+    turn('진솔: three'),
+    turn('하은: four'),
+    depthCard,
+    memCard,
+    usr('진솔: five', { removable: true, cache_control: { type: 'ephemeral' } }),
+  ];
+
+  // 1. Markerless partition separates preChat (0..2) from chat turns cleanly
+  const p1 = partitionMessages(raw1, new Set());
+  const p2 = partitionMessages(raw2, new Set());
+  assert.deepEqual(p1.chatIndices, [3, 4, 6, 9]);
+  assert.deepEqual(p2.chatIndices, [3, 4, 6, 7, 8, 11]);
+  assert.equal(p1.fixedPostCount, 4); // depthCard + memCard + activeUser + transientCard
+  assert.equal(p2.fixedPostCount, 3); // depthCard + memCard + activeUser (transientCard disappeared!)
+
+  // 2. Lorebook extraction strips ONLY preChat lorebooks (2), NEVER touching post-chatStart dialogue quoting identical lore text
+  const ext1 = extractDynamicLorebooksFromPreChat(raw1, [loreEntry]);
+  assert.equal(ext1.patternACount, 2);
+  assert.equal(ext1.strippedMessages.length, raw1.length - 2);
+  assert.ok(ext1.strippedMessages.some((m) => m.content === `하은: ${loreText}`));
+
+  // 3. Turn 1 -> Turn 2 with transient trailing card disappearing + rolling cache_control MUST stay fast_path (ZERO auto_rebase!)
+  const settings = { ...DEFAULT_SETTINGS, tailOptimizationEnabled: false };
+  const r1 = await processRequestTurn({
+    scopeKey: 'markerless-v051',
+    currRawMessages: raw1,
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    settings,
+    apiKey: 'sk-or-v1-v051',
+    lorebookEntries: [loreEntry],
+    nowMs: 10_000,
+  });
+  assert.equal(r1.outcome, 'baseline_created');
+  assert.equal(r1.diag.preChatCount, 1, 'Only non-lorebook preRules stays in frozenPreChat (NOT 44 chat turns!)');
+  assert.equal(r1.diag.lbDynamicCatalog, 1);
+
+  const r2 = await processRequestTurn({
+    scopeKey: 'markerless-v051',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: new Set(),
+    settings,
+    apiKey: 'sk-or-v1-v051',
+    lorebookEntries: [loreEntry],
+    nowMs: 20_000,
+  });
+  assert.equal(r2.outcome, 'fast_path', `Transient tail card disappearing must stay fast_path (got ${r2.outcome}:${r2.reason})`);
+  assert.equal(r2.prefixPreserved, true);
+  assert.equal(r2.messages.filter((m) => m.cache_control).length, 1, 'Rolling cache_control stays strictly at 1');
+  assert.equal(r2.messages.filter((m) => m.content === depthCard.content).length, 1, 'Depth-1 card never duplicates');
+  assert.deepEqual(
+    r2.messages.filter((m) => m.role === 'system'),
+    r1.messages.filter((m) => m.role === 'system'),
+    '#1 system stays 100% byte-identical'
+  );
+
+  // 4. Early reset (e.g. depth_layout_changed when Depth-1 card is genuinely removed) runs applyBaselineTailLayoutIfHeavy immediately!
+  const heavyMem = sys('memory entry '.repeat(1500));
+  const evalTail = async ({ candidateSlots }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: candidateSlots.map((s) => ({
+      negOffset: s.negOffset,
+      action: 'freeze_base_and_diff',
+      actionConfidence: 0.95,
+      recencyProb: 0.2,
+    })),
+    stages: [{ stage: 'tail_layout', ok: true, calls: 1 }],
+  });
+  const baseWithDepth = [
+    sys('Static rules. '.repeat(20)),
+    turn('진솔: one'),
+    turn('하은: two'),
+    bot('depth card'),
+    usr('진솔: three', { removable: true }),
+    heavyMem,
+  ];
+  const noDepth = [
+    sys('Static rules. '.repeat(20)),
+    turn('진솔: one'),
+    turn('하은: two'),
+    turn('진솔: three'),
+    turn('하은: four'),
+    usr('진솔: five', { removable: true }),
+    heavyMem,
+  ];
+  const h1 = await processRequestTurn({
+    scopeKey: 'heavy-early-v051',
+    currRawMessages: baseWithDepth,
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-v051',
+    evaluateTailLayoutFn: evalTail,
+    nowMs: 10_000,
+  });
+  assert.equal(h1.diag.frozenMemorySlots, 1);
+
+  const h2 = await processRequestTurn({
+    scopeKey: 'heavy-early-v051',
+    currRawMessages: noDepth,
+    prevScopeState: h1.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-v051',
+    evaluateTailLayoutFn: evalTail,
+    nowMs: 20_000,
+  });
+  assert.equal(h2.outcome, 'auto_rebase');
+  assert.equal(h2.reason, 'depth_layout_changed');
+  assert.equal(h2.diag.frozenMemorySlots, 1, 'Early rebase carries validated tailPlan cleanly with 0 extra Jev calls');
+  assert.equal(h2.diag.jevCallsUsed, 0);
+
+  // 5. Early reset WITHOUT an existing tailPlan (e.g. toggling tailOptimizationEnabled off -> on) runs applyBaselineTailLayoutIfHeavy immediately!
+  const h3a = await processRequestTurn({
+    scopeKey: 'heavy-toggle-v051',
+    currRawMessages: noDepth,
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false, tailOptimizationEnabled: false },
+    apiKey: 'sk-or-v1-v051',
+    evaluateTailLayoutFn: evalTail,
+    nowMs: 10_000,
+  });
+  assert.equal(h3a.diag.frozenMemorySlots, 0);
+
+  const h3b = await processRequestTurn({
+    scopeKey: 'heavy-toggle-v051',
+    currRawMessages: noDepth,
+    prevScopeState: h3a.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false, tailOptimizationEnabled: true },
+    apiKey: 'sk-or-v1-v051',
+    evaluateTailLayoutFn: evalTail,
+    nowMs: 20_000,
+  });
+  assert.equal(h3b.outcome, 'auto_rebase');
+  assert.equal(h3b.reason, 'tail_optimization_toggled');
+  assert.equal(h3b.diag.frozenMemorySlots, 1, 'Early rebase without prior tailPlan must freeze heavy memory immediately via tail_layout');
+  assert.equal(h3b.diag.jevCallsUsed, 1);
+  assert.deepEqual(h3b.diag.jevStages, ['tail_layout']);
 });

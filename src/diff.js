@@ -42,9 +42,13 @@ export function extractPrefixZone(
   const list = Array.isArray(rawMessages) ? rawMessages : [];
   const part = partitionMessages(list, chatMessageIds, chatMeta);
   const defaultEnd = part.chatEnd >= 0 ? part.chatEnd + 1 : list.length;
+  const effectivePostOverride =
+    part.fixedPostCount > 0 ? part.fixedPostCount : postCountOverride;
   const end =
-    Number.isInteger(postCountOverride) && postCountOverride > 0 && list.length - postCountOverride >= 1
-      ? Math.min(defaultEnd, list.length - postCountOverride)
+    Number.isInteger(effectivePostOverride) &&
+    effectivePostOverride > 0 &&
+    list.length - effectivePostOverride >= 1
+      ? Math.min(defaultEnd, list.length - effectivePostOverride)
       : defaultEnd;
   const defaultPreEnd = Math.min(part.chatStart, end);
   const preChatEnd =

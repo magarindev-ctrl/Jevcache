@@ -247,10 +247,34 @@ function isSystemizedChatTurn(msg, chatMessageIds = null) {
   return false;
 }
 
+function systemStart(list, ids, marker) {
+  if (marker >= 0) return marker + 1;
+  const turn = (m) => isSystemizedChatTurn(m, ids);
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (isChatTurnMessage(m, ids)) return i + 1;
+    if (!turn(m)) continue;
+    const next = list[i + 1];
+    if (
+      (typeof m.memo === 'string' && ids?.has(m.memo.trim())) ||
+      !next ||
+      turn(next) ||
+      isChatTurnMessage(next, ids) ||
+      (next.role === 'assistant' &&
+        !next.memo &&
+        next.removable !== true &&
+        list[i + 2] &&
+        (turn(list[i + 2]) || isChatTurnMessage(list[i + 2], ids)))
+    ) {
+      return i;
+    }
+  }
+  return list.length;
+}
+
 function cutsSystemTurn(list, count, chatMessageIds = null) {
-  const start = list.findIndex(isNewChatMarker);
-  if (start < 0) return false;
-  const from = Math.max(start + 1, list.length - count);
+  const start = systemStart(list, chatMessageIds, list.findIndex(isNewChatMarker));
+  const from = Math.max(start, list.length - count);
   for (let i = from; i < list.length; i++) {
     if (isSystemizedChatTurn(list[i], chatMessageIds)) return true;
   }
@@ -262,11 +286,12 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
   const chatIndices = [];
   const rescuedAnchors = new Map();
   const newChatIdx = list.findIndex(isNewChatMarker);
+  const start = systemStart(list, chatMessageIds, newChatIdx);
   let systemHistory = false;
 
   for (let i = 0; i < list.length; i++) {
     const m = list[i];
-    const sysTurn = newChatIdx >= 0 && i > newChatIdx && isSystemizedChatTurn(m, chatMessageIds);
+    const sysTurn = i >= start && isSystemizedChatTurn(m, chatMessageIds);
     if (sysTurn) systemHistory = true;
     if (sysTurn || isChatTurnMessage(m, chatMessageIds)) {
       chatIndices.push(i);
@@ -289,7 +314,7 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     const curLastMsg = list[curLastIdx];
     const alreadyCovered =
       curLastMsg &&
-      curLastMsg.role === 'user' &&
+      (curLastMsg.role === 'user' || systemHistory) &&
       ((lastActiveUserChatId && curLastMsg.memo === lastActiveUserChatId) ||
         String(curLastMsg.content || '').replace(/\r\n?/g, '\n').includes(normTarget));
 
@@ -376,16 +401,18 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     trailingChatStart = chatIndices[k];
   }
 
-  const card = chatEnd >= 1 ? list[chatEnd - 1] : null;
+  let cardIdx = chatEnd - 1;
+  const prior = chatIndices.at(-2) ?? chatEnd - 2;
+  while (cardIdx > prior && list[cardIdx]?.role === 'system') cardIdx -= 1;
+  const card = cardIdx > prior ? list[cardIdx] : null;
   const depthOne = Boolean(
     card &&
       card.role === 'assistant' &&
       !card.memo &&
       card.removable !== true &&
-      !chatIndices.includes(chatEnd - 1) &&
       getTailSlotLockReason(card) === 'assistant_tail_card'
   );
-  const fixedPostCount = systemHistory ? (depthOne ? list.length - chatEnd + 1 : 0) : null;
+  const fixedPostCount = systemHistory ? (depthOne ? list.length - cardIdx : 0) : null;
 
   return {
     chatIndices,
