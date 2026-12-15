@@ -711,10 +711,114 @@ function extractPlainTextFromMsg(msg) {
   return '';
 }
 
+const SILENT_CBS_MACRO_PREFIXES = [
+  '//',
+  'comment::',
+  'setvar::',
+  'addvar::',
+  'settempvar::',
+  'setdefaultvar::',
+  'setglobalvar::',
+  'calc::',
+  'button::',
+  'hidden_key::',
+  'metadata::',
+];
+
+/**
+ * Linear O(n) tokenizer splitting a RisuAI CBS template into literal text spans and balanced
+ * `{{...}}` macro tokens (supporting nested `{{...}}` without regex backtracking).
+ */
+function tokenizeCbsTemplate(input) {
+  const s = String(input || '');
+  const tokens = [];
+  let litStart = 0;
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] === '{' && s[i + 1] === '{') {
+      let depth = 1;
+      let j = i + 2;
+      while (j < s.length && depth > 0) {
+        if (s[j] === '{' && s[j + 1] === '{') {
+          depth += 1;
+          j += 2;
+        } else if (s[j] === '}' && s[j + 1] === '}') {
+          depth -= 1;
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      if (depth === 0) {
+        if (i > litStart) {
+          tokens.push({ type: 'text', value: s.slice(litStart, i) });
+        }
+        tokens.push({ type: 'macro', raw: s.slice(i, j), inner: s.slice(i + 2, j - 2).trim() });
+        i = j;
+        litStart = j;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (litStart < s.length) {
+    tokens.push({ type: 'text', value: s.slice(litStart) });
+  }
+  return tokens;
+}
+
+function isSilentCbsMacro(inner) {
+  const lower = String(inner || '').trim().toLowerCase();
+  if (!lower) return true;
+  if (lower.startsWith('//')) return true;
+  for (const prefix of SILENT_CBS_MACRO_PREFIXES) {
+    if (lower.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function isConditionalOrBranchCbsMacro(inner) {
+  const lower = String(inner || '').trim().toLowerCase();
+  return (
+    lower.startsWith('#') ||
+    lower.startsWith('/') ||
+    lower.startsWith(':') ||
+    lower.startsWith('random::') ||
+    lower.startsWith('pick::') ||
+    lower.startsWith('roll::')
+  );
+}
+
+function stripNonProseMarkupForGreeting(text) {
+  let s = String(text || '').replace(/\r\n?/g, '\n');
+  s = s.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '\n');
+  s = s.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '\n');
+  s = s.replace(/<!--[\s\S]*?-->/g, '\n');
+  s = s.replace(/!\[[^\]]*\]\([^)]*\)/g, '\n');
+  s = s.replace(/<\/?[A-Za-z][A-Za-z0-9_.:-]*(?:\s[^>\n]{0,200})?\/?>/g, '\n');
+  s = s
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&amp;/gi, '&');
+  return s;
+}
+
+function compactNonWs(text) {
+  return String(text || '').replace(/\s+/g, '');
+}
+
 /**
  * Verify whether an unmarked opening assistant message matches one of the character's
- * configured greetings (`firstMessage` / `alternateGreetings`), including simple
- * `{{char}}` / `{{user}}` CBS expansion.
+ * configured greetings (`firstMessage` / `alternateGreetings`), handling:
+ * 1) Exact / line-trimmed / outer XML envelope & speaker-prefix matching,
+ * 2) Silent CBS stripping (`{{//...}}`, `{{setvar::...}}`, etc.) and scalar `{{char}}`/`{{user}}`
+ *    full-string expansion, and
+ * 3) Deterministic ordered literal-prose anchor matching for greetings containing dynamic CBS
+ *    macros (`{{getvar::...}}`, `{{#if ...}}`, `{{img::...}}`, `{{date}}`, etc.) or `editrequest`
+ *    regex stripping (HTML/status/style blocks), with strict verbatim coverage thresholds so
+ *    inactive alternate greetings and foreign replies never match.
  */
 export function matchesGreetingText(
   text,
@@ -727,47 +831,234 @@ export function matchesGreetingText(
     return false;
   }
   const cleanChar = typeof charName === 'string' ? charName.trim() : '';
-  const variants = [norm];
-  if (allowSystemizedPrefix) {
-    let cur = norm;
-    const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '').trim();
-    if (sysStripped && sysStripped !== cur) {
-      variants.push(sysStripped);
-      cur = sysStripped;
+  const roleRe = new RegExp(
+    `^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`,
+    'i'
+  );
+  const variantSet = new Set();
+  const variants = [];
+  const addVariant = (s) => {
+    const trimmed = typeof s === 'string' ? s.trim() : '';
+    if (!trimmed || variantSet.has(trimmed)) return;
+    variantSet.add(trimmed);
+    variants.push(trimmed);
+  };
+  addVariant(norm);
+  const unwrappedXml = stripOuterXmlEnvelopes(norm);
+  if (unwrappedXml && unwrappedXml !== norm) addVariant(unwrappedXml);
+  for (const seed of [...variants]) {
+    let cur = seed;
+    if (allowSystemizedPrefix) {
+      const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '').trim();
+      if (sysStripped && sysStripped !== cur) {
+        addVariant(sysStripped);
+        cur = sysStripped;
+      }
     }
-    const roleRe = new RegExp(
-      `^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`,
-      'i'
-    );
     const roleStripped = cur.replace(roleRe, '').trim();
     if (roleStripped && roleStripped !== cur) {
-      variants.push(roleStripped);
+      addVariant(roleStripped);
+      const innerXml = stripOuterXmlEnvelopes(roleStripped);
+      if (innerXml && innerXml !== roleStripped) addVariant(innerXml);
     }
   }
+
+  const testSimpleCharUserRegex = (template, candidateVariant) => {
+    if (!/\{\{\s*(?:char|user)\s*\}\}/i.test(template) || template.length > 16000) return false;
+    const parts = template.split(/(\{\{\s*(?:char|user)\s*\}\})/i);
+    let pattern = '^';
+    for (const part of parts) {
+      if (/^\{\{\s*char\s*\}\}$/i.test(part)) {
+        pattern += cleanChar ? escapeRegexLiteral(cleanChar) : '[^\\n]{1,40}';
+      } else if (/^\{\{\s*user\s*\}\}$/i.test(part)) {
+        pattern += '[^\\n]{1,40}';
+      } else {
+        pattern += escapeRegexLiteral(part);
+      }
+    }
+    pattern += '$';
+    try {
+      return new RegExp(pattern).test(candidateVariant);
+    } catch {
+      return false;
+    }
+  };
+
+  const variantMeta = variants.map((v) => ({
+    raw: v,
+    linesTrim: normalizeLinesTrim(v),
+    compactProse: compactNonWs(stripNonProseMarkupForGreeting(v)),
+  }));
+
   for (const rawCand of greetingCandidates) {
     if (typeof rawCand !== 'string') continue;
     const cand = rawCand.replace(/\r\n?/g, '\n').trim();
     if (!cand) continue;
-    for (const v of variants) {
-      if (v === cand) return true;
-      if (/\{\{\s*(?:char|user)\s*\}\}/i.test(cand) && cand.length <= 16000) {
-        const parts = cand.split(/(\{\{\s*(?:char|user)\s*\}\})/i);
-        let pattern = '^';
-        for (const part of parts) {
-          if (/^\{\{\s*char\s*\}\}$/i.test(part)) {
-            pattern += cleanChar ? escapeRegexLiteral(cleanChar) : '[^\\n]{1,40}';
-          } else if (/^\{\{\s*user\s*\}\}$/i.test(part)) {
-            pattern += '[^\\n]{1,40}';
-          } else {
-            pattern += escapeRegexLiteral(part);
+    const candLinesTrim = normalizeLinesTrim(cand);
+
+    // Stage 1: Exact or line-trimmed match
+    for (const vm of variantMeta) {
+      if (vm.raw === cand || vm.linesTrim === candLinesTrim) return true;
+      if (testSimpleCharUserRegex(cand, vm.raw) || testSimpleCharUserRegex(candLinesTrim, vm.linesTrim)) {
+        return true;
+      }
+    }
+
+    // Stage 2: Tokenize CBS macros, strip silent state/comment macros, and re-test exact/char-user match
+    const tokens = tokenizeCbsTemplate(cand);
+    let hasAnyMacro = false;
+    let hasNonCharUserOutputMacro = false;
+    let hasConditionalCbs = false;
+    const silentStrippedParts = [];
+    for (const tok of tokens) {
+      if (tok.type === 'text') {
+        silentStrippedParts.push(tok.value);
+      } else {
+        hasAnyMacro = true;
+        if (isSilentCbsMacro(tok.inner)) {
+          continue;
+        }
+        if (isConditionalOrBranchCbsMacro(tok.inner)) {
+          hasConditionalCbs = true;
+        }
+        if (!/^(?:char|user)$/i.test(tok.inner)) {
+          hasNonCharUserOutputMacro = true;
+        }
+        silentStrippedParts.push(tok.raw);
+      }
+    }
+    const silentStrippedCand = silentStrippedParts.join('').trim();
+    if (silentStrippedCand && silentStrippedCand !== cand) {
+      const strippedLinesTrim = normalizeLinesTrim(silentStrippedCand);
+      for (const vm of variantMeta) {
+        if (vm.raw === silentStrippedCand || vm.linesTrim === strippedLinesTrim) return true;
+        if (
+          !hasNonCharUserOutputMacro &&
+          (testSimpleCharUserRegex(silentStrippedCand, vm.raw) ||
+            testSimpleCharUserRegex(strippedLinesTrim, vm.linesTrim))
+        ) {
+          return true;
+        }
+      }
+    }
+
+    // Stage 3: Ordered verbatim literal-prose anchor match for dynamic CBS or `editrequest` markup stripping.
+    // Merge literal spans with known `{{char}}` expansion; split on every other output macro.
+    const rawLiteralSpans = [];
+    let currentSpan = '';
+    for (const tok of tokens) {
+      if (tok.type === 'text') {
+        currentSpan += tok.value;
+      } else if (isSilentCbsMacro(tok.inner)) {
+        continue;
+      } else if (/^char$/i.test(tok.inner) && cleanChar) {
+        currentSpan += cleanChar;
+      } else {
+        if (currentSpan) {
+          rawLiteralSpans.push(currentSpan);
+          currentSpan = '';
+        }
+      }
+    }
+    if (currentSpan) rawLiteralSpans.push(currentSpan);
+
+    const anchorFrags = [];
+    const shortScalarFrags = [];
+    let totalCandCompactChars = 0;
+    const minAnchorLen = hasAnyMacro ? 8 : 12;
+    const pushAnchorPieces = (compLine) => {
+      if (compLine.length <= 64) {
+        if (compLine.length >= minAnchorLen) anchorFrags.push(compLine);
+        return;
+      }
+      // Split long lines into verbatim 32-char chunks so a single mid-paragraph `editrequest`
+      // regex deletion/substitution (e.g. stripping `[img]` or inline markup) only affects one chunk.
+      const step = 32;
+      for (let off = 0; off < compLine.length; off += step) {
+        const chunk = compLine.slice(off, off + step);
+        if (chunk.length >= minAnchorLen) {
+          anchorFrags.push(chunk);
+        }
+      }
+    };
+    for (const span of rawLiteralSpans) {
+      const cleaned = stripNonProseMarkupForGreeting(span);
+      for (const line of cleaned.split('\n')) {
+        const comp = compactNonWs(line);
+        if (!comp) continue;
+        if (comp.length >= 4) {
+          totalCandCompactChars += comp.length;
+          shortScalarFrags.push(comp);
+        }
+        pushAnchorPieces(comp);
+      }
+    }
+    if (totalCandCompactChars < 12) continue;
+
+    for (const vm of variantMeta) {
+      const vCompact = vm.compactProse;
+      if (vCompact.length < 12) continue;
+
+      // 3a. Short scalar-CBS greeting (e.g. "안녕하세요 {{user}}님! 오늘은 {{date}}입니다."):
+      // Require ALL literal fragments (>= 4 chars) to match in strict ascending order.
+      if (hasAnyMacro && !hasConditionalCbs && shortScalarFrags.length > 0 && totalCandCompactChars < 60) {
+        let cur = 0;
+        let allMatched = true;
+        let matchedShort = 0;
+        for (const frag of shortScalarFrags) {
+          const pos = vCompact.indexOf(frag, cur);
+          if (pos < 0) {
+            allMatched = false;
+            break;
           }
+          cur = pos + frag.length;
+          matchedShort += frag.length;
         }
-        pattern += '$';
-        try {
-          if (new RegExp(pattern).test(v)) return true;
-        } catch {
-          // Ignore malformed regex fallback
+        if (
+          allMatched &&
+          matchedShort >= 12 &&
+          matchedShort / totalCandCompactChars >= 0.9 &&
+          matchedShort / vCompact.length >= 0.4
+        ) {
+          return true;
         }
+      }
+
+      if (anchorFrags.length === 0) continue;
+      let cursor = 0;
+      let matchedChars = 0;
+      const maxShortJump = Math.max(2000, Math.floor(vCompact.length * 0.5));
+      for (const frag of anchorFrags) {
+        const pos = vCompact.indexOf(frag, cursor);
+        if (pos >= 0) {
+          // Guard against a short fragment inside an unexecuted conditional branch jumping cursor far ahead
+          if (hasConditionalCbs && frag.length < 24 && pos - cursor > maxShortJump) {
+            continue;
+          }
+          cursor = pos + frag.length;
+          matchedChars += frag.length;
+        }
+      }
+
+      if (
+        matchedChars >= 40 &&
+        totalCandCompactChars >= 40 &&
+        matchedChars / totalCandCompactChars >= 0.55 &&
+        matchedChars / vCompact.length >= 0.45
+      ) {
+        return true;
+      }
+      if (hasConditionalCbs && matchedChars >= 80 && matchedChars / vCompact.length >= 0.7) {
+        return true;
+      }
+      // Large HTML/status widget stripped by `editrequest` regex (e.g. leaving >= 60 verbatim
+      // non-ws prose chars accounting for >= 80% of the entire incoming greeting).
+      if (
+        matchedChars >= 60 &&
+        matchedChars / vCompact.length >= 0.8 &&
+        matchedChars / totalCandCompactChars >= 0.25
+      ) {
+        return true;
       }
     }
   }
@@ -3936,6 +4227,15 @@ function extractGreetingCandidates(charObj, chatObj) {
     if (out.length >= 32) break;
     add(g);
   }
+  if (Array.isArray(charObj?.group_only_greetings)) {
+    for (const g of charObj.group_only_greetings) {
+      if (out.length >= 32) break;
+      add(g);
+    }
+  }
+  if (typeof chatObj?.greeting === 'string') {
+    add(chatObj.greeting);
+  }
   return out;
 }
 
@@ -3999,6 +4299,7 @@ function extractChatMetaFromChatObj(chatObj, charObj = null, charName = '') {
     storeMessageCount: msgs.length,
     activeMessageCount,
     greetingCandidates: extractGreetingCandidates(charObj, chatObj),
+    chatFmIndex: Number.isInteger(chatObj?.fmIndex) ? chatObj.fmIndex : null,
     charName: typeof charName === 'string' ? charName : '',
   };
 }
@@ -4063,6 +4364,44 @@ export async function resolveChatScope(api, messages, settings) {
           char = await api.getCharacter();
         } catch {
           char = null;
+        }
+      }
+      // If `getCharacterFromIndex` returned a lightweight character projection without greeting
+      // fields, safely supplement ONLY `firstMessage` / `alternateGreetings` from `getCharacter()`
+      // when `chaId` matches identically (never crossing characters, H6-R5).
+      const hasAnyGreetingFields = (c) =>
+        Boolean(
+          c &&
+            typeof c === 'object' &&
+            ((typeof c.firstMessage === 'string' && c.firstMessage.trim()) ||
+              (Array.isArray(c.alternateGreetings) &&
+                c.alternateGreetings.some((g) => typeof g === 'string' && g.trim())))
+        );
+      if (char && !hasAnyGreetingFields(char) && char.chaId && typeof api.getCharacter === 'function') {
+        try {
+          const liveChar = await api.getCharacter();
+          if (
+            liveChar &&
+            typeof liveChar === 'object' &&
+            liveChar.chaId &&
+            String(liveChar.chaId) === String(char.chaId) &&
+            hasAnyGreetingFields(liveChar)
+          ) {
+            char = {
+              ...char,
+              firstMessage: char.firstMessage || liveChar.firstMessage,
+              alternateGreetings:
+                Array.isArray(char.alternateGreetings) && char.alternateGreetings.length > 0
+                  ? char.alternateGreetings
+                  : liveChar.alternateGreetings,
+              group_only_greetings:
+                Array.isArray(char.group_only_greetings) && char.group_only_greetings.length > 0
+                  ? char.group_only_greetings
+                  : liveChar.group_only_greetings,
+            };
+          }
+        } catch {
+          // Keep index-bound char untouched
         }
       }
 

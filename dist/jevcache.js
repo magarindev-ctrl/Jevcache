@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.4.1
+//@display-name Jevcache v0.4.2
 //@api 3.0
-//@version 0.4.1
+//@version 0.4.2
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.4.1';
+const VERSION = '0.4.2';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -3587,10 +3587,114 @@ function extractPlainTextFromMsg(msg) {
   return '';
 }
 
+const SILENT_CBS_MACRO_PREFIXES = [
+  '//',
+  'comment::',
+  'setvar::',
+  'addvar::',
+  'settempvar::',
+  'setdefaultvar::',
+  'setglobalvar::',
+  'calc::',
+  'button::',
+  'hidden_key::',
+  'metadata::',
+];
+
+/**
+ * Linear O(n) tokenizer splitting a RisuAI CBS template into literal text spans and balanced
+ * `{{...}}` macro tokens (supporting nested `{{...}}` without regex backtracking).
+ */
+function tokenizeCbsTemplate(input) {
+  const s = String(input || '');
+  const tokens = [];
+  let litStart = 0;
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] === '{' && s[i + 1] === '{') {
+      let depth = 1;
+      let j = i + 2;
+      while (j < s.length && depth > 0) {
+        if (s[j] === '{' && s[j + 1] === '{') {
+          depth += 1;
+          j += 2;
+        } else if (s[j] === '}' && s[j + 1] === '}') {
+          depth -= 1;
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      if (depth === 0) {
+        if (i > litStart) {
+          tokens.push({ type: 'text', value: s.slice(litStart, i) });
+        }
+        tokens.push({ type: 'macro', raw: s.slice(i, j), inner: s.slice(i + 2, j - 2).trim() });
+        i = j;
+        litStart = j;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (litStart < s.length) {
+    tokens.push({ type: 'text', value: s.slice(litStart) });
+  }
+  return tokens;
+}
+
+function isSilentCbsMacro(inner) {
+  const lower = String(inner || '').trim().toLowerCase();
+  if (!lower) return true;
+  if (lower.startsWith('//')) return true;
+  for (const prefix of SILENT_CBS_MACRO_PREFIXES) {
+    if (lower.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function isConditionalOrBranchCbsMacro(inner) {
+  const lower = String(inner || '').trim().toLowerCase();
+  return (
+    lower.startsWith('#') ||
+    lower.startsWith('/') ||
+    lower.startsWith(':') ||
+    lower.startsWith('random::') ||
+    lower.startsWith('pick::') ||
+    lower.startsWith('roll::')
+  );
+}
+
+function stripNonProseMarkupForGreeting(text) {
+  let s = String(text || '').replace(/\r\n?/g, '\n');
+  s = s.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '\n');
+  s = s.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '\n');
+  s = s.replace(/<!--[\s\S]*?-->/g, '\n');
+  s = s.replace(/!\[[^\]]*\]\([^)]*\)/g, '\n');
+  s = s.replace(/<\/?[A-Za-z][A-Za-z0-9_.:-]*(?:\s[^>\n]{0,200})?\/?>/g, '\n');
+  s = s
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&amp;/gi, '&');
+  return s;
+}
+
+function compactNonWs(text) {
+  return String(text || '').replace(/\s+/g, '');
+}
+
 /**
  * Verify whether an unmarked opening assistant message matches one of the character's
- * configured greetings (`firstMessage` / `alternateGreetings`), including simple
- * `{{char}}` / `{{user}}` CBS expansion.
+ * configured greetings (`firstMessage` / `alternateGreetings`), handling:
+ * 1) Exact / line-trimmed / outer XML envelope & speaker-prefix matching,
+ * 2) Silent CBS stripping (`{{//...}}`, `{{setvar::...}}`, etc.) and scalar `{{char}}`/`{{user}}`
+ *    full-string expansion, and
+ * 3) Deterministic ordered literal-prose anchor matching for greetings containing dynamic CBS
+ *    macros (`{{getvar::...}}`, `{{#if ...}}`, `{{img::...}}`, `{{date}}`, etc.) or `editrequest`
+ *    regex stripping (HTML/status/style blocks), with strict verbatim coverage thresholds so
+ *    inactive alternate greetings and foreign replies never match.
  */
 function matchesGreetingText(
   text,
@@ -3603,47 +3707,234 @@ function matchesGreetingText(
     return false;
   }
   const cleanChar = typeof charName === 'string' ? charName.trim() : '';
-  const variants = [norm];
-  if (allowSystemizedPrefix) {
-    let cur = norm;
-    const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '').trim();
-    if (sysStripped && sysStripped !== cur) {
-      variants.push(sysStripped);
-      cur = sysStripped;
+  const roleRe = new RegExp(
+    `^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`,
+    'i'
+  );
+  const variantSet = new Set();
+  const variants = [];
+  const addVariant = (s) => {
+    const trimmed = typeof s === 'string' ? s.trim() : '';
+    if (!trimmed || variantSet.has(trimmed)) return;
+    variantSet.add(trimmed);
+    variants.push(trimmed);
+  };
+  addVariant(norm);
+  const unwrappedXml = stripOuterXmlEnvelopes(norm);
+  if (unwrappedXml && unwrappedXml !== norm) addVariant(unwrappedXml);
+  for (const seed of [...variants]) {
+    let cur = seed;
+    if (allowSystemizedPrefix) {
+      const sysStripped = cur.replace(/^system\s*[:：]\s*/i, '').trim();
+      if (sysStripped && sysStripped !== cur) {
+        addVariant(sysStripped);
+        cur = sysStripped;
+      }
     }
-    const roleRe = new RegExp(
-      `^(?:assistant|char|model${cleanChar ? `|${escapeRegexLiteral(cleanChar)}` : ''})\\s*[:：]\\s*`,
-      'i'
-    );
     const roleStripped = cur.replace(roleRe, '').trim();
     if (roleStripped && roleStripped !== cur) {
-      variants.push(roleStripped);
+      addVariant(roleStripped);
+      const innerXml = stripOuterXmlEnvelopes(roleStripped);
+      if (innerXml && innerXml !== roleStripped) addVariant(innerXml);
     }
   }
+
+  const testSimpleCharUserRegex = (template, candidateVariant) => {
+    if (!/\{\{\s*(?:char|user)\s*\}\}/i.test(template) || template.length > 16000) return false;
+    const parts = template.split(/(\{\{\s*(?:char|user)\s*\}\})/i);
+    let pattern = '^';
+    for (const part of parts) {
+      if (/^\{\{\s*char\s*\}\}$/i.test(part)) {
+        pattern += cleanChar ? escapeRegexLiteral(cleanChar) : '[^\\n]{1,40}';
+      } else if (/^\{\{\s*user\s*\}\}$/i.test(part)) {
+        pattern += '[^\\n]{1,40}';
+      } else {
+        pattern += escapeRegexLiteral(part);
+      }
+    }
+    pattern += '$';
+    try {
+      return new RegExp(pattern).test(candidateVariant);
+    } catch {
+      return false;
+    }
+  };
+
+  const variantMeta = variants.map((v) => ({
+    raw: v,
+    linesTrim: normalizeLinesTrim(v),
+    compactProse: compactNonWs(stripNonProseMarkupForGreeting(v)),
+  }));
+
   for (const rawCand of greetingCandidates) {
     if (typeof rawCand !== 'string') continue;
     const cand = rawCand.replace(/\r\n?/g, '\n').trim();
     if (!cand) continue;
-    for (const v of variants) {
-      if (v === cand) return true;
-      if (/\{\{\s*(?:char|user)\s*\}\}/i.test(cand) && cand.length <= 16000) {
-        const parts = cand.split(/(\{\{\s*(?:char|user)\s*\}\})/i);
-        let pattern = '^';
-        for (const part of parts) {
-          if (/^\{\{\s*char\s*\}\}$/i.test(part)) {
-            pattern += cleanChar ? escapeRegexLiteral(cleanChar) : '[^\\n]{1,40}';
-          } else if (/^\{\{\s*user\s*\}\}$/i.test(part)) {
-            pattern += '[^\\n]{1,40}';
-          } else {
-            pattern += escapeRegexLiteral(part);
+    const candLinesTrim = normalizeLinesTrim(cand);
+
+    // Stage 1: Exact or line-trimmed match
+    for (const vm of variantMeta) {
+      if (vm.raw === cand || vm.linesTrim === candLinesTrim) return true;
+      if (testSimpleCharUserRegex(cand, vm.raw) || testSimpleCharUserRegex(candLinesTrim, vm.linesTrim)) {
+        return true;
+      }
+    }
+
+    // Stage 2: Tokenize CBS macros, strip silent state/comment macros, and re-test exact/char-user match
+    const tokens = tokenizeCbsTemplate(cand);
+    let hasAnyMacro = false;
+    let hasNonCharUserOutputMacro = false;
+    let hasConditionalCbs = false;
+    const silentStrippedParts = [];
+    for (const tok of tokens) {
+      if (tok.type === 'text') {
+        silentStrippedParts.push(tok.value);
+      } else {
+        hasAnyMacro = true;
+        if (isSilentCbsMacro(tok.inner)) {
+          continue;
+        }
+        if (isConditionalOrBranchCbsMacro(tok.inner)) {
+          hasConditionalCbs = true;
+        }
+        if (!/^(?:char|user)$/i.test(tok.inner)) {
+          hasNonCharUserOutputMacro = true;
+        }
+        silentStrippedParts.push(tok.raw);
+      }
+    }
+    const silentStrippedCand = silentStrippedParts.join('').trim();
+    if (silentStrippedCand && silentStrippedCand !== cand) {
+      const strippedLinesTrim = normalizeLinesTrim(silentStrippedCand);
+      for (const vm of variantMeta) {
+        if (vm.raw === silentStrippedCand || vm.linesTrim === strippedLinesTrim) return true;
+        if (
+          !hasNonCharUserOutputMacro &&
+          (testSimpleCharUserRegex(silentStrippedCand, vm.raw) ||
+            testSimpleCharUserRegex(strippedLinesTrim, vm.linesTrim))
+        ) {
+          return true;
+        }
+      }
+    }
+
+    // Stage 3: Ordered verbatim literal-prose anchor match for dynamic CBS or `editrequest` markup stripping.
+    // Merge literal spans with known `{{char}}` expansion; split on every other output macro.
+    const rawLiteralSpans = [];
+    let currentSpan = '';
+    for (const tok of tokens) {
+      if (tok.type === 'text') {
+        currentSpan += tok.value;
+      } else if (isSilentCbsMacro(tok.inner)) {
+        continue;
+      } else if (/^char$/i.test(tok.inner) && cleanChar) {
+        currentSpan += cleanChar;
+      } else {
+        if (currentSpan) {
+          rawLiteralSpans.push(currentSpan);
+          currentSpan = '';
+        }
+      }
+    }
+    if (currentSpan) rawLiteralSpans.push(currentSpan);
+
+    const anchorFrags = [];
+    const shortScalarFrags = [];
+    let totalCandCompactChars = 0;
+    const minAnchorLen = hasAnyMacro ? 8 : 12;
+    const pushAnchorPieces = (compLine) => {
+      if (compLine.length <= 64) {
+        if (compLine.length >= minAnchorLen) anchorFrags.push(compLine);
+        return;
+      }
+      // Split long lines into verbatim 32-char chunks so a single mid-paragraph `editrequest`
+      // regex deletion/substitution (e.g. stripping `[img]` or inline markup) only affects one chunk.
+      const step = 32;
+      for (let off = 0; off < compLine.length; off += step) {
+        const chunk = compLine.slice(off, off + step);
+        if (chunk.length >= minAnchorLen) {
+          anchorFrags.push(chunk);
+        }
+      }
+    };
+    for (const span of rawLiteralSpans) {
+      const cleaned = stripNonProseMarkupForGreeting(span);
+      for (const line of cleaned.split('\n')) {
+        const comp = compactNonWs(line);
+        if (!comp) continue;
+        if (comp.length >= 4) {
+          totalCandCompactChars += comp.length;
+          shortScalarFrags.push(comp);
+        }
+        pushAnchorPieces(comp);
+      }
+    }
+    if (totalCandCompactChars < 12) continue;
+
+    for (const vm of variantMeta) {
+      const vCompact = vm.compactProse;
+      if (vCompact.length < 12) continue;
+
+      // 3a. Short scalar-CBS greeting (e.g. "안녕하세요 {{user}}님! 오늘은 {{date}}입니다."):
+      // Require ALL literal fragments (>= 4 chars) to match in strict ascending order.
+      if (hasAnyMacro && !hasConditionalCbs && shortScalarFrags.length > 0 && totalCandCompactChars < 60) {
+        let cur = 0;
+        let allMatched = true;
+        let matchedShort = 0;
+        for (const frag of shortScalarFrags) {
+          const pos = vCompact.indexOf(frag, cur);
+          if (pos < 0) {
+            allMatched = false;
+            break;
           }
+          cur = pos + frag.length;
+          matchedShort += frag.length;
         }
-        pattern += '$';
-        try {
-          if (new RegExp(pattern).test(v)) return true;
-        } catch {
-          // Ignore malformed regex fallback
+        if (
+          allMatched &&
+          matchedShort >= 12 &&
+          matchedShort / totalCandCompactChars >= 0.9 &&
+          matchedShort / vCompact.length >= 0.4
+        ) {
+          return true;
         }
+      }
+
+      if (anchorFrags.length === 0) continue;
+      let cursor = 0;
+      let matchedChars = 0;
+      const maxShortJump = Math.max(2000, Math.floor(vCompact.length * 0.5));
+      for (const frag of anchorFrags) {
+        const pos = vCompact.indexOf(frag, cursor);
+        if (pos >= 0) {
+          // Guard against a short fragment inside an unexecuted conditional branch jumping cursor far ahead
+          if (hasConditionalCbs && frag.length < 24 && pos - cursor > maxShortJump) {
+            continue;
+          }
+          cursor = pos + frag.length;
+          matchedChars += frag.length;
+        }
+      }
+
+      if (
+        matchedChars >= 40 &&
+        totalCandCompactChars >= 40 &&
+        matchedChars / totalCandCompactChars >= 0.55 &&
+        matchedChars / vCompact.length >= 0.45
+      ) {
+        return true;
+      }
+      if (hasConditionalCbs && matchedChars >= 80 && matchedChars / vCompact.length >= 0.7) {
+        return true;
+      }
+      // Large HTML/status widget stripped by `editrequest` regex (e.g. leaving >= 60 verbatim
+      // non-ws prose chars accounting for >= 80% of the entire incoming greeting).
+      if (
+        matchedChars >= 60 &&
+        matchedChars / vCompact.length >= 0.8 &&
+        matchedChars / totalCandCompactChars >= 0.25
+      ) {
+        return true;
       }
     }
   }
@@ -6803,6 +7094,15 @@ function extractGreetingCandidates(charObj, chatObj) {
     if (out.length >= 32) break;
     add(g);
   }
+  if (Array.isArray(charObj?.group_only_greetings)) {
+    for (const g of charObj.group_only_greetings) {
+      if (out.length >= 32) break;
+      add(g);
+    }
+  }
+  if (typeof chatObj?.greeting === 'string') {
+    add(chatObj.greeting);
+  }
   return out;
 }
 
@@ -6866,6 +7166,7 @@ function extractChatMetaFromChatObj(chatObj, charObj = null, charName = '') {
     storeMessageCount: msgs.length,
     activeMessageCount,
     greetingCandidates: extractGreetingCandidates(charObj, chatObj),
+    chatFmIndex: Number.isInteger(chatObj?.fmIndex) ? chatObj.fmIndex : null,
     charName: typeof charName === 'string' ? charName : '',
   };
 }
@@ -6930,6 +7231,44 @@ async function resolveChatScope(api, messages, settings) {
           char = await api.getCharacter();
         } catch {
           char = null;
+        }
+      }
+      // If `getCharacterFromIndex` returned a lightweight character projection without greeting
+      // fields, safely supplement ONLY `firstMessage` / `alternateGreetings` from `getCharacter()`
+      // when `chaId` matches identically (never crossing characters, H6-R5).
+      const hasAnyGreetingFields = (c) =>
+        Boolean(
+          c &&
+            typeof c === 'object' &&
+            ((typeof c.firstMessage === 'string' && c.firstMessage.trim()) ||
+              (Array.isArray(c.alternateGreetings) &&
+                c.alternateGreetings.some((g) => typeof g === 'string' && g.trim())))
+        );
+      if (char && !hasAnyGreetingFields(char) && char.chaId && typeof api.getCharacter === 'function') {
+        try {
+          const liveChar = await api.getCharacter();
+          if (
+            liveChar &&
+            typeof liveChar === 'object' &&
+            liveChar.chaId &&
+            String(liveChar.chaId) === String(char.chaId) &&
+            hasAnyGreetingFields(liveChar)
+          ) {
+            char = {
+              ...char,
+              firstMessage: char.firstMessage || liveChar.firstMessage,
+              alternateGreetings:
+                Array.isArray(char.alternateGreetings) && char.alternateGreetings.length > 0
+                  ? char.alternateGreetings
+                  : liveChar.alternateGreetings,
+              group_only_greetings:
+                Array.isArray(char.group_only_greetings) && char.group_only_greetings.length > 0
+                  ? char.group_only_greetings
+                  : liveChar.group_only_greetings,
+            };
+          }
+        } catch {
+          // Keep index-bound char untouched
         }
       }
 
@@ -23994,11 +24333,17 @@ function createJevcacheController(api, options = {}) {
     });
   }
 
-  function extractStrictChatTurnFps(turns, scope = null) {
+  function extractStrictChatTurnFps(turns, scope = null, confirmedOpeningFps = null) {
     return turns
       .filter((t, idx) => {
         if (!t.fp) return false;
-        if (idx === 0 && isVerifiedOpeningGreetingTurn(t, scope)) return false;
+        if (
+          idx === 0 &&
+          (isVerifiedOpeningGreetingTurn(t, scope) ||
+            (confirmedOpeningFps && confirmedOpeningFps.has(t.fp)))
+        ) {
+          return false;
+        }
         if (t.removable || t.hasMemo) return true;
         // Never register shared unmarked preset cards or trailing assistant prefills into
         // cross-scope ownership fingerprints unless positively confirmed in the store (H6-R22, H6-R25).
@@ -24248,6 +24593,12 @@ function createJevcacheController(api, options = {}) {
           ...prev,
           offsetFromEnd: storedCand.offsetFromEnd,
           offsetFromStart: storedCand.offsetFromStart,
+          ...(Number.isInteger(storedCand.offsetFromNewChat)
+            ? { offsetFromNewChat: storedCand.offsetFromNewChat }
+            : {}),
+          ...(Number.isInteger(storedCand.gapToFirstStoreTurn)
+            ? { gapToFirstStoreTurn: storedCand.gapToFirstStoreTurn }
+            : {}),
           observedAtMs: storedCand.observedAtMs,
         });
       }
@@ -24286,18 +24637,51 @@ function createJevcacheController(api, options = {}) {
     }
   }
 
+  function computePreChatOffsets(rawIdx, ctx) {
+    const newChatStartIdx = Number.isInteger(ctx?.newChatStartIdx) ? ctx.newChatStartIdx : -1;
+    const firstMatchedRawIdx = Number.isInteger(ctx?.firstMatchedRawIdx) ? ctx.firstMatchedRawIdx : -1;
+    const offsetFromNewChat =
+      rawIdx >= 0 && newChatStartIdx >= 0 && rawIdx >= newChatStartIdx ? rawIdx - newChatStartIdx : -1;
+    const gapToFirstStoreTurn =
+      rawIdx >= 0 && firstMatchedRawIdx > rawIdx ? firstMatchedRawIdx - rawIdx : -1;
+    return { offsetFromNewChat, gapToFirstStoreTurn };
+  }
+
+  function isPreChatPositionStable(entry, rawIdx, offsets, ref) {
+    if (typeof ref.removable === 'boolean' && Boolean(entry?.removable) !== ref.removable) {
+      return false;
+    }
+    const offsetFromStartStable =
+      rawIdx >= 0 && Number.isInteger(ref.offsetFromStart) && ref.offsetFromStart >= 0 && Math.abs(rawIdx - ref.offsetFromStart) <= 2;
+    const offsetFromNewChatStable =
+      offsets.offsetFromNewChat >= 0 &&
+      Number.isInteger(ref.offsetFromNewChat) &&
+      ref.offsetFromNewChat >= 0 &&
+      Math.abs(offsets.offsetFromNewChat - ref.offsetFromNewChat) <= 2;
+    const gapToFirstStoreTurnStable =
+      offsets.gapToFirstStoreTurn >= 1 &&
+      Number.isInteger(ref.gapToFirstStoreTurn) &&
+      ref.gapToFirstStoreTurn >= 1 &&
+      Math.abs(offsets.gapToFirstStoreTurn - ref.gapToFirstStoreTurn) <= 2;
+    return offsetFromStartStable || offsetFromNewChatStable || gapToFirstStoreTurnStable;
+  }
+
   function matchesConfirmedTemplateCard(entry, kind, ctx) {
     const fp = entry?.fp || '';
-    if (
-      !fp ||
-      !ctx ||
-      ctx.hasContinueSentinel ||
-      ctx.storeEndsOnAssistant ||
-      !ctx.currMatchesLatestUser ||
-      (ctx.storeFps && ctx.storeFps.has(fp)) ||
-      isFpKnownInOtherScope(fp, ctx.scopeKey)
-    ) {
+    if (!fp || !ctx || (ctx.storeFps && ctx.storeFps.has(fp)) || isFpKnownInOtherScope(fp, ctx.scopeKey)) {
       return false;
+    }
+    const allowWarmedOpeningContinue = Boolean(
+      kind === 'pre' &&
+        ctx.isOpeningSlot &&
+        ctx.hasPrev &&
+        ctx.prevMatchedStore &&
+        (ctx.storeEndsOnAssistant || ctx.hasContinueSentinel)
+    );
+    if (!allowWarmedOpeningContinue) {
+      if (ctx.hasContinueSentinel || ctx.storeEndsOnAssistant || !ctx.currMatchesLatestUser) {
+        return false;
+      }
     }
     const rec = ctx.confirmedTemplateCards ? ctx.confirmedTemplateCards.get(templateCardKey(kind, fp)) : null;
     if (!isValidConfirmedTemplateCard(rec) || rec.kind !== kind || rec.fp !== fp) {
@@ -24306,17 +24690,22 @@ function createJevcacheController(api, options = {}) {
     const rawIdx = Number.isInteger(entry.rawIdx) ? entry.rawIdx : -1;
     const rawLen = Number(ctx.rawLen || 0);
     const offsetFromEnd = rawIdx >= 0 && rawLen > 0 ? rawLen - 1 - rawIdx : -1;
-    const offsetFromStart = rawIdx;
-    return kind === 'post'
-      ? offsetFromEnd >= 0 && rec.offsetFromEnd >= 0 && Math.abs(offsetFromEnd - rec.offsetFromEnd) <= 2
-      : offsetFromStart >= 0 && rec.offsetFromStart >= 0 && Math.abs(offsetFromStart - rec.offsetFromStart) <= 2;
+    if (kind === 'post') {
+      return offsetFromEnd >= 0 && rec.offsetFromEnd >= 0 && Math.abs(offsetFromEnd - rec.offsetFromEnd) <= 2;
+    }
+    const preOffsets = computePreChatOffsets(rawIdx, ctx);
+    return isPreChatPositionStable(entry, rawIdx, preOffsets, rec);
   }
 
   function checkOrObserveRecurringTemplateCard(entry, kind, ctx) {
     const fp = entry?.fp || '';
     if (!fp || !ctx) return { allowed: false, observeCandidate: null };
-    // Always enforce Continue, storeEndsOnAssistant, live-user, store-membership, and other-scope
-    // guards BEFORE accepting any confirmed or candidate recurring card (H6-1).
+    // Always check already-confirmed cards first (with strict ownership/state guards inside
+    // `matchesConfirmedTemplateCard`), then enforce Continue/storeEndsOnAssistant/live-user guards
+    // BEFORE learning or confirming any unseen candidate card (H6-1).
+    if (matchesConfirmedTemplateCard(entry, kind, ctx)) {
+      return { allowed: true, newlyConfirmed: false, confirmedCard: null, observeCandidate: null };
+    }
     if (
       ctx.hasContinueSentinel ||
       ctx.storeEndsOnAssistant ||
@@ -24325,9 +24714,6 @@ function createJevcacheController(api, options = {}) {
       isFpKnownInOtherScope(fp, ctx.scopeKey)
     ) {
       return { allowed: false, observeCandidate: null };
-    }
-    if (matchesConfirmedTemplateCard(entry, kind, ctx)) {
-      return { allowed: true, newlyConfirmed: false, confirmedCard: null, observeCandidate: null };
     }
     // Preserve H6-R41: never auto-confirm or learn an unseen card on a warmed scope whose live
     // chat store has NOT genuinely advanced to a brand-new user turn.
@@ -24338,6 +24724,7 @@ function createJevcacheController(api, options = {}) {
     const rawLen = Number(ctx.rawLen || 0);
     const offsetFromEnd = rawIdx >= 0 && rawLen > 0 ? rawLen - 1 - rawIdx : -1;
     const offsetFromStart = rawIdx;
+    const preOffsets = kind === 'pre' ? computePreChatOffsets(rawIdx, ctx) : { offsetFromNewChat: -1, gapToFirstStoreTurn: -1 };
     const currStoreCount = Number(ctx.currStoreCount || 0);
     const seq = Array.isArray(ctx.seq) ? ctx.seq : [];
     const latestUserSeqIdx = Number.isInteger(ctx.latestUserSeqIdx) ? ctx.latestUserSeqIdx : -1;
@@ -24377,7 +24764,7 @@ function createJevcacheController(api, options = {}) {
       const posStable =
         kind === 'post'
           ? offsetFromEnd >= 0 && obs.offsetFromEnd >= 0 && Math.abs(offsetFromEnd - obs.offsetFromEnd) <= 2
-          : offsetFromStart >= 0 && obs.offsetFromStart >= 0 && Math.abs(offsetFromStart - obs.offsetFromStart) <= 2;
+          : isPreChatPositionStable(entry, offsetFromStart, preOffsets, obs);
 
       // Require request-side dialogue advancement distinct from the original observation so
       // resubmitting an identical request with repeated dialogue (e.g. `...` / `계속`) can NEVER
@@ -24429,6 +24816,13 @@ function createJevcacheController(api, options = {}) {
             kind,
             offsetFromEnd,
             offsetFromStart,
+            ...(kind === 'pre'
+              ? {
+                  offsetFromNewChat: preOffsets.offsetFromNewChat,
+                  gapToFirstStoreTurn: preOffsets.gapToFirstStoreTurn,
+                  removable: Boolean(entry.removable),
+                }
+              : {}),
             confirmedAtMs: nowFn(),
           },
           observeCandidate: null,
@@ -24451,6 +24845,13 @@ function createJevcacheController(api, options = {}) {
           kind,
           offsetFromEnd,
           offsetFromStart,
+          ...(kind === 'pre'
+            ? {
+                offsetFromNewChat: preOffsets.offsetFromNewChat,
+                gapToFirstStoreTurn: preOffsets.gapToFirstStoreTurn,
+                removable: Boolean(entry.removable),
+              }
+            : {}),
           storeCount: currStoreCount,
           seqLen: seq.length,
           latestUserSeqIdx,
@@ -24601,7 +25002,14 @@ function createJevcacheController(api, options = {}) {
       }
 
       if (isPreChatZone && isUnmarkedAssist && templateCtx) {
-        const recurring = checkOrObserveRecurringTemplateCard(t, 'pre', templateCtx);
+        const earliestMatched = matched.length > 0 ? workingTurns[matched[matched.length - 1].turnPos] : null;
+        const preCtx = {
+          ...templateCtx,
+          firstMatchedRawIdx: Number.isInteger(earliestMatched?.rawIdx)
+            ? earliestMatched.rawIdx
+            : templateCtx.firstMatchedRawIdx,
+        };
+        const recurring = checkOrObserveRecurringTemplateCard(t, 'pre', preCtx);
         if (recurring.allowed) {
           if (recurring.newlyConfirmed && recurring.confirmedCard) {
             newlyConfirmedCards.push(recurring.confirmedCard);
@@ -25164,17 +25572,28 @@ function createJevcacheController(api, options = {}) {
       storeEndsOnAssistant,
       charName: scope?.charName || '',
     };
-    const templateCtx = {
+    let newChatStartIdx = -1;
+    if (Array.isArray(rawMessages)) {
+      for (let i = 0; i < rawMessages.length; i++) {
+        const m = rawMessages[i];
+        if (
+          m &&
+          (m.memo === 'NewChat' ||
+            (m.role === 'system' && typeof m.content === 'string' && m.content.trim() === '[Start a new chat]'))
+        ) {
+          newChatStartIdx = i + 1;
+        }
+      }
+    }
+    const baseTemplateCtx = {
       scopeKey: scope.scopeKey,
       scope,
       rawLen: Array.isArray(rawMessages) ? rawMessages.length : 0,
+      newChatStartIdx,
       currStoreCount,
       seq,
       latestStoreUser,
       latestUserSeqIdx,
-      currMatchesLatestUser: currLatestUserInStrict,
-      currLatestUserHasVerifiedMemo,
-      incomingTurns: strictTurns,
       storeFps,
       storeEndsOnAssistant,
       hasContinueSentinel: requestHasContinueSentinel,
@@ -25183,18 +25602,44 @@ function createJevcacheController(api, options = {}) {
       hasFreshLiveUserAdvance,
       confirmedTemplateCards,
     };
-    const baseDiag = {
-      messageCount: Array.isArray(rawMessages) ? rawMessages.length : 0,
-      strictTurnCount: strictTurns.length,
-      storeMessageCount: currStoreCount,
-      storeEndsOnAssistant,
-      hasPreviousBaseline: hasPrev,
-    };
+
+    const validateStrictTurns = (activeTurns) => {
+      const activeIsMultiTurnOrAssistant =
+        activeTurns.length >= 2 || activeTurns.some((t) => t.role === 'assistant');
+      const activeLatestUserInStrict = Boolean(
+        latestStoreUser &&
+          activeTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp, scope))
+      );
+      const activeLatestUserHasVerifiedMemo = Boolean(
+        latestStoreUser?.id &&
+          activeTurns.some((t) => t.hasMemo && t.memo === latestStoreUser.id)
+      );
+      const firstStoreMatchedTurn = activeTurns.find(
+        (t) => Number.isInteger(t.rawIdx) && turnMatchesScopeStore(t, scope) === true
+      );
+      const templateCtx = {
+        ...baseTemplateCtx,
+        currMatchesLatestUser: activeLatestUserInStrict,
+        currLatestUserHasVerifiedMemo: activeLatestUserHasVerifiedMemo,
+        incomingTurns: activeTurns,
+        firstMatchedRawIdx: Number.isInteger(firstStoreMatchedTurn?.rawIdx)
+          ? firstStoreMatchedTurn.rawIdx
+          : Number.isInteger(activeTurns[0]?.rawIdx)
+            ? activeTurns[0].rawIdx
+            : -1,
+      };
+      const baseDiag = {
+        messageCount: Array.isArray(rawMessages) ? rawMessages.length : 0,
+        strictTurnCount: activeTurns.length,
+        storeMessageCount: currStoreCount,
+        storeEndsOnAssistant,
+        hasPreviousBaseline: hasPrev,
+      };
 
     // Shared trailing-unmarked-turn correspondence check (H6-R24, H6-R27, H6-R31..R33, H6-R35..R38, P0-B):
     // When historical turns keep canonical/removable markers and newer turn(s) or template cards
     // lack `memo` and `removable`, independently validate BOTH:
-    //  1) unmarked trailing user turns (must match `latestStoreUser` when absent from `strictTurns`,
+    //  1) unmarked trailing user turns (must match `latestStoreUser` when absent from `activeTurns`,
     //     or belong to `confirmedPostFps` when extending past a stored assistant without Continue), AND
     //  2) unmarked trailing assistant turns: distinguish genuine pre-latest-user historical dialogue
     //     from post-chat template cards sitting strictly AFTER the confirmed/rescued latest user turn.
@@ -25202,7 +25647,7 @@ function createJevcacheController(api, options = {}) {
       if (!Array.isArray(rawMessages) || rawMessages.length === 0 || !latestStoreUser) {
         return okResult();
       }
-      const hasLatestUserInStrict = strictTurns.some((t) =>
+      const hasLatestUserInStrict = activeTurns.some((t) =>
         turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp, scope)
       );
       let lastMarkedIdx = -1;
@@ -25222,10 +25667,10 @@ function createJevcacheController(api, options = {}) {
           lastMarkedRole = m.role;
         }
       }
-      // Include recognized systemized/marked turns from `strictTurns` so fully systemized history
+      // Include recognized systemized/marked turns from `activeTurns` so fully systemized history
       // (`role: 'system'`) establishes the true trailing boundary (H6-2), excluding unmatched
       // unmarked systemized cards so they cannot mask themselves from trailing validation (R2-H6-3).
-      for (const t of strictTurns) {
+      for (const t of activeTurns) {
         if (
           Number.isInteger(t.rawIdx) &&
           (t.removable || t.hasMemo || (t.systemized && !t.unmatchedSystemized)) &&
@@ -25394,8 +25839,8 @@ function createJevcacheController(api, options = {}) {
               currMatchesLatestUser: hasLatestUserInStrict || rescuedLatestUserRawIdx >= 0,
               incomingTurns:
                 validatedHistoricalAssists.length > 0
-                  ? [...strictTurns, ...validatedHistoricalAssists]
-                  : strictTurns,
+                  ? [...activeTurns, ...validatedHistoricalAssists]
+                  : activeTurns,
             };
             if (matchesConfirmedTemplateCard(aEntry, 'post', trailingTemplateCtx)) {
               continue;
@@ -25447,11 +25892,11 @@ function createJevcacheController(api, options = {}) {
       return okResult();
     };
 
-    if (!isMultiTurnOrAssistant) {
-      if (!matchesSingleUserTurn(strictTurns[0])) {
+    if (!activeIsMultiTurnOrAssistant) {
+      if (!matchesSingleUserTurn(activeTurns[0])) {
         return failResult('single_user_mismatch', baseDiag);
       }
-      if (strictTurns[0].hasMemo || strictTurns[0].removable || strictTurns[0].systemized) {
+      if (activeTurns[0].hasMemo || activeTurns[0].removable || activeTurns[0].systemized) {
         return evaluateTrailingUnmarkedMismatch();
       }
       return okResult();
@@ -25459,14 +25904,14 @@ function createJevcacheController(api, options = {}) {
 
     // Unified per-turn store correspondence for multi-turn / assistant-bearing requests (covers
     // cold-start, greeting-only chats, full chats, forked chats, stripped memos, and partially stripped memos, H6-R6..R12):
-    const hasUsableCheck = strictTurns.some((t) => turnMatchesScopeStore(t, scope) !== null);
+    const hasUsableCheck = activeTurns.some((t) => turnMatchesScopeStore(t, scope) !== null);
     if (!hasUsableCheck) {
       // Conservative correspondence when structured turns carry no usable text or canonical IDs (H6-R9, H6-R19).
-      if (strictTurns.some((t) => t.textlessStructured)) {
+      if (activeTurns.some((t) => t.textlessStructured)) {
         const hasSelfMmMatch =
           hasPrev &&
           prevMatchedStore &&
-          strictTurns.some((t) => t.mmFp && prevMmFpSet.has(t.mmFp));
+          activeTurns.some((t) => t.mmFp && prevMmFpSet.has(t.mmFp));
         if (!hasSelfMmMatch) {
           return failResult('textless_multimodal_unverified', baseDiag);
         }
@@ -25477,30 +25922,30 @@ function createJevcacheController(api, options = {}) {
     // Fully stripped fallback layout (`!hasExplicitMarker` — no `removable`/`memo` markers anywhere):
     // Require live active-user correspondence and ordered gap-free store alignment so shared preset cards
     // (`[End] Reply now.`, `[Depth-1 Note]`, `Narrator prefill:`) can never authorize unrelated chats (H6-R18, H6-R22, H6-R25).
-    const isFallbackOnly = strictTurns.every((t) => t.fallbackTurn);
+    const isFallbackOnly = activeTurns.every((t) => t.fallbackTurn);
     if (isFallbackOnly) {
-      if (strictTurns.length === 1 && strictTurns[0].role === 'user') {
-        return matchesSingleUserTurn(strictTurns[0])
+      if (activeTurns.length === 1 && activeTurns[0].role === 'user') {
+        return matchesSingleUserTurn(activeTurns[0])
           ? okResult()
           : failResult('single_user_mismatch', baseDiag);
       }
 
-      const hasAnyAssistant = strictTurns.some((t) => t.role === 'assistant');
+      const hasAnyAssistant = activeTurns.some((t) => t.role === 'assistant');
       // Single unmarked user + trailing unmatched assistant prefill -> validate sole user turn strictly
       // ONLY when the trailing assistant qualifies as a legitimate prefill (H6-R33, H6-R38).
       if (
-        strictTurns.length === 2 &&
-        strictTurns[0].role === 'user' &&
-        strictTurns[1].role === 'assistant' &&
-        turnMatchesScopeStore(strictTurns[1], scope) === false
+        activeTurns.length === 2 &&
+        activeTurns[0].role === 'user' &&
+        activeTurns[1].role === 'assistant' &&
+        turnMatchesScopeStore(activeTurns[1], scope) === false
       ) {
-        if (isAllowedTrailingAssistantPrefill(strictTurns[1].fp, strictTurns[1].rawText || '', prefillCtx)) {
-          return matchesSingleUserTurn(strictTurns[0])
+        if (isAllowedTrailingAssistantPrefill(activeTurns[1].fp, activeTurns[1].rawText || '', prefillCtx)) {
+          return matchesSingleUserTurn(activeTurns[0])
             ? okResult()
             : failResult('single_user_mismatch', baseDiag);
         }
-        if (matchesSingleUserTurn(strictTurns[0])) {
-          const recurring = checkOrObserveRecurringTemplateCard(strictTurns[1], 'post', templateCtx);
+        if (matchesSingleUserTurn(activeTurns[0])) {
+          const recurring = checkOrObserveRecurringTemplateCard(activeTurns[1], 'post', templateCtx);
           if (recurring.allowed) {
             return okResult(recurring.newlyConfirmed && recurring.confirmedCard ? [recurring.confirmedCard] : []);
           }
@@ -25508,10 +25953,10 @@ function createJevcacheController(api, options = {}) {
             'unrecognized_assistant_prefill',
             {
               ...baseDiag,
-              assistantIndex: Number.isInteger(strictTurns[1].rawIdx)
-                ? strictTurns[1].rawIdx + 1
+              assistantIndex: Number.isInteger(activeTurns[1].rawIdx)
+                ? activeTurns[1].rawIdx + 1
                 : null,
-              assistantChars: (strictTurns[1].rawText || '').length,
+              assistantChars: (activeTurns[1].rawText || '').length,
               observingTemplateCard: Boolean(recurring.observeCandidate),
             },
             recurring.observeCandidate ? [recurring.observeCandidate] : []
@@ -25521,7 +25966,7 @@ function createJevcacheController(api, options = {}) {
       if (hasAnyAssistant) {
         // Multi-turn with assistant reply(s): require ordered chronological store correspondence reaching the live active user.
         const orderedRes = matchesOrderedStoreWithUnmarkedDepthCards(
-          strictTurns,
+          activeTurns,
           scope,
           confirmedPostFps,
           prefillCtx,
@@ -25537,12 +25982,12 @@ function createJevcacheController(api, options = {}) {
         const isStrictTurn1NoStoredAssist =
           seq.length === 1 && seq[0]?.role === 'user' && !storeEndsOnAssistant;
         if (isStrictTurn1NoStoredAssist) {
-          const matchedUserIdx = strictTurns.findIndex(
+          const matchedUserIdx = activeTurns.findIndex(
             (t) => t.role === 'user' && matchesSingleUserTurn(t)
           );
           if (matchedUserIdx >= 0) {
-            const priorAssist = strictTurns.slice(0, matchedUserIdx).some((t) => t.role === 'assistant');
-            const allPostAssists = strictTurns.slice(matchedUserIdx + 1).filter((t) => t.role === 'assistant');
+            const priorAssist = activeTurns.slice(0, matchedUserIdx).some((t) => t.role === 'assistant');
+            const allPostAssists = activeTurns.slice(matchedUserIdx + 1).filter((t) => t.role === 'assistant');
             if (
               !priorAssist &&
               allPostAssists.length === 1 &&
@@ -25557,7 +26002,7 @@ function createJevcacheController(api, options = {}) {
                 return okResult(recurring.newlyConfirmed && recurring.confirmedCard ? [recurring.confirmedCard] : []);
               }
               return failResult(
-                pa.rawIdx < strictTurns[strictTurns.length - 1].rawIdx
+                pa.rawIdx < activeTurns[activeTurns.length - 1].rawIdx
                   ? 'unverified_assistant_before_trailing_user'
                   : 'unrecognized_assistant_prefill',
                 {
@@ -25579,7 +26024,7 @@ function createJevcacheController(api, options = {}) {
       }
       // Unmarked user cards only (e.g. Turn 0 `[Depth-1 Note], activeUser, staticCard, <memory>, [End]`):
       // Require the destination's CURRENT active user (`matchesSingleUserTurn`) to be present (H6-R22, H6-R23).
-      return strictTurns.some((t) => t.role === 'user' && matchesSingleUserTurn(t))
+      return activeTurns.some((t) => t.role === 'user' && matchesSingleUserTurn(t))
         ? okResult()
         : failResult('latest_user_missing', baseDiag);
     }
@@ -25587,12 +26032,12 @@ function createJevcacheController(api, options = {}) {
     // Check ordered chronological store correspondence first when unmarked inline depth cards (Depth-1, Depth-2, ...)
     // may appear inside a single-marker conversation window (H6-R17, H6-R21), then ALWAYS run trailing
     // unmarked validation (H6-R37).
-    const hasUnmarkedUserInWindow = strictTurns.some(
+    const hasUnmarkedUserInWindow = activeTurns.some(
       (t) => !t.removable && !t.hasMemo && t.role === 'user' && t.inChatWindow
     );
     if (hasUnmarkedUserInWindow) {
       const orderedWindowRes = matchesOrderedStoreWithUnmarkedDepthCards(
-        strictTurns,
+        activeTurns,
         scope,
         confirmedPostFps,
         prefillCtx,
@@ -25608,8 +26053,8 @@ function createJevcacheController(api, options = {}) {
     // 1. Every non-final turn must correspond to the resolved live chat store (or persisted history of this scope).
     //    Verified opening character greetings (`firstMessage` / `alternateGreetings`) absent from
     //    `chat.message` are safely allowed at position 0 (P0-C).
-    for (let i = 0; i < strictTurns.length - 1; i++) {
-      const t = strictTurns[i];
+    for (let i = 0; i < activeTurns.length - 1; i++) {
+      const t = activeTurns[i];
       const storeHit = turnMatchesScopeStore(t, scope);
       if (storeHit === false) {
         if (i === 0 && isVerifiedOpeningGreetingTurn(t, scope)) {
@@ -25622,6 +26067,13 @@ function createJevcacheController(api, options = {}) {
             mismatchRole: t.role,
             mismatchIndex: Number.isInteger(t.rawIdx) ? t.rawIdx + 1 : null,
             mismatchHasMemo: Boolean(t.hasMemo),
+            mismatchRemovable: Boolean(t.removable),
+            mismatchInChatWindow: Boolean(t.inChatWindow),
+            greetingCandidatesCount: Array.isArray(scope.chatMeta?.greetingCandidates)
+              ? scope.chatMeta.greetingCandidates.length
+              : 0,
+            chatFmIndex: Number.isInteger(scope.chatMeta?.chatFmIndex) ? scope.chatMeta.chatFmIndex : null,
+            observingTemplateCard: false,
           });
         }
       } else if (storeHit === null && t.textlessStructured) {
@@ -25633,7 +26085,7 @@ function createJevcacheController(api, options = {}) {
 
     // 2. Final turn correspondence & parent-at-fork / repeated-text / assistant-ended fork protection
     //    (H6-R6..R12, H6-R27, H6-R28, H6-R31):
-    const lastTurn = strictTurns[strictTurns.length - 1];
+    const lastTurn = activeTurns[activeTurns.length - 1];
     const lastStoreHit = turnMatchesScopeStore(lastTurn, scope);
     let orderedConfirmedCards = [];
     if (lastStoreHit === false) {
@@ -25655,13 +26107,13 @@ function createJevcacheController(api, options = {}) {
       }
       const liveLastId = scope.chatMeta.lastActiveUserChatId || '';
       const liveLastFp = scope.chatMeta.lastActiveUserData ? `user\0${scope.chatMeta.lastActiveUserData}` : '';
-      const hasLiveLast = strictTurns.some((t) => turnMatchesTarget(t, liveLastId, liveLastFp, scope));
+      const hasLiveLast = activeTurns.some((t) => turnMatchesTarget(t, liveLastId, liveLastFp, scope));
       if ((liveLastId || liveLastFp) && !hasLiveLast) {
         return failResult('latest_user_missing', baseDiag);
       }
       if (hasPrev && prevMatchedStore && prevTurns.length > 0) {
         const prevLast = prevTurns[prevTurns.length - 1];
-        const hasPrevLast = strictTurns.some((t) =>
+        const hasPrevLast = activeTurns.some((t) =>
           turnMatchesTarget(t, prevLast.hasMemo ? prevLast.memo : '', prevLast.fp, scope)
         );
         if (!hasPrevLast) return failResult('prev_last_turn_missing', baseDiag);
@@ -25674,9 +26126,9 @@ function createJevcacheController(api, options = {}) {
       // Memo-stripped multi-turn requests (`removable: true`, no memo): enforce ordered chronological
       // correspondence reaching the live active turn so repeated RP inputs ("Keep going." or repeated
       // assistant text) matching an older turn cannot bypass validation (H6-R27, H6-R28, H6-R31).
-      if (strictTurns.length >= 2) {
+      if (activeTurns.length >= 2) {
         const orderedStripRes = matchesOrderedStoreWithUnmarkedDepthCards(
-          strictTurns,
+          activeTurns,
           scope,
           confirmedPostFps,
           prefillCtx,
@@ -25705,6 +26157,123 @@ function createJevcacheController(api, options = {}) {
     }
 
     return okResult([...orderedConfirmedCards, ...trailingRes.newlyConfirmedCards]);
+    };
+
+    // Unverified non-memo opening assistant turn (e.g. Lua/regex-rewritten character greeting,
+    // missing `firstMessage` metadata on `getCharacterFromIndex`, or pre-chat assistant card
+    // sitting immediately before `chat.message[0]`): verify ALL remaining turns cleanly first,
+    // then apply hardened v2 2-turn advancing confirmation (`kind: 'pre'`) with lorebook-shift-safe
+    // anchors (`offsetFromNewChat` / `gapToFirstStoreTurn`) so real chats recover by Turn 2 while
+    // cold-start cross-chat switches and inactive alternate greetings stay strictly rejected.
+    const canBeUnverifiedOpeningAssistant =
+      strictTurns === rawStrictTurns &&
+      rawStrictTurns.length >= 2 &&
+      rawStrictTurns[0].role === 'assistant' &&
+      !rawStrictTurns[0].hasMemo &&
+      !rawStrictTurns[0].unmatchedSystemized &&
+      Boolean(rawStrictTurns[0].fp) &&
+      turnMatchesScopeStore(rawStrictTurns[0], scope) === false &&
+      !isVerifiedOpeningGreetingTurn(rawStrictTurns[0], scope);
+
+    if (canBeUnverifiedOpeningAssistant) {
+      const openingTurn = rawStrictTurns[0];
+      const restTurns = rawStrictTurns.slice(1);
+      const restLatestUserInStrict = Boolean(
+        latestStoreUser &&
+          restTurns.some((t) => turnMatchesTarget(t, latestStoreUser.id, latestStoreUser.fp, scope))
+      );
+      const restLatestUserHasVerifiedMemo = Boolean(
+        latestStoreUser?.id &&
+          restTurns.some((t) => t.hasMemo && t.memo === latestStoreUser.id)
+      );
+      const firstRestStoreTurn = restTurns.find(
+        (t) => Number.isInteger(t.rawIdx) && turnMatchesScopeStore(t, scope) === true
+      );
+      const openingCtx = {
+        ...baseTemplateCtx,
+        currMatchesLatestUser: restLatestUserInStrict || currMatchesLatestUser,
+        currLatestUserHasVerifiedMemo: restLatestUserHasVerifiedMemo,
+        incomingTurns: restTurns,
+        isOpeningSlot: true,
+        firstMatchedRawIdx: Number.isInteger(firstRestStoreTurn?.rawIdx)
+          ? firstRestStoreTurn.rawIdx
+          : Number.isInteger(restTurns[0]?.rawIdx)
+            ? restTurns[0].rawIdx
+            : -1,
+      };
+      const openingDiag = {
+        messageCount: Array.isArray(rawMessages) ? rawMessages.length : 0,
+        strictTurnCount: rawStrictTurns.length,
+        storeMessageCount: currStoreCount,
+        storeEndsOnAssistant,
+        hasPreviousBaseline: hasPrev,
+        mismatchTurnPosition: 0,
+        mismatchRole: openingTurn.role,
+        mismatchIndex: Number.isInteger(openingTurn.rawIdx) ? openingTurn.rawIdx + 1 : null,
+        mismatchHasMemo: Boolean(openingTurn.hasMemo),
+        mismatchRemovable: Boolean(openingTurn.removable),
+        mismatchInChatWindow: Boolean(openingTurn.inChatWindow),
+        greetingCandidatesCount: Array.isArray(scope.chatMeta?.greetingCandidates)
+          ? scope.chatMeta.greetingCandidates.length
+          : 0,
+        chatFmIndex: Number.isInteger(scope.chatMeta?.chatFmIndex) ? scope.chatMeta.chatFmIndex : null,
+      };
+
+      if (
+        matchesConfirmedTemplateCard(openingTurn, 'pre', openingCtx) ||
+        (hasPrev &&
+          prevMatchedStore &&
+          prevRawTurns.length >= 2 &&
+          prevRawTurns[0]?.fp === openingTurn.fp &&
+          !isFpKnownInOtherScope(openingTurn.fp, scope.scopeKey) &&
+          turnMatchesPrevLookup(openingTurn, prevMemoSet, prevFpSet))
+      ) {
+        return validateStrictTurns(restTurns);
+      }
+
+      const restRes = validateStrictTurns(restTurns);
+      if (!restRes.mismatch) {
+        const openingCheck = checkOrObserveRecurringTemplateCard(openingTurn, 'pre', openingCtx);
+        if (openingCheck.allowed) {
+          return okResult([
+            ...(openingCheck.confirmedCard ? [openingCheck.confirmedCard] : []),
+            ...restRes.newlyConfirmedCards,
+          ]);
+        }
+        return failResult(
+          'historical_store_mismatch',
+          {
+            ...openingDiag,
+            observingTemplateCard: Boolean(openingCheck.observeCandidate),
+          },
+          openingCheck.observeCandidate ? [openingCheck.observeCandidate] : []
+        );
+      }
+      if (restRes.observeCandidates.length > 0) {
+        const openingCheck = checkOrObserveRecurringTemplateCard(openingTurn, 'pre', openingCtx);
+        if (openingCheck.allowed) {
+          return failResult(restRes.reason, restRes.details, restRes.observeCandidates);
+        }
+        const combinedObs = [
+          ...(openingCheck.observeCandidate ? [openingCheck.observeCandidate] : []),
+          ...restRes.observeCandidates,
+        ];
+        return failResult(
+          'historical_store_mismatch',
+          {
+            ...openingDiag,
+            observingTemplateCard: combinedObs.length > 0,
+          },
+          combinedObs
+        );
+      }
+      return failResult('historical_store_mismatch', {
+        ...openingDiag,
+        observingTemplateCard: false,
+      });
+    }
+
+    return validateStrictTurns(strictTurns);
   }
 
   function buildSettingsCacheSig(settings, providerSig) {
@@ -26117,7 +26686,23 @@ function createJevcacheController(api, options = {}) {
           if (correspondence.newlyConfirmedCards.length > 0) {
             commitConfirmedTemplateCards(scope.scopeKey, correspondence.newlyConfirmedCards);
           }
-          recordKnownScopeSnapshot(scope, explicitMemos, extractStrictChatTurnFps(incomingTurns, scope));
+          const confirmedOpeningFps = new Set();
+          const memConfirmedForScope = confirmedTemplateCardsByScope.get(scope.scopeKey);
+          if (memConfirmedForScope) {
+            for (const rec of memConfirmedForScope.values()) {
+              if (rec?.kind === 'pre' && rec.fp) confirmedOpeningFps.add(rec.fp);
+            }
+          }
+          if (Array.isArray(prevScopeState?.confirmedTemplateCards)) {
+            for (const rec of prevScopeState.confirmedTemplateCards) {
+              if (rec?.kind === 'pre' && rec.fp) confirmedOpeningFps.add(rec.fp);
+            }
+          }
+          recordKnownScopeSnapshot(
+            scope,
+            explicitMemos,
+            extractStrictChatTurnFps(incomingTurns, scope, confirmedOpeningFps)
+          );
 
           const isStaleNow = () =>
             storage.isGenerationStale(scope.scopeKey, entryGen) ||

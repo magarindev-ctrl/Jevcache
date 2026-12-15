@@ -13,6 +13,7 @@ import {
   detectRewrittenHistory,
   getTailSlotLockReason,
   syncCacheBreakpointsFromRaw,
+  matchesGreetingText,
 } from '../src/scope.js';
 import { processRequestTurn } from '../src/rebuilder.js';
 import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
@@ -1951,5 +1952,382 @@ test('Review #2 regressions (R2-H6-1..5, R2-BP-1..3, R2-SYS-1..2, R2-TEMPLATE-1,
     assert.equal(ctrl.getHookStatus().hookVerifiedInvoked, true);
     await ctrl.rebindBeforeRequestToEnd();
     assert.equal(ctrl.getHookStatus().hookVerifiedInvoked, false, 'R2-HOOK-2: hookVerifiedInvoked must reset after rebind until invoked again');
+  }
+});
+
+test('v0.4.2 live opening-greeting recovery: CBS/editrequest matching, lorebook-shift 2-turn confirmation, dual pre+post learning, and H6 isolation', async () => {
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const user = (content, extra = {}) => ({ role: 'user', content, ...extra });
+  const bot = (content, extra = {}) => ({ role: 'assistant', content, ...extra });
+  const marker = sys('[Start a new chat]', { memo: 'NewChat' });
+  const usr = (data, chatId) => ({ role: 'user', data, chatId });
+  const asst = (data, chatId) => ({ role: 'char', data, chatId });
+  const msgOf = (entry) => ({
+    role: entry.role === 'user' ? 'user' : 'assistant',
+    content: entry.data,
+    removable: true,
+    memo: entry.chatId,
+  });
+
+  // 1. Direct unit checks for upgraded CBS / editrequest-aware `matchesGreetingText`
+  {
+    const cbsGreeting = [
+      '{{// 초기 변수 세팅}}',
+      '{{setvar::affection::10}}{{settempvar::scene::classroom}}',
+      '{{img::intro_classroom.png}}',
+      '<style>.status-card { color: #fff; background: #111; }</style>',
+      '봄바람이 창문 너머로 불어오는 오후, {{char}}이 교실 창가에 기대어 {{user}}를 바라보며 조용히 미소 지었다.',
+      '"{{user}}, 드디어 왔구나? 오늘이 {{date}}인 건 기억하고 있지? 방과 후에 같이 들를 곳이 있어."',
+      '<div class="status-card">호감도: 10 | 위치: 2학년 3반 교실 | 시간: 오후 3시 40분 | 기분: 들뜸 | 소지금: 15,000원 | 상태: 방과 후 약속을 기다리는 중입니다.</div>',
+    ].join('\n');
+    const renderedGreeting = [
+      '봄바람이 창문 너머로 불어오는 오후, 하은이 교실 창가에 기대어 진솔를 바라보며 조용히 미소 지었다.',
+      '"진솔, 드디어 왔구나? 오늘이 2026-12-15인 건 기억하고 있지? 방과 후에 같이 들를 곳이 있어."',
+    ].join('\n');
+    assert.equal(
+      matchesGreetingText(renderedGreeting, [cbsGreeting], '하은'),
+      true,
+      'CBS macros + editrequest-stripped status/style/img greeting must match immediately'
+    );
+
+    const conditionalGreeting = [
+      '{{#if {{? {{getvar::route}}=1}}}}',
+      '어두운 골목 끝에서 빗소리가 거세게 쏟아지고 있었다. 하은은 우산을 접은 채 젖은 머리카락을 쓸어 올리며 진솔의 앞을 가로막았다. "이런 날에 여기까지 올 줄은 몰랐는데."',
+      '{{:else}}',
+      '햇살이 따사롭게 내리쬐는 옥상 벤치에 앉아 하은이 캔커피를 건넸다. 바람에 교복 치마가 살짝 흔들리는 가운데 그녀가 나지막이 웃음을 터뜨렸다. "늦었잖아, 한참 기다렸다고."',
+      '{{/if}}',
+    ].join('\n');
+    const renderedBranch2 =
+      '햇살이 따사롭게 내리쬐는 옥상 벤치에 앉아 하은이 캔커피를 건넸다. 바람에 교복 치마가 살짝 흔들리는 가운데 그녀가 나지막이 웃음을 터뜨렸다. "늦었잖아, 한참 기다렸다고."';
+    assert.equal(
+      matchesGreetingText(renderedBranch2, [conditionalGreeting], '하은'),
+      true,
+      'Conditional {{#if}} branch greeting must match immediately'
+    );
+
+    // Negative H6 checks: unrelated alternate greeting & short accidental overlap MUST stay false
+    const altScene =
+      '고요한 도서관 열람실 구석 자리에서 책장을 넘기는 소리만 희미하게 울렸다. 사서가 다가와 대출증을 건네며 낮게 속삭였다.';
+    assert.equal(matchesGreetingText(altScene, [cbsGreeting], '하은'), false, 'Different scene must NOT match');
+    assert.equal(
+      matchesGreetingText('다른 채팅의 대화입니다. 봄바람이 불어오는 오후였지만 전혀 다른 이야기죠.', [cbsGreeting], '하은'),
+      false,
+      'Foreign reply with brief incidental overlap must NOT match'
+    );
+    assert.equal(matchesGreetingText('other intro', ['Hi Alice'], 'Alice'), false, 'Short inactive alternate must NOT match');
+  }
+
+  // 2. Scenario A: Live-like CBS + editrequest greeting AND getCharacterFromIndex lightweight fallback -> accepted on Turn 1!
+  {
+    const local = new Map();
+    const plugin = new Map();
+    let now = 2_000_000;
+    const rawFirstMsg = [
+      '{{// init}}',
+      '{{setvar::day::1}}{{setvar::hp::100}}',
+      '비 오는 저녁, {{char}}이 카페 창가 자리에 앉아 {{user}}에게 손을 흔들었다. 테이블 위에는 따뜻한 라떼 두 잔이 놓여 있었다.',
+      '<status>날짜: 1일차 | 호감도: 15 | 장소: 역 앞 카페 | 상태: 대기 중</status>',
+    ].join('\n');
+    const sentGreeting =
+      '비 오는 저녁, 하은이 카페 창가 자리에 앉아 진솔에게 손을 흔들었다. 테이블 위에는 따뜻한 라떼 두 잔이 놓여 있었다.';
+    const u1 = usr('안녕 하은아, 많이 기다렸어?', 'u1');
+    const a1 = asst('아니, 나도 방금 도착했어! 어서 앉아.', 'a1');
+    const u2 = usr('오늘 무슨 할 말이 있다고 했지?', 'u2');
+    const chat = { id: 'chat-cbs', fmIndex: -1, message: [u1] };
+
+    const api = {
+      getLocalPluginStorage: async () => makeMapDriver(local),
+      pluginStorage: makeMapDriver(plugin),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getChatFromIndex: async () => chat,
+      // Lightweight projection lacking firstMessage -> supplemented safely from getCharacter() with matching chaId!
+      getCharacterFromIndex: async () => ({ chaId: 'char-haeun', name: '하은', chats: [chat] }),
+      getCharacter: async () => ({
+        chaId: 'char-haeun',
+        name: '하은',
+        firstMessage: rawFirstMsg,
+        alternateGreetings: ['완전히 다른 대체 오프닝 장면입니다.'],
+        chats: [chat],
+      }),
+      getCurrentLorebookEntries: async () => [],
+    };
+    const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveApiKey('sk-or-v1-v042-cbs', 'openrouter');
+
+    const staticPre = Array.from({ length: 10 }, (_, idx) => sys(`# Static World Block ${idx}\n${'Fixed lore.\n'.repeat(15)}`));
+    const req1 = [...staticPre, marker, bot(sentGreeting, { removable: true }), msgOf(u1), user('Post instruction card')];
+    now += 30_000;
+    await ctrl.handleBeforeRequest(req1, 'model');
+    const ev1 = (await ctrl.getLogs())[0];
+    assert.equal(ev1.event, 'request.baseline_created', 'Scenario A: CBS/editrequest greeting must be accepted immediately on Turn 1');
+
+    // Turn 2: +8 dynamic lorebooks shift greeting index forward, prefix still preserved
+    chat.message.push(a1, u2);
+    const dynLore = Array.from({ length: 8 }, (_, idx) => sys(`# Dynamic Lore ${idx}\nTriggered detail ${idx}.`));
+    const req2 = [...staticPre, ...dynLore, marker, bot(sentGreeting, { removable: true }), msgOf(u1), msgOf(a1), msgOf(u2), user('Post instruction card')];
+    now += 30_000;
+    await ctrl.handleBeforeRequest(req2, 'model');
+    const ev2 = (await ctrl.getLogs())[0];
+    assert.notEqual(ev2.event, 'request.passthrough', 'Scenario A: Turn 2 with +8 dynamic lorebooks must NOT passthrough');
+  }
+
+  // 3. Scenario B: Exact live-log reproduction (Lua-rewritten / unverifiable opening assistant at index 34 -> 42,
+  //    storeMessageCount 1 -> 3 -> 5, strictTurnCount 2 -> 4 -> 6, 3 retries on Turn 1, Continue on Turn 4,
+  //    and Chat 2 of same character NOT blocked by known_other_scope_fp!)
+  {
+    const local = new Map();
+    const plugin = new Map();
+    let now = 3_000_000;
+    const luaGreeting = '루아 스크립트가 완전히 새로 생성한 오프닝 메시지입니다. 원본 firstMessage와 텍스트가 다릅니다.';
+    const u1 = usr('첫 번째 유저 입력입니다.', 'u1');
+    const a1 = asst('첫 번째 어시스턴트 응답입니다.', 'a1');
+    const u2 = usr('두 번째 유저 입력입니다.', 'u2');
+    const a2 = asst('두 번째 어시스턴트 응답입니다.', 'a2');
+    const u3 = usr('세 번째 유저 입력입니다.', 'u3');
+    const a3 = asst('세 번째 어시스턴트 응답입니다.', 'a3');
+    const chat1 = { id: 'cf01b9e0', fmIndex: -1, message: [u1] };
+    const chat2 = { id: 'second-chat', fmIndex: -1, message: [usr('새 채팅 첫 입력', 'c2-u1')] };
+    let activeChatIdx = 0;
+
+    const api = {
+      getLocalPluginStorage: async () => makeMapDriver(local),
+      pluginStorage: makeMapDriver(plugin),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => activeChatIdx,
+      getChatFromIndex: async (_ci, chi) => (chi === 0 ? chat1 : chat2),
+      getCharacterFromIndex: async () => ({
+        chaId: 'd6a97c8e',
+        name: '하은',
+        firstMessage: 'Completely unrelated raw template {{lua::build_intro}}',
+        chats: [chat1, chat2],
+      }),
+      getCurrentLorebookEntries: async () => [],
+    };
+    const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveApiKey('sk-or-v1-v042-lua', 'openrouter');
+
+    const pre32 = Array.from({ length: 32 }, (_, idx) => sys(`# Pre ${idx}\n${'Stable world context.\n'.repeat(8)}`));
+    const post7 = Array.from({ length: 7 }, (_, idx) => user(`Post card ${idx}`));
+    const makeTurn1Req = () => [
+      ...pre32,
+      marker, // index 33 (1-based)
+      bot(luaGreeting, { removable: true }), // index 34 (1-based) — matches live log mismatchIndex: 34!
+      msgOf(u1),
+      ...post7, // total 42..43 messages
+    ];
+
+    // Turn 1 + 2 identical retries (just like live log 23:33:04, 23:35:05, 23:37:20!)
+    for (let r = 0; r < 3; r++) {
+      now += 120_000;
+      const req = makeTurn1Req();
+      const out = await ctrl.handleBeforeRequest(req, 'model');
+      assert.deepEqual(out, req, `Scenario B: Turn 1 try #${r + 1} must passthrough safely while observing`);
+      const ev = (await ctrl.getLogs())[0];
+      assert.equal(ev.event, 'request.passthrough');
+      assert.equal(ev.details.reason, 'historical_store_mismatch');
+      assert.equal(ev.details.mismatchIndex, 34);
+      assert.equal(ev.details.mismatchRemovable, true);
+      assert.equal(ev.details.observingTemplateCard, true);
+    }
+
+    // Turn 2: store advances 1 -> 3 AND +8 dynamic lorebooks shift mismatchIndex 34 -> 42!
+    chat1.message.push(a1, u2);
+    const dyn8 = Array.from({ length: 8 }, (_, idx) => sys(`# Dynamic Lorebook ${idx}\nActive keyword lore ${idx}.`));
+    const req2 = [
+      ...pre32,
+      ...dyn8,
+      marker, // index 41 (1-based)
+      bot(luaGreeting, { removable: true }), // index 42 (1-based) — matches live log mismatchIndex: 42!
+      msgOf(u1),
+      msgOf(a1),
+      msgOf(u2),
+      ...post7,
+    ];
+    now += 120_000;
+    await ctrl.handleBeforeRequest(req2, 'model');
+    const ev2 = (await ctrl.getLogs())[0];
+    assert.equal(
+      ev2.event,
+      'request.baseline_created',
+      'Scenario B: Turn 2 must auto-confirm opening turn despite +8 dynamic lorebook index shift (34 -> 42)'
+    );
+
+    // Turn 3: store advances 3 -> 5, +1 lorebook, index stays 42 -> active caching!
+    chat1.message.push(a2, u3);
+    const req3 = [
+      ...pre32,
+      ...dyn8,
+      marker,
+      bot(luaGreeting, { removable: true }),
+      msgOf(u1),
+      msgOf(a1),
+      msgOf(u2),
+      msgOf(a2),
+      msgOf(u3),
+      sys('# Late Dynamic Lorebook\nTriggered on turn 3.'),
+      ...post7,
+    ];
+    now += 120_000;
+    await ctrl.handleBeforeRequest(req3, 'model');
+    const ev3 = (await ctrl.getLogs())[0];
+    assert.notEqual(ev3.event, 'request.passthrough', 'Scenario B: Turn 3 must use confirmed opening turn cleanly');
+
+    // Turn 4: Continue on assistant-ended store [u1, a1, u2, a2, u3, a3] STILL works with confirmed opening greeting!
+    chat1.message.push(a3);
+    const req4Continue = [
+      ...pre32,
+      ...dyn8,
+      marker,
+      bot(luaGreeting, { removable: true }),
+      msgOf(u1),
+      msgOf(a1),
+      msgOf(u2),
+      msgOf(a2),
+      msgOf(u3),
+      msgOf(a3),
+      user('[Continue the last response]'),
+      ...post7,
+    ];
+    now += 120_000;
+    await ctrl.handleBeforeRequest(req4Continue, 'model');
+    const ev4 = (await ctrl.getLogs())[0];
+    assert.equal(ev4.event, 'request.continue_transient', 'Scenario B: Continue on warmed scope with confirmed opening turn must succeed');
+
+    // Chat 2 of same character sharing the SAME Lua opening greeting must NEVER be rejected as known_other_scope_fp!
+    activeChatIdx = 1;
+    const chat2Req1 = [...pre32, marker, bot(luaGreeting, { removable: true }), msgOf(chat2.message[0]), ...post7];
+    now += 120_000;
+    await ctrl.handleBeforeRequest(chat2Req1, 'model');
+    const c2ev1 = (await ctrl.getLogs())[0];
+    assert.equal(c2ev1.details.reason, 'historical_store_mismatch', 'Chat 2 must observe normally (NOT known_other_scope_fp)');
+    assert.equal(c2ev1.details.observingTemplateCard, true);
+
+    chat2.message.push(asst('채팅2 첫 답변', 'c2-a1'), usr('채팅2 두번째 입력', 'c2-u2'));
+    const chat2Req2 = [
+      ...pre32,
+      marker,
+      bot(luaGreeting, { removable: true }),
+      ...chat2.message.map((e) => msgOf(e)),
+      ...post7,
+    ];
+    now += 120_000;
+    await ctrl.handleBeforeRequest(chat2Req2, 'model');
+    const c2ev2 = (await ctrl.getLogs())[0];
+    assert.equal(c2ev2.event, 'request.baseline_created', 'Chat 2 must also confirm its opening greeting on Turn 2');
+  }
+
+  // 4. Scenario C: Simultaneous unverified opening greeting + 333-char unmarked post-chat assistant card (#31)
+  //    BOTH observe on Turn 1 and BOTH confirm together on Turn 2!
+  {
+    const local = new Map();
+    const plugin = new Map();
+    let now = 4_000_000;
+    const luaOpening = '동적 루아 오프닝 블록 (원본과 다름)';
+    const postAssist333 = '알겠습니다. 서술 지침과 캐릭터 성격을 유지하면서 다음 장면을 자연스럽게 이어서 작성하겠습니다. '.repeat(6).trim();
+    const u1 = usr('시작하자.', 'u1');
+    const a1 = asst('좋아, 출발하자.', 'a1');
+    const u2 = usr('다음 장소로 이동해.', 'u2');
+    const chat = { id: 'chat-dual', fmIndex: -1, message: [u1] };
+    const api = {
+      getLocalPluginStorage: async () => makeMapDriver(local),
+      pluginStorage: makeMapDriver(plugin),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getChatFromIndex: async () => chat,
+      getCharacterFromIndex: async () => ({ chaId: 'char-dual', name: '하은', chats: [chat] }),
+      getCurrentLorebookEntries: async () => [],
+    };
+    const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveApiKey('sk-or-v1-v042-dual', 'openrouter');
+
+    const head = sys(`# System\n${'Static prompt.\n'.repeat(20)}`);
+    const fiveTailUsers = [1, 2, 3, 4, 5].map((n) => user(`Tail card ${n}`));
+    const makeReq = (extraDyn = []) => [
+      head,
+      ...extraDyn,
+      marker,
+      bot(luaOpening, { removable: true }),
+      ...chat.message.map((e) => msgOf(e)),
+      bot(postAssist333),
+      ...fiveTailUsers,
+    ];
+
+    now += 30_000;
+    await ctrl.handleBeforeRequest(makeReq(), 'model');
+    const d1 = (await ctrl.getLogs())[0];
+    assert.equal(d1.event, 'request.passthrough');
+    assert.equal(d1.details.observingTemplateCard, true, 'Scenario C: Turn 1 must observe BOTH opening and post cards');
+
+    chat.message.push(a1, u2);
+    const dyn4 = [1, 2, 3, 4].map((n) => sys(`# DynLore ${n}\nTriggered ${n}`));
+    now += 30_000;
+    await ctrl.handleBeforeRequest(makeReq(dyn4), 'model');
+    const d2 = (await ctrl.getLogs())[0];
+    assert.equal(
+      d2.event,
+      'request.baseline_created',
+      'Scenario C: Both opening greeting AND 333-char post assistant card must confirm together on Turn 2'
+    );
+  }
+
+  // 5. Scenario D: H6 security guardrails on opening-turn confirmation
+  {
+    const local = new Map();
+    const plugin = new Map();
+    let now = 5_000_000;
+    const u1 = usr('Open the door.', 'u1');
+    const ra1 = asst('...', 'a1');
+    const ru2 = usr('계속', 'u2');
+    const ra2 = asst('...', 'a2');
+    const ru3 = usr('계속', 'u3');
+    const chat = { id: 'chat-h6', fmIndex: -1, message: [u1, ra1, ru2] };
+    const api = {
+      getLocalPluginStorage: async () => makeMapDriver(local),
+      pluginStorage: makeMapDriver(plugin),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getChatFromIndex: async () => chat,
+      getCharacterFromIndex: async () => ({
+        chaId: 'char-h6',
+        name: 'Alice',
+        firstMessage: 'Hi Alice',
+        alternateGreetings: ['Inactive alternate greeting text'],
+        chats: [chat],
+      }),
+      getCurrentLorebookEntries: async () => [],
+    };
+    const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, blueprintReuseEnabled: false });
+    await ctrl.saveApiKey('sk-or-v1-v042-h6', 'openrouter');
+
+    const head = sys(`# System\n${'World.\n'.repeat(20)}`);
+    // D1: Foreign [A_greet, A_u1] where dialogue does NOT match B -> NEVER observed
+    const wrongDialogue = [head, marker, bot('Foreign opening', { removable: true }), user('Completely wrong user turn', { removable: true, memo: 'wrong' })];
+    now += 30_000;
+    const outWrong = await ctrl.handleBeforeRequest(wrongDialogue, 'model');
+    assert.deepEqual(outWrong, wrongDialogue);
+    assert.equal((await ctrl.getLogs())[0].details.observingTemplateCard, false, 'D1: Foreign dialogue must NOT even observe opening turn');
+
+    // D2: Identical repeated-dialogue resubmission with inactive alternate greeting CANNOT confirm even when B grows!
+    const repeatedForeign = [
+      head,
+      marker,
+      bot('Inactive alternate greeting text', { removable: true }),
+      user(u1.data, { removable: true }),
+      bot(ra1.data, { removable: true }),
+      user(ru2.data, { removable: true }),
+    ];
+    now += 30_000;
+    await ctrl.handleBeforeRequest(repeatedForeign, 'model');
+    chat.message.push(ra2, ru3);
+    now += 30_000;
+    const outRep2 = await ctrl.handleBeforeRequest(repeatedForeign, 'model');
+    assert.deepEqual(outRep2, repeatedForeign, 'D2: Identical repeated-dialogue replay must NOT confirm unverified opening turn');
+    assert.equal((await ctrl.getLogs())[0].event, 'request.passthrough');
+    assert.equal(await ctrl.getCurrentScopeSummary(), null, 'D2: Destination B must remain untouched');
   }
 });
