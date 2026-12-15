@@ -456,6 +456,17 @@ export function evaluatePostJevEpochReset(hunks, decisions, settings) {
     if (!d) continue;
     const h = hunks[i];
     if (d.action === 'rebase_reset') {
+      // Downgrade non-severe removed hunks (e.g. scrolled-out dynamic lorebooks or cards that
+      // slipped past catalog matching) to `ignore_keep_frozen` so cache prefixes stay intact.
+      if (
+        h?.changeKind === 'removed' &&
+        !d.severeContradiction &&
+        (d.contradictionProb || 0) < (settings?.contradictionRebaseThreshold ?? 0.9) &&
+        (h.prefixShare || 0) < maxChangeRatio
+      ) {
+        d.action = 'ignore_keep_frozen';
+        continue;
+      }
       return { shouldReset: true, reason: 'jev_rebase_reset', hunkId: h?.id };
     }
     if (d.severeContradiction) {
@@ -1601,9 +1612,11 @@ export async function processRequestTurn(args) {
     return result;
   }
 
+  const catalogDiag = {};
   const ext = extractDynamicLorebooksFromPreChat(raw, isolated ? lorebookEntries : [], {
     chatMessageIds,
     chatMeta,
+    diag: catalogDiag,
   });
   const clean = ext.strippedMessages;
   const position = cfg.insertPosition || DEFAULT_SETTINGS.insertPosition;
@@ -1788,6 +1801,7 @@ export async function processRequestTurn(args) {
     messages: assembleBaselineMessages(state),
     diag: {
       ...(result.diag || {}),
+      ...catalogDiag,
       lbDynamicCatalog: ext.catalogSize,
       lorebookPatternA: ext.patternACount,
       lorebookPatternB: ext.patternBCount,

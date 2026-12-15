@@ -1,4 +1,4 @@
-export const VERSION = '0.5.1';
+export const VERSION = '0.5.2';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -71,7 +71,7 @@ export const DELTA_TAGS = Object.freeze({
 
 export const ACTIVE_LOREBOOK_MSG_NAME = '__jevcache_active_lorebook__';
 export const LOREBOOK_POOL_MSG_NAME = '__jevcache_lorebook_pool__';
-export const LOREBOOK_ISOLATION_VERSION = 1;
+export const LOREBOOK_ISOLATION_VERSION = 2;
 
 export const LOREBOOK_TAGS = Object.freeze({
   activeEnvelope: 'active_lorebook_context',
