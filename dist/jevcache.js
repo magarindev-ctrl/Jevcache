@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.5.1
+//@display-name Jevcache v0.5.2
 //@api 3.0
-//@version 0.5.1
+//@version 0.5.2
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.5.1';
+const VERSION = '0.5.2';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -74,7 +74,7 @@ const DELTA_TAGS = Object.freeze({
 });
 const ACTIVE_LOREBOOK_MSG_NAME = '__jevcache_active_lorebook__';
 const LOREBOOK_POOL_MSG_NAME = '__jevcache_lorebook_pool__';
-const LOREBOOK_ISOLATION_VERSION = 1;
+const LOREBOOK_ISOLATION_VERSION = 2;
 const LOREBOOK_TAGS = Object.freeze({
   activeEnvelope: 'active_lorebook_context',
   activeEntry: 'active_lorebook',
@@ -4256,7 +4256,6 @@ async function resolveChatScope(api, messages, settings) {
 const MIN_LOREBOOK_TEMPLATE_CHARS = 12;
 const MIN_CBS_LITERAL_NON_WS_CHARS = 24;
 const MIN_CBS_LITERAL_RATIO = 0.4;
-const MAX_CBS_ANCHORS = 24;
 const MAX_CBS_RENDERED_EXPANSION_CHARS = 1200;
 const MAX_CBS_EDGE_PLACEHOLDER_CHARS = 64;
 const MAX_CBS_EDGE_PLACEHOLDER_WORDS = 6;
@@ -4272,7 +4271,9 @@ const CBS_TITLE_ABBREV_RE =
 
 const DECORATOR_LINE_RE = /^@@{1,2}[a-zA-Z0-9_-]+(?:\s+.*)?$/;
 const PROBABILITY_DECORATOR_RE = /^@@{1,2}probability\s+(\d+(?:\.\d+)?)\s*$/i;
-const CBS_ANY_RE = /\{\{[\s\S]*?\}\}/;
+const CONDITIONAL_ACTIVATION_DECORATOR_RE =
+  /^@@{1,2}(?:activate_only_after|activate_only_every|dont_activate)(?:\s|$)/i;
+const CBS_ANY_RE = /\{\{[\s\S]*?\}\}|<(?:user|char)>/i;
 const CBS_DYNAMIC_RE = /\{\{(?!(?:char|user)\}\})[\s\S]*?\}\}/i;
 
 const NON_ISOLATABLE_PRECHAT_MEMOS = new Set([
@@ -4366,6 +4367,7 @@ function stripLorebookDecorators(rawContent) {
   const lines = normalized.split('\n');
   const kept = [];
   let hasProbabilisticDecorator = false;
+  let hasConditionalActivationDecorator = false;
   let decoratorPrefixActive = true;
 
   for (let i = 0; i < lines.length; i++) {
@@ -4374,6 +4376,9 @@ function stripLorebookDecorators(rawContent) {
       continue;
     }
     if (DECORATOR_LINE_RE.test(trimmed)) {
+      if (CONDITIONAL_ACTIVATION_DECORATOR_RE.test(trimmed)) {
+        hasConditionalActivationDecorator = true;
+      }
       const probMatch = trimmed.match(PROBABILITY_DECORATOR_RE);
       if (probMatch) {
         const pct = Number(probMatch[1]);
@@ -4390,6 +4395,7 @@ function stripLorebookDecorators(rawContent) {
   return {
     cleanedTemplate: kept.join('\n').trim(),
     hasProbabilisticDecorator,
+    hasConditionalActivationDecorator,
   };
 }
 
@@ -4400,9 +4406,11 @@ function stripLorebookDecorators(rawContent) {
  * templates safely fall back to untouched normal diff/Jev handling.
  */
 function extractCbsLiteralAnchors(template) {
-  const src = String(template || '');
+  const src = String(template || '').replace(/<(user|char)>/gi, '{{$1}}');
   const len = src.length;
   const segments = [];
+  const blocks = [];
+  let openBlock = null;
   let i = 0;
   let blockDepth = 0;
   let litStart = 0;
@@ -4437,11 +4445,26 @@ function extractCbsLiteralAnchors(template) {
       }
       const exprInner = src.slice(i + 2, Math.max(i + 2, j - 2)).trim();
       if (exprInner.startsWith('#')) {
+        if (blockDepth === 0 && /^#(?:if(?:_pure)?|when)\b/i.test(exprInner)) {
+          openBlock = { start: i, branchStarts: [j], branchEnds: [], hasElse: false };
+        }
         blockDepth += 1;
         hasDynamicSegment = true;
       } else if (exprInner.startsWith('/')) {
         if (blockDepth > 0) blockDepth -= 1;
+        if (blockDepth === 0 && openBlock) {
+          openBlock.branchEnds.push(i);
+          openBlock.end = j;
+          blocks.push(openBlock);
+          openBlock = null;
+        }
         hasDynamicSegment = true;
+      } else if (blockDepth === 1 && openBlock && /^:else(?:if)?\b/i.test(exprInner)) {
+        openBlock.branchEnds.push(i);
+        openBlock.branchStarts.push(j);
+        if (/^:else\s*$/i.test(exprInner)) {
+          openBlock.hasElse = true;
+        }
       } else if (blockDepth === 0) {
         hasDynamicSegment = true;
         segments.push({ kind: 'cbs', text: src.slice(i, j) });
@@ -4479,16 +4502,14 @@ function extractCbsLiteralAnchors(template) {
     let anchorText = seg.text;
     const prevIsCbs = mIdx > 0 && merged[mIdx - 1].kind === 'cbs';
     const nextIsCbs = mIdx + 1 < merged.length && merged[mIdx + 1].kind === 'cbs';
-    // Trim newlines strictly on edges touching a CBS segment so empty conditional blocks
-    // (`{{#if ...}}...{{/if}}`) match cleanly whether rendered with `\n` or `\n\n`.
-    if (prevIsCbs) anchorText = anchorText.replace(/^\n+/, '');
-    if (nextIsCbs) anchorText = anchorText.replace(/\n+$/, '');
+    // Trim newlines (and horizontal spaces adjacent to them) strictly on edges touching a CBS segment
+    // so empty conditional blocks (`{{#if ...}}...{{/if}}`) match cleanly across whitespace tweaks.
+    if (prevIsCbs) anchorText = anchorText.replace(/^(?:[ \t]*\n)+[ \t]*/, '');
+    if (nextIsCbs) anchorText = anchorText.replace(/[ \t]*\n[\n \t]*$/, '');
     const nonWs = countNonWsChars(anchorText);
     if (nonWs === 0) continue;
     literalNonWsChars += nonWs;
-    if (anchors.length < MAX_CBS_ANCHORS) {
-      anchors.push(anchorText);
-    }
+    anchors.push(anchorText);
   }
 
   const firstSeg = merged[0] || null;
@@ -4523,6 +4544,8 @@ function extractCbsLiteralAnchors(template) {
       (maxAnchorNonWs >= 8 || anchors.length >= 2));
 
   return {
+    src,
+    blocks,
     anchors,
     literalNonWsChars,
     literalRatio,
@@ -4543,7 +4566,8 @@ function normalizeLorebookEntry(entry, { disambigKeySuffix = '' } = {}) {
   if (entry.mode === 'folder') return null;
   if (typeof entry.content !== 'string') return null;
 
-  const { cleanedTemplate, hasProbabilisticDecorator } = stripLorebookDecorators(entry.content);
+  const { cleanedTemplate, hasProbabilisticDecorator, hasConditionalActivationDecorator } =
+    stripLorebookDecorators(entry.content);
   if (!cleanedTemplate || cleanedTemplate.length < MIN_LOREBOOK_TEMPLATE_CHARS) {
     return null;
   }
@@ -4553,7 +4577,9 @@ function normalizeLorebookEntry(entry, { disambigKeySuffix = '' } = {}) {
     hasProbabilisticDecorator ||
     (Number.isFinite(activationPercent) && activationPercent >= 0 && activationPercent < 100);
   const alwaysActive =
-    (Boolean(entry.alwaysActive) || entry.mode === 'constant') && !isProbabilistic;
+    (Boolean(entry.alwaysActive) || entry.mode === 'constant') &&
+    !isProbabilistic &&
+    !hasConditionalActivationDecorator;
 
   const comment = typeof entry.comment === 'string' ? entry.comment.trim() : '';
   const key = typeof entry.key === 'string' ? entry.key.trim() : '';
@@ -4596,6 +4622,39 @@ function normalizeLorebookEntry(entry, { disambigKeySuffix = '' } = {}) {
         canMatchSafely: true,
       };
 
+  // Pattern A only: expand edge (or single-wrapper) conditional CBS blocks (`{{#if}}` / `{{#when}}`
+  // with optional `{{:else}}` branches) into concrete branch/omission forms so standalone character
+  // lorebooks match without ever allowing arbitrary unverified multiline edges.
+  let standaloneForms = null;
+  if (hasCbs && Array.isArray(anchorInfo.blocks) && anchorInfo.blocks.length > 0) {
+    const { src, blocks } = anchorInfo;
+    const targetBlocks = blocks.filter((b) => b.start === 0 || b.end === src.length);
+    if (targetBlocks.length === 0 && !anchorInfo.canMatchSafely && blocks.length === 1) {
+      targetBlocks.push(blocks[0]);
+    }
+    if (targetBlocks.length > 0) {
+      let forms = [src];
+      for (const b of targetBlocks.slice().reverse()) {
+        const variants = [];
+        for (let k = 0; k < b.branchStarts.length && variants.length < 4; k++) {
+          variants.push(src.slice(b.branchStarts[k], b.branchEnds[k]));
+        }
+        if (!b.hasElse) variants.push('');
+        forms = forms
+          .flatMap((t) => variants.map((v) => t.slice(0, b.start) + v + t.slice(b.end)))
+          .slice(0, 8);
+      }
+      const valid = forms
+        .map((t) => t.trim())
+        .filter((t) => t.length >= MIN_LOREBOOK_TEMPLATE_CHARS)
+        .map((t) => extractCbsLiteralAnchors(t))
+        .filter((a) => a.canMatchSafely);
+      if (valid.length > 0) {
+        standaloneForms = valid;
+      }
+    }
+  }
+
   return {
     logicalKey,
     name,
@@ -4610,6 +4669,7 @@ function normalizeLorebookEntry(entry, { disambigKeySuffix = '' } = {}) {
     hasDynamicCbs,
     poolEligible: hasStableMetadataId && !hasDynamicCbs,
     anchors: anchorInfo.anchors,
+    standaloneForms,
     literalNonWsChars: anchorInfo.literalNonWsChars,
     literalRatio: anchorInfo.literalRatio,
     startsWithLiteral: anchorInfo.startsWithLiteral,
@@ -4626,14 +4686,26 @@ function normalizeLorebookEntry(entry, { disambigKeySuffix = '' } = {}) {
  * @param {RisuLorebookEntry[]} rawEntries
  * @returns {LorebookCatalogEntry[]}
  */
-function collectDynamicLorebookCatalog(rawEntries) {
+function collectDynamicLorebookCatalog(rawEntries, diag = null) {
+  if (diag) {
+    diag.lbAlwaysActive = 0;
+    diag.lbCbsUnsafe = 0;
+  }
   if (!Array.isArray(rawEntries) || rawEntries.length === 0) return [];
   const baseCounts = new Map();
   const staged = [];
 
   for (const raw of rawEntries) {
     const firstPass = normalizeLorebookEntry(raw);
-    if (!firstPass || !firstPass.isDynamic || !firstPass.canMatchSafely) continue;
+    if (!firstPass) continue;
+    if (!firstPass.isDynamic) {
+      if (diag) diag.lbAlwaysActive += 1;
+      continue;
+    }
+    if (!firstPass.canMatchSafely && !firstPass.standaloneForms?.length) {
+      if (diag) diag.lbCbsUnsafe += 1;
+      continue;
+    }
     const prevCount = baseCounts.get(firstPass.logicalKey) || 0;
     baseCounts.set(firstPass.logicalKey, prevCount + 1);
     staged.push({ raw, firstPass, occ: prevCount });
@@ -4765,10 +4837,21 @@ function isValidCbsEdgeSlice(slice) {
 
 function normalizeLinesTrimForLorebook(text) {
   return String(text || '')
-    .split('\n')
-    .map((l) => l.trim())
-    .join('\n')
+    .replace(/[^\S\n]*\n\s*/g, '\n')
     .trim();
+}
+
+function matchesStandaloneForm(text, form, anchors = form.anchors) {
+  if (!form.startsWithLiteral && !form.leadingCbsSingleLine) return false;
+  if (!form.endsWithLiteral && !form.trailingCbsSingleLine) return false;
+  const hit = matchAnchorsInOrder(text, anchors);
+  if (!hit) return false;
+  const lead = text.slice(0, hit.firstPos);
+  const tail = text.slice(hit.lastEnd);
+  return (
+    (!lead || (!form.startsWithLiteral && isValidCbsEdgeSlice(lead))) &&
+    (!tail || (!form.endsWithLiteral && isValidCbsEdgeSlice(tail)))
+  );
 }
 
 /**
@@ -4798,37 +4881,33 @@ function matchStandaloneLorebookMessage(content, catalog) {
       continue;
     }
 
-    const canBoundStart = entry.startsWithLiteral || entry.leadingCbsSingleLine;
-    const canBoundEnd = entry.endsWithLiteral || entry.trailingCbsSingleLine;
-    if (!canBoundStart || !canBoundEnd) {
-      continue;
-    }
-
     const maxLen = Math.max(
       entry.cleanedTemplate.length * 3,
       entry.cleanedTemplate.length + MAX_CBS_RENDERED_EXPANSION_CHARS
     );
-    if (normalized.length > maxLen || normalized.length < entry.literalNonWsChars) {
+    if (normalized.length > maxLen) {
       continue;
     }
 
-    const hit = matchAnchorsInOrder(normalized, entry.anchors, 0, maxLen);
-    if (!hit) continue;
-    if (entry.startsWithLiteral) {
-      if (hit.firstPos !== 0) continue;
-    } else if (!isValidCbsEdgeSlice(normalized.slice(0, hit.firstPos))) {
-      continue;
+    const forms = entry.standaloneForms?.length ? entry.standaloneForms : [entry];
+    for (const form of forms) {
+      if (normalized.length < form.literalNonWsChars) {
+        continue;
+      }
+      if (
+        matchesStandaloneForm(normalized, form) ||
+        matchesStandaloneForm(
+          normalizedLinesTrim,
+          form,
+          form.anchors.map(normalizeLinesTrimForLorebook)
+        )
+      ) {
+        return {
+          entry,
+          renderedText: normalized,
+        };
+      }
     }
-    if (entry.endsWithLiteral) {
-      if (hit.lastEnd !== normalized.length) continue;
-    } else if (!isValidCbsEdgeSlice(normalized.slice(hit.lastEnd))) {
-      continue;
-    }
-
-    return {
-      entry,
-      renderedText: normalized,
-    };
   }
 
   return null;
@@ -4856,6 +4935,9 @@ function findPatternBMatchInText(normText, entry, occupiedIntervals) {
   // Pattern B for CBS entries requires unambiguous start & end boundaries (literal boundary or
   // bounded single-line CBS prefix/suffix) so adjacent non-lorebook prose and XML tags (`<lore>`,
   // `</lore>`) are never corrupted (P1-LB-R3).
+  if (!entry.canMatchSafely) {
+    return null;
+  }
   const canBoundStart = entry.startsWithLiteral || entry.leadingCbsSingleLine;
   const canBoundEnd = entry.endsWithLiteral || entry.trailingCbsSingleLine;
   if (!canBoundStart || !canBoundEnd || entry.anchors.length === 0) {
@@ -5067,7 +5149,7 @@ function isPreChatMessageIsolatable(msg, chatMessageIds) {
 function extractDynamicLorebooksFromPreChat(
   rawMessages,
   lorebookEntries,
-  { chatMessageIds = null, chatMeta = null } = {}
+  { chatMessageIds = null, chatMeta = null, diag = null } = {}
 ) {
   const list = Array.isArray(rawMessages) ? rawMessages : [];
   if (list.length === 0 || !Array.isArray(lorebookEntries) || lorebookEntries.length === 0) {
@@ -5082,7 +5164,7 @@ function extractDynamicLorebooksFromPreChat(
     };
   }
 
-  const catalog = collectDynamicLorebookCatalog(lorebookEntries);
+  const catalog = collectDynamicLorebookCatalog(lorebookEntries, diag);
   if (catalog.length === 0) {
     return {
       strippedMessages: list,
@@ -8331,6 +8413,17 @@ function evaluatePostJevEpochReset(hunks, decisions, settings) {
     if (!d) continue;
     const h = hunks[i];
     if (d.action === 'rebase_reset') {
+      // Downgrade non-severe removed hunks (e.g. scrolled-out dynamic lorebooks or cards that
+      // slipped past catalog matching) to `ignore_keep_frozen` so cache prefixes stay intact.
+      if (
+        h?.changeKind === 'removed' &&
+        !d.severeContradiction &&
+        (d.contradictionProb || 0) < (settings?.contradictionRebaseThreshold ?? 0.9) &&
+        (h.prefixShare || 0) < maxChangeRatio
+      ) {
+        d.action = 'ignore_keep_frozen';
+        continue;
+      }
       return { shouldReset: true, reason: 'jev_rebase_reset', hunkId: h?.id };
     }
     if (d.severeContradiction) {
@@ -9475,9 +9568,11 @@ async function processRequestTurn(args) {
     return result;
   }
 
+  const catalogDiag = {};
   const ext = extractDynamicLorebooksFromPreChat(raw, isolated ? lorebookEntries : [], {
     chatMessageIds,
     chatMeta,
+    diag: catalogDiag,
   });
   const clean = ext.strippedMessages;
   const position = cfg.insertPosition || DEFAULT_SETTINGS.insertPosition;
@@ -9662,6 +9757,7 @@ async function processRequestTurn(args) {
     messages: assembleBaselineMessages(state),
     diag: {
       ...(result.diag || {}),
+      ...catalogDiag,
       lbDynamicCatalog: ext.catalogSize,
       lorebookPatternA: ext.patternACount,
       lorebookPatternB: ext.patternBCount,

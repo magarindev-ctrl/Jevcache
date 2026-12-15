@@ -11,7 +11,7 @@ import {
   extractDynamicLorebooksFromPreChat,
 } from '../src/lorebook.js';
 import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
-import { processRequestTurn } from '../src/rebuilder.js';
+import { evaluatePostJevEpochReset, processRequestTurn } from '../src/rebuilder.js';
 import {
   detectRewrittenHistory,
   getTailSlotLockReason,
@@ -949,4 +949,233 @@ test('v0.5.1: markerless sendChatAsSystem (no NewChat) separates preChat vs chat
   assert.equal(h3b.diag.frozenMemorySlots, 1, 'Early rebase without prior tailPlan must freeze heavy memory immediately via tail_layout');
   assert.equal(h3b.diag.jevCallsUsed, 1);
   assert.deepEqual(h3b.diag.jevStages, ['tail_layout']);
+});
+
+test('v0.5.2: large character lorebooks (>24 CBS anchors, <user>/<char>, multiline {{#if}}/{{#when}}/{{:else}}, blank-line drift, conditional decorators) isolate via Pattern A', async () => {
+  const longCard = [
+    '### Hibiki Amane (히비키 아마네) / Celesphonia (셀레스포니아)',
+    '',
+    '#### Essence',
+    ...Array.from(
+      { length: 34 },
+      (_, i) =>
+        `- Trait ${i}: respects {{user}} and guards <char> while <user> trusts {{char}} in combat.`
+    ),
+    'End of character profile.',
+  ].join('\n');
+
+  const render = (tpl) =>
+    tpl
+      .replace(/\{\{user\}\}|<user>/gi, '진솔')
+      .replace(/\{\{char\}\}|<char>/gi, '하은')
+      .replace(/\n+/g, '\n  ');
+
+  // 1. >24 CBS anchors + <user>/<char> + blank-line & trailing-space drift + @@activate_only_after on alwaysActive
+  const diag = {};
+  const renderedLong = render(longCard);
+  const extLong = extractDynamicLorebooksFromPreChat(
+    [
+      { role: 'system', content: 'Core world rules. '.repeat(20) },
+      { role: 'system', removable: true, memo: 'lorebook', content: renderedLong },
+      { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+    ],
+    [
+      { id: 'static-1', comment: 'Always On', alwaysActive: true, content: 'Static world lorebook entry text.' },
+      { id: 'unsafe-1', comment: 'Pure CBS', alwaysActive: false, content: '{{getvar::opaque_status_blob}}' },
+      {
+        id: 'amane-1',
+        comment: 'Hibiki Amane',
+        alwaysActive: true,
+        content: `@@activate_only_after 2\n${longCard}`,
+      },
+    ],
+    { chatMessageIds: new Set(['u1']), diag }
+  );
+  assert.equal(extLong.patternACount, 1, 'Large >24-anchor character lorebook must isolate via Pattern A');
+  assert.equal(extLong.patternBCount, 0);
+  assert.equal(extLong.extractedEntries[0].poolEligible, true, '<user>/<char>/{{user}}/{{char}} only stays poolEligible');
+  assert.deepEqual(diag, { lbAlwaysActive: 1, lbCbsUnsafe: 1 });
+
+  // 2. Leading {{#when}} + trailing {{#if}}...{{:else}}...{{/if}} + full {{#if_pure}} wrapper
+  const leadCond = '{{#when::flag}}\nIntro notes for {{char}} and allies.\n{{/when}}\n';
+  const trailCond =
+    '\n{{#if {{greater::affection::50}}}}\nHigh affection secret about {{user}}.\n{{:else}}\nCautious stance toward {{user}}.\n{{/if}}';
+  const condEntry = { id: 'amane-cond', comment: 'Amane Cond', alwaysActive: false, content: leadCond + longCard + trailCond };
+  const wrapperEntry = {
+    id: 'amane-wrap',
+    comment: 'Amane Wrap',
+    alwaysActive: false,
+    content: `{{#if_pure true}}\n${longCard}\n{{/if}}`,
+  };
+
+  for (const leadOut of ['', 'Intro notes for 하은 and allies.\n']) {
+    for (const trailOut of [
+      '\nHigh affection secret about 진솔.',
+      '\nCautious stance toward 진솔.',
+    ]) {
+      const rendered = render(leadOut + longCard + trailOut);
+      const ext = extractDynamicLorebooksFromPreChat(
+        [
+          { role: 'system', removable: true, memo: 'lorebook', content: rendered },
+          { role: 'user', memo: 'u1', removable: true, content: 'hi' },
+        ],
+        [condEntry],
+        { chatMessageIds: new Set(['u1']) }
+      );
+      assert.equal(ext.patternACount, 1, `Conditional edge combination must match Pattern A`);
+    }
+  }
+
+  // Unrelated trailing system instruction must STILL be rejected on Pattern A
+  const poisoned = extractDynamicLorebooksFromPreChat(
+    [
+      { role: 'system', removable: true, memo: 'lorebook', content: `${render(longCard)}\nReply in Korean only.` },
+      { role: 'user', memo: 'u1', removable: true, content: 'hi' },
+    ],
+    [condEntry, wrapperEntry],
+    { chatMessageIds: new Set(['u1']) }
+  );
+  assert.equal(poisoned.patternACount, 0, 'Unrelated trailing instructions must never match Pattern A');
+  assert.equal(poisoned.patternBCount, 0, 'Standalone-only wrapper entry must stay excluded from Pattern B');
+
+  // Whole-card {{#if_pure}} wrapper matches Pattern A cleanly (also without memo when followed by static preChat card)
+  const extWrap = extractDynamicLorebooksFromPreChat(
+    [
+      { role: 'system', removable: true, content: render(longCard) },
+      { role: 'system', content: '<character_persona_and_initiative>\nStatic directives.\n</character_persona_and_initiative>' },
+      { role: 'user', memo: 'u1', removable: true, content: 'hi' },
+    ],
+    [wrapperEntry],
+    { chatMessageIds: new Set(['u1']) }
+  );
+  assert.equal(extWrap.patternACount, 1);
+
+  // 3. Stale v0.5.1 baseline (lorebookIsolationVersion: 1) cleanly upgrades once on v0.5.2
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const coreSys = { role: 'system', content: 'Core world rules. '.repeat(30) };
+  const turn1 = await processRequestTurn({
+    scopeKey: 'v052-upgrade',
+    currRawMessages: [
+      coreSys,
+      { role: 'system', removable: true, memo: 'lorebook', content: renderedLong },
+      { role: 'user', memo: 'u1', removable: true, content: 'turn 1' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    lorebookEntries: [{ id: 'amane-1', comment: 'Hibiki Amane', alwaysActive: false, content: longCard }],
+    lorebookCatalogLoaded: true,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-v052',
+    nowMs: 10_000,
+  });
+  assert.equal(turn1.diag.lorebookPatternA, 1);
+  assert.equal(turn1.diag.lbAlwaysActive, 0);
+  assert.equal(turn1.diag.lbCbsUnsafe, 0);
+
+  const simulatedV051Prev = { ...turn1.nextScopeState, lorebookIsolationVersion: 1 };
+  const turn2 = await processRequestTurn({
+    scopeKey: 'v052-upgrade',
+    currRawMessages: [
+      coreSys,
+      { role: 'system', removable: true, memo: 'lorebook', content: renderedLong },
+      { role: 'user', memo: 'u1', removable: true, content: 'turn 1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'reply 1' },
+      { role: 'user', memo: 'u2', removable: true, content: 'turn 2' },
+    ],
+    prevScopeState: simulatedV051Prev,
+    chatMessageIds: chatIds,
+    lorebookEntries: [{ id: 'amane-1', comment: 'Hibiki Amane', alwaysActive: false, content: longCard }],
+    lorebookCatalogLoaded: true,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-v052',
+    nowMs: 20_000,
+  });
+  assert.equal(turn2.outcome, 'auto_rebase');
+  assert.equal(turn2.reason, 'dynamic_lorebook_baseline_upgrade');
+  assert.equal(turn2.diag.lorebookPatternA, 1);
+});
+
+test('v0.5.2: non-severe removed hunks downgrade Jev rebase_reset to ignore_keep_frozen and preserve #1 system prefix', async () => {
+  // 1. Unit boundary checks on evaluatePostJevEpochReset
+  const cases = [
+    { changeKind: 'removed', contradictionProb: 0.63, prefixShare: 0.2365, expectReset: false, expectAction: 'ignore_keep_frozen' },
+    { changeKind: 'removed', contradictionProb: 0.9, prefixShare: 0.02, expectReset: true, expectAction: 'rebase_reset' },
+    { changeKind: 'removed', contradictionProb: 0.4, prefixShare: 0.3, expectReset: true, expectAction: 'rebase_reset' },
+    { changeKind: 'modified', contradictionProb: 0.63, prefixShare: 0.02, expectReset: true, expectAction: 'rebase_reset' },
+  ];
+  for (const tc of cases) {
+    const decision = {
+      hunkId: 'h0',
+      action: 'rebase_reset',
+      contradictionProb: tc.contradictionProb,
+      severeContradiction: tc.contradictionProb >= 0.9,
+    };
+    const res = evaluatePostJevEpochReset(
+      [{ id: 'h0', changeKind: tc.changeKind, prefixShare: tc.prefixShare }],
+      [decision],
+      DEFAULT_SETTINGS
+    );
+    assert.equal(res.shouldReset, tc.expectReset);
+    assert.equal(decision.action, tc.expectAction);
+  }
+
+  // 2. Full processRequestTurn E2E: 7 removed cards returning rebase_reset (contradiction 0.63) stay frozen with 100% intact prefix
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const bigCore = { role: 'system', content: 'Stable system narrator core rules. '.repeat(3000) };
+  const sevenCards = Array.from({ length: 7 }, (_, i) => ({
+    role: 'system',
+    content: `### Unmatched Card ${i}\n${`Character background detail ${i}. `.repeat(120)}`,
+  }));
+  const mockJevRebase = async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    latencyMs: 50,
+    usage: { inputTokens: 500, outputTokens: 20, costUsd: 0.0001 },
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'rebase_reset',
+      actionConfidence: 0.85,
+      boundaryLevel: 'L4_message',
+      sourceCategory: 'lorebook',
+      contradictionProb: 0.62,
+      severeContradiction: false,
+      priorityScore: 1,
+    })),
+  });
+
+  const t1 = await processRequestTurn({
+    scopeKey: 'v052-removed-guard',
+    currRawMessages: [bigCore, ...sevenCards, { role: 'user', memo: 'u1', content: 'turn 1' }],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-v052',
+    evaluateJevFn: mockJevRebase,
+    nowMs: 10_000,
+  });
+  const t2 = await processRequestTurn({
+    scopeKey: 'v052-removed-guard',
+    currRawMessages: [
+      bigCore,
+      { role: 'user', memo: 'u1', content: 'turn 1' },
+      { role: 'assistant', memo: 'a1', content: 'reply 1' },
+      { role: 'user', memo: 'u2', content: 'turn 2' },
+    ],
+    prevScopeState: t1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-v052',
+    evaluateJevFn: mockJevRebase,
+    nowMs: 20_000,
+  });
+
+  assert.equal(t2.prefixPreserved, true, 'Removed non-severe lorebooks must NOT trigger jev_rebase_reset');
+  assert.notEqual(t2.outcome, 'auto_rebase');
+  assert.equal(t2.jevResult.decisions.length, 7);
+  assert.ok(t2.jevResult.decisions.every((d) => d.action === 'ignore_keep_frozen'));
+  assert.deepEqual(
+    t2.messages.slice(0, t1.messages.length),
+    t1.messages,
+    'Frozen prefix including #1 system must stay 100% byte-identical'
+  );
 });
