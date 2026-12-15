@@ -3359,3 +3359,151 @@ test('v0.4.10: rescuedAnchors chat overlap under sendChatAsSystem, globalLore + 
     );
   }
 });
+
+test('v0.4.11: re-entrant self-output guard prevents mid-Set rebind double-invocation from corrupting ScopeState or breaking next-turn prefix', async () => {
+  const local = new Map();
+  const plugin = new Map();
+  const hooks = new Set();
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const user = (content, extra = {}) => ({ role: 'user', content, ...extra });
+  const bot = (content, extra = {}) => ({ role: 'assistant', content, ...extra });
+
+  let chatMessages = [
+    { role: 'user', data: '첫 번째 질문입니다.', chatId: 'c1' },
+    { role: 'assistant', data: '첫 번째 답변입니다.', chatId: 'c2' },
+    { role: 'user', data: '두 번째 질문입니다.', chatId: 'c3' },
+  ];
+  let now = 1_750_000_000_000;
+
+  const api = {
+    getCurrentCharacterIndex: async () => 0,
+    getCurrentChatIndex: async () => 0,
+    getCharacterFromIndex: async () => ({ chaId: 'char-reent', name: '하은' }),
+    getChatFromIndex: async () => ({ id: 'chat-reent', message: chatMessages }),
+    getCurrentLorebookEntries: async () => [],
+    requestPluginPermission: async () => true,
+    addRisuReplacer: async (_type, fn) => {
+      hooks.add(fn);
+      return true;
+    },
+    removeRisuReplacer: async (_type, fn) => {
+      hooks.delete(fn);
+      return true;
+    },
+    pluginStorage: makeMapDriver(plugin),
+    localStorage: makeMapDriver(local),
+  };
+
+  // Start with a short postFirstReqDelayMs so rebind fires WHILE the slow sibling memory plugin is awaiting!
+  const ctrl = await initJevcachePlugin({
+    api,
+    rebindDelayMs: 0,
+    secondaryRebindDelayMs: 0,
+    postFirstReqDelayMs: 25,
+    nowFn: () => now,
+  });
+  await ctrl.saveSettings({
+    ...DEFAULT_SETTINGS,
+    enabled: true,
+    debugLogging: true,
+    preChatSystemPromotion: 'smart',
+    hoistSystemPreChat: true,
+    tailOptimizationEnabled: false,
+  });
+  await ctrl.saveApiKey('sk-or-v1-test1234', 'openrouter');
+
+  // Register a slow sibling memory plugin AFTER Jevcache (takes 60ms > 25ms rebind timer!)
+  // that appends a trailing `role: 'system'` RAG block — reproducing exact `02:12:09 -> 02:12:17`!
+  const slowMemoryPlugin = async (msgs) => {
+    await new Promise((r) => setTimeout(r, 60));
+    return [...msgs, sys('### External Memory Retrieval\nRetrieved long-term memory block.')];
+  };
+  await api.addRisuReplacer('beforeRequest', slowMemoryPlugin);
+
+  const runBeforeRequestChain = async (initialMsgs) => {
+    let cur = initialMsgs;
+    for (const fn of hooks) {
+      cur = await fn(cur, 'model');
+    }
+    return cur;
+  };
+
+  const makeRaw = (turns) => [
+    sys(STATIC_SYSTEM_PREFIX),
+    user('# Overall\nStatic OOC setting block.'),
+    bot('Understood.'),
+    sys('# Character Setting A\nDetailed character background block A.'),
+    sys('# Character Setting B\nDetailed character background block B.'),
+    sys('# Character Setting C\nDetailed character background block C.'),
+    ...turns,
+    user('Post card'),
+  ];
+
+  // Turn 1: Jevcache runs BEFORE slowMemoryPlugin -> rebind fires mid-iteration at 25ms ->
+  // JavaScript Set visits Jevcache a SECOND time after slowMemoryPlugin appends trailing `role: 'system'`!
+  const turn1Out = await runBeforeRequestChain(
+    makeRaw([
+      user('첫 번째 질문입니다.', { memo: 'c1', removable: true }),
+      bot('첫 번째 답변입니다.', { memo: 'c2', removable: true }),
+      user('두 번째 질문입니다.', { memo: 'c3', removable: true }),
+    ])
+  );
+
+  // Verify trailing `role: 'system'` card appended by slowMemoryPlugin was sealed cleanly to `user`
+  assert.equal(
+    turn1Out[turn1Out.length - 1].role,
+    'user',
+    'v0.4.11: Re-entrant guard must seal trailing role:system card appended by slow sibling plugin'
+  );
+  const logs1 = await ctrl.getLogs();
+  assert.ok(
+    logs1.some((l) => l.event === 'request.passthrough' && l.details?.reason === 'reentrant_own_output_sealed'),
+    'v0.4.11: Second invocation inside same Set iteration must trigger reentrant_own_output_sealed without corrupting ScopeState'
+  );
+
+  // Turn 2 (now slowMemoryPlugin runs BEFORE Jevcache!): must preserve #1 system prefix cleanly
+  // with ZERO false `change_ratio_exceeded` (1.1473) auto_rebase!
+  now += 40_000;
+  chatMessages = [
+    ...chatMessages,
+    { role: 'assistant', data: '두 번째 답변입니다.', chatId: 'c4' },
+    { role: 'user', data: '세 번째 질문입니다.', chatId: 'c5' },
+  ];
+  const turn2Out = await runBeforeRequestChain(
+    makeRaw([
+      user('첫 번째 질문입니다.', { memo: 'c1', removable: true }),
+      bot('첫 번째 답변입니다.', { memo: 'c2', removable: true }),
+      user('두 번째 질문입니다.', { memo: 'c3', removable: true }),
+      bot('두 번째 답변입니다.', { memo: 'c4', removable: true }),
+      user('세 번째 질문입니다.', { memo: 'c5', removable: true }),
+    ])
+  );
+  const logs2 = await ctrl.getLogs();
+  const latestLog = logs2[0];
+  assert.notEqual(
+    latestLog.details?.reason,
+    'change_ratio_exceeded',
+    'v0.4.11: Turn 2 after mid-Set rebind must NEVER falsely fire change_ratio_exceeded'
+  );
+  assert.equal(
+    latestLog.details?.prefixPreserved,
+    true,
+    'v0.4.11: Turn 2 must preserve the frozen #1 system prefix byte-identically'
+  );
+  // Leading system messages must be 100% byte-identical between Turn 1 and Turn 2!
+  const leadSys1 = [];
+  for (const m of turn1Out) {
+    if (m.role !== 'system') break;
+    leadSys1.push(m.content);
+  }
+  const leadSys2 = [];
+  for (const m of turn2Out) {
+    if (m.role !== 'system') break;
+    leadSys2.push(m.content);
+  }
+  assert.deepEqual(
+    leadSys2,
+    leadSys1,
+    'v0.4.11: Leading system prefix sent to LLM must stay 100% byte-identical from Turn 1 -> Turn 2'
+  );
+});

@@ -30,6 +30,7 @@ import {
   multimodalFingerprint,
   rawMessagesHash,
   resolveChatScope,
+  sealPostPreChatSystemRoles,
 } from './scope.js';
 import { processRequestTurn } from './rebuilder.js';
 import { createSettingsUI } from './ui.js';
@@ -92,6 +93,7 @@ export function createJevcacheController(api, options = {}) {
   // unverified unmarked post/pre assistant template cards, preserving H6 cross-chat isolation).
   const pendingTemplateCardObsByScope = new Map();
   const confirmedTemplateCardsByScope = new Map();
+  const lastEmittedTransformByScope = new Map();
   const recentPassthroughLogAt = new Map();
   const hookTelemetry = {
     registrationState: 'unregistered',
@@ -2550,6 +2552,7 @@ export function createJevcacheController(api, options = {}) {
       knownScopeLiveIds.clear();
       knownScopeTurnFps.clear();
       pendingTemplateCardObsByScope.clear();
+      lastEmittedTransformByScope.clear();
       if (clearConfirmedTemplates) {
         confirmedTemplateCardsByScope.clear();
       }
@@ -2559,6 +2562,7 @@ export function createJevcacheController(api, options = {}) {
     knownScopeTurnFps.delete(scopeKey);
     lastAdmittedCacheKeyByScope.delete(scopeKey);
     pendingTemplateCardObsByScope.delete(scopeKey);
+    lastEmittedTransformByScope.delete(scopeKey);
     if (clearConfirmedTemplates) {
       confirmedTemplateCardsByScope.delete(scopeKey);
     }
@@ -2818,6 +2822,72 @@ export function createJevcacheController(api, options = {}) {
             );
             return cloneMessages(messages);
           }
+
+          // Re-entrant self-output guard: if a slow async sibling `beforeRequest` plugin (e.g.
+          // external RAG/memory taking 5-25s) was running while a deferred `Set` rebind fired,
+          // JavaScript `Set` iteration visits Jevcache a SECOND time on its own already-transformed
+          // output. Never corrupt `ScopeState`/`lastRawMessages`; seal any trailing `role: 'system'`
+          // cards appended by that sibling plugin and return cleanly.
+          const countLeadingSys = (arr) => {
+            if (!Array.isArray(arr)) return 0;
+            let n = 0;
+            while (n < arr.length && arr[n]?.role === 'system') n += 1;
+            return n;
+          };
+          const currLeadSysCount = countLeadingSys(messages);
+          const lastEmitted = lastEmittedTransformByScope.get(scope.scopeKey) || null;
+          let reentrantMatchReason = null;
+          if (messages.some(isJevcacheSyntheticMessage)) {
+            reentrantMatchReason = 'synthetic_marker';
+          } else if (
+            lastEmitted &&
+            lastEmitted.hasTransformedLayout &&
+            execNowMs - lastEmitted.emittedAtMs <= 120_000 &&
+            currLeadSysCount >= Math.max(3, lastEmitted.leadSysCount - 2) &&
+            currLeadSysCount > lastEmitted.rawLeadSysCount &&
+            lastEmitted.leadSysHashSet.size > 0
+          ) {
+            let matchedHashes = 0;
+            const seenHit = new Set();
+            for (let i = 0; i < currLeadSysCount; i++) {
+              const h = hashText(String(messages[i]?.content || '').trim());
+              if (lastEmitted.leadSysHashSet.has(h) && !seenHit.has(h)) {
+                seenHit.add(h);
+                matchedHashes += 1;
+              }
+            }
+            if (matchedHashes >= Math.ceil(lastEmitted.leadSysHashSet.size * 0.8)) {
+              reentrantMatchReason = 'hoisted_prefix_match';
+            }
+          }
+          if (reentrantMatchReason) {
+            const shouldSealAfterLead = Boolean(
+              lastEmitted
+                ? lastEmitted.hoistToTop
+                : settings.preChatSystemPromotion !== 'off' && settings.hoistSystemPreChat !== false
+            );
+            const headPart = cloneMessages(messages.slice(0, currLeadSysCount));
+            const tailPart = messages.slice(currLeadSysCount);
+            const sealedTail = shouldSealAfterLead
+              ? sealPostPreChatSystemRoles(tailPart, true)
+              : { messages: cloneMessages(tailPart), demotedCount: 0 };
+            await recordPassthrough(
+              'reentrant_guard',
+              'reentrant_own_output_sealed',
+              {
+                scopeKey: scope.scopeKey,
+                modelMode,
+                messageCount: messages.length,
+                rawHash,
+                matchReason: reentrantMatchReason,
+                leadSysCount: currLeadSysCount,
+                sealedAfterLeadSys: sealedTail.demotedCount,
+              },
+              debugLoggingEnabled,
+              'info'
+            );
+            return [...headPart, ...sealedTail.messages];
+          }
           const correspondence = evaluateScopeStoreCorrespondenceMismatch(
             incomingTurns,
             scope,
@@ -2887,18 +2957,12 @@ export function createJevcacheController(api, options = {}) {
           });
 
           const currentHookOrder = getHookOrder ? getHookOrder() : null;
-          const countLeadingSys = (arr) => {
-            if (!Array.isArray(arr)) return 0;
-            let n = 0;
-            while (n < arr.length && arr[n]?.role === 'system') n += 1;
-            return n;
-          };
           const hookOrderShifted = Boolean(
             prevScopeState &&
               prevScopeState.baselineHookOrder &&
               currentHookOrder &&
               prevScopeState.baselineHookOrder !== currentHookOrder &&
-              countLeadingSys(messages) > countLeadingSys(prevScopeState.lastRawMessages)
+              currLeadSysCount > countLeadingSys(prevScopeState.lastRawMessages)
           );
 
           const result = await processRequestTurn({
@@ -3016,6 +3080,45 @@ export function createJevcacheController(api, options = {}) {
           }
 
           const outputMessages = isStale || scopePersistFailed ? cloneMessages(messages) : result.messages;
+
+          if (
+            !isStale &&
+            !scopePersistFailed &&
+            result.outcome !== 'fail_open' &&
+            result.outcome !== 'passthrough_empty' &&
+            Array.isArray(outputMessages) &&
+            outputMessages.length > 0
+          ) {
+            const outLeadSys = countLeadingSys(outputMessages);
+            const leadSysHashSet = new Set();
+            for (let i = 0; i < outLeadSys; i++) {
+              leadSysHashSet.add(hashText(String(outputMessages[i]?.content || '').trim()));
+            }
+            const nextSt = result.nextScopeState;
+            const hasTransformedLayout = Boolean(
+              (nextSt?.promotedSystemCount || 0) > 0 ||
+                (nextSt?.hoistedSystemCount || 0) > 0 ||
+                (nextSt?.sealedTailSystemCount || 0) > 0 ||
+                (Array.isArray(nextSt?.frozenTailSlots) && nextSt.frozenTailSlots.length > 0) ||
+                outLeadSys > currLeadSysCount ||
+                outputMessages.some(isJevcacheSyntheticMessage)
+            );
+            lastEmittedTransformByScope.set(scope.scopeKey, {
+              emittedAtMs: execNowMs,
+              rawLeadSysCount: currLeadSysCount,
+              leadSysCount: outLeadSys,
+              leadSysHashSet,
+              hasTransformedLayout,
+              hoistToTop: Boolean(
+                nextSt?.hoistSystemPreChat ??
+                  (settings.preChatSystemPromotion !== 'off' && settings.hoistSystemPreChat !== false)
+              ),
+            });
+            while (lastEmittedTransformByScope.size > 64) {
+              const oldestKey = lastEmittedTransformByScope.keys().next().value;
+              if (oldestKey !== undefined) lastEmittedTransformByScope.delete(oldestKey);
+            }
+          }
 
           // Never populate recentRawCache if config/generation changed in-flight (M5-R1/M5-R2),
           // if scope persistence failed (ST-1), if the turn failed open, or if the committed
@@ -3533,7 +3636,7 @@ export function createJevcacheController(api, options = {}) {
 
 const DEFAULT_LATE_REBIND_DELAY_MS = 2500;
 const DEFAULT_SECONDARY_REBIND_DELAY_MS = 8000;
-const DEFAULT_POST_FIRST_REQ_REBIND_DELAY_MS = 1500;
+const DEFAULT_POST_FIRST_REQ_REBIND_DELAY_MS = 30000;
 
 /**
  * @param {{
