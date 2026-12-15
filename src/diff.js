@@ -1514,20 +1514,21 @@ export function hasFrozenTailSlotChanges(
   prevRawMessages,
   currRawMessages,
   frozenTailSlots,
-  { tailPlan = null, prevPostMessages = null, currPostMessages = null } = {}
+  { tailPlan = null, prevPostMessages = null, currPostMessages = null, ctx = null } = {}
 ) {
   const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
   const slots = Array.isArray(frozenTailSlots) ? frozenTailSlots : [];
   if (slots.length === 0) return false;
 
+  const prevCtx = ctx ? { chatMessageIds: ctx.chatMessageIds, chatMeta: ctx.chatMeta } : undefined;
   const prevMatch =
     tailPlan && Array.isArray(prevPostMessages)
-      ? matchTailSlotsInPostMessages(tailPlan, prevPostMessages).matchesByNegOffset
+      ? matchTailSlotsInPostMessages(tailPlan, prevPostMessages, prevCtx).matchesByNegOffset
       : null;
   const currMatch =
     tailPlan && Array.isArray(currPostMessages)
-      ? matchTailSlotsInPostMessages(tailPlan, currPostMessages).matchesByNegOffset
+      ? matchTailSlotsInPostMessages(tailPlan, currPostMessages, ctx || undefined).matchesByNegOffset
       : null;
 
   for (const slot of slots) {
@@ -1565,6 +1566,7 @@ export function extractFrozenTailSlotDiffs(
     tailPlan = null,
     prevPostMessages = null,
     currPostMessages = null,
+    ctx = null,
   } = {}
 ) {
   const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
@@ -1580,13 +1582,14 @@ export function extractFrozenTailSlotDiffs(
     return { hunks, changedChars, baselineRefs, slotStats };
   }
 
+  const prevCtx = ctx ? { chatMessageIds: ctx.chatMessageIds, chatMeta: ctx.chatMeta } : undefined;
   const prevMatch =
     tailPlan && Array.isArray(prevPostMessages)
-      ? matchTailSlotsInPostMessages(tailPlan, prevPostMessages).matchesByNegOffset
+      ? matchTailSlotsInPostMessages(tailPlan, prevPostMessages, prevCtx).matchesByNegOffset
       : null;
   const currMatch =
     tailPlan && Array.isArray(currPostMessages)
-      ? matchTailSlotsInPostMessages(tailPlan, currPostMessages).matchesByNegOffset
+      ? matchTailSlotsInPostMessages(tailPlan, currPostMessages, ctx || undefined).matchesByNegOffset
       : null;
 
   const ordered = [...slots].sort((a, b) => Number(b?.negOffset || 0) - Number(a?.negOffset || 0));

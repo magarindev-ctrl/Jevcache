@@ -711,7 +711,7 @@ function buildTailPlanFromDecisions(
 function buildFrozenTailSlotsFromPlan(
   tailPlan,
   currRawMessages,
-  { rawPostMessages = null, hasPriorNonSystem = false } = {}
+  { rawPostMessages = null, hasPriorNonSystem = false, ctx = null } = {}
 ) {
   const list = Array.isArray(currRawMessages) ? currRawMessages : [];
   const rawPost = Array.isArray(rawPostMessages)
@@ -724,7 +724,7 @@ function buildFrozenTailSlotsFromPlan(
       keptEstimatedTokens: 0,
     };
   }
-  const part = partitionPostMessagesByTailPlan(rawPost, tailPlan, { hasPriorNonSystem });
+  const part = partitionPostMessagesByTailPlan(rawPost, tailPlan, { hasPriorNonSystem, ctx });
   const strippedSet = new Set(part.strippedNegOffsets);
   const matchedByNeg = part.matchedByNegOffset || new Map();
   const frozenTailSlots = [];
@@ -1075,6 +1075,21 @@ function assembleBaselineMessages(state) {
   ];
 }
 
+function makeTailContext(
+  raw,
+  chatMessageIds,
+  chatMeta,
+  active = findActiveTurn(raw, chatMessageIds, chatMeta)
+) {
+  const activeTurnIndex = Number.isInteger(active?.index) ? active.index : -1;
+  return {
+    chatMessageIds,
+    chatMeta,
+    activeTurnIndex,
+    activeNeg: activeTurnIndex >= 0 ? raw.length - activeTurnIndex : -1,
+  };
+}
+
 /**
  * Build a fresh Epoch 0 baseline state from current raw messages.
  * Optionally preserves a learned caching blueprint, rolling 3-turn history, and validated tailPlan
@@ -1100,6 +1115,7 @@ function buildBaselineState(
     Number.isInteger(detectedPostCount) && detectedPostCount > 0 ? detectedPostCount : null;
   const zone = extractPrefixZone(currRawMessages, chatMessageIds, null, chatMeta, postOverride);
   const activeTurn = findActiveTurn(currRawMessages, chatMessageIds, chatMeta);
+  const ctx = makeTailContext(currRawMessages, chatMessageIds, chatMeta, activeTurn);
   const hasLaterNonSystem = [...zone.chatMessages, ...zone.postMessages].some(
     (m) => m && m.role !== 'system'
   );
@@ -1123,12 +1139,13 @@ function buildBaselineState(
     tailOptEnabled &&
     baselineTailPostCount > 0 &&
     preservedTailPlan &&
-    validateTailPlan(preservedTailPlan, currRawMessages, baselineTailPostCount)
+    validateTailPlan(preservedTailPlan, currRawMessages, baselineTailPostCount, ctx)
   ) {
     tailPlan = JSON.parse(JSON.stringify(preservedTailPlan));
     const built = buildFrozenTailSlotsFromPlan(tailPlan, currRawMessages, {
       rawPostMessages: zone.postMessages,
       hasPriorNonSystem: hasPriorNonSystemChat,
+      ctx,
     });
     frozenTailSlots = built.frozenTailSlots;
     outPostMessages = built.keptPostMessages;
@@ -1241,7 +1258,12 @@ function buildResetState(
     reason !== 'tail_optimization_toggled' &&
     planPostCount > 0 &&
     candidatePlan &&
-    validateTailPlan(candidatePlan, currRawMessages, planPostCount)
+    validateTailPlan(
+      candidatePlan,
+      currRawMessages,
+      planPostCount,
+      makeTailContext(currRawMessages, chatMessageIds, chatMeta)
+    )
   ) {
     carriedTailPlan = candidatePlan;
   }
@@ -1272,6 +1294,7 @@ async function applyBaselineTailLayoutIfHeavy({
   baselineState,
   rawList,
   chatMessageIds,
+  chatMeta = null,
   activeUser,
   tailOptEnabled,
   apiKey,
@@ -1296,10 +1319,8 @@ async function applyBaselineTailLayoutIfHeavy({
   }
 
   const postCount = baselineState.lastPostMessages.length;
-  const analysis = analyzeSingleTurnTailSlots(rawList, postCount, {
-    chatMessageIds,
-    activeTurnIndex: activeUser?.index ?? -1,
-  });
+  const ctx = makeTailContext(rawList, chatMessageIds, chatMeta, activeUser);
+  const analysis = analyzeSingleTurnTailSlots(rawList, postCount, ctx);
 
   if (
     analysis.candidateSlots.length === 0 ||
@@ -1343,6 +1364,7 @@ async function applyBaselineTailLayoutIfHeavy({
   const built = buildFrozenTailSlotsFromPlan(planned, rawList, {
     rawPostMessages: rawPostSlice,
     hasPriorNonSystem,
+    ctx,
   });
   const sealedKeptPost = sealPostPreChatSystemRoles(
     built.keptPostMessages,
@@ -1617,6 +1639,7 @@ export async function processRequestTurn(args) {
     chatMessageIds,
     chatMeta,
     diag: catalogDiag,
+    scanDiag: catalogDiag,
   });
   const clean = ext.strippedMessages;
   const position = cfg.insertPosition || DEFAULT_SETTINGS.insertPosition;
@@ -1850,6 +1873,7 @@ async function processTurnCore({
   const maxJevCalls = resolveMaxJevCalls(settings);
   const currRawHash = originalHash ?? rawMessagesHash(rawList);
   const activeUser = findActiveTurn(rawList, chatMessageIds, chatMeta);
+  const ctx = makeTailContext(rawList, chatMessageIds, chatMeta, activeUser);
   const storeChatIdsCount = chatMeta?.allChatIds ? chatMeta.allChatIds.size : liveChatMessageIds ? liveChatMessageIds.size : 0;
   const currStoreCount = Number(chatMeta?.storeMessageCount || storeChatIdsCount || 0);
   const prevStoreCount = Number(prevScopeState?.lastStoreMessageCount || 0);
@@ -1898,6 +1922,7 @@ async function processTurnCore({
           baselineState: baseFresh,
           rawList,
           chatMessageIds,
+          chatMeta,
           activeUser,
           tailOptEnabled,
           apiKey,
@@ -2031,6 +2056,7 @@ async function processTurnCore({
           baselineState: baseFresh,
           rawList,
           chatMessageIds,
+          chatMeta,
           activeUser,
           tailOptEnabled,
           apiKey,
@@ -2135,12 +2161,13 @@ async function processTurnCore({
         tailOptEnabled &&
         contTailPostCount > 0 &&
         prevScopeState.tailPlan &&
-        validateTailPlan(prevScopeState.tailPlan, rawList, contTailPostCount)
+        validateTailPlan(prevScopeState.tailPlan, rawList, contTailPostCount, ctx)
           ? prevScopeState.tailPlan
           : null;
       const contHasPriorNonSystem = fast.newTailMessages.some((m) => m && m.role !== 'system');
       const rawContPost = partitionPostMessagesByTailPlan(fast.postMessages, contPlan, {
         hasPriorNonSystem: contHasPriorNonSystem,
+        ctx,
       }).keptPostMessages;
       const contTailSealed = sealPostPreChatSystemRoles(fast.newTailMessages, hoistToTop).messages;
       const contPost = sealPostPreChatSystemRoles(rawContPost, hoistToTop).messages;
@@ -2227,6 +2254,7 @@ async function processTurnCore({
         baselineState: baseFresh,
         rawList,
         chatMessageIds,
+        chatMeta,
         activeUser,
         tailOptEnabled,
         apiKey,
@@ -2359,11 +2387,11 @@ async function processTurnCore({
   const nativeTailPlanValidNatural =
     hasExistingNativeTailPlan &&
     naturalPostCount > 0 &&
-    validateTailPlan(workingPrev.tailPlan, rawList, naturalPostCount);
+    validateTailPlan(workingPrev.tailPlan, rawList, naturalPostCount, ctx);
   const nativeTailPlanValidFallback =
     hasExistingNativeTailPlan &&
     !nativeTailPlanValidNatural &&
-    validateTailPlan(workingPrev.tailPlan, rawList, workingPrev.tailPlan.postCount);
+    validateTailPlan(workingPrev.tailPlan, rawList, workingPrev.tailPlan.postCount, ctx);
   const hasActiveNativeTailPlan = nativeTailPlanValidNatural || nativeTailPlanValidFallback;
 
   // Detect or validate a shifted trailing post-chat suffix ONLY when no active `native_post`
@@ -2403,7 +2431,7 @@ async function processTurnCore({
     workingPrev.tailPlan.postCount > 0
   ) {
     if (workingPrev.tailPlan.source === 'shifted_post') {
-      if (validateTailPlan(workingPrev.tailPlan, rawList, workingPrev.tailPlan.postCount)) {
+      if (validateTailPlan(workingPrev.tailPlan, rawList, workingPrev.tailPlan.postCount, ctx)) {
         lockedTailPlanPostCount = workingPrev.tailPlan.postCount;
       }
     } else if (nativeTailPlanValidFallback) {
@@ -2532,13 +2560,75 @@ async function processTurnCore({
     if (
       workingPrev.tailPlan &&
       currTailCheckCount > 0 &&
-      validateTailPlan(workingPrev.tailPlan, rawList, currTailCheckCount)
+      validateTailPlan(workingPrev.tailPlan, rawList, currTailCheckCount, ctx)
     ) {
       // Reuse existing validated Epoch tail layout (0 Jev calls!)
       activeTailPlan = workingPrev.tailPlan;
       activeFrozenTailSlots = Array.isArray(workingPrev.frozenTailSlots)
         ? workingPrev.frozenTailSlots
         : [];
+    } else if (workingPrev.tailPlan && prevInsertedTailCount > 0) {
+      // A previously baked `#1 system` tailPlan is no longer valid (e.g. a frozen slot gained
+      // a cache breakpoint or changed role): rebase cleanly instead of duplicating frozen + live cards.
+      const baseFresh = buildResetState(
+        scopeKey,
+        rawList,
+        chatMessageIds,
+        nowMs,
+        'tail_plan_invalidated',
+        workingPrev,
+        null,
+        chatMeta,
+        detectedShiftedPostCount,
+        promotionMode,
+        hoistToTop,
+        tailOptEnabled,
+        null
+      );
+      const opt = await applyBaselineTailLayoutIfHeavy({
+        baselineState: baseFresh,
+        rawList,
+        chatMessageIds,
+        chatMeta,
+        activeUser,
+        tailOptEnabled,
+        apiKey,
+        settings,
+        evaluateTailLayoutFn,
+        maxJevCalls,
+        jevTracker,
+        jevCallsUsed,
+        nowMs,
+      });
+      const fresh = opt.state;
+      const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
+      return {
+        outcome: 'auto_rebase',
+        reason: 'tail_plan_invalidated',
+        messages: assembleBaselineMessages(fresh),
+        nextScopeState: fresh,
+        prefixPreserved: false,
+        jevResult: finalizeJevTracker(opt.jevTracker),
+        diag: {
+          totalMsgs: rawList.length,
+          preChatCount: fresh.frozenPreChat.length,
+          storeChatIds: storeChatIdsCount,
+          activeIdKind: describeIdKind(activeUser?.id),
+          activeRole: activeUser?.role || null,
+          shiftedPost: fresh.detectedPostCount || 0,
+          promotedSystem: fresh.promotedSystemCount || 0,
+          hoistedSystem: fresh.hoistedSystemCount || 0,
+          ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
+          topSystemChars: fresh.topSystemChars || 0,
+          hoistedTailSlots: freshTailKinds.hoistedTailSlots,
+          frozenMemorySlots: freshTailKinds.frozenMemorySlots,
+          ...(opt.keptTailTokens !== null ? { keptTailTokens: opt.keptTailTokens } : {}),
+          jevCallsUsed: opt.jevCallsUsed,
+          ...(opt.jevTracker?.stages?.length
+            ? { jevStages: opt.jevTracker.stages.map((s) => s.stage) }
+            : {}),
+        },
+      };
     } else if (
       tailPlanPostCount > 0 &&
       workingPrev.ledger.turns.length === 0 &&
@@ -2558,10 +2648,7 @@ async function processTurnCore({
         rawList,
         tailPlanPostCount,
         tentativeNewTail,
-        {
-          chatMessageIds,
-          activeTurnIndex: activeUser?.index ?? -1,
-        }
+        ctx
       );
 
       if (analysis.candidateSlots.length > 0) {
@@ -2590,6 +2677,7 @@ async function processTurnCore({
           const built = buildFrozenTailSlotsFromPlan(planned, rawList, {
             rawPostMessages: currZone.postMessages,
             hasPriorNonSystem: hasPriorNonSystemChat,
+            ctx,
           });
           activeTailPlan = planned;
           activeFrozenTailSlots = built.frozenTailSlots;
@@ -2617,6 +2705,7 @@ async function processTurnCore({
   const partitionOutPost = (rawPost, { allowDynamicFreeze = false } = {}) => {
     const parted = partitionPostMessagesByTailPlan(rawPost, activeTailPlan, {
       hasPriorNonSystem: hasPriorNonSystemChat,
+      ctx,
     });
     const postStartInRaw = rawList.length - (Array.isArray(rawPost) ? rawPost.length : 0);
     const activeIdxInPost =
@@ -2637,6 +2726,7 @@ async function processTurnCore({
         activeFrozenTailSlots,
         hasPriorNonSystem: hasPriorNonSystemChat,
         chatMessageIds,
+        chatMeta,
         activeTurnIndexInPost: activeIdxInPost,
         hoistToTop,
         nowMs,
@@ -2733,6 +2823,7 @@ async function processTurnCore({
       tailPlan: activeTailPlan,
       prevPostMessages: prevZone.postMessages,
       currPostMessages: currZone.postMessages,
+      ctx,
     });
 
   if (fastPath.isFastPath && !frozenTailChanged) {
@@ -2766,6 +2857,7 @@ async function processTurnCore({
         baselineState: baseFresh,
         rawList,
         chatMessageIds,
+        chatMeta,
         activeUser,
         tailOptEnabled,
         apiKey,
@@ -2970,6 +3062,7 @@ async function processTurnCore({
         tailPlan: activeTailPlan,
         prevPostMessages: prevZone.postMessages,
         currPostMessages: currZone.postMessages,
+        ctx,
       }
     );
     if (tailSlotDiff.hunks.length > 0) {

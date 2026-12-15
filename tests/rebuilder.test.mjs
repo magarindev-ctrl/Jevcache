@@ -386,11 +386,11 @@ test('Auto Epoch Reset triggers on TTL expiration, change ratio, and Jev rebase_
   });
   assert.equal(r2.outcome, 'relocated');
 
-  // 1) Inactivity > implicitTtlSeconds (600s) with accumulated delta -> Auto Epoch Reset!
+  // 1) Inactivity > implicitTtlSeconds (3600s default) with accumulated delta -> Auto Epoch Reset!
   const raw3 = [
     ...raw2,
     { role: 'assistant', memo: 'a2', content: '답2' },
-    { role: 'user', memo: 'u3', content: '15분 뒤 3턴' },
+    { role: 'user', memo: 'u3', content: '1시간 뒤 3턴' },
   ];
   const r3Ttl = await processRequestTurn({
     scopeKey: 's_reset',
@@ -400,7 +400,7 @@ test('Auto Epoch Reset triggers on TTL expiration, change ratio, and Jev rebase_
     settings: DEFAULT_SETTINGS,
     apiKey: 'sk-or-v1-test1234',
     evaluateJevFn: jev,
-    nowMs: 2000 + 700_000, // 700s elapsed > 600s TTL
+    nowMs: 2000 + (DEFAULT_SETTINGS.implicitTtlSeconds + 100) * 1000,
   });
   assert.equal(r3Ttl.outcome, 'auto_rebase');
   assert.equal(r3Ttl.reason, 'implicit_ttl_expired');
@@ -731,7 +731,7 @@ test('3-turn blueprint learning reuses confirmed volatile slots with 0 Jev calls
     settings: DEFAULT_SETTINGS,
     apiKey: 'sk-or-v1-test1234',
     evaluateJevFn: jev,
-    nowMs: 5000 + 700_000,
+    nowMs: 5000 + (DEFAULT_SETTINGS.implicitTtlSeconds + 100) * 1000,
   });
   assert.equal(r6Ttl.outcome, 'auto_rebase');
   assert.equal(r6Ttl.reason, 'implicit_ttl_expired');

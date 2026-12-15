@@ -281,9 +281,34 @@ function cutsSystemTurn(list, count, chatMessageIds = null) {
   return false;
 }
 
+const REMOVABLE_MEMORY_HEADER_RE = /^\s*(?:\[Memory\]|<memories?>|<memory_summary>)/i;
+
+function isRemovableMemoryCard(msg, chatMeta = null) {
+  if (!msg || msg.role !== 'user' || msg.removable !== true || typeof msg.content !== 'string') {
+    return false;
+  }
+  const hasNonChatMemo = typeof msg.memo === 'string' && NON_CHAT_MEMOS.has(msg.memo);
+  if (msg.memo && !hasNonChatMemo) return false;
+  if (!hasNonChatMemo && !REMOVABLE_MEMORY_HEADER_RE.test(msg.content)) return false;
+  const last = typeof chatMeta?.lastActiveUserData === 'string' ? chatMeta.lastActiveUserData : '';
+  return (
+    !last ||
+    msg.content.trim().replace(/\r\n?/g, '\n') !== last.trim().replace(/\r\n?/g, '\n')
+  );
+}
+
+function isProtectedTailTurn(msg, neg, ctx = null) {
+  if (!msg) return false;
+  if (ctx && Number.isInteger(ctx.activeNeg) && neg === ctx.activeNeg) return true;
+  if (typeof msg.memo === 'string' && ctx?.chatMessageIds && ctx.chatMessageIds.has(msg.memo)) {
+    return true;
+  }
+  return msg.removable === true && !isRemovableMemoryCard(msg, ctx?.chatMeta);
+}
+
 export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
   const list = Array.isArray(messages) ? messages : [];
-  const chatIndices = [];
+  let chatIndices = [];
   const rescuedAnchors = new Map();
   const newChatIdx = list.findIndex(isNewChatMarker);
   const start = systemStart(list, chatMessageIds, newChatIdx);
@@ -296,6 +321,13 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
     if (sysTurn || isChatTurnMessage(m, chatMessageIds)) {
       chatIndices.push(i);
     }
+  }
+
+  // Keep removable `[Memory]` cards out of `chatIndices` whenever real chat turns already exist
+  // (while preserving single-marker templates where `[Memory]` is the only marked message).
+  const realTurns = chatIndices.filter((i) => !isRemovableMemoryCard(list[i], chatMeta));
+  if (realTurns.length > 0) {
+    chatIndices = realTurns;
   }
 
   const hasExplicitMarkers = chatIndices.length > 0;
@@ -324,6 +356,7 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
       let boundedIdx = -1;
       for (let i = list.length - 1; i > curLastIdx; i--) {
         const m = list[i];
+        if (isRemovableMemoryCard(m, chatMeta)) continue;
         if (!m || m.role !== 'user') continue;
         if (isJevcacheSyntheticMessage(m)) continue;
         if (typeof m.name === 'string' && m.name.startsWith('example_')) continue;
@@ -407,6 +440,7 @@ export function partitionMessages(messages, chatMessageIds, chatMeta = null) {
   const card = cardIdx > prior ? list[cardIdx] : null;
   const depthOne = Boolean(
     card &&
+      (chatIndices.length > 1 || list[cardIdx - 1]?.role !== 'user') &&
       card.role === 'assistant' &&
       !card.memo &&
       card.removable !== true &&
@@ -982,7 +1016,7 @@ export function analyzeShiftedTailSlots(
   currRawMessages,
   postCount,
   newTailMessages = [],
-  { chatMessageIds = null, activeTurnIndex = -1 } = {}
+  { chatMessageIds = null, chatMeta = null, activeTurnIndex = -1 } = {}
 ) {
   const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
@@ -1027,7 +1061,7 @@ export function analyzeShiftedTailSlots(
     if (
       (!isStatic && newTailFps.has(prevFp)) ||
       (Number.isInteger(activeTurnIndex) && activeTurnIndex === cIdx) ||
-      cm?.removable === true ||
+      (cm?.removable === true && !isRemovableMemoryCard(cm, chatMeta)) ||
       (typeof cm?.memo === 'string' && chatMessageIds && chatMessageIds.has(cm.memo))
     ) {
       lockedKeepAtTail = true;
@@ -1090,7 +1124,7 @@ export function analyzeShiftedTailSlots(
 export function analyzeSingleTurnTailSlots(
   currRawMessages,
   postCount,
-  { chatMessageIds = null, activeTurnIndex = -1 } = {}
+  { chatMessageIds = null, chatMeta = null, activeTurnIndex = -1 } = {}
 ) {
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
   const count = Number(postCount) || 0;
@@ -1124,7 +1158,7 @@ export function analyzeSingleTurnTailSlots(
 
     if (
       (Number.isInteger(activeTurnIndex) && activeTurnIndex === cIdx) ||
-      cm?.removable === true ||
+      (cm?.removable === true && !isRemovableMemoryCard(cm, chatMeta)) ||
       (typeof cm?.memo === 'string' && chatMessageIds && chatMessageIds.has(cm.memo))
     ) {
       lockedKeepAtTail = true;
@@ -1278,7 +1312,7 @@ export function countPreChatInsertedTailSlots(frozenTailSlots) {
  * 2.5. Role + scale + nearby-offset fallback for large (>= 1,200-char) rolling `freeze_base_and_diff`
  *      cards whose opening prose was rewritten by an auxiliary model.
  */
-export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
+export function matchTailSlotsInPostMessages(tailPlan, postMessages, ctx = null) {
   const list = Array.isArray(postMessages) ? postMessages : [];
   const matchesByNegOffset = new Map();
   const matchedPostIndices = new Set();
@@ -1321,14 +1355,14 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     };
   }
 
-  const isEligibleCandidate = (slot, msg) => {
+  const isEligibleCandidate = (slot, idx) => {
+    const msg = list[idx];
     if (!msg || msg.role !== slot.role) return false;
     if (getTailSlotLockReason(msg)) return false;
     if (hasMultimodal(msg) || isContinueMessage(msg) || isNewChatMarker(msg) || isJevcacheSyntheticMessage(msg)) {
       return false;
     }
-    if (msg.removable === true) return false;
-    return true;
+    return !isProtectedTailTurn(msg, list.length - idx, ctx);
   };
 
   const count = list.length;
@@ -1341,7 +1375,7 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     const idx = count - expectedNeg;
     if (!s.dynamicAppend && samePostCount && idx >= 0 && idx < count && !matchedPostIndices.has(idx)) {
       const msg = list[idx];
-      if (isEligibleCandidate(s, msg)) {
+      if (isEligibleCandidate(s, idx)) {
         const hasSig = Boolean(s.signature?.headText);
         const sigScore = hasSig ? scoreTailSlotSignature(s.signature, msg) : 1;
         if (!hasSig || sigScore >= 0.35) {
@@ -1362,7 +1396,7 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     for (let idx = 0; idx < count; idx++) {
       if (matchedPostIndices.has(idx)) continue;
       const msg = list[idx];
-      if (!isEligibleCandidate(s, msg)) continue;
+      if (!isEligibleCandidate(s, idx)) continue;
       const score = scoreTailSlotSignature(s.signature, msg);
       if (score >= 0.45) {
         const distPenalty = Math.abs(idx - expectedIdx) * 0.01;
@@ -1389,7 +1423,7 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
     for (let idx = 0; idx < count; idx++) {
       if (matchedPostIndices.has(idx)) continue;
       const msg = list[idx];
-      if (!isEligibleCandidate(s, msg)) continue;
+      if (!isEligibleCandidate(s, idx)) continue;
       const currChars = typeof msg?.content === 'string' ? msg.content.length : 0;
       if (currChars < 1200) continue;
       const scaleRatio = currChars / Math.max(1, sigChars);
@@ -1414,7 +1448,7 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
   for (const s of unmatched) {
     if (matchesByNegOffset.has(s.negOffset) || s.signature?.headText || s.dynamicAppend) continue;
     const idx = count - s.negOffset;
-    if (idx >= 0 && idx < count && !matchedPostIndices.has(idx) && isEligibleCandidate(s, list[idx])) {
+    if (idx >= 0 && idx < count && !matchedPostIndices.has(idx) && isEligibleCandidate(s, idx)) {
       matchesByNegOffset.set(s.negOffset, idx);
       matchedPostIndices.add(idx);
     }
@@ -1463,7 +1497,7 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages) {
 export function partitionPostMessagesByTailPlan(
   postMessages,
   tailPlan,
-  { hasPriorNonSystem = false } = {}
+  { hasPriorNonSystem = false, ctx = null } = {}
 ) {
   const list = Array.isArray(postMessages) ? postMessages : [];
   if (
@@ -1486,7 +1520,7 @@ export function partitionPostMessagesByTailPlan(
     };
   }
 
-  const matchInfo = matchTailSlotsInPostMessages(tailPlan, list);
+  const matchInfo = matchTailSlotsInPostMessages(tailPlan, list, ctx);
   const strippedPostIndices = new Set(matchInfo.matchedPostIndices);
   const negByPostIdx = new Map();
   for (const [negOffset, postIdx] of matchInfo.matchesByNegOffset.entries()) {
@@ -1582,6 +1616,7 @@ export function freezeHeavyKeptTailSlots(
     activeFrozenTailSlots = [],
     hasPriorNonSystem = false,
     chatMessageIds = null,
+    chatMeta = null,
     activeTurnIndexInPost = -1,
     hoistToTop = true,
     nowMs = Date.now(),
@@ -1626,6 +1661,7 @@ export function freezeHeavyKeptTailSlots(
     const currChars = typeof rawMsg?.content === 'string' ? rawMsg.content.length : 0;
     const rawNeg = rawList.length - kIdx;
     for (const ks of explicitKeepSlots) {
+      if (ks.lockReason === 'active_turn_slot' && isRemovableMemoryCard(rawMsg, chatMeta)) continue;
       if (ks.role && rawMsg.role !== ks.role) continue;
       let matched = false;
       if (ks.signature?.headText) {
@@ -1651,7 +1687,7 @@ export function freezeHeavyKeptTailSlots(
     if (tok < minSlotTokens) continue;
     if (kIdx === activeTurnIndexInPost) continue;
     if (getTailSlotLockReason(rawMsg)) continue;
-    if (rawMsg.removable === true) continue;
+    if (rawMsg.removable === true && !isRemovableMemoryCard(rawMsg, chatMeta)) continue;
     if (typeof rawMsg.memo === 'string' && chatMessageIds && chatMessageIds.has(rawMsg.memo)) {
       continue;
     }
@@ -1819,7 +1855,7 @@ export function freezeHeavyKeptTailSlots(
  * strictly preserving exact-offset validation for legacy plans without signatures.
  * Transient `dynamicAppend` slots disappearing later never invalidate a valid baseline `tailPlan`.
  */
-export function validateTailPlan(tailPlan, currRawMessages, postCount) {
+export function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = null) {
   if (
     !tailPlan ||
     tailPlan.version !== TAIL_PLAN_VERSION ||
@@ -1848,7 +1884,7 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount) {
         return false;
       }
       const cm = curr[curr.length - s.negOffset];
-      if (!cm) return false;
+      if (!cm || isProtectedTailTurn(cm, s.negOffset, ctx)) return false;
       if (cm.role !== s.role) return false;
       if (getTailSlotLockReason(cm) || hasMultimodal(cm) || isContinueMessage(cm) || isNewChatMarker(cm)) return false;
     }
@@ -1856,7 +1892,22 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount) {
   }
 
   const postSlice = curr.slice(-postCount);
-  const matchInfo = matchTailSlotsInPostMessages(tailPlan, postSlice);
+  const matchInfo = matchTailSlotsInPostMessages(tailPlan, postSlice, ctx);
+
+  // If a previously frozen slot is still present in `postSlice` but newly carries a cache
+  // breakpoint (`cachePoint`/`cache_control`), invalidate the plan so it rebases cleanly
+  // instead of duplicating the frozen `#1 system` copy alongside the live tail copy.
+  for (const s of activeSlots) {
+    if (matchInfo.matchesByNegOffset.has(s.negOffset)) continue;
+    const lockedStillPresent = postSlice.some(
+      (m, idx) =>
+        !matchInfo.matchedPostIndices.has(idx) &&
+        m?.role === s.role &&
+        getTailSlotLockReason(m) === 'cache_breakpoint' &&
+        (!s.signature?.headText || scoreTailSlotSignature(s.signature, m) >= 0.45)
+    );
+    if (lockedStillPresent) return false;
+  }
 
   // Judge structural validity primarily against baseline (non-dynamic) slots when any exist, so
   // a transient mid-Epoch card dynamically frozen on Turn T and absent on Turn T+2 never invalidates

@@ -5,6 +5,7 @@ import {
   TYPESAFE_SYSTEMONE_URL,
   CUSTOM_PROVIDER_PRESETS,
   DEFAULT_SETTINGS,
+  RECOMMENDED_300K_SETTINGS,
   getDefaultModelForProvider,
   normalizeCustomApiUrl,
   resolveApiProvider,
@@ -1076,6 +1077,45 @@ export function createSettingsUI(controller) {
                 setStatus('err', '설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
               } else {
                 setStatus('ok', '설정을 저장했습니다.');
+              }
+              await render();
+            },
+          }),
+          el('button', {
+            className: 'jc-btn',
+            type: 'button',
+            text: '추천 설정 초기화 (300K/60K)',
+            onClick: async () => {
+              const {
+                enabled,
+                apiProvider,
+                model,
+                pinnedModel,
+                customApiUrl,
+                customModel,
+                debugLogging,
+              } = settings;
+              await controller.saveSettings({
+                ...DEFAULT_SETTINGS,
+                ...RECOMMENDED_300K_SETTINGS,
+                enabled,
+                apiProvider,
+                model,
+                pinnedModel,
+                customApiUrl,
+                customModel,
+                debugLogging,
+              });
+              uiProvider = apiProvider;
+              uiCustomUrlDraft = null;
+              uiCustomModelDraft = null;
+              if (controller.getDiagnosticStatus?.().lastSettingsWriteFailed) {
+                setStatus('err', '추천 설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
+              } else {
+                setStatus(
+                  'ok',
+                  '300K 입력 · 60K 출력 추천 설정으로 초기화했습니다. (TTL 1시간 · 델타 28k · 최대 24턴 · 로어북 풀 24k, API 키·프로바이더 유지)'
+                );
               }
               await render();
             },

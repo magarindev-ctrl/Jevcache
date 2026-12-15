@@ -1,4 +1,4 @@
-export const VERSION = '0.5.2';
+export const VERSION = '0.5.3';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -92,6 +92,7 @@ export const SOURCE_CATEGORY_LABELS = Object.freeze({
 });
 
 export const DEFAULT_SETTINGS = Object.freeze({
+  settingsVersion: 2,
   enabled: true,
   apiProvider: 'openrouter',
   model: DEFAULT_JEV_MODEL,
@@ -113,7 +114,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   maxChangeRatio: 0.3,
   maxDeltaTokens: 16000,
   maxFrozenTurns: 12,
-  implicitTtlSeconds: 600,
+  implicitTtlSeconds: 3600,
   maxStateBytes: 24000,
   maxHunksPerBatch: 8,
   useLorebookHints: true,
@@ -123,6 +124,34 @@ export const DEFAULT_SETTINGS = Object.freeze({
   maxLorebookPoolTokens: 12000,
   maxLorebookPoolEntries: 24,
   debugLogging: true,
+});
+
+// Recommended tuning preset for large-context sessions (300K input / 60K output).
+export const RECOMMENDED_300K_SETTINGS = Object.freeze({
+  timeoutMs: 4000,
+  insertPosition: 'before_last_user',
+  preChatSystemPromotion: 'smart',
+  hoistSystemPreChat: true,
+  tailOptimizationEnabled: true,
+  adaptiveTailRefinement: true,
+  maxJevCallsPerTurn: 3,
+  blueprintReuseEnabled: true,
+  actionConfidenceThreshold: 0.6,
+  boundaryConfidenceThreshold: 0.55,
+  contradictionWarningThreshold: 0.75,
+  contradictionRebaseThreshold: 0.9,
+  maxChangeRatio: 0.3,
+  maxDeltaTokens: 28000,
+  maxFrozenTurns: 24,
+  implicitTtlSeconds: 3600,
+  maxStateBytes: 24000,
+  maxHunksPerBatch: 8,
+  useLorebookHints: true,
+  dynamicLorebookIsolation: true,
+  lorebookPoolEnabled: true,
+  lorebookPoolMinTokens: 400,
+  maxLorebookPoolTokens: 24000,
+  maxLorebookPoolEntries: 36,
 });
 
 function clampNumber(value, fallback, min, max, integer = false) {
@@ -190,7 +219,13 @@ export function normalizeSettings(raw) {
     ? input.preChatSystemPromotion
     : DEFAULT_SETTINGS.preChatSystemPromotion;
 
+  const legacyTtlMigrated =
+    (Number(input.settingsVersion) || 1) < 2 && Number(input.implicitTtlSeconds) === 600
+      ? DEFAULT_SETTINGS.implicitTtlSeconds
+      : input.implicitTtlSeconds;
+
   return {
+    settingsVersion: DEFAULT_SETTINGS.settingsVersion,
     enabled: input.enabled !== false,
     apiProvider,
     model: apiProvider === 'custom' ? customModel : getDefaultModelForProvider(apiProvider),
@@ -251,7 +286,7 @@ export function normalizeSettings(raw) {
       true
     ),
     implicitTtlSeconds: clampNumber(
-      input.implicitTtlSeconds,
+      legacyTtlMigrated,
       DEFAULT_SETTINGS.implicitTtlSeconds,
       0,
       86400,
