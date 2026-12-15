@@ -1410,8 +1410,50 @@ test('v0.5.3: 1-hour TTL migration, 300K/60K recommended settings preset, and pl
   assert.equal(scanDiagMiss.lbPreChatEnd, 2);
   assert.equal(scanDiagMiss.lbScanned, 1);
   assert.equal(scanDiagMiss.lbSkipped, 1);
+  assert.equal(scanDiagMiss.lbDynPlain, 1);
+  assert.equal(scanDiagMiss.lbDynCbs, 0);
+  assert.equal(scanDiagMiss.lbBestDiffKind, 'mid_diff');
+  assert.equal(scanDiagMiss.lbBestMatchPos, 0);
+  assert.equal(scanDiagMiss.lbBestPrevChar, 'start');
+  assert.equal(scanDiagMiss.lbBestEntryChar, 'alnum');
+  assert.equal(scanDiagMiss.lbBestMsgChar, 'alnum');
+  assert.ok(scanDiagMiss.lbBestEntryLen > scanDiagMiss.lbMaxPrefixMatch);
+  assert.ok(scanDiagMiss.lbBestMsgLen > scanDiagMiss.lbMaxPrefixMatch);
   assert.ok(
     scanDiagMiss.lbMaxPrefixMatch >= '### Hibiki Amane (히비키 아마네)\n'.length,
     `Expected lbMaxPrefixMatch >= header length, got ${scanDiagMiss.lbMaxPrefixMatch}`
   );
+
+  // 5. v0.5.4 exact_in_msg & CBS partial-anchor zero-PII diagnostics
+  const scanDiagWrap = {};
+  const extWrapMiss = extractDynamicLorebooksFromPreChat(
+    [
+      { role: 'system', content: `prefix:${plainLore.replace(/\n+/g, '\n')}:suffix` },
+      { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+    ],
+    [{ id: 'amane-plain', comment: 'Hibiki Amane', alwaysActive: false, content: plainLore }],
+    { chatMessageIds: new Set(['u1']), scanDiag: scanDiagWrap }
+  );
+  assert.equal(extWrapMiss.patternACount, 0);
+  assert.equal(extWrapMiss.patternBCount, 0);
+  assert.equal(scanDiagWrap.lbBestDiffKind, 'exact_in_msg');
+  assert.equal(scanDiagWrap.lbBestMatchPos, 'prefix:'.length);
+  assert.equal(scanDiagWrap.lbBestPrevChar, 'colon');
+  assert.equal(scanDiagWrap.lbBestMsgChar, 'colon');
+  assert.equal(scanDiagWrap.lbBestEntryChar, 'eof');
+
+  const scanDiagCbs = {};
+  const cbsLore = '### Aria Profile\nAlly of {{user}} in the western district.\nSecret trait of {{char}} stays hidden.';
+  const extCbsMiss = extractDynamicLorebooksFromPreChat(
+    [
+      { role: 'system', content: '### Aria Profile\nAlly of 진솔 in the western district.\nSecret trait of 하은 ALTERED TAIL.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+    ],
+    [{ id: 'aria-cbs', comment: 'Aria', alwaysActive: false, content: cbsLore }],
+    { chatMessageIds: new Set(['u1']), scanDiag: scanDiagCbs }
+  );
+  assert.equal(extCbsMiss.patternACount, 0);
+  assert.equal(scanDiagCbs.lbDynCbs, 1);
+  assert.equal(scanDiagCbs.lbCbsMatchedAnchors, 2);
+  assert.equal(scanDiagCbs.lbCbsTotalAnchors, 3);
 });

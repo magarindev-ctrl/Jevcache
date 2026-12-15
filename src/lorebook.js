@@ -617,6 +617,34 @@ function matchesStandaloneForm(text, form, anchors = form.anchors) {
   );
 }
 
+function classifyDiagChar(ch) {
+  if (ch === undefined || ch === '') return 'eof';
+  if (ch === '\n' || ch === '\r') return 'nl';
+  if (ch === ' ' || ch === '\t') return 'space';
+  if (ch === ':') return 'colon';
+  if (ch === '<' || ch === '>') return ch === '<' ? 'lt' : 'gt';
+  if (ch === '{' || ch === '}') return 'brace';
+  if (ch === '[' || ch === ']') return 'bracket';
+  const code = ch.charCodeAt(0);
+  if (code > 127) return 'non_ascii';
+  if (/[A-Za-z0-9]/.test(ch)) return 'alnum';
+  return 'punct';
+}
+
+function countMatchedAnchorsInOrder(text, anchors) {
+  if (!Array.isArray(anchors) || anchors.length === 0) return 0;
+  let searchFrom = 0;
+  let matched = 0;
+  for (let i = 0; i < anchors.length; i++) {
+    const anchor = anchors[i];
+    const idx = text.indexOf(anchor, searchFrom);
+    if (idx < 0) break;
+    matched += 1;
+    searchFrom = idx + anchor.length;
+  }
+  return matched;
+}
+
 /**
  * Pattern A: match a standalone preChat message against the dynamic lorebook catalog.
  */
@@ -633,6 +661,12 @@ export function matchStandaloneLorebookMessage(content, catalog, scanDiag = null
   for (const entry of catalog) {
     if (!entry.hasCbs) {
       const needle = normalizeLinesTrimForLorebook(entry.cleanedTemplate);
+      if (normalized === entry.cleanedTemplate || normalizedLinesTrim === needle) {
+        return {
+          entry,
+          renderedText: normalized,
+        };
+      }
       if (scanDiag && needle.length > scanDiag.lbMaxPrefixMatch) {
         let lo = scanDiag.lbMaxPrefixMatch;
         let hi = Math.min(needle.length, normalizedLinesTrim.length);
@@ -641,13 +675,19 @@ export function matchStandaloneLorebookMessage(content, catalog, scanDiag = null
           if (normalizedLinesTrim.includes(needle.slice(0, mid))) lo = mid;
           else hi = mid - 1;
         }
-        scanDiag.lbMaxPrefixMatch = lo;
-      }
-      if (normalized === entry.cleanedTemplate || normalizedLinesTrim === needle) {
-        return {
-          entry,
-          renderedText: normalized,
-        };
+        if (lo > scanDiag.lbMaxPrefixMatch) {
+          const matchPos = normalizedLinesTrim.indexOf(needle.slice(0, lo));
+          scanDiag.lbMaxPrefixMatch = lo;
+          scanDiag.lbBestEntryLen = needle.length;
+          scanDiag.lbBestMsgLen = normalizedLinesTrim.length;
+          scanDiag.lbBestMatchPos = matchPos;
+          scanDiag.lbBestDiffKind = lo >= needle.length ? 'exact_in_msg' : 'mid_diff';
+          scanDiag.lbBestPrevChar =
+            matchPos > 0 ? classifyDiagChar(normalizedLinesTrim[matchPos - 1]) : 'start';
+          scanDiag.lbBestEntryChar = classifyDiagChar(needle[lo]);
+          scanDiag.lbBestMsgChar =
+            matchPos >= 0 ? classifyDiagChar(normalizedLinesTrim[matchPos + lo]) : 'eof';
+        }
       }
       continue;
     }
@@ -665,18 +705,29 @@ export function matchStandaloneLorebookMessage(content, catalog, scanDiag = null
       if (normalized.length < form.literalNonWsChars) {
         continue;
       }
+      const trimmedAnchors = form.anchors.map(normalizeLinesTrimForLorebook);
       if (
         matchesStandaloneForm(normalized, form) ||
-        matchesStandaloneForm(
-          normalizedLinesTrim,
-          form,
-          form.anchors.map(normalizeLinesTrimForLorebook)
-        )
+        matchesStandaloneForm(normalizedLinesTrim, form, trimmedAnchors)
       ) {
         return {
           entry,
           renderedText: normalized,
         };
+      }
+      if (scanDiag && trimmedAnchors.length > 0) {
+        const matched = countMatchedAnchorsInOrder(normalizedLinesTrim, trimmedAnchors);
+        if (
+          matched > scanDiag.lbCbsMatchedAnchors ||
+          (matched > 0 &&
+            matched === scanDiag.lbCbsMatchedAnchors &&
+            trimmedAnchors.length > scanDiag.lbCbsTotalAnchors)
+        ) {
+          scanDiag.lbCbsMatchedAnchors = matched;
+          scanDiag.lbCbsTotalAnchors = trimmedAnchors.length;
+          scanDiag.lbCbsBestTplLen = entry.cleanedTemplate.length;
+          scanDiag.lbCbsBestMsgLen = normalizedLinesTrim.length;
+        }
       }
     }
   }
@@ -939,7 +990,15 @@ export function extractDynamicLorebooksFromPreChat(
     scanDiag.lbPreChatEnd = 0;
     scanDiag.lbScanned = 0;
     scanDiag.lbSkipped = 0;
+    scanDiag.lbDynPlain = 0;
+    scanDiag.lbDynCbs = 0;
     scanDiag.lbMaxPrefixMatch = 0;
+    scanDiag.lbBestEntryLen = 0;
+    scanDiag.lbBestMsgLen = 0;
+    scanDiag.lbBestMatchPos = -1;
+    scanDiag.lbBestDiffKind = 'none';
+    scanDiag.lbCbsMatchedAnchors = 0;
+    scanDiag.lbCbsTotalAnchors = 0;
   }
   const list = Array.isArray(rawMessages) ? rawMessages : [];
   if (list.length === 0 || !Array.isArray(lorebookEntries) || lorebookEntries.length === 0) {
@@ -955,6 +1014,10 @@ export function extractDynamicLorebooksFromPreChat(
   }
 
   const catalog = collectDynamicLorebookCatalog(lorebookEntries, diag);
+  if (scanDiag) {
+    scanDiag.lbDynCbs = catalog.filter((e) => e.hasCbs).length;
+    scanDiag.lbDynPlain = catalog.length - scanDiag.lbDynCbs;
+  }
   if (catalog.length === 0) {
     return {
       strippedMessages: list,
