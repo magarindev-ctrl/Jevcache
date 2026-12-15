@@ -43,6 +43,7 @@ import {
 } from './scope.js';
 import {
   collectPinnedLorebookPoolMessages,
+  collectVerifiedPoolHashes,
   createEmptyLorebookPool,
   evaluateLorebookPoolTransition,
   extractDynamicLorebooksFromPreChat,
@@ -1827,18 +1828,28 @@ export async function processRequestTurn(args) {
     return finish();
   }
 
-  const transition = () =>
+  const shouldWarmSeedPool = Boolean(
+    prev?.lorebookPool &&
+      !state.beforeLastTurn?.lorebookPool &&
+      result.outcome === 'auto_rebase' &&
+      ROUTINE_RESET_REASONS.has(result.reason) &&
+      result.reason !== 'lorebook_pool_limit' &&
+      !(prev.detectedPostCount > 0 && !state.detectedPostCount)
+  );
+  const warmPoolHashes = shouldWarmSeedPool ? collectVerifiedPoolHashes(prev.lorebookPool) : null;
+
+  const transition = (useWarm = false) =>
     evaluateLorebookPoolTransition(
       state.beforeLastTurn?.lorebookPool ?? createEmptyLorebookPool(state.epochId),
       ext.extractedEntries,
       cfg,
-      { epochId: state.epochId }
+      { epochId: state.epochId, warmPoolHashes: useWarm ? warmPoolHashes : null }
     );
-  let tr = transition();
+  let tr = transition(true);
   if (tr.poolLimitExceeded) {
     result = await reset('lorebook_pool_limit', result);
     state = result.nextScopeState;
-    tr = transition();
+    tr = transition(false);
   }
 
   const prefix = state.frozenSentPrefix;

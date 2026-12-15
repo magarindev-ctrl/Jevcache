@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.5.7
+//@display-name Jevcache v0.5.8
 //@api 3.0
-//@version 0.5.7
+//@version 0.5.8
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.5.7';
+const VERSION = '0.5.8';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -5905,11 +5905,31 @@ function formatActiveLorebookMessage(activeRenderItems) {
  * @param {{ epochId?: string | null, readOnly?: boolean }} [options]
  * @returns {LorebookPoolTransitionResult}
  */
+function collectVerifiedPoolHashes(prevPool) {
+  const map = new Map();
+  const seen = prevPool?.seenByKey;
+  if (!seen || typeof seen !== 'object') return map;
+  for (const rec of Object.values(seen)) {
+    if (
+      rec &&
+      typeof rec.logicalKey === 'string' &&
+      rec.poolLabel &&
+      !rec.poolInvalidated &&
+      !rec.mutated &&
+      !rec.hasDynamicCbs &&
+      typeof rec.poolHash === 'string' &&
+      rec.poolHash
+    ) {
+      map.set(rec.logicalKey, rec.poolHash);
+    }
+  }
+  return map;
+}
 function evaluateLorebookPoolTransition(
   prevPool,
   extractedEntries,
   settings,
-  { epochId = null, readOnly = false } = {}
+  { epochId = null, readOnly = false, warmPoolHashes = null } = {}
 ) {
   const basePool =
     prevPool && typeof prevPool === 'object' && prevPool.seenByKey
@@ -5990,8 +6010,61 @@ function evaluateLorebookPoolTransition(
       ? Number(item.tokens)
       : estimateTokens(item.renderedText);
 
-    // 1. First observation in this Epoch -> NEVER promote on 1st trigger; emit full verbatim in Tier 3.
+    // 1. First observation in this Epoch -> emit verbatim in Tier 3 unless this exact hash was
+    //    already validly pooled in the prior Epoch and carried across a routine rebase.
     if (!prevSeen) {
+      const canWarmPromote =
+        !readOnly &&
+        poolEnabled &&
+        warmPoolHashes instanceof Map &&
+        warmPoolHashes.get(item.logicalKey) === item.renderedHash &&
+        item.poolEligible !== false &&
+        !item.hasDynamicCbs &&
+        tokens >= minPoolTokens &&
+        tokens <= maxPoolTokens &&
+        basePool.totalPoolEntries + 1 <= maxPoolEntries &&
+        basePool.totalPoolTokens + tokens <= maxPoolTokens;
+
+      if (canWarmPromote) {
+        const poolLabel = `LP-${basePool.nextPoolSeq}`;
+        basePool.nextPoolSeq += 1;
+        basePool.totalPoolEntries += 1;
+        basePool.totalPoolTokens += tokens;
+        basePool.seenByKey[item.logicalKey] = {
+          logicalKey: item.logicalKey,
+          name: item.name,
+          observedCount: 2,
+          firstHash: item.renderedHash,
+          lastHash: item.renderedHash,
+          lastLabel: poolLabel,
+          mutated: false,
+          hasDynamicCbs: false,
+          poolLabel,
+          poolHash: item.renderedHash,
+          poolTokens: tokens,
+          poolInvalidated: false,
+          invalidatedPoolLabel: null,
+        };
+        newlyPooledItems.push({
+          logicalKey: item.logicalKey,
+          name: item.name,
+          contentLabel: poolLabel,
+          renderedText: item.renderedText,
+          renderedHash: item.renderedHash,
+          tokens,
+        });
+        pooledRefCount += 1;
+        activeRenderItems.push({
+          logicalKey: item.logicalKey,
+          name: item.name,
+          mode: 'pool_ref',
+          contentLabel: poolLabel,
+          renderedHash: item.renderedHash,
+          tokens,
+        });
+        continue;
+      }
+
       const contentLabel = allocDynamicLabel();
       if (!readOnly) {
         basePool.seenByKey[item.logicalKey] = {
@@ -10254,18 +10327,28 @@ async function processRequestTurn(args) {
     return finish();
   }
 
-  const transition = () =>
+  const shouldWarmSeedPool = Boolean(
+    prev?.lorebookPool &&
+      !state.beforeLastTurn?.lorebookPool &&
+      result.outcome === 'auto_rebase' &&
+      ROUTINE_RESET_REASONS.has(result.reason) &&
+      result.reason !== 'lorebook_pool_limit' &&
+      !(prev.detectedPostCount > 0 && !state.detectedPostCount)
+  );
+  const warmPoolHashes = shouldWarmSeedPool ? collectVerifiedPoolHashes(prev.lorebookPool) : null;
+
+  const transition = (useWarm = false) =>
     evaluateLorebookPoolTransition(
       state.beforeLastTurn?.lorebookPool ?? createEmptyLorebookPool(state.epochId),
       ext.extractedEntries,
       cfg,
-      { epochId: state.epochId }
+      { epochId: state.epochId, warmPoolHashes: useWarm ? warmPoolHashes : null }
     );
-  let tr = transition();
+  let tr = transition(true);
   if (tr.poolLimitExceeded) {
     result = await reset('lorebook_pool_limit', result);
     state = result.nextScopeState;
-    tr = transition();
+    tr = transition(false);
   }
 
   const prefix = state.frozenSentPrefix;
