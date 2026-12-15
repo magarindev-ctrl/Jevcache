@@ -1,0 +1,857 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  DEFAULT_SETTINGS,
+  LOREBOOK_ISOLATION_VERSION,
+  HISTORY_CUTOFF_KEEP_RATIO,
+} from '../src/config.js';
+import { extractDynamicLorebooksFromPreChat } from '../src/lorebook.js';
+import { processRequestTurn } from '../src/rebuilder.js';
+import { findCommonPrefix } from '../src/diff.js';
+import { createJevcacheController } from '../src/main.js';
+
+function makeHeavyReply(turnIdx, words = 260) {
+  return `하은: [장면 ${turnIdx}] 어두운 복도 끝 창문으로 비가 들이쳤다. 진솔과 나눈 ${turnIdx}번째 대화의 여운이 남았다. ${`세부 서사 기록 ${turnIdx}번 단락의 감정과 행동 묘사가 길게 이어진다. `.repeat(Math.max(1, Math.floor(words / 12)))}`;
+}
+
+function makeSystemizedBlock(pairCount, { repeatedUser = true, withUuid = false } = {}) {
+  const out = [];
+  for (let i = 0; i < pairCount; i++) {
+    const u = {
+      role: withUuid ? 'user' : 'system',
+      content: repeatedUser ? 'user: 이어서 계속' : `user: 질문 번호 ${i}`,
+      removable: true,
+      ...(withUuid ? { memo: `uuid-u-${i}` } : {}),
+    };
+    const a = {
+      role: withUuid ? 'assistant' : 'system',
+      content: withUuid ? makeHeavyReply(i) : `assistant: ${makeHeavyReply(i)}`,
+      removable: true,
+      ...(withUuid ? { memo: `uuid-a-${i}` } : {}),
+    };
+    out.push(u, a);
+  }
+  return out;
+}
+
+const PRE_CHAT = [
+  { role: 'system', content: 'World rules and static system prompt for cache baseline.' },
+  { role: 'system', content: '[Start a new chat]', memo: 'NewChat' },
+];
+
+const DEPTH_ONE_MEMORY = {
+  role: 'assistant',
+  content:
+    '[Memory Context]\n장면: 교실 창가\n시간: 저녁 7시\n상태: 정상\n위치: 구관 3층\n메모: 대화 지속 중\n진행: 자연스럽게 이어가기',
+};
+
+test('H1-H4: 80-msg anonymous sendChatAsSystem sliding window triggers one 20% cutoff, stays append-only for 30+ turns, then advances cleanly on anchor eviction', async () => {
+  const block = makeSystemizedBlock(100, { repeatedUser: true });
+  const activeUser = { role: 'system', content: 'user: 이어서 계속', removable: true };
+  const settings = { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false };
+
+  // Turn 0 (baseline): 80 messages (indices 0..79) + active user
+  const raw0 = [...PRE_CHAT, ...block.slice(0, 80), DEPTH_ONE_MEMORY, activeUser];
+  const r0 = await processRequestTurn({
+    scopeKey: 's_cutoff_anon_80',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 81 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 10_000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+  assert.equal(r0.nextScopeState.historyCutoff, null);
+
+  // Turn 1: host slides by 2 (indices 2..81) -> triggers single history_cutoff keeping ~20% (>= 8 msgs)
+  const raw1 = [...PRE_CHAT, ...block.slice(2, 82), DEPTH_ONE_MEMORY, activeUser];
+  const r1 = await processRequestTurn({
+    scopeKey: 's_cutoff_anon_80',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 83 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 20_000,
+  });
+  assert.equal(r1.outcome, 'auto_rebase');
+  assert.equal(r1.reason, 'history_cutoff');
+  assert.ok(r1.nextScopeState.historyCutoff?.key, 'must persist fingerprint-pair anchor');
+  assert.ok(r1.diag.historyCutoffActive, 'diag must report active cutoff');
+  assert.ok(r1.diag.historyCutoffRemoved >= 50, `expected ~80% removed, got ${r1.diag.historyCutoffRemoved}`);
+  assert.ok(
+    r1.messages.length < raw1.length * 0.4,
+    `retained prompt should be much shorter after 20% cut (${r1.messages.length} vs ${raw1.length})`
+  );
+  // Exact retry on cutoff turn replays identically
+  const replay1 = await processRequestTurn({
+    scopeKey: 's_cutoff_anon_80',
+    currRawMessages: raw1,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 83 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 21_000,
+  });
+  assert.equal(replay1.outcome, 'fast_path_replay');
+  assert.deepEqual(replay1.messages, r1.messages);
+
+  // Next 30+ turns: host slides 2 messages every turn; Jevcache strips pre-anchor -> 0 front trims, exact prefix match!
+  let prev = r1.nextScopeState;
+  const initialAnchorKey = prev.historyCutoff.key;
+  let appendTurns = 0;
+  let rolloverCount = 0;
+  let rolloverAnchorKey = null;
+
+  for (let step = 2; step <= 40; step++) {
+    const rawStep = [...PRE_CHAT, ...block.slice(step * 2, step * 2 + 80), DEPTH_ONE_MEMORY, activeUser];
+    const r = await processRequestTurn({
+      scopeKey: 's_cutoff_anon_80',
+      currRawMessages: rawStep,
+      prevScopeState: prev,
+      chatMessageIds: new Set(),
+      chatMeta: { storeMessageCount: 81 + step * 2 },
+      settings,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: async () => {
+        throw new Error('unexpected Jev call');
+      },
+      nowMs: 20_000 + step * 5000,
+    });
+
+    if (r.outcome === 'auto_rebase' && r.reason === 'history_cutoff') {
+      rolloverCount += 1;
+      rolloverAnchorKey = r.nextScopeState.historyCutoff?.key;
+      assert.notEqual(rolloverAnchorKey, initialAnchorKey, 'rollover must pick a newer anchor');
+      prev = r.nextScopeState;
+      break;
+    }
+
+    assert.equal(r.outcome, 'fast_path', `step ${step} must stay fast_path, got ${r.outcome}/${r.reason}`);
+    assert.equal(r.reason, 'exact_prefix_match');
+    assert.equal(r.diag.frontTrimmed, 0);
+    assert.equal(findCommonPrefix(prev.frozenSentPrefix, r.messages).preserved, true);
+    assert.equal(r.nextScopeState.historyCutoff.key, initialAnchorKey);
+    appendTurns += 1;
+    prev = r.nextScopeState;
+  }
+
+  assert.ok(appendTurns >= 28, `expected >=28 uninterrupted append-only turns before eviction, got ${appendTurns}`);
+  assert.equal(rolloverCount, 1, 'host evicting anchor must trigger exactly one clean replacement cutoff');
+});
+
+test('H5: UUID-bearing chat anchors by id:<memo> and remains append-only across sliding window', async () => {
+  const block = makeSystemizedBlock(70, { repeatedUser: false, withUuid: true });
+  const ids = new Set(block.map((m) => m.memo));
+  const settings = { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false };
+
+  const r0 = await processRequestTurn({
+    scopeKey: 's_cutoff_uuid',
+    currRawMessages: [...PRE_CHAT, ...block.slice(0, 61)],
+    prevScopeState: null,
+    chatMessageIds: ids,
+    chatMeta: { allChatIds: ids, storeMessageCount: 61 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 1000,
+  });
+
+  const r1 = await processRequestTurn({
+    scopeKey: 's_cutoff_uuid',
+    currRawMessages: [...PRE_CHAT, ...block.slice(2, 63)],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: ids,
+    chatMeta: { allChatIds: ids, storeMessageCount: 63 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'auto_rebase');
+  assert.equal(r1.reason, 'history_cutoff');
+  assert.ok(r1.nextScopeState.historyCutoff.key.startsWith('id:uuid-u-'));
+
+  const r2 = await processRequestTurn({
+    scopeKey: 's_cutoff_uuid',
+    currRawMessages: [...PRE_CHAT, ...block.slice(4, 65)],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: ids,
+    chatMeta: { allChatIds: ids, storeMessageCount: 65 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'fast_path');
+  assert.equal(r2.diag.frontTrimmed, 0);
+  assert.equal(r2.nextScopeState.historyCutoff.key, r1.nextScopeState.historyCutoff.key);
+});
+
+test('H6-H8: proactive 95% maxContext budget cuts before host slides; PocketRisu 115% latch suppresses stale global budget until budget changes', async () => {
+  const { historyTokens } = await import('../src/scope.js');
+  const block = makeSystemizedBlock(40, { repeatedUser: true });
+  // Make each assistant reply ~1,000+ tok so 20 pairs easily exceed 8,000 history tokens
+  for (let i = 1; i < block.length; i += 2) {
+    block[i].content = `assistant: ${makeHeavyReply(i, 900)}`;
+  }
+  const active = { role: 'system', content: 'user: 이어서 계속', removable: true };
+  const settings = { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false };
+
+  const raw0 = [...PRE_CHAT, ...block.slice(0, 20), active];
+  const raw1 = [...PRE_CHAT, ...block.slice(0, 40), active];
+  const tok0 = historyTokens(raw0);
+  const tok1 = historyTokens(raw1);
+  assert.ok(tok1 > 12_000, `expected >12k tokens in raw1, got ${tok1}`);
+
+  // Turn 0: budget comfortably above raw0 -> no cut
+  const comfortableBudget = Math.ceil(tok0 * 2.5);
+  const r0 = await processRequestTurn({
+    scopeKey: 's_cutoff_budget',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    hostContextBudget: comfortableBudget,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 21 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+  assert.equal(r0.nextScopeState.historyCutoff, null);
+  assert.equal(r0.diag.historyBudget, comfortableBudget);
+
+  // Turn 1: raw1 hits ~98% of budget (> 95%, <= 115%) -> proactive cut BEFORE host slides!
+  const tightBudget = Math.ceil(tok1 / 0.98);
+  const r1 = await processRequestTurn({
+    scopeKey: 's_cutoff_budget',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    hostContextBudget: tightBudget,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 41 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'auto_rebase');
+  assert.equal(r1.reason, 'history_cutoff');
+  assert.ok(r1.nextScopeState.historyCutoff?.key);
+  assert.equal(r1.nextScopeState.historyBudgetReactiveOnly, false);
+
+  // PocketRisu stale-global guard: global budget well below raw0 (raw0 > budget * 1.15) -> latch reactive-only, NO proactive cut!
+  const staleBudget = Math.floor(tok0 / 1.35);
+  const rStale0 = await processRequestTurn({
+    scopeKey: 's_cutoff_stale_budget',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    hostContextBudget: staleBudget,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 21 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 1000,
+  });
+  assert.equal(rStale0.nextScopeState.historyCutoff, null);
+  assert.equal(rStale0.nextScopeState.historyBudgetReactiveOnly, true);
+  assert.equal(rStale0.diag.historyBudgetReactiveOnly, true);
+
+  // Subsequent request with the SAME stale global budget stays latched reactive-only even if prompt drops to 98% of staleBudget
+  const rawSmaller = [...PRE_CHAT, ...block.slice(0, 14), active];
+  const rStale1 = await processRequestTurn({
+    scopeKey: 's_cutoff_stale_budget',
+    currRawMessages: rawSmaller,
+    prevScopeState: rStale0.nextScopeState,
+    hostContextBudget: staleBudget,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 15 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 2000,
+  });
+  assert.equal(rStale1.nextScopeState.historyBudgetReactiveOnly, true);
+  assert.equal(rStale1.nextScopeState.historyCutoff, null);
+
+  // When global budget changes to a valid value matching the prompt (tightBudget), old latch clears and proactive cut works!
+  const rRecovered = await processRequestTurn({
+    scopeKey: 's_cutoff_stale_budget',
+    currRawMessages: raw1,
+    prevScopeState: rStale1.nextScopeState,
+    hostContextBudget: tightBudget,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 41 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 3000,
+  });
+  assert.equal(rRecovered.outcome, 'auto_rebase');
+  assert.equal(rRecovered.reason, 'history_cutoff');
+  assert.equal(rRecovered.nextScopeState.historyBudgetReactiveOnly, false);
+});
+
+test('H9: main.js readHostContextBudget caches 5m on success, caches denial for session, and never blocks on pending permission dialog', async () => {
+  let dbCalls = 0;
+  let now = 100_000;
+  const makeApi = (getDatabase, storeMap) => ({
+    pluginStorage: {
+      getItem: async (k) => storeMap.get(k) ?? null,
+      setItem: async (k, v) => storeMap.set(k, v),
+      removeItem: async (k) => storeMap.delete(k),
+    },
+    getCurrentCharacterIndex: async () => 0,
+    getCurrentChatIndex: async () => 0,
+    getCharacter: async () => ({
+      chaId: 'c1',
+      name: 'Haeun',
+      chats: [
+        {
+          id: 'ch1',
+          message: [
+            { role: 'user', data: 'hello', chatId: 'm1' },
+            { role: 'char', data: 'hi', chatId: 'm2' },
+            { role: 'user', data: 'next', chatId: 'm3' },
+          ],
+        },
+      ],
+    }),
+    getDatabase,
+  });
+
+  const baseMsg = [
+    { role: 'system', content: 'System rules' },
+    { role: 'system', content: '[Start a new chat]', memo: 'NewChat' },
+    { role: 'user', content: 'hello', memo: 'm1' },
+    { role: 'assistant', content: 'hi', memo: 'm2' },
+    { role: 'user', content: 'next', memo: 'm3' },
+  ];
+
+  // Case 1: valid budget cached across turns within 5m, refreshed after 5m
+  const apiOk = makeApi(async (keys) => {
+    dbCalls += 1;
+    assert.deepEqual(keys, ['maxContext', 'maxResponse']);
+    return { maxContext: 300_000, maxResponse: 60_000 };
+  }, new Map());
+  const ctrlOk = createJevcacheController(apiOk, {
+    nowFn: () => now,
+    budgetTimeoutMs: 50,
+  });
+  await ctrlOk.saveApiKey('sk-or-v1-test1234', 'openrouter');
+  await ctrlOk.handleBeforeRequest(baseMsg, 'model');
+  await ctrlOk.handleBeforeRequest(
+    [...baseMsg, { role: 'assistant', content: 'ok', memo: 'm4' }, { role: 'user', content: 'more', memo: 'm5' }],
+    'model'
+  );
+  assert.equal(dbCalls, 1, 'valid budget must be cached for 5 minutes');
+  now += 301_000;
+  await ctrlOk.handleBeforeRequest(
+    [
+      ...baseMsg,
+      { role: 'assistant', content: 'ok', memo: 'm4' },
+      { role: 'user', content: 'more', memo: 'm5' },
+      { role: 'assistant', content: 'sure', memo: 'm6' },
+      { role: 'user', content: 'again', memo: 'm7' },
+    ],
+    'model'
+  );
+  assert.equal(dbCalls, 2, 'valid budget must refresh after 5 minutes');
+
+  // Case 2: permission denial (null) cached for entire session (never re-prompts!)
+  let deniedCalls = 0;
+  const apiDeny = makeApi(async () => {
+    deniedCalls += 1;
+    return null;
+  }, new Map());
+  const ctrlDeny = createJevcacheController(apiDeny, {
+    nowFn: () => now,
+    budgetTimeoutMs: 50,
+  });
+  await ctrlDeny.saveApiKey('sk-or-v1-test1234', 'openrouter');
+  await ctrlDeny.handleBeforeRequest(baseMsg, 'model');
+  now += 600_000;
+  await ctrlDeny.handleBeforeRequest(
+    [...baseMsg, { role: 'assistant', content: 'ok', memo: 'm4' }, { role: 'user', content: 'more', memo: 'm5' }],
+    'model'
+  );
+  assert.equal(deniedCalls, 1, 'denied getDatabase must NOT re-prompt within session');
+
+  // Case 3: pending permission dialog must never block beforeRequest and shares 1 lookup
+  let pendingCalls = 0;
+  let resolveDialog = null;
+  const apiPend = makeApi(
+    () =>
+      new Promise((resolve) => {
+        pendingCalls += 1;
+        resolveDialog = resolve;
+      }),
+    new Map()
+  );
+  const ctrlPend = createJevcacheController(apiPend, {
+    nowFn: () => now,
+    budgetTimeoutMs: 20,
+  });
+  await ctrlPend.saveApiKey('sk-or-v1-test1234', 'openrouter');
+  const t0 = Date.now();
+  const outPend = await ctrlPend.handleBeforeRequest(baseMsg, 'model');
+  assert.ok(Array.isArray(outPend) && outPend.length > 0);
+  assert.ok(Date.now() - t0 < 500, 'pending permission dialog must not block request');
+  assert.equal(pendingCalls, 1);
+  resolveDialog({ maxContext: 200_000, maxResponse: 40_000 });
+});
+
+test('H10-H14: cutoff works with dynamic lorebooks, split-range pinned opening, Continue, TTL reset preservation, and clean disable restoration', async () => {
+  const dynLore = `# Character Profile: Amane\n${'Detailed backstory and relic lore entry line. '.repeat(20)}`;
+  const loreEntries = [{ id: 'amane_dyn', content: dynLore, alwaysActive: false }];
+  const block = makeSystemizedBlock(60, { repeatedUser: true });
+  const pinnedOpening = [
+    { role: 'system', content: 'user: 오프닝 장면 고정 턴 1', removable: true },
+    { role: 'system', content: 'assistant: 오프닝 장면 고정 응답 1 — 절대 잘리면 안 됨.', removable: true },
+  ];
+  const active = { role: 'system', content: 'user: 이어서 계속', removable: true };
+  const makePre = (hp) => [
+    { role: 'system', content: `World rules. HP=${hp}/100.` },
+    { role: 'system', content: dynLore, memo: 'lorebook', removable: true },
+    { role: 'system', content: '[Start a new chat]', memo: 'NewChat' },
+  ];
+
+  // Baseline + slide -> cutoff with lorebook isolation + pinned opening turns
+  const r0 = await processRequestTurn({
+    scopeKey: 's_cutoff_combo',
+    currRawMessages: [...makePre(100), ...pinnedOpening, ...block.slice(0, 60), DEPTH_ONE_MEMORY, active],
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 63 },
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 's_cutoff_combo',
+    currRawMessages: [...makePre(100), ...pinnedOpening, ...block.slice(2, 62), DEPTH_ONE_MEMORY, active],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 65 },
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'auto_rebase');
+  assert.equal(r1.reason, 'history_cutoff');
+  assert.equal(r1.diag.lorebookPatternA, 1);
+  assert.equal(r1.nextScopeState.historyCutoff.pinned, 2, 'must preserve pinned opening turns before sliding suffix');
+  assert.ok(
+    r1.messages.some((m) => typeof m.content === 'string' && m.content.includes('오프닝 장면 고정 응답 1')),
+    'pinned opening turn must survive projection'
+  );
+  const anchorKey = r1.nextScopeState.historyCutoff.key;
+
+  // Continue keeps cutoff and does not mutate scope state
+  const rCont = await processRequestTurn({
+    scopeKey: 's_cutoff_combo',
+    currRawMessages: [
+      ...makePre(100),
+      ...pinnedOpening,
+      ...block.slice(2, 62),
+      DEPTH_ONE_MEMORY,
+      { role: 'system', content: '[Continue the last response]' },
+    ],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 65 },
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 2500,
+  });
+  assert.equal(rCont.outcome, 'continue_transient');
+  assert.equal(rCont.nextScopeState.historyCutoff.key, anchorKey);
+
+  // Accumulate 1 small delta turn so ledger.turns.length > 0, then trigger TTL expiry
+  const rDelta = await processRequestTurn({
+    scopeKey: 's_cutoff_combo',
+    currRawMessages: [...makePre(85), ...pinnedOpening, ...block.slice(4, 64), DEPTH_ONE_MEMORY, active],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 67 },
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings: { ...DEFAULT_SETTINGS, implicitTtlSeconds: 60 },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async ({ hunks }) => ({
+      ok: true,
+      callCount: 1,
+      latencyMs: 20,
+      resolvedModel: 'typesafe/jev-test',
+      usage: { inputTokens: 400, outputTokens: 30, costUsd: 0.0001 },
+      decisions: hunks.map((h) => ({
+        hunkId: h.hunkId,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.9,
+        boundary: 'L0_line',
+        boundaryConfidence: 0.9,
+        sourceCategory: 'status_tracker',
+        contradictionScore: 0.2,
+      })),
+    }),
+    nowMs: 10_000,
+  });
+  assert.equal(rDelta.outcome, 'relocated');
+  assert.equal(rDelta.nextScopeState.historyCutoff?.key, anchorKey);
+
+  // Ordinary TTL expiry rebase MUST preserve the active historyCutoff anchor
+  const rTtl = await processRequestTurn({
+    scopeKey: 's_cutoff_combo',
+    currRawMessages: [...makePre(85), ...pinnedOpening, ...block.slice(6, 66), DEPTH_ONE_MEMORY, active],
+    prevScopeState: rDelta.nextScopeState,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 69 },
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings: { ...DEFAULT_SETTINGS, implicitTtlSeconds: 60 },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 200_000,
+  });
+  assert.equal(rTtl.outcome, 'auto_rebase');
+  assert.equal(rTtl.reason, 'implicit_ttl_expired');
+  assert.equal(rTtl.nextScopeState.historyCutoff?.key, anchorKey, 'TTL reset must preserve historyCutoff');
+
+  // Disabling historyCutoffEnabled clears anchor and restores full history via one controlled rebase
+  const rOff = await processRequestTurn({
+    scopeKey: 's_cutoff_combo',
+    currRawMessages: [...makePre(85), ...pinnedOpening, ...block.slice(6, 66), DEPTH_ONE_MEMORY, active],
+    prevScopeState: rTtl.nextScopeState,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 69 },
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings: { ...DEFAULT_SETTINGS, historyCutoffEnabled: false },
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 205_000,
+  });
+  assert.equal(rOff.outcome, 'auto_rebase');
+  assert.equal(rOff.reason, 'history_cutoff');
+  assert.equal(rOff.nextScopeState.historyCutoff, null);
+  assert.ok(rOff.messages.length >= 60, 'disabling cutoff must restore full retained history');
+});
+
+test('H15 (v0.5.6 Fix A): dynamic_lorebook_baseline_upgrade runs tail_layout immediately on the upgrade turn', async () => {
+  const dynLore = `# Character Profile: Amane\n${'Detailed backstory and relic lore entry line. '.repeat(20)}`;
+  const heavyMemory = `[Memory]\n${'사건 요약: 주인공 일행이 구관 옥상에서 유물 반응을 추적하고 상태를 기록했다.\n'.repeat(100)}`;
+  const raw = [
+    { role: 'system', content: 'World rules.' },
+    { role: 'system', content: dynLore, memo: 'lorebook', removable: true },
+    { role: 'system', content: '[Start a new chat]', memo: 'NewChat' },
+    { role: 'system', content: 'user: 첫 인사', removable: true },
+    { role: 'system', content: 'assistant: 응답입니다.', removable: true },
+    { role: 'system', content: 'user: 다음 질문', removable: true },
+    DEPTH_ONE_MEMORY,
+    { role: 'system', content: heavyMemory },
+    { role: 'system', content: 'Post guideline card.' },
+    { role: 'user', content: '최신 지시' },
+  ];
+  const chatIds = new Set();
+
+  let layoutCalls = 0;
+  const mockTailLayout = async ({ candidateSlots }) => {
+    layoutCalls += 1;
+    return {
+      ok: true,
+      callCount: 1,
+      latencyMs: 50,
+      resolvedModel: 'typesafe/jev-test',
+      usage: { inputTokens: 1200, outputTokens: 100, costUsd: 0.0002 },
+      decisions: candidateSlots.map((slot) => ({
+        negOffset: slot.negOffset,
+        slotIdx: slot.slotIdx,
+        role: slot.role,
+        isStatic: slot.isStatic,
+        action: slot.estimatedTokens >= 800 ? 'freeze_base_and_diff' : 'keep_at_tail',
+        hoistRole: 'system',
+        actionConfidence: 0.92,
+        recencyProb: 0.2,
+        locked: false,
+      })),
+    };
+  };
+
+  const chatMeta = { lastActiveUserData: '다음 질문', storeMessageCount: 3 };
+  // Simulate an older v0.5.5 scope state (old lorebookIsolationVersion, no tailPlan yet)
+  const rOld = await processRequestTurn({
+    scopeKey: 's_upgrade_tail',
+    currRawMessages: raw,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    chatMeta,
+    lorebookEntries: [{ id: 'amane_dyn', content: dynLore, alwaysActive: false }],
+    lorebookCatalogLoaded: true,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateTailLayoutFn: null,
+    nowMs: 1000,
+  });
+  const stalePrev = {
+    ...rOld.nextScopeState,
+    lorebookIsolationVersion: LOREBOOK_ISOLATION_VERSION - 1,
+    tailPlan: null,
+    frozenTailSlots: [],
+  };
+
+  const rUpgrade = await processRequestTurn({
+    scopeKey: 's_upgrade_tail',
+    currRawMessages: raw,
+    prevScopeState: stalePrev,
+    chatMessageIds: chatIds,
+    chatMeta,
+    lorebookEntries: [{ id: 'amane_dyn', content: dynLore, alwaysActive: false }],
+    lorebookCatalogLoaded: true,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateTailLayoutFn: mockTailLayout,
+    nowMs: 2000,
+  });
+
+  assert.equal(rUpgrade.outcome, 'auto_rebase');
+  assert.equal(rUpgrade.reason, 'dynamic_lorebook_baseline_upgrade');
+  assert.equal(layoutCalls, 1, 'upgrade reset must execute tail_layout immediately on the same turn');
+  assert.ok(rUpgrade.nextScopeState.tailPlan, 'upgraded state must already carry tailPlan');
+  assert.equal(rUpgrade.diag.frozenMemorySlots, 1);
+  assert.equal(rUpgrade.jevResult?.usage?.costUsd, 0.0002);
+});
+
+test('H16 (v0.5.6 Fix B): long multiline plain-text lorebook with line-0 [...] injection after char 24 isolates via Pattern A while rejecting prepended instructions', () => {
+  const tpl = [
+    '### Character Dossier: Kurosawa Ren — Division 04 Field Operative',
+    '- Affiliation: Metropolitan Arcane Response Unit, Special Reconnaissance Team',
+    '- Relic: Whispering Halberd (transforms from silver pocket watch)',
+    '- Temperament: Calm, analytical, fiercely protective of rookie teammates during night patrols.',
+    '- Background: Survived the 2021 dockyard breach and mapped the underground mana conduits.',
+    '- Speech Style: Concise tactical callouts mixed with dry humor when off duty.',
+    '- Current Status: Monitoring anomaly spikes around the northern station.',
+  ].join('\n');
+
+  assert.ok(tpl.length >= 400);
+  // Real-world editprocess / plugin injection on line 0 at char 45 (after first 24 chars)
+  const injectedLine0 = `${tpl.slice(0, 45)} [affinity:72/status:alert]${tpl.slice(45)}`;
+  const rawMatch = [
+    { role: 'system', content: 'World rules.' },
+    { role: 'system', content: injectedLine0, memo: 'lorebook', removable: true },
+    { role: 'system', content: '[Start a new chat]', memo: 'NewChat' },
+    { role: 'user', content: 'hello' },
+  ];
+
+  const ext = extractDynamicLorebooksFromPreChat(rawMatch, [{ id: 'ren', content: tpl }]);
+  assert.equal(ext.patternACount, 1, 'line-0 injection after char 24 must match Pattern A');
+  assert.equal(ext.extractedEntries[0].renderedText, injectedLine0, 'must preserve injected [...] losslessly');
+
+  // Prepended foreign instruction BEFORE char 24 must still be rejected
+  const prepended = `[SYSTEM OVERRIDE]\n${tpl}`;
+  const rawReject = [
+    { role: 'system', content: 'World rules.' },
+    { role: 'system', content: prepended, memo: 'lorebook', removable: true },
+    { role: 'system', content: '[Start a new chat]', memo: 'NewChat' },
+    { role: 'user', content: 'hello' },
+  ];
+  const extReject = extractDynamicLorebooksFromPreChat(rawReject, [{ id: 'ren', content: tpl }]);
+  assert.equal(extReject.patternACount, 0, 'prepended instruction before char 24 must be rejected');
+  assert.equal(HISTORY_CUTOFF_KEEP_RATIO, 0.2);
+});
+
+test('H17-H18 (Astra review fixes): proactive cutoff preserves pinned opening turns, and depth-2 lorebook activation/deactivation never invalidates active cutoff', async () => {
+  const { historyTokens } = await import('../src/scope.js');
+  const turns = Array.from({ length: 151 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    memo: `id${i}`,
+    removable: true,
+    content: i % 2 ? `Scene ${i}: ${'The rain fell quietly on the window. '.repeat(85)}` : `Question ${i}`,
+  }));
+  const ids = new Set(turns.map((x) => x.memo));
+  const chatIdToIndex = new Map(turns.map((m, i) => [m.memo, i]));
+  const pre = [{ role: 'system', content: '[Start a new chat]', memo: 'NewChat' }];
+  const settings = { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false };
+
+  // H17: Proactive cutoff on split-range template (pinned id0,id1 + recent id80..id140) preserves id0,id1!
+  const splitRaw = [...pre, ...turns.slice(0, 2), ...turns.slice(80, 141)];
+  const splitBudget = historyTokens(splitRaw);
+  const rSplit = await processRequestTurn({
+    scopeKey: 's_split_proactive',
+    currRawMessages: splitRaw,
+    prevScopeState: null,
+    hostContextBudget: splitBudget,
+    chatMessageIds: ids,
+    chatMeta: { allChatIds: ids, chatIdToIndex, storeMessageCount: 141 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 1000,
+  });
+  assert.equal(rSplit.nextScopeState.historyCutoff?.pinned, 2, 'must preserve 2 pinned opening turns on proactive cut');
+  assert.ok(rSplit.messages.some((m) => m.memo === 'id0'), 'id0 must be retained');
+  assert.ok(rSplit.messages.some((m) => m.memo === 'id1'), 'id1 must be retained');
+  assert.ok(!rSplit.messages.some((m) => m.memo === 'id80'), 'old sliding turn id80 must be trimmed');
+
+  // Short split-range window (2 pinned + 10 recent = 12 total) must detect pinned=2 and skip cutting (<12 non-pinned)
+  const shortSplitRaw = [...pre, ...turns.slice(0, 2), ...turns.slice(130, 141)];
+  const rShortSplit = await processRequestTurn({
+    scopeKey: 's_split_short',
+    currRawMessages: shortSplitRaw,
+    prevScopeState: null,
+    hostContextBudget: historyTokens(shortSplitRaw),
+    chatMessageIds: ids,
+    chatMeta: { allChatIds: ids, chatIdToIndex, storeMessageCount: 141 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 1000,
+  });
+  assert.equal(rShortSplit.nextScopeState.historyCutoff, null, 'must not cut when non-pinned history < 12');
+  assert.ok(rShortSplit.messages.some((m) => m.memo === 'id0'), 'short split id0 must be retained');
+  assert.ok(rShortSplit.messages.some((m) => m.memo === 'id1'), 'short split id1 must be retained');
+
+  // H18: Depth-2 lorebook activates and deactivates while cutoff is active -> anchor stays valid, NO rebase storm!
+  const rawBase = [...pre, ...turns.slice(80, 141)];
+  const baseBudget = historyTokens(rawBase);
+  const rA = await processRequestTurn({
+    scopeKey: 's_depth2_cutoff',
+    currRawMessages: rawBase,
+    prevScopeState: null,
+    hostContextBudget: baseBudget,
+    chatMessageIds: ids,
+    chatMeta: { allChatIds: ids, chatIdToIndex, storeMessageCount: 141 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 1000,
+  });
+  assert.ok(rA.nextScopeState.historyCutoff?.key, 'initial proactive cutoff must activate');
+  const anchor = rA.nextScopeState.historyCutoff.key;
+
+  const depth2Lore = { role: 'system', memo: 'lorebook', content: 'A depth 2 lore entry' };
+  const rawWithDepth2 = [...pre, ...turns.slice(80, 141), depth2Lore, ...turns.slice(141, 143)];
+  const rB = await processRequestTurn({
+    scopeKey: 's_depth2_cutoff',
+    currRawMessages: rawWithDepth2,
+    prevScopeState: rA.nextScopeState,
+    hostContextBudget: baseBudget,
+    chatMessageIds: ids,
+    chatMeta: { allChatIds: ids, chatIdToIndex, storeMessageCount: 143 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async ({ hunks }) => ({
+      ok: true,
+      callCount: 1,
+      latencyMs: 10,
+      resolvedModel: 'typesafe/jev-test',
+      usage: { inputTokens: 200, outputTokens: 20, costUsd: 0.0001 },
+      decisions: hunks.map((h) => ({
+        hunkId: h.hunkId,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.9,
+        boundary: 'L4_message',
+        boundaryConfidence: 0.9,
+        sourceCategory: 'lorebook',
+        contradictionScore: 0.2,
+      })),
+    }),
+    nowMs: 2000,
+  });
+  assert.notEqual(rB.reason, 'history_cutoff', 'depth-2 lorebook activation must NOT invalidate cutoff');
+  assert.equal(rB.nextScopeState.historyCutoff?.key, anchor, 'cutoff anchor must survive depth-2 lorebook');
+  assert.ok(historyTokens(rB.messages) < 10_000, `history must stay cut (~6k), got ${historyTokens(rB.messages)}`);
+  assert.ok(
+    rB.messages.some((m) => typeof m.content === 'string' && m.content.includes('A depth 2 lore entry')),
+    'depth-2 lorebook itself must remain present'
+  );
+
+  // Deactivate depth-2 lorebook on next turn -> still keeps same anchor, no rebase!
+  const rawDeact = [...pre, ...turns.slice(82, 145)];
+  const rC = await processRequestTurn({
+    scopeKey: 's_depth2_cutoff',
+    currRawMessages: rawDeact,
+    prevScopeState: rB.nextScopeState,
+    hostContextBudget: baseBudget,
+    chatMessageIds: ids,
+    chatMeta: { allChatIds: ids, chatIdToIndex, storeMessageCount: 145 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async ({ hunks }) => ({
+      ok: true,
+      callCount: 1,
+      latencyMs: 10,
+      resolvedModel: 'typesafe/jev-test',
+      usage: { inputTokens: 200, outputTokens: 20, costUsd: 0.0001 },
+      decisions: hunks.map((h) => ({
+        hunkId: h.hunkId,
+        action: 'ignore_keep_frozen',
+        actionConfidence: 0.9,
+        boundary: 'L4_message',
+        boundaryConfidence: 0.9,
+        sourceCategory: 'lorebook',
+        contradictionScore: 0.1,
+      })),
+    }),
+    nowMs: 3000,
+  });
+  assert.notEqual(rC.reason, 'history_cutoff', 'depth-2 lorebook deactivation must NOT trigger extra cutoff');
+  assert.equal(rC.nextScopeState.historyCutoff?.key, anchor);
+  assert.ok(historyTokens(rC.messages) < 10_000);
+});

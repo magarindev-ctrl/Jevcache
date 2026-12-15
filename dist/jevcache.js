@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.5.5
+//@display-name Jevcache v0.5.6
 //@api 3.0
-//@version 0.5.5
+//@version 0.5.6
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.5.5';
+const VERSION = '0.5.6';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -74,7 +74,8 @@ const DELTA_TAGS = Object.freeze({
 });
 const ACTIVE_LOREBOOK_MSG_NAME = '__jevcache_active_lorebook__';
 const LOREBOOK_POOL_MSG_NAME = '__jevcache_lorebook_pool__';
-const LOREBOOK_ISOLATION_VERSION = 3;
+const LOREBOOK_ISOLATION_VERSION = 4;
+const HISTORY_CUTOFF_KEEP_RATIO = 0.2;
 const LOREBOOK_TAGS = Object.freeze({
   activeEnvelope: 'active_lorebook_context',
   activeEntry: 'active_lorebook',
@@ -94,6 +95,7 @@ const SOURCE_CATEGORY_LABELS = Object.freeze({
 const DEFAULT_SETTINGS = Object.freeze({
   settingsVersion: 2,
   enabled: true,
+  historyCutoffEnabled: true,
   apiProvider: 'openrouter',
   model: DEFAULT_JEV_MODEL,
   pinnedModel: '',
@@ -222,6 +224,7 @@ function normalizeSettings(raw) {
   return {
     settingsVersion: DEFAULT_SETTINGS.settingsVersion,
     enabled: input.enabled !== false,
+    historyCutoffEnabled: input.historyCutoffEnabled !== false,
     apiProvider,
     model: apiProvider === 'custom' ? customModel : getDefaultModelForProvider(apiProvider),
     pinnedModel,
@@ -4124,6 +4127,212 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
   };
 }
 
+function messageContentTokens(msg) {
+  const c = msg?.content;
+  if (typeof c === 'string') return estimateTokens(c);
+  if (Array.isArray(c)) {
+    let n = 0;
+    for (const part of c) {
+      if (typeof part === 'string') n += estimateTokens(part);
+      else if (part && typeof part.text === 'string') n += estimateTokens(part.text);
+    }
+    return n;
+  }
+  return 0;
+}
+function historyTokens(list) {
+  let n = 0;
+  for (const m of list || []) n += messageContentTokens(m);
+  return n;
+}
+
+function historyRun(list, ids, meta, post) {
+  const p = partitionMessages(list, ids, meta);
+  const end = list.length - (p.fixedPostCount ?? post);
+  const indices = p.chatIndices.filter((i) => i < end && !isContinueMessage(list[i]));
+  const last = indices.at(-1);
+
+  // Protect the active input, including systemized chat.
+  if (
+    last === p.chatEnd &&
+    list[last]?.role !== 'assistant' &&
+    !/^assistant:/i.test(String(list[last]?.content || '').trimStart())
+  ) {
+    indices.pop();
+  }
+
+  return indices;
+}
+
+function detectPinnedOpeningCount(list, run, meta) {
+  const maxOpening = Math.min(8, run.length - 1);
+  if (maxOpening <= 0) return 0;
+  const idToIdx = meta?.chatIdToIndex;
+  let pinned = 0;
+
+  for (let k = 1; k <= maxOpening; k += 1) {
+    const prevIdx = run[k - 1];
+    const currIdx = run[k];
+    if (idToIdx instanceof Map) {
+      const sPrev = idToIdx.get(list[prevIdx]?.memo);
+      const sCurr = idToIdx.get(list[currIdx]?.memo);
+      if (Number.isInteger(sPrev) && Number.isInteger(sCurr) && sCurr - sPrev >= 4) {
+        pinned = k;
+        continue;
+      }
+    }
+    if (currIdx > prevIdx + 1) {
+      for (let g = prevIdx + 1; g < currIdx; g += 1) {
+        const gm = list[g];
+        if (
+          gm &&
+          (gm.memo === 'supaMemory' ||
+            gm.memo === 'hypaMemory' ||
+            (typeof gm.content === 'string' && REMOVABLE_MEMORY_HEADER_RE.test(gm.content)))
+        ) {
+          pinned = k;
+          break;
+        }
+      }
+    }
+  }
+  return pinned;
+}
+function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash) {
+  const old = prev?.historyCutoff ?? null;
+  const prior = prev?.lastRawMessages || [];
+  const rawSize = enabled && budget ? historyTokens(raw) : 0;
+  const reactive =
+    Boolean(budget) &&
+    (rawSize > budget * 1.15 ||
+      (prev?.historyBudgetKey === budget && prev.historyBudgetReactiveOnly === true));
+
+  const state = {
+    historyBudgetKey: budget ?? prev?.historyBudgetKey ?? null,
+    historyBudgetReactiveOnly: budget ? reactive : Boolean(prev?.historyBudgetReactiveOnly),
+  };
+
+  const strip = (list, dropIndices) => {
+    if (!dropIndices || dropIndices.length === 0) return list;
+    const offset = list.length - clean.length;
+    const drop = new Set();
+    for (const idx of dropIndices) {
+      const shifted = idx + offset;
+      if (shifted >= 0 && shifted < list.length) drop.add(shifted);
+    }
+    return drop.size > 0 ? list.filter((_, i) => !drop.has(i)) : list;
+  };
+
+  const done = (anchor = null, dropIndices = []) => ({
+    clean: strip(clean, dropIndices),
+    original: raw,
+    state: { ...state, historyCutoff: anchor },
+    changed: anchor !== old,
+    removedCount: dropIndices.length,
+    sourceTokens: rawSize
+      ? rawSize - dropIndices.reduce((n, idx) => n + messageContentTokens(clean[idx]), 0)
+      : 0,
+  });
+
+  if (!enabled) return done();
+
+  const post = validateDetectedPostCount(prior, clean, prev?.detectedPostCount, ids);
+  const run = historyRun(clean, ids, meta, post);
+  if (!old && run.length < 12) return done();
+
+  const fp = run.map((i) => messageFingerprint(clean[i]));
+  const keys = run.map((i, j) =>
+    ids?.has(clean[i].memo) ? `id:${clean[i].memo}` : `${fp[j]}/${fp[j + 1]}`
+  );
+
+  const unique = (key) =>
+    keys.indexOf(key) === keys.lastIndexOf(key) ? keys.indexOf(key) : -1;
+
+  const found = old ? unique(old.key) : -1;
+  let pinned = found >= 0 ? Math.min(found, old.pinned) : 0;
+  let from = found >= 0 ? found : 0;
+  const keep = () =>
+    found >= 0 ? done(old, run.slice(pinned, from)) : done();
+
+  if (detectContinueRequest(clean, prior, ids, meta)) {
+    const original = found >= 0 ? strip(raw, run.slice(pinned, from)) : raw;
+    return { ...keep(), original, changed: false, transient: true };
+  }
+
+  if (hash === prev?.lastRawHash) return keep();
+  if (run.length - from < 12) return keep();
+
+  let slide = false;
+  if (found < 0 && prior.length) {
+    const h = detectRewrittenHistory(prior, clean, ids, {
+      chatMeta: meta,
+      postCountOverride: post,
+    });
+    if (h.chatCleared || h.midDeletedCount) return done();
+
+    if ((old || h.frontTrimmedCount) && !h.growingMarkerShift) {
+      const before = historyRun(prior, ids, meta, post).map((i) =>
+        messageFingerprint(prior[i])
+      );
+      const j = fp.findIndex(
+        (f, i) => f === before.at(-2) && fp[i + 1] === before.at(-1)
+      );
+      const shift = before.length - j - 2;
+
+      if (j >= 0 && shift > 0 && j + 2 < fp.length) {
+        // Preserve adjacent pinned opening messages before the sliding suffix.
+        let k = 0;
+        while (k < j && before[k] === fp[k] && before[k + shift] !== fp[k]) k += 1;
+        slide = before.slice(k + shift).every((f, i) => f === fp[k + i]);
+        if (slide) from = pinned = k;
+      }
+    }
+  }
+
+  if (old && found < 0 && !slide) return done();
+
+  if (!slide) {
+    const view = keep();
+    const projected = view.sourceTokens + (prev?.historyTokenDelta || 0);
+    if (!budget || reactive || projected < budget * 0.95) return view;
+    if (prev && detectReroll(view.clean, prev, ids, meta).isReroll) return view;
+    if (found < 0) {
+      const opening = detectPinnedOpeningCount(clean, run, meta);
+      if (opening > 0) from = pinned = opening;
+    }
+  }
+
+  const sizes = run.map((i) => messageContentTokens(clean[i]));
+  const total = sizes.slice(from).reduce((n, x) => n + x, 0);
+  if (run.length - from < 12 || total < 8000) return keep();
+
+  let cut = run.length;
+  let retained = 0;
+  while (
+    cut > from &&
+    (run.length - cut < 8 || retained < total * HISTORY_CUTOFF_KEEP_RATIO)
+  ) {
+    retained += sizes[--cut];
+  }
+
+  while (cut - from >= 4) {
+    const m = clean[run[cut]];
+    const trimmed = typeof m?.content === 'string' ? m.content.trimStart() : '';
+    const boundary =
+      m.role === 'user' ||
+      (m.role === 'system' &&
+        (/^user:/i.test(trimmed) ||
+          (!/^assistant:/i.test(trimmed) && (run.length - cut) % 2 === 0)));
+
+    if (boundary && unique(keys[cut]) === cut) {
+      return done({ key: keys[cut], pinned }, run.slice(pinned, cut));
+    }
+    cut -= 1;
+  }
+
+  return keep();
+}
+
 function extractChatMetaFromChatObj(chatObj) {
   const allChatIds = new Set();
   const disabledChatIds = new Set();
@@ -4999,7 +5208,12 @@ function matchesEditedPlainStandaloneLorebook(msg, needle) {
     return commonEdgeChars(needle, msg) / Math.max(needle.length, msg.length) >= 0.85;
   }
 
-  if (msgLines[0] !== tplLines[0]) return false;
+  if (
+    msgLines[0] !== tplLines[0] &&
+    !(needle.length >= 400 && msg.startsWith(needle.slice(0, 24)))
+  ) {
+    return false;
+  }
   const lastLineSame = msgLines[msgLines.length - 1] === tplLines[tplLines.length - 1];
   if (!lastLineSame && !(needle.length >= 400 && msg.endsWith(needle.slice(-24)))) return false;
 
@@ -8848,6 +9062,7 @@ const ROUTINE_RESET_REASONS = new Set([
   'dynamic_lorebook_toggled',
   'insert_position_changed',
   'lorebook_pool_limit',
+  'history_cutoff',
 ]);
 
 function describeIdKind(id) {
@@ -9836,28 +10051,6 @@ async function processRequestTurn(args) {
       jevResult: null,
     };
   }
-  if (!wasIsolated && !isolated) {
-    const result = await processTurnCore(args);
-    if (result.nextScopeState && result.nextScopeState !== prev) {
-      result.nextScopeState.lorebookIsolatedBaseline = false;
-      if (
-        result.outcome !== 'fail_open' &&
-        result.outcome !== 'fast_path_replay' &&
-        result.outcome !== 'continue_transient' &&
-        syncRetainedChatCacheBreakpoints(
-          result.nextScopeState.frozenSentPrefix,
-          result.nextScopeState.frozenPreChat?.length || 0,
-          raw,
-          chatMessageIds,
-          chatMeta
-        )
-      ) {
-        return { ...result, messages: assembleBaselineMessages(result.nextScopeState) };
-      }
-    }
-    return result;
-  }
-
   const catalogDiag = {};
   const ext = extractDynamicLorebooksFromPreChat(raw, isolated ? lorebookEntries : [], {
     chatMessageIds,
@@ -9865,10 +10058,21 @@ async function processRequestTurn(args) {
     diag: catalogDiag,
     scanDiag: catalogDiag,
   });
-  const clean = ext.strippedMessages;
+  const originalHash = rawMessagesHash(raw);
+  const view = projectHistory(
+    ext.strippedMessages,
+    raw,
+    prev,
+    chatMessageIds,
+    chatMeta,
+    args.hostContextBudget,
+    ready && cfg.historyCutoffEnabled !== false,
+    originalHash
+  );
+  const { clean } = view;
   const position = cfg.insertPosition || DEFAULT_SETTINGS.insertPosition;
   const pool = prev?.lorebookPool;
-  const reset = (reason) => {
+  const reset = async (reason, previous = null) => {
     const mode = resolvePromotionMode(cfg);
     const fresh = buildResetState(
       scopeKey,
@@ -9884,12 +10088,54 @@ async function processRequestTurn(args) {
       mode !== 'off' && resolveHoistToTop(cfg),
       resolveTailOptEnabled(cfg)
     );
+    const jev = previous?.jevResult;
+    const tracker = jev
+      ? {
+          ...createJevTracker(),
+          ...jev,
+          stages: Array.isArray(jev.stages) ? [...jev.stages] : [],
+          inputTokens: Number(jev.usage?.inputTokens || 0),
+          outputTokens: Number(jev.usage?.outputTokens || 0),
+          costUsd: Number(jev.usage?.costUsd || 0),
+        }
+      : null;
+    const opt = await applyBaselineTailLayoutIfHeavy({
+      baselineState: fresh,
+      rawList: clean,
+      chatMessageIds,
+      chatMeta,
+      activeUser: findActiveTurn(clean, chatMessageIds, chatMeta),
+      tailOptEnabled: resolveTailOptEnabled(cfg),
+      settings: cfg,
+      apiKey: args.apiKey,
+      evaluateTailLayoutFn: args.evaluateTailLayoutFn,
+      maxJevCalls: resolveMaxJevCalls(cfg),
+      jevTracker: tracker,
+      jevCallsUsed: previous?.diag?.jevCallsUsed ?? jev?.callCount ?? 0,
+      nowMs,
+    });
+    const tailKinds = countTailSlotKinds(opt.state.frozenTailSlots);
     return {
       outcome: 'auto_rebase',
       reason,
-      nextScopeState: fresh,
+      nextScopeState: opt.state,
       prefixPreserved: false,
-      jevResult: null,
+      jevResult: finalizeJevTracker(opt.jevTracker),
+      diag: {
+        promotedSystem: opt.state.promotedSystemCount || 0,
+        hoistedSystem: opt.state.hoistedSystemCount || 0,
+        ...(opt.state.sealedTailSystemCount > 0
+          ? { sealedTailSystem: opt.state.sealedTailSystemCount }
+          : {}),
+        topSystemChars: opt.state.topSystemChars || 0,
+        hoistedTailSlots: tailKinds.hoistedTailSlots,
+        frozenMemorySlots: tailKinds.frozenMemorySlots,
+        ...(opt.keptTailTokens != null ? { keptTailTokens: opt.keptTailTokens } : {}),
+        jevCallsUsed: opt.jevCallsUsed,
+        ...(opt.jevTracker?.stages?.length
+          ? { jevStages: opt.jevTracker.stages.map((s) => s.stage) }
+          : {}),
+      },
     };
   };
 
@@ -9914,12 +10160,12 @@ async function processRequestTurn(args) {
   ) {
     reason = 'lorebook_pool_limit';
   }
+  if (ready && prev && view.changed) reason ??= 'history_cutoff';
 
   // Commit the previous deferred active user exactly once before the core appends new history.
   const committed = prev?.lastDeferredTailMessages?.length
     ? { ...prev, frozenSentPrefix: [...prev.frozenSentPrefix, ...prev.lastDeferredTailMessages] }
     : prev;
-  const originalHash = rawMessagesHash(raw);
   const signature = hashText(
     ext.extractedEntries.map((e) => [
       e.logicalKey,
@@ -9931,7 +10177,7 @@ async function processRequestTurn(args) {
   );
 
   let result = reason
-    ? reset(reason)
+    ? await reset(reason)
     : await processTurnCore({
         ...args,
         nowMs,
@@ -9941,10 +10187,10 @@ async function processRequestTurn(args) {
         signature,
         isolated,
         extractedEntries: ext.extractedEntries,
-        originalMessages: raw,
+        originalMessages: view.original,
       });
 
-  if (result.outcome === 'fail_open' && isolated) {
+  if (result.outcome === 'fail_open' && (isolated || view.state.historyCutoff)) {
     return {
       ...result,
       messages: cloneMessages(raw),
@@ -9970,7 +10216,7 @@ async function processRequestTurn(args) {
     return {
       ...result,
       messages: assembleBaselineMessages(prev),
-      nextScopeState: { ...prev, lastRequestAtMs: nowMs },
+      nextScopeState: { ...prev, ...view.state, lastRequestAtMs: nowMs },
     };
   }
   if (result.outcome === 'continue_transient') {
@@ -9978,9 +10224,43 @@ async function processRequestTurn(args) {
   }
 
   let state = result.nextScopeState;
+  const cutoffDiag = {
+    ...(args.hostContextBudget ? { historyBudget: args.hostContextBudget } : {}),
+    ...(view.state.historyBudgetReactiveOnly ? { historyBudgetReactiveOnly: true } : {}),
+    ...(view.state.historyCutoff ? { historyCutoffActive: true } : {}),
+    ...(view.removedCount > 0 ? { historyCutoffRemoved: view.removedCount } : {}),
+  };
+  const finish = () => {
+    const messages = assembleBaselineMessages(state);
+    if (!(view.transient && prev)) {
+      Object.assign(state, view.state, {
+        lastRawHash: originalHash,
+        historyTokenDelta: view.sourceTokens
+          ? historyTokens(messages) - view.sourceTokens
+          : 0,
+      });
+    }
+    return {
+      ...result,
+      messages,
+      nextScopeState: view.transient && prev ? prev : state,
+      ...(Object.keys(cutoffDiag).length > 0
+        ? { diag: { ...(result.diag || {}), ...cutoffDiag } }
+        : {}),
+    };
+  };
+
   if (!isolated) {
+    if (result.outcome === 'fail_open') return result;
     state.lorebookIsolatedBaseline = false;
-    return { ...result, messages: result.messages || assembleBaselineMessages(state) };
+    syncRetainedChatCacheBreakpoints(
+      state.frozenSentPrefix,
+      state.frozenPreChat.length,
+      clean,
+      chatMessageIds,
+      chatMeta
+    );
+    return finish();
   }
 
   const transition = () =>
@@ -9992,8 +10272,7 @@ async function processRequestTurn(args) {
     );
   let tr = transition();
   if (tr.poolLimitExceeded) {
-    const { jevResult } = result;
-    result = { ...reset('lorebook_pool_limit'), jevResult };
+    result = await reset('lorebook_pool_limit', result);
     state = result.nextScopeState;
     tr = transition();
   }
@@ -10033,7 +10312,6 @@ async function processRequestTurn(args) {
   syncRetainedChatCacheBreakpoints(prefix, preLen, clean, chatMessageIds, chatMeta);
 
   Object.assign(state, {
-    lastRawHash: originalHash,
     lastLorebookSignature: signature,
     insertPosition: position,
     lorebookIsolatedBaseline: true,
@@ -10043,11 +10321,11 @@ async function processRequestTurn(args) {
     lastDeferredTailMessages: deferred,
   });
 
+  const finished = finish();
   return {
-    ...result,
-    messages: assembleBaselineMessages(state),
+    ...finished,
     diag: {
-      ...(result.diag || {}),
+      ...(finished.diag || {}),
       ...catalogDiag,
       lbDynamicCatalog: ext.catalogSize,
       lorebookPatternA: ext.patternACount,
@@ -12703,6 +12981,13 @@ function createSettingsUI(controller) {
         draft.enabled = e.target.checked;
       },
     });
+    const historyCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.historyCutoffEnabled !== false,
+      onChange: (e) => {
+        draft.historyCutoffEnabled = e.target.checked;
+      },
+    });
     const loreHintCheck = el('input', {
       type: 'checkbox',
       checked: draft.useLorebookHints,
@@ -12816,6 +13101,10 @@ function createSettingsUI(controller) {
     const rebuildCard = el('section', { className: 'jc-card' }, [
       el('h2', { text: '2. 송신 전문 재구성 설정' }),
       el('label', { className: 'jc-check' }, [enabledCheck, 'Jevcache 활성화 (메인 모델 요청 캐싱 최적화)']),
+      el('label', { className: 'jc-check' }, [
+        historyCheck,
+        '컨텍스트 한도에 가까워지면 최근 대화 약 20%부터 다시 누적 (저장된 대화는 유지)',
+      ]),
       el('label', { className: 'jc-check' }, [
         blueprintCheck,
         '3턴 변동 청사진 학습·재사용 (확정된 상습 변동 슬롯은 Jev 호출 0회)',
@@ -13090,6 +13379,7 @@ function createSettingsUI(controller) {
               await controller.saveSettings({
                 ...DEFAULT_SETTINGS,
                 ...RECOMMENDED_300K_SETTINGS,
+                historyCutoffEnabled: settings.historyCutoffEnabled,
                 enabled,
                 apiProvider,
                 model,
@@ -13371,6 +13661,39 @@ function createJevcacheController(api, options = {}) {
   };
   const order = () => (getHookOrder ? getHookOrder() : 'direct');
 
+  let budgetRead;
+  let refreshAt = 0;
+  const budgetTimeoutMs = Number.isFinite(options.budgetTimeoutMs) ? options.budgetTimeoutMs : 150;
+
+  async function readHostContextBudget(hostApi) {
+    if (typeof hostApi?.getDatabase !== 'function') return null;
+    if (nowFn() >= refreshAt) {
+      refreshAt = Infinity;
+      budgetRead = Promise.resolve()
+        .then(async () => {
+          const db = await hostApi.getDatabase(['maxContext', 'maxResponse']);
+          const { maxContext: c, maxResponse: r } = db || {};
+          if (!Number.isFinite(c) || !Number.isFinite(r) || r < 0 || c <= r) {
+            return null;
+          }
+          refreshAt = nowFn() + 300_000;
+          return c - r;
+        })
+        .catch(() => null);
+    }
+
+    // Never block chat generation waiting for a host permission dialog.
+    let timer = null;
+    return Promise.race([
+      budgetRead,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), budgetTimeoutMs);
+      }),
+    ]).finally(() => {
+      if (timer !== null) clearTimeout(timer);
+    });
+  }
+
   function pruneRecentCache(nowMs) {
     for (const [k, v] of recentRawCache.entries()) {
       if (nowMs - v.at > RECENT_REQUEST_TTL_MS) {
@@ -13467,7 +13790,9 @@ function createJevcacheController(api, options = {}) {
       const hookOrderShifted = Boolean(
         prevScopeState?.baselineHookOrder &&
           prevScopeState.baselineHookOrder !== hookOrder &&
-          rawLeadSys > summarizeMessageShape(prevScopeState.lastRawMessages).leadSys
+          rawLeadSys >
+            (prevScopeState.lastRawLeadSys ??
+              summarizeMessageShape(prevScopeState.lastRawMessages).leadSys)
       );
 
       const cacheKey = hashText([
@@ -13490,6 +13815,10 @@ function createJevcacheController(api, options = {}) {
         scopeKey: key,
         currRawMessages: messages,
         prevScopeState,
+        hostContextBudget:
+          ready && settings.historyCutoffEnabled !== false
+            ? await readHostContextBudget(api)
+            : null,
         chatMessageIds: scope.chatMessageIds,
         liveChatMessageIds: scope.liveChatMessageIds,
         chatMeta: scope.chatMeta,
@@ -13536,6 +13865,7 @@ function createJevcacheController(api, options = {}) {
         await storage.saveScopeState(key, {
           ...result.nextScopeState,
           baselineHookOrder,
+          lastRawLeadSys: rawLeadSys,
         });
       }
 

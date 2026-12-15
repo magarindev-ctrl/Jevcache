@@ -1,4 +1,4 @@
-export const VERSION = '0.5.5';
+export const VERSION = '0.5.6';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -71,7 +71,8 @@ export const DELTA_TAGS = Object.freeze({
 
 export const ACTIVE_LOREBOOK_MSG_NAME = '__jevcache_active_lorebook__';
 export const LOREBOOK_POOL_MSG_NAME = '__jevcache_lorebook_pool__';
-export const LOREBOOK_ISOLATION_VERSION = 3;
+export const LOREBOOK_ISOLATION_VERSION = 4;
+export const HISTORY_CUTOFF_KEEP_RATIO = 0.2;
 
 export const LOREBOOK_TAGS = Object.freeze({
   activeEnvelope: 'active_lorebook_context',
@@ -94,6 +95,7 @@ export const SOURCE_CATEGORY_LABELS = Object.freeze({
 export const DEFAULT_SETTINGS = Object.freeze({
   settingsVersion: 2,
   enabled: true,
+  historyCutoffEnabled: true,
   apiProvider: 'openrouter',
   model: DEFAULT_JEV_MODEL,
   pinnedModel: '',
@@ -227,6 +229,7 @@ export function normalizeSettings(raw) {
   return {
     settingsVersion: DEFAULT_SETTINGS.settingsVersion,
     enabled: input.enabled !== false,
+    historyCutoffEnabled: input.historyCutoffEnabled !== false,
     apiProvider,
     model: apiProvider === 'custom' ? customModel : getDefaultModelForProvider(apiProvider),
     pinnedModel,

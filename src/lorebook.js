@@ -676,7 +676,12 @@ function matchesEditedPlainStandaloneLorebook(msg, needle) {
     return commonEdgeChars(needle, msg) / Math.max(needle.length, msg.length) >= 0.85;
   }
 
-  if (msgLines[0] !== tplLines[0]) return false;
+  if (
+    msgLines[0] !== tplLines[0] &&
+    !(needle.length >= 400 && msg.startsWith(needle.slice(0, 24)))
+  ) {
+    return false;
+  }
   const lastLineSame = msgLines[msgLines.length - 1] === tplLines[tplLines.length - 1];
   if (!lastLineSame && !(needle.length >= 400 && msg.endsWith(needle.slice(-24)))) return false;
 

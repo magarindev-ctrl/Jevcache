@@ -13,6 +13,8 @@ import {
   DELTA_MSG_NAME,
   TAIL_PLAN_VERSION,
   BASELINE_TAIL_OPT_MIN_TOKENS,
+  historyTokens,
+  projectHistory,
   cloneMessage,
   cloneMessages,
   cacheStamp,
@@ -623,6 +625,7 @@ const ROUTINE_RESET_REASONS = new Set([
   'dynamic_lorebook_toggled',
   'insert_position_changed',
   'lorebook_pool_limit',
+  'history_cutoff',
 ]);
 
 function describeIdKind(id) {
@@ -1612,28 +1615,6 @@ export async function processRequestTurn(args) {
       jevResult: null,
     };
   }
-  if (!wasIsolated && !isolated) {
-    const result = await processTurnCore(args);
-    if (result.nextScopeState && result.nextScopeState !== prev) {
-      result.nextScopeState.lorebookIsolatedBaseline = false;
-      if (
-        result.outcome !== 'fail_open' &&
-        result.outcome !== 'fast_path_replay' &&
-        result.outcome !== 'continue_transient' &&
-        syncRetainedChatCacheBreakpoints(
-          result.nextScopeState.frozenSentPrefix,
-          result.nextScopeState.frozenPreChat?.length || 0,
-          raw,
-          chatMessageIds,
-          chatMeta
-        )
-      ) {
-        return { ...result, messages: assembleBaselineMessages(result.nextScopeState) };
-      }
-    }
-    return result;
-  }
-
   const catalogDiag = {};
   const ext = extractDynamicLorebooksFromPreChat(raw, isolated ? lorebookEntries : [], {
     chatMessageIds,
@@ -1641,10 +1622,21 @@ export async function processRequestTurn(args) {
     diag: catalogDiag,
     scanDiag: catalogDiag,
   });
-  const clean = ext.strippedMessages;
+  const originalHash = rawMessagesHash(raw);
+  const view = projectHistory(
+    ext.strippedMessages,
+    raw,
+    prev,
+    chatMessageIds,
+    chatMeta,
+    args.hostContextBudget,
+    ready && cfg.historyCutoffEnabled !== false,
+    originalHash
+  );
+  const { clean } = view;
   const position = cfg.insertPosition || DEFAULT_SETTINGS.insertPosition;
   const pool = prev?.lorebookPool;
-  const reset = (reason) => {
+  const reset = async (reason, previous = null) => {
     const mode = resolvePromotionMode(cfg);
     const fresh = buildResetState(
       scopeKey,
@@ -1660,12 +1652,54 @@ export async function processRequestTurn(args) {
       mode !== 'off' && resolveHoistToTop(cfg),
       resolveTailOptEnabled(cfg)
     );
+    const jev = previous?.jevResult;
+    const tracker = jev
+      ? {
+          ...createJevTracker(),
+          ...jev,
+          stages: Array.isArray(jev.stages) ? [...jev.stages] : [],
+          inputTokens: Number(jev.usage?.inputTokens || 0),
+          outputTokens: Number(jev.usage?.outputTokens || 0),
+          costUsd: Number(jev.usage?.costUsd || 0),
+        }
+      : null;
+    const opt = await applyBaselineTailLayoutIfHeavy({
+      baselineState: fresh,
+      rawList: clean,
+      chatMessageIds,
+      chatMeta,
+      activeUser: findActiveTurn(clean, chatMessageIds, chatMeta),
+      tailOptEnabled: resolveTailOptEnabled(cfg),
+      settings: cfg,
+      apiKey: args.apiKey,
+      evaluateTailLayoutFn: args.evaluateTailLayoutFn,
+      maxJevCalls: resolveMaxJevCalls(cfg),
+      jevTracker: tracker,
+      jevCallsUsed: previous?.diag?.jevCallsUsed ?? jev?.callCount ?? 0,
+      nowMs,
+    });
+    const tailKinds = countTailSlotKinds(opt.state.frozenTailSlots);
     return {
       outcome: 'auto_rebase',
       reason,
-      nextScopeState: fresh,
+      nextScopeState: opt.state,
       prefixPreserved: false,
-      jevResult: null,
+      jevResult: finalizeJevTracker(opt.jevTracker),
+      diag: {
+        promotedSystem: opt.state.promotedSystemCount || 0,
+        hoistedSystem: opt.state.hoistedSystemCount || 0,
+        ...(opt.state.sealedTailSystemCount > 0
+          ? { sealedTailSystem: opt.state.sealedTailSystemCount }
+          : {}),
+        topSystemChars: opt.state.topSystemChars || 0,
+        hoistedTailSlots: tailKinds.hoistedTailSlots,
+        frozenMemorySlots: tailKinds.frozenMemorySlots,
+        ...(opt.keptTailTokens != null ? { keptTailTokens: opt.keptTailTokens } : {}),
+        jevCallsUsed: opt.jevCallsUsed,
+        ...(opt.jevTracker?.stages?.length
+          ? { jevStages: opt.jevTracker.stages.map((s) => s.stage) }
+          : {}),
+      },
     };
   };
 
@@ -1690,12 +1724,12 @@ export async function processRequestTurn(args) {
   ) {
     reason = 'lorebook_pool_limit';
   }
+  if (ready && prev && view.changed) reason ??= 'history_cutoff';
 
   // Commit the previous deferred active user exactly once before the core appends new history.
   const committed = prev?.lastDeferredTailMessages?.length
     ? { ...prev, frozenSentPrefix: [...prev.frozenSentPrefix, ...prev.lastDeferredTailMessages] }
     : prev;
-  const originalHash = rawMessagesHash(raw);
   const signature = hashText(
     ext.extractedEntries.map((e) => [
       e.logicalKey,
@@ -1707,7 +1741,7 @@ export async function processRequestTurn(args) {
   );
 
   let result = reason
-    ? reset(reason)
+    ? await reset(reason)
     : await processTurnCore({
         ...args,
         nowMs,
@@ -1717,10 +1751,10 @@ export async function processRequestTurn(args) {
         signature,
         isolated,
         extractedEntries: ext.extractedEntries,
-        originalMessages: raw,
+        originalMessages: view.original,
       });
 
-  if (result.outcome === 'fail_open' && isolated) {
+  if (result.outcome === 'fail_open' && (isolated || view.state.historyCutoff)) {
     return {
       ...result,
       messages: cloneMessages(raw),
@@ -1746,7 +1780,7 @@ export async function processRequestTurn(args) {
     return {
       ...result,
       messages: assembleBaselineMessages(prev),
-      nextScopeState: { ...prev, lastRequestAtMs: nowMs },
+      nextScopeState: { ...prev, ...view.state, lastRequestAtMs: nowMs },
     };
   }
   if (result.outcome === 'continue_transient') {
@@ -1754,9 +1788,43 @@ export async function processRequestTurn(args) {
   }
 
   let state = result.nextScopeState;
+  const cutoffDiag = {
+    ...(args.hostContextBudget ? { historyBudget: args.hostContextBudget } : {}),
+    ...(view.state.historyBudgetReactiveOnly ? { historyBudgetReactiveOnly: true } : {}),
+    ...(view.state.historyCutoff ? { historyCutoffActive: true } : {}),
+    ...(view.removedCount > 0 ? { historyCutoffRemoved: view.removedCount } : {}),
+  };
+  const finish = () => {
+    const messages = assembleBaselineMessages(state);
+    if (!(view.transient && prev)) {
+      Object.assign(state, view.state, {
+        lastRawHash: originalHash,
+        historyTokenDelta: view.sourceTokens
+          ? historyTokens(messages) - view.sourceTokens
+          : 0,
+      });
+    }
+    return {
+      ...result,
+      messages,
+      nextScopeState: view.transient && prev ? prev : state,
+      ...(Object.keys(cutoffDiag).length > 0
+        ? { diag: { ...(result.diag || {}), ...cutoffDiag } }
+        : {}),
+    };
+  };
+
   if (!isolated) {
+    if (result.outcome === 'fail_open') return result;
     state.lorebookIsolatedBaseline = false;
-    return { ...result, messages: result.messages || assembleBaselineMessages(state) };
+    syncRetainedChatCacheBreakpoints(
+      state.frozenSentPrefix,
+      state.frozenPreChat.length,
+      clean,
+      chatMessageIds,
+      chatMeta
+    );
+    return finish();
   }
 
   const transition = () =>
@@ -1768,8 +1836,7 @@ export async function processRequestTurn(args) {
     );
   let tr = transition();
   if (tr.poolLimitExceeded) {
-    const { jevResult } = result;
-    result = { ...reset('lorebook_pool_limit'), jevResult };
+    result = await reset('lorebook_pool_limit', result);
     state = result.nextScopeState;
     tr = transition();
   }
@@ -1809,7 +1876,6 @@ export async function processRequestTurn(args) {
   syncRetainedChatCacheBreakpoints(prefix, preLen, clean, chatMessageIds, chatMeta);
 
   Object.assign(state, {
-    lastRawHash: originalHash,
     lastLorebookSignature: signature,
     insertPosition: position,
     lorebookIsolatedBaseline: true,
@@ -1819,11 +1885,11 @@ export async function processRequestTurn(args) {
     lastDeferredTailMessages: deferred,
   });
 
+  const finished = finish();
   return {
-    ...result,
-    messages: assembleBaselineMessages(state),
+    ...finished,
     diag: {
-      ...(result.diag || {}),
+      ...(finished.diag || {}),
       ...catalogDiag,
       lbDynamicCatalog: ext.catalogSize,
       lorebookPatternA: ext.patternACount,
