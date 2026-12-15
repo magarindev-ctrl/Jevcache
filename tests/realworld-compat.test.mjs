@@ -3017,4 +3017,67 @@ test('v0.4.5 Astra Layer A + Layer B: persona+editprocess, start/end Markdown/fo
       'v0.4.6 H6: Pure 6-compact-char prepend before stored index 0 must remain strictly REJECTED'
     );
   }
+
+  // 5. v0.4.7: Long 7,204-char assistant turn (`head=colon:#`, `tail=>` with trailing HTML comment,
+  //    97% verbatim coverage, `leadingUnmatched=0`, `trailingUnmatched=0`, internal 28..80-char
+  //    `editprocess` regex replacement & +35-char internal expansion) MUST match cleanly and establish
+  //    baseline immediately on Turn 1, while pure prepend/append on a 7,000-char turn stays REJECTED!
+  {
+    const chunkA =
+      '### 저녁 노을이 내려앉은 교실\n창밖으로 붉은 노을빛이 길게 스며들며 조용한 교실 바닥에 긴 그림자를 드리웠다. 하은은 창틀에 팔꿈치를 기댄 채 멀리 운동장을 바라보다가 천천히 고개를 돌려 진솔과 눈을 맞췄다.\n'.repeat(
+        18
+      );
+    const chunkB =
+      '복도 저편에서 동아리 활동을 마친 학생들의 웃음소리가 희미하게 들려왔다. 바람에 흔들리는 커튼 사이로 선선한 저녁 공기가 밀려들어오며 두 사람 사이의 공기를 부드럽게 감쌌다.\n'.repeat(
+        18
+      );
+    const htmlFooterComment = `<!-- ${'meta-state-comment-payload-'.repeat(8)} -->`;
+    const storedLongAssist = `${chunkA}[원본내부태그:교실/노을/18:30]${chunkB}${htmlFooterComment}`;
+    // Internal 36-char regex replacement (+30 chars expansion) while start and end stay 100% verbatim!
+    const editedLongAssist = `${chunkA}[편집된상태표시블록:장소=교실창가|시간=저녁노을무렵|분위기=잔잔함|호감도변화없음]${chunkB}${htmlFooterComment}`;
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys(`assistant: ${editedLongAssist}`, { removable: true }),
+        { role: 'assistant', rawText: storedLongAssist },
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      'v0.4.7: 7k-char assistant turn with 97%+ coverage, locked edges, and 36-char internal editprocess replacement/expansion must match'
+    );
+
+    // Also verify a 450-char internal replaced block (exceeding old 256 maxJumpWindow!) re-syncs cleanly
+    const bigOldBlock = `[오래된내부상태로그:${'항목값데이터'.repeat(70)}]`;
+    const bigNewBlock = `[변환된내부상태요약:${'요약필드표시'.repeat(18)}]`;
+    const storedBigInternal = `${chunkA}${bigOldBlock}${chunkB}`;
+    const editedBigInternal = `${chunkA}${bigNewBlock}${chunkB}`;
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys(`assistant: ${editedBigInternal}`, { removable: true }),
+        { role: 'assistant', rawText: storedBigInternal },
+        { charName: '하은', allowSystemized: true }
+      ),
+      true,
+      'v0.4.7: 7k-char assistant turn with 450-char internal block rewritten by editprocess must re-sync and match'
+    );
+
+    // H6 negative check on 7k-char turn: pure prepend or pure append MUST STILL BE REJECTED!
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys(`assistant: 다른채팅의도입부문장입니다.\n${storedLongAssist}`, { removable: true }),
+        { role: 'assistant', rawText: storedLongAssist },
+        { charName: '하은', allowSystemized: true }
+      ),
+      false,
+      'v0.4.7 H6: Pure prepended foreign sentence on 7k-char assistant turn must remain strictly REJECTED'
+    );
+    assert.equal(
+      matchesWrappedOrSystemizedTurn(
+        sys(`assistant: ${chunkA}${chunkB}\n다른채팅방의완전히새로운결말문장을덧붙입니다.`, { removable: true }),
+        { role: 'assistant', rawText: `${chunkA}${chunkB}` },
+        { charName: '하은', allowSystemized: true }
+      ),
+      false,
+      'v0.4.7 H6: Pure appended foreign sentence on 7k-char assistant turn must remain strictly REJECTED'
+    );
+  }
 });

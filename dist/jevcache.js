@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.4.6
+//@display-name Jevcache v0.4.7
 //@api 3.0
-//@version 0.4.6
+//@version 0.4.7
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.4.6';
+const VERSION = '0.4.7';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -3778,6 +3778,7 @@ function matchOrderedVerbatimRuns(
       trailingUnmatched: incLen,
       firstStoredPos: -1,
       storedTrailing: storedLen,
+      maxInternalGap: incLen,
       maxUnmatchedGap: incLen,
       runCount: 0,
     };
@@ -3789,12 +3790,16 @@ function matchOrderedVerbatimRuns(
   let lastIncEnd = -1;
   let firstStoredPos = -1;
   let lastStoredEnd = -1;
-  let maxUnmatchedGap = 0;
+  let maxInternalGap = 0;
   let runCount = 0;
   let consecutiveMisses = 0;
   const maxJumpWindow = allowLargeJumps
     ? storedLen
-    : Math.max(256, Math.abs(storedLen - incLen) + 128);
+    : Math.max(
+        256,
+        Math.abs(storedLen - incLen) + 128,
+        Math.min(1200, Math.floor(storedLen * 0.2))
+      );
 
   while (i + minRunLen <= incLen && sCursor + minRunLen <= storedLen) {
     const seed = incCompact.slice(i, i + minRunLen);
@@ -3835,7 +3840,7 @@ function matchOrderedVerbatimRuns(
       firstStoredPos = pos;
     } else {
       const gap = i - lastIncEnd;
-      if (gap > maxUnmatchedGap) maxUnmatchedGap = gap;
+      if (gap > maxInternalGap) maxInternalGap = gap;
     }
     matchedChars += runLen;
     lastIncEnd = i + runLen;
@@ -3848,7 +3853,7 @@ function matchOrderedVerbatimRuns(
   const leadingUnmatched = firstIncStart >= 0 ? firstIncStart : incLen;
   const trailingUnmatched = lastIncEnd >= 0 ? Math.max(0, incLen - lastIncEnd) : incLen;
   const storedTrailing = lastStoredEnd >= 0 ? Math.max(0, storedLen - lastStoredEnd) : storedLen;
-  const maxGap = Math.max(maxUnmatchedGap, leadingUnmatched, trailingUnmatched);
+  const maxGap = Math.max(maxInternalGap, leadingUnmatched, trailingUnmatched);
   return {
     matchedChars,
     coverage: incLen > 0 ? matchedChars / incLen : 0,
@@ -3856,6 +3861,7 @@ function matchOrderedVerbatimRuns(
     trailingUnmatched,
     firstStoredPos,
     storedTrailing,
+    maxInternalGap,
     maxUnmatchedGap: maxGap,
     runCount,
   };
@@ -4602,31 +4608,59 @@ function matchesWrappedOrSystemizedTurn(
         }
       }
 
-      // Sliding ordered verbatim-run proof for arbitrary `editprocess` block stripping and scattered
-      // 1-3 char inline regex substitutions (resilient where fixed 16-char chunks drop to ~72%):
-      // - Strictly bounds length expansion (`<= min(12, 3% of stored)`) so appended/prepended foreign
-      //   prose sentences are rejected (H6-3/R2-H6-4).
-      // - Requires geometric substitution proof at edges: pure prepends/appends >4 chars are rejected,
-      //   while in-place substitutions up to 18 chars require replaced stored chars at that edge.
+      // Sliding ordered verbatim-run proof for arbitrary `editprocess` block stripping, internal
+      // regex substitutions, and scattered 1-3 char inline edits:
+      // - Strictly blocks pure prepends/appends (`<= 4` chars whenever `firstStoredPos === 0` or
+      //   `storedTrailing === 0`) at ALL turn lengths so H6-3 / R2-H6-4 stay airtight.
+      // - Scales internal-gap (`maxInternalGap`), length-expansion, and in-place edge-substitution
+      //   bounds proportionally on long turns (>= 350..450 compact chars, e.g. 5k-10k assistant
+      //   turns with 97% verbatim coverage and a 28-char internal regex replacement) while keeping
+      //   short/medium turns locked to strict H6 bounds.
       // - Rejects equal-length bare alphanumeric swaps (`Turn 1` vs `Turn 2`, `Chat A` vs `Chat B`).
-      const maxLengthExpand = Math.min(12, Math.floor(storedCompact.length * 0.03));
+      const maxLengthExpand =
+        storedCompact.length < 350
+          ? Math.min(12, Math.floor(storedCompact.length * 0.03))
+          : Math.min(400, Math.max(12, Math.floor(storedCompact.length * 0.08)));
       if (incCompact.length < 40 || incCompact.length > storedCompact.length + maxLengthExpand) continue;
       if (isBareAlnumOnlySwap(incCompact, storedCompact)) continue;
       const run = matchOrderedVerbatimRuns(incCompact, storedCompact, { minRunLen: 6 });
+      // Guard against pure prepend before stored index 0 or pure append after stored end
+      // (even when repeated prose inside `storedCompact` could otherwise shift `firstStoredPos > 0`).
+      const storedHeadAnchor = storedCompact.slice(0, 12);
+      const headPosInInc = incCompact.indexOf(storedHeadAnchor);
+      if (headPosInInc > 4 && headPosInInc <= run.leadingUnmatched + 4) continue;
+      const storedTailAnchor = storedCompact.slice(-12);
+      const tailPosInInc = incCompact.lastIndexOf(storedTailAnchor);
+      if (tailPosInInc >= 0) {
+        const appendedAfterTail = incCompact.length - (tailPosInInc + storedTailAnchor.length);
+        if (appendedAfterTail > 4 && appendedAfterTail <= run.trailingUnmatched + 4) continue;
+      }
+      const maxEdgeSub =
+        incCompact.length < 450
+          ? 18
+          : Math.min(160, Math.max(18, Math.floor(incCompact.length * 0.05)));
+      const edgeExpandSlack =
+        incCompact.length < 450
+          ? 4
+          : Math.min(48, Math.max(4, Math.floor(incCompact.length * 0.02)));
+      const maxAllowedInternalGap =
+        incCompact.length < 350
+          ? 24
+          : Math.min(400, Math.max(24, Math.floor(incCompact.length * 0.1)));
       const leadingOk =
         run.leadingUnmatched <= 4 ||
-        (run.leadingUnmatched <= 18 &&
+        (run.leadingUnmatched <= maxEdgeSub &&
           run.firstStoredPos > 0 &&
-          run.firstStoredPos >= run.leadingUnmatched - 4);
+          run.firstStoredPos >= run.leadingUnmatched - edgeExpandSlack);
       const trailingOk =
         run.trailingUnmatched <= 4 ||
-        (run.trailingUnmatched <= 18 &&
+        (run.trailingUnmatched <= maxEdgeSub &&
           run.storedTrailing > 0 &&
-          run.storedTrailing >= run.trailingUnmatched - 4);
+          run.storedTrailing >= run.trailingUnmatched - edgeExpandSlack);
       if (
         run.matchedChars >= 40 &&
         run.coverage >= 0.8 &&
-        run.maxUnmatchedGap <= 24 &&
+        run.maxInternalGap <= maxAllowedInternalGap &&
         leadingOk &&
         trailingOk
       ) {
@@ -4722,6 +4756,8 @@ function diagnoseTurnCorrespondence(
     prefixLen,
     bodyLen: body.length,
     targetLen: targetRaw.length,
+    incCompactLen: incCompact.length,
+    storedCompactLen: storedCompact.length,
     bodyContainedInTarget,
     normBodyContainedInTarget,
     targetHasCbs,
@@ -4730,6 +4766,7 @@ function diagnoseTurnCorrespondence(
     trailingUnmatched: run.trailingUnmatched,
     firstStoredPos: run.firstStoredPos,
     storedTrailing: run.storedTrailing,
+    maxInternalGap: run.maxInternalGap,
     maxUnmatchedGap: run.maxUnmatchedGap,
     matched: Boolean(seqEntry && matchesWrappedOrSystemizedTurn(msg, seqEntry, { charName, allowSystemized })),
   };
