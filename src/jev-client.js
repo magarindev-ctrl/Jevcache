@@ -802,7 +802,7 @@ export function interpretTailLayoutDecision(slot, answers, index) {
   const hoistRole =
     slot.role === 'system'
       ? 'system'
-      : roleAns?.choice === 'system' && roleConfidence >= 0.55
+      : !slot.reviewAssistant && roleAns?.choice === 'system' && roleConfidence >= 0.55
         ? 'system'
         : 'keep_role';
 

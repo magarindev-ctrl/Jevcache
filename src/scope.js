@@ -1115,6 +1115,21 @@ export function analyzeShiftedTailSlots(
   };
 }
 
+function isInteriorAssistant(list, start, i, meta) {
+  const m = list[i];
+  const stored = meta?.storeTurnFingerprints;
+  return (
+    i >= start + 2 &&
+    i + 3 < list.length &&
+    !m.memo &&
+    !m.removable &&
+    typeof m.content === 'string' &&
+    stored?.size > 0 &&
+    !stored.has(`assistant\0${m.content.trim()}`) &&
+    list.slice(i + 1).some((x) => x?.role === 'assistant')
+  );
+}
+
 /**
  * Single-turn variant of `analyzeShiftedTailSlots` for Baseline (Turn 0) planning when a preset
  * already exposes large native `postMessages` (e.g. >1200 tok of trailing long-term memory/rules).
@@ -1125,7 +1140,7 @@ export function analyzeShiftedTailSlots(
 export function analyzeSingleTurnTailSlots(
   currRawMessages,
   postCount,
-  { chatMessageIds = null, chatMeta = null, activeTurnIndex = -1 } = {}
+  { chatMessageIds = null, chatMeta = null, activeTurnIndex = -1, chatCount = 0 } = {}
 ) {
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
   const count = Number(postCount) || 0;
@@ -1156,6 +1171,13 @@ export function analyzeSingleTurnTailSlots(
 
     let lockedKeepAtTail = false;
     let lockReason = getTailSlotLockReason(cm);
+    const reviewAssistant =
+      lockReason === 'assistant_tail_card' &&
+      chatCount > 0 &&
+      activeTurnIndex === curr.length - count - 1 &&
+      estimatedTokens >= BASELINE_TAIL_OPT_MIN_TOKENS &&
+      isInteriorAssistant(curr, curr.length - count, cIdx, chatMeta);
+    if (reviewAssistant) lockReason = null;
 
     if (
       (Number.isInteger(activeTurnIndex) && activeTurnIndex === cIdx) ||
@@ -1189,6 +1211,7 @@ export function analyzeSingleTurnTailSlots(
       estimatedTokens,
       isStatic: false,
       singleTurnBaseline: true,
+      reviewAssistant,
       lockedKeepAtTail,
       lockReason,
       signature: extractTailSlotSignature(cm),
@@ -1359,7 +1382,20 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages, ctx = null)
   const isEligibleCandidate = (slot, idx) => {
     const msg = list[idx];
     if (!msg || msg.role !== slot.role) return false;
-    if (getTailSlotLockReason(msg)) return false;
+    const lock = getTailSlotLockReason(msg);
+    if (slot.reviewAssistant) {
+      if (
+        lock === 'cache_breakpoint' ||
+        idx !== slot.slotIdx ||
+        (ctx?.activeNeg != null && ctx.activeNeg <= list.length) ||
+        !isInteriorAssistant(list, 0, idx, ctx?.chatMeta) ||
+        estimateTokens(msg.content) < DYNAMIC_TAIL_MIN_SLOT_TOKENS
+      ) {
+        return false;
+      }
+    } else if (lock) {
+      return false;
+    }
     if (hasMultimodal(msg) || isContinueMessage(msg) || isNewChatMarker(msg) || isJevcacheSyntheticMessage(msg)) {
       return false;
     }
@@ -1416,7 +1452,7 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages, ctx = null)
   // `freeze_base_and_diff` cards whose opening lines were rewritten by an auxiliary LLM.
   for (const s of unmatched) {
     if (matchesByNegOffset.has(s.negOffset)) continue;
-    if (s.action !== 'freeze_base_and_diff') continue;
+    if (s.reviewAssistant || s.action !== 'freeze_base_and_diff') continue;
     const sigChars = Number(s.signature?.chars || 0);
     if (sigChars < 1200) continue;
     const expectedIdx = count - Number(s.preferredNegOffset || s.negOffset || 0);
@@ -1900,6 +1936,7 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = nul
   // instead of duplicating the frozen `#1 system` copy alongside the live tail copy.
   for (const s of activeSlots) {
     if (matchInfo.matchesByNegOffset.has(s.negOffset)) continue;
+    if (s.reviewAssistant) return false;
     const lockedStillPresent = postSlice.some(
       (m, idx) =>
         !matchInfo.matchedPostIndices.has(idx) &&

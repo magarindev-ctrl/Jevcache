@@ -8,13 +8,14 @@ import {
   normalizeSettings,
   utf8ByteLength,
 } from '../src/config.js';
-import { callJevDecisions } from '../src/jev-client.js';
+import { callJevDecisions, interpretTailLayoutDecision } from '../src/jev-client.js';
 import {
   extractDynamicLorebooksFromPreChat,
 } from '../src/lorebook.js';
 import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
 import { evaluatePostJevEpochReset, processRequestTurn } from '../src/rebuilder.js';
 import {
+  analyzeSingleTurnTailSlots,
   detectRewrittenHistory,
   freezeHeavyKeptTailSlots,
   getTailSlotLockReason,
@@ -1796,4 +1797,273 @@ test('v0.5.10: debugLogging emits zero-PII postShape, full tail suffix breakdown
   });
   assert.equal(rQuiet.diag?.postShape, undefined);
   assert.equal(rQuiet.diag?.prevSuffixTok, undefined);
+});
+
+test('v0.5.11: large interior unpinned assistant post card becomes Call #1 eligible with forced keep_role while excluding dialogue, pins, and terminal prefills', async () => {
+  const txt = (toks, tag = 'Item', fill = 'x') => `${tag}\n`.padEnd(Math.floor(toks * 3.8), fill);
+  const lb = [
+    {
+      id: 'lb_rail',
+      key: 'rail',
+      comment: 'Rail',
+      alwaysActive: false,
+      content: txt(180, 'Rail schedule', 'r'),
+    },
+  ];
+  const makeRaw = (turn, { shrinkPost = false, extraStoreIds = 0 } = {}) => {
+    const n = 5 + turn * 2;
+    const pre = [
+      sys('System rules '.repeat(200)),
+      sys(lb[0].content, { memo: 'lorebook' }),
+      NEW_CHAT,
+    ];
+    const hist = Array.from({ length: n }, (_, j) =>
+      sys(`${j % 2 ? 'user' : 'assistant'}: rail turn ${j}`, { removable: true })
+    );
+    const bigAssistant = txt(
+      [3080, 2973, 3108][turn],
+      `Unmarked assistant guide\n${'- Stable bullet line\n'.repeat(120)}- Turn marker ${turn}\n`,
+      'w'
+    );
+    const post = [
+      usr(txt(4, 'u4')),
+      usr(txt(72, 'u72')),
+      bot(bigAssistant),
+      usr(txt(2200, `[Memory] summary\nTurn ${turn}\n`, 'm'), { removable: true }),
+      usr(txt(105, 'u105')),
+      sys(txt(111, 's111')),
+      usr(txt(185, 'u185')),
+      bot(txt(96, 'Proceed'), shrinkPost ? {} : { cache_control: { type: 'ephemeral' } }),
+      sys(txt(2600, `<World>\nState ${turn}\n`, 'z')),
+      ...(shrinkPost ? [] : [sys(txt(473, '[Status]', 's')), sys(txt(14, 'day'))]),
+      usr(txt(27, 'u27')),
+    ];
+    const ids = new Set(Array.from({ length: n + extraStoreIds }, (_, j) => `t${j}`));
+    const storeTurnFingerprints = new Set(
+      hist.map((m) => {
+        const idx = m.content.indexOf(': ');
+        return `${m.content.slice(0, idx)}\0${m.content.slice(idx + 2).trim()}`;
+      })
+    );
+    return {
+      raw: [...pre, ...hist, ...post],
+      ids,
+      chatMeta: {
+        allChatIds: ids,
+        storeMessageCount: ids.size,
+        storeTurnFingerprints,
+      },
+    };
+  };
+
+  // 1. Baseline Call #1 admits interior assistant (negOffset 10), forces keep_role even if Jev asks for system,
+  //    drops tailTok below 1,500, handles 12 -> 10 post shrink, and works even when chatCount < allChatIds.size (e.g. post-cutoff/sliding window)!
+  let seenCandidates = [];
+  const evalLayout = (approve) => async ({ candidateSlots }) => {
+    seenCandidates = candidateSlots.map((s) => s.negOffset);
+    return {
+      ok: true,
+      callCount: 1,
+      decisions: candidateSlots.map((slot) =>
+        interpretTailLayoutDecision(
+          slot,
+          {
+            s0_action: {
+              choice:
+                [9, 4].includes(slot.negOffset) || (approve && slot.negOffset === 10)
+                  ? 'freeze_base_and_diff'
+                  : 'keep_at_tail',
+              confidence: 0.92,
+            },
+            s0_role: { choice: 'system', confidence: 0.95 },
+            s0_recency: { prob: 0.2 },
+          },
+          0
+        )
+      ),
+    };
+  };
+  const evalDiff = async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.95,
+      boundaryLevel: h.candidates[0]?.level || 'L0_line',
+      sourceCategory: 'memory_summary',
+      contradictionProb: 0.05,
+      priorityScore: 1,
+    })),
+  });
+  const settings = { ...DEFAULT_SETTINGS, debugLogging: true };
+
+  // Simulate post-cutoff/sliding room where store has +20 extra trimmed turns (chatCount < allChatIds.size)
+  const p0 = makeRaw(0, { extraStoreIds: 20 });
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v0511_ok',
+    currRawMessages: p0.raw,
+    prevScopeState: null,
+    chatMessageIds: p0.ids,
+    liveChatMessageIds: p0.ids,
+    chatMeta: p0.chatMeta,
+    lorebookEntries: lb,
+    settings,
+    apiKey: 'sk-or-v1-v0511',
+    evaluateTailLayoutFn: evalLayout(true),
+    evaluateJevFn: evalDiff,
+    nowMs: 10_000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+  assert.ok(seenCandidates.includes(10), 'interior 3080-tok assistant post card must reach Call #1');
+  const frozenAsst = r0.nextScopeState.frozenTailSlots.find((s) => s.negOffset === 10);
+  assert.ok(frozenAsst, 'approved interior assistant card must be frozen');
+  assert.equal(frozenAsst.hoistRole, 'keep_role', 'reviewed assistant card must stay keep_role (never promoted to system)');
+  assert.equal(frozenAsst.baseMessage.role, 'assistant');
+  assert.equal(r0.diag.frozenMemorySlots, 3);
+  assert.ok(r0.diag.tailTok < 1600, `expected tailTok < 1600, got ${r0.diag.tailTok}`);
+  assert.equal(
+    r0.messages.filter((m) => m.role === 'assistant' && String(m.content).startsWith('Unmarked assistant guide')).length,
+    1,
+    'frozen assistant card must appear exactly once'
+  );
+  const sys0 = JSON.stringify(r0.messages.filter((m) => m.role === 'system'));
+
+  // Turn 1: mutated assistant card diffs cleanly and preserves #1 system byte-identically
+  const p1 = makeRaw(1, { extraStoreIds: 20 });
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v0511_ok',
+    currRawMessages: p1.raw,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: p1.ids,
+    liveChatMessageIds: p1.ids,
+    chatMeta: p1.chatMeta,
+    lorebookEntries: lb,
+    settings,
+    apiKey: 'sk-or-v1-v0511',
+    evaluateTailLayoutFn: evalLayout(true),
+    evaluateJevFn: evalDiff,
+    nowMs: 20_000,
+  });
+  assert.equal(r1.prefixPreserved, true);
+  assert.equal(JSON.stringify(r1.messages.filter((m) => m.role === 'system')), sys0);
+  assert.ok(r1.diag.tailSlotDiff.some((s) => s.neg === 10), 'neg 10 assistant slot must diff incrementally');
+  assert.ok(r1.diag.tailTok < 1600, `Turn 1 tailTok must stay < 1600, got ${r1.diag.tailTok}`);
+
+  // Turn 2: post shrinks 12 -> 10 slots (s:473 + s:14 disappear); neg 10 still matches at slotIdx 2!
+  const p2 = makeRaw(2, { shrinkPost: true, extraStoreIds: 20 });
+  const r2 = await processRequestTurn({
+    scopeKey: 's_v0511_ok',
+    currRawMessages: p2.raw,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: p2.ids,
+    liveChatMessageIds: p2.ids,
+    chatMeta: p2.chatMeta,
+    lorebookEntries: lb,
+    settings,
+    apiKey: 'sk-or-v1-v0511',
+    evaluateTailLayoutFn: evalLayout(true),
+    evaluateJevFn: evalDiff,
+    nowMs: 30_000,
+  });
+  assert.equal(r2.prefixPreserved, true);
+  assert.ok(r2.diag.tailSlotDiff.some((s) => s.neg === 10), 'shrunk 12->10 post must still match interior assistant at slotIdx 2');
+  assert.ok(r2.diag.tailTok < 1200, `Turn 2 shrunk tailTok must drop below 1200, got ${r2.diag.tailTok}`);
+
+  // Turn 1b: inserting a conditional post card before the frozen assistant shifts slotIdx -> must rebase cleanly with ZERO duplication!
+  const pShift = makeRaw(1, { extraStoreIds: 20 });
+  const asstIdx = pShift.raw.findIndex((m) => String(m.content).startsWith('Unmarked assistant guide'));
+  pShift.raw.splice(asstIdx, 0, usr('Conditional cue before assistant'));
+  const rShift = await processRequestTurn({
+    scopeKey: 's_v0511_ok',
+    currRawMessages: pShift.raw,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: pShift.ids,
+    liveChatMessageIds: pShift.ids,
+    chatMeta: pShift.chatMeta,
+    lorebookEntries: lb,
+    settings,
+    apiKey: 'sk-or-v1-v0511',
+    evaluateTailLayoutFn: evalLayout(true),
+    evaluateJevFn: evalDiff,
+    nowMs: 25_000,
+  });
+  assert.equal(rShift.outcome, 'auto_rebase');
+  assert.equal(rShift.reason, 'tail_plan_invalidated');
+  assert.equal(
+    rShift.messages.filter((m) => m.role === 'assistant' && String(m.content).startsWith('Unmarked assistant guide')).length,
+    1,
+    'shifted interior assistant must NEVER duplicate in both frozenPreChat and tail'
+  );
+
+  // 2. When Jev returns keep_at_tail, the card stays unfrozen
+  const rKeep = await processRequestTurn({
+    scopeKey: 's_v0511_keep',
+    currRawMessages: p0.raw,
+    prevScopeState: null,
+    chatMessageIds: p0.ids,
+    liveChatMessageIds: p0.ids,
+    chatMeta: p0.chatMeta,
+    lorebookEntries: lb,
+    settings,
+    apiKey: 'sk-or-v1-v0511',
+    evaluateTailLayoutFn: evalLayout(false),
+    evaluateJevFn: evalDiff,
+    nowMs: 10_000,
+  });
+  assert.equal(rKeep.nextScopeState.frozenTailSlots.some((s) => s.negOffset === 10), false);
+
+  // 3. Safety exclusions in analyzeSingleTurnTailSlots:
+  //    stored assistant dialogue, pinned assistant, removable/memo assistant, short (<1200 tok), or no later assistant
+  const baseChat = [sys('System'), usr('hi', { memo: 'u1', removable: true })];
+  const bigText = txt(1500, 'Large non-archive assistant', 'a');
+  const buildPostAnalysis = (asstMsg, { laterAssistant = true, storedSet = new Set(['user\0hi']) } = {}) => {
+    const post = [
+      usr(txt(10, 'p0')),
+      usr(txt(10, 'p1')),
+      asstMsg,
+      usr(txt(10, 'p3')),
+      usr(txt(10, 'p4')),
+      laterAssistant ? bot(txt(50, 'ack')) : usr(txt(50, 'ack')),
+      usr(txt(10, 'p6')),
+    ];
+    return analyzeSingleTurnTailSlots([...baseChat, ...post], post.length, {
+      chatMessageIds: new Set(['u1']),
+      chatMeta: { allChatIds: new Set(['u1']), storeTurnFingerprints: storedSet },
+      activeTurnIndex: baseChat.length - 1,
+      chatCount: 1,
+    });
+  };
+  const hasAsstCand = (a) => a.candidateSlots.some((s) => s.slotIdx === 2);
+  assert.equal(hasAsstCand(buildPostAnalysis(bot(bigText))), true, 'control interior assistant must be eligible');
+  assert.equal(
+    hasAsstCand(buildPostAnalysis(bot(bigText), { storedSet: new Set(['user\0hi', `assistant\0${bigText.trim()}`]) })),
+    false,
+    'stored assistant dialogue must stay locked'
+  );
+  assert.equal(
+    hasAsstCand(buildPostAnalysis(bot(bigText, { cache_control: { type: 'ephemeral' } }))),
+    false,
+    'pinned assistant must stay locked'
+  );
+  assert.equal(
+    hasAsstCand(buildPostAnalysis(bot(bigText, { removable: true }))),
+    false,
+    'removable assistant must stay locked'
+  );
+  assert.equal(
+    hasAsstCand(buildPostAnalysis(bot(bigText, { memo: 'a1' }))),
+    false,
+    'memo-bearing assistant must stay locked'
+  );
+  assert.equal(
+    hasAsstCand(buildPostAnalysis(bot(txt(900, 'Short assistant', 'a')))),
+    false,
+    'sub-1200-tok assistant must stay locked'
+  );
+  assert.equal(
+    hasAsstCand(buildPostAnalysis(bot(bigText), { laterAssistant: false })),
+    false,
+    'terminal assistant without a later assistant card must stay locked'
+  );
 });
