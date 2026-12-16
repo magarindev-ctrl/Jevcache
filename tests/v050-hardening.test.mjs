@@ -1677,3 +1677,123 @@ test('v0.5.9: discontinuous no-survivor sliding fallback keeps symmetric preChat
   assert.equal(r2.outcome, 'auto_rebase');
   assert.equal(r2.reason, 'change_ratio_exceeded');
 });
+
+test('v0.5.10: debugLogging emits zero-PII postShape, full tail suffix breakdown, and pinDiff', async () => {
+  const lb = [
+    {
+      id: 'lb1',
+      key: 'subway',
+      comment: 'Subway Lore',
+      alwaysActive: false,
+      content: 'Subway entry '.repeat(120),
+    },
+  ];
+  const ids0 = new Set(['u1']);
+  const ids1 = new Set(['u1', 'a1', 'u2']);
+  const postBase = [
+    { role: 'assistant', memo: 'hypaMemory', content: 'Hidden assistant block '.repeat(60) },
+    { role: 'user', cache_control: { type: 'ephemeral' }, content: 'Pinned post note '.repeat(20) },
+    { role: 'user', memo: 'Alice.Kim', content: 'Arbitrary name memo must be masked' },
+    { role: 'user', content: 'Plain tail note' },
+  ];
+  const raw0 = [
+    { role: 'system', content: 'System prompt '.repeat(80) },
+    { role: 'system', memo: 'lorebook', content: lb[0].content },
+    { role: 'user', memo: 'u1', removable: true, content: 'First user turn about subway' },
+    ...postBase,
+  ];
+  const raw1 = [
+    { role: 'system', content: 'System prompt '.repeat(80) },
+    { role: 'system', memo: 'lorebook', content: lb[0].content },
+    { role: 'user', memo: 'u1', removable: true, content: 'First user turn about subway' },
+    { role: 'assistant', memo: 'a1', removable: true, content: 'First reply' },
+    { role: 'user', memo: 'u2', removable: true, content: 'Second user turn about subway' },
+    ...postBase,
+  ];
+  const settings = { ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, debugLogging: true };
+
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v0510_diag',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: ids0,
+    liveChatMessageIds: ids0,
+    chatMeta: { storeMessageCount: ids0.size, lastActiveUserData: 'First user turn about subway' },
+    lorebookEntries: lb,
+    apiKey: 'sk-or-v1-v0510',
+    settings,
+    nowMs: 1000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+  assert.equal(r0.diag.postShape.length, 4);
+  assert.equal(r0.diag.postShape[0][0], 'a');
+  assert.equal(r0.diag.postShape[0][2], 'assistant_tail_card');
+  assert.equal(r0.diag.postShape[0][3], 'hypaMemory');
+  assert.equal(r0.diag.postShape[1][2], 'cache_breakpoint');
+  assert.equal(r0.diag.postShape[2][3], 'other', 'arbitrary non-allowlist memo must be masked as other');
+  assert.equal(r0.diag.postShape[3].length, 3, 'no memo element appended when memo is absent');
+  assert.ok(r0.diag.activeTok > 100, 'active lorebook envelope tokens must be measured');
+  assert.ok(r0.diag.deferredTok > 0, 'deferred active user turn tokens must be measured');
+  assert.equal(r0.diag.tailTok, r0.diag.postTok + r0.diag.activeTok + r0.diag.deferredTok);
+  assert.equal(r0.diag.prevSuffixTok, 0);
+  assert.equal(r0.diag.pinDiff, -1);
+
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v0510_diag',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: ids1,
+    liveChatMessageIds: ids1,
+    chatMeta: { storeMessageCount: ids1.size, lastActiveUserData: 'Second user turn about subway' },
+    lorebookEntries: lb,
+    apiKey: 'sk-or-v1-v0510',
+    settings,
+    nowMs: 2000,
+  });
+  assert.equal(r1.prefixPreserved, true);
+  assert.equal(r1.diag.prevSuffixTok, r0.diag.tailTok, 'prevSuffixTok must match Turn 0 full post-prefix tail');
+  assert.equal(r1.diag.pinDiff, -1, 'no breakpoint mutated inside matched prefix');
+
+  // Verify pinDiff catches a cache_control change inside the matched prefix
+  const ids2 = new Set(['u1', 'a1', 'u2', 'a2', 'u3']);
+  const raw2 = [
+    { role: 'system', content: 'System prompt '.repeat(80) },
+    { role: 'system', memo: 'lorebook', content: lb[0].content },
+    { role: 'user', memo: 'u1', removable: true, cache_control: { type: 'ephemeral' }, content: 'First user turn about subway' },
+    { role: 'assistant', memo: 'a1', removable: true, content: 'First reply' },
+    { role: 'user', memo: 'u2', removable: true, content: 'Second user turn about subway' },
+    { role: 'assistant', memo: 'a2', removable: true, content: 'Second reply' },
+    { role: 'user', memo: 'u3', removable: true, content: 'Third user turn about subway' },
+    ...postBase,
+  ];
+  const r2 = await processRequestTurn({
+    scopeKey: 's_v0510_diag',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: ids2,
+    liveChatMessageIds: ids2,
+    chatMeta: { storeMessageCount: ids2.size, lastActiveUserData: 'Third user turn about subway' },
+    lorebookEntries: lb,
+    apiKey: 'sk-or-v1-v0510',
+    settings,
+    nowMs: 3000,
+  });
+  assert.equal(r2.prefixPreserved, true);
+  assert.ok(r2.diag.pinDiff >= 0, 'pinDiff must pinpoint cache_control mutation inside matched prefix');
+
+  // When debugLogging is disabled, tail diagnostic fields must not be emitted
+  const rQuiet = await processRequestTurn({
+    scopeKey: 's_v0510_quiet',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: ids0,
+    liveChatMessageIds: ids0,
+    chatMeta: { storeMessageCount: ids0.size, lastActiveUserData: 'First user turn about subway' },
+    lorebookEntries: lb,
+    apiKey: 'sk-or-v1-v0510',
+    settings: { ...settings, debugLogging: false },
+    nowMs: 4000,
+  });
+  assert.equal(rQuiet.diag?.postShape, undefined);
+  assert.equal(rQuiet.diag?.prevSuffixTok, undefined);
+});
