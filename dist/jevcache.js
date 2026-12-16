@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.5.9
+//@display-name Jevcache v0.5.10
 //@api 3.0
-//@version 0.5.9
+//@version 0.5.10
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.5.9';
+const VERSION = '0.5.10';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -2149,7 +2149,6 @@ function cutsSystemTurn(list, count, chatMessageIds = null) {
 }
 
 const REMOVABLE_MEMORY_HEADER_RE = /^\s*(?:\[Memory\]|<memories?>|<memory_summary>)/i;
-
 function isRemovableMemoryCard(msg, chatMeta = null) {
   if (!msg || msg.role !== 'user' || msg.removable !== true || typeof msg.content !== 'string') {
     return false;
@@ -9132,6 +9131,29 @@ const ROUTINE_RESET_REASONS = new Set([
   'history_cutoff',
 ]);
 
+const SAFE_DIAG_MEMOS = new Set([
+  'NewChat',
+  'NewChatExample',
+  'supaMemory',
+  'supaPrompt',
+  'hypaMemory',
+  'hypaV2',
+  'hypaV3',
+  'inlay',
+  'example',
+  'lorebook',
+  'memory',
+  'main',
+  'jb',
+  'jailbreak',
+  'authorNote',
+  'globalNote',
+  'description',
+  'persona',
+  'cot',
+  'firstmsg',
+]);
+
 function describeIdKind(id) {
   if (!id) return 'none';
   if (id.startsWith('anon:')) return 'anon';
@@ -10299,6 +10321,42 @@ async function processRequestTurn(args) {
   };
   const finish = () => {
     const messages = assembleBaselineMessages(state);
+    if (cfg.debugLogging) {
+      const post = state.lastPostMessages || [];
+      const old = prev ? assembleBaselineMessages(prev) : [];
+      const n = prev ? findCommonPrefix(old, messages).matchedCount : 0;
+      const safeMemo = (memo) => {
+        if (typeof memo !== 'string' || !memo) return null;
+        if (chatMessageIds?.has(memo)) return 'chat_id';
+        return SAFE_DIAG_MEMOS.has(memo) ? memo : 'other';
+      };
+      const postLock = (m) => {
+        const base = getTailSlotLockReason(m);
+        if (base) return base;
+        if (typeof m?.memo === 'string' && chatMessageIds?.has(m.memo)) return 'chat_id';
+        if (m?.removable === true && !isRemovableMemoryCard(m, chatMeta)) return 'removable';
+        return null;
+      };
+      Object.assign(cutoffDiag, {
+        postShape: post.map((m) => {
+          const memo = safeMemo(m?.memo);
+          return [
+            String(m?.role || '?')[0],
+            historyTokens([m]),
+            postLock(m),
+            ...(memo ? [memo] : []),
+          ];
+        }),
+        postTok: historyTokens(post),
+        activeTok: state.lastActiveLorebookMsg ? historyTokens([state.lastActiveLorebookMsg]) : 0,
+        deferredTok: historyTokens(state.lastDeferredTailMessages),
+        tailTok: historyTokens(messages.slice((state.frozenSentPrefix || []).length)),
+        prevSuffixTok: prev ? historyTokens(old.slice(n)) : 0,
+        pinDiff: prev
+          ? old.slice(0, n).findIndex((m, i) => cacheStamp(m) !== cacheStamp(messages[i]))
+          : -1,
+      });
+    }
     if (!(view.transient && prev)) {
       Object.assign(state, view.state, {
         lastRawHash: originalHash,

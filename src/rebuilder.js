@@ -18,6 +18,8 @@ import {
   cloneMessage,
   cloneMessages,
   cacheStamp,
+  getTailSlotLockReason,
+  isRemovableMemoryCard,
   multimodalFingerprint,
   messageFingerprint,
   rawMessagesHash,
@@ -627,6 +629,29 @@ const ROUTINE_RESET_REASONS = new Set([
   'insert_position_changed',
   'lorebook_pool_limit',
   'history_cutoff',
+]);
+
+const SAFE_DIAG_MEMOS = new Set([
+  'NewChat',
+  'NewChatExample',
+  'supaMemory',
+  'supaPrompt',
+  'hypaMemory',
+  'hypaV2',
+  'hypaV3',
+  'inlay',
+  'example',
+  'lorebook',
+  'memory',
+  'main',
+  'jb',
+  'jailbreak',
+  'authorNote',
+  'globalNote',
+  'description',
+  'persona',
+  'cot',
+  'firstmsg',
 ]);
 
 function describeIdKind(id) {
@@ -1797,6 +1822,42 @@ export async function processRequestTurn(args) {
   };
   const finish = () => {
     const messages = assembleBaselineMessages(state);
+    if (cfg.debugLogging) {
+      const post = state.lastPostMessages || [];
+      const old = prev ? assembleBaselineMessages(prev) : [];
+      const n = prev ? findCommonPrefix(old, messages).matchedCount : 0;
+      const safeMemo = (memo) => {
+        if (typeof memo !== 'string' || !memo) return null;
+        if (chatMessageIds?.has(memo)) return 'chat_id';
+        return SAFE_DIAG_MEMOS.has(memo) ? memo : 'other';
+      };
+      const postLock = (m) => {
+        const base = getTailSlotLockReason(m);
+        if (base) return base;
+        if (typeof m?.memo === 'string' && chatMessageIds?.has(m.memo)) return 'chat_id';
+        if (m?.removable === true && !isRemovableMemoryCard(m, chatMeta)) return 'removable';
+        return null;
+      };
+      Object.assign(cutoffDiag, {
+        postShape: post.map((m) => {
+          const memo = safeMemo(m?.memo);
+          return [
+            String(m?.role || '?')[0],
+            historyTokens([m]),
+            postLock(m),
+            ...(memo ? [memo] : []),
+          ];
+        }),
+        postTok: historyTokens(post),
+        activeTok: state.lastActiveLorebookMsg ? historyTokens([state.lastActiveLorebookMsg]) : 0,
+        deferredTok: historyTokens(state.lastDeferredTailMessages),
+        tailTok: historyTokens(messages.slice((state.frozenSentPrefix || []).length)),
+        prevSuffixTok: prev ? historyTokens(old.slice(n)) : 0,
+        pinDiff: prev
+          ? old.slice(0, n).findIndex((m, i) => cacheStamp(m) !== cacheStamp(messages[i]))
+          : -1,
+      });
+    }
     if (!(view.transient && prev)) {
       Object.assign(state, view.state, {
         lastRawHash: originalHash,

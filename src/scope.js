@@ -284,7 +284,7 @@ function cutsSystemTurn(list, count, chatMessageIds = null) {
 
 const REMOVABLE_MEMORY_HEADER_RE = /^\s*(?:\[Memory\]|<memories?>|<memory_summary>)/i;
 
-function isRemovableMemoryCard(msg, chatMeta = null) {
+export function isRemovableMemoryCard(msg, chatMeta = null) {
   if (!msg || msg.role !== 'user' || msg.removable !== true || typeof msg.content !== 'string') {
     return false;
   }
