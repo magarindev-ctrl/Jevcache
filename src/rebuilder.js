@@ -719,7 +719,8 @@ function buildTailPlanFromDecisions(
       isStatic: Boolean(slot.isStatic),
       signature: slot.signature || null,
       action: dec.action || 'keep_at_tail',
-      hoistRole: dec.hoistRole || 'keep_role',
+      ...(slot.reviewAssistant ? { reviewAssistant: true } : {}),
+      hoistRole: slot.reviewAssistant ? 'keep_role' : dec.hoistRole || 'keep_role',
       actionConfidence: dec.actionConfidence ?? 0,
       recencyProb: dec.recencyProb ?? 0,
       locked: false,
@@ -759,6 +760,7 @@ function buildFrozenTailSlotsFromPlan(
   const frozenTailSlots = [];
 
   for (const s of tailPlan.slots || []) {
+    if (s?.reviewAssistant && !strippedSet.has(s.negOffset)) s.action = 'keep_at_tail';
     if (!s || !strippedSet.has(s.negOffset)) continue;
     const matchedPostIdx = matchedByNeg.get(s.negOffset);
     const baseMessage =
@@ -1115,6 +1117,7 @@ function makeTailContext(
     chatMessageIds,
     chatMeta,
     activeTurnIndex,
+    chatCount: active?.chatCount || 0,
     activeNeg: activeTurnIndex >= 0 ? raw.length - activeTurnIndex : -1,
   };
 }
@@ -3249,6 +3252,7 @@ async function processTurnCore({
       baselineState: baseFresh,
       rawList,
       chatMessageIds,
+      chatMeta,
       activeUser,
       tailOptEnabled,
       apiKey,

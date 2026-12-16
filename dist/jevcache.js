@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.5.10
+//@display-name Jevcache v0.5.11
 //@api 3.0
-//@version 0.5.10
+//@version 0.5.11
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.5.10';
+const VERSION = '0.5.11';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -1568,7 +1568,7 @@ function interpretTailLayoutDecision(slot, answers, index) {
   const hoistRole =
     slot.role === 'system'
       ? 'system'
-      : roleAns?.choice === 'system' && roleConfidence >= 0.55
+      : !slot.reviewAssistant && roleAns?.choice === 'system' && roleConfidence >= 0.55
         ? 'system'
         : 'keep_role';
 
@@ -2972,6 +2972,21 @@ function analyzeShiftedTailSlots(
   };
 }
 
+function isInteriorAssistant(list, start, i, meta) {
+  const m = list[i];
+  const stored = meta?.storeTurnFingerprints;
+  return (
+    i >= start + 2 &&
+    i + 3 < list.length &&
+    !m.memo &&
+    !m.removable &&
+    typeof m.content === 'string' &&
+    stored?.size > 0 &&
+    !stored.has(`assistant\0${m.content.trim()}`) &&
+    list.slice(i + 1).some((x) => x?.role === 'assistant')
+  );
+}
+
 /**
  * Single-turn variant of `analyzeShiftedTailSlots` for Baseline (Turn 0) planning when a preset
  * already exposes large native `postMessages` (e.g. >1200 tok of trailing long-term memory/rules).
@@ -2982,7 +2997,7 @@ function analyzeShiftedTailSlots(
 function analyzeSingleTurnTailSlots(
   currRawMessages,
   postCount,
-  { chatMessageIds = null, chatMeta = null, activeTurnIndex = -1 } = {}
+  { chatMessageIds = null, chatMeta = null, activeTurnIndex = -1, chatCount = 0 } = {}
 ) {
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
   const count = Number(postCount) || 0;
@@ -3013,6 +3028,13 @@ function analyzeSingleTurnTailSlots(
 
     let lockedKeepAtTail = false;
     let lockReason = getTailSlotLockReason(cm);
+    const reviewAssistant =
+      lockReason === 'assistant_tail_card' &&
+      chatCount > 0 &&
+      activeTurnIndex === curr.length - count - 1 &&
+      estimatedTokens >= BASELINE_TAIL_OPT_MIN_TOKENS &&
+      isInteriorAssistant(curr, curr.length - count, cIdx, chatMeta);
+    if (reviewAssistant) lockReason = null;
 
     if (
       (Number.isInteger(activeTurnIndex) && activeTurnIndex === cIdx) ||
@@ -3046,6 +3068,7 @@ function analyzeSingleTurnTailSlots(
       estimatedTokens,
       isStatic: false,
       singleTurnBaseline: true,
+      reviewAssistant,
       lockedKeepAtTail,
       lockReason,
       signature: extractTailSlotSignature(cm),
@@ -3216,7 +3239,20 @@ function matchTailSlotsInPostMessages(tailPlan, postMessages, ctx = null) {
   const isEligibleCandidate = (slot, idx) => {
     const msg = list[idx];
     if (!msg || msg.role !== slot.role) return false;
-    if (getTailSlotLockReason(msg)) return false;
+    const lock = getTailSlotLockReason(msg);
+    if (slot.reviewAssistant) {
+      if (
+        lock === 'cache_breakpoint' ||
+        idx !== slot.slotIdx ||
+        (ctx?.activeNeg != null && ctx.activeNeg <= list.length) ||
+        !isInteriorAssistant(list, 0, idx, ctx?.chatMeta) ||
+        estimateTokens(msg.content) < DYNAMIC_TAIL_MIN_SLOT_TOKENS
+      ) {
+        return false;
+      }
+    } else if (lock) {
+      return false;
+    }
     if (hasMultimodal(msg) || isContinueMessage(msg) || isNewChatMarker(msg) || isJevcacheSyntheticMessage(msg)) {
       return false;
     }
@@ -3273,7 +3309,7 @@ function matchTailSlotsInPostMessages(tailPlan, postMessages, ctx = null) {
   // `freeze_base_and_diff` cards whose opening lines were rewritten by an auxiliary LLM.
   for (const s of unmatched) {
     if (matchesByNegOffset.has(s.negOffset)) continue;
-    if (s.action !== 'freeze_base_and_diff') continue;
+    if (s.reviewAssistant || s.action !== 'freeze_base_and_diff') continue;
     const sigChars = Number(s.signature?.chars || 0);
     if (sigChars < 1200) continue;
     const expectedIdx = count - Number(s.preferredNegOffset || s.negOffset || 0);
@@ -3757,6 +3793,7 @@ function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = null) {
   // instead of duplicating the frozen `#1 system` copy alongside the live tail copy.
   for (const s of activeSlots) {
     if (matchInfo.matchesByNegOffset.has(s.negOffset)) continue;
+    if (s.reviewAssistant) return false;
     const lockedStillPresent = postSlice.some(
       (m, idx) =>
         !matchInfo.matchedPostIndices.has(idx) &&
@@ -9219,7 +9256,8 @@ function buildTailPlanFromDecisions(
       isStatic: Boolean(slot.isStatic),
       signature: slot.signature || null,
       action: dec.action || 'keep_at_tail',
-      hoistRole: dec.hoistRole || 'keep_role',
+      ...(slot.reviewAssistant ? { reviewAssistant: true } : {}),
+      hoistRole: slot.reviewAssistant ? 'keep_role' : dec.hoistRole || 'keep_role',
       actionConfidence: dec.actionConfidence ?? 0,
       recencyProb: dec.recencyProb ?? 0,
       locked: false,
@@ -9259,6 +9297,7 @@ function buildFrozenTailSlotsFromPlan(
   const frozenTailSlots = [];
 
   for (const s of tailPlan.slots || []) {
+    if (s?.reviewAssistant && !strippedSet.has(s.negOffset)) s.action = 'keep_at_tail';
     if (!s || !strippedSet.has(s.negOffset)) continue;
     const matchedPostIdx = matchedByNeg.get(s.negOffset);
     const baseMessage =
@@ -9615,6 +9654,7 @@ function makeTailContext(
     chatMessageIds,
     chatMeta,
     activeTurnIndex,
+    chatCount: active?.chatCount || 0,
     activeNeg: activeTurnIndex >= 0 ? raw.length - activeTurnIndex : -1,
   };
 }
@@ -11748,6 +11788,7 @@ async function processTurnCore({
       baselineState: baseFresh,
       rawList,
       chatMessageIds,
+      chatMeta,
       activeUser,
       tailOptEnabled,
       apiKey,
