@@ -1698,6 +1698,13 @@ export function freezeHeavyKeptTailSlots(
       if (ks === approved) continue;
       if (ks.lockReason === 'active_turn_slot' && isRemovableMemoryCard(rawMsg, chatMeta)) continue;
       if (ks.role && rawMsg.role !== ks.role) continue;
+      if (
+        rawMsg.role === 'system' &&
+        ks.locked === false &&
+        (ks.unevaluated ?? (ks.lockReason === null && ks.actionConfidence === undefined))
+      ) {
+        continue;
+      }
       let matched = false;
       if (ks.signature?.headText) {
         if (scoreTailSlotSignature(ks.signature, rawMsg) >= 0.45) matched = true;

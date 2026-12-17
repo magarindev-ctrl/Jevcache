@@ -3220,3 +3220,350 @@ test('v0.5.14-E: rescued markerless active user across 3 consecutive turns with 
     }
   }
 });
+
+test('v0.5.15-A: unevaluated top-8 overflow system cards dynamically freeze (new & legacy plans) while preserving explicit keeps, user cards, pins, and carried rebases', async () => {
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const usr = (content, extra = {}) => ({ role: 'user', content, ...extra });
+  const bot = (content, extra = {}) => ({ role: 'assistant', content, ...extra });
+  const NEW_CHAT = { role: 'system', content: '[Start a new chat]', memo: 'NewChat' };
+  const card = (i, tok) => `Card_${i}\n${String.fromCharCode(65 + (i % 26)).repeat(Math.max(1, Math.floor(tok * 3.8) - 8))}`;
+
+  // 25 native post messages mirroring the reported large-preset room:
+  // 0..5: 6 evaluated 800-tok system freezes -> baseline frozen
+  // 6:    1 evaluated 800-tok explicit keep -> retained
+  // 7:    1 evaluated 800-tok missing-answer partial fallback (actionConfidence: 0) -> retained
+  // 8..13: 6 unevaluated >=400-tok system cards (659, 602, 591, 424, 487, 468) -> dynamically frozen!
+  // 14..17: 4 unevaluated <400-tok system cards (318, 343, 343, 328) -> retained
+  // 18:   1 unevaluated 562-tok user card -> retained (system-only guard)
+  // 19:   1 locked 480-tok assistant_tail_card -> retained
+  // 20:   1 cache_control pinned 740-tok system card -> retained
+  // 21..24: 4 tiny cards (3, 4, 4, 26) -> retained
+  const post = [
+    ...Array.from({ length: 8 }, (_, i) => sys(card(i, 800))),
+    ...[659, 602, 591, 424, 487, 468, 318, 343, 343, 328].map((n, i) => sys(card(i + 8, n))),
+    usr(card(18, 562)),
+    bot(card(19, 480)),
+    sys(card(20, 740), { cache_control: { type: 'ephemeral' } }),
+    ...[3, 4, 4, 26].map((n, i) => usr(card(21 + i, n))),
+  ];
+
+  let layoutCalls = 0;
+  const evalLayout = (params) =>
+    evaluateTailLayoutWithJev({
+      ...params,
+      fetchFn: async (_url, req) => {
+        layoutCalls += 1;
+        const slots = JSON.parse(req.body).state.slots;
+        assert.equal(slots.length, 8, 'Call #1 must evaluate top 8 candidates');
+        const answers = {};
+        slots.forEach((s, i) => {
+          assert.equal(s.slotIndexInPost, i);
+          if (i === 7) return; // partial/missing answer -> actionConfidence: 0, NOT unevaluated
+          answers[`s${i}_action`] = {
+            choice: i < 6 ? 'freeze_base_and_diff' : 'keep_at_tail',
+            confidence: 0.94,
+          };
+          answers[`s${i}_role`] = { choice: 'system', confidence: 0.9 };
+          answers[`s${i}_recency`] = { noul: i < 6 ? 0.1 : 0.8 };
+        });
+        return { ok: true, status: 200, text: async () => JSON.stringify({ answers }) };
+      },
+    });
+
+  const run = (turn, prev = null) => {
+    const hist = Array.from({ length: 2 * turn + 3 }, (_, i) =>
+      (i % 2 ? bot : usr)(`real turn ${i}`, { memo: `chat${i}`, removable: true })
+    );
+    const ids = new Set(hist.map((m) => m.memo));
+    return processRequestTurn({
+      scopeKey: 'v0515-A',
+      currRawMessages: [sys('root '.repeat(1200)), NEW_CHAT, ...hist, ...post],
+      prevScopeState: prev,
+      chatMessageIds: ids,
+      liveChatMessageIds: ids,
+      chatMeta: { allChatIds: ids, storeMessageCount: ids.size },
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+      apiKey: 'sk-or-v1-v0515',
+      evaluateTailLayoutFn: evalLayout,
+      nowMs: turn * 10_000 + 10_000,
+    });
+  };
+
+  const base = await run(0);
+  const plan = base.nextScopeState.tailPlan;
+  assert.equal(plan.slots.length, 25);
+  assert.equal(
+    plan.slots.filter((s) => s.unevaluated).length,
+    11,
+    'all 11 unlocked unevaluated post slots outside top-8 (indices 8..18) must be marked unevaluated while tiny cards stay locked'
+  );
+  assert.equal(plan.slots[7].actionConfidence, 0, 'partial fallback slot must keep numeric confidence 0');
+  assert.equal(plan.slots[7].unevaluated, undefined, 'evaluated partial fallback must NOT be marked unevaluated');
+  assert.equal(plan.slots[19].locked, true, 'assistant_tail_card must stay locked');
+  assert.equal(plan.slots[20].locked, true, 'cache_control card must stay locked');
+
+  const verifyPostAndFrozen = (res, label) => {
+    for (const m of post) {
+      assert.equal(
+        res.messages.filter((q) => q.content === m.content).length,
+        1,
+        `${label}: every post card must appear exactly once`
+      );
+    }
+    const expectedKept = post.filter((_, i) => i === 6 || i === 7 || i >= 14).map((m) => m.content);
+    assert.deepEqual(
+      res.nextScopeState.lastPostMessages.map((m) => m.content),
+      expectedKept,
+      `${label}: exactly the 6 unevaluated >=400-tok system cards must freeze while explicit keeps, partial fallback, <400 cards, user card, assistant card, and pin remain`
+    );
+    assert.equal(res.nextScopeState.frozenTailSlots.length, 12, `${label}: 6 baseline + 6 dynamic = 12 frozen slots`);
+  };
+
+  for (const legacy of [false, true]) {
+    const tag = legacy ? 'legacy-v0514-plan' : 'new-v0515-plan';
+    const prev0 = structuredClone(base.nextScopeState);
+    if (legacy) {
+      for (const s of prev0.tailPlan.slots) delete s.unevaluated;
+    }
+
+    // Turn 1: dynamic freeze picks up all 6 unevaluated >=400-tok system cards
+    const r1 = await run(1, prev0);
+    assert.equal(r1.prefixPreserved, true, `${tag} turn 1: ${r1.reason}`);
+    assert.equal(r1.diag.newlyDynamicFrozen, 6, `${tag} turn 1 must freeze exactly 6 cards`);
+    verifyPostAndFrozen(r1, `${tag} turn 1`);
+
+    // Turn 2: stable follow-up creates 0 duplicate dynamic freezes
+    const r2 = await run(2, r1.nextScopeState);
+    assert.equal(r2.prefixPreserved, true);
+    assert.equal(r2.diag.newlyDynamicFrozen, undefined, `${tag} turn 2 must not re-freeze`);
+    verifyPostAndFrozen(r2, `${tag} turn 2`);
+
+    // Turn 3: later carried rebase after dynamic freeze preserves all 12 frozen cards
+    const reb = structuredClone(r2.nextScopeState);
+    reb.ledger.turns.push({ id: 'hidden-user', items: [], text: 'previous delta' });
+    const r3 = await run(3, reb);
+    assert.equal(r3.reason, 'ledger_turn_evicted');
+    verifyPostAndFrozen(r3, `${tag} turn 3 carried rebase`);
+
+    // Turn 4: turn after carried rebase stays stable with 12 frozen cards
+    const r4 = await run(4, r3.nextScopeState);
+    assert.equal(r4.prefixPreserved, true);
+    verifyPostAndFrozen(r4, `${tag} turn 4 post-rebase`);
+
+    // Immediate carried rebase directly from Turn 0 plan (before mid-epoch freeze) freezes all 6 in finish()!
+    const imm = structuredClone(prev0);
+    imm.ledger.turns.push({ id: 'hidden-user', items: [], text: 'previous delta' });
+    const rImm = await run(1, imm);
+    assert.equal(rImm.reason, 'ledger_turn_evicted');
+    verifyPostAndFrozen(rImm, `${tag} immediate carried rebase`);
+  }
+
+  assert.equal(layoutCalls, 1, 'entire matrix must use only the initial Turn 0 Call #1 layout call');
+});
+
+test('v0.5.15-B: zero-PII ledgerEvict counters cover all eviction reasons on fast-path and full-diff resets with accurate pinnedSlidingTurns', async () => {
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const usr = (content, extra = {}) => ({ role: 'user', content, ...extra });
+  const bot = (content, extra = {}) => ({ role: 'assistant', content, ...extra });
+  const NEW_CHAT = { role: 'system', content: '[Start a new chat]', memo: 'NewChat' };
+
+  const hist0 = [
+    usr('turn zero', { memo: 'm0', removable: true }),
+    bot('reply zero', { memo: 'm1', removable: true }),
+    usr('turn one', { memo: 'm2', removable: true }),
+  ];
+  const baseIds = new Set(['m0', 'm1', 'm2']);
+  const baseSysText = 'System prompt base '.repeat(200);
+  const footer = sys('Footer note');
+
+  const r0 = await processRequestTurn({
+    scopeKey: 'v0515-B',
+    currRawMessages: [sys(baseSysText), NEW_CHAT, ...hist0, footer],
+    prevScopeState: null,
+    chatMessageIds: baseIds,
+    liveChatMessageIds: baseIds,
+    chatMeta: { allChatIds: baseIds, storeMessageCount: baseIds.size },
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-v0515',
+    nowMs: 10_000,
+  });
+
+  const hist1 = [
+    ...hist0,
+    bot('reply one', { memo: 'm3', removable: true }),
+    usr('turn two', { memo: 'm4', removable: true }),
+  ];
+  const ids1 = new Set(['m0', 'm1', 'm2', 'm3', 'm4', 'm_in_store', 'm_disabled']);
+  const disabledIds = new Set(['m_disabled']);
+
+  // Build an outgoing state with 7 ledger turns spanning every category
+  const makeStateForReason = (reasonKind) => {
+    const st = structuredClone(r0.nextScopeState);
+    // Inject recovered anon text into frozenSentPrefix so turn #7 is recovered by clean-growth recovery!
+    st.frozenSentPrefix.push(usr('recovered anon delta block'));
+    const extraItemForSurviving =
+      reasonKind === 'ledger_ref_evicted'
+        ? [{ mode: 'ref', contentLabel: 'T1-1' }]
+        : reasonKind === 'ledger_replaces_evicted'
+          ? [{ mode: 'update', contentLabel: 'T2-1', replaces: 'T1-1' }]
+          : [{ mode: 'full', contentLabel: 'T2-1' }];
+    st.ledger.turns = [
+      // 1. Missing, pinned, enabled memo still in store (defines T1-1 for ref/replaces eviction tests)
+      { id: 'm_in_store', pinnedToPrefix: true, items: [{ mode: 'full', contentLabel: 'T1-1' }], text: 'secret delta 1' },
+      // 2. Missing, disabled memo still in store
+      { id: 'm_disabled', items: [{ mode: 'full', contentLabel: 'T1-2' }], text: 'secret delta 2' },
+      // 3. Missing memo absent from store
+      { id: 'm_deleted', items: [{ mode: 'full', contentLabel: 'T1-3' }], text: 'secret delta 3' },
+      // 4. Missing anonymous anchor (not in frozenSentPrefix)
+      { id: 'anon:user:missinghash', items: [{ mode: 'full', contentLabel: 'T1-4' }], text: 'unrecoverable anon' },
+      // 5. Missing index anchor
+      { id: 'idx:99', items: [{ mode: 'full', contentLabel: 'T1-5' }], text: 'index anchor' },
+      // 6. Surviving pinned memo (m2)
+      { id: 'm2', pinnedToPrefix: true, items: extraItemForSurviving, text: 'surviving delta' },
+      // 7. Anonymous anchor recovered from frozenSentPrefix on clean growth
+      { id: 'anon:user:recovered', items: [{ mode: 'full', contentLabel: 'T1-7' }], text: 'recovered anon delta block' },
+    ];
+    return st;
+  };
+
+  for (const pathKind of ['fast_path', 'full_diff']) {
+    for (const expectedReason of ['ledger_turn_evicted', 'ledger_ref_evicted', 'ledger_replaces_evicted']) {
+      const sysMsg =
+        pathKind === 'full_diff'
+          ? sys(`${baseSysText}\nSmall prefix change for full diff path.`)
+          : sys(baseSysText);
+      const res = await processRequestTurn({
+        scopeKey: `v0515-B-${pathKind}-${expectedReason}`,
+        currRawMessages: [sysMsg, NEW_CHAT, ...hist1, footer],
+        prevScopeState: makeStateForReason(expectedReason),
+        chatMessageIds: ids1,
+        liveChatMessageIds: ids1,
+        chatMeta: {
+          allChatIds: ids1,
+          disabledChatIds: disabledIds,
+          storeMessageCount: ids1.size,
+        },
+        settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+        apiKey: 'sk-or-v1-v0515',
+        nowMs: 20_000,
+      });
+
+      assert.equal(res.outcome, 'auto_rebase', `${pathKind}/${expectedReason}`);
+      assert.equal(res.reason, expectedReason, `${pathKind}/${expectedReason}`);
+      assert.equal(res.diag.pinnedSlidingTurns, 2, `${pathKind}/${expectedReason}: 2 pinned turns in outgoing ledger`);
+      assert.deepEqual(res.diag.ledgerEvict, {
+        total: 7,
+        missing: 5,
+        memo: 3,
+        anon: 1,
+        idx: 1,
+        pinned: 1,
+        rescuedNow: 0,
+        inStore: 2,
+        disabled: 1,
+      });
+      for (const v of Object.values(res.diag.ledgerEvict)) {
+        assert.equal(Number.isInteger(v), true, 'every ledgerEvict counter must be an integer (zero PII)');
+      }
+    }
+  }
+
+  // Missing DB metadata omits inStore and disabled instead of reporting 0
+  const resNoMeta = await processRequestTurn({
+    scopeKey: 'v0515-B-nometa',
+    currRawMessages: [sys(baseSysText), NEW_CHAT, ...hist1, footer],
+    prevScopeState: makeStateForReason('ledger_turn_evicted'),
+    chatMessageIds: ids1,
+    liveChatMessageIds: null,
+    chatMeta: null,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-v0515',
+    nowMs: 20_000,
+  });
+  assert.equal(resNoMeta.reason, 'ledger_turn_evicted');
+  assert.deepEqual(resNoMeta.diag.ledgerEvict, {
+    total: 7,
+    missing: 5,
+    memo: 3,
+    anon: 1,
+    idx: 1,
+    pinned: 1,
+    rescuedNow: 0,
+  });
+  assert.equal('inStore' in resNoMeta.diag.ledgerEvict, false);
+  assert.equal('disabled' in resNoMeta.diag.ledgerEvict, false);
+
+  // Rescued current active user increments rescuedNow and is NOT counted as missing
+  const stRescued = structuredClone(r0.nextScopeState);
+  stRescued.ledger.turns = [
+    { id: 'm_deleted', items: [{ mode: 'full', contentLabel: 'T1-1' }], text: 'missing' },
+    { id: 'm4', items: [{ mode: 'full', contentLabel: 'T1-2' }], text: 'rescued active' },
+  ];
+  const resRescued = await processRequestTurn({
+    scopeKey: 'v0515-B-rescued',
+    currRawMessages: [
+      sys(baseSysText),
+      NEW_CHAT,
+      ...hist0,
+      bot('reply one', { memo: 'm3', removable: true }),
+      usr('turn two rescued'), // stripped memo & removable
+      footer,
+    ],
+    prevScopeState: stRescued,
+    chatMessageIds: ids1,
+    liveChatMessageIds: ids1,
+    chatMeta: {
+      allChatIds: ids1,
+      storeMessageCount: ids1.size,
+      lastActiveUserData: 'turn two rescued',
+      lastActiveUserChatId: 'm4',
+    },
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-v0515',
+    nowMs: 20_000,
+  });
+  assert.equal(resRescued.reason, 'ledger_turn_evicted');
+  assert.deepEqual(resRescued.diag.ledgerEvict, {
+    total: 2,
+    missing: 1,
+    memo: 1,
+    anon: 0,
+    idx: 0,
+    pinned: 0,
+    rescuedNow: 1,
+    inStore: 0,
+  });
+
+  // Clean append & non-eviction ledger_dangling_ref must NOT emit ledgerEvict
+  const resClean = await processRequestTurn({
+    scopeKey: 'v0515-B-clean',
+    currRawMessages: [sys(baseSysText), NEW_CHAT, ...hist1, footer],
+    prevScopeState: structuredClone(r0.nextScopeState),
+    chatMessageIds: ids1,
+    liveChatMessageIds: ids1,
+    chatMeta: { allChatIds: ids1, storeMessageCount: ids1.size },
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-v0515',
+    nowMs: 20_000,
+  });
+  assert.equal(resClean.prefixPreserved, true);
+  assert.equal(resClean.diag.ledgerEvict, undefined);
+
+  const stDangling = structuredClone(r0.nextScopeState);
+  stDangling.ledger.turns = [
+    { id: 'm2', items: [{ mode: 'ref', contentLabel: 'T99-99' }], text: 'dangling' },
+  ];
+  const resDangling = await processRequestTurn({
+    scopeKey: 'v0515-B-dangling',
+    currRawMessages: [sys(baseSysText), NEW_CHAT, ...hist1, footer],
+    prevScopeState: stDangling,
+    chatMessageIds: ids1,
+    liveChatMessageIds: ids1,
+    chatMeta: { allChatIds: ids1, storeMessageCount: ids1.size },
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-v0515',
+    nowMs: 20_000,
+  });
+  assert.equal(resDangling.reason, 'ledger_dangling_ref');
+  assert.equal(resDangling.diag.ledgerEvict, undefined, 'non-eviction integrity error must omit ledgerEvict');
+});

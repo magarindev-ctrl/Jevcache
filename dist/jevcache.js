@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.5.14
+//@display-name Jevcache v0.5.15
 //@api 3.0
-//@version 0.5.14
+//@version 0.5.15
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.5.14';
+const VERSION = '0.5.15';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -3607,6 +3607,13 @@ function freezeHeavyKeptTailSlots(
       if (ks === approved) continue;
       if (ks.lockReason === 'active_turn_slot' && isRemovableMemoryCard(rawMsg, chatMeta)) continue;
       if (ks.role && rawMsg.role !== ks.role) continue;
+      if (
+        rawMsg.role === 'system' &&
+        ks.locked === false &&
+        (ks.unevaluated ?? (ks.lockReason === null && ks.actionConfidence === undefined))
+      ) {
+        continue;
+      }
       let matched = false;
       if (ks.signature?.headText) {
         if (scoreTailSlotSignature(ks.signature, rawMsg) >= 0.45) matched = true;
@@ -9022,6 +9029,23 @@ function evaluatePreJevEpochReset({
       return { shouldReset: true, reason: 'context_window_shifted' };
     }
     const integrity = validateLedgerIntegrity(ledger, activeTurnIds);
+    if (integrity.reason?.endsWith('_evicted')) {
+      const missing = ledger.turns.filter((t) => !t?.id || !activeTurnIds.has(t.id));
+      const memo = missing.filter((t) => describeIdKind(t?.id) === 'memo');
+      const { allChatIds, disabledChatIds } = chatMeta || {};
+      const ledgerEvict = {
+        total: ledger.turns.length,
+        missing: missing.length,
+        memo: memo.length,
+        anon: missing.filter((t) => describeIdKind(t?.id) === 'anon').length,
+        idx: missing.filter((t) => describeIdKind(t?.id) === 'idx').length,
+        pinned: missing.filter((t) => t?.pinnedToPrefix).length,
+        rescuedNow: currZone.part.rescuedAnchors.size,
+      };
+      if (allChatIds) ledgerEvict.inStore = memo.filter((t) => allChatIds.has(t.id)).length;
+      if (disabledChatIds) ledgerEvict.disabled = memo.filter((t) => disabledChatIds.has(t.id)).length;
+      return { shouldReset: true, reason: integrity.reason, ledgerEvict };
+    }
     if (!integrity.valid) {
       return { shouldReset: true, reason: integrity.reason };
     }
@@ -9326,6 +9350,7 @@ function buildTailPlanFromDecisions(
         action: 'keep_at_tail',
         hoistRole: 'keep_role',
         locked: Boolean(slot.lockedKeepAtTail),
+        ...(!dec && !slot.lockedKeepAtTail ? { unevaluated: true } : {}),
         lockReason: slot.lockReason || null,
       };
     }
@@ -11620,7 +11645,7 @@ async function processTurnCore({
       ? { ...workingPrev, frozenPreChat: workingFrozenPreChat }
       : workingPrev;
 
-  const buildDiag = (diffSum = null, extraPostPart = null, pinnedCount = 0, sealedTailCount = 0) => {
+  const buildDiag = (diffSum = null, extraPostPart = null, pinnedCount = null, sealedTailCount = 0) => {
     const { hoistedTailSlots, frozenMemorySlots, dynamicFrozenSlots } =
       countTailSlotKinds(activeFrozenTailSlots);
     const totalSealedSystem =
@@ -11650,7 +11675,8 @@ async function processTurnCore({
       frozenMemorySlots,
       ...(dynamicFrozenSlots > 0 ? { dynamicFrozenSlots } : {}),
       ...(newlyDynamicFrozenCount > 0 ? { newlyDynamicFrozen: newlyDynamicFrozenCount } : {}),
-      pinnedSlidingTurns: pinnedCount,
+      pinnedSlidingTurns:
+        pinnedCount ?? (workingPrev.ledger?.turns || []).filter((t) => t?.pinnedToPrefix).length,
       ...(extraPostPart ? { keptTailTokens: extraPostPart.keptEstimatedTokens } : {}),
       jevCallsUsed,
       ...(jevTracker.stages.length > 0
@@ -11739,6 +11765,7 @@ async function processTurnCore({
         jevResult: finalizeJevTracker(opt.jevTracker || jevTracker),
         diag: {
           ...buildDiag(),
+          ...(preReset.ledgerEvict && { ledgerEvict: preReset.ledgerEvict }),
           promotedSystem: fresh.promotedSystemCount || 0,
           hoistedSystem: fresh.hoistedSystemCount || 0,
           ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
@@ -12001,6 +12028,7 @@ async function processTurnCore({
       },
       diag: {
         ...buildDiag(diffSummary),
+        ...(preReset.ledgerEvict && { ledgerEvict: preReset.ledgerEvict }),
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
         topSystemChars: fresh.topSystemChars || 0,
