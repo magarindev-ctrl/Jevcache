@@ -2067,3 +2067,57 @@ test('v0.5.11: large interior unpinned assistant post card becomes Call #1 eligi
     'terminal assistant without a later assistant card must stay locked'
   );
 });
+
+test('v0.5.12: singleTurnBaseline deadzone_low_recency_override promotes >=2000-tok low-recency keep_at_tail while rejecting extreme conf, high recency, non-baseline, and partial responses', () => {
+  const baseSlot = {
+    slotIdx: 2,
+    negOffset: 10,
+    role: 'assistant',
+    reviewAssistant: true,
+    singleTurnBaseline: true,
+    isStatic: false,
+    lockedKeepAtTail: false,
+    estimatedTokens: 3102,
+  };
+  const baseAns = {
+    s0_action: { choice: 'keep_at_tail', confidence: 0.7 },
+    s0_role: { choice: 'system', confidence: 0.9 },
+    s0_recency: { noul: 0.36 },
+  };
+
+  // Exact live case: a:3102, keep_at_tail (conf 0.70), recency 0.36 -> freeze_base_and_diff with forced keep_role
+  const live = interpretTailLayoutDecision(baseSlot, baseAns, 0);
+  assert.equal(live.action, 'freeze_base_and_diff');
+  assert.equal(live.hoistRole, 'keep_role');
+  assert.equal(live.fallbackReason, 'deadzone_low_recency_override');
+
+  // Inclusive boundaries: 2000 tok and recency 0.45 override
+  assert.equal(
+    interpretTailLayoutDecision({ ...baseSlot, estimatedTokens: 2000 }, { ...baseAns, s0_recency: { noul: 0.45 } }, 0)
+      .action,
+    'freeze_base_and_diff'
+  );
+
+  // Exclusive / safety boundaries: must stay keep_at_tail
+  const stayKeepCases = [
+    ['conf === 0.85', {}, { s0_action: { choice: 'keep_at_tail', confidence: 0.85 } }],
+    ['recency === 0.46', {}, { s0_recency: { noul: 0.46 } }],
+    ['1999 tokens', { estimatedTokens: 1999 }, {}],
+    ['non-baseline shifted slot', { singleTurnBaseline: false }, {}],
+    ['locked slot', { lockedKeepAtTail: true }, {}],
+    ['missing actionAns', {}, { s0_action: undefined }],
+    ['null confidence', {}, { s0_action: { choice: 'keep_at_tail', confidence: null } }],
+    ['empty string confidence', {}, { s0_action: { choice: 'keep_at_tail', confidence: '' } }],
+    ['null recency noul', {}, { s0_recency: { noul: null } }],
+    ['missing recencyAns', {}, { s0_recency: undefined }],
+  ];
+  for (const [label, slotPatch, ansPatch] of stayKeepCases) {
+    const res = interpretTailLayoutDecision(
+      { ...baseSlot, ...slotPatch },
+      { ...baseAns, ...ansPatch },
+      0
+    );
+    assert.equal(res.action, 'keep_at_tail', `${label} must remain keep_at_tail`);
+    assert.notEqual(res.fallbackReason, 'deadzone_low_recency_override', `${label} must not trigger override`);
+  }
+});
