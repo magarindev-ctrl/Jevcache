@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.5.11
+//@display-name Jevcache v0.5.12
 //@api 3.0
-//@version 0.5.11
+//@version 0.5.12
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.5.11';
+const VERSION = '0.5.12';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -1562,6 +1562,17 @@ function interpretTailLayoutDecision(slot, answers, index) {
     } else {
       action = rawAction;
     }
+  } else if (
+    slot.singleTurnBaseline &&
+    actionAns?.choice === 'keep_at_tail' &&
+    Number.isFinite(actionAns.confidence) &&
+    Number.isFinite(recencyAns?.noul) &&
+    Number(slot.estimatedTokens || 0) >= 2000 &&
+    recencyProb <= 0.45 &&
+    actionConfidence < 0.85
+  ) {
+    action = 'freeze_base_and_diff';
+    fallbackReason = 'deadzone_low_recency_override';
   }
 
   const roleConfidence = Number(roleAns?.confidence ?? 0);

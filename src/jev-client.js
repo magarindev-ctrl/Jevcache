@@ -796,6 +796,17 @@ export function interpretTailLayoutDecision(slot, answers, index) {
     } else {
       action = rawAction;
     }
+  } else if (
+    slot.singleTurnBaseline &&
+    actionAns?.choice === 'keep_at_tail' &&
+    Number.isFinite(actionAns.confidence) &&
+    Number.isFinite(recencyAns?.noul) &&
+    Number(slot.estimatedTokens || 0) >= 2000 &&
+    recencyProb <= 0.45 &&
+    actionConfidence < 0.85
+  ) {
+    action = 'freeze_base_and_diff';
+    fallbackReason = 'deadzone_low_recency_override';
   }
 
   const roleConfidence = Number(roleAns?.confidence ?? 0);
