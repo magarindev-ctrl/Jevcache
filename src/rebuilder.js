@@ -408,6 +408,18 @@ export function evaluatePreJevEpochReset({
     ) {
       return { shouldReset: true, reason: 'context_window_shifted' };
     }
+    for (const t of ledger.turns || []) {
+      if (
+        t?.pinnedToPrefix &&
+        t.text &&
+        Array.isArray(prevScopeState.frozenSentPrefix) &&
+        prevScopeState.frozenSentPrefix.some(
+          (m) => m?.name === DELTA_MSG_NAME && m.content === t.text
+        )
+      ) {
+        activeTurnIds.add(t.id);
+      }
+    }
     const integrity = validateLedgerIntegrity(ledger, activeTurnIds);
     if (integrity.reason?.endsWith('_evicted')) {
       const missing = ledger.turns.filter((t) => !t?.id || !activeTurnIds.has(t.id));
@@ -2692,11 +2704,38 @@ async function processTurnCore({
   const postCountOverride = effectivePostCount > 0 ? effectivePostCount : null;
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
+  const slidingAnchor =
+    workingPrev.ledger?.turns?.some((t) => t?.pinnedToPrefix) &&
+    workingPrev.ledger.turns.at(-1)?.id === workingPrev.lastActiveUserId
+      ? workingPrev.lastActiveUserId
+      : null;
+  const firstSynthIdx = Array.isArray(workingPrev.frozenSentPrefix)
+    ? workingPrev.frozenSentPrefix.findIndex(isJevcacheSyntheticMessage)
+    : -1;
+  const preDeltaPrefix = Array.isArray(workingPrev.frozenSentPrefix)
+    ? firstSynthIdx >= 0
+      ? workingPrev.frozenSentPrefix.slice(0, firstSynthIdx)
+      : workingPrev.frozenSentPrefix
+    : workingFrozenPreChat;
+  const slidingFrozenPreIds = new Set(
+    preDeltaPrefix
+      .map((m, i) => (m && !isJevcacheSyntheticMessage(m) ? getTurnMessageId(m, i) : null))
+      .filter(Boolean)
+  );
   const rewrittenHistory = detectRewrittenHistory(
     workingPrev.lastRawMessages,
     rawList,
     chatMessageIds,
-    { liveChatMessageIds, chatMeta, postCountOverride }
+    {
+      liveChatMessageIds,
+      chatMeta,
+      postCountOverride,
+      slidingAnchor,
+      slidingFrozenPreIds,
+      ...(slidingAnchor
+        ? { slidingPreChatCount: workingPrev.turnHistory?.at(-1)?.preChatCount ?? null }
+        : {}),
+    }
   );
 
   // In split-range templates (pinned early chat turns + non-chat summaries + sliding recent window),

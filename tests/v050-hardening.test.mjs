@@ -3567,3 +3567,304 @@ test('v0.5.15-B: zero-PII ledgerEvict counters cover all eviction reasons on fas
   assert.equal(resDangling.reason, 'ledger_dangling_ref');
   assert.equal(resDangling.diag.ledgerEvict, undefined, 'non-eviction integrity error must omit ledgerEvict');
 });
+
+test('v0.5.16-A: established sliding epoch preserves #1 system and pinned deltas across Turn B->C trailing anchor eviction (split-range and contiguous)', async () => {
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const chat = (i, role = i % 2 ? 'user' : 'assistant') => ({
+    role,
+    content: `utterance ${i}`,
+    memo: `id${i}`,
+    removable: true,
+  });
+
+  const first = Array.from({ length: 25 }, (_, i) =>
+    sys(`rule${i} ${`section${i} `.repeat(120)}`)
+  );
+  const pre = (day) => [...first, sys(`Setting condition changed day ${day}`)];
+  const post = Array.from({ length: 12 }, (_, i) =>
+    sys(`Post${i} ${String.fromCharCode(65 + i).repeat(i < 8 ? 19 : 1800)}`)
+  );
+  const idsFor = (n) => new Set(Array.from({ length: n }, (_, i) => `id${i + 1}`));
+  const metaFor = (n) => ({
+    allChatIds: idsFor(n),
+    disabledChatIds: new Set(),
+    storeMessageCount: n,
+    chatIdToIndex: new Map([...idsFor(n)].map((x, i) => [x, i])),
+  });
+
+  const runTurn = (scopeKey, raw, n, prev) =>
+    processRequestTurn({
+      scopeKey,
+      currRawMessages: raw,
+      prevScopeState: prev,
+      chatMessageIds: idsFor(n),
+      liveChatMessageIds: idsFor(n),
+      chatMeta: metaFor(n),
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+      apiKey: 'sk-or-v1-v0516',
+      nowMs: n * 1000,
+      evaluateTailLayoutFn: async ({ candidateSlots }) => ({
+        ok: true,
+        callCount: 1,
+        decisions: candidateSlots.map((s) => ({
+          negOffset: s.negOffset,
+          action: 'freeze_base_and_diff',
+          hoistRole: 'system',
+          actionConfidence: 0.9,
+          recencyProb: 0.1,
+        })),
+      }),
+      evaluateJevFn: async ({ hunks }) => ({
+        ok: true,
+        callCount: 1,
+        decisions: hunks.map((h) => ({
+          hunkId: h.id,
+          action: 'relocate_to_tail',
+          actionConfidence: 0.9,
+          boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+          sourceCategory: 'memory_summary',
+          contradictionProb: 0.1,
+          priorityScore: 1,
+        })),
+      }),
+    });
+
+  // 1. Split-range layout mirroring reported Turn A (49) -> Turn B (43, frontTrimmed=9) -> Turn C (44, 2->3)
+  const t1 = [...pre(1), ...[3, 4, 5, 6, 7, 8, 9, 10, 15].map((i) => chat(i)), ...post];
+  const turnA = [
+    ...pre(2),
+    ...[4, 5, 6, 7, 8].map((i) => chat(i)),
+    sys('midnote'),
+    sys('midnote2'),
+    ...[9, 10, 16, 17].map((i) => chat(i)),
+    ...post,
+  ];
+  const mid = [sys('aux26'), chat(1), sys('aux28'), sys('aux29')];
+  const turnB = [...pre(3), ...mid, chat(19), ...post];
+  const turnC = [...pre(4), ...mid, chat(20), chat(21), ...post];
+
+  let prev = null;
+  let sysBeforeC = null;
+  let preLenBeforeC = 0;
+  for (const [label, n, raw] of [
+    ['base', 13, [...pre(0), ...t1.slice(26, -14), ...post]],
+    ['T1', 15, t1],
+    ['A', 17, turnA],
+    ['B', 19, turnB],
+  ]) {
+    const r = await runTurn('v0516-A-split', raw, n, prev);
+    if (label !== 'base') assert.equal(r.prefixPreserved, true, `${label} must preserve prefix`);
+    prev = r.nextScopeState;
+    if (label === 'B') {
+      sysBeforeC = r.messages[0].content;
+      preLenBeforeC = prev.frozenPreChat.length;
+      assert.equal(prev.ledger.turns.filter((t) => t.pinnedToPrefix).length, 2, 'Turn B must have 2 pinned turns');
+    }
+  }
+
+  const rC = await runTurn('v0516-A-split', turnC, 21, prev);
+  assert.equal(rC.prefixPreserved, true, `Turn C must preserve prefix instead of ${rC.reason}`);
+  assert.notEqual(rC.outcome, 'auto_rebase');
+  assert.equal(rC.messages[0].content, sysBeforeC, 'Turn C must keep #1 system byte-identical');
+  assert.equal(rC.nextScopeState.frozenPreChat.length, preLenBeforeC);
+  assert.equal(
+    rC.nextScopeState.ledger.turns.filter((t) => t.pinnedToPrefix).length,
+    3,
+    'Turn C must retain T1/T2 pins and pin evicted T3'
+  );
+  // Previous frozen prefix through pinned T1/T2 must remain verbatim at the front of Turn C!
+  const pinnedDeltaMsgsBeforeC = prev.frozenSentPrefix.filter((m) => m?.name === '__jevcache_delta__');
+  assert.ok(pinnedDeltaMsgsBeforeC.length >= 2);
+  for (const pm of pinnedDeltaMsgsBeforeC) {
+    assert.ok(
+      rC.messages.some((m) => m?.name === '__jevcache_delta__' && m.content === pm.content),
+      'Turn C must preserve prior pinned delta blocks verbatim'
+    );
+  }
+  // A20 must remain in its original assistant role, U19 must NOT linger as stale chat, U21 once
+  const a20 = rC.messages.filter((m) => m.content === 'utterance 20');
+  assert.deepEqual(a20.map((m) => m.role), ['assistant'], 'A20 must stay in original assistant role');
+  assert.equal(rC.messages.filter((m) => m.content === 'utterance 19').length, 0, 'evicted U19 must not stay as stale chat');
+  assert.equal(rC.messages.filter((m) => m.content === 'utterance 21').length, 1, 'U21 must appear once');
+
+  // 2. Contiguous layout ([id1, id19] -> [id1, id20, id21] without intervening aux messages)
+  let prevCont = null;
+  for (const [n, raw] of [
+    [13, [...pre(0), ...[3, 4, 5, 6, 7, 8, 9, 10, 13].map((i) => chat(i)), ...post]],
+    [15, [...pre(1), ...[3, 4, 5, 6, 7, 8, 9, 10, 15].map((i) => chat(i)), ...post]],
+    [17, [...pre(2), ...[5, 6, 7, 8, 9, 10, 16, 17].map((i) => chat(i)), ...post]],
+    [19, [...pre(3), chat(1), chat(19), ...post]],
+  ]) {
+    const r = await runTurn('v0516-A-contig', raw, n, prevCont);
+    prevCont = r.nextScopeState;
+  }
+  const sysContBefore = prevCont.frozenPreChat[0].content;
+  const rContC = await runTurn('v0516-A-contig', [...pre(4), chat(1), chat(20), chat(21), ...post], 21, prevCont);
+  assert.equal(rContC.prefixPreserved, true, `contiguous Turn C must preserve prefix (got ${rContC.reason})`);
+  assert.equal(rContC.messages[0].content, sysContBefore, 'contiguous Turn C must keep #1 system byte-identical');
+  assert.equal(rContC.messages.filter((m) => m.content === 'utterance 1').length, 1, 'surviving id1 must appear once');
+  assert.deepEqual(
+    rContC.messages.filter((m) => m.content === 'utterance 20').map((m) => m.role),
+    ['assistant'],
+    'contiguous A20 must stay assistant'
+  );
+  assert.equal(rContC.messages.filter((m) => m.content === 'utterance 19').length, 0);
+});
+
+test('v0.5.16-B: non-sliding turns after pinned sliding deltas preserve prefix across fast-path, zero-hunk, and diff paths while still catching corrupted pins', async () => {
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const chat = (i, role = i % 2 ? 'user' : 'assistant') => ({
+    role,
+    content: `msg ${i}`,
+    memo: `m${i}`,
+    removable: true,
+  });
+  const baseSys = Array.from({ length: 4 }, (_, i) => sys(`Sys block ${i} ${'info '.repeat(120)}`));
+  const pre = (v) => [...baseSys, sys(`World state v${v}`)];
+  const post = (p = 'v0') => [sys(`Footer ${p}`)];
+  const idsFor = (n) => new Set(Array.from({ length: n }, (_, i) => `m${i + 1}`));
+  const metaFor = (n) => ({ allChatIds: idsFor(n), disabledChatIds: new Set(), storeMessageCount: n });
+
+  const run = (raw, n, prev) =>
+    processRequestTurn({
+      scopeKey: 'v0516-B',
+      currRawMessages: raw,
+      prevScopeState: prev,
+      chatMessageIds: idsFor(n),
+      liveChatMessageIds: idsFor(n),
+      chatMeta: metaFor(n),
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+      apiKey: 'sk-or-v1-v0516',
+      nowMs: n * 1000,
+      evaluateJevFn: async ({ hunks }) => ({
+        ok: true,
+        callCount: 1,
+        decisions: hunks.map((h) => ({
+          hunkId: h.id,
+          action: 'relocate_to_tail',
+          actionConfidence: 0.95,
+          boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+          sourceCategory: 'memory_summary',
+          contradictionProb: 0.1,
+          priorityScore: 1,
+        })),
+      }),
+    });
+
+  // Establish an epoch with 2 pinned sliding turns (T1, T2) plus active T3 (m9)
+  let prev = null;
+  for (const [n, raw] of [
+    [3, [...pre(0), chat(1), chat(2), chat(3), ...post()]],
+    [5, [...pre(1), chat(1), chat(2), chat(3), chat(4), chat(5), ...post()]], // T1 anchored on m5
+    [7, [...pre(2), chat(6), chat(7), ...post()]],                            // frontTrimmed -> T1 pinned, T2 anchored on m7
+    [9, [...pre(3), chat(8), chat(9), ...post()]],                            // frontTrimmed -> T1+T2 pinned, T3 anchored on m9
+  ]) {
+    const r = await run(raw, n, prev);
+    prev = r.nextScopeState;
+  }
+  assert.equal(prev.ledger.turns.filter((t) => t.pinnedToPrefix).length, 2);
+  const pinnedTexts = prev.ledger.turns.filter((t) => t.pinnedToPrefix).map((t) => t.text);
+  assert.equal(pinnedTexts.length, 2);
+
+  // 1. Ordinary fast_path (frontTrimmed=0, m8+m9 preserved, clean append m10+m11)
+  const rFast = await run([...pre(3), chat(8), chat(9), chat(10), chat(11), ...post()], 11, structuredClone(prev));
+  assert.equal(rFast.outcome, 'fast_path', `expected fast_path, got ${rFast.outcome}/${rFast.reason}`);
+  assert.equal(rFast.prefixPreserved, true);
+  for (const txt of pinnedTexts) {
+    assert.ok(rFast.messages.some((m) => m?.name === '__jevcache_delta__' && m.content === txt));
+  }
+
+  // 2. Ordinary zero-hunk (frontTrimmed=0, only post footer changes)
+  const rZero = await run([...pre(3), chat(8), chat(9), chat(10), chat(11), ...post('changed')], 11, structuredClone(prev));
+  assert.equal(rZero.prefixPreserved, true, `zero-hunk failed: ${rZero.outcome}/${rZero.reason}`);
+  for (const txt of pinnedTexts) {
+    assert.ok(rZero.messages.some((m) => m?.name === '__jevcache_delta__' && m.content === txt));
+  }
+
+  // 3. Ordinary relocated diff (frontTrimmed=0, preChat mutates cleanly)
+  const rDiff = await run([...pre(4), chat(8), chat(9), chat(10), chat(11), ...post()], 11, structuredClone(prev));
+  assert.equal(rDiff.outcome, 'relocated', `expected relocated, got ${rDiff.outcome}/${rDiff.reason}`);
+  assert.equal(rDiff.prefixPreserved, true);
+  for (const txt of pinnedTexts) {
+    assert.ok(rDiff.messages.some((m) => m?.name === '__jevcache_delta__' && m.content === txt));
+  }
+
+  // 4. Negative guard: if a pinned turn's DELTA_MSG_NAME message is genuinely absent from frozenSentPrefix,
+  //    ledger_turn_evicted MUST still fire with accurate ledgerEvict.pinned count!
+  const corrupted = structuredClone(prev);
+  const removedIdx = corrupted.frozenSentPrefix.findIndex(
+    (m) => m?.name === '__jevcache_delta__' && m.content === pinnedTexts[0]
+  );
+  assert.ok(removedIdx >= 0);
+  corrupted.frozenSentPrefix.splice(removedIdx, 1);
+  const rCorrupt = await run([...pre(3), chat(8), chat(9), chat(10), chat(11), ...post()], 11, corrupted);
+  assert.equal(rCorrupt.outcome, 'auto_rebase');
+  assert.equal(rCorrupt.reason, 'ledger_replaces_evicted');
+  assert.equal(rCorrupt.diag.ledgerEvict?.pinned, 1, 'missing corrupted pin must be reported in ledgerEvict');
+
+  // 5. Astra blocker #1: inline depth-1 system card [m8, m10, system("Author note"), m11] when m9 is slidingAnchor
+  //    MUST preserve m8 (assistant), m10 (assistant), Author note, and m11 (user) without dropping m8 or turning m10 into delta!
+  const rDepth1 = await run(
+    [...pre(4), chat(8), chat(10), sys('Author note'), chat(11), ...post()],
+    11,
+    structuredClone(prev)
+  );
+  assert.equal(rDepth1.prefixPreserved, true, `depth-1 trailing anchor failed: ${rDepth1.reason}`);
+  assert.deepEqual(
+    rDepth1.messages.filter((m) => m.content === 'msg 8').map((m) => m.role),
+    ['assistant'],
+    'surviving assistant m8 must remain intact'
+  );
+  assert.deepEqual(
+    rDepth1.messages.filter((m) => m.content === 'msg 10').map((m) => m.role),
+    ['assistant'],
+    'new assistant m10 before depth-1 system note must remain in assistant role'
+  );
+  assert.equal(rDepth1.messages.filter((m) => m.content === 'Author note').length, 1);
+  assert.equal(rDepth1.messages.filter((m) => m.content === 'msg 11').length, 1);
+  assert.equal(rDepth1.messages.filter((m) => m.content === 'msg 9').length, 0);
+
+  // 6. Astra blocker #2: pinned opening m1 already in workingFrozenPreChat (both direct AND after an intervening non-sliding turn)
+  //    MUST emit m1 EXACTLY ONCE (never duplicate m1 in sliding chat)!
+  for (const withNonSlidingMiddle of [false, true]) {
+    let prevPin = null;
+    const seq = withNonSlidingMiddle
+      ? [
+          [0, 3, [1, 2, 3]],
+          [1, 5, [1, 2, 3, 4, 5]],
+          [2, 7, [1, 6, 7]],             // front-trims 2..5 -> m1 absorbed into frozenPreChat, T1 pinned!
+          [3, 9, [1, 6, 7, 8, 9]],       // intervening NON-sliding turn (turnHistory.preChatCount drops back to 5!)
+          [4, 11, [1, 6, 7, 8, 10, 11]], // m9 slidingAnchor evicted
+        ]
+      : [
+          [0, 3, [1, 2, 3]],
+          [1, 5, [1, 2, 3, 4, 5]],
+          [2, 7, [1, 4, 5, 6, 7]],
+          [3, 9, [1, 6, 7, 8, 9]],
+          [4, 11, [1, 6, 7, 8, 10, 11]],
+        ];
+    let lastRes = null;
+    for (const [v, n, list] of seq) {
+      lastRes = await run([...pre(v), ...list.map((i) => chat(i)), ...post()], n, prevPin);
+      if (v > 0) {
+        assert.equal(
+          lastRes.prefixPreserved,
+          true,
+          `pinned-opening mid=${withNonSlidingMiddle} v=${v} failed: ${lastRes.reason}`
+        );
+      }
+      assert.equal(
+        lastRes.messages.filter((m) => m.content === 'msg 1').length,
+        1,
+        `pinned-opening mid=${withNonSlidingMiddle} v=${v}: m1 must appear EXACTLY ONCE on every turn`
+      );
+      prevPin = lastRes.nextScopeState;
+    }
+    assert.deepEqual(
+      lastRes.messages.filter((m) => m.content === 'msg 10').map((m) => m.role),
+      ['assistant']
+    );
+    assert.equal(lastRes.messages.filter((m) => m.content === 'msg 9').length, 0);
+    assert.equal(lastRes.messages.filter((m) => m.content === 'msg 11').length, 1);
+  }
+});
