@@ -1,6 +1,7 @@
 import {
   ACTIVE_LOREBOOK_MSG_NAME,
   DELTA_TAGS,
+  DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS,
   HISTORY_CUTOFF_KEEP_RATIO,
   LOREBOOK_POOL_MSG_NAME,
   LOREBOOK_TAGS,
@@ -890,9 +891,7 @@ export function sealPostPreChatSystemRoles(messages, enabled = true) {
 export const TAIL_PLAN_VERSION = 1;
 const MIN_TAIL_OPTIMIZE_CHARS = 160;
 export const BASELINE_TAIL_OPT_MIN_TOKENS = 1200;
-// Keep trailing un-frozen postMessages safely beneath the 2,049-token implicit cache deadzone
-// (leaving ~550 tokens of tokenizer-variance safety margin) by append-freezing heavy newly-appeared cards.
-export const DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS = 1500;
+export { DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS };
 export const DYNAMIC_TAIL_MIN_SLOT_TOKENS = 400;
 
 function extractOpeningMarker(firstLine) {

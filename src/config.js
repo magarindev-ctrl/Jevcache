@@ -1,4 +1,4 @@
-export const VERSION = '0.5.12';
+export const VERSION = '0.5.13';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -73,6 +73,9 @@ export const ACTIVE_LOREBOOK_MSG_NAME = '__jevcache_active_lorebook__';
 export const LOREBOOK_POOL_MSG_NAME = '__jevcache_lorebook_pool__';
 export const LOREBOOK_ISOLATION_VERSION = 4;
 export const HISTORY_CUTOFF_KEEP_RATIO = 0.2;
+// Keep trailing un-frozen postMessages safely beneath the 2,049-token implicit cache deadzone
+// (leaving ~550 tokens of tokenizer-variance safety margin).
+export const DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS = 1500;
 
 export const LOREBOOK_TAGS = Object.freeze({
   activeEnvelope: 'active_lorebook_context',
