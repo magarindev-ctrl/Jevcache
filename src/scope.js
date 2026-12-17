@@ -2271,7 +2271,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
           const isDisabled = Boolean(disabledStoreIds && disabledStoreIds.has(pe.id));
           const storeIdx = chatIdToIndex && chatIdToIndex.has(pe.id) ? chatIdToIndex.get(pe.id) : null;
           if (existsInStore && !isDisabled) {
-            if (!(p > lastSurvivingPos && isGrowingChat)) {
+            if (!(p > lastSurvivingPos && isGrowingChat) || pe.id === options?.slidingAnchor) {
               markTrimmed(pe);
             }
           } else if (existsInStore && isDisabled && storeIdx !== null && storeIdx < minCurrStoreIdx) {
@@ -2298,19 +2298,56 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
   // Locate where the sliding chat tail starts inside currRawMessages.
   let currSlidingStartIdx = -1;
   if (frontTrimmedIds.size > 0) {
-    for (const pe of prevEntries) {
-      if (pe.index > firstTrimmedPrevIdx && currById.has(pe.id)) {
-        const currIdx = currById.get(pe.id).index;
-        if (currSlidingStartIdx === -1 || currIdx < currSlidingStartIdx) {
-          currSlidingStartIdx = currIdx;
+    if (
+      options?.slidingAnchor &&
+      frontTrimmedIds.size === 1 &&
+      frontTrimmedIds.has(options.slidingAnchor)
+    ) {
+      const prevPreLen = Number.isInteger(options.slidingPreChatCount)
+        ? options.slidingPreChatCount
+        : -1;
+      const frozenPreIds = options.slidingFrozenPreIds;
+      const isInPrevPre = (pe) =>
+        (prevPreLen >= 0 && pe.index < prevPreLen) || Boolean(frozenPreIds?.has(pe.id));
+      let lastPreSurvCurrIdx = -1;
+      for (const pe of prevEntries) {
+        const ce = currById.get(pe.id);
+        if (!ce) continue;
+        if (isInPrevPre(pe)) {
+          if (ce.index > lastPreSurvCurrIdx) lastPreSurvCurrIdx = ce.index;
+        } else if (currSlidingStartIdx === -1) {
+          firstTrimmedPrevIdx = pe.index;
+          currSlidingStartIdx = ce.index;
         }
       }
-    }
-    if (currSlidingStartIdx === -1) {
-      currSlidingStartIdx =
-        firstSurvivingPos === -1 && currPart.chatIndices[0] === firstTrimmedPrevIdx
-          ? firstTrimmedPrevIdx
-          : currPart.trailingChatStart;
+      if (currSlidingStartIdx === -1) {
+        const nextAfterPre = currEntries.find((ce) => ce.index > lastPreSurvCurrIdx);
+        currSlidingStartIdx = nextAfterPre ? nextAfterPre.index : currPart.trailingChatStart;
+      }
+    } else {
+      for (const pe of prevEntries) {
+        if (pe.index > firstTrimmedPrevIdx && currById.has(pe.id)) {
+          const currIdx = currById.get(pe.id).index;
+          if (currSlidingStartIdx === -1 || currIdx < currSlidingStartIdx) {
+            currSlidingStartIdx = currIdx;
+          }
+        }
+      }
+      if (currSlidingStartIdx === -1) {
+        if (
+          firstSurvivingPos >= 0 &&
+          options?.slidingFrozenPreIds?.has(prevEntries[lastSurvivingPos].id)
+        ) {
+          const lastSurvCurrIdx = currById.get(prevEntries[lastSurvivingPos].id).index;
+          const nextAfterSurv = currEntries.find((ce) => ce.index > lastSurvCurrIdx);
+          currSlidingStartIdx = nextAfterSurv ? nextAfterSurv.index : currPart.trailingChatStart;
+        } else {
+          currSlidingStartIdx =
+            firstSurvivingPos === -1 && currPart.chatIndices[0] === firstTrimmedPrevIdx
+              ? firstTrimmedPrevIdx
+              : currPart.trailingChatStart;
+        }
+      }
     }
   }
 

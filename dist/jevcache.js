@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.5.15
+//@display-name Jevcache v0.5.16
 //@api 3.0
-//@version 0.5.15
+//@version 0.5.16
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.5.15';
+const VERSION = '0.5.16';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -4178,7 +4178,7 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
           const isDisabled = Boolean(disabledStoreIds && disabledStoreIds.has(pe.id));
           const storeIdx = chatIdToIndex && chatIdToIndex.has(pe.id) ? chatIdToIndex.get(pe.id) : null;
           if (existsInStore && !isDisabled) {
-            if (!(p > lastSurvivingPos && isGrowingChat)) {
+            if (!(p > lastSurvivingPos && isGrowingChat) || pe.id === options?.slidingAnchor) {
               markTrimmed(pe);
             }
           } else if (existsInStore && isDisabled && storeIdx !== null && storeIdx < minCurrStoreIdx) {
@@ -4205,19 +4205,56 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
   // Locate where the sliding chat tail starts inside currRawMessages.
   let currSlidingStartIdx = -1;
   if (frontTrimmedIds.size > 0) {
-    for (const pe of prevEntries) {
-      if (pe.index > firstTrimmedPrevIdx && currById.has(pe.id)) {
-        const currIdx = currById.get(pe.id).index;
-        if (currSlidingStartIdx === -1 || currIdx < currSlidingStartIdx) {
-          currSlidingStartIdx = currIdx;
+    if (
+      options?.slidingAnchor &&
+      frontTrimmedIds.size === 1 &&
+      frontTrimmedIds.has(options.slidingAnchor)
+    ) {
+      const prevPreLen = Number.isInteger(options.slidingPreChatCount)
+        ? options.slidingPreChatCount
+        : -1;
+      const frozenPreIds = options.slidingFrozenPreIds;
+      const isInPrevPre = (pe) =>
+        (prevPreLen >= 0 && pe.index < prevPreLen) || Boolean(frozenPreIds?.has(pe.id));
+      let lastPreSurvCurrIdx = -1;
+      for (const pe of prevEntries) {
+        const ce = currById.get(pe.id);
+        if (!ce) continue;
+        if (isInPrevPre(pe)) {
+          if (ce.index > lastPreSurvCurrIdx) lastPreSurvCurrIdx = ce.index;
+        } else if (currSlidingStartIdx === -1) {
+          firstTrimmedPrevIdx = pe.index;
+          currSlidingStartIdx = ce.index;
         }
       }
-    }
-    if (currSlidingStartIdx === -1) {
-      currSlidingStartIdx =
-        firstSurvivingPos === -1 && currPart.chatIndices[0] === firstTrimmedPrevIdx
-          ? firstTrimmedPrevIdx
-          : currPart.trailingChatStart;
+      if (currSlidingStartIdx === -1) {
+        const nextAfterPre = currEntries.find((ce) => ce.index > lastPreSurvCurrIdx);
+        currSlidingStartIdx = nextAfterPre ? nextAfterPre.index : currPart.trailingChatStart;
+      }
+    } else {
+      for (const pe of prevEntries) {
+        if (pe.index > firstTrimmedPrevIdx && currById.has(pe.id)) {
+          const currIdx = currById.get(pe.id).index;
+          if (currSlidingStartIdx === -1 || currIdx < currSlidingStartIdx) {
+            currSlidingStartIdx = currIdx;
+          }
+        }
+      }
+      if (currSlidingStartIdx === -1) {
+        if (
+          firstSurvivingPos >= 0 &&
+          options?.slidingFrozenPreIds?.has(prevEntries[lastSurvivingPos].id)
+        ) {
+          const lastSurvCurrIdx = currById.get(prevEntries[lastSurvivingPos].id).index;
+          const nextAfterSurv = currEntries.find((ce) => ce.index > lastSurvCurrIdx);
+          currSlidingStartIdx = nextAfterSurv ? nextAfterSurv.index : currPart.trailingChatStart;
+        } else {
+          currSlidingStartIdx =
+            firstSurvivingPos === -1 && currPart.chatIndices[0] === firstTrimmedPrevIdx
+              ? firstTrimmedPrevIdx
+              : currPart.trailingChatStart;
+        }
+      }
     }
   }
 
@@ -9028,6 +9065,18 @@ function evaluatePreJevEpochReset({
     ) {
       return { shouldReset: true, reason: 'context_window_shifted' };
     }
+    for (const t of ledger.turns || []) {
+      if (
+        t?.pinnedToPrefix &&
+        t.text &&
+        Array.isArray(prevScopeState.frozenSentPrefix) &&
+        prevScopeState.frozenSentPrefix.some(
+          (m) => m?.name === DELTA_MSG_NAME && m.content === t.text
+        )
+      ) {
+        activeTurnIds.add(t.id);
+      }
+    }
     const integrity = validateLedgerIntegrity(ledger, activeTurnIds);
     if (integrity.reason?.endsWith('_evicted')) {
       const missing = ledger.turns.filter((t) => !t?.id || !activeTurnIds.has(t.id));
@@ -11311,11 +11360,38 @@ async function processTurnCore({
   const postCountOverride = effectivePostCount > 0 ? effectivePostCount : null;
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
+  const slidingAnchor =
+    workingPrev.ledger?.turns?.some((t) => t?.pinnedToPrefix) &&
+    workingPrev.ledger.turns.at(-1)?.id === workingPrev.lastActiveUserId
+      ? workingPrev.lastActiveUserId
+      : null;
+  const firstSynthIdx = Array.isArray(workingPrev.frozenSentPrefix)
+    ? workingPrev.frozenSentPrefix.findIndex(isJevcacheSyntheticMessage)
+    : -1;
+  const preDeltaPrefix = Array.isArray(workingPrev.frozenSentPrefix)
+    ? firstSynthIdx >= 0
+      ? workingPrev.frozenSentPrefix.slice(0, firstSynthIdx)
+      : workingPrev.frozenSentPrefix
+    : workingFrozenPreChat;
+  const slidingFrozenPreIds = new Set(
+    preDeltaPrefix
+      .map((m, i) => (m && !isJevcacheSyntheticMessage(m) ? getTurnMessageId(m, i) : null))
+      .filter(Boolean)
+  );
   const rewrittenHistory = detectRewrittenHistory(
     workingPrev.lastRawMessages,
     rawList,
     chatMessageIds,
-    { liveChatMessageIds, chatMeta, postCountOverride }
+    {
+      liveChatMessageIds,
+      chatMeta,
+      postCountOverride,
+      slidingAnchor,
+      slidingFrozenPreIds,
+      ...(slidingAnchor
+        ? { slidingPreChatCount: workingPrev.turnHistory?.at(-1)?.preChatCount ?? null }
+        : {}),
+    }
   );
 
   // In split-range templates (pinned early chat turns + non-chat summaries + sliding recent window),
