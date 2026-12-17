@@ -1,5 +1,6 @@
 import {
   DEFAULT_SETTINGS,
+  DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS,
   LEDGER_VERSION,
   LOREBOOK_ISOLATION_VERSION,
   DELTA_TAGS,
@@ -336,6 +337,7 @@ export function evaluatePreJevEpochReset({
   diffSummary,
   rewrittenHistory,
   chatMessageIds,
+  chatMeta = null,
   settings,
   postCountOverride = null,
   nowMs = Date.now(),
@@ -345,7 +347,7 @@ export function evaluatePreJevEpochReset({
   }
 
   const ledger = prevScopeState.ledger;
-  const currZone = extractPrefixZone(currRawMessages, chatMessageIds, null, null, postCountOverride);
+  const currZone = extractPrefixZone(currRawMessages, chatMessageIds, null, chatMeta, postCountOverride);
   const frozenPreChat = getFrozenPreChat(prevScopeState, chatMessageIds);
 
   // Genuine mid-chat deletion or chat clear always triggers reset.
@@ -362,7 +364,9 @@ export function evaluatePreJevEpochReset({
   );
 
   const activeTurnIds = new Set(
-    currZone.part.chatIndices.map((idx) => getTurnMessageId(currRawMessages[idx], idx))
+    currZone.part.chatIndices.map(
+      (i) => currZone.part.rescuedAnchors.get(i) || getTurnMessageId(currRawMessages[i], i)
+    )
   );
 
   // In append-only mode with stripped `memo` (`anon:` content-hash IDs), a sibling plugin may
@@ -720,6 +724,9 @@ function buildTailPlanFromDecisions(
       signature: slot.signature || null,
       action: dec.action || 'keep_at_tail',
       ...(slot.reviewAssistant ? { reviewAssistant: true } : {}),
+      ...(dec.budgetEligible && dec.action === 'keep_at_tail'
+        ? { budgetHash: hashText(slot.currContent) }
+        : {}),
       hoistRole: slot.reviewAssistant ? 'keep_role' : dec.hoistRole || 'keep_role',
       actionConfidence: dec.actionConfidence ?? 0,
       recencyProb: dec.recencyProb ?? 0,
@@ -1337,6 +1344,8 @@ async function applyBaselineTailLayoutIfHeavy({
   maxJevCalls,
   jevTracker = null,
   jevCallsUsed = 0,
+  postBudgetFor = null,
+  resetReason = null,
   nowMs = Date.now(),
 }) {
   if (
@@ -1355,10 +1364,15 @@ async function applyBaselineTailLayoutIfHeavy({
   const postCount = baselineState.lastPostMessages.length;
   const ctx = makeTailContext(rawList, chatMessageIds, chatMeta, activeUser);
   const analysis = analyzeSingleTurnTailSlots(rawList, postCount, ctx);
+  const postBudgetTokens =
+    typeof postBudgetFor === 'function'
+      ? postBudgetFor(baselineState, activeUser, resetReason)
+      : DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS;
 
   if (
     analysis.candidateSlots.length === 0 ||
-    analysis.candidateEstimatedTokens < BASELINE_TAIL_OPT_MIN_TOKENS
+    (analysis.candidateEstimatedTokens < BASELINE_TAIL_OPT_MIN_TOKENS &&
+      analysis.totalEstimatedTokens <= postBudgetTokens)
   ) {
     return { state: baselineState, jevTracker, jevCallsUsed, keptTailTokens: null };
   }
@@ -1370,6 +1384,7 @@ async function applyBaselineTailLayoutIfHeavy({
       totalMessages: rawList.length,
       postCount,
       estimatedPostTokens: analysis.totalEstimatedTokens,
+      postBudgetTokens,
       activeTurnNegOffset: analysis.activeTurnNegOffset,
       singleTurnBaseline: true,
     },
@@ -1667,6 +1682,22 @@ export async function processRequestTurn(args) {
   const { clean } = view;
   const position = cfg.insertPosition || DEFAULT_SETTINGS.insertPosition;
   const pool = prev?.lorebookPool;
+  let pending;
+  function canDefer(target, stateObj) {
+    return (
+      position === 'before_last_user' &&
+      !stateObj.detectedPostCount &&
+      target &&
+      (target.role === 'user' ||
+        (target.role === 'system' && !/^assistant:/i.test(String(target.content).trimStart())))
+    );
+  }
+  function postBudgetFor(stateObj, active, resetReason) {
+    const msg = isolated && transition(stateObj, resetReason).activeLorebookMsg;
+    const user = active?.message;
+    const defer = msg && canDefer(user, stateObj) && typeof user.content === 'string';
+    return Math.max(0, DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS - historyTokens([msg, defer && user]));
+  }
   const reset = async (reason, previous = null) => {
     const mode = resolvePromotionMode(cfg);
     const fresh = buildResetState(
@@ -1707,6 +1738,8 @@ export async function processRequestTurn(args) {
       maxJevCalls: resolveMaxJevCalls(cfg),
       jevTracker: tracker,
       jevCallsUsed: previous?.diag?.jevCallsUsed ?? jev?.callCount ?? 0,
+      postBudgetFor,
+      resetReason: reason,
       nowMs,
     });
     const tailKinds = countTailSlotKinds(opt.state.frozenTailSlots);
@@ -1783,6 +1816,7 @@ export async function processRequestTurn(args) {
         isolated,
         extractedEntries: ext.extractedEntries,
         originalMessages: view.original,
+        postBudgetFor,
       });
 
   if (result.outcome === 'fail_open' && (isolated || view.state.historyCutoff)) {
@@ -1826,6 +1860,52 @@ export async function processRequestTurn(args) {
     ...(view.removedCount > 0 ? { historyCutoffRemoved: view.removedCount } : {}),
   };
   const finish = () => {
+    if (result.outcome === 'auto_rebase' && state.tailPlan && state.tailOptimizationEnabled) {
+      const overhead =
+        historyTokens([state.lastActiveLorebookMsg]) +
+        historyTokens(state.lastDeferredTailMessages);
+      const budget = Math.max(0, DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS - overhead);
+      if (historyTokens(state.lastPostMessages) > budget) {
+        const { chatMessages, postMessages } = extractPrefixZone(
+          clean,
+          chatMessageIds,
+          null,
+          chatMeta,
+          state.detectedPostCount
+        );
+        const ctx = makeTailContext(clean, chatMessageIds, chatMeta);
+        const hasPriorNonSystem = chatMessages.some((m) => m && m.role !== 'system');
+        const part = partitionPostMessagesByTailPlan(postMessages, state.tailPlan, {
+          hasPriorNonSystem,
+          ctx,
+        });
+        const dyn = freezeHeavyKeptTailSlots(postMessages, part, {
+          activeTailPlan: state.tailPlan,
+          activeFrozenTailSlots: state.frozenTailSlots,
+          chatMessageIds,
+          chatMeta,
+          hasPriorNonSystem,
+          nowMs,
+          activeTurnIndexInPost: postMessages.length - ctx.activeNeg,
+          hoistToTop: state.hoistSystemPreChat,
+          deadzoneBudgetTokens: budget,
+        });
+        if (dyn.changed) {
+          state.tailPlan = dyn.nextTailPlan;
+          state.frozenTailSlots = dyn.nextFrozenTailSlots;
+          state.lastPostMessages = dyn.keptPostMessages;
+          state.frozenSentPrefix.push(...dyn.appendedMessages);
+        }
+      }
+      const tailKinds = countTailSlotKinds(state.frozenTailSlots);
+      Object.assign(cutoffDiag, tailKinds, {
+        keptTailTokens: historyTokens(state.lastPostMessages),
+        preChatCount: state.frozenPreChat.length,
+        ...(tailKinds.dynamicFrozenSlots > 0
+          ? { newlyDynamicFrozen: tailKinds.dynamicFrozenSlots }
+          : {}),
+      });
+    }
     const messages = assembleBaselineMessages(state);
     if (cfg.debugLogging) {
       const post = state.lastPostMessages || [];
@@ -1864,6 +1944,12 @@ export async function processRequestTurn(args) {
       });
     }
     if (!(view.transient && prev)) {
+      for (const [i, id] of partitionMessages(clean, chatMessageIds, chatMeta).rescuedAnchors) {
+        if (state.lastRawMessages?.[i]) {
+          if (chatMessageIds?.has(id)) state.lastRawMessages[i].memo = id;
+          else state.lastRawMessages[i].removable = true;
+        }
+      }
       Object.assign(state, view.state, {
         lastRawHash: originalHash,
         historyTokenDelta: view.sourceTokens
@@ -1894,28 +1980,28 @@ export async function processRequestTurn(args) {
     return finish();
   }
 
-  const shouldWarmSeedPool = Boolean(
-    prev?.lorebookPool &&
-      !state.beforeLastTurn?.lorebookPool &&
-      result.outcome === 'auto_rebase' &&
-      ROUTINE_RESET_REASONS.has(result.reason) &&
-      result.reason !== 'lorebook_pool_limit' &&
-      !(prev.detectedPostCount > 0 && !state.detectedPostCount)
-  );
-  const warmPoolHashes = shouldWarmSeedPool ? collectVerifiedPoolHashes(prev.lorebookPool) : null;
-
-  const transition = (useWarm = false) =>
-    evaluateLorebookPoolTransition(
-      state.beforeLastTurn?.lorebookPool ?? createEmptyLorebookPool(state.epochId),
+  function transition({ epochId, beforeLastTurn, detectedPostCount }, resetReason) {
+    if (pending?.nextPool.epochId === epochId) return pending;
+    const old = beforeLastTurn?.lorebookPool;
+    const warm =
+      pool &&
+      !old &&
+      ROUTINE_RESET_REASONS.has(resetReason) &&
+      resetReason !== 'lorebook_pool_limit' &&
+      !(prev.detectedPostCount > 0 && !detectedPostCount);
+    pending = evaluateLorebookPoolTransition(
+      old ?? createEmptyLorebookPool(epochId),
       ext.extractedEntries,
       cfg,
-      { epochId: state.epochId, warmPoolHashes: useWarm ? warmPoolHashes : null }
+      { epochId, warmPoolHashes: warm ? collectVerifiedPoolHashes(pool) : null }
     );
-  let tr = transition(true);
+    return pending;
+  }
+  let tr = transition(state, result.reason);
   if (tr.poolLimitExceeded) {
     result = await reset('lorebook_pool_limit', result);
     state = result.nextScopeState;
-    tr = transition(false);
+    tr = transition(state, result.reason);
   }
 
   const prefix = state.frozenSentPrefix;
@@ -1927,14 +2013,9 @@ export async function processRequestTurn(args) {
   }
 
   const deferred = [];
-  if (tr.activeLorebookMsg && position === 'before_last_user' && !state.detectedPostCount) {
-    const active = findActiveTurn(clean, chatMessageIds, chatMeta);
-    const target = active?.message;
-    if (
-      target &&
-      (target.role === 'user' ||
-        (target.role === 'system' && !/^assistant:/i.test(String(target.content).trimStart())))
-    ) {
+  if (tr.activeLorebookMsg) {
+    const target = findActiveTurn(clean, chatMessageIds, chatMeta)?.message;
+    if (canDefer(target, state)) {
       const idx = prefix.findLastIndex(
         (m, i) =>
           i >= preLen &&
@@ -1984,6 +2065,7 @@ async function processTurnCore({
   extractedEntries = [],
   originalMessages = null,
   hookOrderShifted = false,
+  postBudgetFor = null,
   scopeKey,
   currRawMessages,
   prevScopeState,
@@ -2072,6 +2154,7 @@ async function processTurnCore({
           settings,
           evaluateTailLayoutFn,
           maxJevCalls,
+          postBudgetFor,
           nowMs,
         })
       : { state: baseFresh, jevTracker: null, jevCallsUsed: 0, keptTailTokens: null };
@@ -2206,6 +2289,8 @@ async function processTurnCore({
           settings,
           evaluateTailLayoutFn,
           maxJevCalls,
+          postBudgetFor,
+          resetReason: reason,
           nowMs,
         })
       : { state: baseFresh, jevTracker: null, jevCallsUsed: 0, keptTailTokens: null };
@@ -2280,7 +2365,8 @@ async function processTurnCore({
       rawList,
       chatMessageIds,
       contHistory,
-      contPostCount || null
+      contPostCount || null,
+      chatMeta
     );
     if (fast.isFastPath) {
       let basePrefix = fast.slidingWindow
@@ -2404,6 +2490,7 @@ async function processTurnCore({
         settings,
         evaluateTailLayoutFn,
         maxJevCalls,
+        postBudgetFor,
         nowMs,
       });
       const fresh = opt.state;
@@ -2667,7 +2754,9 @@ async function processTurnCore({
     postCountOverride
   );
   const activeTurnIds = new Set(
-    currZone.part.chatIndices.map((idx) => getTurnMessageId(rawList[idx], idx))
+    currZone.part.chatIndices.map(
+      (i) => currZone.part.rescuedAnchors.get(i) || getTurnMessageId(rawList[i], i)
+    )
   );
   const hasPriorNonSystemChat = currZone.chatMessages.some((m) => m && m.role !== 'system');
   const nativePostCount =
@@ -2685,7 +2774,8 @@ async function processTurnCore({
     rawList,
     chatMessageIds,
     rewrittenHistory,
-    postCountOverride
+    postCountOverride,
+    chatMeta
   );
 
   // ============================================================================
@@ -2699,11 +2789,10 @@ async function processTurnCore({
   let tailPlanJustCreated = false;
   let workingTopSystemChars = Number(workingPrev.topSystemChars || 0);
 
-  if (tailOptEnabled && (currTailCheckCount > 0 || tailPlanPostCount > 0)) {
+  if (tailOptEnabled && (currTailCheckCount || tailPlanPostCount || workingPrev.frozenTailSlots?.length)) {
     if (
       workingPrev.tailPlan &&
-      currTailCheckCount > 0 &&
-      validateTailPlan(workingPrev.tailPlan, rawList, currTailCheckCount, ctx)
+      (!currTailCheckCount || validateTailPlan(workingPrev.tailPlan, rawList, currTailCheckCount, ctx))
     ) {
       // Reuse existing validated Epoch tail layout (0 Jev calls!)
       activeTailPlan = workingPrev.tailPlan;
@@ -2741,6 +2830,7 @@ async function processTurnCore({
         maxJevCalls,
         jevTracker,
         jevCallsUsed,
+        postBudgetFor,
         nowMs,
       });
       const fresh = opt.state;
@@ -2872,6 +2962,17 @@ async function processTurnCore({
         chatMeta,
         activeTurnIndexInPost: activeIdxInPost,
         hoistToTop,
+        deadzoneBudgetTokens:
+          typeof postBudgetFor === 'function'
+            ? postBudgetFor(
+                {
+                  epochId: workingPrev.epochId,
+                  beforeLastTurn: snapshotBeforeThisTurn,
+                  detectedPostCount: detectedShiftedPostCount,
+                },
+                activeIdxInPost < 0 ? activeUser : null
+              )
+            : DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS,
         nowMs,
       });
       if (dyn.changed) {
@@ -2976,6 +3077,7 @@ async function processTurnCore({
       diffSummary: null,
       rewrittenHistory,
       chatMessageIds,
+      chatMeta,
       settings,
       postCountOverride,
       nowMs,
@@ -3009,6 +3111,8 @@ async function processTurnCore({
         maxJevCalls,
         jevTracker,
         jevCallsUsed,
+        postBudgetFor,
+        resetReason: preReset.reason,
         nowMs,
       });
       const fresh = opt.state;
@@ -3182,6 +3286,7 @@ async function processTurnCore({
   // 6. Hierarchical prefix diff + frozen rolling tail-slot diff
   const diffSummary = extractPrefixDiff(workingPrev.lastRawMessages, rawList, {
     chatMessageIds,
+    chatMeta,
     lorebookHints,
     frontTrimmedIds: isSlidingWindow ? rewrittenHistory.frontTrimmedIds : new Set(),
     prevPreChatSplitIdx: isSlidingWindow ? rewrittenHistory.firstTrimmedPrevIdx : null,
@@ -3229,6 +3334,7 @@ async function processTurnCore({
     diffSummary,
     rewrittenHistory,
     chatMessageIds,
+    chatMeta,
     settings,
     postCountOverride,
     nowMs,
@@ -3263,6 +3369,8 @@ async function processTurnCore({
       maxJevCalls,
       jevTracker,
       jevCallsUsed,
+      postBudgetFor,
+      resetReason: preReset.reason,
       nowMs,
     });
     const fresh = opt.state;

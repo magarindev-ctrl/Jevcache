@@ -2378,3 +2378,845 @@ test('v0.5.13: evaluateTailLayoutWithJev greedy tail_budget_override brings mult
   );
   assert.equal(resUnderBudget.decisions[0].action, 'keep_at_tail', 'tail already <=1500 must stay untouched');
 });
+
+test('v0.5.14-A: combined volatile suffix budgeting (post+active+deferred) and content-part array tokens keep tailTok <= 1500', async () => {
+  const txt = (tok, head, ch = 'a') => {
+    const need = Math.max(0, Math.floor(tok * 3.8) - head.length - 1);
+    return `${head}\n${ch.repeat(need)}`;
+  };
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const NEW_CHAT = { role: 'system', content: '[Start a new chat]', memo: 'NewChat' };
+
+  const makeLowConfLayout = (counter) => async (params) => {
+    counter.calls += 1;
+    return evaluateTailLayoutWithJev({
+      ...params,
+      fetchFn: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        const answers = {};
+        for (const [i] of body.state.slots.entries()) {
+          answers[`s${i}_action`] = { choice: 'keep_at_tail', confidence: 0.4 };
+          answers[`s${i}_role`] = { choice: 'system', confidence: 0.85 };
+          answers[`s${i}_recency`] = { noul: 0.1 };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ answers }) };
+      },
+    });
+  };
+
+  const runCase = async ({
+    preChat = [],
+    hist,
+    post,
+    lorebookEntries = [],
+    cfg = {},
+  }) => {
+    const counter = { calls: 0 };
+    const raw = [sys(txt(2000, 'System prompt', 's')), ...preChat, NEW_CHAT, ...hist, ...post];
+    const ids = new Set(hist.map((m) => m.memo));
+    const res = await processRequestTurn({
+      scopeKey: 's_v0514_a',
+      currRawMessages: raw,
+      prevScopeState: null,
+      chatMessageIds: ids,
+      liveChatMessageIds: ids,
+      lorebookEntries,
+      lorebookCatalogLoaded: lorebookEntries.length > 0,
+      chatMeta: {
+        allChatIds: ids,
+        storeMessageCount: ids.size,
+        storeTurnFingerprints: new Set(hist.map((m) => `${m.role}\0${m.content}`)),
+      },
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging: true,
+        dynamicLorebookIsolation: lorebookEntries.length > 0,
+        lorebookPoolEnabled: false,
+        insertPosition: 'before_last_user',
+        ...cfg,
+      },
+      apiKey: 'sk-or-v1-v0514',
+      evaluateTailLayoutFn: makeLowConfLayout(counter),
+      nowMs: 10_000,
+    });
+    return { res, calls: counter.calls };
+  };
+
+  const baseHist = [
+    { role: 'user', content: 'hi there', memo: 'm0', removable: true },
+    { role: 'assistant', content: 'hello back', memo: 'm1', removable: true },
+    { role: 'user', content: txt(20, 'active user turn'), memo: 'm2', removable: true },
+  ];
+  const activeLoreText = txt(592, '[World Lore Entry]');
+  const loreEntry = { id: 'lore-world', key: 'world', comment: 'World Lore', content: activeLoreText, alwaysActive: false };
+
+  // 1. 1,480 post + ~592 active lorebook + ~20 deferred user (candidate=800 < 1200, post=1480 <= 1500, total > 2000)
+  const postWithPin = [
+    sys(txt(800, 'Unlocked card A')),
+    { role: 'user', content: txt(680, 'Pinned card B'), cachePoint: true },
+  ];
+  const rCombined = await runCase({
+    preChat: [sys(activeLoreText, { removable: true, memo: 'lorebook' })],
+    hist: baseHist,
+    post: postWithPin,
+    lorebookEntries: [loreEntry],
+  });
+  assert.equal(rCombined.calls, 1, 'combined volatile suffix > 1500 must trigger Call #1 even when candidate < 1200');
+  assert.ok(rCombined.res.diag.activeTok >= 550, `activeTok=${rCombined.res.diag.activeTok} must reflect active lorebook`);
+  assert.ok(rCombined.res.diag.deferredTok >= 15, `deferredTok=${rCombined.res.diag.deferredTok} must reflect deferred user`);
+  assert.ok(rCombined.res.diag.tailTok <= 1500, `combined tailTok=${rCombined.res.diag.tailTok} must stay <= 1500`);
+
+  // 2. Exact same 1,480 post WITHOUT active lorebook must skip Call #1 (0 calls, no unnecessary overhead)
+  const rPostOnly = await runCase({
+    hist: baseHist,
+    post: postWithPin,
+    lorebookEntries: [],
+  });
+  assert.equal(rPostOnly.calls, 0, 'post <= 1500 with candidate < 1200 and no active lorebook must skip Call #1');
+  assert.ok(rPostOnly.res.diag.tailTok <= 1500);
+
+  // 3. Pinned OpenAI content-part array (~1,100 tok) + unlocked sys(1,100 tok) = 2,200 tok must trigger Call #1
+  const rArrayPin = await runCase({
+    hist: baseHist,
+    post: [
+      sys(txt(1100, 'Unlocked static card')),
+      { role: 'user', content: [{ type: 'text', text: txt(1100, 'Pinned array part') }], cachePoint: true },
+    ],
+  });
+  assert.equal(rArrayPin.calls, 1, 'pinned content-part array tokens must count toward total volatile budget');
+  assert.ok(rArrayPin.res.diag.tailTok <= 1500, `array-pin tailTok=${rArrayPin.res.diag.tailTok} must stay <= 1500`);
+
+  // 4. Heavy deferred user (~810 tok) + active lorebook (~236 tok) + 1,480 post -> budget deducts BOTH active & deferred
+  const smallLoreText = txt(236, '[Short Lore]');
+  const smallLore = { id: 'lore-short', key: 'short', comment: 'Short Lore', content: smallLoreText, alwaysActive: false };
+  const heavyUserHist = [
+    { role: 'user', content: 'hi there', memo: 'm0', removable: true },
+    { role: 'assistant', content: 'hello back', memo: 'm1', removable: true },
+    { role: 'user', content: txt(810, 'Long deferred user prompt'), memo: 'm2', removable: true },
+  ];
+  const rHeavyDefer = await runCase({
+    preChat: [sys(smallLoreText, { removable: true, memo: 'lorebook' })],
+    hist: heavyUserHist,
+    post: [sys(txt(600, 'Card 1')), sys(txt(500, 'Card 2')), sys(txt(380, 'Card 3'))],
+    lorebookEntries: [smallLore],
+  });
+  assert.equal(rHeavyDefer.calls, 1);
+  assert.ok(rHeavyDefer.res.diag.deferredTok >= 800);
+  assert.ok(rHeavyDefer.res.diag.tailTok <= 1500, `heavy-defer tailTok=${rHeavyDefer.res.diag.tailTok} must stay <= 1500`);
+});
+
+test('v0.5.14-B: carried rebase (implicit_ttl_expired, history_cutoff, change_ratio_exceeded) dynamically freezes newly heavy cards with 0 extra layout calls', async () => {
+  const txt = (tok, head, ch = 'a') => {
+    const need = Math.max(0, Math.floor(tok * 3.8) - head.length - 1);
+    return `${head}\n${ch.repeat(need)}`;
+  };
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const NEW_CHAT = { role: 'system', content: '[Start a new chat]', memo: 'NewChat' };
+
+  const makeMockDiff = () => async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.9,
+      boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+      sourceCategory: 'memory_summary',
+      contradictionProb: 0.1,
+      priorityScore: 1,
+    })),
+  });
+
+  const makeLayoutFn = (counter) => async (params) => {
+    counter.calls += 1;
+    return evaluateTailLayoutWithJev({
+      ...params,
+      fetchFn: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        const answers = {};
+        for (const [i, s] of body.state.slots.entries()) {
+          const isBase = s.negOffsetFromEnd === 3;
+          answers[`s${i}_action`] = {
+            choice: isBase ? 'freeze_base_and_diff' : 'keep_at_tail',
+            confidence: 0.9,
+          };
+          answers[`s${i}_role`] = { choice: 'system', confidence: 0.9 };
+          answers[`s${i}_recency`] = { noul: isBase ? 0.1 : 0.9 };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ answers }) };
+      },
+    });
+  };
+
+  const makeHist = (count, turnTok = 120) =>
+    Array.from({ length: count }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      content: txt(turnTok, `history turn ${i}`),
+      memo: `m${i}`,
+      removable: true,
+    }));
+
+  const newHeavyCard = () => sys(txt(3966, 'NewlyAppearedSummaryCard'));
+
+  for (const mode of ['implicit_ttl_expired', 'history_cutoff', 'change_ratio_exceeded']) {
+    const counter = { calls: 0 };
+    const layout = makeLayoutFn(counter);
+    const diffFn = makeMockDiff();
+    const baseHist = makeHist(mode === 'history_cutoff' ? 19 : 5, mode === 'history_cutoff' ? 500 : 120);
+    const basePost = [
+      sys(txt(2200, 'BaseFrozenCard')),
+      sys(txt(600, 'SmallKeptA')),
+      sys(txt(500, 'SmallKeptB')),
+    ];
+    const baseSys = txt(1800, 'Core System Prompt', 's');
+
+    const run = ({ raw, hist, allIds = null, prev, nowMs, cfg = {}, hostContextBudget = 0 }) => {
+      const ids = allIds || new Set(hist.map((m) => m.memo));
+      return processRequestTurn({
+        scopeKey: `s_v0514_b_${mode}`,
+        currRawMessages: raw,
+        prevScopeState: prev,
+        chatMessageIds: ids,
+        liveChatMessageIds: ids,
+        hostContextBudget,
+        chatMeta: {
+          allChatIds: ids,
+          storeMessageCount: ids.size,
+          storeTurnFingerprints: new Set(hist.map((m) => `${m.role}\0${m.content}`)),
+        },
+        settings: {
+          ...DEFAULT_SETTINGS,
+          debugLogging: true,
+          dynamicLorebookIsolation: false,
+          ...cfg,
+        },
+        apiKey: 'sk-or-v1-v0514',
+        evaluateTailLayoutFn: layout,
+        evaluateJevFn: diffFn,
+        nowMs,
+      });
+    };
+
+    const r0 = await run({
+      raw: [sys(baseSys), NEW_CHAT, ...baseHist, ...basePost],
+      hist: baseHist,
+      prev: null,
+      nowMs: 10_000,
+      cfg: mode === 'implicit_ttl_expired' ? { implicitTtlSeconds: 300 } : {},
+      hostContextBudget: mode === 'history_cutoff' ? 24000 : 0,
+    });
+    assert.equal(r0.outcome, 'baseline_created');
+    assert.equal(counter.calls, 1);
+    assert.ok(r0.diag.tailTok <= 1500);
+
+    let prevState = r0.nextScopeState;
+    let curHist = baseHist;
+    let curBaseFrozen = basePost[0];
+
+    // For implicit_ttl_expired, first accumulate 1 ledger turn (since TTL reset fires only when accumulated delta exists)
+    if (mode === 'implicit_ttl_expired') {
+      curHist = [
+        ...baseHist,
+        { role: 'assistant', content: txt(120, 'reply 0'), memo: 'm_pre_a', removable: true },
+        { role: 'user', content: txt(120, 'user 0'), memo: 'm_pre_u', removable: true },
+      ];
+      curBaseFrozen = sys(`${basePost[0].content}\nEpisode 1 added.`);
+      const rMid = await run({
+        raw: [sys(baseSys), NEW_CHAT, ...curHist, curBaseFrozen, basePost[1], basePost[2]],
+        hist: curHist,
+        prev: prevState,
+        nowMs: 20_000,
+        cfg: { implicitTtlSeconds: 300 },
+      });
+      assert.equal(rMid.prefixPreserved, true);
+      prevState = rMid.nextScopeState;
+    }
+
+    // Rebase turn triggers the specific carried-rebase reason while introducing a new 3,966-tok card
+    let nextHist = [
+      ...curHist,
+      { role: 'assistant', content: txt(120, 'reply 1'), memo: 'm_t1_a', removable: true },
+      { role: 'user', content: txt(120, 'user 1'), memo: 'm_t1_u', removable: true },
+    ];
+    const allIds1 = new Set(nextHist.map((m) => m.memo));
+    let nextSys = baseSys;
+    if (mode === 'history_cutoff') {
+      // Simulate host sliding oldest 2 turns out of the window while they remain in chat.message store
+      nextHist = nextHist.slice(2);
+    } else if (mode === 'change_ratio_exceeded') {
+      nextSys = txt(1800, 'Completely Rewritten System Prompt', 'z');
+    }
+
+    const r1 = await run({
+      raw: [sys(nextSys), NEW_CHAT, ...nextHist, curBaseFrozen, newHeavyCard(), basePost[1], basePost[2]],
+      hist: nextHist,
+      allIds: allIds1,
+      prev: prevState,
+      nowMs: mode === 'implicit_ttl_expired' ? 500_000 : 20_000,
+      cfg: mode === 'implicit_ttl_expired' ? { implicitTtlSeconds: 300 } : {},
+      hostContextBudget: mode === 'history_cutoff' ? 24000 : 0,
+    });
+    assert.equal(r1.outcome, 'auto_rebase', `${mode}: expected auto_rebase`);
+    assert.equal(r1.reason, mode, `${mode}: expected reason=${mode}, got ${r1.reason}`);
+    assert.equal(counter.calls, 1, `${mode}: carried rebase must use 0 extra Call #1 layout calls`);
+    assert.ok(r1.diag.tailTok <= 1500, `${mode}: rebase tailTok=${r1.diag.tailTok} must stay <= 1500`);
+    assert.ok((r1.diag.newlyDynamicFrozen || 0) >= 1, `${mode}: newlyDynamicFrozen must report dynamic freeze`);
+    assert.equal(
+      r1.diag.preChatCount,
+      r1.nextScopeState.frozenPreChat.length,
+      `${mode}: preChatCount diag must match new frozenPreChat length`
+    );
+    const copies1 = r1.messages.filter((m) => String(m.content || '').includes('NewlyAppearedSummaryCard')).length;
+    assert.equal(copies1, 1, `${mode}: newly frozen card must appear exactly once on rebase turn`);
+
+    // Turn 2 continues cleanly with prefix preserved and still 1 copy
+    const turn2Hist = [
+      ...nextHist,
+      { role: 'assistant', content: txt(120, 'reply 2'), memo: 'm_t2_a', removable: true },
+      { role: 'user', content: txt(120, 'user 2'), memo: 'm_t2_u', removable: true },
+    ];
+    const allIds2 = new Set([...allIds1, 'm_t2_a', 'm_t2_u']);
+    const r2 = await run({
+      raw: [sys(nextSys), NEW_CHAT, ...turn2Hist, curBaseFrozen, newHeavyCard(), basePost[1], basePost[2]],
+      hist: turn2Hist,
+      allIds: allIds2,
+      prev: r1.nextScopeState,
+      nowMs: mode === 'implicit_ttl_expired' ? 510_000 : 30_000,
+      cfg: mode === 'implicit_ttl_expired' ? { implicitTtlSeconds: 300 } : {},
+      hostContextBudget: mode === 'history_cutoff' ? 24000 : 0,
+    });
+    assert.equal(r2.prefixPreserved, true, `${mode}: turn 2 after carried rebase must preserve prefix`);
+    assert.ok(r2.diag.tailTok <= 1500, `${mode}: turn 2 tailTok=${r2.diag.tailTok} must stay <= 1500`);
+    const copies2 = r2.messages.filter((m) => String(m.content || '').includes('NewlyAppearedSummaryCard')).length;
+    assert.equal(copies2, 1, `${mode}: turn 2 must still have exactly 1 copy`);
+  }
+});
+
+test('v0.5.14-C: mid-epoch budgetHash eligibility freezes growing or lorebook-pushed low-risk system cards while rejecting unsafe/rewritten cards', async () => {
+  const txt = (tok, head, ch = 'a') => {
+    const need = Math.max(0, Math.floor(tok * 3.8) - head.length - 1);
+    return `${head}\n${ch.repeat(need)}`;
+  };
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const NEW_CHAT = { role: 'system', content: '[Start a new chat]', memo: 'NewChat' };
+
+  const makeLayoutFn = () => async (params) =>
+    evaluateTailLayoutWithJev({
+      ...params,
+      fetchFn: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        const answers = {};
+        for (const [i, s] of body.state.slots.entries()) {
+          if (s.negOffsetFromEnd === 3) {
+            answers[`s${i}_action`] = { choice: 'freeze_base_and_diff', confidence: 0.9 };
+            answers[`s${i}_role`] = { choice: 'system', confidence: 0.9 };
+            answers[`s${i}_recency`] = { noul: 0.1 };
+          } else if (s.negOffsetFromEnd === 2) {
+            // Qualified low-risk keep_at_tail -> gets budgetHash when kept under budget!
+            answers[`s${i}_action`] = { choice: 'keep_at_tail', confidence: 0.4 };
+            answers[`s${i}_role`] = { choice: 'system', confidence: 0.85 };
+            answers[`s${i}_recency`] = { noul: 0.15 };
+          } else {
+            // High-confidence, high-recency keep_at_tail -> must NEVER get budgetHash
+            answers[`s${i}_action`] = { choice: 'keep_at_tail', confidence: 0.88 };
+            answers[`s${i}_role`] = { choice: 'system', confidence: 0.85 };
+            answers[`s${i}_recency`] = { noul: 0.85 };
+          }
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ answers }) };
+      },
+    });
+
+  // 1. Mid-epoch growth of qualified keep_at_tail system card (520 -> 1,150 tok, total ~2,110 -> <= 1,500)
+  const growBase = txt(520, 'GrowingNotesCard');
+  const highConfCard = txt(960, 'HighRecencyGuide');
+  const hist0 = [
+    { role: 'user', content: 'turn 0', memo: 'm0', removable: true },
+    { role: 'assistant', content: 'resp 0', memo: 'm1', removable: true },
+    { role: 'user', content: 'turn 1', memo: 'm2', removable: true },
+  ];
+  const ids0 = new Set(hist0.map((m) => m.memo));
+  const r0 = await processRequestTurn({
+    scopeKey: 's_v0514_c_grow',
+    currRawMessages: [
+      sys(txt(2000, 'System', 's')),
+      NEW_CHAT,
+      ...hist0,
+      sys(txt(2000, 'BaseFrozen')),
+      sys(growBase),
+      sys(highConfCard),
+    ],
+    prevScopeState: null,
+    chatMessageIds: ids0,
+    liveChatMessageIds: ids0,
+    chatMeta: { allChatIds: ids0, storeMessageCount: ids0.size },
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-v0514',
+    evaluateTailLayoutFn: makeLayoutFn(),
+    nowMs: 10_000,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+  assert.ok(r0.diag.tailTok <= 1500);
+  const growSlot = r0.nextScopeState.tailPlan.slots.find((s) => s.negOffset === 2);
+  const highSlot = r0.nextScopeState.tailPlan.slots.find((s) => s.negOffset === 1);
+  assert.ok(growSlot?.budgetHash, 'qualified low-risk system keep_at_tail must persist budgetHash');
+  assert.equal(highSlot?.budgetHash, undefined, 'high-conf/recency keep_at_tail must NOT persist budgetHash');
+
+  const hist1 = [
+    ...hist0,
+    { role: 'assistant', content: 'resp 1', memo: 'm3', removable: true },
+    { role: 'user', content: 'turn 2', memo: 'm4', removable: true },
+  ];
+  const ids1 = new Set(hist1.map((m) => m.memo));
+  const grownCard = `${growBase}\n${txt(630, 'Appended details', 'b')}`;
+  const r1 = await processRequestTurn({
+    scopeKey: 's_v0514_c_grow',
+    currRawMessages: [
+      sys(txt(2000, 'System', 's')),
+      NEW_CHAT,
+      ...hist1,
+      sys(txt(2000, 'BaseFrozen')),
+      sys(grownCard),
+      sys(highConfCard),
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: ids1,
+    liveChatMessageIds: ids1,
+    chatMeta: { allChatIds: ids1, storeMessageCount: ids1.size },
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-v0514',
+    evaluateTailLayoutFn: makeLayoutFn(),
+    nowMs: 20_000,
+  });
+  assert.equal(r1.prefixPreserved, true);
+  assert.equal(r1.diag.dynamicFrozenSlots, 1, 'qualified growing card must dynamically freeze via budgetHash');
+  assert.ok(r1.diag.tailTok <= 1500, `growing tailTok=${r1.diag.tailTok} must stay <= 1500`);
+
+  // 1b. Rewritten-body card sharing only heading MUST NOT match budgetHash!
+  const rewrittenSameHeading = `GrowingNotesCard\n${'z'.repeat(grownCard.length)}`;
+  const rRewritten = await processRequestTurn({
+    scopeKey: 's_v0514_c_grow',
+    currRawMessages: [
+      sys(txt(2000, 'System', 's')),
+      NEW_CHAT,
+      ...hist1,
+      sys(txt(2000, 'BaseFrozen')),
+      sys(rewrittenSameHeading),
+      sys(highConfCard),
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: ids1,
+    liveChatMessageIds: ids1,
+    chatMeta: { allChatIds: ids1, storeMessageCount: ids1.size },
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-v0514',
+    evaluateTailLayoutFn: makeLayoutFn(),
+    nowMs: 20_000,
+  });
+  assert.equal(rRewritten.diag.dynamicFrozenSlots || 0, 0, 'rewritten body sharing only heading must NOT pass budgetHash');
+
+  // 2. Mid-epoch lorebook activation pushes unchanged qualified card over combined 1,500 budget -> dynamically freezes
+  const dynLoreText = txt(600, '[Activated Lore Entry]');
+  const loreEntries = [{ id: 'lore-act', key: 'lore', comment: 'Activated Lore', content: dynLoreText, alwaysActive: false }];
+  const unchangedQual = txt(890, 'StaticLowRiskCard');
+  const smallHighConf = txt(560, 'SmallHighConf');
+  const rl0 = await processRequestTurn({
+    scopeKey: 's_v0514_c_lore',
+    currRawMessages: [
+      sys(txt(2000, 'System', 's')),
+      NEW_CHAT,
+      ...hist0,
+      sys(txt(2000, 'BaseFrozen')),
+      sys(unchangedQual),
+      sys(smallHighConf),
+    ],
+    prevScopeState: null,
+    chatMessageIds: ids0,
+    liveChatMessageIds: ids0,
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    chatMeta: { allChatIds: ids0, storeMessageCount: ids0.size },
+    settings: {
+      ...DEFAULT_SETTINGS,
+      debugLogging: true,
+      dynamicLorebookIsolation: true,
+      lorebookPoolEnabled: false,
+      insertPosition: 'before_last_user',
+    },
+    apiKey: 'sk-or-v1-v0514',
+    evaluateTailLayoutFn: makeLayoutFn(),
+    nowMs: 10_000,
+  });
+  assert.equal(rl0.outcome, 'baseline_created');
+  assert.ok(rl0.diag.tailTok <= 1500);
+
+  const rl1 = await processRequestTurn({
+    scopeKey: 's_v0514_c_lore',
+    currRawMessages: [
+      sys(txt(2000, 'System', 's')),
+      sys(dynLoreText, { removable: true, memo: 'lorebook' }),
+      NEW_CHAT,
+      ...hist1,
+      sys(txt(2000, 'BaseFrozen')),
+      sys(unchangedQual),
+      sys(smallHighConf),
+    ],
+    prevScopeState: rl0.nextScopeState,
+    chatMessageIds: ids1,
+    liveChatMessageIds: ids1,
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    chatMeta: { allChatIds: ids1, storeMessageCount: ids1.size },
+    settings: {
+      ...DEFAULT_SETTINGS,
+      debugLogging: true,
+      dynamicLorebookIsolation: true,
+      lorebookPoolEnabled: false,
+      insertPosition: 'before_last_user',
+    },
+    apiKey: 'sk-or-v1-v0514',
+    evaluateTailLayoutFn: makeLayoutFn(),
+    nowMs: 20_000,
+  });
+  assert.equal(rl1.prefixPreserved, true);
+  assert.equal(rl1.diag.dynamicFrozenSlots, 1, 'lorebook activation pushing combined tail > 1500 must freeze qualified card');
+  assert.ok(rl1.diag.tailTok <= 1500, `lorebook-pushed tailTok=${rl1.diag.tailTok} must stay <= 1500`);
+
+  // 3. Direct safety gate checks on budgetEligible (partial response, conf=0.65, recency=0.36, role=user, pinned card)
+  const makeCand = (negOffset, role, estimatedTokens) => ({
+    slotIdx: 10 - negOffset,
+    negOffset,
+    role,
+    chars: estimatedTokens * 4,
+    estimatedTokens,
+    isStatic: false,
+    singleTurnBaseline: true,
+    lockedKeepAtTail: false,
+    currContent: txt(estimatedTokens, `slot${negOffset}`),
+  });
+  const evalDirect = (cands, answers) =>
+    evaluateTailLayoutWithJev({
+      candidateSlots: cands,
+      contextInfo: {
+        totalMessages: 20,
+        postCount: 10,
+        estimatedPostTokens: 1200, // under 1500 budget so kept at tail
+        postBudgetTokens: 1500,
+        singleTurnBaseline: true,
+      },
+      apiKey: 'sk-or-v1-v0514',
+      settings: DEFAULT_SETTINGS,
+      fetchFn: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ answers }) }),
+    });
+
+  const resGates = await evalDirect(
+    [
+      makeCand(8, 'system', 300), // eligible: conf=0.64, recency=0.35, role=system
+      makeCand(7, 'system', 300), // conf=0.65 -> rejected
+      makeCand(6, 'system', 300), // recency=0.36 -> rejected
+      makeCand(5, 'user', 300),   // role=user (even with hoistRole=system) -> rejected
+    ],
+    {
+      s0_action: { choice: 'keep_at_tail', confidence: 0.64 },
+      s0_role: { choice: 'system', confidence: 0.8 },
+      s0_recency: { noul: 0.35 },
+      s1_action: { choice: 'keep_at_tail', confidence: 0.65 },
+      s1_role: { choice: 'system', confidence: 0.8 },
+      s1_recency: { noul: 0.1 },
+      s2_action: { choice: 'keep_at_tail', confidence: 0.4 },
+      s2_role: { choice: 'system', confidence: 0.8 },
+      s2_recency: { noul: 0.36 },
+      s3_action: { choice: 'keep_at_tail', confidence: 0.4 },
+      s3_role: { choice: 'system', confidence: 0.8 },
+      s3_recency: { noul: 0.1 },
+    }
+  );
+  assert.deepEqual(
+    resGates.decisions.map((d) => Boolean(d.budgetEligible)),
+    [true, false, false, false],
+    'only complete low-conf (<0.65) low-recency (<=0.35) system slots may receive budgetEligible'
+  );
+
+  const resPartial = await evalDirect([makeCand(8, 'system', 300)], {
+    s0_action: { choice: 'keep_at_tail', confidence: 0.4 },
+    s0_role: { choice: 'system', confidence: 0.8 },
+    s0_recency: { noul: null },
+  });
+  assert.equal(Boolean(resPartial.decisions[0].budgetEligible), false, 'partial response must NOT set budgetEligible');
+
+  // Pinned card with budgetHash must never dynamically freeze
+  const pinnedRaw = [{ role: 'system', content: growBase, cachePoint: true }];
+  const pinnedDyn = freezeHeavyKeptTailSlots(
+    pinnedRaw,
+    { keptPostMessages: pinnedRaw, keptOriginalIndices: [0], keptEstimatedTokens: 520 },
+    {
+      activeTailPlan: { slots: [{ ...growSlot, slotIdx: 0, negOffset: 1 }] },
+      activeFrozenTailSlots: [],
+      deadzoneBudgetTokens: 100,
+    }
+  );
+  assert.equal(pinnedDyn.changed, false, 'cachePoint pinned card must never dynamically freeze even with budgetHash');
+});
+
+test('v0.5.14-D: dynamic-only frozen slot survives disappearance and reactivates unchanged via baseline_ref with 0 Jev calls and 0 duplication', async () => {
+  const txt = (tok, head, ch = 'a') => {
+    const need = Math.max(0, tok * 4 - head.length - 1);
+    return `${head}\n${ch.repeat(need)}`;
+  };
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const NEW_CHAT = { role: 'system', content: '[Start a new chat]', memo: 'NewChat' };
+  const dynCardText = txt(3966, 'DynamicOnlySummaryCard');
+  const smallTailText = txt(200, 'TinyTailNote');
+
+  for (const withOtherPost of [true, false]) {
+    let prev = null;
+    let jevDiffCalls = 0;
+    let jevLayoutCalls = 0;
+
+    const runTurn = async (turn, includeDynCard) => {
+      const hist = Array.from({ length: 3 + 2 * turn }, (_, i) => ({
+        role: i % 2 ? 'assistant' : 'user',
+        content: `turn msg ${i}`,
+        memo: `m${i}`,
+        removable: true,
+      }));
+      const post = [
+        ...(includeDynCard ? [sys(dynCardText)] : []),
+        ...(withOtherPost ? [sys(smallTailText)] : []),
+      ];
+      const ids = new Set(hist.map((m) => m.memo));
+      const res = await processRequestTurn({
+        scopeKey: `s_v0514_d_${withOtherPost ? 'with_post' : 'empty_post'}`,
+        currRawMessages: [sys(txt(2000, 'System', 's')), NEW_CHAT, ...hist, ...post],
+        prevScopeState: prev,
+        chatMessageIds: ids,
+        liveChatMessageIds: ids,
+        chatMeta: { allChatIds: ids, storeMessageCount: ids.size },
+        settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+        apiKey: 'sk-or-v1-v0514',
+        evaluateTailLayoutFn: async () => {
+          jevLayoutCalls += 1;
+          return { ok: true, callCount: 1, decisions: [] };
+        },
+        evaluateJevFn: async ({ hunks }) => {
+          jevDiffCalls += 1;
+          return {
+            ok: true,
+            callCount: 1,
+            decisions: hunks.map((h) => ({
+              hunkId: h.id,
+              action: 'ignore_keep_frozen',
+              actionConfidence: 0.9,
+              boundaryLevel: h.candidates?.[0]?.level || 'L4_message',
+              sourceCategory: 'memory_summary',
+              contradictionProb: 0.1,
+              priorityScore: 1,
+            })),
+          };
+        },
+        nowMs: 10_000 * (turn + 1),
+      });
+      prev = res.nextScopeState;
+      return res;
+    };
+
+    // Turn 0: no baseline frozen slots (small/empty post -> 0 Call #1)
+    const r0 = await runTurn(0, false);
+    assert.equal(r0.outcome, 'baseline_created');
+    assert.equal(jevLayoutCalls, 0);
+
+    // Turn 1: 3,966-tok card appears -> dynamically append-frozen
+    const r1 = await runTurn(1, true);
+    assert.equal(r1.prefixPreserved, true);
+    assert.equal(r1.diag.dynamicFrozenSlots, 1);
+    assert.ok(r1.diag.tailTok <= 1500);
+    assert.equal(
+      r1.messages.filter((m) => String(m.content || '').includes('DynamicOnlySummaryCard')).length,
+      1
+    );
+    const layoutCallsAfterT1 = jevLayoutCalls;
+
+    // Turn 2: dynamic-only card disappears -> tailPlan & frozenTailSlots stay tracked!
+    const r2 = await runTurn(2, false);
+    assert.equal(r2.prefixPreserved, true, `withOtherPost=${withOtherPost}: turn 2 must preserve prefix`);
+    assert.equal(r2.nextScopeState.frozenTailSlots.length, 1, `withOtherPost=${withOtherPost}: frozen slot tracking must survive absence`);
+    assert.equal(jevLayoutCalls, layoutCallsAfterT1, `withOtherPost=${withOtherPost}: turn 2 absence must use 0 extra layout calls`);
+
+    // Turn 3: card returns unchanged -> reactivated via baseline_ref with 0 extra Jev calls and EXACTLY 1 full copy!
+    const diffCallsBeforeReturn = jevDiffCalls;
+    const r3 = await runTurn(3, true);
+    assert.equal(r3.prefixPreserved, true, `withOtherPost=${withOtherPost}: turn 3 return must preserve prefix`);
+    assert.notEqual(r3.outcome, 'auto_rebase');
+    assert.equal(jevDiffCalls, diffCallsBeforeReturn, `withOtherPost=${withOtherPost}: unchanged return must use 0 Jev diff calls`);
+    assert.equal(jevLayoutCalls, layoutCallsAfterT1, `withOtherPost=${withOtherPost}: unchanged return must use 0 extra layout calls`);
+    assert.ok(r3.diag.tailTok <= 1500, `withOtherPost=${withOtherPost}: return tailTok=${r3.diag.tailTok} must stay <= 1500`);
+    const fullCopies = r3.messages.filter((m) => String(m.content || '').includes(dynCardText)).length;
+    assert.equal(fullCopies, 1, `withOtherPost=${withOtherPost}: returning dynamic card must have exactly 1 full copy (no duplication!)`);
+    assert.ok(
+      r3.messages.some((m) => String(m.content || '').includes('<turn_context_updates') && String(m.content || '').includes('Baseline-Slot-')),
+      `withOtherPost=${withOtherPost}: unchanged return must emit compact baseline_ref reactivation`
+    );
+  }
+});
+
+test('v0.5.14-E: rescued markerless active user across 3 consecutive turns with before_last_user lorebook deferral never duplicates or pollutes postTok', async () => {
+  const txt = (tok, head, ch = 'a') => {
+    const need = Math.max(0, tok * 4 - head.length - 1);
+    return `${head}\n${ch.repeat(need)}`;
+  };
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const NEW_CHAT = { role: 'system', content: '[Start a new chat]', memo: 'NewChat' };
+  const loreText = txt(300, '[Rescued Room Lore]');
+  const loreEntries = [{ id: 'lore-rescued', key: 'rescued', comment: 'Rescued Lore', content: loreText, alwaysActive: false }];
+  const smallPost = sys(txt(120, 'Footer instruction'));
+
+  for (const useMemoOnOldTurns of [true, false]) {
+    let prev = null;
+    const storeTurns = [
+      { id: 'u0', role: 'user', data: 'First user line in store' },
+      { id: 'a0', role: 'assistant', data: 'First assistant response' },
+    ];
+
+    for (let turn = 0; turn < 3; turn++) {
+      const activeUserId = `u_${turn + 1}`;
+      const activeUserText = `Rescued active user input turn ${turn + 1} unique text`;
+      if (turn > 0) {
+        storeTurns.push({ id: `a_${turn}`, role: 'assistant', data: `Assistant reply ${turn}` });
+      }
+      const priorMessages = storeTurns.map((t) => ({
+        role: t.role,
+        content: t.data,
+        ...(useMemoOnOldTurns ? { memo: t.id } : {}),
+        removable: true,
+      }));
+      // Newly submitted active user has NO memo and NO removable (stripped by wrapper/template)
+      const activeUserMsg = { role: 'user', content: activeUserText };
+      storeTurns.push({ id: activeUserId, role: 'user', data: activeUserText });
+
+      const ids = new Set(storeTurns.map((t) => t.id));
+      const res = await processRequestTurn({
+        scopeKey: `s_v0514_e_${useMemoOnOldTurns ? 'memo' : 'removable'}`,
+        currRawMessages: [
+          sys(txt(2000, 'System', 's')),
+          sys(loreText, { removable: true, memo: 'lorebook' }),
+          NEW_CHAT,
+          ...priorMessages,
+          activeUserMsg,
+          smallPost,
+        ],
+        prevScopeState: prev,
+        chatMessageIds: ids,
+        liveChatMessageIds: ids,
+        lorebookEntries: loreEntries,
+        lorebookCatalogLoaded: true,
+        chatMeta: {
+          allChatIds: ids,
+          storeMessageCount: ids.size,
+          lastActiveUserData: activeUserText,
+          lastActiveUserChatId: activeUserId,
+          storeTurnFingerprints: new Set(storeTurns.map((t) => `${t.role}\0${t.data}`)),
+        },
+        settings: {
+          ...DEFAULT_SETTINGS,
+          debugLogging: true,
+          dynamicLorebookIsolation: true,
+          lorebookPoolEnabled: false,
+          insertPosition: 'before_last_user',
+        },
+        apiKey: 'sk-or-v1-v0514',
+        nowMs: 10_000 * (turn + 1),
+      });
+
+      if (turn === 0) {
+        assert.equal(res.outcome, 'baseline_created');
+      } else {
+        assert.equal(
+          res.prefixPreserved,
+          true,
+          `useMemo=${useMemoOnOldTurns} turn=${turn} must preserve prefix (got ${res.outcome}/${res.reason})`
+        );
+      }
+      // Every user turn submitted so far must appear EXACTLY ONCE in outbound messages!
+      for (const t of storeTurns) {
+        if (t.role !== 'user') continue;
+        const count = res.messages.filter((m) => String(m.content || '') === t.data).length;
+        assert.equal(
+          count,
+          1,
+          `useMemo=${useMemoOnOldTurns} turn=${turn} user "${t.id}" appeared ${count} times (expected 1)`
+        );
+      }
+      // Rescued active user must NOT leak into postTok (only smallPost ~120 tok is in post)
+      assert.ok(
+        res.diag.postTok < 200,
+        `useMemo=${useMemoOnOldTurns} turn=${turn} postTok=${res.diag.postTok} must not include rescued active user`
+      );
+      prev = res.nextScopeState;
+    }
+
+    // Also verify a ledger-creating relocation on Turn 1 never triggers false ledger_turn_evicted on Turn 2+!
+    let prevReloc = null;
+    const relocTurns = [
+      { id: 'ru0', role: 'user', data: 'Reloc base user' },
+      { id: 'ra0', role: 'assistant', data: 'Reloc base assistant' },
+    ];
+    for (let turn = 0; turn < 4; turn++) {
+      const activeId = `ru_${turn + 1}`;
+      const activeText = `Reloc rescued input turn ${turn + 1}`;
+      if (turn > 0) relocTurns.push({ id: `ra_${turn}`, role: 'assistant', data: `Reloc reply ${turn}` });
+      const priorMsgs = relocTurns.map((t) => ({
+        role: t.role,
+        content: t.data,
+        ...(useMemoOnOldTurns ? { memo: t.id } : {}),
+        removable: true,
+      }));
+      relocTurns.push({ id: activeId, role: 'user', data: activeText });
+      const ids = new Set(relocTurns.map((t) => t.id));
+      const res = await processRequestTurn({
+        scopeKey: `s_v0514_e_reloc_${useMemoOnOldTurns ? 'memo' : 'removable'}`,
+        currRawMessages: [
+          sys(txt(2000, 'System', 's')),
+          sys(`[Memory]\nLocation: town\n${turn === 0 ? 'Snowy morning.' : 'Sunny afternoon.'}`),
+          NEW_CHAT,
+          ...priorMsgs,
+          { role: 'user', content: activeText },
+          smallPost,
+        ],
+        prevScopeState: prevReloc,
+        chatMessageIds: ids,
+        liveChatMessageIds: ids,
+        chatMeta: {
+          allChatIds: ids,
+          storeMessageCount: ids.size,
+          lastActiveUserData: activeText,
+          lastActiveUserChatId: activeId,
+          storeTurnFingerprints: new Set(relocTurns.map((t) => `${t.role}\0${t.data}`)),
+        },
+        settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+        apiKey: 'sk-or-v1-v0514',
+        evaluateJevFn: async ({ hunks }) => ({
+          ok: true,
+          callCount: 1,
+          decisions: hunks.map((h) => ({
+            hunkId: h.id,
+            action: 'relocate_to_tail',
+            actionConfidence: 0.95,
+            boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+            sourceCategory: 'memory_summary',
+            contradictionProb: 0.1,
+            priorityScore: 1,
+          })),
+        }),
+        nowMs: 10_000 * (turn + 1),
+      });
+      if (turn > 0) {
+        assert.equal(
+          res.prefixPreserved,
+          true,
+          `reloc useMemo=${useMemoOnOldTurns} turn=${turn} must preserve prefix (got ${res.outcome}/${res.reason})`
+        );
+      }
+      prevReloc = res.nextScopeState;
+    }
+  }
+});
