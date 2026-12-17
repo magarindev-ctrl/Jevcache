@@ -81,7 +81,8 @@ export function checkFastPath(
   currRawMessages,
   chatMessageIds,
   historyInfo = null,
-  postCountOverride = null
+  postCountOverride = null,
+  chatMeta = null
 ) {
   const hasSlidingSplit = Boolean(
     historyInfo &&
@@ -102,7 +103,7 @@ export function checkFastPath(
     hasSlidingSplit && Number.isInteger(historyInfo.currSlidingStartIdx) && historyInfo.currSlidingStartIdx >= 0
       ? historyInfo.currSlidingStartIdx
       : null,
-    null,
+    chatMeta,
     postCountOverride
   );
 
@@ -1093,7 +1094,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     currRawMessages,
     chatMessageIds,
     isSlidingWindow && Number.isInteger(options.currPreChatSplitIdx) ? options.currPreChatSplitIdx : null,
-    null,
+    options.chatMeta,
     postCountOverride
   );
 
@@ -1542,7 +1543,7 @@ export function hasFrozenTailSlotChanges(
       currMatch
     );
     if (!prevPresent && !currPresent) continue;
-    if (prevPresent && !currPresent) return true;
+    if (prevPresent !== currPresent) return true;
     if (pm && cm && messageFingerprint(pm) !== messageFingerprint(cm)) {
       return true;
     }
@@ -1644,7 +1645,18 @@ export function extractFrozenTailSlotDiffs(
     }
 
     if (!pm || !cm) continue;
-    if (messageFingerprint(pm) === messageFingerprint(cm)) continue;
+    if (messageFingerprint(pm) === messageFingerprint(cm)) {
+      if (prevPresent) continue;
+      const text = String(cm.content || '');
+      baselineRefs.push({
+        slotNeg: neg,
+        hash: hashText(text),
+        chars: text.length,
+        snippet: text.replace(/\s+/g, ' ').slice(0, 76),
+        tokens: estimateTokens(text),
+      });
+      continue;
+    }
 
     const prevText = String(pm.content || '');
     const currText = String(cm.content || '');

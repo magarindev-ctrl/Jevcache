@@ -892,7 +892,8 @@ export async function evaluateTailLayoutWithJev({
       );
     });
   let kept = Number(contextInfo.estimatedPostTokens || 0);
-  if (complete && kept > DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS) {
+  const budget = contextInfo.postBudgetTokens ?? DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS;
+  if (complete) {
     const candidates = [];
     for (const [i, d] of decisions.entries()) {
       const tokens = Number(payload.evaluatedSlots[i]?.estimatedTokens || 0);
@@ -905,12 +906,13 @@ export async function evaluateTailLayoutWithJev({
         d.recencyProb <= 0.35 &&
         d.actionConfidence < TAIL_LAYOUT_MIN_CONF
       ) {
+        if (d.role === 'system') d.budgetEligible = true;
         candidates.push({ d, tokens });
       }
     }
     candidates.sort((a, b) => b.tokens - a.tokens || a.d.recencyProb - b.d.recencyProb);
     for (const { d, tokens } of candidates) {
-      if (kept <= DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS) break;
+      if (kept <= budget) break;
       d.action = 'freeze_base_and_diff';
       d.fallbackReason = 'tail_budget_override';
       kept -= tokens;
