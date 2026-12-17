@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.5.12
+//@display-name Jevcache v0.5.13
 //@api 3.0
-//@version 0.5.12
+//@version 0.5.13
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.5.12';
+const VERSION = '0.5.13';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -76,6 +76,9 @@ const ACTIVE_LOREBOOK_MSG_NAME = '__jevcache_active_lorebook__';
 const LOREBOOK_POOL_MSG_NAME = '__jevcache_lorebook_pool__';
 const LOREBOOK_ISOLATION_VERSION = 4;
 const HISTORY_CUTOFF_KEEP_RATIO = 0.2;
+// Keep trailing un-frozen postMessages safely beneath the 2,049-token implicit cache deadzone
+// (leaving ~550 tokens of tokenizer-variance safety margin).
+const DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS = 1500;
 const LOREBOOK_TAGS = Object.freeze({
   activeEnvelope: 'active_lorebook_context',
   activeEntry: 'active_lorebook',
@@ -1643,6 +1646,43 @@ async function evaluateTailLayoutWithJev({
   const decisions = payload.evaluatedSlots.map((slot, idx) =>
     interpretTailLayoutDecision(slot, res.answers, idx)
   );
+  const complete =
+    Boolean(contextInfo.singleTurnBaseline) &&
+    decisions.every((_, i) => {
+      const a = res.answers?.[`s${i}_action`];
+      const r = res.answers?.[`s${i}_role`];
+      const risk = res.answers?.[`s${i}_recency`]?.noul;
+      return (
+        ['keep_at_tail', 'freeze_base_and_diff'].includes(a?.choice) &&
+        ['keep_role', 'system'].includes(r?.choice) &&
+        [a.confidence, r.confidence, risk].every((x) => Number.isFinite(x) && x >= 0 && x <= 1)
+      );
+    });
+  let kept = Number(contextInfo.estimatedPostTokens || 0);
+  if (complete && kept > DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS) {
+    const candidates = [];
+    for (const [i, d] of decisions.entries()) {
+      const tokens = Number(payload.evaluatedSlots[i]?.estimatedTokens || 0);
+      if (d.action !== 'keep_at_tail') {
+        kept -= tokens;
+      } else if (
+        !d.locked &&
+        d.role !== 'assistant' &&
+        d.hoistRole === 'system' &&
+        d.recencyProb <= 0.35 &&
+        d.actionConfidence < TAIL_LAYOUT_MIN_CONF
+      ) {
+        candidates.push({ d, tokens });
+      }
+    }
+    candidates.sort((a, b) => b.tokens - a.tokens || a.d.recencyProb - b.d.recencyProb);
+    for (const { d, tokens } of candidates) {
+      if (kept <= DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS) break;
+      d.action = 'freeze_base_and_diff';
+      d.fallbackReason = 'tail_budget_override';
+      kept -= tokens;
+    }
+  }
 
   return {
     ok: true,
@@ -2759,9 +2799,7 @@ function sealPostPreChatSystemRoles(messages, enabled = true) {
 const TAIL_PLAN_VERSION = 1;
 const MIN_TAIL_OPTIMIZE_CHARS = 160;
 const BASELINE_TAIL_OPT_MIN_TOKENS = 1200;
-// Keep trailing un-frozen postMessages safely beneath the 2,049-token implicit cache deadzone
-// (leaving ~550 tokens of tokenizer-variance safety margin) by append-freezing heavy newly-appeared cards.
-const DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS = 1500;
+
 const DYNAMIC_TAIL_MIN_SLOT_TOKENS = 400;
 
 function extractOpeningMarker(firstLine) {
@@ -9307,9 +9345,11 @@ function buildFrozenTailSlotsFromPlan(
   const matchedByNeg = part.matchedByNegOffset || new Map();
   const frozenTailSlots = [];
 
-  for (const s of tailPlan.slots || []) {
-    if (s?.reviewAssistant && !strippedSet.has(s.negOffset)) s.action = 'keep_at_tail';
-    if (!s || !strippedSet.has(s.negOffset)) continue;
+  tailPlan.slots = (tailPlan.slots || []).filter(
+    (s) => s && (s.action === 'keep_at_tail' || strippedSet.has(s.negOffset))
+  );
+  for (const s of tailPlan.slots) {
+    if (!strippedSet.has(s.negOffset)) continue;
     const matchedPostIdx = matchedByNeg.get(s.negOffset);
     const baseMessage =
       Number.isInteger(matchedPostIdx) && matchedPostIdx >= 0 && matchedPostIdx < rawPost.length

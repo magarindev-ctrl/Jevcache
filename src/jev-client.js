@@ -1,4 +1,5 @@
 import {
+  DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS,
   OPENROUTER_DECISIONS_URL,
   TYPESAFE_SYSTEMONE_URL,
   normalizeCustomApiUrl,
@@ -878,6 +879,43 @@ export async function evaluateTailLayoutWithJev({
   const decisions = payload.evaluatedSlots.map((slot, idx) =>
     interpretTailLayoutDecision(slot, res.answers, idx)
   );
+  const complete =
+    Boolean(contextInfo.singleTurnBaseline) &&
+    decisions.every((_, i) => {
+      const a = res.answers?.[`s${i}_action`];
+      const r = res.answers?.[`s${i}_role`];
+      const risk = res.answers?.[`s${i}_recency`]?.noul;
+      return (
+        ['keep_at_tail', 'freeze_base_and_diff'].includes(a?.choice) &&
+        ['keep_role', 'system'].includes(r?.choice) &&
+        [a.confidence, r.confidence, risk].every((x) => Number.isFinite(x) && x >= 0 && x <= 1)
+      );
+    });
+  let kept = Number(contextInfo.estimatedPostTokens || 0);
+  if (complete && kept > DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS) {
+    const candidates = [];
+    for (const [i, d] of decisions.entries()) {
+      const tokens = Number(payload.evaluatedSlots[i]?.estimatedTokens || 0);
+      if (d.action !== 'keep_at_tail') {
+        kept -= tokens;
+      } else if (
+        !d.locked &&
+        d.role !== 'assistant' &&
+        d.hoistRole === 'system' &&
+        d.recencyProb <= 0.35 &&
+        d.actionConfidence < TAIL_LAYOUT_MIN_CONF
+      ) {
+        candidates.push({ d, tokens });
+      }
+    }
+    candidates.sort((a, b) => b.tokens - a.tokens || a.d.recencyProb - b.d.recencyProb);
+    for (const { d, tokens } of candidates) {
+      if (kept <= DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS) break;
+      d.action = 'freeze_base_and_diff';
+      d.fallbackReason = 'tail_budget_override';
+      kept -= tokens;
+    }
+  }
 
   return {
     ok: true,

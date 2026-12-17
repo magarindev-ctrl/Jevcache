@@ -8,7 +8,11 @@ import {
   normalizeSettings,
   utf8ByteLength,
 } from '../src/config.js';
-import { callJevDecisions, interpretTailLayoutDecision } from '../src/jev-client.js';
+import {
+  callJevDecisions,
+  evaluateTailLayoutWithJev,
+  interpretTailLayoutDecision,
+} from '../src/jev-client.js';
 import {
   extractDynamicLorebooksFromPreChat,
 } from '../src/lorebook.js';
@@ -2120,4 +2124,257 @@ test('v0.5.12: singleTurnBaseline deadzone_low_recency_override promotes >=2000-
     assert.equal(res.action, 'keep_at_tail', `${label} must remain keep_at_tail`);
     assert.notEqual(res.fallbackReason, 'deadzone_low_recency_override', `${label} must not trigger override`);
   }
+});
+
+test('v0.5.13: evaluateTailLayoutWithJev greedy tail_budget_override brings multi-card static tail <=1500 tok without data loss on conditional disappearance/return', async () => {
+  const txt = (toks, tag = 'Card', fill = 'z') => `${tag}\n`.padEnd(Math.floor(toks * 3.8), fill);
+  // Exact 18-card post layout from live room: neg 14 & 8 frozen by Jev, plus 6 medium low-recency cards
+  const sizes = [3, 4, 4, 224, 2500, 252, 62, 437, 111, 360, 3000, 834, 205, 389, 113, 524, 13, 26];
+  const roles = sizes.map((_, i) => (i === 13 ? 'assistant' : i === 11 ? 'user' : 'system'));
+  const stats = {
+    15: [0.48, 0.08],
+    14: [0.66, 0.07],
+    13: [0.5, 0.06],
+    11: [0.52, 0.08],
+    9: [0.52, 0.04],
+    8: [0.82, 0.06],
+    7: [0.54, 0.07],
+    3: [0.12, 0.23],
+  };
+
+  const makeLayoutFn = (favored = 'keep_at_tail', tweak = null) => async (params) =>
+    evaluateTailLayoutWithJev({
+      ...params,
+      fetchFn: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        const answers = {};
+        for (const [i, s] of body.state.slots.entries()) {
+          const neg = s.negOffsetFromEnd;
+          const [confidence, noul] = stats[neg] || [0.9, 0.9];
+          answers[`s${i}_action`] = {
+            choice: [14, 8].includes(neg) ? 'freeze_base_and_diff' : favored,
+            confidence,
+          };
+          answers[`s${i}_role`] = { choice: 'system', confidence: 0.85 };
+          answers[`s${i}_recency`] = { noul };
+        }
+        if (tweak) tweak(answers, body);
+        return { ok: true, status: 200, text: async () => JSON.stringify({ answers }) };
+      },
+    });
+
+  const mockDiff = async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.9,
+      boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+      sourceCategory: 'memory_summary',
+      contradictionProb: 0.1,
+      priorityScore: 1,
+    })),
+  });
+
+  const makePost = (turn = 0) =>
+    sizes.map((t, i) => ({
+      role: roles[i],
+      content: txt(i === 13 ? t + ([0, 1, 74, 1][turn] ?? 1) : t, `card${18 - i}head`),
+    }));
+
+  const runTurn = async ({ turn = 0, prev = null, layout, mutate = null, nowMs = 10_000 * (turn + 1), cfg = {} }) => {
+    const hist = Array.from({ length: 3 + 2 * turn }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      content: `message ${i}`,
+      memo: `m${i}`,
+      removable: true,
+    }));
+    const post = makePost(turn);
+    if (mutate) mutate(post);
+    const raw = [
+      sys(txt(4000, 'System instruction', 's')),
+      NEW_CHAT,
+      ...hist,
+      ...post,
+    ];
+    const ids = new Set(hist.map((m) => m.memo));
+    return processRequestTurn({
+      scopeKey: 's_v0513_room',
+      currRawMessages: raw,
+      prevScopeState: prev,
+      chatMessageIds: ids,
+      liveChatMessageIds: ids,
+      chatMeta: {
+        allChatIds: ids,
+        storeMessageCount: ids.size,
+        storeTurnFingerprints: new Set(hist.map((m) => `${m.role}\0${m.content}`)),
+      },
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false, ...cfg },
+      apiKey: 'sk-or-v1-v0513',
+      evaluateTailLayoutFn: layout,
+      evaluateJevFn: mockDiff,
+      nowMs,
+    });
+  };
+
+  // 1. Both explicit low-conf keep_at_tail AND low-conf freeze_base_and_diff fallback promote top 4 (834, 524, 437, 360) -> tailTok <= 1500
+  //    (note slot neg:7 is original role='user' with Jev-approved hoistRole='system', proving both system and Jev-system user cards work!)
+  for (const favored of ['keep_at_tail', 'freeze_base_and_diff']) {
+    let prev = null;
+    const layout = makeLayoutFn(favored);
+    for (let turn = 0; turn < 4; turn++) {
+      const r = await runTurn({
+        turn,
+        prev,
+        layout,
+        mutate: (post) => {
+          if (turn === 3) post.splice(15, 0, sys(txt(3966, 'Dynamic summary')));
+        },
+      });
+      if (turn === 0) {
+        assert.equal(r.outcome, 'baseline_created');
+        assert.equal(r.diag.frozenMemorySlots, 6, '2 direct + 4 greedy budget overrides must freeze on Turn 0');
+        const overridden = r.jevResult.tailLayoutDecisions
+          .filter((d) => d.fallbackReason === 'tail_budget_override')
+          .map((d) => d.negOffset)
+          .sort((a, b) => a - b);
+        assert.deepEqual(overridden, [3, 7, 9, 11], 'largest-first must promote 834(7), 524(3), 437(11), 360(9) and stop at <=1500');
+      } else {
+        assert.equal(r.prefixPreserved, true);
+      }
+      assert.ok(r.diag.tailTok <= 1500, `favored=${favored} turn=${turn} tailTok=${r.diag.tailTok} must stay <=1500`);
+      if (turn === 3) {
+        assert.equal(r.diag.dynamicFrozenSlots, 1, 'newly appeared 3966-tok card must still dynamically freeze');
+      }
+      prev = r.nextScopeState;
+    }
+  }
+
+  // 2. Conditional card disappearance during TTL rebase + return on next turn must NEVER silently drop to 0 copies
+  //    (for BOTH direct Jev-frozen slots [14, 8] and tail_budget_override slots [7, 3])!
+  for (const disappearNeg of [14, 8, 7, 3]) {
+    let prev = null;
+    const layout = makeLayoutFn('keep_at_tail');
+    const times = [10_000, 20_000, 1_200_000, 1_210_000];
+    for (let turn = 0; turn < 4; turn++) {
+      const r = await runTurn({
+        turn,
+        prev,
+        layout,
+        nowMs: times[turn],
+        cfg: { implicitTtlSeconds: 300 },
+        mutate: (post) => {
+          post[4].content = `${txt(2470, `card14head\n${'same facts\n'.repeat(600)}`)}\nEpisode ${turn} added.`;
+          if (turn === 2) post.splice(18 - disappearNeg, 1);
+        },
+      });
+      const tag = `card${disappearNeg}head\n`;
+      const copies = r.messages.filter((m) => String(m.content || '').startsWith(tag)).length;
+      assert.equal(copies, turn === 2 ? 0 : 1, `neg=${disappearNeg} turn=${turn} must preserve exactly ${turn === 2 ? 0 : 1} copy`);
+      if (turn === 3) {
+        assert.ok(r.diag.tailTok <= 1500, `neg=${disappearNeg} returning turn tailTok=${r.diag.tailTok} must stay <=1500`);
+      }
+      prev = r.nextScopeState;
+    }
+  }
+
+  // 3. Direct boundary & safety checks in evaluateTailLayoutWithJev
+  const makeCand = (negOffset, role, estimatedTokens, extra = {}) => ({
+    slotIdx: 10 - negOffset,
+    negOffset,
+    role,
+    chars: estimatedTokens * 4,
+    estimatedTokens,
+    isStatic: false,
+    singleTurnBaseline: true,
+    lockedKeepAtTail: false,
+    currContent: txt(estimatedTokens, `slot${negOffset}`),
+    ...extra,
+  });
+  const evalDirect = async (cands, answers, ctx = {}) =>
+    evaluateTailLayoutWithJev({
+      candidateSlots: cands,
+      contextInfo: {
+        totalMessages: 20,
+        postCount: 10,
+        estimatedPostTokens: 2500,
+        singleTurnBaseline: true,
+        ...ctx,
+      },
+      apiKey: 'sk-or-v1-v0513',
+      settings: DEFAULT_SETTINGS,
+      fetchFn: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ answers }) }),
+    });
+
+  // Exact inclusive recency=0.35 & conf=0.64 promotes; conf=0.65, recency=0.36, keep_role user, assistant, non-baseline, partial answers all stay keep_at_tail
+  const resBoundaries = await evalDirect(
+    [
+      makeCand(8, 'system', 600), // eligible: recency=0.35, conf=0.64 -> promote!
+      makeCand(7, 'system', 600), // conf=0.65 -> excluded
+      makeCand(6, 'system', 600), // recency=0.36 -> excluded
+      makeCand(5, 'user', 600),   // hoistRole=keep_role -> excluded
+      makeCand(4, 'assistant', 600, { reviewAssistant: true }), // assistant -> excluded
+    ],
+    {
+      s0_action: { choice: 'keep_at_tail', confidence: 0.64 },
+      s0_role: { choice: 'system', confidence: 0.8 },
+      s0_recency: { noul: 0.35 },
+      s1_action: { choice: 'keep_at_tail', confidence: 0.65 },
+      s1_role: { choice: 'system', confidence: 0.8 },
+      s1_recency: { noul: 0.1 },
+      s2_action: { choice: 'keep_at_tail', confidence: 0.4 },
+      s2_role: { choice: 'system', confidence: 0.8 },
+      s2_recency: { noul: 0.36 },
+      s3_action: { choice: 'keep_at_tail', confidence: 0.4 },
+      s3_role: { choice: 'keep_role', confidence: 0.8 },
+      s3_recency: { noul: 0.1 },
+      s4_action: { choice: 'keep_at_tail', confidence: 0.4 },
+      s4_role: { choice: 'system', confidence: 0.8 },
+      s4_recency: { noul: 0.1 },
+    }
+  );
+  assert.deepEqual(
+    resBoundaries.decisions.map((d) => [d.negOffset, d.action, d.fallbackReason || null]),
+    [
+      [8, 'freeze_base_and_diff', 'tail_budget_override'],
+      [7, 'keep_at_tail', null],
+      [6, 'keep_at_tail', null],
+      [5, 'keep_at_tail', null],
+      [4, 'keep_at_tail', null],
+    ]
+  );
+
+  // Incomplete / partial API response or non-baseline shifted call must skip budget override completely
+  const resPartial = await evalDirect(
+    [makeCand(8, 'system', 800)],
+    {
+      s0_action: { choice: 'keep_at_tail', confidence: 0.4 },
+      s0_role: { choice: 'system', confidence: 0.8 },
+      s0_recency: { noul: null },
+    }
+  );
+  assert.equal(resPartial.decisions[0].action, 'keep_at_tail', 'null recency must skip budget override');
+
+  const resShifted = await evalDirect(
+    [makeCand(8, 'system', 800, { singleTurnBaseline: false })],
+    {
+      s0_action: { choice: 'keep_at_tail', confidence: 0.4 },
+      s0_role: { choice: 'system', confidence: 0.8 },
+      s0_recency: { noul: 0.1 },
+    },
+    { singleTurnBaseline: false }
+  );
+  assert.equal(resShifted.decisions[0].action, 'keep_at_tail', 'non-baseline shifted layout must skip budget override');
+
+  const resUnderBudget = await evalDirect(
+    [makeCand(8, 'system', 800)],
+    {
+      s0_action: { choice: 'keep_at_tail', confidence: 0.4 },
+      s0_role: { choice: 'system', confidence: 0.8 },
+      s0_recency: { noul: 0.1 },
+    },
+    { estimatedPostTokens: 1500 }
+  );
+  assert.equal(resUnderBudget.decisions[0].action, 'keep_at_tail', 'tail already <=1500 must stay untouched');
 });

@@ -759,9 +759,11 @@ function buildFrozenTailSlotsFromPlan(
   const matchedByNeg = part.matchedByNegOffset || new Map();
   const frozenTailSlots = [];
 
-  for (const s of tailPlan.slots || []) {
-    if (s?.reviewAssistant && !strippedSet.has(s.negOffset)) s.action = 'keep_at_tail';
-    if (!s || !strippedSet.has(s.negOffset)) continue;
+  tailPlan.slots = (tailPlan.slots || []).filter(
+    (s) => s && (s.action === 'keep_at_tail' || strippedSet.has(s.negOffset))
+  );
+  for (const s of tailPlan.slots) {
+    if (!strippedSet.has(s.negOffset)) continue;
     const matchedPostIdx = matchedByNeg.get(s.negOffset);
     const baseMessage =
       Number.isInteger(matchedPostIdx) && matchedPostIdx >= 0 && matchedPostIdx < rawPost.length
