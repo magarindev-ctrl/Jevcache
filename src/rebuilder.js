@@ -1513,15 +1513,38 @@ function changedSlots(a, b, stamp) {
   return key(a) !== key(b);
 }
 
-function hasFrozenMultimodalChange(oldList, newList, prevChatStart, currChatStart) {
-  if (changedSlots(oldList.slice(0, prevChatStart), newList.slice(0, currChatStart), multimodalFingerprint)) {
+function hasFrozenMultimodalChange(oldList, newList, prev, curr, prevState, ids) {
+  if (changedSlots(oldList.slice(0, prev.chatStart), newList.slice(0, curr.chatStart), multimodalFingerprint)) {
     return true;
   }
-  const sharedLen = Math.min(oldList.length, newList.length);
-  for (let i = Math.min(prevChatStart, currChatStart); i < sharedLen; i++) {
+  const growth = newList.length - oldList.length;
+  let shifted = 0;
+  if (growth > 0 && curr.fixedPostCount == null) {
+    const prevPost = Number(prevState?.detectedPostCount || 0);
+    if (prevPost > 0) {
+      shifted = validateDetectedPostCount(oldList, newList, prevPost, ids);
+    } else if (!(prevState?.tailPlan?.source !== 'shifted_post' && prevState?.tailPlan?.postCount > 0)) {
+      const detected = detectShiftedPostSuffix(oldList, newList, ids).postCount;
+      const natural = curr.chatEnd >= 0 ? Math.max(0, newList.length - curr.postChatStart) : 0;
+      const canAdopt =
+        (prevState?.lastPostMessages?.length || 0) >= detected ||
+        ((prevState?.ledger?.turns?.length || 0) === 0 &&
+          prevState?.frozenSentPrefix?.length === oldList.length &&
+          oldList.length > detected);
+      if (detected > natural && canAdopt) shifted = detected;
+    }
+  }
+  const postStart = (list, p) => Math.min(p.postChatStart, list.length - (p.fixedPostCount ?? shifted));
+  const start = postStart(oldList, prev);
+  const moved = growth > 0 && start + growth === postStart(newList, curr);
+  for (let i = Math.min(prev.chatStart, curr.chatStart); i < oldList.length; i++) {
     const prevMm = multimodalFingerprint(oldList[i]);
-    const currMm = multimodalFingerprint(newList[i]);
-    if (prevMm && prevMm !== currMm) return true;
+    if (!prevMm) continue;
+    if (moved && i >= start && !(prev.hasExplicitMarkers && prev.chatIndices.includes(i))) {
+      if (messageFingerprint(oldList[i]) !== messageFingerprint(newList[i + growth])) return true;
+    } else if (prevMm !== multimodalFingerprint(newList[i])) {
+      return true;
+    }
   }
   return false;
 }
@@ -2235,7 +2258,14 @@ async function processTurnCore({
   const prevRawPart = partitionMessages(prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
   const old = prevScopeState.lastRawMessages;
   const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
-  const multimodalChanged = hasFrozenMultimodalChange(old, rawList, prevRawPart.chatStart, rawCurrPart.chatStart);
+  const multimodalChanged = hasFrozenMultimodalChange(
+    old,
+    rawList,
+    prevRawPart,
+    rawCurrPart,
+    prevScopeState,
+    chatMessageIds
+  );
   let preChatCacheBreakpointChanged = changedSlots(
     old.slice(0, prevRawPart.chatStart),
     rawList.slice(0, rawCurrPart.chatStart),
@@ -3105,6 +3135,9 @@ async function processTurnCore({
       ...(diffSum
         ? {
             hunkCount: diffSum.hunks.length,
+            ...(diffSum.multimodalPenaltyCount > 0
+              ? { multimodalPenaltyCount: diffSum.multimodalPenaltyCount }
+              : {}),
             changeRatio: Number((diffSum.changeRatio || 0).toFixed(4)),
             ...(diffSum.shiftedTailInPrefix > 0
               ? { shiftedTailInPrefix: diffSum.shiftedTailInPrefix }
@@ -3444,6 +3477,7 @@ async function processTurnCore({
       jevResult: finalizeJevTracker(opt.jevTracker || jevTracker),
       diffSummary: {
         hunkCount: diffSummary.hunks.length,
+        multimodalPenaltyCount: diffSummary.multimodalPenaltyCount,
         changeRatio: diffSummary.changeRatio,
       },
       diag: {

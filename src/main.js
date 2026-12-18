@@ -22,6 +22,7 @@ import {
   isContinueMessage,
   isJevcacheSyntheticMessage,
   isNewChatMarker,
+  messageFingerprint,
   rawMessagesHash,
   resolveChatScope,
   sealPostPreChatSystemRoles,
@@ -213,9 +214,9 @@ export function createJevcacheController(api, options = {}) {
       if (prior) await prior;
 
       const rawHash = rawMessagesHash(messages);
-      const rawLeadSys = summarizeMessageShape(messages).leadSys;
+      const { leadSys: rawLeadSys, leadSysChars } = summarizeMessageShape(messages);
       const last = emitted.get(key);
-      const pass = async (reason, out) => {
+      const pass = async (reason, out, extra = null) => {
         hookStatus.passthroughCount += 1;
         await storage
           .appendLog('info', 'request.passthrough', {
@@ -223,6 +224,7 @@ export function createJevcacheController(api, options = {}) {
             scopeKey: key,
             reason,
             hookOrder,
+            ...(settings.debugLogging && extra ? extra : {}),
           })
           .catch(() => {});
         return out;
@@ -239,10 +241,30 @@ export function createJevcacheController(api, options = {}) {
           last?.seal ??
           (settings.preChatSystemPromotion !== 'off' && settings.hoistSystemPreChat !== false);
         const tail = sealPostPreChatSystemRoles(messages.slice(rawLeadSys), seal);
-        return pass('reentrant_own_output_sealed', [
-          ...cloneMessages(messages.slice(0, rawLeadSys)),
-          ...tail.messages,
-        ]);
+        let extra = null;
+        if (settings.debugLogging) {
+          const prev = last?.leadFps;
+          let firstLeadDiff =
+            prev?.findIndex((fp, i) => i >= rawLeadSys || fp !== messageFingerprint(messages[i])) ?? null;
+          if (firstLeadDiff === -1 && rawLeadSys > prev.length) firstLeadDiff = prev.length;
+          extra = {
+            reentrantDiag: {
+              ageMs: last ? Math.max(0, Math.trunc(nowMs - last.at)) : null,
+              synthetic: messages.some(isJevcacheSyntheticMessage),
+              originalLeadSys: last?.rawLeadSys ?? null,
+              previousOutLeadSys: last?.outLeadSys ?? null,
+              incomingLeadSys: rawLeadSys,
+              incomingLeadChars: leadSysChars,
+              firstLeadDiff,
+              sealedCount: tail.demotedCount,
+            },
+          };
+        }
+        return pass(
+          'reentrant_own_output_sealed',
+          [...cloneMessages(messages.slice(0, rawLeadSys)), ...tail.messages],
+          extra
+        );
       }
 
       if (evaluateLightweightAuxiliaryGuard(messages, scope, prevScopeState, modelMode)) {
@@ -343,6 +365,7 @@ export function createJevcacheController(api, options = {}) {
           storeMessageCount: scope.storeMessageCount,
           rawLeadSys,
           outLeadSys,
+          leadFps: settings.debugLogging ? result.messages.slice(0, outLeadSys).map(messageFingerprint) : null,
           hoistedOnlyHashSet,
           seal: result.nextScopeState?.hoistSystemPreChat,
         });

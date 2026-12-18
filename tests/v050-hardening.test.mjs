@@ -8,6 +8,7 @@ import {
   normalizeSettings,
   utf8ByteLength,
 } from '../src/config.js';
+import { extractPrefixDiff } from '../src/diff.js';
 import {
   callJevDecisions,
   evaluateTailLayoutWithJev,
@@ -3867,4 +3868,477 @@ test('v0.5.16-B: non-sliding turns after pinned sliding deltas preserve prefix a
     assert.equal(lastRes.messages.filter((m) => m.content === 'msg 9').length, 0);
     assert.equal(lastRes.messages.filter((m) => m.content === 'msg 11').length, 1);
   }
+});
+
+test('v0.5.17-A: shifted post-chat multimodal cards preserve prefix while genuine post, historical, pre-chat, and stale-override media changes still rebase', async () => {
+  const imageA = { multimodals: [{ type: 'image', base64: 'AAA' }] };
+  const imageB = { multimodals: [{ type: 'image', base64: 'BBB' }] };
+  const footer = usr('caption', imageA);
+  const pre = [sys('rules'), usr('one', { memo: 'u1', removable: true })];
+  const grown2 = [
+    ...pre,
+    bot('reply', { memo: 'a1', removable: true }),
+    usr('two', { memo: 'u2', removable: true }),
+  ];
+  const grown1 = [...pre, usr('two', { memo: 'u2', removable: true })];
+  const ids = new Set(['u1', 'a1', 'u2']);
+  const settings = { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false };
+
+  const base = await processRequestTurn({
+    scopeKey: 'v0517-a-post',
+    currRawMessages: [...pre, footer],
+    prevScopeState: null,
+    chatMessageIds: ids,
+    liveChatMessageIds: ids,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    nowMs: 100_000,
+  });
+
+  // 1. Identical post image shifts +2 -> fast_path exact_prefix_match, image appears once
+  const rShift2 = await processRequestTurn({
+    scopeKey: 'v0517-a-post',
+    currRawMessages: [...grown2, footer],
+    prevScopeState: structuredClone(base.nextScopeState),
+    chatMessageIds: ids,
+    liveChatMessageIds: ids,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    nowMs: 120_000,
+  });
+  assert.equal(rShift2.outcome, 'fast_path');
+  assert.equal(rShift2.reason, 'exact_prefix_match');
+  assert.equal(rShift2.prefixPreserved, true);
+  assert.equal(rShift2.messages.filter((m) => hasMultimodal(m)).length, 1);
+
+  // 2. Identical post image shifts +1 -> fast_path exact_prefix_match
+  const rShift1 = await processRequestTurn({
+    scopeKey: 'v0517-a-post',
+    currRawMessages: [...grown1, footer],
+    prevScopeState: structuredClone(base.nextScopeState),
+    chatMessageIds: ids,
+    liveChatMessageIds: ids,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    nowMs: 120_000,
+  });
+  assert.equal(rShift1.outcome, 'fast_path');
+  assert.equal(rShift1.reason, 'exact_prefix_match');
+
+  // 3. Post image bytes change, caption changes, post count changes, or request shrinks -> multimodal_changed
+  for (const [label, curr] of [
+    ['bytes_changed', [...grown2, usr('caption', imageB)]],
+    ['caption_changed', [...grown2, usr('changed', imageA)]],
+    ['post_count_changed', [...grown2, sys('extra'), footer]],
+    ['shrunk_dropped_post_image', pre],
+  ]) {
+    const r = await processRequestTurn({
+      scopeKey: 'v0517-a-post',
+      currRawMessages: curr,
+      prevScopeState: structuredClone(base.nextScopeState),
+      chatMessageIds: ids,
+      liveChatMessageIds: ids,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      nowMs: 120_000,
+    });
+    assert.equal(r.outcome, 'auto_rebase', `${label}: expected auto_rebase`);
+    assert.equal(r.reason, 'multimodal_changed', `${label}: expected multimodal_changed`);
+  }
+
+  // 4. Historical chat image preserved on growth, rebased when stripped; pre-chat image change rebases
+  const histBase = await processRequestTurn({
+    scopeKey: 'v0517-a-hist',
+    currRawMessages: [sys('rules', imageA), usr('one', { memo: 'u1', removable: true, ...imageA })],
+    prevScopeState: null,
+    chatMessageIds: ids,
+    liveChatMessageIds: ids,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    nowMs: 100_000,
+  });
+  const rHistKeep = await processRequestTurn({
+    scopeKey: 'v0517-a-hist',
+    currRawMessages: [
+      sys('rules', imageA),
+      usr('one', { memo: 'u1', removable: true, ...imageA }),
+      bot('reply', { memo: 'a1', removable: true }),
+      usr('two', { memo: 'u2', removable: true }),
+    ],
+    prevScopeState: structuredClone(histBase.nextScopeState),
+    chatMessageIds: ids,
+    liveChatMessageIds: ids,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    nowMs: 120_000,
+  });
+  assert.equal(rHistKeep.outcome, 'fast_path');
+  assert.equal(rHistKeep.reason, 'exact_prefix_match');
+
+  const rHistDrop = await processRequestTurn({
+    scopeKey: 'v0517-a-hist',
+    currRawMessages: [
+      sys('rules', imageA),
+      usr('one', { memo: 'u1', removable: true }),
+      bot('reply', { memo: 'a1', removable: true }),
+      usr('two', { memo: 'u2', removable: true }),
+    ],
+    prevScopeState: structuredClone(histBase.nextScopeState),
+    chatMessageIds: ids,
+    liveChatMessageIds: ids,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    nowMs: 120_000,
+  });
+  assert.equal(rHistDrop.reason, 'multimodal_changed');
+
+  const rPreChange = await processRequestTurn({
+    scopeKey: 'v0517-a-hist',
+    currRawMessages: [sys('rules', imageB), usr('one', { memo: 'u1', removable: true, ...imageA })],
+    prevScopeState: structuredClone(histBase.nextScopeState),
+    chatMessageIds: ids,
+    liveChatMessageIds: ids,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    nowMs: 120_000,
+  });
+  assert.equal(rPreChange.reason, 'multimodal_changed');
+
+  // 5. Unmodified markerless fresh baseline learns shifted multimodal post suffix across 2 consecutive appends;
+  //    stale suffix change on subsequent turn still triggers multimodal_changed
+  const head = [sys('rules'), usr('first'), usr('second')];
+  const cards = [footer, usr('instructions'.repeat(15))];
+  const shiftedBase = await processRequestTurn({
+    scopeKey: 'v0517-a-shifted',
+    currRawMessages: [...head, ...cards],
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    liveChatMessageIds: new Set(),
+    settings,
+    apiKey: 'sk-or-v1-test',
+    nowMs: 100_000,
+  });
+  assert.equal(shiftedBase.nextScopeState.detectedPostCount, 0);
+
+  const turn1Msgs = [...head, bot('reply 1'), usr('latest 1'), ...cards];
+  const rShifted1 = await processRequestTurn({
+    scopeKey: 'v0517-a-shifted',
+    currRawMessages: turn1Msgs,
+    prevScopeState: structuredClone(shiftedBase.nextScopeState),
+    chatMessageIds: new Set(),
+    liveChatMessageIds: new Set(),
+    settings,
+    apiKey: 'sk-or-v1-test',
+    nowMs: 120_000,
+  });
+  assert.equal(rShifted1.outcome, 'fast_path');
+  assert.equal(rShifted1.reason, 'exact_prefix_match');
+  assert.equal(rShifted1.diag.shiftedPost, 2);
+  assert.equal(rShifted1.nextScopeState.detectedPostCount, 2);
+  assert.equal(rShifted1.messages.filter((m) => hasMultimodal(m)).length, 1);
+
+  const turn2Msgs = [...head, bot('reply 1'), usr('latest 1'), bot('reply 2'), usr('latest 2'), ...cards];
+  const rShifted2 = await processRequestTurn({
+    scopeKey: 'v0517-a-shifted',
+    currRawMessages: turn2Msgs,
+    prevScopeState: structuredClone(rShifted1.nextScopeState),
+    chatMessageIds: new Set(),
+    liveChatMessageIds: new Set(),
+    settings,
+    apiKey: 'sk-or-v1-test',
+    nowMs: 140_000,
+  });
+  assert.equal(rShifted2.outcome, 'fast_path');
+  assert.equal(rShifted2.reason, 'exact_prefix_match');
+  assert.equal(rShifted2.diag.shiftedPost, 2);
+  assert.equal(rShifted2.messages.filter((m) => hasMultimodal(m)).length, 1);
+
+  const rShiftedStale = await processRequestTurn({
+    scopeKey: 'v0517-a-shifted',
+    currRawMessages: [
+      ...head,
+      bot('reply 1'),
+      usr('latest 1'),
+      bot('reply 2'),
+      usr('latest 2'),
+      footer,
+      usr('different footer text'.repeat(10)),
+    ],
+    prevScopeState: structuredClone(rShifted1.nextScopeState),
+    chatMessageIds: new Set(),
+    liveChatMessageIds: new Set(),
+    settings,
+    apiKey: 'sk-or-v1-test',
+    nowMs: 140_000,
+  });
+  assert.equal(rShiftedStale.outcome, 'auto_rebase');
+  assert.equal(rShiftedStale.reason, 'multimodal_changed');
+});
+
+test('v0.5.17-B: reentrant_own_output_sealed emits zero-PII reentrantDiag with exact firstLeadDiff while preserving sibling edits and debugLogging=false consent', async () => {
+  const makeCtrl = async (nowRef, debugLogging = true) => {
+    const local = new Map();
+    const plugin = new Map();
+    const chat = { id: 'c-v0517b', message: [{ chatId: 'u1', role: 'user', data: '안녕' }] };
+    const api = {
+      pluginStorage: makeMapDriver(plugin),
+      getLocalPluginStorage: async () => makeMapDriver(local),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getCharacterFromIndex: async () => ({ chaId: 'ch-v0517b', name: '하은', chats: [chat] }),
+      getChatFromIndex: async () => chat,
+      getCurrentLorebookEntries: async () => [],
+    };
+    const ctrl = createJevcacheController(api, {
+      fetchFn: makeMockJevFetch(),
+      nowFn: () => nowRef.now,
+      getHookOrder: () => 'tail_rebound_3',
+    });
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      debugLogging,
+      tailOptimizationEnabled: false,
+      dynamicLorebookIsolation: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-v0517b', 'openrouter');
+    return ctrl;
+  };
+
+  const baseReq = [
+    sys('Base system prompt.'),
+    usr('Static block A. '.repeat(40)),
+    usr('Static block B. '.repeat(40)),
+    usr('Static block C. '.repeat(40)),
+    usr('Static block D. '.repeat(40)),
+    usr('Static block E. '.repeat(40)),
+    NEW_CHAT,
+    usr('안녕', { memo: 'u1', removable: true }),
+  ];
+
+  const nowRef = { now: 100_000 };
+  const ctrl = await makeCtrl(nowRef, true);
+  const out = await ctrl.handleBeforeRequest(baseReq, 'model');
+  // 1 base system + 5 promoted blocks + 1 NEW_CHAT system marker = 7 leading system messages
+  assert.equal(out.slice(0, 7).every((m) => m.role === 'system'), true);
+  assert.equal(out[7].role, 'user');
+
+  const checkPass = async (incoming, deltaMs) => {
+    nowRef.now = 100_000 + deltaMs;
+    const res = await ctrl.handleBeforeRequest(incoming, 'model');
+    const log = (await ctrl.getLogs())[0];
+    assert.equal(log.event, 'request.passthrough');
+    assert.equal(log.details.reason, 'reentrant_own_output_sealed');
+    assert.equal(typeof log.details.scopeKey, 'string');
+    const diag = log.details.reentrantDiag;
+    assert.ok(diag && typeof diag === 'object');
+    assert.ok(
+      Object.values(diag).every((v) => v === null || typeof v === 'boolean' || Number.isInteger(v)),
+      'reentrantDiag must contain only integers, booleans, or null'
+    );
+    return { res, diag };
+  };
+
+  // 1. Identical reentry at +19,438 ms
+  const c1 = await checkPass(structuredClone(out), 19_438);
+  assert.deepEqual(c1.diag, {
+    ageMs: 19_438,
+    synthetic: false,
+    originalLeadSys: 1,
+    previousOutLeadSys: 7,
+    incomingLeadSys: 7,
+    incomingLeadChars: out.slice(0, 7).reduce((s, m) => s + m.content.length, 0),
+    firstLeadDiff: -1,
+    sealedCount: 0,
+  });
+  assert.equal((await ctrl.getStats()).totalRequests, 1);
+
+  // 2. Trailing sibling system card sealed to user
+  const c2 = await checkPass([...structuredClone(out), sys('[External Memory] appended')], 25_000);
+  assert.equal(c2.diag.sealedCount, 1);
+  assert.equal(c2.diag.firstLeadDiff, -1);
+  assert.equal(c2.res.at(-1).role, 'user');
+
+  // 3. Sibling edits leading index 2 -> firstLeadDiff=2 and edit preserved verbatim
+  const edited = structuredClone(out);
+  edited[2].content = 'Sibling updated block B';
+  const c3 = await checkPass(edited, 30_000);
+  assert.equal(c3.diag.firstLeadDiff, 2);
+  assert.equal(c3.res[2].content, 'Sibling updated block B');
+
+  // 4. Swap leading indices 1 and 2 -> firstLeadDiff=1
+  const swapped = structuredClone(out);
+  [swapped[1], swapped[2]] = [swapped[2], swapped[1]];
+  const c4 = await checkPass(swapped, 35_000);
+  assert.equal(c4.diag.firstLeadDiff, 1);
+
+  // 5. Remove final leading system message -> firstLeadDiff=6
+  const trimmedLead = [...structuredClone(out).slice(0, 6), ...structuredClone(out).slice(7)];
+  const c5 = await checkPass(trimmedLead, 40_000);
+  assert.equal(c5.diag.firstLeadDiff, 6);
+  assert.equal(c5.diag.incomingLeadSys, 6);
+
+  // 6. Append 8th leading system message -> firstLeadDiff=7
+  const extraLead = [
+    ...structuredClone(out).slice(0, 7),
+    sys('Extra leading card'),
+    ...structuredClone(out).slice(7),
+  ];
+  const c6 = await checkPass(extraLead, 45_000);
+  assert.equal(c6.diag.firstLeadDiff, 7);
+  assert.equal(c6.diag.incomingLeadSys, 8);
+
+  // 7. Cache-point-only metadata change -> firstLeadDiff=-1 (follows messageFingerprint)
+  const cacheMetaOnly = structuredClone(out);
+  cacheMetaOnly[0].cachePoint = true;
+  const c7 = await checkPass(cacheMetaOnly, 50_000);
+  assert.equal(c7.diag.firstLeadDiff, -1);
+
+  // 8. Reentry exactly at 120,000 ms still recognized
+  const c8 = await checkPass(structuredClone(out), 120_000);
+  assert.equal(c8.diag.ageMs, 120_000);
+  assert.equal(c8.diag.firstLeadDiff, -1);
+
+  // 9. Synthetic reentry with no prior emitted output -> null prior fields and synthetic=true
+  const freshCtrl = await makeCtrl({ now: 200_000 }, true);
+  await freshCtrl.handleBeforeRequest(
+    [sys('Lead'), usr('안녕', { memo: 'u1', removable: true }), usr('delta', { name: '__jevcache_delta__' })],
+    'model'
+  );
+  const synLog = (await freshCtrl.getLogs())[0];
+  assert.equal(synLog.details.reason, 'reentrant_own_output_sealed');
+  assert.deepEqual(synLog.details.reentrantDiag, {
+    ageMs: null,
+    synthetic: true,
+    originalLeadSys: null,
+    previousOutLeadSys: null,
+    incomingLeadSys: 1,
+    incomingLeadChars: 4,
+    firstLeadDiff: null,
+    sealedCount: 0,
+  });
+
+  // 10. debugLogging=false writes no diagnostic log on reentry
+  const quietRef = { now: 300_000 };
+  const quietCtrl = await makeCtrl(quietRef, false);
+  const quietOut = await quietCtrl.handleBeforeRequest(baseReq, 'model');
+  quietRef.now += 15_000;
+  await quietCtrl.handleBeforeRequest(structuredClone(quietOut), 'model');
+  assert.deepEqual(await quietCtrl.getLogs(), []);
+});
+
+test('v0.5.17-C: multimodalPenaltyCount tracks both 40% surcharge paths and surfaces in auto_rebase diag', async () => {
+  const imageA = { multimodals: [{ type: 'image', base64: 'AAA' }] };
+
+  // 1. Ordinary aligned message gains attachment with identical text
+  const rulesLines = Array.from({ length: 12 }, (_, i) => `Rule line ${i}: stable world context text.`).join('\n');
+  const rulesUpdated = rulesLines.replace('Rule line 11: stable world context text.', 'Rule line 11: minor edit.');
+  const prevOrd = [sys(rulesLines), usr('msg1', { memo: 'm1', removable: true })];
+  const currOrd = [
+    sys(rulesLines),
+    usr('msg1', { memo: 'm1', removable: true, ...imageA }),
+    bot('reply', { memo: 'a1', removable: true }),
+    usr('msg2', { memo: 'm2', removable: true }),
+  ];
+  const diffOrd = extractPrefixDiff(prevOrd, currOrd, {
+    chatMessageIds: new Set(['m1', 'a1', 'm2']),
+  });
+  assert.equal(diffOrd.multimodalPenaltyCount, 1);
+  assert.equal(diffOrd.changedChars, Math.ceil(diffOrd.totalPrevChars * 0.4));
+  assert.equal(diffOrd.hunks.length, 0);
+
+  // 2. Shifted pairwise trailing message gains attachment with identical text
+  const beforeShift = [
+    sys('rules'),
+    usr('one', { memo: 'm1', removable: true }),
+    { role: 'system', content: 'two', memo: 'm2', removable: true },
+    sys('anchor1'),
+    sys('anchor2'),
+    usr('suffix', { removable: true }),
+  ];
+  const afterShift = [
+    ...beforeShift.slice(0, 3),
+    bot('new reply', { removable: true }),
+    usr('new input', { removable: true }),
+    ...beforeShift.slice(3, 5),
+    { ...beforeShift[5], ...imageA },
+  ];
+  const diffShift = extractPrefixDiff(beforeShift, afterShift);
+  assert.equal(diffShift.shiftedTailInPrefix, 3);
+  assert.equal(diffShift.multimodalPenaltyCount, 1);
+  assert.equal(diffShift.changedChars, Math.ceil(diffShift.totalPrevChars * 0.4));
+
+  // 3. Both surcharge paths in a single comparison -> count 2
+  const afterBoth = structuredClone(afterShift);
+  Object.assign(afterBoth[1], imageA);
+  const diffBoth = extractPrefixDiff(beforeShift, afterBoth);
+  assert.equal(diffBoth.multimodalPenaltyCount, 2);
+  assert.equal(diffBoth.changedChars, 2 * Math.ceil(diffBoth.totalPrevChars * 0.4));
+
+  // 4. End-to-end processRequestTurn surfaces multimodalPenaltyCount on auto_rebase and omits when 0
+  const ids = new Set(['m1', 'a1', 'm2']);
+  const settings = { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false };
+  const base = await processRequestTurn({
+    scopeKey: 'v0517-c-e2e',
+    currRawMessages: prevOrd,
+    prevScopeState: null,
+    chatMessageIds: ids,
+    liveChatMessageIds: ids,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    nowMs: 100_000,
+  });
+  const rebased = await processRequestTurn({
+    scopeKey: 'v0517-c-e2e',
+    currRawMessages: currOrd,
+    prevScopeState: structuredClone(base.nextScopeState),
+    chatMessageIds: ids,
+    liveChatMessageIds: ids,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    nowMs: 120_000,
+  });
+  assert.equal(rebased.outcome, 'auto_rebase');
+  assert.equal(rebased.reason, 'change_ratio_exceeded');
+  assert.equal(rebased.diag.multimodalPenaltyCount, 1);
+  assert.equal(rebased.diffSummary.multimodalPenaltyCount, 1);
+
+  // 5. Text-only diff has multimodalPenaltyCount === 0 and omits diag field
+  const diffTextOnly = extractPrefixDiff(prevOrd, [
+    sys(rulesUpdated),
+    usr('msg1', { memo: 'm1', removable: true }),
+    bot('reply', { memo: 'a1', removable: true }),
+    usr('msg2', { memo: 'm2', removable: true }),
+  ], { chatMessageIds: ids });
+  assert.equal(diffTextOnly.multimodalPenaltyCount, 0);
+
+  const relocTextOnly = await processRequestTurn({
+    scopeKey: 'v0517-c-text',
+    currRawMessages: [
+      sys(rulesUpdated),
+      usr('msg1', { memo: 'm1', removable: true }),
+      bot('reply', { memo: 'a1', removable: true }),
+      usr('msg2', { memo: 'm2', removable: true }),
+    ],
+    prevScopeState: structuredClone(base.nextScopeState),
+    chatMessageIds: ids,
+    liveChatMessageIds: ids,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    nowMs: 120_000,
+    evaluateJevFn: async ({ hunks }) => ({
+      ok: true,
+      callCount: 1,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.95,
+        boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+        sourceCategory: 'memory_summary',
+        contradictionProb: 0.1,
+        priorityScore: 1,
+      })),
+    }),
+  });
+  assert.equal(relocTextOnly.outcome, 'relocated');
+  assert.equal('multimodalPenaltyCount' in relocTextOnly.diag, false);
 });
