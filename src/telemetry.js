@@ -1,6 +1,8 @@
 import { VERSION, estimateTokens, hashText, resolveApiEndpoint } from './config.js';
 import { assembleBaselineMessages } from './rebuilder.js';
-import { cacheStamp, historyTokens, messageFingerprint } from './scope.js';
+import { cacheStamp, hasMultimodal, historyTokens, messageFingerprint } from './scope.js';
+
+const TELE_GEMINI_JOINERS = ['\n', '\n\n'];
 
 const MAX_SNAPSHOT_ROOMS = 4;
 const MAX_PENDING_ATTEMPTS = 16;
@@ -118,6 +120,39 @@ function teleCollapseLeadSystemSnap(snap) {
   ];
 }
 
+function teleCollapseGeminiSnap(snap, joiner = '\n') {
+  const base = teleCollapseLeadSystemSnap(snap);
+  const out = [];
+  for (let i = 0; i < base.length;) {
+    const first = base[i];
+    const { role } = first;
+    let end = i + 1;
+    if (first.canMergeText && (role === 'user' || role === 'assistant')) {
+      while (base[end]?.canMergeText && base[end].role === role) end += 1;
+    }
+    if (end === i + 1) {
+      out.push(first);
+    } else {
+      const run = base.slice(i, end);
+      const text = run.map((m) => m.text).join(joiner);
+      const msg = { role, content: text };
+      out.push({
+        role,
+        text,
+        fp: messageFingerprint(msg),
+        pin: run.map((m) => m.pin).filter(Boolean).join('|'),
+        tok: historyTokens([msg]),
+      });
+    }
+    i = end;
+  }
+  return out;
+}
+
+function teleSeqHash(snap) {
+  return hashText(snap.map((m) => m.fp));
+}
+
 function telePinsMoved(prevPins, currPins) {
   if (prevPins.length !== currPins.length) return true;
   for (let i = 0; i < prevPins.length; i += 1) {
@@ -154,9 +189,15 @@ function teleSnapshotMessages(messages) {
       part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string'
         ? { ...fpMsg, content: part.text }
         : fpMsg;
+    const content = m?.content ?? m?.parts;
+    const textOnly =
+      typeof content === 'string' ||
+      (Array.isArray(content) &&
+        content.every((p) => typeof p === 'string' || typeof p?.text === 'string'));
     return {
       role: String(m?.role || 'user'),
       text: teleMessageText(m),
+      canMergeText: textOnly && !fpMsg?.name && !hasMultimodal(m),
       fp: messageFingerprint(normFpMsg),
       pin: cacheStamp(m),
       tok: historyTokens([m]),
@@ -1469,6 +1510,11 @@ export function createCacheTelemetry({
   const withinAttemptTime = (att, ts) =>
     ts === null || (ts >= att.startedAt - 5_000 && ts <= att.startedAt + ATTEMPT_TTL_MS);
 
+  const matchesExact = (att, format, wireSeqHash, wireMergedHash) =>
+    att.seqHash === wireSeqHash ||
+    att.mergedSeqHash === wireMergedHash ||
+    (format === 'gemini' && att.geminiSeqHashes.has(wireSeqHash));
+
   const resolveCandidates = (wireEntries, preferredScopeKey, reservedPendingAttempts) => {
     const remainingAttempts = new Map(pendingAttempts);
     const assigned = new Map();
@@ -1482,7 +1528,7 @@ export function createCacheTelemetry({
       const matches = [...remainingAttempts.values()].filter(
         (att) =>
           withinAttemptTime(att, cand.ts) &&
-          (att.seqHash === cand.wireSeqHash || att.mergedSeqHash === cand.wireMergedHash)
+          matchesExact(att, cand.wire.format, cand.wireSeqHash, cand.wireMergedHash)
       );
       let chosen = null;
       if (matches.length === 1) {
@@ -1501,6 +1547,12 @@ export function createCacheTelemetry({
           for (const m of matches) remainingAttempts.delete(m.attempt);
           continue;
         }
+        // Keep retries visible to competing exact responses until Pass 1 finishes.
+        for (const other of matches) {
+          if (other !== chosen && other.scopeKey === chosen.scopeKey) {
+            reservedPendingAttempts.add(other.attempt);
+          }
+        }
       }
       if (chosen) {
         if (!exactByAttempt.has(chosen.attempt)) exactByAttempt.set(chosen.attempt, []);
@@ -1518,13 +1570,8 @@ export function createCacheTelemetry({
       }
     }
 
-    // Reserve attempts whose exact wire request is still streaming ("Streamed Fetch")
-    // so an overlapping completed auxiliary call can never steal them via Pass 2.
-    if (reservedPendingAttempts && reservedPendingAttempts.size > 0) {
-      for (const attId of reservedPendingAttempts) {
-        remainingAttempts.delete(attId);
-      }
-    }
+    // Exclude streaming requests and older exact retries from this scan's fallback only.
+    for (const attId of reservedPendingAttempts) remainingAttempts.delete(attId);
 
     // Pass 2: multi-anchor fallback strictly requires >= 2 independent matching anchors.
     const anchoredByAttempt = new Map();
@@ -1556,10 +1603,24 @@ export function createCacheTelemetry({
           chosen = scored[0];
         } else {
           const topOverlap = scored[0].overlap;
-          const tied = scored.filter((s) => s.overlap === topOverlap);
+          let tied = scored.filter((s) => s.overlap === topOverlap);
           if (preferredScopeKey) {
             const scoped = tied.filter((s) => s.att.scopeKey === preferredScopeKey);
             if (scoped.length === 1) chosen = scoped[0];
+            else if (scoped.length > 1) tied = scoped;
+          }
+          if (!chosen && cand.wire.format === 'gemini') {
+            const first = tied[0].att;
+            const sameRoom =
+              first.scopeKey && tied.every(({ att }) => att.scopeKey === first.scopeKey);
+            const samePrompt =
+              tied.every(({ att }) => att.seqHash === first.seqHash) ||
+              [...first.geminiSeqHashes].some((hash) =>
+                tied.every(({ att }) => att.geminiSeqHashes.has(hash))
+              );
+            if (sameRoom && samePrompt) {
+              chosen = tied.reduce((a, b) => (a.att.attempt > b.att.attempt ? a : b));
+            }
           }
           if (!chosen) {
             sawAmbiguous = true;
@@ -1670,6 +1731,7 @@ export function createCacheTelemetry({
     );
 
     if (isTelemetryActive()) {
+      const mergedSnap = teleCollapseLeadSystemSnap(snap);
       const attempt = {
         attempt: attemptSeq,
         badgeId,
@@ -1679,8 +1741,11 @@ export function createCacheTelemetry({
         outcome: String(outcome || 'unknown'),
         outbound,
         snap,
-        seqHash: hashText(snap.map((m) => m.fp)),
-        mergedSeqHash: hashText(teleCollapseLeadSystemSnap(snap).map((m) => m.fp)),
+        seqHash: teleSeqHash(snap),
+        mergedSeqHash: teleSeqHash(mergedSnap),
+        geminiSeqHashes: new Set(
+          TELE_GEMINI_JOINERS.map((joiner) => teleSeqHash(teleCollapseGeminiSnap(mergedSnap, joiner)))
+        ),
         anchors: teleBuildAttemptAnchors(snap),
         displayKeys: null,
         chatId: null,
@@ -1741,8 +1806,8 @@ export function createCacheTelemetry({
           if (!wire || !Array.isArray(wire.messages) || wire.messages.length === 0) continue;
 
           const wireSnap = teleSnapshotMessages(wire.messages);
-          const wireSeqHash = hashText(wireSnap.map((m) => m.fp));
-          const wireMergedHash = hashText(teleCollapseLeadSystemSnap(wireSnap).map((m) => m.fp));
+          const wireSeqHash = teleSeqHash(wireSnap);
+          const wireMergedHash = teleSeqHash(teleCollapseLeadSystemSnap(wireSnap));
           const ts = Number.isFinite(entry?.timestamp) ? entry.timestamp : null;
 
           const usage = parseServerUsage(entry.response);
@@ -1751,7 +1816,7 @@ export function createCacheTelemetry({
             for (const att of pendingAttempts.values()) {
               if (
                 withinAttemptTime(att, ts) &&
-                (att.seqHash === wireSeqHash || att.mergedSeqHash === wireMergedHash)
+                matchesExact(att, wire.format, wireSeqHash, wireMergedHash)
               ) {
                 reservedPendingAttempts.add(att.attempt);
               }
@@ -1806,13 +1871,29 @@ export function createCacheTelemetry({
           const emittedCmp = compareOutboundPrefix(att.snap, wireSnap);
           const hostConsolidatedLeadSys =
             teleLeadSystemCount(att.snap) > 1 && teleLeadSystemCount(wireSnap) === 1;
-          const emittedCollapsedCmp =
+          const collapsedLead =
             emittedCmp.firstDiff && hostConsolidatedLeadSys
-              ? compareOutboundPrefix(teleCollapseLeadSystemSnap(att.snap), wireSnap)
+              ? teleCollapseLeadSystemSnap(att.snap)
               : null;
-          const emittedToWireFirstDiff = emittedCollapsedCmp
-            ? emittedCollapsedCmp.firstDiff
+          let emittedToWireFirstDiff = collapsedLead
+            ? compareOutboundPrefix(collapsedLead, wireSnap).firstDiff
             : emittedCmp.firstDiff;
+          if (wire.format === 'gemini' && emittedToWireFirstDiff) {
+            // Keep the longest matching wire prefix so sibling edits remain visible.
+            for (const joiner of TELE_GEMINI_JOINERS) {
+              const normalized = teleCollapseGeminiSnap(collapsedLead || att.snap, joiner);
+              const { firstDiff } = compareOutboundPrefix(normalized, wireSnap);
+              const best = emittedToWireFirstDiff;
+              if (
+                !firstDiff ||
+                firstDiff.seg > best.seg ||
+                (firstDiff.seg === best.seg && firstDiff.offset > best.offset)
+              ) {
+                emittedToWireFirstDiff = firstDiff;
+              }
+              if (!firstDiff) break;
+            }
+          }
 
           const model = usage.model || wire.model || null;
           const hasBoundIdentity = Boolean(
