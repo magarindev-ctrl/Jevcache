@@ -55,7 +55,7 @@ test('buildDecisionBatchPayload defaults to ~typesafe/jev-latest and respects 32
   assert.ok(payload.questions.h0_boundary);
   assert.ok(payload.questions.h0_source);
   assert.ok(payload.questions.h0_contradiction);
-  assert.ok(payload.questions.h0_priority);
+  assert.equal(payload.questions.h0_priority, undefined);
   assert.ok(utf8ByteLength(JSON.stringify(payload)) <= DEFAULT_SETTINGS.maxStateBytes);
 });
 
@@ -870,6 +870,143 @@ test('v0.3.12: Custom System One provider supports Ollama Clef keyless local mod
   assert.equal(redactedObj.ollama_api_key, '[REDACTED]');
   assert.equal(redactedObj.endpoint.includes('superpass'), false);
   assert.equal(redactedObj.endpoint.includes('token=abc'), false);
+});
+
+test('v0.6.5-B1 tail questions and allowed update modes depend on slot type', () => {
+  const slots = [
+    { role: 'system', isStatic: false, singleTurnBaseline: true },
+    { role: 'assistant', isStatic: false, reviewAssistant: true },
+    { role: 'user', isStatic: false },
+    { role: 'user', isStatic: true },
+  ];
+  const { questions } = buildTailLayoutPayload(slots);
+  assert.equal(questions.s0_role, undefined);
+  assert.equal(questions.s1_role, undefined);
+  assert.equal(questions.s2_role.type, 'choice');
+  assert.equal(questions.s3_role.type, 'choice');
+  assert.equal(questions.s3_update_mode, undefined);
+
+  const modes = ['append_only', 'replace_state', 'retrieval_set', 'static_reference'];
+  for (const i of [0, 1, 2]) {
+    const q = questions[`s${i}_update_mode`];
+    assert.equal(q.type, 'choice');
+    assert.deepEqual(Object.keys(q.criteria), modes);
+  }
+
+  const modeFor = (slot, choice) =>
+    interpretTailLayoutDecision(slot, { s0_update_mode: { choice } }, 0).updateMode;
+  for (const mode of modes) assert.equal(modeFor(slots[0], mode), mode);
+  assert.equal(modeFor(slots[0], 'unknown'), null);
+  assert.equal(modeFor(slots[0], 'constructor'), null);
+  assert.equal(modeFor(slots[3], 'static_reference'), null);
+  assert.equal(modeFor({ ...slots[0], lockedKeepAtTail: true }, 'replace_state'), null);
+});
+
+test('v0.6.5-B1 baseline budget override checks emitted roles and accepts missing update modes', async () => {
+  const candidateSlots = ['system', 'assistant', 'user'].map((role, i) => ({
+    role,
+    slotIdx: i,
+    negOffset: 3 - i,
+    estimatedTokens: 700,
+    isStatic: false,
+    singleTurnBaseline: true,
+    reviewAssistant: role === 'assistant',
+  }));
+  const keep = { choice: 'keep_at_tail', confidence: 0.6 };
+  const answers = {
+    s0_action: keep, s0_recency: { noul: 0.2 },
+    s1_action: keep, s1_recency: { noul: 0.2 },
+    s2_action: keep, s2_recency: { noul: 0.2 },
+    s2_role: { choice: 'keep_role', confidence: 0.9 },
+  };
+  const run = async (changes = {}) => {
+    const res = await evaluateTailLayoutWithJev({
+      candidateSlots,
+      contextInfo: { singleTurnBaseline: true, postCount: 3, estimatedPostTokens: 2100, postBudgetTokens: 1500 },
+      settings: DEFAULT_SETTINGS,
+      apiKey: 'test',
+      fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ answers: { ...answers, ...changes } }) }),
+    });
+    assert.equal(res.ok, true);
+    return res.decisions[0];
+  };
+
+  const system = await run();
+  assert.equal(system.budgetEligible, true);
+  assert.equal(system.hoistRole, 'system');
+  assert.equal(system.action, 'freeze_base_and_diff');
+  assert.equal(system.fallbackReason, 'tail_budget_override');
+  assert.equal(system.updateMode, null);
+  assert.equal((await run({ s0_update_mode: { choice: 'replace_state' } })).updateMode, 'replace_state');
+
+  for (const changes of [
+    { s1_action: undefined },
+    { s1_action: { choice: 'keep_at_tail' } },
+    { s1_recency: undefined },
+    { s2_role: undefined },
+    { s2_role: { choice: 'keep_role' } },
+    { s2_role: { choice: 'invalid', confidence: 0.9 } },
+  ]) {
+    assert.equal((await run(changes)).action, 'keep_at_tail');
+  }
+});
+
+test('v0.6.5-B2 hunk priority uses source and contradiction unless a legacy score is finite', () => {
+  const score = (choice, noul = 0, priority) =>
+    interpretHunkDecision(
+      { id: 'h0' },
+      { h0_source: { choice }, h0_contradiction: { noul }, h0_priority: priority },
+      0,
+      DEFAULT_SETTINGS
+    ).priorityScore;
+
+  assert.equal(score('status_tracker'), 2);
+  assert.equal(score('system_directive'), 2);
+  assert.equal(score('memory_summary', DEFAULT_SETTINGS.contradictionWarningThreshold), 2);
+  assert.equal(score('lorebook', 0.1), 1);
+  assert.equal(score('status_tracker', 0, { score: '0.5' }), 0.5);
+  assert.equal(score('lorebook', 0, { score: 0 }), 0);
+  assert.equal(score('system_directive', 0, { score: 'invalid' }), 2);
+});
+
+test('v0.6.5-B2 batches of 8 to 12 hunks fit 24000 bytes with useful previews', () => {
+  const settings = { ...DEFAULT_SETTINGS, maxStateBytes: 24000 };
+  const hunks = Array.from({ length: 12 }, (_, i) => {
+    const beforeText = 'The party reached the harbor. '.repeat(30);
+    const afterText = beforeText + 'They boarded the ferry.';
+    const section = `<memory>\n${afterText}\n</memory>`;
+    return {
+      id: `msg_${i}_hunk_0`,
+      messageIndex: i,
+      role: 'system',
+      changeKind: 'modified',
+      beforeText,
+      afterText,
+      contextBefore: '<memory>',
+      contextAfter: '</memory>',
+      candidates: [
+        { level: 'L0_line', text: afterText, description: 'Changed line(s) only' },
+        { level: 'L2_section', text: section, description: 'Enclosing structural section (memory)' },
+      ],
+    };
+  });
+
+  for (let n = 8; n <= 12; n++) {
+    const payload = buildDecisionBatchPayload(hunks.slice(0, n), settings);
+    const { questions, state } = payload;
+    assert.equal(state.hunks.length, n);
+    assert.ok(utf8ByteLength(JSON.stringify(questions)) <= 900 * n);
+    assert.ok(utf8ByteLength(JSON.stringify(payload)) < settings.maxStateBytes);
+    for (const [i, h] of state.hunks.entries()) {
+      assert.equal(questions[`h${i}_priority`], undefined);
+      for (const key of ['action', 'boundary', 'source', 'contradiction']) {
+        assert.ok(questions[`h${i}_${key}`]);
+      }
+      assert.ok(h.before.length >= 200 && h.after.length >= 200);
+      assert.ok(h.candidates.L2_section.preview.length >= 160);
+      assert.ok(h.after.endsWith('They boarded the ferry.'));
+    }
+  }
 });
 
 

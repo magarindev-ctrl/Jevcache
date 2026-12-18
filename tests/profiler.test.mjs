@@ -217,3 +217,53 @@ test('matchHunksAgainstBlueprint enforces 3-turn confirmation, anomaly size guar
   assert.equal(mMissing.reusedDecisionsByIndex.size, 0);
   assert.equal(mMissing.hunksNeedingJev.length, 1);
 });
+
+test('v0.6.5-B5: blueprint confirmation counts distinct turns per slot', () => {
+  const chatMessageIds = new Set(['u1']);
+  const prompt = (turn) => [
+    {
+      role: 'system',
+      content: [
+        '<Time>', 'Day: ' + Math.min(turn, 3), '</Time>',
+        ...(turn < 4
+          ? ['<Shop>', 'Coins: 3', 'Compass', 'Maps: 1', 'Torch', 'Keys: 1', '</Shop>']
+          : ['<Inventory>', 'Coins: ' + turn, 'Compass', 'Maps: 2', 'Torch', 'Keys: 0', '</Inventory>']),
+      ].join('\n'),
+    },
+    { role: 'user', memo: 'u1', content: 'Start' },
+  ];
+  let history = [createTurnHistoryEntry({ currRawMessages: prompt(1), chatMessageIds })];
+  let bp = createEmptyBlueprint('b5');
+  for (const [turn, hits, learned] of [
+    [2, 1, 2], [3, 2, 3], // Time already existed on Turn 1.
+    [4, 1, 1], [5, 2, 2], [6, 3, 3], // Inventory first appears on Turn 4.
+  ]) {
+    const currRawMessages = prompt(turn);
+    const diffSummary = extractPrefixDiff(prompt(turn - 1), currRawMessages, { chatMessageIds });
+    const { hunks } = diffSummary;
+    const profile = buildThreeTurnProfile({
+      prevTurnHistory: history, currRawMessages, chatMessageIds, diffSummary,
+    });
+    history = profile.nextTurnHistory;
+    const { windowTurns, hunkTrajectories } = profile;
+    assert.equal(windowTurns, Math.min(3, turn));
+    assert.equal(hunks.length, turn === 4 ? 3 : 1);
+    const key = turn < 4 ? 'system:0:<Time>' : 'system:0:<Inventory>';
+    for (const h of hunks) {
+      assert.equal(computeSlotKey(h), key);
+      assert.equal(hunkTrajectories[h.id].observedInRecentTurns, hits);
+      assert.equal(hunkTrajectories[h.id].isHabitualVolatile, hits >= 2);
+    }
+    const match = matchHunksAgainstBlueprint(hunks, bp, DEFAULT_SETTINGS);
+    assert.equal(match.hunksNeedingJev.length, hunks.length);
+    bp = updateBlueprint({
+      prevBlueprint: bp, windowTurns, hunkTrajectories, hunks,
+      decisions: hunks.map(() => ({
+        action: 'relocate_to_tail', actionConfidence: 0.95, boundaryLevel: 'L2_section',
+      })),
+    });
+    assert.equal(bp.slots[key].learnedFromTurns, learned);
+    const next = matchHunksAgainstBlueprint([hunks[0]], bp, DEFAULT_SETTINGS);
+    assert.equal(next.reusedDecisionsByIndex.size, learned === 3 ? 1 : 0);
+  }
+});

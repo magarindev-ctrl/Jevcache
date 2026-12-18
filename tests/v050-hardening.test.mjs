@@ -5194,3 +5194,50 @@ test('v0.6.4-A3: the 1500-token deferral cap applies only to system chat', async
     assert.equal(r.messages.findIndex(isTurn), active + (defer ? 1 : -1));
   }
 });
+
+test('v0.6.5-B3: only replace_state reports the removed item in a frozen memory card', async () => {
+  const { DELTA_MSG_NAME } = await import('../src/scope.js');
+  const chat = ['u1', 'a1', 'u2', 'a2', 'u3'].map((memo, i) =>
+    (i % 2 ? bot : usr)('Turn ' + i, { memo })
+  );
+  const base = tailCardText('[Inventory]', 1300) + '\n- 지도\n- 은색 열쇠\n- 횃불';
+  const card = base + '\n' + tailCardText('Notes', 400);
+  for (const [updateMode, dynamic] of [
+    ['replace_state', false], ['replace_state', true], ['retrieval_set', false], [undefined, false],
+  ]) {
+    const run = (turn, text, prevScopeState = null) => processRequestTurn({
+      scopeKey: 'b3-' + updateMode + dynamic,
+      currRawMessages: [sys('World rules.'), ...chat.slice(0, 2 * turn - 1), sys(text)],
+      prevScopeState,
+      chatMessageIds: new Set(chat.map((m) => m.memo)),
+      settings: DEFAULT_SETTINGS,
+      apiKey: 'sk-or-v1-test',
+      evaluateTailLayoutFn: async ({ candidateSlots }) => ({
+        ok: true,
+        decisions: candidateSlots.map(({ negOffset }) => ({
+          negOffset, updateMode, budgetEligible: dynamic,
+          action: dynamic ? 'keep_at_tail' : 'freeze_base_and_diff',
+        })),
+      }),
+      evaluateJevFn: async ({ hunks }) => ({
+        ok: true,
+        decisions: hunks.map((h) => ({
+          hunkId: h.id, action: 'relocate_to_tail', sourceCategory: 'status_tracker',
+        })),
+      }),
+    });
+    const first = await run(1, dynamic ? base : card);
+    const frozen = dynamic ? await run(2, card, first.nextScopeState) : first;
+    const state = frozen.nextScopeState;
+    assert.equal(state.tailPlan.slots.at(-1).updateMode, updateMode ?? null);
+    assert.equal(state.frozenTailSlots[0].dynamicAppend, dynamic);
+    assert.equal(state.frozenTailSlots[0].updateMode, updateMode ?? null);
+
+    const next = await run(dynamic ? 3 : 2, card.replace('- 은색 열쇠\n', ''), state);
+    const delta = next.messages.find((m) => m.name === DELTA_MSG_NAME);
+    const replace = updateMode === 'replace_state';
+    assert.equal(next.diag.tailSlotDiff[0].hunks, replace ? 1 : 0);
+    if (replace) assert.match(delta.content, /제거\/비활성화됨: .*\)\n- 은색 열쇠/);
+    else assert.equal(delta, undefined);
+  }
+});

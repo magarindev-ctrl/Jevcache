@@ -1676,7 +1676,7 @@ export function extractFrozenTailSlotDiffs(
     const filtered = filterReorderedFrozenTailHunks(rawTextHunks, currText, {
       baseText,
       slotNeg: neg,
-      suppressRemovedFragments: isRollingMemory,
+      suppressRemovedFragments: isRollingMemory && slot.updateMode !== 'replace_state',
     });
     if (filtered.baselineRefs.length > 0) {
       baselineRefs.push(...filtered.baselineRefs);
@@ -1730,6 +1730,7 @@ export function extractFrozenTailSlotDiffs(
         isFrozenTailSlot: true,
         tailNegOffset: neg,
         tailSlotAction: slot.action || 'freeze_base_and_diff',
+        updateMode: slot.updateMode ?? null,
         bLineStart: th.bLineStart,
         role: cm.role || 'system',
         memo: cm.memo || null,
