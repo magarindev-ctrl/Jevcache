@@ -1791,7 +1791,7 @@ export function freezeHeavyKeptTailSlots(
       continue;
     }
     if (matchesExplicitKeepWithoutBalloon(rawMsg, kIdx, tok, approved)) continue;
-    candidates.push({ pos, kIdx, rawMsg, tok });
+    candidates.push({ pos, kIdx, rawMsg, tok, updateMode: approved?.updateMode ?? null });
   }
 
   if (candidates.length === 0) {
@@ -1888,6 +1888,7 @@ export function freezeHeavyKeptTailSlots(
       hoistRole,
       dynamicAppend: true,
       signature,
+      updateMode: cand.updateMode,
       actionConfidence: 1,
       recencyProb: 0.2,
     };
@@ -1900,6 +1901,7 @@ export function freezeHeavyKeptTailSlots(
       hoistRole,
       dynamicAppend: true,
       signature,
+      updateMode: planSlot.updateMode,
       baseMessage: cloneMessage(cand.rawMsg),
     };
     nextTailPlan.slots.push(planSlot);
@@ -2507,8 +2509,20 @@ function chapterDiffOffset(a, b) {
   return i;
 }
 
+export function hasStaleCarriedChapters(prev, meta) {
+  const memos = prev?.carriedChapterMemos;
+  if (!Array.isArray(memos) || !memos.length) return false;
+  return memos.some((memo) =>
+    !meta?.allChatIds?.has(memo) ||
+    meta.disabledChatIds?.has(memo) ||
+    !(meta.chatIdToHash instanceof Map) ||
+    !prev.chapterSourceHashes?.[memo] ||
+    meta.chatIdToHash.get(memo) !== prev.chapterSourceHashes[memo]
+  );
+}
+
 function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
-  const { old, found, pinned, reject, debug } = options;
+  const { old, found, pinned, reject, debug, prevSourceHashes, prevCarried } = options;
   const prev = historyRun(prior, partitionMessages(prior, ids, meta), post).map((i) => prior[i]);
   const curr = run.map((i) => clean[i]);
   if (prev.length < 2) return reject('short_prev');
@@ -2579,6 +2593,11 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     return fail('alignment', after, end, { end, start, shift, offset });
   }
 
+  const priorCarried = new Set(Array.isArray(prevCarried) ? prevCarried : []);
+  const live = [];
+  const carried = [];
+  let exactMatchCount = 0;
+  let newCarryCount = 0;
   const messages = clean.slice();
   for (let j = start; j < curr.length; j += 1) {
     const m = curr[j];
@@ -2593,22 +2612,58 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     let content = m.content;
     if (close) content = content.slice(0, close.index + 2) + next + content.slice(close.index + 2 + len);
     content = content.slice(0, at) + next + content.slice(at + len);
-    const projected = { ...m, content };
+    let projected = { ...m, content };
     messages[run[j]] = projected;
     if (j > end) continue;
     const p = prev[j + shift];
     if (p.memo !== m.memo) return reject('memo', j + 1);
-    if (p.content !== content) {
-      const tag = before[j + shift];
-      const off = chapterDiffOffset(p.content, content);
-      const tailDiff = off >= (tag.close?.index ?? p.content.trimEnd().length);
-      const stop = off < tag.open[0].length ? 'attributes' : 'body';
-      return reject(stop, j + 1, { off, prevLen: p.content.length, currLen: content.length, tailDiff });
+    if (p.content === content) {
+      exactMatchCount += 1;
+    } else {
+      const prevHash = prevSourceHashes?.[m.memo];
+      const currHash = meta?.chatIdToHash instanceof Map ? meta.chatIdToHash.get(m.memo) : null;
+      const sourceUnchanged = Boolean(prevHash && currHash && prevHash === currHash);
+      const isPriorCarried = priorCarried.has(m.memo);
+      const isRecentAging =
+        !isPriorCarried &&
+        j >= Math.max(start, end - 3) &&
+        newCarryCount < 2 &&
+        (end - start < 2 || exactMatchCount > 0);
+      if (sourceUnchanged && (isPriorCarried || isRecentAging)) {
+        live.push([run[j], projected]);
+        carried.push(m.memo);
+        if (!isPriorCarried) newCarryCount += 1;
+        messages[run[j]] = projected = { ...m, content: p.content };
+      } else {
+        const tag = before[j + shift];
+        const off = chapterDiffOffset(p.content, content);
+        const tailDiff = off >= (tag.close?.index ?? p.content.trimEnd().length);
+        const stop = off < tag.open[0].length ? 'attributes' : 'body';
+        const extra = { off, prevLen: p.content.length, currLen: content.length, tailDiff };
+        // Preserve the legacy diagnostic shape when neither side has DB hash metadata.
+        if (debug && stop === 'body' && (prevSourceHashes || meta?.chatIdToHash instanceof Map)) {
+          const a = p.content.length - off;
+          const b = content.length - off;
+          let s = 0;
+          while (
+            s < Math.min(a, b) &&
+            p.content[p.content.length - 1 - s] === content[content.length - 1 - s]
+          ) s += 1;
+          Object.assign(extra, {
+            commonSuffixLen: s,
+            deletedLen: a - s,
+            insertedLen: b - s,
+            diffType: a === s ? 'insert' : b === s ? 'delete' : 'replace',
+            sourceHashMatch: prevHash && currHash ? prevHash === currHash : null,
+          });
+        }
+        return reject(stop, j + 1, extra);
+      }
     }
     if (p.name !== m.name) return reject('name', j + 1);
     if (messageFingerprint(p) !== messageFingerprint(projected)) return reject('metadata', j + 1);
   }
-  return { messages, ord, step };
+  return { messages, ord, step, live, carried };
 }
 
 export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debug = false) {
@@ -2636,24 +2691,61 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
     return drop.size > 0 ? list.filter((_, i) => !drop.has(i)) : list;
   };
 
+  const prevSourceHashes = prev?.chapterSourceHashes || null;
+  const currChapterHashes = meta?.chatIdToHash instanceof Map ? {} : null;
   let numbered = null;
-  const done = (anchor = null, dropIndices = [], cutoffDiag = null) => ({
-    clean: strip((anchor?.chapters && numbered) || clean, dropIndices),
-    original: raw,
-    state: { ...state, historyCutoff: anchor },
-    changed: anchor !== old,
-    removedCount: dropIndices.length,
-    sourceTokens: rawSize
-      ? rawSize - dropIndices.reduce((n, idx) => n + messageContentTokens(clean[idx]), 0)
-      : 0,
-    ...(cutoffDiag ? { cutoffDiag } : {}),
-  });
+  let live = [];
+  let carried = [];
+  const select = (anchor) => {
+    if (!anchor?.chapters || !numbered) return clean;
+    // A fresh cutoff uses live projected text after verifying the overlap.
+    if (anchor !== old) {
+      for (const [idx, message] of live) numbered[idx] = message;
+    }
+    return numbered;
+  };
+  const done = (anchor = null, dropIndices = [], cutoffDiag = null) => {
+    const nextCarried = anchor && anchor === old
+      ? (hash === prev?.lastRawHash ? prev.carriedChapterMemos : carried) || []
+      : [];
+    if (currChapterHashes && prevSourceHashes) {
+      for (const memo of nextCarried) {
+        if (prevSourceHashes[memo]) currChapterHashes[memo] = prevSourceHashes[memo];
+      }
+    }
+    return {
+      clean: strip(select(anchor), dropIndices),
+      original: raw,
+      state: {
+        ...state,
+        historyCutoff: anchor,
+        ...(currChapterHashes && Object.keys(currChapterHashes).length > 0
+          ? { chapterSourceHashes: currChapterHashes } : {}),
+        ...(nextCarried.length || prev?.carriedChapterMemos?.length || carried.length
+          ? { carriedChapterMemos: nextCarried } : {}),
+      },
+      changed: anchor !== old,
+      removedCount: dropIndices.length,
+      sourceTokens: rawSize
+        ? rawSize - dropIndices.reduce((n, idx) => n + messageContentTokens(clean[idx]), 0)
+        : 0,
+      ...(cutoffDiag ? { cutoffDiag } : {}),
+    };
+  };
 
   if (!enabled) return done(null, [], { stop: 'disabled', shape: 0, run: 0, shift: -1, rewritten: null });
 
   const post = validateDetectedPostCount(prior, clean, prev?.detectedPostCount, ids);
   const part = partitionMessages(clean, ids, meta);
   const run = historyRun(clean, part, post);
+  if (currChapterHashes) {
+    for (const idx of run) {
+      const m = clean[idx];
+      if (m?.role === 'assistant' && m.memo && meta.chatIdToHash.has(m.memo)) {
+        currChapterHashes[m.memo] = meta.chatIdToHash.get(m.memo);
+      }
+    }
+  }
   const active = clean[part.chatEnd];
   const rescuedActiveId = part.rescuedAnchors.get(part.chatEnd);
   const activeId = rescuedActiveId ?? active?.memo;
@@ -2695,7 +2787,9 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
   let pinned = found >= 0 ? Math.min(found, old.pinned) : 0;
   let from = found >= 0 ? found : 0;
   const keep = (cutoffDiag = null) =>
-    found >= 0 ? done(old, run.slice(pinned, from)) : done(null, [], cutoffDiag);
+    found >= 0
+      ? done(old, run.slice(pinned, from), proj?.diffType ? cutoffDiag : null)
+      : done(null, [], cutoffDiag);
 
   if (chapters && prior.length && (!old || old.chapters)) {
     const reject = (stop, ch, extra) => {
@@ -2703,11 +2797,10 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
       return null;
     };
     const result = projectNumberedChapters(clean, run, prior, ids, meta, post, {
-      old, found, pinned, reject, debug,
+      old, found, pinned, reject, debug, prevSourceHashes,
+      prevCarried: prev?.carriedChapterMemos || null,
     });
-    numbered = result?.messages;
-    ord = result?.ord;
-    step = result?.step;
+    if (result) ({ messages: numbered, ord, step, live, carried } = result);
   }
 
   if (detectContinueRequest(clean, prior, ids, meta)) {
@@ -2715,7 +2808,10 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
     return { ...keep(diag('continue')), original, changed: false, transient: true };
   }
 
-  if (hash === prev?.lastRawHash) return keep(diag('identical'));
+  if (hash === prev?.lastRawHash) {
+    if (hasStaleCarriedChapters(prev, meta)) return done(null, [], diag('stale_carry'));
+    return keep(diag('identical'));
+  }
   if (old?.chapters && !chapters) return done(null, [], diag('shape_changed'));
   if (run.length - from < minRun) return keep(diag('short_run'));
 
@@ -2818,6 +2914,7 @@ function extractChatMetaFromChatObj(chatObj) {
   const disabledChatIds = new Set();
   const storeTurnFingerprints = new Set();
   const chatIdToIndex = new Map();
+  const chatIdToHash = new Map();
   const recentTexts = [];
   let lastActiveUserData = '';
   let lastActiveUserChatId = '';
@@ -2844,6 +2941,7 @@ function extractChatMetaFromChatObj(chatObj) {
       allChatIds.add(cid);
       chatIdToIndex.set(cid, i);
       if (isDis) disabledChatIds.add(cid);
+      else if (typeof entry.data === 'string') chatIdToHash.set(cid, hashText(entry.data));
     }
     if (!isDis && typeof entry.data === 'string' && entry.data.trim()) {
       const trimmedData = entry.data.trim();
@@ -2865,6 +2963,7 @@ function extractChatMetaFromChatObj(chatObj) {
     disabledChatIds,
     storeTurnFingerprints,
     chatIdToIndex,
+    chatIdToHash,
     recentTexts,
     lastActiveUserData,
     lastActiveUserChatId,

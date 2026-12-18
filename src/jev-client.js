@@ -14,34 +14,25 @@ const JEV_INPUT_PRICE_PER_TOKEN = 0.042 / 1_000_000;
 const BOUNDARY_ORDER = ['L0_line', 'L1_paragraph', 'L2_section', 'L3_parent', 'L4_message'];
 
 const ACTION_CRITERIA = Object.freeze({
-  relocate_to_tail:
-    'Dynamic or turn-updated context (lorebook trigger, status window, tracker, stats, memory, quest, per-turn instruction) that should be frozen in the prefix and moved to the tail delta section.',
-  ignore_keep_frozen:
-    'Trivial noise with no meaningful semantic impact (whitespace, line-break tweak, formatting glitch, ephemeral timestamp/counter) where keeping the previous prefix verbatim is safe without appending anything.',
-  rebase_reset:
-    'Major structural rewrite (system prompt or preset overhaul, character swap, massive deletion or rewrite of prior conversation) where freezing the old prefix would seriously confuse the assistant.',
+  relocate_to_tail: 'Freeze prefix, append update',
+  ignore_keep_frozen: 'Harmless noise only',
+  rebase_reset: 'Unsafe to reuse prefix',
 });
 
 const SOURCE_CRITERIA = Object.freeze({
-  lorebook: 'World info, lorebook entry, setting/faction/character background triggered by keywords.',
-  status_tracker: 'Status window, RPG stats, HP/MP, time/date, location, affection, inventory, quest tracker.',
-  memory_summary: 'Long-term memory, past event summary, recap, compressed conversation history.',
-  system_directive: 'System prompt rules, preset guidelines, OOC/author note, formatting or style instructions.',
-  persona_character: 'Main character profile, user persona sheet, core relationship/appearance definition.',
-  chat_correction: 'Edited or revised turn inside the prior chat conversation history.',
-  other_dynamic: 'Other dynamic reference material that does not fit the categories above.',
+  lorebook: 'Triggered lore',
+  status_tracker: 'Stats, inventory, location',
+  memory_summary: 'History or recap',
+  system_directive: 'Rules or instructions',
+  persona_character: 'Persona or profile',
+  chat_correction: 'Edited chat turn',
+  other_dynamic: 'Other context',
 });
 
 const CONTRADICTION_CRITERIA = Object.freeze({
-  true: 'Keeping the outdated version in the earlier prefix while appending the updated version at the tail is likely to cause severe semantic contradiction or model confusion.',
-  false: 'A clear tail update instruction stating that the latest block supersedes earlier text is sufficient for the assistant to follow accurately.',
+  true: 'Severe conflict',
+  false: 'Tail update suffices',
 });
-
-const PRIORITY_CRITERIA = Object.freeze([
-  'Low priority background reference',
-  'Standard updated context for this turn',
-  'Critical current state or mandatory instruction for this turn',
-]);
 
 function truncatePreview(text, maxChars) {
   const s = typeof text === 'string' ? text : '';
@@ -118,7 +109,7 @@ export function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = nu
 
   for (let attempt = 0; attempt < 4; attempt++) {
     state = {
-      task: 'Optimize RisuAI prompt caching by analyzing the 3-turn prompt stability profile and judging prefix diffs to pick optimal reusable slot rules and self-contained boundary blocks.',
+      task: 'Optimize RisuAI prompt caching. For hN use state.hunks[N], promptStability3Turns and threeTurnHistory when available. Relocate meaningful updates, ignore only trivial noise and reset for major rewrites. Choose the smallest self-contained tail candidate (prefer L0-L2). Identify the source and assess conflict if the frozen prefix retains "before" and the tail explicitly supersedes it with "after".',
       ...(compactProfile ? { promptStability3Turns: compactProfile } : {}),
       hunks: hunks.map((h) =>
         serializeHunkForState(
@@ -135,7 +126,7 @@ export function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = nu
       const prefix = `h${i}`;
       questions[`${prefix}_action`] = {
         type: 'choice',
-        instructions: `Using state.promptStability3Turns and state.hunks[${i}].threeTurnHistory (when present), for hunk "${h.id}" (role=${h.role}, changeKind=${h.changeKind}), should we freeze the prefix and relocate this change to the tail, ignore it as trivial noise, or rebase/reset the cache?`,
+        instructions: `Cache action for ${prefix}?`,
         criteria: ACTION_CRITERIA,
       };
 
@@ -143,31 +134,25 @@ export function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = nu
       if (cands.length > 1 && h.changeKind !== 'removed') {
         const boundaryCriteria = {};
         for (const c of cands) {
-          boundaryCriteria[c.level] = c.description || `Candidate boundary ${c.level} (${c.text.length} chars)`;
+          boundaryCriteria[c.level] = `${c.text.length} chars`;
         }
         questions[`${prefix}_boundary`] = {
           type: 'choice',
-          instructions: `For hunk "${h.id}", choose the smallest candidate boundary in state.hunks[${i}].candidates that remains completely self-contained and understandable when relocated to a tail reference block. Strongly prefer compact blocks (L0_line / L1_paragraph / L2_section) to avoid wasting delta tokens.`,
+          instructions: `Smallest complete block for ${prefix}?`,
           criteria: boundaryCriteria,
         };
       }
 
       questions[`${prefix}_source`] = {
         type: 'choice',
-        instructions: `For hunk "${h.id}", what kind of prompt source did this changed content originate from?`,
+        instructions: `Source of ${prefix}?`,
         criteria: SOURCE_CRITERIA,
       };
 
       questions[`${prefix}_contradiction`] = {
         type: 'noul',
-        instructions: `For hunk "${h.id}", would keeping state.hunks[${i}].before frozen in the earlier prefix while appending state.hunks[${i}].after at the end cause severe model confusion?`,
+        instructions: `Conflict after updating ${prefix}?`,
         criteria: CONTRADICTION_CRITERIA,
-      };
-
-      questions[`${prefix}_priority`] = {
-        type: 'score',
-        instructions: `For hunk "${h.id}", how critical is this changed block for generating the immediate next reply?`,
-        criteria: PRIORITY_CRITERIA,
       };
     }
 
@@ -527,7 +512,14 @@ export function interpretHunkDecision(hunk, answers, index, settings) {
   const strongOverrideWarning = contradictionProb >= contradictionWarn;
   const severeContradiction = contradictionProb >= contradictionRebase;
 
-  const priorityScore = Number.isFinite(Number(priorityAns?.score)) ? Number(priorityAns.score) : 1;
+  const priorityScore =
+    priorityAns?.score != null && Number.isFinite(Number(priorityAns.score))
+      ? Number(priorityAns.score)
+      : strongOverrideWarning ||
+          sourceCategory === 'status_tracker' ||
+          sourceCategory === 'system_directive'
+        ? 2
+        : 1;
 
   return {
     hunkId: hunk.id,
@@ -647,6 +639,13 @@ const TAIL_MUTATING_ACTION_CRITERIA = Object.freeze({
     'Ephemeral or completely turn-specific prompt block that is rewritten from scratch every turn or must stay verbatim at the very end of the prompt.',
 });
 
+const TAIL_UPDATE_MODE_CRITERIA = Object.freeze({
+  append_only: 'Chronological growing log or memory summary',
+  replace_state: 'Current mutable state (HP, inventory, location, stats) where deletions matter',
+  retrieval_set: 'Re-ranked retrieved memories or dynamic RAG snippets',
+  static_reference: 'Stable reference, lore, or rules',
+});
+
 const TAIL_ROLE_CRITERIA = Object.freeze({
   system:
     'Reference, memory, lore, rules, or system-framed context that works cleanly as role="system" inside the leading systemInstruction cache zone.',
@@ -727,11 +726,21 @@ export function buildTailLayoutPayload(candidateSlots, contextInfo = {}, setting
         criteria: slot.isStatic ? TAIL_STATIC_ACTION_CRITERIA : TAIL_MUTATING_ACTION_CRITERIA,
       };
 
-      questions[`${prefix}_role`] = {
-        type: 'choice',
-        instructions: `If slot "${prefix}" is moved into the frozen prefix, should it become role="system" (to join the leading systemInstruction cache block) or keep its original role="${slot.role}"?`,
-        criteria: TAIL_ROLE_CRITERIA,
-      };
+      if (slot.role !== 'system' && !slot.reviewAssistant) {
+        questions[`${prefix}_role`] = {
+          type: 'choice',
+          instructions: `If slot "${prefix}" is moved into the frozen prefix, should it become role="system" (to join the leading systemInstruction cache block) or keep its original role="${slot.role}"?`,
+          criteria: TAIL_ROLE_CRITERIA,
+        };
+      }
+
+      if (!slot.isStatic) {
+        questions[`${prefix}_update_mode`] = {
+          type: 'choice',
+          instructions: `How does slot ${prefix} change across turns?`,
+          criteria: TAIL_UPDATE_MODE_CRITERIA,
+        };
+      }
 
       questions[`${prefix}_recency`] = {
         type: 'noul',
@@ -758,6 +767,7 @@ export function interpretTailLayoutDecision(slot, answers, index) {
       role: slot?.role || 'user',
       action: 'keep_at_tail',
       hoistRole: 'keep_role',
+      updateMode: null,
       actionConfidence: 1,
       recencyProb: 1,
       locked: true,
@@ -818,6 +828,7 @@ export function interpretTailLayoutDecision(slot, answers, index) {
         ? 'system'
         : 'keep_role';
 
+  const mode = answers?.[`${prefix}_update_mode`]?.choice;
   return {
     negOffset: slot.negOffset,
     slotIdx: slot.slotIdx,
@@ -825,6 +836,7 @@ export function interpretTailLayoutDecision(slot, answers, index) {
     isStatic: Boolean(slot.isStatic),
     action,
     hoistRole,
+    updateMode: !slot.isStatic && Object.hasOwn(TAIL_UPDATE_MODE_CRITERIA, mode) ? mode : null,
     actionConfidence,
     recencyProb,
     locked: false,
@@ -883,12 +895,16 @@ export async function evaluateTailLayoutWithJev({
     Boolean(contextInfo.singleTurnBaseline) &&
     decisions.every((_, i) => {
       const a = res.answers?.[`s${i}_action`];
-      const r = res.answers?.[`s${i}_role`];
-      const risk = res.answers?.[`s${i}_recency`]?.noul;
+      const probabilities = [a?.confidence, res.answers?.[`s${i}_recency`]?.noul];
+      const roleKey = `s${i}_role`;
+      if (payload.questions[roleKey]) {
+        const r = res.answers?.[roleKey];
+        if (!['keep_role', 'system'].includes(r?.choice)) return false;
+        probabilities.push(r.confidence);
+      }
       return (
         ['keep_at_tail', 'freeze_base_and_diff'].includes(a?.choice) &&
-        ['keep_role', 'system'].includes(r?.choice) &&
-        [a.confidence, r.confidence, risk].every((x) => Number.isFinite(x) && x >= 0 && x <= 1)
+        probabilities.every((x) => Number.isFinite(x) && x >= 0 && x <= 1)
       );
     });
   let kept = Number(contextInfo.estimatedPostTokens || 0);

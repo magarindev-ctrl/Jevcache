@@ -19,6 +19,7 @@ import {
 } from './jev-client.js';
 import {
   cloneMessages,
+  hasStaleCarriedChapters,
   isContinueMessage,
   isJevcacheSyntheticMessage,
   isNewChatMarker,
@@ -330,7 +331,10 @@ export function createJevcacheController(api, options = {}) {
         )
       );
       const recent =
-        !hookOrderShifted && !chapterAnchorInvalid && !scope.lorebookCatalogFailed
+        !hookOrderShifted &&
+        !chapterAnchorInvalid &&
+        !hasStaleCarriedChapters(prevScopeState, scope.chatMeta) &&
+        !scope.lorebookCatalogFailed
           ? recentRawCache.get(key)
           : null;
       if (recent && recent.key === cacheKey && nowMs - recent.at <= RECENT_REQUEST_TTL_MS) {

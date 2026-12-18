@@ -1888,7 +1888,7 @@ test('v0.3.0 Call #3 adaptive refinement shrinks bloated non-memory deltas, stri
   let call3Count = 0;
   const mockCall2 = async ({ hunks }) => {
     call2Count += 1;
-    // Deliberately pick bulky L2_section for all 3 hunks so preliminary deltaTokens >= 900 triggers Call #3!
+    // Three bulky L2 sections put the delta above 1200 tokens with at least 350 tokens to save.
     return {
       ok: true,
       callCount: 1,
@@ -4237,6 +4237,71 @@ test('v0.3.10: fast_path dynamically append-freezes a newly appeared heavy card 
   assert.equal(r1.diag.newlyDynamicFrozen, 1);
   assert.ok(r1.diag.keptTailTokens <= 100, `Expected tiny kept tail after dynamic freeze, got ${r1.diag.keptTailTokens}`);
   assert.equal(r1.messages.slice(1).some((m) => m.role === 'system'), false, 'Dynamic frozen card must be sealed as role:user');
+});
+
+test('v0.6.5-B4: Call #3 uses selected memory savings and projected ledger usage', async () => {
+  const { estimateTokens } = await import('../src/config.js');
+  const chat = ['u1', 'a1', 'u2', 'a2', 'u3'].map((memo, i) => ({
+    role: i % 2 ? 'assistant' : 'user', memo, content: memo,
+  }));
+  async function run(padding, changed, opts = {}) {
+    const { count = 2, maxDeltaTokens = 16000, turns = 2, post = [] } = opts;
+    const calls = [];
+    let result;
+    let savings;
+    for (let v = 1; v <= turns; v++) {
+      const line = String(v).padEnd(changed, 'x');
+      const sections = Array.from({ length: count }, (_, i) =>
+        `<Area${i}>\n${'p'.repeat(padding)}\n${line}\n</Area${i}>`
+      );
+      // Each section has the same size and the changed line is its minimal candidate.
+      savings = Math.min(count, 8) * (estimateTokens(sections[0]) - estimateTokens(line));
+      result = await processRequestTurn({
+        scopeKey: 'b4',
+        currRawMessages: [
+          { role: 'system', content: LONG_STATIC_SYSTEM.repeat(20) + sections.join('\n\n') },
+          ...chat.slice(0, 2 * v - 1), ...post,
+        ],
+        prevScopeState: result?.nextScopeState,
+        chatMessageIds: new Set(chat.map((m) => m.memo)),
+        settings: { ...DEFAULT_SETTINGS, maxDeltaTokens },
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: makeMockJev({ sourceCategory: 'memory_summary', boundaryLevel: 'L2_section' }),
+        evaluateTailRefinementFn: async ({ candidates }) => {
+          calls.push([v, candidates.length]);
+          return { ok: true, decisions: [] };
+        },
+      });
+      if (v > 1) assert.equal(result.summary.relocatedCount, count);
+    }
+    return {
+      delta: result.summary.deltaTokens, total: result.nextScopeState.ledger.totalDeltaTokens,
+      savings, calls,
+    };
+  }
+
+  const mid = await run(800, 700);
+  assert.ok(mid.delta >= 950 && mid.delta <= 1100 && mid.savings >= 350);
+  assert.deepEqual(mid.calls, []);
+
+  const post = [{ role: 'system', content: 'x'.repeat(3420) }]; // 900 kept tokens
+  assert.deepEqual((await run(800, 700, { post })).calls, [[2, 2]]);
+
+  const low = await run(133, 380, { count: 9 });
+  assert.ok(low.delta >= 1200);
+  assert.equal(low.savings, 320); // Counting the ninth candidate would give 360.
+  assert.deepEqual(low.calls, []);
+
+  const enough = await run(648, 1400);
+  assert.ok(enough.delta >= 1200);
+  assert.equal(enough.savings, 350);
+  assert.deepEqual(enough.calls, [[2, 2]]);
+  assert.deepEqual((await run(150, 380, { count: 9 })).calls, [[2, 8]]);
+
+  const near = await run(450, 1000, { maxDeltaTokens: 2636, turns: 3 });
+  assert.ok(near.delta < 1200 && near.savings < 350);
+  assert.equal(near.total, 2636 * 0.75);
+  assert.deepEqual(near.calls, [[3, 2]]);
 });
 
 

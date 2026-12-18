@@ -236,11 +236,17 @@ export function buildThreeTurnProfile({
   for (const h of diffSummary?.hunks || []) {
     const slotKey = computeSlotKey(h);
     const transitions = historyBySlot.get(slotKey) || [];
+    const observations = new Set(transitions.map((t) => t.turnSeq)).size;
+    const bodyHistory =
+      h.inPreChat &&
+      slotKey === `${h.role || 'system'}:${h.messageIndex}:body` &&
+      perSegStatus[h.messageIndex]?.mutations === 2;
+    const slotHits = bodyHistory ? 3 : observations;
     hunkTrajectories[h.id] = {
       slotKey,
-      observedInRecentTurns: transitions.length,
+      observedInRecentTurns: slotHits,
       windowTurns: turnCount,
-      isHabitualVolatile: transitions.length >= 2,
+      isHabitualVolatile: slotHits >= 2,
       recentTransitions: transitions.slice(-3),
     };
   }
@@ -357,6 +363,7 @@ export function updateBlueprint({
   hunks,
   decisions,
   windowTurns,
+  hunkTrajectories = {},
   resolvedModel,
   nowMs = Date.now(),
 }) {
@@ -389,6 +396,16 @@ export function updateBlueprint({
       continue;
     }
 
+    // Count each turn once, even when several hunks share the slot.
+    const previous =
+      prevBlueprint?.version === BLUEPRINT_VERSION
+        ? prevBlueprint.slots?.[slotKey]?.learnedFromTurns
+        : undefined;
+    const priorTurns = Number(
+      previous ?? (windowTurns === 2 && hunk.changeKind === 'modified' ? 1 : 0)
+    );
+    const observations = Number(hunkTrajectories?.[hunk.id]?.observedInRecentTurns || 0);
+
     // Record / upgrade slot rule with Jev's latest decision
     next.slots[slotKey] = {
       slotKey,
@@ -402,7 +419,8 @@ export function updateBlueprint({
       confidence: dec.actionConfidence ?? 0,
       boundaryConfidence: dec.boundaryConfidence ?? 0,
       sourceConfidence: dec.sourceConfidence ?? 0,
-      learnedFromTurns: Math.max(Number(existing?.learnedFromTurns || 0), Number(windowTurns || 1)),
+      learnedFromTurns:
+        priorTurns >= 3 ? priorTurns : Math.min(3, Math.max(observations, priorTurns + 1)),
       typicalDeltaChars: existing
         ? Math.round((Number(existing.typicalDeltaChars || deltaChars) + deltaChars) / 2)
         : deltaChars,

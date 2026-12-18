@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.6.4
+//@display-name Jevcache v0.6.5
 //@api 3.0
-//@version 0.6.4
+//@version 0.6.5
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.6.4';
+const VERSION = '0.6.5';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -818,34 +818,25 @@ const JEV_INPUT_PRICE_PER_TOKEN = 0.042 / 1_000_000;
 const BOUNDARY_ORDER = ['L0_line', 'L1_paragraph', 'L2_section', 'L3_parent', 'L4_message'];
 
 const ACTION_CRITERIA = Object.freeze({
-  relocate_to_tail:
-    'Dynamic or turn-updated context (lorebook trigger, status window, tracker, stats, memory, quest, per-turn instruction) that should be frozen in the prefix and moved to the tail delta section.',
-  ignore_keep_frozen:
-    'Trivial noise with no meaningful semantic impact (whitespace, line-break tweak, formatting glitch, ephemeral timestamp/counter) where keeping the previous prefix verbatim is safe without appending anything.',
-  rebase_reset:
-    'Major structural rewrite (system prompt or preset overhaul, character swap, massive deletion or rewrite of prior conversation) where freezing the old prefix would seriously confuse the assistant.',
+  relocate_to_tail: 'Freeze prefix, append update',
+  ignore_keep_frozen: 'Harmless noise only',
+  rebase_reset: 'Unsafe to reuse prefix',
 });
 
 const SOURCE_CRITERIA = Object.freeze({
-  lorebook: 'World info, lorebook entry, setting/faction/character background triggered by keywords.',
-  status_tracker: 'Status window, RPG stats, HP/MP, time/date, location, affection, inventory, quest tracker.',
-  memory_summary: 'Long-term memory, past event summary, recap, compressed conversation history.',
-  system_directive: 'System prompt rules, preset guidelines, OOC/author note, formatting or style instructions.',
-  persona_character: 'Main character profile, user persona sheet, core relationship/appearance definition.',
-  chat_correction: 'Edited or revised turn inside the prior chat conversation history.',
-  other_dynamic: 'Other dynamic reference material that does not fit the categories above.',
+  lorebook: 'Triggered lore',
+  status_tracker: 'Stats, inventory, location',
+  memory_summary: 'History or recap',
+  system_directive: 'Rules or instructions',
+  persona_character: 'Persona or profile',
+  chat_correction: 'Edited chat turn',
+  other_dynamic: 'Other context',
 });
 
 const CONTRADICTION_CRITERIA = Object.freeze({
-  true: 'Keeping the outdated version in the earlier prefix while appending the updated version at the tail is likely to cause severe semantic contradiction or model confusion.',
-  false: 'A clear tail update instruction stating that the latest block supersedes earlier text is sufficient for the assistant to follow accurately.',
+  true: 'Severe conflict',
+  false: 'Tail update suffices',
 });
-
-const PRIORITY_CRITERIA = Object.freeze([
-  'Low priority background reference',
-  'Standard updated context for this turn',
-  'Critical current state or mandatory instruction for this turn',
-]);
 
 function truncatePreview(text, maxChars) {
   const s = typeof text === 'string' ? text : '';
@@ -921,7 +912,7 @@ function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = null) {
 
   for (let attempt = 0; attempt < 4; attempt++) {
     state = {
-      task: 'Optimize RisuAI prompt caching by analyzing the 3-turn prompt stability profile and judging prefix diffs to pick optimal reusable slot rules and self-contained boundary blocks.',
+      task: 'Optimize RisuAI prompt caching. For hN use state.hunks[N], promptStability3Turns and threeTurnHistory when available. Relocate meaningful updates, ignore only trivial noise and reset for major rewrites. Choose the smallest self-contained tail candidate (prefer L0-L2). Identify the source and assess conflict if the frozen prefix retains "before" and the tail explicitly supersedes it with "after".',
       ...(compactProfile ? { promptStability3Turns: compactProfile } : {}),
       hunks: hunks.map((h) =>
         serializeHunkForState(
@@ -938,7 +929,7 @@ function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = null) {
       const prefix = `h${i}`;
       questions[`${prefix}_action`] = {
         type: 'choice',
-        instructions: `Using state.promptStability3Turns and state.hunks[${i}].threeTurnHistory (when present), for hunk "${h.id}" (role=${h.role}, changeKind=${h.changeKind}), should we freeze the prefix and relocate this change to the tail, ignore it as trivial noise, or rebase/reset the cache?`,
+        instructions: `Cache action for ${prefix}?`,
         criteria: ACTION_CRITERIA,
       };
 
@@ -946,31 +937,25 @@ function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = null) {
       if (cands.length > 1 && h.changeKind !== 'removed') {
         const boundaryCriteria = {};
         for (const c of cands) {
-          boundaryCriteria[c.level] = c.description || `Candidate boundary ${c.level} (${c.text.length} chars)`;
+          boundaryCriteria[c.level] = `${c.text.length} chars`;
         }
         questions[`${prefix}_boundary`] = {
           type: 'choice',
-          instructions: `For hunk "${h.id}", choose the smallest candidate boundary in state.hunks[${i}].candidates that remains completely self-contained and understandable when relocated to a tail reference block. Strongly prefer compact blocks (L0_line / L1_paragraph / L2_section) to avoid wasting delta tokens.`,
+          instructions: `Smallest complete block for ${prefix}?`,
           criteria: boundaryCriteria,
         };
       }
 
       questions[`${prefix}_source`] = {
         type: 'choice',
-        instructions: `For hunk "${h.id}", what kind of prompt source did this changed content originate from?`,
+        instructions: `Source of ${prefix}?`,
         criteria: SOURCE_CRITERIA,
       };
 
       questions[`${prefix}_contradiction`] = {
         type: 'noul',
-        instructions: `For hunk "${h.id}", would keeping state.hunks[${i}].before frozen in the earlier prefix while appending state.hunks[${i}].after at the end cause severe model confusion?`,
+        instructions: `Conflict after updating ${prefix}?`,
         criteria: CONTRADICTION_CRITERIA,
-      };
-
-      questions[`${prefix}_priority`] = {
-        type: 'score',
-        instructions: `For hunk "${h.id}", how critical is this changed block for generating the immediate next reply?`,
-        criteria: PRIORITY_CRITERIA,
       };
     }
 
@@ -1327,7 +1312,14 @@ function interpretHunkDecision(hunk, answers, index, settings) {
   const strongOverrideWarning = contradictionProb >= contradictionWarn;
   const severeContradiction = contradictionProb >= contradictionRebase;
 
-  const priorityScore = Number.isFinite(Number(priorityAns?.score)) ? Number(priorityAns.score) : 1;
+  const priorityScore =
+    priorityAns?.score != null && Number.isFinite(Number(priorityAns.score))
+      ? Number(priorityAns.score)
+      : strongOverrideWarning ||
+          sourceCategory === 'status_tracker' ||
+          sourceCategory === 'system_directive'
+        ? 2
+        : 1;
 
   return {
     hunkId: hunk.id,
@@ -1446,6 +1438,13 @@ const TAIL_MUTATING_ACTION_CRITERIA = Object.freeze({
     'Ephemeral or completely turn-specific prompt block that is rewritten from scratch every turn or must stay verbatim at the very end of the prompt.',
 });
 
+const TAIL_UPDATE_MODE_CRITERIA = Object.freeze({
+  append_only: 'Chronological growing log or memory summary',
+  replace_state: 'Current mutable state (HP, inventory, location, stats) where deletions matter',
+  retrieval_set: 'Re-ranked retrieved memories or dynamic RAG snippets',
+  static_reference: 'Stable reference, lore, or rules',
+});
+
 const TAIL_ROLE_CRITERIA = Object.freeze({
   system:
     'Reference, memory, lore, rules, or system-framed context that works cleanly as role="system" inside the leading systemInstruction cache zone.',
@@ -1525,11 +1524,21 @@ function buildTailLayoutPayload(candidateSlots, contextInfo = {}, settings = nul
         criteria: slot.isStatic ? TAIL_STATIC_ACTION_CRITERIA : TAIL_MUTATING_ACTION_CRITERIA,
       };
 
-      questions[`${prefix}_role`] = {
-        type: 'choice',
-        instructions: `If slot "${prefix}" is moved into the frozen prefix, should it become role="system" (to join the leading systemInstruction cache block) or keep its original role="${slot.role}"?`,
-        criteria: TAIL_ROLE_CRITERIA,
-      };
+      if (slot.role !== 'system' && !slot.reviewAssistant) {
+        questions[`${prefix}_role`] = {
+          type: 'choice',
+          instructions: `If slot "${prefix}" is moved into the frozen prefix, should it become role="system" (to join the leading systemInstruction cache block) or keep its original role="${slot.role}"?`,
+          criteria: TAIL_ROLE_CRITERIA,
+        };
+      }
+
+      if (!slot.isStatic) {
+        questions[`${prefix}_update_mode`] = {
+          type: 'choice',
+          instructions: `How does slot ${prefix} change across turns?`,
+          criteria: TAIL_UPDATE_MODE_CRITERIA,
+        };
+      }
 
       questions[`${prefix}_recency`] = {
         type: 'noul',
@@ -1555,6 +1564,7 @@ function interpretTailLayoutDecision(slot, answers, index) {
       role: slot?.role || 'user',
       action: 'keep_at_tail',
       hoistRole: 'keep_role',
+      updateMode: null,
       actionConfidence: 1,
       recencyProb: 1,
       locked: true,
@@ -1615,6 +1625,7 @@ function interpretTailLayoutDecision(slot, answers, index) {
         ? 'system'
         : 'keep_role';
 
+  const mode = answers?.[`${prefix}_update_mode`]?.choice;
   return {
     negOffset: slot.negOffset,
     slotIdx: slot.slotIdx,
@@ -1622,6 +1633,7 @@ function interpretTailLayoutDecision(slot, answers, index) {
     isStatic: Boolean(slot.isStatic),
     action,
     hoistRole,
+    updateMode: !slot.isStatic && Object.hasOwn(TAIL_UPDATE_MODE_CRITERIA, mode) ? mode : null,
     actionConfidence,
     recencyProb,
     locked: false,
@@ -1679,12 +1691,16 @@ async function evaluateTailLayoutWithJev({
     Boolean(contextInfo.singleTurnBaseline) &&
     decisions.every((_, i) => {
       const a = res.answers?.[`s${i}_action`];
-      const r = res.answers?.[`s${i}_role`];
-      const risk = res.answers?.[`s${i}_recency`]?.noul;
+      const probabilities = [a?.confidence, res.answers?.[`s${i}_recency`]?.noul];
+      const roleKey = `s${i}_role`;
+      if (payload.questions[roleKey]) {
+        const r = res.answers?.[roleKey];
+        if (!['keep_role', 'system'].includes(r?.choice)) return false;
+        probabilities.push(r.confidence);
+      }
       return (
         ['keep_at_tail', 'freeze_base_and_diff'].includes(a?.choice) &&
-        ['keep_role', 'system'].includes(r?.choice) &&
-        [a.confidence, r.confidence, risk].every((x) => Number.isFinite(x) && x >= 0 && x <= 1)
+        probabilities.every((x) => Number.isFinite(x) && x >= 0 && x <= 1)
       );
     });
   let kept = Number(contextInfo.estimatedPostTokens || 0);
@@ -3729,7 +3745,7 @@ function freezeHeavyKeptTailSlots(
       continue;
     }
     if (matchesExplicitKeepWithoutBalloon(rawMsg, kIdx, tok, approved)) continue;
-    candidates.push({ pos, kIdx, rawMsg, tok });
+    candidates.push({ pos, kIdx, rawMsg, tok, updateMode: approved?.updateMode ?? null });
   }
 
   if (candidates.length === 0) {
@@ -3826,6 +3842,7 @@ function freezeHeavyKeptTailSlots(
       hoistRole,
       dynamicAppend: true,
       signature,
+      updateMode: cand.updateMode,
       actionConfidence: 1,
       recencyProb: 0.2,
     };
@@ -3838,6 +3855,7 @@ function freezeHeavyKeptTailSlots(
       hoistRole,
       dynamicAppend: true,
       signature,
+      updateMode: planSlot.updateMode,
       baseMessage: cloneMessage(cand.rawMsg),
     };
     nextTailPlan.slots.push(planSlot);
@@ -4441,9 +4459,20 @@ function chapterDiffOffset(a, b) {
   while (i < a.length && a[i] === b[i]) i += 1;
   return i;
 }
+function hasStaleCarriedChapters(prev, meta) {
+  const memos = prev?.carriedChapterMemos;
+  if (!Array.isArray(memos) || !memos.length) return false;
+  return memos.some((memo) =>
+    !meta?.allChatIds?.has(memo) ||
+    meta.disabledChatIds?.has(memo) ||
+    !(meta.chatIdToHash instanceof Map) ||
+    !prev.chapterSourceHashes?.[memo] ||
+    meta.chatIdToHash.get(memo) !== prev.chapterSourceHashes[memo]
+  );
+}
 
 function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
-  const { old, found, pinned, reject, debug } = options;
+  const { old, found, pinned, reject, debug, prevSourceHashes, prevCarried } = options;
   const prev = historyRun(prior, partitionMessages(prior, ids, meta), post).map((i) => prior[i]);
   const curr = run.map((i) => clean[i]);
   if (prev.length < 2) return reject('short_prev');
@@ -4514,6 +4543,11 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     return fail('alignment', after, end, { end, start, shift, offset });
   }
 
+  const priorCarried = new Set(Array.isArray(prevCarried) ? prevCarried : []);
+  const live = [];
+  const carried = [];
+  let exactMatchCount = 0;
+  let newCarryCount = 0;
   const messages = clean.slice();
   for (let j = start; j < curr.length; j += 1) {
     const m = curr[j];
@@ -4528,22 +4562,58 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     let content = m.content;
     if (close) content = content.slice(0, close.index + 2) + next + content.slice(close.index + 2 + len);
     content = content.slice(0, at) + next + content.slice(at + len);
-    const projected = { ...m, content };
+    let projected = { ...m, content };
     messages[run[j]] = projected;
     if (j > end) continue;
     const p = prev[j + shift];
     if (p.memo !== m.memo) return reject('memo', j + 1);
-    if (p.content !== content) {
-      const tag = before[j + shift];
-      const off = chapterDiffOffset(p.content, content);
-      const tailDiff = off >= (tag.close?.index ?? p.content.trimEnd().length);
-      const stop = off < tag.open[0].length ? 'attributes' : 'body';
-      return reject(stop, j + 1, { off, prevLen: p.content.length, currLen: content.length, tailDiff });
+    if (p.content === content) {
+      exactMatchCount += 1;
+    } else {
+      const prevHash = prevSourceHashes?.[m.memo];
+      const currHash = meta?.chatIdToHash instanceof Map ? meta.chatIdToHash.get(m.memo) : null;
+      const sourceUnchanged = Boolean(prevHash && currHash && prevHash === currHash);
+      const isPriorCarried = priorCarried.has(m.memo);
+      const isRecentAging =
+        !isPriorCarried &&
+        j >= Math.max(start, end - 3) &&
+        newCarryCount < 2 &&
+        (end - start < 2 || exactMatchCount > 0);
+      if (sourceUnchanged && (isPriorCarried || isRecentAging)) {
+        live.push([run[j], projected]);
+        carried.push(m.memo);
+        if (!isPriorCarried) newCarryCount += 1;
+        messages[run[j]] = projected = { ...m, content: p.content };
+      } else {
+        const tag = before[j + shift];
+        const off = chapterDiffOffset(p.content, content);
+        const tailDiff = off >= (tag.close?.index ?? p.content.trimEnd().length);
+        const stop = off < tag.open[0].length ? 'attributes' : 'body';
+        const extra = { off, prevLen: p.content.length, currLen: content.length, tailDiff };
+        // Preserve the legacy diagnostic shape when neither side has DB hash metadata.
+        if (debug && stop === 'body' && (prevSourceHashes || meta?.chatIdToHash instanceof Map)) {
+          const a = p.content.length - off;
+          const b = content.length - off;
+          let s = 0;
+          while (
+            s < Math.min(a, b) &&
+            p.content[p.content.length - 1 - s] === content[content.length - 1 - s]
+          ) s += 1;
+          Object.assign(extra, {
+            commonSuffixLen: s,
+            deletedLen: a - s,
+            insertedLen: b - s,
+            diffType: a === s ? 'insert' : b === s ? 'delete' : 'replace',
+            sourceHashMatch: prevHash && currHash ? prevHash === currHash : null,
+          });
+        }
+        return reject(stop, j + 1, extra);
+      }
     }
     if (p.name !== m.name) return reject('name', j + 1);
     if (messageFingerprint(p) !== messageFingerprint(projected)) return reject('metadata', j + 1);
   }
-  return { messages, ord, step };
+  return { messages, ord, step, live, carried };
 }
 function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debug = false) {
   const old = prev?.historyCutoff ?? null;
@@ -4570,24 +4640,61 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
     return drop.size > 0 ? list.filter((_, i) => !drop.has(i)) : list;
   };
 
+  const prevSourceHashes = prev?.chapterSourceHashes || null;
+  const currChapterHashes = meta?.chatIdToHash instanceof Map ? {} : null;
   let numbered = null;
-  const done = (anchor = null, dropIndices = [], cutoffDiag = null) => ({
-    clean: strip((anchor?.chapters && numbered) || clean, dropIndices),
-    original: raw,
-    state: { ...state, historyCutoff: anchor },
-    changed: anchor !== old,
-    removedCount: dropIndices.length,
-    sourceTokens: rawSize
-      ? rawSize - dropIndices.reduce((n, idx) => n + messageContentTokens(clean[idx]), 0)
-      : 0,
-    ...(cutoffDiag ? { cutoffDiag } : {}),
-  });
+  let live = [];
+  let carried = [];
+  const select = (anchor) => {
+    if (!anchor?.chapters || !numbered) return clean;
+    // A fresh cutoff uses live projected text after verifying the overlap.
+    if (anchor !== old) {
+      for (const [idx, message] of live) numbered[idx] = message;
+    }
+    return numbered;
+  };
+  const done = (anchor = null, dropIndices = [], cutoffDiag = null) => {
+    const nextCarried = anchor && anchor === old
+      ? (hash === prev?.lastRawHash ? prev.carriedChapterMemos : carried) || []
+      : [];
+    if (currChapterHashes && prevSourceHashes) {
+      for (const memo of nextCarried) {
+        if (prevSourceHashes[memo]) currChapterHashes[memo] = prevSourceHashes[memo];
+      }
+    }
+    return {
+      clean: strip(select(anchor), dropIndices),
+      original: raw,
+      state: {
+        ...state,
+        historyCutoff: anchor,
+        ...(currChapterHashes && Object.keys(currChapterHashes).length > 0
+          ? { chapterSourceHashes: currChapterHashes } : {}),
+        ...(nextCarried.length || prev?.carriedChapterMemos?.length || carried.length
+          ? { carriedChapterMemos: nextCarried } : {}),
+      },
+      changed: anchor !== old,
+      removedCount: dropIndices.length,
+      sourceTokens: rawSize
+        ? rawSize - dropIndices.reduce((n, idx) => n + messageContentTokens(clean[idx]), 0)
+        : 0,
+      ...(cutoffDiag ? { cutoffDiag } : {}),
+    };
+  };
 
   if (!enabled) return done(null, [], { stop: 'disabled', shape: 0, run: 0, shift: -1, rewritten: null });
 
   const post = validateDetectedPostCount(prior, clean, prev?.detectedPostCount, ids);
   const part = partitionMessages(clean, ids, meta);
   const run = historyRun(clean, part, post);
+  if (currChapterHashes) {
+    for (const idx of run) {
+      const m = clean[idx];
+      if (m?.role === 'assistant' && m.memo && meta.chatIdToHash.has(m.memo)) {
+        currChapterHashes[m.memo] = meta.chatIdToHash.get(m.memo);
+      }
+    }
+  }
   const active = clean[part.chatEnd];
   const rescuedActiveId = part.rescuedAnchors.get(part.chatEnd);
   const activeId = rescuedActiveId ?? active?.memo;
@@ -4629,7 +4736,9 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
   let pinned = found >= 0 ? Math.min(found, old.pinned) : 0;
   let from = found >= 0 ? found : 0;
   const keep = (cutoffDiag = null) =>
-    found >= 0 ? done(old, run.slice(pinned, from)) : done(null, [], cutoffDiag);
+    found >= 0
+      ? done(old, run.slice(pinned, from), proj?.diffType ? cutoffDiag : null)
+      : done(null, [], cutoffDiag);
 
   if (chapters && prior.length && (!old || old.chapters)) {
     const reject = (stop, ch, extra) => {
@@ -4637,11 +4746,10 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
       return null;
     };
     const result = projectNumberedChapters(clean, run, prior, ids, meta, post, {
-      old, found, pinned, reject, debug,
+      old, found, pinned, reject, debug, prevSourceHashes,
+      prevCarried: prev?.carriedChapterMemos || null,
     });
-    numbered = result?.messages;
-    ord = result?.ord;
-    step = result?.step;
+    if (result) ({ messages: numbered, ord, step, live, carried } = result);
   }
 
   if (detectContinueRequest(clean, prior, ids, meta)) {
@@ -4649,7 +4757,10 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
     return { ...keep(diag('continue')), original, changed: false, transient: true };
   }
 
-  if (hash === prev?.lastRawHash) return keep(diag('identical'));
+  if (hash === prev?.lastRawHash) {
+    if (hasStaleCarriedChapters(prev, meta)) return done(null, [], diag('stale_carry'));
+    return keep(diag('identical'));
+  }
   if (old?.chapters && !chapters) return done(null, [], diag('shape_changed'));
   if (run.length - from < minRun) return keep(diag('short_run'));
 
@@ -4752,6 +4863,7 @@ function extractChatMetaFromChatObj(chatObj) {
   const disabledChatIds = new Set();
   const storeTurnFingerprints = new Set();
   const chatIdToIndex = new Map();
+  const chatIdToHash = new Map();
   const recentTexts = [];
   let lastActiveUserData = '';
   let lastActiveUserChatId = '';
@@ -4778,6 +4890,7 @@ function extractChatMetaFromChatObj(chatObj) {
       allChatIds.add(cid);
       chatIdToIndex.set(cid, i);
       if (isDis) disabledChatIds.add(cid);
+      else if (typeof entry.data === 'string') chatIdToHash.set(cid, hashText(entry.data));
     }
     if (!isDis && typeof entry.data === 'string' && entry.data.trim()) {
       const trimmedData = entry.data.trim();
@@ -4799,6 +4912,7 @@ function extractChatMetaFromChatObj(chatObj) {
     disabledChatIds,
     storeTurnFingerprints,
     chatIdToIndex,
+    chatIdToHash,
     recentTexts,
     lastActiveUserData,
     lastActiveUserChatId,
@@ -8395,7 +8509,7 @@ function extractFrozenTailSlotDiffs(
     const filtered = filterReorderedFrozenTailHunks(rawTextHunks, currText, {
       baseText,
       slotNeg: neg,
-      suppressRemovedFragments: isRollingMemory,
+      suppressRemovedFragments: isRollingMemory && slot.updateMode !== 'replace_state',
     });
     if (filtered.baselineRefs.length > 0) {
       baselineRefs.push(...filtered.baselineRefs);
@@ -8449,6 +8563,7 @@ function extractFrozenTailSlotDiffs(
         isFrozenTailSlot: true,
         tailNegOffset: neg,
         tailSlotAction: slot.action || 'freeze_base_and_diff',
+        updateMode: slot.updateMode ?? null,
         bLineStart: th.bLineStart,
         role: cm.role || 'system',
         memo: cm.memo || null,
@@ -8812,11 +8927,17 @@ function buildThreeTurnProfile({
   for (const h of diffSummary?.hunks || []) {
     const slotKey = computeSlotKey(h);
     const transitions = historyBySlot.get(slotKey) || [];
+    const observations = new Set(transitions.map((t) => t.turnSeq)).size;
+    const bodyHistory =
+      h.inPreChat &&
+      slotKey === `${h.role || 'system'}:${h.messageIndex}:body` &&
+      perSegStatus[h.messageIndex]?.mutations === 2;
+    const slotHits = bodyHistory ? 3 : observations;
     hunkTrajectories[h.id] = {
       slotKey,
-      observedInRecentTurns: transitions.length,
+      observedInRecentTurns: slotHits,
       windowTurns: turnCount,
-      isHabitualVolatile: transitions.length >= 2,
+      isHabitualVolatile: slotHits >= 2,
       recentTransitions: transitions.slice(-3),
     };
   }
@@ -8932,6 +9053,7 @@ function updateBlueprint({
   hunks,
   decisions,
   windowTurns,
+  hunkTrajectories = {},
   resolvedModel,
   nowMs = Date.now(),
 }) {
@@ -8964,6 +9086,16 @@ function updateBlueprint({
       continue;
     }
 
+    // Count each turn once, even when several hunks share the slot.
+    const previous =
+      prevBlueprint?.version === BLUEPRINT_VERSION
+        ? prevBlueprint.slots?.[slotKey]?.learnedFromTurns
+        : undefined;
+    const priorTurns = Number(
+      previous ?? (windowTurns === 2 && hunk.changeKind === 'modified' ? 1 : 0)
+    );
+    const observations = Number(hunkTrajectories?.[hunk.id]?.observedInRecentTurns || 0);
+
     // Record / upgrade slot rule with Jev's latest decision
     next.slots[slotKey] = {
       slotKey,
@@ -8977,7 +9109,8 @@ function updateBlueprint({
       confidence: dec.actionConfidence ?? 0,
       boundaryConfidence: dec.boundaryConfidence ?? 0,
       sourceConfidence: dec.sourceConfidence ?? 0,
-      learnedFromTurns: Math.max(Number(existing?.learnedFromTurns || 0), Number(windowTurns || 1)),
+      learnedFromTurns:
+        priorTurns >= 3 ? priorTurns : Math.min(3, Math.max(observations, priorTurns + 1)),
       typicalDeltaChars: existing
         ? Math.round((Number(existing.typicalDeltaChars || deltaChars) + deltaChars) / 2)
         : deltaChars,
@@ -9700,6 +9833,7 @@ function buildTailPlanFromDecisions(
       isStatic: Boolean(slot.isStatic),
       signature: slot.signature || null,
       action: dec.action || 'keep_at_tail',
+      updateMode: dec.updateMode ?? null,
       ...(slot.reviewAssistant ? { reviewAssistant: true } : {}),
       ...(dec.budgetEligible && dec.action === 'keep_at_tail'
         ? { budgetHash: hashText(slot.currContent) }
@@ -9767,6 +9901,7 @@ function buildFrozenTailSlotsFromPlan(
       ...(Number.isInteger(s.preferredNegOffset) ? { preferredNegOffset: s.preferredNegOffset } : {}),
       role: s.role,
       action: s.action,
+      updateMode: s.updateMode ?? null,
       hoistRole: s.hoistRole || 'keep_role',
       dynamicAppend: false,
       signature: s.signature || null,
@@ -10865,9 +11000,8 @@ async function processRequestTurn(args) {
     ...(view.state.historyCutoff ? { historyCutoffActive: true } : {}),
     ...(view.removedCount > 0 ? { historyCutoffRemoved: view.removedCount } : {}),
     ...(cfg.debugLogging &&
-    result.diag?.frontTrimmed > 0 &&
-    !view.state.historyCutoff &&
-    view.cutoffDiag
+    ((result.diag?.frontTrimmed > 0 && !view.state.historyCutoff && view.cutoffDiag) ||
+      view.cutoffDiag?.proj?.diffType)
       ? { cutoffDiag: view.cutoffDiag }
       : {}),
   };
@@ -12729,6 +12863,7 @@ async function processTurnCore({
     hunks: diffSummary.hunks,
     decisions,
     windowTurns: threeTurnProfile.windowTurns,
+    hunkTrajectories: threeTurnProfile?.hunkTrajectories || {},
     resolvedModel: jevTracker.resolvedModel || workingPrev.blueprint?.resolvedModel || '',
     nowMs,
   });
@@ -12800,6 +12935,10 @@ async function processTurnCore({
     if (hunk.changeKind === 'removed') {
       const label = buildSourceLabel(hunk, decision);
       blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.shortLabel})`;
+      if (hunk.updateMode === 'replace_state') {
+        const removedSnippet = String(hunk.beforeText || '').trim().slice(0, 400);
+        if (removedSnippet) blockText += `\n${removedSnippet}`;
+      }
     } else {
       selectedCandidate =
         (hunk.candidates || []).find((c) => c.level === decision.boundaryLevel) ||
@@ -12844,14 +12983,16 @@ async function processTurnCore({
   // ============================================================================
   let refinedTightenedCount = 0;
   let refinedDroppedCount = 0;
+  const largeDelta = builtDelta.deltaTokens >= 1200 || builtDelta.deltaTokens + keptPostTokens > 1800;
+  const nearLimit =
+    nextLedger.totalDeltaTokens + builtDelta.deltaTokens >= (settings?.maxDeltaTokens ?? 16000) * 0.75;
 
   if (
     settings?.adaptiveTailRefinement !== false &&
     typeof evaluateTailRefinementFn === 'function' &&
     hasUsableProviderConfig(settings, apiKey) &&
     jevCallsUsed < maxJevCalls &&
-    (builtDelta.deltaTokens >= 900 ||
-      (builtDelta.deltaTokens + keptPostTokens > 1800 && builtDelta.deltaTokens >= 400))
+    (largeDelta || nearLimit)
   ) {
     const refineCandidates = [];
     for (const entryIdx of builtDelta.activeEntryIndices) {
@@ -12876,9 +13017,16 @@ async function processTurnCore({
       });
     }
 
-    if (refineCandidates.length >= 2) {
+    const selected = selectTopRefinementCandidates(refineCandidates);
+    const savableTokens = selected.reduce((sum, c) => {
+      const savings = c.sourceCategory === 'memory_summary'
+        ? Math.max(0, c.selectedTokens - c.minimalTokens)
+        : c.selectedTokens;
+      return sum + savings;
+    }, 0);
+    if (selected.length >= 2 && (nearLimit || (largeDelta && savableTokens >= 350))) {
       const refRes = await evaluateTailRefinementFn({
-        candidates: refineCandidates,
+        candidates: selected,
         tailContext: {
           preliminaryDeltaTokens: builtDelta.deltaTokens,
           keptPostTokens,
@@ -12890,7 +13038,7 @@ async function processTurnCore({
       recordJevStage(jevTracker, 'tail_refinement', refRes, { fatal: false });
 
       if (refRes && refRes.ok && Array.isArray(refRes.decisions)) {
-        const candByEntryId = new Map(refineCandidates.map((c) => [c.entryId, c]));
+        const candByEntryId = new Map(selected.map((c) => [c.entryId, c]));
         let changedAny = false;
         for (const rDec of refRes.decisions) {
           const entry = resolvedEntries[rDec.entryId];
@@ -17233,7 +17381,10 @@ function createJevcacheController(api, options = {}) {
         )
       );
       const recent =
-        !hookOrderShifted && !chapterAnchorInvalid && !scope.lorebookCatalogFailed
+        !hookOrderShifted &&
+        !chapterAnchorInvalid &&
+        !hasStaleCarriedChapters(prevScopeState, scope.chatMeta) &&
+        !scope.lorebookCatalogFailed
           ? recentRawCache.get(key)
           : null;
       if (recent && recent.key === cacheKey && nowMs - recent.at <= RECENT_REQUEST_TTL_MS) {

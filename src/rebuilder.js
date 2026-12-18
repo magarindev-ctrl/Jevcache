@@ -69,6 +69,7 @@ import {
   matchHunksAgainstBlueprint,
   updateBlueprint,
 } from './profiler.js';
+import { selectTopRefinementCandidates } from './jev-client.js';
 
 function createEpochId(nowMs = Date.now()) {
   return `ep-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -774,6 +775,7 @@ function buildTailPlanFromDecisions(
       isStatic: Boolean(slot.isStatic),
       signature: slot.signature || null,
       action: dec.action || 'keep_at_tail',
+      updateMode: dec.updateMode ?? null,
       ...(slot.reviewAssistant ? { reviewAssistant: true } : {}),
       ...(dec.budgetEligible && dec.action === 'keep_at_tail'
         ? { budgetHash: hashText(slot.currContent) }
@@ -841,6 +843,7 @@ function buildFrozenTailSlotsFromPlan(
       ...(Number.isInteger(s.preferredNegOffset) ? { preferredNegOffset: s.preferredNegOffset } : {}),
       role: s.role,
       action: s.action,
+      updateMode: s.updateMode ?? null,
       hoistRole: s.hoistRole || 'keep_role',
       dynamicAppend: false,
       signature: s.signature || null,
@@ -1941,9 +1944,8 @@ export async function processRequestTurn(args) {
     ...(view.state.historyCutoff ? { historyCutoffActive: true } : {}),
     ...(view.removedCount > 0 ? { historyCutoffRemoved: view.removedCount } : {}),
     ...(cfg.debugLogging &&
-    result.diag?.frontTrimmed > 0 &&
-    !view.state.historyCutoff &&
-    view.cutoffDiag
+    ((result.diag?.frontTrimmed > 0 && !view.state.historyCutoff && view.cutoffDiag) ||
+      view.cutoffDiag?.proj?.diffType)
       ? { cutoffDiag: view.cutoffDiag }
       : {}),
   };
@@ -3805,6 +3807,7 @@ async function processTurnCore({
     hunks: diffSummary.hunks,
     decisions,
     windowTurns: threeTurnProfile.windowTurns,
+    hunkTrajectories: threeTurnProfile?.hunkTrajectories || {},
     resolvedModel: jevTracker.resolvedModel || workingPrev.blueprint?.resolvedModel || '',
     nowMs,
   });
@@ -3876,6 +3879,10 @@ async function processTurnCore({
     if (hunk.changeKind === 'removed') {
       const label = buildSourceLabel(hunk, decision);
       blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.shortLabel})`;
+      if (hunk.updateMode === 'replace_state') {
+        const removedSnippet = String(hunk.beforeText || '').trim().slice(0, 400);
+        if (removedSnippet) blockText += `\n${removedSnippet}`;
+      }
     } else {
       selectedCandidate =
         (hunk.candidates || []).find((c) => c.level === decision.boundaryLevel) ||
@@ -3920,14 +3927,16 @@ async function processTurnCore({
   // ============================================================================
   let refinedTightenedCount = 0;
   let refinedDroppedCount = 0;
+  const largeDelta = builtDelta.deltaTokens >= 1200 || builtDelta.deltaTokens + keptPostTokens > 1800;
+  const nearLimit =
+    nextLedger.totalDeltaTokens + builtDelta.deltaTokens >= (settings?.maxDeltaTokens ?? 16000) * 0.75;
 
   if (
     settings?.adaptiveTailRefinement !== false &&
     typeof evaluateTailRefinementFn === 'function' &&
     hasUsableProviderConfig(settings, apiKey) &&
     jevCallsUsed < maxJevCalls &&
-    (builtDelta.deltaTokens >= 900 ||
-      (builtDelta.deltaTokens + keptPostTokens > 1800 && builtDelta.deltaTokens >= 400))
+    (largeDelta || nearLimit)
   ) {
     const refineCandidates = [];
     for (const entryIdx of builtDelta.activeEntryIndices) {
@@ -3952,9 +3961,16 @@ async function processTurnCore({
       });
     }
 
-    if (refineCandidates.length >= 2) {
+    const selected = selectTopRefinementCandidates(refineCandidates);
+    const savableTokens = selected.reduce((sum, c) => {
+      const savings = c.sourceCategory === 'memory_summary'
+        ? Math.max(0, c.selectedTokens - c.minimalTokens)
+        : c.selectedTokens;
+      return sum + savings;
+    }, 0);
+    if (selected.length >= 2 && (nearLimit || (largeDelta && savableTokens >= 350))) {
       const refRes = await evaluateTailRefinementFn({
-        candidates: refineCandidates,
+        candidates: selected,
         tailContext: {
           preliminaryDeltaTokens: builtDelta.deltaTokens,
           keptPostTokens,
@@ -3966,7 +3982,7 @@ async function processTurnCore({
       recordJevStage(jevTracker, 'tail_refinement', refRes, { fatal: false });
 
       if (refRes && refRes.ok && Array.isArray(refRes.decisions)) {
-        const candByEntryId = new Map(refineCandidates.map((c) => [c.entryId, c]));
+        const candByEntryId = new Map(selected.map((c) => [c.entryId, c]));
         let changedAny = false;
         for (const rDec of refRes.decisions) {
           const entry = resolvedEntries[rDec.entryId];

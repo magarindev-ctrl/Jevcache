@@ -1067,3 +1067,156 @@ test('v0.6.4-B2: exact chapter rejection diagnostics with and without debug', ()
   const len = baseline[4].content.length;
   check(baseline, edited, { stop: 'body', ch: 3, off: 3, prevLen: len, currLen: len, tailDiff: false });
 });
+
+test('v0.6.5-A1: DB-verified chapter aging, replay, edits and rollover', async (t) => {
+  const { hashText } = await import('../src/config.js');
+  const { resolveChatScope, rawMessagesHash } = await import('../src/scope.js');
+  const status = '<status>' + 's'.repeat(386) + '</status>\n';
+  const body = (i) => (' chapter ' + i + ' ').padEnd(7111, 'x');
+  const user = (i) => ({ role: 'user', chatId: 'u' + i, data: 'write ' + i });
+  const settings = {
+    ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false, tailOptimizationEnabled: false,
+  };
+  const chat = { id: 'aging', message: [] };
+  const api = {
+    getCurrentCharacterIndex: async () => 0,
+    getCurrentChatIndex: async () => 0,
+    getChatFromIndex: async () => chat,
+  };
+  const scope = () => resolveChatScope(api, [], settings);
+  const view = async (raw, prev) => {
+    const { chatMessageIds, chatMeta } = await scope();
+    return projectHistory(raw, raw, prev, chatMessageIds, chatMeta, 270_000, true, rawMessagesHash(raw), true);
+  };
+  const ctrl = createJevcacheController(api, { nowFn: () => 100_000 });
+  const send = (raw) => ctrl.handleBeforeRequest(raw, 'model');
+  t.after(() => ctrl.disposeTelemetry());
+  await ctrl.saveSettings(settings);
+  await ctrl.saveApiKey('sk-or-v1-test');
+
+  for (const once of ['', '<mood>live</mood>']) {
+    let prev = null;
+    for (let turn = 0; turn <= 10; turn += 1) {
+      const last = 12 + turn;
+      chat.message = [];
+      for (let i = 1; i <= last; i += 1) {
+        chat.message.push(user(i), { role: 'char', chatId: 'a' + i, data: body(i) + status + once });
+      }
+      const active = user(last + 1);
+      chat.message.push(active);
+      const hist = Array.from({ length: 12 }, (_, j) => {
+        const i = turn + j + 1;
+        const content = '<' + (j + 1) + '>' + body(i) + (j >= 10 ? status : '') + (j === 11 ? once : '');
+        return { role: 'assistant', memo: 'a' + i, removable: true, content };
+      });
+      const raw = [...PRE_CHAT, ...hist, { role: 'user', memo: active.chatId, content: active.data, removable: true }];
+      const req = {
+        ...await scope(), currRawMessages: raw, prevScopeState: prev, settings,
+        apiKey: 'sk-or-v1-test', hostContextBudget: 270_000, nowMs: 100_000 + turn * 60_000,
+      };
+      const result = await processRequestTurn(req);
+      const state = result.nextScopeState;
+      const sent = (memo) => result.messages.find((m) => m.memo === memo).content;
+      if (!turn) {
+        assert.equal(result.outcome, 'baseline_created');
+        assert.equal(sent('a11').length, 7519);
+        assert.deepEqual(state.chapterSourceHashes, Object.fromEntries(
+          chat.message.filter((e) => e.role === 'char').map((e) => [e.chatId, hashText(e.data)])
+        ));
+      } else if (turn === 1 || turn === 10) {
+        assert.equal(result.reason, 'history_cutoff');
+        assert.equal(state.historyCutoff.key, turn === 1 ? 'id:a10' : 'id:a19');
+        assert.equal(sent(hist[9].memo), '<' + (turn + 10) + '>' + body(turn + 10));
+        assert.equal(sent(hist[9].memo).length, 7115);
+        assert.equal(sent(hist[10].memo).length, 7519);
+        assert.deepEqual(state.carriedChapterMemos, []);
+      } else {
+        assert.equal(result.reason, 'sliding_window_prechat_match');
+        assert.equal(result.prefixPreserved, true);
+        assert.equal(state.historyCutoff.key, 'id:a10');
+        // The trailing active user changes each turn.
+        const frozen = prev.frozenSentPrefix.slice(0, -1);
+        assert.deepEqual(result.messages.slice(0, frozen.length), frozen);
+        assert.equal(sent('a12').length, 7519);
+        const count = once ? turn : turn - 1;
+        assert.deepEqual(state.carriedChapterMemos, Array.from({ length: count }, (_, i) => 'a' + (12 + i)));
+      }
+      const replay = await processRequestTurn({ ...req, prevScopeState: state });
+      assert.equal(replay.outcome, 'fast_path_replay');
+      assert.deepEqual(replay.messages, result.messages);
+      assert.deepEqual(replay.nextScopeState.frozenSentPrefix, state.frozenSentPrefix);
+      assert.deepEqual(replay.nextScopeState.carriedChapterMemos, state.carriedChapterMemos);
+
+      if (!once && turn <= 2) assert.deepEqual(await send(raw), result.messages);
+      if (!once && (turn === 1 || turn === 2)) {
+        const entry = chat.message.find((e) => e.chatId === hist[9].memo);
+        const saved = entry.data;
+        const edit = body(turn + 10).slice(0, -1) + '!';
+        entry.data = edit + status;
+        const changed = raw.map((m) => m.memo === entry.chatId ? { ...m, content: '<10>' + edit } : m);
+        const rejected = await view(changed, prev);
+        assert.equal(rejected.cutoffDiag.proj.ch, 10);
+        assert.equal(rejected.cutoffDiag.proj.stop, 'body');
+        assert.equal(rejected.cutoffDiag.proj.sourceHashMatch, false);
+        assert.ok(rejected.clean.find((m) => m.memo === entry.chatId).content.endsWith('!'));
+        entry.data = saved;
+
+        if (turn === 2) {
+          assert.deepEqual(await send(raw), result.messages);
+          assert.equal((await ctrl.getStats()).totalRequests, 3);
+          // Only the stripped final newline changes. The request bytes stay identical.
+          entry.data = saved.slice(0, -1) + ' ';
+          const stale = await view(raw, state);
+          assert.equal(stale.cutoffDiag.stop, 'stale_carry');
+          assert.equal(stale.cutoffDiag.proj.sourceHashMatch, false);
+          assert.equal(stale.state.historyCutoff, null);
+          assert.deepEqual(stale.state.carriedChapterMemos, []);
+          assert.deepEqual(await send(raw), raw);
+          const stats = await ctrl.getStats();
+          assert.equal(stats.totalRequests, 4);
+          assert.equal(stats.autoRebaseCount, 2);
+        }
+      }
+      prev = replay.nextScopeState;
+    }
+  }
+});
+
+test('v0.6.5-A2: global regex changes reject at chapter 1 with content-free diagnostics', async () => {
+  const { hashText } = await import('../src/config.js');
+  const body = (i) => ('private ' + i).padEnd(3000, 'x');
+  const ids = new Set(['u1', 'u2']);
+  const chatIdToHash = new Map();
+  for (let i = 1; i <= 13; i += 1) {
+    ids.add('a' + i);
+    chatIdToHash.set('a' + i, hashText(body(i)));
+  }
+  const meta = { allChatIds: ids, chatIdToHash };
+  const make = (first, suffix) => [
+    ...PRE_CHAT,
+    ...Array.from({ length: 12 }, (_, j) => ({
+      role: 'assistant', memo: 'a' + (first + j),
+      content: '<' + (j + 1) + '>' + body(first + j) + suffix + '</' + (j + 1) + '>',
+    })),
+    { role: 'user', memo: 'u' + first, content: 'write ' + first },
+  ];
+  for (const [before, after, diffType] of [['xx', '', 'delete'], ['', 'xx', 'insert'], ['xx', 'y', 'replace']]) {
+    const prior = make(1, before);
+    const raw = make(2, after);
+    const base = projectHistory(prior, prior, null, ids, meta, null, true, 'h0');
+    for (const [debug, hasPriorHashes] of [[false, true], [true, true], [true, false]]) {
+      const prev = { ...(hasPriorHashes && base.state), lastRawMessages: prior, lastRawHash: 'h0' };
+      const view = projectHistory(raw, raw, prev, ids, meta, null, true, 'h1', debug);
+      assert.equal(view.state.historyCutoff, null);
+      assert.deepEqual(view.clean, raw);
+      assert.deepEqual(view.cutoffDiag.proj, {
+        stop: 'body', ch: 1, off: 3003, prevLen: 3007 + before.length,
+        currLen: 3007 + after.length, tailDiff: !before,
+        ...(debug && {
+          commonSuffixLen: 4, deletedLen: before.length, insertedLen: after.length,
+          diffType, sourceHashMatch: hasPriorHashes ? true : null,
+        }),
+      });
+    }
+  }
+});
