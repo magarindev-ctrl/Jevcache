@@ -1931,6 +1931,12 @@ export async function processRequestTurn(args) {
     ...(view.state.historyBudgetReactiveOnly ? { historyBudgetReactiveOnly: true } : {}),
     ...(view.state.historyCutoff ? { historyCutoffActive: true } : {}),
     ...(view.removedCount > 0 ? { historyCutoffRemoved: view.removedCount } : {}),
+    ...(cfg.debugLogging &&
+    result.diag?.frontTrimmed > 0 &&
+    !view.state.historyCutoff &&
+    view.cutoffDiag
+      ? { cutoffDiag: view.cutoffDiag }
+      : {}),
   };
   const finish = () => {
     if (result.outcome === 'auto_rebase' && state.tailPlan && state.tailOptimizationEnabled) {

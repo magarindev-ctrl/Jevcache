@@ -63,6 +63,16 @@ export function createDefaultStats() {
     relocatedBlocksCount: 0,
     refDeduplicatedCount: 0,
     lastResolvedModel: '',
+    serverUsageCount: 0,
+    serverPromptTokens: 0,
+    serverCachedTokens: 0,
+    serverCacheWriteTokens: 0,
+    lastServerHitPct: null,
+    lastServerModel: null,
+    lastServerPromptTokens: null,
+    lastServerCachedTokens: null,
+    lastServerCostUsd: null,
+    lastServerEvidence: null,
     lastUpdatedAt: null,
   };
 }
@@ -379,6 +389,20 @@ export function createStorage(api) {
     async clearLogs() {
       return enqueue(async () => {
         await writePluginJson(STORAGE_KEYS.logs, []);
+      });
+    },
+
+    // --- Device-local response badge cache (hashes + numbers only, max 30 entries) ---
+    async getResponseBadges() {
+      const raw = await readLocalJson(STORAGE_KEYS.localBadges, []);
+      return Array.isArray(raw) ? raw : [];
+    },
+
+    async saveResponseBadges(list) {
+      return enqueue(async () => {
+        const trimmed = Array.isArray(list) ? list.slice(0, 30) : [];
+        await writeLocalJson(STORAGE_KEYS.localBadges, trimmed);
+        return trimmed;
       });
     },
   };

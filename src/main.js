@@ -28,6 +28,7 @@ import {
   sealPostPreChatSystemRoles,
 } from './scope.js';
 import { processRequestTurn } from './rebuilder.js';
+import { createCacheTelemetry } from './telemetry.js';
 import { createSettingsUI } from './ui.js';
 
 function summarizeMessageShape(messages) {
@@ -117,6 +118,7 @@ export function createJevcacheController(api, options = {}) {
   const recentRawCache = new Map();
   const pendingByScope = new Map();
   const emitted = new Map();
+  const telemetry = createCacheTelemetry({ api, storage, nowFn });
   const hookStatus = options.hookStatus || {
     registrationState: 'direct',
     rebindFailedCount: 0,
@@ -260,11 +262,19 @@ export function createJevcacheController(api, options = {}) {
             },
           };
         }
-        return pass(
-          'reentrant_own_output_sealed',
-          [...cloneMessages(messages.slice(0, rawLeadSys)), ...tail.messages],
-          extra
-        );
+        const sealedOut = [...cloneMessages(messages.slice(0, rawLeadSys)), ...tail.messages];
+        const outObs = telemetry.observeOutbound({
+          scopeKey: key,
+          messages: sealedOut,
+          outcome: 'reentrant_own_output_sealed',
+          settings,
+        });
+        if (settings.debugLogging && extra) {
+          extra.room = outObs.room;
+          extra.attempt = outObs.attempt;
+          extra.prefix = outObs.outbound;
+        }
+        return pass('reentrant_own_output_sealed', sealedOut, extra);
       }
 
       if (evaluateLightweightAuxiliaryGuard(messages, scope, prevScopeState, modelMode)) {
@@ -302,7 +312,14 @@ export function createJevcacheController(api, options = {}) {
           ? recentRawCache.get(key)
           : null;
       if (recent && recent.key === cacheKey && nowMs - recent.at <= RECENT_REQUEST_TTL_MS) {
-        return cloneMessages(recent.messages);
+        const replayed = cloneMessages(recent.messages);
+        telemetry.observeOutbound({
+          scopeKey: key,
+          messages: replayed,
+          outcome: 'recent_replay',
+          settings,
+        });
+        return replayed;
       }
 
       const result = await processRequestTurn({
@@ -431,10 +448,20 @@ export function createJevcacheController(api, options = {}) {
         }
       });
 
+      const outObs = telemetry.observeOutbound({
+        scopeKey: key,
+        messages: result.messages,
+        outcome: result.outcome,
+        settings,
+      });
+
       if (settings.debugLogging) {
         const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
         const diagPayload = {
           ...(result.diag || {}),
+          room: outObs.room,
+          attempt: outObs.attempt,
+          prefix: outObs.outbound,
           lbCatalog: scope.lorebookEntries.length,
           ...(scope.lorebookCatalogFailed ? { lbFailed: true } : {}),
           hookOrder,
@@ -528,6 +555,7 @@ export function createJevcacheController(api, options = {}) {
     await storage.deleteScopeState(scope.scopeKey);
     recentRawCache.clear();
     emitted.delete(scope.scopeKey);
+    telemetry.resetScope(scope.scopeKey);
     if (onManualReset) {
       try {
         await onManualReset();
@@ -575,10 +603,55 @@ export function createJevcacheController(api, options = {}) {
 
   const controller = {
     handleBeforeRequest,
+    handleChatOutput: (event) => {
+      try {
+        telemetry.signalOutput(event, 0);
+      } catch {
+        // Ignore telemetry errors
+      }
+    },
+    handleAfterRequest: (content, type) => {
+      try {
+        if (!type || type === 'model') {
+          telemetry.signalOutput(null, 0, typeof content === 'string' ? content : '');
+        }
+      } catch {
+        // Ignore telemetry errors
+      }
+      return content;
+    },
+    handleScriptOutput: (content) => {
+      try {
+        telemetry.signalOutput(null, 600, typeof content === 'string' ? content : '', {
+          allowUnscopedDisplayBind: true,
+        });
+      } catch {
+        // Ignore telemetry errors
+      }
+      return content;
+    },
+    handleDisplay: async (content) => {
+      try {
+        const cfg = await storage.getSettings();
+        return await telemetry.decorateDisplay(content, cfg);
+      } catch {
+        return content;
+      }
+    },
+    configureTelemetry: (cfg) => telemetry.configure(cfg),
+    requestFetchLogsPermission: () => telemetry.requestPermission(),
+    scanServerCacheNow: () => telemetry.scanNow(),
+    waitForTelemetryIdle: () => telemetry.waitForIdle(),
+    getTelemetryStatus: () => telemetry.getStatus(),
+    disposeTelemetry: () => telemetry.dispose(),
     manualResetCurrentScope,
     getCurrentScopeSummary,
     getSettings: () => storage.getSettings(),
-    saveSettings: (next) => storage.saveSettings(next),
+    async saveSettings(next) {
+      const saved = await storage.saveSettings(next);
+      telemetry.configure(saved);
+      return saved;
+    },
     getApiKey: (provider = 'openrouter') => storage.getApiKey(provider),
     async saveApiKey(keyVal, provider = 'openrouter') {
       const saved = await storage.setApiKey(keyVal, provider);
@@ -598,6 +671,7 @@ export function createJevcacheController(api, options = {}) {
       await storage.clearAllScopes();
       recentRawCache.clear();
       emitted.clear();
+      telemetry.resetScope();
       await storage.appendLog('warn', 'scope.clear_all', {});
     },
     async testConnection(keyOverride, settingsOverride = null) {
@@ -845,6 +919,17 @@ export async function initJevcachePlugin(options = {}) {
     }
   }
 
+  const bootSettings = await controller.getSettings().catch(() => null);
+  if (bootSettings) {
+    controller.configureTelemetry(bootSettings);
+  }
+  const registeredHooks = {
+    chatOutput: false,
+    afterRequest: false,
+    scriptOutput: false,
+    display: false,
+  };
+
   if (await bind(false)) {
     // Because RisuAI loads v3 plugins concurrently, zero-dep Jevcache often finishes booting
     // ahead of heavier prompt-formatter or memory plugins. Re-append after startup so Jevcache
@@ -855,22 +940,84 @@ export async function initJevcachePlugin(options = {}) {
     if (secondaryRebindDelayMs > rebindDelayMs) {
       scheduleTimer(startupRebind, secondaryRebindDelayMs);
     }
+    if (!unloaded && typeof api.addRisuReplacer === 'function') {
+      try {
+        if ((await api.addRisuReplacer('afterRequest', controller.handleAfterRequest)) !== false) {
+          registeredHooks.afterRequest = true;
+        }
+      } catch {
+        // Ignore if host lacks afterRequest replacer
+      }
+    }
+  }
+
+  if (!unloaded && typeof api.addRisuChatListener === 'function') {
+    try {
+      if ((await api.addRisuChatListener('output', controller.handleChatOutput)) !== false) {
+        registeredHooks.chatOutput = true;
+      }
+    } catch {
+      // Ignore if chat listener unavailable
+    }
+  }
+  if (!unloaded && !registeredHooks.chatOutput && typeof api.addRisuScriptHandler === 'function') {
+    try {
+      if ((await api.addRisuScriptHandler('output', controller.handleScriptOutput)) !== false) {
+        registeredHooks.scriptOutput = true;
+      }
+    } catch {
+      // Ignore if script output handler unavailable
+    }
+  }
+
+  if (!unloaded && typeof api.addRisuScriptHandler === 'function') {
+    try {
+      if ((await api.addRisuScriptHandler('display', controller.handleDisplay)) !== false) {
+        registeredHooks.display = true;
+      }
+    } catch {
+      // Ignore if display script handler unavailable
+    }
+  }
+
+  if (
+    !unloaded &&
+    options.autoRequestFetchLogs !== false &&
+    bootSettings?.enabled !== false &&
+    bootSettings?.serverCacheTelemetry !== false &&
+    typeof api.getFetchLogs === 'function' &&
+    typeof api.requestPluginPermission === 'function'
+  ) {
+    void controller.requestFetchLogsPermission().catch(() => {});
   }
 
   if (typeof api.onUnload === 'function') {
     await api.onUnload(async () => {
       unloaded = true;
+      controller.disposeTelemetry();
       for (const t of activeTimers) {
         clearTimeout(t);
       }
       activeTimers.clear();
+      const cleanupTasks = [];
       if (typeof api.removeRisuReplacer === 'function') {
-        try {
-          await api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest);
-        } catch {
-          // Ignore unload cleanup errors
+        cleanupTasks.push(api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest));
+        if (registeredHooks.afterRequest) {
+          cleanupTasks.push(api.removeRisuReplacer('afterRequest', controller.handleAfterRequest));
         }
       }
+      if (registeredHooks.chatOutput && typeof api.removeRisuChatListener === 'function') {
+        cleanupTasks.push(api.removeRisuChatListener('output', controller.handleChatOutput));
+      }
+      if (typeof api.removeRisuScriptHandler === 'function') {
+        if (registeredHooks.scriptOutput) {
+          cleanupTasks.push(api.removeRisuScriptHandler('output', controller.handleScriptOutput));
+        }
+        if (registeredHooks.display) {
+          cleanupTasks.push(api.removeRisuScriptHandler('display', controller.handleDisplay));
+        }
+      }
+      await Promise.allSettled(cleanupTasks);
       if (typeof api.unregisterUIPart === 'function') {
         for (const id of registeredUiIds) {
           try {

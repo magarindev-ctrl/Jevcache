@@ -2465,7 +2465,7 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
     return drop.size > 0 ? list.filter((_, i) => !drop.has(i)) : list;
   };
 
-  const done = (anchor = null, dropIndices = []) => ({
+  const done = (anchor = null, dropIndices = [], cutoffDiag = null) => ({
     clean: strip(clean, dropIndices),
     original: raw,
     state: { ...state, historyCutoff: anchor },
@@ -2474,22 +2474,38 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
     sourceTokens: rawSize
       ? rawSize - dropIndices.reduce((n, idx) => n + messageContentTokens(clean[idx]), 0)
       : 0,
+    ...(cutoffDiag ? { cutoffDiag } : {}),
   });
 
-  if (!enabled) return done();
+  if (!enabled) return done(null, [], { stop: 'disabled', shape: 0, run: 0, shift: -1, rewritten: null });
 
   const post = validateDetectedPostCount(prior, clean, prev?.detectedPostCount, ids);
   const part = partitionMessages(clean, ids, meta);
   const run = historyRun(clean, part, post);
   const active = clean[part.chatEnd];
-  const chapters =
-    part.chatStart > 0 &&
-    active?.role === 'user' &&
-    Boolean(meta?.allChatIds?.has(active.memo)) &&
-    run.every((i) => clean[i].role === 'assistant' && meta.allChatIds.has(clean[i].memo));
+  const rescuedActiveId = part.rescuedAnchors.get(part.chatEnd);
+  const activeId = rescuedActiveId ?? active?.memo;
+  const activeInStore = Boolean(meta?.allChatIds?.has(activeId));
+  const hasNonAssistant = run.some((i) => clean[i].role !== 'assistant');
+  const hasMissingHistMemo = run.some((i) => !meta?.allChatIds?.has(clean[i].memo));
+  const invalidChatOrRole = part.chatStart <= 0 || active?.role !== 'user';
+  const shape =
+    (rescuedActiveId ? 1 : 0) |
+    (!activeInStore ? 2 : 0) |
+    (hasNonAssistant ? 4 : 0) |
+    (hasMissingHistMemo ? 8 : 0) |
+    (invalidChatOrRole ? 16 : 0);
+  const diag = (stop, shift = -1, rewritten = null) => ({
+    stop,
+    shape,
+    run: run.length,
+    shift,
+    rewritten,
+  });
+  const chapters = !invalidChatOrRole && activeInStore && !hasNonAssistant && !hasMissingHistMemo;
   const minKeep = chapters ? 4 : 8;
   const minRun = minKeep + 4;
-  if (!old && run.length < minRun) return done();
+  if (!old && run.length < minRun) return done(null, [], diag('short_run'));
 
   const fp = run.map((i) => messageFingerprint(clean[i]));
   const keys = run.map((i, j) =>
@@ -2502,25 +2518,29 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
   const found = old ? unique(old.key) : -1;
   let pinned = found >= 0 ? Math.min(found, old.pinned) : 0;
   let from = found >= 0 ? found : 0;
-  const keep = () =>
-    found >= 0 ? done(old, run.slice(pinned, from)) : done();
+  const keep = (cutoffDiag = null) =>
+    found >= 0 ? done(old, run.slice(pinned, from)) : done(null, [], cutoffDiag);
 
   if (detectContinueRequest(clean, prior, ids, meta)) {
     const original = found >= 0 ? strip(raw, run.slice(pinned, from)) : raw;
-    return { ...keep(), original, changed: false, transient: true };
+    return { ...keep(diag('continue')), original, changed: false, transient: true };
   }
 
-  if (hash === prev?.lastRawHash) return keep();
-  if (old?.chapters && !chapters) return done();
-  if (run.length - from < minRun) return keep();
+  if (hash === prev?.lastRawHash) return keep(diag('identical'));
+  if (old?.chapters && !chapters) return done(null, [], diag('shape_changed'));
+  if (run.length - from < minRun) return keep(diag('short_run'));
 
   let slide = false;
+  let slideStop = null;
+  let slideShift = -1;
+  let slideRewritten = null;
   if (found < 0 && prior.length) {
     const h = detectRewrittenHistory(prior, clean, ids, {
       chatMeta: meta,
       postCountOverride: post,
     });
-    if (h.chatCleared || h.midDeletedCount) return done();
+    slideRewritten = h.rewrittenCount;
+    if (h.chatCleared || h.midDeletedCount) return done(null, [], diag('history_deleted', -1, slideRewritten));
 
     if ((old || h.frontTrimmedCount) && !h.growingMarkerShift) {
       const before = historyRun(prior, partitionMessages(prior, ids, meta), post).map((i) =>
@@ -2531,24 +2551,35 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
       );
       const shift = before.length - j - 2;
 
-      if (j >= 0 && shift > 0 && j + 2 < fp.length) {
+      if (j < 0) {
+        slideStop = 'no_adjacent_pair';
+      } else if (!(shift > 0 && j + 2 < fp.length)) {
+        slideStop = 'invalid_shift';
+        slideShift = shift;
+      } else {
+        slideShift = shift;
         // Preserve adjacent pinned opening messages before the sliding suffix.
         let k = 0;
         while (k < j && before[k] === fp[k] && before[k + shift] !== fp[k]) k += 1;
         slide = before.slice(k + shift).every((f, i) => f === fp[k + i]);
         if (slide) from = pinned = k;
+        else slideStop = 'overlap_changed';
       }
+    } else if (h.growingMarkerShift) {
+      slideStop = 'growing_marker';
     }
   }
 
-  if (old && found < 0 && !slide) return done();
-  if (chapters && !slide) return keep();
+  if (old && found < 0 && !slide) return done(null, [], diag(slideStop || 'overlap_changed', slideShift, slideRewritten));
+  if (chapters && !slide) return keep(diag(slideStop || 'no_slide', slideShift, slideRewritten));
 
   if (!slide) {
-    const view = keep();
+    const view = keep(diag(slideStop || 'budget_not_reached', slideShift, slideRewritten));
     const projected = view.sourceTokens + (prev?.historyTokenDelta || 0);
     if (!budget || reactive || projected < budget * 0.95) return view;
-    if (prev && detectReroll(view.clean, prev, ids, meta).isReroll) return view;
+    if (prev && detectReroll(view.clean, prev, ids, meta).isReroll) {
+      return keep(diag('reroll', slideShift, slideRewritten));
+    }
     if (found < 0) {
       const opening = detectPinnedOpeningCount(clean, run, meta);
       if (opening > 0) from = pinned = opening;
@@ -2557,7 +2588,9 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
 
   const sizes = run.map((i) => messageContentTokens(clean[i]));
   const total = sizes.slice(from).reduce((n, x) => n + x, 0);
-  if (run.length - from < minRun || total < 8000) return keep();
+  if (run.length - from < minRun || total < 8000) {
+    return keep(diag(run.length - from < minRun ? 'short_run' : 'small_history', slideShift, slideRewritten));
+  }
 
   let cut = run.length;
   let retained = 0;
@@ -2584,7 +2617,7 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
     cut -= 1;
   }
 
-  return keep();
+  return keep(diag('no_unique_boundary', slideShift, slideRewritten));
 }
 
 function extractChatMetaFromChatObj(chatObj) {

@@ -746,6 +746,20 @@ export function createSettingsUI(controller) {
         draft.blueprintReuseEnabled = e.target.checked;
       },
     });
+    const telemetryCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.serverCacheTelemetry !== false,
+      onChange: (e) => {
+        draft.serverCacheTelemetry = e.target.checked;
+      },
+    });
+    const badgeCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.showResponseBadge !== false,
+      onChange: (e) => {
+        draft.showResponseBadge = e.target.checked;
+      },
+    });
 
     const insertSelect = el(
       'select',
@@ -847,6 +861,14 @@ export function createSettingsUI(controller) {
       el('label', { className: 'jc-check' }, [
         lorebookPoolCheck,
         '반복 대형 동적 로어북 콘텐츠 풀 승격 (2회 이상 발동 시 캐시 풀에 동결 · 참조 태그 재사용)',
+      ]),
+      el('label', { className: 'jc-check' }, [
+        telemetryCheck,
+        'LLM 응답 실측 캐시율 자동 기록 (fetchLogs 권한으로 캐시토큰·총토큰·비용 기록)',
+      ]),
+      el('label', { className: 'jc-check' }, [
+        badgeCheck,
+        '응답 마지막 줄 좌측 하단에 [JC] 캐싱율·프리픽스·토큰 알림 박스 표시 (표시 전용 · 대화 원문 미변경)',
       ]),
       el('div', { className: 'jc-field' }, [
         el('label', { text: '변경 자료 블럭 삽입 위치' }),
@@ -1104,6 +1126,8 @@ export function createSettingsUI(controller) {
                 pinnedModel,
                 customApiUrl,
                 customModel,
+                serverCacheTelemetry,
+                showResponseBadge,
                 debugLogging,
               } = settings;
               await controller.saveSettings({
@@ -1116,6 +1140,8 @@ export function createSettingsUI(controller) {
                 pinnedModel,
                 customApiUrl,
                 customModel,
+                serverCacheTelemetry,
+                showResponseBadge,
                 debugLogging,
               });
               uiProvider = apiProvider;
@@ -1170,69 +1196,166 @@ export function createSettingsUI(controller) {
       stats.totalRequests > 0
         ? Math.round((stats.fastPathSkips / stats.totalRequests) * 100)
         : 0;
+    const teleStatus = controller.getTelemetryStatus?.() || { permissionState: 'unavailable', enabled: false };
+    const cumHitPct =
+      stats.serverPromptTokens > 0
+        ? `${((stats.serverCachedTokens * 100) / stats.serverPromptTokens).toFixed(1)}%`
+        : '미측정';
+    const lastHitText =
+      stats.lastServerEvidence === 'reported' && Number.isFinite(stats.lastServerHitPct)
+        ? `${stats.lastServerHitPct.toFixed(1)}%`
+        : '미측정';
+    const lastTokSub =
+      stats.lastServerEvidence === 'reported' &&
+      Number.isSafeInteger(stats.lastServerCachedTokens) &&
+      Number.isSafeInteger(stats.lastServerPromptTokens)
+        ? `캐시토큰 ${stats.lastServerCachedTokens.toLocaleString()}t / 총토큰 ${stats.lastServerPromptTokens.toLocaleString()}t`
+        : stats.lastServerModel
+          ? `최근 모델: ${stats.lastServerModel}`
+          : '실측 이력 없음';
+    const permLabel =
+      teleStatus.permissionState === 'granted'
+        ? '응답 로그(fetchLogs) 접근 허용됨'
+        : teleStatus.permissionState === 'denied'
+          ? '응답 로그 권한 거부됨 (버튼으로 재요청 가능)'
+          : teleStatus.permissionState === 'prompt'
+            ? '응답 로그 권한 필요 (허용 시 실측 캐싱율 기록)'
+            : '이 환경에서 getFetchLogs API 미지원';
 
-    return el('section', { className: 'jc-card' }, [
-      el('div', { className: 'jc-row' }, [
-        el('h2', { text: 'Jev usage.cost 및 캐시 유지 통계' }),
-        el('button', {
-          className: 'jc-btn danger',
-          type: 'button',
-          text: '통계 초기화',
-          onClick: async () => {
-            await controller.resetStats();
-            setStatus('warn', '통계를 초기화했습니다.');
-            await render();
-          },
+    const frag = document.createDocumentFragment();
+    frag.appendChild(
+      el('section', { className: 'jc-card' }, [
+        el('div', { className: 'jc-row' }, [
+          el('h2', { text: '실제 서버 캐시 실측 (response.cache_usage)' }),
+          el('div', { className: 'jc-header-actions' }, [
+            teleStatus.permissionState !== 'unavailable'
+              ? el('button', {
+                  className: teleStatus.permissionState === 'granted' ? 'jc-btn' : 'jc-btn primary',
+                  type: 'button',
+                  text: teleStatus.permissionState === 'granted' ? '지금 스캔' : '권한 허용 · 지금 스캔',
+                  onClick: async () => {
+                    if (teleStatus.permissionState !== 'granted') {
+                      const ok = await controller.requestFetchLogsPermission?.();
+                      if (!ok) {
+                        setStatus('warn', 'fetchLogs 권한이 거부되었습니다. 로컬 프리픽스 진단은 계속 동작합니다.');
+                        await render();
+                        return;
+                      }
+                    }
+                    const res = await controller.scanServerCacheNow?.();
+                    if (res?.matched > 0) {
+                      setStatus('ok', `실측 서버 캐시 응답 ${res.matched}건을 기록했습니다.`);
+                    } else {
+                      setStatus('warn', `새로 기록할 서버 캐시 응답이 없습니다 (${res?.reason || 'none'}).`);
+                    }
+                    await render();
+                  },
+                })
+              : null,
+          ]),
+        ]),
+        el('p', {
+          className: `jc-help ${teleStatus.permissionState === 'granted' ? 'ok' : 'warn'}`,
+          text: permLabel,
         }),
-      ]),
-      el('div', { className: 'jc-kpi-grid' }, [
-        el('div', { className: 'jc-kpi' }, [
-          el('span', { className: 'jc-kpi-label', text: '누적 Jev 비용 (usage.cost)' }),
-          el('span', { className: 'jc-kpi-val', text: formatUsd(stats.jevCostUsd) }),
-          el('span', {
-            className: 'jc-kpi-sub',
-            text: `입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok · 출력 무료`,
+        el('div', { className: 'jc-kpi-grid' }, [
+          el('div', { className: 'jc-kpi' }, [
+            el('span', { className: 'jc-kpi-label', text: '누적 실측 캐싱율' }),
+            el('span', { className: 'jc-kpi-val', text: cumHitPct }),
+            el('span', {
+              className: 'jc-kpi-sub',
+              text: `실측 ${stats.serverUsageCount || 0}회 · 캐시 ${Number(stats.serverCachedTokens || 0).toLocaleString()}t / 총 ${Number(stats.serverPromptTokens || 0).toLocaleString()}t`,
+            }),
+          ]),
+          el('div', { className: 'jc-kpi' }, [
+            el('span', { className: 'jc-kpi-label', text: '최근 턴 실측 캐싱율' }),
+            el('span', { className: 'jc-kpi-val', text: lastHitText }),
+            el('span', { className: 'jc-kpi-sub', text: lastTokSub }),
+          ]),
+          el('div', { className: 'jc-kpi' }, [
+            el('span', { className: 'jc-kpi-label', text: '최근 LLM 모델 / 캐시 기록' }),
+            el('span', { className: 'jc-kpi-val', text: stats.lastServerModel || '-' }),
+            el('span', {
+              className: 'jc-kpi-sub',
+              text:
+                (stats.serverCacheWriteTokens || 0) > 0
+                  ? `누적 캐시 쓰기 ${Number(stats.serverCacheWriteTokens).toLocaleString()}t`
+                  : stats.lastServerCostUsd != null
+                    ? `최근 요청 요금 ${formatUsd(stats.lastServerCostUsd)}`
+                    : '서버 응답 usage 기준',
+            }),
+          ]),
+        ]),
+      ])
+    );
+
+    frag.appendChild(
+      el('section', { className: 'jc-card' }, [
+        el('div', { className: 'jc-row' }, [
+          el('h2', { text: 'Jev usage.cost 및 캐시 유지 통계' }),
+          el('button', {
+            className: 'jc-btn danger',
+            type: 'button',
+            text: '통계 초기화',
+            onClick: async () => {
+              await controller.resetStats();
+              setStatus('warn', '통계를 초기화했습니다.');
+              await render();
+            },
           }),
         ]),
-        el('div', { className: 'jc-kpi' }, [
-          el('span', { className: 'jc-kpi-label', text: 'Jev 호출 / 오류' }),
-          el('span', { className: 'jc-kpi-val', text: `${stats.jevCalls} / ${stats.jevErrors}` }),
-          el('span', { className: 'jc-kpi-sub', text: `평균 지연 ${avgLatency}ms` }),
+        el('div', { className: 'jc-kpi-grid' }, [
+          el('div', { className: 'jc-kpi' }, [
+            el('span', { className: 'jc-kpi-label', text: '누적 Jev 비용 (usage.cost)' }),
+            el('span', { className: 'jc-kpi-val', text: formatUsd(stats.jevCostUsd) }),
+            el('span', {
+              className: 'jc-kpi-sub',
+              text: `입력 ${Number(stats.jevInputTokens || 0).toLocaleString()} tok · 출력 무료`,
+            }),
+          ]),
+          el('div', { className: 'jc-kpi' }, [
+            el('span', { className: 'jc-kpi-label', text: 'Jev 호출 / 오류' }),
+            el('span', { className: 'jc-kpi-val', text: `${stats.jevCalls} / ${stats.jevErrors}` }),
+            el('span', { className: 'jc-kpi-sub', text: `평균 지연 ${avgLatency}ms` }),
+          ]),
+          el('div', { className: 'jc-kpi' }, [
+            el('span', { className: 'jc-kpi-label', text: 'Fast Path 스킵 (Jev 0회)' }),
+            el('span', { className: 'jc-kpi-val', text: `${stats.fastPathSkips} (${fastRate}%)` }),
+            el('span', { className: 'jc-kpi-sub', text: `전체 처리 요청 ${stats.totalRequests}회` }),
+          ]),
+          el('div', { className: 'jc-kpi' }, [
+            el('span', { className: 'jc-kpi-label', text: '청사진 재사용 (Jev 0회)' }),
+            el('span', { className: 'jc-kpi-val', text: `${stats.blueprintReuseHits || 0}회` }),
+            el('span', { className: 'jc-kpi-sub', text: '3턴 학습 완료 슬롯 즉시 적용' }),
+          ]),
+          el('div', { className: 'jc-kpi' }, [
+            el('span', { className: 'jc-kpi-label', text: '프리픽스 바이트 유지' }),
+            el('span', { className: 'jc-kpi-val', text: `${stats.prefixKeptCount}회` }),
+            el('span', {
+              className: 'jc-kpi-sub',
+              text: `자동 리베이스 ${stats.autoRebaseCount} · 수동 ${stats.manualRebaseCount}`,
+            }),
+          ]),
+          el('div', { className: 'jc-kpi' }, [
+            el('span', { className: 'jc-kpi-label', text: '재배치 블럭 / ref 중복 생략' }),
+            el('span', {
+              className: 'jc-kpi-val',
+              text: `${stats.relocatedBlocksCount} / ${stats.refDeduplicatedCount}`,
+            }),
+            el('span', {
+              className: 'jc-kpi-sub',
+              text: stats.lastResolvedModel ? `최근 모델: ${stats.lastResolvedModel}` : '호출 이력 없음',
+            }),
+          ]),
         ]),
-        el('div', { className: 'jc-kpi' }, [
-          el('span', { className: 'jc-kpi-label', text: 'Fast Path 스킵 (Jev 0회)' }),
-          el('span', { className: 'jc-kpi-val', text: `${stats.fastPathSkips} (${fastRate}%)` }),
-          el('span', { className: 'jc-kpi-sub', text: `전체 처리 요청 ${stats.totalRequests}회` }),
-        ]),
-        el('div', { className: 'jc-kpi' }, [
-          el('span', { className: 'jc-kpi-label', text: '청사진 재사용 (Jev 0회)' }),
-          el('span', { className: 'jc-kpi-val', text: `${stats.blueprintReuseHits || 0}회` }),
-          el('span', { className: 'jc-kpi-sub', text: '3턴 학습 완료 슬롯 즉시 적용' }),
-        ]),
-        el('div', { className: 'jc-kpi' }, [
-          el('span', { className: 'jc-kpi-label', text: '프리픽스 바이트 유지' }),
-          el('span', { className: 'jc-kpi-val', text: `${stats.prefixKeptCount}회` }),
-          el('span', {
-            className: 'jc-kpi-sub',
-            text: `자동 리베이스 ${stats.autoRebaseCount} · 수동 ${stats.manualRebaseCount}`,
-          }),
-        ]),
-        el('div', { className: 'jc-kpi' }, [
-          el('span', { className: 'jc-kpi-label', text: '재배치 블럭 / ref 중복 생략' }),
-          el('span', {
-            className: 'jc-kpi-val',
-            text: `${stats.relocatedBlocksCount} / ${stats.refDeduplicatedCount}`,
-          }),
-          el('span', {
-            className: 'jc-kpi-sub',
-            text: stats.lastResolvedModel ? `최근 모델: ${stats.lastResolvedModel}` : '호출 이력 없음',
-          }),
-        ]),
-      ]),
-    ]);
+      ])
+    );
+
+    return frag;
   }
 
   function buildLogsTab(logs) {
+    const copyFallback = el('div', { className: 'jc-hidden' });
     const list = el('div', { className: 'jc-log-list' });
     if (!logs || logs.length === 0) {
       list.appendChild(el('p', { className: 'jc-help', text: '기록된 진단 로그가 없습니다.' }));
@@ -1269,10 +1392,30 @@ export function createSettingsUI(controller) {
               try {
                 await navigator.clipboard.writeText(text);
                 setStatus('ok', '마스킹된 로그를 클립보드에 복사했습니다.');
+                await render();
               } catch {
-                setStatus('warn', '클립보드 권한이 없어 복사에 실패했습니다.');
+                const box = document.createElement('textarea');
+                box.className = 'jc-input';
+                box.readOnly = true;
+                box.value = text;
+                box.style.cssText = 'width:100%;height:180px;font-size:13px;font-family:monospace;';
+                copyFallback.className = '';
+                copyFallback.replaceChildren(
+                  el('p', {
+                    className: 'jc-help warn',
+                    style: 'margin-bottom:6px;',
+                    text: '클립보드 권한이 제한되어 아래 상자에 로그를 열었습니다. 길게 눌러 전체 선택 후 복사하세요.',
+                  }),
+                  box
+                );
+                box.focus();
+                box.select();
+                try {
+                  box.setSelectionRange(0, text.length);
+                } catch {
+                  // Ignore selection range errors on older WebViews
+                }
               }
-              await render();
             },
           }),
           el('button', {
@@ -1287,6 +1430,7 @@ export function createSettingsUI(controller) {
           }),
         ]),
       ]),
+      copyFallback,
       list,
     ]);
   }
