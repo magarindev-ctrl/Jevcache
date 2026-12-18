@@ -12,13 +12,17 @@ const MOBILE_VIEWPORT_MAX_PX = 768;
 const MOBILE_BADGE_PEEK_MS = 5000;
 const DOM_RECONCILE_DEBOUNCE_MS = 80;
 const SAFE_CHAT_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
-const DOM_BADGE_STYLE_BASE =
-  'display:block;width:fit-content;max-width:100%;margin:8px auto 0 0;padding:3px 8px;' +
-  'border:1px solid rgba(148,163,184,0.45);border-radius:6px;font-size:11px;line-height:1.4;' +
-  'opacity:0.88;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;box-sizing:border-box;' +
-  'user-select:none;';
-const DOM_BADGE_STYLE_PC = `${DOM_BADGE_STYLE_BASE}white-space:nowrap;overflow-x:auto;cursor:default;`;
-const DOM_BADGE_STYLE_MOBILE = `${DOM_BADGE_STYLE_BASE}white-space:normal;word-break:break-word;cursor:pointer;`;
+const BADGE_ACCENTS = {
+  emerald: 'rgba(52,211,153,0.55)',
+  amber: 'rgba(251,191,36,0.55)',
+  rose: 'rgba(251,113,133,0.55)',
+  slate: 'rgba(148,163,184,0.45)',
+};
+const BADGE_MODE_STYLES = {
+  m0: 'padding:4px 10px;border-radius:999px;white-space:nowrap;cursor:pointer;',
+  m1: 'padding:5px 10px;border-radius:10px;white-space:normal;word-break:break-word;cursor:pointer;',
+  pc: 'padding:5px 10px;border-radius:10px;white-space:nowrap;overflow-x:auto;cursor:default;',
+};
 const LEADING_CHAPTER_TAG_RE = /^<(-?\d+)(\b[^>]*)>([\s\S]*)$/;
 const PUBLIC_MODEL_SLUG_RE =
   /^(?:(?:google|openai|anthropic|deepseek|qwen|meta-llama|mistralai|x-ai|cohere|amazon|z-ai|minimax|moonshotai|nvidia|perplexity|typesafe|models|openrouter)\/)?(?:gemini|claude|gpt|o[134]|chatgpt|deepseek|qwen|llama|mistral|mixtral|codestral|grok|glm|kimi|moonshot|command|nova|jev)[a-z0-9._-]{0,56}(?::(?:free|beta|extended|thinking|nitro|online|exacto))?$/i;
@@ -191,6 +195,9 @@ export function compareOutboundPrefix(previous, current) {
     if (currSnap[i].pin) currPins.push([i, currSnap[i].pin]);
   }
 
+  const pinStats = { pinCount: currPins.length };
+  if (currPins.length) pinStats.pinSegs = currPins.map(([i]) => i + 1);
+
   if (!previous) {
     return {
       prefixCharPct: null,
@@ -199,7 +206,7 @@ export function compareOutboundPrefix(previous, current) {
       segCount,
       mergedSegCount,
       firstDiff: null,
-      pinCount: currPins.length,
+      ...pinStats,
       pinMoved: false,
       prevTailTok: 0,
     };
@@ -237,7 +244,7 @@ export function compareOutboundPrefix(previous, current) {
       segCount,
       mergedSegCount,
       firstDiff: null,
-      pinCount: currPins.length,
+      ...pinStats,
       pinMoved,
       prevTailTok: 0,
     };
@@ -323,7 +330,7 @@ export function compareOutboundPrefix(previous, current) {
       currLen,
       diffKind,
     },
-    pinCount: currPins.length,
+    ...pinStats,
     pinMoved,
     prevTailTok,
   };
@@ -714,6 +721,44 @@ export function formatResponseBadgeLabel(badge) {
   return `[JC] 캐싱율 ${hitText} , 프리픽스 ${prefixText}, ${tokText}`;
 }
 
+function badgeTone(badge) {
+  if (badge.prefixPct == null || badge.evidence !== 'reported' || !Number.isFinite(badge.hitPct)) {
+    return 'slate';
+  }
+  if (badge.hitPct >= 70) return 'emerald';
+  return badge.hitPct >= 30 ? 'amber' : 'rose';
+}
+
+function badgeStyle(badge, mode) {
+  const accent = BADGE_ACCENTS[badgeTone(badge)];
+  return (
+    'display:block;width:fit-content;max-width:100%;margin:8px auto 0 0;' +
+    'background-color:rgba(15,23,42,0.82);color:#e2e8f0;' +
+    `border:1px solid ${accent};box-shadow:inset 0 1px 0 rgba(129,140,248,0.10);` +
+    'font-size:11px;font-weight:500;line-height:1.45;' +
+    'font-family:ui-monospace,SFMono-Regular,Menlo,monospace;' +
+    'font-variant-numeric:tabular-nums;box-sizing:border-box;user-select:none;' +
+    BADGE_MODE_STYLES[mode]
+  );
+}
+
+async function renderBadge(pill, badge, mode, prevSig = null) {
+  const text = mode === 'm0' ? '[JC]' : formatResponseBadgeLabel(badge);
+  const tone = badgeTone(badge);
+  const sig = `${mode}:${tone}:${text}`;
+  if (prevSig === sig) return;
+
+  const desiredStyle = badgeStyle(badge, mode);
+  if (typeof pill.setStyleAttribute === 'function') {
+    await pill.setStyleAttribute(desiredStyle);
+  } else if (pill.style) {
+    pill.style.cssText = desiredStyle;
+  }
+  if (typeof pill.setTextContent === 'function') await pill.setTextContent(text);
+  else pill.textContent = text;
+  if (typeof pill.setAttribute === 'function') await pill.setAttribute('x-jc-sig', sig);
+}
+
 /**
  * Format the left-bottom aligned `[JC]` cache summary badge HTML (used for `display`
  * degraded fallback when `mainDom` permission is unavailable or denied).
@@ -722,10 +767,8 @@ export function formatResponseBadgeHtml(badge) {
   const label = formatResponseBadgeLabel(badge);
   if (!label) return '';
   return (
-    '\n\n<div style="display:flex;justify-content:flex-start;margin-top:8px;">' +
-    '<span style="display:inline-block;padding:3px 8px;border:1px solid rgba(148,163,184,0.45);border-radius:6px;font-size:11px;line-height:1.4;opacity:0.85;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">' +
-    label +
-    '</span></div>'
+    '\n\n<div style="display:flex;justify-content:flex-start;">' +
+    `<span style="${badgeStyle(badge, 'pc')}">${label}</span></div>`
   );
 }
 
@@ -1076,44 +1119,21 @@ export function createCacheTelemetry({
         const pill = domPillRegistry.get(identityKey)?.pill;
         const latest = badges.find((x) => getBadgeIdentity(x) === identityKey);
         if (!pill || !latest) return;
-        const mobileNow = await detectMobileViewport();
-        if (!mobileNow) {
-          const fullText = formatResponseBadgeLabel(latest);
-          const pcSig = `pc:${fullText}`;
-          try {
-            if (typeof pill.setStyleAttribute === 'function') {
-              await pill.setStyleAttribute(DOM_BADGE_STYLE_PC);
-            } else if (pill.style) {
-              pill.style.cssText = DOM_BADGE_STYLE_PC;
-            }
-            if (typeof pill.setTextContent === 'function') await pill.setTextContent(fullText);
-            else pill.textContent = fullText;
-            if (typeof pill.setAttribute === 'function') await pill.setAttribute('x-jc-sig', pcSig);
-          } catch {
-            scheduleDomReconcile(0);
+        let mode = 'pc';
+        if (await detectMobileViewport()) {
+          let cur = domBadgeState.get(identityKey);
+          if (!cur) {
+            cur = { expanded: false, manual: false, peekTimer: null };
+            setBounded(domBadgeState, identityKey, cur, MAX_BADGE_ENTRIES);
           }
-          return;
+          clearTimerForKey(`peek:${identityKey}`);
+          cur.peekTimer = null;
+          cur.manual = true;
+          cur.expanded = !cur.expanded;
+          mode = cur.expanded ? 'm1' : 'm0';
         }
-        let cur = domBadgeState.get(identityKey);
-        if (!cur) {
-          cur = { expanded: false, manual: false, peekTimer: null };
-          setBounded(domBadgeState, identityKey, cur, MAX_BADGE_ENTRIES);
-        }
-        clearTimerForKey(`peek:${identityKey}`);
-        cur.peekTimer = null;
-        cur.manual = true;
-        cur.expanded = !cur.expanded;
-        const nextText = cur.expanded ? formatResponseBadgeLabel(latest) : '[JC]';
-        const nextSig = `${cur.expanded ? 'm1' : 'm0'}:${nextText}`;
         try {
-          if (typeof pill.setStyleAttribute === 'function') {
-            await pill.setStyleAttribute(DOM_BADGE_STYLE_MOBILE);
-          } else if (pill.style) {
-            pill.style.cssText = DOM_BADGE_STYLE_MOBILE;
-          }
-          if (typeof pill.setTextContent === 'function') await pill.setTextContent(nextText);
-          else pill.textContent = nextText;
-          if (typeof pill.setAttribute === 'function') await pill.setAttribute('x-jc-sig', nextSig);
+          await renderBadge(pill, latest, mode);
         } catch {
           scheduleDomReconcile(0);
         }
@@ -1205,7 +1225,6 @@ export function createCacheTelemetry({
 
       const activeScopeHash = await resolveActiveScopeHash();
       const isMobile = await detectMobileViewport();
-      const desiredStyle = isMobile ? DOM_BADGE_STYLE_MOBILE : DOM_BADGE_STYLE_PC;
 
       // Filter to active room (when resolvable) and keep at most one badge per chatId
       // so branched rooms sharing a message UUID never overwrite each other on every pass.
@@ -1252,12 +1271,7 @@ export function createCacheTelemetry({
         if (!hostParent) continue;
 
         const st = domBadgeState.get(identityKey);
-        const expanded = !isMobile || Boolean(st?.expanded);
-        const fullLabel = formatResponseBadgeLabel(b);
-        if (!fullLabel) continue;
-        const text = expanded ? fullLabel : '[JC]';
-        const mode = isMobile ? (expanded ? 'm1' : 'm0') : 'pc';
-        const sig = `${mode}:${text}`;
+        const mode = isMobile ? (st?.expanded ? 'm1' : 'm0') : 'pc';
 
         let existing = null;
         try {
@@ -1292,19 +1306,8 @@ export function createCacheTelemetry({
             typeof existing.getAttribute === 'function'
               ? await existing.getAttribute('x-jc-sig').catch(() => null)
               : null;
-          if (prevSig === sig) continue;
-          const prevMode = typeof prevSig === 'string' ? prevSig.split(':')[0] : '';
           try {
-            if (prevMode !== mode) {
-              if (typeof existing.setStyleAttribute === 'function') {
-                await existing.setStyleAttribute(desiredStyle);
-              } else if (existing.style) {
-                existing.style.cssText = desiredStyle;
-              }
-            }
-            if (typeof existing.setTextContent === 'function') await existing.setTextContent(text);
-            else existing.textContent = text;
-            if (typeof existing.setAttribute === 'function') await existing.setAttribute('x-jc-sig', sig);
+            await renderBadge(existing, b, mode, prevSig);
           } catch {
             // Non-fatal
           }
@@ -1324,15 +1327,8 @@ export function createCacheTelemetry({
           if (typeof pill.setAttribute === 'function') {
             await pill.setAttribute('x-jc-badge', b.chatId);
             await pill.setAttribute('x-jc-id', identityKey);
-            await pill.setAttribute('x-jc-sig', sig);
           }
-          if (typeof pill.setStyleAttribute === 'function') {
-            await pill.setStyleAttribute(desiredStyle);
-          } else if (pill.style) {
-            pill.style.cssText = desiredStyle;
-          }
-          if (typeof pill.setTextContent === 'function') await pill.setTextContent(text);
-          else pill.textContent = text;
+          await renderBadge(pill, b, mode);
 
           let listenerId = null;
           if (typeof pill.addEventListener === 'function') {
@@ -1840,12 +1836,11 @@ export function createCacheTelemetry({
           // so a scoped chat output listener firing during async storage writes never misses it.
           setBounded(lastCompletedByScope, att.scopeKey, completedBadge, MAX_SNAPSHOT_ROOMS);
           if (hasBoundIdentity && isBadgeActive() && epoch === configEpoch) {
+            // Refresh an active preview without reopening a pill closed by a tap or timeout.
+            const state = domBadgeState.get(getBadgeIdentity(completedBadge));
             upsertBadge(
-              {
-                ...completedBadge,
-                keys: att.displayKeys || [],
-              },
-              { peekMobile: true }
+              { ...completedBadge, keys: att.displayKeys || [] },
+              { peekMobile: state?.expanded !== false }
             );
           }
 
@@ -1866,6 +1861,7 @@ export function createCacheTelemetry({
             costUsd: usage.costUsd ?? null,
             wireSegs: wireComp.segCount,
             wirePinCount: wireComp.pinCount,
+            ...(wireComp.pinSegs ? { wirePinSegs: wireComp.pinSegs } : {}),
             wirePrefixCharPct: wireComp.prefixCharPct,
             wireFirstDiff: wireComp.firstDiff,
             emittedToWireFirstDiff,

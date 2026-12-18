@@ -2440,52 +2440,98 @@ function detectPinnedOpeningCount(list, run, meta) {
   return pinned;
 }
 
-const CHAPTER_ORDINAL_TAG_RE = /^<([1-9]\d*)(?=\s|>)[^>]*>/;
+const CHAPTER_ORDINAL_TAG_RE = /^(\s*<)(0|-?[1-9]\d*)(?=[\s>])[^>]*>/;
+const CHAPTER_CLOSE_RE = /<\/(\s*[+-]?\d+\s*)>\s*$/;
 
-function projectNumberedChapters(clean, run, prior, ids, meta, post, found, pinned) {
+function parseChapterTag(text) {
+  const open = typeof text === 'string' && CHAPTER_ORDINAL_TAG_RE.exec(text);
+  if (!open || !Number.isSafeInteger(Number(open[2]))) return null;
+  const close = CHAPTER_CLOSE_RE.exec(text);
+  return { n: Number(open[2]), open, close };
+}
+
+function chapterMode(first, length) {
+  if (first === 1) return 'one';
+  if (first === 0) return 'zero';
+  if (first === -length) return 'neg1';
+  return first === 1 - length ? 'neg0' : null;
+}
+
+function chapterDiffOffset(a, b) {
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i += 1;
+  return i;
+}
+
+function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
+  const { old, found, pinned, reject } = options;
   const prev = historyRun(prior, partitionMessages(prior, ids, meta), post).map((i) => prior[i]);
   const curr = run.map((i) => clean[i]);
-  if (
-    prev.length < 2 ||
-    new Set(prev.map((m) => m.memo)).size !== prev.length ||
-    new Set(curr.map((m) => m.memo)).size !== curr.length
-  ) {
-    return null;
-  }
-  if (
-    [...prev, ...curr].some(
-      (m) => m.role !== 'assistant' || !meta?.allChatIds?.has(m.memo) || meta?.disabledChatIds?.has(m.memo)
-    )
-  ) {
-    return null;
-  }
-  const ordinal = (m) => {
-    if (typeof m?.content !== 'string') return 0;
-    const hit = CHAPTER_ORDINAL_TAG_RE.exec(m.content);
-    return hit ? Number(hit[1]) : 0;
-  };
-  const prevLast = prev.at(-1);
-  const end = curr.findIndex((m) => m.memo === prevLast.memo);
-  const start = found >= 0 ? found : 0;
-  const prevLastOrd = ordinal(prevLast);
-  if (prevLastOrd <= 0 || end - start < 1) return null;
-  const offset = prevLastOrd - (end + 1);
-  const shift = prev.length - end - 1;
-  if (offset <= 0) return null;
-  if (found < 0 && (shift <= 0 || end + 1 >= run.length)) return null;
-  if (found >= 0 && start + shift !== pinned) return null;
+  if (prev.length < 2) return reject('short_prev');
+  if (curr.length < 2) return reject('alignment');
 
-  const copy = clean.slice();
+  const before = prev.map((m) => parseChapterTag(m.content));
+  const after = curr.map((m) => parseChapterTag(m.content));
+  const prevIds = new Set();
+  for (const [list, tags, seen] of [[prev, before, prevIds], [curr, after, new Set()]]) {
+    for (let i = 0; i < list.length; i += 1) {
+      const { role, memo } = list[i];
+      if (role !== 'assistant') return reject('role', i + 1);
+      if (!meta?.allChatIds?.has(memo)) return reject('missing', i + 1);
+      if (meta.disabledChatIds?.has(memo)) return reject('disabled', i + 1);
+      if (seen.has(memo)) return reject('duplicate', i + 1);
+      seen.add(memo);
+      if (!tags[i]) return reject('open', i + 1);
+      const { n, open, close } = tags[i];
+      if (close && close[1] !== open[2]) {
+        const off = close.index + 2 + chapterDiffOffset(open[2], close[1]);
+        return reject('close', i + 1, { off, tailDiff: true });
+      }
+      if (n !== tags[0].n + i) return reject('sequence', i + 1);
+    }
+  }
+
+  // Retained tags are already projected and may have crossed zero.
+  const ord = chapterMode(after[0].n, curr.length);
+  const expected = old ? old.ord ?? 'one' : chapterMode(before[0].n, prev.length);
+  if (!ord || ord !== expected) return reject('mode', 1);
+  const end = curr.findIndex((m) => m.memo === prev.at(-1).memo);
+  const start = Math.max(0, found);
+  const shift = prev.length - end - 1;
+  if (end - start < 1) return reject('alignment');
+  if (found < 0 ? shift <= 0 || end + 1 >= curr.length : start + shift !== pinned) {
+    return reject('alignment');
+  }
+  const offset = before.at(-1).n - after[end].n;
+  if (offset <= 0) return reject('alignment');
+
+  const messages = clean.slice();
   for (let j = start; j < curr.length; j += 1) {
     const m = curr[j];
-    if (ordinal(m) !== j + 1) return null;
-    const content = m.content.replace(/^<\d+/, `<${j + 1 + offset}`);
-    if (j <= end && (prev[j + shift]?.memo !== m.memo || prev[j + shift].content !== content)) {
-      return null;
+    if (j > end && prevIds.has(m.memo)) return reject('memo', j + 1);
+    const { n, open, close } = after[j];
+    const next = String(n + offset);
+    const at = open[1].length;
+    const len = open[2].length;
+    let content = m.content;
+    if (close) content = content.slice(0, close.index + 2) + next + content.slice(close.index + 2 + len);
+    content = content.slice(0, at) + next + content.slice(at + len);
+    const projected = { ...m, content };
+    messages[run[j]] = projected;
+    if (j > end) continue;
+    const p = prev[j + shift];
+    if (p.memo !== m.memo) return reject('memo', j + 1);
+    if (p.content !== content) {
+      const tag = before[j + shift];
+      const off = chapterDiffOffset(p.content, content);
+      const tailDiff = off >= (tag.close?.index ?? p.content.trimEnd().length);
+      const stop = off < tag.open[0].length ? 'attributes' : 'body';
+      return reject(stop, j + 1, { off, prevLen: p.content.length, currLen: content.length, tailDiff });
     }
-    copy[run[j]] = { ...m, content };
+    if (p.name !== m.name) return reject('name', j + 1);
+    if (messageFingerprint(p) !== messageFingerprint(projected)) return reject('metadata', j + 1);
   }
-  return copy;
+  return { messages, ord };
 }
 
 export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash) {
@@ -2544,12 +2590,15 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
     (hasNonAssistant ? 4 : 0) |
     (hasMissingHistMemo ? 8 : 0) |
     (invalidChatOrRole ? 16 : 0);
+  let proj;
+  let ord;
   const diag = (stop, shift = -1, rewritten = null) => ({
     stop,
     shape,
     run: run.length,
     shift,
     rewritten,
+    ...(proj && { proj }),
   });
   const chapters = !invalidChatOrRole && activeInStore && !hasNonAssistant && !hasMissingHistMemo;
   const minKeep = chapters ? 4 : 8;
@@ -2571,7 +2620,15 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
     found >= 0 ? done(old, run.slice(pinned, from)) : done(null, [], cutoffDiag);
 
   if (chapters && prior.length && (!old || old.chapters)) {
-    numbered = projectNumberedChapters(clean, run, prior, ids, meta, post, found, pinned);
+    const reject = (stop, ch, extra) => {
+      proj = { stop, ...(ch != null && { ch }), ...extra };
+      return null;
+    };
+    const result = projectNumberedChapters(clean, run, prior, ids, meta, post, {
+      old, found, pinned, reject,
+    });
+    numbered = result?.messages;
+    ord = result?.ord;
   }
 
   if (detectContinueRequest(clean, prior, ids, meta)) {
@@ -2666,7 +2723,9 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
           (!/^assistant:/i.test(trimmed) && (run.length - cut) % 2 === 0)));
 
     if (boundary && unique(keys[cut]) === cut) {
-      return done({ key: keys[cut], pinned, ...(chapters && { chapters }) }, run.slice(pinned, cut));
+      const anchor = { key: keys[cut], pinned, ...(chapters && { chapters }) };
+      if (ord && ord !== 'one') anchor.ord = ord;
+      return done(anchor, run.slice(pinned, cut));
     }
     cut -= 1;
   }
