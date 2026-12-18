@@ -1221,6 +1221,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
   const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs);
   const hunks = [];
   let changedChars = 0;
+  let multimodalPenaltyCount = 0;
 
   for (const pair of alignments) {
     if (pair.kind === 'same') continue;
@@ -1319,6 +1320,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     const currText = String(currMsg?.content || '');
     if (prevText === currText && multimodalFingerprint(prevMsg) !== multimodalFingerprint(currMsg)) {
       changedChars += Math.ceil(totalPrevChars * 0.4);
+      multimodalPenaltyCount += 1;
       continue;
     }
 
@@ -1377,6 +1379,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     if (prevText === currText) {
       if (multimodalFingerprint(sp.prevMsg) !== multimodalFingerprint(sp.currMsg)) {
         changedChars += Math.ceil(totalPrevChars * 0.4);
+        multimodalPenaltyCount += 1;
       }
       continue;
     }
@@ -1458,6 +1461,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
   return {
     hunks,
     changedChars,
+    multimodalPenaltyCount,
     totalPrevChars,
     changeRatio: changedChars / totalPrevChars,
     slidingWindow: isSlidingWindow,

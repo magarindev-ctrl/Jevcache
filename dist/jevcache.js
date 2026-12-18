@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.5.16
+//@display-name Jevcache v0.5.17
 //@api 3.0
-//@version 0.5.16
+//@version 0.5.17
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.5.16';
+const VERSION = '0.5.17';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -7674,6 +7674,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs);
   const hunks = [];
   let changedChars = 0;
+  let multimodalPenaltyCount = 0;
 
   for (const pair of alignments) {
     if (pair.kind === 'same') continue;
@@ -7772,6 +7773,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     const currText = String(currMsg?.content || '');
     if (prevText === currText && multimodalFingerprint(prevMsg) !== multimodalFingerprint(currMsg)) {
       changedChars += Math.ceil(totalPrevChars * 0.4);
+      multimodalPenaltyCount += 1;
       continue;
     }
 
@@ -7830,6 +7832,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     if (prevText === currText) {
       if (multimodalFingerprint(sp.prevMsg) !== multimodalFingerprint(sp.currMsg)) {
         changedChars += Math.ceil(totalPrevChars * 0.4);
+        multimodalPenaltyCount += 1;
       }
       continue;
     }
@@ -7911,6 +7914,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   return {
     hunks,
     changedChars,
+    multimodalPenaltyCount,
     totalPrevChars,
     changeRatio: changedChars / totalPrevChars,
     slidingWindow: isSlidingWindow,
@@ -10170,15 +10174,38 @@ function changedSlots(a, b, stamp) {
   return key(a) !== key(b);
 }
 
-function hasFrozenMultimodalChange(oldList, newList, prevChatStart, currChatStart) {
-  if (changedSlots(oldList.slice(0, prevChatStart), newList.slice(0, currChatStart), multimodalFingerprint)) {
+function hasFrozenMultimodalChange(oldList, newList, prev, curr, prevState, ids) {
+  if (changedSlots(oldList.slice(0, prev.chatStart), newList.slice(0, curr.chatStart), multimodalFingerprint)) {
     return true;
   }
-  const sharedLen = Math.min(oldList.length, newList.length);
-  for (let i = Math.min(prevChatStart, currChatStart); i < sharedLen; i++) {
+  const growth = newList.length - oldList.length;
+  let shifted = 0;
+  if (growth > 0 && curr.fixedPostCount == null) {
+    const prevPost = Number(prevState?.detectedPostCount || 0);
+    if (prevPost > 0) {
+      shifted = validateDetectedPostCount(oldList, newList, prevPost, ids);
+    } else if (!(prevState?.tailPlan?.source !== 'shifted_post' && prevState?.tailPlan?.postCount > 0)) {
+      const detected = detectShiftedPostSuffix(oldList, newList, ids).postCount;
+      const natural = curr.chatEnd >= 0 ? Math.max(0, newList.length - curr.postChatStart) : 0;
+      const canAdopt =
+        (prevState?.lastPostMessages?.length || 0) >= detected ||
+        ((prevState?.ledger?.turns?.length || 0) === 0 &&
+          prevState?.frozenSentPrefix?.length === oldList.length &&
+          oldList.length > detected);
+      if (detected > natural && canAdopt) shifted = detected;
+    }
+  }
+  const postStart = (list, p) => Math.min(p.postChatStart, list.length - (p.fixedPostCount ?? shifted));
+  const start = postStart(oldList, prev);
+  const moved = growth > 0 && start + growth === postStart(newList, curr);
+  for (let i = Math.min(prev.chatStart, curr.chatStart); i < oldList.length; i++) {
     const prevMm = multimodalFingerprint(oldList[i]);
-    const currMm = multimodalFingerprint(newList[i]);
-    if (prevMm && prevMm !== currMm) return true;
+    if (!prevMm) continue;
+    if (moved && i >= start && !(prev.hasExplicitMarkers && prev.chatIndices.includes(i))) {
+      if (messageFingerprint(oldList[i]) !== messageFingerprint(newList[i + growth])) return true;
+    } else if (prevMm !== multimodalFingerprint(newList[i])) {
+      return true;
+    }
   }
   return false;
 }
@@ -10891,7 +10918,14 @@ async function processTurnCore({
   const prevRawPart = partitionMessages(prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
   const old = prevScopeState.lastRawMessages;
   const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
-  const multimodalChanged = hasFrozenMultimodalChange(old, rawList, prevRawPart.chatStart, rawCurrPart.chatStart);
+  const multimodalChanged = hasFrozenMultimodalChange(
+    old,
+    rawList,
+    prevRawPart,
+    rawCurrPart,
+    prevScopeState,
+    chatMessageIds
+  );
   let preChatCacheBreakpointChanged = changedSlots(
     old.slice(0, prevRawPart.chatStart),
     rawList.slice(0, rawCurrPart.chatStart),
@@ -11761,6 +11795,9 @@ async function processTurnCore({
       ...(diffSum
         ? {
             hunkCount: diffSum.hunks.length,
+            ...(diffSum.multimodalPenaltyCount > 0
+              ? { multimodalPenaltyCount: diffSum.multimodalPenaltyCount }
+              : {}),
             changeRatio: Number((diffSum.changeRatio || 0).toFixed(4)),
             ...(diffSum.shiftedTailInPrefix > 0
               ? { shiftedTailInPrefix: diffSum.shiftedTailInPrefix }
@@ -12100,6 +12137,7 @@ async function processTurnCore({
       jevResult: finalizeJevTracker(opt.jevTracker || jevTracker),
       diffSummary: {
         hunkCount: diffSummary.hunks.length,
+        multimodalPenaltyCount: diffSummary.multimodalPenaltyCount,
         changeRatio: diffSummary.changeRatio,
       },
       diag: {
@@ -14217,9 +14255,9 @@ function createJevcacheController(api, options = {}) {
       if (prior) await prior;
 
       const rawHash = rawMessagesHash(messages);
-      const rawLeadSys = summarizeMessageShape(messages).leadSys;
+      const { leadSys: rawLeadSys, leadSysChars } = summarizeMessageShape(messages);
       const last = emitted.get(key);
-      const pass = async (reason, out) => {
+      const pass = async (reason, out, extra = null) => {
         hookStatus.passthroughCount += 1;
         await storage
           .appendLog('info', 'request.passthrough', {
@@ -14227,6 +14265,7 @@ function createJevcacheController(api, options = {}) {
             scopeKey: key,
             reason,
             hookOrder,
+            ...(settings.debugLogging && extra ? extra : {}),
           })
           .catch(() => {});
         return out;
@@ -14243,10 +14282,30 @@ function createJevcacheController(api, options = {}) {
           last?.seal ??
           (settings.preChatSystemPromotion !== 'off' && settings.hoistSystemPreChat !== false);
         const tail = sealPostPreChatSystemRoles(messages.slice(rawLeadSys), seal);
-        return pass('reentrant_own_output_sealed', [
-          ...cloneMessages(messages.slice(0, rawLeadSys)),
-          ...tail.messages,
-        ]);
+        let extra = null;
+        if (settings.debugLogging) {
+          const prev = last?.leadFps;
+          let firstLeadDiff =
+            prev?.findIndex((fp, i) => i >= rawLeadSys || fp !== messageFingerprint(messages[i])) ?? null;
+          if (firstLeadDiff === -1 && rawLeadSys > prev.length) firstLeadDiff = prev.length;
+          extra = {
+            reentrantDiag: {
+              ageMs: last ? Math.max(0, Math.trunc(nowMs - last.at)) : null,
+              synthetic: messages.some(isJevcacheSyntheticMessage),
+              originalLeadSys: last?.rawLeadSys ?? null,
+              previousOutLeadSys: last?.outLeadSys ?? null,
+              incomingLeadSys: rawLeadSys,
+              incomingLeadChars: leadSysChars,
+              firstLeadDiff,
+              sealedCount: tail.demotedCount,
+            },
+          };
+        }
+        return pass(
+          'reentrant_own_output_sealed',
+          [...cloneMessages(messages.slice(0, rawLeadSys)), ...tail.messages],
+          extra
+        );
       }
 
       if (evaluateLightweightAuxiliaryGuard(messages, scope, prevScopeState, modelMode)) {
@@ -14347,6 +14406,7 @@ function createJevcacheController(api, options = {}) {
           storeMessageCount: scope.storeMessageCount,
           rawLeadSys,
           outLeadSys,
+          leadFps: settings.debugLogging ? result.messages.slice(0, outLeadSys).map(messageFingerprint) : null,
           hoistedOnlyHashSet,
           seal: result.nextScopeState?.hoistSystemPreChat,
         });
