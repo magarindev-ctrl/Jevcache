@@ -26,6 +26,7 @@ import {
   rawMessagesHash,
   isDeltaMessage,
   isJevcacheSyntheticMessage,
+  isNewChatMarker,
   getTurnMessageId,
   partitionMessages,
   findActiveTurn,
@@ -795,6 +796,10 @@ function buildTailPlanFromDecisions(
   };
 }
 
+function hasNonSystem(list, seal = false) {
+  return list.some((m) => m && (m.role !== 'system' || (seal && !isNewChatMarker(m))));
+}
+
 function buildFrozenTailSlotsFromPlan(
   tailPlan,
   currRawMessages,
@@ -1225,7 +1230,8 @@ function buildBaselineState(
   let frozenTailSlots = [];
 
   const baselineTailPostCount = postOverride || zone.postMessages.length;
-  const hasPriorNonSystemChat = zone.chatMessages.some((m) => m && m.role !== 'system');
+  const hasPriorNonSystemChat =
+    hasNonSystem(frozenPreChat) || hasNonSystem(zone.chatMessages, effectiveHoist);
   if (
     tailOptEnabled &&
     baselineTailPostCount > 0 &&
@@ -1457,7 +1463,7 @@ async function applyBaselineTailLayoutIfHeavy({
   );
   const preLen = baselineState.frozenPreChat.length;
   const chatPortion = baselineState.frozenSentPrefix.slice(preLen);
-  const hasPriorNonSystem = chatPortion.some((m) => m && m.role !== 'system');
+  const hasPriorNonSystem = hasNonSystem(baselineState.frozenSentPrefix);
   // Use untouched `rawList.slice(-postCount)` so original `role: 'system'` slots match `tailPlan`!
   const rawPostSlice = rawList.slice(-postCount);
   const built = buildFrozenTailSlotsFromPlan(planned, rawList, {
@@ -1750,7 +1756,8 @@ export async function processRequestTurn(args) {
     chatMeta,
     args.hostContextBudget,
     ready && cfg.historyCutoffEnabled !== false,
-    originalHash
+    originalHash,
+    Boolean(cfg.debugLogging)
   );
   const { clean } = view;
   const position = cfg.insertPosition || DEFAULT_SETTINGS.insertPosition;
@@ -1762,7 +1769,9 @@ export async function processRequestTurn(args) {
       !stateObj.detectedPostCount &&
       target &&
       (target.role === 'user' ||
-        (target.role === 'system' && !/^assistant:/i.test(String(target.content).trimStart())))
+        (target.role === 'system' &&
+          !/^assistant:/i.test(String(target.content).trimStart()) &&
+          historyTokens([target]) <= DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS))
     );
   }
   function postBudgetFor(stateObj, active, resetReason) {
@@ -1953,7 +1962,8 @@ export async function processRequestTurn(args) {
           state.detectedPostCount
         );
         const ctx = makeTailContext(clean, chatMessageIds, chatMeta);
-        const hasPriorNonSystem = chatMessages.some((m) => m && m.role !== 'system');
+        const hasPriorNonSystem =
+          hasNonSystem(state.frozenPreChat) || hasNonSystem(chatMessages, state.hoistSystemPreChat);
         const part = partitionPostMessagesByTailPlan(postMessages, state.tailPlan, {
           hasPriorNonSystem,
           ctx,
@@ -2065,7 +2075,7 @@ export async function processRequestTurn(args) {
     const warm =
       pool &&
       !old &&
-      ROUTINE_RESET_REASONS.has(resetReason) &&
+      (ROUTINE_RESET_REASONS.has(resetReason) || resetReason === 'context_window_shifted') &&
       resetReason !== 'lorebook_pool_limit' &&
       !(prev.detectedPostCount > 0 && !detectedPostCount);
     pending = evaluateLorebookPoolTransition(
@@ -2481,7 +2491,13 @@ async function processTurnCore({
         validateTailPlan(prevScopeState.tailPlan, rawList, contTailPostCount, ctx)
           ? prevScopeState.tailPlan
           : null;
-      const contHasPriorNonSystem = fast.newTailMessages.some((m) => m && m.role !== 'system');
+      const contHasPriorNonSystem =
+        hasNonSystem(basePrefix) ||
+        hasNonSystem(fast.newTailMessages, hoistToTop) ||
+        (fast.slidingWindow &&
+          Boolean(prevScopeState.frozenTailSlots?.some(
+            (s) => s.dynamicAppend && s.baseMessage && (s.baseMessage.role !== 'system' || hoistToTop)
+          )));
       const rawContPost = partitionPostMessagesByTailPlan(fast.postMessages, contPlan, {
         hasPriorNonSystem: contHasPriorNonSystem,
         ctx,
@@ -2877,7 +2893,6 @@ async function processTurnCore({
       (i) => currZone.part.rescuedAnchors.get(i) || getTurnMessageId(rawList[i], i)
     )
   );
-  const hasPriorNonSystemChat = currZone.chatMessages.some((m) => m && m.role !== 'system');
   const nativePostCount =
     detectedShiftedPostCount === 0 &&
     prevZone.postMessages.length > 0 &&
@@ -3026,6 +3041,9 @@ async function processTurnCore({
             nowMs,
             detectedShiftedPostCount > 0 ? 'shifted_post' : 'native_post'
           );
+          const hasPriorNonSystemChat =
+            hasNonSystem(isSlidingWindow ? workingFrozenPreChat : workingFrozenSentPrefix) ||
+            hasNonSystem(currZone.chatMessages, hoistToTop);
           const built = buildFrozenTailSlotsFromPlan(planned, rawList, {
             rawPostMessages: currZone.postMessages,
             hasPriorNonSystem: hasPriorNonSystemChat,
@@ -3055,8 +3073,15 @@ async function processTurnCore({
   let newlyDynamicFrozenCount = 0;
 
   const partitionOutPost = (rawPost, { allowDynamicFreeze = false } = {}) => {
+    const hasPriorNonSystem =
+      hasNonSystem(isSlidingWindow ? workingFrozenPreChat : workingFrozenSentPrefix) ||
+      hasNonSystem(currZone.chatMessages, hoistToTop) ||
+      (isSlidingWindow &&
+        Boolean(activeFrozenTailSlots?.some(
+          (s) => s.dynamicAppend && s.baseMessage && (s.baseMessage.role !== 'system' || hoistToTop)
+        )));
     const parted = partitionPostMessagesByTailPlan(rawPost, activeTailPlan, {
-      hasPriorNonSystem: hasPriorNonSystemChat,
+      hasPriorNonSystem,
       ctx,
     });
     const postStartInRaw = rawList.length - (Array.isArray(rawPost) ? rawPost.length : 0);
@@ -3076,7 +3101,7 @@ async function processTurnCore({
       const dyn = freezeHeavyKeptTailSlots(rawPost, parted, {
         activeTailPlan,
         activeFrozenTailSlots,
-        hasPriorNonSystem: hasPriorNonSystemChat,
+        hasPriorNonSystem,
         chatMessageIds,
         chatMeta,
         activeTurnIndexInPost: activeIdxInPost,

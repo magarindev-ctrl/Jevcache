@@ -2323,3 +2323,33 @@ test('v0.6.3-C: Gemini role consolidation, same-room retries and competing respo
     assert.equal((await scan(anthropic)).matched, 0);
   }
 });
+
+test('v0.6.4-B3 skips a zero-token wire baseline and advances on missing usage', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+  const logs = [];
+  const storage = createStorage({});
+  const tele = createCacheTelemetry({ api: { getFetchLogs: async () => logs }, storage });
+  t.after(() => tele.dispose());
+  await tele.requestPermission();
+
+  const send = async (id, messages, response) => {
+    tele.observeOutbound({ scopeKey: 'b3', messages });
+    const entry = makeUsageEntry(id, messages);
+    if (response) entry.response = JSON.stringify({ id, ...response });
+    logs.unshift(entry);
+    assert.equal((await tele.scanNow()).matched, 1);
+    return (await storage.getLogs())[0].details;
+  };
+  const a = [usr('Alpha')];
+  const b = [usr('Beta')];
+  await send('a1', a);
+  const zero = await send('b1', b, { usage: { prompt_tokens: 0 } });
+  assert.equal(zero.promptTokens, 0);
+  assert.equal(zero.wirePrefixCharPct, 0);
+  assert.equal((await send('a2', a)).wirePrefixCharPct, 100);
+
+  const missing = await send('b2', b, { choices: [{ message: bot('OK') }] });
+  assert.equal(missing.promptTokens, null);
+  assert.equal((await send('a3', a)).wirePrefixCharPct, 0);
+});

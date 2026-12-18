@@ -4936,3 +4936,261 @@ test('v0.6.3-B: one native layout freezes both assistants in order across turns,
     }
   }
 });
+
+test('v0.6.4-B1 restores only exact permutations of emitted leading system messages', async (t) => {
+  const start = 100_000;
+  let now = start;
+  const chat = { id: 'b1', message: [{ chatId: 'u1', role: 'user', data: 'Question' }] };
+  const api = {
+    getCurrentCharacterIndex: async () => 0,
+    getCurrentChatIndex: async () => 0,
+    getChatFromIndex: async () => chat,
+  };
+  const makeCtrl = async (debugLogging = true) => {
+    const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn: makeMockJevFetch() });
+    t.after(() => ctrl.disposeTelemetry());
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      debugLogging,
+      tailOptimizationEnabled: false,
+      dynamicLorebookIsolation: false,
+    });
+    await ctrl.saveApiKey('sk-or-v1-test');
+    return ctrl;
+  };
+  const run = (ctrl, messages) => ctrl.handleBeforeRequest(structuredClone(messages), 'model');
+  const lead = Array.from({ length: 27 }, (_, i) => sys('[Rule] ' + i));
+  lead[20] = { ...lead[14] };
+  const user = usr('Question', { memo: 'u1', removable: true });
+  // Promoting the final rule also lets the non-synthetic retry qualify.
+  const raw = [...lead.slice(0, 26), usr(lead[26].content), user];
+  const moved = [...lead.slice(0, 14), ...lead.slice(15), lead[14]];
+  const tail = [user, usr('delta', { name: '__jevcache_delta__' })];
+  const ctrl = await makeCtrl();
+  const quiet = await makeCtrl(false);
+  for (const c of [ctrl, quiet]) {
+    assert.deepEqual(await run(c, raw), [...lead, user]);
+  }
+
+  now = start + 35_000;
+  assert.deepEqual(await run(ctrl, [...moved, user]), [...lead, user]);
+  for (const ageMs of [80_084, 175_241]) {
+    now = start + ageMs;
+    const out = await run(ctrl, [...moved, ...tail]);
+    assert.deepEqual(out, [...lead, ...tail]);
+    assert.notEqual(out[14], out[20]);
+    const { reason, reentrantDiag: diag, prefix } = (await ctrl.getLogs())[0].details;
+    assert.equal(reason, 'reentrant_own_output_sealed');
+    assert.equal(diag.ageMs, ageMs);
+    assert.equal(diag.synthetic, true);
+    assert.equal(diag.firstLeadDiff, 14);
+    assert.equal(diag.restoredLeadOrder, true);
+    // Only the first synthetic retry adds the delta after the 27 rules and the user.
+    assert.equal(prefix.firstDiff?.seg, ageMs === 80_084 ? 29 : undefined);
+    assert.equal((await ctrl.getStats()).totalRequests, 1);
+  }
+  assert.deepEqual(await run(quiet, [...moved, ...tail]), [...lead, ...tail]);
+  assert.deepEqual(await quiet.getLogs(), []);
+
+  const unchanged = async (c, prefix) => {
+    const incoming = [...prefix, ...tail];
+    assert.deepEqual(await run(c, incoming), incoming);
+    const { reason, reentrantDiag } = (await c.getLogs())[0].details;
+    assert.equal(reason, 'reentrant_own_output_sealed');
+    assert.equal(Object.hasOwn(reentrantDiag, 'restoredLeadOrder'), false);
+    return reentrantDiag;
+  };
+  const shorter = moved.slice(0, -1);
+  await unchanged(ctrl, [...shorter, sys('[Rule] 99')]);
+  await unchanged(ctrl, [...shorter, lead[15]]); // Same distinct rules, different counts.
+  await unchanged(ctrl, [...shorter, { ...lead[14], cachePoint: true }]);
+  await unchanged(ctrl, [...moved, sys('Extra')]);
+  await unchanged(ctrl, shorter);
+  chat.message.push({ chatId: 'a1', role: 'char', data: 'Reply' });
+  await unchanged(ctrl, moved);
+  chat.message.pop();
+  const fresh = await makeCtrl();
+  assert.equal((await unchanged(fresh, moved)).firstLeadDiff, null);
+  now = start + 600_001;
+  await unchanged(ctrl, moved);
+});
+
+test('v0.6.4-A1: sendChatAsSystem keeps one frozen user memory across a slide, Continue and rebase', async () => {
+  const { CONTINUE_SENTINEL, DELTA_MSG_NAME } = await import('../src/scope.js');
+  const turns = Array.from({ length: 10 }, (_, i) =>
+    sys((i % 2 ? 'assistant: Reply ' : 'user: Turn ') + i, { memo: 'm' + i, removable: true })
+  );
+  const base = usr(tailCardText('[Memory] Travel log', 1700), { removable: true });
+  const update = 'The captain found the missing key.';
+  const live = { ...base, content: base.content + '\n' + update };
+  const run = (history, cards, prevScopeState, nowMs, seal = true) => {
+    const ids = new Set(turns.map((m) => m.memo));
+    return processRequestTurn({
+      scopeKey: 'v064-memory',
+      currRawMessages: [sys('World rules.'), NEW_CHAT, ...history, ...cards],
+      prevScopeState,
+      chatMessageIds: ids,
+      liveChatMessageIds: ids,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        hoistSystemPreChat: seal,
+        dynamicLorebookIsolation: false,
+        implicitTtlSeconds: 60,
+      },
+      apiKey: 'sk-or-v1-test',
+      evaluateTailLayoutFn: async ({ candidateSlots }) => ({
+        ok: true,
+        callCount: 1,
+        decisions: candidateSlots.map((s) => ({
+          negOffset: s.negOffset,
+          action: 'freeze_base_and_diff',
+          hoistRole: 'keep_role',
+          actionConfidence: 0.95,
+          recencyProb: 0.1,
+        })),
+      }),
+      evaluateJevFn: async ({ hunks }) => ({
+        ok: true,
+        callCount: 1,
+        decisions: hunks.map((h) => ({
+          hunkId: h.id,
+          action: 'relocate_to_tail',
+          actionConfidence: 0.95,
+          boundaryLevel: h.candidates[0].level,
+          sourceCategory: 'memory_summary',
+          contradictionProb: 0.05,
+          priorityScore: 1,
+        })),
+      }),
+      nowMs,
+    });
+  };
+
+  const checkCard = (r, card) => {
+    const { frozenPreChat, frozenTailSlots, lastPostMessages } = r.nextScopeState;
+    assert.equal(frozenTailSlots[0]?.hoistRole, 'keep_role');
+    assert.deepEqual(frozenPreChat.filter((m) => m.content === card.content), [card]);
+    assert.deepEqual(r.messages.slice(0, frozenPreChat.length), frozenPreChat);
+    const tail = r.messages.slice(frozenPreChat.length);
+    assert.equal(tail.some((m) => m.content.includes(card.content)), false, 'duplicate memory');
+    assert.equal(lastPostMessages.length, 0);
+  };
+  const checkUpdate = (r) => {
+    checkCard(r, base);
+    const deltas = r.messages.filter((m) => m.name === DELTA_MSG_NAME);
+    assert.equal(deltas.length, 1);
+    assert.ok(deltas[0].content.includes(update));
+    assert.equal(r.messages.some((m) => m.content === live.content), false);
+  };
+
+  const first = await run(turns.slice(0, 5), [base], null, 1000);
+  assert.equal(first.outcome, 'baseline_created');
+  checkCard(first, base);
+
+  const slide = await run(turns.slice(2, 7), [live], first.nextScopeState, 2000);
+  assert.equal(slide.outcome, 'relocated');
+  assert.equal(slide.diag.frontTrimmed, 2);
+  assert.equal(slide.diag.midDeleted, 0);
+  assert.deepEqual(slide.diag.tailSlotDiff.map((s) => [s.neg, s.hunks]), [[1, 1]]);
+  checkUpdate(slide);
+
+  const sentinel = sys(CONTINUE_SENTINEL, { removable: true });
+  const cont = await run([...turns.slice(2, 8), sentinel], [live], slide.nextScopeState, 3000);
+  assert.equal(cont.outcome, 'continue_transient');
+  assert.equal(cont.reason, 'continue_prefix_preserved');
+  assert.equal(cont.messages.at(-1).content, CONTINUE_SENTINEL);
+  checkUpdate(cont);
+
+  const rebase = await run(turns.slice(2, 9), [live], slide.nextScopeState, 100000);
+  assert.equal(rebase.outcome, 'auto_rebase');
+  assert.equal(rebase.reason, 'implicit_ttl_expired');
+  checkCard(rebase, live);
+  assert.equal(rebase.messages.some((m) => m.name === DELTA_MSG_NAME || m.content === base.content), false);
+
+  // A second large card arrives on the rebase turn.
+  const extra = usr(tailCardText('[Archive] Ship manifest', 2200));
+  const heavy = await run(turns.slice(2, 9), [live, extra], slide.nextScopeState, 100000);
+  assert.equal(heavy.reason, 'implicit_ttl_expired');
+  checkCard(heavy, live);
+  assert.deepEqual(heavy.nextScopeState.frozenSentPrefix.at(-1), extra);
+  assert.equal(heavy.nextScopeState.frozenTailSlots.at(-1).dynamicAppend, true);
+
+  // A smaller card gets its layout on the next turn.
+  const small = usr(tailCardText('[Memory] Travel log', 900), { removable: true });
+  const light = await run(turns.slice(0, 5), [small], null, 1000);
+  assert.equal(light.nextScopeState.tailPlan, null);
+  const planned = await run(turns.slice(2, 7), [small], light.nextScopeState, 2000);
+  checkCard(planned, small);
+
+  // Without sealing, the only user message must survive at the tail.
+  const unsealed = await run(turns.slice(0, 5), [base], null, 1000, false);
+  assert.deepEqual(unsealed.nextScopeState.frozenTailSlots, []);
+  assert.deepEqual(unsealed.nextScopeState.lastPostMessages, [base]);
+  assert.deepEqual(unsealed.messages.filter((m) => m.role !== 'system'), [base]);
+
+  // An existing dialogue in preChat permits freezing even without sealing.
+  const pair = [usr('Example input'), bot('Example response')];
+  const demo = await run([...pair, ...turns.slice(0, 5)], [base], null, 1000, false);
+  checkCard(demo, base);
+
+  // Only the pinned dynamic card supplies a user role after the original card leaves.
+  const dyn = await run(turns.slice(2, 7), [base, extra], unsealed.nextScopeState, 2000, false);
+  assert.equal(dyn.nextScopeState.frozenTailSlots[0]?.dynamicAppend, true);
+  const solo = await run(turns.slice(4, 9), [extra], dyn.nextScopeState, 3000, false);
+  const slidingCont = await run([...turns.slice(5), sentinel], [extra], solo.nextScopeState, 4000, false);
+  assert.equal(slidingCont.reason, 'continue_prefix_preserved');
+  for (const r of [solo, slidingCont]) {
+    assert.deepEqual(r.messages.filter((m) => m.role === 'user'), [extra]);
+    assert.deepEqual(r.messages[r.nextScopeState.frozenPreChat.length], extra);
+  }
+
+  // Inserting the first keep_role slot lets the second freeze on the same turn.
+  const short = usr(tailCardText('[Archive] Ship manifest', 200));
+  const seed = await run(turns.slice(0, 5), [small, short], null, 1000, false);
+  const grown = await run(turns.slice(2, 7), [small, extra], seed.nextScopeState, 2000, false);
+  checkCard(grown, small);
+  assert.equal(grown.nextScopeState.frozenTailSlots.at(-1).dynamicAppend, true);
+  assert.deepEqual(grown.nextScopeState.frozenSentPrefix.at(-1), extra);
+});
+
+test('v0.6.4-A3: the 1500-token deferral cap applies only to system chat', async () => {
+  const { historyTokens } = await import('../src/scope.js');
+  const lore = {
+    id: 'harbor', comment: 'Harbor', content: 'The harbor gates close at dusk.', alwaysActive: false,
+  };
+  for (const [role, tokens, defer] of [
+    ['system', 1500, true],
+    ['system', 1501, false],
+    ['system', 14000, false],
+    ['user', 14000, true],
+  ]) {
+    const turn = { role, memo: 'u1', removable: true, content: tailCardText('user: Voyage', tokens) };
+    assert.equal(historyTokens([turn]), tokens);
+    const r = await processRequestTurn({
+      scopeKey: 'v064-' + role + tokens,
+      currRawMessages: [sys('World rules.'), sys(lore.content), NEW_CHAT, turn],
+      prevScopeState: null,
+      chatMessageIds: new Set(['u1']),
+      lorebookEntries: [lore],
+      settings: {
+        ...DEFAULT_SETTINGS,
+        dynamicLorebookIsolation: true,
+        insertPosition: 'before_last_user',
+        debugLogging: true,
+      },
+      apiKey: 'sk-or-v1-test',
+      nowMs: 1000,
+    });
+    assert.equal(r.outcome, 'baseline_created');
+    assert.equal(r.diag.activeRole, role);
+    assert.equal(r.diag.deferredTok, defer ? tokens : 0);
+    const { frozenSentPrefix, lastDeferredTailMessages } = r.nextScopeState;
+    const isTurn = (m) => m.memo === turn.memo && m.content === turn.content;
+    assert.equal(frozenSentPrefix.some(isTurn), !defer);
+    assert.equal(lastDeferredTailMessages.some(isTurn), defer);
+    assert.equal(r.messages.filter(isTurn).length, 1);
+    const active = r.messages.findIndex((m) => m.name === ACTIVE_LOREBOOK_MSG_NAME);
+    assert.ok(active >= 0 && r.messages[active].content.includes(lore.content));
+    assert.equal(r.messages.findIndex(isTurn), active + (defer ? 1 : -1));
+  }
+});

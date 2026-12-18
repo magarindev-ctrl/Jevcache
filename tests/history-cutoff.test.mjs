@@ -942,3 +942,128 @@ test('v0.5.18-A: assistant-only chapter cutoff supports caps 8..12 with minKeep=
   assert.equal(vPin.state.historyCutoff?.pinned, 1, 'pinned opening chapter must be preserved');
   assert.ok(vPin.clean.some((m) => m.memo === 'a1'), 'pinned opening chapter a1 must remain in clean output');
 });
+
+test('v0.6.4-B2: constant-step chapters survive growth, rollover and replay', async () => {
+  for (const [base, step, ord] of [
+    [12, -1, 'neg1'],
+    [-1, -1, 'one'],
+    [11, -1, 'neg0'],
+    [1, 2, 'one'],
+    [2, 2, 'step'],
+    [24, -2, 'negStep'],
+  ]) {
+    for (const paired of [true, false]) {
+      const chapter = (id, n) => ({
+        role: 'assistant',
+        memo: 'a' + id,
+        removable: true,
+        content: `<${n}>chapter ${id} ${'x'.repeat(3000)}` + (paired ? `</${n}>` : ''),
+      });
+      let prev = null;
+      for (let t = 0; t <= 12; t += 1) {
+        // Grow from 12 to 13 without sliding on turn 3, then resume sliding.
+        const last = 12 + t;
+        const count = t < 3 ? 12 : 13;
+        const first = last - count + 1;
+        const start = ord.startsWith('neg') ? base - (count - 12) * step : base;
+        const hist = Array.from({ length: count }, (_, i) => chapter(first + i, start + i * step));
+        const user = { role: 'user', memo: 'u' + (last + 1), content: 'write ' + last, removable: true };
+        const raw = [...PRE_CHAT, ...hist, user];
+        const ids = new Set(Array.from({ length: last }, (_, i) => ['u' + (i + 1), 'a' + (i + 1)]).flat());
+        ids.add(user.memo);
+        const req = {
+          scopeKey: 'v064-b2',
+          currRawMessages: structuredClone(raw),
+          prevScopeState: prev,
+          hostContextBudget: 270_000,
+          chatMessageIds: ids,
+          chatMeta: { allChatIds: ids, storeMessageCount: ids.size },
+          settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false, tailOptimizationEnabled: false },
+          apiKey: 'sk-or-v1-test',
+          nowMs: 100_000 + t * 60_000,
+        };
+        const result = await processRequestTurn(req);
+        const state = result.nextScopeState;
+        const kept = t === 0 ? 1 : t < 11 ? 10 : 20;
+        const expected = Array.from({ length: last - kept + 1 }, (_, i) =>
+          chapter(kept + i, base + (kept + i - 1) * step)
+        );
+        const label = [ord, step, paired, t].join('/');
+        assert.deepEqual(result.messages.filter((m) => m.role === 'assistant'), expected, label);
+        if (t === 0) {
+          assert.equal(state.historyCutoff, null);
+        } else {
+          const anchor = { key: 'id:a' + kept, pinned: 0, chapters: true, step };
+          if (ord !== 'one') anchor.ord = ord;
+          assert.deepEqual(state.historyCutoff, anchor, label);
+          if (t === 1 || t === 11) assert.equal(result.reason, 'history_cutoff', label);
+          else assert.equal(result.prefixPreserved, true, label);
+        }
+        const replay = await processRequestTurn({ ...req, prevScopeState: structuredClone(state) });
+        assert.equal(replay.outcome, 'fast_path_replay', label);
+        assert.deepEqual(replay.messages, result.messages, label);
+        assert.deepEqual(replay.nextScopeState.historyCutoff, state.historyCutoff, label);
+        assert.deepEqual(req.currRawMessages, raw, label);
+        prev = state;
+      }
+    }
+  }
+});
+
+test('v0.6.4-B2: exact chapter rejection diagnostics with and without debug', () => {
+  const chapter = (id, n) => ({
+    role: 'assistant',
+    memo: 'a' + id,
+    content: `<${n}>private ${id} ${'x'.repeat(3000)}</${n}>`,
+  });
+  const make = (first, base = 1, step = 2) => [
+    { role: 'system', content: 'World rules.' },
+    ...Array.from({ length: 12 }, (_, i) => chapter(first + i, base + i * step)),
+    { role: 'user', memo: 'u' + first, content: 'write ' + first },
+  ];
+  const check = (before, raw, plain, extra, historyCutoff = null) => {
+    const prev = { lastRawMessages: before, lastRawHash: 'h0', historyCutoff };
+    const ids = new Set([...before.slice(1), ...raw.slice(1)].map((m) => m.memo));
+    const meta = { allChatIds: ids, storeMessageCount: ids.size };
+    const original = structuredClone(raw);
+    for (const debug of [undefined, false, true]) {
+      const view = projectHistory(raw, raw, prev, ids, meta, 270_000, true, 'h1', debug);
+      assert.deepEqual(view.cutoffDiag?.proj, debug ? { ...plain, ...extra } : plain);
+      assert.equal(view.state.historyCutoff, null);
+      assert.deepEqual(view.clean, original);
+      assert.deepEqual(raw, original);
+    }
+  };
+
+  const baseline = make(1);
+  const curr = { side: 'curr', n0: 1, n1: 3, n: 1, step: 2 };
+  check(baseline, make(2, 1, 0), { stop: 'sequence', ch: 2 }, {
+    side: 'curr', n0: 1, n1: 1, n: 1, step: 0,
+  });
+  const gap = make(2);
+  gap[3] = chapter(4, 6);
+  check(baseline, gap, { stop: 'sequence', ch: 3 }, { ...curr, n: 6 });
+  check(gap, make(3), { stop: 'sequence', ch: 3 }, { ...curr, side: 'prev', n: 6 });
+
+  const mode = { stop: 'mode', ch: 1 };
+  check(baseline, make(2, 1, 1), mode, { ...curr, n1: 2, step: 1, expectedStep: 2 });
+  check(baseline, make(2, 2), mode, { side: 'curr', n0: 2, n1: 4, n: 2, step: 2, prev0: 1 });
+  check(make(1, 3), make(2), mode, { side: 'prev', n0: 3, n1: 5, n: 3, step: 2 });
+  const legacy = { key: 'id:a1', pinned: 0, chapters: true };
+  check(baseline, make(2), mode, { ...curr, side: 'prev', expectedStep: 1 }, legacy);
+
+  check(baseline, make(12), { stop: 'alignment' }, { ...curr, ch: 1, end: 0, start: 0, shift: 11 });
+  const growing = make(1);
+  growing.splice(-1, 0, chapter(13, 25));
+  check(baseline, growing, { stop: 'alignment' }, { ...curr, ch: 1, end: 11, start: 0, shift: 0 });
+  check(
+    make(1, 0), make(2), { stop: 'alignment' },
+    { ...curr, ch: 11, n: 21, end: 10, start: 0, shift: 1, offset: 1 },
+    { ...legacy, step: 2 }
+  );
+
+  const edited = make(2);
+  edited[3].content = edited[3].content.replace('private', 'changed');
+  const len = baseline[4].content.length;
+  check(baseline, edited, { stop: 'body', ch: 3, off: 3, prevLen: len, currLen: len, tailDiff: false });
+});

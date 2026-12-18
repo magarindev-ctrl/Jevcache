@@ -2711,3 +2711,92 @@ test('v0.5.8: routine rebase warm-promotes verified unchanged pooled lorebooks o
   assert.equal(spLast.messages.filter((m) => m.content === spPost2.content).length, 1, 'post2 must appear once');
   assert.equal(spLast.messages.filter((m) => m.content === spPost3.content).length, 1, 'post3 must appear once');
 });
+
+test('v0.6.4-A2: 5→6 window expansion warms verified active lore unless the shifted post is lost', async () => {
+  const turns = Array.from({ length: 7 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    memo: 'm' + i,
+    removable: true,
+    content: 'Message ' + i,
+  }));
+  const [a, inactive, b, old] = ['North', 'South', 'East', 'West'].map((id) => ({
+    id, comment: id, content: makeLargeLoreText(id, 15), alwaysActive: false,
+  }));
+  const edited = { ...old, content: old.content.replace('ancient guild', 'new guild') };
+  const meta = makeChatMeta(turns);
+  const sys = (content) => ({ role: 'system', content });
+
+  for (const losePost of [false, true]) {
+    const run = (prevScopeState, start, end, nowMs, expand = false) => {
+      const chatMeta = end === turns.length ? meta : makeChatMeta(turns.slice(0, end));
+      const entries = [a, inactive, b, expand ? edited : old];
+      // Learn a shifted suffix, retain it after the host strips the marker, then drop it.
+      const post = losePost && !expand
+        ? [
+            sys('Maintain continuity.'),
+            { role: 'user', content: 'Follow the rules.', removable: start === 0 },
+          ]
+        : [];
+      return processRequestTurn({
+        scopeKey: 'v064-warm-' + losePost,
+        currRawMessages: [
+          sys('World rules.'),
+          ...entries.filter((e) => !expand || e !== inactive).map((e) => sys(e.content)),
+          ...turns.slice(start, end),
+          ...post,
+        ],
+        prevScopeState,
+        chatMessageIds: chatMeta.allChatIds,
+        liveChatMessageIds: chatMeta.allChatIds,
+        chatMeta,
+        lorebookEntries: entries,
+        settings: makeSettings(),
+        apiKey: TEST_API_KEY,
+        evaluateJevFn: makeStatusJevMock(),
+        nowMs,
+      });
+    };
+    const first = await run(null, 0, 3, 1000);
+    const pooled = await run(first.nextScopeState, 0, 5, 2000);
+    assert.equal(pooled.diag.lorebookPoolPromoted, 4);
+    const slide = await run(pooled.nextScopeState, 2, 7, 3000);
+    assert.equal(slide.reason, 'sliding_window_prechat_match');
+    assert.equal(slide.diag.frontTrimmed, 2);
+    assert.equal(slide.diag.lorebookPoolRefs, 4);
+    const prev = slide.nextScopeState;
+    assert.equal(prev.detectedPostCount, losePost ? 2 : 0);
+
+    const r = await run(prev, 1, 7, 4000, true);
+    const state = r.nextScopeState;
+    assert.equal(r.outcome, 'auto_rebase');
+    assert.equal(r.reason, 'context_window_shifted');
+    assert.deepEqual([r.diag.prevChatCount, r.diag.currChatCount], [5, 6]);
+    assert.deepEqual([r.diag.frontTrimmed, r.diag.midDeleted], [0, 0]);
+    assert.equal(state.lastStoreMessageCount, prev.lastStoreMessageCount);
+    assert.equal(state.detectedPostCount, 0);
+    assert.notEqual(state.epochId, prev.epochId);
+    assert.equal(state.lorebookPool.epochId, state.epochId);
+    assert.equal(state.turnHistory.length, 1);
+    const expected = losePost ? 0 : 2;
+    assert.equal(r.diag.lorebookPoolPromoted, expected);
+    assert.equal(r.diag.lorebookPoolRefs, expected);
+    assert.equal(state.lorebookPool.totalPoolEntries, expected);
+    const pools = r.messages.filter((m) => m.name === LOREBOOK_POOL_MSG_NAME);
+    const active = r.messages.find((m) => m.name === ACTIVE_LOREBOOK_MSG_NAME).content;
+    assert.equal(pools.length, losePost ? 0 : 1);
+    assert.ok(active.includes(edited.content));
+    for (const entry of [inactive, old]) {
+      assert.equal(r.messages.some((m) => m.content.includes(entry.content)), false);
+    }
+    if (losePost) {
+      assert.ok(active.includes(a.content) && active.includes(b.content));
+      assert.doesNotMatch(active, /<active_lorebook_ref /);
+    } else {
+      assert.ok(pools[0].content.includes(a.content) && pools[0].content.includes(b.content));
+      assert.equal(pools[0].content.includes(edited.content), false);
+      assert.ok(active.includes('<active_lorebook_ref id="LP-1" />'));
+      assert.ok(active.includes('<active_lorebook_ref id="LP-2" />'));
+      assert.equal(active.includes(a.content) || active.includes(b.content), false);
+    }
+  }
+});
