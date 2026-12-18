@@ -268,6 +268,7 @@ export function createJevcacheController(api, options = {}) {
           messages: sealedOut,
           outcome: 'reentrant_own_output_sealed',
           settings,
+          prevScopeState,
         });
         if (settings.debugLogging && extra) {
           extra.room = outObs.room;
@@ -318,6 +319,7 @@ export function createJevcacheController(api, options = {}) {
           messages: replayed,
           outcome: 'recent_replay',
           settings,
+          prevScopeState,
         });
         return replayed;
       }
@@ -453,6 +455,7 @@ export function createJevcacheController(api, options = {}) {
         messages: result.messages,
         outcome: result.outcome,
         settings,
+        prevScopeState,
       });
 
       if (settings.debugLogging) {
@@ -640,6 +643,8 @@ export function createJevcacheController(api, options = {}) {
     },
     configureTelemetry: (cfg) => telemetry.configure(cfg),
     requestFetchLogsPermission: () => telemetry.requestPermission(),
+    requestDomBadgePermission: () => telemetry.requestDomPermission(),
+    reconcileDomBadges: () => telemetry.reconcileDomBadges(),
     scanServerCacheNow: () => telemetry.scanNow(),
     waitForTelemetryIdle: () => telemetry.waitForIdle(),
     getTelemetryStatus: () => telemetry.getStatus(),
@@ -650,6 +655,12 @@ export function createJevcacheController(api, options = {}) {
     async saveSettings(next) {
       const saved = await storage.saveSettings(next);
       telemetry.configure(saved);
+      if (saved.enabled !== false && saved.showResponseBadge !== false) {
+        const st = telemetry.getStatus();
+        if (st.domPermissionState === 'prompt') {
+          void telemetry.requestDomPermission().catch(() => {});
+        }
+      }
       return saved;
     },
     getApiKey: (provider = 'openrouter') => storage.getApiKey(provider),
@@ -930,7 +941,8 @@ export async function initJevcachePlugin(options = {}) {
     display: false,
   };
 
-  if (await bind(false)) {
+  const boundReplacer = await bind(false);
+  if (boundReplacer) {
     // Because RisuAI loads v3 plugins concurrently, zero-dep Jevcache often finishes booting
     // ahead of heavier prompt-formatter or memory plugins. Re-append after startup so Jevcache
     // runs LAST in `pluginV2.replacerbeforeRequest` (Set) without creating duplicate entries.
@@ -951,7 +963,11 @@ export async function initJevcachePlugin(options = {}) {
     }
   }
 
-  if (!unloaded && typeof api.addRisuChatListener === 'function') {
+  if (
+    !unloaded &&
+    (boundReplacer || typeof api.requestPluginPermission !== 'function') &&
+    typeof api.addRisuChatListener === 'function'
+  ) {
     try {
       if ((await api.addRisuChatListener('output', controller.handleChatOutput)) !== false) {
         registeredHooks.chatOutput = true;
@@ -980,26 +996,36 @@ export async function initJevcachePlugin(options = {}) {
     }
   }
 
-  if (
-    !unloaded &&
-    options.autoRequestFetchLogs !== false &&
-    bootSettings?.enabled !== false &&
-    bootSettings?.serverCacheTelemetry !== false &&
-    typeof api.getFetchLogs === 'function' &&
-    typeof api.requestPluginPermission === 'function'
-  ) {
-    void controller.requestFetchLogsPermission().catch(() => {});
-  }
+  void (async () => {
+    if (
+      !unloaded &&
+      options.autoRequestFetchLogs !== false &&
+      bootSettings?.enabled !== false &&
+      bootSettings?.serverCacheTelemetry !== false &&
+      typeof api.getFetchLogs === 'function' &&
+      typeof api.requestPluginPermission === 'function'
+    ) {
+      await controller.requestFetchLogsPermission().catch(() => {});
+    }
+    if (
+      !unloaded &&
+      options.autoRequestDom !== false &&
+      bootSettings?.enabled !== false &&
+      bootSettings?.showResponseBadge !== false &&
+      typeof api.getRootDocument === 'function'
+    ) {
+      await controller.requestDomBadgePermission().catch(() => {});
+    }
+  })();
 
   if (typeof api.onUnload === 'function') {
     await api.onUnload(async () => {
       unloaded = true;
-      controller.disposeTelemetry();
       for (const t of activeTimers) {
         clearTimeout(t);
       }
       activeTimers.clear();
-      const cleanupTasks = [];
+      const cleanupTasks = [controller.disposeTelemetry()];
       if (typeof api.removeRisuReplacer === 'function') {
         cleanupTasks.push(api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest));
         if (registeredHooks.afterRequest) {

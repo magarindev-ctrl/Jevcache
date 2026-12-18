@@ -1258,3 +1258,597 @@ test('v0.6.0-L: Astra Round 2 fixes — pending streaming reservation, competing
     tele.dispose();
   }
 });
+
+test('v0.6.1-A: 12-chapter <1>..<12> renumbering triggers cutoff, preserves byte-exact emitted tags across 12 turns + rollover, and respects genuine edits', async () => {
+  const { rawMessagesHash } = await import('../src/scope.js');
+  const buildReq = (t, prev, editMemo = '') => {
+    const u = `u${13 + t}`;
+    const seq = Array.from({ length: 12 + t }, (_, i) => [`u${i + 1}`, `a${i + 1}`])
+      .flat()
+      .concat(u);
+    const ids = new Set(seq);
+    const hist = Array.from({ length: 12 }, (_, i) => {
+      const memo = `a${t + i + 1}`;
+      const body = `chapter ${memo} `.padEnd(11000, 'x') + (memo === editMemo ? ' EDITED' : '');
+      return bot(`<${i + 1} date="2026-01-01"> ${body}`, { memo, removable: true });
+    });
+    const raw = [sys('s'.repeat(89597)), ...hist, usr(`write ${u}`, { memo: u, removable: true })];
+    return {
+      scopeKey: 'v061-renum',
+      currRawMessages: raw,
+      prevScopeState: prev,
+      hostContextBudget: 270_000,
+      chatMessageIds: ids,
+      liveChatMessageIds: ids,
+      chatMeta: {
+        allChatIds: ids,
+        chatIdToIndex: new Map(seq.map((id, idx) => [id, idx])),
+        disabledChatIds: new Set(),
+        storeMessageCount: ids.size,
+        lastActiveUserData: raw.at(-1).content,
+        lastActiveUserChatId: u,
+      },
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging: true,
+        tailOptimizationEnabled: false,
+        dynamicLorebookIsolation: false,
+      },
+      apiKey: 'sk-or-v1-test',
+      nowMs: 100_000 + t * 60_000,
+      evaluateJevFn: async ({ hunks }) => ({
+        ok: true,
+        callCount: 1,
+        decisions: hunks.map((h) => ({
+          hunkId: h.id,
+          action: 'relocate_to_tail',
+          actionConfidence: 0.95,
+          boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+          sourceCategory: 'memory_summary',
+          contradictionProb: 0.1,
+          priorityScore: 1,
+        })),
+      }),
+    };
+  };
+
+  let prev = null;
+  let lastMsgs = null;
+  for (let t = 0; t <= 11; t += 1) {
+    const req = buildReq(t, prev);
+    const rawCopy = structuredClone(req.currRawMessages);
+    const res = await processRequestTurn(req);
+    assert.deepEqual(req.currRawMessages, rawCopy, 'currRawMessages must never be mutated');
+    const cmp = compareOutboundPrefix(lastMsgs, res.messages);
+    const tags = res.messages
+      .filter((m) => m.role === 'assistant')
+      .map((m) => Number(/^<(\d+)/.exec(m.content)[1]));
+
+    if (t === 0) {
+      assert.deepEqual(tags, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    } else if (t === 1) {
+      assert.equal(res.reason, 'history_cutoff');
+      assert.deepEqual(res.nextScopeState.historyCutoff, { key: 'id:a10', pinned: 0, chapters: true });
+      assert.deepEqual(tags, [10, 11, 12, 13]);
+    } else if (t >= 2 && t <= 9) {
+      assert.equal(res.prefixPreserved, true, `turn ${t} must stay append-only`);
+      assert.ok(cmp.prefixCharPct > 90, `turn ${t} prefixCharPct must exceed 90%, got ${cmp.prefixCharPct}`);
+      assert.equal(tags[0], 10);
+      assert.equal(tags.at(-1), 12 + t);
+      assert.deepEqual(res.messages.slice(0, lastMsgs.length - 1), lastMsgs.slice(0, -1));
+    } else if (t === 10) {
+      // Anchor a10 rolled out of 12-chapter window -> clean rollover cutoff to a19!
+      assert.equal(res.reason, 'history_cutoff');
+      assert.deepEqual(res.nextScopeState.historyCutoff, { key: 'id:a19', pinned: 0, chapters: true });
+      assert.deepEqual(tags, [19, 20, 21, 22]);
+    } else if (t === 11) {
+      assert.equal(res.prefixPreserved, true);
+      assert.ok(cmp.prefixCharPct > 90);
+      assert.deepEqual(tags, [19, 20, 21, 22, 23]);
+    }
+
+    if (t >= 1) {
+      assert.equal(res.nextScopeState.lastRawHash, rawMessagesHash(req.currRawMessages));
+      const replay = await processRequestTurn({ ...req, prevScopeState: res.nextScopeState });
+      assert.deepEqual(replay.messages, res.messages, `turn ${t} identical replay must match`);
+    }
+
+    // Genuine body edit on a11 must reject renumbering projection and preserve edited content!
+    if (t === 1 || t === 3) {
+      const edited = await processRequestTurn(buildReq(t, prev, 'a11'));
+      if (t === 1) assert.equal(edited.nextScopeState.historyCutoff, null);
+      assert.ok(edited.messages.some((m) => m.memo === 'a11' && m.content.endsWith(' EDITED')));
+    }
+
+    prev = structuredClone(res.nextScopeState);
+    lastMsgs = res.messages;
+  }
+});
+
+test('v0.6.1-B: reload-safe prefixCharPct from prevScopeState and singleton text-part wire normalization', async () => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+
+  // 1. Cold-start telemetry hydrates previousOutbound from prevScopeState.frozenSentPrefix
+  const sysMsg = sys('World lore '.repeat(200));
+  const turn1Msgs = [sysMsg, usr('Turn 1 question', { memo: 'u1', removable: true })];
+  const r1 = await processRequestTurn({
+    scopeKey: 'reload-scope',
+    currRawMessages: turn1Msgs,
+    prevScopeState: null,
+    chatMessageIds: new Set(['u1']),
+    liveChatMessageIds: new Set(['u1']),
+    settings: { ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-test',
+    nowMs: 100_000,
+  });
+  const turn2Msgs = [
+    sysMsg,
+    usr('Turn 1 question', { memo: 'u1', removable: true }),
+    bot('Turn 1 reply body.', { memo: 'a1', removable: true }),
+    usr('Turn 2 question', { memo: 'u2', removable: true }),
+  ];
+  const r2 = await processRequestTurn({
+    scopeKey: 'reload-scope',
+    currRawMessages: turn2Msgs,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: new Set(['u1', 'a1', 'u2']),
+    liveChatMessageIds: new Set(['u1', 'a1', 'u2']),
+    settings: { ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-test',
+    nowMs: 160_000,
+  });
+
+  // Brand-new telemetry instance (simulating mobile page reload -> empty in-memory previousOutbound)
+  const coldTele = createCacheTelemetry({ api: {}, storage: createStorage({}) });
+  const obs = coldTele.observeOutbound({
+    scopeKey: 'reload-scope',
+    messages: r2.messages,
+    outcome: r2.outcome,
+    settings: DEFAULT_SETTINGS,
+    prevScopeState: r1.nextScopeState,
+  });
+  const expectedCmp = compareOutboundPrefix(r1.messages, r2.messages);
+  assert.deepEqual(obs.outbound, expectedCmp);
+  assert.ok(obs.outbound.prefixCharPct > 95);
+
+  // 2. Singleton text content-part wrapper [{ type: 'text', text, cache_control }] matches string content cleanly
+  const bigSysA = sys('A'.repeat(44800));
+  const bigSysB = sys('B'.repeat(44847));
+  const mergedText = `${bigSysA.content}\n\n${bigSysB.content}`;
+  assert.equal(mergedText.length, 89649);
+  const store = createStorage({});
+  let logs = [];
+  const api = { getFetchLogs: async () => logs, requestPluginPermission: async () => true };
+  const tele = createCacheTelemetry({ api, storage: store, nowFn: () => 200_000 });
+  await tele.requestPermission();
+
+  const emitted = [bigSysA, bigSysB, usr('Prompt message long enough for test.')];
+  tele.observeOutbound({ scopeKey: 'wire-norm', messages: emitted, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+  logs = [
+    {
+      url: 'https://proxy.example/v1/chat/completions',
+      status: 200,
+      body: JSON.stringify({
+        model: 'google/gemini-4-neon',
+        messages: [
+          { role: 'system', content: [{ type: 'text', text: mergedText, cache_control: { type: 'ephemeral' } }] },
+          emitted[2],
+        ],
+      }),
+      response: JSON.stringify({
+        id: 'wire-ok-1',
+        model: 'google/gemini-4-neon',
+        usage: { prompt_tokens: 80000, prompt_tokens_details: { cached_tokens: 72000 } },
+      }),
+    },
+  ];
+  const scanRes = await tele.scanNow();
+  assert.equal(scanRes.matched, 1);
+  const logEntry = (await store.getLogs())[0].details;
+  assert.equal(logEntry.emittedToWireFirstDiff, null, 'singleton text wrapper must not trigger false content_diff');
+  assert.equal(logEntry.wirePinCount, 1);
+  tele.dispose();
+});
+
+test('v0.6.1-C: live DOM badge (SafeClassArray cleanup, sibling of .chattext, zero listener leaks on remount, cross-room chatId isolation, PC nowrap vs Mobile 5s auto-peek + [JC] tap toggle, prompt race, corroborating fallback)', async () => {
+  const { createCacheTelemetry, formatResponseBadgeLabel } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+
+  // Faithful RisuAI/PocketRisu v3 SafeDocument / SafeElement / SafeClassArray / MutationObserver mock
+  function createMockRootDom(initialWidth = 1280) {
+    let viewportWidth = initialWidth;
+    const chatRows = new Map(); // chatId -> { wrapper, chatText | null }
+    const observers = new Set();
+    let listenerSeq = 0;
+    const activeListeners = new Map(); // id -> { el, type, fn }
+    const distinctBridgeCallbacks = new Set();
+    const textWrites = [];
+
+    const makeSafeEl = (tag) => {
+      const attrs = new Map();
+      const listeners = new Map(); // id -> { type, fn }
+      const el = {
+        tag,
+        text: '',
+        styleCss: '',
+        children: [],
+        parent: null,
+        async getParent() {
+          return el.parent;
+        },
+        async setAttribute(name, val) {
+          if (!String(name).startsWith('x-')) {
+            throw new Error(`SafeElement only allows x- attributes, got: ${name}`);
+          }
+          attrs.set(name, String(val));
+        },
+        async getAttribute(name) {
+          if (!String(name).startsWith('x-')) return null;
+          return attrs.has(name) ? attrs.get(name) : null;
+        },
+        async setStyleAttribute(css) {
+          el.styleCss = String(css);
+        },
+        async setTextContent(txt) {
+          el.text = String(txt);
+          textWrites.push(el.text);
+        },
+        async addEventListener(type, fn) {
+          listenerSeq += 1;
+          distinctBridgeCallbacks.add(fn);
+          const id = `l-${listenerSeq}`;
+          listeners.set(id, { type, fn });
+          activeListeners.set(id, { el, type, fn });
+          return id;
+        },
+        async removeEventListener(type, id) {
+          const rec = listeners.get(id);
+          if (rec && rec.type === type) {
+            listeners.delete(id);
+            activeListeners.delete(id);
+          }
+        },
+        async trigger(type) {
+          for (const rec of [...listeners.values()]) {
+            if (rec.type === type) await rec.fn({});
+          }
+        },
+        async appendChild(child) {
+          child.parent = el;
+          el.children.push(child);
+        },
+        async remove() {
+          if (el.parent) {
+            el.parent.children = el.parent.children.filter((c) => c !== el);
+            el.parent = null;
+          }
+        },
+        async querySelector(sel) {
+          const m = /^\[x-jc-badge="([^"]+)"\]$/.exec(sel);
+          if (m) {
+            return el.children.find((c) => c._rawAttr('x-jc-badge') === m[1]) || null;
+          }
+          return null;
+        },
+        _rawAttr(name) {
+          return attrs.get(name) ?? null;
+        },
+      };
+      return el;
+    };
+
+    const mountMessage = (chatId, { editing = false } = {}) => {
+      const wrapper = makeSafeEl('div');
+      const chatText = editing ? null : makeSafeEl('div');
+      if (chatText) {
+        chatText.parent = wrapper;
+        wrapper.children.push(chatText);
+      }
+      chatRows.set(chatId, { wrapper, chatText });
+      return { wrapper, chatText };
+    };
+
+    const rootDoc = {
+      async querySelector(sel) {
+        if (sel === 'body') {
+          return { async getBoundingClientRect() { return { width: viewportWidth, height: 800 }; } };
+        }
+        const mText = /^\.risu-chat\[data-chat-id="([^"]+)"\]\s+\.chattext$/.exec(sel);
+        if (mText) return chatRows.get(mText[1])?.chatText || null;
+        const mBadge = /^\.risu-chat\[data-chat-id="([^"]+)"\]\s+\[x-jc-badge="([^"]+)"\]$/.exec(sel);
+        if (mBadge) {
+          return (
+            chatRows
+              .get(mBadge[1])
+              ?.wrapper.children.find((c) => c._rawAttr('x-jc-badge') === mBadge[2]) || null
+          );
+        }
+        return null;
+      },
+      // Returns a remote SafeClassArray (NOT a native JS Array!) matching upstream RisuAI/PocketRisu
+      async querySelectorAll(sel) {
+        const out = [];
+        if (sel === '[x-jc-badge]') {
+          for (const row of chatRows.values()) {
+            for (const ch of row.wrapper.children) {
+              if (ch._rawAttr('x-jc-badge')) out.push(ch);
+            }
+          }
+        }
+        return {
+          async length() {
+            return out.length;
+          },
+          async at(i) {
+            return out.at(i);
+          },
+        };
+      },
+      async createElement(tag) {
+        return makeSafeEl(tag);
+      },
+    };
+
+    const createMutationObserver = async (cb) => {
+      const obs = {
+        active: false,
+        cb,
+        async observe() {
+          obs.active = true;
+          observers.add(obs);
+        },
+        async disconnect() {
+          obs.active = false;
+          observers.delete(obs);
+        },
+      };
+      return obs;
+    };
+
+    return {
+      rootDoc,
+      createMutationObserver,
+      mountMessage,
+      setWidth(w) { viewportWidth = w; },
+      fireMutations() {
+        for (const o of observers) {
+          if (o.active) o.cb([]);
+        }
+      },
+      observerCount: () => observers.size,
+      activeListenerCount: () => activeListeners.size,
+      distinctBridgeCallbackCount: () => distinctBridgeCallbacks.size,
+      textWrites,
+      getRow(chatId) {
+        return chatRows.get(chatId) || null;
+      },
+      getBadgeEl(chatId) {
+        return chatRows.get(chatId)?.wrapper.children.find((c) => c._rawAttr('x-jc-badge') === chatId) || null;
+      },
+    };
+  }
+
+  // 1. Startup permission race (prompt must NOT emit duplicate static HTML), PC nowrap sibling mounting,
+  // Mobile 5s auto-peek + tap toggle, zero listener leaks across 5 remounts, SafeClassArray disable/dispose cleanup!
+  {
+    const dom = createMockRootDom(1280);
+    const local = new Map();
+    const plugin = new Map();
+    let logs = [];
+    const timers = [];
+    let currentChatId = 'r1';
+    const api = {
+      pluginStorage: makeMapDriver(plugin),
+      getLocalPluginStorage: async () => makeMapDriver(local),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getCharacterFromIndex: async (charIdx) => (charIdx === 0 ? { chaId: 'c1' } : null),
+      getChatFromIndex: async (charIdx, chatIdx) =>
+        charIdx === 0 && chatIdx === 0 ? { id: currentChatId } : null,
+      requestPluginPermission: async () => true,
+      getFetchLogs: async () => logs,
+      getRootDocument: async () => dom.rootDoc,
+      createMutationObserver: dom.createMutationObserver,
+    };
+    const store = createStorage(api);
+    const tele = createCacheTelemetry({
+      api,
+      storage: store,
+      nowFn: () => 300_000,
+      scheduleFn: (fn, ms) => {
+        const entry = { fn, ms, cleared: false };
+        timers.push(entry);
+        return entry;
+      },
+      clearTimerFn: (entry) => {
+        if (entry) entry.cleared = true;
+      },
+    });
+    await tele.requestPermission();
+
+    const prompt = [sys('World rules '.repeat(6)), usr('Question 1 '.repeat(4))];
+    dom.mountMessage('msg-pc-1');
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:r1', messages: prompt, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    logs = [
+      {
+        url: 'https://proxy.example/v1/chat/completions',
+        status: 200,
+        body: JSON.stringify({ model: 'google/gemini-4-neon', messages: prompt }),
+        response: JSON.stringify({
+          id: 'dom-pc-1',
+          model: 'google/gemini-4-neon',
+          usage: { prompt_tokens: 125431, prompt_tokens_details: { cached_tokens: 110026 } },
+        }),
+      },
+    ];
+    const replyText = 'PC 응답 문장입니다. 딥플 상태창이 뒤에 붙어도 관계없습니다.';
+    tele.signalOutput(
+      { char: { chaId: 'c1' }, chat: { id: 'r1', message: [{ role: 'char', chatId: 'msg-pc-1', data: replyText }] }, messageIndex: 0 },
+      0
+    );
+    await tele.waitForIdle();
+
+    // While mainDom is still 'prompt', decorateDisplay must NOT emit static HTML that would duplicate once granted!
+    assert.equal(await tele.decorateDisplay(replyText), replyText);
+
+    assert.equal(await tele.requestDomPermission(), true);
+    assert.equal(dom.observerCount(), 1);
+
+    const pcRow = dom.getRow('msg-pc-1');
+    const pcBadge = dom.getBadgeEl('msg-pc-1');
+    assert.ok(pcBadge, 'PC DOM badge must mount immediately');
+    assert.equal(pcRow.chatText.children.length, 0, 'badge must mount as sibling of .chattext, NOT inside .chattext');
+    assert.equal(pcBadge.parent, pcRow.wrapper);
+    assert.equal(pcBadge.text, '[JC] 캐싱율 87.7% , 프리픽스 기준턴, 캐시토큰 110,026t/총토큰 125,431t');
+    assert.ok(pcBadge.styleCss.includes('white-space:nowrap'), 'PC badge must stay single-line nowrap');
+    assert.ok(pcBadge.styleCss.includes('margin:8px auto 0 0'), 'badge must be left-bottom aligned');
+
+    // Edit mode (.chattext absent): badge skipped cleanly
+    dom.mountMessage('msg-edit-skip', { editing: true });
+    await tele.reconcileDomBadges();
+    assert.equal(dom.getBadgeEl('msg-edit-skip'), null);
+
+    // Switch to Mobile (390px) for Turn 2: 5s auto-peek -> auto-collapse -> tap toggle -> 5 remounts (ZERO listener leaks!)
+    dom.setWidth(390);
+    dom.mountMessage('msg-mob-2');
+    const prompt2 = [...prompt, bot(replyText), usr('Question 2 '.repeat(4))];
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:r1', messages: prompt2, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    logs.unshift({
+      url: 'https://proxy.example/v1/chat/completions',
+      status: 200,
+      body: JSON.stringify({ model: 'google/gemini-4-neon', messages: prompt2 }),
+      response: JSON.stringify({
+        id: 'dom-mob-2',
+        model: 'google/gemini-4-neon',
+        usage: { prompt_tokens: 100000, prompt_tokens_details: { cached_tokens: 92000 } },
+      }),
+    });
+    timers.length = 0;
+    tele.signalOutput(
+      { char: { chaId: 'c1' }, chat: { id: 'r1', message: [{ role: 'char', chatId: 'msg-mob-2', data: '모바일 응답 문장입니다.' }] }, messageIndex: 0 },
+      0
+    );
+    await tele.waitForIdle();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const mobBadge = dom.getBadgeEl('msg-mob-2');
+    assert.ok(mobBadge, 'Mobile DOM badge must mount immediately');
+    assert.ok(mobBadge.text.startsWith('[JC] 캐싱율 92%'));
+    assert.ok(mobBadge.styleCss.includes('white-space:normal'));
+    const peekTimer = timers.find((t) => !t.cleared && t.ms === 5000);
+    assert.ok(peekTimer, '5000ms mobile auto-collapse timer must be scheduled');
+
+    await peekTimer.fn();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(mobBadge.text, '[JC]', 'mobile badge must collapse to [JC] after 5 seconds');
+
+    await mobBadge.trigger('click');
+    assert.ok(mobBadge.text.startsWith('[JC] 캐싱율 92%'));
+    await mobBadge.trigger('click');
+    assert.equal(mobBadge.text, '[JC]');
+
+    // 5 consecutive Svelte remounts -> ZERO listener leaks (still 1 per active badge = 2 total for pc-1 + mob-2!)
+    for (let i = 0; i < 5; i += 1) {
+      dom.mountMessage('msg-mob-2');
+      await tele.reconcileDomBadges();
+    }
+    assert.equal(dom.getBadgeEl('msg-mob-2')?.text, '[JC]');
+    assert.equal(dom.activeListenerCount(), 2, 'remounting 5 times must not leak click listeners');
+    assert.equal(dom.distinctBridgeCallbackCount(), 2, 'remounting 5 times must reuse bridge click callbacks');
+
+    // Breakpoint resize mobile -> desktop while collapsed: clicking expands to PC one-line nowrap!
+    dom.setWidth(1200);
+    await dom.getBadgeEl('msg-mob-2').trigger('click');
+    assert.ok(dom.getBadgeEl('msg-mob-2').text.startsWith('[JC] 캐싱율 92%'));
+    assert.ok(dom.getBadgeEl('msg-mob-2').styleCss.includes('white-space:nowrap'));
+
+    // Cross-room branched chatId collision: same chatId 'msg-mob-2' in room 'r2' (50%) must NOT ping-pong writes!
+    const promptR2 = [sys('Branch room 2 system '.repeat(5)), usr('Branch question '.repeat(4))];
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:r2', messages: promptR2, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    logs.unshift({
+      url: 'https://proxy.example/v1/chat/completions',
+      status: 200,
+      body: JSON.stringify({ model: 'google/gemini-4-neon', messages: promptR2 }),
+      response: JSON.stringify({
+        id: 'dom-r2',
+        model: 'google/gemini-4-neon',
+        usage: { prompt_tokens: 10000, prompt_tokens_details: { cached_tokens: 5000 } },
+      }),
+    });
+    tele.signalOutput(
+      { char: { chaId: 'c1' }, chat: { id: 'r2', message: [{ role: 'char', chatId: 'msg-mob-2', data: '브랜치 2 응답' }] }, messageIndex: 0 },
+      0
+    );
+    await tele.waitForIdle();
+    await new Promise((r) => setTimeout(r, 0));
+    const writesBefore = dom.textWrites.length;
+    await tele.reconcileDomBadges();
+    await tele.reconcileDomBadges();
+    assert.equal(dom.textWrites.length, writesBefore, 'repeated reconcile must make ZERO alternating writes');
+    assert.ok(dom.getBadgeEl('msg-mob-2').text.startsWith('[JC] 캐싱율 92%'), 'active room r1 keeps its 92% badge');
+
+    // Switch active room to r2 -> shows r2's 50% badge cleanly!
+    currentChatId = 'r2';
+    await tele.reconcileDomBadges();
+    assert.ok(dom.getBadgeEl('msg-mob-2').text.startsWith('[JC] 캐싱율 50%'), 'switched room r2 shows its 50% badge');
+
+    // Disabling showResponseBadge removes all badges via SafeClassArray and disconnects observer!
+    tele.configure({ ...DEFAULT_SETTINGS, showResponseBadge: false });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(dom.getBadgeEl('msg-mob-2'), null, 'SafeClassArray cleanup must remove badge on disable');
+    assert.equal(dom.observerCount(), 0, 'observer must disconnect when badges disabled');
+    assert.equal(dom.activeListenerCount(), 0, 'all click listeners must be removed on disable');
+
+    // Re-enabling reconnects observer and restores badge, then dispose() awaits full cleanup!
+    tele.configure({ ...DEFAULT_SETTINGS, showResponseBadge: true });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(dom.observerCount(), 1);
+    assert.ok(dom.getBadgeEl('msg-mob-2'));
+
+    await tele.dispose();
+    assert.equal(dom.getBadgeEl('msg-mob-2'), null);
+    assert.equal(dom.observerCount(), 0);
+    assert.equal(dom.activeListenerCount(), 0);
+  }
+
+  // 2. Fallback display mode (mainDom unavailable): shared hydration Promise + corroborating >=2 sentence requirement
+  {
+    const statusLine = 'Location: Central Station | Weather: Clear | HP: 100/100';
+    const rawMsg =
+      `첫 번째 문장은 긴 산책길의 바람 소리를 묘사하고 있습니다. 두 번째 문장은 노을 아래 벤치에 앉은 두 사람의 대화를 담고 있습니다. ${statusLine}`;
+    const savedBadges = [
+      {
+        badgeId: 'prev:1',
+        msgKey: 'm:abc',
+        keys: extractDisplayKeys(rawMsg),
+        evidence: 'reported',
+        permission: 'granted',
+        hitPct: 84.5,
+        prefixPct: 96.2,
+        cachedTokens: 42250,
+        promptTokens: 50000,
+      },
+    ];
+    let resolveLoad = null;
+    const slowStorage = {
+      getResponseBadges: () => new Promise((r) => { resolveLoad = () => r(savedBadges); }),
+      saveResponseBadges: async () => {},
+    };
+    const tele = createCacheTelemetry({ api: {}, storage: slowStorage });
+    // Genuine editdisplay-wrapped message sharing 2 independent prose sentences -> MATCHES!
+    const editedByDisplay =
+      '<div class="banner">NEW HEADER</div> 첫 번째 문장은 긴 산책길의 바람 소리를 묘사하고 있습니다. 두 번째 문장은 노을 아래 벤치에 앉은 두 사람의 대화를 담고 있습니다. <div class="status">HP 100</div>';
+    // Unrelated message sharing ONLY the 1 repeated status line -> MUST NOT MATCH!
+    const unrelatedWithSameStatus = `완전히 다른 새로운 장면에서 기차가 터널을 빠져나왔습니다.\n${statusLine}`;
+    const p1 = tele.decorateDisplay(editedByDisplay);
+    const p2 = tele.decorateDisplay(editedByDisplay);
+    const p3 = tele.decorateDisplay(unrelatedWithSameStatus);
+    resolveLoad();
+    const [out1, out2, out3] = await Promise.all([p1, p2, p3]);
+    assert.ok(out1.includes(formatResponseBadgeLabel(savedBadges[0])), 'first concurrent display call must wait for hydration');
+    assert.ok(out2.includes(formatResponseBadgeLabel(savedBadges[0])), 'second concurrent display call must wait for hydration');
+    assert.equal(out3, unrelatedWithSameStatus, 'single shared status line must NOT misattribute badge');
+    await tele.dispose();
+  }
+});

@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.6.0
+//@display-name Jevcache v0.6.1
 //@api 3.0
-//@version 0.6.0
+//@version 0.6.1
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.6.0';
+const VERSION = '0.6.1';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -4374,6 +4374,54 @@ function detectPinnedOpeningCount(list, run, meta) {
   }
   return pinned;
 }
+
+const CHAPTER_ORDINAL_TAG_RE = /^<([1-9]\d*)(?=\s|>)[^>]*>/;
+
+function projectNumberedChapters(clean, run, prior, ids, meta, post, found, pinned) {
+  const prev = historyRun(prior, partitionMessages(prior, ids, meta), post).map((i) => prior[i]);
+  const curr = run.map((i) => clean[i]);
+  if (
+    prev.length < 2 ||
+    new Set(prev.map((m) => m.memo)).size !== prev.length ||
+    new Set(curr.map((m) => m.memo)).size !== curr.length
+  ) {
+    return null;
+  }
+  if (
+    [...prev, ...curr].some(
+      (m) => m.role !== 'assistant' || !meta?.allChatIds?.has(m.memo) || meta?.disabledChatIds?.has(m.memo)
+    )
+  ) {
+    return null;
+  }
+  const ordinal = (m) => {
+    if (typeof m?.content !== 'string') return 0;
+    const hit = CHAPTER_ORDINAL_TAG_RE.exec(m.content);
+    return hit ? Number(hit[1]) : 0;
+  };
+  const prevLast = prev.at(-1);
+  const end = curr.findIndex((m) => m.memo === prevLast.memo);
+  const start = found >= 0 ? found : 0;
+  const prevLastOrd = ordinal(prevLast);
+  if (prevLastOrd <= 0 || end - start < 1) return null;
+  const offset = prevLastOrd - (end + 1);
+  const shift = prev.length - end - 1;
+  if (offset <= 0) return null;
+  if (found < 0 && (shift <= 0 || end + 1 >= run.length)) return null;
+  if (found >= 0 && start + shift !== pinned) return null;
+
+  const copy = clean.slice();
+  for (let j = start; j < curr.length; j += 1) {
+    const m = curr[j];
+    if (ordinal(m) !== j + 1) return null;
+    const content = m.content.replace(/^<\d+/, `<${j + 1 + offset}`);
+    if (j <= end && (prev[j + shift]?.memo !== m.memo || prev[j + shift].content !== content)) {
+      return null;
+    }
+    copy[run[j]] = { ...m, content };
+  }
+  return copy;
+}
 function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash) {
   const old = prev?.historyCutoff ?? null;
   const prior = prev?.lastRawMessages || [];
@@ -4399,8 +4447,9 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash) {
     return drop.size > 0 ? list.filter((_, i) => !drop.has(i)) : list;
   };
 
+  let numbered = null;
   const done = (anchor = null, dropIndices = [], cutoffDiag = null) => ({
-    clean: strip(clean, dropIndices),
+    clean: strip((anchor?.chapters && numbered) || clean, dropIndices),
     original: raw,
     state: { ...state, historyCutoff: anchor },
     changed: anchor !== old,
@@ -4455,6 +4504,10 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash) {
   const keep = (cutoffDiag = null) =>
     found >= 0 ? done(old, run.slice(pinned, from)) : done(null, [], cutoffDiag);
 
+  if (chapters && prior.length && (!old || old.chapters)) {
+    numbered = projectNumberedChapters(clean, run, prior, ids, meta, post, found, pinned);
+  }
+
   if (detectContinueRequest(clean, prior, ids, meta)) {
     const original = found >= 0 ? strip(raw, run.slice(pinned, from)) : raw;
     return { ...keep(diag('continue')), original, changed: false, transient: true };
@@ -4469,7 +4522,7 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash) {
   let slideShift = -1;
   let slideRewritten = null;
   if (found < 0 && prior.length) {
-    const h = detectRewrittenHistory(prior, clean, ids, {
+    const h = detectRewrittenHistory(prior, numbered || clean, ids, {
       chatMeta: meta,
       postCountOverride: post,
     });
@@ -4480,22 +4533,23 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash) {
       const before = historyRun(prior, partitionMessages(prior, ids, meta), post).map((i) =>
         messageFingerprint(prior[i])
       );
-      const j = fp.findIndex(
-        (f, i) => f === before.at(-2) && fp[i + 1] === before.at(-1)
+      const slideFp = numbered ? run.map((i) => messageFingerprint(numbered[i])) : fp;
+      const j = slideFp.findIndex(
+        (f, i) => f === before.at(-2) && slideFp[i + 1] === before.at(-1)
       );
       const shift = before.length - j - 2;
 
       if (j < 0) {
         slideStop = 'no_adjacent_pair';
-      } else if (!(shift > 0 && j + 2 < fp.length)) {
+      } else if (!(shift > 0 && j + 2 < slideFp.length)) {
         slideStop = 'invalid_shift';
         slideShift = shift;
       } else {
         slideShift = shift;
         // Preserve adjacent pinned opening messages before the sliding suffix.
         let k = 0;
-        while (k < j && before[k] === fp[k] && before[k + shift] !== fp[k]) k += 1;
-        slide = before.slice(k + shift).every((f, i) => f === fp[k + i]);
+        while (k < j && before[k] === slideFp[k] && before[k + shift] !== slideFp[k]) k += 1;
+        slide = before.slice(k + shift).every((f, i) => f === slideFp[k + i]);
         if (slide) from = pinned = k;
         else slideStop = 'overlap_changed';
       }
@@ -9889,7 +9943,6 @@ function buildTurnItemsFromResolvedEntries(
   const deltaTokens = estimateTokens(deltaText);
   return { turnItems, deltaText, deltaTokens, activeEntryIndices };
 }
-
 function assembleBaselineMessages(state) {
   return [
     ...cloneMessages(state?.frozenSentPrefix || []),
@@ -12912,6 +12965,17 @@ const MAX_SEEN_RESPONSES = 120;
 const MAX_BADGE_ENTRIES = 30;
 const ATTEMPT_TTL_MS = 10 * 60_000;
 const DEFERRED_SCAN_DELAYS_MS = [0, 300, 1200, 3000];
+const MOBILE_VIEWPORT_MAX_PX = 768;
+const MOBILE_BADGE_PEEK_MS = 5000;
+const DOM_RECONCILE_DEBOUNCE_MS = 80;
+const SAFE_CHAT_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const DOM_BADGE_STYLE_BASE =
+  'display:block;width:fit-content;max-width:100%;margin:8px auto 0 0;padding:3px 8px;' +
+  'border:1px solid rgba(148,163,184,0.45);border-radius:6px;font-size:11px;line-height:1.4;' +
+  'opacity:0.88;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;box-sizing:border-box;' +
+  'user-select:none;';
+const DOM_BADGE_STYLE_PC = `${DOM_BADGE_STYLE_BASE}white-space:nowrap;overflow-x:auto;cursor:default;`;
+const DOM_BADGE_STYLE_MOBILE = `${DOM_BADGE_STYLE_BASE}white-space:normal;word-break:break-word;cursor:pointer;`;
 const LEADING_CHAPTER_TAG_RE = /^<(-?\d+)(\b[^>]*)>([\s\S]*)$/;
 const PUBLIC_MODEL_SLUG_RE =
   /^(?:(?:google|openai|anthropic|deepseek|qwen|meta-llama|mistralai|x-ai|cohere|amazon|z-ai|minimax|moonshotai|nvidia|perplexity|typesafe|models|openrouter)\/)?(?:gemini|claude|gpt|o[134]|chatgpt|deepseek|qwen|llama|mistral|mixtral|codestral|grok|glm|kimi|moonshot|command|nova|jev)[a-z0-9._-]{0,56}(?::(?:free|beta|extended|thinking|nitro|online|exacto))?$/i;
@@ -13038,10 +13102,15 @@ function teleSnapshotMessages(messages) {
       m && typeof m === 'object' && JEVCACHE_SYNTHETIC_NAMES.has(m.name)
         ? { ...m, name: undefined }
         : m;
+    const part = Array.isArray(fpMsg?.content) && fpMsg.content.length === 1 ? fpMsg.content[0] : null;
+    const normFpMsg =
+      part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string'
+        ? { ...fpMsg, content: part.text }
+        : fpMsg;
     return {
       role: String(m?.role || 'user'),
       text: teleMessageText(m),
-      fp: messageFingerprint(fpMsg),
+      fp: messageFingerprint(normFpMsg),
       pin: cacheStamp(m),
       tok: historyTokens([m]),
     };
@@ -13544,25 +13613,38 @@ function extractDisplayKeys(text) {
   const trimmed = text.trim();
   if (!trimmed) return [];
   const keys = [`f:${hashText(trimmed.replace(/\s+/g, ' '))}`];
-  const stripped = trimmed
-    .replace(/<(thought|thoughts|thinking|think|style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const blockBroken = trimmed
+    .replace(/<(thought|thoughts|thinking|think|style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, '\n')
+    .replace(/<\/?(?:div|p|section|article|header|footer|h[1-6]|li|tr|br)\b[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ');
+  const stripped = blockBroken.replace(/\s+/g, ' ').trim();
   if (stripped.length >= 8) {
     keys.push(`s:${hashText(stripped)}`);
   }
   if (stripped.length >= 48) {
     keys.push(`p:${hashText(`${stripped.slice(0, 32)}|${stripped.slice(-32)}`)}`);
   }
+  const sentences = blockBroken
+    .split(/[.!?。！？\r\n]+/)
+    .map((s) => s.replace(/\s+/g, ' ').trim())
+    .filter((s) => s.length >= 20)
+    .sort((a, b) => b.length - a.length);
+  const seenSent = new Set();
+  for (const sent of sentences) {
+    if (seenSent.size >= 3) break;
+    const h = `c:${hashText(sent)}`;
+    if (!seenSent.has(h)) {
+      seenSent.add(h);
+      keys.push(h);
+    }
+  }
   return keys;
 }
 
 /**
- * Format the left-bottom aligned `[JC]` cache summary badge using strictly
- * formatted numeric values and DOMPurify-safe inline CSS (zero raw text).
+ * Format the plain-text `[JC]` cache summary line using strictly formatted numeric values.
  */
-function formatResponseBadgeHtml(badge) {
+function formatResponseBadgeLabel(badge) {
   if (!badge || typeof badge !== 'object') return '';
   const hitText =
     badge.evidence === 'reported' && Number.isFinite(badge.hitPct)
@@ -13585,7 +13667,16 @@ function formatResponseBadgeHtml(badge) {
         ? `캐시토큰 -/총토큰 ~${badge.estTokens.toLocaleString('en-US')}t`
         : '캐시토큰 -/총토큰 -';
 
-  const label = `[JC] 캐싱율 ${hitText} , 프리픽스 ${prefixText}, ${tokText}`;
+  return `[JC] 캐싱율 ${hitText} , 프리픽스 ${prefixText}, ${tokText}`;
+}
+
+/**
+ * Format the left-bottom aligned `[JC]` cache summary badge HTML (used for `display`
+ * degraded fallback when `mainDom` permission is unavailable or denied).
+ */
+function formatResponseBadgeHtml(badge) {
+  const label = formatResponseBadgeLabel(badge);
+  if (!label) return '';
   return (
     '\n\n<div style="display:flex;justify-content:flex-start;margin-top:8px;">' +
     '<span style="display:inline-block;padding:3px 8px;border:1px solid rgba(148,163,184,0.45);border-radius:6px;font-size:11px;line-height:1.4;opacity:0.85;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">' +
@@ -13626,6 +13717,12 @@ function createCacheTelemetry({
   let configEpoch = 0;
   let permissionState =
     api && typeof api.getFetchLogs === 'function' ? 'prompt' : 'unavailable';
+  let domPermissionState =
+    api && typeof api.getRootDocument === 'function' ? 'prompt' : 'unavailable';
+  let rootDoc = null;
+  let domObserver = null;
+  let domReconciling = false;
+  let domReconcilePending = false;
   let scanInFlight = null;
   let lastScanReason = null;
   let attemptSeq = 0;
@@ -13642,8 +13739,17 @@ function createCacheTelemetry({
   const seenResponses = new Map();
   const timers = new Set();
   const timerByKey = new Map();
+  const domBadgeState = new Map();
+  const domPillRegistry = new Map();
+  const domClickHandlers = new Map();
+  const onDomMutation = () => {
+    if (!disposed && isBadgeActive()) {
+      scheduleDomReconcile(DOM_RECONCILE_DEBOUNCE_MS);
+    }
+  };
+  let resizeHandler = null;
   let badges = [];
-  let badgesLoaded = false;
+  let badgesLoadPromise = null;
 
   const isTelemetryActive = () => !disposed && masterEnabled && telemetryEnabled;
   const isBadgeActive = () => !disposed && masterEnabled && showBadge;
@@ -13673,6 +13779,16 @@ function createCacheTelemetry({
       timers.delete(existing);
       if (clearTimerFn) clearTimerFn(existing);
       else clearTimeout(existing);
+    }
+  };
+
+  const clearScanTimers = () => {
+    for (const [key, handle] of timerByKey.entries()) {
+      if (key.startsWith('peek:') || key === 'dom:reconcile') continue;
+      timerByKey.delete(key);
+      timers.delete(handle);
+      if (clearTimerFn) clearTimerFn(handle);
+      else clearTimeout(handle);
     }
   };
 
@@ -13712,41 +13828,58 @@ function createCacheTelemetry({
     return handle;
   };
 
-  const ensureBadgesLoaded = async () => {
-    if (badgesLoaded) return;
-    badgesLoaded = true;
-    if (storage && typeof storage.getResponseBadges === 'function') {
-      try {
-        const stored = await storage.getResponseBadges();
-        if (Array.isArray(stored) && stored.length > 0) {
-          const existingIds = new Set(badges.map((b) => b.badgeId).filter(Boolean));
-          const existingStrong = new Set(
-            badges.flatMap((b) => (Array.isArray(b.keys) ? b.keys.filter(isStrongDisplayKey) : []))
-          );
-          for (const raw of stored) {
-            if (!raw || typeof raw !== 'object' || !Array.isArray(raw.keys)) continue;
-            const cleanKeys = raw.keys.filter(
-              (k) => typeof k === 'string' && !k.startsWith('h:') && !k.startsWith('t:')
+  const ensureBadgesLoaded = () => {
+    if (badgesLoadPromise) return badgesLoadPromise;
+    badgesLoadPromise = (async () => {
+      if (storage && typeof storage.getResponseBadges === 'function') {
+        try {
+          const stored = await storage.getResponseBadges();
+          if (Array.isArray(stored) && stored.length > 0) {
+            const existingIds = new Set(badges.map((b) => b.badgeId).filter(Boolean));
+            const existingMsgKeys = new Set(badges.map((b) => b.msgKey).filter(Boolean));
+            const existingStrong = new Set(
+              badges.flatMap((b) => (Array.isArray(b.keys) ? b.keys.filter(isStrongDisplayKey) : []))
             );
-            if (cleanKeys.length === 0) continue;
-            const strong = cleanKeys.filter(isStrongDisplayKey);
-            if (
-              (raw.badgeId && existingIds.has(raw.badgeId)) ||
-              strong.some((k) => existingStrong.has(k))
-            ) {
-              continue;
+            for (const raw of stored) {
+              if (!raw || typeof raw !== 'object') continue;
+              const rawKeys = Array.isArray(raw.keys) ? raw.keys : [];
+              const cleanKeys = rawKeys.filter(
+                (k) => typeof k === 'string' && !k.startsWith('h:') && !k.startsWith('t:')
+              );
+              const rawChatId =
+                typeof raw.chatId === 'string' && SAFE_CHAT_ID_RE.test(raw.chatId)
+                  ? raw.chatId
+                  : null;
+              const rawMsgKey =
+                typeof raw.msgKey === 'string' && raw.msgKey.startsWith('m:') ? raw.msgKey : null;
+              if (cleanKeys.length === 0 && !rawChatId) continue;
+              const strong = cleanKeys.filter(isStrongDisplayKey);
+              if (
+                (raw.badgeId && existingIds.has(raw.badgeId)) ||
+                (rawMsgKey && existingMsgKeys.has(rawMsgKey)) ||
+                (!rawMsgKey && strong.some((k) => existingStrong.has(k)))
+              ) {
+                continue;
+              }
+              const normalized = {
+                ...raw,
+                keys: cleanKeys,
+                ...(rawChatId ? { chatId: rawChatId } : {}),
+                ...(rawMsgKey ? { msgKey: rawMsgKey } : {}),
+              };
+              delete normalized.attempt;
+              badges.push(normalized);
+              if (badges.length >= MAX_BADGE_ENTRIES) break;
             }
-            const normalized = { ...raw, keys: cleanKeys };
-            delete normalized.attempt;
-            badges.push(normalized);
-            if (badges.length >= MAX_BADGE_ENTRIES) break;
           }
+        } catch {
+          // Non-fatal
         }
-      } catch {
-        // Non-fatal
       }
-    }
+    })();
+    return badgesLoadPromise;
   };
+  void ensureBadgesLoaded();
 
   const persistBadges = () => {
     if (disposed || !storage || typeof storage.saveResponseBadges !== 'function') return;
@@ -13760,26 +13893,515 @@ function createCacheTelemetry({
       .catch(() => {});
   };
 
-  const upsertBadge = (entry) => {
+  const getBadgeIdentity = (b) =>
+    (typeof b?.msgKey === 'string' && b.msgKey.startsWith('m:') ? b.msgKey : null) ||
+    (typeof b?.chatId === 'string' && SAFE_CHAT_ID_RE.test(b.chatId) ? b.chatId : null);
+
+  async function unwrapSafeList(list) {
+    if (!list) return [];
+    if (Array.isArray(list)) return list;
+    if (api && typeof api.unwarpSafeArray === 'function') {
+      try {
+        const arr = await api.unwarpSafeArray(list);
+        if (Array.isArray(arr)) return arr;
+      } catch {
+        // Fall back to length/at
+      }
+    }
+    if (typeof list.length === 'function' && typeof list.at === 'function') {
+      try {
+        const n = await list.length();
+        const out = [];
+        for (let i = 0; i < n; i += 1) {
+          const item = await list.at(i);
+          if (item) out.push(item);
+        }
+        return out;
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  }
+
+  async function resolveActiveScopeHash() {
+    if (!api) return null;
+    try {
+      const charIdx =
+        typeof api.getCurrentCharacterIndex === 'function'
+          ? await api.getCurrentCharacterIndex()
+          : -1;
+      const chatIdx =
+        typeof api.getCurrentChatIndex === 'function' ? await api.getCurrentChatIndex() : -1;
+      const ch =
+        charIdx >= 0 && typeof api.getCharacterFromIndex === 'function'
+          ? await api.getCharacterFromIndex(charIdx)
+          : null;
+      const chat =
+        charIdx >= 0 && chatIdx >= 0 && typeof api.getChatFromIndex === 'function'
+          ? await api.getChatFromIndex(charIdx, chatIdx)
+          : ch?.chats?.[chatIdx] || null;
+      const charId = ch?.chaId ? String(ch.chaId) : charIdx >= 0 ? `idx_${charIdx}` : null;
+      const chatId = chat?.id ? String(chat.id) : chatIdx >= 0 ? `chat_${chatIdx}` : null;
+      if (charId && chatId) return hashText(`char:${charId}:chat:${chatId}`);
+    } catch {
+      // Non-fatal
+    }
+    return null;
+  }
+
+  async function detectMobileViewport() {
+    if (rootDoc && typeof rootDoc.querySelector === 'function') {
+      try {
+        const body = await rootDoc.querySelector('body');
+        const rect =
+          body && typeof body.getBoundingClientRect === 'function'
+            ? await body.getBoundingClientRect()
+            : null;
+        if (rect && Number.isFinite(rect.width) && rect.width > 0) {
+          return rect.width <= MOBILE_VIEWPORT_MAX_PX;
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+    if (typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0) {
+      return window.innerWidth <= MOBILE_VIEWPORT_MAX_PX;
+    }
+    return false;
+  }
+
+  function scheduleDomReconcile(delayMs = DOM_RECONCILE_DEBOUNCE_MS) {
+    if (disposed || !rootDoc || domPermissionState !== 'granted') return;
+    if (delayMs <= 0) {
+      clearTimerForKey('dom:reconcile');
+      void reconcileDomBadges();
+      return;
+    }
+    schedule(() => reconcileDomBadges(), delayMs, 'dom:reconcile');
+  }
+
+  function triggerMobilePeek(identityKey) {
+    if (!identityKey || disposed) return;
+    let st = domBadgeState.get(identityKey);
+    if (!st) {
+      st = { expanded: false, manual: false, peekTimer: null };
+      setBounded(domBadgeState, identityKey, st, MAX_BADGE_ENTRIES);
+    }
+    if (st.manual) return;
+    st.expanded = true;
+    const peekKey = `peek:${identityKey}`;
+    clearTimerForKey(peekKey);
+    st.peekTimer = schedule(
+      () => {
+        st.peekTimer = null;
+        if (!st.manual && !disposed) {
+          st.expanded = false;
+          scheduleDomReconcile(0);
+        }
+      },
+      MOBILE_BADGE_PEEK_MS,
+      peekKey
+    );
+  }
+
+  async function releaseTrackedPill(identityKey) {
+    const tracked = domPillRegistry.get(identityKey);
+    if (!tracked) return;
+    domPillRegistry.delete(identityKey);
+    try {
+      if (tracked.listenerId != null && typeof tracked.pill?.removeEventListener === 'function') {
+        await tracked.pill.removeEventListener('click', tracked.listenerId);
+      }
+    } catch {
+      // Non-fatal
+    }
+    try {
+      if (typeof tracked.pill?.remove === 'function') await tracked.pill.remove();
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  const getClickHandler = (identityKey) => {
+    let fn = domClickHandlers.get(identityKey);
+    if (!fn) {
+      fn = async () => {
+        if (disposed || !isBadgeActive()) return;
+        const pill = domPillRegistry.get(identityKey)?.pill;
+        const latest = badges.find((x) => getBadgeIdentity(x) === identityKey);
+        if (!pill || !latest) return;
+        const mobileNow = await detectMobileViewport();
+        if (!mobileNow) {
+          const fullText = formatResponseBadgeLabel(latest);
+          const pcSig = `pc:${fullText}`;
+          try {
+            if (typeof pill.setStyleAttribute === 'function') {
+              await pill.setStyleAttribute(DOM_BADGE_STYLE_PC);
+            } else if (pill.style) {
+              pill.style.cssText = DOM_BADGE_STYLE_PC;
+            }
+            if (typeof pill.setTextContent === 'function') await pill.setTextContent(fullText);
+            else pill.textContent = fullText;
+            if (typeof pill.setAttribute === 'function') await pill.setAttribute('x-jc-sig', pcSig);
+          } catch {
+            scheduleDomReconcile(0);
+          }
+          return;
+        }
+        let cur = domBadgeState.get(identityKey);
+        if (!cur) {
+          cur = { expanded: false, manual: false, peekTimer: null };
+          setBounded(domBadgeState, identityKey, cur, MAX_BADGE_ENTRIES);
+        }
+        clearTimerForKey(`peek:${identityKey}`);
+        cur.peekTimer = null;
+        cur.manual = true;
+        cur.expanded = !cur.expanded;
+        const nextText = cur.expanded ? formatResponseBadgeLabel(latest) : '[JC]';
+        const nextSig = `${cur.expanded ? 'm1' : 'm0'}:${nextText}`;
+        try {
+          if (typeof pill.setStyleAttribute === 'function') {
+            await pill.setStyleAttribute(DOM_BADGE_STYLE_MOBILE);
+          } else if (pill.style) {
+            pill.style.cssText = DOM_BADGE_STYLE_MOBILE;
+          }
+          if (typeof pill.setTextContent === 'function') await pill.setTextContent(nextText);
+          else pill.textContent = nextText;
+          if (typeof pill.setAttribute === 'function') await pill.setAttribute('x-jc-sig', nextSig);
+        } catch {
+          scheduleDomReconcile(0);
+        }
+      };
+      setBounded(domClickHandlers, identityKey, fn, MAX_BADGE_ENTRIES);
+    }
+    return fn;
+  };
+
+  async function startDomObserver() {
+    if (disposed || !rootDoc || domPermissionState !== 'granted' || !isBadgeActive()) return;
+    if (typeof api?.createMutationObserver === 'function' && !domObserver) {
+      try {
+        const obs = await api.createMutationObserver(onDomMutation);
+        if (obs && typeof obs.observe === 'function') {
+          const target =
+            (typeof rootDoc.querySelector === 'function' ? await rootDoc.querySelector('body') : null) ||
+            rootDoc;
+          await obs.observe(target, { childList: true, subtree: true });
+          if (disposed || !isBadgeActive()) {
+            await obs.disconnect?.().catch?.(() => {});
+          } else {
+            domObserver = obs;
+          }
+        }
+      } catch {
+        // Non-fatal: direct upsert triggers still render DOM badges
+      }
+    }
+    if (!resizeHandler && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      resizeHandler = () => {
+        if (!disposed && isBadgeActive()) scheduleDomReconcile(DOM_RECONCILE_DEBOUNCE_MS);
+      };
+      window.addEventListener('resize', resizeHandler);
+    }
+  }
+
+  async function stopDomObserver() {
+    if (resizeHandler && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('resize', resizeHandler);
+      resizeHandler = null;
+    }
+    if (domObserver) {
+      const obs = domObserver;
+      domObserver = null;
+      try {
+        await obs.disconnect?.();
+      } catch {
+        // Non-fatal
+      }
+    }
+  }
+
+  async function clearDomBadges(doc = rootDoc) {
+    for (const idKey of [...domPillRegistry.keys()]) {
+      await releaseTrackedPill(idKey);
+    }
+    if (!doc || typeof doc.querySelectorAll !== 'function') return;
+    try {
+      const existing = await unwrapSafeList(await doc.querySelectorAll('[x-jc-badge]'));
+      for (const el of existing) {
+        try {
+          if (el && typeof el.remove === 'function') await el.remove();
+        } catch {
+          // Ignore stale node removal errors
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  async function reconcileDomBadges() {
+    if (disposed || !rootDoc || domPermissionState !== 'granted') return;
+    if (domReconciling) {
+      domReconcilePending = true;
+      return;
+    }
+    domReconciling = true;
+    const epoch = configEpoch;
+    try {
+      await ensureBadgesLoaded();
+      if (disposed || !rootDoc) return;
+      if (!isBadgeActive()) {
+        await stopDomObserver();
+        await clearDomBadges();
+        return;
+      }
+
+      const activeScopeHash = await resolveActiveScopeHash();
+      const isMobile = await detectMobileViewport();
+      const desiredStyle = isMobile ? DOM_BADGE_STYLE_MOBILE : DOM_BADGE_STYLE_PC;
+
+      // Filter to active room (when resolvable) and keep at most one badge per chatId
+      // so branched rooms sharing a message UUID never overwrite each other on every pass.
+      const seenChatIds = new Set();
+      const renderList = [];
+      const activeIdentityKeys = new Set();
+      for (const b of badges) {
+        if (!b || typeof b.chatId !== 'string' || !SAFE_CHAT_ID_RE.test(b.chatId)) continue;
+        if (activeScopeHash && b.scopeHash && b.scopeHash !== activeScopeHash) continue;
+        if (seenChatIds.has(b.chatId)) continue;
+        seenChatIds.add(b.chatId);
+        const identityKey = getBadgeIdentity(b);
+        if (!identityKey) continue;
+        activeIdentityKeys.add(identityKey);
+        renderList.push({ badge: b, identityKey });
+      }
+
+      // Release evicted or other-room tracked pills and their listeners cleanly.
+      for (const idKey of [...domPillRegistry.keys()]) {
+        if (!activeIdentityKeys.has(idKey)) {
+          await releaseTrackedPill(idKey);
+        }
+      }
+
+      for (const { badge: b, identityKey } of renderList) {
+        if (disposed || !rootDoc || !isBadgeActive() || epoch !== configEpoch) break;
+
+        let chatText = null;
+        try {
+          chatText = await rootDoc.querySelector(`.risu-chat[data-chat-id="${b.chatId}"] .chattext`);
+        } catch {
+          continue;
+        }
+        // Skip when message is absent or currently in edit mode (.chattext unmounted).
+        if (!chatText) continue;
+
+        let hostParent = null;
+        try {
+          hostParent =
+            typeof chatText.getParent === 'function' ? await chatText.getParent() : chatText;
+        } catch {
+          hostParent = null;
+        }
+        if (!hostParent) continue;
+
+        const st = domBadgeState.get(identityKey);
+        const expanded = !isMobile || Boolean(st?.expanded);
+        const fullLabel = formatResponseBadgeLabel(b);
+        if (!fullLabel) continue;
+        const text = expanded ? fullLabel : '[JC]';
+        const mode = isMobile ? (expanded ? 'm1' : 'm0') : 'pc';
+        const sig = `${mode}:${text}`;
+
+        let existing = null;
+        try {
+          existing =
+            typeof hostParent.querySelector === 'function'
+              ? await hostParent.querySelector(`[x-jc-badge="${b.chatId}"]`)
+              : await rootDoc.querySelector(
+                  `.risu-chat[data-chat-id="${b.chatId}"] [x-jc-badge="${b.chatId}"]`
+                );
+        } catch {
+          existing = null;
+        }
+
+        if (existing) {
+          const existingId =
+            typeof existing.getAttribute === 'function'
+              ? await existing.getAttribute('x-jc-id').catch(() => null)
+              : null;
+          if (existingId && existingId !== identityKey) {
+            await releaseTrackedPill(existingId);
+            try {
+              if (typeof existing.remove === 'function') await existing.remove();
+            } catch {
+              // Ignore
+            }
+            existing = null;
+          }
+        }
+
+        if (existing) {
+          const prevSig =
+            typeof existing.getAttribute === 'function'
+              ? await existing.getAttribute('x-jc-sig').catch(() => null)
+              : null;
+          if (prevSig === sig) continue;
+          const prevMode = typeof prevSig === 'string' ? prevSig.split(':')[0] : '';
+          try {
+            if (prevMode !== mode) {
+              if (typeof existing.setStyleAttribute === 'function') {
+                await existing.setStyleAttribute(desiredStyle);
+              } else if (existing.style) {
+                existing.style.cssText = desiredStyle;
+              }
+            }
+            if (typeof existing.setTextContent === 'function') await existing.setTextContent(text);
+            else existing.textContent = text;
+            if (typeof existing.setAttribute === 'function') await existing.setAttribute('x-jc-sig', sig);
+          } catch {
+            // Non-fatal
+          }
+          continue;
+        }
+
+        // Release any previously detached listener/pill for this identity before mounting a fresh one.
+        if (domPillRegistry.has(identityKey)) {
+          await releaseTrackedPill(identityKey);
+        }
+
+        if (disposed || !rootDoc || !isBadgeActive() || epoch !== configEpoch) break;
+
+        try {
+          const pill = await rootDoc.createElement('span');
+          if (!pill) continue;
+          if (typeof pill.setAttribute === 'function') {
+            await pill.setAttribute('x-jc-badge', b.chatId);
+            await pill.setAttribute('x-jc-id', identityKey);
+            await pill.setAttribute('x-jc-sig', sig);
+          }
+          if (typeof pill.setStyleAttribute === 'function') {
+            await pill.setStyleAttribute(desiredStyle);
+          } else if (pill.style) {
+            pill.style.cssText = desiredStyle;
+          }
+          if (typeof pill.setTextContent === 'function') await pill.setTextContent(text);
+          else pill.textContent = text;
+
+          let listenerId = null;
+          if (typeof pill.addEventListener === 'function') {
+            listenerId = await pill.addEventListener('click', getClickHandler(identityKey));
+          }
+
+          // Re-verify active state immediately before appending to prevent post-disable/dispose leaks.
+          if (disposed || !rootDoc || !isBadgeActive() || epoch !== configEpoch) {
+            if (listenerId != null && typeof pill.removeEventListener === 'function') {
+              await pill.removeEventListener('click', listenerId).catch(() => {});
+            }
+            break;
+          }
+
+          if (typeof hostParent.appendChild === 'function') {
+            await hostParent.appendChild(pill);
+            domPillRegistry.set(identityKey, { pill, listenerId, chatId: b.chatId, identityKey });
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+    } finally {
+      domReconciling = false;
+      if (domReconcilePending && !disposed) {
+        domReconcilePending = false;
+        scheduleDomReconcile(DOM_RECONCILE_DEBOUNCE_MS);
+      }
+    }
+  }
+
+  async function requestDomPermission() {
+    if (disposed || !api || typeof api.getRootDocument !== 'function') {
+      domPermissionState = 'unavailable';
+      return false;
+    }
+    if (domPermissionState === 'granted' && rootDoc) {
+      await startDomObserver();
+      scheduleDomReconcile(0);
+      return true;
+    }
+    const epoch = configEpoch;
+    try {
+      if (typeof api.requestPluginPermission === 'function') {
+        const granted = await api.requestPluginPermission('mainDom');
+        if (disposed || epoch !== configEpoch) return false;
+        if (granted === false) {
+          domPermissionState = 'denied';
+          return false;
+        }
+      }
+      const doc = await api.getRootDocument();
+      if (disposed || epoch !== configEpoch) return false;
+      if (!doc) {
+        domPermissionState = 'denied';
+        return false;
+      }
+      rootDoc = doc;
+      domPermissionState = 'granted';
+      await startDomObserver();
+      await reconcileDomBadges();
+      return true;
+    } catch {
+      domPermissionState = 'denied';
+      return false;
+    }
+  }
+
+  const upsertBadge = (entry, { peekMobile = false } = {}) => {
     if (!isBadgeActive()) return;
-    if (!entry || !Array.isArray(entry.keys) || entry.keys.length === 0) return;
-    const entryStrong = entry.keys.filter(isStrongDisplayKey);
+    if (!entry) return;
+    const entryKeys = Array.isArray(entry.keys) ? entry.keys : [];
+    const entryChatId =
+      typeof entry.chatId === 'string' && SAFE_CHAT_ID_RE.test(entry.chatId) ? entry.chatId : null;
+    const entryMsgKey =
+      typeof entry.msgKey === 'string' && entry.msgKey.startsWith('m:') ? entry.msgKey : null;
+    const entryScopeHash =
+      typeof entry.scopeHash === 'string' && entry.scopeHash.length > 0 ? entry.scopeHash : null;
+    if (entryKeys.length === 0 && !entryChatId) return;
+
+    const entryStrong = entryKeys.filter(isStrongDisplayKey);
     const idx = badges.findIndex((b) => {
+      if (entryMsgKey && b.msgKey && entryMsgKey !== b.msgKey) return false;
       if (entry.badgeId && b.badgeId && b.badgeId === entry.badgeId) return true;
+      if (entryMsgKey && b.msgKey && b.msgKey === entryMsgKey) return true;
       if (entryStrong.length === 0 || !Array.isArray(b.keys)) return false;
       return b.keys.some((k) => isStrongDisplayKey(k) && entryStrong.includes(k));
     });
+    const mergedEntry = {
+      ...entry,
+      keys: entryKeys,
+      ...(entryChatId ? { chatId: entryChatId } : {}),
+      ...(entryMsgKey ? { msgKey: entryMsgKey } : {}),
+      ...(entryScopeHash ? { scopeHash: entryScopeHash } : {}),
+    };
     if (idx >= 0) {
       badges[idx] = {
         ...badges[idx],
-        ...entry,
-        keys: [...new Set([...badges[idx].keys, ...entry.keys])],
+        ...mergedEntry,
+        keys: [...new Set([...(badges[idx].keys || []), ...entryKeys])],
       };
     } else {
-      badges.unshift(entry);
+      badges.unshift(mergedEntry);
       if (badges.length > MAX_BADGE_ENTRIES) badges.length = MAX_BADGE_ENTRIES;
     }
     persistBadges();
+    const storedEntry = idx >= 0 ? badges[idx] : mergedEntry;
+    const identityKey = getBadgeIdentity(storedEntry);
+    if (peekMobile && identityKey) {
+      triggerMobilePeek(identityKey);
+    }
+    if (domPermissionState === 'granted' && rootDoc) {
+      scheduleDomReconcile(0);
+    }
   };
 
   const pruneAttempts = (nowMs) => {
@@ -13982,7 +14604,7 @@ function createCacheTelemetry({
     }
   }
 
-  function observeOutbound({ scopeKey, messages, outcome, settings }) {
+  function observeOutbound({ scopeKey, messages, outcome, settings, prevScopeState = null }) {
     if (settings) configure(settings);
     const room = getRoomId(scopeKey);
     if (!masterEnabled || disposed) {
@@ -13991,7 +14613,9 @@ function createCacheTelemetry({
     const nowMs = nowFn();
     pruneAttempts(nowMs);
     const snap = teleSnapshotMessages(messages);
-    const prev = previousOutbound.get(scopeKey) || null;
+    const prev =
+      previousOutbound.get(scopeKey) ??
+      (prevScopeState?.frozenSentPrefix?.length ? assembleBaselineMessages(prevScopeState) : null);
     const outbound = compareOutboundPrefix(prev, snap);
     setBounded(previousOutbound, scopeKey, snap, MAX_SNAPSHOT_ROOMS);
 
@@ -14018,6 +14642,8 @@ function createCacheTelemetry({
         mergedSeqHash: hashText(teleCollapseLeadSystemSnap(snap).map((m) => m.fp)),
         anchors: teleBuildAttemptAnchors(snap),
         displayKeys: null,
+        chatId: null,
+        msgKey: null,
         loggedUnavailable: false,
       };
       setBounded(pendingAttempts, attempt.attempt, attempt, MAX_PENDING_ATTEMPTS);
@@ -14148,8 +14774,14 @@ function createCacheTelemetry({
             : emittedCmp.firstDiff;
 
           const model = usage.model || wire.model || null;
+          const hasBoundIdentity = Boolean(
+            (att.displayKeys && att.displayKeys.length > 0) || att.chatId
+          );
           const completedBadge = {
             badgeId: att.badgeId,
+            ...(att.chatId ? { chatId: att.chatId } : {}),
+            ...(att.msgKey ? { msgKey: att.msgKey } : {}),
+            ...(att.scopeKey ? { scopeHash: hashText(att.scopeKey) } : {}),
             evidence: usage.evidence,
             permission: permissionState,
             hitPct: usage.hitPct ?? null,
@@ -14157,16 +14789,19 @@ function createCacheTelemetry({
             cachedTokens: usage.cachedTokens ?? null,
             promptTokens: usage.promptTokens ?? null,
             estTokens: att.outbound?.estTokens ?? null,
-            keysBound: Boolean(att.displayKeys && att.displayKeys.length > 0),
+            keysBound: hasBoundIdentity,
           };
           // Publish completed badge synchronously right alongside pendingAttempts.delete()
           // so a scoped chat output listener firing during async storage writes never misses it.
           setBounded(lastCompletedByScope, att.scopeKey, completedBadge, MAX_SNAPSHOT_ROOMS);
-          if (att.displayKeys && att.displayKeys.length > 0 && isBadgeActive() && epoch === configEpoch) {
-            upsertBadge({
-              ...completedBadge,
-              keys: att.displayKeys,
-            });
+          if (hasBoundIdentity && isBadgeActive() && epoch === configEpoch) {
+            upsertBadge(
+              {
+                ...completedBadge,
+                keys: att.displayKeys || [],
+              },
+              { peekMobile: true }
+            );
           }
 
           const payload = {
@@ -14303,24 +14938,31 @@ function createCacheTelemetry({
     return null;
   }
 
-  function extractOutputTextFromEvent(event) {
-    if (!event || typeof event !== 'object') return '';
+  function extractOutputMetaFromEvent(event) {
+    if (!event || typeof event !== 'object') return { text: '', chatId: null };
     const msgs = event.chat?.message;
     const idx = event.messageIndex;
     if (Array.isArray(msgs) && Number.isInteger(idx) && idx >= 0 && idx < msgs.length) {
       const m = msgs[idx];
-      if (m && m.role !== 'user' && typeof m.data === 'string') {
-        return m.data;
+      if (m && m.role !== 'user') {
+        const text = typeof m.data === 'string' ? m.data : '';
+        const rawId = typeof m.chatId === 'string' ? m.chatId.trim() : '';
+        const chatId = rawId && SAFE_CHAT_ID_RE.test(rawId) ? rawId : null;
+        return { text, chatId };
       }
     }
-    return '';
+    return { text: '', chatId: null };
   }
 
   function signalOutput(event = null, initialDelayMs = 0, fallbackText = '', opts = null) {
     if (disposed || !masterEnabled) return;
     const preferredScopeKey = extractScopeFromOutputEvent(event);
-    const outText =
-      extractOutputTextFromEvent(event) || (typeof fallbackText === 'string' ? fallbackText : '');
+    const meta = extractOutputMetaFromEvent(event);
+    const outText = meta.text || (typeof fallbackText === 'string' ? fallbackText : '');
+    const chatId = meta.chatId;
+    const msgKey = preferredScopeKey && chatId ? `m:${hashText(`${preferredScopeKey}:${chatId}`)}` : null;
+    const scopeHash = preferredScopeKey ? hashText(preferredScopeKey) : null;
+
     const targetId = preferredScopeKey
       ? latestAttemptByScope.get(preferredScopeKey)
       : pendingAttempts.size === 1
@@ -14330,42 +14972,67 @@ function createCacheTelemetry({
     const canBindDisplay =
       Boolean(preferredScopeKey) || Boolean(opts && opts.allowUnscopedDisplayBind === true);
 
-    if (outText && isBadgeActive() && canBindDisplay) {
-      const keys = extractDisplayKeys(outText);
-      if (keys.length > 0) {
+    if ((outText || chatId) && isBadgeActive() && canBindDisplay) {
+      const keys = outText ? extractDisplayKeys(outText) : [];
+      if (keys.length > 0 || chatId) {
         if (target) {
           target.displayKeys = [...new Set([...(target.displayKeys || []), ...keys])];
-          upsertBadge({
-            badgeId: target.badgeId,
-            keys: target.displayKeys,
-            evidence: 'unavailable',
-            permission: permissionState,
-            hitPct: null,
-            prefixPct: target.outbound?.prefixCharPct ?? null,
-            cachedTokens: null,
-            promptTokens: null,
-            estTokens: target.outbound?.estTokens ?? null,
-          });
+          if (chatId) target.chatId = chatId;
+          if (msgKey) target.msgKey = msgKey;
+          upsertBadge(
+            {
+              badgeId: target.badgeId,
+              ...(target.chatId ? { chatId: target.chatId } : {}),
+              ...(target.msgKey ? { msgKey: target.msgKey } : {}),
+              ...(scopeHash ? { scopeHash } : {}),
+              keys: target.displayKeys,
+              evidence: 'unavailable',
+              permission: permissionState,
+              hitPct: null,
+              prefixPct: target.outbound?.prefixCharPct ?? null,
+              cachedTokens: null,
+              promptTokens: null,
+              estTokens: target.outbound?.estTokens ?? null,
+            },
+            { peekMobile: true }
+          );
         } else if (preferredScopeKey) {
           const completed = lastCompletedByScope.get(preferredScopeKey);
           if (completed && !completed.keysBound) {
             completed.keysBound = true;
-            upsertBadge({ ...completed, keys });
+            if (chatId) completed.chatId = chatId;
+            if (msgKey) completed.msgKey = msgKey;
+            upsertBadge(
+              {
+                ...completed,
+                ...(chatId ? { chatId } : {}),
+                ...(msgKey ? { msgKey } : {}),
+                ...(scopeHash ? { scopeHash } : {}),
+                keys,
+              },
+              { peekMobile: true }
+            );
           } else {
             const localOut = lastOutboundByScope.get(preferredScopeKey);
             if (localOut && !localOut.keysBound && (!completed || completed.badgeId !== localOut.badgeId)) {
               localOut.keysBound = true;
-              upsertBadge({
-                badgeId: localOut.badgeId,
-                keys,
-                evidence: 'unavailable',
-                permission: permissionState,
-                hitPct: null,
-                prefixPct: localOut.outbound?.prefixCharPct ?? null,
-                cachedTokens: null,
-                promptTokens: null,
-                estTokens: localOut.outbound?.estTokens ?? null,
-              });
+              upsertBadge(
+                {
+                  badgeId: localOut.badgeId,
+                  ...(chatId ? { chatId } : {}),
+                  ...(msgKey ? { msgKey } : {}),
+                  ...(scopeHash ? { scopeHash } : {}),
+                  keys,
+                  evidence: 'unavailable',
+                  permission: permissionState,
+                  hitPct: null,
+                  prefixPct: localOut.outbound?.prefixCharPct ?? null,
+                  cachedTokens: null,
+                  promptTokens: null,
+                  estTokens: localOut.outbound?.estTokens ?? null,
+                },
+                { peekMobile: true }
+              );
             }
           }
         }
@@ -14417,22 +15084,27 @@ function createCacheTelemetry({
   async function decorateDisplay(content, settings = null) {
     if (disposed || typeof content !== 'string' || !content) return content;
     if (settings) configure(settings);
-    if (!isBadgeActive()) return content;
+    const allowDisplayFallback = () =>
+      domPermissionState === 'denied' || domPermissionState === 'unavailable';
+    if (!isBadgeActive() || !allowDisplayFallback()) return content;
     if (content.includes('[JC] 캐싱율')) return content;
     await ensureBadgesLoaded();
-    if (badges.length === 0) return content;
+    if (disposed || !isBadgeActive() || !allowDisplayFallback() || badges.length === 0) {
+      return content;
+    }
 
     const keys = extractDisplayKeys(content);
     if (keys.length === 0) return content;
     const strong = keys.filter(isStrongDisplayKey);
     const pair = keys.filter((k) => k.startsWith('p:'));
+    const mid = keys.filter((k) => k.startsWith('c:'));
 
     if (strong.length > 0) {
-      for (const b of badges) {
-        if (!Array.isArray(b.keys)) continue;
-        if (strong.some((k) => b.keys.includes(k))) {
-          return content + formatResponseBadgeHtml(b);
-        }
+      const strongMatches = badges.filter(
+        (b) => Array.isArray(b.keys) && strong.some((k) => b.keys.includes(k))
+      );
+      if (strongMatches.length === 1) {
+        return content + formatResponseBadgeHtml(strongMatches[0]);
       }
     }
     if (pair.length > 0) {
@@ -14443,24 +15115,53 @@ function createCacheTelemetry({
         return content + formatResponseBadgeHtml(pairMatches[0]);
       }
     }
+    if (mid.length >= 2) {
+      const midMatches = badges.filter((b) => {
+        if (!Array.isArray(b.keys)) return false;
+        let overlap = 0;
+        for (const k of mid) {
+          if (b.keys.includes(k)) overlap += 1;
+        }
+        return overlap >= 2;
+      });
+      if (midMatches.length === 1) {
+        return content + formatResponseBadgeHtml(midMatches[0]);
+      }
+    }
     return content;
   }
 
   function configure(settings) {
     if (!settings || typeof settings !== 'object') return;
     const prevActive = isTelemetryActive();
+    const prevBadgeActive = isBadgeActive();
     masterEnabled = settings.enabled !== false;
     telemetryEnabled = settings.serverCacheTelemetry !== false;
     showBadge = settings.showResponseBadge !== false;
     customEndpoint = settings.apiProvider === 'custom' ? resolveApiEndpoint(settings) : '';
     const nextActive = isTelemetryActive();
+    const nextBadgeActive = isBadgeActive();
     if (prevActive && !nextActive) {
       configEpoch += 1;
-      clearAllTimers();
+      if (!masterEnabled) clearAllTimers();
+      else clearScanTimers();
       pendingAttempts.clear();
       latestAttemptByScope.clear();
     } else if (!prevActive && nextActive && permissionState === 'granted' && pendingAttempts.size === 0) {
       void snapshotWatermark();
+    }
+    if (prevBadgeActive !== nextBadgeActive && domPermissionState === 'granted' && rootDoc) {
+      if (!nextBadgeActive) {
+        configEpoch += 1;
+        for (const key of [...timerByKey.keys()]) {
+          if (key.startsWith('peek:') || key === 'dom:reconcile') clearTimerForKey(key);
+        }
+        domBadgeState.clear();
+        void stopDomObserver();
+        void clearDomBadges();
+      } else {
+        void startDomObserver().then(() => scheduleDomReconcile(0));
+      }
     }
   }
 
@@ -14490,6 +15191,7 @@ function createCacheTelemetry({
       enabled: isTelemetryActive(),
       showBadge: isBadgeActive(),
       permissionState,
+      domPermissionState,
       lastScanReason,
       pendingAttempts: pendingAttempts.size,
       trackedRooms: previousOutbound.size,
@@ -14507,12 +15209,16 @@ function createCacheTelemetry({
     disposed = true;
     configEpoch += 1;
     clearAllTimers();
+    const docToClear = rootDoc;
+    rootDoc = null;
+    domBadgeState.clear();
     pendingAttempts.clear();
     previousOutbound.clear();
     previousWire.clear();
     latestAttemptByScope.clear();
     lastOutboundByScope.clear();
     lastCompletedByScope.clear();
+    return Promise.allSettled([stopDomObserver(), clearDomBadges(docToClear)]);
   }
 
   return {
@@ -14520,6 +15226,8 @@ function createCacheTelemetry({
     signalOutput,
     decorateDisplay,
     requestPermission,
+    requestDomPermission,
+    reconcileDomBadges,
     scanNow: () => runScan({ finalizeUnavailable: false }),
     waitForIdle,
     getStatus,
@@ -15384,7 +16092,7 @@ function createSettingsUI(controller) {
       ]),
       el('label', { className: 'jc-check' }, [
         badgeCheck,
-        '응답 마지막 줄 좌측 하단에 [JC] 캐싱율·프리픽스·토큰 알림 박스 표시 (표시 전용 · 대화 원문 미변경)',
+        '응답 좌측 하단에 [JC] 캐싱율 알림 박스 표시 (PC 한 줄 · 모바일 5초 자동표시 후 [JC] 터치 토글 · 대화 원문 미변경)',
       ]),
       el('div', { className: 'jc-field' }, [
         el('label', { text: '변경 자료 블럭 삽입 위치' }),
@@ -15729,14 +16437,22 @@ function createSettingsUI(controller) {
         : stats.lastServerModel
           ? `최근 모델: ${stats.lastServerModel}`
           : '실측 이력 없음';
+    const domPermLabel =
+      teleStatus.domPermissionState === 'granted'
+        ? '채팅 배지(mainDom) 실시간 표시 활성'
+        : teleStatus.domPermissionState === 'denied'
+          ? '채팅 배지(mainDom) 거부됨 (표시 폴백)'
+          : teleStatus.domPermissionState === 'prompt'
+            ? '채팅 배지(mainDom) 권한 필요'
+            : '채팅 배지(mainDom) 미지원 (표시 폴백)';
     const permLabel =
       teleStatus.permissionState === 'granted'
-        ? '응답 로그(fetchLogs) 접근 허용됨'
+        ? `응답 로그(fetchLogs) 허용됨 · ${domPermLabel}`
         : teleStatus.permissionState === 'denied'
-          ? '응답 로그 권한 거부됨 (버튼으로 재요청 가능)'
+          ? `응답 로그 권한 거부됨 · ${domPermLabel}`
           : teleStatus.permissionState === 'prompt'
-            ? '응답 로그 권한 필요 (허용 시 실측 캐싱율 기록)'
-            : '이 환경에서 getFetchLogs API 미지원';
+            ? `응답 로그 권한 필요 · ${domPermLabel}`
+            : `getFetchLogs 미지원 · ${domPermLabel}`;
 
     const frag = document.createDocumentFragment();
     frag.appendChild(
@@ -15744,6 +16460,25 @@ function createSettingsUI(controller) {
         el('div', { className: 'jc-row' }, [
           el('h2', { text: '실제 서버 캐시 실측 (response.cache_usage)' }),
           el('div', { className: 'jc-header-actions' }, [
+            teleStatus.domPermissionState &&
+            teleStatus.domPermissionState !== 'granted' &&
+            teleStatus.domPermissionState !== 'unavailable'
+              ? el('button', {
+                  className: 'jc-btn',
+                  type: 'button',
+                  text: '배지 DOM 권한 허용',
+                  onClick: async () => {
+                    const ok = await controller.requestDomBadgePermission?.();
+                    setStatus(
+                      ok ? 'ok' : 'warn',
+                      ok
+                        ? '채팅 하단 [JC] 실시간 배지 표시가 활성화되었습니다.'
+                        : 'mainDom 권한이 거부되었습니다. display 폴백 모드로 동작합니다.'
+                    );
+                    await render();
+                  },
+                })
+              : null,
             teleStatus.permissionState !== 'unavailable'
               ? el('button', {
                   className: teleStatus.permissionState === 'granted' ? 'jc-btn' : 'jc-btn primary',
@@ -16194,6 +16929,7 @@ function createJevcacheController(api, options = {}) {
           messages: sealedOut,
           outcome: 'reentrant_own_output_sealed',
           settings,
+          prevScopeState,
         });
         if (settings.debugLogging && extra) {
           extra.room = outObs.room;
@@ -16244,6 +16980,7 @@ function createJevcacheController(api, options = {}) {
           messages: replayed,
           outcome: 'recent_replay',
           settings,
+          prevScopeState,
         });
         return replayed;
       }
@@ -16379,6 +17116,7 @@ function createJevcacheController(api, options = {}) {
         messages: result.messages,
         outcome: result.outcome,
         settings,
+        prevScopeState,
       });
 
       if (settings.debugLogging) {
@@ -16566,6 +17304,8 @@ function createJevcacheController(api, options = {}) {
     },
     configureTelemetry: (cfg) => telemetry.configure(cfg),
     requestFetchLogsPermission: () => telemetry.requestPermission(),
+    requestDomBadgePermission: () => telemetry.requestDomPermission(),
+    reconcileDomBadges: () => telemetry.reconcileDomBadges(),
     scanServerCacheNow: () => telemetry.scanNow(),
     waitForTelemetryIdle: () => telemetry.waitForIdle(),
     getTelemetryStatus: () => telemetry.getStatus(),
@@ -16576,6 +17316,12 @@ function createJevcacheController(api, options = {}) {
     async saveSettings(next) {
       const saved = await storage.saveSettings(next);
       telemetry.configure(saved);
+      if (saved.enabled !== false && saved.showResponseBadge !== false) {
+        const st = telemetry.getStatus();
+        if (st.domPermissionState === 'prompt') {
+          void telemetry.requestDomPermission().catch(() => {});
+        }
+      }
       return saved;
     },
     getApiKey: (provider = 'openrouter') => storage.getApiKey(provider),
@@ -16855,7 +17601,8 @@ async function initJevcachePlugin(options = {}) {
     display: false,
   };
 
-  if (await bind(false)) {
+  const boundReplacer = await bind(false);
+  if (boundReplacer) {
     // Because RisuAI loads v3 plugins concurrently, zero-dep Jevcache often finishes booting
     // ahead of heavier prompt-formatter or memory plugins. Re-append after startup so Jevcache
     // runs LAST in `pluginV2.replacerbeforeRequest` (Set) without creating duplicate entries.
@@ -16876,7 +17623,11 @@ async function initJevcachePlugin(options = {}) {
     }
   }
 
-  if (!unloaded && typeof api.addRisuChatListener === 'function') {
+  if (
+    !unloaded &&
+    (boundReplacer || typeof api.requestPluginPermission !== 'function') &&
+    typeof api.addRisuChatListener === 'function'
+  ) {
     try {
       if ((await api.addRisuChatListener('output', controller.handleChatOutput)) !== false) {
         registeredHooks.chatOutput = true;
@@ -16905,26 +17656,36 @@ async function initJevcachePlugin(options = {}) {
     }
   }
 
-  if (
-    !unloaded &&
-    options.autoRequestFetchLogs !== false &&
-    bootSettings?.enabled !== false &&
-    bootSettings?.serverCacheTelemetry !== false &&
-    typeof api.getFetchLogs === 'function' &&
-    typeof api.requestPluginPermission === 'function'
-  ) {
-    void controller.requestFetchLogsPermission().catch(() => {});
-  }
+  void (async () => {
+    if (
+      !unloaded &&
+      options.autoRequestFetchLogs !== false &&
+      bootSettings?.enabled !== false &&
+      bootSettings?.serverCacheTelemetry !== false &&
+      typeof api.getFetchLogs === 'function' &&
+      typeof api.requestPluginPermission === 'function'
+    ) {
+      await controller.requestFetchLogsPermission().catch(() => {});
+    }
+    if (
+      !unloaded &&
+      options.autoRequestDom !== false &&
+      bootSettings?.enabled !== false &&
+      bootSettings?.showResponseBadge !== false &&
+      typeof api.getRootDocument === 'function'
+    ) {
+      await controller.requestDomBadgePermission().catch(() => {});
+    }
+  })();
 
   if (typeof api.onUnload === 'function') {
     await api.onUnload(async () => {
       unloaded = true;
-      controller.disposeTelemetry();
       for (const t of activeTimers) {
         clearTimeout(t);
       }
       activeTimers.clear();
-      const cleanupTasks = [];
+      const cleanupTasks = [controller.disposeTelemetry()];
       if (typeof api.removeRisuReplacer === 'function') {
         cleanupTasks.push(api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest));
         if (registeredHooks.afterRequest) {
