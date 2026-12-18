@@ -290,7 +290,17 @@ export function createJevcacheController(api, options = {}) {
       ]);
 
       pruneRecentCache(nowMs);
-      const recent = !hookOrderShifted && !scope.lorebookCatalogFailed ? recentRawCache.get(key) : null;
+      const chapterAnchorInvalid = Boolean(
+        prevScopeState?.ledger?.turns?.some(
+          (t) =>
+            t?.chapterId &&
+            (!scope.chatMeta?.allChatIds?.has(t.id) || scope.chatMeta?.disabledChatIds?.has(t.id))
+        )
+      );
+      const recent =
+        !hookOrderShifted && !chapterAnchorInvalid && !scope.lorebookCatalogFailed
+          ? recentRawCache.get(key)
+          : null;
       if (recent && recent.key === cacheKey && nowMs - recent.at <= RECENT_REQUEST_TTL_MS) {
         return cloneMessages(recent.messages);
       }

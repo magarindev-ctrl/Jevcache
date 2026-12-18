@@ -10,6 +10,7 @@ import { extractDynamicLorebooksFromPreChat } from '../src/lorebook.js';
 import { processRequestTurn } from '../src/rebuilder.js';
 import { findCommonPrefix } from '../src/diff.js';
 import { createJevcacheController } from '../src/main.js';
+import { projectHistory } from '../src/scope.js';
 
 function makeHeavyReply(turnIdx, words = 260) {
   return `하은: [장면 ${turnIdx}] 어두운 복도 끝 창문으로 비가 들이쳤다. 진솔과 나눈 ${turnIdx}번째 대화의 여운이 남았다. ${`세부 서사 기록 ${turnIdx}번 단락의 감정과 행동 묘사가 길게 이어진다. `.repeat(Math.max(1, Math.floor(words / 12)))}`;
@@ -854,4 +855,90 @@ test('H17-H18 (Astra review fixes): proactive cutoff preserves pinned opening tu
   assert.notEqual(rC.reason, 'history_cutoff', 'depth-2 lorebook deactivation must NOT trigger extra cutoff');
   assert.equal(rC.nextScopeState.historyCutoff?.key, anchor);
   assert.ok(historyTokens(rC.messages) < 10_000);
+});
+
+test('v0.5.18-A: assistant-only chapter cutoff supports caps 8..12 with minKeep=4, respects 20%/8k guards, preserves pinned opening, and leaves ordinary chat unchanged', () => {
+  const pre = [{ role: 'system', content: 'World rules.' }];
+  const mkAsst = (n, rep = 900) => ({
+    role: 'assistant',
+    memo: `a${n}`,
+    removable: true,
+    content: `Chapter ${n}: ${'narrative text '.repeat(rep)}`,
+  });
+  const mkUser = (n) => ({ role: 'user', memo: `u${n}`, removable: true, content: `Continue ${n}` });
+
+  // 1. Parameterized chapter caps 8..12: no cutoff on baseline, first slide retains 4 equal chapters
+  for (const cap of [8, 9, 10, 11, 12]) {
+    const ids0 = new Set([...Array.from({ length: cap }, (_, i) => `a${i + 1}`), 'u0']);
+    const raw0 = [...pre, ...Array.from({ length: cap }, (_, i) => mkAsst(i + 1)), mkUser(0)];
+    const meta0 = { allChatIds: ids0, disabledChatIds: new Set(), storeMessageCount: ids0.size };
+    const v0 = projectHistory(raw0, raw0, null, ids0, meta0, 270_000, true, 'h0');
+    assert.equal(v0.state.historyCutoff, null, `cap=${cap}: baseline must not cut`);
+
+    const ids1 = new Set([...ids0, `a${cap + 1}`, 'u1']);
+    const raw1 = [...pre, ...Array.from({ length: cap }, (_, i) => mkAsst(i + 2)), mkUser(1)];
+    const meta1 = { allChatIds: ids1, disabledChatIds: new Set(), storeMessageCount: ids1.size };
+    const prev = { lastRawMessages: raw0, lastRawHash: 'h0', detectedPostCount: 0, historyCutoff: null };
+    const v1 = projectHistory(raw1, raw1, prev, ids1, meta1, 270_000, true, 'h1');
+    assert.deepEqual(
+      v1.state.historyCutoff,
+      { key: `id:a${cap - 2}`, pinned: 0, chapters: true },
+      `cap=${cap}: first slide must anchor 4 chapters from end`
+    );
+    assert.equal(v1.removedCount, cap - 4, `cap=${cap}: must drop cap-4 oldest chapters`);
+  }
+
+  // 2. Cap=7 (below minRun=8) and <8k tokens remain untouched
+  const ids7 = new Set([...Array.from({ length: 8 }, (_, i) => `a${i + 1}`), 'u0', 'u1']);
+  const meta7 = { allChatIds: ids7, disabledChatIds: new Set(), storeMessageCount: ids7.size };
+  const raw7_0 = [...pre, ...Array.from({ length: 7 }, (_, i) => mkAsst(i + 1)), mkUser(0)];
+  const raw7_1 = [...pre, ...Array.from({ length: 7 }, (_, i) => mkAsst(i + 2)), mkUser(1)];
+  const v7 = projectHistory(raw7_1, raw7_1, { lastRawMessages: raw7_0, lastRawHash: 'h0' }, ids7, meta7, 270_000, true, 'h1');
+  assert.equal(v7.state.historyCutoff, null, '7 chapters must not trigger cutoff');
+
+  const idsTiny = new Set([...Array.from({ length: 13 }, (_, i) => `a${i + 1}`), 'u0', 'u1']);
+  const metaTiny = { allChatIds: idsTiny, disabledChatIds: new Set(), storeMessageCount: idsTiny.size };
+  const rawTiny0 = [...pre, ...Array.from({ length: 12 }, (_, i) => mkAsst(i + 1, 5)), mkUser(0)];
+  const rawTiny1 = [...pre, ...Array.from({ length: 12 }, (_, i) => mkAsst(i + 2, 5)), mkUser(1)];
+  const vTiny = projectHistory(rawTiny1, rawTiny1, { lastRawMessages: rawTiny0, lastRawHash: 'h0' }, idsTiny, metaTiny, 270_000, true, 'h1');
+  assert.equal(vTiny.state.historyCutoff, null, 'histories under 8k tokens must not cut');
+
+  // 3. Uneven chapters retain >=20% of historical tokens even when >4 chapters are needed
+  const rawUneven0 = [
+    ...pre,
+    ...Array.from({ length: 6 }, (_, i) => mkAsst(i + 1, 2000)),
+    ...Array.from({ length: 6 }, (_, i) => mkAsst(i + 7, 150)),
+    mkUser(0),
+  ];
+  const rawUneven1 = [
+    ...pre,
+    ...Array.from({ length: 5 }, (_, i) => mkAsst(i + 2, 2000)),
+    ...Array.from({ length: 7 }, (_, i) => mkAsst(i + 7, 150)),
+    mkUser(1),
+  ];
+  const vUneven = projectHistory(rawUneven1, rawUneven1, { lastRawMessages: rawUneven0, lastRawHash: 'h0' }, idsTiny, metaTiny, 270_000, true, 'h1');
+  assert.ok(vUneven.state.historyCutoff?.chapters === true);
+  assert.ok(vUneven.removedCount < 8, `uneven chapters must retain >4 chapters for 20% ratio, dropped ${vUneven.removedCount}`);
+
+  // 4. Ordinary alternating chat (10 messages < 12) stays untouched
+  const altSeq = Array.from({ length: 6 }, (_, i) => [
+    { role: 'user', memo: `au${i}`, removable: true, content: `Q${i} ${'word '.repeat(200)}` },
+    { role: 'assistant', memo: `aa${i}`, removable: true, content: `A${i} ${'word '.repeat(600)}` },
+  ]).flat();
+  const altIds = new Set([...altSeq.map((m) => m.memo), 'au_act0', 'au_act1']);
+  const altMeta = { allChatIds: altIds, disabledChatIds: new Set(), storeMessageCount: altIds.size };
+  const alt0 = [...pre, ...altSeq.slice(0, 10), { role: 'user', memo: 'au_act0', removable: true, content: 'go' }];
+  const alt1 = [...pre, ...altSeq.slice(2, 12), { role: 'user', memo: 'au_act1', removable: true, content: 'go2' }];
+  const vAlt = projectHistory(alt1, alt1, { lastRawMessages: alt0, lastRawHash: 'h0' }, altIds, altMeta, 270_000, true, 'h1');
+  assert.equal(vAlt.state.historyCutoff, null, 'ordinary alternating chat <12 historical messages must keep minRun=12');
+
+  // 5. Pinned assistant opening survives reactive slide
+  const pinned0 = [...pre, mkAsst(1), ...Array.from({ length: 11 }, (_, i) => mkAsst(i + 2)), mkUser(0)];
+  const pinned1 = [...pre, mkAsst(1), ...Array.from({ length: 11 }, (_, i) => mkAsst(i + 3)), mkUser(1)];
+  const idsPin = new Set([...Array.from({ length: 14 }, (_, i) => `a${i + 1}`), 'u0', 'u1']);
+  const metaPin = { allChatIds: idsPin, disabledChatIds: new Set(), storeMessageCount: idsPin.size };
+  const vPin = projectHistory(pinned1, pinned1, { lastRawMessages: pinned0, lastRawHash: 'h0' }, idsPin, metaPin, 270_000, true, 'h1');
+  assert.equal(vPin.state.historyCutoff?.chapters, true);
+  assert.equal(vPin.state.historyCutoff?.pinned, 1, 'pinned opening chapter must be preserved');
+  assert.ok(vPin.clean.some((m) => m.memo === 'a1'), 'pinned opening chapter a1 must remain in clean output');
 });
