@@ -1123,7 +1123,7 @@ export function analyzeShiftedTailSlots(
 function isInteriorAssistant(list, start, i, meta) {
   const m = list[i];
   const stored = meta?.storeTurnFingerprints;
-  return (
+  if (
     i >= start + 2 &&
     i + 3 < list.length &&
     !m.memo &&
@@ -1132,7 +1132,42 @@ function isInteriorAssistant(list, start, i, meta) {
     stored?.size > 0 &&
     !stored.has(`assistant\0${m.content.trim()}`) &&
     list.slice(i + 1).some((x) => x?.role === 'assistant')
-  );
+  ) return true;
+
+  // A system-led post may also contain two large assistant cards before a user footer.
+  const last = list.at(-1);
+  if (
+    !stored?.size ||
+    list[start]?.role !== 'system' ||
+    i <= start ||
+    i >= list.length - 1 ||
+    last?.role !== 'user' ||
+    last.memo ||
+    last.removable ||
+    isContinueMessage(last) ||
+    isNewChatMarker(last) ||
+    isJevcacheSyntheticMessage(last) ||
+    hasMultimodal(last)
+  ) return false;
+
+  const isLargeCard = (x) =>
+    x?.role === 'assistant' &&
+    !x.memo &&
+    !x.removable &&
+    typeof x.content === 'string' &&
+    getTailSlotLockReason(x) === 'assistant_tail_card' &&
+    !hasMultimodal(x) &&
+    !isContinueMessage(x) &&
+    !isNewChatMarker(x) &&
+    !isJevcacheSyntheticMessage(x) &&
+    !stored.has('assistant\0' + x.content.trim()) &&
+    messageContentTokens(x) >= BASELINE_TAIL_OPT_MIN_TOKENS;
+
+  if (!isLargeCard(m)) return false;
+  for (let j = start + 1; j < list.length - 1; j++) {
+    if (j !== i && isLargeCard(list[j])) return true;
+  }
+  return false;
 }
 
 /**
@@ -1293,7 +1328,11 @@ export function insertFrozenTailSlotsIntoPreChat(
   let out = list;
   if (topSystemMsgs.length > 0) {
     let leadingSysEnd = 0;
-    while (leadingSysEnd < out.length && out[leadingSysEnd]?.role === 'system') {
+    while (
+      leadingSysEnd < out.length &&
+      out[leadingSysEnd]?.role === 'system' &&
+      (preNewChatMsgs.length === 0 || !isNewChatMarker(out[leadingSysEnd]))
+    ) {
       leadingSysEnd += 1;
     }
     out = [...out.slice(0, leadingSysEnd), ...topSystemMsgs, ...out.slice(leadingSysEnd)];
@@ -1394,7 +1433,7 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages, ctx = null)
         idx !== slot.slotIdx ||
         (ctx?.activeNeg != null && ctx.activeNeg <= list.length) ||
         !isInteriorAssistant(list, 0, idx, ctx?.chatMeta) ||
-        estimateTokens(msg.content) < DYNAMIC_TAIL_MIN_SLOT_TOKENS
+        messageContentTokens(msg) < BASELINE_TAIL_OPT_MIN_TOKENS
       ) {
         return false;
       }

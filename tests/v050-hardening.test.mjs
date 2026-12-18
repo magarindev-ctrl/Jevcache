@@ -4706,3 +4706,233 @@ test('v0.5.18-C: assistant-only chapter cutoff handles deletion/disable, chapter
   assert.equal(lastLog.event, 'request.auto_rebase');
   assert.equal(lastLog.details.reason, 'past_chat_deleted');
 });
+
+function tailCardText(label, tokens) {
+  return (label + '\n').padEnd(Math.floor(tokens * 3.8), 'x');
+}
+
+function makeAssistantPost() {
+  return [
+    sys(tailCardText('Post rules', 3884)),
+    bot(tailCardText('Guide A', 6012)),
+    usr(tailCardText('Cue', 33)),
+    bot(tailCardText('Guide B', 5476)),
+    usr(tailCardText('Footer', 411)),
+  ];
+}
+
+test('v0.6.3-A: paired assistant review requires two safe cards and 1200 tokens on admission and reuse', () => {
+  const post = makeAssistantPost();
+  const [rules, first, cue, second, footer] = post;
+  const chat = [sys('Root'), usr('Ask', { memo: 'u1', removable: true })];
+  const ids = new Set(['u1']);
+  const ctx = {
+    chatMessageIds: ids,
+    chatMeta: { allChatIds: ids, storeTurnFingerprints: new Set(['user\0Ask']) },
+    activeTurnIndex: 1,
+    chatCount: 1,
+  };
+  const analyze = (cards, options = ctx) =>
+    analyzeSingleTurnTailSlots([...chat, ...cards], cards.length, options);
+  const reviewed = (cards, options) =>
+    analyze(cards, options).candidateSlots.filter((s) => s.reviewAssistant).map((s) => s.negOffset);
+
+  assert.deepEqual(analyze(post).slots.map((s) => s.estimatedTokens), [3884, 6012, 33, 5476, 411]);
+  assert.deepEqual(reviewed(post), [4, 2]);
+  assert.deepEqual(reviewed(post, { ...ctx, chatCount: 0 }), []);
+  assert.deepEqual(reviewed(post, { ...ctx, activeTurnIndex: 0 }), []);
+  assert.deepEqual(reviewed([usr('Start'), first, cue, second, footer]), []);
+  assert.deepEqual(reviewed([rules, first, cue, second]), [], 'terminal prefill');
+  assert.deepEqual(reviewed([rules, first, cue, footer]), [], 'lone assistant');
+  assert.deepEqual(reviewed([first, cue, second, footer]), [], 'assistant at post start');
+
+  for (const storeTurnFingerprints of [
+    undefined, new Set(), new Set(['assistant\0' + first.content.trim()]),
+  ]) {
+    assert.deepEqual(reviewed(post, { ...ctx, chatMeta: { storeTurnFingerprints } }), []);
+  }
+
+  const media = { multimodals: [{ type: 'image', base64: 'AA==' }] };
+  const sentinel = '[Continue the last response]';
+  for (const invalid of [
+    { memo: 'a1' }, { removable: true }, { cachePoint: true },
+    { cache_control: { type: 'ephemeral' } }, media, { content: sentinel },
+    { name: '__jevcache_delta__' }, { name: ACTIVE_LOREBOOK_MSG_NAME },
+    { name: LOREBOOK_POOL_MSG_NAME }, { content: [{ type: 'text', text: first.content }] },
+    ...[96, 389, 1199].map((n) => ({ content: tailCardText('Guide A', n) })),
+  ]) {
+    const cards = [rules, { ...first, ...invalid }, cue, second, footer];
+    assert.equal(analyze(cards).candidateSlots.some((s) => s.role === 'assistant'), false);
+  }
+  const archive = bot(tailCardText('<memory>', 1500));
+  assert.deepEqual(reviewed([rules, archive, cue, second, footer]), [], 'archive cannot corroborate');
+  for (const invalid of [
+    sys('End'), usr('Footer', { memo: 'u1' }), usr('Footer', { removable: true }),
+    usr(sentinel), NEW_CHAT, usr('Footer', { name: '__jevcache_delta__' }), usr('Footer', media),
+  ]) {
+    assert.deepEqual(reviewed([rules, first, cue, second, invalid]), []);
+  }
+
+  // The original interior rule relies on the separate rematch size guard.
+  const interior = [cue, cue, first, cue, cue, bot('ack'), footer];
+  for (const [cards, offsets] of [[post, [4, 2]], [interior, [5]]]) {
+    const idx = cards.indexOf(first);
+    const slots = analyze(cards).candidateSlots
+      .filter((s) => s.reviewAssistant)
+      .map((s) => ({ ...s, action: 'freeze_base_and_diff' }));
+    const plan = { postCount: cards.length, slots };
+    for (const n of [1199, 1200]) {
+      const current = cards.slice();
+      current[idx] = bot(tailCardText('Guide A', n));
+      const expected = n === 1200 ? offsets : [];
+      assert.deepEqual(reviewed(current), expected);
+      const match = matchTailSlotsInPostMessages(plan, current, { ...ctx, activeNeg: current.length + 1 });
+      assert.deepEqual([...match.matchesByNegOffset.keys()], expected);
+    }
+  }
+});
+
+test('v0.6.3-B: one native layout freezes both assistants in order across turns, rerolls and history cutoff', async () => {
+  const post = makeAssistantPost();
+  const [rules, first, cue, second, footer] = post;
+  for (const marker of [false, true]) {
+    const pre = [sys('Root'), ...(marker ? [NEW_CHAT] : [])];
+    let calls = 0;
+    let nowMs = 0;
+    const layout = (params) => evaluateTailLayoutWithJev({
+      ...params,
+      fetchFn: async (_url, req) => {
+        calls++;
+        const answers = {};
+        for (const [i, slot] of JSON.parse(req.body).state.slots.entries()) {
+          const lowRiskKeep = slot.role === 'assistant' && slot.negOffsetFromEnd === 2;
+          const freeze = slot.role === 'system' || (slot.role === 'assistant' && !lowRiskKeep);
+          answers['s' + i + '_action'] = {
+            choice: freeze ? 'freeze_base_and_diff' : 'keep_at_tail',
+            confidence: lowRiskKeep ? 0.70 : 0.92,
+          };
+          answers['s' + i + '_role'] = { choice: 'system', confidence: 0.99 };
+          answers['s' + i + '_recency'] = { noul: lowRiskKeep ? 0.36 : 0.2 };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ answers }) };
+      },
+    });
+    const run = (turn, prev, cards = post, edited = false) => {
+      const ids = new Set(Array.from({ length: 197 + turn * 2 }, (_, i) => 'm' + i));
+      // The host drops two old turns on Turn 3 but keeps both IDs in the store.
+      const history = [...ids].slice(turn >= 3 ? 180 : 178).map((memo, i) =>
+        (i % 2 ? bot : usr)(tailCardText('History ' + memo, 510), { memo, removable: true })
+      );
+      if (edited) history.at(-1).content = 'Edited question';
+      nowMs += 10_000;
+      return processRequestTurn({
+        scopeKey: 'paired-' + marker,
+        currRawMessages: [...pre, ...history, ...cards],
+        prevScopeState: prev,
+        chatMessageIds: ids,
+        liveChatMessageIds: ids,
+        chatMeta: {
+          allChatIds: ids,
+          storeMessageCount: ids.size,
+          storeTurnFingerprints: new Set(history.map((m) => m.role + '\0' + m.content.trim())),
+        },
+        settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+        apiKey: 'sk-or-v1-test',
+        evaluateTailLayoutFn: layout,
+        evaluateJevFn: async ({ hunks }) => ({
+          ok: true,
+          callCount: 1,
+          decisions: hunks.map((h) => ({
+            hunkId: h.id,
+            action: 'relocate_to_tail',
+            actionConfidence: 0.95,
+            boundaryLevel: h.candidates[0]?.level || 'L0_line',
+            sourceCategory: 'memory_summary',
+            contradictionProb: 0.05,
+            priorityScore: 1,
+          })),
+        }),
+        nowMs,
+      });
+    };
+
+    const check = (r) => {
+      const state = r.nextScopeState;
+      assert.deepEqual(state.frozenPreChat, [pre[0], rules, first, second, ...pre.slice(1)]);
+      assert.deepEqual(r.messages.slice(0, state.frozenPreChat.length), state.frozenPreChat);
+      assert.deepEqual(state.lastPostMessages, [cue, footer]);
+      assert.deepEqual(r.messages.slice(-2), [cue, footer]);
+      for (const m of post) assert.equal(r.messages.filter((x) => x.content === m.content).length, 1);
+      assert.equal(r.diag.postTok, 444);
+      assert.equal(r.diag.tailTok, 444);
+      assert.equal(calls, 1);
+    };
+
+    const r0 = await run(0, null);
+    assert.equal(r0.outcome, 'baseline_created');
+    assert.deepEqual(r0.diag.jevStages, ['tail_layout']);
+    const base = r0.nextScopeState;
+    assert.equal(base.tailPlan.source, 'native_post');
+    assert.deepEqual(
+      base.tailPlan.slots.filter((s) => s.reviewAssistant)
+        .map((s) => [s.negOffset, s.action, s.hoistRole, s.fallbackReason]),
+      [
+        [4, 'freeze_base_and_diff', 'keep_role', null],
+        [2, 'freeze_base_and_diff', 'keep_role', 'deadzone_low_recency_override'],
+      ]
+    );
+    assert.deepEqual(
+      base.frozenTailSlots.map((s) => [s.negOffset, s.hoistRole]),
+      [[5, 'system'], [4, 'keep_role'], [2, 'keep_role']]
+    );
+    check(r0);
+
+    const r1 = await run(1, base);
+    const r2 = await run(2, r1.nextScopeState);
+    for (const r of [r1, r2]) {
+      assert.equal(r.prefixPreserved, true);
+      check(r);
+    }
+    const replay = await run(2, r2.nextScopeState);
+    assert.equal(replay.outcome, 'fast_path_replay');
+    assert.deepEqual(replay.messages, r2.messages);
+    assert.equal(replay.jevResult, null);
+    const reroll = await run(2, replay.nextScopeState, post, true);
+    assert.equal(reroll.reason, 'reroll_fast_path');
+    assert.equal(reroll.messages.at(-3).content, 'Edited question');
+    check(reroll);
+
+    const cut = await run(3, reroll.nextScopeState);
+    assert.equal(cut.outcome, 'auto_rebase');
+    assert.equal(cut.reason, 'history_cutoff');
+    assert.deepEqual(cut.nextScopeState.tailPlan, base.tailPlan);
+    check(cut);
+    const after = await run(4, cut.nextScopeState);
+    assert.equal(after.prefixPreserved, true);
+    check(after);
+
+    for (const idx of [1, 3]) {
+      const changed = post.slice();
+      const update = 'Updated instruction ' + idx;
+      changed[idx] = bot(post[idx].content + '\n' + update);
+      const r = await run(1, base, changed);
+      assert.equal(r.prefixPreserved, true);
+      assert.deepEqual(r.diag.tailSlotDiff.map((s) => s.neg), [post.length - idx]);
+      assert.ok(r.messages.some((m) => m.name === '__jevcache_delta__' && m.content.includes(update)));
+      check(r);
+    }
+
+    for (const cards of [
+      [rules, { ...first, cachePoint: true }, cue, second, footer],
+      [rules, usr('Extra cue'), first, cue, second, footer],
+      [rules, first, cue, second],
+      [rules, first, cue, bot(tailCardText('Guide B', 1199)), footer],
+    ]) {
+      const r = await run(1, base, cards);
+      assert.equal(r.outcome, 'auto_rebase');
+      assert.equal(r.reason, 'tail_plan_invalidated');
+      for (const m of cards) assert.equal(r.messages.filter((x) => x.content === m.content).length, 1);
+      assert.equal(r.messages.filter((m) => m.content.startsWith('Guide B\n')).length, 1);
+    }
+  }
+});

@@ -2180,3 +2180,146 @@ test('v0.6.2-D: badge accents, neutral baselines and late usage on collapsed mob
     assert.ok(pill.css.includes('padding:5px 10px;border-radius:10px;white-space:nowrap;overflow-x:auto;cursor:default;'));
   }
 });
+
+test('v0.6.3-C: Gemini role consolidation, same-room retries and competing responses', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+  const setup = async () => {
+    let logs = [];
+    const storage = createStorage({});
+    const tele = createCacheTelemetry({ api: { getFetchLogs: async () => logs }, storage });
+    t.after(() => tele.dispose());
+    await tele.requestPermission();
+    return {
+      emit: (messages, scopeKey = 'A') =>
+        tele.observeOutbound({ scopeKey, messages: [sys('Rules'), sys('Lore'), ...messages] }),
+      scan: (...rows) => {
+        logs = rows;
+        return tele.scanNow();
+      },
+      latest: async () => (await storage.getLogs())[0].details,
+      count: async () => (await storage.getStats()).serverUsageCount,
+      pending: () => tele.getStatus().pendingAttempts,
+    };
+  };
+  const row = (responseId, messages, cached = 70) => ({
+    body: {
+      systemInstruction: { parts: [{ text: 'Rules\n\nLore' }] },
+      contents: messages.map(({ role, content }) => ({
+        role: role === 'assistant' ? 'model' : role,
+        parts: [content].flat().map((text) => ({ text })),
+      })),
+    },
+    response: {
+      responseId,
+      usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: cached },
+    },
+  });
+  const split = [usr('one', { name: '__jevcache_delta__' }), usr('two'), bot('a'), bot('b'), bot('c')];
+  const parts = [usr(['one', 'two']), bot(['a', 'b', 'c'])];
+  const joined = [usr('one\n\ntwo'), bot('a\n\nb\n\nc')];
+
+  // No message reaches the 24-character anchor threshold. Only Pass 1 can match.
+  {
+    const { emit, scan, latest, count } = await setup();
+    const history = Array.from({ length: 7 }, (_, i) => [usr('u' + i), bot('b' + i)]).flat();
+    let batches = 0;
+    for (const [first, last] of [[1, 3], [4, 6], [7, 7], [8, 10], [11, 17]]) {
+      const tail = [...history, usr('turn ' + last)];
+      for (let i = first; i <= last; i += 1) {
+        assert.equal(emit([...split, ...tail]).outbound.segCount, 22);
+      }
+      const main = row('retry-' + last, [...(last % 2 ? parts : joined), ...tail]);
+      assert.equal((await scan(main, { ...main, timestamp: Date.now() })).matched, 1);
+      const log = await latest();
+      assert.equal(log.attempt, last);
+      assert.equal(log.wireSegs, 18);
+      assert.equal(log.emittedToWireFirstDiff, null);
+      batches += 1;
+      assert.equal(await count(), batches);
+    }
+  }
+
+  const tail = [bot('Static post-chat style instructions.'), usr('Static post-chat output constraints.')];
+  const main = [...split, usr('red fox'), ...tail];
+  const exact = row('main', [...parts, usr('red fox'), ...tail]);
+  const edited = row('edit', [...parts, usr('red hen'), ...tail]);
+  const aux = row('aux', [usr('Summarize'), ...tail], 1);
+
+  // Only the two static anchors survive. Preserve the sibling's actual wire diff.
+  {
+    const { emit, scan, latest, count } = await setup();
+    for (let i = 0; i < 7; i += 1) emit(main);
+    assert.equal((await scan(edited)).matched, 1);
+    const log = await latest();
+    assert.equal(log.attempt, 7);
+    assert.deepEqual(log.emittedToWireFirstDiff, {
+      seg: 4, mergedSeg: 4, role: 'user', offset: 4, prevLen: 7, currLen: 7, diffKind: 'content_diff',
+    });
+    assert.equal(await count(), 1);
+  }
+  {
+    const { emit, scan, latest } = await setup();
+    emit([...joined, usr('red fox'), ...tail]);
+    emit(main);
+    const inserted = row('insert', [...joined, usr('red fox'), ...tail, bot('Sibling')]);
+    assert.equal((await scan(inserted)).matched, 1);
+    const log = await latest();
+    assert.equal(log.attempt, 2);
+    assert.equal(log.emittedToWireFirstDiff.diffKind, 'inserted');
+    assert.equal(log.emittedToWireFirstDiff.seg, 7);
+  }
+
+  const ambiguous = async (attempts, ...rows) => {
+    const { emit, scan, count } = await setup();
+    for (const [room, messages] of attempts) emit(messages, room);
+    const result = await scan(...rows);
+    assert.equal(result.matched, 0);
+    assert.equal(result.reason, 'ambiguous');
+    assert.equal(await count(), 0);
+  };
+  await ambiguous([['A', main], ['A', [...split, usr('blue fox'), ...tail]]], edited);
+  await ambiguous([['A', main], ['B', main]], edited);
+  await ambiguous([['', main], ['', main]], edited);
+  const other = row('other', [...joined, usr('red fox'), ...tail]);
+  await ambiguous([['A', main]], exact, other);
+  await ambiguous([['A', main], ['A', main]], exact, other, aux);
+  await ambiguous([['A', main]], edited, aux);
+
+  {
+    const { emit, scan, latest, count } = await setup();
+    emit(main);
+    const streaming = await scan({ ...exact, response: 'Streamed Fetch' }, aux);
+    assert.equal(streaming.matched, 0);
+    assert.equal(streaming.reason, 'stream_pending');
+    assert.equal(await count(), 0);
+    assert.equal((await scan(exact, aux)).matched, 1);
+    assert.equal((await latest()).cachedTokens, 70);
+    assert.equal(await count(), 1);
+  }
+  {
+    const { emit, scan, latest, count, pending } = await setup();
+    for (let i = 0; i < 3; i += 1) emit(main);
+    assert.equal((await scan(exact, aux)).matched, 1);
+    assert.equal((await latest()).attempt, 3);
+    assert.equal(await count(), 1);
+    assert.equal(pending(), 2);
+    assert.equal((await scan(row('late', [...parts, usr('red fox'), ...tail]))).matched, 1);
+    assert.equal((await latest()).attempt, 2);
+  }
+
+  for (const props of [{ name: 'speaker' }, { multimodals: [{ type: 'image', data: 'img' }] }]) {
+    const { emit, scan } = await setup();
+    emit([usr('one'), usr('two', props)]);
+    assert.equal((await scan(row('blocked', [parts[0]]))).matched, 0);
+  }
+  {
+    const { emit, scan } = await setup();
+    emit(split);
+    const openai = makeUsageEntry('openai', [sys('Rules\n\nLore'), ...joined]);
+    const anthropic = makeUsageEntry('anthropic', joined);
+    anthropic.body = { system: 'Rules\n\nLore', messages: joined };
+    assert.equal((await scan(openai)).matched, 0);
+    assert.equal((await scan(anthropic)).matched, 0);
+  }
+});
