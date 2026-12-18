@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.6.1
+//@display-name Jevcache v0.6.2
 //@api 3.0
-//@version 0.6.1
+//@version 0.6.2
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.6.1';
+const VERSION = '0.6.2';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -4375,52 +4375,98 @@ function detectPinnedOpeningCount(list, run, meta) {
   return pinned;
 }
 
-const CHAPTER_ORDINAL_TAG_RE = /^<([1-9]\d*)(?=\s|>)[^>]*>/;
+const CHAPTER_ORDINAL_TAG_RE = /^(\s*<)(0|-?[1-9]\d*)(?=[\s>])[^>]*>/;
+const CHAPTER_CLOSE_RE = /<\/(\s*[+-]?\d+\s*)>\s*$/;
 
-function projectNumberedChapters(clean, run, prior, ids, meta, post, found, pinned) {
+function parseChapterTag(text) {
+  const open = typeof text === 'string' && CHAPTER_ORDINAL_TAG_RE.exec(text);
+  if (!open || !Number.isSafeInteger(Number(open[2]))) return null;
+  const close = CHAPTER_CLOSE_RE.exec(text);
+  return { n: Number(open[2]), open, close };
+}
+
+function chapterMode(first, length) {
+  if (first === 1) return 'one';
+  if (first === 0) return 'zero';
+  if (first === -length) return 'neg1';
+  return first === 1 - length ? 'neg0' : null;
+}
+
+function chapterDiffOffset(a, b) {
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i += 1;
+  return i;
+}
+
+function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
+  const { old, found, pinned, reject } = options;
   const prev = historyRun(prior, partitionMessages(prior, ids, meta), post).map((i) => prior[i]);
   const curr = run.map((i) => clean[i]);
-  if (
-    prev.length < 2 ||
-    new Set(prev.map((m) => m.memo)).size !== prev.length ||
-    new Set(curr.map((m) => m.memo)).size !== curr.length
-  ) {
-    return null;
-  }
-  if (
-    [...prev, ...curr].some(
-      (m) => m.role !== 'assistant' || !meta?.allChatIds?.has(m.memo) || meta?.disabledChatIds?.has(m.memo)
-    )
-  ) {
-    return null;
-  }
-  const ordinal = (m) => {
-    if (typeof m?.content !== 'string') return 0;
-    const hit = CHAPTER_ORDINAL_TAG_RE.exec(m.content);
-    return hit ? Number(hit[1]) : 0;
-  };
-  const prevLast = prev.at(-1);
-  const end = curr.findIndex((m) => m.memo === prevLast.memo);
-  const start = found >= 0 ? found : 0;
-  const prevLastOrd = ordinal(prevLast);
-  if (prevLastOrd <= 0 || end - start < 1) return null;
-  const offset = prevLastOrd - (end + 1);
-  const shift = prev.length - end - 1;
-  if (offset <= 0) return null;
-  if (found < 0 && (shift <= 0 || end + 1 >= run.length)) return null;
-  if (found >= 0 && start + shift !== pinned) return null;
+  if (prev.length < 2) return reject('short_prev');
+  if (curr.length < 2) return reject('alignment');
 
-  const copy = clean.slice();
+  const before = prev.map((m) => parseChapterTag(m.content));
+  const after = curr.map((m) => parseChapterTag(m.content));
+  const prevIds = new Set();
+  for (const [list, tags, seen] of [[prev, before, prevIds], [curr, after, new Set()]]) {
+    for (let i = 0; i < list.length; i += 1) {
+      const { role, memo } = list[i];
+      if (role !== 'assistant') return reject('role', i + 1);
+      if (!meta?.allChatIds?.has(memo)) return reject('missing', i + 1);
+      if (meta.disabledChatIds?.has(memo)) return reject('disabled', i + 1);
+      if (seen.has(memo)) return reject('duplicate', i + 1);
+      seen.add(memo);
+      if (!tags[i]) return reject('open', i + 1);
+      const { n, open, close } = tags[i];
+      if (close && close[1] !== open[2]) {
+        const off = close.index + 2 + chapterDiffOffset(open[2], close[1]);
+        return reject('close', i + 1, { off, tailDiff: true });
+      }
+      if (n !== tags[0].n + i) return reject('sequence', i + 1);
+    }
+  }
+
+  // Retained tags are already projected and may have crossed zero.
+  const ord = chapterMode(after[0].n, curr.length);
+  const expected = old ? old.ord ?? 'one' : chapterMode(before[0].n, prev.length);
+  if (!ord || ord !== expected) return reject('mode', 1);
+  const end = curr.findIndex((m) => m.memo === prev.at(-1).memo);
+  const start = Math.max(0, found);
+  const shift = prev.length - end - 1;
+  if (end - start < 1) return reject('alignment');
+  if (found < 0 ? shift <= 0 || end + 1 >= curr.length : start + shift !== pinned) {
+    return reject('alignment');
+  }
+  const offset = before.at(-1).n - after[end].n;
+  if (offset <= 0) return reject('alignment');
+
+  const messages = clean.slice();
   for (let j = start; j < curr.length; j += 1) {
     const m = curr[j];
-    if (ordinal(m) !== j + 1) return null;
-    const content = m.content.replace(/^<\d+/, `<${j + 1 + offset}`);
-    if (j <= end && (prev[j + shift]?.memo !== m.memo || prev[j + shift].content !== content)) {
-      return null;
+    if (j > end && prevIds.has(m.memo)) return reject('memo', j + 1);
+    const { n, open, close } = after[j];
+    const next = String(n + offset);
+    const at = open[1].length;
+    const len = open[2].length;
+    let content = m.content;
+    if (close) content = content.slice(0, close.index + 2) + next + content.slice(close.index + 2 + len);
+    content = content.slice(0, at) + next + content.slice(at + len);
+    const projected = { ...m, content };
+    messages[run[j]] = projected;
+    if (j > end) continue;
+    const p = prev[j + shift];
+    if (p.memo !== m.memo) return reject('memo', j + 1);
+    if (p.content !== content) {
+      const tag = before[j + shift];
+      const off = chapterDiffOffset(p.content, content);
+      const tailDiff = off >= (tag.close?.index ?? p.content.trimEnd().length);
+      const stop = off < tag.open[0].length ? 'attributes' : 'body';
+      return reject(stop, j + 1, { off, prevLen: p.content.length, currLen: content.length, tailDiff });
     }
-    copy[run[j]] = { ...m, content };
+    if (p.name !== m.name) return reject('name', j + 1);
+    if (messageFingerprint(p) !== messageFingerprint(projected)) return reject('metadata', j + 1);
   }
-  return copy;
+  return { messages, ord };
 }
 function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash) {
   const old = prev?.historyCutoff ?? null;
@@ -4478,12 +4524,15 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash) {
     (hasNonAssistant ? 4 : 0) |
     (hasMissingHistMemo ? 8 : 0) |
     (invalidChatOrRole ? 16 : 0);
+  let proj;
+  let ord;
   const diag = (stop, shift = -1, rewritten = null) => ({
     stop,
     shape,
     run: run.length,
     shift,
     rewritten,
+    ...(proj && { proj }),
   });
   const chapters = !invalidChatOrRole && activeInStore && !hasNonAssistant && !hasMissingHistMemo;
   const minKeep = chapters ? 4 : 8;
@@ -4505,7 +4554,15 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash) {
     found >= 0 ? done(old, run.slice(pinned, from)) : done(null, [], cutoffDiag);
 
   if (chapters && prior.length && (!old || old.chapters)) {
-    numbered = projectNumberedChapters(clean, run, prior, ids, meta, post, found, pinned);
+    const reject = (stop, ch, extra) => {
+      proj = { stop, ...(ch != null && { ch }), ...extra };
+      return null;
+    };
+    const result = projectNumberedChapters(clean, run, prior, ids, meta, post, {
+      old, found, pinned, reject,
+    });
+    numbered = result?.messages;
+    ord = result?.ord;
   }
 
   if (detectContinueRequest(clean, prior, ids, meta)) {
@@ -4600,7 +4657,9 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash) {
           (!/^assistant:/i.test(trimmed) && (run.length - cut) % 2 === 0)));
 
     if (boundary && unique(keys[cut]) === cut) {
-      return done({ key: keys[cut], pinned, ...(chapters && { chapters }) }, run.slice(pinned, cut));
+      const anchor = { key: keys[cut], pinned, ...(chapters && { chapters }) };
+      if (ord && ord !== 'one') anchor.ord = ord;
+      return done(anchor, run.slice(pinned, cut));
     }
     cut -= 1;
   }
@@ -12969,13 +13028,17 @@ const MOBILE_VIEWPORT_MAX_PX = 768;
 const MOBILE_BADGE_PEEK_MS = 5000;
 const DOM_RECONCILE_DEBOUNCE_MS = 80;
 const SAFE_CHAT_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
-const DOM_BADGE_STYLE_BASE =
-  'display:block;width:fit-content;max-width:100%;margin:8px auto 0 0;padding:3px 8px;' +
-  'border:1px solid rgba(148,163,184,0.45);border-radius:6px;font-size:11px;line-height:1.4;' +
-  'opacity:0.88;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;box-sizing:border-box;' +
-  'user-select:none;';
-const DOM_BADGE_STYLE_PC = `${DOM_BADGE_STYLE_BASE}white-space:nowrap;overflow-x:auto;cursor:default;`;
-const DOM_BADGE_STYLE_MOBILE = `${DOM_BADGE_STYLE_BASE}white-space:normal;word-break:break-word;cursor:pointer;`;
+const BADGE_ACCENTS = {
+  emerald: 'rgba(52,211,153,0.55)',
+  amber: 'rgba(251,191,36,0.55)',
+  rose: 'rgba(251,113,133,0.55)',
+  slate: 'rgba(148,163,184,0.45)',
+};
+const BADGE_MODE_STYLES = {
+  m0: 'padding:4px 10px;border-radius:999px;white-space:nowrap;cursor:pointer;',
+  m1: 'padding:5px 10px;border-radius:10px;white-space:normal;word-break:break-word;cursor:pointer;',
+  pc: 'padding:5px 10px;border-radius:10px;white-space:nowrap;overflow-x:auto;cursor:default;',
+};
 const LEADING_CHAPTER_TAG_RE = /^<(-?\d+)(\b[^>]*)>([\s\S]*)$/;
 const PUBLIC_MODEL_SLUG_RE =
   /^(?:(?:google|openai|anthropic|deepseek|qwen|meta-llama|mistralai|x-ai|cohere|amazon|z-ai|minimax|moonshotai|nvidia|perplexity|typesafe|models|openrouter)\/)?(?:gemini|claude|gpt|o[134]|chatgpt|deepseek|qwen|llama|mistral|mixtral|codestral|grok|glm|kimi|moonshot|command|nova|jev)[a-z0-9._-]{0,56}(?::(?:free|beta|extended|thinking|nitro|online|exacto))?$/i;
@@ -13148,6 +13211,9 @@ function compareOutboundPrefix(previous, current) {
     if (currSnap[i].pin) currPins.push([i, currSnap[i].pin]);
   }
 
+  const pinStats = { pinCount: currPins.length };
+  if (currPins.length) pinStats.pinSegs = currPins.map(([i]) => i + 1);
+
   if (!previous) {
     return {
       prefixCharPct: null,
@@ -13156,7 +13222,7 @@ function compareOutboundPrefix(previous, current) {
       segCount,
       mergedSegCount,
       firstDiff: null,
-      pinCount: currPins.length,
+      ...pinStats,
       pinMoved: false,
       prevTailTok: 0,
     };
@@ -13194,7 +13260,7 @@ function compareOutboundPrefix(previous, current) {
       segCount,
       mergedSegCount,
       firstDiff: null,
-      pinCount: currPins.length,
+      ...pinStats,
       pinMoved,
       prevTailTok: 0,
     };
@@ -13280,7 +13346,7 @@ function compareOutboundPrefix(previous, current) {
       currLen,
       diffKind,
     },
-    pinCount: currPins.length,
+    ...pinStats,
     pinMoved,
     prevTailTok,
   };
@@ -13670,6 +13736,44 @@ function formatResponseBadgeLabel(badge) {
   return `[JC] 캐싱율 ${hitText} , 프리픽스 ${prefixText}, ${tokText}`;
 }
 
+function badgeTone(badge) {
+  if (badge.prefixPct == null || badge.evidence !== 'reported' || !Number.isFinite(badge.hitPct)) {
+    return 'slate';
+  }
+  if (badge.hitPct >= 70) return 'emerald';
+  return badge.hitPct >= 30 ? 'amber' : 'rose';
+}
+
+function badgeStyle(badge, mode) {
+  const accent = BADGE_ACCENTS[badgeTone(badge)];
+  return (
+    'display:block;width:fit-content;max-width:100%;margin:8px auto 0 0;' +
+    'background-color:rgba(15,23,42,0.82);color:#e2e8f0;' +
+    `border:1px solid ${accent};box-shadow:inset 0 1px 0 rgba(129,140,248,0.10);` +
+    'font-size:11px;font-weight:500;line-height:1.45;' +
+    'font-family:ui-monospace,SFMono-Regular,Menlo,monospace;' +
+    'font-variant-numeric:tabular-nums;box-sizing:border-box;user-select:none;' +
+    BADGE_MODE_STYLES[mode]
+  );
+}
+
+async function renderBadge(pill, badge, mode, prevSig = null) {
+  const text = mode === 'm0' ? '[JC]' : formatResponseBadgeLabel(badge);
+  const tone = badgeTone(badge);
+  const sig = `${mode}:${tone}:${text}`;
+  if (prevSig === sig) return;
+
+  const desiredStyle = badgeStyle(badge, mode);
+  if (typeof pill.setStyleAttribute === 'function') {
+    await pill.setStyleAttribute(desiredStyle);
+  } else if (pill.style) {
+    pill.style.cssText = desiredStyle;
+  }
+  if (typeof pill.setTextContent === 'function') await pill.setTextContent(text);
+  else pill.textContent = text;
+  if (typeof pill.setAttribute === 'function') await pill.setAttribute('x-jc-sig', sig);
+}
+
 /**
  * Format the left-bottom aligned `[JC]` cache summary badge HTML (used for `display`
  * degraded fallback when `mainDom` permission is unavailable or denied).
@@ -13678,10 +13782,8 @@ function formatResponseBadgeHtml(badge) {
   const label = formatResponseBadgeLabel(badge);
   if (!label) return '';
   return (
-    '\n\n<div style="display:flex;justify-content:flex-start;margin-top:8px;">' +
-    '<span style="display:inline-block;padding:3px 8px;border:1px solid rgba(148,163,184,0.45);border-radius:6px;font-size:11px;line-height:1.4;opacity:0.85;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">' +
-    label +
-    '</span></div>'
+    '\n\n<div style="display:flex;justify-content:flex-start;">' +
+    `<span style="${badgeStyle(badge, 'pc')}">${label}</span></div>`
   );
 }
 
@@ -14031,44 +14133,21 @@ function createCacheTelemetry({
         const pill = domPillRegistry.get(identityKey)?.pill;
         const latest = badges.find((x) => getBadgeIdentity(x) === identityKey);
         if (!pill || !latest) return;
-        const mobileNow = await detectMobileViewport();
-        if (!mobileNow) {
-          const fullText = formatResponseBadgeLabel(latest);
-          const pcSig = `pc:${fullText}`;
-          try {
-            if (typeof pill.setStyleAttribute === 'function') {
-              await pill.setStyleAttribute(DOM_BADGE_STYLE_PC);
-            } else if (pill.style) {
-              pill.style.cssText = DOM_BADGE_STYLE_PC;
-            }
-            if (typeof pill.setTextContent === 'function') await pill.setTextContent(fullText);
-            else pill.textContent = fullText;
-            if (typeof pill.setAttribute === 'function') await pill.setAttribute('x-jc-sig', pcSig);
-          } catch {
-            scheduleDomReconcile(0);
+        let mode = 'pc';
+        if (await detectMobileViewport()) {
+          let cur = domBadgeState.get(identityKey);
+          if (!cur) {
+            cur = { expanded: false, manual: false, peekTimer: null };
+            setBounded(domBadgeState, identityKey, cur, MAX_BADGE_ENTRIES);
           }
-          return;
+          clearTimerForKey(`peek:${identityKey}`);
+          cur.peekTimer = null;
+          cur.manual = true;
+          cur.expanded = !cur.expanded;
+          mode = cur.expanded ? 'm1' : 'm0';
         }
-        let cur = domBadgeState.get(identityKey);
-        if (!cur) {
-          cur = { expanded: false, manual: false, peekTimer: null };
-          setBounded(domBadgeState, identityKey, cur, MAX_BADGE_ENTRIES);
-        }
-        clearTimerForKey(`peek:${identityKey}`);
-        cur.peekTimer = null;
-        cur.manual = true;
-        cur.expanded = !cur.expanded;
-        const nextText = cur.expanded ? formatResponseBadgeLabel(latest) : '[JC]';
-        const nextSig = `${cur.expanded ? 'm1' : 'm0'}:${nextText}`;
         try {
-          if (typeof pill.setStyleAttribute === 'function') {
-            await pill.setStyleAttribute(DOM_BADGE_STYLE_MOBILE);
-          } else if (pill.style) {
-            pill.style.cssText = DOM_BADGE_STYLE_MOBILE;
-          }
-          if (typeof pill.setTextContent === 'function') await pill.setTextContent(nextText);
-          else pill.textContent = nextText;
-          if (typeof pill.setAttribute === 'function') await pill.setAttribute('x-jc-sig', nextSig);
+          await renderBadge(pill, latest, mode);
         } catch {
           scheduleDomReconcile(0);
         }
@@ -14160,7 +14239,6 @@ function createCacheTelemetry({
 
       const activeScopeHash = await resolveActiveScopeHash();
       const isMobile = await detectMobileViewport();
-      const desiredStyle = isMobile ? DOM_BADGE_STYLE_MOBILE : DOM_BADGE_STYLE_PC;
 
       // Filter to active room (when resolvable) and keep at most one badge per chatId
       // so branched rooms sharing a message UUID never overwrite each other on every pass.
@@ -14207,12 +14285,7 @@ function createCacheTelemetry({
         if (!hostParent) continue;
 
         const st = domBadgeState.get(identityKey);
-        const expanded = !isMobile || Boolean(st?.expanded);
-        const fullLabel = formatResponseBadgeLabel(b);
-        if (!fullLabel) continue;
-        const text = expanded ? fullLabel : '[JC]';
-        const mode = isMobile ? (expanded ? 'm1' : 'm0') : 'pc';
-        const sig = `${mode}:${text}`;
+        const mode = isMobile ? (st?.expanded ? 'm1' : 'm0') : 'pc';
 
         let existing = null;
         try {
@@ -14247,19 +14320,8 @@ function createCacheTelemetry({
             typeof existing.getAttribute === 'function'
               ? await existing.getAttribute('x-jc-sig').catch(() => null)
               : null;
-          if (prevSig === sig) continue;
-          const prevMode = typeof prevSig === 'string' ? prevSig.split(':')[0] : '';
           try {
-            if (prevMode !== mode) {
-              if (typeof existing.setStyleAttribute === 'function') {
-                await existing.setStyleAttribute(desiredStyle);
-              } else if (existing.style) {
-                existing.style.cssText = desiredStyle;
-              }
-            }
-            if (typeof existing.setTextContent === 'function') await existing.setTextContent(text);
-            else existing.textContent = text;
-            if (typeof existing.setAttribute === 'function') await existing.setAttribute('x-jc-sig', sig);
+            await renderBadge(existing, b, mode, prevSig);
           } catch {
             // Non-fatal
           }
@@ -14279,15 +14341,8 @@ function createCacheTelemetry({
           if (typeof pill.setAttribute === 'function') {
             await pill.setAttribute('x-jc-badge', b.chatId);
             await pill.setAttribute('x-jc-id', identityKey);
-            await pill.setAttribute('x-jc-sig', sig);
           }
-          if (typeof pill.setStyleAttribute === 'function') {
-            await pill.setStyleAttribute(desiredStyle);
-          } else if (pill.style) {
-            pill.style.cssText = desiredStyle;
-          }
-          if (typeof pill.setTextContent === 'function') await pill.setTextContent(text);
-          else pill.textContent = text;
+          await renderBadge(pill, b, mode);
 
           let listenerId = null;
           if (typeof pill.addEventListener === 'function') {
@@ -14795,12 +14850,11 @@ function createCacheTelemetry({
           // so a scoped chat output listener firing during async storage writes never misses it.
           setBounded(lastCompletedByScope, att.scopeKey, completedBadge, MAX_SNAPSHOT_ROOMS);
           if (hasBoundIdentity && isBadgeActive() && epoch === configEpoch) {
+            // Refresh an active preview without reopening a pill closed by a tap or timeout.
+            const state = domBadgeState.get(getBadgeIdentity(completedBadge));
             upsertBadge(
-              {
-                ...completedBadge,
-                keys: att.displayKeys || [],
-              },
-              { peekMobile: true }
+              { ...completedBadge, keys: att.displayKeys || [] },
+              { peekMobile: state?.expanded !== false }
             );
           }
 
@@ -14821,6 +14875,7 @@ function createCacheTelemetry({
             costUsd: usage.costUsd ?? null,
             wireSegs: wireComp.segCount,
             wirePinCount: wireComp.pinCount,
+            ...(wireComp.pinSegs ? { wirePinSegs: wireComp.pinSegs } : {}),
             wirePrefixCharPct: wireComp.prefixCharPct,
             wireFirstDiff: wireComp.firstDiff,
             emittedToWireFirstDiff,

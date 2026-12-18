@@ -1852,3 +1852,331 @@ test('v0.6.1-C: live DOM badge (SafeClassArray cleanup, sibling of .chattext, ze
     await tele.dispose();
   }
 });
+
+function chapterText062(n, memo, paired) {
+  const body = 'private ' + memo + ' | 3 turns ago | ' + 'x'.repeat(3000);
+  return ' \n<' + n + ' date="2025-05-14"> \n' + body + '\n' + (paired ? '</' + n + '>' : '') + ' \t';
+}
+
+function chapterReq062(t, prev, base = 1, paired = true) {
+  const u = 'u' + (t + 13);
+  const seq = Array.from({ length: t + 12 }, (_, i) => ['u' + (i + 1), 'a' + (i + 1)]).flat().concat(u);
+  const ids = new Set(seq);
+  const hist = Array.from({ length: 12 }, (_, i) => {
+    const memo = 'a' + (t + i + 1);
+    return bot(chapterText062(base + i, memo, paired), { memo, removable: true });
+  });
+  const user = usr('write ' + u, { memo: u, removable: true });
+  return {
+    scopeKey: 'v062-chapters',
+    currRawMessages: [sys('World rules'), ...hist, user],
+    prevScopeState: prev,
+    hostContextBudget: 270_000,
+    chatMessageIds: ids,
+    liveChatMessageIds: ids,
+    chatMeta: {
+      allChatIds: ids,
+      chatIdToIndex: new Map(seq.map((id, i) => [id, i])),
+      disabledChatIds: new Set(),
+      storeMessageCount: ids.size,
+      lastActiveUserData: user.content,
+      lastActiveUserChatId: u,
+    },
+    settings: {
+      ...DEFAULT_SETTINGS,
+      debugLogging: true,
+      tailOptimizationEnabled: false,
+      dynamicLorebookIsolation: false,
+    },
+    apiKey: 'sk-or-v1-test',
+    nowMs: 100_000 + t * 60_000,
+  };
+}
+
+test('v0.6.2-A: four ordinal modes, paired and open-only, continuity, rollover and replay', async () => {
+  const { rawMessagesHash } = await import('../src/scope.js');
+  for (const [ord, base] of [['one', 1], ['zero', 0], ['neg1', -12], ['neg0', -11]]) {
+    for (const paired of [false, true]) {
+      let prev = null;
+      let last = null;
+      for (let t = 0; t < 12; t += 1) {
+        const req = chapterReq062(t, prev, base, paired);
+        const raw = structuredClone(req.currRawMessages);
+        const result = await processRequestTurn(req);
+        const state = result.nextScopeState;
+        const first = t === 0 ? 1 : t < 10 ? 10 : 19;
+        const expected = Array.from({ length: t + 13 - first }, (_, i) => {
+          const id = first + i;
+          return chapterText062(base + id - 1, 'a' + id, paired);
+        });
+        const actual = result.messages.filter((m) => m.role === 'assistant').map((m) => m.content);
+        assert.deepEqual(actual, expected, [ord, paired, t].join('/'));
+        assert.equal(state.lastRawHash, rawMessagesHash(raw));
+        assert.equal(result.diag?.cutoffDiag?.proj, undefined);
+        if (t === 0) {
+          assert.equal(state.historyCutoff, null);
+        } else {
+          const anchor = { key: 'id:a' + first, pinned: 0, chapters: true };
+          if (ord !== 'one') anchor.ord = ord;
+          assert.deepEqual(state.historyCutoff, anchor);
+          if (t === 1 || t === 10) {
+            assert.equal(result.reason, 'history_cutoff');
+          } else {
+            assert.equal(result.prefixPreserved, true);
+            assert.deepEqual(result.messages.slice(0, last.length - 1), last.slice(0, -1));
+          }
+        }
+        const replay = await processRequestTurn({ ...req, prevScopeState: structuredClone(state) });
+        assert.deepEqual(replay.messages, result.messages);
+        assert.deepEqual(req.currRawMessages, raw);
+        last = result.messages;
+        prev = structuredClone(state);
+      }
+    }
+  }
+});
+
+test('v0.6.2-B: reject non-ordinal changes with exact zero-PII projection diagnostics', async () => {
+  const { projectHistory, rawMessagesHash } = await import('../src/scope.js');
+  const baseline = (await processRequestTurn(chapterReq062(0, null))).nextScopeState;
+  const fresh = () => chapterReq062(1, structuredClone(baseline));
+  const check = (req, expected) => {
+    const { currRawMessages: raw, prevScopeState: prev, chatMessageIds: ids, chatMeta: meta } = req;
+    const original = structuredClone(raw);
+    const view = projectHistory(raw, raw, prev, ids, meta, 270_000, true, rawMessagesHash(raw));
+    assert.equal(view.state.historyCutoff, null);
+    assert.deepEqual(view.cutoffDiag?.proj, expected);
+    assert.deepEqual(view.clean, original);
+    assert.deepEqual(raw, original);
+  };
+
+  const zero = (await processRequestTurn(chapterReq062(0, null, 0))).nextScopeState;
+  for (const bad of ['2', '-0', '01', '+1', '1 ']) {
+    const req = bad === '-0' ? chapterReq062(1, structuredClone(zero), 0) : fresh();
+    const m = req.currRawMessages[1];
+    m.content = m.content.replace(/<\/\d+>/, '</' + bad + '>');
+    const off = m.content.indexOf('</') + 2 + (bad === '1 ' ? 1 : 0);
+    check(req, { stop: 'close', ch: 1, off, tailDiff: true });
+  }
+  const mixed = fresh();
+  mixed.currRawMessages[3].content = chapterText062(-3, 'a4', true);
+  check(mixed, { stop: 'sequence', ch: 3 });
+  check(chapterReq062(1, structuredClone(baseline), 0), { stop: 'mode', ch: 1 });
+
+  for (const [from, to, stop] of [
+    ['5-05', '6-05', 'attributes'],
+    ['3 turns ago', '4 turns ago', 'body'],
+    ['private', 'edited', 'body'],
+    ['\t', ' ', 'body'],
+  ]) {
+    const req = fresh();
+    const m = req.currRawMessages[3];
+    m.content = m.content.replace(from, to);
+    const prior = baseline.lastRawMessages[4].content;
+    const expected = {
+      stop, ch: 3, off: prior.indexOf(from),
+      prevLen: prior.length, currLen: prior.length + to.length - from.length,
+      tailDiff: from === '\t',
+    };
+    check(req, expected);
+    const original = structuredClone(req.currRawMessages);
+    const result = await processRequestTurn(req);
+    assert.deepEqual(result.diag?.cutoffDiag?.proj, expected);
+    assert.ok(result.messages.some((x) => x.memo === m.memo && x.content === m.content));
+    assert.deepEqual(req.currRawMessages, original);
+    req.settings.debugLogging = false;
+    const quiet = await processRequestTurn(req);
+    assert.equal(quiet.diag?.cutoffDiag, undefined);
+  }
+
+  const duplicate = fresh();
+  duplicate.currRawMessages[3].memo = 'a3';
+  check(duplicate, { stop: 'duplicate', ch: 3 });
+  const reordered = fresh();
+  reordered.currRawMessages[12].memo = 'a1';
+  check(reordered, { stop: 'memo', ch: 12 });
+  const deleted = fresh();
+  deleted.currRawMessages.splice(3, 1);
+  deleted.chatMessageIds.delete('a4');
+  deleted.chatMeta.chatIdToIndex.delete('a4');
+  check(deleted, { stop: 'missing', ch: 4 });
+  const disabled = fresh();
+  disabled.chatMeta.disabledChatIds.add('a4');
+  check(disabled, { stop: 'disabled', ch: 4 });
+  const named = fresh();
+  named.currRawMessages[3].name = 'private-name';
+  check(named, { stop: 'name', ch: 3 });
+  const parts = fresh();
+  parts.currRawMessages[3].parts = [{ text: 'private-metadata' }];
+  check(parts, { stop: 'metadata', ch: 3 });
+});
+
+function makeUsageEntry(id, messages) {
+  return {
+    url: 'https://proxy.example/v1/chat/completions',
+    status: 200,
+    body: JSON.stringify({ messages }),
+    response: JSON.stringify({
+      id,
+      usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 70 } },
+    }),
+  };
+}
+
+test('v0.6.2-C: pinSegs and wirePinSegs use 1-based message positions and are omitted when empty', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+  const cache_control = { type: 'ephemeral' };
+  const plain = [sys('Rules'), sys('Lore'), usr('Question')];
+  const pinned = [
+    sys('Rules', { cachePoint: true }),
+    plain[1],
+    usr([{ type: 'text', text: 'Question', cache_control }]),
+  ];
+  const moved = [plain[0], sys('Lore', { cache_control }), usr('Next question')];
+
+  for (const previous of [null, pinned]) {
+    const cmp = compareOutboundPrefix(previous, pinned);
+    assert.deepEqual(cmp.pinSegs, [1, 3]);
+    assert.equal(cmp.pinCount, 2);
+    assert.equal(cmp.pinMoved, false);
+  }
+  const changed = compareOutboundPrefix(pinned, moved);
+  assert.deepEqual(changed.pinSegs, [2]);
+  assert.equal(changed.pinCount, 1);
+  assert.equal(changed.pinMoved, true);
+  for (const [previous, pinMoved] of [[null, false], [plain, false], [pinned, true], [moved, true]]) {
+    const cmp = compareOutboundPrefix(previous, plain);
+    assert.equal(Object.hasOwn(cmp, 'pinSegs'), false);
+    assert.equal(cmp.pinCount, 0);
+    assert.equal(cmp.pinMoved, pinMoved);
+  }
+
+  const logs = [];
+  const storage = createStorage({});
+  const tele = createCacheTelemetry({ api: { getFetchLogs: async () => logs }, storage });
+  t.after(() => tele.dispose());
+  await tele.requestPermission();
+  for (const [id, emitted, wire] of [['added', plain, pinned], ['removed', pinned, plain]]) {
+    tele.observeOutbound({ scopeKey: 'pins', messages: emitted });
+    logs.unshift(makeUsageEntry(id, wire));
+    assert.equal((await tele.scanNow()).matched, 1);
+  }
+  const usage = (await storage.getLogs()).filter((log) => log.event === 'response.cache_usage');
+  assert.equal(usage.length, 2);
+  const [removed, added] = usage.map((log) => log.details);
+  assert.deepEqual(added.wirePinSegs, [1, 3]);
+  assert.equal(added.wirePinCount, 2);
+  assert.equal(Object.hasOwn(removed, 'wirePinSegs'), false);
+  assert.equal(removed.wirePinCount, 0);
+});
+
+test('v0.6.2-D: badge accents, neutral baselines and late usage on collapsed mobile pills', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const emerald = 'rgba(52,211,153,0.55)';
+  const amber = 'rgba(251,191,36,0.55)';
+  const rose = 'rgba(251,113,133,0.55)';
+  const slate = 'rgba(148,163,184,0.45)';
+  for (const [hitPct, prefixPct, evidence, accent] of [
+    [95, 0, 'reported', emerald],
+    [70, 80, 'reported', emerald],
+    [69.9, 80, 'reported', amber],
+    [30, 80, 'reported', amber],
+    [29.9, 80, 'reported', rose],
+    [0, 80, 'reported', rose],
+    [0, null, 'reported', slate],
+    [95, null, 'reported', slate],
+    [95, 80, 'unavailable', slate],
+    [null, 80, 'reported', slate],
+  ]) {
+    const html = formatResponseBadgeHtml({ hitPct, prefixPct, evidence });
+    assert.ok(html.includes(`border:1px solid ${accent};`), html);
+    assert.ok(html.includes('background-color:rgba(15,23,42,0.82);color:#e2e8f0;'));
+    assert.ok(html.includes('justify-content:flex-start'));
+    assert.ok(html.includes('[JC] 캐싱율 '));
+  }
+
+  for (const collapse of ['tap', 'timeout']) {
+    let width = 390;
+    let mounted = null;
+    const host = {
+      async querySelector() { return mounted; },
+      async appendChild(el) { mounted = el; },
+    };
+    const doc = {
+      async querySelector(sel) {
+        if (sel === 'body') return { getBoundingClientRect: () => ({ width }) };
+        if (sel === '.risu-chat[data-chat-id="late"] .chattext') return { getParent: () => host };
+        return null;
+      },
+      async createElement() {
+        const attrs = new Map();
+        return {
+          async getAttribute(key) { return attrs.get(key); },
+          async setAttribute(key, value) { attrs.set(key, value); },
+          async setStyleAttribute(css) { this.css = css; },
+          async setTextContent(text) { this.text = text; },
+          async addEventListener(type, fn) { this[type] = fn; },
+        };
+      },
+    };
+    const logs = [];
+    const timers = new Map();
+    const tele = createCacheTelemetry({
+      api: { getFetchLogs: async () => logs, getRootDocument: async () => doc },
+      scheduleFn(fn, ms) { timers.set(ms, fn); return ms; },
+      clearTimerFn(ms) { timers.delete(ms); },
+    });
+    t.after(() => tele.dispose());
+    await tele.requestPermission();
+    const scopeKey = 'char:c1:chat:r1';
+    const first = [sys('World rules'), usr('First question')];
+    tele.observeOutbound({ scopeKey, messages: first });
+    logs.unshift(makeUsageEntry('first', first));
+    assert.equal((await tele.scanNow()).matched, 1);
+
+    const messages = [...first, bot('First reply'), usr('Next question')];
+    tele.observeOutbound({ scopeKey, messages });
+    tele.signalOutput({
+      char: { chaId: 'c1' },
+      chat: { id: 'r1', message: [{ role: 'char', chatId: 'late', data: 'Second reply' }] },
+      messageIndex: 0,
+    }, 300);
+    assert.equal(await tele.requestDomPermission(), true);
+    const pill = mounted;
+    assert.ok(pill);
+    assert.ok(pill.text.startsWith('[JC] 캐싱율 미측정'));
+    assert.equal(await pill.getAttribute('x-jc-sig'), `m1:slate:${pill.text}`);
+    if (collapse === 'tap') {
+      await pill.click();
+    } else {
+      await timers.get(5000)();
+      await new Promise(setImmediate);
+    }
+    assert.equal(pill.text, '[JC]');
+    assert.equal(await pill.getAttribute('x-jc-sig'), 'm0:slate:[JC]');
+    assert.ok(pill.css.includes(`border:1px solid ${slate};`));
+    assert.ok(pill.css.includes('padding:4px 10px;border-radius:999px;white-space:nowrap;cursor:pointer;'));
+
+    logs.unshift(makeUsageEntry('late', messages));
+    assert.equal((await tele.scanNow()).matched, 1);
+    await new Promise(setImmediate);
+    assert.equal(mounted, pill);
+    assert.equal(pill.text, '[JC]');
+    assert.equal(await pill.getAttribute('x-jc-sig'), 'm0:emerald:[JC]');
+    assert.ok(pill.css.includes(`border:1px solid ${emerald};`));
+    assert.ok(pill.css.includes('border-radius:999px;'));
+
+    await pill.click();
+    assert.ok(pill.text.startsWith('[JC] 캐싱율 70%'));
+    assert.equal(await pill.getAttribute('x-jc-sig'), `m1:emerald:${pill.text}`);
+    assert.ok(pill.css.includes('padding:5px 10px;border-radius:10px;white-space:normal;word-break:break-word;cursor:pointer;'));
+    await pill.click();
+    assert.equal(await pill.getAttribute('x-jc-sig'), 'm0:emerald:[JC]');
+    width = 1200;
+    await pill.click();
+    assert.ok(pill.text.startsWith('[JC] 캐싱율 70%'));
+    assert.equal(await pill.getAttribute('x-jc-sig'), `pc:emerald:${pill.text}`);
+    assert.ok(pill.css.includes('padding:5px 10px;border-radius:10px;white-space:nowrap;overflow-x:auto;cursor:default;'));
+  }
+});
