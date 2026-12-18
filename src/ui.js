@@ -155,7 +155,21 @@ function formatUsd(usd) {
   return `$${n.toFixed(6)}`;
 }
 
-export function createSettingsUI(controller) {
+function mountBody(node) {
+  if (typeof document.body.replaceChildren === 'function') {
+    document.body.replaceChildren(node);
+  } else {
+    document.body.textContent = '';
+    document.body.appendChild(node);
+  }
+}
+
+export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
+  let isOpen = false;
+  let renderSeq = 0;
+  let cancelLoad;
+  let resetting = false;
+  let resetButton;
   let activeTab = 'settings';
   let statusBanner = null; // { tone: 'ok'|'err'|'warn'|'', text: string }
   let statusNode;
@@ -206,20 +220,96 @@ export function createSettingsUI(controller) {
     }
   }
 
-  async function render() {
-    if (typeof document === 'undefined' || !document.body) return;
-    ensureStyles();
+  const isCurrent = (seq) => isOpen && seq === renderSeq;
 
-    const [
-      settings,
-      openrouterApiKey,
-      typesafeApiKey,
-      customApiKey,
-      storageKind,
-      stats,
-      logs,
-      currentScopeInfo,
-    ] = await Promise.all([
+  function nextRender() {
+    cancelLoad?.();
+    cancelLoad = null;
+    return ++renderSeq;
+  }
+
+  function cancelPending() {
+    isOpen = false;
+    nextRender();
+  }
+
+  function closeButton() {
+    return el('button', {
+      className: 'jc-btn',
+      type: 'button',
+      text: '닫기',
+      onClick: controller.closePanel,
+    });
+  }
+
+  function mountNotice(message, retry) {
+    statusNode = null;
+    uploadButtons.length = 0;
+    mountBody(
+      el('div', { className: 'jc-shell' }, [
+        el('header', { className: 'jc-header' }, [
+          el('h1', { className: 'jc-title', text: DISPLAY_NAME }),
+          closeButton(),
+        ]),
+        el('main', { className: 'jc-body' }, [
+          el('div', { className: 'jc-status', role: 'status', text: message }),
+          retry
+            ? el('button', {
+                className: 'jc-btn',
+                type: 'button',
+                text: '다시 시도',
+                onClick: () => render(),
+              })
+            : null,
+        ]),
+      ])
+    );
+  }
+
+  function renderLoading() {
+    mountNotice('불러오는 중…', false);
+  }
+
+  function renderError(message) {
+    mountNotice(message, true);
+  }
+
+  function open() {
+    if (typeof document === 'undefined' || !document.body) return null;
+    const seq = nextRender();
+    isOpen = true;
+    ensureStyles();
+    renderLoading();
+    return seq;
+  }
+
+  async function render() {
+    if (!isOpen) return;
+    const seq = nextRender();
+    const timeout = new Error('불러오기 시간이 초과되었습니다.');
+    let timer;
+    try {
+      const deadline = new Promise((resolve, reject) => {
+        cancelLoad = resolve;
+        timer = setTimeout(() => reject(timeout), uiLoadTimeoutMs);
+      });
+      const data = await Promise.race([loadData(), deadline]);
+      if (isCurrent(seq)) mountBody(buildShell(data));
+    } catch (err) {
+      if (!isCurrent(seq)) return;
+      try {
+        renderError(err === timeout ? timeout.message : '패널을 불러오지 못했습니다.');
+      } catch {
+        await controller.closePanel();
+      }
+    } finally {
+      clearTimeout(timer);
+      if (isCurrent(seq)) cancelLoad = null;
+    }
+  }
+
+  function loadData() {
+    return Promise.all([
       controller.getSettings(),
       controller.getApiKey('openrouter'),
       controller.getApiKey('typesafe'),
@@ -229,6 +319,37 @@ export function createSettingsUI(controller) {
       controller.getLogs(),
       controller.getCurrentScopeSummary(),
     ]);
+  }
+
+  async function resetCurrent() {
+    if (!isOpen || resetting) return;
+    const seq = renderSeq;
+    resetting = true;
+    if (resetButton) resetButton.disabled = true;
+    try {
+      const res = await controller.manualResetCurrentScope();
+      if (!isCurrent(seq)) return;
+      setStatus('ok', `현재 채팅(${res.scopeKey})의 캐시 기준점을 초기화했습니다.`);
+      await render();
+    } catch {
+      if (isCurrent(seq)) setStatus('err', '기준점을 초기화하지 못했습니다.');
+    } finally {
+      resetting = false;
+      if (resetButton) resetButton.disabled = false;
+    }
+  }
+
+  function buildShell(data) {
+    const [
+      settings,
+      openrouterApiKey,
+      typesafeApiKey,
+      customApiKey,
+      storageKind,
+      stats,
+      logs,
+      currentScopeInfo,
+    ] = data;
     const apiKeys = {
       openrouter: openrouterApiKey,
       typesafe: typesafeApiKey,
@@ -243,12 +364,17 @@ export function createSettingsUI(controller) {
           : 'OpenRouter';
     const activeModelBadge = resolveModelSlug(settings) || '모델 미설정';
 
-    document.body.textContent = '';
-
     const shell = el('div', { className: 'jc-shell' });
 
     // Header
     uploadButtons.length = 0;
+    resetButton = el('button', {
+      className: 'jc-btn',
+      type: 'button',
+      text: '기준점 초기화',
+      disabled: resetting,
+      onClick: resetCurrent,
+    });
     const header = el('header', { className: 'jc-header' }, [
       el('div', { className: 'jc-title-wrap' }, [
         el('h1', { className: 'jc-title', text: `${DISPLAY_NAME} v${VERSION}` }),
@@ -262,25 +388,9 @@ export function createSettingsUI(controller) {
         }),
       ]),
       el('div', { className: 'jc-header-actions' }, [
-        el('button', {
-          className: 'jc-btn',
-          type: 'button',
-          text: '기준점 초기화',
-          onClick: async () => {
-            const res = await controller.manualResetCurrentScope();
-            setStatus('ok', `현재 채팅(${res.scopeKey})의 캐시 기준점을 초기화했습니다.`);
-            await render();
-          },
-        }),
+        resetButton,
         buildUploadButton(logs),
-        el('button', {
-          className: 'jc-btn',
-          type: 'button',
-          text: '닫기',
-          onClick: async () => {
-            await controller.closePanel();
-          },
-        }),
+        closeButton(),
       ]),
     ]);
     shell.appendChild(header);
@@ -355,7 +465,7 @@ export function createSettingsUI(controller) {
 
     setUploadingLogs(uploadingLogs);
     shell.appendChild(body);
-    document.body.appendChild(shell);
+    return shell;
   }
 
   function getProviderMeta(provider) {
@@ -1430,19 +1540,18 @@ export function createSettingsUI(controller) {
       list.appendChild(el('p', { className: 'jc-help', text: '기록된 진단 로그가 없습니다.' }));
     } else {
       for (const entry of logs) {
+        const severity = String(entry?.severity || 'info');
         const sevClass =
-          entry.severity === 'error'
-            ? 'jc-log-sev-error'
-            : entry.severity === 'warn'
-              ? 'jc-log-sev-warn'
-              : 'jc-log-sev-info';
+          severity === 'error' || severity === 'warn'
+            ? `jc-log-sev-${severity}`
+            : 'jc-log-sev-info';
         list.appendChild(
           el('div', { className: 'jc-log-item' }, [
             el('div', { className: 'jc-log-head' }, [
-              el('span', { className: sevClass, text: `[${entry.severity.toUpperCase()}] ${entry.event}` }),
-              el('span', { text: entry.time }),
+              el('span', { className: sevClass, text: `[${severity.toUpperCase()}] ${entry?.event || ''}` }),
+              el('span', { text: entry?.time || '' }),
             ]),
-            entry.details ? el('div', { text: JSON.stringify(entry.details) }) : null,
+            entry?.details ? el('div', { text: JSON.stringify(entry.details) }) : null,
           ])
         );
       }
@@ -1506,6 +1615,9 @@ export function createSettingsUI(controller) {
   }
 
   return {
+    open,
+    isCurrent,
+    cancelPending,
     render,
     setStatus,
     setUploadingLogs,

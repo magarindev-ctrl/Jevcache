@@ -2023,6 +2023,91 @@ function makeUsageEntry(id, messages) {
   };
 }
 
+async function matchFixture(t, logs = []) {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+  const storage = createStorage({});
+  const tele = createCacheTelemetry({
+    api: { getFetchLogs: async () => logs },
+    storage,
+    nowFn: () => 50000,
+    scheduleFn: queueMicrotask,
+  });
+  t.after(() => tele.dispose());
+  await tele.requestPermission();
+  const messages = [sys('private-system'.repeat(4)), usr('private-user'.repeat(4))];
+  tele.observeOutbound({ scopeKey: 'private-room', messages });
+  const latest = async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    return (await storage.getLogs())[0].details;
+  };
+  return { logs, tele, messages, latest };
+}
+
+test('unavailable scans count only fixed body categories, filters and in-window candidates', async (t) => {
+  const old = makeUsageEntry('old', [usr('private')]);
+  const { logs, tele, messages, latest } = await matchFixture(t, [old]);
+  logs.unshift(
+    { url: 'https://private/api/alpha/decisions' },
+    { status: 403 },
+    { body: { input: 'private' } },
+    { body: '{"prompt_chat":"private"}' },
+    { body: ' ' },
+    { body: { private: 'private' } },
+    { body: { messages } },
+    { ...makeUsageEntry('stale', messages), timestamp: 40000 }
+  );
+  tele.signalOutput(null, 0, '', { trigger: 'after_request' });
+  const d = await latest();
+  assert.equal(d.reason, 'stream_pending');
+  assert.deepEqual(d.matchDiag, {
+    total: 9,
+    skippedOwn: 1,
+    skippedHttp: 1,
+    skippedSeen: 1,
+    skippedPending: 1,
+    parsedWire: 3,
+    unparsed: { total: 4, input: 1, prompt_chat: 1, empty: 1, other: 1 },
+    timePass: 0,
+    attAnchors: 2,
+    maxOverlap: 0,
+    wireShapes: [['openai', 2, 1]],
+    trigger: 'after_request',
+  });
+});
+
+test('one anchor stays unmatched across retries while two still report usage', async (t) => {
+  for (const count of [1, 2]) {
+    const { logs, tele, messages, latest } = await matchFixture(t);
+    await tele.scanNow();
+    logs.push(makeUsageEntry('wire', [...messages.slice(0, count), usr('different'.repeat(5))]));
+    tele.signalOutput({}, 0, '', { trigger: 'chat_output' });
+    const d = await latest();
+    if (count === 2) {
+      assert.equal(d.evidence, 'reported');
+      assert.ok(!Object.hasOwn(d, 'matchDiag'));
+    } else {
+      assert.equal(d.reason, 'no_matching_fetch_log');
+      assert.equal(d.matchDiag.trigger, 'chat_output');
+      assert.equal(d.matchDiag.maxOverlap, 1);
+      assert.equal(d.matchDiag.timePass, 1);
+      assert.equal(d.matchDiag.skippedSeen, 0);
+      assert.deepEqual(d.matchDiag.wireShapes, [['openai', 2, 1]]);
+    }
+  }
+});
+
+test('manual match without usage includes diagnostics from the matching scan', async (t) => {
+  const { logs, tele, messages, latest } = await matchFixture(t);
+  logs.push({ body: { messages }, response: { id: 'no-usage' } });
+  assert.equal((await tele.scanNow()).matched, 1);
+  const d = await latest();
+  assert.equal(d.evidence, 'unavailable');
+  assert.equal(d.matchDiag.trigger, 'manual');
+  assert.equal(d.matchDiag.maxOverlap, 2);
+  assert.deepEqual(d.matchDiag.wireShapes, []);
+});
+
 test('v0.6.2-C: pinSegs and wirePinSegs use 1-based message positions and are omitted when empty', async (t) => {
   const { createCacheTelemetry } = await import('../src/telemetry.js');
   const { createStorage } = await import('../src/storage.js');

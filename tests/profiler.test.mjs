@@ -14,6 +14,28 @@ import {
   updateBlueprint,
 } from '../src/profiler.js';
 
+test('a learned L1 is re-evaluated when a growing paragraph loses that boundary', () => {
+  const diff = (size) => {
+    const raw = (value) => [
+      { role: 'system', content: 'x'.repeat(size) + '\n' + value + '\n\nend' },
+      { role: 'user', memo: 'u', content: 'go' },
+    ];
+    return extractPrefixDiff(raw('old'), raw('new'), { chatMessageIds: new Set(['u']) }).hunks;
+  };
+  const small = diff(3000);
+  const large = diff(12000);
+  const bp = createEmptyBlueprint();
+  assert.equal(computeSlotKey(small[0]), computeSlotKey(large[0]));
+  bp.slots[computeSlotKey(small[0])] = {
+    action: 'relocate_to_tail',
+    boundaryLevel: 'L1_paragraph',
+    confidence: 0.9,
+    learnedFromTurns: 3,
+  };
+  assert.equal(matchHunksAgainstBlueprint(small, bp, DEFAULT_SETTINGS).reusedDecisionsByIndex.size, 1);
+  assert.equal(matchHunksAgainstBlueprint(large, bp, DEFAULT_SETTINGS).hunksNeedingJev.length, 1);
+});
+
 test('3-turn rolling history ring buffer caps at 3 entries with monotonic turnSeq', () => {
   const chatIds = new Set(['u1', 'a1', 'u2']);
   let history = [];

@@ -49,6 +49,76 @@ const LONG_STATIC_SYSTEM =
   'Rule 4: Describe lighting, temperature, sound, and NPC reactions naturally without breaking immersion.\n' +
   'Rule 5: Always output well-structured Korean prose with clean paragraph breaks and clear dialogue formatting.\n';
 
+async function firstDelta(maxDeltaTokens, debugLogging = true, evaluateTailRefinementFn) {
+  const args = {
+    scopeKey: 'first-delta',
+    chatMessageIds: new Set(['u1', 'a1', 'u2']),
+    settings: { ...DEFAULT_SETTINGS, maxDeltaTokens, debugLogging },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ sourceCategory: 'memory_summary', boundaryLevel: 'L2_section' }),
+    evaluateTailRefinementFn,
+  };
+  const system = (value) => ({
+    role: 'system',
+    content:
+      LONG_STATIC_SYSTEM.repeat(20) +
+      ['A', 'B']
+        .map((tag) => '<' + tag + '>\n' + 'p'.repeat(2600) + '\n' + tag + value + '\n</' + tag + '>')
+        .join('\n\n'),
+  });
+  const user = { role: 'user', memo: 'u1', content: 'start' };
+  const base = await processRequestTurn({ ...args, currRawMessages: [system('old'), user] });
+  return processRequestTurn({
+    ...args,
+    prevScopeState: base.nextScopeState,
+    currRawMessages: [
+      system('new'),
+      user,
+      { role: 'assistant', memo: 'a1', content: 'ok' },
+      { role: 'user', memo: 'u2', content: 'next' },
+    ],
+  });
+}
+
+test('first delta over budget rebases with current memory and no synthetic delta', async () => {
+  const r = await firstDelta(500);
+  assert.equal(r.outcome, 'auto_rebase');
+  assert.equal(r.reason, 'delta_tokens_limit_projected');
+  assert.equal(r.nextScopeState.ledger.turns.length, 0);
+  assert.ok(!r.messages.some((m) => m.name === DELTA_MSG_NAME));
+  assert.match(r.messages[0].content, /Anew[\s\S]*Bnew/);
+  assert.equal(r.diag.maxDeltaTokens, 500);
+  assert.equal(r.diag.prevDeltaTok, 0);
+  assert.ok(r.diag.projectedDeltaTok > r.diag.maxBlockTok && r.diag.maxBlockTok > 500);
+});
+
+test('first delta at or below budget stays on turn 1 and diagnostics respect debugLogging', async () => {
+  const normal = await firstDelta(16000);
+  const limit = normal.summary.deltaTokens;
+  const exact = await firstDelta(limit);
+  assert.equal(exact.summary.turnLabel, 1);
+  assert.equal(exact.diag.projectedDeltaTok, limit);
+  assert.equal(exact.diag.maxBlockTok, exact.nextScopeState.ledger.turns[0].items[0].textTokens);
+  assert.equal((await firstDelta(limit - 1)).diag.projectedDeltaTok, limit);
+  for (const cap of [500, limit]) {
+    const r = await firstDelta(cap, false);
+    for (const key of ['maxDeltaTokens', 'prevDeltaTok', 'projectedDeltaTok', 'maxBlockTok']) {
+      assert.ok(!Object.hasOwn(r.diag, key));
+    }
+  }
+});
+
+test('first delta limit uses refined memory blocks', async () => {
+  const r = await firstDelta(500, true, async ({ candidates }) => ({
+    ok: true,
+    decisions: candidates.map(({ entryId }) => ({ entryId, action: 'tighten_to_minimal' })),
+  }));
+  assert.equal(r.outcome, 'relocated');
+  assert.equal(r.summary.refinedTightenedCount, 2);
+  assert.equal(r.diag.projectedDeltaTok, r.summary.deltaTokens);
+  assert.ok(r.diag.maxBlockTok < 10 && r.summary.deltaTokens < 500);
+});
+
 test('Multi-turn byte-exact prefix freezing + Fast Path + update/replaces + ref deduplication', async () => {
   const jev = makeMockJev();
   const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5']);
@@ -154,6 +224,9 @@ test('Multi-turn byte-exact prefix freezing + Fast Path + update/replaces + ref 
   const delta2 = r4.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
   assert.ok(delta2.content.includes('id="T2-1"'));
   assert.ok(delta2.content.includes('supersedes="T1-1"'));
+  assert.equal(r4.diag.prevDeltaTok, r2.summary.deltaTokens);
+  assert.equal(r4.diag.projectedDeltaTok, r4.nextScopeState.ledger.totalDeltaTokens);
+  assert.equal(r4.diag.maxBlockTok, r4.nextScopeState.ledger.turns[1].items[0].textTokens);
   assert.ok(delta2.content.includes('HP: 60/100'));
 
   // Turn 5: Verify exact ref deduplication when same hash repeats against latest active key
@@ -179,6 +252,7 @@ test('Multi-turn byte-exact prefix freezing + Fast Path + update/replaces + ref 
   });
   assert.equal(r5.outcome, 'relocated');
   assert.equal(r5.summary.refCount, 1);
+  assert.equal(r5.diag.maxBlockTok, 0);
   assert.equal(r5.summary.relocatedCount, 0);
   const delta3 = r5.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
   assert.ok(delta3.content.includes('<retained_references>'));
@@ -404,6 +478,9 @@ test('Auto Epoch Reset triggers on TTL expiration, change ratio, and Jev rebase_
   });
   assert.equal(r3Ttl.outcome, 'auto_rebase');
   assert.equal(r3Ttl.reason, 'implicit_ttl_expired');
+  assert.equal(r3Ttl.diag.maxDeltaTokens, DEFAULT_SETTINGS.maxDeltaTokens);
+  assert.equal(r3Ttl.diag.prevDeltaTok, r2.summary.deltaTokens);
+  assert.equal(r3Ttl.diag.projectedDeltaTok, undefined);
   assert.equal(r3Ttl.messages.filter((m) => m.name === DELTA_MSG_NAME).length, 0);
 
   // 2) Jev returns `rebase_reset` -> clean rebase
@@ -736,6 +813,122 @@ test('3-turn blueprint learning reuses confirmed volatile slots with 0 Jev calls
   assert.equal(r6Ttl.outcome, 'auto_rebase');
   assert.equal(r6Ttl.reason, 'implicit_ttl_expired');
   assert.ok(Object.keys(r6Ttl.nextScopeState.blueprint.slots).length >= 2);
+});
+
+test('five appends retain one copy of each moving card and every distinct chat turn', async () => {
+  for (const sizes of [[6, 4, 131, 4], [21, 2], [4], [14, 12199, 4]]) {
+    const cards = sizes.map((n, i) => ({
+      role: 'system',
+      content: String(i).padEnd(Math.floor(n * 3.8), 'x'),
+    }));
+    const chat = [];
+    let state;
+    for (let i = 0; i <= 5; i++) {
+      chat.push({ role: 'assistant', memo: 'a' + i, content: 'ok' });
+      const user = { role: 'user', memo: 'u' + i, content: 'again' };
+      if (i === 1 && sizes[0] === 14) cards[0] = { ...cards[0], content: 'updated header' };
+      const r = await processRequestTurn({
+        scopeKey: 'moving-cards',
+        currRawMessages: [{ role: 'system', content: LONG_STATIC_SYSTEM }, ...chat, ...cards, user],
+        prevScopeState: state,
+        chatMessageIds: new Set([...chat, user].map((m) => m.memo)),
+        settings: DEFAULT_SETTINGS,
+        apiKey: 'test',
+        evaluateJevFn: makeMockJev(),
+      });
+      chat.push(user);
+      if (i) assert.equal(r.prefixPreserved, true, r.reason);
+      for (const card of cards) {
+        assert.equal(r.messages.filter((m) => m.content === card.content).length, 1);
+      }
+      assert.deepEqual(r.messages.filter((m) => m.memo), chat);
+      state = r.nextScopeState;
+    }
+  }
+});
+
+test('sliding and Continue keep one dynamic base before the pinned deltas', async () => {
+  const sys = (content) => ({ role: 'system', content });
+  const archive = sys('Archive '.repeat(800));
+  const dynamic = sys('가'.repeat(4087));
+  const rules = [1, 2, 3, 4].map((n) => sys('Rule ' + n));
+  const chat = [];
+  const ids = new Set();
+  const args = {
+    scopeKey: 'sliding-dynamic',
+    chatMessageIds: ids,
+    liveChatMessageIds: ids,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'test',
+    evaluateJevFn: makeMockJev(),
+    evaluateTailLayoutFn: async ({ candidateSlots }) => ({
+      ok: true,
+      callCount: 1,
+      decisions: candidateSlots.map(({ negOffset }) => ({
+        negOffset,
+        action: 'freeze_base_and_diff',
+        hoistRole: 'system',
+        actionConfidence: 0.9,
+      })),
+    }),
+  };
+  let state;
+  let stable = [];
+  for (let i = 0; i < 10; i++) {
+    const a = { role: 'assistant', memo: 'a' + i, content: 'reply ' + i };
+    const u = { role: 'user', memo: 'u' + i, content: 'question ' + i };
+    chat.push(a, u);
+    ids.add(a.memo);
+    ids.add(u.memo);
+    // Older replies move before the rules. The last ten turns stay together.
+    const opening = chat.slice(0, -10).filter((m) => m.role === 'assistant');
+    const body = [
+      sys(LONG_STATIC_SYSTEM.repeat(10) + '\nDay ' + i),
+      ...opening,
+      ...rules,
+      ...chat.slice(-10),
+    ];
+    const post = i < 5 ? [archive] : [archive, dynamic];
+    const r = await processRequestTurn({
+      ...args,
+      prevScopeState: state,
+      currRawMessages: [...body, ...post],
+    });
+    state = r.nextScopeState;
+    if (i < 5) continue;
+    assert.equal(r.diag.frontTrimmed, 1, r.reason);
+    assert.equal(r.diag.pinnedSlidingTurns, i - 5);
+    assert.deepEqual(state.frozenTailSlots.map((s) => !!s.dynamicAppend), [false, true]);
+    assert.equal(state.frozenPreChat.some((m) => m.content === dynamic.content), false);
+    assert.equal(r.messages.filter((m) => m.content === dynamic.content).length, 1);
+    assert.equal(state.frozenPreChat.at(-1).memo, i === 5 ? 'a0' : 'a1');
+    if (i === 5) continue;
+    const pinned = state.ledger.turns.filter((t) => t.pinnedToPrefix);
+    assert.equal(pinned.length, i - 5);
+    const prefix = [
+      ...state.frozenPreChat,
+      { ...dynamic, role: 'user' },
+      ...pinned.map((t) => ({ role: 'user', name: DELTA_MSG_NAME, content: t.text })),
+    ];
+    assert.deepEqual(r.messages.slice(0, prefix.length), prefix);
+    assert.deepEqual(prefix.slice(0, stable.length), stable);
+    stable = prefix;
+
+    if (i === 6) {
+      const cont = await processRequestTurn({
+        ...args,
+        prevScopeState: state,
+        currRawMessages: [
+          ...body.filter((m) => m.memo !== 'u2'),
+          { role: 'user', content: CONTINUE_SENTINEL },
+          ...post,
+        ],
+      });
+      assert.equal(cont.reason, 'continue_prefix_preserved');
+      assert.equal(cont.messages.filter((m) => m.content === dynamic.content).length, 1);
+      assert.deepEqual(cont.messages.slice(0, prefix.length), prefix);
+    }
+  }
 });
 
 test('Split-range template (pinned early turns + summaries + sliding tail) freezes full pre-sliding prefix without false past_chat_deleted', async () => {

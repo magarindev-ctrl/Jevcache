@@ -34,6 +34,48 @@ test('checkFastPath detects clean append-only extension with trailing post-chat 
   assert.equal(fast.postMessages.length, 1);
 });
 
+test('moving cards pair individually and leave edited neighbors in the new tail', () => {
+  const chatMessageIds = new Set(['a0', 'u1', 'a1', 'u2']);
+  const a0 = { role: 'assistant', memo: 'a0', content: 'start' };
+  const u1 = { role: 'user', memo: 'u1', content: 'again' };
+  const a1 = { ...a0, memo: 'a1' };
+  const u2 = { ...u1, memo: 'u2' };
+  const header = { role: 'user', content: 'old'.padEnd(53, '.') };
+  const edited = { ...header, content: 'new'.padEnd(53, '.') };
+  const archive = { role: 'system', content: 'x'.repeat(46356) }; // 12,199 tokens
+  const end = { role: 'system', content: 'end'.padEnd(15, '.') };
+  const post = { role: 'system', content: 'post' };
+  const prev = [a0, header, archive, end, u1, post];
+  const curr = [a0, u1, a1, edited, archive, end, u2, post];
+  const diff = extractPrefixDiff(prev, curr, { chatMessageIds });
+  assert.equal(diff.shiftedTailInPrefix, 2);
+  assert.deepEqual(diff.newTailMessages, [a1, edited, u2]);
+  assert.deepEqual(diff.postMessages, [post]);
+  assert.deepEqual(diff.hunks.map((h) => h.id), ['msg_1_removed_0']);
+  assert.equal(diff.changedChars, header.content.length);
+  assert.equal(diff.totalPrevChars, prev.slice(0, -1).reduce((n, m) => n + m.content.length, 0));
+  assert.ok(diff.changeRatio < 0.01);
+
+  curr[1] = { ...u1, content: 'Player: again' };
+  const { hunks } = extractPrefixDiff(prev, curr, { chatMessageIds });
+  assert.equal(hunks[1].prevMessageIndex, 4);
+  assert.equal(hunks[1].messageIndex, 1);
+});
+
+test('a changed cache breakpoint or a card still at its old position stays in the tail', () => {
+  const chatMessageIds = new Set(['a0', 'u1', 'a1', 'u2']);
+  const a = { role: 'assistant', memo: 'a0', content: 'ok' };
+  const u = { role: 'user', memo: 'u1', content: 'go' };
+  const card = { role: 'system', content: 'depth' };
+  const prev = [a, card, u];
+  for (const stayed of [true, false]) {
+    const next = stayed ? card : { ...card, cachePoint: true };
+    const tail = [{ ...a, memo: 'a1' }, next, { ...u, memo: 'u2' }];
+    const curr = [...(stayed ? prev : [a, u]), ...tail];
+    assert.deepEqual(extractPrefixDiff(prev, curr, { chatMessageIds }).newTailMessages, tail);
+  }
+});
+
 test('checkFastPath returns false when system prefix mutates', () => {
   const chatIds = new Set(['u1', 'a1', 'u2']);
   const prev = [
@@ -50,6 +92,35 @@ test('checkFastPath returns false when system prefix mutates', () => {
   const fast = checkFastPath(prev, curr, chatIds);
   assert.equal(fast.isFastPath, false);
   assert.equal(fast.firstMismatchIndex, 0);
+});
+
+test('blank changes in a large message never copy the document or lose a deletion', () => {
+  const text = 'x'.repeat(93900) + '\n\n \n\nend';
+  const pos = text.indexOf(' ');
+  for (const forFrozenTailSlot of [false, true]) {
+    assert.deepEqual(buildCandidateBoundaries(text, pos, pos + 1, { forFrozenTailSlot }), []);
+  }
+  const raw = (content) => [{ role: 'system', content }, { role: 'user', memo: 'u', content: 'go' }];
+  const { hunks } = extractPrefixDiff(raw(text.replace(' ', 'old')), raw(text), {
+    chatMessageIds: new Set(['u']),
+  });
+  assert.equal(hunks.length, 1);
+  assert.equal(hunks[0].changeKind, 'removed');
+  assert.equal(hunks[0].beforeText, 'old');
+  assert.equal(hunks[0].afterText, '');
+  assert.deepEqual(hunks[0].candidates, []);
+  assert.deepEqual(diffTextHunks('a\nb', 'a\n\nb'), []);
+});
+
+test('large prefix bounds paragraphs and forbids L4 even above 35% change', () => {
+  const levels = (pad, edit) =>
+    buildCandidateBoundaries('e'.repeat(edit) + '\n' + 'p'.repeat(pad) + '\n\nend', 0, edit).map(
+      (c) => c.level
+    );
+  assert.deepEqual(levels(93000, 10), ['L0_line']);
+  assert.ok(levels(3600, 10).includes('L1_paragraph'));
+  assert.deepEqual(levels(3000, 2000), ['L0_line', 'L1_paragraph']);
+  assert.ok(levels(2000, 10).includes('L4_message'));
 });
 
 test('buildCandidateBoundaries builds distinct L0..L4 candidates for nested XML and Markdown', () => {

@@ -882,6 +882,39 @@ function collectPinnedDynamicTailMessages(frozenTailSlots, hoistToTop, excludeNe
   return sealPostPreChatSystemRoles(raw, hoistToTop);
 }
 
+// Extend the cloned prefix only while sent messages correspond to raw history.
+// Sliding assembly emits pinned dynamic bases and deltas separately.
+function extendSlidingPreChat(
+  basePre,
+  prevState,
+  firstTrimmedPrevIdx,
+  hoistToTop,
+  prevInsertedTailCount = countPreChatInsertedTailSlots(prevState.frozenTailSlots)
+) {
+  const prevSent = prevState.frozenSentPrefix;
+  if (
+    !Number.isInteger(firstTrimmedPrevIdx) ||
+    !Array.isArray(prevSent) ||
+    !Array.isArray(prevState.lastRawMessages)
+  ) {
+    return;
+  }
+  const frozenSplitIdx = firstTrimmedPrevIdx + prevInsertedTailCount;
+  if (frozenSplitIdx <= basePre.length) return;
+  const dynamic = collectPinnedDynamicTailMessages(prevState.frozenTailSlots, hoistToTop);
+  const pinned = new Set(dynamic.messages.map(messageFingerprint));
+  for (let k = basePre.length; k < frozenSplitIdx; k++) {
+    const msg = prevSent[k];
+    const raw = prevState.lastRawMessages[k - prevInsertedTailCount];
+    if (!msg || !raw || isJevcacheSyntheticMessage(msg)) break;
+    const fp = messageFingerprint(msg);
+    if (pinned.has(fp)) break;
+    const [sealed] = sealPostPreChatSystemRoles([raw], hoistToTop).messages;
+    if (fp !== messageFingerprint(sealed) || cacheStamp(msg) !== cacheStamp(sealed)) break;
+    basePre.push(cloneMessage(msg));
+  }
+}
+
 function createJevTracker() {
   return {
     stages: [],
@@ -2015,6 +2048,10 @@ export async function processRequestTurn(args) {
     }
     const messages = assembleBaselineMessages(state);
     if (cfg.debugLogging) {
+      if (result.outcome === 'auto_rebase' && result.diag?.projectedDeltaTok == null) {
+        cutoffDiag.maxDeltaTokens = cfg.maxDeltaTokens ?? DEFAULT_SETTINGS.maxDeltaTokens;
+        cutoffDiag.prevDeltaTok = prev?.ledger?.totalDeltaTokens ?? 0;
+      }
       const post = state.lastPostMessages || [];
       const old = prev ? assembleBaselineMessages(prev) : [];
       const n = prev ? findCommonPrefix(old, messages).matchedCount : 0;
@@ -2506,21 +2543,11 @@ async function processTurnCore({
       chatMeta
     );
     if (fast.isFastPath) {
-      let basePrefix = fast.slidingWindow
+      const basePrefix = fast.slidingWindow
         ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
         : cloneMessages(prevScopeState.frozenSentPrefix);
-      const contInsertedTailCount = countPreChatInsertedTailSlots(prevScopeState.frozenTailSlots);
-      const contFrozenSplitIdx = Number.isInteger(contHistory.firstTrimmedPrevIdx)
-        ? contHistory.firstTrimmedPrevIdx + contInsertedTailCount
-        : -1;
-      if (
-        fast.slidingWindow &&
-        contFrozenSplitIdx > basePrefix.length &&
-        Array.isArray(prevScopeState.frozenSentPrefix) &&
-        prevScopeState.frozenSentPrefix.length >= contFrozenSplitIdx
-      ) {
-        const cand = prevScopeState.frozenSentPrefix.slice(0, contFrozenSplitIdx);
-        if (!cand.some(isJevcacheSyntheticMessage)) basePrefix = cloneMessages(cand);
+      if (fast.slidingWindow) {
+        extendSlidingPreChat(basePrefix, prevScopeState, contHistory.firstTrimmedPrevIdx, hoistToTop);
       }
       const contTailPostCount = contPostCount || fast.postMessages.length;
       const contPlan =
@@ -2854,26 +2881,19 @@ async function processTurnCore({
     }
   );
 
-  // In split-range templates (pinned early chat turns + non-chat summaries + sliding recent window),
-  // upgrade workingFrozenPreChat to include everything up to the first trimmed sliding-window message
-  // so all pinned segments stay byte-exact frozen! Offset by `frozenTailSlots.length` because frozen
-  // tail slots were inserted ahead of the chat boundary inside `frozenSentPrefix`.
   const prevInsertedTailCount = countPreChatInsertedTailSlots(workingPrev.frozenTailSlots);
-  const frozenSplitIdx = Number.isInteger(rewrittenHistory.firstTrimmedPrevIdx)
-    ? rewrittenHistory.firstTrimmedPrevIdx + prevInsertedTailCount
-    : -1;
   if (
     rewrittenHistory.frontTrimmedCount > 0 &&
     rewrittenHistory.midDeletedCount === 0 &&
-    !rewrittenHistory.chatCleared &&
-    frozenSplitIdx > workingFrozenPreChat.length &&
-    Array.isArray(workingPrev.frozenSentPrefix) &&
-    workingPrev.frozenSentPrefix.length >= frozenSplitIdx
+    !rewrittenHistory.chatCleared
   ) {
-    const candidatePre = workingPrev.frozenSentPrefix.slice(0, frozenSplitIdx);
-    if (!candidatePre.some(isJevcacheSyntheticMessage)) {
-      workingFrozenPreChat = cloneMessages(candidatePre);
-    }
+    extendSlidingPreChat(
+      workingFrozenPreChat,
+      workingPrev,
+      rewrittenHistory.firstTrimmedPrevIdx,
+      hoistToTop,
+      prevInsertedTailCount
+    );
   }
 
   let workingFrozenSentPrefix = cloneMessages(workingPrev.frozenSentPrefix);
@@ -3964,8 +3984,9 @@ async function processTurnCore({
   let refinedTightenedCount = 0;
   let refinedDroppedCount = 0;
   const largeDelta = builtDelta.deltaTokens >= 1200 || builtDelta.deltaTokens + keptPostTokens > 1800;
-  const nearLimit =
-    nextLedger.totalDeltaTokens + builtDelta.deltaTokens >= (settings?.maxDeltaTokens ?? 16000) * 0.75;
+  const maxDeltaTokens = settings?.maxDeltaTokens ?? DEFAULT_SETTINGS.maxDeltaTokens;
+  const prevDeltaTok = nextLedger.totalDeltaTokens;
+  const nearLimit = prevDeltaTok + builtDelta.deltaTokens >= maxDeltaTokens * 0.75;
 
   if (
     settings?.adaptiveTailRefinement !== false &&
@@ -4056,14 +4077,21 @@ async function processTurnCore({
   }
 
   const { turnItems, deltaText, deltaTokens } = builtDelta;
+  const projectedDeltaTok = prevDeltaTok + deltaTokens;
+  const deltaDiag = {};
+  if ((settings ?? DEFAULT_SETTINGS).debugLogging) {
+    let maxBlockTok = 0;
+    for (const item of turnItems) {
+      if (item.mode === 'full' || item.mode === 'update') {
+        maxBlockTok = Math.max(maxBlockTok, item.textTokens ?? 0);
+      }
+    }
+    Object.assign(deltaDiag, { maxDeltaTokens, prevDeltaTok, projectedDeltaTok, maxBlockTok });
+  }
   const finalizedJev = finalizeJevTracker(jevTracker);
 
   // Check if adding this delta would cross the break-even token ceiling right now.
-  if (
-    deltaText &&
-    nextLedger.turns.length > 0 &&
-    nextLedger.totalDeltaTokens + deltaTokens > (settings?.maxDeltaTokens ?? 16000)
-  ) {
+  if (deltaText && projectedDeltaTok > maxDeltaTokens) {
     const fresh = buildResetState(
       scopeKey,
       rawList,
@@ -4089,6 +4117,7 @@ async function processTurnCore({
       jevResult: finalizedJev,
       diag: {
         ...buildDiag(diffSummary, postPart, slidingPinnedTurns.length),
+        ...deltaDiag,
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
         ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
@@ -4223,7 +4252,10 @@ async function processTurnCore({
     },
     prefixPreserved: prefixCheck.preserved,
     jevResult: finalizedJev,
-    diag: buildDiag(diffSummary, postPart, slidingPinnedTurns.length, relocatedSealedTailCount),
+    diag: {
+      ...buildDiag(diffSummary, postPart, slidingPinnedTurns.length, relocatedSealedTailCount),
+      ...deltaDiag,
+    },
     summary: {
       turnLabel: deltaText ? turnLabel : null,
       slidingWindow: isSlidingWindow,

@@ -1,5 +1,6 @@
 import { estimateTokens, hashText } from './config.js';
 import {
+  cacheStamp,
   messageFingerprint,
   multimodalFingerprint,
   partitionMessages,
@@ -342,10 +343,12 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
     },
   ];
 
-  // For large frozen tail slots (e.g. 6k-7.5k tok memory archives without blank-line breaks),
-  // skip a runaway L1_paragraph that wraps thousands of unchanged chars around a tiny line edit.
+  // A small edit in a document without blank lines can span the entire document at L1.
   const paraLen = paraB.end - paraB.start;
-  if (!forFrozenTailSlot || paraLen <= 3200 || paraLen <= deltaLen * 3) {
+  const allowParagraph = forFrozenTailSlot
+    ? paraLen <= 3200 || paraLen <= deltaLen * 3
+    : fullLen <= maxFullMessageCandidateChars || paraLen <= 4000 || paraLen <= deltaLen * 4;
+  if (allowParagraph) {
     rawCandidates.push({
       level: 'L1_paragraph',
       start: paraB.start,
@@ -382,12 +385,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
     });
   }
 
-  // Only offer L4_message (entire message copy) for compact messages (<= 2400 chars),
-  // or non-frozen-tail prefix messages when >= 35% of the message changed.
-  // Large frozen tail slots (> 2400 chars) MUST NEVER re-emit the entire message as L4_message!
-  const allowFullMessage = forFrozenTailSlot
-    ? fullLen <= maxFullMessageCandidateChars
-    : fullLen <= maxFullMessageCandidateChars || deltaLen >= fullLen * 0.35;
+  const allowFullMessage = fullLen <= maxFullMessageCandidateChars;
   if (allowFullMessage) {
     rawCandidates.push({
       level: 'L4_message',
@@ -427,8 +425,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
     }
   }
 
-  // Fallback: if all candidates somehow trimmed empty, include whole message safely.
-  if (bySpan.size === 0) {
+  if (allowFullMessage && bySpan.size === 0) {
     const trimmed = text.trim();
     if (trimmed) {
       bySpan.set(`0:${fullLen}`, {
@@ -691,7 +688,14 @@ export function diffTextHunks(beforeText, afterText) {
     off += l.length + 1;
   }
 
-  return diffLineRange(aLines, bLines, bOffsets, bStr.length, 0, aLines.length, 0, bLines.length, 0);
+  const hunks = diffLineRange(aLines, bLines, bOffsets, bStr.length, 0, aLines.length, 0, bLines.length, 0);
+  return hunks.flatMap((h) => {
+    if (h.afterText.trim()) return [h];
+    if (!h.beforeText.trim()) return [];
+    return [{
+      ...h, changeKind: 'removed', afterText: '', afterEnd: h.afterStart, bLineEnd: h.bLineStart,
+    }];
+  });
 }
 
 function matchLorebookHint(text, lorebookHints) {
@@ -710,9 +714,10 @@ function matchLorebookHint(text, lorebookHints) {
  * Align two prefix message lists using message fingerprints & memos so inserted/removed
  * system or lorebook messages don't cascade into false mismatches on every subsequent message.
  */
-function alignPrefixMessages(prevPrefix, currPrefix) {
-  const m = prevPrefix.length;
-  const n = currPrefix.length;
+function alignPrefixMessages(prevPrefix, currPrefix, anchorLastChat = false) {
+  // Keep the old user aligned by memo even if its text and an adjacent card both changed.
+  const m = prevPrefix.length - Number(anchorLastChat);
+  const n = currPrefix.length - Number(anchorLastChat);
 
   // Build exact key for LCS alignment: exact fingerprint, or chat memo ID when both share a chat memo.
   const prevFps = prevPrefix.map(messageFingerprint);
@@ -761,6 +766,9 @@ function alignPrefixMessages(prevPrefix, currPrefix) {
     pairs.push({ kind: 'added', prevIdx: null, currIdx: j });
     j += 1;
   }
+  if (anchorLastChat) {
+    pairs.push({ kind: prevFps[m] === currFps[n] ? 'same' : 'modified', prevIdx: m, currIdx: n });
+  }
   return pairs;
 }
 
@@ -772,6 +780,34 @@ function hasDistinctLiveChatUuids(pm, cm, chatMessageIds) {
   if (pMemo && !cMemo) return true;
   if (!pMemo && cMemo) return true;
   return false;
+}
+
+// Cards immediately before the active turn can move as new chat arrives.
+// Match in order within the two gaps between partitioned chat turns.
+function matchMovingCards(prev, curr, foundIdx, chatMessageIds) {
+  const pairs = [];
+  const end = curr.part.chatEnd;
+  const prevStart = (prev.part.chatIndices.at(-2) ?? -1) + 1;
+  let next = Math.max(foundIdx, curr.part.chatIndices.at(-2) ?? -1) + 1;
+  for (let prevIdx = prevStart; prevIdx < prev.part.chatEnd && next < end; prevIdx++) {
+    const prevMsg = prev.prefixMessages[prevIdx];
+    const fp = messageFingerprint(prevMsg);
+    const stamp = cacheStamp(prevMsg);
+    const matches = (m) =>
+      m &&
+      !hasDistinctLiveChatUuids(prevMsg, m, chatMessageIds) &&
+      messageFingerprint(m) === fp &&
+      cacheStamp(m) === stamp;
+    if (matches(curr.prefixMessages[prevIdx])) continue;
+    for (let currIdx = next; currIdx < end; currIdx++) {
+      const currMsg = curr.prefixMessages[currIdx];
+      if (!matches(currMsg)) continue;
+      pairs.push({ prevIdx, currIdx, prevMsg, currMsg, shiftedTailOffset: end - currIdx });
+      next = currIdx + 1;
+      break;
+    }
+  }
+  return pairs;
 }
 
 /**
@@ -1104,6 +1140,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
   let currCompareEntries;
   let shiftedTailPairs = [];
   let shiftedTailInPrefix = 0;
+  let anchorLastChat = false;
 
   if (isSlidingWindow && prevZone.preChatMessages.length > 0) {
     // In sliding-window mode, ONLY `preChat` is frozen across turns; `currZone.chatMessages`
@@ -1138,6 +1175,15 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       );
       if (foundIdx >= 0) {
         currOverlapEnd = foundIdx + 1;
+        if (
+          !isSlidingWindow &&
+          currZone.part.chatEnd > foundIdx &&
+          currZone.part.chatEnd < currZone.prefixMessages.length
+        ) {
+          shiftedTailPairs = matchMovingCards(prevZone, currZone, foundIdx, chatMessageIds);
+          shiftedTailInPrefix = shiftedTailPairs.length;
+          anchorLastChat = shiftedTailInPrefix > 0 && prevZone.part.chatEnd === prevPrefixEnd - 1;
+        }
       } else if (isSlidingWindow) {
         currOverlapEnd = currZone.preChatMessages.length;
       }
@@ -1203,6 +1249,12 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         prevCompareEntries.push({ origIdx: idx, msg: m });
       }
       currCompareEntries = currOverlapPrefix.map((m, idx) => ({ origIdx: idx, msg: m }));
+      if (shiftedTailInPrefix > 0) {
+        const movedPrev = new Set(shiftedTailPairs.map((p) => p.prevIdx));
+        const movedCurr = new Set(shiftedTailPairs.map((p) => p.currIdx));
+        prevCompareEntries = prevCompareEntries.filter((e) => !movedPrev.has(e.origIdx));
+        newTailMessages = newTailMessages.filter((_, i) => !movedCurr.has(currOverlapEnd + i));
+      }
     }
   }
 
@@ -1218,7 +1270,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     prevCompareMsgs.reduce((sum, m) => sum + String(m?.content || '').length, 0) + shiftedPrevChars
   );
 
-  const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs);
+  const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs, anchorLastChat);
   const hunks = [];
   let changedChars = 0;
   let multimodalPenaltyCount = 0;

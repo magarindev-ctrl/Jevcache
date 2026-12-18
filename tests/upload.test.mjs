@@ -9,6 +9,7 @@ import {
   normalizeSettings,
 } from '../src/config.js';
 import { createJevcacheController } from '../src/main.js';
+import { createCacheTelemetry } from '../src/telemetry.js';
 
 const user = (content) => ({ role: 'user', content, memo: content.at(-1) });
 const first = [user('a'.repeat(100))];
@@ -134,6 +135,7 @@ test('auto upload requires explicit opt-in and logging', async () => {
     const { ctrl, sent, report } = fixture();
     await ctrl.logHook('hook.test', 'older');
     await ctrl.saveSettings(settings);
+    await ctrl.saveApiKey('local-only');
     await ctrl.handleBeforeRequest(first);
     await ctrl.handleBeforeRequest(changed);
     await flush();
@@ -175,9 +177,53 @@ test('cold start and 80/60 boundaries stay quiet, reported 59% uploads both even
   assert.match(sent[0].logs[1].event, /^request\./);
 });
 
+test('missing keys suppress only automatic uploads across telemetry states', async () => {
+  for (const mode of ['granted', 'ungranted', 'disabled']) {
+    const { ctrl, sent, report } = fixture();
+    await ctrl.saveSettings({ autoUploadLogs: true, serverCacheTelemetry: mode !== 'disabled' });
+    if (mode === 'granted') await ctrl.requestFetchLogsPermission();
+    const base = await ctrl.handleBeforeRequest(first);
+    if (mode === 'granted') await report(base, 0);
+    const out = await ctrl.handleBeforeRequest(changed);
+    const [failure] = await ctrl.getLogs();
+    assert.equal(failure.event, 'request.fail_open');
+    assert.equal(failure.details.reason, 'missing_api_key');
+    if (mode === 'granted') {
+      await report(out, 0);
+      assert.equal((await ctrl.getLogs())[0].details.hitPct, 0);
+    }
+    await flush();
+    assert.equal(sent.length, 0);
+    assert.equal((await ctrl.uploadLogs()).ok, true);
+    assert.equal(sent[0].meta.trigger, 'manual');
+  }
+});
+
+test('HTTP fail-open still uploads a low prefix', async () => {
+  const uploads = [];
+  const { ctrl } = fixture({
+    fetchFn: async (url, init) => {
+      if (url !== LOG_UPLOAD_URL) return { ok: false, status: 500 };
+      uploads.push(JSON.parse(init.body));
+      return ok;
+    },
+  });
+  await ctrl.saveApiKey('local-only');
+  await ctrl.saveSettings({ autoUploadLogs: true, serverCacheTelemetry: false });
+  const rules = (day) => ({ role: 'system', content: 'Day ' + day + '\n' + 'rule '.repeat(80) });
+  await ctrl.handleBeforeRequest([rules(1), ...first]);
+  const reply = { role: 'assistant', memo: 'r', content: 'ok' };
+  await ctrl.handleBeforeRequest([rules(2), ...first, reply, ...changed]);
+  await flush();
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].logs[0].details.reason, 'http_error');
+  assert.equal(uploads[0].meta.reason, 'low_prefix');
+});
+
 test('wire-only prefix drop triggers even with a high cache hit', async () => {
   const { ctrl, report, sent } = fixture();
   await ctrl.saveSettings({ autoUploadLogs: true });
+  await ctrl.saveApiKey('local-only');
   await ctrl.requestFetchLogsPermission();
   const messages = [{ role: 'system', content: 'rule '.repeat(20) }, ...first];
   await report(await ctrl.handleBeforeRequest(messages), 0);
@@ -190,6 +236,7 @@ test('wire-only prefix drop triggers even with a high cache hit', async () => {
 test('low outbound prefix waits for telemetry, including a failed match', async (t) => {
   const { ctrl, report, sent } = fixture();
   await ctrl.saveSettings({ autoUploadLogs: true });
+  await ctrl.saveApiKey('local-only');
   await ctrl.requestFetchLogsPermission();
   await report(await ctrl.handleBeforeRequest(first), 0);
   await ctrl.handleBeforeRequest(changed);
@@ -221,6 +268,7 @@ test('ungranted or disabled telemetry uploads immediately without blocking, with
       },
     });
     await ctrl.saveSettings({ autoUploadLogs: true, serverCacheTelemetry });
+    await ctrl.saveApiKey('local-only');
     await ctrl.handleBeforeRequest(first);
     await ctrl.handleBeforeRequest(changed);
     await flush();
@@ -248,6 +296,190 @@ test('ungranted or disabled telemetry uploads immediately without blocking, with
     await flush();
     assert.equal(calls.length, 2);
   }
+});
+
+async function autoFixture(mode) {
+  const { ctrl, sent, report } = fixture();
+  await ctrl.saveSettings({ autoUploadLogs: true, serverCacheTelemetry: mode !== 'disabled' });
+  await ctrl.saveApiKey('local-only');
+  if (mode === 'granted') await ctrl.requestFetchLogsPermission();
+
+  async function send(messages, reason, hit = 99) {
+    const out = await ctrl.handleBeforeRequest(messages);
+    assert.equal((await ctrl.getLogs())[0].details.reason, reason);
+    await flush();
+    if (mode === 'granted' && hit !== null) await report(out, hit);
+    return out;
+  }
+  const toggle = async (enabled) =>
+    ctrl.saveSettings({ ...(await ctrl.getSettings()), tailOptimizationEnabled: enabled });
+  await send(first, 'no_previous_baseline', 0);
+  return { ctrl, sent, report, send, toggle };
+}
+
+test('baseline rerolls and isolated expected rebases suppress both low metrics', async () => {
+  for (const mode of ['granted', 'ungranted', 'disabled']) {
+    const { send, toggle, sent } = await autoFixture(mode);
+    await send([user('x'.repeat(99) + 'a')], 'baseline_turn_rerolled', 0);
+    assert.equal(sent.length, 0);
+    await toggle(false);
+    await send(changed, 'tail_optimization_toggled', 0);
+    assert.equal(sent.length, 0);
+  }
+});
+
+test('one suspicious rebase still uploads on a low prefix', async () => {
+  for (const mode of ['granted', 'disabled']) {
+    const { send, sent } = await autoFixture(mode);
+    await send(changed, 'context_window_shifted');
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].meta.reason, 'low_prefix');
+    assert.equal(sent[0].meta.metrics.rebaseReason, 'context_window_shifted');
+  }
+});
+
+async function rebasePair(mode, pattern) {
+  const f = await autoFixture(mode);
+  const chat = [...changed];
+  await f.toggle(false);
+  await f.send(chat, 'tail_optimization_toggled', 0);
+  if (pattern === 'alternating') {
+    chat.push({ role: 'assistant', content: 'ok', memo: 'a1' }, user('c'));
+    await f.send(chat, 'exact_prefix_match');
+  }
+  assert.equal(f.sent.length, 0);
+  await f.toggle(true);
+  chat.push({ role: 'assistant', content: 'yes', memo: 'a2' }, user('d'));
+  const out = await f.send(chat, 'tail_optimization_toggled', null);
+  return { ...f, out };
+}
+
+test('repeated rebases upload at high prefix and hit rates, waiting only when granted', async () => {
+  for (const mode of ['granted', 'ungranted', 'disabled']) {
+    for (const pattern of ['consecutive', 'alternating']) {
+      const { out, report, send, sent } = await rebasePair(mode, pattern);
+      if (mode === 'granted') {
+        assert.equal(sent.length, 0);
+        // Advance the same scope before the pending rebase response arrives.
+        await send(
+          [...out, { role: 'assistant', content: 'ok', memo: 'a3' }, user('e')],
+          'exact_prefix_match',
+          null
+        );
+        await report(out, 99);
+        assert.equal(sent[0].logs[0].event, 'response.cache_usage');
+      }
+      assert.equal(sent.length, 1);
+      const { reason, metrics } = sent[0].meta;
+      assert.equal(reason, 'rebase_' + pattern);
+      assert.ok(metrics.outboundPrefixCharPct >= 80);
+      assert.equal(metrics.rebasePattern, pattern);
+      assert.equal(metrics.rebaseReason, 'tail_optimization_toggled');
+    }
+  }
+});
+
+test('postLogBatch preserves safe match diagnostics for all three output hooks', async (t) => {
+  const timeout = setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) =>
+    ms < 3000 ? queueMicrotask(fn) : timeout(fn, ms)
+  );
+  for (const [trigger, hook] of [
+    ['chat_output', 'handleChatOutput'],
+    ['after_request', 'handleAfterRequest'],
+    ['script_output', 'handleScriptOutput'],
+  ]) {
+    const { ctrl, wire, sent } = fixture();
+    t.after(() => ctrl.disposeTelemetry());
+    await ctrl.requestFetchLogsPermission();
+    await ctrl.handleBeforeRequest(first);
+    await ctrl.scanServerCacheNow();
+    wire.push(
+      { url: 'https://private.example', body: { prompt_chat: 'private-text' } },
+      { body: { messages: [user('private-content')] }, response: { id: 'private-id' } }
+    );
+    ctrl[hook](trigger === 'chat_output' ? {} : 'private-reply');
+    await flush();
+    const { matchDiag } = (await ctrl.getLogs())[0].details;
+    assert.equal(matchDiag.trigger, trigger);
+    assert.equal(matchDiag.unparsed.prompt_chat, 1);
+    assert.deepEqual(matchDiag.wireShapes, [['openai', 1, 0]]);
+    assert.equal((await ctrl.uploadLogs()).ok, true);
+    assert.deepEqual(sent[0].logs[0].details.matchDiag, matchDiag);
+    assert.doesNotMatch(JSON.stringify(sent[0]), /private/);
+  }
+});
+
+test('failed telemetry match keeps the original rebase pattern and usage reason', async (t) => {
+  const { ctrl, sent } = await rebasePair('granted', 'consecutive');
+  assert.equal(sent.length, 0);
+  const timeout = setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) =>
+    ms < 3000 ? queueMicrotask(fn) : timeout(fn, ms)
+  );
+  ctrl.handleAfterRequest('reply');
+  await flush();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].meta.reason, 'rebase_consecutive');
+  assert.equal(sent[0].meta.metrics.rebaseReason, 'tail_optimization_toggled');
+  assert.equal(sent[0].logs[0].details.evidence, 'unavailable');
+  assert.equal(sent[0].logs[0].details.reason, 'no_matching_fetch_log');
+});
+
+test('manual reset discards a pending pattern before the next baseline', async () => {
+  const { ctrl, send, toggle, sent } = await rebasePair('granted', 'consecutive');
+  assert.equal(ctrl.getTelemetryStatus().pendingAttempts, 1);
+  await ctrl.manualResetCurrentScope();
+  assert.equal(ctrl.getTelemetryStatus().pendingAttempts, 0);
+  await send(first, 'no_previous_baseline', 0);
+  await toggle(false);
+  await send(changed, 'tail_optimization_toggled', 0);
+  assert.equal(sent.length, 0);
+});
+
+test('only real turns advance scoped rebase history, and TTL and resets break it', () => {
+  let now = 0;
+  const tele = createCacheTelemetry({ nowFn: () => now });
+  const settings = { autoUploadLogs: true, implicitTtlSeconds: 60 };
+  const turn = (outcome, requestReason, scopeKey = 'A') =>
+    tele.observeOutbound({ scopeKey, messages: first, outcome, requestReason, settings })
+      .uploadInfo.rebasePattern;
+  const rebase = (key = 'A') => turn('auto_rebase', 'history_cutoff', key);
+
+  assert.equal(rebase(), null);
+  assert.equal(rebase('B'), null);
+  for (const outcome of [
+    'recent_replay',
+    'fast_path_replay',
+    'continue_transient',
+    'reentrant_own_output_sealed',
+    'auxiliary_plugin_request',
+  ]) {
+    assert.equal(turn(outcome), null);
+  }
+  turn('fast_path', 'reroll_fast_path');
+  turn('baseline_created', 'baseline_turn_rerolled');
+  assert.equal(rebase(), 'consecutive');
+  turn('relocated');
+  turn('recent_replay');
+  assert.equal(turn('auto_rebase', 'delta_tokens_limit'), 'alternating');
+  turn('fast_path');
+  turn('frozen_noise_ignored');
+  assert.equal(rebase(), null);
+  assert.equal(turn('auto_rebase', 'implicit_ttl_expired'), null);
+  assert.equal(rebase(), null);
+  tele.resetScope('A');
+  assert.equal(rebase(), null);
+  assert.equal(rebase('B'), 'consecutive');
+  tele.resetScope();
+  assert.equal(rebase('B'), null);
+  now += 60_000;
+  assert.equal(rebase('B'), null);
+  settings.implicitTtlSeconds = 0;
+  now += 60_000;
+  assert.equal(rebase('B'), 'consecutive');
+  for (let i = 0; i < 30; i++) rebase('room' + i);
+  assert.equal(rebase('B'), null);
 });
 
 test('header, shared busy buttons, saved opt-in and recommended reset', async (t) => {

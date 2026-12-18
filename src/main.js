@@ -31,11 +31,28 @@ import {
   messageFingerprint,
   rawMessagesHash,
   resolveChatScope,
+  resolveScopeIdentity,
   sealPostPreChatSystemRoles,
 } from './scope.js';
 import { processRequestTurn } from './rebuilder.js';
 import { createCacheTelemetry } from './telemetry.js';
 import { createSettingsUI } from './ui.js';
+
+const EXPECTED_AUTO_REBASE_REASONS = new Set([
+  'implicit_ttl_expired',
+  'history_cutoff',
+  'delta_tokens_limit',
+  'delta_tokens_limit_projected',
+  'frozen_turns_limit',
+  'lorebook_pool_limit',
+  'past_chat_deleted',
+  'promotion_mode_changed',
+  'tail_optimization_toggled',
+  'dynamic_lorebook_baseline_upgrade',
+  'dynamic_lorebook_toggled',
+  'insert_position_changed',
+  'hook_order_stabilized',
+]);
 
 function summarizeMessageShape(messages) {
   const list = Array.isArray(messages) ? messages : [];
@@ -241,42 +258,52 @@ export function createJevcacheController(api, options = {}) {
   function maybeAutoUpload({
     autoUploadLogs,
     outcome,
+    requestReason,
+    rebasePattern,
     evidence,
     hitPct,
     wirePrefixCharPct,
     outboundPrefixCharPct,
   }) {
-    if (autoUploadLogs !== true) return;
+    if (autoUploadLogs !== true || outcome === 'baseline' || outcome === 'baseline_created') return;
+    if (outcome === 'fail_open' && requestReason === 'missing_api_key') return;
+    const rebase = outcome === 'auto_rebase';
+    if (rebase && requestReason === 'implicit_ttl_expired') return;
+    if (rebase && !rebasePattern && EXPECTED_AUTO_REBASE_REASONS.has(requestReason)) return;
+
     const lowPrefix = [wirePrefixCharPct, outboundPrefixCharPct].some(
       (pct) => Number.isFinite(pct) && pct < AUTO_UPLOAD_PREFIX_THRESHOLD
     );
-    // A reroll can also be baseline_created, but has a previous outbound prefix.
-    const baseline =
-      outcome === 'baseline' ||
-      (outcome === 'baseline_created' && outboundPrefixCharPct == null);
     const lowHit =
-      !baseline &&
       evidence === 'reported' &&
       Number.isFinite(hitPct) &&
       hitPct < AUTO_UPLOAD_CACHE_HIT_THRESHOLD;
-    if (!lowPrefix && !lowHit) return;
-    const reason =
-      lowPrefix && lowHit
-        ? 'low_prefix_and_cache_hit'
-        : lowPrefix
-          ? 'low_prefix'
-          : 'low_cache_hit';
+    let reason;
+    if (lowPrefix && lowHit) reason = 'low_prefix_and_cache_hit';
+    else if (lowPrefix) reason = 'low_prefix';
+    else if (lowHit) reason = 'low_cache_hit';
+    else if (rebasePattern) reason = `rebase_${rebasePattern}`;
+    else return;
     void uploadLogs({
       trigger: 'auto',
       reason,
-      metrics: { outboundPrefixCharPct, wirePrefixCharPct, hitPct },
+      metrics: {
+        outboundPrefixCharPct,
+        wirePrefixCharPct,
+        hitPct,
+        ...(rebase ? { rebaseReason: requestReason, rebasePattern } : {}),
+      },
     }).catch(() => {});
   }
 
-  function checkOutbound(settings, prefix) {
+  function checkOutbound(settings, { outbound, uploadInfo }) {
     if (settings.autoUploadLogs !== true || settings.debugLogging === false) return;
     if (settings.serverCacheTelemetry && telemetry.getStatus().permissionState === 'granted') return;
-    maybeAutoUpload({ autoUploadLogs: true, outboundPrefixCharPct: prefix?.prefixCharPct });
+    maybeAutoUpload({
+      ...uploadInfo,
+      autoUploadLogs: true,
+      outboundPrefixCharPct: outbound?.prefixCharPct,
+    });
   }
   const hookStatus = options.hookStatus || {
     registrationState: 'direct',
@@ -377,7 +404,7 @@ export function createJevcacheController(api, options = {}) {
       const rawHash = rawMessagesHash(messages);
       const { leadSys: rawLeadSys, leadSysChars } = summarizeMessageShape(messages);
       const last = emitted.get(key);
-      const pass = async (reason, out, extra = null) => {
+      const pass = async (reason, out, extra = null, outObs = null) => {
         hookStatus.passthroughCount += 1;
         const logged = await storage
           .appendLog('info', 'request.passthrough', {
@@ -388,7 +415,7 @@ export function createJevcacheController(api, options = {}) {
             ...(settings.debugLogging && extra ? extra : {}),
           })
           .catch(() => {});
-        if (logged && extra?.prefix) checkOutbound(settings, extra.prefix);
+        if (logged && outObs) checkOutbound(settings, outObs);
         return out;
       };
 
@@ -446,8 +473,11 @@ export function createJevcacheController(api, options = {}) {
         const sealedOut = [...cloneMessages(restored ?? lead), ...tail.messages];
         const outObs = telemetry.observeOutbound({
           scopeKey: key,
+          charIdx: scope.charIdx,
+          chatIdx: scope.chatIdx,
           messages: sealedOut,
           outcome: 'reentrant_own_output_sealed',
+          requestReason: 'reentrant_own_output_sealed',
           settings,
           prevScopeState,
         });
@@ -456,7 +486,7 @@ export function createJevcacheController(api, options = {}) {
           extra.attempt = outObs.attempt;
           extra.prefix = outObs.outbound;
         }
-        return pass('reentrant_own_output_sealed', sealedOut, extra);
+        return pass('reentrant_own_output_sealed', sealedOut, extra, outObs);
       }
 
       if (evaluateLightweightAuxiliaryGuard(messages, scope, prevScopeState, modelMode)) {
@@ -500,13 +530,17 @@ export function createJevcacheController(api, options = {}) {
           : null;
       if (recent && recent.key === cacheKey && nowMs - recent.at <= RECENT_REQUEST_TTL_MS) {
         const replayed = cloneMessages(recent.messages);
-        telemetry.observeOutbound({
+        const outObs = telemetry.observeOutbound({
           scopeKey: key,
+          charIdx: scope.charIdx,
+          chatIdx: scope.chatIdx,
           messages: replayed,
           outcome: 'recent_replay',
+          requestReason: 'recent_replay',
           settings,
           prevScopeState,
         });
+        checkOutbound(settings, outObs);
         return replayed;
       }
 
@@ -640,8 +674,11 @@ export function createJevcacheController(api, options = {}) {
 
       const outObs = telemetry.observeOutbound({
         scopeKey: key,
+        charIdx: scope.charIdx,
+        chatIdx: scope.chatIdx,
         messages: result.messages,
         outcome: result.outcome,
+        requestReason: result.reason ?? null,
         settings,
         prevScopeState,
       });
@@ -684,6 +721,9 @@ export function createJevcacheController(api, options = {}) {
                         negOffset: d.negOffset,
                         action: d.action,
                         role: d.hoistRole,
+                        ...(['append_only', 'replace_state', 'retrieval_set', 'static_reference'].includes(d.updateMode)
+                          ? { updateMode: d.updateMode }
+                          : {}),
                         conf: Number((d.actionConfidence || 0).toFixed(2)),
                         recency: Number((d.recencyProb || 0).toFixed(2)),
                       })),
@@ -710,7 +750,7 @@ export function createJevcacheController(api, options = {}) {
               }
             : null,
         });
-        if (logged) checkOutbound(settings, outObs.outbound);
+        if (logged) checkOutbound(settings, outObs);
       }
 
       if (onRequestCompleted) {
@@ -741,13 +781,30 @@ export function createJevcacheController(api, options = {}) {
     }
   }
 
+  const pendingResets = new Map();
+
   async function manualResetCurrentScope() {
-    const settings = await storage.getSettings();
-    const scope = await resolveChatScope(api, [], settings);
-    await storage.deleteScopeState(scope.scopeKey);
-    recentRawCache.clear();
-    emitted.delete(scope.scopeKey);
-    telemetry.resetScope(scope.scopeKey);
+    const scope = await resolveScopeIdentity(api);
+    const { scopeKey } = scope;
+    if (pendingResets.has(scopeKey)) return pendingResets.get(scopeKey);
+    const prior = pendingByScope.get(scopeKey) || Promise.resolve();
+    const reset = prior.then(async () => {
+      await storage.deleteScopeState(scopeKey);
+      recentRawCache.delete(scopeKey);
+      emitted.delete(scopeKey);
+      telemetry.resetScope(scopeKey);
+      return scope;
+    });
+    // Only the reset caller should receive a deletion error.
+    const done = reset.catch(() => {});
+    pendingByScope.set(scopeKey, done);
+    pendingResets.set(scopeKey, reset);
+    try {
+      await reset;
+    } finally {
+      pendingResets.delete(scopeKey);
+      if (pendingByScope.get(scopeKey) === done) pendingByScope.delete(scopeKey);
+    }
     if (onManualReset) {
       try {
         await onManualReset();
@@ -755,16 +812,20 @@ export function createJevcacheController(api, options = {}) {
         // Ignore hook rebind errors during manual reset
       }
     }
-    await storage.updateStats((st) => {
-      st.manualRebaseCount += 1;
-    });
-    await storage.appendLog('info', 'scope.manual_reset', { scopeKey: scope.scopeKey });
+    await Promise.allSettled([
+      storage.updateStats((st) => {
+        st.manualRebaseCount += 1;
+      }),
+      storage.appendLog('info', 'scope.manual_reset', { scopeKey }),
+    ]);
     return scope;
   }
 
   async function getCurrentScopeSummary() {
-    const settings = await storage.getSettings();
-    const scope = await resolveChatScope(api, [], settings);
+    const scope = await resolveScopeIdentity(api);
+    // A quick reopen must not display the snapshot being deleted.
+    const reset = pendingResets.get(scope.scopeKey);
+    if (reset) await reset.catch(() => {});
     const state = await storage.getScopeState(scope.scopeKey);
     if (!state || !state.ledger) return null;
     const slots = Object.values(state.blueprint?.slots || {});
@@ -797,7 +858,7 @@ export function createJevcacheController(api, options = {}) {
     handleBeforeRequest,
     handleChatOutput: (event) => {
       try {
-        telemetry.signalOutput(event, 0);
+        telemetry.signalOutput(event, 0, '', { trigger: 'chat_output' });
       } catch {
         // Ignore telemetry errors
       }
@@ -805,7 +866,9 @@ export function createJevcacheController(api, options = {}) {
     handleAfterRequest: (content, type) => {
       try {
         if (!type || type === 'model') {
-          telemetry.signalOutput(null, 0, typeof content === 'string' ? content : '');
+          telemetry.signalOutput(null, 0, typeof content === 'string' ? content : '', {
+            trigger: 'after_request',
+          });
         }
       } catch {
         // Ignore telemetry errors
@@ -815,6 +878,7 @@ export function createJevcacheController(api, options = {}) {
     handleScriptOutput: (content) => {
       try {
         telemetry.signalOutput(null, 600, typeof content === 'string' ? content : '', {
+          trigger: 'script_output',
           allowUnscopedDisplayBind: true,
         });
       } catch {
@@ -824,15 +888,19 @@ export function createJevcacheController(api, options = {}) {
     },
     handleDisplay: async (content) => {
       try {
-        const cfg = await storage.getSettings();
-        return await telemetry.decorateDisplay(content, cfg);
+        if (!telemetry.needsDisplayFallback()) return content;
+        return await telemetry.decorateDisplay(content);
       } catch {
         return content;
       }
     },
     configureTelemetry: (cfg) => telemetry.configure(cfg),
     requestFetchLogsPermission: () => telemetry.requestPermission(),
-    requestDomBadgePermission: () => telemetry.requestDomPermission(),
+    async requestDomBadgePermission() {
+      const granted = await telemetry.requestDomPermission();
+      await options.syncDisplay?.();
+      return granted;
+    },
     reconcileDomBadges: () => telemetry.reconcileDomBadges(),
     scanServerCacheNow: () => telemetry.scanNow(),
     waitForTelemetryIdle: () => telemetry.waitForIdle(),
@@ -847,7 +915,7 @@ export function createJevcacheController(api, options = {}) {
       if (saved.enabled !== false && saved.showResponseBadge !== false) {
         const st = telemetry.getStatus();
         if (st.domPermissionState === 'prompt') {
-          void telemetry.requestDomPermission().catch(() => {});
+          void controller.requestDomBadgePermission().catch(() => {});
         }
       }
       return saved;
@@ -930,19 +998,26 @@ export function createJevcacheController(api, options = {}) {
       return res;
     },
     async openPanel() {
-      if (api && typeof api.showContainer === 'function') {
-        await api.showContainer('fullscreen');
+      if (options.isUnloaded?.()) return;
+      let seq;
+      try {
+        seq = ui.open();
+        if (seq == null) return;
+        await api?.showContainer?.('fullscreen');
+        if (ui.isCurrent(seq)) await ui.render();
+      } catch {
+        if (seq == null || ui.isCurrent(seq)) await controller.closePanel();
       }
-      await ui.render();
     },
     async closePanel() {
+      ui.cancelPending();
       if (api && typeof api.hideContainer === 'function') {
         await api.hideContainer();
       }
     },
   };
 
-  const ui = createSettingsUI(controller);
+  const ui = createSettingsUI(controller, options);
   return controller;
 }
 
@@ -1051,10 +1126,38 @@ export async function initJevcachePlugin(options = {}) {
 
   const rebindBeforeRequestToEnd = () => bind(true);
   const startupRebind = () => (!started ? bind(true) : false);
+  const registeredHooks = {
+    chatOutput: false,
+    afterRequest: false,
+    scriptOutput: false,
+    display: false,
+  };
+  // Serialize permission retries with unload, including an in-flight add.
+  let displaySync = Promise.resolve();
+  function syncDisplay() {
+    displaySync = displaySync
+      .then(async () => {
+        if (!controller) return;
+        const state = controller.getTelemetryStatus().domPermissionState;
+        const want = !unloaded && (state === 'denied' || state === 'unavailable');
+        if (want === registeredHooks.display) return;
+        const method = want ? 'addRisuScriptHandler' : 'removeRisuScriptHandler';
+        if (
+          typeof api[method] === 'function' &&
+          (await api[method]('display', controller.handleDisplay)) !== false
+        ) {
+          registeredHooks.display = want;
+        }
+      })
+      .catch(() => {});
+    return displaySync;
+  }
 
   controller = createJevcacheController(api, {
     ...options,
     hookStatus,
+    isUnloaded: () => unloaded,
+    syncDisplay,
     getHookOrder: () => (rebindCount > 0 ? `tail_rebound_${rebindCount}` : 'initial'),
     onRequestStarted: () => {
       started = true;
@@ -1070,6 +1173,14 @@ export async function initJevcachePlugin(options = {}) {
     },
   });
   const registeredUiIds = [];
+  const rememberUiPart = (part) => {
+    const id = typeof part === 'string' ? part : part?.id;
+    if (typeof id === 'string' && id) registeredUiIds.push(id);
+  };
+  const openSettings = () => {
+    if (unloaded) return;
+    return controller.openPanel();
+  };
 
   // Register UI parts first so sibling plugins have extra time to register beforeRequest hooks
   // before Jevcache attaches to the tail of RisuAI's beforeRequest Set.
@@ -1077,12 +1188,12 @@ export async function initJevcachePlugin(options = {}) {
     try {
       const id = await api.registerSetting(
         DISPLAY_NAME,
-        () => controller.openPanel(),
+        openSettings,
         '',
         'none',
         'jevcache:settings'
       );
-      if (id) registeredUiIds.push(id);
+      rememberUiPart(id);
     } catch {
       // Ignore if host setting registration signature differs
     }
@@ -1098,9 +1209,9 @@ export async function initJevcachePlugin(options = {}) {
           location: 'chat',
           id: 'jevcache-open-chat',
         },
-        () => controller.openPanel()
+        openSettings
       );
-      if (openBtnId) registeredUiIds.push(openBtnId);
+      rememberUiPart(openBtnId);
 
       const resetBtnId = await api.registerButton(
         {
@@ -1111,10 +1222,15 @@ export async function initJevcachePlugin(options = {}) {
           id: 'jevcache-reset-chat',
         },
         async () => {
-          await controller.manualResetCurrentScope();
+          if (unloaded) return;
+          try {
+            await controller.manualResetCurrentScope();
+          } catch {
+            if (!unloaded) await controller.logHook('scope.manual_reset_failed', 'storage_error');
+          }
         }
       );
-      if (resetBtnId) registeredUiIds.push(resetBtnId);
+      rememberUiPart(resetBtnId);
     } catch {
       // Ignore if chat menu button registration is unavailable
     }
@@ -1124,12 +1240,6 @@ export async function initJevcachePlugin(options = {}) {
   if (bootSettings) {
     controller.configureTelemetry(bootSettings);
   }
-  const registeredHooks = {
-    chatOutput: false,
-    afterRequest: false,
-    scriptOutput: false,
-    display: false,
-  };
 
   const boundReplacer = await bind(false);
   if (boundReplacer) {
@@ -1176,15 +1286,7 @@ export async function initJevcachePlugin(options = {}) {
     }
   }
 
-  if (!unloaded && typeof api.addRisuScriptHandler === 'function') {
-    try {
-      if ((await api.addRisuScriptHandler('display', controller.handleDisplay)) !== false) {
-        registeredHooks.display = true;
-      }
-    } catch {
-      // Ignore if display script handler unavailable
-    }
-  }
+  await syncDisplay();
 
   void (async () => {
     if (
@@ -1215,7 +1317,10 @@ export async function initJevcachePlugin(options = {}) {
         clearTimeout(t);
       }
       activeTimers.clear();
-      const cleanupTasks = [controller.disposeTelemetry()];
+      const cleanupTasks = [controller.closePanel(), controller.disposeTelemetry()];
+      if (typeof api.unregisterUIPart === 'function') {
+        cleanupTasks.push(...registeredUiIds.map(async (id) => api.unregisterUIPart(id)));
+      }
       if (typeof api.removeRisuReplacer === 'function') {
         cleanupTasks.push(api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest));
         if (registeredHooks.afterRequest) {
@@ -1229,20 +1334,9 @@ export async function initJevcachePlugin(options = {}) {
         if (registeredHooks.scriptOutput) {
           cleanupTasks.push(api.removeRisuScriptHandler('output', controller.handleScriptOutput));
         }
-        if (registeredHooks.display) {
-          cleanupTasks.push(api.removeRisuScriptHandler('display', controller.handleDisplay));
-        }
+        cleanupTasks.push(syncDisplay());
       }
       await Promise.allSettled(cleanupTasks);
-      if (typeof api.unregisterUIPart === 'function') {
-        for (const id of registeredUiIds) {
-          try {
-            await api.unregisterUIPart(id);
-          } catch {
-            // Ignore unload cleanup errors
-          }
-        }
-      }
     });
   }
 

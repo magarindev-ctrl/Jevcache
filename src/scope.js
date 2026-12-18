@@ -2971,35 +2971,30 @@ function extractChatMetaFromChatObj(chatObj) {
   };
 }
 
-export async function resolveChatScope(api, messages, settings) {
+export async function resolveScopeIdentity(api, { includeSources = false } = {}) {
   let charId = 'default';
   let chatId = 'default';
   let charName = '';
-  const chatMessageIds = new Set();
-  let chatMeta = null;
-  let storeMessageCount = 0;
-  const lorebookHints = [];
-  const lorebookEntries = [];
-  let lorebookCatalogLoaded = false;
-  let lorebookCatalogFailed = false;
+  let chat = null;
   let charGlobalLoreRef = null;
   let chatLocalLoreRef = null;
+  let charIdx = -1;
+  let chatIdx = -1;
 
   if (api) {
     try {
-      const charIdx =
+      charIdx =
         typeof api.getCurrentCharacterIndex === 'function'
           ? await api.getCurrentCharacterIndex()
           : -1;
       // Guard: avoid calling getCurrentChatIndex() when no character is selected (charIdx < 0).
-      const chatIdx =
+      chatIdx =
         charIdx >= 0 && typeof api.getCurrentChatIndex === 'function'
           ? await api.getCurrentChatIndex()
           : -1;
 
       // 1. Prefer lightweight `getChatFromIndex(charIdx, chatIdx)` FIRST to avoid copying the
       //    entire character object and to bypass PocketRisu's lazy `_placeholder: true` stubs.
-      let chat = null;
       if (charIdx >= 0 && chatIdx >= 0 && typeof api.getChatFromIndex === 'function') {
         try {
           const fetched = await api.getChatFromIndex(charIdx, chatIdx);
@@ -3049,18 +3044,41 @@ export async function resolveChatScope(api, messages, settings) {
         if (Array.isArray(chat.localLore) && chat.localLore.length > 0) {
           chatLocalLoreRef = chat.localLore;
         }
-        if (Array.isArray(chat.message)) {
-          chatMeta = extractChatMetaFromChatObj(chat);
-          storeMessageCount = chatMeta.storeMessageCount;
-          for (const cid of chatMeta.allChatIds) {
-            chatMessageIds.add(cid);
-          }
-        }
       } else if (chatIdx >= 0) {
         chatId = `chat_${chatIdx}`;
       }
     } catch {
-      // Fall back safely to message-derived scope
+      // Keep the same default IDs when the host has no active chat.
+    }
+  }
+
+  const identity = {
+    scopeKey: `char:${charId}:chat:${chatId}`,
+    charId,
+    chatId,
+    charName,
+    charIdx,
+    chatIdx,
+  };
+  return includeSources ? { ...identity, chat, charGlobalLoreRef, chatLocalLoreRef } : identity;
+}
+
+export async function resolveChatScope(api, messages, settings) {
+  const { chat, charGlobalLoreRef, chatLocalLoreRef, ...identity } =
+    await resolveScopeIdentity(api, { includeSources: true });
+  const chatMessageIds = new Set();
+  let chatMeta = null;
+  let storeMessageCount = 0;
+  const lorebookHints = [];
+  const lorebookEntries = [];
+  let lorebookCatalogLoaded = false;
+  let lorebookCatalogFailed = false;
+
+  if (api) {
+    if (Array.isArray(chat?.message)) {
+      chatMeta = extractChatMetaFromChatObj(chat);
+      storeMessageCount = chatMeta.storeMessageCount;
+      for (const cid of chatMeta.allChatIds) chatMessageIds.add(cid);
     }
 
     const needLorebookHints = settings?.useLorebookHints !== false;
@@ -3112,10 +3130,7 @@ export async function resolveChatScope(api, messages, settings) {
   }
 
   return {
-    scopeKey: `char:${charId}:chat:${chatId}`,
-    charId,
-    chatId,
-    charName,
+    ...identity,
     chatMessageIds,
     chatMeta,
     liveChatMessageIds: chatMeta ? chatMeta.allChatIds : null,

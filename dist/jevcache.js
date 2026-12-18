@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.6.7
+//@display-name Jevcache v0.6.8
 //@api 3.0
-//@version 0.6.7
+//@version 0.6.8
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.6.7';
+const VERSION = '0.6.8';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -4925,35 +4925,30 @@ function extractChatMetaFromChatObj(chatObj) {
     storeMessageCount: msgs.length,
   };
 }
-async function resolveChatScope(api, messages, settings) {
+async function resolveScopeIdentity(api, { includeSources = false } = {}) {
   let charId = 'default';
   let chatId = 'default';
   let charName = '';
-  const chatMessageIds = new Set();
-  let chatMeta = null;
-  let storeMessageCount = 0;
-  const lorebookHints = [];
-  const lorebookEntries = [];
-  let lorebookCatalogLoaded = false;
-  let lorebookCatalogFailed = false;
+  let chat = null;
   let charGlobalLoreRef = null;
   let chatLocalLoreRef = null;
+  let charIdx = -1;
+  let chatIdx = -1;
 
   if (api) {
     try {
-      const charIdx =
+      charIdx =
         typeof api.getCurrentCharacterIndex === 'function'
           ? await api.getCurrentCharacterIndex()
           : -1;
       // Guard: avoid calling getCurrentChatIndex() when no character is selected (charIdx < 0).
-      const chatIdx =
+      chatIdx =
         charIdx >= 0 && typeof api.getCurrentChatIndex === 'function'
           ? await api.getCurrentChatIndex()
           : -1;
 
       // 1. Prefer lightweight `getChatFromIndex(charIdx, chatIdx)` FIRST to avoid copying the
       //    entire character object and to bypass PocketRisu's lazy `_placeholder: true` stubs.
-      let chat = null;
       if (charIdx >= 0 && chatIdx >= 0 && typeof api.getChatFromIndex === 'function') {
         try {
           const fetched = await api.getChatFromIndex(charIdx, chatIdx);
@@ -5003,18 +4998,40 @@ async function resolveChatScope(api, messages, settings) {
         if (Array.isArray(chat.localLore) && chat.localLore.length > 0) {
           chatLocalLoreRef = chat.localLore;
         }
-        if (Array.isArray(chat.message)) {
-          chatMeta = extractChatMetaFromChatObj(chat);
-          storeMessageCount = chatMeta.storeMessageCount;
-          for (const cid of chatMeta.allChatIds) {
-            chatMessageIds.add(cid);
-          }
-        }
       } else if (chatIdx >= 0) {
         chatId = `chat_${chatIdx}`;
       }
     } catch {
-      // Fall back safely to message-derived scope
+      // Keep the same default IDs when the host has no active chat.
+    }
+  }
+
+  const identity = {
+    scopeKey: `char:${charId}:chat:${chatId}`,
+    charId,
+    chatId,
+    charName,
+    charIdx,
+    chatIdx,
+  };
+  return includeSources ? { ...identity, chat, charGlobalLoreRef, chatLocalLoreRef } : identity;
+}
+async function resolveChatScope(api, messages, settings) {
+  const { chat, charGlobalLoreRef, chatLocalLoreRef, ...identity } =
+    await resolveScopeIdentity(api, { includeSources: true });
+  const chatMessageIds = new Set();
+  let chatMeta = null;
+  let storeMessageCount = 0;
+  const lorebookHints = [];
+  const lorebookEntries = [];
+  let lorebookCatalogLoaded = false;
+  let lorebookCatalogFailed = false;
+
+  if (api) {
+    if (Array.isArray(chat?.message)) {
+      chatMeta = extractChatMetaFromChatObj(chat);
+      storeMessageCount = chatMeta.storeMessageCount;
+      for (const cid of chatMeta.allChatIds) chatMessageIds.add(cid);
     }
 
     const needLorebookHints = settings?.useLorebookHints !== false;
@@ -5066,10 +5083,7 @@ async function resolveChatScope(api, messages, settings) {
   }
 
   return {
-    scopeKey: `char:${charId}:chat:${chatId}`,
-    charId,
-    chatId,
-    charName,
+    ...identity,
     chatMessageIds,
     chatMeta,
     liveChatMessageIds: chatMeta ? chatMeta.allChatIds : null,
@@ -7181,10 +7195,12 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
     },
   ];
 
-  // For large frozen tail slots (e.g. 6k-7.5k tok memory archives without blank-line breaks),
-  // skip a runaway L1_paragraph that wraps thousands of unchanged chars around a tiny line edit.
+  // A small edit in a document without blank lines can span the entire document at L1.
   const paraLen = paraB.end - paraB.start;
-  if (!forFrozenTailSlot || paraLen <= 3200 || paraLen <= deltaLen * 3) {
+  const allowParagraph = forFrozenTailSlot
+    ? paraLen <= 3200 || paraLen <= deltaLen * 3
+    : fullLen <= maxFullMessageCandidateChars || paraLen <= 4000 || paraLen <= deltaLen * 4;
+  if (allowParagraph) {
     rawCandidates.push({
       level: 'L1_paragraph',
       start: paraB.start,
@@ -7221,12 +7237,7 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
     });
   }
 
-  // Only offer L4_message (entire message copy) for compact messages (<= 2400 chars),
-  // or non-frozen-tail prefix messages when >= 35% of the message changed.
-  // Large frozen tail slots (> 2400 chars) MUST NEVER re-emit the entire message as L4_message!
-  const allowFullMessage = forFrozenTailSlot
-    ? fullLen <= maxFullMessageCandidateChars
-    : fullLen <= maxFullMessageCandidateChars || deltaLen >= fullLen * 0.35;
+  const allowFullMessage = fullLen <= maxFullMessageCandidateChars;
   if (allowFullMessage) {
     rawCandidates.push({
       level: 'L4_message',
@@ -7266,8 +7277,7 @@ function buildCandidateBoundaries(text, spanStart, spanEnd, options = {}) {
     }
   }
 
-  // Fallback: if all candidates somehow trimmed empty, include whole message safely.
-  if (bySpan.size === 0) {
+  if (allowFullMessage && bySpan.size === 0) {
     const trimmed = text.trim();
     if (trimmed) {
       bySpan.set(`0:${fullLen}`, {
@@ -7530,7 +7540,14 @@ function diffTextHunks(beforeText, afterText) {
     off += l.length + 1;
   }
 
-  return diffLineRange(aLines, bLines, bOffsets, bStr.length, 0, aLines.length, 0, bLines.length, 0);
+  const hunks = diffLineRange(aLines, bLines, bOffsets, bStr.length, 0, aLines.length, 0, bLines.length, 0);
+  return hunks.flatMap((h) => {
+    if (h.afterText.trim()) return [h];
+    if (!h.beforeText.trim()) return [];
+    return [{
+      ...h, changeKind: 'removed', afterText: '', afterEnd: h.afterStart, bLineEnd: h.bLineStart,
+    }];
+  });
 }
 
 function matchLorebookHint(text, lorebookHints) {
@@ -7549,9 +7566,10 @@ function matchLorebookHint(text, lorebookHints) {
  * Align two prefix message lists using message fingerprints & memos so inserted/removed
  * system or lorebook messages don't cascade into false mismatches on every subsequent message.
  */
-function alignPrefixMessages(prevPrefix, currPrefix) {
-  const m = prevPrefix.length;
-  const n = currPrefix.length;
+function alignPrefixMessages(prevPrefix, currPrefix, anchorLastChat = false) {
+  // Keep the old user aligned by memo even if its text and an adjacent card both changed.
+  const m = prevPrefix.length - Number(anchorLastChat);
+  const n = currPrefix.length - Number(anchorLastChat);
 
   // Build exact key for LCS alignment: exact fingerprint, or chat memo ID when both share a chat memo.
   const prevFps = prevPrefix.map(messageFingerprint);
@@ -7600,6 +7618,9 @@ function alignPrefixMessages(prevPrefix, currPrefix) {
     pairs.push({ kind: 'added', prevIdx: null, currIdx: j });
     j += 1;
   }
+  if (anchorLastChat) {
+    pairs.push({ kind: prevFps[m] === currFps[n] ? 'same' : 'modified', prevIdx: m, currIdx: n });
+  }
   return pairs;
 }
 
@@ -7611,6 +7632,34 @@ function hasDistinctLiveChatUuids(pm, cm, chatMessageIds) {
   if (pMemo && !cMemo) return true;
   if (!pMemo && cMemo) return true;
   return false;
+}
+
+// Cards immediately before the active turn can move as new chat arrives.
+// Match in order within the two gaps between partitioned chat turns.
+function matchMovingCards(prev, curr, foundIdx, chatMessageIds) {
+  const pairs = [];
+  const end = curr.part.chatEnd;
+  const prevStart = (prev.part.chatIndices.at(-2) ?? -1) + 1;
+  let next = Math.max(foundIdx, curr.part.chatIndices.at(-2) ?? -1) + 1;
+  for (let prevIdx = prevStart; prevIdx < prev.part.chatEnd && next < end; prevIdx++) {
+    const prevMsg = prev.prefixMessages[prevIdx];
+    const fp = messageFingerprint(prevMsg);
+    const stamp = cacheStamp(prevMsg);
+    const matches = (m) =>
+      m &&
+      !hasDistinctLiveChatUuids(prevMsg, m, chatMessageIds) &&
+      messageFingerprint(m) === fp &&
+      cacheStamp(m) === stamp;
+    if (matches(curr.prefixMessages[prevIdx])) continue;
+    for (let currIdx = next; currIdx < end; currIdx++) {
+      const currMsg = curr.prefixMessages[currIdx];
+      if (!matches(currMsg)) continue;
+      pairs.push({ prevIdx, currIdx, prevMsg, currMsg, shiftedTailOffset: end - currIdx });
+      next = currIdx + 1;
+      break;
+    }
+  }
+  return pairs;
 }
 
 /**
@@ -7943,6 +7992,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   let currCompareEntries;
   let shiftedTailPairs = [];
   let shiftedTailInPrefix = 0;
+  let anchorLastChat = false;
 
   if (isSlidingWindow && prevZone.preChatMessages.length > 0) {
     // In sliding-window mode, ONLY `preChat` is frozen across turns; `currZone.chatMessages`
@@ -7977,6 +8027,15 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       );
       if (foundIdx >= 0) {
         currOverlapEnd = foundIdx + 1;
+        if (
+          !isSlidingWindow &&
+          currZone.part.chatEnd > foundIdx &&
+          currZone.part.chatEnd < currZone.prefixMessages.length
+        ) {
+          shiftedTailPairs = matchMovingCards(prevZone, currZone, foundIdx, chatMessageIds);
+          shiftedTailInPrefix = shiftedTailPairs.length;
+          anchorLastChat = shiftedTailInPrefix > 0 && prevZone.part.chatEnd === prevPrefixEnd - 1;
+        }
       } else if (isSlidingWindow) {
         currOverlapEnd = currZone.preChatMessages.length;
       }
@@ -8042,6 +8101,12 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         prevCompareEntries.push({ origIdx: idx, msg: m });
       }
       currCompareEntries = currOverlapPrefix.map((m, idx) => ({ origIdx: idx, msg: m }));
+      if (shiftedTailInPrefix > 0) {
+        const movedPrev = new Set(shiftedTailPairs.map((p) => p.prevIdx));
+        const movedCurr = new Set(shiftedTailPairs.map((p) => p.currIdx));
+        prevCompareEntries = prevCompareEntries.filter((e) => !movedPrev.has(e.origIdx));
+        newTailMessages = newTailMessages.filter((_, i) => !movedCurr.has(currOverlapEnd + i));
+      }
     }
   }
 
@@ -8057,7 +8122,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     prevCompareMsgs.reduce((sum, m) => sum + String(m?.content || '').length, 0) + shiftedPrevChars
   );
 
-  const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs);
+  const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs, anchorLastChat);
   const hunks = [];
   let changedChars = 0;
   let multimodalPenaltyCount = 0;
@@ -9945,6 +10010,39 @@ function collectPinnedDynamicTailMessages(frozenTailSlots, hoistToTop, excludeNe
   return sealPostPreChatSystemRoles(raw, hoistToTop);
 }
 
+// Extend the cloned prefix only while sent messages correspond to raw history.
+// Sliding assembly emits pinned dynamic bases and deltas separately.
+function extendSlidingPreChat(
+  basePre,
+  prevState,
+  firstTrimmedPrevIdx,
+  hoistToTop,
+  prevInsertedTailCount = countPreChatInsertedTailSlots(prevState.frozenTailSlots)
+) {
+  const prevSent = prevState.frozenSentPrefix;
+  if (
+    !Number.isInteger(firstTrimmedPrevIdx) ||
+    !Array.isArray(prevSent) ||
+    !Array.isArray(prevState.lastRawMessages)
+  ) {
+    return;
+  }
+  const frozenSplitIdx = firstTrimmedPrevIdx + prevInsertedTailCount;
+  if (frozenSplitIdx <= basePre.length) return;
+  const dynamic = collectPinnedDynamicTailMessages(prevState.frozenTailSlots, hoistToTop);
+  const pinned = new Set(dynamic.messages.map(messageFingerprint));
+  for (let k = basePre.length; k < frozenSplitIdx; k++) {
+    const msg = prevSent[k];
+    const raw = prevState.lastRawMessages[k - prevInsertedTailCount];
+    if (!msg || !raw || isJevcacheSyntheticMessage(msg)) break;
+    const fp = messageFingerprint(msg);
+    if (pinned.has(fp)) break;
+    const [sealed] = sealPostPreChatSystemRoles([raw], hoistToTop).messages;
+    if (fp !== messageFingerprint(sealed) || cacheStamp(msg) !== cacheStamp(sealed)) break;
+    basePre.push(cloneMessage(msg));
+  }
+}
+
 function createJevTracker() {
   return {
     stages: [],
@@ -11076,6 +11174,10 @@ async function processRequestTurn(args) {
     }
     const messages = assembleBaselineMessages(state);
     if (cfg.debugLogging) {
+      if (result.outcome === 'auto_rebase' && result.diag?.projectedDeltaTok == null) {
+        cutoffDiag.maxDeltaTokens = cfg.maxDeltaTokens ?? DEFAULT_SETTINGS.maxDeltaTokens;
+        cutoffDiag.prevDeltaTok = prev?.ledger?.totalDeltaTokens ?? 0;
+      }
       const post = state.lastPostMessages || [];
       const old = prev ? assembleBaselineMessages(prev) : [];
       const n = prev ? findCommonPrefix(old, messages).matchedCount : 0;
@@ -11567,21 +11669,11 @@ async function processTurnCore({
       chatMeta
     );
     if (fast.isFastPath) {
-      let basePrefix = fast.slidingWindow
+      const basePrefix = fast.slidingWindow
         ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
         : cloneMessages(prevScopeState.frozenSentPrefix);
-      const contInsertedTailCount = countPreChatInsertedTailSlots(prevScopeState.frozenTailSlots);
-      const contFrozenSplitIdx = Number.isInteger(contHistory.firstTrimmedPrevIdx)
-        ? contHistory.firstTrimmedPrevIdx + contInsertedTailCount
-        : -1;
-      if (
-        fast.slidingWindow &&
-        contFrozenSplitIdx > basePrefix.length &&
-        Array.isArray(prevScopeState.frozenSentPrefix) &&
-        prevScopeState.frozenSentPrefix.length >= contFrozenSplitIdx
-      ) {
-        const cand = prevScopeState.frozenSentPrefix.slice(0, contFrozenSplitIdx);
-        if (!cand.some(isJevcacheSyntheticMessage)) basePrefix = cloneMessages(cand);
+      if (fast.slidingWindow) {
+        extendSlidingPreChat(basePrefix, prevScopeState, contHistory.firstTrimmedPrevIdx, hoistToTop);
       }
       const contTailPostCount = contPostCount || fast.postMessages.length;
       const contPlan =
@@ -11915,26 +12007,19 @@ async function processTurnCore({
     }
   );
 
-  // In split-range templates (pinned early chat turns + non-chat summaries + sliding recent window),
-  // upgrade workingFrozenPreChat to include everything up to the first trimmed sliding-window message
-  // so all pinned segments stay byte-exact frozen! Offset by `frozenTailSlots.length` because frozen
-  // tail slots were inserted ahead of the chat boundary inside `frozenSentPrefix`.
   const prevInsertedTailCount = countPreChatInsertedTailSlots(workingPrev.frozenTailSlots);
-  const frozenSplitIdx = Number.isInteger(rewrittenHistory.firstTrimmedPrevIdx)
-    ? rewrittenHistory.firstTrimmedPrevIdx + prevInsertedTailCount
-    : -1;
   if (
     rewrittenHistory.frontTrimmedCount > 0 &&
     rewrittenHistory.midDeletedCount === 0 &&
-    !rewrittenHistory.chatCleared &&
-    frozenSplitIdx > workingFrozenPreChat.length &&
-    Array.isArray(workingPrev.frozenSentPrefix) &&
-    workingPrev.frozenSentPrefix.length >= frozenSplitIdx
+    !rewrittenHistory.chatCleared
   ) {
-    const candidatePre = workingPrev.frozenSentPrefix.slice(0, frozenSplitIdx);
-    if (!candidatePre.some(isJevcacheSyntheticMessage)) {
-      workingFrozenPreChat = cloneMessages(candidatePre);
-    }
+    extendSlidingPreChat(
+      workingFrozenPreChat,
+      workingPrev,
+      rewrittenHistory.firstTrimmedPrevIdx,
+      hoistToTop,
+      prevInsertedTailCount
+    );
   }
 
   let workingFrozenSentPrefix = cloneMessages(workingPrev.frozenSentPrefix);
@@ -13025,8 +13110,9 @@ async function processTurnCore({
   let refinedTightenedCount = 0;
   let refinedDroppedCount = 0;
   const largeDelta = builtDelta.deltaTokens >= 1200 || builtDelta.deltaTokens + keptPostTokens > 1800;
-  const nearLimit =
-    nextLedger.totalDeltaTokens + builtDelta.deltaTokens >= (settings?.maxDeltaTokens ?? 16000) * 0.75;
+  const maxDeltaTokens = settings?.maxDeltaTokens ?? DEFAULT_SETTINGS.maxDeltaTokens;
+  const prevDeltaTok = nextLedger.totalDeltaTokens;
+  const nearLimit = prevDeltaTok + builtDelta.deltaTokens >= maxDeltaTokens * 0.75;
 
   if (
     settings?.adaptiveTailRefinement !== false &&
@@ -13117,14 +13203,21 @@ async function processTurnCore({
   }
 
   const { turnItems, deltaText, deltaTokens } = builtDelta;
+  const projectedDeltaTok = prevDeltaTok + deltaTokens;
+  const deltaDiag = {};
+  if ((settings ?? DEFAULT_SETTINGS).debugLogging) {
+    let maxBlockTok = 0;
+    for (const item of turnItems) {
+      if (item.mode === 'full' || item.mode === 'update') {
+        maxBlockTok = Math.max(maxBlockTok, item.textTokens ?? 0);
+      }
+    }
+    Object.assign(deltaDiag, { maxDeltaTokens, prevDeltaTok, projectedDeltaTok, maxBlockTok });
+  }
   const finalizedJev = finalizeJevTracker(jevTracker);
 
   // Check if adding this delta would cross the break-even token ceiling right now.
-  if (
-    deltaText &&
-    nextLedger.turns.length > 0 &&
-    nextLedger.totalDeltaTokens + deltaTokens > (settings?.maxDeltaTokens ?? 16000)
-  ) {
+  if (deltaText && projectedDeltaTok > maxDeltaTokens) {
     const fresh = buildResetState(
       scopeKey,
       rawList,
@@ -13150,6 +13243,7 @@ async function processTurnCore({
       jevResult: finalizedJev,
       diag: {
         ...buildDiag(diffSummary, postPart, slidingPinnedTurns.length),
+        ...deltaDiag,
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
         ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
@@ -13284,7 +13378,10 @@ async function processTurnCore({
     },
     prefixPreserved: prefixCheck.preserved,
     jevResult: finalizedJev,
-    diag: buildDiag(diffSummary, postPart, slidingPinnedTurns.length, relocatedSealedTailCount),
+    diag: {
+      ...buildDiag(diffSummary, postPart, slidingPinnedTurns.length, relocatedSealedTailCount),
+      ...deltaDiag,
+    },
     summary: {
       turnLabel: deltaText ? turnLabel : null,
       slidingWindow: isSlidingWindow,
@@ -13313,6 +13410,16 @@ async function processTurnCore({
   // ===== src/telemetry.js =====
 const TELE_GEMINI_JOINERS = ['\n', '\n\n'];
 
+const REBASE_HISTORY_SKIPS = new Set([
+  'recent_replay',
+  'fast_path_replay',
+  'continue_transient',
+  'reentrant_own_output_sealed',
+  'auxiliary_plugin_request',
+  'reroll_fast_path',
+  'baseline_turn_rerolled',
+]);
+
 const MAX_SNAPSHOT_ROOMS = 4;
 const MAX_PENDING_ATTEMPTS = 16;
 const MAX_SEEN_RESPONSES = 120;
@@ -13321,7 +13428,7 @@ const ATTEMPT_TTL_MS = 10 * 60_000;
 const DEFERRED_SCAN_DELAYS_MS = [0, 300, 1200, 3000];
 const MOBILE_VIEWPORT_MAX_PX = 768;
 const MOBILE_BADGE_PEEK_MS = 5000;
-const DOM_RECONCILE_DEBOUNCE_MS = 80;
+const DOM_RECONCILE_DEBOUNCE_MS = 250;
 const SAFE_CHAT_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const BADGE_ACCENTS = {
   emerald: 'rgba(52,211,153,0.55)',
@@ -14095,7 +14202,7 @@ async function renderBadge(pill, badge, mode, prevSig = null) {
   const text = mode === 'm0' ? '[JC]' : formatResponseBadgeLabel(badge);
   const tone = badgeTone(badge);
   const sig = `${mode}:${tone}:${text}`;
-  if (prevSig === sig) return;
+  if (prevSig === sig) return sig;
 
   const desiredStyle = badgeStyle(badge, mode);
   if (typeof pill.setStyleAttribute === 'function') {
@@ -14106,6 +14213,7 @@ async function renderBadge(pill, badge, mode, prevSig = null) {
   if (typeof pill.setTextContent === 'function') await pill.setTextContent(text);
   else pill.textContent = text;
   if (typeof pill.setAttribute === 'function') await pill.setAttribute('x-jc-sig', sig);
+  return sig;
 }
 
 /**
@@ -14159,6 +14267,12 @@ function createCacheTelemetry({
     api && typeof api.getRootDocument === 'function' ? 'prompt' : 'unavailable';
   let rootDoc = null;
   let domObserver = null;
+  let observerStart = null;
+  let watchedList = null;
+  let searching = false;
+  let activeScope = null;
+  let mobile = null;
+  let writing = 0;
   let domReconciling = false;
   let domReconcilePending = false;
   let scanInFlight = null;
@@ -14170,6 +14284,7 @@ function createCacheTelemetry({
   const roomIds = new Map();
   const previousOutbound = new Map();
   const previousWire = new Map();
+  const rebaseHistory = new Map();
   const pendingAttempts = new Map();
   const latestAttemptByScope = new Map();
   const lastOutboundByScope = new Map();
@@ -14181,13 +14296,25 @@ function createCacheTelemetry({
   const domPillRegistry = new Map();
   const domClickHandlers = new Map();
   const onDomMutation = () => {
-    if (!disposed && isBadgeActive()) {
-      scheduleDomReconcile(DOM_RECONCILE_DEBOUNCE_MS);
-    }
+    if ((writing && !watchedList) || !isBadgeActive() || !badges.some(isDomBadge)) return;
+    schedule(
+      () => {
+        if (domReconciling) return onDomMutation();
+        return reconcileDomBadges();
+      },
+      DOM_RECONCILE_DEBOUNCE_MS,
+      'dom:reconcile'
+    );
   };
   let resizeHandler = null;
   let badges = [];
   let badgesLoadPromise = null;
+  let loaded = false;
+  const isDomBadge = (b) => typeof b?.chatId === 'string' && SAFE_CHAT_ID_RE.test(b.chatId);
+  const needsDisplayFallback = () =>
+    isBadgeActive() &&
+    (!loaded || badges.length > 0) &&
+    (domPermissionState === 'denied' || domPermissionState === 'unavailable');
 
   const isTelemetryActive = () => !disposed && masterEnabled && telemetryEnabled;
   const isBadgeActive = () => !disposed && masterEnabled && showBadge;
@@ -14317,7 +14444,9 @@ function createCacheTelemetry({
     })();
     return badgesLoadPromise;
   };
-  void ensureBadgesLoaded();
+  void ensureBadgesLoaded().then(() => {
+    loaded = true;
+  });
 
   const persistBadges = () => {
     if (disposed || !storage || typeof storage.saveResponseBadges !== 'function') return;
@@ -14362,26 +14491,55 @@ function createCacheTelemetry({
     return [];
   }
 
+  function rememberScope(charIdx, chatIdx, key) {
+    if (key && Number.isInteger(charIdx) && charIdx >= 0 && Number.isInteger(chatIdx) && chatIdx >= 0) {
+      activeScope = { charIdx, chatIdx, hash: hashText(key) };
+    }
+  }
+
   async function resolveActiveScopeHash() {
-    if (!api) return null;
+    const scoped = badges.filter((b) => isDomBadge(b) && b.scopeHash);
+    if (!api || !scoped.length) return null;
     try {
       const charIdx =
         typeof api.getCurrentCharacterIndex === 'function'
           ? await api.getCurrentCharacterIndex()
           : -1;
+      if (charIdx < 0) return typeof api.getCurrentCharacterIndex === 'function' ? false : null;
       const chatIdx =
         typeof api.getCurrentChatIndex === 'function' ? await api.getCurrentChatIndex() : -1;
+      // A slot can be reused. Only a visible candidate from another room
+      // (including a shared message UUID) requires rechecking a warm slot.
+      const hit = activeScope?.charIdx === charIdx && activeScope.chatIdx === chatIdx;
+      if (!hit) activeScope = null;
+      const candidates = hit ? scoped.filter((b) => b.scopeHash !== activeScope.hash) : scoped;
+      if (!candidates.length) return activeScope.hash;
+      if (watchedList?.querySelector) {
+        const selector = candidates.map((b) => `.risu-chat[data-chat-id="${b.chatId}"]`).join(',');
+        if (!(await watchedList.querySelector(selector))) return hit ? activeScope.hash : false;
+      } else if (
+        hit &&
+        !candidates.some((a) =>
+          scoped.some((b) => a.chatId === b.chatId && b.scopeHash === activeScope.hash)
+        )
+      ) {
+        return activeScope.hash;
+      }
       const ch =
-        charIdx >= 0 && typeof api.getCharacterFromIndex === 'function'
+        typeof api.getCharacterFromIndex === 'function'
           ? await api.getCharacterFromIndex(charIdx)
           : null;
-      const chat =
-        charIdx >= 0 && chatIdx >= 0 && typeof api.getChatFromIndex === 'function'
-          ? await api.getChatFromIndex(charIdx, chatIdx)
-          : ch?.chats?.[chatIdx] || null;
+      let chat = ch?.chats?.[chatIdx];
+      if (!chat?.id && chatIdx >= 0 && typeof api.getChatFromIndex === 'function') {
+        chat = await api.getChatFromIndex(charIdx, chatIdx);
+      }
       const charId = ch?.chaId ? String(ch.chaId) : charIdx >= 0 ? `idx_${charIdx}` : null;
       const chatId = chat?.id ? String(chat.id) : chatIdx >= 0 ? `chat_${chatIdx}` : null;
-      if (charId && chatId) return hashText(`char:${charId}:chat:${chatId}`);
+      if (charId && chatId) {
+        const key = `char:${charId}:chat:${chatId}`;
+        if (ch?.chaId && chat?.id) rememberScope(charIdx, chatIdx, key);
+        return hashText(key);
+      }
     } catch {
       // Non-fatal
     }
@@ -14435,12 +14593,30 @@ function createCacheTelemetry({
         st.peekTimer = null;
         if (!st.manual && !disposed) {
           st.expanded = false;
-          scheduleDomReconcile(0);
+          return refreshPill(identityKey).catch(() => {});
         }
       },
       MOBILE_BADGE_PEEK_MS,
       peekKey
     );
+  }
+
+  async function writeDom(fn) {
+    writing += 1;
+    try {
+      return await fn();
+    } finally {
+      writing -= 1;
+    }
+  }
+
+  async function refreshPill(id, badge = badges.find((b) => getBadgeIdentity(b) === id)) {
+    const tracked = domPillRegistry.get(id);
+    if (!tracked || !badge || !isBadgeActive()) return;
+    const mode = mobile ? (domBadgeState.get(id)?.expanded ? 'm1' : 'm0') : 'pc';
+    if (tracked.badge === badge && tracked.sig.startsWith(`${mode}:`)) return;
+    tracked.sig = await writeDom(() => renderBadge(tracked.pill, badge, mode, tracked.sig));
+    tracked.badge = badge;
   }
 
   async function releaseTrackedPill(identityKey) {
@@ -14455,7 +14631,7 @@ function createCacheTelemetry({
       // Non-fatal
     }
     try {
-      if (typeof tracked.pill?.remove === 'function') await tracked.pill.remove();
+      if (typeof tracked.pill?.remove === 'function') await writeDom(() => tracked.pill.remove());
     } catch {
       // Non-fatal
     }
@@ -14469,8 +14645,8 @@ function createCacheTelemetry({
         const pill = domPillRegistry.get(identityKey)?.pill;
         const latest = badges.find((x) => getBadgeIdentity(x) === identityKey);
         if (!pill || !latest) return;
-        let mode = 'pc';
-        if (await detectMobileViewport()) {
+        mobile = await detectMobileViewport();
+        if (mobile) {
           let cur = domBadgeState.get(identityKey);
           if (!cur) {
             cur = { expanded: false, manual: false, peekTimer: null };
@@ -14480,10 +14656,9 @@ function createCacheTelemetry({
           cur.peekTimer = null;
           cur.manual = true;
           cur.expanded = !cur.expanded;
-          mode = cur.expanded ? 'm1' : 'm0';
         }
         try {
-          await renderBadge(pill, latest, mode);
+          await refreshPill(identityKey, latest);
         } catch {
           scheduleDomReconcile(0);
         }
@@ -14493,28 +14668,56 @@ function createCacheTelemetry({
     return fn;
   };
 
-  async function startDomObserver() {
-    if (disposed || !rootDoc || domPermissionState !== 'granted' || !isBadgeActive()) return;
-    if (typeof api?.createMutationObserver === 'function' && !domObserver) {
+  function startDomObserver() {
+    if (!isBadgeActive() || !rootDoc || domPermissionState !== 'granted' || !badges.some(isDomBadge)) {
+      return;
+    }
+    observerStart ??= bindObserver().finally(() => {
+      observerStart = null;
+    });
+    return observerStart;
+  }
+
+  async function bindObserver() {
+    const doc = rootDoc;
+    if (typeof api?.createMutationObserver === 'function') {
       try {
-        const obs = await api.createMutationObserver(onDomMutation);
-        if (obs && typeof obs.observe === 'function') {
-          const target =
-            (typeof rootDoc.querySelector === 'function' ? await rootDoc.querySelector('body') : null) ||
-            rootDoc;
-          await obs.observe(target, { childList: true, subtree: true });
-          if (disposed || !isBadgeActive()) {
-            await obs.disconnect?.().catch?.(() => {});
-          } else {
-            domObserver = obs;
-          }
+        if (watchedList && (await watchedList.matches?.(':root *'))) return;
+        if (searching && !(await doc.querySelector('.default-chat-screen, .risu-chat'))) return;
+        searching = false;
+        const row = await doc.querySelector('.default-chat-screen .chat-message-container');
+        const list =
+          (await row?.getParent?.()) ||
+          (await doc.querySelector('.default-chat-screen > .flex.flex-col-reverse'));
+        if (watchedList && watchedList !== list) activeScope = null;
+        const obs = domObserver || (await api.createMutationObserver(onDomMutation));
+        if (domObserver) await obs.disconnect();
+        domObserver = obs;
+        if (disposed || !isBadgeActive() || doc !== rootDoc || !badges.some(isDomBadge)) return;
+        watchedList = list;
+        // Watch the list and its ancestors for replacements, never the composer subtree.
+        let node = list || (await doc.querySelector('.default-chat-screen'));
+        if (!node) {
+          const app = await doc.querySelector('#app main');
+          searching = !!app && !(await doc.querySelector('.risu-chat'));
+          await obs.observe(
+            app || (await doc.querySelector('body')) || doc,
+            app ? { childList: true, subtree: true } : { childList: true }
+          );
+        }
+        while (node) {
+          await obs.observe(node, { childList: true });
+          if (await node.matches?.('main, #app, body')) break;
+          node = await node.getParent?.();
         }
       } catch {
-        // Non-fatal: direct upsert triggers still render DOM badges
+        watchedList = null;
       }
     }
+    if (!isBadgeActive() || !badges.some(isDomBadge)) return;
     if (!resizeHandler && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       resizeHandler = () => {
+        mobile = null;
         if (!disposed && isBadgeActive()) scheduleDomReconcile(DOM_RECONCILE_DEBOUNCE_MS);
       };
       window.addEventListener('resize', resizeHandler);
@@ -14522,6 +14725,12 @@ function createCacheTelemetry({
   }
 
   async function stopDomObserver() {
+    if (observerStart) await observerStart;
+    watchedList = null;
+    searching = false;
+    activeScope = null;
+    mobile = null;
+    clearTimerForKey('dom:reconcile');
     if (resizeHandler && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('resize', resizeHandler);
       resizeHandler = null;
@@ -14538,6 +14747,7 @@ function createCacheTelemetry({
   }
 
   async function clearDomBadges(doc = rootDoc) {
+    if (!domPillRegistry.size && !badges.some(isDomBadge)) return;
     for (const idKey of [...domPillRegistry.keys()]) {
       await releaseTrackedPill(idKey);
     }
@@ -14567,14 +14777,21 @@ function createCacheTelemetry({
     try {
       await ensureBadgesLoaded();
       if (disposed || !rootDoc) return;
-      if (!isBadgeActive()) {
-        await stopDomObserver();
-        await clearDomBadges();
+      if (!isBadgeActive() || !badges.some(isDomBadge)) {
+        if (domObserver || resizeHandler) await stopDomObserver();
+        if (domPillRegistry.size) await clearDomBadges();
+        return;
+      }
+      await startDomObserver();
+      if (!isBadgeActive() || epoch !== configEpoch) return;
+      if (searching) {
+        for (const id of [...domPillRegistry.keys()]) await releaseTrackedPill(id);
         return;
       }
 
       const activeScopeHash = await resolveActiveScopeHash();
-      const isMobile = await detectMobileViewport();
+      // false means no scoped rows were found. null preserves legacy matching.
+      if (!isBadgeActive() || epoch !== configEpoch) return;
 
       // Filter to active room (when resolvable) and keep at most one badge per chatId
       // so branched rooms sharing a message UUID never overwrite each other on every pass.
@@ -14582,8 +14799,8 @@ function createCacheTelemetry({
       const renderList = [];
       const activeIdentityKeys = new Set();
       for (const b of badges) {
-        if (!b || typeof b.chatId !== 'string' || !SAFE_CHAT_ID_RE.test(b.chatId)) continue;
-        if (activeScopeHash && b.scopeHash && b.scopeHash !== activeScopeHash) continue;
+        if (!isDomBadge(b)) continue;
+        if (activeScopeHash !== null && b.scopeHash && b.scopeHash !== activeScopeHash) continue;
         if (seenChatIds.has(b.chatId)) continue;
         seenChatIds.add(b.chatId);
         const identityKey = getBadgeIdentity(b);
@@ -14599,8 +14816,44 @@ function createCacheTelemetry({
         }
       }
 
+      if (!renderList.length) return;
+      mobile ??= await detectMobileViewport();
+      // SafeClassArray.length is one RPC. Never unwrap every matched node here.
+      let intact = false;
+      if (domPillRegistry.size && rootDoc.querySelectorAll) {
+        try {
+          const selector = [...domPillRegistry.values()]
+            .map(({ chatId }) => `.risu-chat[data-chat-id="${chatId}"] [x-jc-badge="${chatId}"]`)
+            .join(',');
+          const found = await rootDoc.querySelectorAll(selector);
+          intact =
+            (Array.isArray(found) ? found.length : await found.length()) === domPillRegistry.size;
+        } catch {
+          /* Older hosts use per-row lookup. */
+        }
+      }
+      const missing = renderList.filter(({ identityKey }) => !domPillRegistry.has(identityKey));
+      let skipMissing = false;
+      if (missing.length > 1 && watchedList?.querySelector) {
+        const selector = missing.map(
+          ({ badge }) => `.risu-chat[data-chat-id="${badge.chatId}"] .chattext`
+        );
+        try {
+          skipMissing = !(await watchedList.querySelector(selector.join(',')));
+        } catch {
+          // Non-fatal
+        }
+      }
+
       for (const { badge: b, identityKey } of renderList) {
         if (disposed || !rootDoc || !isBadgeActive() || epoch !== configEpoch) break;
+
+        const tracked = domPillRegistry.get(identityKey);
+        if (!tracked && skipMissing) continue;
+        if (tracked && intact) {
+          await refreshPill(identityKey, b).catch(() => {});
+          continue;
+        }
 
         let chatText = null;
         try {
@@ -14609,7 +14862,10 @@ function createCacheTelemetry({
           continue;
         }
         // Skip when message is absent or currently in edit mode (.chattext unmounted).
-        if (!chatText) continue;
+        if (!chatText) {
+          if (tracked) await releaseTrackedPill(identityKey);
+          continue;
+        }
 
         let hostParent = null;
         try {
@@ -14621,7 +14877,7 @@ function createCacheTelemetry({
         if (!hostParent) continue;
 
         const st = domBadgeState.get(identityKey);
-        const mode = isMobile ? (st?.expanded ? 'm1' : 'm0') : 'pc';
+        const mode = mobile ? (st?.expanded ? 'm1' : 'm0') : 'pc';
 
         let existing = null;
         try {
@@ -14635,6 +14891,10 @@ function createCacheTelemetry({
           existing = null;
         }
 
+        if (existing && tracked) {
+          await refreshPill(identityKey, b).catch(() => {});
+          continue;
+        }
         if (existing) {
           const existingId =
             typeof existing.getAttribute === 'function'
@@ -14643,7 +14903,7 @@ function createCacheTelemetry({
           if (existingId && existingId !== identityKey) {
             await releaseTrackedPill(existingId);
             try {
-              if (typeof existing.remove === 'function') await existing.remove();
+              if (typeof existing.remove === 'function') await writeDom(() => existing.remove());
             } catch {
               // Ignore
             }
@@ -14657,7 +14917,7 @@ function createCacheTelemetry({
               ? await existing.getAttribute('x-jc-sig').catch(() => null)
               : null;
           try {
-            await renderBadge(existing, b, mode, prevSig);
+            await writeDom(() => renderBadge(existing, b, mode, prevSig));
           } catch {
             // Non-fatal
           }
@@ -14678,7 +14938,7 @@ function createCacheTelemetry({
             await pill.setAttribute('x-jc-badge', b.chatId);
             await pill.setAttribute('x-jc-id', identityKey);
           }
-          await renderBadge(pill, b, mode);
+          const sig = await renderBadge(pill, b, mode);
 
           let listenerId = null;
           if (typeof pill.addEventListener === 'function') {
@@ -14694,8 +14954,9 @@ function createCacheTelemetry({
           }
 
           if (typeof hostParent.appendChild === 'function') {
-            await hostParent.appendChild(pill);
-            domPillRegistry.set(identityKey, { pill, listenerId, chatId: b.chatId, identityKey });
+            await writeDom(() => hostParent.appendChild(pill));
+            domPillRegistry.set(identityKey, { pill, listenerId, chatId: b.chatId, sig, badge: b });
+            if (!isBadgeActive() || epoch !== configEpoch) await releaseTrackedPill(identityKey);
           }
         } catch {
           // Non-fatal
@@ -14705,7 +14966,7 @@ function createCacheTelemetry({
       domReconciling = false;
       if (domReconcilePending && !disposed) {
         domReconcilePending = false;
-        scheduleDomReconcile(DOM_RECONCILE_DEBOUNCE_MS);
+        scheduleDomReconcile(0);
       }
     }
   }
@@ -14716,8 +14977,7 @@ function createCacheTelemetry({
       return false;
     }
     if (domPermissionState === 'granted' && rootDoc) {
-      await startDomObserver();
-      scheduleDomReconcile(0);
+      await reconcileDomBadges();
       return true;
     }
     const epoch = configEpoch;
@@ -14738,7 +14998,6 @@ function createCacheTelemetry({
       }
       rootDoc = doc;
       domPermissionState = 'granted';
-      await startDomObserver();
       await reconcileDomBadges();
       return true;
     } catch {
@@ -14787,11 +15046,16 @@ function createCacheTelemetry({
     persistBadges();
     const storedEntry = idx >= 0 ? badges[idx] : mergedEntry;
     const identityKey = getBadgeIdentity(storedEntry);
-    if (peekMobile && identityKey) {
+    if (peekMobile && identityKey && isDomBadge(storedEntry)) {
+      if (!domBadgeState.has(identityKey)) mobile = null;
       triggerMobilePeek(identityKey);
     }
     if (domPermissionState === 'granted' && rootDoc) {
-      scheduleDomReconcile(0);
+      if (badges.some(isDomBadge)) scheduleDomReconcile(0);
+      else if (observerStart || domObserver || resizeHandler || domPillRegistry.size) {
+        void stopDomObserver();
+        void clearDomBadges();
+      }
     }
   };
 
@@ -15016,13 +15280,52 @@ function createCacheTelemetry({
     }
   }
 
-  function observeOutbound({ scopeKey, messages, outcome, settings, prevScopeState = null }) {
+  function trackRebase(scopeKey, outcome, requestReason, ttlSeconds, nowMs) {
+    if (REBASE_HISTORY_SKIPS.has(outcome) || REBASE_HISTORY_SKIPS.has(requestReason)) return null;
+
+    let prev = rebaseHistory.get(scopeKey);
+    if (prev && ttlSeconds > 0 && nowMs - prev.at >= ttlSeconds * 1000) prev = null;
+
+    if (outcome === 'auto_rebase' && requestReason !== 'implicit_ttl_expired') {
+      setBounded(rebaseHistory, scopeKey, { gap: 0, at: nowMs }, MAX_SCOPES);
+      if (!prev) return null;
+      return prev.gap === 0 ? 'consecutive' : 'alternating';
+    }
+
+    // Only one successful, non-rebase turn can bridge two rebases.
+    if (prev?.gap === 0 && ['fast_path', 'relocated', 'frozen_noise_ignored'].includes(outcome)) {
+      setBounded(rebaseHistory, scopeKey, { gap: 1, at: nowMs }, MAX_SCOPES);
+    } else {
+      rebaseHistory.delete(scopeKey);
+    }
+    return null;
+  }
+
+  function observeOutbound({
+    scopeKey,
+    charIdx,
+    chatIdx,
+    messages,
+    outcome = 'unknown',
+    requestReason = null,
+    settings,
+    prevScopeState = null,
+  }) {
     if (settings) configure(settings);
+    if (isBadgeActive()) rememberScope(charIdx, chatIdx, scopeKey);
     const room = getRoomId(scopeKey);
+    const uploadInfo = { outcome, requestReason, rebasePattern: null };
     if (!masterEnabled || disposed) {
-      return { room, attempt: null, outbound: null };
+      return { room, attempt: null, outbound: null, uploadInfo };
     }
     const nowMs = nowFn();
+    uploadInfo.rebasePattern = trackRebase(
+      scopeKey,
+      outcome,
+      requestReason,
+      settings?.implicitTtlSeconds,
+      nowMs
+    );
     pruneAttempts(nowMs);
     const snap = teleSnapshotMessages(messages);
     const prev =
@@ -15048,7 +15351,7 @@ function createCacheTelemetry({
         room,
         scopeKey,
         startedAt: nowMs,
-        outcome: String(outcome || 'unknown'),
+        uploadInfo,
         autoUploadLogs: settings?.autoUploadLogs === true && settings.debugLogging !== false,
         outbound,
         snap,
@@ -15066,7 +15369,7 @@ function createCacheTelemetry({
       setBounded(pendingAttempts, attempt.attempt, attempt, MAX_PENDING_ATTEMPTS);
       latestAttemptByScope.set(scopeKey, attempt.attempt);
     }
-    return { room, attempt: attemptSeq, outbound };
+    return { room, attempt: attemptSeq, outbound, uploadInfo };
   }
 
   function notifyCacheUsage(att, entry) {
@@ -15075,7 +15378,7 @@ function createCacheTelemetry({
       .then(() =>
         onCacheUsageLogged({
           ...entry.details,
-          outcome: att.outcome,
+          ...att.uploadInfo,
           autoUploadLogs: att.autoUploadLogs,
           outboundPrefixCharPct: att.outbound?.prefixCharPct,
         })
@@ -15083,7 +15386,15 @@ function createCacheTelemetry({
       .catch(() => {});
   }
 
-  async function runScan({ preferredScopeKey = null, finalizeUnavailable = false } = {}) {
+  // Keep the first useful scan when a retry sees only previously rejected responses.
+  function matchDiagRank(d) {
+    if (d.timePass) return 4 + d.maxOverlap;
+    if (d.wireShapes.length) return 3;
+    if (d.unparsed.total || d.skippedPending) return 2;
+    return d.total ? 1 : 0;
+  }
+
+  async function runScan({ preferredScopeKey = null, finalizeUnavailable = false, trigger = 'manual' } = {}) {
     if (!isTelemetryActive()) return { ok: false, reason: 'disabled', matched: 0 };
     if (permissionState !== 'granted') {
       return { ok: false, reason: permissionState, matched: 0 };
@@ -15111,6 +15422,16 @@ function createCacheTelemetry({
         pruneAttempts(nowMs);
 
         const entries = Array.isArray(rawLogs) ? rawLogs : [];
+        const scan = {
+          total: entries.length,
+          skippedOwn: 0,
+          skippedHttp: 0,
+          skippedSeen: 0,
+          skippedPending: 0,
+          parsedWire: 0,
+          unparsed: { total: 0, input: 0, prompt_chat: 0, empty: 0, other: 0 },
+          trigger,
+        };
         let matchedCount = 0;
         let sawPending = false;
         let sawAmbiguous = false;
@@ -15124,11 +15445,31 @@ function createCacheTelemetry({
         for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
           const entry = entries[idx];
           if (!entry || typeof entry !== 'object') continue;
-          if (teleIsOwnSystemOneUrl(entry.url, customEndpoint)) continue;
-          if (typeof entry.status === 'number' && entry.status >= 400) continue;
+          if (teleIsOwnSystemOneUrl(entry.url, customEndpoint)) {
+            scan.skippedOwn += 1;
+            continue;
+          }
+          if (typeof entry.status === 'number' && entry.status >= 400) {
+            scan.skippedHttp += 1;
+            continue;
+          }
 
-          const wire = extractWireMessages(entry.body);
-          if (!wire || !Array.isArray(wire.messages) || wire.messages.length === 0) continue;
+          const obj = teleSafeJsonParse(entry.body);
+          const wire = extractWireMessages(obj);
+          if (!wire?.messages.length) {
+            if (obj?.state && Array.isArray(obj.questions)) {
+              scan.skippedOwn += 1;
+              continue;
+            }
+            const counts = scan.unparsed;
+            counts.total += 1;
+            if (obj && Object.hasOwn(obj, 'input')) counts.input += 1;
+            else if (obj && Object.hasOwn(obj, 'prompt_chat')) counts.prompt_chat += 1;
+            else if (entry.body == null || (typeof entry.body === 'string' && !entry.body.trim())) counts.empty += 1;
+            else counts.other += 1;
+            continue;
+          }
+          scan.parsedWire += 1;
 
           const wireSnap = teleSnapshotMessages(wire.messages);
           const wireSeqHash = teleSeqHash(wireSnap);
@@ -15137,6 +15478,7 @@ function createCacheTelemetry({
 
           const usage = parseServerUsage(entry.response);
           if (usage.pending) {
+            scan.skippedPending += 1;
             sawPending = true;
             for (const att of pendingAttempts.values()) {
               if (
@@ -15150,7 +15492,10 @@ function createCacheTelemetry({
           }
 
           const key = entryKey(entry, usage);
-          if (seenResponses.has(key) || scanKeys.has(key)) continue;
+          if (seenResponses.has(key) || scanKeys.has(key)) {
+            scan.skippedSeen += 1;
+            continue;
+          }
           scanKeys.add(key);
 
           wireEntries.push({
@@ -15168,6 +15513,32 @@ function createCacheTelemetry({
 
         const resolution = resolveCandidates(wireEntries, preferredScopeKey, reservedPendingAttempts);
         if (resolution.sawAmbiguous) sawAmbiguous = true;
+
+        const matchDiag = (att) => {
+          const diag = { ...scan, timePass: 0, attAnchors: att.anchors.size, maxOverlap: 0, wireShapes: [] };
+          for (let i = wireEntries.length - 1; i >= 0; i -= 1) {
+            const owner = resolution.assigned.get(i);
+            if (owner && owner !== att) continue;
+            const { wire, wireSnap, wireAnchors, ts } = wireEntries[i];
+            if (!owner && diag.wireShapes.length < 3) {
+              diag.wireShapes.push([wire.format, wireSnap.length, teleLeadSystemCount(wireSnap)]);
+            }
+            if (!withinAttemptTime(att, ts)) continue;
+            diag.timePass += 1;
+            let overlap = 0;
+            for (const a of wireAnchors) if (att.anchors.has(a)) overlap += 1;
+            diag.maxOverlap = Math.max(diag.maxOverlap, overlap);
+          }
+          return diag;
+        };
+        const assigned = new Set(resolution.assigned.values());
+        for (const att of pendingAttempts.values()) {
+          if (assigned.has(att) || att.loggedUnavailable) continue;
+          const diag = matchDiag(att);
+          if (!att.matchDiag || matchDiagRank(diag) > matchDiagRank(att.matchDiag)) {
+            att.matchDiag = diag;
+          }
+        }
 
         // Mark completed non-ambiguous unmatched entries as seen so auxiliary/stale logs
         // can never be stolen by a subsequent turn.
@@ -15260,6 +15631,7 @@ function createCacheTelemetry({
             model,
             evidence: usage.evidence,
             ...(usage.reason ? { reason: usage.reason } : {}),
+            ...(usage.evidence === 'unavailable' ? { matchDiag: matchDiag(att) } : {}),
             promptTokens: usage.promptTokens ?? null,
             cachedTokens: usage.cachedTokens ?? null,
             cacheWriteTokens: usage.cacheWriteTokens ?? null,
@@ -15328,6 +15700,7 @@ function createCacheTelemetry({
                   room: target.room,
                   attempt: target.attempt,
                   evidence: 'unavailable',
+                  matchDiag: target.matchDiag,
                   reason,
                   hitPct: null,
                   promptTokens: null,
@@ -15408,6 +15781,7 @@ function createCacheTelemetry({
   function signalOutput(event = null, initialDelayMs = 0, fallbackText = '', opts = null) {
     if (disposed || !masterEnabled) return;
     const preferredScopeKey = extractScopeFromOutputEvent(event);
+    if (isBadgeActive()) rememberScope(event?.characterIndex, event?.chatIndex, preferredScopeKey);
     const meta = extractOutputMetaFromEvent(event);
     const outText = meta.text || (typeof fallbackText === 'string' ? fallbackText : '');
     const chatId = meta.chatId;
@@ -15507,6 +15881,13 @@ function createCacheTelemetry({
       const res = await runScan({
         preferredScopeKey,
         finalizeUnavailable: isLast,
+        trigger: ['chat_output', 'after_request', 'script_output'].includes(opts?.trigger)
+          ? opts.trigger
+          : event
+            ? 'chat_output'
+            : initialDelayMs > 0
+              ? 'script_output'
+              : 'after_request',
       });
       const targetResolved =
         watchedAttemptId != null
@@ -15611,16 +15992,18 @@ function createCacheTelemetry({
         void stopDomObserver();
         void clearDomBadges();
       } else {
-        void startDomObserver().then(() => scheduleDomReconcile(0));
+        scheduleDomReconcile(0);
       }
     }
   }
 
   function resetScope(scopeKey = null) {
+    activeScope = null;
     if (scopeKey) {
       clearTimerForKey(scopeKey);
       previousOutbound.delete(scopeKey);
       previousWire.delete(scopeKey);
+      rebaseHistory.delete(scopeKey);
       latestAttemptByScope.delete(scopeKey);
       lastOutboundByScope.delete(scopeKey);
       lastCompletedByScope.delete(scopeKey);
@@ -15630,6 +16013,7 @@ function createCacheTelemetry({
     } else {
       previousOutbound.clear();
       previousWire.clear();
+      rebaseHistory.clear();
       pendingAttempts.clear();
       latestAttemptByScope.clear();
       lastOutboundByScope.clear();
@@ -15658,6 +16042,7 @@ function createCacheTelemetry({
 
   function dispose() {
     disposed = true;
+    activeScope = null;
     configEpoch += 1;
     clearAllTimers();
     const docToClear = rootDoc;
@@ -15666,6 +16051,7 @@ function createCacheTelemetry({
     pendingAttempts.clear();
     previousOutbound.clear();
     previousWire.clear();
+    rebaseHistory.clear();
     latestAttemptByScope.clear();
     lastOutboundByScope.clear();
     lastCompletedByScope.clear();
@@ -15676,6 +16062,7 @@ function createCacheTelemetry({
     observeOutbound,
     signalOutput,
     decorateDisplay,
+    needsDisplayFallback,
     requestPermission,
     requestDomPermission,
     reconcileDomBadges,
@@ -15830,7 +16217,21 @@ function formatUsd(usd) {
   if (!Number.isFinite(n) || n <= 0) return '$0.000000';
   return `$${n.toFixed(6)}`;
 }
-function createSettingsUI(controller) {
+
+function mountBody(node) {
+  if (typeof document.body.replaceChildren === 'function') {
+    document.body.replaceChildren(node);
+  } else {
+    document.body.textContent = '';
+    document.body.appendChild(node);
+  }
+}
+function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
+  let isOpen = false;
+  let renderSeq = 0;
+  let cancelLoad;
+  let resetting = false;
+  let resetButton;
   let activeTab = 'settings';
   let statusBanner = null; // { tone: 'ok'|'err'|'warn'|'', text: string }
   let statusNode;
@@ -15881,20 +16282,96 @@ function createSettingsUI(controller) {
     }
   }
 
-  async function render() {
-    if (typeof document === 'undefined' || !document.body) return;
-    ensureStyles();
+  const isCurrent = (seq) => isOpen && seq === renderSeq;
 
-    const [
-      settings,
-      openrouterApiKey,
-      typesafeApiKey,
-      customApiKey,
-      storageKind,
-      stats,
-      logs,
-      currentScopeInfo,
-    ] = await Promise.all([
+  function nextRender() {
+    cancelLoad?.();
+    cancelLoad = null;
+    return ++renderSeq;
+  }
+
+  function cancelPending() {
+    isOpen = false;
+    nextRender();
+  }
+
+  function closeButton() {
+    return el('button', {
+      className: 'jc-btn',
+      type: 'button',
+      text: '닫기',
+      onClick: controller.closePanel,
+    });
+  }
+
+  function mountNotice(message, retry) {
+    statusNode = null;
+    uploadButtons.length = 0;
+    mountBody(
+      el('div', { className: 'jc-shell' }, [
+        el('header', { className: 'jc-header' }, [
+          el('h1', { className: 'jc-title', text: DISPLAY_NAME }),
+          closeButton(),
+        ]),
+        el('main', { className: 'jc-body' }, [
+          el('div', { className: 'jc-status', role: 'status', text: message }),
+          retry
+            ? el('button', {
+                className: 'jc-btn',
+                type: 'button',
+                text: '다시 시도',
+                onClick: () => render(),
+              })
+            : null,
+        ]),
+      ])
+    );
+  }
+
+  function renderLoading() {
+    mountNotice('불러오는 중…', false);
+  }
+
+  function renderError(message) {
+    mountNotice(message, true);
+  }
+
+  function open() {
+    if (typeof document === 'undefined' || !document.body) return null;
+    const seq = nextRender();
+    isOpen = true;
+    ensureStyles();
+    renderLoading();
+    return seq;
+  }
+
+  async function render() {
+    if (!isOpen) return;
+    const seq = nextRender();
+    const timeout = new Error('불러오기 시간이 초과되었습니다.');
+    let timer;
+    try {
+      const deadline = new Promise((resolve, reject) => {
+        cancelLoad = resolve;
+        timer = setTimeout(() => reject(timeout), uiLoadTimeoutMs);
+      });
+      const data = await Promise.race([loadData(), deadline]);
+      if (isCurrent(seq)) mountBody(buildShell(data));
+    } catch (err) {
+      if (!isCurrent(seq)) return;
+      try {
+        renderError(err === timeout ? timeout.message : '패널을 불러오지 못했습니다.');
+      } catch {
+        await controller.closePanel();
+      }
+    } finally {
+      clearTimeout(timer);
+      if (isCurrent(seq)) cancelLoad = null;
+    }
+  }
+
+  function loadData() {
+    return Promise.all([
       controller.getSettings(),
       controller.getApiKey('openrouter'),
       controller.getApiKey('typesafe'),
@@ -15904,6 +16381,37 @@ function createSettingsUI(controller) {
       controller.getLogs(),
       controller.getCurrentScopeSummary(),
     ]);
+  }
+
+  async function resetCurrent() {
+    if (!isOpen || resetting) return;
+    const seq = renderSeq;
+    resetting = true;
+    if (resetButton) resetButton.disabled = true;
+    try {
+      const res = await controller.manualResetCurrentScope();
+      if (!isCurrent(seq)) return;
+      setStatus('ok', `현재 채팅(${res.scopeKey})의 캐시 기준점을 초기화했습니다.`);
+      await render();
+    } catch {
+      if (isCurrent(seq)) setStatus('err', '기준점을 초기화하지 못했습니다.');
+    } finally {
+      resetting = false;
+      if (resetButton) resetButton.disabled = false;
+    }
+  }
+
+  function buildShell(data) {
+    const [
+      settings,
+      openrouterApiKey,
+      typesafeApiKey,
+      customApiKey,
+      storageKind,
+      stats,
+      logs,
+      currentScopeInfo,
+    ] = data;
     const apiKeys = {
       openrouter: openrouterApiKey,
       typesafe: typesafeApiKey,
@@ -15918,12 +16426,17 @@ function createSettingsUI(controller) {
           : 'OpenRouter';
     const activeModelBadge = resolveModelSlug(settings) || '모델 미설정';
 
-    document.body.textContent = '';
-
     const shell = el('div', { className: 'jc-shell' });
 
     // Header
     uploadButtons.length = 0;
+    resetButton = el('button', {
+      className: 'jc-btn',
+      type: 'button',
+      text: '기준점 초기화',
+      disabled: resetting,
+      onClick: resetCurrent,
+    });
     const header = el('header', { className: 'jc-header' }, [
       el('div', { className: 'jc-title-wrap' }, [
         el('h1', { className: 'jc-title', text: `${DISPLAY_NAME} v${VERSION}` }),
@@ -15937,25 +16450,9 @@ function createSettingsUI(controller) {
         }),
       ]),
       el('div', { className: 'jc-header-actions' }, [
-        el('button', {
-          className: 'jc-btn',
-          type: 'button',
-          text: '기준점 초기화',
-          onClick: async () => {
-            const res = await controller.manualResetCurrentScope();
-            setStatus('ok', `현재 채팅(${res.scopeKey})의 캐시 기준점을 초기화했습니다.`);
-            await render();
-          },
-        }),
+        resetButton,
         buildUploadButton(logs),
-        el('button', {
-          className: 'jc-btn',
-          type: 'button',
-          text: '닫기',
-          onClick: async () => {
-            await controller.closePanel();
-          },
-        }),
+        closeButton(),
       ]),
     ]);
     shell.appendChild(header);
@@ -16030,7 +16527,7 @@ function createSettingsUI(controller) {
 
     setUploadingLogs(uploadingLogs);
     shell.appendChild(body);
-    document.body.appendChild(shell);
+    return shell;
   }
 
   function getProviderMeta(provider) {
@@ -17105,19 +17602,18 @@ function createSettingsUI(controller) {
       list.appendChild(el('p', { className: 'jc-help', text: '기록된 진단 로그가 없습니다.' }));
     } else {
       for (const entry of logs) {
+        const severity = String(entry?.severity || 'info');
         const sevClass =
-          entry.severity === 'error'
-            ? 'jc-log-sev-error'
-            : entry.severity === 'warn'
-              ? 'jc-log-sev-warn'
-              : 'jc-log-sev-info';
+          severity === 'error' || severity === 'warn'
+            ? `jc-log-sev-${severity}`
+            : 'jc-log-sev-info';
         list.appendChild(
           el('div', { className: 'jc-log-item' }, [
             el('div', { className: 'jc-log-head' }, [
-              el('span', { className: sevClass, text: `[${entry.severity.toUpperCase()}] ${entry.event}` }),
-              el('span', { text: entry.time }),
+              el('span', { className: sevClass, text: `[${severity.toUpperCase()}] ${entry?.event || ''}` }),
+              el('span', { text: entry?.time || '' }),
             ]),
-            entry.details ? el('div', { text: JSON.stringify(entry.details) }) : null,
+            entry?.details ? el('div', { text: JSON.stringify(entry.details) }) : null,
           ])
         );
       }
@@ -17181,6 +17677,9 @@ function createSettingsUI(controller) {
   }
 
   return {
+    open,
+    isCurrent,
+    cancelPending,
     render,
     setStatus,
     setUploadingLogs,
@@ -17188,6 +17687,22 @@ function createSettingsUI(controller) {
 }
 
   // ===== src/main.js =====
+const EXPECTED_AUTO_REBASE_REASONS = new Set([
+  'implicit_ttl_expired',
+  'history_cutoff',
+  'delta_tokens_limit',
+  'delta_tokens_limit_projected',
+  'frozen_turns_limit',
+  'lorebook_pool_limit',
+  'past_chat_deleted',
+  'promotion_mode_changed',
+  'tail_optimization_toggled',
+  'dynamic_lorebook_baseline_upgrade',
+  'dynamic_lorebook_toggled',
+  'insert_position_changed',
+  'hook_order_stabilized',
+]);
+
 function summarizeMessageShape(messages) {
   const list = Array.isArray(messages) ? messages : [];
   let leadSys = 0;
@@ -17391,42 +17906,52 @@ function createJevcacheController(api, options = {}) {
   function maybeAutoUpload({
     autoUploadLogs,
     outcome,
+    requestReason,
+    rebasePattern,
     evidence,
     hitPct,
     wirePrefixCharPct,
     outboundPrefixCharPct,
   }) {
-    if (autoUploadLogs !== true) return;
+    if (autoUploadLogs !== true || outcome === 'baseline' || outcome === 'baseline_created') return;
+    if (outcome === 'fail_open' && requestReason === 'missing_api_key') return;
+    const rebase = outcome === 'auto_rebase';
+    if (rebase && requestReason === 'implicit_ttl_expired') return;
+    if (rebase && !rebasePattern && EXPECTED_AUTO_REBASE_REASONS.has(requestReason)) return;
+
     const lowPrefix = [wirePrefixCharPct, outboundPrefixCharPct].some(
       (pct) => Number.isFinite(pct) && pct < AUTO_UPLOAD_PREFIX_THRESHOLD
     );
-    // A reroll can also be baseline_created, but has a previous outbound prefix.
-    const baseline =
-      outcome === 'baseline' ||
-      (outcome === 'baseline_created' && outboundPrefixCharPct == null);
     const lowHit =
-      !baseline &&
       evidence === 'reported' &&
       Number.isFinite(hitPct) &&
       hitPct < AUTO_UPLOAD_CACHE_HIT_THRESHOLD;
-    if (!lowPrefix && !lowHit) return;
-    const reason =
-      lowPrefix && lowHit
-        ? 'low_prefix_and_cache_hit'
-        : lowPrefix
-          ? 'low_prefix'
-          : 'low_cache_hit';
+    let reason;
+    if (lowPrefix && lowHit) reason = 'low_prefix_and_cache_hit';
+    else if (lowPrefix) reason = 'low_prefix';
+    else if (lowHit) reason = 'low_cache_hit';
+    else if (rebasePattern) reason = `rebase_${rebasePattern}`;
+    else return;
     void uploadLogs({
       trigger: 'auto',
       reason,
-      metrics: { outboundPrefixCharPct, wirePrefixCharPct, hitPct },
+      metrics: {
+        outboundPrefixCharPct,
+        wirePrefixCharPct,
+        hitPct,
+        ...(rebase ? { rebaseReason: requestReason, rebasePattern } : {}),
+      },
     }).catch(() => {});
   }
 
-  function checkOutbound(settings, prefix) {
+  function checkOutbound(settings, { outbound, uploadInfo }) {
     if (settings.autoUploadLogs !== true || settings.debugLogging === false) return;
     if (settings.serverCacheTelemetry && telemetry.getStatus().permissionState === 'granted') return;
-    maybeAutoUpload({ autoUploadLogs: true, outboundPrefixCharPct: prefix?.prefixCharPct });
+    maybeAutoUpload({
+      ...uploadInfo,
+      autoUploadLogs: true,
+      outboundPrefixCharPct: outbound?.prefixCharPct,
+    });
   }
   const hookStatus = options.hookStatus || {
     registrationState: 'direct',
@@ -17527,7 +18052,7 @@ function createJevcacheController(api, options = {}) {
       const rawHash = rawMessagesHash(messages);
       const { leadSys: rawLeadSys, leadSysChars } = summarizeMessageShape(messages);
       const last = emitted.get(key);
-      const pass = async (reason, out, extra = null) => {
+      const pass = async (reason, out, extra = null, outObs = null) => {
         hookStatus.passthroughCount += 1;
         const logged = await storage
           .appendLog('info', 'request.passthrough', {
@@ -17538,7 +18063,7 @@ function createJevcacheController(api, options = {}) {
             ...(settings.debugLogging && extra ? extra : {}),
           })
           .catch(() => {});
-        if (logged && extra?.prefix) checkOutbound(settings, extra.prefix);
+        if (logged && outObs) checkOutbound(settings, outObs);
         return out;
       };
 
@@ -17596,8 +18121,11 @@ function createJevcacheController(api, options = {}) {
         const sealedOut = [...cloneMessages(restored ?? lead), ...tail.messages];
         const outObs = telemetry.observeOutbound({
           scopeKey: key,
+          charIdx: scope.charIdx,
+          chatIdx: scope.chatIdx,
           messages: sealedOut,
           outcome: 'reentrant_own_output_sealed',
+          requestReason: 'reentrant_own_output_sealed',
           settings,
           prevScopeState,
         });
@@ -17606,7 +18134,7 @@ function createJevcacheController(api, options = {}) {
           extra.attempt = outObs.attempt;
           extra.prefix = outObs.outbound;
         }
-        return pass('reentrant_own_output_sealed', sealedOut, extra);
+        return pass('reentrant_own_output_sealed', sealedOut, extra, outObs);
       }
 
       if (evaluateLightweightAuxiliaryGuard(messages, scope, prevScopeState, modelMode)) {
@@ -17650,13 +18178,17 @@ function createJevcacheController(api, options = {}) {
           : null;
       if (recent && recent.key === cacheKey && nowMs - recent.at <= RECENT_REQUEST_TTL_MS) {
         const replayed = cloneMessages(recent.messages);
-        telemetry.observeOutbound({
+        const outObs = telemetry.observeOutbound({
           scopeKey: key,
+          charIdx: scope.charIdx,
+          chatIdx: scope.chatIdx,
           messages: replayed,
           outcome: 'recent_replay',
+          requestReason: 'recent_replay',
           settings,
           prevScopeState,
         });
+        checkOutbound(settings, outObs);
         return replayed;
       }
 
@@ -17790,8 +18322,11 @@ function createJevcacheController(api, options = {}) {
 
       const outObs = telemetry.observeOutbound({
         scopeKey: key,
+        charIdx: scope.charIdx,
+        chatIdx: scope.chatIdx,
         messages: result.messages,
         outcome: result.outcome,
+        requestReason: result.reason ?? null,
         settings,
         prevScopeState,
       });
@@ -17834,6 +18369,9 @@ function createJevcacheController(api, options = {}) {
                         negOffset: d.negOffset,
                         action: d.action,
                         role: d.hoistRole,
+                        ...(['append_only', 'replace_state', 'retrieval_set', 'static_reference'].includes(d.updateMode)
+                          ? { updateMode: d.updateMode }
+                          : {}),
                         conf: Number((d.actionConfidence || 0).toFixed(2)),
                         recency: Number((d.recencyProb || 0).toFixed(2)),
                       })),
@@ -17860,7 +18398,7 @@ function createJevcacheController(api, options = {}) {
               }
             : null,
         });
-        if (logged) checkOutbound(settings, outObs.outbound);
+        if (logged) checkOutbound(settings, outObs);
       }
 
       if (onRequestCompleted) {
@@ -17891,13 +18429,30 @@ function createJevcacheController(api, options = {}) {
     }
   }
 
+  const pendingResets = new Map();
+
   async function manualResetCurrentScope() {
-    const settings = await storage.getSettings();
-    const scope = await resolveChatScope(api, [], settings);
-    await storage.deleteScopeState(scope.scopeKey);
-    recentRawCache.clear();
-    emitted.delete(scope.scopeKey);
-    telemetry.resetScope(scope.scopeKey);
+    const scope = await resolveScopeIdentity(api);
+    const { scopeKey } = scope;
+    if (pendingResets.has(scopeKey)) return pendingResets.get(scopeKey);
+    const prior = pendingByScope.get(scopeKey) || Promise.resolve();
+    const reset = prior.then(async () => {
+      await storage.deleteScopeState(scopeKey);
+      recentRawCache.delete(scopeKey);
+      emitted.delete(scopeKey);
+      telemetry.resetScope(scopeKey);
+      return scope;
+    });
+    // Only the reset caller should receive a deletion error.
+    const done = reset.catch(() => {});
+    pendingByScope.set(scopeKey, done);
+    pendingResets.set(scopeKey, reset);
+    try {
+      await reset;
+    } finally {
+      pendingResets.delete(scopeKey);
+      if (pendingByScope.get(scopeKey) === done) pendingByScope.delete(scopeKey);
+    }
     if (onManualReset) {
       try {
         await onManualReset();
@@ -17905,16 +18460,20 @@ function createJevcacheController(api, options = {}) {
         // Ignore hook rebind errors during manual reset
       }
     }
-    await storage.updateStats((st) => {
-      st.manualRebaseCount += 1;
-    });
-    await storage.appendLog('info', 'scope.manual_reset', { scopeKey: scope.scopeKey });
+    await Promise.allSettled([
+      storage.updateStats((st) => {
+        st.manualRebaseCount += 1;
+      }),
+      storage.appendLog('info', 'scope.manual_reset', { scopeKey }),
+    ]);
     return scope;
   }
 
   async function getCurrentScopeSummary() {
-    const settings = await storage.getSettings();
-    const scope = await resolveChatScope(api, [], settings);
+    const scope = await resolveScopeIdentity(api);
+    // A quick reopen must not display the snapshot being deleted.
+    const reset = pendingResets.get(scope.scopeKey);
+    if (reset) await reset.catch(() => {});
     const state = await storage.getScopeState(scope.scopeKey);
     if (!state || !state.ledger) return null;
     const slots = Object.values(state.blueprint?.slots || {});
@@ -17947,7 +18506,7 @@ function createJevcacheController(api, options = {}) {
     handleBeforeRequest,
     handleChatOutput: (event) => {
       try {
-        telemetry.signalOutput(event, 0);
+        telemetry.signalOutput(event, 0, '', { trigger: 'chat_output' });
       } catch {
         // Ignore telemetry errors
       }
@@ -17955,7 +18514,9 @@ function createJevcacheController(api, options = {}) {
     handleAfterRequest: (content, type) => {
       try {
         if (!type || type === 'model') {
-          telemetry.signalOutput(null, 0, typeof content === 'string' ? content : '');
+          telemetry.signalOutput(null, 0, typeof content === 'string' ? content : '', {
+            trigger: 'after_request',
+          });
         }
       } catch {
         // Ignore telemetry errors
@@ -17965,6 +18526,7 @@ function createJevcacheController(api, options = {}) {
     handleScriptOutput: (content) => {
       try {
         telemetry.signalOutput(null, 600, typeof content === 'string' ? content : '', {
+          trigger: 'script_output',
           allowUnscopedDisplayBind: true,
         });
       } catch {
@@ -17974,15 +18536,19 @@ function createJevcacheController(api, options = {}) {
     },
     handleDisplay: async (content) => {
       try {
-        const cfg = await storage.getSettings();
-        return await telemetry.decorateDisplay(content, cfg);
+        if (!telemetry.needsDisplayFallback()) return content;
+        return await telemetry.decorateDisplay(content);
       } catch {
         return content;
       }
     },
     configureTelemetry: (cfg) => telemetry.configure(cfg),
     requestFetchLogsPermission: () => telemetry.requestPermission(),
-    requestDomBadgePermission: () => telemetry.requestDomPermission(),
+    async requestDomBadgePermission() {
+      const granted = await telemetry.requestDomPermission();
+      await options.syncDisplay?.();
+      return granted;
+    },
     reconcileDomBadges: () => telemetry.reconcileDomBadges(),
     scanServerCacheNow: () => telemetry.scanNow(),
     waitForTelemetryIdle: () => telemetry.waitForIdle(),
@@ -17997,7 +18563,7 @@ function createJevcacheController(api, options = {}) {
       if (saved.enabled !== false && saved.showResponseBadge !== false) {
         const st = telemetry.getStatus();
         if (st.domPermissionState === 'prompt') {
-          void telemetry.requestDomPermission().catch(() => {});
+          void controller.requestDomBadgePermission().catch(() => {});
         }
       }
       return saved;
@@ -18080,19 +18646,26 @@ function createJevcacheController(api, options = {}) {
       return res;
     },
     async openPanel() {
-      if (api && typeof api.showContainer === 'function') {
-        await api.showContainer('fullscreen');
+      if (options.isUnloaded?.()) return;
+      let seq;
+      try {
+        seq = ui.open();
+        if (seq == null) return;
+        await api?.showContainer?.('fullscreen');
+        if (ui.isCurrent(seq)) await ui.render();
+      } catch {
+        if (seq == null || ui.isCurrent(seq)) await controller.closePanel();
       }
-      await ui.render();
     },
     async closePanel() {
+      ui.cancelPending();
       if (api && typeof api.hideContainer === 'function') {
         await api.hideContainer();
       }
     },
   };
 
-  const ui = createSettingsUI(controller);
+  const ui = createSettingsUI(controller, options);
   return controller;
 }
 
@@ -18200,10 +18773,38 @@ async function initJevcachePlugin(options = {}) {
 
   const rebindBeforeRequestToEnd = () => bind(true);
   const startupRebind = () => (!started ? bind(true) : false);
+  const registeredHooks = {
+    chatOutput: false,
+    afterRequest: false,
+    scriptOutput: false,
+    display: false,
+  };
+  // Serialize permission retries with unload, including an in-flight add.
+  let displaySync = Promise.resolve();
+  function syncDisplay() {
+    displaySync = displaySync
+      .then(async () => {
+        if (!controller) return;
+        const state = controller.getTelemetryStatus().domPermissionState;
+        const want = !unloaded && (state === 'denied' || state === 'unavailable');
+        if (want === registeredHooks.display) return;
+        const method = want ? 'addRisuScriptHandler' : 'removeRisuScriptHandler';
+        if (
+          typeof api[method] === 'function' &&
+          (await api[method]('display', controller.handleDisplay)) !== false
+        ) {
+          registeredHooks.display = want;
+        }
+      })
+      .catch(() => {});
+    return displaySync;
+  }
 
   controller = createJevcacheController(api, {
     ...options,
     hookStatus,
+    isUnloaded: () => unloaded,
+    syncDisplay,
     getHookOrder: () => (rebindCount > 0 ? `tail_rebound_${rebindCount}` : 'initial'),
     onRequestStarted: () => {
       started = true;
@@ -18219,6 +18820,14 @@ async function initJevcachePlugin(options = {}) {
     },
   });
   const registeredUiIds = [];
+  const rememberUiPart = (part) => {
+    const id = typeof part === 'string' ? part : part?.id;
+    if (typeof id === 'string' && id) registeredUiIds.push(id);
+  };
+  const openSettings = () => {
+    if (unloaded) return;
+    return controller.openPanel();
+  };
 
   // Register UI parts first so sibling plugins have extra time to register beforeRequest hooks
   // before Jevcache attaches to the tail of RisuAI's beforeRequest Set.
@@ -18226,12 +18835,12 @@ async function initJevcachePlugin(options = {}) {
     try {
       const id = await api.registerSetting(
         DISPLAY_NAME,
-        () => controller.openPanel(),
+        openSettings,
         '',
         'none',
         'jevcache:settings'
       );
-      if (id) registeredUiIds.push(id);
+      rememberUiPart(id);
     } catch {
       // Ignore if host setting registration signature differs
     }
@@ -18247,9 +18856,9 @@ async function initJevcachePlugin(options = {}) {
           location: 'chat',
           id: 'jevcache-open-chat',
         },
-        () => controller.openPanel()
+        openSettings
       );
-      if (openBtnId) registeredUiIds.push(openBtnId);
+      rememberUiPart(openBtnId);
 
       const resetBtnId = await api.registerButton(
         {
@@ -18260,10 +18869,15 @@ async function initJevcachePlugin(options = {}) {
           id: 'jevcache-reset-chat',
         },
         async () => {
-          await controller.manualResetCurrentScope();
+          if (unloaded) return;
+          try {
+            await controller.manualResetCurrentScope();
+          } catch {
+            if (!unloaded) await controller.logHook('scope.manual_reset_failed', 'storage_error');
+          }
         }
       );
-      if (resetBtnId) registeredUiIds.push(resetBtnId);
+      rememberUiPart(resetBtnId);
     } catch {
       // Ignore if chat menu button registration is unavailable
     }
@@ -18273,12 +18887,6 @@ async function initJevcachePlugin(options = {}) {
   if (bootSettings) {
     controller.configureTelemetry(bootSettings);
   }
-  const registeredHooks = {
-    chatOutput: false,
-    afterRequest: false,
-    scriptOutput: false,
-    display: false,
-  };
 
   const boundReplacer = await bind(false);
   if (boundReplacer) {
@@ -18325,15 +18933,7 @@ async function initJevcachePlugin(options = {}) {
     }
   }
 
-  if (!unloaded && typeof api.addRisuScriptHandler === 'function') {
-    try {
-      if ((await api.addRisuScriptHandler('display', controller.handleDisplay)) !== false) {
-        registeredHooks.display = true;
-      }
-    } catch {
-      // Ignore if display script handler unavailable
-    }
-  }
+  await syncDisplay();
 
   void (async () => {
     if (
@@ -18364,7 +18964,10 @@ async function initJevcachePlugin(options = {}) {
         clearTimeout(t);
       }
       activeTimers.clear();
-      const cleanupTasks = [controller.disposeTelemetry()];
+      const cleanupTasks = [controller.closePanel(), controller.disposeTelemetry()];
+      if (typeof api.unregisterUIPart === 'function') {
+        cleanupTasks.push(...registeredUiIds.map(async (id) => api.unregisterUIPart(id)));
+      }
       if (typeof api.removeRisuReplacer === 'function') {
         cleanupTasks.push(api.removeRisuReplacer('beforeRequest', controller.handleBeforeRequest));
         if (registeredHooks.afterRequest) {
@@ -18378,20 +18981,9 @@ async function initJevcachePlugin(options = {}) {
         if (registeredHooks.scriptOutput) {
           cleanupTasks.push(api.removeRisuScriptHandler('output', controller.handleScriptOutput));
         }
-        if (registeredHooks.display) {
-          cleanupTasks.push(api.removeRisuScriptHandler('display', controller.handleDisplay));
-        }
+        cleanupTasks.push(syncDisplay());
       }
       await Promise.allSettled(cleanupTasks);
-      if (typeof api.unregisterUIPart === 'function') {
-        for (const id of registeredUiIds) {
-          try {
-            await api.unregisterUIPart(id);
-          } catch {
-            // Ignore unload cleanup errors
-          }
-        }
-      }
     });
   }
 
