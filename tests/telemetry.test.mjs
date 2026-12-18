@@ -1,0 +1,1260 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { DEFAULT_SETTINGS, VERSION } from '../src/config.js';
+import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
+import { processRequestTurn } from '../src/rebuilder.js';
+import {
+  compareOutboundPrefix,
+  extractDisplayKeys,
+  extractWireMessages,
+  formatResponseBadgeHtml,
+  parseServerUsage,
+} from '../src/telemetry.js';
+
+function makeMapDriver(map) {
+  return {
+    async getItem(k) {
+      return map.has(k) ? map.get(k) : null;
+    },
+    async setItem(k, v) {
+      map.set(k, v);
+      return true;
+    },
+    async removeItem(k) {
+      map.delete(k);
+    },
+  };
+}
+
+function makeMockJevFetch() {
+  return async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    const questions = Array.isArray(body.questions) ? body.questions : [];
+    const answers = questions.map((q) => {
+      const n = Array.isArray(q.choices) ? q.choices.length : 2;
+      const scores = new Array(n).fill(0.02);
+      scores[0] = 0.94;
+      return { scores };
+    });
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          model: 'typesafe/jev-1.16-20261216',
+          answers,
+          usage: { prompt_tokens: 100, cost: 0.0001 },
+        });
+      },
+    };
+  };
+}
+
+const sys = (content, props = {}) => ({ role: 'system', content, ...props });
+const usr = (content, props = {}) => ({ role: 'user', content, ...props });
+const bot = (content, props = {}) => ({ role: 'assistant', content, ...props });
+
+test('v0.6.0-A: rescued active user memo enables 12-chapter assistant-only cutoff across consecutive turns while preserving mixed-history behavior', async () => {
+  const n = 12;
+  const preBase = Array.from({ length: 24 }, (_, i) => sys(`sys-rule-${i} ` + 'z'.repeat(2400)));
+  const post = [sys('post-card')];
+  const unfolding = bot('(The input below is message #0; the response continues from it.) </unfolding>');
+
+  let prev = null;
+  for (let t = 0; t <= 3; t += 1) {
+    const seq = Array.from({ length: n + t }, (_, i) => [`u${i * 2 + 1}`, `a${i + 1}`]).flat();
+    const u = `u${2 * n + 1 + 2 * t}`;
+    seq.push(u);
+    const ids = new Set(seq);
+    const pre = structuredClone(preBase);
+    pre[11].content = Array.from(
+      { length: 4 },
+      (_, i) => `summary-${i}: ${String.fromCharCode(65 + t).repeat(1200)}\nfixed-${i}`
+    ).join('\n');
+    const hist = Array.from({ length: n }, (_, i) =>
+      bot(`chapter-${i + 1 + t} `.padEnd(11000, 'c'), { memo: `a${i + 1 + t}`, removable: true })
+    );
+    // Active user has NO memo and NO removable — rescued purely via chatMeta.lastActiveUserData!
+    const userText = `write next chapter ${u}`;
+    const user = usr(userText);
+    const raw = [...pre, ...hist, unfolding, user, ...post];
+    const meta = {
+      allChatIds: ids,
+      chatIdToIndex: new Map(seq.map((id, idx) => [id, idx])),
+      disabledChatIds: new Set(),
+      storeMessageCount: ids.size,
+      lastActiveUserData: userText,
+      lastActiveUserChatId: u,
+    };
+
+    const res = await processRequestTurn({
+      scopeKey: 'v060-a-rescued',
+      currRawMessages: raw,
+      prevScopeState: prev,
+      hostContextBudget: 270_000,
+      chatMessageIds: ids,
+      liveChatMessageIds: ids,
+      chatMeta: meta,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging: true,
+        tailOptimizationEnabled: false,
+        dynamicLorebookIsolation: false,
+      },
+      apiKey: 'sk-or-v1-test',
+      nowMs: 100_000 + t * 60_000,
+      evaluateJevFn: async ({ hunks }) => ({
+        ok: true,
+        callCount: 1,
+        decisions: hunks.map((h) => ({
+          hunkId: h.id,
+          action: 'relocate_to_tail',
+          actionConfidence: 0.95,
+          boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+          sourceCategory: 'memory_summary',
+          contradictionProb: 0.1,
+          priorityScore: 1,
+        })),
+      }),
+    });
+
+    if (t === 1) {
+      assert.equal(res.reason, 'history_cutoff', 'rescued active user must trigger 12-chapter cutoff');
+      assert.deepEqual(res.nextScopeState.historyCutoff, { key: 'id:a10', pinned: 0, chapters: true });
+      assert.equal(res.diag.historyCutoffRemoved, 8);
+    } else if (t >= 2) {
+      assert.equal(res.prefixPreserved, true, `turn ${t} must preserve prefix`);
+      assert.equal(res.nextScopeState.historyCutoff?.key, 'id:a10');
+      assert.ok(res.diag.prevSuffixTok < 2049, `turn ${t} prevSuffixTok must stay below deadzone`);
+    }
+    prev = res.nextScopeState;
+  }
+});
+
+test('v0.6.0-B: zero-PII cutoffDiag pinpoints rewritten chapters, overlap breaks, shape failures, and short histories', async () => {
+  const pre = Array.from({ length: 10 }, (_, i) => sys(`rule-${i} ` + 'z'.repeat(1600)));
+
+  const runCase = async (kind) => {
+    let prev = null;
+    for (let t = 0; t < 2; t += 1) {
+      const n = kind === 'short' ? 7 : 12;
+      const seq = Array.from({ length: n + t }, (_, i) => [`u${i * 2 + 1}`, `a${i + 1}`]).flat();
+      const u = `u${2 * n + 1 + 2 * t}`;
+      seq.push(u);
+      const ids = new Set(seq);
+      const hist = Array.from({ length: n }, (_, i) => {
+        const ch = i + 1 + t;
+        const prefix = kind === 'renumbered' ? `<${i + 1} date="2025-05-14"> ` : '';
+        const extra = kind === 'interior' && t === 1 && i === 4 ? ' EDITED' : '';
+        const role = kind === 'non_assistant' && ch === 3 ? 'user' : 'assistant';
+        const memo = kind === 'missing_memo' && ch === 3 ? 'firstMessage' : `a${ch}`;
+        return {
+          role,
+          content: `${prefix}chapter-${ch}${extra} `.padEnd(11000, 'c'),
+          memo,
+          removable: true,
+        };
+      });
+      const user = usr(`next ${u}`, { memo: u, removable: true });
+      const raw = [...pre, ...hist, user];
+      const meta = {
+        allChatIds: ids,
+        chatIdToIndex: new Map(seq.map((id, idx) => [id, idx])),
+        disabledChatIds: new Set(),
+        storeMessageCount: ids.size,
+        lastActiveUserData: user.content,
+        lastActiveUserChatId: u,
+      };
+      const res = await processRequestTurn({
+        scopeKey: `v060-b-${kind}`,
+        currRawMessages: raw,
+        prevScopeState: prev,
+        hostContextBudget: 270_000,
+        chatMessageIds: ids,
+        liveChatMessageIds: ids,
+        chatMeta: meta,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          debugLogging: true,
+          tailOptimizationEnabled: false,
+          dynamicLorebookIsolation: false,
+        },
+        apiKey: 'sk-or-v1-test',
+        nowMs: 100_000 + t * 10_000,
+      });
+      if (t === 1) return res.diag;
+      prev = res.nextScopeState;
+    }
+    return null;
+  };
+
+  const dRenum = await runCase('renumbered');
+  assert.equal(dRenum.cutoffDiag.stop, 'no_adjacent_pair');
+  assert.equal(dRenum.cutoffDiag.shape, 0);
+  assert.equal(dRenum.cutoffDiag.run, 12);
+  assert.equal(dRenum.cutoffDiag.shift, -1);
+  assert.equal(dRenum.cutoffDiag.rewritten, 11);
+
+  const dInterior = await runCase('interior');
+  assert.equal(dInterior.cutoffDiag.stop, 'overlap_changed');
+  assert.equal(dInterior.cutoffDiag.shift, 1);
+  assert.equal(dInterior.cutoffDiag.rewritten, 1);
+
+  const dNonAsst = await runCase('non_assistant');
+  assert.equal(dNonAsst.cutoffDiag.stop, 'no_unique_boundary');
+  assert.equal(dNonAsst.cutoffDiag.shape & 4, 4);
+  assert.equal(dNonAsst.cutoffDiag.rewritten, 0);
+
+  const dMissingMemo = await runCase('missing_memo');
+  assert.equal(dMissingMemo.cutoffDiag.stop, 'no_unique_boundary');
+  assert.equal(dMissingMemo.cutoffDiag.shape & 8, 8);
+
+  const dShort = await runCase('short');
+  assert.equal(dShort.cutoffDiag.stop, 'short_run');
+  assert.equal(dShort.cutoffDiag.run, 7);
+});
+
+test('v0.6.0-C: compareOutboundPrefix tracks exact offsets, mergedSeg, diffKind, pins, and A->B->B->A reentrant sequences', () => {
+  const lead = [sys('System A '.repeat(20)), sys('System B '.repeat(20)), sys('System C '.repeat(20))];
+  const body = '* 날짜: 2025-05-14 | 장소: 체육관\n본문 내용이 길게 이어집니다.';
+
+  // Baseline turn
+  const base = [...lead, bot(`<1 date="2025-05-14"> ${body}`), usr('hi', { cache_control: { type: 'ephemeral' } })];
+  const r0 = compareOutboundPrefix(null, base);
+  assert.equal(r0.prefixCharPct, null);
+  assert.equal(r0.segCount, 5);
+  assert.equal(r0.mergedSegCount, 3); // 3 leadSys collapsed to 1 + bot + usr
+  assert.equal(r0.pinCount, 1);
+  assert.equal(r0.firstDiff, null);
+
+  // Leading chapter tag only change (<1> -> <2> with identical attributes and body)
+  const tagOnly = [...lead, bot(`<2 date="2025-05-14"> ${body}`), usr('hi', { cache_control: { type: 'ephemeral' } })];
+  const rTag = compareOutboundPrefix(base, tagOnly);
+  assert.equal(rTag.firstDiff.seg, 4);
+  assert.equal(rTag.firstDiff.mergedSeg, 2);
+  assert.equal(rTag.firstDiff.offset, 1);
+  assert.equal(rTag.firstDiff.diffKind, 'leading_tag_only');
+  assert.equal(rTag.pinMoved, false);
+
+  // Content diff with exact shared prefix offset
+  const diffBody = [...lead, bot(`<1 date="2025-05-14"> * 날짜: 2025-05-14 | 장소: 탈의실`), usr('hi')];
+  const rCont = compareOutboundPrefix(base, diffBody);
+  assert.equal(rCont.firstDiff.diffKind, 'content_diff');
+  assert.equal(rCont.firstDiff.offset, '<1 date="2025-05-14"> * 날짜: 2025-05-14 | 장소: '.length);
+  assert.equal(rCont.pinMoved, true);
+  assert.ok(rCont.prevTailTok > 0);
+
+  // Role changed, inserted, removed
+  const rRole = compareOutboundPrefix(base, [...lead, usr(`<1 date="2025-05-14"> ${body}`), usr('hi')]);
+  assert.equal(rRole.firstDiff.diffKind, 'role_changed');
+
+  const rIns = compareOutboundPrefix(base, [...lead, usr('inserted'), ...base.slice(3)]);
+  assert.equal(rIns.firstDiff.diffKind, 'inserted');
+
+  const rRem = compareOutboundPrefix(base, [...lead, base[4]]);
+  assert.equal(rRem.firstDiff.diffKind, 'removed');
+
+  // Reentrant A -> B -> B -> A oscillation signature
+  const promptA = [sys('S0'.repeat(50)), usr('X'.repeat(800)), usr('Y'.repeat(800))];
+  const promptB = [sys('S0'.repeat(50)), sys('H1'.repeat(400)), sys('H2'.repeat(400)), usr('Y'.repeat(800))];
+  const ab = compareOutboundPrefix(promptA, promptB);
+  const bb = compareOutboundPrefix(promptB, promptB);
+  const ba = compareOutboundPrefix(promptB, promptA);
+  assert.ok(ab.prefixCharPct < 15);
+  assert.equal(bb.prefixCharPct, 100);
+  assert.ok(ba.prefixCharPct < 15);
+});
+
+test('v0.6.0-D: parseServerUsage & extractWireMessages handle OpenAI, OpenRouter, Gemini, Anthropic JSON/SSE and never turn missing usage into 0%', () => {
+  // 1. OpenAI SSE stream with final choices:[] usage + OpenRouter cost & cache_write
+  const oaiSse = [
+    'data: {"id":"gen-1","model":"google/gemini-4-neon","choices":[{"delta":{"content":"Hi"}}]}\n\n',
+    'data: {"id":"gen-1","model":"google/gemini-4-neon","choices":[],"usage":{"prompt_tokens":81402,"completion_tokens":4381,"cost":0.199,"prompt_tokens_details":{"cached_tokens":24355,"cache_write_tokens":1200},"completion_tokens_details":{"reasoning_tokens":2104}}}\n\n',
+    'data: [DONE]\n\n',
+  ].join('');
+  const uOai = parseServerUsage(oaiSse);
+  assert.equal(uOai.evidence, 'reported');
+  assert.equal(uOai.format, 'openai');
+  assert.equal(uOai.model, 'google/gemini-4-neon');
+  assert.equal(uOai.promptTokens, 81402);
+  assert.equal(uOai.cachedTokens, 24355);
+  assert.equal(uOai.cacheWriteTokens, 1200);
+  assert.equal(uOai.completionTokens, 4381);
+  assert.equal(uOai.reasoningTokens, 2104);
+  assert.equal(uOai.hitPct, 29.9);
+  assert.equal(uOai.costUsd, 0.199);
+
+  // 2. Gemini JSON array with usageMetadata
+  const gemArr = JSON.stringify([
+    { candidates: [{ content: { parts: [{ text: 'hello' }] } }] },
+    {
+      modelVersion: 'gemini-4-carbon',
+      responseId: 'gem-resp-2',
+      usageMetadata: {
+        promptTokenCount: 100000,
+        cachedContentTokenCount: 88000,
+        candidatesTokenCount: 1500,
+        thoughtsTokenCount: 900,
+      },
+    },
+  ]);
+  const uGem = parseServerUsage(gemArr);
+  assert.equal(uGem.evidence, 'reported');
+  assert.equal(uGem.format, 'gemini');
+  assert.equal(uGem.hitPct, 88);
+  assert.equal(uGem.reasoningTokens, 900);
+
+  // 3. Anthropic SSE merging message_start + message_delta with additive prompt denominator
+  const anthSse = [
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-4-5","usage":{"input_tokens":500,"cache_read_input_tokens":9000,"cache_creation_input_tokens":500}}}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":720}}\n\n',
+  ].join('');
+  const uAnth = parseServerUsage(anthSse);
+  assert.equal(uAnth.evidence, 'reported');
+  assert.equal(uAnth.format, 'anthropic');
+  assert.equal(uAnth.promptTokens, 10000);
+  assert.equal(uAnth.cachedTokens, 9000);
+  assert.equal(uAnth.cacheWriteTokens, 500);
+  assert.equal(uAnth.completionTokens, 720);
+  assert.equal(uAnth.hitPct, 90);
+
+  // 4. Missing cached_tokens -> unavailable (NEVER 0%!)
+  const uMissing = parseServerUsage(JSON.stringify({ id: 'gen-2', usage: { prompt_tokens: 5000, completion_tokens: 200 } }));
+  assert.equal(uMissing.evidence, 'unavailable');
+  assert.equal(uMissing.hitPct, null);
+
+  // 5. Explicit cached_tokens: 0 -> reported 0.0%
+  const uZero = parseServerUsage(JSON.stringify({ id: 'gen-3', usage: { prompt_tokens: 5000, prompt_tokens_details: { cached_tokens: 0 } } }));
+  assert.equal(uZero.evidence, 'reported');
+  assert.equal(uZero.hitPct, 0);
+
+  // 6. Streaming placeholders -> pending
+  assert.equal(parseServerUsage('Streamed Fetch').pending, true);
+  assert.equal(parseServerUsage('Streaming').pending, true);
+
+  // 7. Wire body extraction across OpenAI, double-encoded JSON, Gemini, Anthropic, and Jev System One rejection
+  assert.equal(extractWireMessages(JSON.stringify({ model: 'jev', state: {}, questions: [] })), null);
+  const dblEncoded = JSON.stringify(JSON.stringify({ model: 'google/gemini-4-neon', messages: [sys('S'), usr('U')] }));
+  assert.equal(extractWireMessages(dblEncoded).messages.length, 2);
+
+  const gemWire = extractWireMessages({
+    systemInstruction: { parts: [{ text: 'Sys' }] },
+    contents: [
+      { role: 'user', parts: [{ text: 'Hi' }] },
+      { role: 'model', parts: [{ text: 'Hello' }] },
+    ],
+  });
+  assert.equal(gemWire.format, 'gemini');
+  assert.deepEqual(gemWire.messages.map((m) => m.role), ['system', 'user', 'assistant']);
+
+  const anthWire = extractWireMessages({
+    model: 'claude-sonnet-4-5',
+    system: [{ type: 'text', text: 'Sys', cache_control: { type: 'ephemeral' } }],
+    messages: [{ role: 'user', content: 'Hello' }],
+  });
+  assert.equal(anthWire.format, 'anthropic');
+  assert.equal(anthWire.messages.length, 2);
+});
+
+test('v0.6.0-E/F/H/I: deferred streaming flush, multi-plugin/room correlation, zero-PII logs, and left-bottom [JC] display badge', async () => {
+  const local = new Map();
+  const plugin = new Map();
+  let fetchLogs = [];
+  let chatListeners = new Map();
+  let scriptHandlers = new Map();
+  let replacers = new Map();
+  let unloadFn = null;
+
+  const chat = {
+    id: 'chat-main-1',
+    message: [{ chatId: 'u1', role: 'user', data: '첫 번째 실제 질문 내용입니다.' }],
+  };
+  const api = {
+    pluginStorage: makeMapDriver(plugin),
+    getLocalPluginStorage: async () => makeMapDriver(local),
+    getCurrentCharacterIndex: async () => 0,
+    getCurrentChatIndex: async () => 0,
+    getCharacterFromIndex: async () => ({ chaId: 'char-main-1', name: '하은', chats: [chat] }),
+    getChatFromIndex: async () => chat,
+    getCurrentLorebookEntries: async () => [],
+    async requestPluginPermission(perm) {
+      return perm === 'replacer' || perm === 'fetchLogs';
+    },
+    async getFetchLogs() {
+      return fetchLogs;
+    },
+    async addRisuReplacer(type, fn) {
+      if (!replacers.has(type)) replacers.set(type, new Set());
+      replacers.get(type).add(fn);
+    },
+    async removeRisuReplacer(type, fn) {
+      replacers.get(type)?.delete(fn);
+    },
+    async addRisuChatListener(type, fn) {
+      if (!chatListeners.has(type)) chatListeners.set(type, new Set());
+      chatListeners.get(type).add(fn);
+    },
+    async removeRisuChatListener(type, fn) {
+      chatListeners.get(type)?.delete(fn);
+    },
+    async addRisuScriptHandler(type, fn) {
+      if (!scriptHandlers.has(type)) scriptHandlers.set(type, new Set());
+      scriptHandlers.get(type).add(fn);
+    },
+    async removeRisuScriptHandler(type, fn) {
+      scriptHandlers.get(type)?.delete(fn);
+    },
+    async onUnload(fn) {
+      unloadFn = fn;
+    },
+  };
+
+  let now = 500_000;
+  const ctrl = await initJevcachePlugin({
+    api,
+    fetchFn: makeMockJevFetch(),
+    nowFn: () => now,
+    rebindDelayMs: 0,
+    secondaryRebindDelayMs: 0,
+    postFirstReqDelayMs: 0,
+    autoRequestFetchLogs: false,
+  });
+  await ctrl.saveSettings({
+    ...DEFAULT_SETTINGS,
+    debugLogging: true,
+    tailOptimizationEnabled: false,
+    dynamicLorebookIsolation: false,
+  });
+  await ctrl.saveApiKey('sk-or-v1-secret-token-123456', 'openrouter');
+
+  // Pre-existing historical log before permission grant must be watermarked (ignored!)
+  fetchLogs = [
+    {
+      url: 'https://secret.proxy.example/v1/chat/completions',
+      status: 200,
+      timestamp: now - 10_000,
+      body: JSON.stringify({ model: 'google/gemini-4-neon', messages: [sys('stale')] }),
+      response: JSON.stringify({ id: 'stale-resp', usage: { prompt_tokens: 99999, prompt_tokens_details: { cached_tokens: 99999 } } }),
+    },
+  ];
+  assert.equal(await ctrl.requestFetchLogsPermission(), true);
+
+  // Turn 1 beforeRequest
+  const req1 = [
+    sys('World rules secret prompt body that must never leak into logs. '.repeat(10)),
+    usr('첫 번째 실제 질문 내용입니다.', { memo: 'u1', removable: true }),
+  ];
+  const out1 = await ctrl.handleBeforeRequest(req1, 'model');
+
+  // Interleave Jev System One call + BardWiki auxiliary call + streaming placeholder for main turn
+  const wireBody1 = JSON.stringify({ model: 'google/gemini-4-neon', messages: out1 });
+  fetchLogs = [
+    {
+      url: 'https://secret.proxy.example/v1/chat/completions',
+      status: 200,
+      timestamp: now + 50,
+      body: wireBody1,
+      response: 'Streamed Fetch',
+    },
+    {
+      url: 'https://openrouter.ai/api/alpha/decisions',
+      status: 200,
+      timestamp: now + 20,
+      body: JSON.stringify({ model: 'typesafe/jev-latest', state: {}, questions: [] }),
+      response: JSON.stringify({ answers: [] }),
+    },
+    {
+      url: 'https://bardwiki.private.host/v1/chat/completions',
+      status: 200,
+      timestamp: now + 10,
+      body: JSON.stringify({ model: 'google/gemini-4-neon', messages: [sys('BardWiki unrelated task')] }),
+      response: JSON.stringify({ id: 'bw-1', usage: { prompt_tokens: 5000, prompt_tokens_details: { cached_tokens: 4500 } } }),
+    },
+    ...fetchLogs,
+  ];
+
+  // Response finishes while fetchLog is still 'Streamed Fetch'
+  const reply1 = '<thought>internal</thought>\n조용한 체육관에 빗소리가 잔잔하게 울려 퍼졌다. 하은은 창밖을 바라보며 조용히 고개를 끄덕였다.';
+  chat.message.push({ chatId: 'a1', role: 'char', data: reply1 });
+  const outputEvt = {
+    char: { chaId: 'char-main-1' },
+    chat,
+    characterIndex: 0,
+    chatIndex: 0,
+    messageIndex: 1,
+  };
+  ctrl.handleChatOutput(outputEvt);
+  await ctrl.waitForTelemetryIdle();
+  // Not yet measured while placeholder
+  assert.equal((await ctrl.getStats()).serverUsageCount, 0);
+
+  // Now pipeFetchLog finishes flushing the SSE usage chunk!
+  fetchLogs[0].response = JSON.stringify({
+    id: 'resp-turn-1',
+    model: 'google/gemini-4-neon',
+    usage: {
+      prompt_tokens: 73443,
+      completion_tokens: 1200,
+      cost: 0.081,
+      prompt_tokens_details: { cached_tokens: 0 },
+    },
+  });
+  const scan1 = await ctrl.scanServerCacheNow();
+  assert.equal(scan1.matched, 1);
+
+  // Duplicate scan / duplicate afterRequest hook must NOT double-count!
+  ctrl.handleAfterRequest(reply1, 'model');
+  const scanDup = await ctrl.scanServerCacheNow();
+  assert.equal(scanDup.matched, 0);
+
+  // Turn 2: clean append with 87.7% real cache hit + sibling wire mutation detected!
+  now += 60_000;
+  chat.message.push({ chatId: 'u2', role: 'user', data: '두 번째 질문입니다.' });
+  const req2 = [
+    ...req1,
+    bot(reply1, { memo: 'a1', removable: true }),
+    usr('두 번째 질문입니다.', { memo: 'u2', removable: true }),
+  ];
+  const out2 = await ctrl.handleBeforeRequest(req2, 'model');
+
+  const reply2 = '그녀가 천천히 발걸음을 옮기며 연습실 중앙의 매트 위에 섰다. 부드러운 음악이 흐르기 시작했다.';
+  chat.message.push({ chatId: 'a2', role: 'char', data: reply2 });
+
+  // Sibling plugin appended a card AFTER Jevcache on the wire
+  const wireMsgs2 = [...out2, usr('Trailing sibling wire note')];
+  fetchLogs = [
+    {
+      url: 'https://secret.proxy.example/v1/chat/completions',
+      status: 200,
+      timestamp: now + 80,
+      body: JSON.stringify({ model: 'google/gemini-4-neon', messages: wireMsgs2 }),
+      response: JSON.stringify({
+        id: 'resp-turn-2',
+        model: 'google/gemini-4-neon',
+        usage: {
+          prompt_tokens: 125431,
+          completion_tokens: 2400,
+          cost: 0.142,
+          prompt_tokens_details: { cached_tokens: 110026 },
+          completion_tokens_details: { reasoning_tokens: 900 },
+        },
+      }),
+    },
+    ...fetchLogs,
+  ];
+  ctrl.handleChatOutput({ ...outputEvt, messageIndex: 3 });
+  await ctrl.waitForTelemetryIdle();
+
+  const stats = await ctrl.getStats();
+  assert.equal(stats.serverUsageCount, 2);
+  assert.equal(stats.serverPromptTokens, 73443 + 125431);
+  assert.equal(stats.serverCachedTokens, 110026);
+  assert.equal(stats.lastServerHitPct, 87.7);
+  assert.equal(stats.lastServerCachedTokens, 110026);
+  assert.equal(stats.lastServerPromptTokens, 125431);
+
+  const logs = await ctrl.getLogs();
+  const usageLogs = logs.filter((l) => l.event === 'response.cache_usage');
+  assert.equal(usageLogs.length, 2, 'must record exactly 2 response.cache_usage entries');
+  assert.equal(usageLogs[0].details.v, VERSION);
+  assert.equal(usageLogs[0].details.scopeKey, undefined, 'response.cache_usage must omit raw scopeKey');
+  assert.equal(usageLogs[0].details.hitPct, 87.7);
+  assert.equal(usageLogs[0].details.emittedToWireFirstDiff?.diffKind, 'inserted');
+
+  // Zero-PII check across ALL logs: no secret proxy URL, no prompt prose, no reply prose, no API key!
+  const serializedLogs = JSON.stringify(logs);
+  assert.equal(serializedLogs.includes('secret.proxy.example'), false);
+  assert.equal(serializedLogs.includes('bardwiki.private.host'), false);
+  assert.equal(serializedLogs.includes('World rules secret prompt body'), false);
+  assert.equal(serializedLogs.includes('조용한 체육관'), false);
+  assert.equal(serializedLogs.includes('sk-or-v1-secret'), false);
+
+  // Display-only [JC] badge check (survives editdisplay stripping <thought> tags, idempotent, exact user format!)
+  const displayFn = [...scriptHandlers.get('display')][0];
+  const rendered2 = await displayFn(`<p>${reply2}</p>`);
+  assert.ok(
+    rendered2.includes('[JC] 캐싱율 87.7% , 프리픽스 '),
+    `expected [JC] badge in rendered output, got: ${rendered2}`
+  );
+  assert.ok(rendered2.includes('캐시토큰 110,026t/총토큰 125,431t'));
+  assert.ok(rendered2.includes('justify-content:flex-start'));
+  // Idempotent on second display pass
+  assert.equal(await displayFn(rendered2), rendered2);
+  // Stored chat.message data was NEVER mutated
+  assert.equal(chat.message[3].data, reply2);
+  // Unrelated user message does NOT get badge
+  assert.equal(await displayFn('첫 번째 실제 질문 내용입니다.'), '첫 번째 실제 질문 내용입니다.');
+
+  // Baseline turn badge formatting + showResponseBadge=false toggle
+  const rendered1 = await displayFn('조용한 체육관에 빗소리가 잔잔하게 울려 퍼졌다. 하은은 창밖을 바라보며 조용히 고개를 끄덕였다.');
+  assert.ok(rendered1.includes('[JC] 캐싱율 0% , 프리픽스 기준턴, 캐시토큰 0t/총토큰 73,443t'));
+
+  await ctrl.saveSettings({ ...DEFAULT_SETTINGS, showResponseBadge: false });
+  assert.equal(await displayFn(reply2), reply2);
+
+  // Unload cleans up EVERY registered hook cleanly
+  assert.equal(chatListeners.get('output').size, 1);
+  assert.equal(scriptHandlers.get('display').size, 1);
+  assert.equal(replacers.get('afterRequest').size, 1);
+  await unloadFn();
+  assert.equal(chatListeners.get('output').size, 0);
+  assert.equal(scriptHandlers.get('display').size, 0);
+  assert.equal(replacers.get('afterRequest').size, 0);
+  assert.equal(replacers.get('beforeRequest').size, 0);
+});
+
+test('v0.6.0-G: fail-open resilience when fetchLogs is denied, unavailable, or throws; badge fallback format', async () => {
+  const local = new Map();
+  const plugin = new Map();
+  const chat = { id: 'c-deny', message: [{ chatId: 'u1', role: 'user', data: '안녕' }] };
+  const api = {
+    pluginStorage: makeMapDriver(plugin),
+    getLocalPluginStorage: async () => makeMapDriver(local),
+    getCurrentCharacterIndex: async () => 0,
+    getCurrentChatIndex: async () => 0,
+    getCharacterFromIndex: async () => ({ chaId: 'ch-deny', name: '하은', chats: [chat] }),
+    getChatFromIndex: async () => chat,
+    getCurrentLorebookEntries: async () => [],
+    async requestPluginPermission() {
+      return false;
+    },
+    async getFetchLogs() {
+      throw new Error('fetchLogs crashed');
+    },
+  };
+  const ctrl = createJevcacheController(api, { fetchFn: makeMockJevFetch(), nowFn: () => 100_000 });
+  await ctrl.saveApiKey('sk-or-v1-test', 'openrouter');
+  assert.equal(await ctrl.requestFetchLogsPermission(), false);
+  assert.equal(ctrl.getTelemetryStatus().permissionState, 'denied');
+
+  // Main chat generation continues smoothly
+  const out = await ctrl.handleBeforeRequest([sys('Rules'), usr('안녕', { memo: 'u1', removable: true })], 'model');
+  assert.equal(out.length, 2);
+
+  // Badge formatting for permission-needed and unmeasured states
+  const htmlPerm = formatResponseBadgeHtml({
+    evidence: 'unavailable',
+    permission: 'denied',
+    prefixPct: 96.8,
+    estTokens: 81402,
+  });
+  assert.ok(htmlPerm.includes('[JC] 캐싱율 권한필요 , 프리픽스 96.8%, 캐시토큰 -/총토큰 ~81,402t'));
+
+  const htmlMiss = formatResponseBadgeHtml({
+    evidence: 'unavailable',
+    permission: 'granted',
+    prefixPct: null,
+    estTokens: 55000,
+  });
+  assert.ok(htmlMiss.includes('[JC] 캐싱율 미측정 , 프리픽스 기준턴, 캐시토큰 -/총토큰 ~55,000t'));
+  assert.ok(extractDisplayKeys('<b>안녕</b> 세상! 테스트 문장입니다.').length >= 2);
+});
+
+test('v0.6.0-J: ambiguous multi-room tie leaves stats untouched and dispose cancels pending deferred timers', async () => {
+  const local = new Map();
+  const plugin = new Map();
+  let fetchLogs = [];
+  const scheduled = [];
+  let timerId = 0;
+
+  const api = {
+    pluginStorage: makeMapDriver(plugin),
+    getLocalPluginStorage: async () => makeMapDriver(local),
+    async requestPluginPermission() {
+      return true;
+    },
+    async getFetchLogs() {
+      return fetchLogs;
+    },
+  };
+  const { createStorage } = await import('../src/storage.js');
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const storage = createStorage(api);
+  const tele = createCacheTelemetry({
+    api,
+    storage,
+    nowFn: () => 200_000,
+    scheduleFn: (fn, ms) => {
+      timerId += 1;
+      const entry = { id: timerId, fn, ms, cleared: false };
+      scheduled.push(entry);
+      return entry;
+    },
+    clearTimerFn: (entry) => {
+      if (entry) entry.cleared = true;
+    },
+  });
+  assert.equal(await tele.requestPermission(), true);
+
+  // Two distinct rooms share the exact same anchor messages, and the wire payload mutates a third card
+  // so exact seqHash doesn't match and both attempts tie with 2 shared anchors.
+  const sharedA = sys('Shared long system anchor A for multi-room ambiguity test. '.repeat(2));
+  const sharedB = usr('Shared long user anchor B for multi-room ambiguity test. '.repeat(2));
+  tele.observeOutbound({ scopeKey: 'room-A', messages: [sharedA, sharedB, usr('diff-A')], outcome: 'baseline_created' });
+  tele.observeOutbound({ scopeKey: 'room-B', messages: [sharedA, sharedB, usr('diff-B')], outcome: 'baseline_created' });
+
+  fetchLogs = [
+    {
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      status: 200,
+      timestamp: 200_050,
+      body: JSON.stringify({ model: 'google/gemini-4-neon', messages: [sharedA, sharedB, usr('mutated-by-sibling')] }),
+      response: JSON.stringify({ id: 'ambig-1', usage: { prompt_tokens: 40000, prompt_tokens_details: { cached_tokens: 30000 } } }),
+    },
+  ];
+  const scanRes = await tele.scanNow();
+  assert.equal(scanRes.matched, 0);
+  assert.equal(scanRes.reason, 'ambiguous');
+  assert.equal((await storage.getStats()).serverUsageCount, 0);
+
+  // Schedule a deferred streaming scan, then dispose() before timers fire -> timers cancelled, no writes!
+  fetchLogs[0].response = 'Streamed Fetch';
+  tele.signalOutput(null, 200);
+  assert.ok(scheduled.length > 0);
+  tele.dispose();
+  assert.ok(scheduled.every((t) => t.cleared), 'dispose must cancel every scheduled deferred timer');
+});
+
+test('v0.6.0-K: Astra review fixes — exact-before-anchor attribution, badge isolation across chapters/reloads, non-blocking output, opt-out gating, Anthropic/empty/wire/proxy', async () => {
+  const { createStorage } = await import('../src/storage.js');
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { STORAGE_KEYS } = await import('../src/config.js');
+
+  const mkLog = (messages, id, cached, model = 'google/gemini-4-neon', prompt = 10000) => ({
+    url: 'https://private.proxy.example/v1/chat/completions',
+    status: 200,
+    body: JSON.stringify({ model, messages }),
+    response: JSON.stringify({
+      id,
+      model,
+      usage: { prompt_tokens: prompt, prompt_tokens_details: { cached_tokens: cached } },
+    }),
+  });
+  const mkEvt = (data) => ({
+    char: { chaId: 'c1' },
+    chat: { id: 'ch1', message: [{ role: 'char', data }] },
+    characterIndex: 0,
+    chatIndex: 0,
+    messageIndex: 0,
+  });
+
+  // 1. Exact main match (93.5%) beats earlier auxiliary call (1.2%) sharing 1 system prompt,
+  // and unmatched auxiliary entry is marked seen so next turn never steals it.
+  {
+    const store = createStorage({});
+    let logs = [];
+    const api = { getFetchLogs: async () => logs, requestPluginPermission: async () => true };
+    const tele = createCacheTelemetry({ api, storage: store, nowFn: () => 10_000 });
+    await tele.requestPermission();
+    const sharedSys = sys('Long shared system prompt across main chat and auxiliary plugin. '.repeat(2));
+    const mainPrompt = [sharedSys, usr('Main turn user story line one long enough.'), usr('Tail card long enough for anchor.')];
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: mainPrompt, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    // Newest-first array: aux is older (index 1), exact main is newer (index 0)
+    logs = [
+      mkLog(mainPrompt, 'main-935', 9350),
+      mkLog([sharedSys, usr('Summarize briefly')], 'aux-12', 120),
+    ];
+    const r1 = await tele.scanNow();
+    assert.equal(r1.matched, 1);
+    assert.equal((await store.getStats()).lastServerHitPct, 93.5);
+
+    // Next turn with NO new fetch log must NOT steal aux-12 or main-935!
+    tele.observeOutbound({
+      scopeKey: 'char:c1:chat:ch1',
+      messages: [...mainPrompt, bot('Assistant reply prose long enough.'), usr('Follow-up prompt.')],
+      outcome: 'relocated',
+      settings: DEFAULT_SETTINGS,
+    });
+    const r2 = await tele.scanNow();
+    assert.equal(r2.matched, 0);
+    assert.equal((await store.getStats()).serverUsageCount, 1);
+    tele.dispose();
+  }
+
+  // 2. Historical chapter badges sharing identical date/location opening NEVER overwrite each other,
+  // and reloading telemetry (attemptSeq resets to 0) NEVER overwrites persisted badges.
+  {
+    const local = new Map();
+    const plugin = new Map();
+    let logs = [];
+    const api = {
+      pluginStorage: makeMapDriver(plugin),
+      getLocalPluginStorage: async () => makeMapDriver(local),
+      getFetchLogs: async () => logs,
+      requestPluginPermission: async () => true,
+    };
+    const store = createStorage(api);
+    const tele1 = createCacheTelemetry({ api, storage: store, nowFn: () => 20_000 });
+    await tele1.requestPermission();
+    const base = [sys('System prompt '.repeat(4)), usr('First turn '.repeat(4))];
+    const chA = '<1 date="2025-05-14"> * 날짜: 2025-05-14 (수) | 오후 * 장소: 종합체육관 리듬체조 연습실에서 시작하는 첫 장면';
+    const chB = '<1 date="2025-05-14"> * 날짜: 2025-05-14 (수) | 오후 * 장소: 종합체육관 여자 탈의실에서 진행된 다른 장면';
+
+    tele1.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: [...base, usr('q1')], outcome: 'baseline', settings: DEFAULT_SETTINGS });
+    logs = [mkLog([...base, usr('q1')], 'b1', 3000)];
+    tele1.signalOutput(mkEvt(chA), 0);
+    await tele1.waitForIdle();
+
+    tele1.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: [...base, usr('q2')], outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    logs.unshift(mkLog([...base, usr('q2')], 'b2', 9000));
+    tele1.signalOutput(mkEvt(chB), 0);
+    await tele1.waitForIdle();
+
+    // Unrelated auxiliary afterRequest without room scope must NOT steal chB's badge
+    tele1.signalOutput(null, 0, 'Unrelated auxiliary inventory card output string.');
+    assert.equal(await tele1.decorateDisplay('Unrelated auxiliary inventory card output string.'), 'Unrelated auxiliary inventory card output string.');
+
+    assert.ok((await tele1.decorateDisplay(chA)).includes('[JC] 캐싱율 30%'));
+    assert.ok((await tele1.decorateDisplay(chB)).includes('[JC] 캐싱율 90%'));
+    // Wait for async localStorage badge persistence
+    await new Promise((r) => setTimeout(r, 10));
+    tele1.dispose();
+
+    // Reload telemetry -> attemptSeq restarts at 1; new 35% reply must NOT overwrite chA (30%) or chB (90%)!
+    const tele2 = createCacheTelemetry({ api, storage: store, nowFn: () => 30_000 });
+    await tele2.requestPermission();
+    const chC = '완전히 다른 새로운 장면으로 숲속 오두막에서 비가 내리는 밤의 이야기입니다.';
+    tele2.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: [...base, usr('q3')], outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    logs.unshift(mkLog([...base, usr('q3')], 'b3', 3500));
+    tele2.signalOutput(mkEvt(chC), 0);
+    await tele2.waitForIdle();
+
+    assert.ok((await tele2.decorateDisplay(chA)).includes('[JC] 캐싱율 30%'), 'chA badge must survive reload');
+    assert.ok((await tele2.decorateDisplay(chB)).includes('[JC] 캐싱율 90%'), 'chB badge must survive reload');
+    assert.ok((await tele2.decorateDisplay(chC)).includes('[JC] 캐싱율 35%'), 'chC badge must show 35%');
+    tele2.dispose();
+  }
+
+  // 3. Fire-and-forget handleChatOutput never blocks & disabling telemetry mid-fetch blocks stats commit.
+  {
+    const store = createStorage({});
+    let resolveLogs = null;
+    const api = {
+      getFetchLogs: async () => new Promise((r) => { resolveLogs = r; }),
+      requestPluginPermission: async () => true,
+    };
+    const ctrl = createJevcacheController(api, { storage: store, nowFn: () => 40_000 });
+    // Grant permission with immediate empty array first
+    const origGet = api.getFetchLogs;
+    api.getFetchLogs = async () => [];
+    await ctrl.requestFetchLogsPermission();
+    api.getFetchLogs = origGet;
+
+    const req = [sys('System rules '.repeat(5)), usr('User prompt '.repeat(4))];
+    await ctrl.handleBeforeRequest(req, 'model');
+    const t0 = Date.now();
+    ctrl.handleChatOutput(mkEvt('Response text while fetchLogs is slow.'));
+    assert.ok(Date.now() - t0 < 50, 'handleChatOutput must return immediately without blocking');
+
+    // Disable telemetry while getFetchLogs() is pending -> must NOT commit stats when it resolves!
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, serverCacheTelemetry: false });
+    if (resolveLogs) resolveLogs([mkLog(req, 'late-1', 9900)]);
+    await ctrl.waitForTelemetryIdle();
+    assert.equal((await ctrl.getStats()).serverUsageCount, 0);
+    ctrl.disposeTelemetry();
+  }
+
+  // 4. Booting with enabled=false skips fetchLogs permission, AND Proxy-style rejecting addRisuChatListener
+  // falls back cleanly to addRisuScriptHandler('output').
+  {
+    const installed = [];
+    const perms = [];
+    let unload = null;
+    const pluginMap = new Map([
+      [STORAGE_KEYS.settings, JSON.stringify({ ...DEFAULT_SETTINGS, enabled: false })],
+    ]);
+    const api = {
+      pluginStorage: makeMapDriver(pluginMap),
+      getLocalPluginStorage: async () => makeMapDriver(new Map()),
+      getFetchLogs: async () => [],
+      requestPluginPermission: async (p) => {
+        perms.push(p);
+        return true;
+      },
+      addRisuReplacer: async (k) => { installed.push(`replacer:${k}`); },
+      removeRisuReplacer: async () => {},
+      addRisuChatListener: async () => { throw new Error('API method addRisuChatListener not found'); },
+      addRisuScriptHandler: async (k) => { installed.push(`script:${k}`); },
+      removeRisuScriptHandler: async () => {},
+      onUnload: async (fn) => { unload = fn; },
+    };
+    const ctrl = await initJevcachePlugin({
+      api,
+      rebindDelayMs: 0,
+      secondaryRebindDelayMs: 0,
+      postFirstReqDelayMs: 0,
+    });
+    assert.equal(perms.includes('fetchLogs'), false, 'disabled plugin must not request fetchLogs permission');
+    assert.equal(ctrl.getTelemetryStatus().enabled, false);
+    assert.ok(installed.includes('script:output'), 'must fall back to scriptHandler output when chatListener rejects');
+    await unload();
+  }
+
+  // 5. Anthropic missing cache_read_input_tokens -> unavailable (NOT 0%),
+  // private email model alias rejected, synthetic __jevcache_delta__ name normalized,
+  // leading-system consolidation + sibling card reports actual sibling diff,
+  // and empty fetch logs clear stale recent-turn KPI on final retry.
+  {
+    const anthNoRead = parseServerUsage({
+      type: 'message',
+      usage: { input_tokens: 450, cache_creation_input_tokens: 1300 },
+    });
+    assert.equal(anthNoRead.evidence, 'unavailable');
+    assert.equal(anthNoRead.hitPct, null);
+
+    const store = createStorage({});
+    let logs = [];
+    const scheduled = [];
+    const api = { getFetchLogs: async () => logs, requestPluginPermission: async () => true };
+    const tele = createCacheTelemetry({
+      api,
+      storage: store,
+      nowFn: () => 50_000,
+      scheduleFn: (fn) => {
+        scheduled.push(fn);
+        return scheduled.length;
+      },
+      clearTimerFn: () => {},
+    });
+    await tele.requestPermission();
+
+    // Synthetic name __jevcache_delta__ stripped by host -> exact match with emittedToWireFirstDiff === null
+    const emittedDelta = [
+      sys('Sys A '.repeat(8)),
+      bot('Reply A '.repeat(8)),
+      { role: 'user', name: '__jevcache_delta__', content: '<jevcache_delta>delta body</jevcache_delta>' },
+      usr('Next question '.repeat(4)),
+    ];
+    const wireDelta = emittedDelta.map(({ name: _n, ...rest }) => rest);
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: emittedDelta, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    logs = [mkLog(wireDelta, 'delta-ok', 8000, 'alice.kim@example.test')];
+    const rDelta = await tele.scanNow();
+    assert.equal(rDelta.matched, 1);
+    const deltaLog = (await store.getLogs())[0].details;
+    assert.equal(deltaLog.emittedToWireFirstDiff, null);
+    assert.equal(deltaLog.model, null, 'private email alias must not leak into model field');
+    assert.equal(deltaLog.scopeKey, undefined);
+
+    // Host consolidates 2 leading systems AND sibling plugin appends trailing card -> reports trailing inserted diff!
+    const emittedTwoSys = [
+      sys('Sys part one '.repeat(6)),
+      sys('Sys part two '.repeat(6)),
+      usr('Turn anchor message long enough.'),
+      usr('Post instruction long enough for anchor.'),
+    ];
+    const wireConsolidatedPlusSibling = [
+      sys(`${emittedTwoSys[0].content}\n\n${emittedTwoSys[1].content}`),
+      emittedTwoSys[2],
+      emittedTwoSys[3],
+      usr('Sibling plugin injected tail'),
+    ];
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: emittedTwoSys, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    logs = [mkLog(wireConsolidatedPlusSibling, 'cons-1', 7500, 'google/gemini-4-neon')];
+    const rCons = await tele.scanNow();
+    assert.equal(rCons.matched, 1);
+    const consLog = (await store.getLogs())[0].details;
+    assert.equal(consLog.emittedToWireFirstDiff?.diffKind, 'inserted');
+    assert.equal(consLog.emittedToWireFirstDiff?.seg, 4);
+
+    // Empty fetch logs on final deferred retry must clear stale recent-turn KPI (75% -> null)
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: emittedTwoSys, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    logs = [];
+    scheduled.length = 0;
+    tele.signalOutput(mkEvt('Empty log turn reply prose.'), 0);
+    await tele.waitForIdle();
+    await new Promise((r) => setTimeout(r, 0));
+    while (scheduled.length > 0) {
+      const fn = scheduled.shift();
+      await fn();
+      await tele.waitForIdle();
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    const afterEmpty = await store.getStats();
+    assert.equal(afterEmpty.lastServerEvidence, 'unavailable');
+    assert.equal(afterEmpty.lastServerHitPct, null);
+    assert.equal(afterEmpty.lastServerModel, null);
+    assert.equal(afterEmpty.lastServerPromptTokens, null);
+    assert.equal(afterEmpty.lastServerCostUsd, null);
+    tele.dispose();
+  }
+});
+
+test('v0.6.0-L: Astra Round 2 fixes — pending streaming reservation, competing exact guard, opted-out isolation, unscoped afterRequest/Continue/multi-room badges, fine-tune redaction', async () => {
+  const { createStorage } = await import('../src/storage.js');
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+
+  const common = [
+    sys('Shared long character system instructions present across main and aux requests.'),
+    bot('Shared long last chapter before branch that provides a second anchor.'),
+  ];
+  const main = [...common, usr('Main turn user input for this scene.')];
+  const aux = [...common, usr('Summarize the last chapter in one paragraph.')];
+  const mkEntry = (messages, id, cached, model = 'google/gemini-4-neon') => ({
+    url: 'https://proxy.example/v1/chat/completions',
+    status: 200,
+    body: JSON.stringify({ model, messages }),
+    response:
+      cached === null
+        ? 'Streamed Fetch'
+        : JSON.stringify({
+            id,
+            model,
+            usage: { prompt_tokens: 10000, prompt_tokens_details: { cached_tokens: cached } },
+          }),
+  });
+  const mkEvt = (data, id = 'ch1') => ({
+    char: { chaId: 'c1' },
+    chat: { id, message: [{ role: 'char', data }] },
+    characterIndex: 0,
+    chatIndex: 0,
+    messageIndex: 0,
+  });
+
+  // 1. Streaming main ('Streamed Fetch') + overlapping 2-anchor aux (1.2%) -> aux must NOT steal main;
+  // polling continues until main flushes 93.5%.
+  {
+    const store = createStorage({});
+    let logs = [];
+    const queue = [];
+    const api = { getFetchLogs: async () => logs, requestPluginPermission: async () => true };
+    const tele = createCacheTelemetry({
+      api,
+      storage: store,
+      nowFn: () => 100_000,
+      scheduleFn: (fn) => {
+        queue.push(fn);
+        return queue.length;
+      },
+      clearTimerFn: () => {},
+    });
+    await tele.requestPermission();
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: main, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    logs = [mkEntry(main, 'main', null), mkEntry(aux, 'aux', 120)];
+    tele.signalOutput(mkEvt('Final reply after stream.'), 0);
+    await tele.waitForIdle();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal((await store.getStats()).serverUsageCount, 0, 'aux must not steal streaming main');
+    assert.ok(queue.length > 0, 'deferred scan must stay scheduled while main streams');
+
+    logs = [mkEntry(main, 'main', 9350), mkEntry(aux, 'aux', 120)];
+    const fn = queue.shift();
+    await fn();
+    await tele.waitForIdle();
+    assert.equal((await store.getStats()).lastServerHitPct, 93.5);
+    assert.equal((await store.getStats()).serverUsageCount, 1);
+    tele.dispose();
+  }
+
+  // 2. Duplicate same-ID rows resolve cleanly; competing distinct exact rows block aux fallback;
+  // late turn 1 matching does NOT cancel polling for streaming turn 2.
+  {
+    const store = createStorage({});
+    let logs = [];
+    const queue = [];
+    const api = { getFetchLogs: async () => logs, requestPluginPermission: async () => true };
+    const tele = createCacheTelemetry({
+      api,
+      storage: store,
+      nowFn: () => 110_000,
+      scheduleFn: (fn) => {
+        queue.push(fn);
+        return queue.length;
+      },
+      clearTimerFn: () => {},
+    });
+    await tele.requestPermission();
+
+    // Duplicate same-id row + aux -> matches 93.5% cleanly
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: main, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    const dupRow = mkEntry(main, 'dup-id', 9350);
+    logs = [dupRow, dupRow, mkEntry(aux, 'aux-dup', 120)];
+    assert.equal((await tele.scanNow()).matched, 1);
+    assert.equal((await store.getStats()).lastServerHitPct, 93.5);
+
+    // 2 competing distinct exact responses + aux -> ambiguous (0 matched, aux does NOT steal!)
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: main, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    logs = [mkEntry(main, 'ex-a', 9350), mkEntry(main, 'ex-b', 1200), mkEntry(aux, 'aux-c', 120)];
+    const rComp = await tele.scanNow();
+    assert.equal(rComp.matched, 0);
+    assert.equal(rComp.reason, 'ambiguous');
+    tele.resetScope();
+
+    // Late turn 1 completes (45%) while turn 2 is still streaming -> polling continues and captures turn 2 (72%)
+    const turn2 = [...main, bot('Reply 1 prose long enough.'), usr('Turn 2 user question.')];
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: main, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: turn2, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    logs = [mkEntry(turn2, 't2', null), mkEntry(main, 't1', 4500)];
+    queue.length = 0;
+    tele.signalOutput(mkEvt('Turn 2 reply prose.'), 0);
+    await tele.waitForIdle();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal((await store.getStats()).lastServerHitPct, 45);
+    assert.ok(queue.length > 0, 'polling must continue until turn 2 resolves');
+    logs = [mkEntry(turn2, 't2', 7200), mkEntry(main, 't1', 4500)];
+    await queue.shift()();
+    await tele.waitForIdle();
+    assert.equal((await store.getStats()).lastServerHitPct, 72);
+    tele.dispose();
+  }
+
+  // 3. Opted-out turn is NEVER collected after re-enabling telemetry.
+  {
+    const chat = { id: 'ch1', message: [{ chatId: 'u1', role: 'user', data: 'Continue morning.' }] };
+    let logs = [];
+    const api = {
+      getFetchLogs: async () => logs,
+      requestPluginPermission: async () => true,
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getCharacterFromIndex: async () => ({ chaId: 'c1', chats: [chat] }),
+      getChatFromIndex: async () => chat,
+      getCurrentLorebookEntries: async () => [],
+    };
+    const ctrl = createJevcacheController(api, { nowFn: () => 120_000 });
+    await ctrl.requestFetchLogsPermission();
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, serverCacheTelemetry: false });
+    const sent = await ctrl.handleBeforeRequest(
+      [common[0], { role: 'user', content: chat.message[0].data, memo: 'u1', removable: true }],
+      'model'
+    );
+    logs = [mkEntry(sent, 'opted-out-42', 4200)];
+    ctrl.handleChatOutput(mkEvt('Reply while telemetry disabled.'));
+    await ctrl.waitForTelemetryIdle();
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, serverCacheTelemetry: true });
+    const afterReenable = await ctrl.scanServerCacheNow();
+    assert.equal(afterReenable.matched, 0);
+    assert.equal((await ctrl.getStats()).serverUsageCount, 0);
+    ctrl.disposeTelemetry();
+  }
+
+  // 4. Unscoped afterRequest does NOT break Continue/regex-edited display badges OR corrupt 2-room badges,
+  // and private fine-tune model IDs (ft:gpt-4o-mini-2024-07-18:alice-kim:job:abc123) are redacted.
+  {
+    const store = createStorage({});
+    let logs = [];
+    const api = { getFetchLogs: async () => logs, requestPluginPermission: async () => true };
+    const tele = createCacheTelemetry({ api, storage: store, nowFn: () => 130_000 });
+    await tele.requestPermission();
+
+    // Continue concatenation after raw afterRequest + private fine-tune model ID
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: main, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    logs = [mkEntry(main, 'cont-1', 7400, 'ft:gpt-4o-mini-2024-07-18:alice-kim:job:abc123')];
+    const rawPart = 'She opened the window and watched the sunrise.';
+    const combined = `Before dawn, she stepped outside. ${rawPart}`;
+    tele.signalOutput(null, 0, rawPart); // unscoped afterRequest
+    await tele.waitForIdle();
+    tele.signalOutput(mkEvt(combined, 'ch1'), 0); // scoped chat output with combined Continue text
+    await tele.waitForIdle();
+    assert.ok((await tele.decorateDisplay(combined)).includes('[JC] 캐싱율 74%'));
+    assert.equal((await store.getLogs())[0].details.model, null, 'private fine-tune model must be rejected');
+
+    // Two simultaneous rooms (74% vs 26%) with interleaved unscoped afterRequest
+    const prompt2 = [sys('Entirely different room 2 system instructions.'), usr('Room 2 unique question.')];
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: main, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:ch2', messages: prompt2, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    const r1Text = 'Room one response text that belongs strictly to room one.';
+    const r2Text = 'Room two response text that belongs strictly to room two.';
+    logs = [mkEntry(main, 'rm1', 7400)];
+    tele.signalOutput(null, 0, r1Text);
+    await tele.waitForIdle();
+    tele.signalOutput(mkEvt(r1Text, 'ch1'), 0);
+    await tele.waitForIdle();
+    logs = [mkEntry(prompt2, 'rm2', 2600), mkEntry(main, 'rm1', 7400)];
+    tele.signalOutput(null, 0, r2Text);
+    await tele.waitForIdle();
+    tele.signalOutput(mkEvt(r2Text, 'ch2'), 0);
+    await tele.waitForIdle();
+    assert.ok((await tele.decorateDisplay(r1Text)).includes('[JC] 캐싱율 74%'));
+    assert.ok((await tele.decorateDisplay(r2Text)).includes('[JC] 캐싱율 26%'));
+    tele.dispose();
+  }
+
+  // 5. Round 3 fixes: (a) loggedUnavailable turn 1 never steals aux via Pass 2,
+  // (b) scoped output arriving mid-async-write still receives 74% badge,
+  // (c) Room B resolving does NOT cancel Room A's deferred streaming timer.
+  {
+    const store = createStorage({});
+    let logs = [];
+    const queue = new Set();
+    const api = { getFetchLogs: async () => logs, requestPluginPermission: async () => true };
+    const tele = createCacheTelemetry({
+      api,
+      storage: store,
+      nowFn: () => 140_000,
+      scheduleFn: (fn) => {
+        queue.add(fn);
+        return fn;
+      },
+      clearTimerFn: (fn) => queue.delete(fn),
+    });
+    await tele.requestPermission();
+    const flushAll = async () => {
+      await tele.waitForIdle();
+      await new Promise((r) => setTimeout(r, 0));
+      while (queue.size > 0) {
+        const fn = queue.values().next().value;
+        queue.delete(fn);
+        await fn();
+        await tele.waitForIdle();
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    };
+
+    // (a) Turn 1 ends unavailable -> Turn 2 streams + overlapping aux -> Turn 1 must NOT steal 1.2% aux!
+    const p1 = [...common, usr('Turn 1 unique question in the rain.')];
+    const p2 = [...common, usr('Turn 2 unique question in the forest.')];
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: p1, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    logs = [];
+    tele.signalOutput(mkEvt('Turn 1 reply text while logs empty.', 'ch1'), 0);
+    await flushAll();
+    assert.equal((await store.getStats()).serverUsageCount, 0);
+
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: p2, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    logs = [mkEntry(p2, 't2-exact', null), mkEntry(aux, 'aux-steal', 120)];
+    tele.signalOutput(mkEvt('Turn 2 reply text while streaming.', 'ch1'), 0);
+    await tele.waitForIdle();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal((await store.getStats()).serverUsageCount, 0, 'unavailable Turn 1 must not steal aux');
+    logs = [mkEntry(p2, 't2-exact', 9350), mkEntry(aux, 'aux-steal', 120)];
+    await flushAll();
+    assert.equal((await store.getStats()).serverUsageCount, 1);
+    assert.equal((await store.getStats()).lastServerHitPct, 93.5);
+
+    // (b) Scoped chatListener('output') arriving 1 microtask after afterRequest (mid storage write!) gets 74% badge!
+    const p3 = [...common, usr('Turn 3 race condition test prompt.')];
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: p3, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    logs = [mkEntry(p3, 't3-race', 7400)];
+    const r3 = 'Turn 3 final visible reply text published during storage write.';
+    tele.signalOutput(null, 0, 'raw fragment');
+    await Promise.resolve();
+    tele.signalOutput(mkEvt(r3, 'ch1'), 0);
+    await flushAll();
+    assert.ok((await tele.decorateDisplay(r3)).includes('[JC] 캐싱율 74%'), 'mid-write scoped output must get 74% badge');
+
+    // (c) Room A streaming retry survives Room B resolving at 26%, then collects Room A's 74%!
+    const pA = [...common, usr('Room A streaming prompt.')];
+    const pB = [...common, usr('Room B fast prompt.')];
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:roomA', messages: pA, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    tele.observeOutbound({ scopeKey: 'char:c1:chat:roomB', messages: pB, outcome: 'relocated', settings: DEFAULT_SETTINGS });
+    const rA = 'Room A streaming response prose long enough.';
+    const rB = 'Room B immediate response prose long enough.';
+    logs = [mkEntry(pA, 'idA', null)];
+    tele.signalOutput(mkEvt(rA, 'roomA'), 0);
+    await tele.waitForIdle();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(queue.size, 1, 'Room A retry timer scheduled');
+
+    logs = [mkEntry(pB, 'idB', 2600), mkEntry(pA, 'idA', null)];
+    tele.signalOutput(mkEvt(rB, 'roomB'), 0);
+    await tele.waitForIdle();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(queue.size, 1, 'Room B resolving must NOT cancel Room A retry timer');
+
+    logs = [mkEntry(pB, 'idB', 2600), mkEntry(pA, 'idA', 7400)];
+    await flushAll();
+    assert.ok((await tele.decorateDisplay(rA)).includes('[JC] 캐싱율 74%'));
+    assert.ok((await tele.decorateDisplay(rB)).includes('[JC] 캐싱율 26%'));
+    tele.dispose();
+  }
+});

@@ -1,4 +1,4 @@
-export const VERSION = '0.5.18';
+export const VERSION = '0.6.0';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -45,6 +45,7 @@ export const STORAGE_KEYS = Object.freeze({
   localCustomApiKey: 'jevcache:local:custom-api-key',
   localScopeIndex: 'jevcache:local:scope-index',
   localScopePrefix: 'jevcache:local:scope:',
+  localBadges: 'jevcache:local:response-badges',
 });
 
 export const MAX_SCOPES = 30;
@@ -128,6 +129,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   lorebookPoolMinTokens: 400,
   maxLorebookPoolTokens: 12000,
   maxLorebookPoolEntries: 24,
+  serverCacheTelemetry: true,
+  showResponseBadge: true,
   debugLogging: true,
 });
 
@@ -336,6 +339,8 @@ export function normalizeSettings(raw) {
       100,
       true
     ),
+    serverCacheTelemetry: input.serverCacheTelemetry !== false,
+    showResponseBadge: input.showResponseBadge !== false,
     debugLogging: input.debugLogging !== false,
   };
 }

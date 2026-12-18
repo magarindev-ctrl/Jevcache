@@ -24,6 +24,7 @@ const MODULE_ORDER = [
   'src/diff.js',
   'src/profiler.js',
   'src/rebuilder.js',
+  'src/telemetry.js',
   'src/ui.js',
   'src/main.js',
 ];
