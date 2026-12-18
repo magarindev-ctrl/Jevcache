@@ -1119,6 +1119,7 @@ test('v0.6.5-A1: DB-verified chapter aging, replay, edits and rollover', async (
       const sent = (memo) => result.messages.find((m) => m.memo === memo).content;
       if (!turn) {
         assert.equal(result.outcome, 'baseline_created');
+        assert.equal(result.diag.carriedChapters, undefined);
         assert.equal(sent('a11').length, 7519);
         assert.deepEqual(state.chapterSourceHashes, Object.fromEntries(
           chat.message.filter((e) => e.role === 'char').map((e) => [e.chatId, hashText(e.data)])
@@ -1130,6 +1131,7 @@ test('v0.6.5-A1: DB-verified chapter aging, replay, edits and rollover', async (
         assert.equal(sent(hist[9].memo).length, 7115);
         assert.equal(sent(hist[10].memo).length, 7519);
         assert.deepEqual(state.carriedChapterMemos, []);
+        assert.equal(result.diag.carriedChapters, 0);
       } else {
         assert.equal(result.reason, 'sliding_window_prechat_match');
         assert.equal(result.prefixPreserved, true);
@@ -1139,6 +1141,12 @@ test('v0.6.5-A1: DB-verified chapter aging, replay, edits and rollover', async (
         assert.deepEqual(result.messages.slice(0, frozen.length), frozen);
         assert.equal(sent('a12').length, 7519);
         const count = once ? turn : turn - 1;
+        assert.equal(result.diag.carriedChapters, count);
+        if (turn === 2) {
+          const quiet = await processRequestTurn({ ...req, settings: { ...settings, debugLogging: false } });
+          assert.equal(quiet.diag.carriedChapters, undefined);
+          assert.deepEqual(quiet.messages, result.messages);
+        }
         assert.deepEqual(state.carriedChapterMemos, Array.from({ length: count }, (_, i) => 'a' + (12 + i)));
       }
       const replay = await processRequestTurn({ ...req, prevScopeState: state });

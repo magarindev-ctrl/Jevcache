@@ -70,6 +70,13 @@ test('manual upload uses nativeFetch, masks stored data and never logs itself', 
     error: 'private',
     content: 'private',
     nested: { note: 'Bearer private-secret' },
+    diag: {
+      chatTailShape: [
+        [41, 'a', 9000, 'non_chat'],
+        [42, 'u', 20, 'active'],
+      ],
+      carriedChapters: 2,
+    },
   };
   store.set(STORAGE_KEYS.logs, [{ event: 'request.fail_open', details }]);
   assert.equal((await ctrl.uploadLogs()).ok, true);
@@ -86,6 +93,7 @@ test('manual upload uses nativeFetch, masks stored data and never logs itself', 
   assert.equal(meta.debugLogging, false);
   assert.equal(meta.stats.totalRequests, 7);
   assert.equal(logs[0].details.apiKey, '[REDACTED]');
+  assert.deepEqual(logs[0].details.diag, details.diag);
   assert.deepEqual(await ctrl.getLogs(), [{ event: 'request.fail_open', details }]);
 });
 

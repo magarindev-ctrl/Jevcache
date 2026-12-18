@@ -243,6 +243,9 @@ test('A2: Mutable Set rebind mid-request triggers reentrant_own_output_sealed wi
   const logs = await ctrl.getLogs();
   assert.equal(logs[0].event, 'request.passthrough');
   assert.equal(logs[0].details.reason, 'reentrant_own_output_sealed');
+  const saved = [...local.values()].find((s) => s?.ledger);
+  assert.equal(saved.baselineHookOrder, 'initial');
+  assert.equal(saved.baselineRawLeadSys, 1);
   assert.equal(cur.at(-1).role, 'user', 'Trailing sibling system memory must be sealed to user on re-entry');
   assert.equal((await ctrl.getStats()).totalRequests, 1, 'Re-entrant pass must not double-count totalRequests');
 
@@ -266,6 +269,111 @@ test('A2: Mutable Set rebind mid-request triggers reentrant_own_output_sealed wi
   const logs2 = await ctrl.getLogs();
   assert.equal(logs2[0].event, 'request.auto_rebase');
   assert.equal(logs2[0].details.reason, 'hook_order_stabilized');
+});
+
+test('v0.6.7: hook baseline survives a transient missing system, replay and legacy state', async (t) => {
+  const local = new Map();
+  const state = () => [...local.values()].find((s) => s?.ledger);
+  const chat = [usr('start', { memo: 'u1' })];
+  let order = 'tail_rebound_2';
+  const ctrl = createJevcacheController(
+    { getLocalPluginStorage: async () => makeMapDriver(local) },
+    { getHookOrder: () => order, fetchFn: makeMockJevFetch(), nowFn: () => chat.length * 150_000 }
+  );
+  t.after(() => ctrl.disposeTelemetry());
+  await ctrl.saveSettings({
+    ...DEFAULT_SETTINGS,
+    tailOptimizationEnabled: false,
+    insertPosition: 'append_last_user',
+  });
+  await ctrl.saveApiKey('sk-or-v1-test');
+  const rules = Array.from({ length: 15 }, (_, i) => sys('Rule ' + i));
+  const send = async (lead) => {
+    await ctrl.handleBeforeRequest([...lead, ...chat], 'model');
+    return (await ctrl.getLogs())[0];
+  };
+
+  await send(rules);
+  assert.equal(state().baselineRawLeadSys, 15);
+  delete state().baselineRawLeadSys;
+  order = 'tail_rebound_3';
+  chat.push(bot('reply', { memo: 'a1' }), usr('next', { memo: 'u2' }));
+  const dip = await send(rules.filter((_, i) => i !== 11));
+  assert.equal(dip.event, 'request.frozen_noise_ignored');
+  assert.equal(state().baselineHookOrder, order);
+  assert.equal(state().baselineRawLeadSys, 15);
+  assert.equal(state().lastRawLeadSys, 14);
+
+  chat.push(bot('reply2', { memo: 'a2' }), usr('again', { removable: true }));
+  const restored = await send(rules);
+  assert.equal(restored.event, 'request.relocated');
+  assert.equal(restored.details.diag.chatTailShape.at(-1)[3], 'active');
+  assert.equal(state().lastRawLeadSys, 15);
+  const saved = state();
+  await send(rules);
+  assert.equal(state(), saved, 'recent replay must skip saving');
+
+  order = 'tail_rebound_4';
+  assert.equal((await send(rules)).event, 'request.fast_path_replay');
+  assert.equal(state().baselineHookOrder, 'tail_rebound_3');
+  assert.equal(state().baselineRawLeadSys, 15);
+  delete state().baselineRawLeadSys;
+  delete state().lastRawLeadSys;
+  assert.equal((await send([sys('new'), ...rules])).details.reason, 'hook_order_stabilized');
+  assert.equal(state().baselineHookOrder, order);
+  assert.equal(state().baselineRawLeadSys, 16);
+
+  await ctrl.saveApiKey('');
+  order = 'tail_rebound_5';
+  assert.equal((await send(rules)).event, 'request.fail_open');
+  assert.equal(state().baselineHookOrder, order);
+  assert.equal(state().baselineRawLeadSys, 15);
+});
+
+test('v0.6.7: chatTailShape distinguishes large cards from memo, anonymous and rescued turns', async () => {
+  const lead = Array.from({ length: 30 }, (_, i) => sys('Rule ' + i));
+  const history = Array.from({ length: 8 }, (_, i) => bot('chapter ' + i, { memo: 'a' + i }));
+  const ids = new Set([...history.map((m) => m.memo), 'private-id']);
+  const large = 'x'.repeat(34200);
+  for (const mode of ['memo', 'anon', 'rescued']) {
+    const active = usr(mode === 'memo' ? 'next' : large, { name: 'private-name' });
+    if (mode === 'memo') active.memo = 'private-id';
+    if (mode === 'anon') active.removable = true;
+    const raw = [
+      ...lead,
+      ...history,
+      usr('delta', { name: '__jevcache_delta__' }),
+      sys('x'.repeat(78)),
+      bot(mode === 'memo' ? large : 'card'),
+      active,
+      sys('post'),
+    ];
+    const result = await processRequestTurn({
+      scopeKey: 'tail-shape',
+      currRawMessages: raw,
+      chatMessageIds: ids,
+      chatMeta:
+        mode === 'rescued'
+          ? { lastActiveUserData: active.content, lastActiveUserChatId: 'private-id' }
+          : null,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true, tailOptimizationEnabled: false },
+      apiKey: 'sk-or-v1-test',
+    });
+    assert.deepEqual(
+      result.diag.chatTailShape,
+      [
+        [35, 'a', 3, 'chat'],
+        [36, 'a', 3, 'chat'],
+        [37, 'a', 3, 'chat'],
+        [38, 'a', 3, 'chat'],
+        [39, 'u', 2, 'synth'],
+        [40, 'u', 21, 'non_chat'],
+        [41, 'a', mode === 'memo' ? 9000 : 2, 'non_chat'],
+        [42, 'u', mode === 'memo' ? 2 : 9000, 'active'],
+      ],
+      mode
+    );
+  }
 });
 
 test('A3: Permission denial, strict debugLogging=false consent on failed PocketRisu writes, and 4 MiB UTF-8 snapshot pruning', async () => {
@@ -1740,6 +1848,7 @@ test('v0.5.10: debugLogging emits zero-PII postShape, full tail suffix breakdown
   assert.equal(r0.diag.postShape[3].length, 3, 'no memo element appended when memo is absent');
   assert.ok(r0.diag.activeTok > 100, 'active lorebook envelope tokens must be measured');
   assert.ok(r0.diag.deferredTok > 0, 'deferred active user turn tokens must be measured');
+  assert.ok(!r0.diag.chatTailShape.some((row) => row[3] === 'active'));
   assert.equal(r0.diag.tailTok, r0.diag.postTok + r0.diag.activeTok + r0.diag.deferredTok);
   assert.equal(r0.diag.prevSuffixTok, 0);
   assert.equal(r0.diag.pinDiff, -1);
@@ -1801,6 +1910,7 @@ test('v0.5.10: debugLogging emits zero-PII postShape, full tail suffix breakdown
     nowMs: 4000,
   });
   assert.equal(rQuiet.diag?.postShape, undefined);
+  assert.equal(rQuiet.diag?.chatTailShape, undefined);
   assert.equal(rQuiet.diag?.prevSuffixTok, undefined);
 });
 

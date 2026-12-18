@@ -463,12 +463,14 @@ export function createJevcacheController(api, options = {}) {
         return pass('auxiliary_plugin_request', messages);
       }
 
+      const prevBaselineRawLeadSys =
+        prevScopeState?.baselineRawLeadSys ??
+        prevScopeState?.lastRawLeadSys ??
+        summarizeMessageShape(prevScopeState?.lastRawMessages).leadSys;
       const hookOrderShifted = Boolean(
         prevScopeState?.baselineHookOrder &&
           prevScopeState.baselineHookOrder !== hookOrder &&
-          rawLeadSys >
-            (prevScopeState.lastRawLeadSys ??
-              summarizeMessageShape(prevScopeState.lastRawMessages).leadSys)
+          rawLeadSys > prevBaselineRawLeadSys
       );
 
       const cacheKey = hashText([
@@ -558,10 +560,11 @@ export function createJevcacheController(api, options = {}) {
 
       if (result.nextScopeState && result.nextScopeState !== prevScopeState) {
         const fresh = ['baseline_created', 'auto_rebase', 'fail_open'].includes(result.outcome);
-        const baselineHookOrder = fresh ? hookOrder : prevScopeState?.baselineHookOrder || hookOrder;
+        const replay = result.outcome === 'fast_path_replay';
         await storage.saveScopeState(key, {
           ...result.nextScopeState,
-          baselineHookOrder,
+          baselineHookOrder: replay ? prevScopeState?.baselineHookOrder : hookOrder,
+          baselineRawLeadSys: fresh ? rawLeadSys : prevBaselineRawLeadSys,
           lastRawLeadSys: rawLeadSys,
         });
       }

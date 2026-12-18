@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.6.6
+//@display-name Jevcache v0.6.7
 //@api 3.0
-//@version 0.6.6
+//@version 0.6.7
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.6.6';
+const VERSION = '0.6.7';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -10702,11 +10702,12 @@ function applyCacheMetaFromSource(target, source) {
   return changed;
 }
 
-function syncRetainedChatCacheBreakpoints(prefix, preLen, currRawMessages, chatMessageIds, chatMeta) {
+const CHAT_TAIL_LIMIT = 8;
+
+function syncRetainedChatCacheBreakpoints(prefix, preLen, currRawMessages, part, tailSources) {
   if (!Array.isArray(prefix) || prefix.length <= preLen || !Array.isArray(currRawMessages)) {
     return false;
   }
-  const part = partitionMessages(currRawMessages, chatMessageIds, chatMeta);
   const byMemo = new Map();
   const byContent = new Map();
   const pushQ = (map, k, v) => {
@@ -10760,6 +10761,15 @@ function syncRetainedChatCacheBreakpoints(prefix, preLen, currRawMessages, chatM
     if (!pm || isJevcacheSyntheticMessage(pm)) continue;
     const memo = typeof pm.memo === 'string' ? pm.memo.trim() : '';
     const src = (memo ? takeUnused(byMemo.get(memo)) : null) || takeUnused(byContent.get(contentKey(pm)));
+    if (tailSources && i >= prefix.length - CHAT_TAIL_LIMIT) {
+      // An inline delta changes anonymous text. Keep this fallback local to diagnostics.
+      let source = src;
+      if (!source && typeof pm.content === 'string') {
+        const at = pm.content.indexOf(`\n\n<${DELTA_TAGS.envelope} `);
+        if (at >= 0) source = byContent.get(pm.content.slice(0, at))?.find((m) => !used.has(m));
+      }
+      tailSources.set(i, source);
+    }
     if (applyCacheMetaFromSource(pm, src)) {
       changed = true;
     }
@@ -11000,10 +11010,15 @@ async function processRequestTurn(args) {
   }
 
   let state = result.nextScopeState;
+  const cleanPart = partitionMessages(clean, chatMessageIds, chatMeta);
+  const tailSources = cfg.debugLogging ? new Map() : null;
   const cutoffDiag = {
     ...(args.hostContextBudget ? { historyBudget: args.hostContextBudget } : {}),
     ...(view.state.historyBudgetReactiveOnly ? { historyBudgetReactiveOnly: true } : {}),
     ...(view.state.historyCutoff ? { historyCutoffActive: true } : {}),
+    ...(cfg.debugLogging && view.state.historyCutoff
+      ? { carriedChapters: view.state.carriedChapterMemos?.length ?? 0 }
+      : {}),
     ...(view.removedCount > 0 ? { historyCutoffRemoved: view.removedCount } : {}),
     ...(cfg.debugLogging &&
     ((result.diag?.frontTrimmed > 0 && !view.state.historyCutoff && view.cutoffDiag) ||
@@ -11076,7 +11091,28 @@ async function processRequestTurn(args) {
         if (m?.removable === true && !isRemovableMemoryCard(m, chatMeta)) return 'removable';
         return null;
       };
+      const prefix = state.frozenSentPrefix;
+      const start = Math.max(state.frozenPreChat.length, prefix.length - CHAT_TAIL_LIMIT);
+      // Match by source occurrence, including repeated anonymous and rescued turns.
+      const chats = new Set(cleanPart.chatIndices.map((i) => clean[i]));
+      const active = clean[cleanPart.chatIndices.findLast((i) => !isContinueMessage(clean[i]))];
       Object.assign(cutoffDiag, {
+        chatTailShape: prefix.slice(start).map((m, j) => {
+          const i = start + j;
+          const src = tailSources.get(i);
+          let kind = 'non_chat';
+          if (isJevcacheSyntheticMessage(m)) kind = 'synth';
+          else if (src && src === active) kind = 'active';
+          else if (
+            chats.has(src) ||
+            (!src &&
+              ((typeof m?.memo === 'string' && chatMessageIds?.has(m.memo)) ||
+                (m?.removable === true && !isRemovableMemoryCard(m, chatMeta))))
+          ) {
+            kind = 'chat';
+          }
+          return [i + 1, String(m?.role || '?')[0], historyTokens([m]), kind];
+        }),
         postShape: post.map((m) => {
           const memo = safeMemo(m?.memo);
           return [
@@ -11097,7 +11133,7 @@ async function processRequestTurn(args) {
       });
     }
     if (!(view.transient && prev)) {
-      for (const [i, id] of partitionMessages(clean, chatMessageIds, chatMeta).rescuedAnchors) {
+      for (const [i, id] of cleanPart.rescuedAnchors) {
         if (state.lastRawMessages?.[i]) {
           if (chatMessageIds?.has(id)) state.lastRawMessages[i].memo = id;
           else state.lastRawMessages[i].removable = true;
@@ -11127,8 +11163,8 @@ async function processRequestTurn(args) {
       state.frozenSentPrefix,
       state.frozenPreChat.length,
       clean,
-      chatMessageIds,
-      chatMeta
+      cleanPart,
+      tailSources
     );
     return finish();
   }
@@ -11184,7 +11220,7 @@ async function processRequestTurn(args) {
     prefix.splice(index, 0, tr.newlyPooledMsg);
   }
 
-  syncRetainedChatCacheBreakpoints(prefix, preLen, clean, chatMessageIds, chatMeta);
+  syncRetainedChatCacheBreakpoints(prefix, preLen, clean, cleanPart, tailSources);
 
   Object.assign(state, {
     lastLorebookSignature: signature,
@@ -11595,8 +11631,7 @@ async function processTurnCore({
           basePrefix,
           prevScopeState.frozenPreChat?.length || 0,
           rawList,
-          chatMessageIds,
-          chatMeta
+          rawCurrPart
         );
       }
       const out = [
@@ -17578,12 +17613,14 @@ function createJevcacheController(api, options = {}) {
         return pass('auxiliary_plugin_request', messages);
       }
 
+      const prevBaselineRawLeadSys =
+        prevScopeState?.baselineRawLeadSys ??
+        prevScopeState?.lastRawLeadSys ??
+        summarizeMessageShape(prevScopeState?.lastRawMessages).leadSys;
       const hookOrderShifted = Boolean(
         prevScopeState?.baselineHookOrder &&
           prevScopeState.baselineHookOrder !== hookOrder &&
-          rawLeadSys >
-            (prevScopeState.lastRawLeadSys ??
-              summarizeMessageShape(prevScopeState.lastRawMessages).leadSys)
+          rawLeadSys > prevBaselineRawLeadSys
       );
 
       const cacheKey = hashText([
@@ -17673,10 +17710,11 @@ function createJevcacheController(api, options = {}) {
 
       if (result.nextScopeState && result.nextScopeState !== prevScopeState) {
         const fresh = ['baseline_created', 'auto_rebase', 'fail_open'].includes(result.outcome);
-        const baselineHookOrder = fresh ? hookOrder : prevScopeState?.baselineHookOrder || hookOrder;
+        const replay = result.outcome === 'fast_path_replay';
         await storage.saveScopeState(key, {
           ...result.nextScopeState,
-          baselineHookOrder,
+          baselineHookOrder: replay ? prevScopeState?.baselineHookOrder : hookOrder,
+          baselineRawLeadSys: fresh ? rawLeadSys : prevBaselineRawLeadSys,
           lastRawLeadSys: rawLeadSys,
         });
       }
