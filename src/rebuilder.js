@@ -1156,7 +1156,7 @@ function buildTurnItemsFromResolvedEntries(
   return { turnItems, deltaText, deltaTokens, activeEntryIndices };
 }
 
-function assembleBaselineMessages(state) {
+export function assembleBaselineMessages(state) {
   return [
     ...cloneMessages(state?.frozenSentPrefix || []),
     ...(state?.lastActiveLorebookMsg ? [cloneMessage(state.lastActiveLorebookMsg)] : []),

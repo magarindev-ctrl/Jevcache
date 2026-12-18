@@ -2440,6 +2440,54 @@ function detectPinnedOpeningCount(list, run, meta) {
   return pinned;
 }
 
+const CHAPTER_ORDINAL_TAG_RE = /^<([1-9]\d*)(?=\s|>)[^>]*>/;
+
+function projectNumberedChapters(clean, run, prior, ids, meta, post, found, pinned) {
+  const prev = historyRun(prior, partitionMessages(prior, ids, meta), post).map((i) => prior[i]);
+  const curr = run.map((i) => clean[i]);
+  if (
+    prev.length < 2 ||
+    new Set(prev.map((m) => m.memo)).size !== prev.length ||
+    new Set(curr.map((m) => m.memo)).size !== curr.length
+  ) {
+    return null;
+  }
+  if (
+    [...prev, ...curr].some(
+      (m) => m.role !== 'assistant' || !meta?.allChatIds?.has(m.memo) || meta?.disabledChatIds?.has(m.memo)
+    )
+  ) {
+    return null;
+  }
+  const ordinal = (m) => {
+    if (typeof m?.content !== 'string') return 0;
+    const hit = CHAPTER_ORDINAL_TAG_RE.exec(m.content);
+    return hit ? Number(hit[1]) : 0;
+  };
+  const prevLast = prev.at(-1);
+  const end = curr.findIndex((m) => m.memo === prevLast.memo);
+  const start = found >= 0 ? found : 0;
+  const prevLastOrd = ordinal(prevLast);
+  if (prevLastOrd <= 0 || end - start < 1) return null;
+  const offset = prevLastOrd - (end + 1);
+  const shift = prev.length - end - 1;
+  if (offset <= 0) return null;
+  if (found < 0 && (shift <= 0 || end + 1 >= run.length)) return null;
+  if (found >= 0 && start + shift !== pinned) return null;
+
+  const copy = clean.slice();
+  for (let j = start; j < curr.length; j += 1) {
+    const m = curr[j];
+    if (ordinal(m) !== j + 1) return null;
+    const content = m.content.replace(/^<\d+/, `<${j + 1 + offset}`);
+    if (j <= end && (prev[j + shift]?.memo !== m.memo || prev[j + shift].content !== content)) {
+      return null;
+    }
+    copy[run[j]] = { ...m, content };
+  }
+  return copy;
+}
+
 export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash) {
   const old = prev?.historyCutoff ?? null;
   const prior = prev?.lastRawMessages || [];
@@ -2465,8 +2513,9 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
     return drop.size > 0 ? list.filter((_, i) => !drop.has(i)) : list;
   };
 
+  let numbered = null;
   const done = (anchor = null, dropIndices = [], cutoffDiag = null) => ({
-    clean: strip(clean, dropIndices),
+    clean: strip((anchor?.chapters && numbered) || clean, dropIndices),
     original: raw,
     state: { ...state, historyCutoff: anchor },
     changed: anchor !== old,
@@ -2521,6 +2570,10 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
   const keep = (cutoffDiag = null) =>
     found >= 0 ? done(old, run.slice(pinned, from)) : done(null, [], cutoffDiag);
 
+  if (chapters && prior.length && (!old || old.chapters)) {
+    numbered = projectNumberedChapters(clean, run, prior, ids, meta, post, found, pinned);
+  }
+
   if (detectContinueRequest(clean, prior, ids, meta)) {
     const original = found >= 0 ? strip(raw, run.slice(pinned, from)) : raw;
     return { ...keep(diag('continue')), original, changed: false, transient: true };
@@ -2535,7 +2588,7 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
   let slideShift = -1;
   let slideRewritten = null;
   if (found < 0 && prior.length) {
-    const h = detectRewrittenHistory(prior, clean, ids, {
+    const h = detectRewrittenHistory(prior, numbered || clean, ids, {
       chatMeta: meta,
       postCountOverride: post,
     });
@@ -2546,22 +2599,23 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
       const before = historyRun(prior, partitionMessages(prior, ids, meta), post).map((i) =>
         messageFingerprint(prior[i])
       );
-      const j = fp.findIndex(
-        (f, i) => f === before.at(-2) && fp[i + 1] === before.at(-1)
+      const slideFp = numbered ? run.map((i) => messageFingerprint(numbered[i])) : fp;
+      const j = slideFp.findIndex(
+        (f, i) => f === before.at(-2) && slideFp[i + 1] === before.at(-1)
       );
       const shift = before.length - j - 2;
 
       if (j < 0) {
         slideStop = 'no_adjacent_pair';
-      } else if (!(shift > 0 && j + 2 < fp.length)) {
+      } else if (!(shift > 0 && j + 2 < slideFp.length)) {
         slideStop = 'invalid_shift';
         slideShift = shift;
       } else {
         slideShift = shift;
         // Preserve adjacent pinned opening messages before the sliding suffix.
         let k = 0;
-        while (k < j && before[k] === fp[k] && before[k + shift] !== fp[k]) k += 1;
-        slide = before.slice(k + shift).every((f, i) => f === fp[k + i]);
+        while (k < j && before[k] === slideFp[k] && before[k + shift] !== slideFp[k]) k += 1;
+        slide = before.slice(k + shift).every((f, i) => f === slideFp[k + i]);
         if (slide) from = pinned = k;
         else slideStop = 'overlap_changed';
       }

@@ -868,7 +868,7 @@ export function createSettingsUI(controller) {
       ]),
       el('label', { className: 'jc-check' }, [
         badgeCheck,
-        '응답 마지막 줄 좌측 하단에 [JC] 캐싱율·프리픽스·토큰 알림 박스 표시 (표시 전용 · 대화 원문 미변경)',
+        '응답 좌측 하단에 [JC] 캐싱율 알림 박스 표시 (PC 한 줄 · 모바일 5초 자동표시 후 [JC] 터치 토글 · 대화 원문 미변경)',
       ]),
       el('div', { className: 'jc-field' }, [
         el('label', { text: '변경 자료 블럭 삽입 위치' }),
@@ -1213,14 +1213,22 @@ export function createSettingsUI(controller) {
         : stats.lastServerModel
           ? `최근 모델: ${stats.lastServerModel}`
           : '실측 이력 없음';
+    const domPermLabel =
+      teleStatus.domPermissionState === 'granted'
+        ? '채팅 배지(mainDom) 실시간 표시 활성'
+        : teleStatus.domPermissionState === 'denied'
+          ? '채팅 배지(mainDom) 거부됨 (표시 폴백)'
+          : teleStatus.domPermissionState === 'prompt'
+            ? '채팅 배지(mainDom) 권한 필요'
+            : '채팅 배지(mainDom) 미지원 (표시 폴백)';
     const permLabel =
       teleStatus.permissionState === 'granted'
-        ? '응답 로그(fetchLogs) 접근 허용됨'
+        ? `응답 로그(fetchLogs) 허용됨 · ${domPermLabel}`
         : teleStatus.permissionState === 'denied'
-          ? '응답 로그 권한 거부됨 (버튼으로 재요청 가능)'
+          ? `응답 로그 권한 거부됨 · ${domPermLabel}`
           : teleStatus.permissionState === 'prompt'
-            ? '응답 로그 권한 필요 (허용 시 실측 캐싱율 기록)'
-            : '이 환경에서 getFetchLogs API 미지원';
+            ? `응답 로그 권한 필요 · ${domPermLabel}`
+            : `getFetchLogs 미지원 · ${domPermLabel}`;
 
     const frag = document.createDocumentFragment();
     frag.appendChild(
@@ -1228,6 +1236,25 @@ export function createSettingsUI(controller) {
         el('div', { className: 'jc-row' }, [
           el('h2', { text: '실제 서버 캐시 실측 (response.cache_usage)' }),
           el('div', { className: 'jc-header-actions' }, [
+            teleStatus.domPermissionState &&
+            teleStatus.domPermissionState !== 'granted' &&
+            teleStatus.domPermissionState !== 'unavailable'
+              ? el('button', {
+                  className: 'jc-btn',
+                  type: 'button',
+                  text: '배지 DOM 권한 허용',
+                  onClick: async () => {
+                    const ok = await controller.requestDomBadgePermission?.();
+                    setStatus(
+                      ok ? 'ok' : 'warn',
+                      ok
+                        ? '채팅 하단 [JC] 실시간 배지 표시가 활성화되었습니다.'
+                        : 'mainDom 권한이 거부되었습니다. display 폴백 모드로 동작합니다.'
+                    );
+                    await render();
+                  },
+                })
+              : null,
             teleStatus.permissionState !== 'unavailable'
               ? el('button', {
                   className: teleStatus.permissionState === 'granted' ? 'jc-btn' : 'jc-btn primary',
