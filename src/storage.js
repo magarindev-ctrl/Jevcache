@@ -381,8 +381,7 @@ export function createStorage(api) {
         };
         const updated = [entry, ...logs].slice(0, MAX_LOG_ENTRIES);
         if (optedOut) return null;
-        await writePluginJson(STORAGE_KEYS.logs, updated);
-        return entry;
+        return (await writePluginJson(STORAGE_KEYS.logs, updated)) ? entry : null;
       });
     },
 

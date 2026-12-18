@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.6.5
+//@display-name Jevcache v0.6.6
 //@api 3.0
-//@version 0.6.5
+//@version 0.6.6
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.6.5';
+const VERSION = '0.6.6';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -57,6 +57,11 @@ const STORAGE_KEYS = Object.freeze({
 });
 const MAX_SCOPES = 30;
 const MAX_LOG_ENTRIES = 80;
+const LOG_UPLOAD_URL = 'https://jevcache-log-worker.magarin1518.workers.dev/v1/logs';
+const LOG_UPLOAD_TIMEOUT_MS = 10_000;
+const AUTO_UPLOAD_PREFIX_THRESHOLD = 80;
+const AUTO_UPLOAD_CACHE_HIT_THRESHOLD = 60;
+const AUTO_UPLOAD_COOLDOWN_MS = 60_000;
 const RECENT_REQUEST_TTL_MS = 30_000;
 const INSERT_POSITIONS = Object.freeze([
   'before_last_user',
@@ -132,6 +137,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   serverCacheTelemetry: true,
   showResponseBadge: true,
   debugLogging: true,
+  autoUploadLogs: false,
 });
 
 // Recommended tuning preset for large-context sessions (300K input / 60K output).
@@ -337,6 +343,7 @@ function normalizeSettings(raw) {
     serverCacheTelemetry: input.serverCacheTelemetry !== false,
     showResponseBadge: input.showResponseBadge !== false,
     debugLogging: input.debugLogging !== false,
+    autoUploadLogs: input.autoUploadLogs === true,
   };
 }
 function resolveModelSlug(settings) {
@@ -786,8 +793,7 @@ function createStorage(api) {
         };
         const updated = [entry, ...logs].slice(0, MAX_LOG_ENTRIES);
         if (optedOut) return null;
-        await writePluginJson(STORAGE_KEYS.logs, updated);
-        return entry;
+        return (await writePluginJson(STORAGE_KEYS.logs, updated)) ? entry : null;
       });
     },
 
@@ -14093,6 +14099,7 @@ function teleBuildAttemptAnchors(snap) {
 function teleIsOwnSystemOneUrl(url, customUrl) {
   if (typeof url !== 'string' || !url) return false;
   const lower = url.toLowerCase();
+  if (lower.startsWith(LOG_UPLOAD_URL.toLowerCase())) return true;
   if (lower.includes('/api/alpha/decisions') || lower.includes('/v1/systemone')) return true;
   if (customUrl && lower.startsWith(customUrl.toLowerCase())) return true;
   return false;
@@ -14103,6 +14110,7 @@ function createCacheTelemetry({
   nowFn = () => Date.now(),
   scheduleFn = null,
   clearTimerFn = null,
+  onCacheUsageLogged = null,
 } = {}) {
   let masterEnabled = true;
   let telemetryEnabled = true;
@@ -14928,6 +14936,7 @@ function createCacheTelemetry({
       if (!Array.isArray(logs)) return;
       for (const entry of logs) {
         if (!entry || typeof entry !== 'object') continue;
+        if (teleIsOwnSystemOneUrl(entry.url, customEndpoint)) continue;
         const parsed = parseServerUsage(entry.response);
         if (parsed.pending) continue;
         setBounded(seenResponses, entryKey(entry, parsed), true, MAX_SEEN_RESPONSES);
@@ -15005,6 +15014,7 @@ function createCacheTelemetry({
         scopeKey,
         startedAt: nowMs,
         outcome: String(outcome || 'unknown'),
+        autoUploadLogs: settings?.autoUploadLogs === true && settings.debugLogging !== false,
         outbound,
         snap,
         seqHash: teleSeqHash(snap),
@@ -15022,6 +15032,20 @@ function createCacheTelemetry({
       latestAttemptByScope.set(scopeKey, attempt.attempt);
     }
     return { room, attempt: attemptSeq, outbound };
+  }
+
+  function notifyCacheUsage(att, entry) {
+    if (!entry || !onCacheUsageLogged || !isTelemetryActive()) return;
+    void Promise.resolve()
+      .then(() =>
+        onCacheUsageLogged({
+          ...entry.details,
+          outcome: att.outcome,
+          autoUploadLogs: att.autoUploadLogs,
+          outboundPrefixCharPct: att.outbound?.prefixCharPct,
+        })
+      )
+      .catch(() => {});
   }
 
   async function runScan({ preferredScopeKey = null, finalizeUnavailable = false } = {}) {
@@ -15217,7 +15241,7 @@ function createCacheTelemetry({
           };
 
           if (isTelemetryActive() && epoch === configEpoch && storage) {
-            await storage.appendLog('info', 'response.cache_usage', payload).catch(() => {});
+            const logged = await storage.appendLog('info', 'response.cache_usage', payload).catch(() => {});
             if (!isTelemetryActive() || epoch !== configEpoch) {
               return { ok: false, reason: disposed ? 'disposed' : 'disabled', matched: matchedCount };
             }
@@ -15245,6 +15269,7 @@ function createCacheTelemetry({
                 }
               })
               .catch(() => {});
+            notifyCacheUsage(att, logged);
           }
         }
 
@@ -15262,7 +15287,7 @@ function createCacheTelemetry({
                   : 'no_matching_fetch_log';
             lastScanReason = reason;
             if (isTelemetryActive() && epoch === configEpoch && storage) {
-              await storage
+              const logged = await storage
                 .appendLog('info', 'response.cache_usage', {
                   v: VERSION,
                   room: target.room,
@@ -15286,6 +15311,7 @@ function createCacheTelemetry({
                   })
                   .catch(() => {});
               }
+              notifyCacheUsage(target, logged);
             }
           }
         } else if (matchedCount > 0) {
@@ -15656,7 +15682,7 @@ html, body {
   display: flex; flex-direction: column; height: 100%; max-width: 860px; margin: 0 auto;
 }
 .jc-header {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
   padding: 14px 18px; border-bottom: 1px solid var(--jc-border); background: var(--jc-surface);
 }
 .jc-title-wrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -15772,6 +15798,9 @@ function formatUsd(usd) {
 function createSettingsUI(controller) {
   let activeTab = 'settings';
   let statusBanner = null; // { tone: 'ok'|'err'|'warn'|'', text: string }
+  let statusNode;
+  let uploadingLogs = false;
+  const uploadButtons = [];
   let testingConnection = false;
   let showKey = false;
   let uiProvider = null;
@@ -15791,6 +15820,30 @@ function createSettingsUI(controller) {
 
   function setStatus(tone, text) {
     statusBanner = text ? { tone, text } : null;
+    if (statusNode) {
+      statusNode.className = text ? `jc-status ${tone || ''}` : 'jc-hidden';
+      statusNode.textContent = text || '';
+    }
+  }
+
+  async function sendLogs() {
+    const res = await controller.uploadLogs({ trigger: 'manual' });
+    if (res.ok) setStatus('ok', `진단 로그 ${res.count}건을 송신했습니다.`);
+    else setStatus('err', res.error);
+  }
+
+  function buildUploadButton(logs) {
+    const button = el('button', { className: 'jc-btn', type: 'button', onClick: sendLogs });
+    uploadButtons.push({ button, empty: logs.length === 0 });
+    return button;
+  }
+
+  function setUploadingLogs(busy) {
+    uploadingLogs = busy;
+    for (const { button, empty } of uploadButtons) {
+      button.disabled = busy || empty;
+      button.textContent = busy ? '송신 중…' : '로그 송신';
+    }
   }
 
   async function render() {
@@ -15835,6 +15888,7 @@ function createSettingsUI(controller) {
     const shell = el('div', { className: 'jc-shell' });
 
     // Header
+    uploadButtons.length = 0;
     const header = el('header', { className: 'jc-header' }, [
       el('div', { className: 'jc-title-wrap' }, [
         el('h1', { className: 'jc-title', text: `${DISPLAY_NAME} v${VERSION}` }),
@@ -15858,6 +15912,7 @@ function createSettingsUI(controller) {
             await render();
           },
         }),
+        buildUploadButton(logs),
         el('button', {
           className: 'jc-btn',
           type: 'button',
@@ -15904,14 +15959,9 @@ function createSettingsUI(controller) {
 
     const body = el('main', { className: 'jc-body' });
 
-    if (statusBanner) {
-      body.appendChild(
-        el('div', {
-          className: `jc-status ${statusBanner.tone || ''}`,
-          text: statusBanner.text,
-        })
-      );
-    }
+    statusNode = el('div', { role: 'status' });
+    setStatus(statusBanner?.tone, statusBanner?.text);
+    body.appendChild(statusNode);
 
     const diagStatus = controller.getDiagnosticStatus?.();
     const hookStatus = controller.getHookStatus?.();
@@ -15943,6 +15993,7 @@ function createSettingsUI(controller) {
       body.appendChild(buildLogsTab(logs));
     }
 
+    setUploadingLogs(uploadingLogs);
     shell.appendChild(body);
     document.body.appendChild(shell);
   }
@@ -16367,6 +16418,13 @@ function createSettingsUI(controller) {
         draft.serverCacheTelemetry = e.target.checked;
       },
     });
+    const autoUploadCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.autoUploadLogs === true,
+      onChange: (e) => {
+        draft.autoUploadLogs = e.target.checked;
+      },
+    });
     const badgeCheck = el('input', {
       type: 'checkbox',
       checked: draft.showResponseBadge !== false,
@@ -16480,6 +16538,14 @@ function createSettingsUI(controller) {
         telemetryCheck,
         'LLM 응답 실측 캐시율 자동 기록 (fetchLogs 권한으로 캐시토큰·총토큰·비용 기록)',
       ]),
+      el('label', { className: 'jc-check' }, [
+        autoUploadCheck,
+        '저캐싱 자동 로그 송신 (프리픽스 < 80% 또는 서버 캐싱 < 60% 시 자동 송신)',
+      ]),
+      el('p', {
+        className: 'jc-help',
+        text: '기본값은 꺼짐입니다. 진단 로그 기록 중 프리픽스 일치율이 80% 미만이거나 첫 턴 이후 서버 캐시 적중률이 60% 미만일 때만 마스킹된 진단 로그를 송신합니다. 대화 원문과 API 키는 보내지 않으며, 채팅은 송신을 기다리지 않습니다.',
+      }),
       el('label', { className: 'jc-check' }, [
         badgeCheck,
         '응답 좌측 하단에 [JC] 캐싱율 알림 박스 표시 (PC 한 줄 · 모바일 5초 자동표시 후 [JC] 터치 토글 · 대화 원문 미변경)',
@@ -16743,6 +16809,7 @@ function createSettingsUI(controller) {
                 serverCacheTelemetry,
                 showResponseBadge,
                 debugLogging,
+                autoUploadLogs,
               } = settings;
               await controller.saveSettings({
                 ...DEFAULT_SETTINGS,
@@ -16757,6 +16824,7 @@ function createSettingsUI(controller) {
                 serverCacheTelemetry,
                 showResponseBadge,
                 debugLogging,
+                autoUploadLogs,
               });
               uiProvider = apiProvider;
               uiCustomUrlDraft = null;
@@ -17059,6 +17127,7 @@ function createSettingsUI(controller) {
               }
             },
           }),
+          buildUploadButton(logs),
           el('button', {
             className: 'jc-btn danger',
             type: 'button',
@@ -17079,6 +17148,7 @@ function createSettingsUI(controller) {
   return {
     render,
     setStatus,
+    setUploadingLogs,
   };
 }
 
@@ -17169,7 +17239,160 @@ function createJevcacheController(api, options = {}) {
   const recentRawCache = new Map();
   const pendingByScope = new Map();
   const emitted = new Map();
-  const telemetry = createCacheTelemetry({ api, storage, nowFn });
+  const telemetry = createCacheTelemetry({
+    api,
+    storage,
+    nowFn,
+    onCacheUsageLogged: maybeAutoUpload,
+  });
+  let uploadInFlight = false;
+  let lastAutoAt = -Infinity;
+  let lastAutoKey = null;
+
+  async function uploadLogs({ trigger = 'manual', reason, metrics } = {}) {
+    const auto = trigger === 'auto';
+    if (uploadInFlight) return { ok: false, error: '이미 로그를 송신 중입니다.' };
+    if (auto && nowFn() - lastAutoAt < AUTO_UPLOAD_COOLDOWN_MS) return { ok: false };
+
+    uploadInFlight = true;
+    try {
+      ui.setUploadingLogs(true);
+      const settings = await storage.getSettings();
+      if (auto && (settings.autoUploadLogs !== true || settings.debugLogging === false)) {
+        return { ok: false };
+      }
+      const [logs, stats] = await Promise.all([storage.getLogs(), storage.getStats()]);
+      if (!logs.length) return { ok: false, error: '송신할 진단 로그가 없습니다.' };
+      const key = `${logs[0].time}${logs[0].event}`;
+      if (auto && key === lastAutoKey) return { ok: false };
+
+      const summary = {};
+      for (const field of [
+        'totalRequests',
+        'jevCalls',
+        'jevErrors',
+        'prefixKeptCount',
+        'serverUsageCount',
+        'serverPromptTokens',
+        'serverCachedTokens',
+        'lastServerHitPct',
+      ]) {
+        if (Number.isFinite(stats[field])) summary[field] = stats[field];
+      }
+      const payload = {
+        client: { name: DISPLAY_NAME, version: VERSION },
+        meta: {
+          trigger: auto ? 'auto' : 'manual',
+          ...(reason ? { reason: redactString(reason) } : {}),
+          ...(metrics ? { metrics: redactObject(metrics) } : {}),
+          provider: resolveApiProvider(settings),
+          debugLogging: Boolean(settings.debugLogging),
+          stats: summary,
+        },
+        logs: redactObject(logs),
+      };
+      if (auto) lastAutoAt = nowFn();
+      const result = await postLogBatch(payload);
+      if (auto && result.ok) lastAutoKey = key;
+      return result;
+    } catch {
+      return { ok: false, error: '진단 로그를 불러오지 못했습니다.' };
+    } finally {
+      uploadInFlight = false;
+      ui.setUploadingLogs(false);
+    }
+  }
+
+  async function postLogBatch(payload) {
+    let timer;
+    let timedOut = false;
+    try {
+      // Provider errors can echo prompts. Keep identifiers and free text local.
+      const omit =
+        /^(scopeKey|endpoint|error|messages?|content|text|body|prompt|headers|chatId|chatText)$/i;
+      const abort = typeof AbortController === 'function' ? new AbortController() : null;
+      const init = {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload, (k, v) => (omit.test(k) ? undefined : v)),
+        ...(abort ? { signal: abort.signal } : {}),
+      };
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error('timeout'));
+          abort?.abort();
+        }, LOG_UPLOAD_TIMEOUT_MS);
+      });
+      const fetcher = fetchFn || api?.nativeFetch?.bind(api);
+      const request = fetcher
+        ? fetcher(LOG_UPLOAD_URL, init)
+        : globalThis.fetch(LOG_UPLOAD_URL, { ...init, credentials: 'omit' });
+      const res = await Promise.race([request, deadline]);
+      if (!res.ok) {
+        const errors = {
+          413: '로그가 너무 큽니다. 로그를 비운 뒤 문제를 다시 재현해 주세요.',
+          401: '로그 수집 서버 인증에 실패했습니다.',
+          429: '송신 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.',
+        };
+        const error =
+          errors[res.status] ||
+          (res.status >= 500
+            ? '로그 수집 서버에 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.'
+            : '로그 송신에 실패했습니다.');
+        return { ok: false, error: `${error} (HTTP ${res.status})` };
+      }
+      return { ok: true, count: payload.logs.length };
+    } catch {
+      const error = timedOut
+        ? '로그 송신 시간이 초과되었습니다.'
+        : '로그 송신에 실패했습니다. 네트워크 연결을 확인해 주세요.';
+      return { ok: false, error };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function maybeAutoUpload({
+    autoUploadLogs,
+    outcome,
+    evidence,
+    hitPct,
+    wirePrefixCharPct,
+    outboundPrefixCharPct,
+  }) {
+    if (autoUploadLogs !== true) return;
+    const lowPrefix = [wirePrefixCharPct, outboundPrefixCharPct].some(
+      (pct) => Number.isFinite(pct) && pct < AUTO_UPLOAD_PREFIX_THRESHOLD
+    );
+    // A reroll can also be baseline_created, but has a previous outbound prefix.
+    const baseline =
+      outcome === 'baseline' ||
+      (outcome === 'baseline_created' && outboundPrefixCharPct == null);
+    const lowHit =
+      !baseline &&
+      evidence === 'reported' &&
+      Number.isFinite(hitPct) &&
+      hitPct < AUTO_UPLOAD_CACHE_HIT_THRESHOLD;
+    if (!lowPrefix && !lowHit) return;
+    const reason =
+      lowPrefix && lowHit
+        ? 'low_prefix_and_cache_hit'
+        : lowPrefix
+          ? 'low_prefix'
+          : 'low_cache_hit';
+    void uploadLogs({
+      trigger: 'auto',
+      reason,
+      metrics: { outboundPrefixCharPct, wirePrefixCharPct, hitPct },
+    }).catch(() => {});
+  }
+
+  function checkOutbound(settings, prefix) {
+    if (settings.autoUploadLogs !== true || settings.debugLogging === false) return;
+    if (settings.serverCacheTelemetry && telemetry.getStatus().permissionState === 'granted') return;
+    maybeAutoUpload({ autoUploadLogs: true, outboundPrefixCharPct: prefix?.prefixCharPct });
+  }
   const hookStatus = options.hookStatus || {
     registrationState: 'direct',
     rebindFailedCount: 0,
@@ -17271,7 +17494,7 @@ function createJevcacheController(api, options = {}) {
       const last = emitted.get(key);
       const pass = async (reason, out, extra = null) => {
         hookStatus.passthroughCount += 1;
-        await storage
+        const logged = await storage
           .appendLog('info', 'request.passthrough', {
             v: VERSION,
             scopeKey: key,
@@ -17280,6 +17503,7 @@ function createJevcacheController(api, options = {}) {
             ...(settings.debugLogging && extra ? extra : {}),
           })
           .catch(() => {});
+        if (logged && extra?.prefix) checkOutbound(settings, extra.prefix);
         return out;
       };
 
@@ -17548,7 +17772,7 @@ function createJevcacheController(api, options = {}) {
           rawShape: summarizeMessageShape(messages),
           outShape: summarizeMessageShape(result.messages),
         };
-        await storage.appendLog(severity, `request.${result.outcome}`, {
+        const logged = await storage.appendLog(severity, `request.${result.outcome}`, {
           v: VERSION,
           scopeKey: scope.scopeKey,
           reason: result.reason || null,
@@ -17598,6 +17822,7 @@ function createJevcacheController(api, options = {}) {
               }
             : null,
         });
+        if (logged) checkOutbound(settings, outObs.outbound);
       }
 
       if (onRequestCompleted) {
@@ -17753,6 +17978,7 @@ function createJevcacheController(api, options = {}) {
     getStats: () => storage.getStats(),
     resetStats: () => storage.resetStats(),
     getLogs: () => storage.getLogs(),
+    uploadLogs,
     clearLogs: () => storage.clearLogs(),
     async clearAllScopes() {
       await storage.clearAllScopes();

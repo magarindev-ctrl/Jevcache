@@ -1,4 +1,4 @@
-export const VERSION = '0.6.5';
+export const VERSION = '0.6.6';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -50,6 +50,11 @@ export const STORAGE_KEYS = Object.freeze({
 
 export const MAX_SCOPES = 30;
 export const MAX_LOG_ENTRIES = 80;
+export const LOG_UPLOAD_URL = 'https://jevcache-log-worker.magarin1518.workers.dev/v1/logs';
+export const LOG_UPLOAD_TIMEOUT_MS = 10_000;
+export const AUTO_UPLOAD_PREFIX_THRESHOLD = 80;
+export const AUTO_UPLOAD_CACHE_HIT_THRESHOLD = 60;
+export const AUTO_UPLOAD_COOLDOWN_MS = 60_000;
 export const RECENT_REQUEST_TTL_MS = 30_000;
 
 export const INSERT_POSITIONS = Object.freeze([
@@ -132,6 +137,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   serverCacheTelemetry: true,
   showResponseBadge: true,
   debugLogging: true,
+  autoUploadLogs: false,
 });
 
 // Recommended tuning preset for large-context sessions (300K input / 60K output).
@@ -342,6 +348,7 @@ export function normalizeSettings(raw) {
     serverCacheTelemetry: input.serverCacheTelemetry !== false,
     showResponseBadge: input.showResponseBadge !== false,
     debugLogging: input.debugLogging !== false,
+    autoUploadLogs: input.autoUploadLogs === true,
   };
 }
 

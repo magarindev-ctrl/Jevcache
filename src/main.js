@@ -2,6 +2,11 @@ import {
   VERSION,
   DISPLAY_NAME,
   RECENT_REQUEST_TTL_MS,
+  LOG_UPLOAD_URL,
+  LOG_UPLOAD_TIMEOUT_MS,
+  AUTO_UPLOAD_PREFIX_THRESHOLD,
+  AUTO_UPLOAD_CACHE_HIT_THRESHOLD,
+  AUTO_UPLOAD_COOLDOWN_MS,
   normalizeSettings,
   resolveApiEndpoint,
   resolveApiProvider,
@@ -10,7 +15,7 @@ import {
   hashText,
   hasUsableProviderConfig,
 } from './config.js';
-import { createStorage, redactString } from './storage.js';
+import { createStorage, redactObject, redactString } from './storage.js';
 import {
   evaluateHunksWithJev,
   evaluateTailLayoutWithJev,
@@ -119,7 +124,160 @@ export function createJevcacheController(api, options = {}) {
   const recentRawCache = new Map();
   const pendingByScope = new Map();
   const emitted = new Map();
-  const telemetry = createCacheTelemetry({ api, storage, nowFn });
+  const telemetry = createCacheTelemetry({
+    api,
+    storage,
+    nowFn,
+    onCacheUsageLogged: maybeAutoUpload,
+  });
+  let uploadInFlight = false;
+  let lastAutoAt = -Infinity;
+  let lastAutoKey = null;
+
+  async function uploadLogs({ trigger = 'manual', reason, metrics } = {}) {
+    const auto = trigger === 'auto';
+    if (uploadInFlight) return { ok: false, error: '이미 로그를 송신 중입니다.' };
+    if (auto && nowFn() - lastAutoAt < AUTO_UPLOAD_COOLDOWN_MS) return { ok: false };
+
+    uploadInFlight = true;
+    try {
+      ui.setUploadingLogs(true);
+      const settings = await storage.getSettings();
+      if (auto && (settings.autoUploadLogs !== true || settings.debugLogging === false)) {
+        return { ok: false };
+      }
+      const [logs, stats] = await Promise.all([storage.getLogs(), storage.getStats()]);
+      if (!logs.length) return { ok: false, error: '송신할 진단 로그가 없습니다.' };
+      const key = `${logs[0].time}${logs[0].event}`;
+      if (auto && key === lastAutoKey) return { ok: false };
+
+      const summary = {};
+      for (const field of [
+        'totalRequests',
+        'jevCalls',
+        'jevErrors',
+        'prefixKeptCount',
+        'serverUsageCount',
+        'serverPromptTokens',
+        'serverCachedTokens',
+        'lastServerHitPct',
+      ]) {
+        if (Number.isFinite(stats[field])) summary[field] = stats[field];
+      }
+      const payload = {
+        client: { name: DISPLAY_NAME, version: VERSION },
+        meta: {
+          trigger: auto ? 'auto' : 'manual',
+          ...(reason ? { reason: redactString(reason) } : {}),
+          ...(metrics ? { metrics: redactObject(metrics) } : {}),
+          provider: resolveApiProvider(settings),
+          debugLogging: Boolean(settings.debugLogging),
+          stats: summary,
+        },
+        logs: redactObject(logs),
+      };
+      if (auto) lastAutoAt = nowFn();
+      const result = await postLogBatch(payload);
+      if (auto && result.ok) lastAutoKey = key;
+      return result;
+    } catch {
+      return { ok: false, error: '진단 로그를 불러오지 못했습니다.' };
+    } finally {
+      uploadInFlight = false;
+      ui.setUploadingLogs(false);
+    }
+  }
+
+  async function postLogBatch(payload) {
+    let timer;
+    let timedOut = false;
+    try {
+      // Provider errors can echo prompts. Keep identifiers and free text local.
+      const omit =
+        /^(scopeKey|endpoint|error|messages?|content|text|body|prompt|headers|chatId|chatText)$/i;
+      const abort = typeof AbortController === 'function' ? new AbortController() : null;
+      const init = {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload, (k, v) => (omit.test(k) ? undefined : v)),
+        ...(abort ? { signal: abort.signal } : {}),
+      };
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error('timeout'));
+          abort?.abort();
+        }, LOG_UPLOAD_TIMEOUT_MS);
+      });
+      const fetcher = fetchFn || api?.nativeFetch?.bind(api);
+      const request = fetcher
+        ? fetcher(LOG_UPLOAD_URL, init)
+        : globalThis.fetch(LOG_UPLOAD_URL, { ...init, credentials: 'omit' });
+      const res = await Promise.race([request, deadline]);
+      if (!res.ok) {
+        const errors = {
+          413: '로그가 너무 큽니다. 로그를 비운 뒤 문제를 다시 재현해 주세요.',
+          401: '로그 수집 서버 인증에 실패했습니다.',
+          429: '송신 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.',
+        };
+        const error =
+          errors[res.status] ||
+          (res.status >= 500
+            ? '로그 수집 서버에 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.'
+            : '로그 송신에 실패했습니다.');
+        return { ok: false, error: `${error} (HTTP ${res.status})` };
+      }
+      return { ok: true, count: payload.logs.length };
+    } catch {
+      const error = timedOut
+        ? '로그 송신 시간이 초과되었습니다.'
+        : '로그 송신에 실패했습니다. 네트워크 연결을 확인해 주세요.';
+      return { ok: false, error };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function maybeAutoUpload({
+    autoUploadLogs,
+    outcome,
+    evidence,
+    hitPct,
+    wirePrefixCharPct,
+    outboundPrefixCharPct,
+  }) {
+    if (autoUploadLogs !== true) return;
+    const lowPrefix = [wirePrefixCharPct, outboundPrefixCharPct].some(
+      (pct) => Number.isFinite(pct) && pct < AUTO_UPLOAD_PREFIX_THRESHOLD
+    );
+    // A reroll can also be baseline_created, but has a previous outbound prefix.
+    const baseline =
+      outcome === 'baseline' ||
+      (outcome === 'baseline_created' && outboundPrefixCharPct == null);
+    const lowHit =
+      !baseline &&
+      evidence === 'reported' &&
+      Number.isFinite(hitPct) &&
+      hitPct < AUTO_UPLOAD_CACHE_HIT_THRESHOLD;
+    if (!lowPrefix && !lowHit) return;
+    const reason =
+      lowPrefix && lowHit
+        ? 'low_prefix_and_cache_hit'
+        : lowPrefix
+          ? 'low_prefix'
+          : 'low_cache_hit';
+    void uploadLogs({
+      trigger: 'auto',
+      reason,
+      metrics: { outboundPrefixCharPct, wirePrefixCharPct, hitPct },
+    }).catch(() => {});
+  }
+
+  function checkOutbound(settings, prefix) {
+    if (settings.autoUploadLogs !== true || settings.debugLogging === false) return;
+    if (settings.serverCacheTelemetry && telemetry.getStatus().permissionState === 'granted') return;
+    maybeAutoUpload({ autoUploadLogs: true, outboundPrefixCharPct: prefix?.prefixCharPct });
+  }
   const hookStatus = options.hookStatus || {
     registrationState: 'direct',
     rebindFailedCount: 0,
@@ -221,7 +379,7 @@ export function createJevcacheController(api, options = {}) {
       const last = emitted.get(key);
       const pass = async (reason, out, extra = null) => {
         hookStatus.passthroughCount += 1;
-        await storage
+        const logged = await storage
           .appendLog('info', 'request.passthrough', {
             v: VERSION,
             scopeKey: key,
@@ -230,6 +388,7 @@ export function createJevcacheController(api, options = {}) {
             ...(settings.debugLogging && extra ? extra : {}),
           })
           .catch(() => {});
+        if (logged && extra?.prefix) checkOutbound(settings, extra.prefix);
         return out;
       };
 
@@ -498,7 +657,7 @@ export function createJevcacheController(api, options = {}) {
           rawShape: summarizeMessageShape(messages),
           outShape: summarizeMessageShape(result.messages),
         };
-        await storage.appendLog(severity, `request.${result.outcome}`, {
+        const logged = await storage.appendLog(severity, `request.${result.outcome}`, {
           v: VERSION,
           scopeKey: scope.scopeKey,
           reason: result.reason || null,
@@ -548,6 +707,7 @@ export function createJevcacheController(api, options = {}) {
               }
             : null,
         });
+        if (logged) checkOutbound(settings, outObs.outbound);
       }
 
       if (onRequestCompleted) {
@@ -703,6 +863,7 @@ export function createJevcacheController(api, options = {}) {
     getStats: () => storage.getStats(),
     resetStats: () => storage.resetStats(),
     getLogs: () => storage.getLogs(),
+    uploadLogs,
     clearLogs: () => storage.clearLogs(),
     async clearAllScopes() {
       await storage.clearAllScopes();

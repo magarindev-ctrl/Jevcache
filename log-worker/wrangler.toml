@@ -1,0 +1,7 @@
+name = "jevcache-log-worker"
+main = "worker.mjs"
+compatibility_date = "2026-12-01"
+
+[[r2_buckets]]
+binding = "LOG_BUCKET"
+bucket_name = "jevcache-logs"

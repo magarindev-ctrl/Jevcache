@@ -1,4 +1,4 @@
-import { VERSION, estimateTokens, hashText, resolveApiEndpoint } from './config.js';
+import { VERSION, LOG_UPLOAD_URL, estimateTokens, hashText, resolveApiEndpoint } from './config.js';
 import { assembleBaselineMessages } from './rebuilder.js';
 import { cacheStamp, hasMultimodal, historyTokens, messageFingerprint } from './scope.js';
 
@@ -826,6 +826,7 @@ function teleBuildAttemptAnchors(snap) {
 function teleIsOwnSystemOneUrl(url, customUrl) {
   if (typeof url !== 'string' || !url) return false;
   const lower = url.toLowerCase();
+  if (lower.startsWith(LOG_UPLOAD_URL.toLowerCase())) return true;
   if (lower.includes('/api/alpha/decisions') || lower.includes('/v1/systemone')) return true;
   if (customUrl && lower.startsWith(customUrl.toLowerCase())) return true;
   return false;
@@ -837,6 +838,7 @@ export function createCacheTelemetry({
   nowFn = () => Date.now(),
   scheduleFn = null,
   clearTimerFn = null,
+  onCacheUsageLogged = null,
 } = {}) {
   let masterEnabled = true;
   let telemetryEnabled = true;
@@ -1662,6 +1664,7 @@ export function createCacheTelemetry({
       if (!Array.isArray(logs)) return;
       for (const entry of logs) {
         if (!entry || typeof entry !== 'object') continue;
+        if (teleIsOwnSystemOneUrl(entry.url, customEndpoint)) continue;
         const parsed = parseServerUsage(entry.response);
         if (parsed.pending) continue;
         setBounded(seenResponses, entryKey(entry, parsed), true, MAX_SEEN_RESPONSES);
@@ -1739,6 +1742,7 @@ export function createCacheTelemetry({
         scopeKey,
         startedAt: nowMs,
         outcome: String(outcome || 'unknown'),
+        autoUploadLogs: settings?.autoUploadLogs === true && settings.debugLogging !== false,
         outbound,
         snap,
         seqHash: teleSeqHash(snap),
@@ -1756,6 +1760,20 @@ export function createCacheTelemetry({
       latestAttemptByScope.set(scopeKey, attempt.attempt);
     }
     return { room, attempt: attemptSeq, outbound };
+  }
+
+  function notifyCacheUsage(att, entry) {
+    if (!entry || !onCacheUsageLogged || !isTelemetryActive()) return;
+    void Promise.resolve()
+      .then(() =>
+        onCacheUsageLogged({
+          ...entry.details,
+          outcome: att.outcome,
+          autoUploadLogs: att.autoUploadLogs,
+          outboundPrefixCharPct: att.outbound?.prefixCharPct,
+        })
+      )
+      .catch(() => {});
   }
 
   async function runScan({ preferredScopeKey = null, finalizeUnavailable = false } = {}) {
@@ -1951,7 +1969,7 @@ export function createCacheTelemetry({
           };
 
           if (isTelemetryActive() && epoch === configEpoch && storage) {
-            await storage.appendLog('info', 'response.cache_usage', payload).catch(() => {});
+            const logged = await storage.appendLog('info', 'response.cache_usage', payload).catch(() => {});
             if (!isTelemetryActive() || epoch !== configEpoch) {
               return { ok: false, reason: disposed ? 'disposed' : 'disabled', matched: matchedCount };
             }
@@ -1979,6 +1997,7 @@ export function createCacheTelemetry({
                 }
               })
               .catch(() => {});
+            notifyCacheUsage(att, logged);
           }
         }
 
@@ -1996,7 +2015,7 @@ export function createCacheTelemetry({
                   : 'no_matching_fetch_log';
             lastScanReason = reason;
             if (isTelemetryActive() && epoch === configEpoch && storage) {
-              await storage
+              const logged = await storage
                 .appendLog('info', 'response.cache_usage', {
                   v: VERSION,
                   room: target.room,
@@ -2020,6 +2039,7 @@ export function createCacheTelemetry({
                   })
                   .catch(() => {});
               }
+              notifyCacheUsage(target, logged);
             }
           }
         } else if (matchedCount > 0) {

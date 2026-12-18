@@ -41,7 +41,7 @@ html, body {
   display: flex; flex-direction: column; height: 100%; max-width: 860px; margin: 0 auto;
 }
 .jc-header {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
   padding: 14px 18px; border-bottom: 1px solid var(--jc-border); background: var(--jc-surface);
 }
 .jc-title-wrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -158,6 +158,9 @@ function formatUsd(usd) {
 export function createSettingsUI(controller) {
   let activeTab = 'settings';
   let statusBanner = null; // { tone: 'ok'|'err'|'warn'|'', text: string }
+  let statusNode;
+  let uploadingLogs = false;
+  const uploadButtons = [];
   let testingConnection = false;
   let showKey = false;
   let uiProvider = null;
@@ -177,6 +180,30 @@ export function createSettingsUI(controller) {
 
   function setStatus(tone, text) {
     statusBanner = text ? { tone, text } : null;
+    if (statusNode) {
+      statusNode.className = text ? `jc-status ${tone || ''}` : 'jc-hidden';
+      statusNode.textContent = text || '';
+    }
+  }
+
+  async function sendLogs() {
+    const res = await controller.uploadLogs({ trigger: 'manual' });
+    if (res.ok) setStatus('ok', `진단 로그 ${res.count}건을 송신했습니다.`);
+    else setStatus('err', res.error);
+  }
+
+  function buildUploadButton(logs) {
+    const button = el('button', { className: 'jc-btn', type: 'button', onClick: sendLogs });
+    uploadButtons.push({ button, empty: logs.length === 0 });
+    return button;
+  }
+
+  function setUploadingLogs(busy) {
+    uploadingLogs = busy;
+    for (const { button, empty } of uploadButtons) {
+      button.disabled = busy || empty;
+      button.textContent = busy ? '송신 중…' : '로그 송신';
+    }
   }
 
   async function render() {
@@ -221,6 +248,7 @@ export function createSettingsUI(controller) {
     const shell = el('div', { className: 'jc-shell' });
 
     // Header
+    uploadButtons.length = 0;
     const header = el('header', { className: 'jc-header' }, [
       el('div', { className: 'jc-title-wrap' }, [
         el('h1', { className: 'jc-title', text: `${DISPLAY_NAME} v${VERSION}` }),
@@ -244,6 +272,7 @@ export function createSettingsUI(controller) {
             await render();
           },
         }),
+        buildUploadButton(logs),
         el('button', {
           className: 'jc-btn',
           type: 'button',
@@ -290,14 +319,9 @@ export function createSettingsUI(controller) {
 
     const body = el('main', { className: 'jc-body' });
 
-    if (statusBanner) {
-      body.appendChild(
-        el('div', {
-          className: `jc-status ${statusBanner.tone || ''}`,
-          text: statusBanner.text,
-        })
-      );
-    }
+    statusNode = el('div', { role: 'status' });
+    setStatus(statusBanner?.tone, statusBanner?.text);
+    body.appendChild(statusNode);
 
     const diagStatus = controller.getDiagnosticStatus?.();
     const hookStatus = controller.getHookStatus?.();
@@ -329,6 +353,7 @@ export function createSettingsUI(controller) {
       body.appendChild(buildLogsTab(logs));
     }
 
+    setUploadingLogs(uploadingLogs);
     shell.appendChild(body);
     document.body.appendChild(shell);
   }
@@ -753,6 +778,13 @@ export function createSettingsUI(controller) {
         draft.serverCacheTelemetry = e.target.checked;
       },
     });
+    const autoUploadCheck = el('input', {
+      type: 'checkbox',
+      checked: draft.autoUploadLogs === true,
+      onChange: (e) => {
+        draft.autoUploadLogs = e.target.checked;
+      },
+    });
     const badgeCheck = el('input', {
       type: 'checkbox',
       checked: draft.showResponseBadge !== false,
@@ -866,6 +898,14 @@ export function createSettingsUI(controller) {
         telemetryCheck,
         'LLM 응답 실측 캐시율 자동 기록 (fetchLogs 권한으로 캐시토큰·총토큰·비용 기록)',
       ]),
+      el('label', { className: 'jc-check' }, [
+        autoUploadCheck,
+        '저캐싱 자동 로그 송신 (프리픽스 < 80% 또는 서버 캐싱 < 60% 시 자동 송신)',
+      ]),
+      el('p', {
+        className: 'jc-help',
+        text: '기본값은 꺼짐입니다. 진단 로그 기록 중 프리픽스 일치율이 80% 미만이거나 첫 턴 이후 서버 캐시 적중률이 60% 미만일 때만 마스킹된 진단 로그를 송신합니다. 대화 원문과 API 키는 보내지 않으며, 채팅은 송신을 기다리지 않습니다.',
+      }),
       el('label', { className: 'jc-check' }, [
         badgeCheck,
         '응답 좌측 하단에 [JC] 캐싱율 알림 박스 표시 (PC 한 줄 · 모바일 5초 자동표시 후 [JC] 터치 토글 · 대화 원문 미변경)',
@@ -1129,6 +1169,7 @@ export function createSettingsUI(controller) {
                 serverCacheTelemetry,
                 showResponseBadge,
                 debugLogging,
+                autoUploadLogs,
               } = settings;
               await controller.saveSettings({
                 ...DEFAULT_SETTINGS,
@@ -1143,6 +1184,7 @@ export function createSettingsUI(controller) {
                 serverCacheTelemetry,
                 showResponseBadge,
                 debugLogging,
+                autoUploadLogs,
               });
               uiProvider = apiProvider;
               uiCustomUrlDraft = null;
@@ -1445,6 +1487,7 @@ export function createSettingsUI(controller) {
               }
             },
           }),
+          buildUploadButton(logs),
           el('button', {
             className: 'jc-btn danger',
             type: 'button',
@@ -1465,5 +1508,6 @@ export function createSettingsUI(controller) {
   return {
     render,
     setStatus,
+    setUploadingLogs,
   };
 }
