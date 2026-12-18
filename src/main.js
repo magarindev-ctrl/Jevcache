@@ -243,26 +243,47 @@ export function createJevcacheController(api, options = {}) {
           last?.seal ??
           (settings.preChatSystemPromotion !== 'off' && settings.hoistSystemPreChat !== false);
         const tail = sealPostPreChatSystemRoles(messages.slice(rawLeadSys), seal);
+        const lead = messages.slice(0, rawLeadSys);
+        const prev = last?.leadFps;
+        const fps = lead.map(messageFingerprint);
+        let firstLeadDiff = prev?.findIndex((fp, i) => i >= rawLeadSys || fp !== fps[i]) ?? null;
+        if (firstLeadDiff === -1 && rawLeadSys > prev.length) firstLeadDiff = prev.length;
+        const synthetic = messages.some(isJevcacheSyntheticMessage);
+        let restored = null;
+        if (
+          last &&
+          last.leadExactHashes?.length === rawLeadSys &&
+          firstLeadDiff >= 0 &&
+          last.storeMessageCount === scope.storeMessageCount &&
+          nowMs - last.at <= (synthetic ? 600_000 : 120_000)
+        ) {
+          const byExact = new Map();
+          for (let i = rawLeadSys - 1; i >= 0; i--) {
+            const h = hashText(lead[i]);
+            if (!byExact.has(h)) byExact.set(h, []);
+            byExact.get(h).push(lead[i]);
+          }
+          const ordered = last.leadExactHashes.map((h) => byExact.get(h)?.pop());
+          if (ordered.every(Boolean)) restored = ordered;
+        }
+
         let extra = null;
         if (settings.debugLogging) {
-          const prev = last?.leadFps;
-          let firstLeadDiff =
-            prev?.findIndex((fp, i) => i >= rawLeadSys || fp !== messageFingerprint(messages[i])) ?? null;
-          if (firstLeadDiff === -1 && rawLeadSys > prev.length) firstLeadDiff = prev.length;
           extra = {
             reentrantDiag: {
               ageMs: last ? Math.max(0, Math.trunc(nowMs - last.at)) : null,
-              synthetic: messages.some(isJevcacheSyntheticMessage),
+              synthetic,
               originalLeadSys: last?.rawLeadSys ?? null,
               previousOutLeadSys: last?.outLeadSys ?? null,
               incomingLeadSys: rawLeadSys,
               incomingLeadChars: leadSysChars,
               firstLeadDiff,
+              ...(restored ? { restoredLeadOrder: true } : {}),
               sealedCount: tail.demotedCount,
             },
           };
         }
-        const sealedOut = [...cloneMessages(messages.slice(0, rawLeadSys)), ...tail.messages];
+        const sealedOut = [...cloneMessages(restored ?? lead), ...tail.messages];
         const outObs = telemetry.observeOutbound({
           scopeKey: key,
           messages: sealedOut,
@@ -394,7 +415,8 @@ export function createJevcacheController(api, options = {}) {
           storeMessageCount: scope.storeMessageCount,
           rawLeadSys,
           outLeadSys,
-          leadFps: settings.debugLogging ? result.messages.slice(0, outLeadSys).map(messageFingerprint) : null,
+          leadFps: result.messages.slice(0, outLeadSys).map(messageFingerprint),
+          leadExactHashes: result.messages.slice(0, outLeadSys).map((m) => hashText(m)),
           hoistedOnlyHashSet,
           seal: result.nextScopeState?.hoistSystemPreChat,
         });

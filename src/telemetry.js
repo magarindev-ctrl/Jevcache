@@ -1866,7 +1866,9 @@ export function createCacheTelemetry({
 
           const prevWireSnap = previousWire.get(att.scopeKey) || null;
           const wireComp = compareOutboundPrefix(prevWireSnap, wireSnap);
-          setBounded(previousWire, att.scopeKey, wireSnap, MAX_SNAPSHOT_ROOMS);
+          if (usage.promptTokens !== 0) {
+            setBounded(previousWire, att.scopeKey, wireSnap, MAX_SNAPSHOT_ROOMS);
+          }
 
           const emittedCmp = compareOutboundPrefix(att.snap, wireSnap);
           const hostConsolidatedLeadSys =

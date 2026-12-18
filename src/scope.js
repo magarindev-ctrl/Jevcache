@@ -2489,11 +2489,16 @@ function parseChapterTag(text) {
   return { n: Number(open[2]), open, close };
 }
 
-function chapterMode(first, length) {
-  if (first === 1) return 'one';
+function chapterMode(tags, step) {
+  const sign = Math.sign(step);
+  const first = tags[0].n;
+  const last = tags.at(-1).n;
+  if (first === sign) return 'one';
   if (first === 0) return 'zero';
-  if (first === -length) return 'neg1';
-  return first === 1 - length ? 'neg0' : null;
+  if (first === step) return 'step';
+  if (last === -sign) return 'neg1';
+  if (last === 0) return 'neg0';
+  return last === -step ? 'negStep' : null;
 }
 
 function chapterDiffOffset(a, b) {
@@ -2503,7 +2508,7 @@ function chapterDiffOffset(a, b) {
 }
 
 function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
-  const { old, found, pinned, reject } = options;
+  const { old, found, pinned, reject, debug } = options;
   const prev = historyRun(prior, partitionMessages(prior, ids, meta), post).map((i) => prior[i]);
   const curr = run.map((i) => clean[i]);
   if (prev.length < 2) return reject('short_prev');
@@ -2511,6 +2516,19 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
 
   const before = prev.map((m) => parseChapterTag(m.content));
   const after = curr.map((m) => parseChapterTag(m.content));
+
+  const fail = (stop, tags, i, extra) => {
+    if (!debug) return reject(stop, stop === 'alignment' ? undefined : i + 1);
+    return reject(stop, i + 1, {
+      side: tags === before ? 'prev' : 'curr',
+      n0: tags[0].n,
+      n1: tags[1].n,
+      n: tags[i].n,
+      step: tags[1].n - tags[0].n,
+      ...extra,
+    });
+  };
+
   const prevIds = new Set();
   for (const [list, tags, seen] of [[prev, before, prevIds], [curr, after, new Set()]]) {
     for (let i = 0; i < list.length; i += 1) {
@@ -2526,29 +2544,49 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
         const off = close.index + 2 + chapterDiffOffset(open[2], close[1]);
         return reject('close', i + 1, { off, tailDiff: true });
       }
-      if (n !== tags[0].n + i) return reject('sequence', i + 1);
+      if (i > 0) {
+        const step = tags[1].n - tags[0].n;
+        if (!Number.isSafeInteger(step) || step === 0 || n - tags[i - 1].n !== step) {
+          return fail('sequence', tags, i);
+        }
+      }
     }
   }
 
+  const prevStep = before[1].n - before[0].n;
+  const step = after[1].n - after[0].n;
+  if (old && prevStep !== (old.step ?? 1)) {
+    const expectedStep = old.step ?? 1;
+    return fail('mode', before, 0, Number.isSafeInteger(expectedStep) ? { expectedStep } : {});
+  }
+  if (prevStep !== step) return fail('mode', after, 0, { expectedStep: prevStep });
+
   // Retained tags are already projected and may have crossed zero.
-  const ord = chapterMode(after[0].n, curr.length);
-  const expected = old ? old.ord ?? 'one' : chapterMode(before[0].n, prev.length);
-  if (!ord || ord !== expected) return reject('mode', 1);
+  const expected = old ? (old.ord ?? 'one') : chapterMode(before, step);
+  const ord = chapterMode(after, step);
+  if (!expected) return fail('mode', before, 0);
+  if (!ord || ord !== expected) return fail('mode', after, 0, { prev0: before[0].n });
+
   const end = curr.findIndex((m) => m.memo === prev.at(-1).memo);
   const start = Math.max(0, found);
   const shift = prev.length - end - 1;
-  if (end - start < 1) return reject('alignment');
+  if (end - start < 1) return fail('alignment', after, 0, { end, start, shift });
   if (found < 0 ? shift <= 0 || end + 1 >= curr.length : start + shift !== pinned) {
-    return reject('alignment');
+    return fail('alignment', after, 0, { end, start, shift });
   }
   const offset = before.at(-1).n - after[end].n;
-  if (offset <= 0) return reject('alignment');
+  if (!Number.isSafeInteger(offset) || offset % step !== 0 || offset / step <= 0) {
+    return fail('alignment', after, end, { end, start, shift, offset });
+  }
 
   const messages = clean.slice();
   for (let j = start; j < curr.length; j += 1) {
     const m = curr[j];
     if (j > end && prevIds.has(m.memo)) return reject('memo', j + 1);
     const { n, open, close } = after[j];
+    if (!Number.isSafeInteger(n + offset)) {
+      return fail('alignment', after, j, { end, start, shift, offset });
+    }
     const next = String(n + offset);
     const at = open[1].length;
     const len = open[2].length;
@@ -2570,10 +2608,10 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     if (p.name !== m.name) return reject('name', j + 1);
     if (messageFingerprint(p) !== messageFingerprint(projected)) return reject('metadata', j + 1);
   }
-  return { messages, ord };
+  return { messages, ord, step };
 }
 
-export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash) {
+export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debug = false) {
   const old = prev?.historyCutoff ?? null;
   const prior = prev?.lastRawMessages || [];
   const rawSize = enabled && budget ? historyTokens(raw) : 0;
@@ -2631,6 +2669,7 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
     (invalidChatOrRole ? 16 : 0);
   let proj;
   let ord;
+  let step;
   const diag = (stop, shift = -1, rewritten = null) => ({
     stop,
     shape,
@@ -2664,10 +2703,11 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
       return null;
     };
     const result = projectNumberedChapters(clean, run, prior, ids, meta, post, {
-      old, found, pinned, reject,
+      old, found, pinned, reject, debug,
     });
     numbered = result?.messages;
     ord = result?.ord;
+    step = result?.step;
   }
 
   if (detectContinueRequest(clean, prior, ids, meta)) {
@@ -2764,6 +2804,7 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
     if (boundary && unique(keys[cut]) === cut) {
       const anchor = { key: keys[cut], pinned, ...(chapters && { chapters }) };
       if (ord && ord !== 'one') anchor.ord = ord;
+      if (step && step !== 1) anchor.step = step;
       return done(anchor, run.slice(pinned, cut));
     }
     cut -= 1;
