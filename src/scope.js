@@ -2388,8 +2388,7 @@ export function historyTokens(list) {
   return n;
 }
 
-function historyRun(list, ids, meta, post) {
-  const p = partitionMessages(list, ids, meta);
+function historyRun(list, p, post) {
   const end = list.length - (p.fixedPostCount ?? post);
   const indices = p.chatIndices.filter((i) => i < end && !isContinueMessage(list[i]));
   const last = indices.at(-1);
@@ -2480,8 +2479,17 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
   if (!enabled) return done();
 
   const post = validateDetectedPostCount(prior, clean, prev?.detectedPostCount, ids);
-  const run = historyRun(clean, ids, meta, post);
-  if (!old && run.length < 12) return done();
+  const part = partitionMessages(clean, ids, meta);
+  const run = historyRun(clean, part, post);
+  const active = clean[part.chatEnd];
+  const chapters =
+    part.chatStart > 0 &&
+    active?.role === 'user' &&
+    Boolean(meta?.allChatIds?.has(active.memo)) &&
+    run.every((i) => clean[i].role === 'assistant' && meta.allChatIds.has(clean[i].memo));
+  const minKeep = chapters ? 4 : 8;
+  const minRun = minKeep + 4;
+  if (!old && run.length < minRun) return done();
 
   const fp = run.map((i) => messageFingerprint(clean[i]));
   const keys = run.map((i, j) =>
@@ -2503,7 +2511,8 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
   }
 
   if (hash === prev?.lastRawHash) return keep();
-  if (run.length - from < 12) return keep();
+  if (old?.chapters && !chapters) return done();
+  if (run.length - from < minRun) return keep();
 
   let slide = false;
   if (found < 0 && prior.length) {
@@ -2514,7 +2523,7 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
     if (h.chatCleared || h.midDeletedCount) return done();
 
     if ((old || h.frontTrimmedCount) && !h.growingMarkerShift) {
-      const before = historyRun(prior, ids, meta, post).map((i) =>
+      const before = historyRun(prior, partitionMessages(prior, ids, meta), post).map((i) =>
         messageFingerprint(prior[i])
       );
       const j = fp.findIndex(
@@ -2533,6 +2542,7 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
   }
 
   if (old && found < 0 && !slide) return done();
+  if (chapters && !slide) return keep();
 
   if (!slide) {
     const view = keep();
@@ -2547,13 +2557,13 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
 
   const sizes = run.map((i) => messageContentTokens(clean[i]));
   const total = sizes.slice(from).reduce((n, x) => n + x, 0);
-  if (run.length - from < 12 || total < 8000) return keep();
+  if (run.length - from < minRun || total < 8000) return keep();
 
   let cut = run.length;
   let retained = 0;
   while (
     cut > from &&
-    (run.length - cut < 8 || retained < total * HISTORY_CUTOFF_KEEP_RATIO)
+    (run.length - cut < minKeep || retained < total * HISTORY_CUTOFF_KEEP_RATIO)
   ) {
     retained += sizes[--cut];
   }
@@ -2562,13 +2572,14 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
     const m = clean[run[cut]];
     const trimmed = typeof m?.content === 'string' ? m.content.trimStart() : '';
     const boundary =
+      chapters ||
       m.role === 'user' ||
       (m.role === 'system' &&
         (/^user:/i.test(trimmed) ||
           (!/^assistant:/i.test(trimmed) && (run.length - cut) % 2 === 0)));
 
     if (boundary && unique(keys[cut]) === cut) {
-      return done({ key: keys[cut], pinned }, run.slice(pinned, cut));
+      return done({ key: keys[cut], pinned, ...(chapters && { chapters }) }, run.slice(pinned, cut));
     }
     cut -= 1;
   }

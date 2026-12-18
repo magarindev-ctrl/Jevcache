@@ -4342,3 +4342,367 @@ test('v0.5.17-C: multimodalPenaltyCount tracks both 40% surcharge paths and surf
   assert.equal(relocTextOnly.outcome, 'relocated');
   assert.equal('multimodalPenaltyCount' in relocTextOnly.diag, false);
 });
+
+test('v0.5.18-B: assistant-only 12-chapter sliding preset with stripped previous users and </unfolding> preserves byte-exact prefix through prior deltas without ledger_turn_evicted', async () => {
+  const n = 12;
+  const unfolding = bot('(The input below is message #0; the response continues from it.) </unfolding>');
+  const preBase = Array.from({ length: 24 }, (_, i) =>
+    (i < 20 ? sys : usr)(`pre-block-${i} ` + 'z'.repeat(1600))
+  );
+  const postCards = Array.from({ length: 12 }, (_, i) => sys(`post-card-${i} ` + 'p'.repeat(40)));
+
+  const buildTurn = (t, { mutates = true } = {}) => {
+    const seq = Array.from({ length: n + t }, (_, i) => [`u${i * 2 + 1}`, `a${i + 1}`]).flat();
+    const u = `u${2 * n + 1 + 2 * t}`;
+    seq.push(u);
+    const ids = new Set(seq);
+    const pre = structuredClone(preBase);
+    pre[11].content = Array.from(
+      { length: 8 },
+      (_, i) => `summary-${i}: ${String.fromCharCode(65 + (mutates ? t : 1)).repeat(1400)}\nfixed-${i}`
+    ).join('\n');
+    const hist = Array.from({ length: n }, (_, i) =>
+      bot(`chapter-${i + 1 + t} `.padEnd(11000, 'c'), { memo: `a${i + 1 + t}`, removable: true })
+    );
+    const user = usr(`write next chapter ${u}`, { memo: u, removable: true });
+    return {
+      u,
+      ids,
+      raw: [...pre, ...hist, unfolding, user, ...postCards],
+      chatMeta: {
+        allChatIds: ids,
+        chatIdToIndex: new Map(seq.map((id, idx) => [id, idx])),
+        disabledChatIds: new Set(),
+        storeMessageCount: ids.size,
+        lastActiveUserData: user.content,
+        lastActiveUserChatId: u,
+      },
+    };
+  };
+
+  let prev = null;
+  let prevPrefix = null;
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    debugLogging: true,
+    tailOptimizationEnabled: false,
+    dynamicLorebookIsolation: false,
+    maxDeltaTokens: 28_000,
+  };
+
+  for (let t = 0; t <= 5; t++) {
+    const turn = buildTurn(t);
+    const seenHunkMsgs = new Set();
+    const res = await processRequestTurn({
+      scopeKey: 'v0518-b-chapters',
+      currRawMessages: turn.raw,
+      prevScopeState: prev,
+      hostContextBudget: 270_000,
+      chatMessageIds: turn.ids,
+      liveChatMessageIds: turn.ids,
+      chatMeta: turn.chatMeta,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      nowMs: 100_000 + t * 300_000,
+      evaluateJevFn: async ({ hunks }) => {
+        for (const h of hunks) seenHunkMsgs.add(h.messageIndex);
+        return {
+          ok: true,
+          callCount: 1,
+          decisions: hunks.map((h) => ({
+            hunkId: h.id,
+            action: 'relocate_to_tail',
+            actionConfidence: 0.95,
+            boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+            sourceCategory: 'memory_summary',
+            contradictionProb: 0.1,
+            priorityScore: 1,
+          })),
+        };
+      },
+    });
+
+    if (t === 0) {
+      assert.equal(res.reason, 'no_previous_baseline');
+      assert.equal(res.nextScopeState.historyCutoff, null);
+    } else if (t === 1) {
+      assert.equal(res.reason, 'history_cutoff');
+      assert.deepEqual(res.nextScopeState.historyCutoff, { key: 'id:a10', pinned: 0, chapters: true });
+      assert.equal(res.diag.historyCutoffRemoved, 8);
+    } else {
+      assert.equal(res.prefixPreserved, true, `turn ${t} lost prefix: ${res.reason}`);
+      assert.notEqual(res.reason, 'ledger_turn_evicted');
+      assert.equal(res.nextScopeState.historyCutoff?.key, 'id:a10');
+      assert.deepEqual([...seenHunkMsgs], t === 2 ? [11] : [], `turn ${t}: hunks must stay confined to msg_11`);
+      // Exact emitted chat order: A10..A(12+t) with prior deltas immediately after their chapter,
+      // current delta after latest chapter BEFORE </unfolding>, and ONLY the current real user!
+      const chatSeq = res.messages
+        .filter((m) => m.memo || m.name === '__jevcache_delta__' || m.content === unfolding.content)
+        .map((m) => (m.name === '__jevcache_delta__' ? 'D' : m.content === unfolding.content ? 'UNF' : m.memo));
+      const expected = ['a10', 'a11', 'a12', 'a13'];
+      for (let k = 2; k <= t; k++) {
+        expected.push(`a${12 + k}`, 'D');
+      }
+      expected.push('UNF', turn.u);
+      assert.deepEqual(chatSeq, expected, `turn ${t}: emitted chat sequence mismatch`);
+      assert.equal(res.messages.filter((m) => m.content === unfolding.content).length, 1);
+      // Byte-exact prefix continuity all the way through the previous delta (excluding moving </unfolding> + omitted U_prev)
+      assert.deepEqual(
+        res.messages.slice(0, prevPrefix.length - 2),
+        prevPrefix.slice(0, -2),
+        `turn ${t}: emitted prefix must match byte-exact through prior delta`
+      );
+      assert.ok(res.diag.prevSuffixTok < 2049, `turn ${t}: prevSuffixTok (${res.diag.prevSuffixTok}) must stay below 2049 deadzone`);
+    }
+
+    prev = res.nextScopeState;
+    prevPrefix = prev.frozenSentPrefix;
+  }
+});
+
+test('v0.5.18-C: assistant-only chapter cutoff handles deletion/disable, chapter edit, reroll, quiet turn, multi-delta same chapterId, rollover, and default delta cap', async () => {
+  const n = 12;
+  const unfolding = bot('(The input below is message #0; the response continues from it.) </unfolding>');
+  const preBase = Array.from({ length: 24 }, (_, i) => sys(`sys-block-${i} ` + 'z'.repeat(2500)));
+  const postCards = [sys('post-footer')];
+
+  const makeReq = (t, { mutVal = t, removeId = null, disableId = null, editChapter = null, rerollText = null, omitNewChapter = false, extraUsers = [] } = {}) => {
+    const maxAsst = omitNewChapter ? n + t - 1 : n + t;
+    const seq = Array.from({ length: maxAsst }, (_, i) => [`u${i * 2 + 1}`, `a${i + 1}`]).flat();
+    for (const eu of extraUsers) seq.push(eu);
+    const u = extraUsers.length ? extraUsers.at(-1) : `u${2 * n + 1 + 2 * t}`;
+    if (!extraUsers.length) seq.push(u);
+    const ids = new Set(seq);
+    if (removeId) ids.delete(removeId);
+    const disabledChatIds = new Set(disableId ? [disableId] : []);
+    const pre = structuredClone(preBase);
+    pre[11].content = Array.from(
+      { length: 8 },
+      (_, i) => `summary-${i}: ${String.fromCharCode(65 + mutVal).repeat(1600)}\nfixed-${i}`
+    ).join('\n');
+    const startAsst = Math.max(1, maxAsst - n + 1);
+    const hist = Array.from({ length: n }, (_, i) => {
+      const id = `a${startAsst + i}`;
+      const content = editChapter && id === editChapter ? 'EDITED CHAPTER CONTENT' : `chapter-${id} `.padEnd(11000, 'c');
+      return bot(content, { memo: id, removable: true });
+    });
+    const user = usr(rerollText || `write next ${u}`, { memo: u, removable: true });
+    return {
+      u,
+      ids,
+      raw: [...pre, ...hist, unfolding, user, ...postCards],
+      chatMeta: {
+        allChatIds: ids,
+        chatIdToIndex: new Map(seq.map((id, idx) => [id, idx])),
+        disabledChatIds,
+        storeMessageCount: ids.size,
+        lastActiveUserData: user.content,
+        lastActiveUserChatId: u,
+      },
+    };
+  };
+
+  const runTurn = async (req, prev, settingsOverride = {}, nowMs = 100_000) =>
+    processRequestTurn({
+      scopeKey: 'v0518-c-guards',
+      currRawMessages: req.raw,
+      prevScopeState: prev,
+      hostContextBudget: 270_000,
+      chatMessageIds: req.ids,
+      liveChatMessageIds: req.ids,
+      chatMeta: req.chatMeta,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging: true,
+        tailOptimizationEnabled: false,
+        dynamicLorebookIsolation: false,
+        ...settingsOverride,
+      },
+      apiKey: 'sk-or-v1-test',
+      nowMs,
+      evaluateJevFn: async ({ hunks }) => ({
+        ok: true,
+        callCount: 1,
+        decisions: hunks.map((h) => ({
+          hunkId: h.id,
+          action: 'relocate_to_tail',
+          actionConfidence: 0.95,
+          boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+          sourceCategory: 'memory_summary',
+          contradictionProb: 0.1,
+          priorityScore: 1,
+        })),
+      }),
+    });
+
+  // Establish Turn 0 -> Turn 1 (history_cutoff id:a10) -> Turn 2 (T1 anchored on u29, chapterId: a14)
+  const r0 = await runTurn(makeReq(0), null, {}, 100_000);
+  const r1 = await runTurn(makeReq(1), r0.nextScopeState, {}, 110_000);
+  assert.equal(r1.reason, 'history_cutoff');
+  const r2 = await runTurn(makeReq(2), r1.nextScopeState, {}, 120_000);
+  assert.equal(r2.prefixPreserved, true);
+  assert.equal(r2.nextScopeState.ledger.turns[0].id, 'u29');
+  assert.equal(r2.nextScopeState.ledger.turns[0].chapterId, 'a14');
+
+  // 1. Deleting or disabling u29 triggers past_chat_deleted
+  const rDel = await runTurn(makeReq(3, { removeId: 'u29' }), structuredClone(r2.nextScopeState), {}, 130_000);
+  assert.equal(rDel.outcome, 'auto_rebase');
+  assert.equal(rDel.reason, 'past_chat_deleted');
+
+  const rDis = await runTurn(makeReq(3, { disableId: 'u29' }), structuredClone(r2.nextScopeState), {}, 130_000);
+  assert.equal(rDis.outcome, 'auto_rebase');
+  assert.equal(rDis.reason, 'past_chat_deleted');
+
+  // 2. Disabling an older omitted ledger user (u29 on Turn 4 after Turn 3 succeeds) also triggers past_chat_deleted
+  const r3 = await runTurn(makeReq(3), structuredClone(r2.nextScopeState), {}, 130_000);
+  assert.equal(r3.prefixPreserved, true);
+  const rDisOld = await runTurn(makeReq(4, { disableId: 'u29' }), structuredClone(r3.nextScopeState), {}, 140_000);
+  assert.equal(rDisOld.outcome, 'auto_rebase');
+  assert.equal(rDisOld.reason, 'past_chat_deleted');
+
+  // 3. Editing a retained chapter sends its updated content
+  const rEdit = await runTurn(makeReq(3, { editChapter: 'a14' }), structuredClone(r2.nextScopeState), {}, 130_000);
+  assert.ok(rEdit.messages.some((m) => m.memo === 'a14' && m.content === 'EDITED CHAPTER CONTENT'));
+
+  // 4. Rerolling u29 produces exactly 1 replacement delta
+  const rReroll = await runTurn(makeReq(2, { rerollText: 'edited u29 prompt' }), structuredClone(r2.nextScopeState), {}, 125_000);
+  assert.equal(rReroll.prefixPreserved, true);
+  assert.equal(rReroll.messages.filter((m) => m.name === '__jevcache_delta__').length, 1);
+  assert.equal(rReroll.nextScopeState.ledger.turns.length, 1);
+
+  // 5. Quiet memory turn uses sliding_window_prechat_match and retains prior delta
+  const rQuiet = await runTurn(makeReq(3, { mutVal: 2 }), structuredClone(r2.nextScopeState), {}, 130_000);
+  assert.equal(rQuiet.outcome, 'fast_path');
+  assert.equal(rQuiet.reason, 'sliding_window_prechat_match');
+  assert.equal(rQuiet.messages.filter((m) => m.name === '__jevcache_delta__').length, 1);
+
+  // 6. Two consecutive user turns sharing the same chapterId ('a14') emit BOTH deltas losslessly
+  const rSameChap = await runTurn(
+    makeReq(3, { omitNewChapter: true, extraUsers: ['u29', 'u30_extra'] }),
+    structuredClone(r2.nextScopeState),
+    {},
+    130_000
+  );
+  assert.equal(rSameChap.prefixPreserved, true);
+  assert.equal(rSameChap.messages.filter((m) => m.name === '__jevcache_delta__').length, 2);
+
+  // 7. Default maxDeltaTokens (16,000) still triggers delta_tokens_limit_projected cleanly
+  let stCap = structuredClone(r3.nextScopeState);
+  let sawProjected = false;
+  for (let t = 4; t <= 7; t++) {
+    const rt = await runTurn(makeReq(t), stCap, {}, 100_000 + t * 10_000);
+    stCap = rt.nextScopeState;
+    if (rt.reason === 'delta_tokens_limit_projected' || rt.reason === 'delta_tokens_limit') {
+      sawProjected = true;
+      break;
+    }
+  }
+  assert.equal(sawProjected, true, 'default maxDeltaTokens limit must still trigger rebase');
+
+  // 8. Complete cutoff rollover: a10 persists through Turn 9 and rolls to a19 on Turn 10
+  let stRoll = r0.nextScopeState;
+  for (let t = 1; t <= 10; t++) {
+    const rt = await runTurn(makeReq(t, { mutVal: 0 }), stRoll, {}, 100_000 + t * 10_000);
+    stRoll = rt.nextScopeState;
+    if (t < 10) {
+      assert.equal(stRoll.historyCutoff?.key, 'id:a10', `turn ${t} must keep id:a10`);
+    } else {
+      assert.equal(rt.reason, 'history_cutoff');
+      assert.equal(stRoll.historyCutoff?.key, 'id:a19', 'turn 10 must roll anchor cleanly to id:a19');
+    }
+  }
+
+  // 9. Continue with new assistant a15 + changed memory places D2 after a15 (NOT after a14!)
+  const qCont = makeReq(3);
+  qCont.ids.delete('u31');
+  qCont.chatMeta.chatIdToIndex.delete('u31');
+  qCont.chatMeta.lastActiveUserChatId = 'u29';
+  qCont.chatMeta.lastActiveUserData = 'write next u29';
+  qCont.chatMeta.storeMessageCount = qCont.ids.size;
+  qCont.raw.splice(-3, 2, usr('[Continue the last response]'));
+  const rCont = await runTurn(qCont, structuredClone(r2.nextScopeState), {}, 130_000);
+  const contSeq = rCont.messages
+    .filter((m) => m.memo || m.name === '__jevcache_delta__' || m.content === '[Continue the last response]')
+    .map((m) =>
+      m.name === '__jevcache_delta__'
+        ? m.content === r2.nextScopeState.ledger.turns[0].text
+          ? 'D1'
+          : 'D2'
+        : m.memo || 'CONT'
+    );
+  assert.deepEqual(
+    contSeq.slice(-5),
+    ['a14', 'D1', 'a15', 'D2', 'CONT'],
+    'Continue with active assistant must place D2 after a15, not after a14'
+  );
+
+  // 10. Identical-request replay (both processRequestTurn & controller recentRawCache) must NOT bypass deleted/disabled chapter anchor u29
+  for (const kind of [{ disableId: 'u29' }, { removeId: 'u29' }]) {
+    const qReplay = makeReq(3, kind);
+    qReplay.chatMeta.storeMessageCount = qReplay.ids.size;
+    if (kind.removeId) qReplay.chatMeta.chatIdToIndex.delete(kind.removeId);
+    assert.deepEqual(qReplay.raw, makeReq(3).raw);
+    const rReplay = await runTurn(qReplay, structuredClone(r3.nextScopeState), {}, 210_000);
+    assert.equal(rReplay.outcome, 'auto_rebase');
+    assert.equal(rReplay.reason, 'past_chat_deleted');
+    assert.equal(rReplay.nextScopeState.ledger.turns.length, 0);
+  }
+
+  // Controller-level recentRawCache bypass within RECENT_REQUEST_TTL_MS when omitted u29 is disabled in store
+  const localMap = new Map();
+  const pluginMap = new Map();
+  const req0 = makeReq(0);
+  const chatObj = {
+    id: 'c-v0518c',
+    message: [...req0.ids].map((id, idx) => ({
+      chatId: id,
+      role: id.startsWith('u') ? 'user' : 'char',
+      data: id.startsWith('u') ? `write next ${id}` : `chapter-${id}`,
+    })),
+  };
+  const ctrlApi = {
+    pluginStorage: makeMapDriver(pluginMap),
+    getLocalPluginStorage: async () => makeMapDriver(localMap),
+    getCurrentCharacterIndex: async () => 0,
+    getCurrentChatIndex: async () => 0,
+    getCharacterFromIndex: async () => ({ chaId: 'ch-v0518c', name: '하은', chats: [chatObj] }),
+    getChatFromIndex: async () => chatObj,
+    getCurrentLorebookEntries: async () => [],
+  };
+  let now = 100_000;
+  const ctrl = createJevcacheController(ctrlApi, {
+    fetchFn: makeMockJevFetch(),
+    nowFn: () => now,
+  });
+  await ctrl.saveSettings({
+    ...DEFAULT_SETTINGS,
+    debugLogging: true,
+    tailOptimizationEnabled: false,
+    dynamicLorebookIsolation: false,
+  });
+  await ctrl.saveApiKey('sk-or-v1-v0518c', 'openrouter');
+
+  const syncChat = (req) => {
+    chatObj.message = [...req.ids].map((id) => ({
+      chatId: id,
+      role: id.startsWith('u') ? 'user' : 'char',
+      data: id.startsWith('u') ? `write next ${id}` : `chapter-${id}`,
+      disabled: req.chatMeta.disabledChatIds.has(id),
+    }));
+  };
+  for (const t of [0, 1, 2, 3]) {
+    now += 10_000;
+    const rq = makeReq(t);
+    syncChat(rq);
+    await ctrl.handleBeforeRequest(rq.raw, 'model');
+  }
+  // Within 2 seconds (< RECENT_REQUEST_TTL_MS), disable omitted u29 and resend identical Turn 3
+  now += 2_000;
+  const rqDis = makeReq(3, { disableId: 'u29' });
+  syncChat(rqDis);
+  const outDis = await ctrl.handleBeforeRequest(rqDis.raw, 'model');
+  assert.equal(outDis.filter((m) => m.name === '__jevcache_delta__').length, 0);
+  const lastLog = (await ctrl.getLogs())[0];
+  assert.equal(lastLog.event, 'request.auto_rebase');
+  assert.equal(lastLog.details.reason, 'past_chat_deleted');
+});

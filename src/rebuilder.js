@@ -302,6 +302,15 @@ function getFrozenPreChat(scopeState, chatMessageIds) {
   return [];
 }
 
+function hasInvalidatedChapterAnchor(ledger, chatMeta) {
+  return Boolean(
+    ledger?.turns?.some(
+      (t) =>
+        t?.chapterId && (!chatMeta?.allChatIds?.has(t.id) || chatMeta?.disabledChatIds?.has(t.id))
+    )
+  );
+}
+
 /**
  * In sliding-window mode, preserve evicted turns' deltas verbatim as append-only pinned blocks
  * right after `workingFrozenPreChat` instead of evicting and re-packing them into Turn N's delta.
@@ -315,6 +324,10 @@ function partitionSlidingLedgerTurns(ledger, activeTurnIds, currentActiveUserId 
 
   for (const t of turns) {
     if (!t || !t.text) continue;
+    if (t.chapterId && !t.pinnedToPrefix && !activeTurnIds.has(t.id) && activeTurnIds.has(t.chapterId)) {
+      anchoredTurns.push({ ...t, id: t.chapterId });
+      continue;
+    }
     const collidesWithCurrent = Boolean(currentActiveUserId && t.id === currentActiveUserId);
     const stillActive = Boolean(t.id && activeTurnIds && activeTurnIds.has(t.id));
     if (t.pinnedToPrefix || !stillActive || collidesWithCurrent) {
@@ -442,6 +455,9 @@ export function evaluatePreJevEpochReset({
       return { shouldReset: true, reason: integrity.reason };
     }
   } else {
+    if (hasInvalidatedChapterAnchor(ledger, chatMeta)) {
+      return { shouldReset: true, reason: 'past_chat_deleted' };
+    }
     // In sliding-window mode, evicted turns stay pinned verbatim right after frozenPreChat,
     // so internal ref/replaces integrity holds across the entire Epoch (verify internal consistency).
     const integrity = validateLedgerIntegrity(ledger, null);
@@ -602,38 +618,42 @@ function assembleSlidingChatWithDeltas(
     }
   }
 
-  const deltaByTurnId = new Map();
+  const deltasByTurnId = new Map();
+  const addDelta = (id, text) => {
+    if (!id || !text) return;
+    const list = deltasByTurnId.get(id);
+    if (list) list.push(text);
+    else deltasByTurnId.set(id, [text]);
+  };
   for (const t of Array.isArray(anchoredTurns) ? anchoredTurns : []) {
-    if (t && t.id && t.text) {
-      deltaByTurnId.set(t.id, t.text);
-    }
+    if (t && t.id && t.text) addDelta(t.id, t.text);
   }
   if (activeUserId && currentDeltaText) {
-    deltaByTurnId.set(activeUserId, currentDeltaText);
+    addDelta(activeUserId, currentDeltaText);
   }
 
   for (let i = 0; i < currChatMessages.length; i++) {
     const msg = cloneMessage(currChatMessages[i]);
     const id = getTurnMessageId(msg, chatStartOffset + i);
-    const deltaText = deltaByTurnId.get(id);
+    const deltaTexts = deltasByTurnId.get(id);
 
-    if (!deltaText) {
+    if (!deltaTexts) {
       out.push(msg);
       continue;
     }
 
-    const deltaMsg = {
+    const deltaMsgs = deltaTexts.map((content) => ({
       role: 'user',
       name: DELTA_MSG_NAME,
-      content: deltaText,
-    };
+      content,
+    }));
 
     if (insertPosition === 'append_last_user' && msg.role === 'user') {
-      out.push({ ...msg, content: `${msg.content || ''}\n\n${deltaText}` });
+      out.push({ ...msg, content: `${msg.content || ''}\n\n${deltaTexts.join('\n\n')}` });
     } else if (insertPosition === 'after_last_user' || msg.role === 'assistant') {
-      out.push(msg, deltaMsg);
+      out.push(msg, ...deltaMsgs);
     } else {
-      out.push(deltaMsg, msg);
+      out.push(...deltaMsgs, msg);
     }
   }
 
@@ -2306,8 +2326,10 @@ async function processTurnCore({
   const prevHasFixedDepth = Boolean(prevRawPart.fixedPostCount > 0);
   const currHasFixedDepth = Boolean(fixed > 0);
   const depthLayoutChanged = !isContinue && fixed != null && prevHasFixedDepth !== currHasFixedDepth;
-  const earlyReason = multimodalChanged
-    ? 'multimodal_changed'
+  const earlyReason = hasInvalidatedChapterAnchor(prevScopeState.ledger, chatMeta)
+    ? 'past_chat_deleted'
+    : multimodalChanged
+      ? 'multimodal_changed'
     : preChatCacheBreakpointChanged
       ? 'cache_breakpoint_changed'
       : depthLayoutChanged
@@ -2760,11 +2782,15 @@ async function processTurnCore({
       liveChatMessageIds,
       chatMeta,
       postCountOverride,
-      slidingAnchor,
-      slidingFrozenPreIds,
-      ...(slidingAnchor
-        ? { slidingPreChatCount: workingPrev.turnHistory?.at(-1)?.preChatCount ?? null }
-        : {}),
+      ...(workingPrev.historyCutoff?.chapters
+        ? { slidingAnchor: workingPrev.lastActiveUserId }
+        : {
+            slidingAnchor,
+            slidingFrozenPreIds,
+            ...(slidingAnchor
+              ? { slidingPreChatCount: workingPrev.turnHistory?.at(-1)?.preChatCount ?? null }
+              : {}),
+          }),
     }
   );
 
@@ -3995,14 +4021,22 @@ async function processTurnCore({
   let relocatedSealedTailCount = 0;
 
   if (isSlidingWindow) {
+    const insertPos = settings?.insertPosition || 'before_last_user';
+    const currentDeltaAnchorId =
+      workingPrev.historyCutoff?.chapters &&
+      insertPos === 'before_last_user' &&
+      activeUser.role === 'user' &&
+      activeUser.precedingId
+        ? activeUser.precedingId
+        : activeUser.id;
     const slidingChat = assembleSlidingChatWithDeltas(
       currZone.chatMessages,
       currZone.preChatMessages.length,
       slidingPinnedTurns,
       slidingAnchoredTurns,
-      activeUser.id,
+      currentDeltaAnchorId,
       deltaText,
-      settings?.insertPosition || 'before_last_user'
+      insertPos
     );
     const pinnedDyn = collectPinnedDynamicTailMessages(
       activeFrozenTailSlots,
@@ -4040,6 +4074,11 @@ async function processTurnCore({
   if (deltaText) {
     nextLedger.turns.push({
       id: activeUser.id,
+      ...(workingPrev.historyCutoff?.chapters &&
+      activeUser.role === 'user' &&
+      activeUser.precedingId
+        ? { chapterId: activeUser.precedingId }
+        : {}),
       label: turnLabel,
       messageHash: activeUser.messageHash,
       text: deltaText,
