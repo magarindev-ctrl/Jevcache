@@ -703,47 +703,6 @@ export function extractWireMessages(body) {
 }
 
 /**
- * Extract normalized prose fingerprints from an assistant message so display-only
- * badge attachment survives character `editdisplay` tag transformations without storing prose.
- */
-function isStrongDisplayKey(key) {
-  return typeof key === 'string' && (key.startsWith('f:') || key.startsWith('s:'));
-}
-
-export function extractDisplayKeys(text) {
-  if (typeof text !== 'string') return [];
-  const trimmed = text.trim();
-  if (!trimmed) return [];
-  const keys = [`f:${hashText(trimmed.replace(/\s+/g, ' '))}`];
-  const blockBroken = trimmed
-    .replace(/<(thought|thoughts|thinking|think|style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, '\n')
-    .replace(/<\/?(?:div|p|section|article|header|footer|h[1-6]|li|tr|br)\b[^>]*>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ');
-  const stripped = blockBroken.replace(/\s+/g, ' ').trim();
-  if (stripped.length >= 8) {
-    keys.push(`s:${hashText(stripped)}`);
-  }
-  if (stripped.length >= 48) {
-    keys.push(`p:${hashText(`${stripped.slice(0, 32)}|${stripped.slice(-32)}`)}`);
-  }
-  const sentences = blockBroken
-    .split(/[.!?。！？\r\n]+/)
-    .map((s) => s.replace(/\s+/g, ' ').trim())
-    .filter((s) => s.length >= 20)
-    .sort((a, b) => b.length - a.length);
-  const seenSent = new Set();
-  for (const sent of sentences) {
-    if (seenSent.size >= 3) break;
-    const h = `c:${hashText(sent)}`;
-    if (!seenSent.has(h)) {
-      seenSent.add(h);
-      keys.push(h);
-    }
-  }
-  return keys;
-}
-
-/**
  * Format the plain-text `[JC]` cache summary line using strictly formatted numeric values.
  */
 export function formatResponseBadgeLabel(badge) {
@@ -809,19 +768,6 @@ async function renderBadge(pill, badge, mode, prevSig = null) {
   else pill.textContent = text;
   if (typeof pill.setAttribute === 'function') await pill.setAttribute('x-jc-sig', sig);
   return sig;
-}
-
-/**
- * Format the left-bottom aligned `[JC]` cache summary badge HTML (used for `display`
- * degraded fallback when `mainDom` permission is unavailable or denied).
- */
-export function formatResponseBadgeHtml(badge) {
-  const label = formatResponseBadgeLabel(badge);
-  if (!label) return '';
-  return (
-    '\n\n<div style="display:flex;justify-content:flex-start;">' +
-    `<span style="${badgeStyle(badge, 'pc')}">${label}</span></div>`
-  );
 }
 
 function teleBuildAttemptAnchors(snap) {
@@ -905,12 +851,7 @@ export function createCacheTelemetry({
   let resizeHandler = null;
   let badges = [];
   let badgesLoadPromise = null;
-  let loaded = false;
   const isDomBadge = (b) => typeof b?.chatId === 'string' && SAFE_CHAT_ID_RE.test(b.chatId);
-  const needsDisplayFallback = () =>
-    isBadgeActive() &&
-    (!loaded || badges.length > 0) &&
-    (domPermissionState === 'denied' || domPermissionState === 'unavailable');
 
   const isTelemetryActive = () => !disposed && masterEnabled && telemetryEnabled;
   const isBadgeActive = () => !disposed && masterEnabled && showBadge;
@@ -998,37 +939,15 @@ export function createCacheTelemetry({
           if (Array.isArray(stored) && stored.length > 0) {
             const existingIds = new Set(badges.map((b) => b.badgeId).filter(Boolean));
             const existingMsgKeys = new Set(badges.map((b) => b.msgKey).filter(Boolean));
-            const existingStrong = new Set(
-              badges.flatMap((b) => (Array.isArray(b.keys) ? b.keys.filter(isStrongDisplayKey) : []))
-            );
             for (const raw of stored) {
-              if (!raw || typeof raw !== 'object') continue;
-              const rawKeys = Array.isArray(raw.keys) ? raw.keys : [];
-              const cleanKeys = rawKeys.filter(
-                (k) => typeof k === 'string' && !k.startsWith('h:') && !k.startsWith('t:')
-              );
-              const rawChatId =
-                typeof raw.chatId === 'string' && SAFE_CHAT_ID_RE.test(raw.chatId)
-                  ? raw.chatId
-                  : null;
-              const rawMsgKey =
-                typeof raw.msgKey === 'string' && raw.msgKey.startsWith('m:') ? raw.msgKey : null;
-              if (cleanKeys.length === 0 && !rawChatId) continue;
-              const strong = cleanKeys.filter(isStrongDisplayKey);
+              if (!isDomBadge(raw)) continue;
               if (
                 (raw.badgeId && existingIds.has(raw.badgeId)) ||
-                (rawMsgKey && existingMsgKeys.has(rawMsgKey)) ||
-                (!rawMsgKey && strong.some((k) => existingStrong.has(k)))
+                (raw.msgKey && existingMsgKeys.has(raw.msgKey))
               ) {
                 continue;
               }
-              const normalized = {
-                ...raw,
-                keys: cleanKeys,
-                ...(rawChatId ? { chatId: rawChatId } : {}),
-                ...(rawMsgKey ? { msgKey: rawMsgKey } : {}),
-              };
-              delete normalized.attempt;
+              const { attempt: _attempt, keys: _keys, ...normalized } = raw;
               badges.push(normalized);
               if (badges.length >= MAX_BADGE_ENTRIES) break;
             }
@@ -1040,9 +959,7 @@ export function createCacheTelemetry({
     })();
     return badgesLoadPromise;
   };
-  void ensureBadgesLoaded().then(() => {
-    loaded = true;
-  });
+  void ensureBadgesLoaded();
 
   const persistBadges = () => {
     if (disposed || !storage || typeof storage.saveResponseBadges !== 'function') return;
@@ -1466,7 +1383,7 @@ export function createCacheTelemetry({
         let hostParent = null;
         try {
           hostParent =
-            typeof chatText.getParent === 'function' ? await chatText.getParent() : chatText;
+            typeof chatText.getParent === 'function' ? await chatText.getParent() : null;
         } catch {
           hostParent = null;
         }
@@ -1603,56 +1520,24 @@ export function createCacheTelemetry({
   }
 
   const upsertBadge = (entry, { peekMobile = false } = {}) => {
-    if (!isBadgeActive()) return;
-    if (!entry) return;
-    const entryKeys = Array.isArray(entry.keys) ? entry.keys : [];
-    const entryChatId =
-      typeof entry.chatId === 'string' && SAFE_CHAT_ID_RE.test(entry.chatId) ? entry.chatId : null;
-    const entryMsgKey =
-      typeof entry.msgKey === 'string' && entry.msgKey.startsWith('m:') ? entry.msgKey : null;
-    const entryScopeHash =
-      typeof entry.scopeHash === 'string' && entry.scopeHash.length > 0 ? entry.scopeHash : null;
-    if (entryKeys.length === 0 && !entryChatId) return;
-
-    const entryStrong = entryKeys.filter(isStrongDisplayKey);
+    if (!isBadgeActive() || !isDomBadge(entry)) return;
     const idx = badges.findIndex((b) => {
-      if (entryMsgKey && b.msgKey && entryMsgKey !== b.msgKey) return false;
-      if (entry.badgeId && b.badgeId && b.badgeId === entry.badgeId) return true;
-      if (entryMsgKey && b.msgKey && b.msgKey === entryMsgKey) return true;
-      if (entryStrong.length === 0 || !Array.isArray(b.keys)) return false;
-      return b.keys.some((k) => isStrongDisplayKey(k) && entryStrong.includes(k));
+      if (entry.msgKey && b.msgKey) return entry.msgKey === b.msgKey;
+      return entry.badgeId && entry.badgeId === b.badgeId;
     });
-    const mergedEntry = {
-      ...entry,
-      keys: entryKeys,
-      ...(entryChatId ? { chatId: entryChatId } : {}),
-      ...(entryMsgKey ? { msgKey: entryMsgKey } : {}),
-      ...(entryScopeHash ? { scopeHash: entryScopeHash } : {}),
-    };
     if (idx >= 0) {
-      badges[idx] = {
-        ...badges[idx],
-        ...mergedEntry,
-        keys: [...new Set([...(badges[idx].keys || []), ...entryKeys])],
-      };
+      badges[idx] = { ...badges[idx], ...entry };
     } else {
-      badges.unshift(mergedEntry);
+      badges.unshift(entry);
       if (badges.length > MAX_BADGE_ENTRIES) badges.length = MAX_BADGE_ENTRIES;
     }
     persistBadges();
-    const storedEntry = idx >= 0 ? badges[idx] : mergedEntry;
-    const identityKey = getBadgeIdentity(storedEntry);
-    if (peekMobile && identityKey && isDomBadge(storedEntry)) {
+    if (peekMobile && (domPermissionState === 'prompt' || domPermissionState === 'granted')) {
+      const identityKey = getBadgeIdentity(idx >= 0 ? badges[idx] : entry);
       if (!domBadgeState.has(identityKey)) mobile = null;
       triggerMobilePeek(identityKey);
     }
-    if (domPermissionState === 'granted' && rootDoc) {
-      if (badges.some(isDomBadge)) scheduleDomReconcile(0);
-      else if (observerStart || domObserver || resizeHandler || domPillRegistry.size) {
-        void stopDomObserver();
-        void clearDomBadges();
-      }
-    }
+    scheduleDomReconcile(0);
   };
 
   const pruneAttempts = (nowMs) => {
@@ -1957,7 +1842,6 @@ export function createCacheTelemetry({
           TELE_GEMINI_JOINERS.map((joiner) => teleSeqHash(teleCollapseGeminiSnap(mergedSnap, joiner)))
         ),
         anchors: teleBuildAttemptAnchors(snap),
-        displayKeys: null,
         chatId: null,
         msgKey: null,
         loggedUnavailable: false,
@@ -2190,9 +2074,7 @@ export function createCacheTelemetry({
           }
 
           const model = usage.model || wire.model || null;
-          const hasBoundIdentity = Boolean(
-            (att.displayKeys && att.displayKeys.length > 0) || att.chatId
-          );
+          const hasBoundIdentity = isDomBadge(att);
           const completedBadge = {
             badgeId: att.badgeId,
             ...(att.chatId ? { chatId: att.chatId } : {}),
@@ -2213,10 +2095,7 @@ export function createCacheTelemetry({
           if (hasBoundIdentity && isBadgeActive() && epoch === configEpoch) {
             // Refresh an active preview without reopening a pill closed by a tap or timeout.
             const state = domBadgeState.get(getBadgeIdentity(completedBadge));
-            upsertBadge(
-              { ...completedBadge, keys: att.displayKeys || [] },
-              { peekMobile: state?.expanded !== false }
-            );
+            upsertBadge(completedBadge, { peekMobile: state?.expanded !== false });
           }
 
           const payload = {
@@ -2358,31 +2237,20 @@ export function createCacheTelemetry({
     return null;
   }
 
-  function extractOutputMetaFromEvent(event) {
-    if (!event || typeof event !== 'object') return { text: '', chatId: null };
-    const msgs = event.chat?.message;
-    const idx = event.messageIndex;
-    if (Array.isArray(msgs) && Number.isInteger(idx) && idx >= 0 && idx < msgs.length) {
-      const m = msgs[idx];
-      if (m && m.role !== 'user') {
-        const text = typeof m.data === 'string' ? m.data : '';
-        const rawId = typeof m.chatId === 'string' ? m.chatId.trim() : '';
-        const chatId = rawId && SAFE_CHAT_ID_RE.test(rawId) ? rawId : null;
-        return { text, chatId };
-      }
-    }
-    return { text: '', chatId: null };
+  function extractOutputChatId(event) {
+    const msgs = event?.chat?.message;
+    const idx = event?.messageIndex;
+    if (!Array.isArray(msgs) || !Number.isInteger(idx)) return null;
+    const m = msgs[idx];
+    if (!m || m.role === 'user' || typeof m.chatId !== 'string') return null;
+    const id = m.chatId.trim();
+    return SAFE_CHAT_ID_RE.test(id) ? id : null;
   }
 
-  function signalOutput(event = null, initialDelayMs = 0, fallbackText = '', opts = null) {
+  function signalOutput(event = null, initialDelayMs = 0, opts = null) {
     if (disposed || !masterEnabled) return;
     const preferredScopeKey = extractScopeFromOutputEvent(event);
     if (isBadgeActive()) rememberScope(event?.characterIndex, event?.chatIndex, preferredScopeKey);
-    const meta = extractOutputMetaFromEvent(event);
-    const outText = meta.text || (typeof fallbackText === 'string' ? fallbackText : '');
-    const chatId = meta.chatId;
-    const msgKey = preferredScopeKey && chatId ? `m:${hashText(`${preferredScopeKey}:${chatId}`)}` : null;
-    const scopeHash = preferredScopeKey ? hashText(preferredScopeKey) : null;
 
     const targetId = preferredScopeKey
       ? latestAttemptByScope.get(preferredScopeKey)
@@ -2390,76 +2258,41 @@ export function createCacheTelemetry({
         ? pendingAttempts.keys().next().value
         : null;
     const target = targetId ? pendingAttempts.get(targetId) : null;
-    const canBindDisplay =
-      Boolean(preferredScopeKey) || Boolean(opts && opts.allowUnscopedDisplayBind === true);
-
-    if ((outText || chatId) && isBadgeActive() && canBindDisplay) {
-      const keys = outText ? extractDisplayKeys(outText) : [];
-      if (keys.length > 0 || chatId) {
+    const chatId = extractOutputChatId(event);
+    if (preferredScopeKey && chatId && isBadgeActive()) {
+      const msgKey = `m:${hashText(`${preferredScopeKey}:${chatId}`)}`;
+      const identity = { chatId, msgKey, scopeHash: hashText(preferredScopeKey) };
+      const completed = lastCompletedByScope.get(preferredScopeKey);
+      const localOut = lastOutboundByScope.get(preferredScopeKey);
+      if (!target && completed && !completed.keysBound) {
+        completed.keysBound = true;
+        upsertBadge({ ...completed, ...identity }, { peekMobile: true });
+      } else if (target || (localOut && !localOut.keysBound && localOut.badgeId !== completed?.badgeId)) {
+        const source = target || localOut;
         if (target) {
-          target.displayKeys = [...new Set([...(target.displayKeys || []), ...keys])];
-          if (chatId) target.chatId = chatId;
-          if (msgKey) target.msgKey = msgKey;
-          upsertBadge(
-            {
-              badgeId: target.badgeId,
-              ...(target.chatId ? { chatId: target.chatId } : {}),
-              ...(target.msgKey ? { msgKey: target.msgKey } : {}),
-              ...(scopeHash ? { scopeHash } : {}),
-              keys: target.displayKeys,
-              evidence: 'unavailable',
-              permission: permissionState,
-              hitPct: null,
-              prefixPct: target.outbound?.prefixCharPct ?? null,
-              cachedTokens: null,
-              promptTokens: null,
-              estTokens: target.outbound?.estTokens ?? null,
-            },
-            { peekMobile: true }
-          );
-        } else if (preferredScopeKey) {
-          const completed = lastCompletedByScope.get(preferredScopeKey);
-          if (completed && !completed.keysBound) {
-            completed.keysBound = true;
-            if (chatId) completed.chatId = chatId;
-            if (msgKey) completed.msgKey = msgKey;
-            upsertBadge(
-              {
-                ...completed,
-                ...(chatId ? { chatId } : {}),
-                ...(msgKey ? { msgKey } : {}),
-                ...(scopeHash ? { scopeHash } : {}),
-                keys,
-              },
-              { peekMobile: true }
-            );
-          } else {
-            const localOut = lastOutboundByScope.get(preferredScopeKey);
-            if (localOut && !localOut.keysBound && (!completed || completed.badgeId !== localOut.badgeId)) {
-              localOut.keysBound = true;
-              upsertBadge(
-                {
-                  badgeId: localOut.badgeId,
-                  ...(chatId ? { chatId } : {}),
-                  ...(msgKey ? { msgKey } : {}),
-                  ...(scopeHash ? { scopeHash } : {}),
-                  keys,
-                  evidence: 'unavailable',
-                  permission: permissionState,
-                  hitPct: null,
-                  prefixPct: localOut.outbound?.prefixCharPct ?? null,
-                  cachedTokens: null,
-                  promptTokens: null,
-                  estTokens: localOut.outbound?.estTokens ?? null,
-                },
-                { peekMobile: true }
-              );
-            }
-          }
+          target.chatId = chatId;
+          target.msgKey = msgKey;
+        } else {
+          localOut.keysBound = true;
         }
+        upsertBadge(
+          {
+            badgeId: source.badgeId,
+            ...identity,
+            evidence: 'unavailable',
+            permission: permissionState,
+            hitPct: null,
+            prefixPct: source.outbound?.prefixCharPct ?? null,
+            cachedTokens: null,
+            promptTokens: null,
+            estTokens: source.outbound?.estTokens ?? null,
+          },
+          { peekMobile: true }
+        );
       }
     }
 
+    // Unscoped afterRequest and script output still drive usage scans.
     if (!isTelemetryActive() || permissionState !== 'granted' || pendingAttempts.size === 0) return;
 
     const timerKey = preferredScopeKey || (target ? target.scopeKey : 'global');
@@ -2507,56 +2340,6 @@ export function createCacheTelemetry({
       return;
     }
     schedule(() => runStep(0), delays[0], timerKey);
-  }
-
-  async function decorateDisplay(content, settings = null) {
-    if (disposed || typeof content !== 'string' || !content) return content;
-    if (settings) configure(settings);
-    const allowDisplayFallback = () =>
-      domPermissionState === 'denied' || domPermissionState === 'unavailable';
-    if (!isBadgeActive() || !allowDisplayFallback()) return content;
-    if (content.includes('[JC] 캐싱율')) return content;
-    await ensureBadgesLoaded();
-    if (disposed || !isBadgeActive() || !allowDisplayFallback() || badges.length === 0) {
-      return content;
-    }
-
-    const keys = extractDisplayKeys(content);
-    if (keys.length === 0) return content;
-    const strong = keys.filter(isStrongDisplayKey);
-    const pair = keys.filter((k) => k.startsWith('p:'));
-    const mid = keys.filter((k) => k.startsWith('c:'));
-
-    if (strong.length > 0) {
-      const strongMatches = badges.filter(
-        (b) => Array.isArray(b.keys) && strong.some((k) => b.keys.includes(k))
-      );
-      if (strongMatches.length === 1) {
-        return content + formatResponseBadgeHtml(strongMatches[0]);
-      }
-    }
-    if (pair.length > 0) {
-      const pairMatches = badges.filter(
-        (b) => Array.isArray(b.keys) && pair.some((k) => b.keys.includes(k))
-      );
-      if (pairMatches.length === 1) {
-        return content + formatResponseBadgeHtml(pairMatches[0]);
-      }
-    }
-    if (mid.length >= 2) {
-      const midMatches = badges.filter((b) => {
-        if (!Array.isArray(b.keys)) return false;
-        let overlap = 0;
-        for (const k of mid) {
-          if (b.keys.includes(k)) overlap += 1;
-        }
-        return overlap >= 2;
-      });
-      if (midMatches.length === 1) {
-        return content + formatResponseBadgeHtml(midMatches[0]);
-      }
-    }
-    return content;
   }
 
   function configure(settings) {
@@ -2657,8 +2440,6 @@ export function createCacheTelemetry({
   return {
     observeOutbound,
     signalOutput,
-    decorateDisplay,
-    needsDisplayFallback,
     requestPermission,
     requestDomPermission,
     reconcileDomBadges,

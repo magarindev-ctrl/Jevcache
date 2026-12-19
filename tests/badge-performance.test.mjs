@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as tick } from 'node:timers/promises';
 import { hashText } from '../src/config.js';
-import { createCacheTelemetry, extractDisplayKeys } from '../src/telemetry.js';
+import { createCacheTelemetry } from '../src/telemetry.js';
 import { initJevcachePlugin } from '../src/main.js';
 import { resolveScopeIdentity } from '../src/scope.js';
 
@@ -14,7 +14,6 @@ const badge = (chatId, room = 'a', hitPct = 80) => ({
   evidence: 'reported',
   hitPct,
   prefixPct: 75,
-  keys: [],
 });
 
 function fixture(t, saved, wide = false) {
@@ -166,7 +165,7 @@ function fixture(t, saved, wide = false) {
 test('empty hydration starts no observer, timers or resize listener', async (t) => {
   const { tele, calls, timers, targets } = fixture(t, []);
   await tele.requestDomPermission();
-  assert.equal(tele.needsDisplayFallback(), false);
+  assert.equal(tele.getStatus().badgeCount, 0);
   await tele.dispose();
   assert.deepEqual(calls, {});
   assert.equal(targets.size + timers.size, 0);
@@ -176,16 +175,22 @@ test('no DOM work before first valid ID, then one observer and a local mobile pe
   const { tele, calls, pills, timers, targets, state, run } = fixture(t, [{ keys: ['f:legacy'] }]);
   await tele.requestDomPermission();
   await tele.reconcileDomBadges();
+  assert.equal(tele.getStatus().badgeCount, 0);
   assert.deepEqual(calls, {});
   state.width = 390;
   tele.observeOutbound({ scopeKey: key('a'), charIdx: 0, chatIdx: 0, messages: [] });
-  tele.signalOutput({
+  const emit = (message) => tele.signalOutput({
     characterIndex: 0,
     chatIndex: 0,
     char: { chaId: 'c' },
-    chat: { id: 'a', message: [{ chatId: 'x', data: 'reply' }] },
+    chat: { id: 'a', message: [message] },
     messageIndex: 0,
   });
+  emit({ role: 'char', data: 'reply' });
+  emit({ role: 'char', chatId: 'invalid id', data: 'reply' });
+  emit({ role: 'user', chatId: 'u', data: 'reply' });
+  assert.equal(tele.getStatus().badgeCount, 0);
+  emit({ role: 'char', chatId: 'x', data: 'reply' });
   await tick();
   assert.equal(calls.observer, 1);
   assert.equal(calls.char, undefined);
@@ -322,12 +327,41 @@ test('broad compatibility observer never schedules itself on append, text or rem
   assert.equal(timers.size, 0);
 });
 
-test('display is fallback-only and performs zero settings reads', async () => {
+test('DOM badge accents and neutral baselines', async (t) => {
+  const emerald = 'rgba(52,211,153,0.55)';
+  const amber = 'rgba(251,191,36,0.55)';
+  const rose = 'rgba(251,113,133,0.55)';
+  const slate = 'rgba(148,163,184,0.45)';
+  for (const [hitPct, prefixPct, evidence, accent] of [
+    [95, 0, 'reported', emerald],
+    [70, 80, 'reported', emerald],
+    [69.9, 80, 'reported', amber],
+    [30, 80, 'reported', amber],
+    [29.9, 80, 'reported', rose],
+    [0, 80, 'reported', rose],
+    [0, null, 'reported', slate],
+    [95, null, 'reported', slate],
+    [95, 80, 'unavailable', slate],
+    [null, 80, 'reported', slate],
+  ]) {
+    const saved = { ...badge('x'), hitPct, prefixPct, evidence };
+    const { tele, pills } = fixture(t, [saved]);
+    await tele.requestDomPermission();
+    const pill = pills.get('x');
+    assert.ok(pill.style.includes(`border:1px solid ${accent};`));
+    assert.ok(pill.style.includes('background-color:rgba(15,23,42,0.82);color:#e2e8f0;'));
+    assert.ok(pill.style.includes('margin:8px auto 0 0'));
+    assert.ok(pill.text.startsWith('[JC] 캐싱율 '));
+  }
+});
+
+test('no display registration or status mutation across DOM permission changes', async () => {
   let granted = false;
   let reads = 0;
   let unload;
-  const handlers = new Set();
-  const reply = 'A long enough reply to match one stored response.';
+  const hooks = [];
+  let output;
+  const reply = 'Story\n<status>\nHP: 82\nGold: 19\n</status>';
   const api = {
     pluginStorage: {
       getItem() {
@@ -336,41 +370,49 @@ test('display is fallback-only and performs zero settings reads', async () => {
       setItem() {},
     },
     getLocalPluginStorage: () => ({
-      getItem: () => [{ ...badge('x'), keys: extractDisplayKeys(reply) }],
+      getItem: () => [badge('x')],
       setItem() {},
     }),
     getRootDocument: () => ({ querySelector: () => null }),
     requestPluginPermission: (p) => p !== 'mainDom' || granted,
     addRisuScriptHandler(k, fn) {
-      if (k === 'display') handlers.add(fn);
+      hooks.push('add:' + k);
+      if (k === 'output') output = fn;
     },
-    removeRisuScriptHandler(k, fn) {
-      if (k === 'display') handlers.delete(fn);
+    removeRisuScriptHandler(k) {
+      hooks.push('remove:' + k);
     },
     onUnload(fn) {
       unload = fn;
     },
   };
   const ctrl = await initJevcachePlugin({ api, autoRequestDom: false, rebindDelayMs: 0 });
-  assert.equal(handlers.size, 0);
-  await ctrl.requestDomBadgePermission();
-  assert.equal(handlers.size, 1);
+  const checkOutput = async () => {
+    reads = 0;
+    assert.deepEqual(hooks, ['add:output']);
+    const result = await output(reply);
+    assert.equal(result, reply);
+    assert.match(result, /<\/status>$/);
+    assert.equal(ctrl.handleAfterRequest(reply, 'model'), reply);
+    assert.equal(reads, 0);
+  };
+  await checkOutput();
+  assert.equal(await ctrl.requestDomBadgePermission(), false);
+  await checkOutput();
   await ctrl.saveSettings({ showResponseBadge: false });
-  reads = 0;
-  assert.equal(await ctrl.handleDisplay(reply), reply);
-  assert.equal(reads, 0);
+  await checkOutput();
   await ctrl.saveSettings({ showResponseBadge: true });
-  reads = 0;
-  assert.match(await ctrl.handleDisplay(reply), /\[JC\]/);
+  await checkOutput();
   granted = true;
-  await ctrl.requestDomBadgePermission();
-  assert.equal(handlers.size, 0);
-  assert.equal(await ctrl.handleDisplay(reply), reply);
-  assert.equal(reads, 0);
+  assert.equal(await ctrl.requestDomBadgePermission(), true);
+  await checkOutput();
   await unload();
+  assert.deepEqual(hooks, ['add:output', 'remove:output']);
+  hooks.length = 0;
   const boot = await initJevcachePlugin({ api, rebindDelayMs: 0 });
   await tick();
   assert.equal(boot.getTelemetryStatus().domPermissionState, 'granted');
-  assert.equal(handlers.size, 0);
+  assert.deepEqual(hooks, ['add:output']);
   await unload();
+  assert.deepEqual(hooks, ['add:output', 'remove:output']);
 });

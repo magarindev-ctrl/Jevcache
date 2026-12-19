@@ -1369,10 +1369,10 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
       teleStatus.domPermissionState === 'granted'
         ? '채팅 배지(mainDom) 실시간 표시 활성'
         : teleStatus.domPermissionState === 'denied'
-          ? '채팅 배지(mainDom) 거부됨 (표시 폴백)'
+          ? '채팅 배지(mainDom) 권한 거부됨 · 배지 미표시'
           : teleStatus.domPermissionState === 'prompt'
             ? '채팅 배지(mainDom) 권한 필요'
-            : '채팅 배지(mainDom) 미지원 (표시 폴백)';
+            : '채팅 배지(mainDom) 미지원 · 배지 미표시';
     const permLabel =
       teleStatus.permissionState === 'granted'
         ? `응답 로그(fetchLogs) 허용됨 · ${domPermLabel}`
@@ -1401,7 +1401,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                       ok ? 'ok' : 'warn',
                       ok
                         ? '채팅 하단 [JC] 실시간 배지 표시가 활성화되었습니다.'
-                        : 'mainDom 권한이 거부되었습니다. display 폴백 모드로 동작합니다.'
+                        : 'mainDom 권한을 사용할 수 없어 [JC] 배지가 표시되지 않습니다.'
                     );
                     await render();
                   },

@@ -1,14 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { DEFAULT_SETTINGS, VERSION } from '../src/config.js';
+import { DEFAULT_SETTINGS, STORAGE_KEYS, VERSION } from '../src/config.js';
 import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
 import { processRequestTurn } from '../src/rebuilder.js';
 import {
   compareOutboundPrefix,
-  extractDisplayKeys,
   extractWireMessages,
-  formatResponseBadgeHtml,
+  formatResponseBadgeLabel,
   parseServerUsage,
 } from '../src/telemetry.js';
 
@@ -357,7 +356,13 @@ test('v0.6.0-D: parseServerUsage & extractWireMessages handle OpenAI, OpenRouter
   assert.equal(anthWire.messages.length, 2);
 });
 
-test('v0.6.0-E/F/H/I: deferred streaming flush, multi-plugin/room correlation, zero-PII logs, and left-bottom [JC] display badge', async () => {
+async function badgeHits(store) {
+  await new Promise(setImmediate);
+  const saved = await store.getResponseBadges();
+  return Object.fromEntries(saved.map((b) => [b.chatId, b.hitPct]));
+}
+
+test('v0.6.0-E/F/H/I: deferred streaming flush, multi-plugin/room correlation, zero-PII logs and ID-bound badges', async () => {
   const local = new Map();
   const plugin = new Map();
   let fetchLogs = [];
@@ -570,41 +575,31 @@ test('v0.6.0-E/F/H/I: deferred streaming flush, multi-plugin/room correlation, z
   assert.equal(serializedLogs.includes('조용한 체육관'), false);
   assert.equal(serializedLogs.includes('sk-or-v1-secret'), false);
 
-  // Display-only [JC] badge check (survives editdisplay stripping <thought> tags, idempotent, exact user format!)
-  const displayFn = [...scriptHandlers.get('display')][0];
-  const rendered2 = await displayFn(`<p>${reply2}</p>`);
-  assert.ok(
-    rendered2.includes('[JC] 캐싱율 87.7% , 프리픽스 '),
-    `expected [JC] badge in rendered output, got: ${rendered2}`
-  );
-  assert.ok(rendered2.includes('캐시토큰 110,026t/총토큰 125,431t'));
-  assert.ok(rendered2.includes('justify-content:flex-start'));
-  // Idempotent on second display pass
-  assert.equal(await displayFn(rendered2), rendered2);
-  // Stored chat.message data was NEVER mutated
+  assert.equal(scriptHandlers.has('display'), false);
   assert.equal(chat.message[3].data, reply2);
-  // Unrelated user message does NOT get badge
-  assert.equal(await displayFn('첫 번째 실제 질문 내용입니다.'), '첫 번째 실제 질문 내용입니다.');
-
-  // Baseline turn badge formatting + showResponseBadge=false toggle
-  const rendered1 = await displayFn('조용한 체육관에 빗소리가 잔잔하게 울려 퍼졌다. 하은은 창밖을 바라보며 조용히 고개를 끄덕였다.');
-  assert.ok(rendered1.includes('[JC] 캐싱율 0% , 프리픽스 기준턴, 캐시토큰 0t/총토큰 73,443t'));
+  await new Promise(setImmediate);
+  const saved = local.get(STORAGE_KEYS.localBadges);
+  assert.deepEqual(saved.map((b) => b.chatId), ['a2', 'a1']);
+  assert.ok(saved.every((b) => !Object.hasOwn(b, 'keys')));
+  const label = formatResponseBadgeLabel(saved[0]);
+  assert.ok(label.startsWith('[JC] 캐싱율 87.7% , 프리픽스 '));
+  assert.ok(label.includes('캐시토큰 110,026t/총토큰 125,431t'));
+  assert.equal(formatResponseBadgeLabel(saved[1]), '[JC] 캐싱율 0% , 프리픽스 기준턴, 캐시토큰 0t/총토큰 73,443t');
 
   await ctrl.saveSettings({ ...DEFAULT_SETTINGS, showResponseBadge: false });
-  assert.equal(await displayFn(reply2), reply2);
+  assert.equal(ctrl.getTelemetryStatus().showBadge, false);
 
   // Unload cleans up EVERY registered hook cleanly
   assert.equal(chatListeners.get('output').size, 1);
-  assert.equal(scriptHandlers.get('display').size, 1);
   assert.equal(replacers.get('afterRequest').size, 1);
   await unloadFn();
   assert.equal(chatListeners.get('output').size, 0);
-  assert.equal(scriptHandlers.get('display').size, 0);
+  assert.equal(scriptHandlers.has('display'), false);
   assert.equal(replacers.get('afterRequest').size, 0);
   assert.equal(replacers.get('beforeRequest').size, 0);
 });
 
-test('v0.6.0-G: fail-open resilience when fetchLogs is denied, unavailable, or throws; badge fallback format', async () => {
+test('v0.6.0-G: fail-open resilience when fetchLogs is denied, unavailable, or throws; badge labels', async () => {
   const local = new Map();
   const plugin = new Map();
   const chat = { id: 'c-deny', message: [{ chatId: 'u1', role: 'user', data: '안녕' }] };
@@ -633,22 +628,21 @@ test('v0.6.0-G: fail-open resilience when fetchLogs is denied, unavailable, or t
   assert.equal(out.length, 2);
 
   // Badge formatting for permission-needed and unmeasured states
-  const htmlPerm = formatResponseBadgeHtml({
+  const labelPerm = formatResponseBadgeLabel({
     evidence: 'unavailable',
     permission: 'denied',
     prefixPct: 96.8,
     estTokens: 81402,
   });
-  assert.ok(htmlPerm.includes('[JC] 캐싱율 권한필요 , 프리픽스 96.8%, 캐시토큰 -/총토큰 ~81,402t'));
+  assert.equal(labelPerm, '[JC] 캐싱율 권한필요 , 프리픽스 96.8%, 캐시토큰 -/총토큰 ~81,402t');
 
-  const htmlMiss = formatResponseBadgeHtml({
+  const labelMiss = formatResponseBadgeLabel({
     evidence: 'unavailable',
     permission: 'granted',
     prefixPct: null,
     estTokens: 55000,
   });
-  assert.ok(htmlMiss.includes('[JC] 캐싱율 미측정 , 프리픽스 기준턴, 캐시토큰 -/총토큰 ~55,000t'));
-  assert.ok(extractDisplayKeys('<b>안녕</b> 세상! 테스트 문장입니다.').length >= 2);
+  assert.equal(labelMiss, '[JC] 캐싱율 미측정 , 프리픽스 기준턴, 캐시토큰 -/총토큰 ~55,000t');
 });
 
 test('v0.6.0-J: ambiguous multi-room tie leaves stats untouched and dispose cancels pending deferred timers', async () => {
@@ -719,7 +713,6 @@ test('v0.6.0-J: ambiguous multi-room tie leaves stats untouched and dispose canc
 test('v0.6.0-K: Astra review fixes — exact-before-anchor attribution, badge isolation across chapters/reloads, non-blocking output, opt-out gating, Anthropic/empty/wire/proxy', async () => {
   const { createStorage } = await import('../src/storage.js');
   const { createCacheTelemetry } = await import('../src/telemetry.js');
-  const { STORAGE_KEYS } = await import('../src/config.js');
 
   const mkLog = (messages, id, cached, model = 'google/gemini-4-neon', prompt = 10000) => ({
     url: 'https://private.proxy.example/v1/chat/completions',
@@ -731,9 +724,9 @@ test('v0.6.0-K: Astra review fixes — exact-before-anchor attribution, badge is
       usage: { prompt_tokens: prompt, prompt_tokens_details: { cached_tokens: cached } },
     }),
   });
-  const mkEvt = (data) => ({
+  const mkEvt = (data, chatId = 'reply') => ({
     char: { chaId: 'c1' },
-    chat: { id: 'ch1', message: [{ role: 'char', data }] },
+    chat: { id: 'ch1', message: [{ role: 'char', chatId, data }] },
     characterIndex: 0,
     chatIndex: 0,
     messageIndex: 0,
@@ -793,22 +786,17 @@ test('v0.6.0-K: Astra review fixes — exact-before-anchor attribution, badge is
 
     tele1.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: [...base, usr('q1')], outcome: 'baseline', settings: DEFAULT_SETTINGS });
     logs = [mkLog([...base, usr('q1')], 'b1', 3000)];
-    tele1.signalOutput(mkEvt(chA), 0);
+    tele1.signalOutput(mkEvt(chA, 'a'));
     await tele1.waitForIdle();
 
     tele1.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: [...base, usr('q2')], outcome: 'relocated', settings: DEFAULT_SETTINGS });
     logs.unshift(mkLog([...base, usr('q2')], 'b2', 9000));
-    tele1.signalOutput(mkEvt(chB), 0);
+    tele1.signalOutput(mkEvt(chB, 'b'));
     await tele1.waitForIdle();
 
     // Unrelated auxiliary afterRequest without room scope must NOT steal chB's badge
-    tele1.signalOutput(null, 0, 'Unrelated auxiliary inventory card output string.');
-    assert.equal(await tele1.decorateDisplay('Unrelated auxiliary inventory card output string.'), 'Unrelated auxiliary inventory card output string.');
-
-    assert.ok((await tele1.decorateDisplay(chA)).includes('[JC] 캐싱율 30%'));
-    assert.ok((await tele1.decorateDisplay(chB)).includes('[JC] 캐싱율 90%'));
-    // Wait for async localStorage badge persistence
-    await new Promise((r) => setTimeout(r, 10));
+    tele1.signalOutput(null, 0, { trigger: 'after_request' });
+    assert.deepEqual(await badgeHits(store), { a: 30, b: 90 });
     tele1.dispose();
 
     // Reload telemetry -> attemptSeq restarts at 1; new 35% reply must NOT overwrite chA (30%) or chB (90%)!
@@ -817,12 +805,11 @@ test('v0.6.0-K: Astra review fixes — exact-before-anchor attribution, badge is
     const chC = '완전히 다른 새로운 장면으로 숲속 오두막에서 비가 내리는 밤의 이야기입니다.';
     tele2.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: [...base, usr('q3')], outcome: 'relocated', settings: DEFAULT_SETTINGS });
     logs.unshift(mkLog([...base, usr('q3')], 'b3', 3500));
-    tele2.signalOutput(mkEvt(chC), 0);
+    tele2.signalOutput(mkEvt(chC, 'c'));
     await tele2.waitForIdle();
 
-    assert.ok((await tele2.decorateDisplay(chA)).includes('[JC] 캐싱율 30%'), 'chA badge must survive reload');
-    assert.ok((await tele2.decorateDisplay(chB)).includes('[JC] 캐싱율 90%'), 'chB badge must survive reload');
-    assert.ok((await tele2.decorateDisplay(chC)).includes('[JC] 캐싱율 35%'), 'chC badge must show 35%');
+    assert.equal(tele2.getStatus().badgeCount, 3);
+    assert.deepEqual(await badgeHits(store), { a: 30, b: 90, c: 35 });
     tele2.dispose();
   }
 
@@ -888,6 +875,7 @@ test('v0.6.0-K: Astra review fixes — exact-before-anchor attribution, badge is
     assert.equal(perms.includes('fetchLogs'), false, 'disabled plugin must not request fetchLogs permission');
     assert.equal(ctrl.getTelemetryStatus().enabled, false);
     assert.ok(installed.includes('script:output'), 'must fall back to scriptHandler output when chatListener rejects');
+    assert.ok(!installed.includes('script:display'));
     await unload();
   }
 
@@ -1003,9 +991,9 @@ test('v0.6.0-L: Astra Round 2 fixes — pending streaming reservation, competing
             usage: { prompt_tokens: 10000, prompt_tokens_details: { cached_tokens: cached } },
           }),
   });
-  const mkEvt = (data, id = 'ch1') => ({
+  const mkEvt = (data, id = 'ch1', chatId = 'reply') => ({
     char: { chaId: 'c1' },
-    chat: { id, message: [{ role: 'char', data }] },
+    chat: { id, message: [{ role: 'char', chatId, data }] },
     characterIndex: 0,
     chatIndex: 0,
     messageIndex: 0,
@@ -1128,7 +1116,7 @@ test('v0.6.0-L: Astra Round 2 fixes — pending streaming reservation, competing
     ctrl.disposeTelemetry();
   }
 
-  // 4. Unscoped afterRequest does NOT break Continue/regex-edited display badges OR corrupt 2-room badges,
+  // 4. Unscoped afterRequest preserves Continue and multi-room badge attribution,
   // and private fine-tune model IDs (ft:gpt-4o-mini-2024-07-18:alice-kim:job:abc123) are redacted.
   {
     const store = createStorage({});
@@ -1142,11 +1130,12 @@ test('v0.6.0-L: Astra Round 2 fixes — pending streaming reservation, competing
     logs = [mkEntry(main, 'cont-1', 7400, 'ft:gpt-4o-mini-2024-07-18:alice-kim:job:abc123')];
     const rawPart = 'She opened the window and watched the sunrise.';
     const combined = `Before dawn, she stepped outside. ${rawPart}`;
-    tele.signalOutput(null, 0, rawPart); // unscoped afterRequest
+    tele.signalOutput(null, 0, { trigger: 'after_request' });
     await tele.waitForIdle();
-    tele.signalOutput(mkEvt(combined, 'ch1'), 0); // scoped chat output with combined Continue text
+    assert.equal(tele.getStatus().badgeCount, 0);
+    tele.signalOutput(mkEvt(combined, 'ch1', 'continued'));
     await tele.waitForIdle();
-    assert.ok((await tele.decorateDisplay(combined)).includes('[JC] 캐싱율 74%'));
+    assert.deepEqual(await badgeHits(store), { continued: 74 });
     assert.equal((await store.getLogs())[0].details.model, null, 'private fine-tune model must be rejected');
 
     // Two simultaneous rooms (74% vs 26%) with interleaved unscoped afterRequest
@@ -1156,17 +1145,16 @@ test('v0.6.0-L: Astra Round 2 fixes — pending streaming reservation, competing
     const r1Text = 'Room one response text that belongs strictly to room one.';
     const r2Text = 'Room two response text that belongs strictly to room two.';
     logs = [mkEntry(main, 'rm1', 7400)];
-    tele.signalOutput(null, 0, r1Text);
+    tele.signalOutput();
     await tele.waitForIdle();
-    tele.signalOutput(mkEvt(r1Text, 'ch1'), 0);
+    tele.signalOutput(mkEvt(r1Text, 'ch1', 'r1'));
     await tele.waitForIdle();
     logs = [mkEntry(prompt2, 'rm2', 2600), mkEntry(main, 'rm1', 7400)];
-    tele.signalOutput(null, 0, r2Text);
+    tele.signalOutput();
     await tele.waitForIdle();
-    tele.signalOutput(mkEvt(r2Text, 'ch2'), 0);
+    tele.signalOutput(mkEvt(r2Text, 'ch2', 'r2'));
     await tele.waitForIdle();
-    assert.ok((await tele.decorateDisplay(r1Text)).includes('[JC] 캐싱율 74%'));
-    assert.ok((await tele.decorateDisplay(r2Text)).includes('[JC] 캐싱율 26%'));
+    assert.deepEqual(await badgeHits(store), { continued: 74, r1: 74, r2: 26 });
     tele.dispose();
   }
 
@@ -1226,11 +1214,11 @@ test('v0.6.0-L: Astra Round 2 fixes — pending streaming reservation, competing
     tele.observeOutbound({ scopeKey: 'char:c1:chat:ch1', messages: p3, outcome: 'relocated', settings: DEFAULT_SETTINGS });
     logs = [mkEntry(p3, 't3-race', 7400)];
     const r3 = 'Turn 3 final visible reply text published during storage write.';
-    tele.signalOutput(null, 0, 'raw fragment');
+    tele.signalOutput();
     await Promise.resolve();
-    tele.signalOutput(mkEvt(r3, 'ch1'), 0);
+    tele.signalOutput(mkEvt(r3, 'ch1', 'r3'));
     await flushAll();
-    assert.ok((await tele.decorateDisplay(r3)).includes('[JC] 캐싱율 74%'), 'mid-write scoped output must get 74% badge');
+    assert.equal((await badgeHits(store)).r3, 74, 'mid-write scoped output must get 74% badge');
 
     // (c) Room A streaming retry survives Room B resolving at 26%, then collects Room A's 74%!
     const pA = [...common, usr('Room A streaming prompt.')];
@@ -1240,21 +1228,22 @@ test('v0.6.0-L: Astra Round 2 fixes — pending streaming reservation, competing
     const rA = 'Room A streaming response prose long enough.';
     const rB = 'Room B immediate response prose long enough.';
     logs = [mkEntry(pA, 'idA', null)];
-    tele.signalOutput(mkEvt(rA, 'roomA'), 0);
+    tele.signalOutput(mkEvt(rA, 'roomA', 'a'));
     await tele.waitForIdle();
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(queue.size, 1, 'Room A retry timer scheduled');
 
     logs = [mkEntry(pB, 'idB', 2600), mkEntry(pA, 'idA', null)];
-    tele.signalOutput(mkEvt(rB, 'roomB'), 0);
+    tele.signalOutput(mkEvt(rB, 'roomB', 'b'));
     await tele.waitForIdle();
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(queue.size, 1, 'Room B resolving must NOT cancel Room A retry timer');
 
     logs = [mkEntry(pB, 'idB', 2600), mkEntry(pA, 'idA', 7400)];
     await flushAll();
-    assert.ok((await tele.decorateDisplay(rA)).includes('[JC] 캐싱율 74%'));
-    assert.ok((await tele.decorateDisplay(rB)).includes('[JC] 캐싱율 26%'));
+    const hits = await badgeHits(store);
+    assert.equal(hits.a, 74);
+    assert.equal(hits.b, 26);
     tele.dispose();
   }
 });
@@ -1451,8 +1440,8 @@ test('v0.6.1-B: reload-safe prefixCharPct from prevScopeState and singleton text
   tele.dispose();
 });
 
-test('v0.6.1-C: live DOM badge (SafeClassArray cleanup, sibling of .chattext, zero listener leaks on remount, cross-room chatId isolation, PC nowrap vs Mobile 5s auto-peek + [JC] tap toggle, prompt race, corroborating fallback)', async () => {
-  const { createCacheTelemetry, formatResponseBadgeLabel } = await import('../src/telemetry.js');
+test('v0.6.1-C: live DOM badges, sibling placement, remounts, room isolation, mobile toggle and hydration', async () => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
   const { createStorage } = await import('../src/storage.js');
 
   // Faithful RisuAI/PocketRisu v3 SafeDocument / SafeElement / SafeClassArray / MutationObserver mock
@@ -1689,15 +1678,15 @@ test('v0.6.1-C: live DOM badge (SafeClassArray cleanup, sibling of .chattext, ze
     );
     await tele.waitForIdle();
 
-    // While mainDom is still 'prompt', decorateDisplay must NOT emit static HTML that would duplicate once granted!
-    assert.equal(await tele.decorateDisplay(replyText), replyText);
+    assert.equal(tele.getStatus().domPermissionState, 'prompt');
+    assert.equal(dom.getBadgeEl('msg-pc-1'), null);
 
     assert.equal(await tele.requestDomPermission(), true);
     assert.equal(dom.observerCount(), 1);
 
     const pcRow = dom.getRow('msg-pc-1');
     const pcBadge = dom.getBadgeEl('msg-pc-1');
-    assert.ok(pcBadge, 'PC DOM badge must mount immediately');
+    assert.equal(pcBadge?.tag, 'span');
     assert.equal(pcRow.chatText.children.length, 0, 'badge must mount as sibling of .chattext, NOT inside .chattext');
     assert.equal(pcBadge.parent, pcRow.wrapper);
     assert.equal(pcBadge.text, '[JC] 캐싱율 87.7% , 프리픽스 기준턴, 캐시토큰 110,026t/총토큰 125,431t');
@@ -1812,16 +1801,21 @@ test('v0.6.1-C: live DOM badge (SafeClassArray cleanup, sibling of .chattext, ze
     assert.equal(dom.activeListenerCount(), 0);
   }
 
-  // 2. Fallback display mode (mainDom unavailable): shared hydration Promise + corroborating >=2 sentence requirement
+  // 2. Slow hydration with two identical status windows and a host missing getParent().
   {
-    const statusLine = 'Location: Central Station | Weather: Clear | HP: 100/100';
-    const rawMsg =
-      `첫 번째 문장은 긴 산책길의 바람 소리를 묘사하고 있습니다. 두 번째 문장은 노을 아래 벤치에 앉은 두 사람의 대화를 담고 있습니다. ${statusLine}`;
+    const dom = createMockRootDom();
+    const status = '<status>\nLocation: Central Station\nWeather: Clear skies today\n</status>';
+    const one = dom.mountMessage('one');
+    const two = dom.mountMessage('two');
+    one.chatText.text = 'First scene.\n' + status;
+    two.chatText.text = 'Other scene.\n' + status;
+    const unsupported = dom.mountMessage('unsupported');
+    delete unsupported.chatText.getParent;
     const savedBadges = [
       {
         badgeId: 'prev:1',
         msgKey: 'm:abc',
-        keys: extractDisplayKeys(rawMsg),
+        chatId: 'one',
         evidence: 'reported',
         permission: 'granted',
         hitPct: 84.5,
@@ -1829,26 +1823,29 @@ test('v0.6.1-C: live DOM badge (SafeClassArray cleanup, sibling of .chattext, ze
         cachedTokens: 42250,
         promptTokens: 50000,
       },
+      { chatId: 'unsupported', hitPct: 10 },
     ];
-    let resolveLoad = null;
-    const slowStorage = {
-      getResponseBadges: () => new Promise((r) => { resolveLoad = () => r(savedBadges); }),
-      saveResponseBadges: async () => {},
-    };
-    const tele = createCacheTelemetry({ api: {}, storage: slowStorage });
-    // Genuine editdisplay-wrapped message sharing 2 independent prose sentences -> MATCHES!
-    const editedByDisplay =
-      '<div class="banner">NEW HEADER</div> 첫 번째 문장은 긴 산책길의 바람 소리를 묘사하고 있습니다. 두 번째 문장은 노을 아래 벤치에 앉은 두 사람의 대화를 담고 있습니다. <div class="status">HP 100</div>';
-    // Unrelated message sharing ONLY the 1 repeated status line -> MUST NOT MATCH!
-    const unrelatedWithSameStatus = `완전히 다른 새로운 장면에서 기차가 터널을 빠져나왔습니다.\n${statusLine}`;
-    const p1 = tele.decorateDisplay(editedByDisplay);
-    const p2 = tele.decorateDisplay(editedByDisplay);
-    const p3 = tele.decorateDisplay(unrelatedWithSameStatus);
-    resolveLoad();
-    const [out1, out2, out3] = await Promise.all([p1, p2, p3]);
-    assert.ok(out1.includes(formatResponseBadgeLabel(savedBadges[0])), 'first concurrent display call must wait for hydration');
-    assert.ok(out2.includes(formatResponseBadgeLabel(savedBadges[0])), 'second concurrent display call must wait for hydration');
-    assert.equal(out3, unrelatedWithSameStatus, 'single shared status line must NOT misattribute badge');
+    let resolveLoad;
+    let loads = 0;
+    const loading = new Promise((resolve) => { resolveLoad = resolve; });
+    const tele = createCacheTelemetry({
+      api: { getRootDocument: () => dom.rootDoc },
+      storage: { getResponseBadges() { loads++; return loading; } },
+    });
+    const ready = tele.requestDomPermission();
+    await Promise.resolve();
+    const again = tele.reconcileDomBadges();
+    resolveLoad(savedBadges);
+    await Promise.all([ready, again]);
+    await new Promise(setImmediate);
+    assert.equal(loads, 1);
+    assert.equal(one.chatText.text, 'First scene.\n' + status);
+    assert.equal(two.chatText.text, 'Other scene.\n' + status);
+    assert.equal(dom.getBadgeEl('one')?.text, formatResponseBadgeLabel(savedBadges[0]));
+    assert.equal(dom.getBadgeEl('two'), null);
+    assert.equal(unsupported.chatText.children.length, 0);
+    assert.equal(dom.getBadgeEl('unsupported'), null);
+    assert.equal(dom.activeListenerCount(), 1);
     await tele.dispose();
   }
 });
@@ -2041,8 +2038,26 @@ async function matchFixture(t, logs = []) {
     await new Promise((resolve) => setImmediate(resolve));
     return (await storage.getLogs())[0].details;
   };
-  return { logs, tele, messages, latest };
+  return { logs, tele, messages, latest, storage };
 }
+
+test('unscoped output records usage and stats without persisting a badge', async (t) => {
+  for (const [trigger, delay] of [['after_request', 0], ['script_output', 600]]) {
+    const { logs, tele, messages, storage } = await matchFixture(t);
+    logs.push(makeUsageEntry(trigger, messages));
+    tele.signalOutput(null, delay, { trigger });
+    await new Promise(setImmediate);
+    await tele.waitForIdle();
+    const usage = (await storage.getLogs()).filter((l) => l.event === 'response.cache_usage');
+    assert.equal(usage.length, 1);
+    assert.equal(usage[0].details.hitPct, 70);
+    const stats = await storage.getStats();
+    assert.equal(stats.serverUsageCount, 1);
+    assert.equal(stats.serverCachedTokens, 70);
+    assert.equal(tele.getStatus().badgeCount, 0);
+    assert.deepEqual(await storage.getResponseBadges(), []);
+  }
+});
 
 test('unavailable scans count only fixed body categories, filters and in-window candidates', async (t) => {
   const old = makeUsageEntry('old', [usr('private')]);
@@ -2057,7 +2072,7 @@ test('unavailable scans count only fixed body categories, filters and in-window 
     { body: { messages } },
     { ...makeUsageEntry('stale', messages), timestamp: 40000 }
   );
-  tele.signalOutput(null, 0, '', { trigger: 'after_request' });
+  tele.signalOutput(null, 0, { trigger: 'after_request' });
   const d = await latest();
   assert.equal(d.reason, 'stream_pending');
   assert.deepEqual(d.matchDiag, {
@@ -2081,7 +2096,7 @@ test('one anchor stays unmatched across retries while two still report usage', a
     const { logs, tele, messages, latest } = await matchFixture(t);
     await tele.scanNow();
     logs.push(makeUsageEntry('wire', [...messages.slice(0, count), usr('different'.repeat(5))]));
-    tele.signalOutput({}, 0, '', { trigger: 'chat_output' });
+    tele.signalOutput({}, 0, { trigger: 'chat_output' });
     const d = await latest();
     if (count === 2) {
       assert.equal(d.evidence, 'reported');
@@ -2156,31 +2171,10 @@ test('v0.6.2-C: pinSegs and wirePinSegs use 1-based message positions and are om
   assert.equal(removed.wirePinCount, 0);
 });
 
-test('v0.6.2-D: badge accents, neutral baselines and late usage on collapsed mobile pills', async (t) => {
+test('v0.6.2-D: late usage on collapsed mobile pills', async (t) => {
   const { createCacheTelemetry } = await import('../src/telemetry.js');
   const emerald = 'rgba(52,211,153,0.55)';
-  const amber = 'rgba(251,191,36,0.55)';
-  const rose = 'rgba(251,113,133,0.55)';
   const slate = 'rgba(148,163,184,0.45)';
-  for (const [hitPct, prefixPct, evidence, accent] of [
-    [95, 0, 'reported', emerald],
-    [70, 80, 'reported', emerald],
-    [69.9, 80, 'reported', amber],
-    [30, 80, 'reported', amber],
-    [29.9, 80, 'reported', rose],
-    [0, 80, 'reported', rose],
-    [0, null, 'reported', slate],
-    [95, null, 'reported', slate],
-    [95, 80, 'unavailable', slate],
-    [null, 80, 'reported', slate],
-  ]) {
-    const html = formatResponseBadgeHtml({ hitPct, prefixPct, evidence });
-    assert.ok(html.includes(`border:1px solid ${accent};`), html);
-    assert.ok(html.includes('background-color:rgba(15,23,42,0.82);color:#e2e8f0;'));
-    assert.ok(html.includes('justify-content:flex-start'));
-    assert.ok(html.includes('[JC] 캐싱율 '));
-  }
-
   for (const collapse of ['tap', 'timeout']) {
     let width = 390;
     let mounted = null;

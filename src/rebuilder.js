@@ -204,6 +204,11 @@ function buildSourceLabel(hunk, decision) {
   };
 }
 
+function extractFieldLabel(text) {
+  const label = /^([^:\r\n：]+)[:：]/u.exec(text)?.[1].trim();
+  return label && label.length <= 48 ? label : null;
+}
+
 /**
  * Build a stable ledger key for a relocated block so future updates to the same block
  * produce `update` + `replaces` instead of duplicates.
@@ -226,7 +231,31 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
     const stableAnchor = lore || tag || heading || 'mem';
     return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`;
   }
-  return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${anchor}`;
+  const baseKey = `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${anchor}`;
+  if (
+    selectedCandidate &&
+    (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph') &&
+    Boolean(lore || tag || heading)
+  ) {
+    const label = extractFieldLabel(selectedCandidate.text);
+    const sec = Array.isArray(hunk.candidates)
+      ? hunk.candidates.find(
+          (c) =>
+            c.level === 'L2_section' &&
+            typeof c.text === 'string' &&
+            selectedCandidate.start >= c.start &&
+            selectedCandidate.start <= c.end
+        )
+      : null;
+    if (label && sec) {
+      // L2 sections start at '<' or '#', so trimming preserves the section's start offset.
+      const preceding = sec.text.slice(0, selectedCandidate.start - sec.start);
+      const occ = preceding.split('\n').filter((line) => extractFieldLabel(line) === label).length;
+      return `${baseKey}:field:${hashText(label)}:${occ}`;
+    }
+    return `${baseKey}:at:${selectedCandidate.start}`;
+  }
+  return baseKey;
 }
 
 /**

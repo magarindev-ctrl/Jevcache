@@ -858,7 +858,7 @@ export function createJevcacheController(api, options = {}) {
     handleBeforeRequest,
     handleChatOutput: (event) => {
       try {
-        telemetry.signalOutput(event, 0, '', { trigger: 'chat_output' });
+        telemetry.signalOutput(event, 0, { trigger: 'chat_output' });
       } catch {
         // Ignore telemetry errors
       }
@@ -866,9 +866,7 @@ export function createJevcacheController(api, options = {}) {
     handleAfterRequest: (content, type) => {
       try {
         if (!type || type === 'model') {
-          telemetry.signalOutput(null, 0, typeof content === 'string' ? content : '', {
-            trigger: 'after_request',
-          });
+          telemetry.signalOutput(null, 0, { trigger: 'after_request' });
         }
       } catch {
         // Ignore telemetry errors
@@ -877,30 +875,15 @@ export function createJevcacheController(api, options = {}) {
     },
     handleScriptOutput: (content) => {
       try {
-        telemetry.signalOutput(null, 600, typeof content === 'string' ? content : '', {
-          trigger: 'script_output',
-          allowUnscopedDisplayBind: true,
-        });
+        telemetry.signalOutput(null, 600, { trigger: 'script_output' });
       } catch {
         // Ignore telemetry errors
       }
       return content;
     },
-    handleDisplay: async (content) => {
-      try {
-        if (!telemetry.needsDisplayFallback()) return content;
-        return await telemetry.decorateDisplay(content);
-      } catch {
-        return content;
-      }
-    },
     configureTelemetry: (cfg) => telemetry.configure(cfg),
     requestFetchLogsPermission: () => telemetry.requestPermission(),
-    async requestDomBadgePermission() {
-      const granted = await telemetry.requestDomPermission();
-      await options.syncDisplay?.();
-      return granted;
-    },
+    requestDomBadgePermission: () => telemetry.requestDomPermission(),
     reconcileDomBadges: () => telemetry.reconcileDomBadges(),
     scanServerCacheNow: () => telemetry.scanNow(),
     waitForTelemetryIdle: () => telemetry.waitForIdle(),
@@ -1130,34 +1113,12 @@ export async function initJevcachePlugin(options = {}) {
     chatOutput: false,
     afterRequest: false,
     scriptOutput: false,
-    display: false,
   };
-  // Serialize permission retries with unload, including an in-flight add.
-  let displaySync = Promise.resolve();
-  function syncDisplay() {
-    displaySync = displaySync
-      .then(async () => {
-        if (!controller) return;
-        const state = controller.getTelemetryStatus().domPermissionState;
-        const want = !unloaded && (state === 'denied' || state === 'unavailable');
-        if (want === registeredHooks.display) return;
-        const method = want ? 'addRisuScriptHandler' : 'removeRisuScriptHandler';
-        if (
-          typeof api[method] === 'function' &&
-          (await api[method]('display', controller.handleDisplay)) !== false
-        ) {
-          registeredHooks.display = want;
-        }
-      })
-      .catch(() => {});
-    return displaySync;
-  }
 
   controller = createJevcacheController(api, {
     ...options,
     hookStatus,
     isUnloaded: () => unloaded,
-    syncDisplay,
     getHookOrder: () => (rebindCount > 0 ? `tail_rebound_${rebindCount}` : 'initial'),
     onRequestStarted: () => {
       started = true;
@@ -1286,8 +1247,6 @@ export async function initJevcachePlugin(options = {}) {
     }
   }
 
-  await syncDisplay();
-
   void (async () => {
     if (
       !unloaded &&
@@ -1330,11 +1289,8 @@ export async function initJevcachePlugin(options = {}) {
       if (registeredHooks.chatOutput && typeof api.removeRisuChatListener === 'function') {
         cleanupTasks.push(api.removeRisuChatListener('output', controller.handleChatOutput));
       }
-      if (typeof api.removeRisuScriptHandler === 'function') {
-        if (registeredHooks.scriptOutput) {
-          cleanupTasks.push(api.removeRisuScriptHandler('output', controller.handleScriptOutput));
-        }
-        cleanupTasks.push(syncDisplay());
+      if (registeredHooks.scriptOutput && typeof api.removeRisuScriptHandler === 'function') {
+        cleanupTasks.push(api.removeRisuScriptHandler('output', controller.handleScriptOutput));
       }
       await Promise.allSettled(cleanupTasks);
     });

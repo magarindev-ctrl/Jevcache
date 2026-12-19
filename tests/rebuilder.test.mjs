@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_SETTINGS } from '../src/config.js';
+import { DEFAULT_SETTINGS, hashText } from '../src/config.js';
 import { findCommonPrefix } from '../src/diff.js';
 import {
   processRequestTurn,
@@ -1168,6 +1168,107 @@ test('Empty-input assistant-ended turns and repeated identical user messages nev
   assert.equal(rB2.outcome, 'relocated');
   assert.equal(rB2.prefixPreserved, true);
   assert.equal(jev.getCallCount(), 2);
+});
+
+async function subBlockTurns(boundaryLevel, ...blocks) {
+  const evaluateJevFn = makeMockJev({ boundaryLevel });
+  const chat = [];
+  let prevScopeState = null;
+  for (const [i, block] of blocks.entries()) {
+    if (i) chat.push({ role: 'assistant', memo: `a${i}`, content: `reply ${i}` });
+    chat.push({ role: 'user', memo: `u${i + 1}`, content: `turn ${i + 1}` });
+    const r = await processRequestTurn({
+      scopeKey: 'sub-blocks',
+      currRawMessages: [{ role: 'system', content: LONG_STATIC_SYSTEM + block }, ...chat],
+      prevScopeState,
+      chatMessageIds: new Set(chat.map((m) => m.memo)),
+      settings: DEFAULT_SETTINGS,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn,
+    });
+    assert.equal(r.outcome, i ? 'relocated' : 'baseline_created', r.reason);
+    prevScopeState = r.nextScopeState;
+  }
+  return prevScopeState.ledger.turns.map((turn) => turn.items);
+}
+
+function assertDisjointPair(items, first, second) {
+  assert.equal(items.length, 2);
+  const a = items.find((item) => item.text === first);
+  const b = items.find((item) => item.text === second);
+  assert.ok(a && b);
+  assert.notEqual(a.key, b.key);
+  return [a, b];
+}
+
+function assertSingleUpdate(items, text, prior) {
+  assert.equal(items.length, 1);
+  assert.equal(items[0].text, text);
+  assert.equal(items[0].mode, 'update');
+  assert.equal(items[0].key, prior.key);
+  assert.equal(items[0].replaces, prior.contentLabel);
+}
+
+test('Disjoint L0_line fields in one XML status replace only their own entries', async () => {
+  const status = (hp, gold) => `<status>\nHP: ${hp}\nMP: 40\nGold: ${gold}\n</status>`;
+  const [first, hpTurn, goldTurn] = await subBlockTurns(
+    'L0_line',
+    status(83, 15),
+    status(82, 19),
+    status(75, 19),
+    status(75, 25)
+  );
+  const [hp, gold] = assertDisjointPair(first, 'HP: 82', 'Gold: 19');
+  assertSingleUpdate(hpTurn, 'HP: 75', hp);
+  assertSingleUpdate(goldTurn, 'Gold: 25', gold);
+});
+
+test('Disjoint L1_paragraph fields under one Markdown heading retain their identities', async () => {
+  const log = (route, weather) => `## Travel\n\nRoute:\n${route}\n\nWeather：\n${weather}`;
+  const [first, next] = await subBlockTurns(
+    'L1_paragraph',
+    log('Town', 'Sun'),
+    log('Forest', 'Rain'),
+    log('Forest', 'Snow')
+  );
+  const [, weather] = assertDisjointPair(first, 'Route:\nForest', 'Weather：\nRain');
+  assert.equal(weather.key, `status_tracker:system:0:Travel:field:${hashText('Weather')}:0`);
+  assertSingleUpdate(next, 'Weather：\nSnow', weather);
+});
+
+for (const level of ['L0_line', 'L1_paragraph']) {
+  test(`Unlabelled ${level} spans under one heading use distinct start offsets`, async () => {
+    const scene = (sky, road) => `## Scene\n\n${sky}\nThe air is cool.\n\n${road}\nThe gate is open.`;
+    const after = scene('Rain falls.', 'Mud deepens.');
+    const [items] = await subBlockTurns(level, scene('Sun shines.', 'Dust rises.'), after);
+    const isLine = level === 'L0_line';
+    assertDisjointPair(
+      items,
+      isLine ? 'Rain falls.' : 'Rain falls.\nThe air is cool.',
+      isLine ? 'Mud deepens.' : 'Mud deepens.\nThe gate is open.'
+    );
+    for (const item of items) {
+      const start = (LONG_STATIC_SYSTEM + after).indexOf(item.text);
+      assert.equal(item.key, `status_tracker:system:0:Scene:at:${start}`);
+    }
+  });
+}
+
+test('Repeated HP labels in one status use their occurrence even when the second line moves', async () => {
+  const status = (a, b) => `  <status>\n  Mira\n    HP: ${a}\n  Leon\n    HP: ${b}\n  </status>`;
+  const [first, healed, hit] = await subBlockTurns(
+    'L0_line',
+    status(80, 70),
+    status(81, 72),
+    status(100, 72),
+    status(100, 65)
+  );
+  const [mira, leon] = assertDisjointPair(first, 'HP: 81', 'HP: 72');
+  const prefix = `status_tracker:system:0:status:field:${hashText('HP')}`;
+  assert.equal(mira.key, `${prefix}:0`);
+  assert.equal(leon.key, `${prefix}:1`);
+  assertSingleUpdate(healed, 'HP: 100', mira);
+  assertSingleUpdate(hit, 'HP: 65', leon);
 });
 
 test('Nested candidate spans within the same message are deduplicated cleanly without bloating delta tokens', async () => {
