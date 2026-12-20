@@ -2350,7 +2350,8 @@ async function processTurnCore({
   const currRawHash = originalHash ?? rawMessagesHash(rawList);
   const activeUser = findActiveTurn(rawList, chatMessageIds, chatMeta);
   const ctx = makeTailContext(rawList, chatMessageIds, chatMeta, activeUser);
-  const storeChatIdsCount = chatMeta?.allChatIds ? chatMeta.allChatIds.size : liveChatMessageIds ? liveChatMessageIds.size : 0;
+  const storeIds = chatMeta?.allChatIds ?? liveChatMessageIds;
+  const storeChatIdsCount = storeIds?.size ?? 0;
   const currStoreCount = Number(chatMeta?.storeMessageCount || storeChatIdsCount || 0);
   const prevStoreCount = Number(prevScopeState?.lastStoreMessageCount || 0);
 
@@ -2504,7 +2505,17 @@ async function processTurnCore({
   const prevHasFixedDepth = Boolean(prevRawPart.fixedPostCount > 0);
   const currHasFixedDepth = Boolean(fixed > 0);
   const depthLayoutChanged = !isContinue && fixed != null && prevHasFixedDepth !== currHasFixedDepth;
-  const earlyReason = hasInvalidatedChapterAnchor(prevScopeState.ledger, chatMeta)
+  // A deleted memo-only user can disappear from prevRawPart when partitioned with live IDs.
+  const prevId = prevScopeState.lastActiveUserId;
+  const replacedActiveUser =
+    !isContinue &&
+    activeUser?.role === 'user' &&
+    storeIds?.has(activeUser.id) &&
+    describeIdKind(prevId) === 'memo' &&
+    !storeIds.has(prevId) &&
+    old?.some((m) => m?.role === 'user' && m.memo === prevId && m.removable !== true) &&
+    !rawList.some((m) => m?.memo === prevId);
+  const earlyReason = replacedActiveUser || hasInvalidatedChapterAnchor(prevScopeState.ledger, chatMeta)
     ? 'past_chat_deleted'
     : multimodalChanged
       ? 'multimodal_changed'

@@ -2243,6 +2243,65 @@ const next = { role: 'user', memo: 'u2', content: 'Enter the courtyard' };
 const archive = sysCard('Archive of the northern kingdom. '.repeat(210));
 const footer = sysCard('Stay in character.');
 
+function memoTurn(chat, prevScopeState = null, store = chat) {
+  const ids = new Set((store ?? chat).map((m) => m.memo).filter(Boolean));
+  return processRequestTurn({
+    scopeKey: 'memo-replacement',
+    currRawMessages: [rules, ...chat],
+    prevScopeState,
+    chatMessageIds: ids,
+    chatMeta: store && { allChatIds: ids, disabledChatIds: new Set(), storeMessageCount: ids.size },
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'test',
+    evaluateJevFn: makeMockJev(),
+  });
+}
+
+test('v0.6.16: D 35 -> 36 replaces the first memo-only user without duplicating cards', async () => {
+  const opening = [
+    { role: 'assistant', removable: true, content: 'Welcome.' },
+    { role: 'user', content: 'Choose a path.' },
+    { role: 'user', content: 'Go.' },
+  ];
+  const post = { role: 'user', content: 'Post instruction' };
+  const base = await memoTurn([...opening, start, post]);
+  assert.equal(base.nextScopeState.beforeLastTurn, null);
+  const chat = [...opening, next, { ...post, content: 'Updated post' }];
+  const r = await memoTurn(chat, base.nextScopeState);
+  assert.equal(r.outcome, 'auto_rebase');
+  assert.equal(r.reason, 'past_chat_deleted');
+  assert.deepEqual(r.messages, [rules, ...chat]);
+  assert.deepEqual(r.nextScopeState.frozenSentPrefix, [rules, ...opening, next]);
+  const replay = await memoTurn(chat, r.nextScopeState);
+  assert.equal(replay.outcome, 'fast_path_replay');
+  assert.deepEqual(replay.messages, r.messages);
+});
+
+test('v0.6.16: replacing a later memo-only user discards the stale turn and its cards', async () => {
+  const base = await memoTurn([start]);
+  const prefix = [start, reply, { role: 'user', content: 'Room card' }];
+  const prev = await memoTurn([...prefix, next], base.nextScopeState);
+  assert.ok(prev.nextScopeState.beforeLastTurn);
+  const chat = [...prefix, { ...next, memo: 'u3', content: 'Stay outside' }];
+  const r = await memoTurn(chat, prev.nextScopeState);
+  assert.equal(r.outcome, 'auto_rebase');
+  assert.equal(r.reason, 'past_chat_deleted');
+  assert.deepEqual(r.messages, [rules, ...chat]);
+  assert.deepEqual(r.nextScopeState.frozenSentPrefix, [rules, ...chat]);
+  assert.equal(r.nextScopeState.beforeLastTurn, null);
+});
+
+test('v0.6.16: normal growth and sliding past a live user stay on the fast path', async () => {
+  const base = await memoTurn([start]);
+  const store = [start, reply, next];
+  const window = store.slice(1);
+  for (const [chat, db] of [[store, store], [window, store], [window, null]]) {
+    const r = await memoTurn(chat, base.nextScopeState, db);
+    assert.equal(r.outcome, 'fast_path');
+    assert.deepEqual(r.messages, [rules, ...chat]);
+  }
+});
+
 test('v0.6.15: identical interior depth-card move takes zero-hunk fast path with debug counters', async () => {
   const turns = Array.from({ length: 13 }, (_, i) => ({
     role: i % 2 ? 'assistant' : 'user',
