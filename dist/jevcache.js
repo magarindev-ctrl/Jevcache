@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.6.18
+//@display-name Jevcache v0.6.19
 //@api 3.0
-//@version 0.6.18
+//@version 0.6.19
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.6.18';
+const VERSION = '0.6.19';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -5032,7 +5032,9 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
     }
     return numbered;
   };
+  let nextShortSlides = 0;
   const done = (anchor = null, dropIndices = [], cutoffDiag = null) => {
+    const shortSlides = anchor && anchor === old ? (prev?.shortSlides || 0) : nextShortSlides;
     const nextCarried = anchor && anchor === old
       ? (hash === prev?.lastRawHash ? prev.carriedChapterMemos : carried) || []
       : [];
@@ -5047,6 +5049,7 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
       state: {
         ...state,
         historyCutoff: anchor,
+        ...(shortSlides || prev?.shortSlides ? { shortSlides } : {}),
         ...(currChapterHashes && Object.keys(currChapterHashes).length > 0
           ? { chapterSourceHashes: currChapterHashes } : {}),
         ...(anchor?.mixed || nextCarried.length || prev?.carriedChapterMemos?.length || carried.length
@@ -5101,7 +5104,19 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
   const chapters = !invalidChatOrRole && activeInStore && !hasNonAssistant && !hasMissingHistMemo;
   const minKeep = chapters ? 4 : 8;
   const minRun = minKeep + 4;
-  if (!old && run.length < minRun) return done(null, [], diag('short_run'));
+  const shortProbe =
+    shape === 4 &&
+    run.length >= 8 &&
+    run.length < minRun &&
+    prior.length > 0 &&
+    Boolean(budget) &&
+    rawSize >= budget * 0.90 &&
+    Number.isInteger(meta?.storeMessageCount) &&
+    Number.isInteger(prev?.lastStoreMessageCount) &&
+    meta.storeMessageCount - prev.lastStoreMessageCount === 2;
+  if (!old && run.length < minRun && !shortProbe && hash !== prev?.lastRawHash) {
+    return done(null, [], diag('short_run'));
+  }
 
   const fp = run.map((i) => messageFingerprint(clean[i]));
   const keys = run.map((i, j) =>
@@ -5121,7 +5136,8 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
   let mixedEnd;
   const keep = (cutoffDiag = null) =>
     found >= 0
-      ? done(old, run.slice(pinned, from), proj?.diffType || mixed ? cutoffDiag : null)
+      ? done(old, run.slice(pinned, from),
+          proj?.diffType || mixed || cutoffDiag?.stop === 'low_saving' ? cutoffDiag : null)
       : done(null, [], cutoffDiag);
 
   const project = () => {
@@ -5165,6 +5181,7 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
   if (hash === prev?.lastRawHash) {
     if (hasStaleCarriedChapters(prev, meta)) return done(null, [], diag('stale_carry'));
     if (old?.mixed && found >= 0 && !numbered) return done(null, [], diag('projection_failed'));
+    nextShortSlides = prev?.shortSlides || 0;
     return keep(diag('identical'));
   }
   if (old?.chapters && !chapters) return done(null, [], diag('shape_changed'));
@@ -5172,9 +5189,10 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
     return done(null, [], diag('projection_failed'));
   }
   if (mixedEnd === run.length - 1) return keep(diag('reroll'));
-  if (run.length - from < minRun) return keep(diag('short_run'));
+  if (run.length - from < minRun && (found >= 0 || !shortProbe)) return keep(diag('short_run'));
 
   let slide = false;
+  let smallSlide = false;
   let slideStop = null;
   let slideShift = -1;
   let slideRewritten = null;
@@ -5214,18 +5232,25 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
         slide = before.slice(k + shift).every((f, i) => f === slideFp[k + i]);
         if (slide) from = pinned = k;
         else slideStop = 'overlap_changed';
+        smallSlide = shortProbe && slide && Boolean(mixed) && Boolean(numbered) &&
+          pinned === 0 && h.frontTrimmedCount === 2 && shift === 2 && before.length === run.length;
       }
     } else if (h.growingMarkerShift) {
       slideStop = 'growing_marker';
     }
   }
 
+  if (smallSlide) nextShortSlides = Math.min(3, (prev?.shortSlides || 0) + 1);
+  const shortConfirmed = smallSlide && nextShortSlides >= 3;
+  if (shortProbe && !shortConfirmed) return keep(diag('short_run', slideShift, slideRewritten));
+
   if (old && found < 0 && !slide) return done(null, [], diag(slideStop || 'overlap_changed', slideShift, slideRewritten));
   if (chapters && !slide) return keep(diag(slideStop || 'no_slide', slideShift, slideRewritten));
 
+  let projected = 0;
   if (!slide) {
     const view = keep(diag(slideStop || 'budget_not_reached', slideShift, slideRewritten));
-    const projected = view.sourceTokens + (prev?.historyTokenDelta || 0);
+    projected = view.sourceTokens + (prev?.historyTokenDelta || 0);
     if (!budget || reactive || projected < budget * 0.95) return view;
     if (prev && detectReroll(view.clean, prev, ids, meta).isReroll) {
       return keep(diag('reroll', slideShift, slideRewritten));
@@ -5238,15 +5263,18 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
 
   const sizes = run.map((i) => messageContentTokens(clean[i]));
   const total = sizes.slice(from).reduce((n, x) => n + x, 0);
-  if (run.length - from < minRun || total < 8000) {
-    return keep(diag(run.length - from < minRun ? 'short_run' : 'small_history', slideShift, slideRewritten));
+  const cutMinKeep = shortConfirmed ? 4 : minKeep;
+  const cutMinRun = shortConfirmed ? 8 : minRun;
+  const cutMinTotal = shortConfirmed ? 4000 : 8000;
+  if (run.length - from < cutMinRun || total < cutMinTotal) {
+    return keep(diag(run.length - from < cutMinRun ? 'short_run' : 'small_history', slideShift, slideRewritten));
   }
 
   let cut = run.length;
   let retained = 0;
   while (
     cut > from &&
-    (run.length - cut < minKeep || retained < total * HISTORY_CUTOFF_KEEP_RATIO)
+    (run.length - cut < cutMinKeep || retained < total * HISTORY_CUTOFF_KEEP_RATIO)
   ) {
     retained += sizes[--cut];
   }
@@ -5262,6 +5290,21 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
           (!/^assistant:/i.test(trimmed) && (run.length - cut) % 2 === 0)));
 
     if (boundary && unique(keys[cut]) === cut) {
+      if (!slide && projected <= budget) {
+        const dropTokens = sizes.slice(from, cut).reduce((n, t) => n + t, 0);
+        if (dropTokens < budget * 0.10) {
+          const chats = new Set(part.chatIndices);
+          const dominantCard = clean.some(
+            (m, i) =>
+              i > part.chatStart &&
+              i < part.chatEnd &&
+              !chats.has(i) &&
+              m?.role === 'user' &&
+              messageContentTokens(m) >= budget * 0.50
+          );
+          if (dominantCard) return keep(diag('low_saving', slideShift, slideRewritten));
+        }
+      }
       const anchor = { key: keys[cut], pinned, ...(chapters && { chapters }), ...(mixed && { mixed }) };
       if (ord && ord !== 'one') anchor.ord = ord;
       if (step && step !== 1) anchor.step = step;

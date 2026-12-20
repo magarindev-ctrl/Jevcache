@@ -1504,3 +1504,195 @@ test('v0.6.15: reject changed sources, malformed tags and overlap tag switches',
   changed.currRawMessages[2].cachePoint = true;
   assert.equal(mixedView(changed).cutoffDiag.proj.stop, 'pinned');
 });
+
+function budgetView(args) {
+  const { currRawMessages: raw, prevScopeState, chatMessageIds, chatMeta, hostContextBudget } = args;
+  return projectHistory(raw, raw, prevScopeState, chatMessageIds, chatMeta,
+    hostContextBudget, true, rawMessagesHash(raw), true);
+}
+
+function cardTurn(last = 8, pairs = last) {
+  const args = mixedTurn(last, null, 'plain', pairs);
+  args.hostContextBudget = 170_000;
+  const raw = args.currRawMessages;
+  raw[0] = { role: 'system', content: '가'.repeat(72_200) };
+  raw.splice(4, 0, { role: 'user', content: '나'.repeat(157_500) }); // 105k tokens
+  return args;
+}
+
+async function advanceCard(delta) {
+  const { nextScopeState: prev } = await processRequestTurn(cardTurn(20));
+  assert.equal(prev.historyCutoff.key, 'id:u17');
+  const args = cardTurn(24);
+  args.prevScopeState = { ...prev, historyTokenDelta: delta };
+  return budgetView(args);
+}
+
+test('P1-1: count only new savings and keep the existing anchor', async () => {
+  const v = await advanceCard(0);
+  assert.equal(v.sourceTokens, 161_789);
+  assert.equal(v.cutoffDiag.stop, 'low_saving');
+  assert.equal(v.state.historyCutoff.key, 'id:u17');
+  assert.equal(v.removedCount, 32);
+  assert.equal(v.changed, false);
+});
+
+test('P1-2: projected 171189 advances the anchor despite saving only 4324 tokens', async () => {
+  const v = await advanceCard(9400);
+  assert.equal(v.state.historyCutoff.key, 'id:u21');
+  assert.equal(v.removedCount, 40);
+  assert.equal(161_789 - v.sourceTokens, 4324);
+});
+
+test('P1-3: a real slide still cuts with a dominant inline card', async () => {
+  const base = await processRequestTurn(cardTurn());
+  assert.equal(base.nextScopeState.historyCutoff, null);
+  const r = await processRequestTurn({ ...cardTurn(9, 8), prevScopeState: base.nextScopeState });
+  assert.equal(r.reason, 'history_cutoff');
+  assert.equal(r.diag.cutoffDiag.shift, 2);
+  assert.equal(r.diag.historyCutoffRemoved, 8);
+});
+
+test('P1-4: pre-chat and post-chat cards allow proactive cutoff', () => {
+  for (const side of ['unshift', 'push']) {
+    const args = cardTurn();
+    const raw = args.currRawMessages;
+    raw[side](...raw.splice(4, 1));
+    assert.equal(budgetView(args).state.historyCutoff.key, 'id:u5');
+  }
+});
+
+test('P1-5: replacing the inline card still rebases at changeRatio 0.85', async () => {
+  const start = cardTurn(7);
+  const raw = start.currRawMessages;
+  const other = raw.reduce((n, m) => n + m.content.length, 0) - raw[4].content.length;
+  raw[4].content = '다'.repeat(185_300 - other);
+  const next = cardTurn();
+  next.currRawMessages[4].content = '나'.repeat(185_300 * 0.85);
+  next.prevScopeState = (await processRequestTurn(start)).nextScopeState;
+  const r = await processRequestTurn(next);
+  assert.equal(r.outcome, 'auto_rebase');
+  assert.equal(r.reason, 'change_ratio_exceeded');
+  assert.equal(r.diffSummary.changeRatio, 0.85);
+});
+
+function shortTurn(last, prev, pairs = 4) {
+  const args = mixedTurn(last, prev, 'plain', pairs);
+  args.hostContextBudget = pairs * 1100;
+  return args;
+}
+
+async function observeTwo(pairs = 4) {
+  let prev;
+  for (let i = 0; i <= 2; i++) {
+    const r = await processRequestTurn(shortTurn(pairs + i, prev, pairs));
+    prev = r.nextScopeState;
+    assert.equal(prev.historyCutoff, null);
+    assert.equal(prev.shortSlides, i || undefined);
+    if (i) {
+      const d = r.diag.cutoffDiag;
+      assert.deepEqual([d.shape, d.run, d.shift, d.stop], [4, pairs * 2, 2, 'short_run']);
+    }
+  }
+  return prev;
+}
+
+async function checkRollover(pairs, removed) {
+  let prev = await observeTwo(pairs);
+  for (const [i, n] of removed.entries()) {
+    const r = await processRequestTurn(shortTurn(pairs + 3 + i, prev, pairs));
+    const state = r.nextScopeState;
+    assert.equal(state.shortSlides, 3);
+    assert.equal(state.historyCutoff.mixed, 'plain');
+    assert.equal(r.diag.historyCutoffRemoved ?? 0, n);
+    const renewed = n === removed[0];
+    assert.equal(r.reason, renewed ? 'history_cutoff' : 'exact_prefix_match');
+    assert.equal(state.historyCutoff.key !== prev.historyCutoff?.key, renewed);
+    prev = state;
+  }
+}
+
+test('P2-1: eight messages activate on slide three and roll over', () => checkRollover(4, [4, 2, 0, 4]));
+test('P2-2: ten messages activate on slide three and roll over', () => checkRollover(5, [6, 4, 2, 0, 6]));
+
+test('P2-3: Group A trims twelve at 93% and grows without activation', async () => {
+  let prev = (await processRequestTurn(mixedTurn(9, null, 'plain', 9))).nextScopeState;
+  for (let pairs = 4; pairs <= 6; pairs++) {
+    const args = shortTurn(pairs + 6, prev, pairs);
+    args.hostContextBudget = 4673; // 4346 tokens after the batch trim
+    const r = await processRequestTurn(args);
+    assert.equal(r.diag.frontTrimmed, pairs === 4 ? 12 : 0);
+    prev = r.nextScopeState;
+    assert.equal(prev.historyCutoff, null);
+    assert.ok(!('shortSlides' in prev));
+  }
+});
+
+test('P2-4: a seven-message shift explicitly clears two observations', async () => {
+  const args = shortTurn(10, await observeTwo(5), 5);
+  args.currRawMessages.splice(PRE_CHAT.length, 1);
+  const r = await processRequestTurn(args);
+  assert.equal(r.diag.frontTrimmed, 7);
+  assert.equal(r.nextScopeState.historyCutoff, null);
+  assert.equal(r.nextScopeState.shortSlides, 0);
+});
+
+test('P2-5: identical retries preserve the count and rerolls cannot advance it', async () => {
+  let prev = await observeTwo();
+  for (let i = 0; i < 3; i++) {
+    const r = await processRequestTurn(shortTurn(6, prev));
+    assert.equal(r.outcome, 'fast_path_replay');
+    prev = r.nextScopeState;
+    assert.equal(prev.shortSlides, 2);
+  }
+  for (let i = 0; i < 3; i++) {
+    const args = shortTurn(6, prev);
+    args.currRawMessages.at(-1).content += ' edit ' + i;
+    prev = (await processRequestTurn(args)).nextScopeState;
+    assert.equal(prev.historyCutoff, null);
+    assert.equal(prev.shortSlides, 0);
+  }
+});
+
+test('P2-6: changed or missing DB hashes block activation and release an active anchor', async () => {
+  const seen = await observeTwo();
+  const active = (await processRequestTurn(shortTurn(7, seen))).nextScopeState;
+  assert.ok(active.historyCutoff);
+  for (const [last, prev] of [[7, seen], [8, active]]) {
+    for (const missing of [false, true]) {
+      const args = shortTurn(last, prev);
+      if (missing) delete args.chatMeta.chatIdToHash;
+      else args.chatMeta.chatIdToHash.set(args.currRawMessages.at(-4).memo, hashText('edited'));
+      const v = budgetView(args);
+      assert.equal(v.state.historyCutoff, null);
+      assert.equal(v.state.shortSlides, 0);
+      assert.deepEqual(v.clean, args.currRawMessages);
+    }
+  }
+});
+
+test('P2-7: growth and sub-4k histories stay uncut', async () => {
+  let prev;
+  for (let pairs = 3; pairs <= 5; pairs++) {
+    prev = (await processRequestTurn(shortTurn(pairs, prev, pairs))).nextScopeState;
+    assert.equal(prev.historyCutoff, null);
+    assert.ok(!('shortSlides' in prev));
+  }
+
+  // The same 3718-token window is below 90% at 4400 and eligible for observation at 3800.
+  for (const budget of [4400, 3800]) {
+    let state;
+    for (let last = 4; last <= 7; last++) {
+      const args = shortTurn(last, state);
+      args.hostContextBudget = budget;
+      for (const m of args.currRawMessages) {
+        if (m.role === 'assistant') m.content = m.content.slice(0, 3500);
+      }
+      const r = await processRequestTurn(args);
+      state = r.nextScopeState;
+      assert.equal(state.historyCutoff, null);
+      if (budget === 4400) assert.ok(!('shortSlides' in state));
+      else if (last === 7) assert.equal(r.diag.cutoffDiag.stop, 'small_history');
+    }
+  }
+});
