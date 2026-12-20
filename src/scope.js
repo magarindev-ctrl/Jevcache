@@ -951,6 +951,34 @@ export function extractTailSlotSignature(msg) {
   };
 }
 
+export function tailChurnKey(role, signature) {
+  const line = signature?.firstLine;
+  return line && line.length >= 6 ? hashText(`${role || 'user'}\0${line}`) : null;
+}
+
+export function tailChurnIndices(rawPost) {
+  const byKey = new Map();
+  rawPost.forEach((msg, i) => {
+    const key = tailChurnKey(msg?.role, extractTailSlotSignature(msg));
+    if (key) byKey.set(key, byKey.has(key) ? -1 : i);
+  });
+  return byKey;
+}
+
+export function resolveChurnKeeps(rawPost, tailChurn, { includePending = false } = {}) {
+  const indices = new Set();
+  let tokens = 0;
+  const keep = (v) => v === 'keep' || (includePending && v === 2);
+  if (tailChurn && Object.values(tailChurn).some(keep)) {
+    for (const [key, i] of tailChurnIndices(rawPost)) {
+      if (i < 0 || !keep(tailChurn[key])) continue;
+      indices.add(i);
+      tokens += messageContentTokens(rawPost[i]);
+    }
+  }
+  return { indices, tokens };
+}
+
 function tokenizeSignatureText(text) {
   const matches = String(text || '')
     .toLowerCase()
@@ -1434,7 +1462,17 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages, ctx = null)
     };
   }
 
+  // Previous-post diff matching can pass a reduced context.
+  let excluded = ctx?.churnKeepIndices;
+  if (!excluded && tailPlan.slots.some((s) => s?.churnKeep)) {
+    const kept = {};
+    for (const s of tailPlan.slots) {
+      if (s?.churnKeep) kept[tailChurnKey(s.role, s.signature)] = 'keep';
+    }
+    excluded = resolveChurnKeeps(list, kept).indices;
+  }
   const isEligibleCandidate = (slot, idx) => {
+    if (excluded?.has(idx)) return false;
     const msg = list[idx];
     if (!msg || msg.role !== slot.role) return false;
     const lock = getTailSlotLockReason(msg);
@@ -1700,6 +1738,8 @@ export function freezeHeavyKeptTailSlots(
   {
     activeTailPlan = null,
     activeFrozenTailSlots = [],
+    churnKeepIndices = null,
+    churnKeepTokens = 0,
     hasPriorNonSystem = false,
     chatMessageIds = null,
     chatMeta = null,
@@ -1737,7 +1777,7 @@ export function freezeHeavyKeptTailSlots(
   }
 
   const explicitKeepSlots = Array.isArray(activeTailPlan?.slots)
-    ? activeTailPlan.slots.filter((s) => s && s.action === 'keep_at_tail')
+    ? activeTailPlan.slots.filter((s) => s && !s.churnKeep && s.action === 'keep_at_tail')
     : [];
 
   const matchesExplicitKeepWithoutBalloon = (rawMsg, kIdx, tok, approved) => {
@@ -1772,6 +1812,7 @@ export function freezeHeavyKeptTailSlots(
   const candidates = [];
   for (let pos = 0; pos < keptIndices.length; pos++) {
     const kIdx = keptIndices[pos];
+    if (churnKeepIndices?.has(kIdx)) continue;
     const rawMsg = rawList[kIdx];
     if (!rawMsg) continue;
     const content = typeof rawMsg.content === 'string' ? rawMsg.content : '';
@@ -1825,7 +1866,7 @@ export function freezeHeavyKeptTailSlots(
   let remainingNonSystemCount = keptIndices.filter(
     (idx) => rawList[idx] && rawList[idx].role !== 'system'
   ).length;
-  let remainingTokens = keptEstimatedTokens;
+  let remainingTokens = Math.max(0, keptEstimatedTokens - churnKeepTokens);
   const chosen = [];
 
   for (const cand of candidates) {

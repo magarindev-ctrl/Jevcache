@@ -39,6 +39,10 @@ import {
   sealPostPreChatSystemRoles,
   analyzeShiftedTailSlots,
   analyzeSingleTurnTailSlots,
+  extractTailSlotSignature,
+  tailChurnKey,
+  tailChurnIndices,
+  resolveChurnKeeps,
   insertFrozenTailSlotsIntoPreChat,
   countPreChatInsertedTailSlots,
   partitionPostMessagesByTailPlan,
@@ -788,6 +792,75 @@ function resolveMaxJevCalls(settings) {
   return Math.min(3, Math.max(1, Math.trunc(raw)));
 }
 
+const MIN_CHURN_TOKENS = 4000;
+const MAX_TAIL_CHURN_KEYS = 32;
+
+function observeTailChurn(previous, slotStats, frozenSlots, rawPost, matchedByNegOffset) {
+  // A single hit expires on the next advancing turn unless confirmed again.
+  const next = { ...previous };
+  for (const key of Object.keys(next)) {
+    if (next[key] === 1) delete next[key];
+  }
+  let indices;
+  for (const stat of slotStats) {
+    if (stat.deltaTok == null) continue;
+    const cost = Math.min(stat.diffTok, stat.deltaTok);
+    if (!(stat.rawTok > 0 && cost >= MIN_CHURN_TOKENS && cost * 2 >= stat.rawTok)) continue;
+    const slot = frozenSlots.find((s) => s.negOffset === stat.neg);
+    const key = tailChurnKey(slot?.role, slot?.signature);
+    const i = matchedByNegOffset.get(stat.neg);
+    if (!key || !Number.isInteger(i) || i < 0) continue;
+    indices ??= tailChurnIndices(rawPost);
+    if (indices.get(key) !== i) continue;
+    delete next[key];
+    next[key] = previous?.[key] === 'keep' ? 'keep' : previous?.[key] ? 2 : 1;
+  }
+  const keys = Object.keys(next);
+  if (keys.length > MAX_TAIL_CHURN_KEYS) {
+    keys.sort((a, b) => Number(next[b] === 1) - Number(next[a] === 1));
+    for (const key of keys.slice(0, -MAX_TAIL_CHURN_KEYS)) delete next[key];
+  }
+  return next;
+}
+
+function applyChurnKeeps(plan, rawPost, tailChurn) {
+  const copy = plan ? JSON.parse(JSON.stringify(plan)) : null;
+  const next = { ...tailChurn };
+  const { indices } = resolveChurnKeeps(rawPost, next, { includePending: true });
+  const matched = new Set();
+  let demotedCount = 0;
+  for (const i of indices) {
+    const msg = rawPost[i];
+    const key = tailChurnKey(msg.role, extractTailSlotSignature(msg));
+    matched.add(key);
+    if (next[key] === 2) {
+      next[key] = 'keep';
+      demotedCount++;
+    }
+  }
+  for (const slot of copy?.slots ?? []) {
+    if (!matched.has(tailChurnKey(slot.role, slot.signature))) continue;
+    slot.action = 'keep_at_tail';
+    slot.hoistRole = 'keep_role';
+    slot.churnKeep = true;
+    delete slot.budgetHash;
+    delete slot.dynamicAppend;
+    delete slot.unevaluated;
+  }
+  return { plan: copy, tailChurn: next, demotedCount };
+}
+
+function excludeChurnKeeps(analysis, rawPost, indices) {
+  if (!indices.size) return;
+  for (const slot of analysis.slots) {
+    if (!indices.has(rawPost.length - slot.negOffset)) continue;
+    slot.churnKeep = true;
+    analysis.totalEstimatedTokens -= slot.estimatedTokens;
+  }
+  analysis.candidateSlots = analysis.candidateSlots.filter((s) => !s.churnKeep);
+  analysis.candidateEstimatedTokens = analysis.candidateSlots.reduce((n, s) => n + s.estimatedTokens, 0);
+}
+
 function buildTailPlanFromDecisions(
   analysis,
   layoutDecisions,
@@ -804,7 +877,7 @@ function buildTailPlanFromDecisions(
 
   const slots = (analysis?.slots || []).map((slot) => {
     const dec = byNegOffset.get(slot.negOffset);
-    if (!dec || slot.lockedKeepAtTail) {
+    if (slot.churnKeep || !dec || slot.lockedKeepAtTail) {
       return {
         slotIdx: slot.slotIdx,
         negOffset: slot.negOffset,
@@ -814,7 +887,9 @@ function buildTailPlanFromDecisions(
         action: 'keep_at_tail',
         hoistRole: 'keep_role',
         locked: Boolean(slot.lockedKeepAtTail),
-        ...(!dec && !slot.lockedKeepAtTail ? { unevaluated: true } : {}),
+        ...(slot.churnKeep
+          ? { churnKeep: true }
+          : !dec && !slot.lockedKeepAtTail ? { unevaluated: true } : {}),
         lockReason: slot.lockReason || null,
       };
     }
@@ -1113,6 +1188,7 @@ function buildTurnItemsFromResolvedEntries(
   const seenRefLabelsThisTurn = new Set();
   const turnItems = [];
   const activeEntryIndices = [];
+  const deltaTokByNeg = new Map();
   let seq = 0;
 
   for (let idx = 0; idx < resolvedEntries.length; idx++) {
@@ -1185,6 +1261,10 @@ function buildTurnItemsFromResolvedEntries(
       seq += 1;
       const contentLabel = `T${turnLabel}-${seq}`;
       activeEntryIndices.push(idx);
+      const neg = hunk.tailNegOffset;
+      if (hunk.isFrozenTailSlot && Number.isInteger(neg)) {
+        deltaTokByNeg.set(neg, (deltaTokByNeg.get(neg) ?? 0) + blockTokens);
+      }
       turnItems.push({
         key: blockKey,
         hash: contentHash,
@@ -1242,7 +1322,7 @@ function buildTurnItemsFromResolvedEntries(
 
   const deltaText = formatDeltaMarkdown(turnLabel, turnItems);
   const deltaTokens = estimateTokens(deltaText);
-  return { turnItems, deltaText, deltaTokens, activeEntryIndices };
+  return { turnItems, deltaText, deltaTokens, activeEntryIndices, deltaTokByNeg };
 }
 
 export function assembleBaselineMessages(state) {
@@ -1287,7 +1367,8 @@ function buildBaselineState(
   promotionMode = DEFAULT_SETTINGS.preChatSystemPromotion,
   hoistToTop = DEFAULT_SETTINGS.hoistSystemPreChat,
   tailOptEnabled = DEFAULT_SETTINGS.tailOptimizationEnabled,
-  preservedTailPlan = null
+  preservedTailPlan = null,
+  tailChurn = null
 ) {
   detectedPostCount =
     partitionMessages(currRawMessages, chatMessageIds, chatMeta).fixedPostCount ?? detectedPostCount;
@@ -1310,6 +1391,8 @@ function buildBaselineState(
   let frozenPreChat = promoted.messages;
   let topSystemChars = promoted.topSystemChars;
   let outPostMessages = cloneMessages(zone.postMessages);
+  const applied = applyChurnKeeps(preservedTailPlan, zone.postMessages, tailChurn);
+  if (applied.plan) ctx.churnKeepIndices = resolveChurnKeeps(zone.postMessages, applied.tailChurn).indices;
   let tailPlan = null;
   let frozenTailSlots = [];
 
@@ -1319,10 +1402,10 @@ function buildBaselineState(
   if (
     tailOptEnabled &&
     baselineTailPostCount > 0 &&
-    preservedTailPlan &&
-    validateTailPlan(preservedTailPlan, currRawMessages, baselineTailPostCount, ctx)
+    applied.plan &&
+    validateTailPlan(applied.plan, currRawMessages, baselineTailPostCount, ctx)
   ) {
-    tailPlan = JSON.parse(JSON.stringify(preservedTailPlan));
+    tailPlan = applied.plan;
     const built = buildFrozenTailSlotsFromPlan(tailPlan, currRawMessages, {
       rawPostMessages: zone.postMessages,
       hasPriorNonSystem: hasPriorNonSystemChat,
@@ -1372,6 +1455,8 @@ function buildBaselineState(
     hoistSystemPreChat: effectiveHoist,
     tailOptimizationEnabled: Boolean(tailOptEnabled),
     tailPlan,
+    ...(Object.keys(applied.tailChurn).length && { tailChurn: applied.tailChurn }),
+    ...(applied.demotedCount && { churnDemotedSlots: applied.demotedCount }),
     frozenTailSlots,
     promotedSystemCount: promoted.promotedCount,
     hoistedSystemCount: promoted.hoistedCount,
@@ -1461,7 +1546,8 @@ function buildResetState(
     promotionMode,
     hoistToTop,
     tailOptEnabled,
-    carriedTailPlan
+    carriedTailPlan,
+    tailOptEnabled && reason !== 'tail_optimization_toggled' ? prevState?.tailChurn : null
   );
 }
 
@@ -1504,6 +1590,13 @@ async function applyBaselineTailLayoutIfHeavy({
   const postCount = baselineState.lastPostMessages.length;
   const ctx = makeTailContext(rawList, chatMessageIds, chatMeta, activeUser);
   const analysis = analyzeSingleTurnTailSlots(rawList, postCount, ctx);
+  const rawPost = rawList.slice(-postCount);
+  ctx.churnKeepIndices = resolveChurnKeeps(rawPost, baselineState.tailChurn).indices;
+  excludeChurnKeeps(analysis, rawPost, ctx.churnKeepIndices);
+  if (!analysis.candidateSlots.length && ctx.churnKeepIndices.size) {
+    const tailPlan = buildTailPlanFromDecisions(analysis, [], postCount, nowMs);
+    return { state: { ...baselineState, tailPlan }, jevTracker, jevCallsUsed, keptTailTokens: historyTokens(rawPost) };
+  }
   const postBudgetTokens =
     typeof postBudgetFor === 'function'
       ? postBudgetFor(baselineState, activeUser, resetReason)
@@ -1549,9 +1642,8 @@ async function applyBaselineTailLayoutIfHeavy({
   const chatPortion = baselineState.frozenSentPrefix.slice(preLen);
   const hasPriorNonSystem = hasNonSystem(baselineState.frozenSentPrefix);
   // Use untouched `rawList.slice(-postCount)` so original `role: 'system'` slots match `tailPlan`!
-  const rawPostSlice = rawList.slice(-postCount);
   const built = buildFrozenTailSlotsFromPlan(planned, rawList, {
-    rawPostMessages: rawPostSlice,
+    rawPostMessages: rawPost,
     hasPriorNonSystem,
     ctx,
   });
@@ -1896,7 +1988,7 @@ export async function processRequestTurn(args) {
       chatMessageIds,
       nowMs,
       reason,
-      prev,
+      previous?.nextScopeState ? { ...prev, tailChurn: previous.nextScopeState.tailChurn } : prev,
       null,
       chatMeta,
       null,
@@ -1904,6 +1996,8 @@ export async function processRequestTurn(args) {
       mode !== 'off' && resolveHoistToTop(cfg),
       resolveTailOptEnabled(cfg)
     );
+    const priorDemotions = previous?.nextScopeState?.churnDemotedSlots;
+    if (priorDemotions) fresh.churnDemotedSlots = (fresh.churnDemotedSlots || 0) + priorDemotions;
     const jev = previous?.jevResult;
     const tracker = jev
       ? {
@@ -1940,6 +2034,7 @@ export async function processRequestTurn(args) {
       prefixPreserved: false,
       jevResult: finalizeJevTracker(opt.jevTracker),
       diag: {
+        ...(previous?.diag?.tailSlotDiff && { tailSlotDiff: previous.diag.tailSlotDiff }),
         promotedSystem: opt.state.promotedSystemCount || 0,
         hoistedSystem: opt.state.hoistedSystemCount || 0,
         ...(opt.state.sealedTailSystemCount > 0
@@ -2012,6 +2107,9 @@ export async function processRequestTurn(args) {
         postBudgetFor,
       });
 
+  if (result.outcome === 'fail_open' && prev?.tailChurn && resolveTailOptEnabled(cfg)) {
+    result.nextScopeState = { ...result.nextScopeState, tailChurn: prev.tailChurn };
+  }
   if (prev?.preservedHiddenUsers?.length && result.outcome === 'fail_open') {
     return { ...result, messages: cloneMessages(raw), nextScopeState: prev };
   }
@@ -2033,6 +2131,7 @@ export async function processRequestTurn(args) {
           false,
           false
         ),
+        ...(result.nextScopeState?.tailChurn && { tailChurn: result.nextScopeState.tailChurn }),
         lorebookIsolatedBaseline: false,
         // The raw fallback still contains the cut history. Rebuild before replaying it.
         ...(view.state.historyCutoff && { ...view.state, historyCutoffPending: true }),
@@ -2069,6 +2168,10 @@ export async function processRequestTurn(args) {
       : {}),
   };
   const finish = () => {
+    if (state.churnDemotedSlots) {
+      if (!view.transient) cutoffDiag.churnDemotedSlots = state.churnDemotedSlots;
+      delete state.churnDemotedSlots;
+    }
     if (result.outcome === 'auto_rebase' && state.tailPlan && state.tailOptimizationEnabled) {
       const overhead =
         historyTokens([state.lastActiveLorebookMsg]) +
@@ -2083,6 +2186,8 @@ export async function processRequestTurn(args) {
           state.detectedPostCount
         );
         const ctx = makeTailContext(clean, chatMessageIds, chatMeta);
+        const keeps = resolveChurnKeeps(postMessages, state.tailChurn);
+        ctx.churnKeepIndices = keeps.indices;
         const hasPriorNonSystem =
           hasNonSystem(state.frozenPreChat) || hasNonSystem(chatMessages, state.hoistSystemPreChat);
         const part = partitionPostMessagesByTailPlan(postMessages, state.tailPlan, {
@@ -2091,6 +2196,8 @@ export async function processRequestTurn(args) {
         });
         const dyn = freezeHeavyKeptTailSlots(postMessages, part, {
           activeTailPlan: state.tailPlan,
+          churnKeepIndices: keeps.indices,
+          churnKeepTokens: keeps.tokens,
           activeFrozenTailSlots: state.frozenTailSlots,
           chatMessageIds,
           chatMeta,
@@ -2392,7 +2499,8 @@ async function processTurnCore({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      null
+      null,
+      tailOptEnabled ? prevScopeState?.tailChurn : null
     );
     const opt = activeUser
       ? await applyBaselineTailLayoutIfHeavy({
@@ -2470,9 +2578,16 @@ async function processTurnCore({
     rawList.slice(0, rawCurrPart.chatStart),
     cacheStamp
   );
+  let pinSyncFail;
   if (preChatCacheBreakpointChanged) {
     const syncPins = (st) => {
-      if (!st || !Array.isArray(st.frozenPreChat) || !Array.isArray(st.frozenSentPrefix)) return null;
+      const fail = (reason) => {
+        if (st === prevScopeState) pinSyncFail ??= reason;
+        return null;
+      };
+      if (!st || !Array.isArray(st.frozenPreChat) || !Array.isArray(st.frozenSentPrefix)) {
+        return fail('invalid_state');
+      }
       const pre = st.frozenPreChat.slice();
       const prefix = st.frozenSentPrefix.slice();
       const before = old.slice(0, prevRawPart.chatStart);
@@ -2483,7 +2598,9 @@ async function processTurnCore({
         const matches = (m) => m && m.memo === pin.memo && messageFingerprint(m) === key;
         const src = after.find(matches);
         const idx = pre.findIndex((m) => m && matches({ ...m, role: pin.role }));
-        if (!src || idx < 0 || !before.some(matches)) return false;
+        if (!src) return fail('current_missing');
+        if (idx < 0) return fail('frozen_missing');
+        if (!before.some(matches)) return fail('previous_missing');
         pre[idx] = cloneMessage(pre[idx]);
         applyCacheMetaFromSource(pre[idx], src);
         prefix[idx] = cloneMessage(pre[idx]);
@@ -2575,6 +2692,7 @@ async function processTurnCore({
       prefixPreserved: false,
       jevResult: finalizeJevTracker(opt.jevTracker),
       diag: {
+        ...(reason === 'cache_breakpoint_changed' && pinSyncFail && { pinSyncFail }),
         totalMsgs: rawList.length,
         preChatCount: fresh.frozenPreChat.length,
         storeChatIds: storeChatIdsCount,
@@ -2747,6 +2865,7 @@ async function processTurnCore({
         tailOptEnabled,
         null
       );
+      if (prevScopeState.tailChurn) baseFresh.tailChurn = prevScopeState.tailChurn;
       const opt = await applyBaselineTailLayoutIfHeavy({
         baselineState: baseFresh,
         rawList,
@@ -2879,9 +2998,12 @@ async function processTurnCore({
   const naturalPostCount =
     fixed || (rawCurrPart.chatEnd >= 0 ? Math.max(0, rawList.length - (rawCurrPart.chatEnd + 1)) : 0);
 
+  const hasActiveSlots = workingPrev.tailPlan?.slots?.some(
+    (s) => s?.action === 'freeze_base_and_diff' || s?.action === 'hoist_static_to_prefix'
+  );
   const hasExistingNativeTailPlan = Boolean(
     tailOptEnabled &&
-      workingPrev.tailPlan &&
+      hasActiveSlots &&
       workingPrev.tailPlan.source !== 'shifted_post' &&
       Number.isInteger(workingPrev.tailPlan.postCount) &&
       workingPrev.tailPlan.postCount > 0
@@ -2928,7 +3050,7 @@ async function processTurnCore({
   let lockedTailPlanPostCount = 0;
   if (
     tailOptEnabled &&
-    workingPrev.tailPlan &&
+    hasActiveSlots &&
     Number.isInteger(workingPrev.tailPlan.postCount) &&
     workingPrev.tailPlan.postCount > 0
   ) {
@@ -3109,10 +3231,13 @@ async function processTurnCore({
   let plannedPost = null;
   const workingTopSystemChars = Number(workingPrev.topSystemChars || 0);
 
-  if (tailOptEnabled && (currTailCheckCount || tailPlanPostCount || workingPrev.frozenTailSlots?.length)) {
+  const keeps = resolveChurnKeeps(currZone.postMessages, workingPrev.tailChurn);
+  ctx.churnKeepIndices = keeps.indices;
+  if (tailOptEnabled && (currTailCheckCount || tailPlanPostCount || workingPrev.tailPlan || workingPrev.frozenTailSlots?.length)) {
     if (
       workingPrev.tailPlan &&
-      (!currTailCheckCount || validateTailPlan(workingPrev.tailPlan, rawList, currTailCheckCount, ctx))
+      (!hasActiveSlots || !currTailCheckCount ||
+        validateTailPlan(workingPrev.tailPlan, rawList, currTailCheckCount, ctx))
     ) {
       // Reuse existing validated Epoch tail layout (0 Jev calls!)
       activeTailPlan = workingPrev.tailPlan;
@@ -3205,6 +3330,7 @@ async function processTurnCore({
         ctx
       );
 
+      excludeChurnKeeps(analysis, currZone.postMessages, keeps.indices);
       if (analysis.candidateSlots.length > 0) {
         const layoutRes = await evaluateTailLayoutFn({
           candidateSlots: analysis.candidateSlots,
@@ -3240,6 +3366,10 @@ async function processTurnCore({
           activeTailPlan = planned;
           activeFrozenTailSlots = plannedPost.frozenTailSlots;
         }
+      } else if (keeps.indices.size) {
+        activeTailPlan = buildTailPlanFromDecisions(
+          analysis, [], tailPlanPostCount, nowMs, detectedShiftedPostCount > 0 ? 'shifted_post' : 'native_post'
+        );
       }
     }
   }
@@ -3277,6 +3407,8 @@ async function processTurnCore({
     if (canDynamicFreeze) {
       dyn = freezeHeavyKeptTailSlots(rawPost, parted, {
         activeTailPlan,
+        churnKeepIndices: keeps.indices,
+        churnKeepTokens: keeps.tokens,
         activeFrozenTailSlots,
         hasPriorNonSystem,
         chatMessageIds,
@@ -3323,6 +3455,18 @@ async function processTurnCore({
     workingFrozenPreChat.length !== (workingPrev.frozenPreChat?.length || 0)
       ? { ...workingPrev, frozenPreChat: workingFrozenPreChat }
       : workingPrev;
+
+  const advanceChurn = (postPart, stats = [], deltaTokByNeg) => {
+    for (const stat of stats) stat.deltaTok = deltaTokByNeg?.get(stat.neg) ?? 0;
+    if (!tailOptEnabled || reroll.isReroll || isContinue) return;
+    if (!stats.length && !workingPrev.tailChurn) return;
+    const next = observeTailChurn(
+      workingPrev.tailChurn, stats, activeFrozenTailSlots, currZone.postMessages, postPart.matchedByNegOffset
+    );
+    workingPrev = { ...workingPrev };
+    if (Object.keys(next).length) workingPrev.tailChurn = next;
+    else delete workingPrev.tailChurn;
+  };
 
   const buildDiag = (diffSum = null, extraPostPart = null, pinnedCount = null, sealedTailCount = 0) => {
     const { hoistedTailSlots, frozenMemorySlots, dynamicFrozenSlots } =
@@ -3474,6 +3618,7 @@ async function processTurnCore({
       nextLedger.firstChatId = currZone.part.firstChatId;
     }
     const postPart = partitionOutPost(fastPath.postMessages, { allowDynamicFreeze: true });
+    advanceChurn(postPart);
     let nextFrozenPrefix;
     let pinnedCount = 0;
     let fastSealedTailCount = 0;
@@ -3649,7 +3794,7 @@ async function processTurnCore({
       diffSummary.baselineRefs = tailSlotDiff.baselineRefs;
     }
     if (Array.isArray(tailSlotDiff.slotStats) && tailSlotDiff.slotStats.length > 0) {
-      diffSummary.tailSlotStats = tailSlotDiff.slotStats;
+      diffSummary.tailSlotStats = tailSlotDiff.slotStats.map((s) => ({ ...s, deltaTok: null }));
     }
   }
 
@@ -3739,6 +3884,7 @@ async function processTurnCore({
       nextLedger.firstChatId = currZone.part.firstChatId;
     }
     const postPart = partitionOutPost(diffSummary.postMessages, { allowDynamicFreeze: true });
+    advanceChurn(postPart, diffSummary.tailSlotStats);
     let nextFrozenPrefix;
     let pinnedCount = 0;
     let zeroHunkSealedTailCount = 0;
@@ -4199,6 +4345,7 @@ async function processTurnCore({
   }
 
   const { turnItems, deltaText, deltaTokens } = builtDelta;
+  advanceChurn(postPart, diffSummary.tailSlotStats, builtDelta.deltaTokByNeg);
   const projectedDeltaTok = prevDeltaTok + deltaTokens;
   const deltaDiag = {};
   if ((settings ?? DEFAULT_SETTINGS).debugLogging) {

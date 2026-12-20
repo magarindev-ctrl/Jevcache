@@ -2438,7 +2438,7 @@ test('partial JEV failure preserves raw messages and accounts for successful bat
   assert.deepEqual(jevResult.decisions, []);
 });
 
-function tailTurns(settings = {}) {
+function tailTurns(settings = {}, options = {}) {
   let calls = 0;
   const run = (currRawMessages, prevScopeState = null, chatMeta = null) => processRequestTurn({
     scopeKey: 'tail-boundary',
@@ -2458,9 +2458,161 @@ function tailTurns(settings = {}) {
         })),
       };
     },
+    ...options,
   });
   return { run, calls: () => calls };
 }
+
+const churnKey = hashText('system\0Rolling card');
+const churnChat = [start, reply, next,
+  { ...reply, memo: 'a2' }, { ...next, memo: 'u3' },
+  { ...reply, memo: 'a3' }, { ...next, memo: 'u4' }];
+
+function churnTurns(settings = {}, hooks = {}) {
+  const { run } = tailTurns({ maxChangeRatio: 1, maxDeltaTokens: 60000, ...settings }, {
+    nowMs: 1000, chatMessageIds: new Set(churnChat.map((m) => m.memo)),
+    evaluateJevFn: makeMockJev({ boundaryLevel: 'L0_line' }), ...hooks,
+  });
+  return (n, post, prev) => run([rules, ...churnChat.slice(0, 2 * n + 1), ...post], prev);
+}
+
+// ASCII costs one token per 3.8 chars. Only the last line changes.
+function churnCard(ch, raw = 5000, diff = 4625) {
+  const line = ch.repeat(Math.floor(diff * 3.8));
+  return sysCard('Rolling card\n'.padEnd(Math.floor(raw * 3.8) - line.length - 1, '.') + '\n' + line);
+}
+
+async function checkChurn(neg, raw, cost, hot) {
+  const turn = churnTurns();
+  const dynamic = neg === 101;
+  const post = (ch) => [archive, churnCard(ch, raw, cost), ...Array(dynamic ? 0 : neg - 1).fill(footer)];
+  let state = (await turn(0, dynamic ? [archive] : post('a'))).nextScopeState;
+  if (dynamic) state = (await turn(1, post('a'), state)).nextScopeState;
+  for (const hit of [1, 2]) {
+    const r = await turn(hit + Number(dynamic), post('abc'[hit]), state);
+    const [s] = r.diag.tailSlotDiff;
+    assert.deepEqual([s.neg, s.rawTok, s.diffTok, s.deltaTok], [neg, raw, cost, cost]);
+    state = r.nextScopeState;
+    assert.deepEqual(state.tailChurn, hot ? { [churnKey]: hit } : undefined);
+    assert.ok(state.frozenTailSlots.some((slot) => slot.negOffset === neg));
+  }
+}
+
+test('v0.6.18: K reserves both expensive slots after two hits without evicting the base', async () => {
+  for (const [neg, raw, cost] of [[1, 5000, 4625], [101, 17300, 11418]]) {
+    await checkChurn(neg, raw, cost, true);
+  }
+});
+
+test('v0.6.18: K, H and J control slots stay frozen through repeated changes', async () => {
+  for (const [neg, raw, cost] of [
+    [4, 7664, 81], [5, 1139, 881], [7, 1886, 693], [101, 2261, 2143],
+    [14, 2331, 1459], [11, 1948, 140],
+  ]) await checkChurn(neg, raw, cost, false);
+});
+
+async function firstChurnHit(turn) {
+  const base = (await turn(0, [churnCard('a')])).nextScopeState;
+  const hit = (await turn(1, [churnCard('b')], base)).nextScopeState;
+  assert.deepEqual(hit.tailChurn, { [churnKey]: 1 });
+  return hit;
+}
+
+test('v0.6.18: both cost limits are inclusive and quiet or cheap turns break the streak', async () => {
+  for (const [raw, cost, hot] of [[7998, 3999, false], [8000, 4000, true], [10000, 4990, false]]) {
+    await checkChurn(1, raw, cost, hot);
+  }
+  const turn = churnTurns();
+  const hit = await firstChurnHit(turn);
+  const ignore = churnTurns({}, { evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }) });
+  const ignored = await ignore(2, [churnCard('c')], hit);
+  assert.equal(ignored.diag.tailSlotDiff[0].deltaTok, 0);
+  assert.ok(!Object.hasOwn(ignored.nextScopeState, 'tailChurn'));
+  for (const card of [churnCard('b'), sysCard(churnCard('b').content + '\nsmall change')]) {
+    const gap = (await turn(2, [card], hit)).nextScopeState;
+    assert.ok(!Object.hasOwn(gap, 'tailChurn'));
+    assert.deepEqual((await turn(3, [churnCard('d')], gap)).nextScopeState.tailChurn, hit.tailChurn);
+  }
+});
+
+test('v0.6.18: deltaTok sums new full/update bodies once, excluding refs and carry', async () => {
+  // The public path always supplies an empty carry list. Expose only this builder in a test copy.
+  const { readFile } = await import('node:fs/promises');
+  const url = new URL('../src/rebuilder.js', import.meta.url);
+  const source = (await readFile(url, 'utf8')).replaceAll("from './", "from '" + new URL('.', url));
+  const code = source + '\nexport { buildTurnItemsFromResolvedEntries as build };';
+  const { build } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+  const entry = (id, ch) => ({
+    hunk: { id, role: 'system', messageIndex: -101, isFrozenTailSlot: true, tailNegOffset: 101 },
+    decision: { sourceCategory: 'status_tracker' }, blockText: ch.repeat(380),
+  });
+  const ref = entry('ref', 'r');
+  const prior = build([entry('a', 'a'), ref, entry('carry', 'c')], new Map(), [], 1).turnItems;
+  const full = entry('b', 'b');
+  const result = build([entry('a', 'x'), full, full, ref], new Map(prior.map((i) => [i.key, i])),
+    [prior[2]], 2, null, [{ slotNeg: 101, hash: 'base', chars: 380 }]);
+  assert.deepEqual(result.turnItems.map((i) => i.mode), ['update', 'full', 'ref', 'full', 'baseline_ref']);
+  assert.deepEqual([...result.deltaTokByNeg], [[101, 200]]);
+});
+
+test('v0.6.18: tightening and dropping use only the final selected slot cost', async () => {
+  const cards = (ch) => ['Alpha', 'Beta'].map((tag) =>
+    sysCard('<' + tag + '>\n' + 'x'.repeat(2800) + '\nvalue ' + ch + '\n</' + tag + '>'));
+  const turn = churnTurns({}, {
+    evaluateJevFn: makeMockJev({ boundaryLevel: 'L1_paragraph' }),
+    evaluateTailRefinementFn: async ({ candidates }) => ({
+      ok: true,
+      decisions: candidates.map(({ entryId }, i) => ({
+        entryId, action: i ? 'drop_redundant_noise' : 'tighten_to_minimal',
+      })),
+    }),
+  });
+  const base = await turn(0, cards('a'));
+  const r = await turn(1, cards('b'), base.nextScopeState);
+  assert.deepEqual([r.summary.refinedTightenedCount, r.summary.refinedDroppedCount], [1, 1]);
+  assert.deepEqual(r.diag.tailSlotDiff.map((s) => [s.neg, s.deltaTok]), [[2, 2], [1, 0]]);
+});
+
+test('v0.6.18: projected reset consumes the second hit on this same request', async () => {
+  const turn = churnTurns({ maxDeltaTokens: 8000 });
+  const hit = await firstChurnHit(turn);
+  const r = await turn(2, [churnCard('c')], hit);
+  assert.equal(r.reason, 'delta_tokens_limit_projected');
+  assert.equal(r.diag.tailSlotDiff[0].deltaTok, 4625);
+  assert.equal(r.diag.churnDemotedSlots, 1);
+  assert.deepEqual(r.nextScopeState.tailChurn, { [churnKey]: 'keep' });
+  assert.equal(r.nextScopeState.tailPlan.slots[0].action, 'keep_at_tail');
+  assert.equal(hit.tailChurn[churnKey], 1);
+});
+
+test('v0.6.18: rollback and snapshot-less rerolls preserve the latest observation', async () => {
+  const turn = churnTurns();
+  const hit = await firstChurnHit(turn);
+  assert.ok(!Object.hasOwn(hit.beforeLastTurn, 'tailChurn'));
+  for (const beforeLastTurn of [hit.beforeLastTurn, null]) {
+    const r = await turn(1, [churnCard('c')], { ...hit, beforeLastTurn });
+    if (beforeLastTurn) assert.equal(r.diag.tailSlotDiff[0].deltaTok, 4625);
+    else assert.equal(r.reason, 'baseline_turn_rerolled');
+    assert.deepEqual(r.nextScopeState.tailChurn, { [churnKey]: 1 });
+  }
+});
+
+test('v0.6.18: Continue, replay and failed or pre-JEV turns do not learn', async () => {
+  const turn = churnTurns();
+  const hit = await firstChurnHit(turn);
+  const fail = churnTurns({}, { evaluateJevFn: async () => ({ ok: false, reason: 'http_error' }) });
+  const cont = [{ ...reply, memo: 'a2' }, { role: 'user', content: CONTINUE_SENTINEL }, churnCard('b')];
+  for (const [expected, r] of [
+    ['continue_prefix_preserved', await turn(1, cont, hit)],
+    ['identical_request_replay', await turn(1, [churnCard('b')], hit)],
+    ['http_error', await fail(2, [churnCard('c')], hit)],
+    ['change_ratio_exceeded', await churnTurns({ maxChangeRatio: 0.01 })(2, [churnCard('c')], hit)],
+  ]) {
+    assert.equal(r.reason, expected);
+    assert.deepEqual(r.nextScopeState.tailChurn, { [churnKey]: 1 });
+    if (['fail_open', 'auto_rebase'].includes(r.outcome)) assert.equal(r.diag.tailSlotDiff[0].deltaTok, null);
+  }
+});
 
 test('v0.6.11: editing the last anonymous turn never freezes history into pre-chat', async () => {
   const { run } = tailTurns();

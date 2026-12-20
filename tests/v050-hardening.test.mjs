@@ -6,6 +6,7 @@ import {
   LOREBOOK_POOL_MSG_NAME,
   RECOMMENDED_300K_SETTINGS,
   normalizeSettings,
+  hashText,
   utf8ByteLength,
 } from '../src/config.js';
 import { extractPrefixDiff } from '../src/diff.js';
@@ -32,6 +33,10 @@ import {
   multimodalFingerprint,
   partitionMessages,
   partitionPostMessagesByTailPlan,
+  extractTailSlotSignature,
+  historyTokens,
+  resolveChurnKeeps,
+  tailChurnKey,
   resolveChatScope,
 } from '../src/scope.js';
 
@@ -4866,6 +4871,202 @@ test('v0.5.18-C: assistant-only chapter cutoff handles deletion/disable, chapter
 function tailCardText(label, tokens) {
   return (label + '\n').padEnd(Math.floor(tokens * 3.8), 'x');
 }
+
+const rolling = sys(tailCardText('Rolling card', 5000));
+const neighbor = sys(tailCardText('Stable neighbor', 1700).replaceAll('x', 'z'));
+const cardKey = (m) => tailChurnKey(m.role, extractTailSlotSignature(m));
+const rollingKey = cardKey(rolling);
+
+function planTurn(n, post, prevScopeState = null, options = {}) {
+  const chat = Array.from({ length: 2 * n + 1 }, (_, i) =>
+    (i % 2 ? bot : usr)('Turn ' + i, { memo: 'm' + i }));
+  return processRequestTurn({
+    scopeKey: 'churn', apiKey: 'test', nowMs: 1000 + n, settings: DEFAULT_SETTINGS,
+    chatMessageIds: new Set(chat.map((m) => m.memo)), prevScopeState,
+    currRawMessages: [sys('World rules'), NEW_CHAT, ...chat, ...post],
+    evaluateJevFn: async ({ hunks }) => ({
+      ok: true, decisions: hunks.map((h) => ({
+        hunkId: h.id, action: 'relocate_to_tail', boundaryLevel: 'L0_line', sourceCategory: 'status_tracker',
+      })),
+    }),
+    evaluateTailLayoutFn: async ({ candidateSlots }) => ({
+      ok: true, decisions: candidateSlots.map(({ negOffset }) => ({
+        negOffset, action: 'freeze_base_and_diff', hoistRole: 'system',
+      })),
+    }),
+    ...options,
+  });
+}
+
+test('v0.6.18: natural rebases apply pending keeps once and preserve other observations', async () => {
+  const initial = await planTurn(0, [sys(rolling.content + '\nold entry')]);
+  const base = (await planTurn(1, [sys(rolling.content + '\nnew entry')], initial.nextScopeState)).nextScopeState;
+  assert.equal(base.ledger.turns.length, 1);
+  const tailChurn = { [rollingKey]: 2, pending: 1, old: 'keep' };
+  for (const [reason, card, state, options] of [
+    ['implicit_ttl_expired', rolling, {}, { nowMs: 4000000 }],
+    ['change_ratio_exceeded', sys(rolling.content.replaceAll('x', 'y')), {}, {}],
+    ['history_cutoff', rolling, { historyCutoffPending: true }, {}],
+    ['tail_plan_invalidated', { ...rolling, cachePoint: true }, {}, {}],
+  ]) {
+    const r = await planTurn(2, [card], { ...base, ...state, tailChurn }, options);
+    assert.equal(r.reason, reason);
+    assert.deepEqual(r.nextScopeState.tailChurn, { ...tailChurn, [rollingKey]: 'keep' });
+    assert.equal(r.diag.churnDemotedSlots, 1);
+    assert.equal(r.messages.filter((m) => m.content === card.content).length, 1);
+    assert.equal(tailChurn[rollingKey], 2);
+    assert.equal(base.tailPlan.slots[0].action, 'freeze_base_and_diff');
+  }
+});
+
+test('v0.6.18: all-keep plans survive a shrinking post without locking or replanning', async () => {
+  const post = [rolling, neighbor];
+  const base = (await planTurn(0, post)).nextScopeState;
+  const tailChurn = Object.fromEntries(post.map((m) => [cardKey(m), 2]));
+  const reset = await planTurn(1, post, { ...base, tailChurn, historyCutoffPending: true });
+  assert.equal(reset.diag.churnDemotedSlots, 2);
+  const state = reset.nextScopeState;
+  assert.equal(state.frozenTailSlots.length, 0);
+  assert.deepEqual(state.tailPlan.slots.map((s) => s.churnKeep), [true, true]);
+  for (const source of ['native_post', 'shifted_post']) {
+    let prev = { ...state, tailPlan: { ...state.tailPlan, source } };
+    for (const n of [2, 3]) {
+      const r = await planTurn(n, [rolling], prev, { evaluateTailLayoutFn: assert.fail });
+      assert.equal(r.diag.lockedTailPost, 0);
+      assert.equal(r.diag.churnDemotedSlots, undefined);
+      prev = r.nextScopeState;
+      assert.ok(prev.tailPlan);
+      assert.equal(prev.frozenTailSlots.length, 0);
+      assert.deepEqual(prev.lastPostMessages.map((m) => m.content), [rolling.content]);
+    }
+  }
+});
+
+test('v0.6.18: balloon and budgetHash cannot re-freeze a keep or charge it to a small neighbor', () => {
+  const small = sys(tailCardText('Small neighbor', 700).replaceAll('x', 's'));
+  for (const [approved, other] of [[false, small], [true, small], [false, neighbor], [true, neighbor]]) {
+    const card = sys(rolling.content.repeat(approved ? 1 : 3));
+    const post = [card, other];
+    const slot = {
+      slotIdx: 0, negOffset: 2, role: 'system', action: 'keep_at_tail',
+      signature: extractTailSlotSignature(rolling),
+      ...(approved && { budgetHash: hashText(rolling.content) }),
+    };
+    const activeTailPlan = { postCount: 2, slots: [slot] };
+    const part = partitionPostMessagesByTailPlan(post, activeTailPlan);
+    const control = freezeHeavyKeptTailSlots(post, part, { activeTailPlan });
+    assert.equal(control.newlyFrozenSlots[0].preferredNegOffset, 2);
+    const { indices, tokens } = resolveChurnKeeps(post, { [rollingKey]: 'keep' });
+    const r = freezeHeavyKeptTailSlots(post, part, {
+      activeTailPlan, churnKeepIndices: indices, churnKeepTokens: tokens,
+    });
+    assert.deepEqual(r.keptOriginalIndices, other === small ? [0, 1] : [0]);
+    assert.equal(r.keptEstimatedTokens, historyTokens(other === small ? post : [card]));
+  }
+});
+
+test('v0.6.18: native and shifted layouts exclude keeps before JEV and tail_budget_override', async () => {
+  const tailChurn = { [rollingKey]: 'keep' };
+  const seen = [];
+  const evaluateTailLayoutFn = async (args) => {
+    seen.push([args.candidateSlots.map((s) => s.negOffset), args.contextInfo.estimatedPostTokens]);
+    const answers = { s0_action: { choice: 'keep_at_tail', confidence: 0.6 }, s0_recency: { noul: 0.2 } };
+    return evaluateTailLayoutWithJev({
+      ...args, fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ answers }) }),
+    });
+  };
+  const base = (await planTurn(0, [])).nextScopeState;
+  const native = await planTurn(1, [rolling, neighbor], { ...base, tailChurn, historyCutoffPending: true },
+    { evaluateTailLayoutFn });
+  assert.equal(native.nextScopeState.tailPlan.slots[1].fallbackReason, 'tail_budget_override');
+  assert.equal(native.diag.keptTailTokens, historyTokens([rolling]));
+
+  const suffix = (text) => [usr('Depth cue'), usr(text), rolling, neighbor, usr('Reply now')];
+  const shifted = (chat, prevScopeState) => planTurn(0, [], prevScopeState, {
+    chatMessageIds: new Set(), currRawMessages: [sys('World rules'), NEW_CHAT, ...chat], evaluateTailLayoutFn,
+  });
+  const first = await shifted(suffix('First'));
+  const second = await shifted([usr('First'), bot('Reply'), ...suffix('Second')],
+    { ...first.nextScopeState, tailChurn });
+  assert.equal(second.nextScopeState.tailPlan.source, 'shifted_post');
+  assert.deepEqual(seen, [
+    [[1], historyTokens([neighbor])],
+    [[2], historyTokens(suffix('Second')) - historyTokens([rolling])],
+  ]);
+});
+
+test('v0.6.18: dynamic 101 follows its card and rejects reused offsets and ambiguous headings', async () => {
+  const base = (await planTurn(0, [neighbor])).nextScopeState;
+  const changed = sys(rolling.content.replaceAll('x', 'y'));
+  const short = sys(tailCardText('Short', 5000));
+  for (const [original, post, expected] of [
+    [rolling, [changed, sys('footer')], 1],
+    [rolling, [sys(changed.content.replace('Rolling card', 'Other card'))], 0],
+    [short, [sys(short.content.replaceAll('x', 'y'))], 0],
+    [rolling, [sys('Rolling card\nduplicate'), changed], 0],
+  ]) {
+    const added = (await planTurn(1, [neighbor, original], base)).nextScopeState;
+    assert.equal(added.frozenTailSlots.at(-1).negOffset, 101);
+    const r = await planTurn(2, [neighbor, ...post], added,
+      { settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 1 } });
+    const [s] = r.diag.tailSlotDiff;
+    assert.equal(s.neg, 101);
+    assert.ok(s.deltaTok >= 4000);
+    assert.deepEqual(r.nextScopeState.tailChurn, expected ? { [rollingKey]: 1 } : undefined);
+  }
+});
+
+test('v0.6.18: legacy state, storage round-trip, toggle and manual reset', async () => {
+  const { createStorage } = await import('../src/storage.js');
+  const local = makeMapDriver(new Map());
+  const api = { getLocalPluginStorage: async () => local, pluginStorage: makeMapDriver(new Map()) };
+  const { scopeKey } = await resolveChatScope(api, [], DEFAULT_SETTINGS);
+  const store = createStorage(api);
+  const legacy = (await planTurn(0, [rolling])).nextScopeState;
+  assert.ok(!Object.hasOwn(legacy, 'tailChurn'));
+  await store.saveScopeState(scopeKey, legacy);
+  const next = await planTurn(1, [rolling], await store.getScopeState(scopeKey), { scopeKey });
+  assert.equal(next.outcome, 'fast_path');
+  const tailChurn = { [rollingKey]: 'keep', once: 1, pending: 2 };
+  await store.saveScopeState(scopeKey, { ...next.nextScopeState, tailChurn });
+  const saved = await createStorage(api).getScopeState(scopeKey);
+  assert.deepEqual(saved.tailChurn, tailChurn);
+  const off = await planTurn(2, [rolling], saved, {
+    scopeKey, settings: { ...DEFAULT_SETTINGS, tailOptimizationEnabled: false },
+  });
+  assert.equal(off.reason, 'tail_optimization_toggled');
+  assert.ok(!Object.hasOwn(off.nextScopeState, 'tailChurn'));
+  await createJevcacheController(api).manualResetCurrentScope();
+  assert.equal(await store.getScopeState(scopeKey), null);
+});
+
+test('v0.6.18: pinSyncFail reports only the primary failure', async () => {
+  const pin = sys('Pinned rules', { cachePoint: true });
+  const send = (pre, prev) => planTurn(prev ? 1 : 0, [], prev, {
+    currRawMessages: [pre, NEW_CHAT, usr('Begin', { memo: 'm0' }),
+      ...(prev ? [bot('OK', { memo: 'm1' }), usr('Next', { memo: 'm2' })] : [])],
+  });
+  const base = (await send(pin)).nextScopeState;
+  const plain = sys(pin.content);
+  const other = sys('Different rules');
+  const invalid = { frozenPreChat: null };
+  for (const [expected, pre, overrides] of [
+    ['invalid_state', plain, invalid],
+    ['current_missing', other, { beforeLastTurn: invalid }],
+    ['frozen_missing', plain, { frozenPreChat: [] }],
+    ['previous_missing', pin, { lastRawMessages: [other, ...base.lastRawMessages.slice(1)] }],
+    [undefined, plain, { beforeLastTurn: invalid }],
+  ]) {
+    const r = await send(pre, { ...base, ...overrides });
+    if (expected) {
+      assert.equal(r.reason, 'cache_breakpoint_changed');
+      assert.equal(r.diag.pinSyncFail, expected);
+    } else {
+      assert.notEqual(r.reason, 'cache_breakpoint_changed');
+      assert.ok(!Object.hasOwn(r.diag, 'pinSyncFail'));
+    }
+  }
+});
 
 function makeAssistantPost() {
   return [

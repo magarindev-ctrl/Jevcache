@@ -47,6 +47,25 @@ function fixture(options = {}) {
   return { ctrl, sent, wire, report };
 }
 
+test('v0.6.18: upload preserves numeric churn costs and pin enum, omitting private fields', async () => {
+  const diag = {
+    pinSyncFail: 'frozen_missing', churnDemotedSlots: 2,
+    tailSlotDiff: [12345, 0, null].map((deltaTok, i) => ({ neg: [101, 1, 5][i], deltaTok })),
+  };
+  const details = {
+    scopeKey: 'private', error: 'private', chatId: 'private',
+    diag: { ...diag, text: 'private', tailSlotDiff: diag.tailSlotDiff.map((s) => ({ ...s, content: 'private' })) },
+  };
+  const sent = [];
+  const logs = [{ event: 'request.auto_rebase', details }];
+  const ctrl = createJevcacheController({
+    pluginStorage: { getItem: (k) => k === STORAGE_KEYS.logs ? logs : null, setItem: () => true },
+    nativeFetch: (_, init) => { sent.push(JSON.parse(init.body)); return ok; },
+  });
+  assert.equal((await ctrl.uploadLogs()).ok, true);
+  assert.deepEqual(sent[0].logs[0].details, { diag });
+});
+
 test('manual upload uses nativeFetch, masks stored data and never logs itself', async () => {
   const store = new Map();
   const calls = [];
