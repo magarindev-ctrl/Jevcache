@@ -2032,6 +2032,7 @@ export async function processRequestTurn(args) {
         lorebookIsolatedBaseline: false,
         // The raw fallback still contains the cut history. Rebuild before replaying it.
         ...(view.state.historyCutoff && { ...view.state, historyCutoffPending: true }),
+        ...(view.state.historyCutoff?.mixed && { lastRawMessages: cloneMessages(clean) }),
       },
     };
   }
@@ -2059,7 +2060,7 @@ export async function processRequestTurn(args) {
     ...(view.removedCount > 0 ? { historyCutoffRemoved: view.removedCount } : {}),
     ...(cfg.debugLogging &&
     ((result.diag?.frontTrimmed > 0 && !view.state.historyCutoff && view.cutoffDiag) ||
-      view.cutoffDiag?.proj?.diffType)
+      view.cutoffDiag?.proj?.diffType || view.cutoffDiag?.proj?.mode)
       ? { cutoffDiag: view.cutoffDiag }
       : {}),
   };
@@ -2694,7 +2695,7 @@ async function processTurnCore({
         jevResult: null,
       };
     }
-    if (isolated || prevScopeState.preservedHiddenUsers?.length) {
+    if (isolated || prevScopeState.preservedHiddenUsers?.length || prevScopeState.historyCutoff?.mixed) {
       return {
         outcome: 'continue_transient',
         reason: 'continue_passthrough_unchanged_state',

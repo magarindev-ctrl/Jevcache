@@ -790,15 +790,32 @@ const MIN_ROLLING_CARD_CHARS = 2400;
 // Cards immediately before the active turn can move as new chat arrives.
 // Match in order within the two gaps between partitioned chat turns.
 function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0) {
+  const a = prev.part.chatIndices;
+  const b = curr.part.chatIndices;
+  const pairs = matchCardGap(
+    prev, curr, foundIdx, chatMessageIds, omitted,
+    (a.at(-2) ?? -1) + 1, prev.part.chatEnd,
+    Math.max(foundIdx, b.at(-2) ?? -1) + 1, curr.part.chatEnd
+  );
+  const betweenTurns = (zone, indices) =>
+    zone.prefixMessages[indices.at(-3)]?.role === 'user' &&
+    zone.prefixMessages[indices.at(-2)]?.role === 'assistant';
+  if (b.at(-3) >= foundIdx && betweenTurns(prev, a) && betweenTurns(curr, b)) {
+    pairs.push(...matchCardGap(
+      prev, curr, foundIdx, chatMessageIds, omitted,
+      a.at(-3) + 1, a.at(-2), b.at(-3) + 1, b.at(-2)
+    ));
+  }
+  return pairs;
+}
+
+function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, prevEnd, currStart, end) {
   // An omitted interior user precedes the entire depth-card gap.
   const stationary = (i) =>
     !omitted || i - omitted < foundIdx ? curr.prefixMessages[i - omitted] : null;
   const pairs = [];
-  const end = curr.part.chatEnd;
-  const prevStart = (prev.part.chatIndices.at(-2) ?? -1) + 1;
-  let next = Math.max(foundIdx, curr.part.chatIndices.at(-2) ?? -1) + 1;
-  const currStart = next;
-  for (let prevIdx = prevStart; prevIdx < prev.part.chatEnd && next < end; prevIdx++) {
+  let next = currStart;
+  for (let prevIdx = prevStart; prevIdx < prevEnd && next < end; prevIdx++) {
     const prevMsg = prev.prefixMessages[prevIdx];
     const fp = messageFingerprint(prevMsg);
     const stamp = cacheStamp(prevMsg);
@@ -811,17 +828,17 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0) {
     for (let currIdx = next; currIdx < end; currIdx++) {
       const currMsg = curr.prefixMessages[currIdx];
       if (!matches(currMsg)) continue;
-      pairs.push({ prevIdx, currIdx, prevMsg, currMsg, shiftedTailOffset: end - currIdx });
+      pairs.push({ prevIdx, currIdx, prevMsg, currMsg, shiftedTailOffset: curr.part.chatEnd - currIdx });
       next = currIdx + 1;
       break;
     }
   }
 
   // Exact matches take priority. Only pair edited cards with a unique prefix in both gaps.
-  if (pairs.length === prev.part.chatEnd - prevStart || pairs.length === end - currStart) return pairs;
-  const unmatched = (zone, start, used) => {
+  if (pairs.length === prevEnd - prevStart || pairs.length === end - currStart) return pairs;
+  const unmatched = (zone, start, limit, used) => {
     const byPrefix = new Map();
-    for (let i = start; i < zone.part.chatEnd; i++) {
+    for (let i = start; i < limit; i++) {
       const m = zone.prefixMessages[i];
       if (
         used.has(i) ||
@@ -836,8 +853,8 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0) {
     }
     return byPrefix;
   };
-  const before = unmatched(prev, prevStart, new Set(pairs.map((p) => p.prevIdx)));
-  const after = unmatched(curr, currStart, new Set(pairs.map((p) => p.currIdx)));
+  const before = unmatched(prev, prevStart, prevEnd, new Set(pairs.map((p) => p.prevIdx)));
+  const after = unmatched(curr, currStart, end, new Set(pairs.map((p) => p.currIdx)));
   for (const [key, prevIdx] of before) {
     const currIdx = after.get(key);
     if (prevIdx == null || currIdx == null) continue;
@@ -848,7 +865,7 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0) {
     // A shared template header alone is insufficient.
     const half = Math.floor(Math.min(prevMsg.content.length, currMsg.content.length) / 2);
     if (!currMsg.content.startsWith(prevMsg.content.slice(0, half))) continue;
-    pairs.push({ prevIdx, currIdx, prevMsg, currMsg, shiftedTailOffset: end - currIdx });
+    pairs.push({ prevIdx, currIdx, prevMsg, currMsg, shiftedTailOffset: curr.part.chatEnd - currIdx });
   }
   return pairs;
 }

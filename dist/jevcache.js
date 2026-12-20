@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.6.12
+//@display-name Jevcache v0.6.13
 //@api 3.0
-//@version 0.6.12
+//@version 0.6.13
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.6.12';
+const VERSION = '0.6.13';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -4665,17 +4665,26 @@ function hasStaleCarriedChapters(prev, meta) {
   );
 }
 
+const looksNumbered = (m) =>
+  typeof m?.content === 'string' && /^\s*<\s*[+-]?\d[^>]*>|<\/\s*[+-]?\d+\s*>\s*$/.test(m.content);
+
 function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
-  const { old, found, pinned, reject, debug, prevSourceHashes, prevCarried } = options;
+  const { old, found, pinned, reject, debug, prevSourceHashes, prevCarried, mixed } = options;
   const prev = historyRun(prior, partitionMessages(prior, ids, meta), post).map((i) => prior[i]);
   const curr = run.map((i) => clean[i]);
   if (prev.length < 2) return reject('short_prev');
   if (curr.length < 2) return reject('alignment');
 
-  const before = prev.map((m) => parseChapterTag(m.content));
-  const after = curr.map((m) => parseChapterTag(m.content));
+  const lastPrevMemo = prev.at(-1).memo;
+  const end = lastPrevMemo ? curr.findIndex((m) => m.memo === lastPrevMemo) : -1;
+  const start = Math.max(0, found);
+  const shift = prev.length - end - 1;
+  const before = [];
+  const after = [];
+  const byMessage = new Map();
 
   const fail = (stop, tags, i, extra) => {
+    if (mixed) return reject(stop, i + 1, { side: tags === before ? 'prev' : 'curr' });
     if (!debug) return reject(stop, stop === 'alignment' ? undefined : i + 1);
     return reject(stop, i + 1, {
       side: tags === before ? 'prev' : 'curr',
@@ -4691,49 +4700,65 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
   for (const [list, tags, seen] of [[prev, before, prevIds], [curr, after, new Set()]]) {
     for (let i = 0; i < list.length; i += 1) {
       const { role, memo } = list[i];
-      if (role !== 'assistant') return reject('role', i + 1);
+      // A dropped greeting may have no DB row. Never use it as overlap evidence.
+      if (mixed && !old && list === prev && i < shift && !meta.allChatIds.has(memo) && !prevSourceHashes?.[memo]) {
+        continue;
+      }
+      if (role !== 'assistant' && !(mixed && role === 'user')) return reject('role', i + 1);
       if (!meta?.allChatIds?.has(memo)) return reject('missing', i + 1);
       if (meta.disabledChatIds?.has(memo)) return reject('disabled', i + 1);
       if (seen.has(memo)) return reject('duplicate', i + 1);
       seen.add(memo);
-      if (!tags[i]) return reject('open', i + 1);
-      const { n, open, close } = tags[i];
+      const tag = parseChapterTag(list[i].content);
+      if (mixed) {
+        const side = list === prev ? 'prev' : 'curr';
+        if (typeof list[i].content !== 'string') return reject('metadata', i + 1);
+        if (mixed === 'plain' || (mixed === 'assistant' && role === 'user')) {
+          if (looksNumbered(list[i])) return reject('open', i + 1, { side, role });
+          continue;
+        }
+        if (!tag) return reject('open', i + 1, { side, role });
+      }
+      if (!tag) return reject('open', i + 1);
+      byMessage.set(list[i], tag);
+      const k = tags.push(tag) - 1;
+      const { n, open, close } = tag;
       if (close && close[1] !== open[2]) {
         const off = close.index + 2 + chapterDiffOffset(open[2], close[1]);
         return reject('close', i + 1, { off, tailDiff: true });
       }
-      if (i > 0) {
+      if (k > 0) {
         const step = tags[1].n - tags[0].n;
-        if (!Number.isSafeInteger(step) || step === 0 || n - tags[i - 1].n !== step) {
-          return fail('sequence', tags, i);
+        if (!Number.isSafeInteger(step) || step === 0 || n - tags[k - 1].n !== step) {
+          return fail('sequence', tags, k);
         }
       }
     }
   }
 
-  const prevStep = before[1].n - before[0].n;
-  const step = after[1].n - after[0].n;
-  if (old && prevStep !== (old.step ?? 1)) {
+  const plain = mixed === 'plain';
+  if (!plain && (before.length < 2 || after.length < 2)) return reject('short_prev');
+  const prevStep = !plain && before[1].n - before[0].n;
+  const step = !plain && after[1].n - after[0].n;
+  if (!plain && old && prevStep !== (old.step ?? 1)) {
     const expectedStep = old.step ?? 1;
     return fail('mode', before, 0, Number.isSafeInteger(expectedStep) ? { expectedStep } : {});
   }
   if (prevStep !== step) return fail('mode', after, 0, { expectedStep: prevStep });
 
   // Retained tags are already projected and may have crossed zero.
-  const expected = old ? (old.ord ?? 'one') : chapterMode(before, step);
-  const ord = chapterMode(after, step);
-  if (!expected) return fail('mode', before, 0);
-  if (!ord || ord !== expected) return fail('mode', after, 0, { prev0: before[0].n });
+  const expected = !plain && (old ? (old.ord ?? 'one') : chapterMode(before, step));
+  const ord = !plain && chapterMode(after, step);
+  if (!plain && !expected) return fail('mode', before, 0);
+  if (!plain && (!ord || ord !== expected)) return fail('mode', after, 0, { prev0: before[0].n });
 
-  const end = curr.findIndex((m) => m.memo === prev.at(-1).memo);
-  const start = Math.max(0, found);
-  const shift = prev.length - end - 1;
   if (end - start < 1) return fail('alignment', after, 0, { end, start, shift });
   if (found < 0 ? shift <= 0 || end + 1 >= curr.length : start + shift !== pinned) {
     return fail('alignment', after, 0, { end, start, shift });
   }
-  const offset = before.at(-1).n - after[end].n;
-  if (!Number.isSafeInteger(offset) || offset % step !== 0 || offset / step <= 0) {
+  const last = !plain && curr.slice(start, end + 1).findLast((m) => byMessage.has(m));
+  const offset = last ? before.at(-1).n - byMessage.get(last).n : 0;
+  if (!plain && (!last || !Number.isSafeInteger(offset) || offset % step || offset / step < (mixed ? 0 : 1))) {
     return fail('alignment', after, end, { end, start, shift, offset });
   }
 
@@ -4741,44 +4766,63 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
   const live = [];
   const carried = [];
   let exactMatchCount = 0;
+  let exactAssistant = false;
   let newCarryCount = 0;
   const messages = clean.slice();
   for (let j = start; j < curr.length; j += 1) {
     const m = curr[j];
     if (j > end && prevIds.has(m.memo)) return reject('memo', j + 1);
-    const { n, open, close } = after[j];
-    if (!Number.isSafeInteger(n + offset)) {
-      return fail('alignment', after, j, { end, start, shift, offset });
-    }
-    const next = String(n + offset);
-    const at = open[1].length;
-    const len = open[2].length;
+    const p = prev[j + shift];
+    if (j <= end && (p.memo !== m.memo || (mixed && p.role !== m.role))) return reject('memo', j + 1);
     let content = m.content;
-    if (close) content = content.slice(0, close.index + 2) + next + content.slice(close.index + 2 + len);
-    content = content.slice(0, at) + next + content.slice(at + len);
+    const tag = byMessage.get(m);
+    if (tag) {
+      const { n, open, close } = tag;
+      if (!Number.isSafeInteger(n + offset)) {
+        return fail('alignment', after, j, { end, start, shift, offset });
+      }
+      const next = String(n + offset);
+      const at = open[1].length;
+      const len = open[2].length;
+      if (close) content = content.slice(0, close.index + 2) + next + content.slice(close.index + 2 + len);
+      content = content.slice(0, at) + next + content.slice(at + len);
+    }
     let projected = { ...m, content };
     messages[run[j]] = projected;
     if (j > end) continue;
-    const p = prev[j + shift];
-    if (p.memo !== m.memo) return reject('memo', j + 1);
+    if (mixed) {
+      const hash = meta.chatIdToHash.get(m.memo);
+      const priorHash = prevSourceHashes?.[m.memo];
+      if (!hash || !priorHash || hash !== priorHash) {
+        return reject('source', j + 1, { sourceHashMatch: hash && priorHash ? false : null });
+      }
+    }
     if (p.content === content) {
       exactMatchCount += 1;
+      if (m.role === 'assistant') exactAssistant = true;
     } else {
       const prevHash = prevSourceHashes?.[m.memo];
       const currHash = meta?.chatIdToHash instanceof Map ? meta.chatIdToHash.get(m.memo) : null;
       const sourceUnchanged = Boolean(prevHash && currHash && prevHash === currHash);
       const isPriorCarried = priorCarried.has(m.memo);
-      const isRecentAging =
-        !isPriorCarried &&
-        j >= Math.max(start, end - 3) &&
-        newCarryCount < 2 &&
-        (end - start < 2 || exactMatchCount > 0);
+      const isRecentAging = mixed
+        ? end + 1 < curr.length && j >= end - 7 && newCarryCount < 4
+        : !isPriorCarried &&
+          j >= Math.max(start, end - 3) &&
+          newCarryCount < 2 &&
+          (end - start < 2 || exactMatchCount > 0);
       if (sourceUnchanged && (isPriorCarried || isRecentAging)) {
         live.push([run[j], projected]);
         carried.push(m.memo);
         if (!isPriorCarried) newCarryCount += 1;
         messages[run[j]] = projected = { ...m, content: p.content };
       } else {
+        if (mixed) {
+          return reject(
+            end + 1 >= curr.length ? 'reroll' : j < end - 7 ? 'outside_tail' : 'carry_limit',
+            j + 1
+          );
+        }
         const tag = before[j + shift];
         const off = chapterDiffOffset(p.content, content);
         const tailDiff = off >= (tag.close?.index ?? p.content.trimEnd().length);
@@ -4807,7 +4851,8 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     if (p.name !== m.name) return reject('name', j + 1);
     if (messageFingerprint(p) !== messageFingerprint(projected)) return reject('metadata', j + 1);
   }
-  return { messages, ord, step, live, carried };
+  if (mixed && (exactMatchCount < 4 || !exactAssistant)) return reject('insufficient_exact');
+  return { messages, ord, step, live, carried, end, offset, exactMatchCount, newCarryCount };
 }
 function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debug = false) {
   const old = prev?.historyCutoff ?? null;
@@ -4840,7 +4885,7 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
   let live = [];
   let carried = [];
   const select = (anchor) => {
-    if (!anchor?.chapters || !numbered) return clean;
+    if (!(anchor?.chapters || anchor?.mixed) || !numbered) return clean;
     // A fresh cutoff uses live projected text after verifying the overlap.
     if (anchor !== old) {
       for (const [idx, message] of live) numbered[idx] = message;
@@ -4864,7 +4909,7 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
         historyCutoff: anchor,
         ...(currChapterHashes && Object.keys(currChapterHashes).length > 0
           ? { chapterSourceHashes: currChapterHashes } : {}),
-        ...(nextCarried.length || prev?.carriedChapterMemos?.length || carried.length
+        ...(anchor?.mixed || nextCarried.length || prev?.carriedChapterMemos?.length || carried.length
           ? { carriedChapterMemos: nextCarried } : {}),
       },
       changed: anchor !== old,
@@ -4884,7 +4929,7 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
   if (currChapterHashes) {
     for (const idx of run) {
       const m = clean[idx];
-      if (m?.role === 'assistant' && m.memo && meta.chatIdToHash.has(m.memo)) {
+      if ((m?.role === 'assistant' || m?.role === 'user') && m.memo && meta.chatIdToHash.has(m.memo)) {
         currChapterHashes[m.memo] = meta.chatIdToHash.get(m.memo);
       }
     }
@@ -4929,24 +4974,48 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
   const found = old ? unique(old.key) : -1;
   let pinned = found >= 0 ? Math.min(found, old.pinned) : 0;
   let from = found >= 0 ? found : 0;
+  const canMix = shape === 4 && meta?.chatIdToHash instanceof Map &&
+    !prev?.preservedHiddenUsers?.length && (!old || old.mixed) &&
+    run.some((i) => clean[i].role === 'user') && run.some((i) => clean[i].role === 'assistant');
+  let mixed;
+  let mixedEnd;
   const keep = (cutoffDiag = null) =>
     found >= 0
-      ? done(old, run.slice(pinned, from), proj?.diffType ? cutoffDiag : null)
+      ? done(old, run.slice(pinned, from), proj?.diffType || mixed ? cutoffDiag : null)
       : done(null, [], cutoffDiag);
 
-  if (chapters && prior.length && (!old || old.chapters)) {
+  const project = () => {
     const reject = (stop, ch, extra) => {
-      proj = { stop, ...(ch != null && { ch }), ...extra };
+      proj = { stop, ...(ch != null && { ch }), ...(mixed && { mode: mixed }),
+        ...(!mixed || debug ? extra : {}) };
       return null;
     };
+    if (canMix) {
+      const tagged = run.filter((i) => looksNumbered(clean[i]));
+      mixed = !tagged.length ? 'plain' : tagged.some((i) => clean[i].role === 'user') ? 'all' : 'assistant';
+      if (old && old.mixed !== mixed) return reject('mode');
+      if (meta.disabledChatIds?.has(activeId) || run.some((i) => clean[i].memo === activeId)) return reject('active');
+    }
     const result = projectNumberedChapters(clean, run, prior, ids, meta, post, {
-      old, found, pinned, reject, debug, prevSourceHashes,
+      old, found, pinned, reject, debug, prevSourceHashes, mixed,
       prevCarried: prev?.carriedChapterMemos || null,
     });
-    if (result) ({ messages: numbered, ord, step, live, carried } = result);
+    if (!result) return;
+    ({ messages: numbered, ord, step, live, carried } = result);
+    if (mixed) {
+      mixedEnd = result.end;
+      if (debug) proj = { mode: mixed, stop: 'ok', offset: result.offset,
+        exact: result.exactMatchCount, newCarry: result.newCarryCount, priorCarry: carried.length - result.newCarryCount };
+    }
+  };
+  if (prior.length && ((chapters && (!old || old.chapters)) || (old?.mixed && found >= 0 && canMix))) {
+    project();
   }
 
   if (detectContinueRequest(clean, prior, ids, meta)) {
+    if (old?.mixed && hasStaleCarriedChapters(prev, meta)) {
+      return { ...done(null, [], diag('stale_carry')), transient: true };
+    }
     const original = found >= 0 ? strip(raw, run.slice(pinned, from)) : raw;
     return { ...keep(diag('continue')), original, changed: false, transient: true };
   }
@@ -4956,6 +5025,10 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
     return keep(diag('identical'));
   }
   if (old?.chapters && !chapters) return done(null, [], diag('shape_changed'));
+  if (old?.mixed && (hasStaleCarriedChapters(prev, meta) || (found >= 0 && !numbered))) {
+    return done(null, [], diag('projection_failed'));
+  }
+  if (mixedEnd === run.length - 1) return keep(diag('reroll'));
   if (run.length - from < minRun) return keep(diag('short_run'));
 
   let slide = false;
@@ -4974,11 +5047,13 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
     if (h.chatCleared || h.midDeletedCount) return done(null, [], diag('history_deleted', -1, slideRewritten));
 
     if ((old || h.frontTrimmedCount) && !h.growingMarkerShift) {
+      if (canMix && h.frontTrimmedCount && !detectReroll(clean, prev, ids, meta).isReroll) project();
+      if ((old?.mixed || mixed) && !numbered) return done(null, [], diag('projection_failed', -1, slideRewritten));
       const before = historyRun(prior, partitionMessages(prior, ids, meta), post).map((i) =>
         messageFingerprint(prior[i])
       );
       const slideFp = numbered ? run.map((i) => messageFingerprint(numbered[i])) : fp;
-      const j = slideFp.findIndex(
+      const j = mixed ? mixedEnd - 1 : slideFp.findIndex(
         (f, i) => f === before.at(-2) && slideFp[i + 1] === before.at(-1)
       );
       const shift = before.length - j - 2;
@@ -5044,10 +5119,10 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
           (!/^assistant:/i.test(trimmed) && (run.length - cut) % 2 === 0)));
 
     if (boundary && unique(keys[cut]) === cut) {
-      const anchor = { key: keys[cut], pinned, ...(chapters && { chapters }) };
+      const anchor = { key: keys[cut], pinned, ...(chapters && { chapters }), ...(mixed && { mixed }) };
       if (ord && ord !== 'one') anchor.ord = ord;
       if (step && step !== 1) anchor.step = step;
-      return done(anchor, run.slice(pinned, cut));
+      return done(anchor, run.slice(pinned, cut), mixed && debug ? diag('activated', slideShift, slideRewritten) : null);
     }
     cut -= 1;
   }
@@ -7807,15 +7882,32 @@ const MIN_ROLLING_CARD_CHARS = 2400;
 // Cards immediately before the active turn can move as new chat arrives.
 // Match in order within the two gaps between partitioned chat turns.
 function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0) {
+  const a = prev.part.chatIndices;
+  const b = curr.part.chatIndices;
+  const pairs = matchCardGap(
+    prev, curr, foundIdx, chatMessageIds, omitted,
+    (a.at(-2) ?? -1) + 1, prev.part.chatEnd,
+    Math.max(foundIdx, b.at(-2) ?? -1) + 1, curr.part.chatEnd
+  );
+  const betweenTurns = (zone, indices) =>
+    zone.prefixMessages[indices.at(-3)]?.role === 'user' &&
+    zone.prefixMessages[indices.at(-2)]?.role === 'assistant';
+  if (b.at(-3) >= foundIdx && betweenTurns(prev, a) && betweenTurns(curr, b)) {
+    pairs.push(...matchCardGap(
+      prev, curr, foundIdx, chatMessageIds, omitted,
+      a.at(-3) + 1, a.at(-2), b.at(-3) + 1, b.at(-2)
+    ));
+  }
+  return pairs;
+}
+
+function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, prevEnd, currStart, end) {
   // An omitted interior user precedes the entire depth-card gap.
   const stationary = (i) =>
     !omitted || i - omitted < foundIdx ? curr.prefixMessages[i - omitted] : null;
   const pairs = [];
-  const end = curr.part.chatEnd;
-  const prevStart = (prev.part.chatIndices.at(-2) ?? -1) + 1;
-  let next = Math.max(foundIdx, curr.part.chatIndices.at(-2) ?? -1) + 1;
-  const currStart = next;
-  for (let prevIdx = prevStart; prevIdx < prev.part.chatEnd && next < end; prevIdx++) {
+  let next = currStart;
+  for (let prevIdx = prevStart; prevIdx < prevEnd && next < end; prevIdx++) {
     const prevMsg = prev.prefixMessages[prevIdx];
     const fp = messageFingerprint(prevMsg);
     const stamp = cacheStamp(prevMsg);
@@ -7828,17 +7920,17 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0) {
     for (let currIdx = next; currIdx < end; currIdx++) {
       const currMsg = curr.prefixMessages[currIdx];
       if (!matches(currMsg)) continue;
-      pairs.push({ prevIdx, currIdx, prevMsg, currMsg, shiftedTailOffset: end - currIdx });
+      pairs.push({ prevIdx, currIdx, prevMsg, currMsg, shiftedTailOffset: curr.part.chatEnd - currIdx });
       next = currIdx + 1;
       break;
     }
   }
 
   // Exact matches take priority. Only pair edited cards with a unique prefix in both gaps.
-  if (pairs.length === prev.part.chatEnd - prevStart || pairs.length === end - currStart) return pairs;
-  const unmatched = (zone, start, used) => {
+  if (pairs.length === prevEnd - prevStart || pairs.length === end - currStart) return pairs;
+  const unmatched = (zone, start, limit, used) => {
     const byPrefix = new Map();
-    for (let i = start; i < zone.part.chatEnd; i++) {
+    for (let i = start; i < limit; i++) {
       const m = zone.prefixMessages[i];
       if (
         used.has(i) ||
@@ -7853,8 +7945,8 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0) {
     }
     return byPrefix;
   };
-  const before = unmatched(prev, prevStart, new Set(pairs.map((p) => p.prevIdx)));
-  const after = unmatched(curr, currStart, new Set(pairs.map((p) => p.currIdx)));
+  const before = unmatched(prev, prevStart, prevEnd, new Set(pairs.map((p) => p.prevIdx)));
+  const after = unmatched(curr, currStart, end, new Set(pairs.map((p) => p.currIdx)));
   for (const [key, prevIdx] of before) {
     const currIdx = after.get(key);
     if (prevIdx == null || currIdx == null) continue;
@@ -7865,7 +7957,7 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0) {
     // A shared template header alone is insufficient.
     const half = Math.floor(Math.min(prevMsg.content.length, currMsg.content.length) / 2);
     if (!currMsg.content.startsWith(prevMsg.content.slice(0, half))) continue;
-    pairs.push({ prevIdx, currIdx, prevMsg, currMsg, shiftedTailOffset: end - currIdx });
+    pairs.push({ prevIdx, currIdx, prevMsg, currMsg, shiftedTailOffset: curr.part.chatEnd - currIdx });
   }
   return pairs;
 }
@@ -11379,6 +11471,7 @@ async function processRequestTurn(args) {
         lorebookIsolatedBaseline: false,
         // The raw fallback still contains the cut history. Rebuild before replaying it.
         ...(view.state.historyCutoff && { ...view.state, historyCutoffPending: true }),
+        ...(view.state.historyCutoff?.mixed && { lastRawMessages: cloneMessages(clean) }),
       },
     };
   }
@@ -11406,7 +11499,7 @@ async function processRequestTurn(args) {
     ...(view.removedCount > 0 ? { historyCutoffRemoved: view.removedCount } : {}),
     ...(cfg.debugLogging &&
     ((result.diag?.frontTrimmed > 0 && !view.state.historyCutoff && view.cutoffDiag) ||
-      view.cutoffDiag?.proj?.diffType)
+      view.cutoffDiag?.proj?.diffType || view.cutoffDiag?.proj?.mode)
       ? { cutoffDiag: view.cutoffDiag }
       : {}),
   };
@@ -12041,7 +12134,7 @@ async function processTurnCore({
         jevResult: null,
       };
     }
-    if (isolated || prevScopeState.preservedHiddenUsers?.length) {
+    if (isolated || prevScopeState.preservedHiddenUsers?.length || prevScopeState.historyCutoff?.mixed) {
       return {
         outcome: 'continue_transient',
         reason: 'continue_passthrough_unchanged_state',

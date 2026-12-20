@@ -144,6 +144,27 @@ test('C04: only a unique rolling card with unchanged cache metadata pairs', () =
   }
 });
 
+test('v0.6.13: moving cards pair independently on both sides of the reply', () => {
+  const [u, a, v, b, w] = ['u', 'a', 'v', 'b', 'w'].map((memo, i) => ({
+    role: i % 2 ? 'assistant' : 'user', memo, content: memo,
+  }));
+  const body = '[Memory]\n' + 'story line\n'.repeat(300);
+  const card = (n) => ({ role: 'user', content: body + n });
+  const end = { role: 'assistant', content: 'end' };
+  const diff = (before, after, final = []) => extractPrefixDiff(
+    [u, ...before, a, end, v], [u, a, v, ...after, b, ...final, end, w],
+    { chatMessageIds: new Set(['u', 'a', 'v', 'b', 'w']) }
+  );
+  const paired = diff([card(1)], [card(2)]);
+  assert.deepEqual(paired.newTailMessages, [b, w]);
+  assert.equal(paired.shiftedTailInPrefix, 2);
+  assert.equal(paired.hunks[0].shiftedPrefixTailOffset, 3);
+  assert.deepEqual(diff([card(1)], [], [card(1)]).newTailMessages, [b, card(1), w]);
+  assert.deepEqual(diff([card(1), card(2)], [card(3)]).newTailMessages, [card(3), b, w]);
+  const pinned = { ...card(2), cache_control: { type: 'ephemeral' } };
+  assert.deepEqual(diff([card(1)], [pinned]).newTailMessages, [pinned, b, w]);
+});
+
 test('blank changes in a large message never copy the document or lose a deletion', () => {
   const text = 'x'.repeat(93900) + '\n\n \n\nend';
   const pos = text.indexOf(' ');

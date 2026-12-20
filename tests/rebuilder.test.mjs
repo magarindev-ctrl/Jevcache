@@ -880,6 +880,59 @@ test('C04: a changing 19k-token memory stays frozen once across three turns', as
   }
 });
 
+test('v0.6.13: 072630223 projects 11 replies, carries 4 users and freezes both card gaps', async () => {
+  const body = '[Memory]\n' + 'The crew arrived at the harbor.\n'.repeat(200);
+  const cards = ['one', 'two', 'three', 'four'].map((content, i) => ({
+    role: i === 3 ? 'assistant' : 'user', content,
+  }));
+  let prev;
+  for (const last of [13, 14, 15, 16]) {
+    const ids = new Set();
+    const raw = [{ role: 'system', content: LONG_STATIC_SYSTEM.repeat(40) }];
+    for (let i = 1; i <= last; i++) {
+      ids.add('u' + i);
+      ids.add('a' + i);
+      const age = last - i;
+      if (age >= 12) continue;
+      raw.push({ role: 'user', memo: 'u' + i, content: age >= 4 ? '.' : 'ask ' + age });
+      if (!age) raw.push({ role: 'user', content: body + 'Day ' + i });
+      raw.push({
+        role: 'assistant', memo: 'a' + i,
+        content: '<' + (12 - age) + ' date="day">' + ('reply ' + i).padEnd(5000, 'x'),
+      });
+    }
+    const active = 'u' + (last + 1);
+    ids.add(active);
+    raw.push(...cards, { role: 'user', memo: active, content: 'ask 0' });
+    const r = await processRequestTurn({
+      scopeKey: 'mixed-cards', currRawMessages: raw, prevScopeState: prev, chatMessageIds: ids,
+      chatMeta: {
+        allChatIds: ids, storeMessageCount: ids.size, disabledChatIds: new Set(),
+        chatIdToHash: new Map([...ids].map((id) => [id, hashText(id)])),
+      },
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false, tailOptimizationEnabled: false },
+      apiKey: 'test', evaluateJevFn: makeMockJev({ sourceCategory: 'memory_summary', boundaryLevel: 'L0_line' }),
+    });
+    if (last === 14) {
+      assert.equal(r.reason, 'history_cutoff');
+      assert.deepEqual(r.nextScopeState.historyCutoff, { key: 'id:u11', pinned: 0, mixed: 'assistant' });
+      assert.equal(r.diag.cutoffDiag.rewritten, 15);
+      assert.equal(r.diag.cutoffDiag.proj.newCarry, 4);
+      assert.equal(r.diag.carriedChapters, 0);
+    }
+    if (last > 14) {
+      assert.equal(r.diag.frontTrimmed, 0);
+      assert.equal(r.diag.shiftedTailInPrefix, 5);
+      assert.equal(r.diag.carriedChapters, last - 11);
+      assert.deepEqual(r.messages.slice(0, prev.frozenSentPrefix.length), prev.frozenSentPrefix);
+      assert.ok(r.nextScopeState.ledger.turns.every((t) => !t.chapterId));
+      assert.ok(r.messages.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('Day ' + last)));
+    }
+    assert.equal(r.messages.filter((m) => m.content.startsWith(body)).length, 1);
+    prev = r.nextScopeState;
+  }
+});
+
 test('sliding and Continue keep one dynamic base before the pinned deltas', async () => {
   const sys = (content) => ({ role: 'system', content });
   const archive = sys('Archive '.repeat(800));

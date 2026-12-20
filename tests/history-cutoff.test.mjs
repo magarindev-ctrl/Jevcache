@@ -5,12 +5,13 @@ import {
   DEFAULT_SETTINGS,
   LOREBOOK_ISOLATION_VERSION,
   HISTORY_CUTOFF_KEEP_RATIO,
+  hashText,
 } from '../src/config.js';
 import { extractDynamicLorebooksFromPreChat } from '../src/lorebook.js';
 import { processRequestTurn } from '../src/rebuilder.js';
 import { findCommonPrefix } from '../src/diff.js';
 import { createJevcacheController } from '../src/main.js';
-import { projectHistory } from '../src/scope.js';
+import { CONTINUE_SENTINEL, projectHistory, rawMessagesHash } from '../src/scope.js';
 
 function makeHeavyReply(turnIdx, words = 260) {
   return `하은: [장면 ${turnIdx}] 어두운 복도 끝 창문으로 비가 들이쳤다. 진솔과 나눈 ${turnIdx}번째 대화의 여운이 남았다. ${`세부 서사 기록 ${turnIdx}번 단락의 감정과 행동 묘사가 길게 이어진다. `.repeat(Math.max(1, Math.floor(words / 12)))}`;
@@ -1268,4 +1269,184 @@ test('v0.6.5-A2: global regex changes reject at chapter 1 with content-free diag
       });
     }
   }
+});
+
+function mixedTurn(last, prevScopeState, mode = 'plain', count = 12, step = 1) {
+  const chat = Array.from({ length: last * 2 + 1 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    memo: (i % 2 ? 'a' : 'u') + (1 + (i >> 1)),
+    content: i % 2 ? ('private reply ' + i).padEnd(4100, 'x') : 'ask ' + i,
+  }));
+  const ids = new Set(chat.map((m) => m.memo));
+  const raw = chat.slice(-count * 2 - 1).map((m, i) => {
+    if (i === count * 2 || mode === 'plain' || (mode === 'assistant' && !(i % 2))) return { ...m };
+    const n = (1 + (mode === 'all' ? i : i >> 1)) * step;
+    return { ...m, content: '<' + n + ' date="day">' + m.content + '</' + n + '>' };
+  });
+  return {
+    scopeKey: 'mixed', currRawMessages: [...PRE_CHAT, ...raw], prevScopeState, chatMessageIds: ids,
+    chatMeta: {
+      allChatIds: ids, storeMessageCount: ids.size, disabledChatIds: new Set(),
+      chatIdToHash: new Map(chat.map((m) => [m.memo, hashText(m.content)])),
+    },
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false, tailOptimizationEnabled: false },
+    apiKey: 'test', hostContextBudget: 270000,
+  };
+}
+
+function mixedView({ currRawMessages: raw, prevScopeState, chatMessageIds, chatMeta }) {
+  return projectHistory(raw, raw, prevScopeState, chatMessageIds, chatMeta, null, true, rawMessagesHash(raw), true);
+}
+
+test('v0.6.13: greeting eviction, plain aging and mixed projection rejection', async () => {
+  for (const mode of ['plain', 'assistant']) {
+    const greeting = mixedTurn(11, null, mode, 11);
+    greeting.currRawMessages.splice(2, 0, { role: 'user', removable: true, content: 'intro' });
+    const prev = (await processRequestTurn(greeting)).nextScopeState;
+    const args = mixedTurn(12, prev, mode);
+    for (const m of args.currRawMessages.slice(-5, -3)) m.content += ' aged';
+    const cut = mixedView(args);
+    assert.equal(cut.state.historyCutoff?.mixed, mode);
+    assert.equal(cut.cutoffDiag.shift, 1);
+    assert.equal(cut.cutoffDiag.proj.offset, 0);
+    assert.equal(cut.cutoffDiag.rewritten, 2);
+  }
+
+  const prev = (await processRequestTurn(mixedTurn(12))).nextScopeState;
+  for (const n of [1, 2, 3, 4, 5, 9, 22]) {
+    const args = mixedTurn(13, prev);
+    for (const m of args.currRawMessages.slice(-3 - n, -3)) m.content += ' aged';
+    const v = mixedView(args);
+    if (n <= 4) {
+      assert.deepEqual(v.state.historyCutoff, { key: 'id:u10', pinned: 0, mixed: 'plain' });
+      assert.deepEqual(v.state.carriedChapterMemos, []);
+      assert.deepEqual(v.clean.slice(-3 - n), args.currRawMessages.slice(-3 - n));
+    } else {
+      assert.equal(v.state.historyCutoff, null);
+      assert.equal(v.cutoffDiag.proj.stop, n === 5 ? 'carry_limit' : 'outside_tail');
+      assert.deepEqual(v.clean, args.currRawMessages);
+    }
+  }
+  // Plain emoticon `<3` without closing `>` never triggers numbered-tag rejection.
+  const heart = mixedTurn(13, prev);
+  heart.currRawMessages[heart.currRawMessages.length - 3].content = '<3 love';
+  const heartView = mixedView(heart);
+  assert.equal(heartView.state.historyCutoff?.mixed, 'plain');
+  // DB deletion of an evicted removable chat message is rejected instead of skipped as a greeting.
+  const prevRem = structuredClone(prev);
+  prevRem.lastRawMessages[4].removable = true;
+  const deleted = mixedTurn(14, prevRem);
+  deleted.chatMeta.allChatIds.delete('u2');
+  deleted.chatMeta.chatIdToHash.delete('u2');
+  assert.equal(mixedView(deleted).cutoffDiag.proj.stop, 'missing');
+
+  const short = mixedTurn(21, prev);
+  for (const m of short.currRawMessages.slice(2, 5)) m.content += ' aged';
+  assert.equal(mixedView(short).cutoffDiag.proj.stop, 'insufficient_exact');
+  const hidden = mixedTurn(13, { ...prev, preservedHiddenUsers: [{ id: 'hidden' }] });
+  hidden.currRawMessages.at(-4).content += ' aged';
+  assert.equal(mixedView(hidden).cutoffDiag.proj, undefined);
+});
+
+test('v0.6.13: mixed ordinals survive growth, rollover and replay, reject partial tags', async () => {
+  for (const [mode, step] of [['assistant', 1], ['assistant', -2], ['all', 2]]) {
+    let prev;
+    for (let i = 0; i <= 11; i++) {
+      const args = mixedTurn(12 + i, prev, mode, i < 3 ? 12 : 13, step);
+      if (i === 1) {
+        const bad = structuredClone(args);
+        bad.currRawMessages[3].content = '<01>private';
+        const v = mixedView(bad);
+        assert.equal(v.cutoffDiag.proj.stop, 'open');
+        assert.doesNotMatch(JSON.stringify(v.cutoffDiag), /private|date|u10|a12/);
+        assert.equal(v.state.historyCutoff, null);
+      }
+      const v = mixedView(args);
+      const start = i === 0 ? 1 : i < 11 ? 10 : 20;
+      assert.equal(v.clean[2].memo, 'u' + start);
+      const n = (mode === 'all' ? 2 * start : start) * step;
+      assert.ok(v.clean[3].content.startsWith('<' + n + ' date="day">'));
+      assert.ok(v.clean[3].content.endsWith('</' + n + '>'));
+      if (i) {
+        assert.equal(v.state.historyCutoff.mixed, mode);
+        assert.equal(v.state.historyCutoff.chapters, undefined);
+        assert.equal(v.changed, i === 1 || i === 11);
+      }
+      prev = { ...v.state, lastRawMessages: v.clean, lastRawHash: rawMessagesHash(args.currRawMessages) };
+      assert.deepEqual(mixedView({ ...args, prevScopeState: prev }).clean, v.clean);
+    }
+  }
+});
+
+test('v0.6.13: verified carries, retry, Continue, reroll, fail-open and DB invalidation', async (t) => {
+  const base = (await processRequestTurn(mixedTurn(12))).nextScopeState;
+  const cut = (await processRequestTurn(mixedTurn(13, base))).nextScopeState;
+  const req = mixedTurn(14, cut);
+  for (const m of req.currRawMessages.slice(-5, -3)) m.content += ' aged';
+  const r = await processRequestTurn(req);
+  const state = r.nextScopeState;
+  assert.deepEqual(state.carriedChapterMemos, ['u13', 'a13']);
+  assert.equal(r.diag.carriedChapters, 2);
+  const retry = { ...req, prevScopeState: state };
+  const replay = await processRequestTurn(retry);
+  assert.equal(replay.outcome, 'fast_path_replay');
+  assert.deepEqual(replay.messages, r.messages);
+  const cont = { role: 'user', content: CONTINUE_SENTINEL };
+  const continued = await processRequestTurn({ ...retry, currRawMessages: [...retry.currRawMessages, cont] });
+  assert.equal(continued.nextScopeState, state);
+  assert.equal(continued.outcome, 'continue_transient');
+  const redo = structuredClone(retry);
+  redo.currRawMessages.at(-1).content += ' again';
+  const reroll = await processRequestTurn(redo);
+  assert.deepEqual(reroll.nextScopeState.carriedChapterMemos, state.carriedChapterMemos);
+  assert.equal(reroll.messages.at(-1).content, redo.currRawMessages.at(-1).content);
+  for (const id of state.carriedChapterMemos) {
+    for (const action of ['edit', 'delete', 'disable', 'missing']) {
+      const bad = structuredClone(retry);
+      const meta = bad.chatMeta;
+      if (action === 'edit') meta.chatIdToHash.set(id, hashText('edited'));
+      if (action === 'delete') meta.allChatIds.delete(id);
+      if (action === 'disable') meta.disabledChatIds.add(id);
+      if (action === 'missing') meta.chatIdToHash.delete(id);
+      const stale = await processRequestTurn(bad);
+      assert.equal(stale.nextScopeState.historyCutoff, null);
+      assert.deepEqual(stale.nextScopeState.carriedChapterMemos, []);
+      assert.deepEqual(stale.messages, bad.currRawMessages);
+      bad.currRawMessages.push(cont);
+      assert.deepEqual((await processRequestTurn(bad)).messages, bad.currRawMessages);
+    }
+  }
+  const failed = {
+    ...req,
+    currRawMessages: [{ role: 'system', content: 'new rules' }, ...req.currRawMessages.slice(1)],
+    evaluateJevFn: async () => ({ ok: false, reason: 'http_error', callCount: 1 }),
+  };
+  const fallback = await processRequestTurn(failed);
+  assert.equal(fallback.outcome, 'fail_open');
+  assert.deepEqual(fallback.messages, failed.currRawMessages);
+  const recovered = await processRequestTurn({ ...failed, prevScopeState: fallback.nextScopeState });
+  assert.equal(recovered.reason, 'history_cutoff');
+  assert.deepEqual(recovered.nextScopeState.historyCutoff, cut.historyCutoff);
+
+  const chat = { id: 'mixed', message: [] };
+  const ctrl = createJevcacheController({
+    getCurrentCharacterIndex: async () => 0,
+    getCurrentChatIndex: async () => 0,
+    getChatFromIndex: async () => chat,
+  }, { nowFn: () => 10000 });
+  t.after(() => ctrl.disposeTelemetry());
+  await ctrl.saveSettings(req.settings);
+  await ctrl.saveApiKey('sk-or-v1-test');
+  const send = (raw) => ctrl.handleBeforeRequest(raw, 'model');
+  for (const args of [mixedTurn(12), mixedTurn(13), req]) {
+    chat.message = [...args.chatMessageIds].map((chatId) => ({
+      chatId, role: chatId.startsWith('u') ? 'user' : 'char', data: chatId,
+    }));
+    await send(args.currRawMessages);
+  }
+  assert.deepEqual(await send(req.currRawMessages), r.messages);
+  assert.equal((await ctrl.getStats()).totalRequests, 3);
+  chat.message.find((m) => m.chatId === 'u13').data += ' change';
+  assert.deepEqual(await send(req.currRawMessages), req.currRawMessages);
+  assert.equal((await ctrl.getStats()).totalRequests, 4);
 });
