@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.6.14
+//@display-name Jevcache v0.6.15
 //@api 3.0
-//@version 0.6.14
+//@version 0.6.15
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.6.14';
+const VERSION = '0.6.15';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -1434,40 +1434,49 @@ async function evaluateHunksWithJev({
   let totalOutputTokens = 0;
   let totalCostUsd = 0;
   let maxLatencyMs = 0;
-  let resolvedModel = resolveModelSlug(settings);
+  let resolvedModel = null;
+  let firstFailure = null;
 
   for (const { batch, res } of results) {
     maxLatencyMs = Math.max(maxLatencyMs, res.latencyMs || 0);
     if (!res.ok) {
-      return {
-        ok: false,
-        reason: res.reason,
-        httpStatus: res.httpStatus || null,
-        batchBytes: res.batchBytes,
-        error: res.error,
-        latencyMs: maxLatencyMs,
-        callCount: results.length,
-      };
+      firstFailure ??= res;
+      continue;
     }
     resolvedModel = res.resolvedModel || resolvedModel;
     totalInputTokens += res.usage?.inputTokens || 0;
     totalOutputTokens += res.usage?.outputTokens || 0;
     totalCostUsd += res.usage?.costUsd || 0;
 
+    if (firstFailure) continue;
     for (let i = 0; i < batch.length; i++) {
       decisions.push(interpretHunkDecision(batch[i], res.answers, i, settings));
     }
+  }
+
+  const usage = {
+    inputTokens: totalInputTokens,
+    outputTokens: totalOutputTokens,
+    costUsd: totalCostUsd,
+  };
+  if (firstFailure) {
+    return {
+      ok: false,
+      reason: firstFailure.reason,
+      httpStatus: firstFailure.httpStatus || null,
+      batchBytes: firstFailure.batchBytes,
+      error: firstFailure.error,
+      ...(totalInputTokens || totalOutputTokens || totalCostUsd ? { resolvedModel, usage } : {}),
+      latencyMs: maxLatencyMs,
+      callCount: results.length,
+    };
   }
 
   return {
     ok: true,
     decisions,
     resolvedModel,
-    usage: {
-      inputTokens: totalInputTokens,
-      outputTokens: totalOutputTokens,
-      costUsd: totalCostUsd,
-    },
+    usage,
     latencyMs: maxLatencyMs,
     batchBytes: Math.max(0, ...results.map(({ res }) => res.batchBytes || 0)),
     callCount: results.length,
@@ -4721,8 +4730,51 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
 
   const lastPrevMemo = prev.at(-1).memo;
   const end = lastPrevMemo ? curr.findIndex((m) => m.memo === lastPrevMemo) : -1;
-  const start = Math.max(0, found);
   const shift = prev.length - end - 1;
+  let opening = mixed && old ? old.pinned : 0;
+  if (mixed && !old && shift > 0) {
+    while (
+      opening <= end &&
+      prev[opening].memo &&
+      prev[opening].memo === curr[opening].memo &&
+      !looksNumbered(prev[opening]) &&
+      !looksNumbered(curr[opening])
+    ) {
+      opening += 1;
+    }
+  }
+  const start = found >= 0 ? found : opening;
+  if (options.stats) {
+    const count = (role, tagged) =>
+      [prev, curr].map((list) =>
+        list.filter((m) => m.role === role && Boolean(parseChapterTag(m.content)) === tagged).length
+      );
+    Object.assign(options.stats, {
+      pinned: opening,
+      taggedUsers: count('user', true),
+      plainUsers: count('user', false),
+      taggedAssistants: count('assistant', true),
+    });
+  }
+  if (start < opening || opening > prev.length || opening > curr.length) return reject('pinned');
+  for (let i = 0; i < opening; i += 1) {
+    const p = prev[i];
+    const m = curr[i];
+    if (
+      !m.memo ||
+      p.memo !== m.memo ||
+      p.role !== m.role ||
+      looksNumbered(p) ||
+      looksNumbered(m) ||
+      messageFingerprint(p) !== messageFingerprint(m) ||
+      cacheStamp(p) !== cacheStamp(m) ||
+      !prevSourceHashes?.[m.memo] ||
+      prevSourceHashes[m.memo] !== meta.chatIdToHash.get(m.memo)
+    ) {
+      return reject('pinned', i + 1);
+    }
+  }
+  let relaxed = opening > 0 && mixed !== 'plain';
   const before = [];
   const after = [];
   const byMessage = new Map();
@@ -4745,7 +4797,7 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     for (let i = 0; i < list.length; i += 1) {
       const { role, memo } = list[i];
       // A dropped greeting may have no DB row. Never use it as overlap evidence.
-      if (mixed && !old && list === prev && i < shift && !meta.allChatIds.has(memo) && !prevSourceHashes?.[memo]) {
+      if (mixed && !old && list === prev && i >= opening && i < opening + shift && !meta.allChatIds.has(memo) && !prevSourceHashes?.[memo]) {
         continue;
       }
       if (role !== 'assistant' && !(mixed && role === 'user')) return reject('role', i + 1);
@@ -4757,6 +4809,11 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
       if (mixed) {
         const side = list === prev ? 'prev' : 'curr';
         if (typeof list[i].content !== 'string') return reject('metadata', i + 1);
+        if (i < opening) continue;
+        if (mixed === 'all' && role === 'user' && !tag && !looksNumbered(list[i])) {
+          relaxed = true;
+          continue;
+        }
         if (mixed === 'plain' || (mixed === 'assistant' && role === 'user')) {
           if (looksNumbered(list[i])) return reject('open', i + 1, { side, role });
           continue;
@@ -4810,7 +4867,7 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
   const live = [];
   const carried = [];
   let exactMatchCount = 0;
-  let exactAssistant = false;
+  let exactAssistants = 0;
   let newCarryCount = 0;
   const messages = clean.slice();
   for (let j = start; j < curr.length; j += 1) {
@@ -4820,6 +4877,7 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     if (j <= end && (p.memo !== m.memo || (mixed && p.role !== m.role))) return reject('memo', j + 1);
     let content = m.content;
     const tag = byMessage.get(m);
+    if (mixed && j <= end && byMessage.has(p) !== byMessage.has(m)) return reject('tag_state', j + 1);
     if (tag) {
       const { n, open, close } = tag;
       if (!Number.isSafeInteger(n + offset)) {
@@ -4843,7 +4901,7 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     }
     if (p.content === content) {
       exactMatchCount += 1;
-      if (m.role === 'assistant') exactAssistant = true;
+      if (m.role === 'assistant') exactAssistants += 1;
     } else {
       const prevHash = prevSourceHashes?.[m.memo];
       const currHash = meta?.chatIdToHash instanceof Map ? meta.chatIdToHash.get(m.memo) : null;
@@ -4895,8 +4953,8 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     if (p.name !== m.name) return reject('name', j + 1);
     if (messageFingerprint(p) !== messageFingerprint(projected)) return reject('metadata', j + 1);
   }
-  if (mixed && (exactMatchCount < 4 || !exactAssistant)) return reject('insufficient_exact');
-  return { messages, ord, step, live, carried, end, offset, exactMatchCount, newCarryCount };
+  if (mixed && (exactMatchCount < 4 || exactAssistants < (relaxed ? 2 : 1))) return reject('insufficient_exact');
+  return { messages, ord, step, live, carried, end, offset, exactMatchCount, newCarryCount, opening };
 }
 function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debug = false) {
   const old = prev?.historyCutoff ?? null;
@@ -5029,9 +5087,10 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
       : done(null, [], cutoffDiag);
 
   const project = () => {
+    const stats = debug && canMix ? {} : null;
     const reject = (stop, ch, extra) => {
       proj = { stop, ...(ch != null && { ch }), ...(mixed && { mode: mixed }),
-        ...(!mixed || debug ? extra : {}) };
+        ...stats, ...(!mixed || debug ? extra : {}) };
       return null;
     };
     if (canMix) {
@@ -5041,14 +5100,15 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
       if (meta.disabledChatIds?.has(activeId) || run.some((i) => clean[i].memo === activeId)) return reject('active');
     }
     const result = projectNumberedChapters(clean, run, prior, ids, meta, post, {
-      old, found, pinned, reject, debug, prevSourceHashes, mixed,
+      old, found, pinned, reject, debug, prevSourceHashes, mixed, stats,
       prevCarried: prev?.carriedChapterMemos || null,
     });
     if (!result) return;
     ({ messages: numbered, ord, step, live, carried } = result);
     if (mixed) {
       mixedEnd = result.end;
-      if (debug) proj = { mode: mixed, stop: 'ok', offset: result.offset,
+      pinned = result.opening;
+      if (debug) proj = { ...stats, mode: mixed, stop: 'ok', offset: result.offset,
         exact: result.exactMatchCount, newCarry: result.newCarryCount, priorCarry: carried.length - result.newCarryCount };
     }
   };
@@ -5066,6 +5126,7 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
 
   if (hash === prev?.lastRawHash) {
     if (hasStaleCarriedChapters(prev, meta)) return done(null, [], diag('stale_carry'));
+    if (old?.mixed && found >= 0 && !numbered) return done(null, [], diag('projection_failed'));
     return keep(diag('identical'));
   }
   if (old?.chapters && !chapters) return done(null, [], diag('shape_changed'));
@@ -5110,8 +5171,8 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
       } else {
         slideShift = shift;
         // Preserve adjacent pinned opening messages before the sliding suffix.
-        let k = 0;
-        while (k < j && before[k] === slideFp[k] && before[k + shift] !== slideFp[k]) k += 1;
+        let k = mixed ? pinned : 0;
+        while (!mixed && k < j && before[k] === slideFp[k] && before[k + shift] !== slideFp[k]) k += 1;
         slide = before.slice(k + shift).every((f, i) => f === slideFp[k + i]);
         if (slide) from = pinned = k;
         else slideStop = 'overlap_changed';
@@ -8036,6 +8097,70 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, 
   return pairs;
 }
 
+function pairMovedInteriorCards(alignments, prev, curr, prevPart, currPart, chatMessageIds) {
+  const prevChats = new Set(prevPart.chatIndices);
+  const currChats = new Set(currPart.chatIndices);
+  const unmatched = new Map();
+  let gap = 0;
+  for (const pair of alignments) {
+    if (pair.kind === 'removed') unmatched.set(prev[pair.prevIdx], { pair, gap });
+    else if (pair.kind === 'added') unmatched.set(curr[pair.currIdx], { pair, gap });
+    else if (prevChats.has(prev[pair.prevIdx].origIdx) && currChats.has(curr[pair.currIdx].origIdx)) {
+      gap += 1;
+    }
+  }
+
+  // Aligned copies can veto an ambiguous key, but only unmatched entries can move.
+  const cards = (entries, part, chats) => new Set(entries.filter(({ origIdx: i, msg: m }) =>
+    i > part.chatStart && i < part.chatEnd && !chats.has(i) && !part.rescuedAnchors.has(i) &&
+    m && !chatMessageIds.has(m.memo) && !hasMultimodal(m) && !cacheStamp(m) &&
+    !isJevcacheSyntheticMessage(m) && !isContinueMessage(m) &&
+    (m.removable !== true || isRemovableMemoryCard(m))
+  ));
+  const before = cards(prev, prevPart, prevChats);
+  const after = cards(curr, currPart, currChats);
+  const unique = (entries, edited) => {
+    const byKey = new Map();
+    for (const entry of entries) {
+      const m = entry.msg;
+      if (edited && (typeof m.content !== 'string' || m.content.length < MIN_ROLLING_CARD_CHARS)) continue;
+      const key = edited ? m.content.slice(0, 260) : messageFingerprint(m);
+      byKey.set(key, byKey.has(key) ? null : entry);
+    }
+    return byKey;
+  };
+
+  const match = (edited) => {
+    const targets = unique(after, edited);
+    let count = 0;
+    for (const [key, a] of unique(before, edited)) {
+      const b = targets.get(key);
+      const removed = unmatched.get(a);
+      const added = unmatched.get(b);
+      if (!removed || !added || removed.gap === added.gap) continue;
+      const distance = Math.abs((b.origIdx - currPart.chatStart) - (a.origIdx - prevPart.chatStart));
+      if (distance < 1 || distance > 8) continue;
+      const p = a.msg;
+      const c = b.msg;
+      if (p.role !== c.role || p.name !== c.name || p.memo !== c.memo) continue;
+      if (edited) {
+        const half = Math.ceil(Math.min(p.content.length, c.content.length) / 2);
+        if (p.content === c.content || !c.content.startsWith(p.content.slice(0, half))) continue;
+      }
+      added.pair.kind = edited ? 'modified' : 'same';
+      added.pair.prevIdx = removed.pair.prevIdx;
+      alignments.splice(alignments.indexOf(removed.pair), 1);
+      before.delete(a);
+      after.delete(b);
+      count += 1;
+    }
+    return count;
+  };
+  const interiorMovedExact = match(false);
+  const interiorMovedEdited = match(true);
+  return { interiorMovedExact, interiorMovedEdited };
+}
+
 /**
  * Detect when new chat turn messages (`delta = 1..6`) were inserted immediately BEFORE a
  * trailing block of shifted non-chat/memory cards inside `prefixMessages` (e.g. when a `[Memory]`
@@ -8367,6 +8492,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   let shiftedTailPairs = [];
   let shiftedTailInPrefix = 0;
   let anchorLastChat = false;
+  let canPairInterior = false;
 
   if (isSlidingWindow && prevZone.preChatMessages.length > 0) {
     // In sliding-window mode, ONLY `preChat` is frozen across turns; `currZone.chatMessages`
@@ -8425,6 +8551,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           shiftedTailPairs = matchMovingCards(prevZone, currZone, foundIdx, chatMessageIds, hidden?.size);
           shiftedTailInPrefix = shiftedTailPairs.length;
           anchorLastChat = shiftedTailInPrefix > 0 && prevZone.part.chatEnd === prevPrefixEnd - 1;
+          canPairInterior = prevZone.part.hasExplicitMarkers && currZone.part.hasExplicitMarkers;
         }
       } else if (isSlidingWindow) {
         currOverlapEnd = currZone.preChatMessages.length;
@@ -8515,6 +8642,11 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   );
 
   const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs, anchorLastChat);
+  const { interiorMovedExact, interiorMovedEdited } = canPairInterior
+    ? pairMovedInteriorCards(
+        alignments, prevCompareEntries, currCompareEntries, prevZone.part, currZone.part, chatMessageIds
+      )
+    : { interiorMovedExact: 0, interiorMovedEdited: 0 };
   const hunks = [];
   let changedChars = 0;
   let multimodalPenaltyCount = 0;
@@ -8762,6 +8894,8 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     changeRatio: changedChars / totalPrevChars,
     slidingWindow: isSlidingWindow,
     shiftedTailInPrefix,
+    interiorMovedExact,
+    interiorMovedEdited,
     prevPrefixLength: prevZone.prefixMessages.length,
     currOverlapPrefix,
     currChatMessages: currZone.chatMessages,
@@ -10500,11 +10634,11 @@ function recordJevStage(tracker, stageName, res, { fatal = false } = {}) {
 
   tracker.callCount += calls;
   tracker.latencyMs += lat;
+  tracker.inputTokens += inTok;
+  tracker.outputTokens += outTok;
+  tracker.costUsd += cost;
+  if (res.resolvedModel) tracker.resolvedModel = res.resolvedModel;
   if (res.ok) {
-    tracker.inputTokens += inTok;
-    tracker.outputTokens += outTok;
-    tracker.costUsd += cost;
-    if (res.resolvedModel) tracker.resolvedModel = res.resolvedModel;
     if (stageName === 'diff_decisions' && Array.isArray(res.decisions)) {
       tracker.decisions = res.decisions;
     } else if (stageName === 'tail_layout' && Array.isArray(res.decisions)) {
@@ -12868,6 +13002,12 @@ async function processTurnCore({
             changeRatio: Number((diffSum.changeRatio || 0).toFixed(4)),
             ...(diffSum.shiftedTailInPrefix > 0
               ? { shiftedTailInPrefix: diffSum.shiftedTailInPrefix }
+              : {}),
+            ...(settings?.debugLogging !== false && diffSum.interiorMovedExact > 0
+              ? { interiorMovedExact: diffSum.interiorMovedExact }
+              : {}),
+            ...(settings?.debugLogging !== false && diffSum.interiorMovedEdited > 0
+              ? { interiorMovedEdited: diffSum.interiorMovedEdited }
               : {}),
             ...(Array.isArray(diffSum.tailSlotStats) && diffSum.tailSlotStats.length > 0
               ? { tailSlotDiff: diffSum.tailSlotStats }

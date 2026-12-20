@@ -2,6 +2,8 @@ import { estimateTokens, hashText } from './config.js';
 import {
   cacheStamp,
   hasMultimodal,
+  isContinueMessage,
+  isJevcacheSyntheticMessage,
   isRemovableMemoryCard,
   messageFingerprint,
   multimodalFingerprint,
@@ -870,6 +872,70 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, 
   return pairs;
 }
 
+function pairMovedInteriorCards(alignments, prev, curr, prevPart, currPart, chatMessageIds) {
+  const prevChats = new Set(prevPart.chatIndices);
+  const currChats = new Set(currPart.chatIndices);
+  const unmatched = new Map();
+  let gap = 0;
+  for (const pair of alignments) {
+    if (pair.kind === 'removed') unmatched.set(prev[pair.prevIdx], { pair, gap });
+    else if (pair.kind === 'added') unmatched.set(curr[pair.currIdx], { pair, gap });
+    else if (prevChats.has(prev[pair.prevIdx].origIdx) && currChats.has(curr[pair.currIdx].origIdx)) {
+      gap += 1;
+    }
+  }
+
+  // Aligned copies can veto an ambiguous key, but only unmatched entries can move.
+  const cards = (entries, part, chats) => new Set(entries.filter(({ origIdx: i, msg: m }) =>
+    i > part.chatStart && i < part.chatEnd && !chats.has(i) && !part.rescuedAnchors.has(i) &&
+    m && !chatMessageIds.has(m.memo) && !hasMultimodal(m) && !cacheStamp(m) &&
+    !isJevcacheSyntheticMessage(m) && !isContinueMessage(m) &&
+    (m.removable !== true || isRemovableMemoryCard(m))
+  ));
+  const before = cards(prev, prevPart, prevChats);
+  const after = cards(curr, currPart, currChats);
+  const unique = (entries, edited) => {
+    const byKey = new Map();
+    for (const entry of entries) {
+      const m = entry.msg;
+      if (edited && (typeof m.content !== 'string' || m.content.length < MIN_ROLLING_CARD_CHARS)) continue;
+      const key = edited ? m.content.slice(0, 260) : messageFingerprint(m);
+      byKey.set(key, byKey.has(key) ? null : entry);
+    }
+    return byKey;
+  };
+
+  const match = (edited) => {
+    const targets = unique(after, edited);
+    let count = 0;
+    for (const [key, a] of unique(before, edited)) {
+      const b = targets.get(key);
+      const removed = unmatched.get(a);
+      const added = unmatched.get(b);
+      if (!removed || !added || removed.gap === added.gap) continue;
+      const distance = Math.abs((b.origIdx - currPart.chatStart) - (a.origIdx - prevPart.chatStart));
+      if (distance < 1 || distance > 8) continue;
+      const p = a.msg;
+      const c = b.msg;
+      if (p.role !== c.role || p.name !== c.name || p.memo !== c.memo) continue;
+      if (edited) {
+        const half = Math.ceil(Math.min(p.content.length, c.content.length) / 2);
+        if (p.content === c.content || !c.content.startsWith(p.content.slice(0, half))) continue;
+      }
+      added.pair.kind = edited ? 'modified' : 'same';
+      added.pair.prevIdx = removed.pair.prevIdx;
+      alignments.splice(alignments.indexOf(removed.pair), 1);
+      before.delete(a);
+      after.delete(b);
+      count += 1;
+    }
+    return count;
+  };
+  const interiorMovedExact = match(false);
+  const interiorMovedEdited = match(true);
+  return { interiorMovedExact, interiorMovedEdited };
+}
+
 /**
  * Detect when new chat turn messages (`delta = 1..6`) were inserted immediately BEFORE a
  * trailing block of shifted non-chat/memory cards inside `prefixMessages` (e.g. when a `[Memory]`
@@ -1201,6 +1267,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
   let shiftedTailPairs = [];
   let shiftedTailInPrefix = 0;
   let anchorLastChat = false;
+  let canPairInterior = false;
 
   if (isSlidingWindow && prevZone.preChatMessages.length > 0) {
     // In sliding-window mode, ONLY `preChat` is frozen across turns; `currZone.chatMessages`
@@ -1259,6 +1326,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
           shiftedTailPairs = matchMovingCards(prevZone, currZone, foundIdx, chatMessageIds, hidden?.size);
           shiftedTailInPrefix = shiftedTailPairs.length;
           anchorLastChat = shiftedTailInPrefix > 0 && prevZone.part.chatEnd === prevPrefixEnd - 1;
+          canPairInterior = prevZone.part.hasExplicitMarkers && currZone.part.hasExplicitMarkers;
         }
       } else if (isSlidingWindow) {
         currOverlapEnd = currZone.preChatMessages.length;
@@ -1349,6 +1417,11 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
   );
 
   const alignments = alignPrefixMessages(prevCompareMsgs, currCompareMsgs, anchorLastChat);
+  const { interiorMovedExact, interiorMovedEdited } = canPairInterior
+    ? pairMovedInteriorCards(
+        alignments, prevCompareEntries, currCompareEntries, prevZone.part, currZone.part, chatMessageIds
+      )
+    : { interiorMovedExact: 0, interiorMovedEdited: 0 };
   const hunks = [];
   let changedChars = 0;
   let multimodalPenaltyCount = 0;
@@ -1596,6 +1669,8 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     changeRatio: changedChars / totalPrevChars,
     slidingWindow: isSlidingWindow,
     shiftedTailInPrefix,
+    interiorMovedExact,
+    interiorMovedEdited,
     prevPrefixLength: prevZone.prefixMessages.length,
     currOverlapPrefix,
     currChatMessages: currZone.chatMessages,

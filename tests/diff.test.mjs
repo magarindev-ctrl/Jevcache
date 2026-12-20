@@ -165,6 +165,60 @@ test('v0.6.13: moving cards pair independently on both sides of the reply', () =
   assert.deepEqual(diff([card(1)], [pinned]).newTailMessages, [pinned, b, w]);
 });
 
+test('v0.6.15: interior moving depth cards pair across chat turns with preChat shift and strict exclusions', () => {
+  const turns = Array.from({ length: 13 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    memo: 't' + i,
+    content: 'Chat turn ' + i,
+  }));
+  const chatMessageIds = new Set(turns.map((m) => m.memo));
+  const body = '[Memory]\n' + 'Chronicle entry line.\n'.repeat(160);
+  const card = (suffix, extra = {}) => ({ role: 'system', content: body + suffix, ...extra });
+
+  // 1. Identical interior depth card moving +2 across chat turns, even when preChat length shifts by +10
+  const preA = [{ role: 'system', content: 'Rules' }];
+  const preB = [{ role: 'system', content: 'Rules' }, ...Array.from({ length: 10 }, (_, i) => ({ role: 'system', content: 'Extra lore ' + i }))];
+  const prevExact = [...preA, ...turns.slice(0, 4), card('Day 1'), ...turns.slice(4, 11)];
+  const currExact = [...preB, ...turns.slice(0, 6), card('Day 1'), ...turns.slice(6, 13)];
+  const dExact = extractPrefixDiff(prevExact, currExact, { chatMessageIds });
+  assert.equal(dExact.interiorMovedExact, 1);
+  assert.equal(dExact.interiorMovedEdited, 0);
+  assert.equal(dExact.hunks.filter((h) => !h.inPreChat).length, 0);
+
+  // 2. Edited large interior moving card becomes a tiny modified diff (no L4 added/removed bloat)
+  const prevEdit = [...preA, ...turns.slice(0, 4), card('Day 1'), ...turns.slice(4, 11)];
+  const currEdit = [...preA, ...turns.slice(0, 6), card('Day 2'), ...turns.slice(6, 13)];
+  const dEdit = extractPrefixDiff(prevEdit, currEdit, { chatMessageIds });
+  assert.equal(dEdit.interiorMovedExact, 0);
+  assert.equal(dEdit.interiorMovedEdited, 1);
+  assert.equal(dEdit.hunks.length, 1);
+  assert.equal(dEdit.hunks[0].changeKind, 'modified');
+  assert.equal(dEdit.hunks[0].afterText, 'Day 2');
+
+  // 3. Safety exclusions: cache-pinned, multimodal, ordinary removable, live chat UUID, stationary duplicate veto, far jump (>8)
+  const cases = [
+    [card('Day 1', { cachePoint: true }), card('Day 1', { cachePoint: true })],
+    [card('Day 1', { cache_control: { type: 'ephemeral' } }), card('Day 1', { cache_control: { type: 'ephemeral' } })],
+    [card('Day 1', { images: ['img'] }), card('Day 1', { images: ['img'] })],
+    [{ role: 'system', removable: true, content: 'Transient note\n' + 'x'.repeat(2500) }, { role: 'system', removable: true, content: 'Transient note\n' + 'x'.repeat(2500) }],
+  ];
+  for (const [pCard, cCard] of cases) {
+    const p = [...preA, ...turns.slice(0, 4), pCard, ...turns.slice(4, 11)];
+    const c = [...preA, ...turns.slice(0, 6), cCard, ...turns.slice(6, 13)];
+    const d = extractPrefixDiff(p, c, { chatMessageIds });
+    assert.equal(d.interiorMovedExact, 0);
+    assert.equal(d.interiorMovedEdited, 0);
+    assert.ok(d.hunks.some((h) => h.changeKind === 'added' || h.changeKind === 'removed'));
+  }
+
+  // Stationary aligned duplicate vetoes ambiguous move
+  const dupPrev = [...preA, turns[0], card('Dup'), ...turns.slice(1, 4), card('Dup'), ...turns.slice(4, 11)];
+  const dupCurr = [...preA, turns[0], card('Dup'), ...turns.slice(1, 6), card('Dup'), ...turns.slice(6, 13)];
+  const dDup = extractPrefixDiff(dupPrev, dupCurr, { chatMessageIds });
+  assert.equal(dDup.interiorMovedExact, 0);
+  assert.ok(dDup.hunks.some((h) => h.changeKind === 'added'));
+});
+
 test('blank changes in a large message never copy the document or lose a deletion', () => {
   const text = 'x'.repeat(93900) + '\n\n \n\nend';
   const pos = text.indexOf(' ');

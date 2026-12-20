@@ -1450,3 +1450,57 @@ test('v0.6.13: verified carries, retry, Continue, reroll, fail-open and DB inval
   assert.deepEqual(await send(req.currRawMessages), req.currRawMessages);
   assert.equal((await ctrl.getStats()).totalRequests, 4);
 });
+
+function partialTurn(last, prev, pin = false, toggle = '') {
+  const args = mixedTurn(last, prev);
+  let n = 0;
+  for (const m of args.currRawMessages.slice(2, -1)) {
+    if (m.role === 'user' && (Number(m.memo.slice(1)) % 2 === 1) !== (m.memo === toggle)) continue;
+    n += 1;
+    m.content = '<' + n + '>' + m.content + '</' + n + '>';
+  }
+  if (pin) {
+    args.currRawMessages.splice(2, 0, { role: 'user', memo: 'intro', content: 'welcome' });
+    args.chatMessageIds.add('intro');
+    args.chatMeta.chatIdToHash.set('intro', hashText('welcome'));
+  }
+  return args;
+}
+
+test('v0.6.15: partial user tags preserve verified openings through rollover', () => {
+  for (const pin of [false, true]) {
+    let prev;
+    for (let last = 12; last <= 22; last++) {
+      const args = partialTurn(last, prev, pin);
+      const v = mixedView(args);
+      if (prev) {
+        const first = last < 22 ? 10 : 19;
+        assert.deepEqual(v.state.historyCutoff, { key: 'id:u' + first, pinned: +pin, mixed: 'all' });
+        if (pin) assert.deepEqual(v.clean[2], args.currRawMessages[2]);
+        assert.equal(v.clean[2 + pin].memo, 'u' + first);
+        assert.ok(v.clean[3 + pin].content.startsWith(first === 10 ? '<15>' : '<28>'));
+        if (last === 13) assert.deepEqual(v.cutoffDiag.proj.plainUsers, [6 + pin, 6 + pin]);
+      }
+      prev = { ...v.state, lastRawMessages: v.clean, lastRawHash: rawMessagesHash(args.currRawMessages) };
+    }
+  }
+});
+
+test('v0.6.15: reject changed sources, malformed tags and overlap tag switches', async () => {
+  const base = (await processRequestTurn(partialTurn(12, null, true))).nextScopeState;
+  for (const [last, toggle] of [[13, 'u2'], [14, 'u3']]) {
+    assert.equal(mixedView(partialTurn(last, base, true, toggle)).cutoffDiag.proj.stop, 'tag_state');
+  }
+  const bad = partialTurn(13, base, true);
+  bad.currRawMessages.find((m) => m.memo === 'u11').content = '<01>bad';
+  assert.equal(mixedView(bad).cutoffDiag.proj.stop, 'open');
+  const cut = (await processRequestTurn(partialTurn(13, base, true))).nextScopeState;
+  for (const id of ['intro', 'u11']) {
+    const retry = partialTurn(13, cut, true);
+    retry.chatMeta.chatIdToHash.set(id, hashText('edited'));
+    assert.equal(mixedView(retry).state.historyCutoff, null);
+  }
+  const changed = partialTurn(14, cut, true);
+  changed.currRawMessages[2].cachePoint = true;
+  assert.equal(mixedView(changed).cutoffDiag.proj.stop, 'pinned');
+});

@@ -2718,8 +2718,51 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
 
   const lastPrevMemo = prev.at(-1).memo;
   const end = lastPrevMemo ? curr.findIndex((m) => m.memo === lastPrevMemo) : -1;
-  const start = Math.max(0, found);
   const shift = prev.length - end - 1;
+  let opening = mixed && old ? old.pinned : 0;
+  if (mixed && !old && shift > 0) {
+    while (
+      opening <= end &&
+      prev[opening].memo &&
+      prev[opening].memo === curr[opening].memo &&
+      !looksNumbered(prev[opening]) &&
+      !looksNumbered(curr[opening])
+    ) {
+      opening += 1;
+    }
+  }
+  const start = found >= 0 ? found : opening;
+  if (options.stats) {
+    const count = (role, tagged) =>
+      [prev, curr].map((list) =>
+        list.filter((m) => m.role === role && Boolean(parseChapterTag(m.content)) === tagged).length
+      );
+    Object.assign(options.stats, {
+      pinned: opening,
+      taggedUsers: count('user', true),
+      plainUsers: count('user', false),
+      taggedAssistants: count('assistant', true),
+    });
+  }
+  if (start < opening || opening > prev.length || opening > curr.length) return reject('pinned');
+  for (let i = 0; i < opening; i += 1) {
+    const p = prev[i];
+    const m = curr[i];
+    if (
+      !m.memo ||
+      p.memo !== m.memo ||
+      p.role !== m.role ||
+      looksNumbered(p) ||
+      looksNumbered(m) ||
+      messageFingerprint(p) !== messageFingerprint(m) ||
+      cacheStamp(p) !== cacheStamp(m) ||
+      !prevSourceHashes?.[m.memo] ||
+      prevSourceHashes[m.memo] !== meta.chatIdToHash.get(m.memo)
+    ) {
+      return reject('pinned', i + 1);
+    }
+  }
+  let relaxed = opening > 0 && mixed !== 'plain';
   const before = [];
   const after = [];
   const byMessage = new Map();
@@ -2742,7 +2785,7 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     for (let i = 0; i < list.length; i += 1) {
       const { role, memo } = list[i];
       // A dropped greeting may have no DB row. Never use it as overlap evidence.
-      if (mixed && !old && list === prev && i < shift && !meta.allChatIds.has(memo) && !prevSourceHashes?.[memo]) {
+      if (mixed && !old && list === prev && i >= opening && i < opening + shift && !meta.allChatIds.has(memo) && !prevSourceHashes?.[memo]) {
         continue;
       }
       if (role !== 'assistant' && !(mixed && role === 'user')) return reject('role', i + 1);
@@ -2754,6 +2797,11 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
       if (mixed) {
         const side = list === prev ? 'prev' : 'curr';
         if (typeof list[i].content !== 'string') return reject('metadata', i + 1);
+        if (i < opening) continue;
+        if (mixed === 'all' && role === 'user' && !tag && !looksNumbered(list[i])) {
+          relaxed = true;
+          continue;
+        }
         if (mixed === 'plain' || (mixed === 'assistant' && role === 'user')) {
           if (looksNumbered(list[i])) return reject('open', i + 1, { side, role });
           continue;
@@ -2807,7 +2855,7 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
   const live = [];
   const carried = [];
   let exactMatchCount = 0;
-  let exactAssistant = false;
+  let exactAssistants = 0;
   let newCarryCount = 0;
   const messages = clean.slice();
   for (let j = start; j < curr.length; j += 1) {
@@ -2817,6 +2865,7 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     if (j <= end && (p.memo !== m.memo || (mixed && p.role !== m.role))) return reject('memo', j + 1);
     let content = m.content;
     const tag = byMessage.get(m);
+    if (mixed && j <= end && byMessage.has(p) !== byMessage.has(m)) return reject('tag_state', j + 1);
     if (tag) {
       const { n, open, close } = tag;
       if (!Number.isSafeInteger(n + offset)) {
@@ -2840,7 +2889,7 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     }
     if (p.content === content) {
       exactMatchCount += 1;
-      if (m.role === 'assistant') exactAssistant = true;
+      if (m.role === 'assistant') exactAssistants += 1;
     } else {
       const prevHash = prevSourceHashes?.[m.memo];
       const currHash = meta?.chatIdToHash instanceof Map ? meta.chatIdToHash.get(m.memo) : null;
@@ -2892,8 +2941,8 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     if (p.name !== m.name) return reject('name', j + 1);
     if (messageFingerprint(p) !== messageFingerprint(projected)) return reject('metadata', j + 1);
   }
-  if (mixed && (exactMatchCount < 4 || !exactAssistant)) return reject('insufficient_exact');
-  return { messages, ord, step, live, carried, end, offset, exactMatchCount, newCarryCount };
+  if (mixed && (exactMatchCount < 4 || exactAssistants < (relaxed ? 2 : 1))) return reject('insufficient_exact');
+  return { messages, ord, step, live, carried, end, offset, exactMatchCount, newCarryCount, opening };
 }
 
 export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debug = false) {
@@ -3027,9 +3076,10 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
       : done(null, [], cutoffDiag);
 
   const project = () => {
+    const stats = debug && canMix ? {} : null;
     const reject = (stop, ch, extra) => {
       proj = { stop, ...(ch != null && { ch }), ...(mixed && { mode: mixed }),
-        ...(!mixed || debug ? extra : {}) };
+        ...stats, ...(!mixed || debug ? extra : {}) };
       return null;
     };
     if (canMix) {
@@ -3039,14 +3089,15 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
       if (meta.disabledChatIds?.has(activeId) || run.some((i) => clean[i].memo === activeId)) return reject('active');
     }
     const result = projectNumberedChapters(clean, run, prior, ids, meta, post, {
-      old, found, pinned, reject, debug, prevSourceHashes, mixed,
+      old, found, pinned, reject, debug, prevSourceHashes, mixed, stats,
       prevCarried: prev?.carriedChapterMemos || null,
     });
     if (!result) return;
     ({ messages: numbered, ord, step, live, carried } = result);
     if (mixed) {
       mixedEnd = result.end;
-      if (debug) proj = { mode: mixed, stop: 'ok', offset: result.offset,
+      pinned = result.opening;
+      if (debug) proj = { ...stats, mode: mixed, stop: 'ok', offset: result.offset,
         exact: result.exactMatchCount, newCarry: result.newCarryCount, priorCarry: carried.length - result.newCarryCount };
     }
   };
@@ -3064,6 +3115,7 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
 
   if (hash === prev?.lastRawHash) {
     if (hasStaleCarriedChapters(prev, meta)) return done(null, [], diag('stale_carry'));
+    if (old?.mixed && found >= 0 && !numbered) return done(null, [], diag('projection_failed'));
     return keep(diag('identical'));
   }
   if (old?.chapters && !chapters) return done(null, [], diag('shape_changed'));
@@ -3108,8 +3160,8 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
       } else {
         slideShift = shift;
         // Preserve adjacent pinned opening messages before the sliding suffix.
-        let k = 0;
-        while (k < j && before[k] === slideFp[k] && before[k + shift] !== slideFp[k]) k += 1;
+        let k = mixed ? pinned : 0;
+        while (!mixed && k < j && before[k] === slideFp[k] && before[k + shift] !== slideFp[k]) k += 1;
         slide = before.slice(k + shift).every((f, i) => f === slideFp[k + i]);
         if (slide) from = pinned = k;
         else slideStop = 'overlap_changed';

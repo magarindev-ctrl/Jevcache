@@ -621,40 +621,49 @@ export async function evaluateHunksWithJev({
   let totalOutputTokens = 0;
   let totalCostUsd = 0;
   let maxLatencyMs = 0;
-  let resolvedModel = resolveModelSlug(settings);
+  let resolvedModel = null;
+  let firstFailure = null;
 
   for (const { batch, res } of results) {
     maxLatencyMs = Math.max(maxLatencyMs, res.latencyMs || 0);
     if (!res.ok) {
-      return {
-        ok: false,
-        reason: res.reason,
-        httpStatus: res.httpStatus || null,
-        batchBytes: res.batchBytes,
-        error: res.error,
-        latencyMs: maxLatencyMs,
-        callCount: results.length,
-      };
+      firstFailure ??= res;
+      continue;
     }
     resolvedModel = res.resolvedModel || resolvedModel;
     totalInputTokens += res.usage?.inputTokens || 0;
     totalOutputTokens += res.usage?.outputTokens || 0;
     totalCostUsd += res.usage?.costUsd || 0;
 
+    if (firstFailure) continue;
     for (let i = 0; i < batch.length; i++) {
       decisions.push(interpretHunkDecision(batch[i], res.answers, i, settings));
     }
+  }
+
+  const usage = {
+    inputTokens: totalInputTokens,
+    outputTokens: totalOutputTokens,
+    costUsd: totalCostUsd,
+  };
+  if (firstFailure) {
+    return {
+      ok: false,
+      reason: firstFailure.reason,
+      httpStatus: firstFailure.httpStatus || null,
+      batchBytes: firstFailure.batchBytes,
+      error: firstFailure.error,
+      ...(totalInputTokens || totalOutputTokens || totalCostUsd ? { resolvedModel, usage } : {}),
+      latencyMs: maxLatencyMs,
+      callCount: results.length,
+    };
   }
 
   return {
     ok: true,
     decisions,
     resolvedModel,
-    usage: {
-      inputTokens: totalInputTokens,
-      outputTokens: totalOutputTokens,
-      costUsd: totalCostUsd,
-    },
+    usage,
     latencyMs: maxLatencyMs,
     batchBytes: Math.max(0, ...results.map(({ res }) => res.batchBytes || 0)),
     callCount: results.length,

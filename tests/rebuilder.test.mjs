@@ -2243,6 +2243,53 @@ const next = { role: 'user', memo: 'u2', content: 'Enter the courtyard' };
 const archive = sysCard('Archive of the northern kingdom. '.repeat(210));
 const footer = sysCard('Stay in character.');
 
+test('v0.6.15: identical interior depth-card move takes zero-hunk fast path with debug counters', async () => {
+  const turns = Array.from({ length: 13 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    memo: 'm' + i,
+    content: 'Turn ' + i,
+  }));
+  const chatMessageIds = new Set(turns.map((m) => m.memo));
+  const depthCard = { role: 'system', content: '[Memory]\n' + 'World history note.\n'.repeat(150) + 'Day 1' };
+  const prompt = (len, depthPos, card = depthCard) => [
+    rules,
+    ...turns.slice(0, depthPos),
+    card,
+    ...turns.slice(depthPos, len),
+  ];
+  let jevCalls = 0;
+  const evaluateJevFn = async () => {
+    jevCalls += 1;
+    return { ok: true, callCount: 1, decisions: [] };
+  };
+  for (const debugLogging of [true, false]) {
+    jevCalls = 0;
+    const settings = { ...DEFAULT_SETTINGS, debugLogging, tailOptimizationEnabled: false };
+    const base = await processRequestTurn({
+      scopeKey: 'interior-' + debugLogging,
+      currRawMessages: prompt(11, 4),
+      chatMessageIds,
+      apiKey: 'test',
+      settings,
+      evaluateJevFn,
+    });
+    const nextTurn = await processRequestTurn({
+      scopeKey: 'interior-' + debugLogging,
+      currRawMessages: prompt(13, 6),
+      prevScopeState: base.nextScopeState,
+      chatMessageIds,
+      apiKey: 'test',
+      settings,
+      evaluateJevFn,
+    });
+    assert.equal(nextTurn.outcome, 'fast_path');
+    assert.equal(jevCalls, 0);
+    assert.equal(nextTurn.messages.filter((m) => m.content === depthCard.content).length, 1);
+    assert.equal(nextTurn.diag.interiorMovedExact, debugLogging ? 1 : undefined);
+    assert.equal(nextTurn.diag.interiorMovedEdited, undefined);
+  }
+});
+
 test('v0.6.14: count only sent hunks and relocate the capped suffix', async () => {
   const { evaluateHunksWithJev } = await import('../src/jev-client.js');
   let sent = 0;
@@ -2267,6 +2314,37 @@ test('v0.6.14: count only sent hunks and relocate the capped suffix', async () =
   assert.ok(sent > 0 && sent < cards.length);
   assert.equal(r.summary.jevEvaluatedCount, sent);
   assert.equal(r.summary.relocatedCount, cards.length);
+});
+
+test('partial JEV failure preserves raw messages and accounts for successful batches', async () => {
+  const { evaluateHunksWithJev } = await import('../src/jev-client.js');
+  let calls = 0;
+  const fetchFn = async () => {
+    if (++calls === 2) return new Response(null, { status: 502 });
+    return Response.json({
+      model: 'jev-test', answers: {}, usage: { input_tokens: 500, output_tokens: 30, cost: 0.000021 },
+    });
+  };
+  const args = {
+    scopeKey: 'partial', chatMessageIds: new Set(['u1', 'a1', 'u2']), apiKey: 'test',
+    settings: { ...DEFAULT_SETTINGS, maxHunksPerBatch: 1 },
+    evaluateJevFn: (req) => evaluateHunksWithJev({ ...req, fetchFn }),
+  };
+  const base = await processRequestTurn({ ...args, currRawMessages: [rules, start] });
+  const raw = [rules, sysCard('Day 2'), sysCard('HP 80'), sysCard('Rain'), start, reply, next];
+  const { outcome, messages, jevResult } = await processRequestTurn({
+    ...args, prevScopeState: base.nextScopeState, currRawMessages: raw,
+  });
+  assert.equal(outcome, 'fail_open');
+  assert.deepEqual(messages, raw);
+  assert.equal(jevResult.ok, false);
+  assert.equal(jevResult.callCount, 3);
+  assert.equal(jevResult.httpStatus, 502);
+  assert.equal(jevResult.resolvedModel, 'jev-test');
+  assert.deepEqual(jevResult.usage, { inputTokens: 1000, outputTokens: 60, costUsd: 0.000042 });
+  assert.equal(jevResult.stages[0].inputTokens, 1000);
+  assert.equal(jevResult.stages[0].costUsd, 0.000042);
+  assert.deepEqual(jevResult.decisions, []);
 });
 
 function tailTurns(settings = {}) {

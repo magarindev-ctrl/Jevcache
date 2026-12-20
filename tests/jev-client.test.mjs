@@ -322,6 +322,42 @@ test('evaluateHunksWithJev runs batches and aggregates usage and cost', async ()
   assert.equal(res.usage.costUsd, 0.000021);
 });
 
+function evaluateBatchResponses(...responses) {
+  return evaluateHunksWithJev({
+    hunks: responses.map((_, i) => ({ id: 'h' + i })),
+    apiKey: 'test',
+    settings: { ...DEFAULT_SETTINGS, maxHunksPerBatch: 1 },
+    fetchFn: async () => responses.shift(),
+  });
+}
+
+test('evaluateHunksWithJev counts usage before and after a failed batch', async () => {
+  const res = await evaluateBatchResponses(
+    Response.json({ model: 'jev-a', answers: {}, usage: { input_tokens: 500, output_tokens: 30, cost: 0.000021 } }),
+    new Response('Bad gateway', { status: 502 }),
+    Response.json({ model: 'jev-b', answers: {}, usage: { input_tokens: 1000, output_tokens: 40, cost: 0.000042 } })
+  );
+  assert.equal(res.ok, false);
+  assert.equal(res.callCount, 3);
+  assert.equal(res.httpStatus, 502);
+  assert.deepEqual(res.usage, { inputTokens: 1500, outputTokens: 70, costUsd: 0.000063 });
+  assert.equal(res.resolvedModel, 'jev-b');
+  assert.equal(res.decisions, undefined);
+});
+
+test('evaluateHunksWithJev reports the first error without usage or model when all batches fail', async () => {
+  const res = await evaluateBatchResponses(
+    new Response('first', { status: 500 }),
+    new Response('second', { status: 500 })
+  );
+  assert.equal(res.ok, false);
+  assert.equal(res.callCount, 2);
+  assert.equal(res.httpStatus, 500);
+  assert.equal(res.error, 'first');
+  assert.equal(res.usage, undefined);
+  assert.equal(res.resolvedModel, undefined);
+});
+
 test('chunkHunksForJev respects maxBatches budget by widening batch size without dropping hunks', () => {
   const hunks = Array.from({ length: 14 }, (_, i) => ({ id: `h_${i}` }));
   const batches1 = chunkHunksForJev(hunks, { maxHunksPerBatch: 8 }, 1);

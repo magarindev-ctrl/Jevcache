@@ -985,11 +985,11 @@ function recordJevStage(tracker, stageName, res, { fatal = false } = {}) {
 
   tracker.callCount += calls;
   tracker.latencyMs += lat;
+  tracker.inputTokens += inTok;
+  tracker.outputTokens += outTok;
+  tracker.costUsd += cost;
+  if (res.resolvedModel) tracker.resolvedModel = res.resolvedModel;
   if (res.ok) {
-    tracker.inputTokens += inTok;
-    tracker.outputTokens += outTok;
-    tracker.costUsd += cost;
-    if (res.resolvedModel) tracker.resolvedModel = res.resolvedModel;
     if (stageName === 'diff_decisions' && Array.isArray(res.decisions)) {
       tracker.decisions = res.decisions;
     } else if (stageName === 'tail_layout' && Array.isArray(res.decisions)) {
@@ -3355,6 +3355,12 @@ async function processTurnCore({
             changeRatio: Number((diffSum.changeRatio || 0).toFixed(4)),
             ...(diffSum.shiftedTailInPrefix > 0
               ? { shiftedTailInPrefix: diffSum.shiftedTailInPrefix }
+              : {}),
+            ...(settings?.debugLogging !== false && diffSum.interiorMovedExact > 0
+              ? { interiorMovedExact: diffSum.interiorMovedExact }
+              : {}),
+            ...(settings?.debugLogging !== false && diffSum.interiorMovedEdited > 0
+              ? { interiorMovedEdited: diffSum.interiorMovedEdited }
               : {}),
             ...(Array.isArray(diffSum.tailSlotStats) && diffSum.tailSlotStats.length > 0
               ? { tailSlotDiff: diffSum.tailSlotStats }
