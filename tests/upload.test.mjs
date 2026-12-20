@@ -217,6 +217,9 @@ test('HTTP fail-open still uploads a low prefix', async () => {
   await flush();
   assert.equal(uploads.length, 1);
   assert.equal(uploads[0].logs[0].details.reason, 'http_error');
+  const stage = uploads[0].logs[0].details.jev.stages[0];
+  assert.equal(stage.httpStatus, 500);
+  assert.ok(stage.batchBytes > 0);
   assert.equal(uploads[0].meta.reason, 'low_prefix');
 });
 
@@ -231,6 +234,23 @@ test('wire-only prefix drop triggers even with a high cache hit', async () => {
   await report([{ role: 'system', content: 'extra' }, ...replay], 90);
   assert.equal(sent[0].meta.metrics.outboundPrefixCharPct, 100);
   assert.equal(sent[0].meta.metrics.wirePrefixCharPct, 0);
+});
+
+test('v0.6.14: [79] a stale wire across a gap cannot trigger low_prefix', async () => {
+  const { ctrl, report, sent } = fixture();
+  await ctrl.saveSettings({ autoUploadLogs: true });
+  await ctrl.saveApiKey('local-only');
+  await ctrl.requestFetchLogsPermission();
+  await report(await ctrl.handleBeforeRequest(changed), 0);
+  const missed = [user('a'.repeat(97))];
+  await ctrl.handleBeforeRequest(missed);
+  const reply = { role: 'assistant', memo: 'r', content: 'ok' };
+  await report(await ctrl.handleBeforeRequest([...missed, reply, user('c')]), 96);
+  const [usage, req] = await ctrl.getLogs();
+  assert.equal(req.details.diag.prefix.prefixCharPct, 97);
+  assert.equal(usage.details.hitPct, 96);
+  assert.equal(usage.details.wirePrefixCharPct, null);
+  assert.equal(sent.length, 0);
 });
 
 test('low outbound prefix waits for telemetry, including a failed match', async (t) => {

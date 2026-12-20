@@ -3363,7 +3363,14 @@ export async function resolveChatScope(api, messages, settings) {
         lorebookCatalogLoaded = true;
         for (const e of source) {
           if (typeof e?.content !== 'string') continue;
-          const sig = JSON.stringify([e.id ?? null, e.comment ?? null, e.key ?? null, e.content]);
+          const sig = JSON.stringify([
+            ...[e.id, e.comment, e.key, e.secondkey, e.folder].map((v) => String(v ?? '').trim()),
+            e.mode ?? '',
+            Boolean(e.alwaysActive),
+            Boolean(e.selective),
+            Number(e.activationPercent),
+            e.content.replace(/\r\n?/g, '\n').trim(),
+          ]);
           if (seenEntrySig.has(sig)) continue;
           seenEntrySig.add(sig);
           if (needDynamicLorebooks) lorebookEntries.push(e);

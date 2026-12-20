@@ -2243,6 +2243,32 @@ const next = { role: 'user', memo: 'u2', content: 'Enter the courtyard' };
 const archive = sysCard('Archive of the northern kingdom. '.repeat(210));
 const footer = sysCard('Stay in character.');
 
+test('v0.6.14: count only sent hunks and relocate the capped suffix', async () => {
+  const { evaluateHunksWithJev } = await import('../src/jev-client.js');
+  let sent = 0;
+  const args = {
+    scopeKey: 'capped', chatMessageIds: new Set(['u1', 'a1', 'u2']), apiKey: 'test',
+    settings: { ...DEFAULT_SETTINGS, maxJevCallsPerTurn: 1, maxStateBytes: 4000 },
+    evaluateJevFn: (req) => evaluateHunksWithJev({
+      ...req,
+      fetchFn: async (_, { body }) => {
+        sent += JSON.parse(body).state.hunks.length;
+        return { ok: true, json: async () => ({ answers: {} }) };
+      },
+    }),
+  };
+  const base = await processRequestTurn({ ...args, currRawMessages: [rules, start] });
+  const cards = Array.from({ length: 6 }, (_, i) => sysCard('New directive ' + i));
+  const r = await processRequestTurn({
+    ...args, prevScopeState: base.nextScopeState,
+    currRawMessages: [rules, ...cards, start, reply, next],
+  });
+  assert.equal(r.diag.hunkCount, cards.length);
+  assert.ok(sent > 0 && sent < cards.length);
+  assert.equal(r.summary.jevEvaluatedCount, sent);
+  assert.equal(r.summary.relocatedCount, cards.length);
+});
+
 function tailTurns(settings = {}) {
   let calls = 0;
   const run = (currRawMessages, prevScopeState = null, chatMeta = null) => processRequestTurn({

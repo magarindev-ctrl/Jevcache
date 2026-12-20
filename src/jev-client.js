@@ -157,13 +157,33 @@ export function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = nu
     }
 
     const totalBytes = utf8ByteLength(JSON.stringify({ model, state, questions }));
-    if (totalBytes <= maxBytes || previewBudget <= 120) {
-      break;
-    }
+    if (totalBytes <= maxBytes) return { model, state, questions };
     previewBudget = Math.max(120, Math.floor(previewBudget * 0.55));
   }
 
-  return { model, state, questions };
+  const payload = { model, state, questions };
+  const fits = () => utf8ByteLength(JSON.stringify(payload)) <= maxBytes;
+
+  // Keep the decision schema and changed text before spending bytes on context.
+  delete state.promptStability3Turns;
+  for (const h of state.hunks) {
+    delete h.threeTurnHistory;
+    delete h.contextBefore;
+    delete h.contextAfter;
+    delete h.hints;
+  }
+  if (!fits()) {
+    for (const h of state.hunks) {
+      for (const c of Object.values(h.candidates)) delete c.preview;
+    }
+  }
+  while (!fits()) {
+    if (state.hunks.length <= 1) return null;
+    state.hunks.pop();
+    const prefix = `h${state.hunks.length}_`;
+    for (const key of Object.keys(questions)) if (key.startsWith(prefix)) delete questions[key];
+  }
+  return payload;
 }
 
 export function chunkHunksForJev(hunks, settings, maxBatches = 4) {
@@ -260,6 +280,7 @@ export async function callJevDecisions({
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   let timer = null;
   let timedOut = false;
+  let batchBytes;
 
   const deadline =
     timeoutMs > 0
@@ -296,11 +317,13 @@ export async function callJevDecisions({
           };
 
   try {
+    const body = JSON.stringify({ model: resolvedModelName, state, questions });
+    batchBytes = utf8ByteLength(body);
     const response = await bounded(
       fetcher(endpoint, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ model: resolvedModelName, state, questions }),
+        body,
         ...(controller ? { signal: controller.signal } : {}),
       })
     );
@@ -350,6 +373,7 @@ export async function callJevDecisions({
         ok: false,
         reason,
         httpStatus: status,
+        batchBytes,
         error: redactString(String(apiMsg)),
         latencyMs,
       };
@@ -360,6 +384,7 @@ export async function callJevDecisions({
         ok: false,
         reason: 'invalid_response',
         httpStatus: status,
+        batchBytes,
         error: `${providerLabel} 응답에 answers 필드가 없습니다.`,
         latencyMs,
       };
@@ -379,6 +404,7 @@ export async function callJevDecisions({
 
     return {
       ok: true,
+      batchBytes,
       id: data.id || null,
       apiProvider: resolvedProvider,
       resolvedModel: String(data.model || resolvedModelName),
@@ -403,6 +429,7 @@ export async function callJevDecisions({
     const isAbort = timedOut || err?.name === 'AbortError';
     return {
       ok: false,
+      batchBytes,
       reason: isAbort ? 'timeout' : 'network_error',
       error: redactString(isAbort ? `${providerLabel} 요청 시간 초과 (${timeoutMs}ms)` : err?.message || String(err)),
       latencyMs,
@@ -561,9 +588,20 @@ export async function evaluateHunksWithJev({
 
   const provider = resolveApiProvider(settings);
   const endpointUrl = resolveApiEndpoint(settings);
+  // Only consume hunks actually sent. The rebuilder handles any unsent suffix.
+  const planned = [];
+  let cursor = 0;
+  const limit = Math.max(1, Math.trunc(Number(maxBatches) || 4));
+  while (cursor < hunks.length && planned.length < limit) {
+    const batch = hunks.slice(cursor, cursor + batches[0].length);
+    const payload = buildDecisionBatchPayload(batch, settings, threeTurnProfile);
+    if (!payload) return { ok: false, reason: 'payload_too_large', callCount: 0 };
+    batch.length = payload.state.hunks.length;
+    cursor += batch.length;
+    planned.push({ batch, payload });
+  }
   const results = await Promise.all(
-    batches.map((batch) => {
-      const payload = buildDecisionBatchPayload(batch, settings, threeTurnProfile);
+    planned.map(({ batch, payload }) => {
       return callJevDecisions({
         apiKey,
         provider,
@@ -592,6 +630,7 @@ export async function evaluateHunksWithJev({
         ok: false,
         reason: res.reason,
         httpStatus: res.httpStatus || null,
+        batchBytes: res.batchBytes,
         error: res.error,
         latencyMs: maxLatencyMs,
         callCount: results.length,
@@ -617,6 +656,7 @@ export async function evaluateHunksWithJev({
       costUsd: totalCostUsd,
     },
     latencyMs: maxLatencyMs,
+    batchBytes: Math.max(0, ...results.map(({ res }) => res.batchBytes || 0)),
     callCount: results.length,
   };
 }
@@ -884,6 +924,7 @@ export async function evaluateTailLayoutWithJev({
       httpStatus: res.httpStatus || null,
       error: res.error,
       latencyMs: res.latencyMs || 0,
+      batchBytes: res.batchBytes,
       callCount: 1,
     };
   }
@@ -945,6 +986,7 @@ export async function evaluateTailLayoutWithJev({
       costUsd: res.usage?.costUsd || 0,
     },
     latencyMs: res.latencyMs || 0,
+    batchBytes: res.batchBytes,
     callCount: 1,
   };
 }
@@ -1136,6 +1178,7 @@ export async function evaluateTailRefinementWithJev({
       httpStatus: res.httpStatus || null,
       error: res.error,
       latencyMs: res.latencyMs || 0,
+      batchBytes: res.batchBytes,
       callCount: 1,
     };
   }
@@ -1154,6 +1197,7 @@ export async function evaluateTailRefinementWithJev({
       costUsd: res.usage?.costUsd || 0,
     },
     latencyMs: res.latencyMs || 0,
+    batchBytes: res.batchBytes,
     callCount: 1,
   };
 }

@@ -105,13 +105,13 @@ function teleMergedSegIndex(rawIndex, leadSys) {
   return rawIndex - leadSys + 2;
 }
 
-function teleCollapseLeadSystemSnap(snap) {
+function teleCollapseLeadSystemSnap(snap, joiner = '\n\n') {
   const leadSys = teleLeadSystemCount(snap);
   if (leadSys <= 1) return snap;
   const mergedText = snap
     .slice(0, leadSys)
     .map((m) => m.text)
-    .join('\n\n');
+    .join(joiner);
   const mergedMsg = { role: 'system', content: mergedText };
   const mergedPin = snap
     .slice(0, leadSys)
@@ -130,8 +130,7 @@ function teleCollapseLeadSystemSnap(snap) {
   ];
 }
 
-function teleCollapseGeminiSnap(snap, joiner = '\n') {
-  const base = teleCollapseLeadSystemSnap(snap);
+function teleCollapseRoles(base, joiner = '\n') {
   const out = [];
   for (let i = 0; i < base.length;) {
     const first = base[i];
@@ -157,6 +156,18 @@ function teleCollapseGeminiSnap(snap, joiner = '\n') {
     i = end;
   }
   return out;
+}
+
+// OpenAI-compatible hosts can join both the system header and adjacent text with LF.
+function* teleOpenAIForms(snap, merged) {
+  const roles = teleCollapseRoles(merged);
+  if (roles.length < merged.length) yield roles;
+  if (merged !== snap) {
+    yield merged;
+    const single = teleCollapseLeadSystemSnap(snap, '\n');
+    yield single;
+    if (roles.length < merged.length) yield teleCollapseRoles(single);
+  }
 }
 
 function teleSeqHash(snap) {
@@ -778,6 +789,21 @@ function teleBuildAttemptAnchors(snap) {
     }
   }
   return anchors;
+}
+
+function teleAnchorOverlap(att, { wire, wireAnchors }) {
+  const score = (anchors) => {
+    let n = 0;
+    for (const a of wireAnchors) if (anchors.has(a)) n++;
+    return n;
+  };
+  let best = score(att.anchors);
+  if (wire.format === 'openai') {
+    for (const anchors of att.openAIForms.values()) best = Math.max(best, score(anchors));
+  } else if (wire.format === 'gemini') {
+    for (const anchors of att.geminiAnchors) best = Math.max(best, score(anchors));
+  }
+  return best;
 }
 
 function teleIsOwnSystemOneUrl(url, customUrl) {
@@ -1567,6 +1593,7 @@ export function createCacheTelemetry({
   const matchesExact = (att, format, wireSeqHash, wireMergedHash) =>
     att.seqHash === wireSeqHash ||
     att.mergedSeqHash === wireMergedHash ||
+    (format === 'openai' && att.openAIForms.has(wireSeqHash)) ||
     (format === 'gemini' && att.geminiSeqHashes.has(wireSeqHash));
 
   const resolveCandidates = (wireEntries, preferredScopeKey, reservedPendingAttempts) => {
@@ -1633,14 +1660,13 @@ export function createCacheTelemetry({
       if (assigned.has(i) || ambiguousEntries.has(i)) continue;
       const cand = wireEntries[i];
       if (cand.wireAnchors.size < 2) continue;
+      // Short auxiliary calls often copy both the system and the last user message.
+      if (cand.wire.messages.length === 2 && ['openai', 'gemini'].includes(cand.wire.format)) continue;
 
       const scored = [];
       for (const att of remainingAttempts.values()) {
         if (!withinAttemptTime(att, cand.ts)) continue;
-        let overlap = 0;
-        for (const a of cand.wireAnchors) {
-          if (att.anchors.has(a)) overlap += 1;
-        }
+        const overlap = teleAnchorOverlap(att, cand);
         if (overlap >= 2) {
           scored.push({ att, overlap });
         }
@@ -1830,8 +1856,10 @@ export function createCacheTelemetry({
 
     if (isTelemetryActive()) {
       const mergedSnap = teleCollapseLeadSystemSnap(snap);
+      const geminiForms = TELE_GEMINI_JOINERS.map((joiner) => teleCollapseRoles(mergedSnap, joiner));
       const attempt = {
         attempt: attemptSeq,
+        prevScopeAttempt: latestAttemptByScope.get(scopeKey),
         badgeId,
         room,
         scopeKey,
@@ -1842,14 +1870,20 @@ export function createCacheTelemetry({
         snap,
         seqHash: teleSeqHash(snap),
         mergedSeqHash: teleSeqHash(mergedSnap),
-        geminiSeqHashes: new Set(
-          TELE_GEMINI_JOINERS.map((joiner) => teleSeqHash(teleCollapseGeminiSnap(mergedSnap, joiner)))
-        ),
+        geminiSeqHashes: new Set(geminiForms.map(teleSeqHash)),
+        geminiAnchors: geminiForms.map(teleBuildAttemptAnchors),
         anchors: teleBuildAttemptAnchors(snap),
+        openAIForms: new Map(),
         chatId: null,
         msgKey: null,
         loggedUnavailable: false,
       };
+      for (const form of teleOpenAIForms(snap, mergedSnap)) {
+        const hash = teleSeqHash(form);
+        if (hash !== attempt.seqHash && !attempt.openAIForms.has(hash)) {
+          attempt.openAIForms.set(hash, teleBuildAttemptAnchors(form));
+        }
+      }
       setBounded(pendingAttempts, attempt.attempt, attempt, MAX_PENDING_ATTEMPTS);
       latestAttemptByScope.set(scopeKey, attempt.attempt);
     }
@@ -2015,15 +2049,13 @@ export function createCacheTelemetry({
           for (let i = wireEntries.length - 1; i >= 0; i -= 1) {
             const owner = resolution.assigned.get(i);
             if (owner && owner !== att) continue;
-            const { wire, wireSnap, wireAnchors, ts } = wireEntries[i];
+            const { wire, wireSnap, ts } = wireEntries[i];
             if (!owner && diag.wireShapes.length < 3) {
               diag.wireShapes.push([wire.format, wireSnap.length, teleLeadSystemCount(wireSnap)]);
             }
             if (!withinAttemptTime(att, ts)) continue;
             diag.timePass += 1;
-            let overlap = 0;
-            for (const a of wireAnchors) if (att.anchors.has(a)) overlap += 1;
-            diag.maxOverlap = Math.max(diag.maxOverlap, overlap);
+            diag.maxOverlap = Math.max(diag.maxOverlap, teleAnchorOverlap(att, wireEntries[i]));
           }
           return diag;
         };
@@ -2056,10 +2088,16 @@ export function createCacheTelemetry({
           pendingAttempts.delete(att.attempt);
           matchedCount += 1;
 
-          const prevWireSnap = previousWire.get(att.scopeKey) || null;
-          const wireComp = compareOutboundPrefix(prevWireSnap, wireSnap);
-          if (usage.promptTokens !== 0) {
-            setBounded(previousWire, att.scopeKey, wireSnap, MAX_SNAPSHOT_ROOMS);
+          const prev = previousWire.get(att.scopeKey);
+          const prior = prev && prev.throughAttempt === att.prevScopeAttempt ? prev.snap : null;
+          const wireComp = compareOutboundPrefix(prior, wireSnap);
+          const advances = !prev || att.attempt > prev.throughAttempt;
+          if (advances) {
+            // A zero-token response bridges consecutive attempts, never a missing wire.
+            setBounded(previousWire, att.scopeKey, {
+              throughAttempt: att.attempt,
+              snap: usage.promptTokens === 0 ? prior : wireSnap,
+            }, MAX_SNAPSHOT_ROOMS);
           }
 
           const emittedCmp = compareOutboundPrefix(att.snap, wireSnap);
@@ -2072,10 +2110,13 @@ export function createCacheTelemetry({
           let emittedToWireFirstDiff = collapsedLead
             ? compareOutboundPrefix(collapsedLead, wireSnap).firstDiff
             : emittedCmp.firstDiff;
-          if (wire.format === 'gemini' && emittedToWireFirstDiff) {
+          if (emittedToWireFirstDiff && (wire.format === 'gemini' || wire.format === 'openai')) {
             // Keep the longest matching wire prefix so sibling edits remain visible.
-            for (const joiner of TELE_GEMINI_JOINERS) {
-              const normalized = teleCollapseGeminiSnap(collapsedLead || att.snap, joiner);
+            const base = collapsedLead || teleCollapseLeadSystemSnap(att.snap);
+            const forms = wire.format === 'openai'
+              ? teleOpenAIForms(att.snap, base)
+              : TELE_GEMINI_JOINERS.map((joiner) => teleCollapseRoles(base, joiner));
+            for (const normalized of forms) {
               const { firstDiff } = compareOutboundPrefix(normalized, wireSnap);
               const best = emittedToWireFirstDiff;
               if (
@@ -2107,7 +2148,7 @@ export function createCacheTelemetry({
           };
           // Publish completed badge synchronously right alongside pendingAttempts.delete()
           // so a scoped chat output listener firing during async storage writes never misses it.
-          setBounded(lastCompletedByScope, att.scopeKey, completedBadge, MAX_SNAPSHOT_ROOMS);
+          if (advances) setBounded(lastCompletedByScope, att.scopeKey, completedBadge, MAX_SNAPSHOT_ROOMS);
           if (hasBoundIdentity && isBadgeActive() && epoch === configEpoch) {
             // Refresh an active preview without reopening a pill closed by a tap or timeout.
             const state = domBadgeState.get(getBadgeIdentity(completedBadge));
@@ -2367,6 +2408,8 @@ export function createCacheTelemetry({
       else clearScanTimers();
       pendingAttempts.clear();
       latestAttemptByScope.clear();
+      previousWire.clear();
+      lastCompletedByScope.clear();
     } else if (!prevActive && nextActive && permissionState === 'granted' && pendingAttempts.size === 0) {
       void snapshotWatermark();
     }

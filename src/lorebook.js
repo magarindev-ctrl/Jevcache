@@ -37,7 +37,7 @@ const PROBABILITY_DECORATOR_RE = /^@@{1,2}probability\s+(\d+(?:\.\d+)?)\s*$/i;
 const CONDITIONAL_ACTIVATION_DECORATOR_RE =
   /^@@{1,2}(?:activate_only_after|activate_only_every|dont_activate)(?:\s|$)/i;
 const CBS_ANY_RE = /\{\{[\s\S]*?\}\}|<(?:user|char)>/i;
-const CBS_DYNAMIC_RE = /\{\{(?!(?:char|user)\}\})[\s\S]*?\}\}/i;
+const CBS_DYNAMIC_RE = /\{\{(?!\s*(?:char|user|br|newline|space|trim)\s*\}\})[\s\S]*?\}\}/i;
 
 const NON_ISOLATABLE_PRECHAT_MEMOS = new Set([
   'NewChat',
@@ -457,6 +457,7 @@ export function collectDynamicLorebookCatalog(rawEntries, diag = null) {
   if (!Array.isArray(rawEntries) || rawEntries.length === 0) return [];
   const baseCounts = new Map();
   const staged = [];
+  const seenTemplateKey = new Set();
 
   for (const raw of rawEntries) {
     const firstPass = normalizeLorebookEntry(raw);
@@ -469,13 +470,15 @@ export function collectDynamicLorebookCatalog(rawEntries, diag = null) {
       if (diag) diag.lbCbsUnsafe += 1;
       continue;
     }
+    const dedupSig = `${firstPass.logicalKey}:${firstPass.templateHash}`;
+    if (seenTemplateKey.has(dedupSig)) continue;
+    seenTemplateKey.add(dedupSig);
     const prevCount = baseCounts.get(firstPass.logicalKey) || 0;
     baseCounts.set(firstPass.logicalKey, prevCount + 1);
     staged.push({ raw, firstPass, occ: prevCount });
   }
 
   const catalog = [];
-  const seenTemplateKey = new Set();
   for (const item of staged) {
     const needsDisambig = (baseCounts.get(item.firstPass.logicalKey) || 0) > 1;
     const norm = needsDisambig
@@ -484,9 +487,6 @@ export function collectDynamicLorebookCatalog(rawEntries, diag = null) {
         })
       : item.firstPass;
     if (!norm) continue;
-    const dedupSig = `${norm.logicalKey}:${norm.templateHash}`;
-    if (seenTemplateKey.has(dedupSig)) continue;
-    seenTemplateKey.add(dedupSig);
     catalog.push(norm);
   }
 
@@ -1400,7 +1400,7 @@ export function evaluateLorebookPoolTransition(
   prevPool,
   extractedEntries,
   settings,
-  { epochId = null, readOnly = false, warmPoolHashes = null } = {}
+  { epochId = null, readOnly = false, warmPoolHashes = null, diag = null } = {}
 ) {
   const basePool =
     prevPool && typeof prevPool === 'object' && prevPool.seenByKey
@@ -1410,6 +1410,21 @@ export function evaluateLorebookPoolTransition(
     basePool.epochId = epochId;
   }
 
+  const poolEnabled = settings?.lorebookPoolEnabled !== false;
+  const minPoolTokens = Number(
+    settings?.lorebookPoolMinTokens ?? DEFAULT_SETTINGS.lorebookPoolMinTokens
+  );
+  if (diag) {
+    Object.assign(diag, {
+      enabled: poolEnabled,
+      minTok: minPoolTokens,
+      belowMin: 0,
+      unstableId: 0,
+      firstSeen: 0,
+      mutated: 0,
+      poolLimit: 0,
+    });
+  }
   const entries = Array.isArray(extractedEntries) ? extractedEntries : [];
   if (entries.length === 0) {
     return {
@@ -1424,10 +1439,6 @@ export function evaluateLorebookPoolTransition(
     };
   }
 
-  const poolEnabled = settings?.lorebookPoolEnabled !== false;
-  const minPoolTokens = Number(
-    settings?.lorebookPoolMinTokens ?? DEFAULT_SETTINGS.lorebookPoolMinTokens
-  );
   const maxPoolTokens = Number(
     settings?.maxLorebookPoolTokens ?? DEFAULT_SETTINGS.maxLorebookPoolTokens
   );
@@ -1455,13 +1466,22 @@ export function evaluateLorebookPoolTransition(
     // Only the first rendering of a key can promote. Later distinct hashes are mutations.
     if (activeLogicalKeys.has(item.logicalKey)) continue;
     activeLogicalKeys.add(item.logicalKey);
-    if (readOnly || !poolEnabled || item.poolEligible === false) continue;
-    if (tokens < minPoolTokens || tokens > maxPoolTokens) continue;
+    if (readOnly || !poolEnabled) continue;
     const rec = basePool.seenByKey[item.logicalKey];
+    if (item.poolEligible === false || tokens < minPoolTokens || tokens > maxPoolTokens) {
+      if (diag && (!rec?.poolLabel || isMutated(rec, item.renderedHash))) {
+        if (item.poolEligible === false) diag.unstableId++;
+        else if (tokens < minPoolTokens) diag.belowMin++;
+        else diag.poolLimit++;
+      }
+      continue;
+    }
     const eligible = rec
       ? !rec.poolLabel && !rec.poolInvalidated && !isMutated(rec, item.renderedHash)
       : warmPoolHashes instanceof Map && warmPoolHashes.get(item.logicalKey) === item.renderedHash;
     if (eligible) candidates.push({ i, tokens });
+    else if (diag && !rec) diag.firstSeen++;
+    else if (diag && (rec.poolInvalidated || isMutated(rec, item.renderedHash))) diag.mutated++;
   }
 
   // P1-LB-R5: Rebase (`lorebook_pool_limit`) can only reclaim space when the previous Epoch's pool
@@ -1502,9 +1522,12 @@ export function evaluateLorebookPoolTransition(
       selected.add(i);
       usedEntries += 1;
       usedTokens += tokens;
-    } else if (hasEvictablePoolSpace) {
-      poolLimitExceeded = true;
-      break;
+    } else {
+      if (diag) diag.poolLimit++;
+      if (hasEvictablePoolSpace) {
+        poolLimitExceeded = true;
+        break;
+      }
     }
   }
 

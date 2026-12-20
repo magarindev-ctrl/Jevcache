@@ -969,6 +969,39 @@ test('v0.6.5-B2 hunk priority uses source and contradiction unless a legacy scor
   assert.equal(score('system_directive', 0, { score: 'invalid' }), 2);
 });
 
+test('v0.6.14: bound UTF-8 payloads and keep trimmed decisions aligned', async () => {
+  const text = '항구에 도착한 일행은 배를 탔다. '.repeat(50);
+  const hunks = Array.from({ length: 16 }, (_, i) => ({
+    id: 'change' + i, role: 'system', messageIndex: i, changeKind: 'modified',
+    beforeText: text, afterText: text + i, candidates: [{ level: 'L0_line', text }],
+  }));
+  const payload = buildDecisionBatchPayload(hunks, DEFAULT_SETTINGS);
+  assert.ok(utf8ByteLength(JSON.stringify(payload)) <= DEFAULT_SETTINGS.maxStateBytes);
+  const settings = { ...DEFAULT_SETTINGS, maxStateBytes: 4000 };
+  const sent = [];
+  const sizes = [];
+  const run = (status) => evaluateHunksWithJev({
+    hunks, apiKey: 'test', settings, maxBatches: 2,
+    fetchFn: async (_, { body }) => {
+      sizes.push(utf8ByteLength(body));
+      const { state, questions } = JSON.parse(body);
+      assert.ok(state.hunks.length > 0 && state.hunks.length < 8);
+      assert.equal(Object.keys(questions).length, 3 * state.hunks.length);
+      sent.push(...state.hunks.map((h) => h.id));
+      return { ok: status === 200, status, json: async () => ({ answers: {} }) };
+    },
+  });
+  const ok = await run(200);
+  assert.equal(ok.callCount, 2);
+  assert.deepEqual(sent, hunks.slice(0, sent.length).map((h) => h.id));
+  assert.deepEqual(ok.decisions.map((d) => d.hunkId), sent);
+  assert.equal(ok.batchBytes, Math.max(...sizes));
+  const failed = await run(413);
+  assert.equal(failed.httpStatus, 413);
+  assert.equal(failed.batchBytes, sizes[2]);
+  assert.ok(sizes.every((n) => n <= settings.maxStateBytes));
+});
+
 test('v0.6.5-B2 batches of 8 to 12 hunks fit 24000 bytes with useful previews', () => {
   const settings = { ...DEFAULT_SETTINGS, maxStateBytes: 24000 };
   const hunks = Array.from({ length: 12 }, (_, i) => {

@@ -18,7 +18,7 @@ import {
   collectVerifiedPoolHashes,
   evaluateLorebookPoolTransition,
 } from '../src/lorebook.js';
-import { DELTA_MSG_NAME, CONTINUE_SENTINEL } from '../src/scope.js';
+import { DELTA_MSG_NAME, CONTINUE_SENTINEL, resolveChatScope } from '../src/scope.js';
 import { processRequestTurn } from '../src/rebuilder.js';
 import { createJevcacheController } from '../src/main.js';
 
@@ -2925,6 +2925,39 @@ test('v0.6.12: TTL rebase warms only matching CBS hashes and preserves classific
   }
 });
 
+test('v0.6.14: pool rejection counts are per key and leave promotion unchanged', () => {
+  const settings = makeSettings({ lorebookPoolMinTokens: 150, maxLorebookPoolEntries: 1 });
+  const item = (key, tokens = 200) => ({
+    logicalKey: key, renderedText: key, renderedHash: key, tokens,
+  });
+  const seed = [item('a'), item('b'), item('c')];
+  const prev = evaluateLorebookPoolTransition(null, seed, settings).nextPool;
+  const entries = [seed[0], seed[1], { ...seed[2], renderedHash: 'changed' },
+    item('d'), item('d'), item('small', 120), { ...item('unstable'), poolEligible: false }];
+  const diag = {};
+  const result = evaluateLorebookPoolTransition(prev, entries, settings, { diag });
+  assert.deepEqual(result, evaluateLorebookPoolTransition(prev, entries, settings));
+  assert.deepEqual(diag, {
+    enabled: true, minTok: 150, belowMin: 1, unstableId: 1, firstSeen: 1, mutated: 1, poolLimit: 1,
+  });
+});
+
+test('v0.6.14: emit effective pool settings only in debug logs', async () => {
+  const user = { role: 'user', memo: 'u', content: 'Go', removable: true };
+  const chatMeta = makeChatMeta([user]);
+  for (const debugLogging of [true, false]) {
+    const { diag } = await processRequestTurn({
+      scopeKey: 'pool', currRawMessages: [gateMessage('open'), user], lorebookEntries: [gateLore],
+      chatMeta, chatMessageIds: chatMeta.allChatIds, apiKey: TEST_API_KEY,
+      settings: makeSettings({ debugLogging, lorebookPoolEnabled: false }),
+    });
+    assert.equal(Object.hasOwn(diag, 'lbPool'), debugLogging);
+    if (debugLogging) assert.deepEqual(diag.lbPool, {
+      enabled: false, minTok: 400, belowMin: 0, unstableId: 0, firstSeen: 0, mutated: 0, poolLimit: 0,
+    });
+  }
+});
+
 test('v0.6.12: pack largest first, fill gaps, preserve order and rebase only for reclaimable space', () => {
   const items = [400, 300, 700, 300, 200].map((tokens, i) => ({
     logicalKey: 'k' + i,
@@ -2964,4 +2997,53 @@ test('v0.6.12: pack largest first, fill gaps, preserve order and rebase only for
   const overflow = evaluateLorebookPoolTransition(cold.nextPool, items.slice(2), cfg);
   assert.equal(overflow.poolLimitExceeded, true);
   assert.equal(overflow.nextPool, cold.nextPool);
+});
+
+test('v0.6.14: scope merges source copies and preserves activation variants', async () => {
+  const a = { key: 'gate', content: gateLore.content };
+  const copy = { ...a, id: '', content: a.content.replace(/\n/g, '\r\n') + ' ' };
+  const variants = [
+    { secondkey: 'k' },
+    { folder: 'f' },
+    { alwaysActive: true },
+    { mode: 'constant' },
+    { selective: true },
+    { activationPercent: 40 },
+  ];
+  const rows = [a, ...variants.map((v) => ({ ...a, ...v }))];
+  const { lorebookEntries } = await resolveChatScope(
+    {
+      getCurrentLorebookEntries: async () => rows,
+      getCharacter: async () => ({ globalLore: [copy] }),
+    },
+    [],
+    DEFAULT_SETTINGS
+  );
+  assert.deepEqual(lorebookEntries, rows);
+});
+
+test('v0.6.14: duplicate templates promote on turn two, collisions stay excluded', () => {
+  const a = gateLore;
+  const copy = { ...a, selective: true };
+  const diag = {};
+  const rows = [{ ...a, alwaysActive: true }, { ...a, content: '{{getvar::gate}}' }, a, copy];
+  const cat = collectDynamicLorebookCatalog(rows, diag);
+  assert.deepEqual(diag, { lbAlwaysActive: 1, lbCbsUnsafe: 1 });
+  assert.deepEqual(
+    cat.map((e) => e.poolEligible),
+    [true]
+  );
+  const content = '{{ char }}{{ user }}{{ br }}{{ newline }}{{ space }}{{ trim }}';
+  assert.equal(normalizeLorebookEntry({ content }).hasDynamicCbs, false);
+  assert.equal(cat[0].hasDynamicCbs, true);
+  const clash = collectDynamicLorebookCatalog([...rows, { ...a, content: 'A different template.' }]);
+  assert.deepEqual(
+    clash.map((e) => e.poolEligible),
+    [false, false]
+  );
+  const { extractedEntries } = extractDynamicLorebooksFromPreChat([gateMessage('open')], rows);
+  const turn = (prev) => evaluateLorebookPoolTransition(prev, extractedEntries, DEFAULT_SETTINGS);
+  const first = turn(null);
+  assert.equal(first.promotedCount, 0);
+  assert.equal(turn(first.nextPool).promotedCount, 1);
 });

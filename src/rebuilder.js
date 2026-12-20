@@ -1012,6 +1012,9 @@ function recordJevStage(tracker, stageName, res, { fatal = false } = {}) {
     latencyMs: lat,
     inputTokens: inTok,
     costUsd: cost,
+    ...(Number.isInteger(res.httpStatus) && res.httpStatus >= 100 && res.httpStatus <= 599
+      ? { httpStatus: res.httpStatus } : {}),
+    ...(Number.isSafeInteger(res.batchBytes) && res.batchBytes > 0 ? { batchBytes: res.batchBytes } : {}),
     ...(res.ok ? {} : { reason: res.reason || 'jev_error' }),
   });
 }
@@ -1866,6 +1869,7 @@ export async function processRequestTurn(args) {
   const { clean } = view;
   const position = cfg.insertPosition || DEFAULT_SETTINGS.insertPosition;
   const pool = prev?.lorebookPool;
+  const lbPool = cfg.debugLogging && isolated ? {} : null;
   let pending;
   function canDefer(target, stateObj) {
     return (
@@ -2226,7 +2230,12 @@ export async function processRequestTurn(args) {
       old ?? createEmptyLorebookPool(epochId),
       ext.extractedEntries,
       cfg,
-      { epochId, warmPoolHashes: warm ? collectVerifiedPoolHashes(pool) : null }
+      {
+        epochId,
+        warmPoolHashes: warm ? collectVerifiedPoolHashes(pool) : null,
+        // Retain the rejection that triggered a pool-limit rebuild.
+        diag: pending?.poolLimitExceeded ? null : lbPool,
+      }
     );
     return pending;
   }
@@ -2295,6 +2304,7 @@ export async function processRequestTurn(args) {
       lorebookPatternB: ext.patternBCount,
       lorebookPoolPromoted: tr.promotedCount,
       lorebookPoolRefs: tr.pooledRefCount,
+      ...(lbPool && { lbPool }),
     },
   };
 }
@@ -3869,7 +3879,7 @@ async function processTurnCore({
       threeTurnProfile,
       maxBatches: remainingBatchesForCall2,
     });
-    jevCallsUsed += diffJevRes?.callCount || 1;
+    jevCallsUsed += diffJevRes?.callCount ?? 1;
     recordJevStage(jevTracker, 'diff_decisions', diffJevRes, { fatal: true });
 
     if (!diffJevRes || !diffJevRes.ok) {
@@ -4358,7 +4368,7 @@ async function processTurnCore({
       deltaTokens,
       windowTurns: threeTurnProfile.windowTurns,
       blueprintReusedCount: reusedDecisionsByIndex.size,
-      jevEvaluatedCount: hunksNeedingJev.length,
+      jevEvaluatedCount: jevTracker.decisions.length,
       blueprintSlotCount: Object.keys(nextBlueprint.slots || {}).length,
       hoistedTailSlots,
       frozenMemorySlots,

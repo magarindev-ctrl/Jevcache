@@ -2513,6 +2513,94 @@ test('v0.6.3-C: Gemini role consolidation, same-room retries and competing respo
   }
 });
 
+test('v0.6.14: Gemini merged anchors isolate auxiliaries and preserve retry ties', async (t) => {
+  const { logs, tele, latest, messages: [header, first] } = await matchFixture(t);
+  const reply = 'Previous assistant reply with enough text to anchor.';
+  const cards = Array.from({ length: 7 }, (_, i) => usr('Post card ' + i + ' with enough text to anchor.'));
+  const emit = (scopeKey) => tele.observeOutbound({ scopeKey, messages: [header, bot(reply), ...cards] });
+  const scan = (contents) => {
+    logs[0] = {
+      body: { systemInstruction: header.content, contents },
+      response: { usageMetadata: { promptTokenCount: 100 } },
+    };
+    return tele.scanNow();
+  };
+  const model = { role: 'model', parts: [{ text: reply }] };
+  const user = (text) => ({ role: 'user', parts: [{ text }] });
+  assert.equal((await scan([user(first.content)])).matched, 1); // Exact two-message chat.
+  for (const joiner of ['\n', '\n\n']) {
+    tele.resetScope();
+    emit('A');
+    const retry = emit('A');
+    const tail = user(cards.map((m) => m.content).join(joiner) + '!');
+    assert.equal((await scan([tail])).matched, 0);
+    assert.equal((await scan([model, tail])).matched, 1);
+    const log = await latest();
+    assert.equal(log.attempt, retry.attempt);
+    assert.equal(log.matchDiag.maxOverlap, 3);
+    assert.equal(log.emittedToWireFirstDiff.seg, 3);
+  }
+  tele.resetScope();
+  emit('A');
+  emit('B');
+  const tail = user(cards.map((m) => m.content).join('\n') + '?');
+  assert.equal((await scan([model, tail])).reason, 'ambiguous');
+});
+
+test('v0.6.14: OpenAI LF consolidation, sibling edits and auxiliary isolation', async (t) => {
+  const { logs, tele, latest } = await matchFixture(t);
+  tele.resetScope();
+  const emit = (m) => tele.observeOutbound({ scopeKey: 'room', messages: m });
+  const check = async (id, m) => {
+    logs.unshift(makeUsageEntry(id, m));
+    return (await tele.scanNow()).matched;
+  };
+  emit([sys('A'), sys('B'), usr('u'), usr('v'), bot('x'), bot('y')]);
+  assert.equal(await check('short', [sys('A\nB'), usr('u\nv'), bot('x\ny')]), 1);
+  assert.equal((await latest()).emittedToWireFirstDiff, null);
+
+  const reply = bot('Last assistant reply providing an independent anchor.');
+  const cards = Array.from({ length: 8 }, (_, i) => usr('Post card ' + i + ' with enough text to anchor.'));
+  const merged = usr(cards.map((m) => m.content).join('\n'));
+  emit([sys('A'), sys('B'), reply, ...cards]);
+  assert.equal(await check('aux', [reply, merged]), 0);
+  assert.equal(await check('sibling', [sys('A\nB'), reply, merged, usr('extra')]), 1);
+  const diff = (await latest()).emittedToWireFirstDiff;
+  assert.equal(diff.diffKind, 'inserted');
+  assert.equal(diff.seg, 4);
+});
+
+test('v0.6.14: scoped wire gaps, late responses, zero bridges and reset', async (t) => {
+  const { logs, tele, latest } = await matchFixture(t);
+  const emit = (id, scopeKey = 'A') => tele.observeOutbound({ scopeKey, messages: [usr(id)] });
+  const finish = async (id, zero = false) => {
+    const row = makeUsageEntry(id, [usr(id)]);
+    if (zero) row.response = { id, usage: { prompt_tokens: 0 } };
+    logs.unshift(row);
+    assert.equal((await tele.scanNow()).matched, 1);
+    return latest();
+  };
+  emit('old');
+  await finish('old');
+  emit('missing');
+  emit('new');
+  const gap = await finish('new');
+  assert.equal(gap.wirePrefixCharPct, null);
+  assert.equal(gap.wireFirstDiff, null);
+  assert.equal((await finish('missing')).wirePrefixCharPct, null);
+  emit('other', 'B');
+  emit('new!');
+  assert.equal((await finish('new!')).wirePrefixCharPct, 75);
+  emit('skipped');
+  emit('zero');
+  await finish('zero', true);
+  emit('again');
+  assert.equal((await finish('again')).wirePrefixCharPct, null);
+  tele.resetScope('A');
+  emit('reset');
+  assert.equal((await finish('reset')).wirePrefixCharPct, null);
+});
+
 test('v0.6.4-B3 skips a zero-token wire baseline and advances on missing usage', async (t) => {
   const { createCacheTelemetry } = await import('../src/telemetry.js');
   const { createStorage } = await import('../src/storage.js');
