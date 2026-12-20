@@ -88,6 +88,30 @@ function createMockRisuApi({ nativeFetch } = {}) {
   return api;
 }
 
+test('v0.6.12: recent replay cannot resurrect a disabled hidden user', async () => {
+  const api = createMockRisuApi();
+  const chat = { id: 'chat-001', message: [] };
+  api.getChatFromIndex = async () => chat;
+  const ctrl = createJevcacheController(api, { nowFn: () => 10000 });
+  await ctrl.saveApiKey('sk-or-v1-localonlysecret999');
+  const send = (hidden) => ctrl.handleBeforeRequest([
+    { role: 'system', content: 'rules' },
+    ...chat.message.filter((m) => !hidden || m.chatId !== 'u2').map((m) => ({
+      memo: m.chatId, role: m.role === 'char' ? 'assistant' : 'user', content: m.data,
+    })),
+  ], 'model');
+  for (const id of ['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']) {
+    chat.message.push({ chatId: id, role: id[0] === 'u' ? 'user' : 'char', data: id });
+    if (id === 'u3') await send(false);
+  }
+  const warm = await send(true);
+  assert.ok(warm.some((m) => m.memo === 'u2'));
+  assert.deepEqual(await send(true), warm);
+  chat.message[2].disabled = true;
+  assert.ok(!(await send(true)).some((m) => m.memo === 'u2'));
+  assert.equal((await ctrl.getLogs())[0].details.reason, 'past_chat_deleted');
+});
+
 test('End-to-end controller: local API key isolation, main-model filter, retry cache, usage.cost, Fail-Open, manual reset', async () => {
   let jevHttpCalls = 0;
   let shouldFail = false;

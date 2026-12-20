@@ -1,4 +1,4 @@
-export const VERSION = '0.6.11';
+export const VERSION = '0.6.12';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -102,7 +102,7 @@ export const SOURCE_CATEGORY_LABELS = Object.freeze({
 });
 
 export const DEFAULT_SETTINGS = Object.freeze({
-  settingsVersion: 2,
+  settingsVersion: 3,
   enabled: true,
   historyCutoffEnabled: true,
   apiProvider: 'openrouter',
@@ -131,9 +131,9 @@ export const DEFAULT_SETTINGS = Object.freeze({
   useLorebookHints: true,
   dynamicLorebookIsolation: true,
   lorebookPoolEnabled: true,
-  lorebookPoolMinTokens: 400,
-  maxLorebookPoolTokens: 12000,
-  maxLorebookPoolEntries: 24,
+  lorebookPoolMinTokens: 100,
+  maxLorebookPoolTokens: 50000,
+  maxLorebookPoolEntries: 200,
   serverCacheTelemetry: true,
   showResponseBadge: true,
   debugLogging: true,
@@ -163,9 +163,9 @@ export const RECOMMENDED_300K_SETTINGS = Object.freeze({
   useLorebookHints: true,
   dynamicLorebookIsolation: true,
   lorebookPoolEnabled: true,
-  lorebookPoolMinTokens: 400,
-  maxLorebookPoolTokens: 24000,
-  maxLorebookPoolEntries: 36,
+  lorebookPoolMinTokens: 100,
+  maxLorebookPoolTokens: 64000,
+  maxLorebookPoolEntries: 256,
 });
 
 function clampNumber(value, fallback, min, max, integer = false) {
@@ -233,10 +233,18 @@ export function normalizeSettings(raw) {
     ? input.preChatSystemPromotion
     : DEFAULT_SETTINGS.preChatSystemPromotion;
 
+  const version = Number(input.settingsVersion) || 1;
   const legacyTtlMigrated =
-    (Number(input.settingsVersion) || 1) < 2 && Number(input.implicitTtlSeconds) === 600
+    version < 2 && Number(input.implicitTtlSeconds) === 600
       ? DEFAULT_SETTINGS.implicitTtlSeconds
       : input.implicitTtlSeconds;
+  let pool = input;
+  if (version < 3 && Number(input.lorebookPoolMinTokens) === 400) {
+    const tokens = Number(input.maxLorebookPoolTokens);
+    const entries = Number(input.maxLorebookPoolEntries);
+    if (tokens === 12000 && entries === 24) pool = DEFAULT_SETTINGS;
+    if (tokens === 24000 && entries === 36) pool = RECOMMENDED_300K_SETTINGS;
+  }
 
   return {
     settingsVersion: DEFAULT_SETTINGS.settingsVersion,
@@ -325,24 +333,24 @@ export function normalizeSettings(raw) {
     dynamicLorebookIsolation: input.dynamicLorebookIsolation !== false,
     lorebookPoolEnabled: input.lorebookPoolEnabled !== false,
     lorebookPoolMinTokens: clampNumber(
-      input.lorebookPoolMinTokens,
+      pool.lorebookPoolMinTokens,
       DEFAULT_SETTINGS.lorebookPoolMinTokens,
       100,
       8000,
       true
     ),
     maxLorebookPoolTokens: clampNumber(
-      input.maxLorebookPoolTokens,
+      pool.maxLorebookPoolTokens,
       DEFAULT_SETTINGS.maxLorebookPoolTokens,
       1000,
       100000,
       true
     ),
     maxLorebookPoolEntries: clampNumber(
-      input.maxLorebookPoolEntries,
+      pool.maxLorebookPoolEntries,
       DEFAULT_SETTINGS.maxLorebookPoolEntries,
       1,
-      100,
+      256,
       true
     ),
     serverCacheTelemetry: input.serverCacheTelemetry !== false,

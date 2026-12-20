@@ -87,6 +87,7 @@ export function checkFastPath(
   postCountOverride = null,
   chatMeta = null
 ) {
+  if (historyInfo?.hiddenLiveChatIds?.size) return { isFastPath: false, reason: 'prefix_modified' };
   const hasSlidingSplit = Boolean(
     historyInfo &&
       historyInfo.frontTrimmedCount > 0 &&
@@ -788,7 +789,10 @@ const MIN_ROLLING_CARD_CHARS = 2400;
 
 // Cards immediately before the active turn can move as new chat arrives.
 // Match in order within the two gaps between partitioned chat turns.
-function matchMovingCards(prev, curr, foundIdx, chatMessageIds) {
+function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0) {
+  // An omitted interior user precedes the entire depth-card gap.
+  const stationary = (i) =>
+    !omitted || i - omitted < foundIdx ? curr.prefixMessages[i - omitted] : null;
   const pairs = [];
   const end = curr.part.chatEnd;
   const prevStart = (prev.part.chatIndices.at(-2) ?? -1) + 1;
@@ -803,7 +807,7 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds) {
       !hasDistinctLiveChatUuids(prevMsg, m, chatMessageIds) &&
       messageFingerprint(m) === fp &&
       cacheStamp(m) === stamp;
-    if (matches(curr.prefixMessages[prevIdx])) continue;
+    if (matches(stationary(prevIdx))) continue;
     for (let currIdx = next; currIdx < end; currIdx++) {
       const currMsg = curr.prefixMessages[currIdx];
       if (!matches(currMsg)) continue;
@@ -840,7 +844,7 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds) {
     const prevMsg = prev.prefixMessages[prevIdx];
     const currMsg = curr.prefixMessages[currIdx];
     if (prevMsg.content === currMsg.content) continue;
-    if (curr.prefixMessages[prevIdx]?.content === prevMsg.content) continue;
+    if (stationary(prevIdx)?.content === prevMsg.content) continue;
     // A shared template header alone is insufficient.
     const half = Math.floor(Math.min(prevMsg.content.length, currMsg.content.length) / 2);
     if (!currMsg.content.startsWith(prevMsg.content.slice(0, half))) continue;
@@ -1208,6 +1212,8 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       !prevLastChatId.startsWith('idx:') &&
       !prevLastChatId.startsWith('anon:');
 
+    const hidden = !isSlidingWindow && hasUniquePrevLastChatId ? options.hiddenLiveChatIds : null;
+
     // Anonymous text can repeat. Anchor by ordinal only after verifying the entire chat prefix.
     const prevChats = prevZone.part.chatIndices;
     const currChats = currZone.part.chatIndices;
@@ -1233,7 +1239,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
           currZone.part.chatEnd > foundIdx &&
           currZone.part.chatEnd < currZone.prefixMessages.length
         ) {
-          shiftedTailPairs = matchMovingCards(prevZone, currZone, foundIdx, chatMessageIds);
+          shiftedTailPairs = matchMovingCards(prevZone, currZone, foundIdx, chatMessageIds, hidden?.size);
           shiftedTailInPrefix = shiftedTailPairs.length;
           anchorLastChat = shiftedTailInPrefix > 0 && prevZone.part.chatEnd === prevPrefixEnd - 1;
         }
@@ -1296,6 +1302,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       prevCompareEntries = [];
       for (let idx = 0; idx < prevZone.prefixMessages.length; idx++) {
         const m = prevZone.prefixMessages[idx];
+        if (hidden?.has(m.memo)) continue;
         if (isSlidingWindow) {
           const id = getTurnMessageId(m, idx);
           if (frontTrimmedIds.has(id)) continue;

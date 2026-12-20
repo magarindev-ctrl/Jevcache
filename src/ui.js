@@ -1214,7 +1214,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
           ...[
             ['lorebookPoolMinTokens', '로어북 풀 최소 토큰', 100, 8000, 100],
             ['maxLorebookPoolTokens', '로어북 풀 최대 누적 토큰', 1000, 100000, 1000],
-            ['maxLorebookPoolEntries', '로어북 풀 최대 항목 수', 1, 100, 1],
+            ['maxLorebookPoolEntries', '로어북 풀 최대 항목 수', 1, 256, 1],
           ].map(([field, label, min, max, step]) =>
             el('div', { className: 'jc-field' }, [
               el('label', { text: `${label} (${min}~${max})` }),
@@ -1304,7 +1304,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
               } else {
                 setStatus(
                   'ok',
-                  '300K 입력 · 60K 출력 추천 설정으로 초기화했습니다. (TTL 1시간 · 델타 28k · 최대 24턴 · 로어북 풀 24k, API 키·프로바이더 유지)'
+                  '300K 입력 · 60K 출력 추천 설정으로 초기화했습니다. (TTL 1시간 · 델타 28k · 최대 24턴 · 로어북 풀 64k, API 키·프로바이더 유지)'
                 );
               }
               await render();

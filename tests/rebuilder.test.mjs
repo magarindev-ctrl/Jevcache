@@ -2266,6 +2266,187 @@ test('v0.6.11: refinement only sees noise alongside a correction and an added ch
   assert.ok(!delta.includes('Noise'));
 });
 
+// A growing RP preset keeps replies while omitting successively older user prompts.
+function rpTurn(n, hidden = [], prev = null, opts = {}) {
+  const store = Array.from({ length: 2 * n - 1 }, (_, i) => {
+    const memo = (i % 2 ? 'a' : 'u') + (1 + (i >> 1));
+    const dbData = opts.text?.[memo] ?? memo;
+    const content = i % 2 === 0 && opts.formatUser ? opts.formatUser(dbData, memo) : dbData;
+    return { memo, role: i % 2 ? 'assistant' : 'user', dbData, content, removable: true };
+  });
+  const allChatIds = new Set(store.map((m) => m.memo));
+  const chatMeta = {
+    allChatIds, disabledChatIds: new Set(), storeMessageCount: store.length,
+    chatIdToHash: new Map(store.map((m) => [m.memo, hashText(m.dbData)])),
+  };
+  const messages = store
+    .filter((m) => !['u1', 'u2', ...hidden].includes(m.memo))
+    .map(({ dbData: _ignored, ...m }) => m);
+  messages.splice(-1, 0, ...(opts.cards || []));
+  return {
+    scopeKey: 'rp', prevScopeState: prev, chatMessageIds: allChatIds, chatMeta,
+    apiKey: 'test', evaluateJevFn: makeMockJev(), hostContextBudget: 270000,
+    settings: {
+      ...DEFAULT_SETTINGS, preChatSystemPromotion: 'off', debugLogging: true,
+      insertPosition: opts.position || 'before_last_user',
+    },
+    currRawMessages: [
+      ...Array.from({ length: 38 }, (_, i) => ({
+        role: i < 30 ? 'system' : 'user', content: i === 13 ? opts.status || 'day 1' : 'rule ' + i,
+      })),
+      ...messages,
+    ],
+  };
+}
+
+test('v0.6.12: 052635383 keeps segments 43/44, real edits and moving cards', async () => {
+  const text = { u4: '가'.repeat(88), u5: '나'.repeat(53) };
+  const cards = Array.from({ length: 2 }, () => ({ role: 'system', content: 'depth' }));
+  let r = await processRequestTurn(rpTurn(8, [], null, { text, cards }));
+  for (const n of [9, 10]) {
+    const prev = r.nextScopeState;
+    const hidden = n === 9 ? ['u4'] : ['u4', 'u5'];
+    assert.equal(prev.lastRawMessages[n + 33].memo, hidden.at(-1));
+    const args = rpTurn(n, hidden, prev, {
+      text: { ...text, a6: 'edited ' + n }, cards, status: 'day ' + n,
+    });
+    const evaluate = args.evaluateJevFn;
+    let seen;
+    args.evaluateJevFn = (req) => { seen = req.hunks; return evaluate(req); };
+    r = await processRequestTurn(args);
+    assert.equal(r.diag.frontTrimmed, 0);
+    assert.equal(r.diag.currChatCount, n + 5);
+    assert.deepEqual(r.messages.slice(0, prev.frozenSentPrefix.length), prev.frozenSentPrefix);
+    assert.deepEqual(r.nextScopeState.preservedHiddenUsers.map((x) => x.id), hidden);
+    assert.ok(seen.every((h) => h.changeKind !== 'removed'));
+    const edit = seen.find((h) => h.memo === 'a6');
+    assert.equal(args.currRawMessages[edit.messageIndex].memo, 'a6');
+    assert.equal(prev.lastRawMessages[edit.prevMessageIndex].memo, 'a6');
+    assert.ok(r.messages.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('edited ' + n)));
+    assert.equal(r.messages.filter((m) => m.content === 'depth').length, 2);
+    assert.deepEqual(r.messages.filter((m) => m.memo).slice(-2).map((m) => m.memo), ['a' + (n - 1), 'u' + n]);
+  }
+});
+
+test('v0.6.12: hidden ledger anchors survive zero-hunk, append, replay and reroll', async () => {
+  for (const position of ['before_last_user', 'after_last_user', 'append_last_user']) {
+    const turn = (n, prev, status = 'day 2') => processRequestTurn(
+      rpTurn(n, n >= 11 ? ['u9'] : [], prev, { position, status })
+    );
+    const base = await turn(8, null, 'day 1');
+    const delta = await turn(9, base.nextScopeState);
+    const prior = await turn(10, delta.nextScopeState);
+    const omitted = await turn(11, prior.nextScopeState);
+    assert.equal(omitted.outcome, 'fast_path');
+    const state = JSON.parse(JSON.stringify(omitted.nextScopeState));
+    assert.deepEqual((await turn(11, state)).messages, omitted.messages);
+    const redo = await turn(11, state, 'day 3');
+    assert.equal(redo.nextScopeState.preservedHiddenUsers.length, 1);
+    const quiet = await turn(12, redo.nextScopeState, 'day 3');
+    assert.equal(quiet.reason, 'exact_prefix_match');
+    assert.equal(quiet.messages.filter((m) => m.content.includes(delta.nextScopeState.ledger.turns[0].text)).length, 1);
+    assert.equal(quiet.nextScopeState.preservedHiddenUsers.length, 1);
+  }
+});
+
+test('v0.6.12: stale hidden users invalidate identical retries and reappearance', async () => {
+  const base = await processRequestTurn(rpTurn(8));
+  const r = await processRequestTurn(rpTurn(9, ['u4'], base.nextScopeState));
+  for (const mode of ['delete', 'disable', 'edit', 'reappear', 'no-db']) {
+    const args = rpTurn(9, mode === 'reappear' ? [] : ['u4'], r.nextScopeState);
+    if (mode === 'delete') args.chatMeta.allChatIds.delete('u4');
+    if (mode === 'disable') args.chatMeta.disabledChatIds.add('u4');
+    if (mode === 'edit') args.chatMeta.chatIdToHash.set('u4', hashText('changed'));
+    if (mode === 'no-db') args.chatMeta = null;
+    const next = await processRequestTurn(args);
+    assert.equal(next.reason, ['delete', 'disable'].includes(mode) ? 'past_chat_deleted' : 'hidden_user_state_changed');
+    assert.equal(next.messages.filter((m) => m.memo === 'u4').length, Number(mode === 'reappear'));
+    assert.ok(!next.nextScopeState.preservedHiddenUsers?.length);
+  }
+});
+
+test('v0.6.12: require a single short, live, enabled user and verified growth', async () => {
+  for (const mode of ['ok', 'chars', 'tokens', 'assistant', 'anon', 'pin', 'media',
+    'no-db', 'no-hash', 'edited', 'capped', 'reorder', 'disabled', 'deleted']) {
+    const text = { u4: mode === 'chars' ? 'x'.repeat(1501) : '가'.repeat(mode === 'tokens' ? 901 : 900) };
+    const args = rpTurn(8, [], null, { text });
+    const u = args.currRawMessages.find((m) => m.memo === 'u4');
+    if (mode === 'anon') delete u.memo;
+    if (mode === 'pin') u.cachePoint = true;
+    if (mode === 'media') u.images = ['portrait'];
+    const base = await processRequestTurn(args);
+    const gap = mode === 'capped' ? ['u4', 'a4'] : [mode === 'assistant' ? 'a4' : 'u4'];
+    const next = rpTurn(9, gap, base.nextScopeState, { text });
+    if (mode === 'no-db') next.chatMeta = null;
+    if (mode === 'no-hash') next.chatMeta.chatIdToHash = null;
+    if (mode === 'edited') next.chatMeta.chatIdToHash.set('u4', hashText('changed'));
+    if (mode === 'disabled') next.chatMeta.disabledChatIds.add('u4');
+    if (mode === 'deleted') next.chatMeta.allChatIds.delete('u4');
+    if (mode === 'reorder') next.currRawMessages.splice(40, 2, ...next.currRawMessages.slice(40, 42).reverse());
+    const r = await processRequestTurn(next);
+    assert.equal(Boolean(r.nextScopeState.preservedHiddenUsers?.length), mode === 'ok', mode);
+    if (mode === 'deleted' || mode === 'disabled') assert.equal(r.reason, 'past_chat_deleted');
+  }
+});
+
+test('v0.6.12: both epoch limits are inclusive and the next omission rebases', async () => {
+  for (const limit of [24, 8]) {
+    const text = Object.fromEntries(Array.from({ length: limit + 1 }, (_, i) =>
+      ['u' + (i + 4), limit === 8 ? '가'.repeat(750) : 'short' + i]
+    ));
+    const hidden = [];
+    let state;
+    for (let i = 0; i <= limit + 1; i++) {
+      if (i) hidden.push('u' + (i + 3));
+      const r = await processRequestTurn(rpTurn(8 + i, hidden, state, { text }));
+      state = r.nextScopeState;
+      if (i === limit) assert.equal(state.preservedHiddenUsers?.length, limit);
+      if (i > limit) assert.equal(r.reason, 'context_window_shifted');
+    }
+  }
+});
+
+test('v0.6.12: real sliding and budget cutoff after an omission rebuild from live input', async () => {
+  const text = Object.fromEntries(Array.from({ length: 14 }, (_, i) => ['a' + (i + 1), '답'.repeat(3000) + i]));
+  const base = await processRequestTurn(rpTurn(14, [], null, { text }));
+  const r = await processRequestTurn(rpTurn(15, ['u4'], base.nextScopeState, { text }));
+  assert.equal(r.diag.frontTrimmed, 0);
+  for (const slide of [true, false]) {
+    const next = rpTurn(16, slide ? ['a1', 'u4'] : ['u4'], r.nextScopeState, { text });
+    if (slide) next.settings.historyCutoffEnabled = false;
+    else next.hostContextBudget = historyTokens(next.currRawMessages);
+    const fresh = await processRequestTurn(next);
+    assert.equal(fresh.reason, slide ? 'context_window_shifted' : 'history_cutoff');
+    assert.ok(!fresh.messages.some((m) => m.memo === 'u4'));
+    assert.ok(!fresh.nextScopeState.preservedHiddenUsers?.length);
+  }
+});
+
+test('v0.6.12: formatted user messages, repeated prompt pin isolation, and Continue immutability', async () => {
+  const formatUser = (raw) => `user: <!--OOC--> ${raw}`;
+  const text = { u4: '계속해', u9: '계속해' };
+  const base = await processRequestTurn(rpTurn(8, [], null, { text, formatUser }));
+  const nextArgs = rpTurn(9, ['u4'], base.nextScopeState, { text, formatUser });
+  nextArgs.currRawMessages.find((m) => m.memo === 'u9').cache_control = { type: 'ephemeral' };
+  const r = await processRequestTurn(nextArgs);
+  assert.equal(r.diag.frontTrimmed, 0);
+  assert.deepEqual(r.nextScopeState.preservedHiddenUsers.map((x) => x.id), ['u4']);
+  const hiddenU4 = r.messages.find((m) => m.memo === 'u4');
+  const pinnedU9 = r.messages.find((m) => m.memo === 'u9');
+  assert.equal(hiddenU4.cache_control, undefined);
+  assert.deepEqual(pinnedU9.cache_control, { type: 'ephemeral' });
+
+  const contArgs = rpTurn(9, ['u4'], r.nextScopeState, { text, formatUser });
+  contArgs.currRawMessages.push({ role: 'user', content: CONTINUE_SENTINEL });
+  const cont = await processRequestTurn(contArgs);
+  assert.equal(cont.outcome, 'continue_transient');
+  assert.deepEqual(cont.nextScopeState.preservedHiddenUsers, r.nextScopeState.preservedHiddenUsers);
+
+  const editedArgs = rpTurn(9, ['u4'], r.nextScopeState, { text: { ...text, u4: '수정됨' }, formatUser });
+  const edited = await processRequestTurn(editedArgs);
+  assert.equal(edited.reason, 'hidden_user_state_changed');
+});
+
 async function checkStaleTail(user, meta) {
   const { run } = tailTurns();
   const base = await run([rules, start, archive, sysCard('Cue'), footer]);

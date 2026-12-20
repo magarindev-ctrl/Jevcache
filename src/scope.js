@@ -2169,6 +2169,131 @@ function buildDisambiguatedEntries(rawMessages, part) {
   });
 }
 
+// Only retain an omitted prompt while its original rendered text is still verifiable.
+export function frozenUserMatches(state, id, contentHash, turn) {
+  const user = state.frozenSentPrefix?.find((m) => m.memo === id);
+  if (
+    !user ||
+    user.role !== 'user' ||
+    typeof user.content !== 'string' ||
+    hasMultimodal(user) ||
+    cacheStamp(user)
+  ) {
+    return false;
+  }
+  if (!turn) return hashText(user.content) === contentHash;
+  if (!turn.text) return false;
+  const suffix = '\n\n' + turn.text;
+  if (user.content.endsWith(suffix)) {
+    return hashText(user.content.slice(0, -suffix.length)) === contentHash;
+  }
+  return (
+    hashText(user.content) === contentHash &&
+    state.frozenSentPrefix.some((m) => m.name === DELTA_MSG_NAME && m.content === turn.text)
+  );
+}
+
+export function collectVisibleUserDbHashes(messages, meta) {
+  if (!Array.isArray(messages) || !meta?.chatIdToHash?.size) return null;
+  const out = {};
+  let count = 0;
+  for (const m of messages) {
+    if (!m || m.role !== 'user' || typeof m.memo !== 'string') continue;
+    const id = m.memo.trim();
+    if (!id || !meta.chatIdToHash.has(id)) continue;
+    out[id] = meta.chatIdToHash.get(id);
+    count += 1;
+  }
+  return count > 0 ? out : null;
+}
+
+export function inspectPreservedHiddenUsers(state, meta, messages) {
+  const users = state?.preservedHiddenUsers;
+  if (!users?.length) return null;
+  if (!meta?.allChatIds || !meta.disabledChatIds) return 'hidden_user_state_changed';
+  if (users.some(({ id }) => !meta.allChatIds.has(id) || meta.disabledChatIds.has(id))) {
+    return 'past_chat_deleted';
+  }
+  return users.some(
+    ({ id, sourceHash }) =>
+      meta.chatIdToHash?.get(id) !== sourceHash || messages.some((m) => m.memo === id)
+  )
+    ? 'hidden_user_state_changed'
+    : null;
+}
+
+export function hasStalePreservedHiddenUsers(state, meta, messages) {
+  return inspectPreservedHiddenUsers(state, meta, messages) !== null;
+}
+
+// One older user disappears while the DB appends exactly one reply and one prompt.
+function hiddenLiveUser(prev, curr, pos, options) {
+  const { chatMeta: meta, prevState: state, prevStoreMessageCount: count } = options;
+  if (
+    !state ||
+    !meta?.allChatIds ||
+    !meta.disabledChatIds ||
+    !meta.chatIdToHash ||
+    !count ||
+    meta.storeMessageCount !== count + 2 ||
+    curr.length !== prev.length + 1 ||
+    options.slidingAnchor ||
+    state.historyCutoff?.chapters ||
+    state.ledger?.turns?.some((t) => t.pinnedToPrefix)
+  ) {
+    return null;
+  }
+
+  const { id, msg } = prev[pos];
+  const active = prev.at(-1);
+  const live = (e) =>
+    e.msg.memo === e.id && meta.allChatIds.has(e.id) && !meta.disabledChatIds.has(e.id);
+  if (
+    !live(prev[pos]) ||
+    msg.role !== 'user' ||
+    typeof msg.content !== 'string' ||
+    !msg.content.trim() ||
+    msg.content.length > 1500 ||
+    hasMultimodal(msg) ||
+    cacheStamp(msg) ||
+    !live(active) ||
+    active.msg.role !== 'user' ||
+    !live(curr.at(-3)) ||
+    !live(curr.at(-2)) ||
+    curr.at(-2).msg.role !== 'assistant' ||
+    !live(curr.at(-1)) ||
+    curr.at(-1).msg.role !== 'user' ||
+    new Set(prev.map((e) => e.id)).size !== prev.length ||
+    new Set(curr.map((e) => e.id)).size !== curr.length ||
+    !prev.every((e, i) => i === pos || e.id === curr[i - Number(i > pos)].id)
+  ) {
+    return null;
+  }
+
+  const contentHash = hashText(msg.content);
+  const dbHash = meta.chatIdToHash.get(id);
+  const expectedDbHash = state.lastUserDbHashes ? state.lastUserDbHashes[id] : contentHash;
+  const tokens = estimateTokens(msg.content);
+  const kept = state.preservedHiddenUsers || [];
+  if (
+    typeof dbHash !== 'string' ||
+    !dbHash ||
+    dbHash !== expectedDbHash ||
+    tokens > 600 ||
+    kept.length >= 24 ||
+    kept.reduce((sum, u) => sum + u.tokens, tokens) > 4000 ||
+    !frozenUserMatches(
+      state,
+      id,
+      contentHash,
+      state.ledger?.turns?.find((t) => t.id === id)
+    )
+  ) {
+    return null;
+  }
+  return { id, sourceHash: dbHash, contentHash, tokens };
+}
+
 export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds, options = {}) {
   const empty = {
     rewrittenCount: 0,
@@ -2176,6 +2301,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     midDeletedCount: 0,
     frontTrimmedCount: 0,
     frontTrimmedIds: new Set(),
+    hiddenLiveChatIds: new Set(),
     survivingChatIds: new Set(),
     chatCleared: false,
     rewrittenIndices: [],
@@ -2257,6 +2383,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     }
   }
 
+  let hiddenUser = null;
   const frontTrimmedIds = new Set();
   const survivingChatIds = new Set();
   const rewrittenIndices = [];
@@ -2328,6 +2455,14 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
         (pos, i) => i === 0 || pos === missingAfterPositions[i - 1] + 1
       );
 
+    if (
+      firstSurvivingPos === 0 &&
+      lastSurvivingPos === prevEntries.length - 1 &&
+      missingAfterPositions.length === 1
+    ) {
+      hiddenUser = hiddenLiveUser(prevEntries, currEntries, missingAfterPositions[0], options);
+    }
+
     const isGrowingChat = hasNewTailTurns && currEntries.length > prevEntries.length;
     const activeReplacement = lastSurvivingPos === prevEntries.length - 2 &&
       isAnonymousActiveReplacement(
@@ -2339,6 +2474,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
       const pe = prevEntries[p];
       const currEntry = currById.get(pe.id);
       if (!currEntry) {
+        if (pe.id === hiddenUser?.id) continue;
         if (pe.id.startsWith('idx:')) {
           markTrimmed(pe);
         } else if (pe.id.startsWith('anon:')) {
@@ -2445,6 +2581,8 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     midDeletedCount,
     frontTrimmedCount: frontTrimmedIds.size,
     frontTrimmedIds,
+    hiddenLiveChatIds: new Set(hiddenUser ? [hiddenUser.id] : []),
+    hiddenUser,
     survivingChatIds,
     chatCleared,
     growingMarkerShift,
@@ -2869,6 +3007,7 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
   if (found < 0 && prior.length) {
     const h = detectRewrittenHistory(prior, numbered || clean, ids, {
       chatMeta: meta,
+      prevState: prev,
       prevStoreMessageCount: prev?.lastStoreMessageCount,
       slidingAnchor: getSlidingAnchor(prev),
       postCountOverride: post,

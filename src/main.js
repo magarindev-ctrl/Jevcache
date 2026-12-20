@@ -25,6 +25,7 @@ import {
 import {
   cloneMessages,
   hasStaleCarriedChapters,
+  hasStalePreservedHiddenUsers,
   isContinueMessage,
   isJevcacheSyntheticMessage,
   isNewChatMarker,
@@ -525,6 +526,7 @@ export function createJevcacheController(api, options = {}) {
         !hookOrderShifted &&
         !chapterAnchorInvalid &&
         !hasStaleCarriedChapters(prevScopeState, scope.chatMeta) &&
+        !hasStalePreservedHiddenUsers(prevScopeState, scope.chatMeta, messages) &&
         !scope.lorebookCatalogFailed
           ? recentRawCache.get(key)
           : null;

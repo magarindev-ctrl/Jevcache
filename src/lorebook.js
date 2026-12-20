@@ -430,7 +430,7 @@ export function normalizeLorebookEntry(entry, { disambigKeySuffix = '' } = {}) {
     estimatedTokens: estimateTokens(cleanedTemplate),
     hasCbs,
     hasDynamicCbs,
-    poolEligible: hasStableMetadataId && !hasDynamicCbs,
+    poolEligible: hasStableMetadataId,
     anchors: anchorInfo.anchors,
     standaloneForms,
     literalNonWsChars: anchorInfo.literalNonWsChars,
@@ -1367,7 +1367,7 @@ export function formatActiveLorebookMessage(activeRenderItems) {
 }
 
 /**
- * Evaluate dynamic lorebook activation, optional Frozen Pool promotion (2nd unchanged static
+ * Evaluate dynamic lorebook activation, optional Frozen Pool promotion (2nd unchanged
  * observation >= minTokens), CBS/mutation invalidation (`A -> B -> A` ALWAYS emits `update` +
  * `supersedes`, NEVER stale `ref`), and Pool break-even ceiling (`lorebook_pool_limit`).
  * @param {LorebookPoolState | null | undefined} prevPool
@@ -1387,7 +1387,6 @@ export function collectVerifiedPoolHashes(prevPool) {
       rec.poolLabel &&
       !rec.poolInvalidated &&
       !rec.mutated &&
-      !rec.hasDynamicCbs &&
       typeof rec.poolHash === 'string' &&
       rec.poolHash
     ) {
@@ -1439,15 +1438,32 @@ export function evaluateLorebookPoolTransition(
   // Deduplicate identical `(logicalKey, renderedHash)` within the same turn
   const deduped = [];
   const seenTurnSig = new Set();
+  const activeLogicalKeys = new Set();
+  const candidates = [];
+  const isMutated = (rec, hash) => rec.mutated || hash !== rec.firstHash || hash !== rec.lastHash;
   for (const item of entries) {
     if (!item || !item.logicalKey || !item.renderedText) continue;
     const sig = `${item.logicalKey}:${item.renderedHash}`;
     if (seenTurnSig.has(sig)) continue;
     seenTurnSig.add(sig);
-    deduped.push(item);
+    const tokens = Number.isFinite(Number(item.tokens))
+      ? Number(item.tokens)
+      : estimateTokens(item.renderedText);
+    const i = deduped.length;
+    deduped.push({ item, tokens });
+
+    // Only the first rendering of a key can promote. Later distinct hashes are mutations.
+    if (activeLogicalKeys.has(item.logicalKey)) continue;
+    activeLogicalKeys.add(item.logicalKey);
+    if (readOnly || !poolEnabled || item.poolEligible === false) continue;
+    if (tokens < minPoolTokens || tokens > maxPoolTokens) continue;
+    const rec = basePool.seenByKey[item.logicalKey];
+    const eligible = rec
+      ? !rec.poolLabel && !rec.poolInvalidated && !isMutated(rec, item.renderedHash)
+      : warmPoolHashes instanceof Map && warmPoolHashes.get(item.logicalKey) === item.renderedHash;
+    if (eligible) candidates.push({ i, tokens });
   }
 
-  const activeLogicalKeys = new Set(deduped.map((it) => it.logicalKey));
   // P1-LB-R5: Rebase (`lorebook_pool_limit`) can only reclaim space when the previous Epoch's pool
   // actually holds at least one inactive or invalidated pooled entry. If every pooled entry is
   // currently active (or the pool started empty), overflowing entries stay verbatim in Tier 3
@@ -1476,28 +1492,30 @@ export function evaluateLorebookPoolTransition(
     return label;
   };
 
-  for (const item of deduped) {
+  // Reserve capacity largest-first, but assign labels and render in appearance order.
+  const selected = new Set();
+  let usedEntries = basePool.totalPoolEntries;
+  let usedTokens = basePool.totalPoolTokens;
+  candidates.sort((a, b) => b.tokens - a.tokens || a.i - b.i);
+  for (const { i, tokens } of candidates) {
+    if (usedEntries < maxPoolEntries && usedTokens + tokens <= maxPoolTokens) {
+      selected.add(i);
+      usedEntries += 1;
+      usedTokens += tokens;
+    } else if (hasEvictablePoolSpace) {
+      poolLimitExceeded = true;
+      break;
+    }
+  }
+
+  for (let i = 0; i < deduped.length && !poolLimitExceeded; i++) {
+    const { item, tokens } = deduped[i];
     const prevSeen = basePool.seenByKey[item.logicalKey] || null;
-    const tokens = Number.isFinite(Number(item.tokens))
-      ? Number(item.tokens)
-      : estimateTokens(item.renderedText);
 
     // 1. First observation in this Epoch -> emit verbatim in Tier 3 unless this exact hash was
     //    already validly pooled in the prior Epoch and carried across a routine rebase.
     if (!prevSeen) {
-      const canWarmPromote =
-        !readOnly &&
-        poolEnabled &&
-        warmPoolHashes instanceof Map &&
-        warmPoolHashes.get(item.logicalKey) === item.renderedHash &&
-        item.poolEligible !== false &&
-        !item.hasDynamicCbs &&
-        tokens >= minPoolTokens &&
-        tokens <= maxPoolTokens &&
-        basePool.totalPoolEntries + 1 <= maxPoolEntries &&
-        basePool.totalPoolTokens + tokens <= maxPoolTokens;
-
-      if (canWarmPromote) {
+      if (selected.has(i)) {
         const poolLabel = `LP-${basePool.nextPoolSeq}`;
         basePool.nextPoolSeq += 1;
         basePool.totalPoolEntries += 1;
@@ -1510,7 +1528,7 @@ export function evaluateLorebookPoolTransition(
           lastHash: item.renderedHash,
           lastLabel: poolLabel,
           mutated: false,
-          hasDynamicCbs: false,
+          hasDynamicCbs: Boolean(item.hasDynamicCbs),
           poolLabel,
           poolHash: item.renderedHash,
           poolTokens: tokens,
@@ -1567,14 +1585,10 @@ export function evaluateLorebookPoolTransition(
       continue;
     }
 
-    const hashChangedFromFirst = item.renderedHash !== prevSeen.firstHash;
-    const hashChangedFromLast = item.renderedHash !== prevSeen.lastHash;
-    const isMutated = Boolean(prevSeen.mutated || hashChangedFromFirst || hashChangedFromLast);
-
     // 2. Mutated / CBS-changed entry (including `A -> B -> A` reversion!):
     //    Permanently disqualify from Frozen Pool for this Epoch, invalidate any prior `LP-k`,
     //    and ALWAYS emit full verbatim `mode: 'update'` with `supersedes` — NEVER emit stale `ref`!
-    if (isMutated) {
+    if (isMutated(prevSeen, item.renderedHash)) {
       const priorPoolLabel = prevSeen.poolLabel || prevSeen.invalidatedPoolLabel || null;
       const supersedes = priorPoolLabel || prevSeen.lastLabel || null;
       const contentLabel = allocDynamicLabel();
@@ -1605,7 +1619,7 @@ export function evaluateLorebookPoolTransition(
       continue;
     }
 
-    // 3. Unchanged static observation (`renderedHash === firstHash && !mutated`)
+    // 3. Unchanged rendered content
     const nextObservedCount = Number(prevSeen.observedCount || 1) + 1;
     if (!readOnly) {
       prevSeen.observedCount = nextObservedCount;
@@ -1627,45 +1641,7 @@ export function evaluateLorebookPoolTransition(
     }
 
     // 3b. Eligible for Frozen Pool promotion on 2nd+ unchanged observation
-    const canPromoteToPool =
-      !readOnly &&
-      poolEnabled &&
-      item.poolEligible !== false &&
-      !item.hasDynamicCbs &&
-      !prevSeen.hasDynamicCbs &&
-      !prevSeen.mutated &&
-      !prevSeen.poolInvalidated &&
-      tokens >= minPoolTokens &&
-      tokens <= maxPoolTokens &&
-      nextObservedCount >= 2;
-
-    if (canPromoteToPool) {
-      const wouldExceedPool =
-        basePool.totalPoolEntries + 1 > maxPoolEntries ||
-        basePool.totalPoolTokens + tokens > maxPoolTokens;
-      if (wouldExceedPool) {
-        if (hasEvictablePoolSpace) {
-          poolLimitExceeded = true;
-          break;
-        }
-        // Pool has no inactive/invalidated entries to reclaim -> emit full verbatim in Tier 3
-        // without triggering a futile rebase loop (P1-LB-R5).
-        const contentLabel = allocDynamicLabel();
-        if (!readOnly) {
-          prevSeen.lastLabel = contentLabel;
-        }
-        activeRenderItems.push({
-          logicalKey: item.logicalKey,
-          name: item.name,
-          mode: 'full',
-          contentLabel,
-          renderedText: item.renderedText,
-          renderedHash: item.renderedHash,
-          tokens,
-        });
-        continue;
-      }
-
+    if (selected.has(i)) {
       const poolLabel = `LP-${basePool.nextPoolSeq}`;
       basePool.nextPoolSeq += 1;
       basePool.totalPoolEntries += 1;
@@ -1697,7 +1673,7 @@ export function evaluateLorebookPoolTransition(
       continue;
     }
 
-    // 3c. Below minPoolTokens, CBS entry, pool disabled, or readOnly -> full verbatim in Tier 3
+    // 3c. Ineligible or no room left -> full verbatim in Tier 3
     const contentLabel = allocDynamicLabel();
     if (!readOnly) {
       prevSeen.lastLabel = contentLabel;

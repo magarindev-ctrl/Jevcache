@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.6.11
+//@display-name Jevcache v0.6.12
 //@api 3.0
-//@version 0.6.11
+//@version 0.6.12
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.6.11';
+const VERSION = '0.6.12';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -102,7 +102,7 @@ const SOURCE_CATEGORY_LABELS = Object.freeze({
   other_dynamic: '동적 자료',
 });
 const DEFAULT_SETTINGS = Object.freeze({
-  settingsVersion: 2,
+  settingsVersion: 3,
   enabled: true,
   historyCutoffEnabled: true,
   apiProvider: 'openrouter',
@@ -131,9 +131,9 @@ const DEFAULT_SETTINGS = Object.freeze({
   useLorebookHints: true,
   dynamicLorebookIsolation: true,
   lorebookPoolEnabled: true,
-  lorebookPoolMinTokens: 400,
-  maxLorebookPoolTokens: 12000,
-  maxLorebookPoolEntries: 24,
+  lorebookPoolMinTokens: 100,
+  maxLorebookPoolTokens: 50000,
+  maxLorebookPoolEntries: 200,
   serverCacheTelemetry: true,
   showResponseBadge: true,
   debugLogging: true,
@@ -163,9 +163,9 @@ const RECOMMENDED_300K_SETTINGS = Object.freeze({
   useLorebookHints: true,
   dynamicLorebookIsolation: true,
   lorebookPoolEnabled: true,
-  lorebookPoolMinTokens: 400,
-  maxLorebookPoolTokens: 24000,
-  maxLorebookPoolEntries: 36,
+  lorebookPoolMinTokens: 100,
+  maxLorebookPoolTokens: 64000,
+  maxLorebookPoolEntries: 256,
 });
 
 function clampNumber(value, fallback, min, max, integer = false) {
@@ -228,10 +228,18 @@ function normalizeSettings(raw) {
     ? input.preChatSystemPromotion
     : DEFAULT_SETTINGS.preChatSystemPromotion;
 
+  const version = Number(input.settingsVersion) || 1;
   const legacyTtlMigrated =
-    (Number(input.settingsVersion) || 1) < 2 && Number(input.implicitTtlSeconds) === 600
+    version < 2 && Number(input.implicitTtlSeconds) === 600
       ? DEFAULT_SETTINGS.implicitTtlSeconds
       : input.implicitTtlSeconds;
+  let pool = input;
+  if (version < 3 && Number(input.lorebookPoolMinTokens) === 400) {
+    const tokens = Number(input.maxLorebookPoolTokens);
+    const entries = Number(input.maxLorebookPoolEntries);
+    if (tokens === 12000 && entries === 24) pool = DEFAULT_SETTINGS;
+    if (tokens === 24000 && entries === 36) pool = RECOMMENDED_300K_SETTINGS;
+  }
 
   return {
     settingsVersion: DEFAULT_SETTINGS.settingsVersion,
@@ -320,24 +328,24 @@ function normalizeSettings(raw) {
     dynamicLorebookIsolation: input.dynamicLorebookIsolation !== false,
     lorebookPoolEnabled: input.lorebookPoolEnabled !== false,
     lorebookPoolMinTokens: clampNumber(
-      input.lorebookPoolMinTokens,
+      pool.lorebookPoolMinTokens,
       DEFAULT_SETTINGS.lorebookPoolMinTokens,
       100,
       8000,
       true
     ),
     maxLorebookPoolTokens: clampNumber(
-      input.maxLorebookPoolTokens,
+      pool.maxLorebookPoolTokens,
       DEFAULT_SETTINGS.maxLorebookPoolTokens,
       1000,
       100000,
       true
     ),
     maxLorebookPoolEntries: clampNumber(
-      input.maxLorebookPoolEntries,
+      pool.maxLorebookPoolEntries,
       DEFAULT_SETTINGS.maxLorebookPoolEntries,
       1,
-      100,
+      256,
       true
     ),
     serverCacheTelemetry: input.serverCacheTelemetry !== false,
@@ -4125,6 +4133,128 @@ function buildDisambiguatedEntries(rawMessages, part) {
     return { index: idx, id, fp: messageFingerprint(m), msg: m };
   });
 }
+
+// Only retain an omitted prompt while its original rendered text is still verifiable.
+function frozenUserMatches(state, id, contentHash, turn) {
+  const user = state.frozenSentPrefix?.find((m) => m.memo === id);
+  if (
+    !user ||
+    user.role !== 'user' ||
+    typeof user.content !== 'string' ||
+    hasMultimodal(user) ||
+    cacheStamp(user)
+  ) {
+    return false;
+  }
+  if (!turn) return hashText(user.content) === contentHash;
+  if (!turn.text) return false;
+  const suffix = '\n\n' + turn.text;
+  if (user.content.endsWith(suffix)) {
+    return hashText(user.content.slice(0, -suffix.length)) === contentHash;
+  }
+  return (
+    hashText(user.content) === contentHash &&
+    state.frozenSentPrefix.some((m) => m.name === DELTA_MSG_NAME && m.content === turn.text)
+  );
+}
+function collectVisibleUserDbHashes(messages, meta) {
+  if (!Array.isArray(messages) || !meta?.chatIdToHash?.size) return null;
+  const out = {};
+  let count = 0;
+  for (const m of messages) {
+    if (!m || m.role !== 'user' || typeof m.memo !== 'string') continue;
+    const id = m.memo.trim();
+    if (!id || !meta.chatIdToHash.has(id)) continue;
+    out[id] = meta.chatIdToHash.get(id);
+    count += 1;
+  }
+  return count > 0 ? out : null;
+}
+function inspectPreservedHiddenUsers(state, meta, messages) {
+  const users = state?.preservedHiddenUsers;
+  if (!users?.length) return null;
+  if (!meta?.allChatIds || !meta.disabledChatIds) return 'hidden_user_state_changed';
+  if (users.some(({ id }) => !meta.allChatIds.has(id) || meta.disabledChatIds.has(id))) {
+    return 'past_chat_deleted';
+  }
+  return users.some(
+    ({ id, sourceHash }) =>
+      meta.chatIdToHash?.get(id) !== sourceHash || messages.some((m) => m.memo === id)
+  )
+    ? 'hidden_user_state_changed'
+    : null;
+}
+function hasStalePreservedHiddenUsers(state, meta, messages) {
+  return inspectPreservedHiddenUsers(state, meta, messages) !== null;
+}
+
+// One older user disappears while the DB appends exactly one reply and one prompt.
+function hiddenLiveUser(prev, curr, pos, options) {
+  const { chatMeta: meta, prevState: state, prevStoreMessageCount: count } = options;
+  if (
+    !state ||
+    !meta?.allChatIds ||
+    !meta.disabledChatIds ||
+    !meta.chatIdToHash ||
+    !count ||
+    meta.storeMessageCount !== count + 2 ||
+    curr.length !== prev.length + 1 ||
+    options.slidingAnchor ||
+    state.historyCutoff?.chapters ||
+    state.ledger?.turns?.some((t) => t.pinnedToPrefix)
+  ) {
+    return null;
+  }
+
+  const { id, msg } = prev[pos];
+  const active = prev.at(-1);
+  const live = (e) =>
+    e.msg.memo === e.id && meta.allChatIds.has(e.id) && !meta.disabledChatIds.has(e.id);
+  if (
+    !live(prev[pos]) ||
+    msg.role !== 'user' ||
+    typeof msg.content !== 'string' ||
+    !msg.content.trim() ||
+    msg.content.length > 1500 ||
+    hasMultimodal(msg) ||
+    cacheStamp(msg) ||
+    !live(active) ||
+    active.msg.role !== 'user' ||
+    !live(curr.at(-3)) ||
+    !live(curr.at(-2)) ||
+    curr.at(-2).msg.role !== 'assistant' ||
+    !live(curr.at(-1)) ||
+    curr.at(-1).msg.role !== 'user' ||
+    new Set(prev.map((e) => e.id)).size !== prev.length ||
+    new Set(curr.map((e) => e.id)).size !== curr.length ||
+    !prev.every((e, i) => i === pos || e.id === curr[i - Number(i > pos)].id)
+  ) {
+    return null;
+  }
+
+  const contentHash = hashText(msg.content);
+  const dbHash = meta.chatIdToHash.get(id);
+  const expectedDbHash = state.lastUserDbHashes ? state.lastUserDbHashes[id] : contentHash;
+  const tokens = estimateTokens(msg.content);
+  const kept = state.preservedHiddenUsers || [];
+  if (
+    typeof dbHash !== 'string' ||
+    !dbHash ||
+    dbHash !== expectedDbHash ||
+    tokens > 600 ||
+    kept.length >= 24 ||
+    kept.reduce((sum, u) => sum + u.tokens, tokens) > 4000 ||
+    !frozenUserMatches(
+      state,
+      id,
+      contentHash,
+      state.ledger?.turns?.find((t) => t.id === id)
+    )
+  ) {
+    return null;
+  }
+  return { id, sourceHash: dbHash, contentHash, tokens };
+}
 function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds, options = {}) {
   const empty = {
     rewrittenCount: 0,
@@ -4132,6 +4262,7 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
     midDeletedCount: 0,
     frontTrimmedCount: 0,
     frontTrimmedIds: new Set(),
+    hiddenLiveChatIds: new Set(),
     survivingChatIds: new Set(),
     chatCleared: false,
     rewrittenIndices: [],
@@ -4213,6 +4344,7 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
     }
   }
 
+  let hiddenUser = null;
   const frontTrimmedIds = new Set();
   const survivingChatIds = new Set();
   const rewrittenIndices = [];
@@ -4284,6 +4416,14 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
         (pos, i) => i === 0 || pos === missingAfterPositions[i - 1] + 1
       );
 
+    if (
+      firstSurvivingPos === 0 &&
+      lastSurvivingPos === prevEntries.length - 1 &&
+      missingAfterPositions.length === 1
+    ) {
+      hiddenUser = hiddenLiveUser(prevEntries, currEntries, missingAfterPositions[0], options);
+    }
+
     const isGrowingChat = hasNewTailTurns && currEntries.length > prevEntries.length;
     const activeReplacement = lastSurvivingPos === prevEntries.length - 2 &&
       isAnonymousActiveReplacement(
@@ -4295,6 +4435,7 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
       const pe = prevEntries[p];
       const currEntry = currById.get(pe.id);
       if (!currEntry) {
+        if (pe.id === hiddenUser?.id) continue;
         if (pe.id.startsWith('idx:')) {
           markTrimmed(pe);
         } else if (pe.id.startsWith('anon:')) {
@@ -4401,6 +4542,8 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
     midDeletedCount,
     frontTrimmedCount: frontTrimmedIds.size,
     frontTrimmedIds,
+    hiddenLiveChatIds: new Set(hiddenUser ? [hiddenUser.id] : []),
+    hiddenUser,
     survivingChatIds,
     chatCleared,
     growingMarkerShift,
@@ -4822,6 +4965,7 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
   if (found < 0 && prior.length) {
     const h = detectRewrittenHistory(prior, numbered || clean, ids, {
       chatMeta: meta,
+      prevState: prev,
       prevStoreMessageCount: prev?.lastStoreMessageCount,
       slidingAnchor: getSlidingAnchor(prev),
       postCountOverride: post,
@@ -5557,7 +5701,7 @@ function normalizeLorebookEntry(entry, { disambigKeySuffix = '' } = {}) {
     estimatedTokens: estimateTokens(cleanedTemplate),
     hasCbs,
     hasDynamicCbs,
-    poolEligible: hasStableMetadataId && !hasDynamicCbs,
+    poolEligible: hasStableMetadataId,
     anchors: anchorInfo.anchors,
     standaloneForms,
     literalNonWsChars: anchorInfo.literalNonWsChars,
@@ -6491,7 +6635,7 @@ function formatActiveLorebookMessage(activeRenderItems) {
 }
 
 /**
- * Evaluate dynamic lorebook activation, optional Frozen Pool promotion (2nd unchanged static
+ * Evaluate dynamic lorebook activation, optional Frozen Pool promotion (2nd unchanged
  * observation >= minTokens), CBS/mutation invalidation (`A -> B -> A` ALWAYS emits `update` +
  * `supersedes`, NEVER stale `ref`), and Pool break-even ceiling (`lorebook_pool_limit`).
  * @param {LorebookPoolState | null | undefined} prevPool
@@ -6511,7 +6655,6 @@ function collectVerifiedPoolHashes(prevPool) {
       rec.poolLabel &&
       !rec.poolInvalidated &&
       !rec.mutated &&
-      !rec.hasDynamicCbs &&
       typeof rec.poolHash === 'string' &&
       rec.poolHash
     ) {
@@ -6562,15 +6705,32 @@ function evaluateLorebookPoolTransition(
   // Deduplicate identical `(logicalKey, renderedHash)` within the same turn
   const deduped = [];
   const seenTurnSig = new Set();
+  const activeLogicalKeys = new Set();
+  const candidates = [];
+  const isMutated = (rec, hash) => rec.mutated || hash !== rec.firstHash || hash !== rec.lastHash;
   for (const item of entries) {
     if (!item || !item.logicalKey || !item.renderedText) continue;
     const sig = `${item.logicalKey}:${item.renderedHash}`;
     if (seenTurnSig.has(sig)) continue;
     seenTurnSig.add(sig);
-    deduped.push(item);
+    const tokens = Number.isFinite(Number(item.tokens))
+      ? Number(item.tokens)
+      : estimateTokens(item.renderedText);
+    const i = deduped.length;
+    deduped.push({ item, tokens });
+
+    // Only the first rendering of a key can promote. Later distinct hashes are mutations.
+    if (activeLogicalKeys.has(item.logicalKey)) continue;
+    activeLogicalKeys.add(item.logicalKey);
+    if (readOnly || !poolEnabled || item.poolEligible === false) continue;
+    if (tokens < minPoolTokens || tokens > maxPoolTokens) continue;
+    const rec = basePool.seenByKey[item.logicalKey];
+    const eligible = rec
+      ? !rec.poolLabel && !rec.poolInvalidated && !isMutated(rec, item.renderedHash)
+      : warmPoolHashes instanceof Map && warmPoolHashes.get(item.logicalKey) === item.renderedHash;
+    if (eligible) candidates.push({ i, tokens });
   }
 
-  const activeLogicalKeys = new Set(deduped.map((it) => it.logicalKey));
   // P1-LB-R5: Rebase (`lorebook_pool_limit`) can only reclaim space when the previous Epoch's pool
   // actually holds at least one inactive or invalidated pooled entry. If every pooled entry is
   // currently active (or the pool started empty), overflowing entries stay verbatim in Tier 3
@@ -6599,28 +6759,30 @@ function evaluateLorebookPoolTransition(
     return label;
   };
 
-  for (const item of deduped) {
+  // Reserve capacity largest-first, but assign labels and render in appearance order.
+  const selected = new Set();
+  let usedEntries = basePool.totalPoolEntries;
+  let usedTokens = basePool.totalPoolTokens;
+  candidates.sort((a, b) => b.tokens - a.tokens || a.i - b.i);
+  for (const { i, tokens } of candidates) {
+    if (usedEntries < maxPoolEntries && usedTokens + tokens <= maxPoolTokens) {
+      selected.add(i);
+      usedEntries += 1;
+      usedTokens += tokens;
+    } else if (hasEvictablePoolSpace) {
+      poolLimitExceeded = true;
+      break;
+    }
+  }
+
+  for (let i = 0; i < deduped.length && !poolLimitExceeded; i++) {
+    const { item, tokens } = deduped[i];
     const prevSeen = basePool.seenByKey[item.logicalKey] || null;
-    const tokens = Number.isFinite(Number(item.tokens))
-      ? Number(item.tokens)
-      : estimateTokens(item.renderedText);
 
     // 1. First observation in this Epoch -> emit verbatim in Tier 3 unless this exact hash was
     //    already validly pooled in the prior Epoch and carried across a routine rebase.
     if (!prevSeen) {
-      const canWarmPromote =
-        !readOnly &&
-        poolEnabled &&
-        warmPoolHashes instanceof Map &&
-        warmPoolHashes.get(item.logicalKey) === item.renderedHash &&
-        item.poolEligible !== false &&
-        !item.hasDynamicCbs &&
-        tokens >= minPoolTokens &&
-        tokens <= maxPoolTokens &&
-        basePool.totalPoolEntries + 1 <= maxPoolEntries &&
-        basePool.totalPoolTokens + tokens <= maxPoolTokens;
-
-      if (canWarmPromote) {
+      if (selected.has(i)) {
         const poolLabel = `LP-${basePool.nextPoolSeq}`;
         basePool.nextPoolSeq += 1;
         basePool.totalPoolEntries += 1;
@@ -6633,7 +6795,7 @@ function evaluateLorebookPoolTransition(
           lastHash: item.renderedHash,
           lastLabel: poolLabel,
           mutated: false,
-          hasDynamicCbs: false,
+          hasDynamicCbs: Boolean(item.hasDynamicCbs),
           poolLabel,
           poolHash: item.renderedHash,
           poolTokens: tokens,
@@ -6690,14 +6852,10 @@ function evaluateLorebookPoolTransition(
       continue;
     }
 
-    const hashChangedFromFirst = item.renderedHash !== prevSeen.firstHash;
-    const hashChangedFromLast = item.renderedHash !== prevSeen.lastHash;
-    const isMutated = Boolean(prevSeen.mutated || hashChangedFromFirst || hashChangedFromLast);
-
     // 2. Mutated / CBS-changed entry (including `A -> B -> A` reversion!):
     //    Permanently disqualify from Frozen Pool for this Epoch, invalidate any prior `LP-k`,
     //    and ALWAYS emit full verbatim `mode: 'update'` with `supersedes` — NEVER emit stale `ref`!
-    if (isMutated) {
+    if (isMutated(prevSeen, item.renderedHash)) {
       const priorPoolLabel = prevSeen.poolLabel || prevSeen.invalidatedPoolLabel || null;
       const supersedes = priorPoolLabel || prevSeen.lastLabel || null;
       const contentLabel = allocDynamicLabel();
@@ -6728,7 +6886,7 @@ function evaluateLorebookPoolTransition(
       continue;
     }
 
-    // 3. Unchanged static observation (`renderedHash === firstHash && !mutated`)
+    // 3. Unchanged rendered content
     const nextObservedCount = Number(prevSeen.observedCount || 1) + 1;
     if (!readOnly) {
       prevSeen.observedCount = nextObservedCount;
@@ -6750,45 +6908,7 @@ function evaluateLorebookPoolTransition(
     }
 
     // 3b. Eligible for Frozen Pool promotion on 2nd+ unchanged observation
-    const canPromoteToPool =
-      !readOnly &&
-      poolEnabled &&
-      item.poolEligible !== false &&
-      !item.hasDynamicCbs &&
-      !prevSeen.hasDynamicCbs &&
-      !prevSeen.mutated &&
-      !prevSeen.poolInvalidated &&
-      tokens >= minPoolTokens &&
-      tokens <= maxPoolTokens &&
-      nextObservedCount >= 2;
-
-    if (canPromoteToPool) {
-      const wouldExceedPool =
-        basePool.totalPoolEntries + 1 > maxPoolEntries ||
-        basePool.totalPoolTokens + tokens > maxPoolTokens;
-      if (wouldExceedPool) {
-        if (hasEvictablePoolSpace) {
-          poolLimitExceeded = true;
-          break;
-        }
-        // Pool has no inactive/invalidated entries to reclaim -> emit full verbatim in Tier 3
-        // without triggering a futile rebase loop (P1-LB-R5).
-        const contentLabel = allocDynamicLabel();
-        if (!readOnly) {
-          prevSeen.lastLabel = contentLabel;
-        }
-        activeRenderItems.push({
-          logicalKey: item.logicalKey,
-          name: item.name,
-          mode: 'full',
-          contentLabel,
-          renderedText: item.renderedText,
-          renderedHash: item.renderedHash,
-          tokens,
-        });
-        continue;
-      }
-
+    if (selected.has(i)) {
       const poolLabel = `LP-${basePool.nextPoolSeq}`;
       basePool.nextPoolSeq += 1;
       basePool.totalPoolEntries += 1;
@@ -6820,7 +6940,7 @@ function evaluateLorebookPoolTransition(
       continue;
     }
 
-    // 3c. Below minPoolTokens, CBS entry, pool disabled, or readOnly -> full verbatim in Tier 3
+    // 3c. Ineligible or no room left -> full verbatim in Tier 3
     const contentLabel = allocDynamicLabel();
     if (!readOnly) {
       prevSeen.lastLabel = contentLabel;
@@ -6984,6 +7104,7 @@ function checkFastPath(
   postCountOverride = null,
   chatMeta = null
 ) {
+  if (historyInfo?.hiddenLiveChatIds?.size) return { isFastPath: false, reason: 'prefix_modified' };
   const hasSlidingSplit = Boolean(
     historyInfo &&
       historyInfo.frontTrimmedCount > 0 &&
@@ -7685,7 +7806,10 @@ const MIN_ROLLING_CARD_CHARS = 2400;
 
 // Cards immediately before the active turn can move as new chat arrives.
 // Match in order within the two gaps between partitioned chat turns.
-function matchMovingCards(prev, curr, foundIdx, chatMessageIds) {
+function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0) {
+  // An omitted interior user precedes the entire depth-card gap.
+  const stationary = (i) =>
+    !omitted || i - omitted < foundIdx ? curr.prefixMessages[i - omitted] : null;
   const pairs = [];
   const end = curr.part.chatEnd;
   const prevStart = (prev.part.chatIndices.at(-2) ?? -1) + 1;
@@ -7700,7 +7824,7 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds) {
       !hasDistinctLiveChatUuids(prevMsg, m, chatMessageIds) &&
       messageFingerprint(m) === fp &&
       cacheStamp(m) === stamp;
-    if (matches(curr.prefixMessages[prevIdx])) continue;
+    if (matches(stationary(prevIdx))) continue;
     for (let currIdx = next; currIdx < end; currIdx++) {
       const currMsg = curr.prefixMessages[currIdx];
       if (!matches(currMsg)) continue;
@@ -7737,7 +7861,7 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds) {
     const prevMsg = prev.prefixMessages[prevIdx];
     const currMsg = curr.prefixMessages[currIdx];
     if (prevMsg.content === currMsg.content) continue;
-    if (curr.prefixMessages[prevIdx]?.content === prevMsg.content) continue;
+    if (stationary(prevIdx)?.content === prevMsg.content) continue;
     // A shared template header alone is insufficient.
     const half = Math.floor(Math.min(prevMsg.content.length, currMsg.content.length) / 2);
     if (!currMsg.content.startsWith(prevMsg.content.slice(0, half))) continue;
@@ -8105,6 +8229,8 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       !prevLastChatId.startsWith('idx:') &&
       !prevLastChatId.startsWith('anon:');
 
+    const hidden = !isSlidingWindow && hasUniquePrevLastChatId ? options.hiddenLiveChatIds : null;
+
     // Anonymous text can repeat. Anchor by ordinal only after verifying the entire chat prefix.
     const prevChats = prevZone.part.chatIndices;
     const currChats = currZone.part.chatIndices;
@@ -8130,7 +8256,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           currZone.part.chatEnd > foundIdx &&
           currZone.part.chatEnd < currZone.prefixMessages.length
         ) {
-          shiftedTailPairs = matchMovingCards(prevZone, currZone, foundIdx, chatMessageIds);
+          shiftedTailPairs = matchMovingCards(prevZone, currZone, foundIdx, chatMessageIds, hidden?.size);
           shiftedTailInPrefix = shiftedTailPairs.length;
           anchorLastChat = shiftedTailInPrefix > 0 && prevZone.part.chatEnd === prevPrefixEnd - 1;
         }
@@ -8193,6 +8319,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       prevCompareEntries = [];
       for (let idx = 0; idx < prevZone.prefixMessages.length; idx++) {
         const m = prevZone.prefixMessages[idx];
+        if (hidden?.has(m.memo)) continue;
         if (isSlidingWindow) {
           const id = getTurnMessageId(m, idx);
           if (frontTrimmedIds.has(id)) continue;
@@ -9627,6 +9754,11 @@ function evaluatePreJevEpochReset({
     return { shouldReset: true, reason: 'past_chat_deleted' };
   }
 
+  const hidden = prevScopeState.preservedHiddenUsers;
+  if (hidden?.length && rewrittenHistory?.frontTrimmedCount) {
+    return { shouldReset: true, reason: 'context_window_shifted' };
+  }
+
   const isSlidingWindow = Boolean(
     rewrittenHistory &&
       rewrittenHistory.frontTrimmedCount > 0 &&
@@ -9690,6 +9822,16 @@ function evaluatePreJevEpochReset({
         )
       ) {
         activeTurnIds.add(t.id);
+      }
+    }
+    if (hidden?.length) {
+      const reason = inspectPreservedHiddenUsers(prevScopeState, chatMeta, currRawMessages);
+      if (reason) return { shouldReset: true, reason };
+      for (const t of ledger.turns) {
+        const user = hidden.find((u) => u.id === t.id);
+        if (user && frozenUserMatches(prevScopeState, t.id, user.contentHash ?? user.sourceHash, t)) {
+          activeTurnIds.add(t.id);
+        }
       }
     }
     const integrity = validateLedgerIntegrity(ledger, activeTurnIds);
@@ -10925,7 +11067,19 @@ function applyCacheMetaFromSource(target, source) {
 
 const CHAT_TAIL_LIMIT = 8;
 
-function syncRetainedChatCacheBreakpoints(prefix, preLen, currRawMessages, part, tailSources) {
+function preservedHiddenIdSet(state) {
+  const users = state?.preservedHiddenUsers;
+  return users?.length ? new Set(users.map((u) => u.id)) : null;
+}
+
+function syncRetainedChatCacheBreakpoints(
+  prefix,
+  preLen,
+  currRawMessages,
+  part,
+  tailSources,
+  hiddenIds = null
+) {
   if (!Array.isArray(prefix) || prefix.length <= preLen || !Array.isArray(currRawMessages)) {
     return false;
   }
@@ -10981,6 +11135,7 @@ function syncRetainedChatCacheBreakpoints(prefix, preLen, currRawMessages, part,
     const pm = prefix[i];
     if (!pm || isJevcacheSyntheticMessage(pm)) continue;
     const memo = typeof pm.memo === 'string' ? pm.memo.trim() : '';
+    if (memo && hiddenIds?.has(memo)) continue;
     const src = (memo ? takeUnused(byMemo.get(memo)) : null) || takeUnused(byContent.get(contentKey(pm)));
     if (tailSources && i >= prefix.length - CHAT_TAIL_LIMIT) {
       // An inline delta changes anonymous text. Keep this fallback local to diagnostics.
@@ -11168,6 +11323,9 @@ async function processRequestTurn(args) {
   }
   if (ready && prev && (view.changed || prev.historyCutoffPending)) reason ??= 'history_cutoff';
 
+  const stale = inspectPreservedHiddenUsers(prev, chatMeta, raw);
+  if (stale && ready) reason = stale;
+
   // Commit the previous deferred active user exactly once before the core appends new history.
   const committed = prev?.lastDeferredTailMessages?.length
     ? { ...prev, frozenSentPrefix: [...prev.frozenSentPrefix, ...prev.lastDeferredTailMessages] }
@@ -11197,6 +11355,9 @@ async function processRequestTurn(args) {
         postBudgetFor,
       });
 
+  if (prev?.preservedHiddenUsers?.length && result.outcome === 'fail_open') {
+    return { ...result, messages: cloneMessages(raw), nextScopeState: prev };
+  }
   if (result.outcome === 'fail_open' && (isolated || view.state.historyCutoff)) {
     return {
       ...result,
@@ -11386,12 +11547,14 @@ async function processRequestTurn(args) {
   if (!isolated) {
     if (result.outcome === 'fail_open') return result;
     state.lorebookIsolatedBaseline = false;
+    state.lastUserDbHashes = collectVisibleUserDbHashes(clean, chatMeta);
     syncRetainedChatCacheBreakpoints(
       state.frozenSentPrefix,
       state.frozenPreChat.length,
       clean,
       cleanPart,
-      tailSources
+      tailSources,
+      preservedHiddenIdSet(state)
     );
     return finish();
   }
@@ -11447,7 +11610,15 @@ async function processRequestTurn(args) {
     prefix.splice(index, 0, tr.newlyPooledMsg);
   }
 
-  syncRetainedChatCacheBreakpoints(prefix, preLen, clean, cleanPart, tailSources);
+  state.lastUserDbHashes = collectVisibleUserDbHashes(clean, chatMeta);
+  syncRetainedChatCacheBreakpoints(
+    prefix,
+    preLen,
+    clean,
+    cleanPart,
+    tailSources,
+    preservedHiddenIdSet(state)
+  );
 
   Object.assign(state, {
     lastLorebookSignature: signature,
@@ -11793,7 +11964,7 @@ async function processTurnCore({
       contPostCount || null,
       chatMeta
     );
-    if (fast.isFastPath) {
+    if (fast.isFastPath && !(fast.slidingWindow && prevScopeState.preservedHiddenUsers?.length)) {
       const basePrefix = fast.slidingWindow
         ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
         : cloneMessages(prevScopeState.frozenSentPrefix);
@@ -11848,7 +12019,9 @@ async function processTurnCore({
           basePrefix,
           prevScopeState.frozenPreChat?.length || 0,
           rawList,
-          rawCurrPart
+          rawCurrPart,
+          null,
+          preservedHiddenIdSet(prevScopeState)
         );
       }
       const out = [
@@ -11868,7 +12041,7 @@ async function processTurnCore({
         jevResult: null,
       };
     }
-    if (isolated) {
+    if (isolated || prevScopeState.preservedHiddenUsers?.length) {
       return {
         outcome: 'continue_transient',
         reason: 'continue_passthrough_unchanged_state',
@@ -11980,6 +12153,8 @@ async function processTurnCore({
       lorebookPool: prevScopeState.beforeLastTurn.lorebookPool
         ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.lorebookPool))
         : null,
+      preservedHiddenUsers: prevScopeState.beforeLastTurn.preservedHiddenUsers,
+      lastUserDbHashes: prevScopeState.beforeLastTurn.lastUserDbHashes,
       ledger: JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.ledger)),
       beforeLastTurn: prevScopeState.beforeLastTurn,
     };
@@ -11987,6 +12162,8 @@ async function processTurnCore({
 
   let workingFrozenPreChat = cloneMessages(getFrozenPreChat(workingPrev, chatMessageIds));
   const snapshotBeforeThisTurn = {
+    preservedHiddenUsers: workingPrev.preservedHiddenUsers,
+    lastUserDbHashes: workingPrev.lastUserDbHashes,
     lorebookPool: workingPrev.lorebookPool
       ? JSON.parse(JSON.stringify(workingPrev.lorebookPool))
       : null,
@@ -12119,6 +12296,7 @@ async function processTurnCore({
       liveChatMessageIds,
       chatMeta,
       postCountOverride,
+      prevState: workingPrev,
       prevStoreMessageCount: workingPrev.lastStoreMessageCount,
       slidingAnchor,
       ...(!workingPrev.historyCutoff?.chapters && {
@@ -12127,6 +12305,13 @@ async function processTurnCore({
       }),
     }
   );
+
+  if (rewrittenHistory.hiddenUser) {
+    workingPrev = {
+      ...workingPrev,
+      preservedHiddenUsers: [...(workingPrev.preservedHiddenUsers || []), rewrittenHistory.hiddenUser],
+    };
+  }
 
   const prevInsertedTailCount = countPreChatInsertedTailSlots(workingPrev.frozenTailSlots);
   if (
@@ -12743,6 +12928,7 @@ async function processTurnCore({
     chatMessageIds,
     chatMeta,
     lorebookHints,
+    hiddenLiveChatIds: rewrittenHistory.hiddenLiveChatIds,
     frontTrimmedIds: isSlidingWindow ? rewrittenHistory.frontTrimmedIds : new Set(),
     prevPreChatSplitIdx: isSlidingWindow ? rewrittenHistory.firstTrimmedPrevIdx : null,
     currPreChatSplitIdx,
@@ -17192,7 +17378,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
           ...[
             ['lorebookPoolMinTokens', '로어북 풀 최소 토큰', 100, 8000, 100],
             ['maxLorebookPoolTokens', '로어북 풀 최대 누적 토큰', 1000, 100000, 1000],
-            ['maxLorebookPoolEntries', '로어북 풀 최대 항목 수', 1, 100, 1],
+            ['maxLorebookPoolEntries', '로어북 풀 최대 항목 수', 1, 256, 1],
           ].map(([field, label, min, max, step]) =>
             el('div', { className: 'jc-field' }, [
               el('label', { text: `${label} (${min}~${max})` }),
@@ -17282,7 +17468,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
               } else {
                 setStatus(
                   'ok',
-                  '300K 입력 · 60K 출력 추천 설정으로 초기화했습니다. (TTL 1시간 · 델타 28k · 최대 24턴 · 로어북 풀 24k, API 키·프로바이더 유지)'
+                  '300K 입력 · 60K 출력 추천 설정으로 초기화했습니다. (TTL 1시간 · 델타 28k · 최대 24턴 · 로어북 풀 64k, API 키·프로바이더 유지)'
                 );
               }
               await render();
@@ -18089,6 +18275,7 @@ function createJevcacheController(api, options = {}) {
         !hookOrderShifted &&
         !chapterAnchorInvalid &&
         !hasStaleCarriedChapters(prevScopeState, scope.chatMeta) &&
+        !hasStalePreservedHiddenUsers(prevScopeState, scope.chatMeta, messages) &&
         !scope.lorebookCatalogFailed
           ? recentRawCache.get(key)
           : null;

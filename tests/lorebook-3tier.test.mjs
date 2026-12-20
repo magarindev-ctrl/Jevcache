@@ -5,6 +5,7 @@ import {
   DEFAULT_SETTINGS,
   LOREBOOK_POOL_MSG_NAME,
   estimateTokens,
+  normalizeSettings,
 } from '../src/config.js';
 import {
   normalizeLorebookEntry,
@@ -14,6 +15,8 @@ import {
   extractDynamicLorebooksFromPreChat,
   escapeLorebookTagContent,
   formatActiveLorebookMessage,
+  collectVerifiedPoolHashes,
+  evaluateLorebookPoolTransition,
 } from '../src/lorebook.js';
 import { DELTA_MSG_NAME, CONTINUE_SENTINEL } from '../src/scope.js';
 import { processRequestTurn } from '../src/rebuilder.js';
@@ -2799,4 +2802,166 @@ test('v0.6.4-A2: 5→6 window expansion warms verified active lore unless the sh
       assert.equal(active.includes(a.content) || active.includes(b.content), false);
     }
   }
+});
+
+test('v0.6.12: migrate only legacy pool defaults and 300K presets', () => {
+  for (const [version, min, tokens, entries, expected] of [
+    [2, 400, 12000, 24, [100, 50000, 200]],
+    [2, '400', '24000', '36', [100, 64000, 256]],
+    [2, 400, 12000, 36, [400, 12000, 36]],
+    [2, 200, 24000, 36, [200, 24000, 36]],
+    [3, 400, 12000, 24, [400, 12000, 24]],
+  ]) {
+    const cfg = normalizeSettings({
+      settingsVersion: version,
+      lorebookPoolEnabled: false,
+      implicitTtlSeconds: 600,
+      lorebookPoolMinTokens: min,
+      maxLorebookPoolTokens: tokens,
+      maxLorebookPoolEntries: entries,
+    });
+    assert.equal(cfg.settingsVersion, 3);
+    assert.equal(cfg.lorebookPoolEnabled, false);
+    assert.equal(cfg.implicitTtlSeconds, 600);
+    assert.deepEqual(
+      [cfg.lorebookPoolMinTokens, cfg.maxLorebookPoolTokens, cfg.maxLorebookPoolEntries],
+      expected
+    );
+    assert.deepEqual(normalizeSettings(cfg), cfg);
+  }
+});
+
+test('v0.6.12: 55 small Pattern B entries promote on their second observation', () => {
+  const catalog = Array.from({ length: 55 }, (_, i) => ({
+    id: 'port-' + i,
+    content: makeLargeLoreText('Port' + i, 5),
+  }));
+  const messages = catalog.map(({ content }) => ({ role: 'system', content: 'Rules\n\n' + content }));
+  const { extractedEntries, patternBCount } = extractDynamicLorebooksFromPreChat(messages, catalog);
+  assert.equal(patternBCount, 55);
+  assert.ok(extractedEntries.every((e) => e.tokens >= 200 && e.tokens < 250));
+  const first = evaluateLorebookPoolTransition(null, extractedEntries, DEFAULT_SETTINGS);
+  assert.equal(first.promotedCount, 0);
+  const second = evaluateLorebookPoolTransition(first.nextPool, extractedEntries, DEFAULT_SETTINGS);
+  assert.equal(second.promotedCount, 55);
+  assert.equal(second.pooledRefCount, 55);
+});
+
+const gateLore = {
+  id: 'gate',
+  content: makeLargeLoreText('Harbor', 5) + '\nGate: {{getvar::gate}}. Guards patrol at dawn.',
+};
+const gateMessage = (value) => ({
+  role: 'system',
+  content: gateLore.content.replace('{{getvar::gate}}', value),
+});
+
+test('v0.6.12: stable CBS promotes, mutations invalidate through reversion, ambiguous CBS stays full', () => {
+  const run = (prev, value, catalog = [gateLore]) => {
+    const { extractedEntries } = extractDynamicLorebooksFromPreChat([gateMessage(value)], catalog);
+    assert.equal(extractedEntries[0].hasDynamicCbs, true);
+    return evaluateLorebookPoolTransition(prev?.nextPool, extractedEntries, DEFAULT_SETTINGS);
+  };
+  const first = run(null, 'open');
+  assert.equal(first.activeRenderItems[0].mode, 'full');
+  const pooled = run(first, 'open');
+  assert.equal(pooled.promotedCount, 1);
+  assert.equal(pooled.activeRenderItems[0].mode, 'pool_ref');
+  let prev = pooled;
+  for (const value of ['closed', 'open']) {
+    prev = run(prev, value);
+    const [item] = prev.activeRenderItems;
+    assert.equal(item.mode, 'update');
+    assert.equal(item.supersedes, 'LP-1');
+    assert.equal(item.renderedText, gateMessage(value).content);
+    assert.equal(collectVerifiedPoolHashes(prev.nextPool).size, 0);
+  }
+  prev = first;
+  for (const value of ['closed', 'locked', 'open']) {
+    prev = run(prev, value);
+    assert.equal(prev.nextPool.totalPoolEntries, 0);
+  }
+  const ambiguous = [gateLore, { ...gateLore, content: makeLargeLoreText('Castle', 5) }];
+  const repeated = run(run(null, 'open', ambiguous), 'open', ambiguous);
+  assert.equal(repeated.activeRenderItems[0].mode, 'full');
+  assert.equal(repeated.promotedCount, 0);
+});
+
+test('v0.6.12: TTL rebase warms only matching CBS hashes and preserves classification', async () => {
+  const turns = Array.from({ length: 5 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    memo: 'm' + i,
+    content: 'Turn ' + i,
+    removable: true,
+  }));
+  const run = (prevScopeState, n, nowMs, value) => {
+    const chat = turns.slice(0, n);
+    const chatMeta = makeChatMeta(chat);
+    // TTL expiry requires an accumulated delta.
+    const rules = 'World rules. '.repeat(80) + '\nHP=' + (n === 1 ? 100 : 90);
+    return processRequestTurn({
+      scopeKey: 'cbs-ttl',
+      prevScopeState,
+      nowMs,
+      chatMeta,
+      chatMessageIds: chatMeta.allChatIds,
+      currRawMessages: [{ role: 'system', content: rules }, gateMessage(value), ...chat],
+      lorebookEntries: [gateLore],
+      settings: makeSettings({ implicitTtlSeconds: 60, lorebookPoolMinTokens: 100 }),
+      apiKey: TEST_API_KEY,
+      evaluateJevFn: makeStatusJevMock(),
+    });
+  };
+  const first = await run(null, 1, 1000, 'open');
+  const pooled = await run(first.nextScopeState, 3, 2000, 'open');
+  assert.equal(pooled.diag.lorebookPoolPromoted, 1);
+  for (const value of ['open', 'closed']) {
+    const r = await run(pooled.nextScopeState, 5, 200000, value);
+    assert.equal(r.reason, 'implicit_ttl_expired');
+    const expected = value === 'open' ? 1 : 0;
+    assert.equal(r.diag.lorebookPoolPromoted, expected);
+    assert.equal(r.diag.lorebookPoolRefs, expected);
+    assert.equal(Object.values(r.nextScopeState.lorebookPool.seenByKey)[0].hasDynamicCbs, true);
+  }
+});
+
+test('v0.6.12: pack largest first, fill gaps, preserve order and rebase only for reclaimable space', () => {
+  const items = [400, 300, 700, 300, 200].map((tokens, i) => ({
+    logicalKey: 'k' + i,
+    name: 'n' + i,
+    renderedHash: 'h' + i,
+    renderedText: 'text' + i,
+    tokens,
+  }));
+  const cfg = makeSettings({ lorebookPoolMinTokens: 100, maxLorebookPoolTokens: 1000 });
+  const first = evaluateLorebookPoolTransition(null, items, cfg);
+  const cold = evaluateLorebookPoolTransition(first.nextPool, items, cfg);
+  const all = evaluateLorebookPoolTransition(first.nextPool, items, DEFAULT_SETTINGS);
+  const warm = evaluateLorebookPoolTransition(null, items, cfg, {
+    warmPoolHashes: collectVerifiedPoolHashes(all.nextPool),
+  });
+  for (const r of [cold, warm]) {
+    assert.equal(r.poolLimitExceeded, false);
+    assert.equal(r.nextPool.totalPoolTokens, 1000);
+    assert.deepEqual(
+      r.newlyPooledItems.map((e) => e.logicalKey),
+      ['k1', 'k2']
+    );
+    assert.deepEqual(
+      r.activeRenderItems.map((e) => e.logicalKey),
+      items.map((e) => e.logicalKey)
+    );
+    assert.deepEqual(
+      r.activeRenderItems.map((e) => e.mode),
+      ['full', 'pool_ref', 'pool_ref', 'full', 'full']
+    );
+    assert.deepEqual(
+      r.newlyPooledItems.map((e) => e.contentLabel),
+      ['LP-1', 'LP-2']
+    );
+  }
+  assert.equal(evaluateLorebookPoolTransition(cold.nextPool, items, cfg).poolLimitExceeded, false);
+  const overflow = evaluateLorebookPoolTransition(cold.nextPool, items.slice(2), cfg);
+  assert.equal(overflow.poolLimitExceeded, true);
+  assert.equal(overflow.nextPool, cold.nextPool);
 });

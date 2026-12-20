@@ -1490,8 +1490,9 @@ test('v0.5.3: 1-hour TTL migration, 300K/60K recommended settings preset, and pl
   assert.equal(rec.implicitTtlSeconds, 3600);
   assert.equal(rec.maxDeltaTokens, 28000);
   assert.equal(rec.maxFrozenTurns, 24);
-  assert.equal(rec.maxLorebookPoolTokens, 24000);
-  assert.equal(rec.maxLorebookPoolEntries, 36);
+  assert.equal(rec.lorebookPoolMinTokens, 100);
+  assert.equal(rec.maxLorebookPoolTokens, 64000);
+  assert.equal(rec.maxLorebookPoolEntries, 256);
 
   // 3. Plain-text Pattern B matches across CRLF + blank-line/indent drift with lossless residual
   const plainLore = '### Hibiki Amane (히비키 아마네)\n\n  Essence: Calm strategist.\n  Affiliation: Celesphonia.';

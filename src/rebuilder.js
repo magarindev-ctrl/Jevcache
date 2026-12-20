@@ -45,6 +45,9 @@ import {
   freezeHeavyKeptTailSlots,
   validateTailPlan,
   getSlidingAnchor,
+  collectVisibleUserDbHashes,
+  frozenUserMatches,
+  inspectPreservedHiddenUsers,
   detectReroll,
   detectRewrittenHistory,
 } from './scope.js';
@@ -402,6 +405,11 @@ export function evaluatePreJevEpochReset({
     return { shouldReset: true, reason: 'past_chat_deleted' };
   }
 
+  const hidden = prevScopeState.preservedHiddenUsers;
+  if (hidden?.length && rewrittenHistory?.frontTrimmedCount) {
+    return { shouldReset: true, reason: 'context_window_shifted' };
+  }
+
   const isSlidingWindow = Boolean(
     rewrittenHistory &&
       rewrittenHistory.frontTrimmedCount > 0 &&
@@ -465,6 +473,16 @@ export function evaluatePreJevEpochReset({
         )
       ) {
         activeTurnIds.add(t.id);
+      }
+    }
+    if (hidden?.length) {
+      const reason = inspectPreservedHiddenUsers(prevScopeState, chatMeta, currRawMessages);
+      if (reason) return { shouldReset: true, reason };
+      for (const t of ledger.turns) {
+        const user = hidden.find((u) => u.id === t.id);
+        if (user && frozenUserMatches(prevScopeState, t.id, user.contentHash ?? user.sourceHash, t)) {
+          activeTurnIds.add(t.id);
+        }
       }
     }
     const integrity = validateLedgerIntegrity(ledger, activeTurnIds);
@@ -1701,7 +1719,19 @@ function applyCacheMetaFromSource(target, source) {
 
 const CHAT_TAIL_LIMIT = 8;
 
-function syncRetainedChatCacheBreakpoints(prefix, preLen, currRawMessages, part, tailSources) {
+function preservedHiddenIdSet(state) {
+  const users = state?.preservedHiddenUsers;
+  return users?.length ? new Set(users.map((u) => u.id)) : null;
+}
+
+function syncRetainedChatCacheBreakpoints(
+  prefix,
+  preLen,
+  currRawMessages,
+  part,
+  tailSources,
+  hiddenIds = null
+) {
   if (!Array.isArray(prefix) || prefix.length <= preLen || !Array.isArray(currRawMessages)) {
     return false;
   }
@@ -1757,6 +1787,7 @@ function syncRetainedChatCacheBreakpoints(prefix, preLen, currRawMessages, part,
     const pm = prefix[i];
     if (!pm || isJevcacheSyntheticMessage(pm)) continue;
     const memo = typeof pm.memo === 'string' ? pm.memo.trim() : '';
+    if (memo && hiddenIds?.has(memo)) continue;
     const src = (memo ? takeUnused(byMemo.get(memo)) : null) || takeUnused(byContent.get(contentKey(pm)));
     if (tailSources && i >= prefix.length - CHAT_TAIL_LIMIT) {
       // An inline delta changes anonymous text. Keep this fallback local to diagnostics.
@@ -1945,6 +1976,9 @@ export async function processRequestTurn(args) {
   }
   if (ready && prev && (view.changed || prev.historyCutoffPending)) reason ??= 'history_cutoff';
 
+  const stale = inspectPreservedHiddenUsers(prev, chatMeta, raw);
+  if (stale && ready) reason = stale;
+
   // Commit the previous deferred active user exactly once before the core appends new history.
   const committed = prev?.lastDeferredTailMessages?.length
     ? { ...prev, frozenSentPrefix: [...prev.frozenSentPrefix, ...prev.lastDeferredTailMessages] }
@@ -1974,6 +2008,9 @@ export async function processRequestTurn(args) {
         postBudgetFor,
       });
 
+  if (prev?.preservedHiddenUsers?.length && result.outcome === 'fail_open') {
+    return { ...result, messages: cloneMessages(raw), nextScopeState: prev };
+  }
   if (result.outcome === 'fail_open' && (isolated || view.state.historyCutoff)) {
     return {
       ...result,
@@ -2163,12 +2200,14 @@ export async function processRequestTurn(args) {
   if (!isolated) {
     if (result.outcome === 'fail_open') return result;
     state.lorebookIsolatedBaseline = false;
+    state.lastUserDbHashes = collectVisibleUserDbHashes(clean, chatMeta);
     syncRetainedChatCacheBreakpoints(
       state.frozenSentPrefix,
       state.frozenPreChat.length,
       clean,
       cleanPart,
-      tailSources
+      tailSources,
+      preservedHiddenIdSet(state)
     );
     return finish();
   }
@@ -2224,7 +2263,15 @@ export async function processRequestTurn(args) {
     prefix.splice(index, 0, tr.newlyPooledMsg);
   }
 
-  syncRetainedChatCacheBreakpoints(prefix, preLen, clean, cleanPart, tailSources);
+  state.lastUserDbHashes = collectVisibleUserDbHashes(clean, chatMeta);
+  syncRetainedChatCacheBreakpoints(
+    prefix,
+    preLen,
+    clean,
+    cleanPart,
+    tailSources,
+    preservedHiddenIdSet(state)
+  );
 
   Object.assign(state, {
     lastLorebookSignature: signature,
@@ -2570,7 +2617,7 @@ async function processTurnCore({
       contPostCount || null,
       chatMeta
     );
-    if (fast.isFastPath) {
+    if (fast.isFastPath && !(fast.slidingWindow && prevScopeState.preservedHiddenUsers?.length)) {
       const basePrefix = fast.slidingWindow
         ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
         : cloneMessages(prevScopeState.frozenSentPrefix);
@@ -2625,7 +2672,9 @@ async function processTurnCore({
           basePrefix,
           prevScopeState.frozenPreChat?.length || 0,
           rawList,
-          rawCurrPart
+          rawCurrPart,
+          null,
+          preservedHiddenIdSet(prevScopeState)
         );
       }
       const out = [
@@ -2645,7 +2694,7 @@ async function processTurnCore({
         jevResult: null,
       };
     }
-    if (isolated) {
+    if (isolated || prevScopeState.preservedHiddenUsers?.length) {
       return {
         outcome: 'continue_transient',
         reason: 'continue_passthrough_unchanged_state',
@@ -2757,6 +2806,8 @@ async function processTurnCore({
       lorebookPool: prevScopeState.beforeLastTurn.lorebookPool
         ? JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.lorebookPool))
         : null,
+      preservedHiddenUsers: prevScopeState.beforeLastTurn.preservedHiddenUsers,
+      lastUserDbHashes: prevScopeState.beforeLastTurn.lastUserDbHashes,
       ledger: JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.ledger)),
       beforeLastTurn: prevScopeState.beforeLastTurn,
     };
@@ -2764,6 +2815,8 @@ async function processTurnCore({
 
   let workingFrozenPreChat = cloneMessages(getFrozenPreChat(workingPrev, chatMessageIds));
   const snapshotBeforeThisTurn = {
+    preservedHiddenUsers: workingPrev.preservedHiddenUsers,
+    lastUserDbHashes: workingPrev.lastUserDbHashes,
     lorebookPool: workingPrev.lorebookPool
       ? JSON.parse(JSON.stringify(workingPrev.lorebookPool))
       : null,
@@ -2896,6 +2949,7 @@ async function processTurnCore({
       liveChatMessageIds,
       chatMeta,
       postCountOverride,
+      prevState: workingPrev,
       prevStoreMessageCount: workingPrev.lastStoreMessageCount,
       slidingAnchor,
       ...(!workingPrev.historyCutoff?.chapters && {
@@ -2904,6 +2958,13 @@ async function processTurnCore({
       }),
     }
   );
+
+  if (rewrittenHistory.hiddenUser) {
+    workingPrev = {
+      ...workingPrev,
+      preservedHiddenUsers: [...(workingPrev.preservedHiddenUsers || []), rewrittenHistory.hiddenUser],
+    };
+  }
 
   const prevInsertedTailCount = countPreChatInsertedTailSlots(workingPrev.frozenTailSlots);
   if (
@@ -3520,6 +3581,7 @@ async function processTurnCore({
     chatMessageIds,
     chatMeta,
     lorebookHints,
+    hiddenLiveChatIds: rewrittenHistory.hiddenLiveChatIds,
     frontTrimmedIds: isSlidingWindow ? rewrittenHistory.frontTrimmedIds : new Set(),
     prevPreChatSplitIdx: isSlidingWindow ? rewrittenHistory.firstTrimmedPrevIdx : null,
     currPreChatSplitIdx,
