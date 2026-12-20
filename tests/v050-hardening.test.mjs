@@ -21,6 +21,9 @@ import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
 import { evaluatePostJevEpochReset, processRequestTurn } from '../src/rebuilder.js';
 import {
   analyzeSingleTurnTailSlots,
+  CONTINUE_SENTINEL,
+  detectReroll,
+  findActiveTurn,
   detectRewrittenHistory,
   freezeHeavyKeptTailSlots,
   getTailSlotLockReason,
@@ -1682,6 +1685,48 @@ test('v0.5.5: standalone plain-text lorebook with mid-body editprocess/[...] tag
   assert.equal(t2.diag.lorebookPatternA, 1);
 });
 
+
+test('v0.6.11: anonymous edits require stable earlier turns, store count and no sliding anchor', () => {
+  const chat = (content) => ({ role: 'user', removable: true, content });
+  const prev = [chat('First'), chat('Second'), chat('Old')];
+  const curr = [prev[0], prev[1], chat('Edited')];
+  const id = findActiveTurn(prev).id;
+  const state = { lastRawMessages: prev, lastActiveUserId: id, lastStoreMessageCount: 3,
+    ledger: { turns: [{ id }] } };
+  assert.deepEqual(detectReroll(curr, state), {
+    isReroll: true, sameUserContent: false, turnId: findActiveTurn(curr).id, turnIndex: 0,
+  });
+  assert.equal(detectRewrittenHistory(prev, curr).frontTrimmedCount, 0);
+  assert.equal(detectReroll(curr, state, null, { storeMessageCount: 4 }).isReroll, false);
+  assert.equal(detectReroll([prev[0], prev[1], chat(CONTINUE_SENTINEL)], state).isReroll, false);
+  assert.equal(detectReroll([chat('Changed'), prev[1], curr[2]], state).isReroll, false);
+  assert.equal(detectRewrittenHistory(prev, [prev[0], prev[2]]).midDeletedCount, 1);
+  assert.equal(detectRewrittenHistory(prev, [prev[1], prev[2], curr[2]]).frontTrimmedCount, 1);
+  state.ledger.turns[0].pinnedToPrefix = true;
+  assert.equal(detectReroll(curr, state).isReroll, false);
+  assert.equal(detectRewrittenHistory(prev, curr, null, { slidingAnchor: id }).frontTrimmedCount, 1);
+});
+
+test('v0.6.11: complete window replacement uses each marked pre-chat boundary', () => {
+  const sys = (content) => ({ role: 'system', content });
+  const chat = (content) => ({ role: 'user', removable: true, content });
+  const rules = sys('Rules '.repeat(200));
+  const prev = [rules, chat('Old'), sys('Depth'), chat('Old end')];
+  const curr = [rules, sys('New card'), chat('New'), sys('Depth'), chat('New end')];
+  for (const [a, b] of [[prev, curr], [curr, prev]]) {
+    const h = detectRewrittenHistory(a, b);
+    assert.equal(h.frontTrimmedCount, 2);
+    assert.equal(h.currSlidingStartIdx, b.length - 3);
+    const diff = extractPrefixDiff(a, b, {
+      frontTrimmedIds: h.frontTrimmedIds, prevPreChatSplitIdx: h.firstTrimmedPrevIdx,
+      currPreChatSplitIdx: h.currSlidingStartIdx,
+    });
+    assert.deepEqual(diff.newTailMessages, b.slice(-3));
+    assert.ok(diff.changeRatio < 0.01);
+  }
+  const fallback = curr.map(({ role, content }) => ({ role, content }));
+  assert.equal(detectRewrittenHistory(prev, fallback).currSlidingStartIdx, 4);
+});
 
 test('v0.5.9: discontinuous no-survivor sliding fallback keeps symmetric preChat boundary instead of false 231% change_ratio_exceeded', async () => {
   const pre0 = { role: 'system', content: 'A'.repeat(24_000) };

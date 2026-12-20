@@ -34,6 +34,23 @@ test('checkFastPath detects clean append-only extension with trailing post-chat 
   assert.equal(fast.postMessages.length, 1);
 });
 
+test('v0.6.11: anonymous +1 and +2 appends keep repeated dialogue past moving depth cards', () => {
+  const chat = (content) => ({ role: 'system', removable: true, content });
+  const cards = [{ role: 'user', content: 'Depth' }, { role: 'system', content: 'Status' }];
+  const turns = [chat('Again'), chat('First reply'), chat('Again')];
+  const prev = [...turns.slice(0, 2), ...cards, turns[2]];
+  for (const tail of [[chat('Second reply')], [chat('Second reply'), chat('Again')]]) {
+    const curr = [...turns, ...tail.slice(0, -1), ...cards, tail.at(-1)];
+    const diff = extractPrefixDiff(prev, curr);
+    assert.equal(diff.shiftedTailInPrefix, 2);
+    assert.deepEqual(diff.newTailMessages, tail);
+    assert.deepEqual(diff.hunks, []);
+
+    curr[1] = chat('Edited history');
+    assert.equal(extractPrefixDiff(prev, curr).shiftedTailInPrefix, 0);
+  }
+});
+
 test('moving cards pair individually and leave edited neighbors in the new tail', () => {
   const chatMessageIds = new Set(['a0', 'u1', 'a1', 'u2']);
   const a0 = { role: 'assistant', memo: 'a0', content: 'start' };

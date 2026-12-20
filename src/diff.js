@@ -1208,10 +1208,24 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       !prevLastChatId.startsWith('idx:') &&
       !prevLastChatId.startsWith('anon:');
 
-    if (hasUniquePrevLastChatId) {
-      const foundIdx = currZone.prefixMessages.findIndex(
-        (m, idx) => getTurnMessageId(m, idx) === prevLastChatId
-      );
+    // Anonymous text can repeat. Anchor by ordinal only after verifying the entire chat prefix.
+    const prevChats = prevZone.part.chatIndices;
+    const currChats = currZone.part.chatIndices;
+    const growth = currChats.length - prevChats.length;
+    const anonAppend = !isSlidingWindow && prevLastChatId?.startsWith('anon:') &&
+      prevZone.part.hasExplicitMarkers && currZone.part.hasExplicitMarkers &&
+      currZone.part.chatEnd < currZone.prefixMessages.length &&
+      (growth === 1 || growth === 2) && prevChats.every((idx, i) => {
+        const a = prevRawMessages[idx];
+        const b = currRawMessages[currChats[i]];
+        return !hasDistinctLiveChatUuids(a, b, chatMessageIds) &&
+          messageFingerprint(a) === messageFingerprint(b);
+      });
+
+    if (hasUniquePrevLastChatId || anonAppend) {
+      const foundIdx = anonAppend
+        ? currChats[prevChats.length - 1]
+        : currZone.prefixMessages.findIndex((m, idx) => getTurnMessageId(m, idx) === prevLastChatId);
       if (foundIdx >= 0) {
         currOverlapEnd = foundIdx + 1;
         if (
@@ -1242,7 +1256,8 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     // removable). When detected, route the inserted turns cleanly to `newTailMessages` and compare
     // the shifted trailing cards pairwise instead of emitting fake added/removed hunks + duplicates!
     const shiftedInsert =
-      !isSlidingWindow && !hasUniquePrevLastChatId && currZone.prefixMessages.length > prevPrefixEnd
+      !isSlidingWindow && !hasUniquePrevLastChatId && !anonAppend &&
+      currZone.prefixMessages.length > prevPrefixEnd
         ? detectInsertedSliceBeforeShiftedTail(
             prevZone.prefixMessages,
             currZone.prefixMessages,

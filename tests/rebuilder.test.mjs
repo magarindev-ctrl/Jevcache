@@ -2214,6 +2214,58 @@ function tailTurns(settings = {}) {
   return { run, calls: () => calls };
 }
 
+test('v0.6.11: editing the last anonymous turn never freezes history into pre-chat', async () => {
+  const { run } = tailTurns();
+  const chat = (content) => ({ ...sysCard(content), removable: true });
+  const turns = Array.from({ length: 25 }, (_, i) => chat('Turn ' + i));
+  const prompt = (list) => [rules, ...list.slice(0, -1), sysCard('Depth'), list.at(-1), footer];
+  let r = await run(prompt([...turns.slice(0, 14), chat('Draft')]));
+  r = await run(prompt(turns.slice(0, 15)), r.nextScopeState);
+  assert.equal(r.reason, 'baseline_turn_rerolled');
+  const edited = [...turns.slice(0, 22), chat('Edited')];
+  const appends = [17, 19, 21, 23].map((n) => turns.slice(0, n));
+  for (const list of [...appends, edited]) {
+    r = await run(prompt(list), r.nextScopeState, { storeMessageCount: list.length });
+    assert.equal(r.nextScopeState.frozenPreChat.length, 1, r.reason);
+    assert.deepEqual(r.messages.filter((m) => m.removable).map((m) => m.content),
+      list.map((m) => m.content));
+  }
+  const window = [...edited.slice(14), ...turns.slice(23)];
+  r = await run(prompt(window), r.nextScopeState, { storeMessageCount: 25 });
+  assert.equal(r.diag.frontTrimmed, 14, r.reason);
+  assert.equal(r.nextScopeState.frozenPreChat.length, 1);
+});
+
+test('v0.6.11: refinement only sees noise alongside a correction and an added chat turn', async () => {
+  const args = {
+    scopeKey: 'protect-dialogue', chatMessageIds: new Set(['u1', 'a1', 'u2', 'u3']),
+    settings: DEFAULT_SETTINGS, apiKey: 'test',
+    evaluateJevFn: async (args) => {
+      const result = await makeMockJev({ sourceCategory: 'other_dynamic' })(args);
+      result.decisions[0].sourceCategory = 'chat_correction';
+      return result;
+    },
+    evaluateTailRefinementFn: async ({ candidates }) => {
+      assert.equal(candidates.length, 2);
+      assert.ok(candidates.every((c) => c.selectedText.startsWith('Noise')));
+      return { ok: true, decisions: candidates.map(({ entryId }) =>
+        ({ entryId, action: 'drop_redundant_noise' })) };
+    },
+  };
+  const header = sysCard(rules.content.repeat(6));
+  const answer = { ...sysCard(reply.content), removable: true };
+  const base = await processRequestTurn({ ...args, currRawMessages: [header, start, next] });
+  const r = await processRequestTurn({
+    ...args, prevScopeState: base.nextScopeState,
+    currRawMessages: [header, sysCard('Correction '.repeat(160)), sysCard('Noise A '.repeat(300)),
+      sysCard('Noise B '.repeat(300)), start, answer, next, { ...start, memo: 'u3' }],
+  });
+  assert.equal(r.summary.refinedDroppedCount, 2);
+  const delta = r.messages.find((m) => m.name === DELTA_MSG_NAME).content;
+  assert.ok(delta.includes('Correction') && delta.includes(answer.content));
+  assert.ok(!delta.includes('Noise'));
+});
+
 async function checkStaleTail(user, meta) {
   const { run } = tailTurns();
   const base = await run([rules, start, archive, sysCard('Cue'), footer]);

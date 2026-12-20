@@ -44,6 +44,7 @@ import {
   partitionPostMessagesByTailPlan,
   freezeHeavyKeptTailSlots,
   validateTailPlan,
+  getSlidingAnchor,
   detectReroll,
   detectRewrittenHistory,
 } from './scope.js';
@@ -2873,11 +2874,7 @@ async function processTurnCore({
   const postCountOverride = effectivePostCount > 0 ? effectivePostCount : null;
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
-  const slidingAnchor =
-    workingPrev.ledger?.turns?.some((t) => t?.pinnedToPrefix) &&
-    workingPrev.ledger.turns.at(-1)?.id === workingPrev.lastActiveUserId
-      ? workingPrev.lastActiveUserId
-      : null;
+  const slidingAnchor = getSlidingAnchor(workingPrev);
   const firstSynthIdx = Array.isArray(workingPrev.frozenSentPrefix)
     ? workingPrev.frozenSentPrefix.findIndex(isJevcacheSyntheticMessage)
     : -1;
@@ -2899,15 +2896,12 @@ async function processTurnCore({
       liveChatMessageIds,
       chatMeta,
       postCountOverride,
-      ...(workingPrev.historyCutoff?.chapters
-        ? { slidingAnchor: workingPrev.lastActiveUserId }
-        : {
-            slidingAnchor,
-            slidingFrozenPreIds,
-            ...(slidingAnchor
-              ? { slidingPreChatCount: workingPrev.turnHistory?.at(-1)?.preChatCount ?? null }
-              : {}),
-          }),
+      prevStoreMessageCount: workingPrev.lastStoreMessageCount,
+      slidingAnchor,
+      ...(!workingPrev.historyCutoff?.chapters && {
+        slidingFrozenPreIds,
+        slidingPreChatCount: slidingAnchor ? workingPrev.turnHistory?.at(-1)?.preChatCount : null,
+      }),
     }
   );
 
@@ -4024,10 +4018,14 @@ async function processTurnCore({
     jevCallsUsed < maxJevCalls &&
     (largeDelta || nearLimit)
   ) {
+    const isDialogue = ({ decision, hunk }) =>
+      decision.sourceCategory === 'chat_correction' ||
+      (hunk.changeKind === 'added' && currZone.part.hasExplicitMarkers &&
+        currZone.part.chatIndices.includes(hunk.messageIndex));
     const refineCandidates = [];
     for (const entryIdx of builtDelta.activeEntryIndices) {
       const entry = resolvedEntries[entryIdx];
-      if (!entry) continue;
+      if (!entry || isDialogue(entry)) continue;
       const isMemory = entry.decision.sourceCategory === 'memory_summary';
       const minimalCand = findSmallestStrictCandidate(entry.hunk, entry.selectedCandidate);
       // Long-term memory entries without a smaller valid candidate are NEVER sent to Call #3.
@@ -4083,7 +4081,8 @@ async function processTurnCore({
             changedAny = true;
           } else if (
             rDec.action === 'drop_redundant_noise' &&
-            entry.decision.sourceCategory !== 'memory_summary'
+            entry.decision.sourceCategory !== 'memory_summary' &&
+            !isDialogue(entry)
           ) {
             entry.droppedByRefinement = true;
             ignoredCount += 1;

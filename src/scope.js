@@ -2042,6 +2042,28 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = nul
   );
 }
 
+export function getSlidingAnchor(state) {
+  const turns = state?.ledger?.turns;
+  const active = state?.lastActiveUserId;
+  if (state?.historyCutoff?.chapters) return active;
+  return active && turns?.at(-1)?.id === active && turns.some((t) => t?.pinnedToPrefix)
+    ? active
+    : null;
+}
+
+// An edit changes an anonymous ID. Require an unchanged history before the active turn.
+function isAnonymousActiveReplacement(prev, curr, prevCount, currCount, slidingAnchor) {
+  if (prev.length < 2 || prev.length !== curr.length) return false;
+  if (prevCount > 0 && currCount > 0 && prevCount !== currCount) return false;
+  const a = prev.at(-1);
+  const b = curr.at(-1);
+  return a.id !== slidingAnchor && a.id !== b.id &&
+    a.id.startsWith('anon:') && b.id.startsWith('anon:') &&
+    a.index === b.index && a.msg.role === b.msg.role &&
+    !isContinueMessage(a.msg) && !isContinueMessage(b.msg) &&
+    prev.slice(0, -1).every(({ id, fp }, i) => id === curr[i].id && fp === curr[i].fp);
+}
+
 export function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null) {
   if (!prevScopeState || !prevScopeState.ledger) return { isReroll: false, sameUserContent: false };
   const activeTurn = findActiveTurn(messages, chatMessageIds, chatMeta);
@@ -2055,6 +2077,7 @@ export function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta 
     return { isReroll: false, sameUserContent: false };
   }
 
+  const turns = Array.isArray(prevScopeState.ledger.turns) ? prevScopeState.ledger.turns : [];
   // 2. Compare chat window structure against prevScopeState.lastRawMessages:
   //    a genuine reroll never grows the chat tail, never slides the window forward,
   //    and never changes the preceding message right before the active turn.
@@ -2078,6 +2101,16 @@ export function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta 
     const prevLast = prevEntries.length > 0 ? prevEntries[prevEntries.length - 1] : null;
     const currLast = currEntries.length > 0 ? currEntries[currEntries.length - 1] : null;
     if (prevLast && currLast && prevLast.id !== currLast.id) {
+      if (isAnonymousActiveReplacement(
+        prevEntries, currEntries, prevStoreCount, currStoreCount, getSlidingAnchor(prevScopeState)
+      )) {
+        return {
+          isReroll: true,
+          sameUserContent: false,
+          turnId: activeTurn.id,
+          turnIndex: turns.at(-1)?.id === prevLast.id ? turns.length - 1 : -1,
+        };
+      }
       return { isReroll: false, sameUserContent: false };
     }
 
@@ -2098,7 +2131,6 @@ export function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta 
     }
   }
 
-  const turns = Array.isArray(prevScopeState.ledger.turns) ? prevScopeState.ledger.turns : [];
   const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
   if (lastTurn && lastTurn.id && lastTurn.id === activeTurn.id) {
     return {
@@ -2297,6 +2329,11 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
       );
 
     const isGrowingChat = hasNewTailTurns && currEntries.length > prevEntries.length;
+    const activeReplacement = lastSurvivingPos === prevEntries.length - 2 &&
+      isAnonymousActiveReplacement(
+        prevEntries, currEntries, options?.prevStoreMessageCount, chatMeta?.storeMessageCount,
+        options?.slidingAnchor
+      );
 
     for (let p = firstSurvivingPos; p < prevEntries.length; p++) {
       const pe = prevEntries[p];
@@ -2305,11 +2342,8 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
         if (pe.id.startsWith('idx:')) {
           markTrimmed(pe);
         } else if (pe.id.startsWith('anon:')) {
-          if (p > lastSurvivingPos && isGrowingChat) {
-            // Trailing `anon:` message AFTER `lastSurvivingPos` mutated in place while the chat
-            // grew (e.g. previous active turn reformatted by a sibling plugin). It is NOT a
-            // sliding-window front trim and NOT a deletion — let normal append-only diff handle it!
-          } else if (hasNewTailTurns || isContiguousSplitSlide) {
+          if (p > lastSurvivingPos && (isGrowingChat || activeReplacement)) continue;
+          if (hasNewTailTurns || isContiguousSplitSlide) {
             markTrimmed(pe);
           } else {
             midDeletedCount += 1;
@@ -2394,9 +2428,11 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
           const nextAfterSurv = currEntries.find((ce) => ce.index > lastSurvCurrIdx);
           currSlidingStartIdx = nextAfterSurv ? nextAfterSurv.index : currPart.trailingChatStart;
         } else {
+          const first = currPart.chatIndices[0];
+          const marked = prevPart.hasExplicitMarkers && currPart.hasExplicitMarkers;
           currSlidingStartIdx =
-            firstSurvivingPos === -1 && currPart.chatIndices[0] === firstTrimmedPrevIdx
-              ? firstTrimmedPrevIdx
+            firstSurvivingPos === -1 && first != null && (marked || first === firstTrimmedPrevIdx)
+              ? first
               : currPart.trailingChatStart;
         }
       }
@@ -2833,6 +2869,8 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
   if (found < 0 && prior.length) {
     const h = detectRewrittenHistory(prior, numbered || clean, ids, {
       chatMeta: meta,
+      prevStoreMessageCount: prev?.lastStoreMessageCount,
+      slidingAnchor: getSlidingAnchor(prev),
       postCountOverride: post,
     });
     slideRewritten = h.rewrittenCount;

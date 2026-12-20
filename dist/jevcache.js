@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.6.10
+//@display-name Jevcache v0.6.11
 //@api 3.0
-//@version 0.6.10
+//@version 0.6.11
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.6.10';
+const VERSION = '0.6.11';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -4000,6 +4000,27 @@ function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = null) {
     checkMatchedWeight >= checkTotalWeight * 0.6
   );
 }
+function getSlidingAnchor(state) {
+  const turns = state?.ledger?.turns;
+  const active = state?.lastActiveUserId;
+  if (state?.historyCutoff?.chapters) return active;
+  return active && turns?.at(-1)?.id === active && turns.some((t) => t?.pinnedToPrefix)
+    ? active
+    : null;
+}
+
+// An edit changes an anonymous ID. Require an unchanged history before the active turn.
+function isAnonymousActiveReplacement(prev, curr, prevCount, currCount, slidingAnchor) {
+  if (prev.length < 2 || prev.length !== curr.length) return false;
+  if (prevCount > 0 && currCount > 0 && prevCount !== currCount) return false;
+  const a = prev.at(-1);
+  const b = curr.at(-1);
+  return a.id !== slidingAnchor && a.id !== b.id &&
+    a.id.startsWith('anon:') && b.id.startsWith('anon:') &&
+    a.index === b.index && a.msg.role === b.msg.role &&
+    !isContinueMessage(a.msg) && !isContinueMessage(b.msg) &&
+    prev.slice(0, -1).every(({ id, fp }, i) => id === curr[i].id && fp === curr[i].fp);
+}
 function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null) {
   if (!prevScopeState || !prevScopeState.ledger) return { isReroll: false, sameUserContent: false };
   const activeTurn = findActiveTurn(messages, chatMessageIds, chatMeta);
@@ -4013,6 +4034,7 @@ function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null)
     return { isReroll: false, sameUserContent: false };
   }
 
+  const turns = Array.isArray(prevScopeState.ledger.turns) ? prevScopeState.ledger.turns : [];
   // 2. Compare chat window structure against prevScopeState.lastRawMessages:
   //    a genuine reroll never grows the chat tail, never slides the window forward,
   //    and never changes the preceding message right before the active turn.
@@ -4036,6 +4058,16 @@ function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null)
     const prevLast = prevEntries.length > 0 ? prevEntries[prevEntries.length - 1] : null;
     const currLast = currEntries.length > 0 ? currEntries[currEntries.length - 1] : null;
     if (prevLast && currLast && prevLast.id !== currLast.id) {
+      if (isAnonymousActiveReplacement(
+        prevEntries, currEntries, prevStoreCount, currStoreCount, getSlidingAnchor(prevScopeState)
+      )) {
+        return {
+          isReroll: true,
+          sameUserContent: false,
+          turnId: activeTurn.id,
+          turnIndex: turns.at(-1)?.id === prevLast.id ? turns.length - 1 : -1,
+        };
+      }
       return { isReroll: false, sameUserContent: false };
     }
 
@@ -4056,7 +4088,6 @@ function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null)
     }
   }
 
-  const turns = Array.isArray(prevScopeState.ledger.turns) ? prevScopeState.ledger.turns : [];
   const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
   if (lastTurn && lastTurn.id && lastTurn.id === activeTurn.id) {
     return {
@@ -4254,6 +4285,11 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
       );
 
     const isGrowingChat = hasNewTailTurns && currEntries.length > prevEntries.length;
+    const activeReplacement = lastSurvivingPos === prevEntries.length - 2 &&
+      isAnonymousActiveReplacement(
+        prevEntries, currEntries, options?.prevStoreMessageCount, chatMeta?.storeMessageCount,
+        options?.slidingAnchor
+      );
 
     for (let p = firstSurvivingPos; p < prevEntries.length; p++) {
       const pe = prevEntries[p];
@@ -4262,11 +4298,8 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
         if (pe.id.startsWith('idx:')) {
           markTrimmed(pe);
         } else if (pe.id.startsWith('anon:')) {
-          if (p > lastSurvivingPos && isGrowingChat) {
-            // Trailing `anon:` message AFTER `lastSurvivingPos` mutated in place while the chat
-            // grew (e.g. previous active turn reformatted by a sibling plugin). It is NOT a
-            // sliding-window front trim and NOT a deletion — let normal append-only diff handle it!
-          } else if (hasNewTailTurns || isContiguousSplitSlide) {
+          if (p > lastSurvivingPos && (isGrowingChat || activeReplacement)) continue;
+          if (hasNewTailTurns || isContiguousSplitSlide) {
             markTrimmed(pe);
           } else {
             midDeletedCount += 1;
@@ -4351,9 +4384,11 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
           const nextAfterSurv = currEntries.find((ce) => ce.index > lastSurvCurrIdx);
           currSlidingStartIdx = nextAfterSurv ? nextAfterSurv.index : currPart.trailingChatStart;
         } else {
+          const first = currPart.chatIndices[0];
+          const marked = prevPart.hasExplicitMarkers && currPart.hasExplicitMarkers;
           currSlidingStartIdx =
-            firstSurvivingPos === -1 && currPart.chatIndices[0] === firstTrimmedPrevIdx
-              ? firstTrimmedPrevIdx
+            firstSurvivingPos === -1 && first != null && (marked || first === firstTrimmedPrevIdx)
+              ? first
               : currPart.trailingChatStart;
         }
       }
@@ -4787,6 +4822,8 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
   if (found < 0 && prior.length) {
     const h = detectRewrittenHistory(prior, numbered || clean, ids, {
       chatMeta: meta,
+      prevStoreMessageCount: prev?.lastStoreMessageCount,
+      slidingAnchor: getSlidingAnchor(prev),
       postCountOverride: post,
     });
     slideRewritten = h.rewrittenCount;
@@ -8068,10 +8105,24 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       !prevLastChatId.startsWith('idx:') &&
       !prevLastChatId.startsWith('anon:');
 
-    if (hasUniquePrevLastChatId) {
-      const foundIdx = currZone.prefixMessages.findIndex(
-        (m, idx) => getTurnMessageId(m, idx) === prevLastChatId
-      );
+    // Anonymous text can repeat. Anchor by ordinal only after verifying the entire chat prefix.
+    const prevChats = prevZone.part.chatIndices;
+    const currChats = currZone.part.chatIndices;
+    const growth = currChats.length - prevChats.length;
+    const anonAppend = !isSlidingWindow && prevLastChatId?.startsWith('anon:') &&
+      prevZone.part.hasExplicitMarkers && currZone.part.hasExplicitMarkers &&
+      currZone.part.chatEnd < currZone.prefixMessages.length &&
+      (growth === 1 || growth === 2) && prevChats.every((idx, i) => {
+        const a = prevRawMessages[idx];
+        const b = currRawMessages[currChats[i]];
+        return !hasDistinctLiveChatUuids(a, b, chatMessageIds) &&
+          messageFingerprint(a) === messageFingerprint(b);
+      });
+
+    if (hasUniquePrevLastChatId || anonAppend) {
+      const foundIdx = anonAppend
+        ? currChats[prevChats.length - 1]
+        : currZone.prefixMessages.findIndex((m, idx) => getTurnMessageId(m, idx) === prevLastChatId);
       if (foundIdx >= 0) {
         currOverlapEnd = foundIdx + 1;
         if (
@@ -8102,7 +8153,8 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     // removable). When detected, route the inserted turns cleanly to `newTailMessages` and compare
     // the shifted trailing cards pairwise instead of emitting fake added/removed hunks + duplicates!
     const shiftedInsert =
-      !isSlidingWindow && !hasUniquePrevLastChatId && currZone.prefixMessages.length > prevPrefixEnd
+      !isSlidingWindow && !hasUniquePrevLastChatId && !anonAppend &&
+      currZone.prefixMessages.length > prevPrefixEnd
         ? detectInsertedSliceBeforeShiftedTail(
             prevZone.prefixMessages,
             currZone.prefixMessages,
@@ -12045,11 +12097,7 @@ async function processTurnCore({
   const postCountOverride = effectivePostCount > 0 ? effectivePostCount : null;
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
-  const slidingAnchor =
-    workingPrev.ledger?.turns?.some((t) => t?.pinnedToPrefix) &&
-    workingPrev.ledger.turns.at(-1)?.id === workingPrev.lastActiveUserId
-      ? workingPrev.lastActiveUserId
-      : null;
+  const slidingAnchor = getSlidingAnchor(workingPrev);
   const firstSynthIdx = Array.isArray(workingPrev.frozenSentPrefix)
     ? workingPrev.frozenSentPrefix.findIndex(isJevcacheSyntheticMessage)
     : -1;
@@ -12071,15 +12119,12 @@ async function processTurnCore({
       liveChatMessageIds,
       chatMeta,
       postCountOverride,
-      ...(workingPrev.historyCutoff?.chapters
-        ? { slidingAnchor: workingPrev.lastActiveUserId }
-        : {
-            slidingAnchor,
-            slidingFrozenPreIds,
-            ...(slidingAnchor
-              ? { slidingPreChatCount: workingPrev.turnHistory?.at(-1)?.preChatCount ?? null }
-              : {}),
-          }),
+      prevStoreMessageCount: workingPrev.lastStoreMessageCount,
+      slidingAnchor,
+      ...(!workingPrev.historyCutoff?.chapters && {
+        slidingFrozenPreIds,
+        slidingPreChatCount: slidingAnchor ? workingPrev.turnHistory?.at(-1)?.preChatCount : null,
+      }),
     }
   );
 
@@ -13196,10 +13241,14 @@ async function processTurnCore({
     jevCallsUsed < maxJevCalls &&
     (largeDelta || nearLimit)
   ) {
+    const isDialogue = ({ decision, hunk }) =>
+      decision.sourceCategory === 'chat_correction' ||
+      (hunk.changeKind === 'added' && currZone.part.hasExplicitMarkers &&
+        currZone.part.chatIndices.includes(hunk.messageIndex));
     const refineCandidates = [];
     for (const entryIdx of builtDelta.activeEntryIndices) {
       const entry = resolvedEntries[entryIdx];
-      if (!entry) continue;
+      if (!entry || isDialogue(entry)) continue;
       const isMemory = entry.decision.sourceCategory === 'memory_summary';
       const minimalCand = findSmallestStrictCandidate(entry.hunk, entry.selectedCandidate);
       // Long-term memory entries without a smaller valid candidate are NEVER sent to Call #3.
@@ -13255,7 +13304,8 @@ async function processTurnCore({
             changedAny = true;
           } else if (
             rDec.action === 'drop_redundant_noise' &&
-            entry.decision.sourceCategory !== 'memory_summary'
+            entry.decision.sourceCategory !== 'memory_summary' &&
+            !isDialogue(entry)
           ) {
             entry.droppedByRefinement = true;
             ignoredCount += 1;
