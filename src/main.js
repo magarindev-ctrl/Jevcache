@@ -637,10 +637,11 @@ export function createJevcacheController(api, options = {}) {
       // Update usage.cost and cache stats
       await storage.updateStats((st) => {
         st.totalRequests += 1;
+        const jev = result.jevResult;
+        const calls = jev?.callCount || 0;
         if (
-          result.outcome === 'fast_path' ||
-          result.outcome === 'fast_path_replay' ||
-          result.outcome === 'continue_transient'
+          calls === 0 &&
+          ['fast_path', 'fast_path_replay', 'continue_transient'].includes(result.outcome)
         ) {
           st.fastPathSkips += 1;
         }
@@ -657,18 +658,16 @@ export function createJevcacheController(api, options = {}) {
           st.relocatedBlocksCount += result.summary.relocatedCount || 0;
           st.refDeduplicatedCount += result.summary.refCount || 0;
         }
-        if (result.jevResult) {
-          if (result.jevResult.ok) {
-            st.jevCalls += result.jevResult.callCount || 1;
-            st.jevInputTokens += result.jevResult.usage?.inputTokens || 0;
-            st.jevCostUsd += result.jevResult.usage?.costUsd || 0;
-            st.jevTotalLatencyMs += result.jevResult.latencyMs || 0;
-            if (result.jevResult.resolvedModel) {
-              st.lastResolvedModel = result.jevResult.resolvedModel;
-            }
-          } else {
-            st.jevErrors += 1;
-          }
+        if (jev) {
+          const failedStages = Array.isArray(jev.stages)
+            ? jev.stages.filter((s) => s?.ok === false).length
+            : 0;
+          st.jevCalls += calls;
+          st.jevErrors += failedStages || (jev.ok === false ? 1 : 0);
+          st.jevInputTokens += jev.usage?.inputTokens || 0;
+          st.jevCostUsd += jev.usage?.costUsd || 0;
+          st.jevTotalLatencyMs += jev.latencyMs || 0;
+          if (jev.resolvedModel) st.lastResolvedModel = jev.resolvedModel;
         }
       });
 

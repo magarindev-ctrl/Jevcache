@@ -1636,7 +1636,6 @@ export function createCacheTelemetry({
 
       const scored = [];
       for (const att of remainingAttempts.values()) {
-        if (att.loggedUnavailable) continue;
         if (!withinAttemptTime(att, cand.ts)) continue;
         let overlap = 0;
         for (const a of cand.wireAnchors) {
@@ -1663,10 +1662,10 @@ export function createCacheTelemetry({
             if (scoped.length === 1) chosen = scoped[0];
             else if (scoped.length > 1) tied = scoped;
           }
+          const first = tied[0].att;
+          const sameRoom =
+            first.scopeKey && tied.every(({ att }) => att.scopeKey === first.scopeKey);
           if (!chosen && cand.wire.format === 'gemini') {
-            const first = tied[0].att;
-            const sameRoom =
-              first.scopeKey && tied.every(({ att }) => att.scopeKey === first.scopeKey);
             const samePrompt =
               tied.every(({ att }) => att.seqHash === first.seqHash) ||
               [...first.geminiSeqHashes].some((hash) =>
@@ -1677,13 +1676,18 @@ export function createCacheTelemetry({
             }
           }
           if (!chosen) {
+            // A later exact match for one retry cannot identify this other response.
+            if (sameRoom && cand.key) {
+              for (const { att } of tied) (att.tiedResponseKeys ??= new Set()).add(cand.key);
+            }
             sawAmbiguous = true;
             ambiguousEntries.add(i);
             continue;
           }
         }
       }
-      if (chosen) {
+      // Finalized attempts still compete on rescans but cannot win a fallback match.
+      if (chosen && !chosen.att.loggedUnavailable && !chosen.att.tiedResponseKeys?.has(cand.key)) {
         const id = chosen.att.attempt;
         if (!anchoredByAttempt.has(id)) anchoredByAttempt.set(id, []);
         anchoredByAttempt.get(id).push({ idx: i, att: chosen.att, overlap: chosen.overlap });
@@ -1913,13 +1917,13 @@ export function createCacheTelemetry({
           trigger,
         };
         let matchedCount = 0;
-        let sawPending = false;
         let sawAmbiguous = false;
 
         // Collect all unseen completed wire candidates oldest-to-newest,
         // deduplicating identical response keys within this scan and reserving
         // attempts whose exact wire request is still streaming.
         const wireEntries = [];
+        const pendingWireEntries = [];
         const scanKeys = new Set();
         const reservedPendingAttempts = new Set();
         for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
@@ -1943,8 +1947,11 @@ export function createCacheTelemetry({
             }
             const counts = scan.unparsed;
             counts.total += 1;
-            if (obj && Object.hasOwn(obj, 'input')) counts.input += 1;
-            else if (obj && Object.hasOwn(obj, 'prompt_chat')) counts.prompt_chat += 1;
+            if (obj && Object.hasOwn(obj, 'input')) {
+              counts.input += 1;
+              if (Array.isArray(obj.input) && obj.input.some((m) => typeof m?.role === 'string' && m.content != null))
+                counts.input_msgs = (counts.input_msgs || 0) + 1;
+            } else if (obj && Object.hasOwn(obj, 'prompt_chat')) counts.prompt_chat += 1;
             else if (entry.body == null || (typeof entry.body === 'string' && !entry.body.trim())) counts.empty += 1;
             else counts.other += 1;
             continue;
@@ -1959,7 +1966,10 @@ export function createCacheTelemetry({
           const usage = parseServerUsage(entry.response);
           if (usage.pending) {
             scan.skippedPending += 1;
-            sawPending = true;
+            pendingWireEntries.push({
+              wire, wireSeqHash, wireMergedHash, ts,
+              wireAnchors: teleBuildAttemptAnchors(wireSnap),
+            });
             for (const att of pendingAttempts.values()) {
               if (
                 withinAttemptTime(att, ts) &&
@@ -1989,6 +1999,12 @@ export function createCacheTelemetry({
             wireAnchors: teleBuildAttemptAnchors(wireSnap),
             ts,
           });
+        }
+
+        const pendingMatchedAttempts = new Set();
+        if (pendingWireEntries.length) {
+          const pendingResolution = resolveCandidates(pendingWireEntries, preferredScopeKey, new Set());
+          for (const att of pendingResolution.assigned.values()) pendingMatchedAttempts.add(att.attempt);
         }
 
         const resolution = resolveCandidates(wireEntries, preferredScopeKey, reservedPendingAttempts);
@@ -2155,19 +2171,20 @@ export function createCacheTelemetry({
           }
         }
 
+        const pending = pendingMatchedAttempts.size > 0;
+        const noMatchReason = sawAmbiguous
+          ? 'ambiguous'
+          : entries.length === 0
+            ? 'empty_logs'
+            : 'no_matching_fetch_log';
+        lastScanReason = matchedCount > 0 ? 'ok' : pending ? 'stream_pending' : noMatchReason;
+
         if (finalizeUnavailable && matchedCount === 0 && pendingAttempts.size > 0) {
           const targetId = preferredScopeKey ? latestAttemptByScope.get(preferredScopeKey) : null;
           const target = targetId ? pendingAttempts.get(targetId) : [...pendingAttempts.values()].at(-1);
           if (target && !target.loggedUnavailable) {
             target.loggedUnavailable = true;
-            const reason = sawPending
-              ? 'stream_pending'
-              : sawAmbiguous
-                ? 'ambiguous'
-                : entries.length === 0
-                  ? 'empty_logs'
-                  : 'no_matching_fetch_log';
-            lastScanReason = reason;
+            const reason = pendingMatchedAttempts.has(target.attempt) ? 'stream_pending' : noMatchReason;
             if (isTelemetryActive() && epoch === configEpoch && storage) {
               const logged = await storage
                 .appendLog('info', 'response.cache_usage', {
@@ -2197,17 +2214,9 @@ export function createCacheTelemetry({
               notifyCacheUsage(target, logged);
             }
           }
-        } else if (matchedCount > 0) {
-          lastScanReason = 'ok';
-        } else if (entries.length === 0) {
-          lastScanReason = 'empty_logs';
-        } else if (sawPending) {
-          lastScanReason = 'stream_pending';
-        } else if (sawAmbiguous) {
-          lastScanReason = 'ambiguous';
         }
 
-        return { ok: true, reason: lastScanReason || 'ok', matched: matchedCount, pending: sawPending };
+        return { ok: true, reason: lastScanReason, matched: matchedCount, pending };
       } catch {
         lastScanReason = 'scan_error';
         return { ok: false, reason: 'scan_error', matched: 0 };

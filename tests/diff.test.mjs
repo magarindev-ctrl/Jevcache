@@ -94,6 +94,39 @@ test('checkFastPath returns false when system prefix mutates', () => {
   assert.equal(fast.firstMismatchIndex, 0);
 });
 
+test('C04: only a unique rolling card with unchanged cache metadata pairs', () => {
+  const a = { role: 'assistant', memo: 'a', content: 'start' };
+  const u = { role: 'user', memo: 'u', content: 'go' };
+  const reply = { ...a, memo: 'b' };
+  const active = { ...u, memo: 'v' };
+  const end = { role: 'system', content: 'End of context' };
+  const diff = (before, after) => extractPrefixDiff(
+    [a, ...before, end, u], [a, u, reply, ...after, end, active],
+    { chatMessageIds: new Set(['a', 'u', 'b', 'v']) }
+  );
+  const body = '[Memory]\n' + 'The crew arrived at the harbor.\n'.repeat(100);
+  const old = { role: 'user', removable: true, content: body + 'Day 1' };
+  const next = { ...old, content: body + 'Day 2' };
+  const paired = diff([old], [next]);
+  assert.deepEqual(paired.newTailMessages, [reply, active]);
+  assert.equal(paired.shiftedTailInPrefix, 2);
+  assert.equal(paired.hunks.length, 1);
+  assert.equal(paired.hunks[0].isFrozenTailSlot, true);
+  assert.equal(paired.hunks[0].afterText.trim(), 'Day 2');
+
+  const intro = '<lorebook>\n' + 'Shared instructions. '.repeat(20);
+  const lore = (place) => ({ role: 'system', content: intro + place.repeat(500) + '\n</lorebook>' });
+  for (const [before, after] of [
+    [[lore('north')], [lore('south')]],
+    [[old], [{ ...next, cache_control: { type: 'ephemeral' } }]],
+    [[old], [{ ...next, images: ['map'] }]],
+    [[old, { ...old, content: body + 'Day 0' }], [next]],
+    [[old], [next, { ...next, content: body + 'Day 3' }]],
+  ]) {
+    assert.deepEqual(diff(before, after).newTailMessages, [reply, ...after, active]);
+  }
+});
+
 test('blank changes in a large message never copy the document or lose a deletion', () => {
   const text = 'x'.repeat(93900) + '\n\n \n\nend';
   const pos = text.indexOf(' ');

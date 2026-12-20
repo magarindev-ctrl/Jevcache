@@ -283,6 +283,17 @@ function cutsSystemTurn(list, count, chatMessageIds = null) {
   return false;
 }
 
+export function cutsVerifiedChatTurn(messages, part, postCount, ctx) {
+  if (!part || part.chatEnd < 0 || !Number.isInteger(postCount) || postCount <= 0) return false;
+  const cutStart = messages.length - postCount;
+  if (cutStart > part.chatEnd) return false;
+  // Ignore inferred activeNeg. Markerless fallback alone cannot verify a turn.
+  return part.chatIndices.some((idx) =>
+    idx >= cutStart &&
+    (part.rescuedAnchors?.has(idx) || isProtectedTailTurn(messages[idx], null, ctx))
+  );
+}
+
 const REMOVABLE_MEMORY_HEADER_RE = /^\s*(?:\[Memory\]|<memories?>|<memory_summary>)/i;
 
 export function isRemovableMemoryCard(msg, chatMeta = null) {

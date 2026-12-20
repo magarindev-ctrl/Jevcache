@@ -1,6 +1,8 @@
 import { estimateTokens, hashText } from './config.js';
 import {
   cacheStamp,
+  hasMultimodal,
+  isRemovableMemoryCard,
   messageFingerprint,
   multimodalFingerprint,
   partitionMessages,
@@ -782,6 +784,8 @@ function hasDistinctLiveChatUuids(pm, cm, chatMessageIds) {
   return false;
 }
 
+const MIN_ROLLING_CARD_CHARS = 2400;
+
 // Cards immediately before the active turn can move as new chat arrives.
 // Match in order within the two gaps between partitioned chat turns.
 function matchMovingCards(prev, curr, foundIdx, chatMessageIds) {
@@ -789,6 +793,7 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds) {
   const end = curr.part.chatEnd;
   const prevStart = (prev.part.chatIndices.at(-2) ?? -1) + 1;
   let next = Math.max(foundIdx, curr.part.chatIndices.at(-2) ?? -1) + 1;
+  const currStart = next;
   for (let prevIdx = prevStart; prevIdx < prev.part.chatEnd && next < end; prevIdx++) {
     const prevMsg = prev.prefixMessages[prevIdx];
     const fp = messageFingerprint(prevMsg);
@@ -806,6 +811,40 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds) {
       next = currIdx + 1;
       break;
     }
+  }
+
+  // Exact matches take priority. Only pair edited cards with a unique prefix in both gaps.
+  if (pairs.length === prev.part.chatEnd - prevStart || pairs.length === end - currStart) return pairs;
+  const unmatched = (zone, start, used) => {
+    const byPrefix = new Map();
+    for (let i = start; i < zone.part.chatEnd; i++) {
+      const m = zone.prefixMessages[i];
+      if (
+        used.has(i) ||
+        typeof m?.content !== 'string' ||
+        m.content.length < MIN_ROLLING_CARD_CHARS ||
+        chatMessageIds.has(m.memo) ||
+        (m.removable === true && !isRemovableMemoryCard(m)) ||
+        hasMultimodal(m)
+      ) continue;
+      const key = JSON.stringify([m.role, m.name, m.memo, cacheStamp(m), m.content.slice(0, 260)]);
+      byPrefix.set(key, byPrefix.has(key) ? null : i);
+    }
+    return byPrefix;
+  };
+  const before = unmatched(prev, prevStart, new Set(pairs.map((p) => p.prevIdx)));
+  const after = unmatched(curr, currStart, new Set(pairs.map((p) => p.currIdx)));
+  for (const [key, prevIdx] of before) {
+    const currIdx = after.get(key);
+    if (prevIdx == null || currIdx == null) continue;
+    const prevMsg = prev.prefixMessages[prevIdx];
+    const currMsg = curr.prefixMessages[currIdx];
+    if (prevMsg.content === currMsg.content) continue;
+    if (curr.prefixMessages[prevIdx]?.content === prevMsg.content) continue;
+    // A shared template header alone is insufficient.
+    const half = Math.floor(Math.min(prevMsg.content.length, currMsg.content.length) / 2);
+    if (!currMsg.content.startsWith(prevMsg.content.slice(0, half))) continue;
+    pairs.push({ prevIdx, currIdx, prevMsg, currMsg, shiftedTailOffset: end - currIdx });
   }
   return pairs;
 }
@@ -1436,7 +1475,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       continue;
     }
 
-    const isLargeRolling = currText.length > 2400;
+    const isLargeRolling = currText.length >= MIN_ROLLING_CARD_CHARS;
     const rawTextHunks = diffTextHunks(prevText, currText);
     let textHunks = rawTextHunks;
     if (isLargeRolling) {

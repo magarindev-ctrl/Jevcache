@@ -5225,12 +5225,14 @@ test('v0.6.4-A1: sendChatAsSystem keeps one frozen user memory across a slide, C
   assert.deepEqual(heavy.nextScopeState.frozenSentPrefix.at(-1), extra);
   assert.equal(heavy.nextScopeState.frozenTailSlots.at(-1).dynamicAppend, true);
 
-  // A smaller card gets its layout on the next turn.
+  // An under-budget card stays live on the next turn.
   const small = usr(tailCardText('[Memory] Travel log', 900), { removable: true });
   const light = await run(turns.slice(0, 5), [small], null, 1000);
   assert.equal(light.nextScopeState.tailPlan, null);
   const planned = await run(turns.slice(2, 7), [small], light.nextScopeState, 2000);
-  checkCard(planned, small);
+  assert.equal(planned.nextScopeState.tailPlan, null);
+  assert.deepEqual(planned.nextScopeState.lastPostMessages, [small]);
+  assert.deepEqual(planned.messages.filter((m) => m.content === small.content), [small]);
 
   // Without sealing, the only user message must survive at the tail.
   const unsealed = await run(turns.slice(0, 5), [base], null, 1000, false);
@@ -5254,13 +5256,15 @@ test('v0.6.4-A1: sendChatAsSystem keeps one frozen user memory across a slide, C
     assert.deepEqual(r.messages[r.nextScopeState.frozenPreChat.length], extra);
   }
 
-  // Inserting the first keep_role slot lets the second freeze on the same turn.
+  // Appending the first keep_role slot lets the second freeze on the same turn.
   const short = usr(tailCardText('[Archive] Ship manifest', 200));
   const seed = await run(turns.slice(0, 5), [small, short], null, 1000, false);
   const grown = await run(turns.slice(2, 7), [small, extra], seed.nextScopeState, 2000, false);
-  checkCard(grown, small);
-  assert.equal(grown.nextScopeState.frozenTailSlots.at(-1).dynamicAppend, true);
-  assert.deepEqual(grown.nextScopeState.frozenSentPrefix.at(-1), extra);
+  assert.deepEqual(grown.nextScopeState.frozenPreChat, seed.nextScopeState.frozenPreChat);
+  assert.deepEqual(grown.nextScopeState.frozenTailSlots.map((s) => s.dynamicAppend), [true, true]);
+  assert.deepEqual(grown.nextScopeState.lastPostMessages, []);
+  assert.deepEqual(grown.messages.filter((m) => m.role === 'user'), [small, extra]);
+  assert.deepEqual(grown.nextScopeState.frozenSentPrefix.slice(-2), [small, extra]);
 });
 
 test('v0.6.4-A3: the 1500-token deferral cap applies only to system chat', async () => {

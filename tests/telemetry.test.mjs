@@ -2091,6 +2091,116 @@ test('unavailable scans count only fixed body categories, filters and in-window 
   });
 });
 
+for (const [name, wire, timestamp, pending] of [
+  ['no shared anchors', () => [sys('unrelated'.repeat(4)), usr('different'.repeat(4))], 50000, false],
+  ['an out-of-window exact match', (m) => m, 40000, false],
+  ['one shared anchor', ([s]) => [s, usr('different'.repeat(4))], 50000, false],
+  ['two shared anchors', (m) => [...m, usr('different')], 50000, true],
+  ['an in-window exact match', (m) => m, 50000, true],
+]) {
+  test(`pending wire with ${name}`, async (t) => {
+    const { logs, tele, messages, latest } = await matchFixture(t);
+    logs.push({ body: { messages: wire(messages) }, timestamp, response: 'Streamed Fetch' });
+    const reason = pending ? 'stream_pending' : 'no_matching_fetch_log';
+    assert.deepEqual(await tele.scanNow(), { ok: true, matched: 0, pending, reason });
+    tele.signalOutput();
+    const d = await latest();
+    assert.equal(d.reason, reason);
+    assert.equal(d.matchDiag.skippedPending, 1);
+  });
+}
+
+test('a pending request in room A does not mark room B as streaming', async (t) => {
+  const { logs, tele, messages, latest } = await matchFixture(t);
+  const b = tele.observeOutbound({ scopeKey: 'char:c:chat:b', messages: [usr('room B')] });
+  logs.push({ body: { messages } });
+  tele.signalOutput({ char: { chaId: 'c' }, chat: { id: 'b' } });
+  const d = await latest();
+  assert.equal(d.attempt, b.attempt);
+  assert.equal(d.reason, 'no_matching_fetch_log');
+  assert.equal(tele.getStatus().lastScanReason, 'stream_pending');
+
+  logs[0].timestamp = 40000;
+  const scan = await tele.scanNow();
+  assert.equal(scan.pending, false);
+  assert.equal(scan.reason, 'no_matching_fetch_log');
+  assert.equal(tele.getStatus().lastScanReason, scan.reason);
+});
+
+test('an anchor-only pending match leaves completed fallback eligible', async (t) => {
+  const { logs, tele, messages, latest } = await matchFixture(t);
+  logs.push(
+    { body: { messages: [...messages, usr('summarize')] } },
+    makeUsageEntry('done', [...messages, usr('continue')])
+  );
+  assert.deepEqual(await tele.scanNow(), { ok: true, matched: 1, pending: true, reason: 'ok' });
+  assert.equal((await latest()).evidence, 'reported');
+});
+
+test('a completed retry does not mark the reserved older attempt as streaming', async (t) => {
+  const { logs, tele, messages, latest } = await matchFixture(t);
+  const retry = tele.observeOutbound({ scopeKey: 'private-room', messages });
+  logs.push(makeUsageEntry('retry', messages), { body: { messages: [usr('unrelated')] } });
+  assert.deepEqual(await tele.scanNow(), { ok: true, matched: 1, pending: false, reason: 'ok' });
+  assert.equal((await latest()).attempt, retry.attempt);
+  tele.signalOutput();
+  const older = await latest();
+  assert.equal(older.attempt, 1);
+  assert.equal(older.reason, 'no_matching_fetch_log');
+});
+
+test('a finalized Gemini tie still blocks fallback on rescan but allows an exact match', async (t) => {
+  const { logs, tele, messages, latest, storage } = await matchFixture(t);
+  const emit = (messages) => tele.observeOutbound({ scopeKey: 'private-room', messages });
+  emit(messages); // Retry the fixture's first request.
+  const reply = 'Shared assistant response before the retry';
+  const question = 'Shared user question for both attempts';
+  const tail = [bot(reply), usr(question)];
+  emit([sys('Original'), ...tail]);
+  emit([sys('Reroll'), ...tail]);
+  const wire = (systemInstruction) => ({
+    body: {
+      systemInstruction,
+      contents: [
+        { role: 'model', parts: [{ text: reply }] },
+        { role: 'user', parts: [{ text: question }] },
+      ],
+    },
+    response: { usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 70 } },
+  });
+
+  logs.push(wire('Edited'));
+  tele.signalOutput();
+  const d = await latest();
+  assert.equal(d.attempt, 4);
+  assert.equal(d.reason, 'ambiguous');
+  assert.equal(d.matchDiag.maxOverlap, 2);
+  const rescan = await tele.scanNow();
+  assert.equal(rescan.reason, 'ambiguous');
+  assert.equal(rescan.matched, 0);
+  assert.equal((await storage.getStats()).serverUsageCount, 0);
+
+  for (const [label, attempt] of [['Reroll', 4], ['Original', 3]]) {
+    logs.push(wire(label));
+    assert.equal((await tele.scanNow()).matched, 1);
+    assert.equal((await latest()).attempt, attempt);
+  }
+});
+
+test('unparsed input_msgs counts message arrays once per body and is omitted at zero', async (t) => {
+  for (const withMessages of [false, true]) {
+    const { logs, tele, messages, latest } = await matchFixture(t);
+    const inputs = ['text', ['a', 'b'], [1, 2, 3], [usr(null)]];
+    if (withMessages) inputs.push(messages, [{ type: 'reasoning' }, usr('hello')]);
+    for (const input of inputs) logs.push({ body: { input } });
+    tele.signalOutput();
+    const { unparsed } = (await latest()).matchDiag;
+    assert.equal(unparsed.input, inputs.length);
+    if (withMessages) assert.equal(unparsed.input_msgs, 2);
+    else assert.ok(!Object.hasOwn(unparsed, 'input_msgs'));
+  }
+});
+
 test('one anchor stays unmatched across retries while two still report usage', async (t) => {
   for (const count of [1, 2]) {
     const { logs, tele, messages, latest } = await matchFixture(t);

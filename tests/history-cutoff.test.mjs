@@ -209,6 +209,47 @@ test('H5: UUID-bearing chat anchors by id:<memo> and remains append-only across 
   assert.equal(r2.nextScopeState.historyCutoff.key, r1.nextScopeState.historyCutoff.key);
 });
 
+test('C05: fail-open passes raw history once and recovers the same cutoff', async () => {
+  const block = makeSystemizedBlock(34, { withUuid: true });
+  const ids = new Set(block.map((m) => m.memo));
+  for (const isolated of [true, false]) {
+    const turn = (raw, prevScopeState) => processRequestTurn({
+      scopeKey: 'cutoff-recovery',
+      currRawMessages: raw,
+      prevScopeState,
+      chatMessageIds: ids,
+      chatMeta: { allChatIds: ids, storeMessageCount: raw.length - PRE_CHAT.length },
+      settings: {
+        ...DEFAULT_SETTINGS, dynamicLorebookIsolation: isolated,
+        preChatSystemPromotion: 'off', tailOptimizationEnabled: false,
+      },
+      lorebookEntries: [{ key: 'harbor', content: 'The harbor closes at sunset.', alwaysActive: false }],
+      apiKey: 'test',
+      evaluateJevFn: async () => ({ ok: false, reason: 'http_error', callCount: 1 }),
+    });
+    const base = await turn([...PRE_CHAT, ...block.slice(0, 61)]);
+    const cut = await turn([...PRE_CHAT, ...block.slice(2, 63)], base.nextScopeState);
+    const anchor = cut.nextScopeState.historyCutoff;
+    assert.ok(anchor?.key);
+    const raw = [{ role: 'system', content: 'Changed world rules.' }, PRE_CHAT[1], ...block.slice(2, 65)];
+    const failed = await turn(raw, cut.nextScopeState);
+    assert.equal(failed.outcome, 'fail_open');
+    assert.equal(failed.reason, 'http_error');
+    assert.deepEqual(failed.messages, raw);
+    assert.equal(failed.nextScopeState.lorebookIsolatedBaseline, false);
+    assert.deepEqual(failed.nextScopeState.historyCutoff, anchor);
+
+    for (const next of [raw, [...raw, ...block.slice(65, 67)]]) {
+      const recovered = await turn(next, failed.nextScopeState);
+      assert.equal(recovered.reason, isolated ? 'dynamic_lorebook_baseline_upgrade' : 'history_cutoff');
+      assert.deepEqual(recovered.nextScopeState.historyCutoff, anchor);
+      assert.equal(recovered.messages.length, next.length - cut.diag.historyCutoffRemoved);
+      assert.deepEqual(recovered.messages.at(-1), next.at(-1));
+      assert.equal((await turn(next, recovered.nextScopeState)).outcome, 'fast_path_replay');
+    }
+  }
+});
+
 test('H6-H8: proactive 95% maxContext budget cuts before host slides; PocketRisu 115% latch suppresses stale global budget until budget changes', async () => {
   const { historyTokens } = await import('../src/scope.js');
   const block = makeSystemizedBlock(40, { repeatedUser: true });

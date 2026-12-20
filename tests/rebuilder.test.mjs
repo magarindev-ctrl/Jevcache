@@ -7,7 +7,10 @@ import {
   escapeDeltaTagContent,
   validateLedgerIntegrity,
 } from '../src/rebuilder.js';
-import { CONTINUE_SENTINEL, DELTA_MSG_NAME, promotePreChatMessages } from '../src/scope.js';
+import {
+  CONTINUE_SENTINEL, DELTA_MSG_NAME, promotePreChatMessages,
+  cutsVerifiedChatTurn, partitionMessages, historyTokens,
+} from '../src/scope.js';
 
 function makeMockJev(overrides = {}) {
   let callCount = 0;
@@ -843,6 +846,36 @@ test('five appends retain one copy of each moving card and every distinct chat t
       }
       assert.deepEqual(r.messages.filter((m) => m.memo), chat);
       state = r.nextScopeState;
+    }
+  }
+});
+
+test('C04: a changing 19k-token memory stays frozen once across three turns', async () => {
+  const body = '[Memory]\n' + '일행은 해질녘 항구에 도착했다.\n'.repeat(1900);
+  const chat = [];
+  const jev = makeMockJev({ sourceCategory: 'memory_summary', boundaryLevel: 'L0_line' });
+  let state;
+  for (let i = 0; i < 3; i++) {
+    chat.push({ role: 'assistant', memo: 'a' + i, content: 'reply ' + i });
+    const user = { role: 'user', memo: 'u' + i, content: 'go ' + i };
+    const raw = [
+      { role: 'system', content: LONG_STATIC_SYSTEM.repeat(240) },
+      ...chat, { role: 'system', content: body + 'Day ' + i }, user,
+    ];
+    const r = await processRequestTurn({
+      scopeKey: 'rolling-memory', currRawMessages: raw, prevScopeState: state,
+      chatMessageIds: new Set([...chat, user].map((m) => m.memo)),
+      settings: DEFAULT_SETTINGS, apiKey: 'test', evaluateJevFn: jev,
+    });
+    state = r.nextScopeState;
+    chat.push(user);
+    assert.deepEqual(r.messages.filter((m) => m.memo), chat);
+    assert.equal(r.messages.filter((m) => m.content.startsWith(body)).length, 1);
+    assert.ok(historyTokens(r.messages) < historyTokens(raw) + 1000);
+    if (i) {
+      assert.equal(r.prefixPreserved, true, r.reason);
+      assert.ok(r.summary.deltaTokens > 0 && r.summary.deltaTokens < 500);
+      assert.ok(r.messages.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('Day ' + i)));
     }
   }
 });
@@ -1999,7 +2032,7 @@ test('v0.3.0 3-call pipeline: Call #1 hoists static post cards & freezes rolling
   }
   assert.ok(t0LeadSysEnd >= 2); // <policy> + hoisted # World Lore
 
-  // Turn 1: Shifted suffix detected -> Call #1 hoists C,D,E and freezes M1 at leadingSysEnd!
+  // Turn 1: Call #1 appends C, D, E and M1 after the new chat.
   //         Call #2 relocates preChat withdrawal diff. Total = 2 calls (<= 3).
   const raw1 = makePrompt({
     withdrawal: 52,
@@ -2036,10 +2069,10 @@ test('v0.3.0 3-call pipeline: Call #1 hoists static post cards & freezes rolling
   assert.ok(r1.diag.keptTailTokens < 500, `Kept tail must be far below 2049 deadzone, got ${r1.diag.keptTailTokens}`);
   // Turn 0's leading system zone MUST remain 100% byte-identical on Turn 1 (zero cold turn for Checkpoint #1!)
   assert.equal(findCommonPrefix(r0.messages.slice(0, t0LeadSysEnd), r1.messages).preserved, true);
-  // C, D, E, M1_base are now sitting right after Turn 0's leading system zone as `role: 'system'`!
-  assert.equal(r1.messages.slice(0, t0LeadSysEnd + 4).every((m) => m.role === 'system'), true);
-  assert.ok(r1.messages[t0LeadSysEnd].content.includes('Static World Codex C'));
-  assert.ok(r1.messages[t0LeadSysEnd + 3].content.includes('Episode 2'));
+  assert.notEqual(r1.messages[t0LeadSysEnd].role, 'system');
+  assert.deepEqual(r1.nextScopeState.frozenPreChat, r0.nextScopeState.frozenPreChat);
+  assert.equal(r1.diag.newlyDynamicFrozen, 4);
+  assert.deepEqual(r1.nextScopeState.frozenSentPrefix.slice(-4), raw1.slice(-5, -1));
   // Tail only keeps [A, Z1, F] (length 3, NO C/D/E/M duplication at the tail!)
   assert.equal(r1.nextScopeState.lastPostMessages.length, 3);
   assert.ok(r1.nextScopeState.lastPostMessages[1].content.includes('Turn 1 user input'));
@@ -2147,6 +2180,164 @@ test('v0.3.0 3-call pipeline: Call #1 hoists static post cards & freezes rolling
   assert.equal(rReset.nextScopeState.frozenTailSlots.length, 4);
   assert.equal(rReset.nextScopeState.lastPostMessages.length, 3);
   assert.ok(rReset.messages.slice(0, t0LeadSysEnd + 4).every((m) => m.role === 'system'));
+});
+
+const sysCard = (content) => ({ role: 'system', content });
+const rules = sysCard(LONG_STATIC_SYSTEM.repeat(12));
+const start = { role: 'user', memo: 'u1', content: 'Open the gate' };
+const reply = { role: 'assistant', memo: 'a1', content: 'It opens.' };
+const next = { role: 'user', memo: 'u2', content: 'Enter the courtyard' };
+const archive = sysCard('Archive of the northern kingdom. '.repeat(210));
+const footer = sysCard('Stay in character.');
+
+function tailTurns(settings = {}) {
+  let calls = 0;
+  const run = (currRawMessages, prevScopeState = null, chatMeta = null) => processRequestTurn({
+    scopeKey: 'tail-boundary',
+    chatMessageIds: new Set(['u1', 'a1', 'u2', 'a2', 'u3']),
+    currRawMessages, prevScopeState, chatMeta,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, ...settings },
+    apiKey: 'test',
+    evaluateJevFn: makeMockJev({ sourceCategory: 'memory_summary' }),
+    evaluateTailLayoutFn: async ({ candidateSlots }) => {
+      calls++;
+      return {
+        ok: true, callCount: 1,
+        decisions: candidateSlots.map(({ negOffset, isStatic }) => ({
+          negOffset, hoistRole: 'system',
+          action: isStatic ? 'hoist_static_to_prefix' : 'freeze_base_and_diff',
+          updateMode: isStatic ? null : 'append_only',
+        })),
+      };
+    },
+  });
+  return { run, calls: () => calls };
+}
+
+async function checkStaleTail(user, meta) {
+  const { run } = tailTurns();
+  const base = await run([rules, start, archive, sysCard('Cue'), footer]);
+  assert.equal(base.nextScopeState.tailPlan.postCount, 3);
+  const r = await run([rules, start, reply, archive, user, footer], base.nextScopeState, meta);
+  assert.equal(r.reason, 'tail_plan_invalidated');
+  assert.equal(r.prefixPreserved, false);
+  assert.equal(r.nextScopeState.detectedPostCount, 0);
+  assert.deepEqual(r.nextScopeState.lastPostMessages.map((m) => m.content), [footer.content]);
+  assert.equal(r.messages.filter((m) => m.content === user.content).length, 1);
+  assert.equal(r.nextScopeState.frozenSentPrefix.at(-1).content, user.content);
+}
+
+test('native fallback cannot cross a chat ID or removable turn', async () => {
+  await checkStaleTail(next);
+  await checkStaleTail({ role: 'user', content: next.content, removable: true });
+});
+
+test('native fallback cannot cross a rescued active turn', async () => {
+  await checkStaleTail({ role: 'user', content: next.content }, {
+    lastActiveUserChatId: next.memo, lastActiveUserData: next.content,
+  });
+});
+
+test('native fallback permits anonymous cards, memory and missing chat boundaries', () => {
+  for (const card of [
+    { role: 'user', content: 'Anonymous directive' },
+    { role: 'user', content: '[Memory] Old voyages', removable: true },
+    footer,
+  ]) {
+    const raw = [rules, card];
+    const part = partitionMessages(raw, new Set());
+    assert.equal(cutsVerifiedChatTurn(raw, part, 1, { activeNeg: 1 }), false);
+  }
+});
+
+test('a valid contracted native post reuses its original plan', async () => {
+  const { run, calls } = tailTurns();
+  const base = await run([rules, start, archive, sysCard('Cue'), footer]);
+  const r = await run([rules, start, reply, next, archive, footer], base.nextScopeState);
+  assert.equal(r.diag.lockedTailPost, 0);
+  assert.equal(r.prefixPreserved, true);
+  assert.equal(r.nextScopeState.frozenTailSlots.length, 1);
+  assert.equal(calls(), 1);
+});
+
+test('a 1049 to 1048 token native post never expands the warm system', async () => {
+  const { run, calls } = tailTurns();
+  const post = (n) => [sysCard('r'.repeat(n)), sysCard('s'.repeat(197))];
+  const base = await run([rules, start, ...post(3788)]);
+  const r = await run([rules, start, reply, next, ...post(3784)], base.nextScopeState);
+  assert.equal(base.diag.postTok, 1049);
+  assert.equal(r.diag.postTok, 1048);
+  assert.equal(calls(), 0);
+  assert.equal(r.nextScopeState.tailPlan, null);
+  assert.equal(r.prefixPreserved, true);
+  assert.deepEqual(r.messages.slice(0, 2), base.messages.slice(0, 2));
+  assert.equal(r.diag.topSystemChars, base.diag.topSystemChars);
+});
+
+test('a growing native post appends planned and budget bases once, then diffs updates', async () => {
+  const { run, calls } = tailTurns();
+  const memory = (s) => sysCard('Travel log\n' + 'Journey. '.repeat(80) + '\n' + s);
+  const base = await run([rules, start, memory('Day one')]);
+  const chat = [rules, start, reply, next];
+  const r = await run([...chat, archive, memory('Day two')], base.nextScopeState);
+  const st = r.nextScopeState;
+  assert.equal(calls(), 1);
+  assert.equal(r.prefixPreserved, true);
+  assert.deepEqual(st.frozenPreChat, base.nextScopeState.frozenPreChat);
+  assert.deepEqual(r.messages.slice(0, 2), base.messages.slice(0, 2));
+  assert.equal(r.diag.newlyDynamicFrozen, 2);
+  assert.deepEqual(st.frozenTailSlots.map((s) => s.dynamicAppend), [true, true]);
+  assert.deepEqual(st.lastPostMessages, []);
+  assert.deepEqual(r.messages.slice(4), [archive, memory('Day two')].map((m) => ({ ...m, role: 'user' })));
+  const later = await run([...chat, { ...reply, memo: 'a2' }, { ...next, memo: 'u3' },
+    archive, memory('Day two\nDay three')], st);
+  assert.equal(calls(), 1);
+  assert.equal(later.messages.filter((m) => m.content === archive.content).length, 1);
+  assert.ok(later.messages.some((m) => m.name === DELTA_MSG_NAME && m.content.includes('Day three')));
+});
+
+async function shiftedTail(card) {
+  const { run, calls } = tailTurns();
+  const pre = [rules, sysCard('[Start a new chat]')];
+  const user = (content) => ({ role: 'user', content });
+  const suffix = (text) => [user('Depth cue'), user(text), card, user('Reply now')];
+  const base = await run([...pre, ...suffix('First')]);
+  const r = await run([...pre, user('First'), { role: 'assistant', content: 'Reply' },
+    ...suffix('Second')], base.nextScopeState);
+  assert.equal(r.diag.shiftedPost, 4);
+  assert.equal(r.nextScopeState.detectedPostCount, 4);
+  assert.equal(r.prefixPreserved, true);
+  assert.deepEqual(r.messages.slice(0, 2), base.messages.slice(0, 2));
+  assert.equal(r.messages.filter((m) => m.content === 'Second').length, 1);
+  assert.equal(r.messages.filter((m) => m.content === card.content).length, 1);
+  assert.equal(r.messages.slice(2).some((m) => m.role === 'system'), false);
+  return { state: r.nextScopeState, calls: calls() };
+}
+
+test('heavy shifted post appends a sealed static base', async () => {
+  const { state, calls } = await shiftedTail(archive);
+  assert.equal(calls, 1);
+  assert.equal(state.tailPlan.source, 'shifted_post');
+  assert.equal(state.frozenTailSlots[0].dynamicAppend, true);
+  assert.equal(state.frozenSentPrefix.at(-1).content, archive.content);
+});
+
+test('light shifted post keeps its detected boundary without a layout call', async () => {
+  const { state, calls } = await shiftedTail(sysCard('World rules. '.repeat(30)));
+  assert.equal(calls, 0);
+  assert.equal(state.tailPlan, null);
+  assert.equal(state.lastPostMessages.length, 4);
+});
+
+test('projected delta reset reports the new baseline tail counts', async () => {
+  const { run } = tailTurns({ maxDeltaTokens: 500 });
+  const policy = (s) => sysCard(rules.content.repeat(4) + '\n' + s.repeat(2400));
+  const base = await run([policy('a'), start, footer]);
+  const r = await run([policy('b'), start, reply, next, archive, footer], base.nextScopeState);
+  assert.equal(r.reason, 'delta_tokens_limit_projected');
+  assert.equal(r.diag.dynamicFrozenSlots, 0);
+  assert.equal(r.diag.keptTailTokens, historyTokens(r.nextScopeState.lastPostMessages));
+  assert.ok(!Object.hasOwn(r.diag, 'newlyDynamicFrozen'));
 });
 
 test('v0.3.0 Call #3 adaptive refinement shrinks bloated non-memory deltas, strictly protects memory_summary from drop, and enforces maxJevCallsPerTurn cap', async () => {

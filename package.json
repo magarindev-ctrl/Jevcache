@@ -1,6 +1,6 @@
 {
   "name": "jevcache",
-  "version": "0.6.9",
+  "version": "0.6.10",
   "description": "RisuAI prompt caching optimizer powered by System One decision models (OpenRouter, TypeSafe Direct API, Ollama Clef & Custom)",
   "type": "module",
   "private": true,

@@ -329,6 +329,37 @@ test('resolveChatScope prefers getChatFromIndex over PocketRisu _placeholder stu
   assert.equal(logs[0].details.diag.outShape.len, 4);
 });
 
+test('an optional tail layout auth failure counts as a call and an error on the fast path', async () => {
+  const api = createMockRisuApi({
+    nativeFetch: async () => ({ ok: false, status: 401 }),
+  });
+  const ctrl = createJevcacheController(api);
+  await ctrl.saveApiKey('sk-or-v1-test');
+  const prefix = [
+    { role: 'system', content: 'Rules' },
+    { role: 'user', memo: 'u1', content: '안녕' },
+  ];
+  await ctrl.handleBeforeRequest([...prefix, { role: 'system', content: 'Notes' }], 'model');
+  const heavy = 'World history. '.repeat(500);
+  const out = await ctrl.handleBeforeRequest([
+    ...prefix,
+    { role: 'assistant', memo: 'a1', content: '반가워' },
+    { role: 'user', memo: 'u2', content: '상태 확인' },
+    { role: 'system', content: heavy },
+  ], 'model');
+
+  const [log] = await ctrl.getLogs();
+  assert.equal(log.event, 'request.fast_path');
+  assert.equal(log.details.jev.ok, true);
+  assert.equal(log.details.jev.stages[0].stage, 'tail_layout');
+  assert.equal(log.details.jev.stages[0].reason, 'auth_error');
+  assert.ok(out.some((m) => m.content === heavy));
+  const stats = await ctrl.getStats();
+  assert.equal(stats.jevCalls, 1);
+  assert.equal(stats.jevErrors, 1);
+  assert.equal(stats.fastPathSkips, 0);
+});
+
 test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-call cap and exposes tail plan summary', async () => {
   let jevHttpCalls = 0;
   const seenTasks = [];
@@ -419,7 +450,7 @@ test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-ca
   const ctrl = createJevcacheController(api, { nowFn: () => clock });
   await ctrl.saveApiKey('sk-or-v1-tailtestkey999');
 
-  const staticCard = `## World Rules\n${'Static detailed lore card text.\n'.repeat(12)}`;
+  const staticCard = `## World Rules\n${'Static detailed lore card text.\n'.repeat(180)}`;
   const buildMsgs = (hp, completed, activeText, memLines) => [
     { role: 'system', content: `${'Policy line.\n'.repeat(20)}<Status>\nHP: ${hp}\n</Status>` },
     { role: 'system', content: '[Start a new chat]' },
@@ -432,7 +463,7 @@ test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-ca
   ];
 
   // Turn 0 baseline
-  await ctrl.handleBeforeRequest(
+  const out0 = await ctrl.handleBeforeRequest(
     buildMsgs(100, [], '첫 턴', ['Episode 1: Arrived at the ancient gate. '.repeat(8)]),
     'model'
   );
@@ -456,8 +487,10 @@ test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-ca
     'model'
   );
   assert.equal(jevHttpCalls, 2);
-  assert.ok(out1.some((m) => m.role === 'system' && m.content.includes('World Rules')));
-  assert.ok(out1.some((m) => m.role === 'system' && m.content.includes('Episode 2')));
+  assert.deepEqual(out1.slice(0, 2), out0.slice(0, 2));
+  assert.equal(out1.some((m, i) => i >= 2 && m.role === 'system'), false);
+  assert.equal(out1.filter((m) => m.content === staticCard).length, 1);
+  assert.ok(out1.some((m) => m.role === 'user' && m.content.includes('Episode 2')));
   assert.ok(!out1.slice(-3).some((m) => m.content.includes('World Rules')));
 
   const summary = await ctrl.getCurrentScopeSummary();
