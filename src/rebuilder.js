@@ -2994,6 +2994,10 @@ async function processTurnCore({
     rewrittenHistory.midDeletedCount === 0 &&
     !rewrittenHistory.chatCleared
   ) {
+    const evictedAt = workingFrozenPreChat.findIndex(
+      (m) => typeof m?.memo === 'string' && rewrittenHistory.frontTrimmedIds.has(m.memo.trim())
+    );
+    if (evictedAt >= 0) workingFrozenPreChat.length = evictedAt;
     extendSlidingPreChat(
       workingFrozenPreChat,
       workingPrev,

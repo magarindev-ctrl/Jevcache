@@ -5093,6 +5093,58 @@ test('v0.6.3-B: one native layout freezes both assistants in order across turns,
   }
 });
 
+test('v0.6.17: delayed baseline re-entry needs an unchanged positive store count', async (t) => {
+  const answers = {
+    s0_action: { choice: 'freeze_base_and_diff', confidence: 0.95 },
+    s0_recency: { noul: 0.1 },
+  };
+  const fetchFn = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ answers }) });
+  for (const [count, ageMs, sealed] of [
+    [1, 178_261, true],
+    [1, 600_000, true],
+    [1, 600_001, false],
+    [0, 120_000, true],
+    [0, 178_261, false],
+  ]) {
+    let now = 100_000;
+    const local = new Map();
+    const state = () => [...local.values()].find((s) => s?.ledger);
+    const message = count ? [{ chatId: 'u1', role: 'user', data: 'Ask' }] : [];
+    const api = {
+      getLocalPluginStorage: async () => makeMapDriver(local),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getChatFromIndex: async () => ({ id: 'retry', message }),
+    };
+    const ctrl = createJevcacheController(api, { nowFn: () => now, fetchFn });
+    t.after(() => ctrl.disposeTelemetry());
+    await ctrl.saveSettings({ ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false });
+    await ctrl.saveApiKey('sk-or-v1-test');
+    const raw = [
+      sys('Root'), sys('Rules'), usr('Ask', { memo: 'u1', removable: true }),
+      sys(tailCardText('Archive', 3000)),
+    ];
+    const out = await ctrl.handleBeforeRequest(raw, 'model');
+    const before = structuredClone(state());
+    assert.equal(before.lastStoreMessageCount, count);
+    assert.ok(before.tailPlan && before.frozenTailSlots.length > 0);
+    assert.equal((await ctrl.getLogs())[0].event, 'request.baseline_created');
+
+    now += ageMs;
+    await ctrl.handleBeforeRequest(out, 'model');
+    const { event, details } = (await ctrl.getLogs())[0];
+    assert.equal(details.reason === 'reentrant_own_output_sealed', sealed, `count=${count}, age=${ageMs}`);
+    if (sealed) {
+      assert.equal(event, 'request.passthrough');
+      assert.equal(details.reentrantDiag.synthetic, false);
+      assert.equal(details.reentrantDiag.ageMs, ageMs);
+      for (const key of ['frozenTailSlots', 'lastRawMessages', 'tailPlan']) {
+        assert.deepEqual(state()[key], before[key]);
+      }
+    }
+  }
+});
+
 test('v0.6.4-B1 restores only exact permutations of emitted leading system messages', async (t) => {
   const start = 100_000;
   let now = start;

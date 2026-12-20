@@ -2291,6 +2291,38 @@ test('v0.6.16: replacing a later memo-only user discards the stale turn and its 
   assert.equal(r.nextScopeState.beforeLastTurn, null);
 });
 
+test('v0.6.17: a shrinking sliding prefix drops absorbed turns and their card', async () => {
+  const store = Array.from({ length: 11 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    memo: 'm' + (i + 1),
+    content: 'Turn ' + (i + 1),
+    removable: true,
+  }));
+  const [first, , u3, a4, u5, a6, u7, a8, u9, a10, u11] = store;
+  const u1 = { ...first, memo: ' m1 ' };
+  const card = { role: 'user', content: 'Old room card' };
+  const run = (n, chat, prev) =>
+    memoTurn([sysCard('Day ' + n), ...chat], prev?.nextScopeState, store.slice(0, n));
+  const start = await run(3, [u1, card, u3]);
+  const base = await run(5, [u1, card, u3, a4, u5], start);
+  const grown = await run(7, [u1, card, u3, u5, a6, u7], base);
+  const prefix = base.nextScopeState.frozenPreChat;
+  assert.deepEqual(grown.nextScopeState.frozenPreChat, [...prefix, u1, card, u3]);
+  const deltas = grown.messages.filter((m) => m.name === DELTA_MSG_NAME);
+  assert.equal(deltas.length, 2);
+
+  const cut = await run(9, [u7, a8, u9], grown);
+  assert.equal(cut.diag.frontTrimmed, 4);
+  const after = await run(11, [u9, a10, u11], cut);
+  for (const [r, live, pins] of [[cut, [u7, a8, u9], 1], [after, [u9, a10, u11], 2]]) {
+    assert.equal(r.prefixPreserved, true, r.reason);
+    assert.deepEqual(r.nextScopeState.frozenPreChat, prefix);
+    assert.deepEqual(r.messages.filter((m) => m.name !== DELTA_MSG_NAME), [...prefix, ...live]);
+    assert.equal(r.diag.pinnedSlidingTurns, pins);
+    assert.deepEqual(r.messages.slice(prefix.length, prefix.length + pins), deltas.slice(0, pins));
+  }
+});
+
 test('v0.6.16: normal growth and sliding past a live user stay on the fast path', async () => {
   const base = await memoTurn([start]);
   const store = [start, reply, next];

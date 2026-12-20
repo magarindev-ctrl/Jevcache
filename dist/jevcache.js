@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.6.16
+//@display-name Jevcache v0.6.17
 //@api 3.0
-//@version 0.6.16
+//@version 0.6.17
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.6.16';
+const VERSION = '0.6.17';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -12641,6 +12641,10 @@ async function processTurnCore({
     rewrittenHistory.midDeletedCount === 0 &&
     !rewrittenHistory.chatCleared
   ) {
+    const evictedAt = workingFrozenPreChat.findIndex(
+      (m) => typeof m?.memo === 'string' && rewrittenHistory.frontTrimmedIds.has(m.memo.trim())
+    );
+    if (evictedAt >= 0) workingFrozenPreChat.length = evictedAt;
     extendSlidingPreChat(
       workingFrozenPreChat,
       workingPrev,
@@ -18234,7 +18238,7 @@ function isOwnEmittedOutput(last, list, rawLeadSys, storeMessageCount, nowMs) {
   if (
     !last ||
     last.storeMessageCount !== storeMessageCount ||
-    nowMs - last.at > 120_000 ||
+    nowMs - last.at > (storeMessageCount > 0 ? 600_000 : 120_000) ||
     last.outLeadSys <= last.rawLeadSys ||
     rawLeadSys <= last.rawLeadSys ||
     rawLeadSys < Math.max(3, last.outLeadSys - 2) ||

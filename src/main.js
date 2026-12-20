@@ -113,7 +113,7 @@ function isOwnEmittedOutput(last, list, rawLeadSys, storeMessageCount, nowMs) {
   if (
     !last ||
     last.storeMessageCount !== storeMessageCount ||
-    nowMs - last.at > 120_000 ||
+    nowMs - last.at > (storeMessageCount > 0 ? 600_000 : 120_000) ||
     last.outLeadSys <= last.rawLeadSys ||
     rawLeadSys <= last.rawLeadSys ||
     rawLeadSys < Math.max(3, last.outLeadSys - 2) ||
