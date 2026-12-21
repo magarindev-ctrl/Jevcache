@@ -2974,3 +2974,353 @@ test('v0.7.0-B1: stale scoped output after completion does not schedule a retry 
   );
   assert.equal(tele.getStatus().pendingAttempts, 2);
 });
+
+test('v0.7.1: empty-body fetchLogs emit zero-PII counters only when non-zero and never attribute usage', async (t) => {
+  const { logs: bareLogs, tele: bareTele, latest: bareLatest, storage: bareStorage } = await matchFixture(t);
+  bareLogs.push({ body: '' });
+  bareTele.signalOutput(null, 0, { trigger: 'after_request' });
+  const bare = await bareLatest();
+  assert.equal(bare.evidence, 'unavailable');
+  assert.deepEqual(bare.matchDiag.unparsed, { total: 1, input: 0, prompt_chat: 0, empty: 1, other: 0 });
+  assert.equal('emptyHasUrl' in bare.matchDiag.unparsed, false);
+  assert.equal('emptyWithResponse' in bare.matchDiag.unparsed, false);
+  assert.equal('emptyWithUsage' in bare.matchDiag.unparsed, false);
+  assert.equal('emptyPending' in bare.matchDiag.unparsed, false);
+  assert.equal((await bareStorage.getStats()).serverUsageCount, 0);
+
+  const { logs, tele, latest, storage } = await matchFixture(t);
+  logs.push(
+    { body: ' ', url: 'https://proxy.example/v1/chat/completions' },
+    { body: null, url: '   ', response: 'Streamed Fetch' },
+    {
+      body: '',
+      url: 'https://proxy.example/v1/chat/completions',
+      response: JSON.stringify({
+        id: 'empty-usage-1',
+        usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 70 } },
+      }),
+    },
+    { body: null, response: {} }
+  );
+  tele.signalOutput(null, 0, { trigger: 'after_request' });
+  const d = await latest();
+  assert.equal(d.evidence, 'unavailable');
+  assert.equal(d.promptTokens, null);
+  assert.equal(d.cachedTokens, null);
+  assert.deepEqual(d.matchDiag.unparsed, {
+    total: 4,
+    input: 0,
+    prompt_chat: 0,
+    empty: 4,
+    other: 0,
+    emptyHasUrl: 2,
+    emptyWithResponse: 3,
+    emptyWithUsage: 1,
+    emptyPending: 1,
+  });
+  assert.equal((await storage.getStats()).serverUsageCount, 0);
+});
+
+test('v0.7.1: retry scan observing emptyWithUsage supersedes equal-rank emptyPending matchDiag', async (t) => {
+  const { logs, tele, latest, storage } = await matchFixture(t);
+  logs.push({
+    body: '',
+    url: 'https://proxy.example/v1/chat/completions',
+    response: 'Streamed Fetch',
+  });
+  assert.equal((await tele.scanNow()).matched, 0);
+
+  logs[0].response = JSON.stringify({
+    id: 'empty-usage-retry',
+    usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 80 } },
+  });
+  assert.equal((await tele.scanNow()).matched, 0);
+
+  // A subsequent equal-rank scan without emptyWithUsage must not downgrade the snapshot.
+  logs[0].response = 'Streamed Fetch';
+  tele.signalOutput(null, 0, { trigger: 'after_request' });
+  const d = await latest();
+  assert.equal(d.evidence, 'unavailable');
+  assert.equal(d.matchDiag.unparsed.empty, 1);
+  assert.equal(d.matchDiag.unparsed.emptyHasUrl, 1);
+  assert.equal(d.matchDiag.unparsed.emptyWithResponse, 1);
+  assert.equal(d.matchDiag.unparsed.emptyWithUsage, 1);
+  assert.equal(d.matchDiag.unparsed.emptyPending, undefined);
+  assert.equal((await storage.getStats()).serverUsageCount, 0);
+});
+
+test('v0.7.1: obscured-URL object-shaped Jev payloads are skipped as own requests', async (t) => {
+  const { extractWireMessages } = await import('../src/telemetry.js');
+  const ownObjPayload = {
+    model: 'jev-latest',
+    state: { prefix: 'abc' },
+    questions: { h0_action: { type: 'choice', choices: ['keep', 'drop'] } },
+  };
+  const legacyArrayPayload = {
+    model: 'jev-latest',
+    state: { prefix: 'abc' },
+    questions: [{ id: 'q1' }],
+  };
+  assert.equal(extractWireMessages(ownObjPayload), null);
+  assert.equal(extractWireMessages(JSON.stringify(ownObjPayload)), null);
+  assert.equal(extractWireMessages(legacyArrayPayload), null);
+
+  const { logs, tele, latest } = await matchFixture(t);
+  logs.push({
+    url: 'https://relay.example/opaque-proxy',
+    status: 200,
+    body: JSON.stringify(ownObjPayload),
+    response: JSON.stringify({ answers: {} }),
+  });
+  tele.signalOutput(null, 0, { trigger: 'after_request' });
+  const d = await latest();
+  assert.equal(d.evidence, 'unavailable');
+  assert.equal(d.matchDiag.skippedOwn, 1);
+  assert.equal(d.matchDiag.unparsed.other, 0);
+  assert.equal(d.matchDiag.unparsed.total, 0);
+});
+
+test('v0.7.1: parseServerUsage reports distinct unmeasured reasons without altering usage_missing or 0% hits', () => {
+  const missingUsage = parseServerUsage(JSON.stringify({ id: 'u-0' }));
+  assert.equal(missingUsage.evidence, 'unavailable');
+  assert.equal(missingUsage.reason, 'usage_missing');
+
+  const zeroPrompt = parseServerUsage(
+    JSON.stringify({ id: 'u-1', usage: { prompt_tokens: 0, prompt_tokens_details: { cached_tokens: 0 } } })
+  );
+  assert.equal(zeroPrompt.evidence, 'unavailable');
+  assert.equal(zeroPrompt.hitPct, null);
+  assert.equal(zeroPrompt.reason, 'zero_prompt_tokens');
+
+  const missingPrompt = parseServerUsage(
+    JSON.stringify({ id: 'u-2', usage: { prompt_tokens_details: { cached_tokens: 10 } } })
+  );
+  assert.equal(missingPrompt.evidence, 'unavailable');
+  assert.equal(missingPrompt.hitPct, null);
+  assert.equal(missingPrompt.reason, 'prompt_tokens_missing');
+
+  const missingCached = parseServerUsage(
+    JSON.stringify({ id: 'u-3', usage: { prompt_tokens: 5000, completion_tokens: 200 } })
+  );
+  assert.equal(missingCached.evidence, 'unavailable');
+  assert.equal(missingCached.hitPct, null);
+  assert.equal(missingCached.reason, 'cached_tokens_missing');
+
+  const invalidCached = parseServerUsage(
+    JSON.stringify({ id: 'u-4', usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 150 } } })
+  );
+  assert.equal(invalidCached.evidence, 'unavailable');
+  assert.equal(invalidCached.hitPct, null);
+  assert.equal(invalidCached.reason, 'invalid_cached_tokens');
+
+  const zeroHit = parseServerUsage(
+    JSON.stringify({ id: 'u-5', usage: { prompt_tokens: 5000, prompt_tokens_details: { cached_tokens: 0 } } })
+  );
+  assert.equal(zeroHit.evidence, 'reported');
+  assert.equal(zeroHit.hitPct, 0);
+  assert.equal(Object.hasOwn(zeroHit, 'reason'), false);
+});
+
+test('v0.7.1: pendingDiag records zero-PII counts, shapes, claimed/ambiguous, and 2-msg fallback exclusion', async (t) => {
+  // 1. Ambiguous 2-msg OpenAI exact match still counts exact and ambiguous; out-of-window adds shape only.
+  {
+    const { logs, tele, messages, latest } = await matchFixture(t);
+    tele.observeOutbound({ scopeKey: 'char:c:chat:other-room', messages });
+    logs.push(
+      { body: { messages }, timestamp: 50000, response: 'Streamed Fetch' },
+      { body: { messages: [sys('stale-sys'.repeat(4)), usr('stale-usr'.repeat(4))] }, timestamp: 40000, response: 'Streamed Fetch' },
+      { body: { messages: [sys('s3'.repeat(12)), usr('u3'.repeat(12)), bot('a3'.repeat(12))] }, timestamp: 50000, response: 'Streamed Fetch' },
+      { body: { messages: [usr('extra-fourth-shape'.repeat(3))] }, timestamp: 40000, response: 'Streamed Fetch' }
+    );
+    const scan = await tele.scanNow();
+    assert.equal(scan.matched, 0);
+    // Finalize attempt 2 (other-room) with no preferred scope so ambiguity persists.
+    tele.signalOutput(null, 0, { trigger: 'after_request' });
+    const d = await latest();
+    assert.equal(d.reason, 'no_matching_fetch_log');
+    assert.deepEqual(d.matchDiag.pendingDiag, {
+      timePass: 2,
+      exact: 1,
+      maxOverlap: 2,
+      ambiguous: 1,
+      shapes: [
+        ['openai', 2, 1],
+        ['openai', 2, 1],
+        ['openai', 3, 1],
+      ],
+    });
+  }
+
+  // 2. 2-msg OpenAI exact-claimed by another room is excluded from claimed for non-exact overlap.
+  {
+    const { logs, tele, messages, latest } = await matchFixture(t);
+    const a = tele.observeOutbound({
+      scopeKey: 'char:c:chat:room-a',
+      messages: [...messages, bot('tail-a'.repeat(5))],
+    });
+    logs.push({ body: { messages }, timestamp: 50000, response: 'Streamed Fetch' });
+    tele.signalOutput({ char: { chaId: 'c' }, chat: { id: 'room-a' } });
+    const d = await latest();
+    assert.equal(d.attempt, a.attempt);
+    assert.equal(d.reason, 'no_matching_fetch_log');
+    assert.deepEqual(d.matchDiag.pendingDiag, {
+      timePass: 0,
+      exact: 0,
+      maxOverlap: 0,
+      shapes: [],
+    });
+  }
+
+  // 3. 3-msg OpenAI exact-claimed by another room increments claimed via overlap >= 2.
+  {
+    const { logs, tele, messages, latest } = await matchFixture(t);
+    const a = tele.observeOutbound({
+      scopeKey: 'char:c:chat:room-a',
+      messages: [...messages, bot('shared-third-msg'.repeat(3))],
+    });
+    const other3 = [...messages, bot('other-third-msg'.repeat(3))];
+    tele.observeOutbound({ scopeKey: 'char:c:chat:room-b', messages: other3 });
+    logs.push({ body: { messages: other3 }, timestamp: 50000, response: 'Streamed Fetch' });
+    tele.signalOutput({ char: { chaId: 'c' }, chat: { id: 'room-a' } });
+    const d = await latest();
+    assert.equal(d.attempt, a.attempt);
+    assert.equal(d.reason, 'no_matching_fetch_log');
+    assert.deepEqual(d.matchDiag.pendingDiag, {
+      timePass: 0,
+      exact: 0,
+      maxOverlap: 0,
+      claimed: 1,
+      shapes: [],
+    });
+  }
+
+  // 4. Exact 2-msg OpenAI pending entry claimed by preferred scope increments exact-based claimed on loser.
+  {
+    const { logs, tele, messages, latest } = await matchFixture(t);
+    tele.observeOutbound({ scopeKey: 'char:c:chat:room-b', messages });
+    const a = tele.observeOutbound({ scopeKey: 'char:c:chat:room-a', messages });
+    logs.push({ body: { messages }, timestamp: 50000, response: 'Streamed Fetch' });
+    // Preferred scope claims the exact pending entry for room-b; room-a observes claimed: 1.
+    tele.signalOutput({ char: { chaId: 'c' }, chat: { id: 'room-b' } });
+    await latest();
+    logs[0] = { body: { messages: [usr('unrelated-after-claim'.repeat(2))] }, timestamp: 40000, response: 'Streamed Fetch' };
+    tele.signalOutput(null, 0, { trigger: 'after_request' });
+    const d = await latest();
+    assert.equal(d.attempt, a.attempt);
+    assert.equal(d.reason, 'no_matching_fetch_log');
+    assert.deepEqual(d.matchDiag.pendingDiag, {
+      timePass: 0,
+      exact: 0,
+      maxOverlap: 0,
+      claimed: 1,
+      shapes: [],
+    });
+  }
+
+  // 5. 2-msg Gemini ambiguous entry is excluded from ambiguous for a non-exact overlapping attempt.
+  {
+    const { logs, tele, latest } = await matchFixture(t);
+    const gSys = 'gemini-system-anchor'.repeat(2);
+    const gUsr = 'gemini-user-anchor'.repeat(2);
+    const gemPair = [sys(gSys), usr(gUsr)];
+    const nonExact = tele.observeOutbound({
+      scopeKey: 'char:c:chat:room-gem-extra',
+      messages: [...gemPair, bot('extra-assistant-turn'.repeat(2))],
+    });
+    tele.observeOutbound({ scopeKey: 'char:c:chat:room-gem-1', messages: gemPair });
+    tele.observeOutbound({ scopeKey: 'char:c:chat:room-gem-2', messages: gemPair });
+    logs.push({
+      body: {
+        systemInstruction: { parts: [{ text: gSys }] },
+        contents: [{ role: 'user', parts: [{ text: gUsr }] }],
+      },
+      timestamp: 50000,
+      response: 'Streamed Fetch',
+    });
+    tele.signalOutput({ char: { chaId: 'c' }, chat: { id: 'room-gem-extra' } });
+    const d = await latest();
+    assert.equal(d.attempt, nonExact.attempt);
+    assert.equal(d.reason, 'no_matching_fetch_log');
+    assert.deepEqual(d.matchDiag.pendingDiag, {
+      timePass: 1,
+      exact: 0,
+      maxOverlap: 2,
+      shapes: [['gemini', 2, 1]],
+    });
+    assert.equal(Object.hasOwn(d.matchDiag.pendingDiag, 'ambiguous'), false);
+  }
+});
+
+test('v0.7.1: retry matching stream_pending strips stale pendingDiag from final log', async (t) => {
+  const { logs, tele, messages, latest } = await matchFixture(t);
+  logs.push({ body: { messages }, timestamp: 40000, response: 'Streamed Fetch' });
+  assert.deepEqual(await tele.scanNow(), {
+    ok: true,
+    matched: 0,
+    pending: false,
+    reason: 'no_matching_fetch_log',
+  });
+
+  // Pending entry enters the attempt time window on retry.
+  logs[0].timestamp = 50000;
+  tele.signalOutput(null, 0, { trigger: 'after_request' });
+  const d = await latest();
+  assert.equal(d.reason, 'stream_pending');
+  assert.equal(Object.hasOwn(d.matchDiag, 'pendingDiag'), false);
+});
+
+test('v0.7.1: equal-rank matchDiag tiebreak preserves emptyWithUsage and promotes richer pendingDiag on ties', async (t) => {
+  const { logs, tele, messages, latest } = await matchFixture(t);
+  const a = tele.observeOutbound({ scopeKey: 'char:c:chat:room-target', messages });
+  const emptyUsageEntry = {
+    body: '',
+    url: 'https://proxy.example/v1/chat/completions',
+    response: JSON.stringify({
+      id: 'empty-usage-keep',
+      usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 60 } },
+    }),
+  };
+  const pendingEntry = {
+    body: { messages: [messages[0], usr('different-user-msg'.repeat(3))] },
+    timestamp: 40000,
+    response: 'Streamed Fetch',
+  };
+  logs.push(emptyUsageEntry, pendingEntry);
+  assert.equal((await tele.scanNow()).matched, 0);
+
+  // Same rank (2) and same emptyWithUsage (1): in-window pending (timePass=1, maxOverlap=1) promotes.
+  pendingEntry.timestamp = 50000;
+  assert.equal((await tele.scanNow()).matched, 0);
+
+  // Same rank (2) with emptyWithUsage dropped to 0: richer ambiguous/exact pendingDiag must NOT displace it.
+  // Attempt 1 (private-room) already shares exact messages with room-target, so scanNow() sees ambiguous=1.
+  emptyUsageEntry.response = 'Streamed Fetch';
+  logs[1] = { body: { messages }, timestamp: 50000, response: 'Streamed Fetch' };
+  assert.equal((await tele.scanNow()).matched, 0);
+
+  // Finalize room-target after switching logs[1] back to out-of-window unrelated pending.
+  logs[1] = { body: { messages: [usr('unrelated'.repeat(5))] }, timestamp: 40000, response: 'Streamed Fetch' };
+  tele.signalOutput({ char: { chaId: 'c' }, chat: { id: 'room-target' } });
+  const d = await latest();
+  assert.equal(d.attempt, a.attempt);
+  assert.equal(d.matchDiag.unparsed.emptyWithUsage, 1);
+  assert.deepEqual(d.matchDiag.pendingDiag, {
+    timePass: 1,
+    exact: 0,
+    maxOverlap: 1,
+    shapes: [['openai', 2, 1]],
+  });
+});
+
+test('v0.7.1: completed matched attempt with usage_missing omits pendingDiag even with another pending entry', async (t) => {
+  const { logs, tele, messages, latest } = await matchFixture(t);
+  logs.push(
+    { body: { messages }, response: { id: 'no-usage-completed' } },
+    { body: { messages: [usr('other-pending-request'.repeat(3))] }, timestamp: 50000, response: 'Streamed Fetch' }
+  );
+  assert.equal((await tele.scanNow()).matched, 1);
+  const d = await latest();
+  assert.equal(d.evidence, 'unavailable');
+  assert.equal(d.reason, 'usage_missing');
+  assert.equal(Object.hasOwn(d.matchDiag, 'pendingDiag'), false);
+});

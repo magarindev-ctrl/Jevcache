@@ -954,7 +954,9 @@ export function extractTailSlotSignature(msg) {
 
 export function tailChurnKey(role, signature) {
   const line = signature?.firstLine;
-  return line && line.length >= 6 ? hashText(`${role || 'user'}\0${line}`) : null;
+  if (line && line.length >= 6) return hashText(`${role || 'user'}\0${line}`);
+  if (signature?.openingTag) return hashText(`${role || 'user'}\0tag\0${signature.openingTag}`);
+  return null;
 }
 
 export function tailChurnIndices(rawPost) {

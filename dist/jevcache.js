@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.7.0
+//@display-name Jevcache v0.7.1
 //@api 3.0
-//@version 0.7.0
+//@version 0.7.1
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.7.0';
+const VERSION = '0.7.1';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -3040,7 +3040,9 @@ function extractTailSlotSignature(msg) {
 }
 function tailChurnKey(role, signature) {
   const line = signature?.firstLine;
-  return line && line.length >= 6 ? hashText(`${role || 'user'}\0${line}`) : null;
+  if (line && line.length >= 6) return hashText(`${role || 'user'}\0${line}`);
+  if (signature?.openingTag) return hashText(`${role || 'user'}\0tag\0${signature.openingTag}`);
+  return null;
 }
 function tailChurnIndices(rawPost) {
   const byKey = new Map();
@@ -8223,13 +8225,14 @@ const MIN_ROLLING_CARD_CHARS = 2400;
 
 // Cards immediately before the active turn can move as new chat arrives.
 // Match in order within the two gaps between partitioned chat turns.
-function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0) {
+function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0, missDiag = null) {
   const a = prev.part.chatIndices;
   const b = curr.part.chatIndices;
   const pairs = matchCardGap(
     prev, curr, foundIdx, chatMessageIds, omitted,
     (a.at(-2) ?? -1) + 1, prev.part.chatEnd,
-    Math.max(foundIdx, b.at(-2) ?? -1) + 1, curr.part.chatEnd
+    Math.max(foundIdx, b.at(-2) ?? -1) + 1, curr.part.chatEnd,
+    missDiag
   );
   const betweenTurns = (zone, indices) =>
     zone.prefixMessages[indices.at(-3)]?.role === 'user' &&
@@ -8237,17 +8240,130 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0) {
   if (b.at(-3) >= foundIdx && betweenTurns(prev, a) && betweenTurns(curr, b)) {
     pairs.push(...matchCardGap(
       prev, curr, foundIdx, chatMessageIds, omitted,
-      a.at(-3) + 1, a.at(-2), b.at(-3) + 1, b.at(-2)
+      a.at(-3) + 1, a.at(-2), b.at(-3) + 1, b.at(-2),
+      missDiag
     ));
   }
   return pairs;
 }
 
-function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, prevEnd, currStart, end) {
+function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, prevEnd, currStart, end, missDiag = null) {
   // An omitted interior user precedes the entire depth-card gap.
   const stationary = (i) =>
     !omitted || i - omitted < foundIdx ? curr.prefixMessages[i - omitted] : null;
+  const lcpLen = (a, b) => {
+    const minLen = Math.min(a.length, b.length);
+    let i = 0;
+    while (i < minLen && a[i] === b[i]) i += 1;
+    return i;
+  };
+  const bumpMaxLcp = (a, b) => {
+    const minLen = Math.min(a.length, b.length);
+    if (minLen <= 0) return;
+    const pct = Math.floor((lcpLen(a, b) * 100) / minLen);
+    missDiag.maxLcpPct = missDiag.maxLcpPct === null ? pct : Math.max(missDiag.maxLcpPct, pct);
+  };
   const pairs = [];
+  const recordMissDiag = (beforeMap, afterMap, skippedStationary, skippedHalfPrefix) => {
+    const matchedPrev = new Set(pairs.map((p) => p.prevIdx));
+    const matchedCurr = new Set(pairs.map((p) => p.currIdx));
+    const pStart = Math.max(prevStart, prev.part.chatStart ?? 0);
+    const cStart = Math.max(currStart, curr.part.chatStart ?? 0);
+    const eligiblePrev = new Set();
+    const eligibleCurr = new Set();
+    const collect = (zone, start, limit, matched, eligible, isCurr) => {
+      for (let i = start; i < limit; i++) {
+        const m = zone.prefixMessages[i];
+        if (
+          matched.has(i) ||
+          typeof m?.content !== 'string' ||
+          m.content.length < MIN_ROLLING_CARD_CHARS ||
+          chatMessageIds.has(m.memo) ||
+          hasMultimodal(m)
+        ) continue;
+        if (isCurr) {
+          missDiag.currLarge += 1;
+          missDiag.currLargeTok += estimateTokens(m.content);
+        } else {
+          missDiag.prevLarge += 1;
+        }
+        if (m.removable === true && !isRemovableMemoryCard(m)) {
+          missDiag.removableBlocked += 1;
+          continue;
+        }
+        eligible.add(i);
+      }
+    };
+    collect(prev, pStart, prevEnd, matchedPrev, eligiblePrev, false);
+    collect(curr, cStart, end, matchedCurr, eligibleCurr, true);
+
+    const handledPrev = new Set();
+    const handledCurr = new Set();
+    // Count colliding head260 keys affecting at least one eligible (i >= start) card; reuse existingMap when present so < start collisions match the loop.
+    const markAmbiguous = (zone, eligible, handled, existingMap) => {
+      const byHead = new Map();
+      for (const i of eligible) {
+        const m = zone.prefixMessages[i];
+        const key = JSON.stringify([m.role, m.name, m.memo, cacheStamp(m), m.content.slice(0, 260)]);
+        let list = byHead.get(key);
+        if (!list) {
+          list = [];
+          byHead.set(key, list);
+        }
+        list.push(i);
+      }
+      for (const [key, indices] of byHead) {
+        if (existingMap ? existingMap.get(key) === null : indices.length >= 2) {
+          missDiag.ambiguousHead += 1;
+          for (const i of indices) handled.add(i);
+        }
+      }
+    };
+    markAmbiguous(prev, eligiblePrev, handledPrev, beforeMap);
+    markAmbiguous(curr, eligibleCurr, handledCurr, afterMap);
+
+    if (skippedStationary) {
+      for (const prevIdx of skippedStationary) {
+        if (eligiblePrev.has(prevIdx)) {
+          missDiag.stationaryCopy += 1;
+          handledPrev.add(prevIdx);
+        }
+      }
+    }
+    if (skippedHalfPrefix) {
+      for (const [prevIdx, currIdx] of skippedHalfPrefix) {
+        if (eligiblePrev.has(prevIdx) && eligibleCurr.has(currIdx)) {
+          missDiag.halfPrefixFail += 1;
+          handledPrev.add(prevIdx);
+          handledCurr.add(currIdx);
+          bumpMaxLcp(prev.prefixMessages[prevIdx].content, curr.prefixMessages[currIdx].content);
+        }
+      }
+    }
+
+    const byUniqueIdentity = (zone, eligible, handled) => {
+      const byId = new Map();
+      for (const i of eligible) {
+        if (handled.has(i)) continue;
+        const m = zone.prefixMessages[i];
+        const idKey = JSON.stringify([m.role, m.name, m.memo, cacheStamp(m)]);
+        byId.set(idKey, byId.has(idKey) ? null : i);
+      }
+      return byId;
+    };
+    const prevById = byUniqueIdentity(prev, eligiblePrev, handledPrev);
+    const currById = byUniqueIdentity(curr, eligibleCurr, handledCurr);
+    for (const [idKey, prevIdx] of prevById) {
+      const currIdx = currById.get(idKey);
+      if (prevIdx == null || currIdx == null) continue;
+      const prevContent = prev.prefixMessages[prevIdx].content;
+      const currContent = curr.prefixMessages[currIdx].content;
+      if (prevContent.slice(0, 260) === currContent.slice(0, 260)) continue;
+      missDiag.headMismatch += 1;
+      bumpMaxLcp(prevContent, currContent);
+    }
+  };
+  const skippedStationary = missDiag ? new Set() : null;
   let next = currStart;
   for (let prevIdx = prevStart; prevIdx < prevEnd && next < end; prevIdx++) {
     const prevMsg = prev.prefixMessages[prevIdx];
@@ -8258,7 +8374,10 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, 
       !hasDistinctLiveChatUuids(prevMsg, m, chatMessageIds) &&
       messageFingerprint(m) === fp &&
       cacheStamp(m) === stamp;
-    if (matches(stationary(prevIdx))) continue;
+    if (matches(stationary(prevIdx))) {
+      if (missDiag) skippedStationary.add(prevIdx);
+      continue;
+    }
     for (let currIdx = next; currIdx < end; currIdx++) {
       const currMsg = curr.prefixMessages[currIdx];
       if (!matches(currMsg)) continue;
@@ -8269,7 +8388,10 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, 
   }
 
   // Exact matches take priority. Only pair edited cards with a unique prefix in both gaps.
-  if (pairs.length === prevEnd - prevStart || pairs.length === end - currStart) return pairs;
+  if (pairs.length === prevEnd - prevStart || pairs.length === end - currStart) {
+    if (missDiag) recordMissDiag(null, null, skippedStationary, null);
+    return pairs;
+  }
   const unmatched = (zone, start, limit, used) => {
     const byPrefix = new Map();
     for (let i = start; i < limit; i++) {
@@ -8289,18 +8411,31 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, 
   };
   const before = unmatched(prev, prevStart, prevEnd, new Set(pairs.map((p) => p.prevIdx)));
   const after = unmatched(curr, currStart, end, new Set(pairs.map((p) => p.currIdx)));
+  const skippedHalfPrefix = missDiag ? [] : null;
   for (const [key, prevIdx] of before) {
     const currIdx = after.get(key);
     if (prevIdx == null || currIdx == null) continue;
     const prevMsg = prev.prefixMessages[prevIdx];
     const currMsg = curr.prefixMessages[currIdx];
-    if (prevMsg.content === currMsg.content) continue;
-    if (stationary(prevIdx)?.content === prevMsg.content) continue;
+    if (prevMsg.content === currMsg.content) {
+      if (missDiag && stationary(prevIdx)?.content === prevMsg.content) {
+        skippedStationary.add(prevIdx);
+      }
+      continue;
+    }
+    if (stationary(prevIdx)?.content === prevMsg.content) {
+      if (missDiag) skippedStationary.add(prevIdx);
+      continue;
+    }
     // A shared template header alone is insufficient.
     const half = Math.floor(Math.min(prevMsg.content.length, currMsg.content.length) / 2);
-    if (!currMsg.content.startsWith(prevMsg.content.slice(0, half))) continue;
+    if (!currMsg.content.startsWith(prevMsg.content.slice(0, half))) {
+      if (missDiag) skippedHalfPrefix.push([prevIdx, currIdx]);
+      continue;
+    }
     pairs.push({ prevIdx, currIdx, prevMsg, currMsg, shiftedTailOffset: curr.part.chatEnd - currIdx });
   }
+  if (missDiag) recordMissDiag(before, after, skippedStationary, skippedHalfPrefix);
   return pairs;
 }
 
@@ -8798,6 +8933,19 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   let shiftedTailInPrefix = 0;
   let anchorLastChat = false;
   let canPairInterior = false;
+  const missDiag = options.debugLogging === true
+    ? {
+        prevLarge: 0,
+        currLarge: 0,
+        currLargeTok: 0,
+        removableBlocked: 0,
+        ambiguousHead: 0,
+        stationaryCopy: 0,
+        halfPrefixFail: 0,
+        headMismatch: 0,
+        maxLcpPct: null,
+      }
+    : null;
 
   if (isSlidingWindow && prevZone.preChatMessages.length > 0) {
     // In sliding-window mode, ONLY `preChat` is frozen across turns; `currZone.chatMessages`
@@ -8853,7 +9001,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           currZone.part.chatEnd > foundIdx &&
           currZone.part.chatEnd < currZone.prefixMessages.length
         ) {
-          shiftedTailPairs = matchMovingCards(prevZone, currZone, foundIdx, chatMessageIds, hidden?.size);
+          shiftedTailPairs = matchMovingCards(prevZone, currZone, foundIdx, chatMessageIds, hidden?.size, missDiag);
           shiftedTailInPrefix = shiftedTailPairs.length;
           anchorLastChat = shiftedTailInPrefix > 0 && prevZone.part.chatEnd === prevPrefixEnd - 1;
           canPairInterior = prevZone.part.hasExplicitMarkers && currZone.part.hasExplicitMarkers;
@@ -9015,6 +9163,10 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       if (!text.trim()) continue;
       changedChars += text.length;
       const matchedLorebook = matchLorebookHint(text, lorebookHints);
+      const trimmed = text.trim();
+      const removedTag = findEnclosingXmlBlocks(trimmed, 0, trimmed.length)[0]?.tag || null;
+      const removedHeading =
+        findEnclosingMarkdownSections(trimmed, 0, trimmed.length)[0]?.heading || null;
       hunks.push({
         id: `msg_${origPrevIdx}_removed_${hunks.length}`,
         changeKind: 'removed',
@@ -9031,6 +9183,8 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         hints: {
           enclosingTag: null,
           enclosingHeading: null,
+          ...(removedTag ? { removedTag } : {}),
+          ...(removedHeading ? { removedHeading } : {}),
           matchedLorebook,
           positionLabel: `${capitalizeRole(msg.role)} #${origPrevIdx + 1}`,
           stableKeySeed: `${msg.role || 'system'}:${origPrevIdx}:${matchedLorebook || hashText(text.slice(0, 64))}`,
@@ -9188,6 +9342,21 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     }
   }
 
+  const movingCardMiss =
+    missDiag && (missDiag.prevLarge > 0 || missDiag.currLarge > 0)
+      ? {
+          prevLarge: missDiag.prevLarge,
+          currLarge: missDiag.currLarge,
+          currLargeTok: missDiag.currLargeTok,
+          ...(missDiag.removableBlocked > 0 ? { removableBlocked: missDiag.removableBlocked } : {}),
+          ...(missDiag.ambiguousHead > 0 ? { ambiguousHead: missDiag.ambiguousHead } : {}),
+          ...(missDiag.stationaryCopy > 0 ? { stationaryCopy: missDiag.stationaryCopy } : {}),
+          ...(missDiag.halfPrefixFail > 0 ? { halfPrefixFail: missDiag.halfPrefixFail } : {}),
+          ...(missDiag.headMismatch > 0 ? { headMismatch: missDiag.headMismatch } : {}),
+          ...(missDiag.maxLcpPct !== null ? { maxLcpPct: missDiag.maxLcpPct } : {}),
+        }
+      : null;
+
   return {
     hunks,
     changedChars,
@@ -9198,6 +9367,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     shiftedTailInPrefix,
     interiorMovedExact,
     interiorMovedEdited,
+    movingCardMiss,
     prevPrefixLength: prevZone.prefixMessages.length,
     currOverlapPrefix,
     currChatMessages: currZone.chatMessages,
@@ -9586,7 +9756,6 @@ function coalesceFrozenTailTextHunks(textHunks, currText, maxHunks = 8) {
 
   return out;
 }
-
 function capitalizeRole(role) {
   const s = String(role || 'system');
   return s.charAt(0).toUpperCase() + s.slice(1);
@@ -10142,6 +10311,75 @@ function priorityTier(score) {
   return 'normal';
 }
 
+function resolveRemovedLabelHunk(hunk, emittedPrefix, prevRawMessages) {
+  const prevIdx = hunk.prevMessageIndex ?? hunk.messageIndex;
+  const origPrevMsg = Array.isArray(prevRawMessages) ? prevRawMessages[prevIdx] : null;
+  const list = Array.isArray(emittedPrefix) ? emittedPrefix : [];
+  const exact = [];
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (!m || isJevcacheSyntheticMessage(m)) continue;
+    if (
+      typeof m.content === 'string' &&
+      typeof origPrevMsg?.content === 'string' &&
+      m.content === origPrevMsg.content
+    ) {
+      exact.push(i);
+    }
+  }
+  let matchedIdx = -1;
+  if (exact.length === 1) {
+    matchedIdx = exact[0];
+  } else if (exact.length > 1 && origPrevMsg?.memo) {
+    const byMemo = exact.filter((i) => list[i]?.memo === origPrevMsg.memo);
+    if (byMemo.length === 1) matchedIdx = byMemo[0];
+  } else if (
+    exact.length === 0 &&
+    typeof hunk.beforeText === 'string' &&
+    hunk.beforeText.trim().length >= 8
+  ) {
+    const needle = hunk.beforeText.trim();
+    const partial = [];
+    for (let i = 0; i < list.length; i++) {
+      const m = list[i];
+      if (!m || isJevcacheSyntheticMessage(m)) continue;
+      if (typeof m.content === 'string' && m.content.includes(needle)) {
+        partial.push(i);
+      }
+    }
+    if (partial.length === 1) matchedIdx = partial[0];
+  }
+  const emittedPos =
+    matchedIdx >= 0 ? `${capitalizeRole(list[matchedIdx].role)} #${matchedIdx + 1}` : null;
+  const enclosingTag = hunk.hints?.enclosingTag || hunk.hints?.removedTag || null;
+  const enclosingHeading = hunk.hints?.enclosingHeading || hunk.hints?.removedHeading || null;
+  let removedCue = null;
+  if (
+    !hunk.hints?.matchedLorebook &&
+    !enclosingTag &&
+    !enclosingHeading &&
+    hunk.updateMode !== 'replace_state'
+  ) {
+    const firstLine = String(hunk.beforeText || '')
+      .split('\n')
+      .map((l) => l.trim())
+      .find(Boolean);
+    if (firstLine) {
+      removedCue = firstLine.replace(/`/g, "'").replace(/\s+/g, ' ').trim().slice(0, 60).trim();
+    }
+  }
+  return {
+    ...hunk,
+    hints: {
+      ...(hunk.hints || {}),
+      enclosingTag,
+      enclosingHeading,
+      positionLabel: emittedPos,
+      ...(removedCue ? { removedCue } : {}),
+    },
+  };
+}
+
 /**
  * Build a human/LLM-friendly source label combining Jev's category + deterministic structural hints.
  */
@@ -10159,6 +10397,9 @@ function buildSourceLabel(hunk, decision) {
   } else if (hunk.hints?.enclosingHeading) {
     mdParts.push(`\`${hunk.hints.enclosingHeading}\``);
     plainParts.push(hunk.hints.enclosingHeading);
+  } else if (!hunk.hints?.matchedLorebook && hunk.hints?.removedCue) {
+    mdParts.push(`"${hunk.hints.removedCue}"`);
+    plainParts.push(`"${hunk.hints.removedCue}"`);
   }
   if (hunk.hints?.positionLabel) {
     mdParts.push(hunk.hints.positionLabel);
@@ -10169,6 +10410,7 @@ function buildSourceLabel(hunk, decision) {
   return {
     fullLabel: `${catLabel} · 출처: ${mdOrigin}`,
     shortLabel: `${catLabel} · ${mdParts[0] || mdOrigin}`,
+    removedLabel: `${catLabel} · ${mdOrigin}`,
     plainOrigin,
   };
 }
@@ -11181,7 +11423,8 @@ function buildTurnItemsFromResolvedEntries(
 
     const contentHash = hashText(blockText);
     const blockTokens = estimateTokens(blockText);
-    const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(hunk, decision);
+    const displayHunk = entry.labelHunk ?? hunk;
+    const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(displayHunk, decision);
     const prior = priorLatestByKey.get(blockKey);
     const activeByHash =
       !prior && blockTokens >= MIN_EPOCH_CONTENT_REF_TOKENS && priorActiveByContentHash
@@ -12290,6 +12533,14 @@ async function processRequestTurn(args) {
           ? old.slice(0, n).findIndex((m, i) => cacheStamp(m) !== cacheStamp(messages[i]))
           : -1,
       });
+      const rawTok =
+        view.sourceTokens > 0
+          ? view.sourceTokens
+          : !view.removedCount
+            ? historyTokens(view.original)
+            : 0;
+      const excessTok = rawTok > 0 ? historyTokens(messages) - rawTok : 0;
+      if (excessTok > 0) cutoffDiag.excessTok = excessTok;
     }
     if (!(view.transient && prev)) {
       for (const [i, id] of cleanPart.rescuedAnchors) {
@@ -13604,6 +13855,9 @@ async function processTurnCore({
             ...(settings?.debugLogging !== false && diffSum.interiorMovedEdited > 0
               ? { interiorMovedEdited: diffSum.interiorMovedEdited }
               : {}),
+            ...(settings?.debugLogging !== false && diffSum.movingCardMiss
+              ? { movingCardMiss: diffSum.movingCardMiss }
+              : {}),
             ...(Array.isArray(diffSum.tailSlotStats) && diffSum.tailSlotStats.length > 0
               ? { tailSlotDiff: diffSum.tailSlotStats }
               : {}),
@@ -13846,6 +14100,7 @@ async function processTurnCore({
     prevPreChatSplitIdx: isSlidingWindow ? rewrittenHistory.firstTrimmedPrevIdx : null,
     currPreChatSplitIdx,
     postCountOverride,
+    debugLogging: settings?.debugLogging !== false,
   });
 
   if (!tailPlanJustCreated && activeFrozenTailSlots.length > 0) {
@@ -14268,6 +14523,7 @@ async function processTurnCore({
 
   // Pre-resolve candidate spans and process wider spans first so a smaller hunk contained
   // inside an already-selected block from the same message is never duplicated.
+  const removedLabelPrefix = isSlidingWindow ? workingFrozenPreChat : workingFrozenSentPrefix;
   const resolvedEntries = [];
   for (let i = 0; i < diffSummary.hunks.length; i++) {
     const hunk = diffSummary.hunks[i];
@@ -14276,11 +14532,15 @@ async function processTurnCore({
       ignoredCount += 1;
       continue;
     }
+    const labelHunk =
+      hunk.changeKind === 'removed' && !hunk.isFrozenTailSlot
+        ? resolveRemovedLabelHunk(hunk, removedLabelPrefix, workingPrev.lastRawMessages)
+        : hunk;
     let selectedCandidate = null;
     let blockText = '';
     if (hunk.changeKind === 'removed') {
-      const label = buildSourceLabel(hunk, decision);
-      blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.shortLabel})`;
+      const label = buildSourceLabel(labelHunk, decision);
+      blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.removedLabel})`;
       if (hunk.updateMode === 'replace_state') {
         const removedSnippet = String(hunk.beforeText || '').trim().slice(0, 400);
         if (removedSnippet) blockText += `\n${removedSnippet}`;
@@ -14297,6 +14557,7 @@ async function processTurnCore({
     resolvedEntries.push({
       origOrder: i,
       hunk,
+      labelHunk,
       decision,
       selectedCandidate,
       blockText,
@@ -14357,7 +14618,7 @@ async function processTurnCore({
         entryId: entryIdx,
         hunkId: entry.hunk.id,
         sourceCategory: entry.decision.sourceCategory,
-        positionLabel: entry.hunk.hints?.positionLabel || null,
+        positionLabel: (entry.labelHunk ?? entry.hunk).hints?.positionLabel || null,
         selectedLevel: entry.selectedCandidate?.level || null,
         selectedText: entry.blockText,
         selectedTokens: estimateTokens(entry.blockText),
@@ -15238,6 +15499,14 @@ function parseServerUsage(response) {
     cachedTokens !== null &&
     cachedTokens >= 0 &&
     cachedTokens <= promptTokens;
+  const unmeasuredReason =
+    promptTokens === 0
+      ? 'zero_prompt_tokens'
+      : promptTokens === null
+        ? 'prompt_tokens_missing'
+        : cachedTokens === null
+          ? 'cached_tokens_missing'
+          : 'invalid_cached_tokens';
 
   return {
     pending: false,
@@ -15252,7 +15521,7 @@ function parseServerUsage(response) {
     costUsd,
     hitPct: measured ? Math.round((cachedTokens * 1000) / promptTokens) / 10 : null,
     evidence: measured ? 'reported' : 'unavailable',
-    ...(measured ? {} : { reason: 'cached_tokens_missing' }),
+    ...(measured ? {} : { reason: unmeasuredReason }),
   };
 }
 
@@ -15278,10 +15547,13 @@ function teleNormalizeGeminiParts(parts) {
  * Extract normalized messages from a raw provider HTTP request body (OpenAI, Anthropic, Gemini).
  * Rejects Jevcache's own System One decision payloads.
  */
+function isOwnSystemOnePayload(obj) {
+  return Boolean(obj && typeof obj === 'object' && obj.state && obj.questions && typeof obj.questions === 'object');
+}
 function extractWireMessages(body) {
   const obj = teleSafeJsonParse(body);
   if (!obj || typeof obj !== 'object') return null;
-  if (obj.state && Array.isArray(obj.questions)) return null;
+  if (isOwnSystemOnePayload(obj)) return null;
 
   const model = teleSanitizeModel(obj.model);
 
@@ -16603,6 +16875,10 @@ function createCacheTelemetry({
     }
     target.loggedUnavailable = true;
     const reason = pendingMatchedAttempts.has(target.attempt) ? 'stream_pending' : noMatchReason;
+    const matchDiagToLog =
+      reason === 'stream_pending' && target.matchDiag?.pendingDiag
+        ? (({ pendingDiag: _pd, ...rest }) => rest)(target.matchDiag)
+        : target.matchDiag;
     if (isTelemetryActive() && epoch === configEpoch && storage) {
       const logged = await storage
         .appendLog('info', 'response.cache_usage', {
@@ -16610,7 +16886,7 @@ function createCacheTelemetry({
           room: target.room,
           attempt: target.attempt,
           evidence: 'unavailable',
-          matchDiag: target.matchDiag,
+          matchDiag: matchDiagToLog,
           reason,
           hitPct: null,
           promptTokens: null,
@@ -16708,7 +16984,7 @@ function createCacheTelemetry({
           const obj = teleSafeJsonParse(entry.body);
           const wire = extractWireMessages(obj);
           if (!wire?.messages.length) {
-            if (obj?.state && Array.isArray(obj.questions)) {
+            if (isOwnSystemOnePayload(obj)) {
               scan.skippedOwn += 1;
               continue;
             }
@@ -16719,8 +16995,19 @@ function createCacheTelemetry({
               if (Array.isArray(obj.input) && obj.input.some((m) => typeof m?.role === 'string' && m.content != null))
                 counts.input_msgs = (counts.input_msgs || 0) + 1;
             } else if (obj && Object.hasOwn(obj, 'prompt_chat')) counts.prompt_chat += 1;
-            else if (entry.body == null || (typeof entry.body === 'string' && !entry.body.trim())) counts.empty += 1;
-            else counts.other += 1;
+            else if (entry.body == null || (typeof entry.body === 'string' && !entry.body.trim())) {
+              counts.empty += 1;
+              if (typeof entry.url === 'string' && entry.url.trim()) counts.emptyHasUrl = (counts.emptyHasUrl || 0) + 1;
+              const hasResp =
+                entry.response != null &&
+                (typeof entry.response === 'object' || (typeof entry.response === 'string' && entry.response.trim().length > 0));
+              if (hasResp) {
+                counts.emptyWithResponse = (counts.emptyWithResponse || 0) + 1;
+                const u = parseServerUsage(entry.response);
+                if (u.evidence === 'reported') counts.emptyWithUsage = (counts.emptyWithUsage || 0) + 1;
+                else if (u.pending) counts.emptyPending = (counts.emptyPending || 0) + 1;
+              }
+            } else counts.other += 1;
             continue;
           }
           scan.parsedWire += 1;
@@ -16769,15 +17056,16 @@ function createCacheTelemetry({
         }
 
         const pendingMatchedAttempts = new Set();
+        let pendingResolution = null;
         if (pendingWireEntries.length) {
-          const pendingResolution = resolveCandidates(pendingWireEntries, preferredScopeKey, new Set());
+          pendingResolution = resolveCandidates(pendingWireEntries, preferredScopeKey, new Set());
           for (const att of pendingResolution.assigned.values()) pendingMatchedAttempts.add(att.attempt);
         }
 
         const resolution = resolveCandidates(wireEntries, preferredScopeKey, reservedPendingAttempts);
         if (resolution.sawAmbiguous) sawAmbiguous = true;
 
-        const matchDiag = (att) => {
+        const matchDiag = (att, { includePending = true } = {}) => {
           const diag = { ...scan, timePass: 0, attAnchors: att.anchors.size, maxOverlap: 0, wireShapes: [] };
           for (let i = wireEntries.length - 1; i >= 0; i -= 1) {
             const owner = resolution.assigned.get(i);
@@ -16790,13 +17078,95 @@ function createCacheTelemetry({
             diag.timePass += 1;
             diag.maxOverlap = Math.max(diag.maxOverlap, teleAnchorOverlap(att, wireEntries[i]));
           }
+          if (
+            includePending &&
+            pendingWireEntries.length > 0 &&
+            pendingResolution &&
+            !pendingMatchedAttempts.has(att.attempt)
+          ) {
+            let timePass = 0;
+            let exact = 0;
+            let maxOverlap = 0;
+            let ambiguous = 0;
+            let claimed = 0;
+            const shapes = [];
+            for (let i = pendingWireEntries.length - 1; i >= 0; i -= 1) {
+              const cand = pendingWireEntries[i];
+              const owner = pendingResolution.assigned.get(i);
+              const fallbackBlocked =
+                cand.wire.messages.length === 2 &&
+                (cand.wire.format === 'openai' || cand.wire.format === 'gemini');
+              if (!owner && shapes.length < 3) {
+                shapes.push([
+                  cand.wire.format,
+                  cand.wire.messages.length,
+                  teleLeadSystemCount(cand.wire.messages),
+                ]);
+              }
+              if (!withinAttemptTime(att, cand.ts)) continue;
+              const isExact = matchesExact(att, cand.wire.format, cand.wireSeqHash, cand.wireMergedHash);
+              const ov = teleAnchorOverlap(att, cand);
+              if (owner && owner !== att) {
+                if (isExact || (!fallbackBlocked && ov >= 2)) claimed += 1;
+                continue;
+              }
+              timePass += 1;
+              if (isExact) exact += 1;
+              if (ov > maxOverlap) maxOverlap = ov;
+              if (pendingResolution.ambiguousEntries.has(i) && (isExact || (!fallbackBlocked && ov >= 2))) {
+                ambiguous += 1;
+              }
+            }
+            diag.pendingDiag = {
+              timePass,
+              exact,
+              maxOverlap,
+              ...(ambiguous > 0 ? { ambiguous } : {}),
+              ...(claimed > 0 ? { claimed } : {}),
+              shapes,
+            };
+          }
           return diag;
+        };
+        const comparePendingDiag = (a, b) => {
+          const ta = [
+            a ? 1 : 0,
+            a?.exact || 0,
+            a?.ambiguous || 0,
+            a?.claimed || 0,
+            a?.maxOverlap || 0,
+            a?.timePass || 0,
+          ];
+          const tb = [
+            b ? 1 : 0,
+            b?.exact || 0,
+            b?.ambiguous || 0,
+            b?.claimed || 0,
+            b?.maxOverlap || 0,
+            b?.timePass || 0,
+          ];
+          for (let i = 0; i < ta.length; i += 1) {
+            if (ta[i] !== tb[i]) return ta[i] - tb[i];
+          }
+          return 0;
         };
         const assigned = new Set(resolution.assigned.values());
         for (const att of pendingAttempts.values()) {
           if (assigned.has(att) || att.loggedUnavailable) continue;
           const diag = matchDiag(att);
-          if (!att.matchDiag || matchDiagRank(diag) > matchDiagRank(att.matchDiag)) {
+          const prevDiag = att.matchDiag;
+          const rank = matchDiagRank(diag);
+          const prevRank = prevDiag ? matchDiagRank(prevDiag) : -1;
+          const emptyUsage = diag.unparsed?.emptyWithUsage || 0;
+          const prevEmptyUsage = prevDiag?.unparsed?.emptyWithUsage || 0;
+          if (
+            !prevDiag ||
+            rank > prevRank ||
+            (rank === prevRank &&
+              (emptyUsage > prevEmptyUsage ||
+                (emptyUsage === prevEmptyUsage &&
+                  comparePendingDiag(diag.pendingDiag, prevDiag.pendingDiag) > 0)))
+          ) {
             att.matchDiag = diag;
           }
         }
@@ -16896,7 +17266,7 @@ function createCacheTelemetry({
             model,
             evidence: usage.evidence,
             ...(usage.reason ? { reason: usage.reason } : {}),
-            ...(usage.evidence === 'unavailable' ? { matchDiag: matchDiag(att) } : {}),
+            ...(usage.evidence === 'unavailable' ? { matchDiag: matchDiag(att, { includePending: false }) } : {}),
             promptTokens: usage.promptTokens ?? null,
             cachedTokens: usage.cachedTokens ?? null,
             cacheWriteTokens: usage.cacheWriteTokens ?? null,

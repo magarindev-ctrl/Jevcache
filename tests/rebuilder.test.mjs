@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_SETTINGS, hashText } from '../src/config.js';
-import { findCommonPrefix } from '../src/diff.js';
+import { extractPrefixDiff, findCommonPrefix } from '../src/diff.js';
+import { computeSlotKey } from '../src/profiler.js';
 import {
   processRequestTurn,
   escapeDeltaTagContent,
@@ -6222,6 +6223,464 @@ test('v0.7.0-H2-residual: shrinking sliding window (drop 4, append 2) preserves 
   });
   assert.notEqual(r1.reason, 'multimodal_changed');
   assert.equal(r1.prefixPreserved, true);
+});
+
+test('v0.7.1: removed card label remaps to emitted role/position and Call #3 receives remapped positionLabel', async () => {
+  const sysBase = { role: 'system', content: LONG_STATIC_SYSTEM.repeat(20) };
+  const bigCard = (ch) => ({
+    role: 'system',
+    content: `<notes>\n${ch.repeat(5200)}\n</notes>`,
+  });
+  const rulesCard = {
+    role: 'system',
+    content: '<rules>\nTemporary mid-chat rule alpha that will be removed.\n</rules>',
+  };
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5']);
+  let capturedCandidates = [];
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    adaptiveTailRefinement: true,
+    maxDeltaTokens: 5000,
+    maxChangeRatio: 0.9,
+  };
+  const evaluateJevFn = makeMockJev({
+    sourceCategory: 'other_dynamic',
+    boundaryLevel: 'L2_section',
+  });
+  const evaluateTailRefinementFn = async ({ candidates }) => {
+    capturedCandidates = candidates;
+    return { ok: true, decisions: [], callCount: 1 };
+  };
+
+  // Turn 0: baseline prefix [sysBase, bigCard(v1), u1, a1, u2]
+  const r0 = await processRequestTurn({
+    scopeKey: 'v071-removed-remap',
+    currRawMessages: [
+      sysBase,
+      bigCard('a'),
+      { role: 'user', memo: 'u1', content: 'start' },
+      { role: 'assistant', memo: 'a1', content: 'reply 1' },
+      { role: 'user', memo: 'u2', content: 'turn 2' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    evaluateTailRefinementFn,
+    nowMs: 1000,
+  });
+
+  // Turn 1: modify bigCard -> inserts synthetic DELTA message into frozenSentPrefix
+  const r1 = await processRequestTurn({
+    scopeKey: 'v071-removed-remap',
+    currRawMessages: [
+      sysBase,
+      bigCard('b'),
+      { role: 'user', memo: 'u1', content: 'start' },
+      { role: 'assistant', memo: 'a1', content: 'reply 1' },
+      { role: 'user', memo: 'u2', content: 'turn 2' },
+      { role: 'assistant', memo: 'a2', content: 'reply 2' },
+      { role: 'user', memo: 'u3', content: 'turn 3' },
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    evaluateTailRefinementFn,
+    nowMs: 2000,
+  });
+
+  // Turn 2: append a3, rulesCard (raw idx 8, System #9), u4 AFTER the synthetic DELTA
+  const r2 = await processRequestTurn({
+    scopeKey: 'v071-removed-remap',
+    currRawMessages: [
+      sysBase,
+      bigCard('b'),
+      { role: 'user', memo: 'u1', content: 'start' },
+      { role: 'assistant', memo: 'a1', content: 'reply 1' },
+      { role: 'user', memo: 'u2', content: 'turn 2' },
+      { role: 'assistant', memo: 'a2', content: 'reply 2' },
+      { role: 'user', memo: 'u3', content: 'turn 3' },
+      { role: 'assistant', memo: 'a3', content: 'reply 3' },
+      rulesCard,
+      { role: 'user', memo: 'u4', content: 'turn 4' },
+    ],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    evaluateTailRefinementFn,
+    nowMs: 3000,
+  });
+  const emittedIdx = r2.nextScopeState.frozenSentPrefix.findIndex(
+    (m) => m.content === rulesCard.content
+  );
+  assert.ok(emittedIdx >= 0);
+  assert.equal(r2.nextScopeState.frozenSentPrefix[emittedIdx].role, 'user');
+  assert.equal(emittedIdx, 9, 'synthetic delta shifts raw idx 8 (System #9) to emitted idx 9 (User #10)');
+
+  // Turn 3: remove rulesCard and modify bigCard heavily so Call #3 runs
+  const r3 = await processRequestTurn({
+    scopeKey: 'v071-removed-remap',
+    currRawMessages: [
+      sysBase,
+      bigCard('c'),
+      { role: 'user', memo: 'u1', content: 'start' },
+      { role: 'assistant', memo: 'a1', content: 'reply 1' },
+      { role: 'user', memo: 'u2', content: 'turn 2' },
+      { role: 'assistant', memo: 'a2', content: 'reply 2' },
+      { role: 'user', memo: 'u3', content: 'turn 3' },
+      { role: 'assistant', memo: 'a3', content: 'reply 3' },
+      { role: 'user', memo: 'u4', content: 'turn 4' },
+      { role: 'assistant', memo: 'a4', content: 'reply 4' },
+      { role: 'user', memo: 'u5', content: 'turn 5' },
+    ],
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    evaluateTailRefinementFn,
+    nowMs: 4000,
+  });
+
+  const expectedPos = `User #${emittedIdx + 1}`;
+  const deltas = r3.messages.filter((m) => m.name === DELTA_MSG_NAME);
+  const deltaText = deltas.at(-1).content;
+  assert.match(deltaText, new RegExp(`제거/비활성화됨: .*\\\`<rules>\\\` · ${expectedPos}\\)`));
+  assert.match(deltaText, new RegExp(`origin="[^"]*&lt;rules&gt; / ${expectedPos}"`));
+  assert.match(deltaText, new RegExp(`### \\[.*\\\`<rules>\\\` · ${expectedPos}\\]`));
+  assert.doesNotMatch(deltaText, /System #9/);
+  const removedCand = capturedCandidates.find((c) => c.selectedText.includes('제거/비활성화됨'));
+  assert.ok(removedCand, 'expected Call #3 refinement to inspect the removed card entry');
+  assert.equal(removedCand.positionLabel, expectedPos);
+});
+
+test('v0.7.1: simultaneous preceding card removal and inner-line removal keep separate prevMessageIndex attribution', async () => {
+  const sysBase = { role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) };
+  const removedCard = {
+    role: 'system',
+    content: '<tempcard>\nTemporary preceding card removed this turn.\n</tempcard>',
+  };
+  const sharedHeader = 'Keep alpha line unchanged for strong alignment across turns.\nKeep beta line unchanged for strong alignment across turns.';
+  const sharedFooter = 'Keep gamma line unchanged for strong alignment across turns.\nKeep delta line unchanged for strong alignment across turns.';
+  const noteBefore = {
+    role: 'user',
+    content: `${sharedHeader}\nRemove only this specific inner status line.\n${sharedFooter}`,
+  };
+  const noteAfter = {
+    role: 'user',
+    content: `${sharedHeader}\n${sharedFooter}`,
+  };
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const settings = { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 };
+  const evaluateJevFn = makeMockJev({
+    sourceCategory: 'status_tracker',
+    boundaryLevel: 'L2_section',
+  });
+
+  const r0 = await processRequestTurn({
+    scopeKey: 'v071-prev-msg-idx',
+    currRawMessages: [
+      sysBase,
+      removedCard,
+      noteBefore,
+      { role: 'user', memo: 'u1', content: 'start' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    nowMs: 1000,
+  });
+
+  const removedPos = r0.nextScopeState.frozenPreChat.findIndex((m) => m.content === removedCard.content);
+  const notePos = r0.nextScopeState.frozenPreChat.findIndex((m) => m.content === noteBefore.content);
+  assert.equal(removedPos, 1);
+  assert.equal(notePos, 2);
+
+  const r1 = await processRequestTurn({
+    scopeKey: 'v071-prev-msg-idx',
+    currRawMessages: [
+      sysBase,
+      noteAfter,
+      { role: 'user', memo: 'u1', content: 'start' },
+      { role: 'assistant', memo: 'a1', content: 'ok' },
+      { role: 'user', memo: 'u2', content: 'next' },
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    nowMs: 2000,
+  });
+
+  const deltaText = r1.messages.find((m) => m.name === DELTA_MSG_NAME).content;
+  assert.match(deltaText, /제거\/비활성화됨: .*`<tempcard>` · System #2\)/);
+  assert.match(deltaText, /제거\/비활성화됨: .*"Remove only this specific inner status line\." · User #3\)/);
+  assert.doesNotMatch(deltaText, /"Remove only this specific inner status line\." · (?:User|System) #2/);
+});
+
+test('v0.7.1: duplicate removed cards without memo omit #N and keep cue or removedTag without Call #3 resurrecting raw #N', async () => {
+  const sysBase = { role: 'system', content: LONG_STATIC_SYSTEM.repeat(20) };
+  const bigCard = (ch) => ({
+    role: 'system',
+    content: `<notes>\n${ch.repeat(5200)}\n</notes>`,
+  });
+  const dupPlain = {
+    role: 'system',
+    content: '`Old`   status alpha card without memo\nSecond line of duplicate card.',
+  };
+  const dupTagged = {
+    role: 'system',
+    content: '<rules>\nDuplicate tagged rule card without memo.\n</rules>',
+  };
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  let capturedCandidates = [];
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    adaptiveTailRefinement: true,
+    maxDeltaTokens: 5000,
+    maxChangeRatio: 0.9,
+  };
+  const evaluateJevFn = makeMockJev({
+    sourceCategory: 'other_dynamic',
+    boundaryLevel: 'L2_section',
+  });
+  const evaluateTailRefinementFn = async ({ candidates }) => {
+    capturedCandidates = candidates;
+    return { ok: true, decisions: [], callCount: 1 };
+  };
+
+  const r0 = await processRequestTurn({
+    scopeKey: 'v071-dup-removed',
+    currRawMessages: [
+      sysBase,
+      bigCard('a'),
+      dupPlain,
+      { ...dupPlain },
+      dupTagged,
+      { ...dupTagged },
+      { role: 'user', memo: 'u1', content: 'start' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    evaluateTailRefinementFn,
+    nowMs: 1000,
+  });
+
+  const r1 = await processRequestTurn({
+    scopeKey: 'v071-dup-removed',
+    currRawMessages: [
+      sysBase,
+      bigCard('b'),
+      dupPlain,
+      dupTagged,
+      { role: 'user', memo: 'u1', content: 'start' },
+      { role: 'assistant', memo: 'a1', content: 'ok' },
+      { role: 'user', memo: 'u2', content: 'next' },
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    evaluateTailRefinementFn,
+    nowMs: 2000,
+  });
+
+  const deltaText = r1.messages.find((m) => m.name === DELTA_MSG_NAME).content;
+  assert.match(deltaText, /제거\/비활성화됨: .*"'Old' status alpha card without memo"\)/);
+  assert.match(deltaText, /origin="&quot;'Old' status alpha card without memo&quot;"/);
+  assert.match(deltaText, /제거\/비활성화됨: .*`<rules>`\)/);
+  assert.doesNotMatch(deltaText, /System #[3456]/);
+
+  const plainCand = capturedCandidates.find((c) => c.selectedText.includes("'Old' status alpha card without memo"));
+  const tagCand = capturedCandidates.find((c) => c.selectedText.includes('`<rules>`'));
+  assert.ok(plainCand);
+  assert.ok(tagCand);
+  assert.equal(plainCand.positionLabel, null);
+  assert.equal(tagCand.positionLabel, null);
+});
+
+test('v0.7.1: removedTag does not pollute enclosingTag, stableKeySeed, computeSlotKey, or buildBlockKey', async () => {
+  const sysBase = { role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) };
+  const rulesText = '<rules>\nKeep stable key hash unchanged.\n</rules>';
+  const rulesCard = { role: 'system', content: rulesText };
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+
+  const diff = extractPrefixDiff(
+    [sysBase, rulesCard, { role: 'user', memo: 'u1', content: 'start' }],
+    [sysBase, { role: 'user', memo: 'u1', content: 'start' }],
+    { chatMessageIds: chatIds }
+  );
+  const removed = diff.hunks.find((h) => h.changeKind === 'removed');
+  assert.ok(removed);
+  assert.equal(removed.hints.enclosingTag, null);
+  assert.equal(removed.hints.enclosingHeading, null);
+  assert.equal(removed.hints.removedTag, 'rules');
+  const expectedSeed = `system:1:${hashText(rulesText.slice(0, 64))}`;
+  assert.equal(removed.hints.stableKeySeed, expectedSeed);
+  assert.equal(computeSlotKey(removed), 'system:1:removed');
+
+  const evaluateJevFn = makeMockJev({
+    sourceCategory: 'other_dynamic',
+    boundaryLevel: 'L2_section',
+  });
+  const r0 = await processRequestTurn({
+    scopeKey: 'v071-key-stability',
+    currRawMessages: [sysBase, rulesCard, { role: 'user', memo: 'u1', content: 'start' }],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'v071-key-stability',
+    currRawMessages: [
+      sysBase,
+      { role: 'user', memo: 'u1', content: 'start' },
+      { role: 'assistant', memo: 'a1', content: 'ok' },
+      { role: 'user', memo: 'u2', content: 'next' },
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    nowMs: 2000,
+  });
+  const item = r1.nextScopeState.ledger.turns[0].items[0];
+  assert.equal(item.key, `other_dynamic:system:1:${expectedSeed}`);
+});
+
+test('debugLogging: budget-off dynamic lorebook turn does not falsely emit excessTok from clean vs messages', async () => {
+  const loreA = 'ChronicleAlpha dynamic lorebook record. '.repeat(60);
+  const entries = [{ id: 'lb1', comment: 'Chronicle Alpha', content: loreA, alwaysActive: false }];
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    dynamicLorebookIsolation: true,
+    debugLogging: true,
+    lorebookPoolMinTokens: 10000,
+  };
+  const raw0 = [
+    { role: 'system', content: LONG_STATIC_SYSTEM },
+    { role: 'system', content: loreA },
+    { role: 'user', memo: 'u1', content: 'start' },
+  ];
+  const raw1 = [
+    { role: 'system', content: LONG_STATIC_SYSTEM },
+    { role: 'system', content: loreA },
+    { role: 'user', memo: 'u1', content: 'start' },
+    { role: 'assistant', memo: 'a1', content: 'reply' },
+    { role: 'user', memo: 'u2', content: 'next' },
+  ];
+  const r0 = await processRequestTurn({
+    scopeKey: 'diag-lore-excess',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    lorebookEntries: entries,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'diag-lore-excess',
+    currRawMessages: raw1,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    lorebookEntries: entries,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  const clean1 = [raw1[0], ...raw1.slice(2)];
+  assert.equal(r1.diag.historyCutoffActive, undefined);
+  assert.ok(r1.diag.activeTok > 0);
+  // excessTok must be computed from raw (view.original), never stripped clean.
+  assert.equal(r1.diag.excessTok, historyTokens(r1.messages) - historyTokens(raw1));
+  assert.ok(r1.diag.excessTok < historyTokens(r1.messages) - historyTokens(clean1));
+  assert.ok(r1.diag.excessTok < r1.diag.activeTok);
+});
+
+test('debugLogging: depth-1 mutated large inline non_chat card emits movingCardMiss and excessTok > 0 only when enabled', async () => {
+  const chatIds = new Set(['a0', 'u1', 'a1', 'u2']);
+  const a0 = { role: 'assistant', memo: 'a0', content: 'opening' };
+  const u1 = { role: 'user', memo: 'u1', content: 'first turn' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'assistant reply' };
+  const u2 = { role: 'user', memo: 'u2', content: 'second turn' };
+  const oldCard = { role: 'system', content: 'HEAD-OLD-'.repeat(20) + 'A'.repeat(2600) };
+  const newCard = { role: 'system', content: 'HEAD-NEW-'.repeat(20) + 'B'.repeat(2600) };
+
+  for (const debugLogging of [true, false]) {
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      debugLogging,
+      dynamicLorebookIsolation: false,
+      tailOptimizationEnabled: false,
+      maxChangeRatio: 0.9,
+      maxDeltaTokens: 16000,
+    };
+    const r0 = await processRequestTurn({
+      scopeKey: `diag-depth1-miss-${debugLogging}`,
+      currRawMessages: [
+        { role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) },
+        a0,
+        oldCard,
+        u1,
+      ],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ boundaryLevel: 'L4_message', sourceCategory: 'memory_summary' }),
+      nowMs: 1000,
+    });
+    const r1 = await processRequestTurn({
+      scopeKey: `diag-depth1-miss-${debugLogging}`,
+      currRawMessages: [
+        { role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) },
+        a0,
+        u1,
+        a1,
+        newCard,
+        u2,
+      ],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ boundaryLevel: 'L4_message', sourceCategory: 'memory_summary' }),
+      nowMs: 2000,
+    });
+
+    if (debugLogging) {
+      assert.equal(r1.outcome, 'relocated');
+      assert.equal(r1.diag.movingCardMiss.prevLarge, 1);
+      assert.equal(r1.diag.movingCardMiss.currLarge, 1);
+      assert.equal(r1.diag.movingCardMiss.headMismatch, 1);
+      assert.equal(r1.diag.movingCardMiss.maxLcpPct, 0);
+      assert.ok(r1.diag.movingCardMiss.currLargeTok > 0);
+      assert.ok(r1.diag.excessTok > 0);
+    } else {
+      assert.equal(r1.diag.movingCardMiss, undefined);
+      assert.equal(r1.diag.excessTok, undefined);
+    }
+  }
 });
 
 

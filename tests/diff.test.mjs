@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { estimateTokens } from '../src/config.js';
 import {
   findCommonPrefix,
   checkFastPath,
@@ -965,6 +966,203 @@ test('v0.7.0-M12b: compactCombined hunks count large beforeText length in change
     dFrozen.changedChars / prevCard.length >= 0.3,
     `Expected frozen tail ratio >= 0.3, got ${dFrozen.changedChars / prevCard.length}`
   );
+});
+
+test('movingCardMiss: omitted/false debugLogging skips diagnostics and returns null', () => {
+  const chatMessageIds = new Set(['a0', 'u1', 'a1', 'u2']);
+  const a0 = { role: 'assistant', memo: 'a0', content: 'start' };
+  const u1 = { role: 'user', memo: 'u1', content: 'go' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply' };
+  const u2 = { role: 'user', memo: 'u2', content: 'next' };
+  const prevCard = { role: 'system', content: 'ALPHA-'.repeat(450) };
+  const currCard = { role: 'system', content: 'OMEGA-'.repeat(450) };
+  const prev = [a0, prevCard, u1];
+  const curr = [a0, u1, a1, currCard, u2];
+
+  assert.equal(extractPrefixDiff(prev, curr, { chatMessageIds }).movingCardMiss, null);
+  assert.equal(
+    extractPrefixDiff(prev, curr, { chatMessageIds, debugLogging: false }).movingCardMiss,
+    null
+  );
+});
+
+test('movingCardMiss: single-side early-return gap still reports unmatched large card', () => {
+  const chatMessageIds = new Set(['a0', 'u1', 'a1', 'u2']);
+  const a0 = { role: 'assistant', memo: 'a0', content: 'start' };
+  const u1 = { role: 'user', memo: 'u1', content: 'go' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply' };
+  const u2 = { role: 'user', memo: 'u2', content: 'next' };
+  const shared = { role: 'system', content: 'S'.repeat(120) };
+  const addedLarge = { role: 'system', content: 'L'.repeat(2600) };
+
+  const prev = [a0, shared, u1];
+  const curr = [a0, u1, a1, shared, addedLarge, u2];
+  const diff = extractPrefixDiff(prev, curr, { chatMessageIds, debugLogging: true });
+  assert.equal(diff.shiftedTailInPrefix, 1);
+  assert.deepEqual(diff.movingCardMiss, {
+    prevLarge: 0,
+    currLarge: 1,
+    currLargeTok: estimateTokens(addedLarge.content),
+  });
+});
+
+test('movingCardMiss: two-gap merge sums counters and merges maxLcpPct', () => {
+  const u0 = { role: 'user', memo: 'u0', content: 'hello' };
+  const a0 = { role: 'assistant', memo: 'a0', content: 'hi' };
+  const u1 = { role: 'user', memo: 'u1', content: 'go' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'ok' };
+  const u2 = { role: 'user', memo: 'u2', content: 'next' };
+  const chatMessageIds = new Set(['u0', 'a0', 'u1', 'a1', 'u2']);
+
+  // Between-turns gap (gap 2): headMismatch (~20% LCP, < 260 chars shared)
+  const g2Prev = { role: 'system', content: 'H'.repeat(50) + 'A'.repeat(2450) };
+  const g2Curr = { role: 'system', content: 'H'.repeat(50) + 'B'.repeat(2450) };
+  // Trailing depth gap (gap 1): halfPrefixFail (~40% LCP, >= 260 chars shared, < 50% shared)
+  const g1Prev = { role: 'system', content: 'P'.repeat(1000) + 'X'.repeat(1500) };
+  const g1Curr = { role: 'system', content: 'P'.repeat(1000) + 'Y'.repeat(1500) };
+
+  const prev = [u0, g2Prev, a0, g1Prev, u1];
+  const curr = [u0, a0, u1, g2Curr, a1, g1Curr, u2];
+  const diff = extractPrefixDiff(prev, curr, { chatMessageIds, debugLogging: true });
+
+  assert.equal(diff.shiftedTailInPrefix, 0);
+  assert.deepEqual(diff.movingCardMiss, {
+    prevLarge: 2,
+    currLarge: 2,
+    currLargeTok: estimateTokens(g2Curr.content) + estimateTokens(g1Curr.content),
+    halfPrefixFail: 1,
+    headMismatch: 1,
+    maxLcpPct: 40,
+  });
+
+  // Flip LCP dominance so gap 2 (headMismatch at 8%, wait 300 > 260 so test gap 1 lower)
+  const g2LowPrev = { role: 'system', content: 'Q'.repeat(200) + 'A'.repeat(2300) }; // 8%
+  const g2LowCurr = { role: 'system', content: 'Q'.repeat(200) + 'B'.repeat(2300) };
+  const g1HighPrev = { role: 'system', content: 'R'.repeat(1100) + 'X'.repeat(1400) }; // 44%
+  const g1HighCurr = { role: 'system', content: 'R'.repeat(1100) + 'Y'.repeat(1400) };
+  const dFlip = extractPrefixDiff(
+    [u0, g2LowPrev, a0, g1HighPrev, u1],
+    [u0, a0, u1, g2LowCurr, a1, g1HighCurr, u2],
+    { chatMessageIds, debugLogging: true }
+  );
+  assert.equal(dFlip.movingCardMiss.maxLcpPct, 44);
+  assert.equal(dFlip.movingCardMiss.halfPrefixFail, 1);
+  assert.equal(dFlip.movingCardMiss.headMismatch, 1);
+});
+
+test('movingCardMiss: excludes pre-chat static blocks (i < chatStart) and pre-chat-only ambiguous keys', () => {
+  const preHeader = 'STATIC-PRECHAT-'.repeat(25);
+  const pre1 = { role: 'system', content: preHeader + '1'.repeat(2200) };
+  const pre2 = { role: 'system', content: preHeader + '2'.repeat(2200) };
+  const u1 = { role: 'user', memo: 'u1', content: 'go' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'ok' };
+  const u2 = { role: 'user', memo: 'u2', content: 'next' };
+  const chatMessageIds = new Set(['u1', 'a1', 'u2']);
+
+  const prev = [pre1, pre2, u1];
+  const curr = [pre1, pre2, u1, a1, u2];
+  const diff = extractPrefixDiff(prev, curr, { chatMessageIds, debugLogging: true });
+  assert.equal(diff.movingCardMiss, null);
+});
+
+test('movingCardMiss: reports headMismatch, halfPrefixFail, removableBlocked, ambiguousHead, and stationaryCopy accurately without altering diff output', () => {
+  const chatMessageIds = new Set(['a0', 'u1', 'a1', 'u2']);
+  const a0 = { role: 'assistant', memo: 'a0', content: 'start' };
+  const u1 = { role: 'user', memo: 'u1', content: 'go' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply' };
+  const u2 = { role: 'user', memo: 'u2', content: 'next' };
+
+  const hmPrev = { role: 'system', name: 'hm', content: 'M'.repeat(100) + 'A'.repeat(2400) };
+  const hmCurr = { role: 'system', name: 'hm', content: 'M'.repeat(100) + 'B'.repeat(2400) };
+  const hpPrev = { role: 'system', name: 'hp', content: 'K'.repeat(900) + 'C'.repeat(1600) };
+  const hpCurr = { role: 'system', name: 'hp', content: 'K'.repeat(900) + 'D'.repeat(1600) };
+  const remPrev = { role: 'system', memo: 'lorebook', name: 'rem', removable: true, content: 'Z'.repeat(2500) };
+  const remCurr = { role: 'system', memo: 'lorebook', name: 'rem', removable: true, content: 'W'.repeat(2500) };
+  const ambHead = 'AMB-HEAD-'.repeat(35);
+  const ambPrev1 = { role: 'system', name: 'amb', content: ambHead + '1'.repeat(2300) };
+  const ambPrev2 = { role: 'system', name: 'amb', content: ambHead + '2'.repeat(2300) };
+  const ambCurr = { role: 'system', name: 'amb', content: ambHead + '3'.repeat(2300) };
+
+  const prev = [a0, hmPrev, hpPrev, remPrev, ambPrev1, ambPrev2, u1];
+  const curr = [a0, u1, a1, hmCurr, hpCurr, remCurr, ambCurr, u2];
+  const baseDiff = extractPrefixDiff(prev, curr, { chatMessageIds });
+  const diagDiff = extractPrefixDiff(prev, curr, { chatMessageIds, debugLogging: true });
+
+  assert.equal(diagDiff.shiftedTailInPrefix, baseDiff.shiftedTailInPrefix);
+  assert.deepEqual(diagDiff.hunks, baseDiff.hunks);
+  assert.deepEqual(diagDiff.movingCardMiss, {
+    prevLarge: 5,
+    currLarge: 4,
+    currLargeTok:
+      estimateTokens(hmCurr.content) +
+      estimateTokens(hpCurr.content) +
+      estimateTokens(remCurr.content) +
+      estimateTokens(ambCurr.content),
+    removableBlocked: 2,
+    ambiguousHead: 1,
+    halfPrefixFail: 1,
+    headMismatch: 1,
+    maxLcpPct: 36,
+  });
+  // Verify zero-PII numeric-only values
+  for (const val of Object.values(diagDiff.movingCardMiss)) {
+    assert.equal(typeof val, 'number');
+  }
+
+  // Stationary copy case: card stays at prevIdx=1 while edited copy appears in curr gap
+  const statPrev = { role: 'system', name: 'st', content: 'ST-'.repeat(120) + '1'.repeat(2200) };
+  const statCurr = { role: 'system', name: 'st', content: 'ST-'.repeat(120) + '2'.repeat(2200) };
+  const dStat = extractPrefixDiff(
+    [a0, statPrev, u1],
+    [a0, statPrev, u1, a1, statCurr, u2],
+    { chatMessageIds, debugLogging: true }
+  );
+  assert.deepEqual(dStat.movingCardMiss, {
+    prevLarge: 1,
+    currLarge: 1,
+    currLargeTok: estimateTokens(statCurr.content),
+    stationaryCopy: 1,
+  });
+});
+
+test('movingCardMiss: reordered identical cards and stationary duplicate copies do not miscount headMismatch', () => {
+  const chatMessageIds = new Set(['a0', 'u1', 'a1', 'u2']);
+  const a0 = { role: 'assistant', memo: 'a0', content: 'start' };
+  const u1 = { role: 'user', memo: 'u1', content: 'go' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply' };
+  const u2 = { role: 'user', memo: 'u2', content: 'next' };
+
+  // 1. Reordered identical large cards: [a0, A, B, u1] -> [a0, u1, a1, B, A, u2]
+  const cardA = { role: 'system', name: 'card', content: 'CARD-A-'.repeat(400) };
+  const cardB = { role: 'system', name: 'card', content: 'CARD-B-'.repeat(400) };
+  const reorderPrev = [a0, cardA, cardB, u1];
+  const reorderCurr = [a0, u1, a1, cardB, cardA, u2];
+  const reorderBase = extractPrefixDiff(reorderPrev, reorderCurr, { chatMessageIds, debugLogging: false });
+  const reorderDiag = extractPrefixDiff(reorderPrev, reorderCurr, { chatMessageIds, debugLogging: true });
+  assert.equal(reorderDiag.shiftedTailInPrefix, reorderBase.shiftedTailInPrefix);
+  assert.deepEqual(reorderDiag.movingCardMiss, {
+    prevLarge: 1,
+    currLarge: 1,
+    currLargeTok: estimateTokens(cardB.content),
+  });
+  assert.equal(reorderDiag.movingCardMiss.headMismatch, undefined);
+  assert.equal(reorderDiag.movingCardMiss.maxLcpPct, undefined);
+
+  // 2. Stationary duplicate copy: [a0, card, u1] -> [a0, card, u1, a1, card, u2]
+  const dupCard = { role: 'system', name: 'dup', content: 'DUP-CARD-'.repeat(300) };
+  const dupPrev = [a0, dupCard, u1];
+  const dupCurr = [a0, dupCard, u1, a1, dupCard, u2];
+  const dupBase = extractPrefixDiff(dupPrev, dupCurr, { chatMessageIds, debugLogging: false });
+  const dupDiag = extractPrefixDiff(dupPrev, dupCurr, { chatMessageIds, debugLogging: true });
+  assert.equal(dupDiag.shiftedTailInPrefix, dupBase.shiftedTailInPrefix);
+  assert.deepEqual(dupDiag.movingCardMiss, {
+    prevLarge: 1,
+    currLarge: 1,
+    currLargeTok: estimateTokens(dupCard.content),
+    stationaryCopy: 1,
+  });
+  assert.equal(dupDiag.movingCardMiss.headMismatch, undefined);
+  assert.equal(dupDiag.movingCardMiss.maxLcpPct, undefined);
 });
 
 

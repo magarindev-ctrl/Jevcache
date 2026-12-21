@@ -5654,3 +5654,30 @@ test('v0.6.5-B3: only replace_state reports the removed item in a frozen memory 
     else assert.equal(delta, undefined);
   }
 });
+
+test('v0.7.1: tailChurnKey hashes short structural opening tags without altering >=6-char keys or plain Short', () => {
+  assert.equal(
+    tailChurnKey('system', extractTailSlotSignature({ content: '<db>\nbody' })),
+    hashText('system\0tag\0<db>')
+  );
+  assert.equal(
+    tailChurnKey('user', extractTailSlotSignature({ content: '[상태]\nbody' })),
+    hashText('user\0tag\0[상태]')
+  );
+  assert.equal(
+    tailChurnKey('system', extractTailSlotSignature({ content: '## AB\nbody' })),
+    hashText('system\0tag\0## ab')
+  );
+  assert.equal(
+    tailChurnKey('system', extractTailSlotSignature({ content: '<rules>\nbody' })),
+    hashText('system\0<rules>')
+  );
+  assert.equal(
+    tailChurnKey('system', extractTailSlotSignature({ content: 'Short\nbody' })),
+    null
+  );
+  assert.equal(
+    tailChurnKey('system', extractTailSlotSignature({ content: '## A\nbody' })),
+    null
+  );
+});

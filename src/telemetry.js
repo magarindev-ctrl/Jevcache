@@ -606,6 +606,14 @@ export function parseServerUsage(response) {
     cachedTokens !== null &&
     cachedTokens >= 0 &&
     cachedTokens <= promptTokens;
+  const unmeasuredReason =
+    promptTokens === 0
+      ? 'zero_prompt_tokens'
+      : promptTokens === null
+        ? 'prompt_tokens_missing'
+        : cachedTokens === null
+          ? 'cached_tokens_missing'
+          : 'invalid_cached_tokens';
 
   return {
     pending: false,
@@ -620,7 +628,7 @@ export function parseServerUsage(response) {
     costUsd,
     hitPct: measured ? Math.round((cachedTokens * 1000) / promptTokens) / 10 : null,
     evidence: measured ? 'reported' : 'unavailable',
-    ...(measured ? {} : { reason: 'cached_tokens_missing' }),
+    ...(measured ? {} : { reason: unmeasuredReason }),
   };
 }
 
@@ -646,10 +654,14 @@ function teleNormalizeGeminiParts(parts) {
  * Extract normalized messages from a raw provider HTTP request body (OpenAI, Anthropic, Gemini).
  * Rejects Jevcache's own System One decision payloads.
  */
+function isOwnSystemOnePayload(obj) {
+  return Boolean(obj && typeof obj === 'object' && obj.state && obj.questions && typeof obj.questions === 'object');
+}
+
 export function extractWireMessages(body) {
   const obj = teleSafeJsonParse(body);
   if (!obj || typeof obj !== 'object') return null;
-  if (obj.state && Array.isArray(obj.questions)) return null;
+  if (isOwnSystemOnePayload(obj)) return null;
 
   const model = teleSanitizeModel(obj.model);
 
@@ -1972,6 +1984,10 @@ export function createCacheTelemetry({
     }
     target.loggedUnavailable = true;
     const reason = pendingMatchedAttempts.has(target.attempt) ? 'stream_pending' : noMatchReason;
+    const matchDiagToLog =
+      reason === 'stream_pending' && target.matchDiag?.pendingDiag
+        ? (({ pendingDiag: _pd, ...rest }) => rest)(target.matchDiag)
+        : target.matchDiag;
     if (isTelemetryActive() && epoch === configEpoch && storage) {
       const logged = await storage
         .appendLog('info', 'response.cache_usage', {
@@ -1979,7 +1995,7 @@ export function createCacheTelemetry({
           room: target.room,
           attempt: target.attempt,
           evidence: 'unavailable',
-          matchDiag: target.matchDiag,
+          matchDiag: matchDiagToLog,
           reason,
           hitPct: null,
           promptTokens: null,
@@ -2077,7 +2093,7 @@ export function createCacheTelemetry({
           const obj = teleSafeJsonParse(entry.body);
           const wire = extractWireMessages(obj);
           if (!wire?.messages.length) {
-            if (obj?.state && Array.isArray(obj.questions)) {
+            if (isOwnSystemOnePayload(obj)) {
               scan.skippedOwn += 1;
               continue;
             }
@@ -2088,8 +2104,19 @@ export function createCacheTelemetry({
               if (Array.isArray(obj.input) && obj.input.some((m) => typeof m?.role === 'string' && m.content != null))
                 counts.input_msgs = (counts.input_msgs || 0) + 1;
             } else if (obj && Object.hasOwn(obj, 'prompt_chat')) counts.prompt_chat += 1;
-            else if (entry.body == null || (typeof entry.body === 'string' && !entry.body.trim())) counts.empty += 1;
-            else counts.other += 1;
+            else if (entry.body == null || (typeof entry.body === 'string' && !entry.body.trim())) {
+              counts.empty += 1;
+              if (typeof entry.url === 'string' && entry.url.trim()) counts.emptyHasUrl = (counts.emptyHasUrl || 0) + 1;
+              const hasResp =
+                entry.response != null &&
+                (typeof entry.response === 'object' || (typeof entry.response === 'string' && entry.response.trim().length > 0));
+              if (hasResp) {
+                counts.emptyWithResponse = (counts.emptyWithResponse || 0) + 1;
+                const u = parseServerUsage(entry.response);
+                if (u.evidence === 'reported') counts.emptyWithUsage = (counts.emptyWithUsage || 0) + 1;
+                else if (u.pending) counts.emptyPending = (counts.emptyPending || 0) + 1;
+              }
+            } else counts.other += 1;
             continue;
           }
           scan.parsedWire += 1;
@@ -2138,15 +2165,16 @@ export function createCacheTelemetry({
         }
 
         const pendingMatchedAttempts = new Set();
+        let pendingResolution = null;
         if (pendingWireEntries.length) {
-          const pendingResolution = resolveCandidates(pendingWireEntries, preferredScopeKey, new Set());
+          pendingResolution = resolveCandidates(pendingWireEntries, preferredScopeKey, new Set());
           for (const att of pendingResolution.assigned.values()) pendingMatchedAttempts.add(att.attempt);
         }
 
         const resolution = resolveCandidates(wireEntries, preferredScopeKey, reservedPendingAttempts);
         if (resolution.sawAmbiguous) sawAmbiguous = true;
 
-        const matchDiag = (att) => {
+        const matchDiag = (att, { includePending = true } = {}) => {
           const diag = { ...scan, timePass: 0, attAnchors: att.anchors.size, maxOverlap: 0, wireShapes: [] };
           for (let i = wireEntries.length - 1; i >= 0; i -= 1) {
             const owner = resolution.assigned.get(i);
@@ -2159,13 +2187,95 @@ export function createCacheTelemetry({
             diag.timePass += 1;
             diag.maxOverlap = Math.max(diag.maxOverlap, teleAnchorOverlap(att, wireEntries[i]));
           }
+          if (
+            includePending &&
+            pendingWireEntries.length > 0 &&
+            pendingResolution &&
+            !pendingMatchedAttempts.has(att.attempt)
+          ) {
+            let timePass = 0;
+            let exact = 0;
+            let maxOverlap = 0;
+            let ambiguous = 0;
+            let claimed = 0;
+            const shapes = [];
+            for (let i = pendingWireEntries.length - 1; i >= 0; i -= 1) {
+              const cand = pendingWireEntries[i];
+              const owner = pendingResolution.assigned.get(i);
+              const fallbackBlocked =
+                cand.wire.messages.length === 2 &&
+                (cand.wire.format === 'openai' || cand.wire.format === 'gemini');
+              if (!owner && shapes.length < 3) {
+                shapes.push([
+                  cand.wire.format,
+                  cand.wire.messages.length,
+                  teleLeadSystemCount(cand.wire.messages),
+                ]);
+              }
+              if (!withinAttemptTime(att, cand.ts)) continue;
+              const isExact = matchesExact(att, cand.wire.format, cand.wireSeqHash, cand.wireMergedHash);
+              const ov = teleAnchorOverlap(att, cand);
+              if (owner && owner !== att) {
+                if (isExact || (!fallbackBlocked && ov >= 2)) claimed += 1;
+                continue;
+              }
+              timePass += 1;
+              if (isExact) exact += 1;
+              if (ov > maxOverlap) maxOverlap = ov;
+              if (pendingResolution.ambiguousEntries.has(i) && (isExact || (!fallbackBlocked && ov >= 2))) {
+                ambiguous += 1;
+              }
+            }
+            diag.pendingDiag = {
+              timePass,
+              exact,
+              maxOverlap,
+              ...(ambiguous > 0 ? { ambiguous } : {}),
+              ...(claimed > 0 ? { claimed } : {}),
+              shapes,
+            };
+          }
           return diag;
+        };
+        const comparePendingDiag = (a, b) => {
+          const ta = [
+            a ? 1 : 0,
+            a?.exact || 0,
+            a?.ambiguous || 0,
+            a?.claimed || 0,
+            a?.maxOverlap || 0,
+            a?.timePass || 0,
+          ];
+          const tb = [
+            b ? 1 : 0,
+            b?.exact || 0,
+            b?.ambiguous || 0,
+            b?.claimed || 0,
+            b?.maxOverlap || 0,
+            b?.timePass || 0,
+          ];
+          for (let i = 0; i < ta.length; i += 1) {
+            if (ta[i] !== tb[i]) return ta[i] - tb[i];
+          }
+          return 0;
         };
         const assigned = new Set(resolution.assigned.values());
         for (const att of pendingAttempts.values()) {
           if (assigned.has(att) || att.loggedUnavailable) continue;
           const diag = matchDiag(att);
-          if (!att.matchDiag || matchDiagRank(diag) > matchDiagRank(att.matchDiag)) {
+          const prevDiag = att.matchDiag;
+          const rank = matchDiagRank(diag);
+          const prevRank = prevDiag ? matchDiagRank(prevDiag) : -1;
+          const emptyUsage = diag.unparsed?.emptyWithUsage || 0;
+          const prevEmptyUsage = prevDiag?.unparsed?.emptyWithUsage || 0;
+          if (
+            !prevDiag ||
+            rank > prevRank ||
+            (rank === prevRank &&
+              (emptyUsage > prevEmptyUsage ||
+                (emptyUsage === prevEmptyUsage &&
+                  comparePendingDiag(diag.pendingDiag, prevDiag.pendingDiag) > 0)))
+          ) {
             att.matchDiag = diag;
           }
         }
@@ -2265,7 +2375,7 @@ export function createCacheTelemetry({
             model,
             evidence: usage.evidence,
             ...(usage.reason ? { reason: usage.reason } : {}),
-            ...(usage.evidence === 'unavailable' ? { matchDiag: matchDiag(att) } : {}),
+            ...(usage.evidence === 'unavailable' ? { matchDiag: matchDiag(att, { includePending: false }) } : {}),
             promptTokens: usage.promptTokens ?? null,
             cachedTokens: usage.cachedTokens ?? null,
             cacheWriteTokens: usage.cacheWriteTokens ?? null,

@@ -811,13 +811,14 @@ const MIN_ROLLING_CARD_CHARS = 2400;
 
 // Cards immediately before the active turn can move as new chat arrives.
 // Match in order within the two gaps between partitioned chat turns.
-function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0) {
+function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0, missDiag = null) {
   const a = prev.part.chatIndices;
   const b = curr.part.chatIndices;
   const pairs = matchCardGap(
     prev, curr, foundIdx, chatMessageIds, omitted,
     (a.at(-2) ?? -1) + 1, prev.part.chatEnd,
-    Math.max(foundIdx, b.at(-2) ?? -1) + 1, curr.part.chatEnd
+    Math.max(foundIdx, b.at(-2) ?? -1) + 1, curr.part.chatEnd,
+    missDiag
   );
   const betweenTurns = (zone, indices) =>
     zone.prefixMessages[indices.at(-3)]?.role === 'user' &&
@@ -825,17 +826,130 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0) {
   if (b.at(-3) >= foundIdx && betweenTurns(prev, a) && betweenTurns(curr, b)) {
     pairs.push(...matchCardGap(
       prev, curr, foundIdx, chatMessageIds, omitted,
-      a.at(-3) + 1, a.at(-2), b.at(-3) + 1, b.at(-2)
+      a.at(-3) + 1, a.at(-2), b.at(-3) + 1, b.at(-2),
+      missDiag
     ));
   }
   return pairs;
 }
 
-function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, prevEnd, currStart, end) {
+function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, prevEnd, currStart, end, missDiag = null) {
   // An omitted interior user precedes the entire depth-card gap.
   const stationary = (i) =>
     !omitted || i - omitted < foundIdx ? curr.prefixMessages[i - omitted] : null;
+  const lcpLen = (a, b) => {
+    const minLen = Math.min(a.length, b.length);
+    let i = 0;
+    while (i < minLen && a[i] === b[i]) i += 1;
+    return i;
+  };
+  const bumpMaxLcp = (a, b) => {
+    const minLen = Math.min(a.length, b.length);
+    if (minLen <= 0) return;
+    const pct = Math.floor((lcpLen(a, b) * 100) / minLen);
+    missDiag.maxLcpPct = missDiag.maxLcpPct === null ? pct : Math.max(missDiag.maxLcpPct, pct);
+  };
   const pairs = [];
+  const recordMissDiag = (beforeMap, afterMap, skippedStationary, skippedHalfPrefix) => {
+    const matchedPrev = new Set(pairs.map((p) => p.prevIdx));
+    const matchedCurr = new Set(pairs.map((p) => p.currIdx));
+    const pStart = Math.max(prevStart, prev.part.chatStart ?? 0);
+    const cStart = Math.max(currStart, curr.part.chatStart ?? 0);
+    const eligiblePrev = new Set();
+    const eligibleCurr = new Set();
+    const collect = (zone, start, limit, matched, eligible, isCurr) => {
+      for (let i = start; i < limit; i++) {
+        const m = zone.prefixMessages[i];
+        if (
+          matched.has(i) ||
+          typeof m?.content !== 'string' ||
+          m.content.length < MIN_ROLLING_CARD_CHARS ||
+          chatMessageIds.has(m.memo) ||
+          hasMultimodal(m)
+        ) continue;
+        if (isCurr) {
+          missDiag.currLarge += 1;
+          missDiag.currLargeTok += estimateTokens(m.content);
+        } else {
+          missDiag.prevLarge += 1;
+        }
+        if (m.removable === true && !isRemovableMemoryCard(m)) {
+          missDiag.removableBlocked += 1;
+          continue;
+        }
+        eligible.add(i);
+      }
+    };
+    collect(prev, pStart, prevEnd, matchedPrev, eligiblePrev, false);
+    collect(curr, cStart, end, matchedCurr, eligibleCurr, true);
+
+    const handledPrev = new Set();
+    const handledCurr = new Set();
+    // Count colliding head260 keys affecting at least one eligible (i >= start) card; reuse existingMap when present so < start collisions match the loop.
+    const markAmbiguous = (zone, eligible, handled, existingMap) => {
+      const byHead = new Map();
+      for (const i of eligible) {
+        const m = zone.prefixMessages[i];
+        const key = JSON.stringify([m.role, m.name, m.memo, cacheStamp(m), m.content.slice(0, 260)]);
+        let list = byHead.get(key);
+        if (!list) {
+          list = [];
+          byHead.set(key, list);
+        }
+        list.push(i);
+      }
+      for (const [key, indices] of byHead) {
+        if (existingMap ? existingMap.get(key) === null : indices.length >= 2) {
+          missDiag.ambiguousHead += 1;
+          for (const i of indices) handled.add(i);
+        }
+      }
+    };
+    markAmbiguous(prev, eligiblePrev, handledPrev, beforeMap);
+    markAmbiguous(curr, eligibleCurr, handledCurr, afterMap);
+
+    if (skippedStationary) {
+      for (const prevIdx of skippedStationary) {
+        if (eligiblePrev.has(prevIdx)) {
+          missDiag.stationaryCopy += 1;
+          handledPrev.add(prevIdx);
+        }
+      }
+    }
+    if (skippedHalfPrefix) {
+      for (const [prevIdx, currIdx] of skippedHalfPrefix) {
+        if (eligiblePrev.has(prevIdx) && eligibleCurr.has(currIdx)) {
+          missDiag.halfPrefixFail += 1;
+          handledPrev.add(prevIdx);
+          handledCurr.add(currIdx);
+          bumpMaxLcp(prev.prefixMessages[prevIdx].content, curr.prefixMessages[currIdx].content);
+        }
+      }
+    }
+
+    const byUniqueIdentity = (zone, eligible, handled) => {
+      const byId = new Map();
+      for (const i of eligible) {
+        if (handled.has(i)) continue;
+        const m = zone.prefixMessages[i];
+        const idKey = JSON.stringify([m.role, m.name, m.memo, cacheStamp(m)]);
+        byId.set(idKey, byId.has(idKey) ? null : i);
+      }
+      return byId;
+    };
+    const prevById = byUniqueIdentity(prev, eligiblePrev, handledPrev);
+    const currById = byUniqueIdentity(curr, eligibleCurr, handledCurr);
+    for (const [idKey, prevIdx] of prevById) {
+      const currIdx = currById.get(idKey);
+      if (prevIdx == null || currIdx == null) continue;
+      const prevContent = prev.prefixMessages[prevIdx].content;
+      const currContent = curr.prefixMessages[currIdx].content;
+      if (prevContent.slice(0, 260) === currContent.slice(0, 260)) continue;
+      missDiag.headMismatch += 1;
+      bumpMaxLcp(prevContent, currContent);
+    }
+  };
+  const skippedStationary = missDiag ? new Set() : null;
   let next = currStart;
   for (let prevIdx = prevStart; prevIdx < prevEnd && next < end; prevIdx++) {
     const prevMsg = prev.prefixMessages[prevIdx];
@@ -846,7 +960,10 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, 
       !hasDistinctLiveChatUuids(prevMsg, m, chatMessageIds) &&
       messageFingerprint(m) === fp &&
       cacheStamp(m) === stamp;
-    if (matches(stationary(prevIdx))) continue;
+    if (matches(stationary(prevIdx))) {
+      if (missDiag) skippedStationary.add(prevIdx);
+      continue;
+    }
     for (let currIdx = next; currIdx < end; currIdx++) {
       const currMsg = curr.prefixMessages[currIdx];
       if (!matches(currMsg)) continue;
@@ -857,7 +974,10 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, 
   }
 
   // Exact matches take priority. Only pair edited cards with a unique prefix in both gaps.
-  if (pairs.length === prevEnd - prevStart || pairs.length === end - currStart) return pairs;
+  if (pairs.length === prevEnd - prevStart || pairs.length === end - currStart) {
+    if (missDiag) recordMissDiag(null, null, skippedStationary, null);
+    return pairs;
+  }
   const unmatched = (zone, start, limit, used) => {
     const byPrefix = new Map();
     for (let i = start; i < limit; i++) {
@@ -877,18 +997,31 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, 
   };
   const before = unmatched(prev, prevStart, prevEnd, new Set(pairs.map((p) => p.prevIdx)));
   const after = unmatched(curr, currStart, end, new Set(pairs.map((p) => p.currIdx)));
+  const skippedHalfPrefix = missDiag ? [] : null;
   for (const [key, prevIdx] of before) {
     const currIdx = after.get(key);
     if (prevIdx == null || currIdx == null) continue;
     const prevMsg = prev.prefixMessages[prevIdx];
     const currMsg = curr.prefixMessages[currIdx];
-    if (prevMsg.content === currMsg.content) continue;
-    if (stationary(prevIdx)?.content === prevMsg.content) continue;
+    if (prevMsg.content === currMsg.content) {
+      if (missDiag && stationary(prevIdx)?.content === prevMsg.content) {
+        skippedStationary.add(prevIdx);
+      }
+      continue;
+    }
+    if (stationary(prevIdx)?.content === prevMsg.content) {
+      if (missDiag) skippedStationary.add(prevIdx);
+      continue;
+    }
     // A shared template header alone is insufficient.
     const half = Math.floor(Math.min(prevMsg.content.length, currMsg.content.length) / 2);
-    if (!currMsg.content.startsWith(prevMsg.content.slice(0, half))) continue;
+    if (!currMsg.content.startsWith(prevMsg.content.slice(0, half))) {
+      if (missDiag) skippedHalfPrefix.push([prevIdx, currIdx]);
+      continue;
+    }
     pairs.push({ prevIdx, currIdx, prevMsg, currMsg, shiftedTailOffset: curr.part.chatEnd - currIdx });
   }
+  if (missDiag) recordMissDiag(before, after, skippedStationary, skippedHalfPrefix);
   return pairs;
 }
 
@@ -1386,6 +1519,19 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
   let shiftedTailInPrefix = 0;
   let anchorLastChat = false;
   let canPairInterior = false;
+  const missDiag = options.debugLogging === true
+    ? {
+        prevLarge: 0,
+        currLarge: 0,
+        currLargeTok: 0,
+        removableBlocked: 0,
+        ambiguousHead: 0,
+        stationaryCopy: 0,
+        halfPrefixFail: 0,
+        headMismatch: 0,
+        maxLcpPct: null,
+      }
+    : null;
 
   if (isSlidingWindow && prevZone.preChatMessages.length > 0) {
     // In sliding-window mode, ONLY `preChat` is frozen across turns; `currZone.chatMessages`
@@ -1441,7 +1587,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
           currZone.part.chatEnd > foundIdx &&
           currZone.part.chatEnd < currZone.prefixMessages.length
         ) {
-          shiftedTailPairs = matchMovingCards(prevZone, currZone, foundIdx, chatMessageIds, hidden?.size);
+          shiftedTailPairs = matchMovingCards(prevZone, currZone, foundIdx, chatMessageIds, hidden?.size, missDiag);
           shiftedTailInPrefix = shiftedTailPairs.length;
           anchorLastChat = shiftedTailInPrefix > 0 && prevZone.part.chatEnd === prevPrefixEnd - 1;
           canPairInterior = prevZone.part.hasExplicitMarkers && currZone.part.hasExplicitMarkers;
@@ -1603,6 +1749,10 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       if (!text.trim()) continue;
       changedChars += text.length;
       const matchedLorebook = matchLorebookHint(text, lorebookHints);
+      const trimmed = text.trim();
+      const removedTag = findEnclosingXmlBlocks(trimmed, 0, trimmed.length)[0]?.tag || null;
+      const removedHeading =
+        findEnclosingMarkdownSections(trimmed, 0, trimmed.length)[0]?.heading || null;
       hunks.push({
         id: `msg_${origPrevIdx}_removed_${hunks.length}`,
         changeKind: 'removed',
@@ -1619,6 +1769,8 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         hints: {
           enclosingTag: null,
           enclosingHeading: null,
+          ...(removedTag ? { removedTag } : {}),
+          ...(removedHeading ? { removedHeading } : {}),
           matchedLorebook,
           positionLabel: `${capitalizeRole(msg.role)} #${origPrevIdx + 1}`,
           stableKeySeed: `${msg.role || 'system'}:${origPrevIdx}:${matchedLorebook || hashText(text.slice(0, 64))}`,
@@ -1776,6 +1928,21 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     }
   }
 
+  const movingCardMiss =
+    missDiag && (missDiag.prevLarge > 0 || missDiag.currLarge > 0)
+      ? {
+          prevLarge: missDiag.prevLarge,
+          currLarge: missDiag.currLarge,
+          currLargeTok: missDiag.currLargeTok,
+          ...(missDiag.removableBlocked > 0 ? { removableBlocked: missDiag.removableBlocked } : {}),
+          ...(missDiag.ambiguousHead > 0 ? { ambiguousHead: missDiag.ambiguousHead } : {}),
+          ...(missDiag.stationaryCopy > 0 ? { stationaryCopy: missDiag.stationaryCopy } : {}),
+          ...(missDiag.halfPrefixFail > 0 ? { halfPrefixFail: missDiag.halfPrefixFail } : {}),
+          ...(missDiag.headMismatch > 0 ? { headMismatch: missDiag.headMismatch } : {}),
+          ...(missDiag.maxLcpPct !== null ? { maxLcpPct: missDiag.maxLcpPct } : {}),
+        }
+      : null;
+
   return {
     hunks,
     changedChars,
@@ -1786,6 +1953,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     shiftedTailInPrefix,
     interiorMovedExact,
     interiorMovedEdited,
+    movingCardMiss,
     prevPrefixLength: prevZone.prefixMessages.length,
     currOverlapPrefix,
     currChatMessages: currZone.chatMessages,
@@ -2175,7 +2343,7 @@ function coalesceFrozenTailTextHunks(textHunks, currText, maxHunks = 8) {
   return out;
 }
 
-function capitalizeRole(role) {
+export function capitalizeRole(role) {
   const s = String(role || 'system');
   return s.charAt(0).toUpperCase() + s.slice(1);
 }

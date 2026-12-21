@@ -63,6 +63,7 @@ import {
   extractDynamicLorebooksFromPreChat,
 } from './lorebook.js';
 import {
+  capitalizeRole,
   extractPrefixZone,
   checkFastPath,
   extractPrefixDiff,
@@ -182,6 +183,75 @@ function priorityTier(score) {
   return 'normal';
 }
 
+function resolveRemovedLabelHunk(hunk, emittedPrefix, prevRawMessages) {
+  const prevIdx = hunk.prevMessageIndex ?? hunk.messageIndex;
+  const origPrevMsg = Array.isArray(prevRawMessages) ? prevRawMessages[prevIdx] : null;
+  const list = Array.isArray(emittedPrefix) ? emittedPrefix : [];
+  const exact = [];
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (!m || isJevcacheSyntheticMessage(m)) continue;
+    if (
+      typeof m.content === 'string' &&
+      typeof origPrevMsg?.content === 'string' &&
+      m.content === origPrevMsg.content
+    ) {
+      exact.push(i);
+    }
+  }
+  let matchedIdx = -1;
+  if (exact.length === 1) {
+    matchedIdx = exact[0];
+  } else if (exact.length > 1 && origPrevMsg?.memo) {
+    const byMemo = exact.filter((i) => list[i]?.memo === origPrevMsg.memo);
+    if (byMemo.length === 1) matchedIdx = byMemo[0];
+  } else if (
+    exact.length === 0 &&
+    typeof hunk.beforeText === 'string' &&
+    hunk.beforeText.trim().length >= 8
+  ) {
+    const needle = hunk.beforeText.trim();
+    const partial = [];
+    for (let i = 0; i < list.length; i++) {
+      const m = list[i];
+      if (!m || isJevcacheSyntheticMessage(m)) continue;
+      if (typeof m.content === 'string' && m.content.includes(needle)) {
+        partial.push(i);
+      }
+    }
+    if (partial.length === 1) matchedIdx = partial[0];
+  }
+  const emittedPos =
+    matchedIdx >= 0 ? `${capitalizeRole(list[matchedIdx].role)} #${matchedIdx + 1}` : null;
+  const enclosingTag = hunk.hints?.enclosingTag || hunk.hints?.removedTag || null;
+  const enclosingHeading = hunk.hints?.enclosingHeading || hunk.hints?.removedHeading || null;
+  let removedCue = null;
+  if (
+    !hunk.hints?.matchedLorebook &&
+    !enclosingTag &&
+    !enclosingHeading &&
+    hunk.updateMode !== 'replace_state'
+  ) {
+    const firstLine = String(hunk.beforeText || '')
+      .split('\n')
+      .map((l) => l.trim())
+      .find(Boolean);
+    if (firstLine) {
+      removedCue = firstLine.replace(/`/g, "'").replace(/\s+/g, ' ').trim().slice(0, 60).trim();
+    }
+  }
+  return {
+    ...hunk,
+    hints: {
+      ...(hunk.hints || {}),
+      enclosingTag,
+      enclosingHeading,
+      positionLabel: emittedPos,
+      ...(removedCue ? { removedCue } : {}),
+    },
+  };
+}
+
 /**
  * Build a human/LLM-friendly source label combining Jev's category + deterministic structural hints.
  */
@@ -199,6 +269,9 @@ function buildSourceLabel(hunk, decision) {
   } else if (hunk.hints?.enclosingHeading) {
     mdParts.push(`\`${hunk.hints.enclosingHeading}\``);
     plainParts.push(hunk.hints.enclosingHeading);
+  } else if (!hunk.hints?.matchedLorebook && hunk.hints?.removedCue) {
+    mdParts.push(`"${hunk.hints.removedCue}"`);
+    plainParts.push(`"${hunk.hints.removedCue}"`);
   }
   if (hunk.hints?.positionLabel) {
     mdParts.push(hunk.hints.positionLabel);
@@ -209,6 +282,7 @@ function buildSourceLabel(hunk, decision) {
   return {
     fullLabel: `${catLabel} · 출처: ${mdOrigin}`,
     shortLabel: `${catLabel} · ${mdParts[0] || mdOrigin}`,
+    removedLabel: `${catLabel} · ${mdOrigin}`,
     plainOrigin,
   };
 }
@@ -1221,7 +1295,8 @@ function buildTurnItemsFromResolvedEntries(
 
     const contentHash = hashText(blockText);
     const blockTokens = estimateTokens(blockText);
-    const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(hunk, decision);
+    const displayHunk = entry.labelHunk ?? hunk;
+    const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(displayHunk, decision);
     const prior = priorLatestByKey.get(blockKey);
     const activeByHash =
       !prior && blockTokens >= MIN_EPOCH_CONTENT_REF_TOKENS && priorActiveByContentHash
@@ -2332,6 +2407,14 @@ export async function processRequestTurn(args) {
           ? old.slice(0, n).findIndex((m, i) => cacheStamp(m) !== cacheStamp(messages[i]))
           : -1,
       });
+      const rawTok =
+        view.sourceTokens > 0
+          ? view.sourceTokens
+          : !view.removedCount
+            ? historyTokens(view.original)
+            : 0;
+      const excessTok = rawTok > 0 ? historyTokens(messages) - rawTok : 0;
+      if (excessTok > 0) cutoffDiag.excessTok = excessTok;
     }
     if (!(view.transient && prev)) {
       for (const [i, id] of cleanPart.rescuedAnchors) {
@@ -3646,6 +3729,9 @@ async function processTurnCore({
             ...(settings?.debugLogging !== false && diffSum.interiorMovedEdited > 0
               ? { interiorMovedEdited: diffSum.interiorMovedEdited }
               : {}),
+            ...(settings?.debugLogging !== false && diffSum.movingCardMiss
+              ? { movingCardMiss: diffSum.movingCardMiss }
+              : {}),
             ...(Array.isArray(diffSum.tailSlotStats) && diffSum.tailSlotStats.length > 0
               ? { tailSlotDiff: diffSum.tailSlotStats }
               : {}),
@@ -3888,6 +3974,7 @@ async function processTurnCore({
     prevPreChatSplitIdx: isSlidingWindow ? rewrittenHistory.firstTrimmedPrevIdx : null,
     currPreChatSplitIdx,
     postCountOverride,
+    debugLogging: settings?.debugLogging !== false,
   });
 
   if (!tailPlanJustCreated && activeFrozenTailSlots.length > 0) {
@@ -4310,6 +4397,7 @@ async function processTurnCore({
 
   // Pre-resolve candidate spans and process wider spans first so a smaller hunk contained
   // inside an already-selected block from the same message is never duplicated.
+  const removedLabelPrefix = isSlidingWindow ? workingFrozenPreChat : workingFrozenSentPrefix;
   const resolvedEntries = [];
   for (let i = 0; i < diffSummary.hunks.length; i++) {
     const hunk = diffSummary.hunks[i];
@@ -4318,11 +4406,15 @@ async function processTurnCore({
       ignoredCount += 1;
       continue;
     }
+    const labelHunk =
+      hunk.changeKind === 'removed' && !hunk.isFrozenTailSlot
+        ? resolveRemovedLabelHunk(hunk, removedLabelPrefix, workingPrev.lastRawMessages)
+        : hunk;
     let selectedCandidate = null;
     let blockText = '';
     if (hunk.changeKind === 'removed') {
-      const label = buildSourceLabel(hunk, decision);
-      blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.shortLabel})`;
+      const label = buildSourceLabel(labelHunk, decision);
+      blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.removedLabel})`;
       if (hunk.updateMode === 'replace_state') {
         const removedSnippet = String(hunk.beforeText || '').trim().slice(0, 400);
         if (removedSnippet) blockText += `\n${removedSnippet}`;
@@ -4339,6 +4431,7 @@ async function processTurnCore({
     resolvedEntries.push({
       origOrder: i,
       hunk,
+      labelHunk,
       decision,
       selectedCandidate,
       blockText,
@@ -4399,7 +4492,7 @@ async function processTurnCore({
         entryId: entryIdx,
         hunkId: entry.hunk.id,
         sourceCategory: entry.decision.sourceCategory,
-        positionLabel: entry.hunk.hints?.positionLabel || null,
+        positionLabel: (entry.labelHunk ?? entry.hunk).hints?.positionLabel || null,
         selectedLevel: entry.selectedCandidate?.level || null,
         selectedText: entry.blockText,
         selectedTokens: estimateTokens(entry.blockText),
