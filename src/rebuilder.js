@@ -1,10 +1,12 @@
 import {
+  AUTH_ERROR_COOLDOWN_MS,
   DEFAULT_SETTINGS,
   DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS,
   LEDGER_VERSION,
   LOREBOOK_ISOLATION_VERSION,
   DELTA_TAGS,
   SOURCE_CATEGORY_LABELS,
+  computeAuthCredHash,
   estimateTokens,
   hasUsableProviderConfig,
   hashText,
@@ -1222,6 +1224,31 @@ function finalizeJevTracker(tracker) {
   };
 }
 
+function hasAuthErrorStage(jev) {
+  return Boolean(jev?.stages?.some((s) => s?.ok === false && s.reason === 'auth_error'));
+}
+
+function hasSucceededJevStage(jev) {
+  return Boolean(jev?.stages?.some((s) => s?.ok === true));
+}
+
+function isStateAuthCooldownActive(prev, credHash, nowMs, authVerifiedAt = 0, authVerifiedForCred = false) {
+  if (!prev || !credHash) return false;
+  if (authVerifiedForCred) return false;
+  if (prev.authFailCredHash !== credHash) return false;
+  if (!Number.isFinite(prev.authFailCooldownUntil) || nowMs >= prev.authFailCooldownUntil) {
+    return false;
+  }
+  if (
+    Number.isFinite(authVerifiedAt) &&
+    authVerifiedAt > 0 &&
+    authVerifiedAt > (Number(prev.authFailAt) || 0)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function makeOverflowFallbackDecision(hunk) {
   const levels = (hunk?.candidates || []).map((c) => c.level);
   const boundaryLevel = levels.includes('L2_section')
@@ -1662,12 +1689,15 @@ async function applyBaselineTailLayoutIfHeavy({
   jevCallsUsed = 0,
   postBudgetFor = null,
   resetReason = null,
+  authCooldownActive = false,
   nowMs = Date.now(),
 }) {
   if (
     !baselineState ||
     baselineState.tailPlan ||
     !tailOptEnabled ||
+    authCooldownActive ||
+    hasAuthErrorStage(jevTracker) ||
     !hasUsableProviderConfig(settings, apiKey) ||
     typeof evaluateTailLayoutFn !== 'function' ||
     jevCallsUsed >= maxJevCalls ||
@@ -2024,6 +2054,41 @@ export async function processRequestTurn(args) {
   if (!Array.isArray(raw) || raw.length === 0) return processTurnCore(args);
 
   const ready = hasUsableProviderConfig(cfg, args.apiKey);
+  const credHash = ready ? computeAuthCredHash(cfg, args.apiKey) : null;
+  const authVerifiedForCred = Boolean(args.authVerifiedForCred);
+  const stateCooldownActive = isStateAuthCooldownActive(
+    prev,
+    credHash,
+    nowMs,
+    args.authVerifiedAt,
+    authVerifiedForCred
+  );
+  const effectiveAuthCooldown = Boolean(ready && (args.authCooldownActive || stateCooldownActive));
+  const buildAuthFailMeta = (freshAuthError) => {
+    if (!credHash) return {};
+    if (freshAuthError) {
+      return {
+        authFailAt: nowMs,
+        authFailCooldownUntil: nowMs + AUTH_ERROR_COOLDOWN_MS,
+        authFailCredHash: credHash,
+      };
+    }
+    if (stateCooldownActive) {
+      return {
+        authFailAt: prev.authFailAt,
+        authFailCooldownUntil: prev.authFailCooldownUntil,
+        authFailCredHash: prev.authFailCredHash,
+      };
+    }
+    return {
+      authFailAt: nowMs,
+      authFailCooldownUntil:
+        Number.isFinite(args.authCooldownUntilMs) && args.authCooldownUntilMs > nowMs
+          ? args.authCooldownUntilMs
+          : nowMs + AUTH_ERROR_COOLDOWN_MS,
+      authFailCredHash: credHash,
+    };
+  };
   const enabled = cfg.dynamicLorebookIsolation !== false && ready;
   const loaded = args.lorebookCatalogLoaded ?? lorebookEntries.length > 0;
   const wasIsolated = prev?.lorebookIsolatedBaseline === true;
@@ -2147,6 +2212,7 @@ export async function processRequestTurn(args) {
       jevCallsUsed: previous?.diag?.jevCallsUsed ?? jev?.callCount ?? 0,
       postBudgetFor,
       resetReason: reason,
+      authCooldownActive: effectiveAuthCooldown,
       nowMs,
     });
     const tailKinds = countTailSlotKinds(opt.state.frozenTailSlots);
@@ -2215,6 +2281,55 @@ export async function processRequestTurn(args) {
     ])
   );
 
+  const shouldDeferResetDuringCooldown =
+    effectiveAuthCooldown &&
+    ((reason === 'dynamic_lorebook_baseline_upgrade' && !wasIsolated) ||
+      (reason === 'history_cutoff' &&
+        (prev?.historyCutoffPending === true ||
+          (Number.isFinite(prev?.authFailAt) && prev?.preChatPromotionMode === 'off'))));
+  if (shouldDeferResetDuringCooldown) {
+    const authFailMeta = buildAuthFailMeta(false);
+    const cutoffPreserve = view.state.historyCutoff
+      ? { ...view.state, historyCutoffPending: true }
+      : prev?.historyCutoff
+        ? { historyCutoff: prev.historyCutoff, historyCutoffPending: true }
+        : null;
+    const nextScopeState = prev?.preservedHiddenUsers?.length
+      ? { ...prev, ...authFailMeta }
+      : {
+          ...buildBaselineState(
+            scopeKey,
+            raw,
+            chatMessageIds,
+            nowMs,
+            prev?.blueprint || null,
+            prev?.turnHistory || [],
+            chatMeta,
+            0,
+            'off',
+            false,
+            false
+          ),
+          ...(prev?.tailChurn && resolveTailOptEnabled(cfg) ? { tailChurn: prev.tailChurn } : {}),
+          lorebookIsolatedBaseline: false,
+          ...(cutoffPreserve || {}),
+          ...((view.state.historyCutoff?.mixed || prev?.historyCutoff?.mixed) && {
+            lastRawMessages: cloneMessages(clean),
+          }),
+          ...authFailMeta,
+        };
+    return {
+      outcome: 'fail_open',
+      reason: 'auth_error',
+      error: 'Jev 인증 쿨다운 중',
+      messages: cloneMessages(raw),
+      nextScopeState,
+      prefixPreserved: false,
+      jevResult: null,
+      diag: { authCooldown: true },
+    };
+  }
+
   let result = reason
     ? await reset(reason)
     : await processTurnCore({
@@ -2229,17 +2344,74 @@ export async function processRequestTurn(args) {
         originalMessages: view.original,
         postBudgetFor,
         checkPoolLimitExceeded,
+        authCooldownActive: effectiveAuthCooldown,
       });
 
   if (result.outcome === 'pool_limit_early_exit') {
     result = await reset('lorebook_pool_limit');
   }
 
+  if (
+    result.outcome === 'auto_rebase' &&
+    [
+      'dynamic_lorebook_baseline_upgrade',
+      'promotion_mode_changed',
+      'tail_optimization_toggled',
+      'history_cutoff',
+    ].includes(result.reason) &&
+    hasAuthErrorStage(result.jevResult) &&
+    (!wasIsolated || prev?.historyCutoffPending === true || Number.isFinite(prev?.authFailAt))
+  ) {
+    const authStage = result.jevResult.stages.find((s) => s?.ok === false && s.reason === 'auth_error');
+    const authErrMsg = authStage?.error || 'Jev 인증 실패';
+    const rawFallbackState = {
+      ...buildBaselineState(
+        scopeKey,
+        raw,
+        chatMessageIds,
+        nowMs,
+        prev?.blueprint || null,
+        prev?.turnHistory || [],
+        chatMeta,
+        0,
+        'off',
+        false,
+        false
+      ),
+      ...(prev?.tailChurn && resolveTailOptEnabled(cfg) ? { tailChurn: prev.tailChurn } : {}),
+      lorebookIsolatedBaseline: false,
+    };
+    result = {
+      ...result,
+      outcome: 'fail_open',
+      reason: 'auth_error',
+      error: authErrMsg,
+      messages: cloneMessages(raw),
+      nextScopeState: rawFallbackState,
+      prefixPreserved: false,
+      jevResult: {
+        ...result.jevResult,
+        ok: false,
+        reason: 'auth_error',
+        httpStatus: authStage?.httpStatus || null,
+        error: authErrMsg,
+      },
+    };
+  }
+
+  const isAuthFail = result.outcome === 'fail_open' && result.reason === 'auth_error';
+  const freshAuthFail = hasAuthErrorStage(result.jevResult);
+  const authFailMeta = isAuthFail || freshAuthFail ? buildAuthFailMeta(freshAuthFail) : null;
+
   if (result.outcome === 'fail_open' && prev?.tailChurn && resolveTailOptEnabled(cfg)) {
     result.nextScopeState = { ...result.nextScopeState, tailChurn: prev.tailChurn };
   }
   if (prev?.preservedHiddenUsers?.length && result.outcome === 'fail_open') {
-    return { ...result, messages: cloneMessages(raw), nextScopeState: prev };
+    return {
+      ...result,
+      messages: cloneMessages(raw),
+      nextScopeState: isAuthFail ? { ...prev, ...authFailMeta } : prev,
+    };
   }
   if (result.outcome === 'fail_open' && (isolated || view.state.historyCutoff)) {
     return {
@@ -2264,6 +2436,7 @@ export async function processRequestTurn(args) {
         // The raw fallback still contains the cut history. Rebuild before replaying it.
         ...(view.state.historyCutoff && { ...view.state, historyCutoffPending: true }),
         ...(view.state.historyCutoff?.mixed && { lastRawMessages: cloneMessages(clean) }),
+        ...(isAuthFail ? authFailMeta : {}),
       },
     };
   }
@@ -2426,6 +2599,25 @@ export async function processRequestTurn(args) {
       if (excessTok > 0) cutoffDiag.excessTok = excessTok;
     }
     if (!(view.transient && prev)) {
+      if (hasSucceededJevStage(result.jevResult)) {
+        delete state.authFailAt;
+        delete state.authFailCooldownUntil;
+        delete state.authFailCredHash;
+      } else if (freshAuthFail) {
+        Object.assign(state, authFailMeta);
+      } else if (
+        state.authFailCooldownUntil &&
+        (authVerifiedForCred ||
+          !credHash ||
+          state.authFailCredHash !== credHash ||
+          nowMs >= state.authFailCooldownUntil ||
+          (Number.isFinite(args.authVerifiedAt) &&
+            args.authVerifiedAt > (Number(state.authFailAt) || 0)))
+      ) {
+        delete state.authFailAt;
+        delete state.authFailCooldownUntil;
+        delete state.authFailCredHash;
+      }
       for (const [i, id] of cleanPart.rescuedAnchors) {
         if (state.lastRawMessages?.[i]) {
           if (chatMessageIds?.has(id)) state.lastRawMessages[i].memo = id;
@@ -2450,7 +2642,12 @@ export async function processRequestTurn(args) {
   };
 
   if (!isolated) {
-    if (result.outcome === 'fail_open') return result;
+    if (result.outcome === 'fail_open') {
+      if (isAuthFail && result.nextScopeState) {
+        return { ...result, nextScopeState: { ...result.nextScopeState, ...authFailMeta } };
+      }
+      return result;
+    }
     state.lorebookIsolatedBaseline = false;
     state.lastUserDbHashes = collectVisibleUserDbHashes(clean, chatMeta);
     syncRetainedChatCacheBreakpoints(
@@ -2577,6 +2774,7 @@ async function processTurnCore({
   evaluateJevFn,
   evaluateTailLayoutFn = null,
   evaluateTailRefinementFn = null,
+  authCooldownActive = false,
   nowMs = Date.now(),
 }) {
   const rawList = Array.isArray(currRawMessages) ? currRawMessages : [];
@@ -2656,6 +2854,7 @@ async function processTurnCore({
           evaluateTailLayoutFn,
           maxJevCalls,
           postBudgetFor,
+          authCooldownActive,
           nowMs,
         })
       : { state: baseFresh, jevTracker: null, jevCallsUsed: 0, keptTailTokens: null };
@@ -2846,6 +3045,35 @@ async function processTurnCore({
 
   if (earlyReason) {
     const reason = earlyReason;
+    if (
+      authCooldownActive &&
+      (reason === 'promotion_mode_changed' || reason === 'tail_optimization_toggled') &&
+      Number.isFinite(prevScopeState.authFailAt)
+    ) {
+      return {
+        outcome: 'fail_open',
+        reason: 'auth_error',
+        error: 'Jev 인증 쿨다운 중',
+        messages: cloneMessages(rawList),
+        nextScopeState: buildBaselineState(
+          scopeKey,
+          rawList,
+          chatMessageIds,
+          nowMs,
+          prevScopeState.blueprint || null,
+          prevScopeState.turnHistory || [],
+          chatMeta,
+          0,
+          'off',
+          false,
+          false,
+          null
+        ),
+        prefixPreserved: false,
+        jevResult: null,
+        diag: { authCooldown: true },
+      };
+    }
     const baseFresh = buildResetState(
       scopeKey,
       rawList,
@@ -2875,6 +3103,7 @@ async function processTurnCore({
           maxJevCalls,
           postBudgetFor,
           resetReason: reason,
+          authCooldownActive,
           nowMs,
         })
       : { state: baseFresh, jevTracker: null, jevCallsUsed: 0, keptTailTokens: null };
@@ -3116,6 +3345,7 @@ async function processTurnCore({
         evaluateTailLayoutFn,
         maxJevCalls,
         postBudgetFor,
+        authCooldownActive,
         nowMs,
       });
       const fresh = opt.state;
@@ -3447,6 +3677,7 @@ async function processTurnCore({
   // ============================================================================
   const jevTracker = createJevTracker();
   let jevCallsUsed = 0;
+  let authErrorRes = null;
   let activeTailPlan = null;
   let activeFrozenTailSlots = [];
   let plannedPost = null;
@@ -3497,6 +3728,7 @@ async function processTurnCore({
         jevTracker,
         jevCallsUsed,
         postBudgetFor,
+        authCooldownActive,
         nowMs,
       });
       const fresh = opt.state;
@@ -3552,7 +3784,7 @@ async function processTurnCore({
       );
 
       excludeChurnKeeps(analysis, currZone.postMessages, keeps.indices);
-      if (analysis.candidateSlots.length > 0) {
+      if (analysis.candidateSlots.length > 0 && !authCooldownActive) {
         const layoutRes = await evaluateTailLayoutFn({
           candidateSlots: analysis.candidateSlots,
           contextInfo: {
@@ -3566,6 +3798,9 @@ async function processTurnCore({
         });
         jevCallsUsed += layoutRes?.callCount || 1;
         recordJevStage(jevTracker, 'tail_layout', layoutRes, { fatal: false });
+        if (layoutRes && !layoutRes.ok && layoutRes.reason === 'auth_error') {
+          authErrorRes = layoutRes;
+        }
 
         if (layoutRes && layoutRes.ok) {
           const planned = buildTailPlanFromDecisions(
@@ -3807,6 +4042,7 @@ async function processTurnCore({
         jevCallsUsed,
         postBudgetFor,
         resetReason: preReset.reason,
+        authCooldownActive,
         nowMs,
       });
       const fresh = opt.state;
@@ -4023,6 +4259,43 @@ async function processTurnCore({
     }
   }
 
+  if ((authErrorRes || authCooldownActive) && diffSummary.hunks.length > 0) {
+    if (authErrorRes) {
+      jevTracker.fatalError = {
+        reason: 'auth_error',
+        httpStatus: authErrorRes.httpStatus || null,
+        error: authErrorRes.error || 'Jev 인증 실패',
+      };
+    }
+    const fresh = buildBaselineState(
+      scopeKey,
+      rawList,
+      chatMessageIds,
+      nowMs,
+      workingPrev.blueprint || null,
+      workingPrev.turnHistory || [],
+      chatMeta,
+      detectedShiftedPostCount,
+      'off',
+      false,
+      false,
+      null
+    );
+    return {
+      outcome: 'fail_open',
+      reason: 'auth_error',
+      error: authErrorRes?.error || 'Jev 인증 쿨다운 중',
+      messages: cloneMessages(rawList),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult: finalizeJevTracker(jevTracker),
+      diag: {
+        ...buildDiag(diffSummary),
+        ...(authCooldownActive && !authErrorRes ? { authCooldown: true } : {}),
+      },
+    };
+  }
+
   // 7. Pre-Jev automatic Epoch Reset check (saves Call #2 when reset is already required!)
   const preReset = evaluatePreJevEpochReset({
     prevScopeState: effectivePrevForReset,
@@ -4067,6 +4340,7 @@ async function processTurnCore({
       jevCallsUsed,
       postBudgetFor,
       resetReason: preReset.reason,
+      authCooldownActive,
       nowMs,
     });
     const fresh = opt.state;
@@ -4489,6 +4763,8 @@ async function processTurnCore({
     settings?.adaptiveTailRefinement !== false &&
     typeof evaluateTailRefinementFn === 'function' &&
     hasUsableProviderConfig(settings, apiKey) &&
+    !authErrorRes &&
+    !authCooldownActive &&
     jevCallsUsed < maxJevCalls &&
     (largeDelta || nearLimit)
   ) {

@@ -976,4 +976,376 @@ test('v0.3.12: End-to-end controller supports keyless local Ollama Clef pipeline
   assert.equal(logsAfterFailOpen[0].details.reason, 'missing_custom_config');
 });
 
+test('v0.7.5-P1: controller shares 401 cooldown across rooms with original deadline, skips auto-upload on low-prefix auth_error/missing_custom_config, and recovers across reloads per credential', async () => {
+  let clock = 10_000;
+  let activeRoom = { charId: 'char-a', chatId: 'chat-a' };
+  let jevMode = '401';
+  let jevCalls = 0;
+  let uploadCalls = 0;
+  const baseSys = 'Static world lore. '.repeat(250);
+  const altSys = 'Rewritten distant setting rules. '.repeat(140);
+  const heavyPost = 'Dynamic memory card. '.repeat(450);
+  const flushUploads = () => new Promise((r) => setTimeout(r, 20));
+
+  const api = createMockRisuApi({
+    nativeFetch: async (url, opts) => {
+      if (String(url).includes('jevcache-log-worker')) {
+        uploadCalls += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      jevCalls += 1;
+      const body = JSON.parse(opts.body);
+      if (body.state?.ping) {
+        if (jevMode === '401') {
+          return new Response(JSON.stringify({ error: { message: 'Unauthorized' } }), { status: 401 });
+        }
+        return Response.json({
+          id: `ping-${jevCalls}`,
+          model: 'typesafe/jev-test',
+          answers: { ready: { type: 'noul', noul: 0.99 } },
+          usage: { input_tokens: 10, output_tokens: 0, cost: 0.0001 },
+        });
+      }
+      if (jevMode === '401') {
+        return new Response(JSON.stringify({ error: { message: 'Unauthorized' } }), { status: 401 });
+      }
+      if (Array.isArray(body.state?.slots)) {
+        const answers = {};
+        for (let i = 0; i < body.state.slots.length; i++) {
+          answers[`s${i}_action`] = { type: 'choice', choice: 'keep_at_tail', confidence: 0.9 };
+          answers[`s${i}_update`] = { type: 'choice', choice: 'replace_state', confidence: 0.9 };
+          answers[`s${i}_recency`] = { type: 'noul', noul: 0.8 };
+        }
+        return Response.json({
+          id: `tl-${jevCalls}`,
+          model: 'typesafe/jev-test',
+          answers,
+          usage: { input_tokens: 50, output_tokens: 0, cost: 0.0005 },
+        });
+      }
+      const answers = {};
+      for (const h of body.state?.hunks || []) {
+        answers[`${h.id}_action`] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.92 };
+        answers[`${h.id}_boundary`] = { type: 'choice', choice: 'L0_line', confidence: 0.9 };
+        answers[`${h.id}_source`] = { type: 'choice', choice: 'status_tracker', confidence: 0.9 };
+        answers[`${h.id}_contra`] = { type: 'noul', noul: 0.1 };
+      }
+      return Response.json({
+        id: `df-${jevCalls}`,
+        model: 'typesafe/jev-test',
+        answers,
+        usage: { input_tokens: 100, output_tokens: 0, cost: 0.001 },
+      });
+    },
+  });
+
+  api.getCharacter = async () => ({
+    chaId: activeRoom.charId,
+    name: activeRoom.charId,
+    chats: [{ id: activeRoom.chatId, message: [] }],
+  });
+
+  const makeCtrl = () => createJevcacheController(api, { nowFn: () => clock });
+  let ctrl = makeCtrl();
+  await ctrl.saveSettings({
+    ...(await ctrl.getSettings()),
+    autoUploadLogs: true,
+    serverCacheTelemetry: false,
+    debugLogging: true,
+    tailOptimizationEnabled: true,
+    preChatSystemPromotion: 'smart',
+  });
+  await ctrl.saveApiKey('sk-or-v1-bad-key');
+
+  // Room A Turn 1 (t = 20_000): heavy post triggers Call #1 -> 401 (deadline = 320_000)
+  clock = 20_000;
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${baseSys}\nHP: 100` },
+    { role: 'user', memo: 'a1', content: '시작' },
+    { role: 'system', content: heavyPost },
+  ], 'model');
+  assert.equal(jevCalls, 1, 'Room A baseline hits 401 once');
+  await flushUploads();
+  assert.equal(uploadCalls, 0);
+
+  // Room B (t = 50_000): inherits Room A's exact deadline (320_000) and skips low-prefix auto-upload on auth_error
+  activeRoom = { charId: 'char-b', chatId: 'chat-b' };
+  const callsAfterA = jevCalls;
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${baseSys}\nHP: 100` },
+    { role: 'user', memo: 'b1', content: '방B 시작' },
+    { role: 'system', content: heavyPost },
+  ], 'model');
+  clock = 60_000;
+  const outB2 = await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${altSys}\nHP: 50` },
+    { role: 'user', memo: 'b1', content: '방B 시작' },
+    { role: 'assistant', memo: 'b2', content: '응답' },
+    { role: 'user', memo: 'b3', content: '다음' },
+    { role: 'system', content: `${heavyPost} v2` },
+  ], 'model');
+  assert.equal(jevCalls, callsAfterA, 'Room B must make 0 JEV calls during controller cooldown');
+  assert.equal(outB2[0].content, `${altSys}\nHP: 50`);
+  const logsB = await ctrl.getLogs();
+  assert.equal(logsB[0].event, 'request.fail_open');
+  assert.equal(logsB[0].details.reason, 'auth_error');
+  assert.equal(logsB[0].details.diag.authCooldown, true);
+  assert.ok(logsB[0].details.diag.prefix.prefixCharPct < 80, 'Fixture must produce genuinely low prefix for auth_error');
+  await flushUploads();
+  assert.equal(uploadCalls, 0, 'low-prefix auth_error must NOT trigger auto-upload');
+
+  // At t = 319_999 (1ms before Room A's original deadline), Room B is STILL suppressed
+  clock = 319_999;
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${altSys}\nHP: 40` },
+    { role: 'user', memo: 'b1', content: '방B 시작' },
+    { role: 'assistant', memo: 'b2', content: '응답' },
+    { role: 'user', memo: 'b3', content: '다음' },
+    { role: 'assistant', memo: 'b4', content: '응답2' },
+    { role: 'user', memo: 'b5', content: '다음2' },
+    { role: 'system', content: `${heavyPost} v2` },
+  ], 'model');
+  assert.equal(jevCalls, callsAfterA, 'Room B must stay suppressed through t = 319_999');
+
+  // At t = 320_000 (Room A's exact deadline), Room B probes once
+  clock = 320_000;
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${altSys}\nHP: 30` },
+    { role: 'user', memo: 'b1', content: '방B 시작' },
+    { role: 'assistant', memo: 'b2', content: '응답' },
+    { role: 'user', memo: 'b3', content: '다음' },
+    { role: 'assistant', memo: 'b4', content: '응답2' },
+    { role: 'user', memo: 'b5', content: '다음2' },
+    { role: 'assistant', memo: 'b6', content: '응답3' },
+    { role: 'user', memo: 'b7', content: '다음3' },
+    { role: 'system', content: `${heavyPost} v2` },
+  ], 'model');
+  assert.equal(jevCalls, callsAfterA + 1, 'Room B must probe at Room A original deadline t = 320_000');
+
+  // Fast-path turn in Room C without hunks preserves prefix with 0 calls during cooldown
+  activeRoom = { charId: 'char-c', chatId: 'chat-c' };
+  const callsAfterProbe = jevCalls;
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: baseSys },
+    { role: 'user', memo: 'c1', content: '안녕' },
+  ], 'model');
+  const outC2 = await ctrl.handleBeforeRequest([
+    { role: 'system', content: baseSys },
+    { role: 'user', memo: 'c1', content: '안녕' },
+    { role: 'assistant', memo: 'c2', content: '반가워' },
+    { role: 'user', memo: 'c3', content: '계속' },
+  ], 'model');
+  assert.equal(jevCalls, callsAfterProbe);
+  assert.ok(outC2.some((m) => m.content === '계속'));
+  assert.equal((await ctrl.getLogs())[0].event, 'request.fast_path');
+
+  // m2: saving the IDENTICAL key immediately clears cooldown
+  jevMode = 'ok';
+  await ctrl.saveApiKey('sk-or-v1-bad-key');
+  activeRoom = { charId: 'char-b', chatId: 'chat-b' };
+  const callsBeforeSameKey = jevCalls;
+  const outB3 = await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${altSys}\nHP: 20` },
+    { role: 'user', memo: 'b1', content: '방B 시작' },
+    { role: 'assistant', memo: 'b2', content: '응답' },
+    { role: 'user', memo: 'b3', content: '다음' },
+    { role: 'system', content: `${heavyPost} v3` },
+  ], 'model');
+  assert.ok(jevCalls > callsBeforeSameKey, 'Saving identical key must immediately clear cooldown');
+  assert.equal(outB3[0].content, `${altSys}\nHP: 20`);
+
+  // M4 (1): Room A 401 -> testConnection() ok -> reload -> Room A recovers immediately
+  activeRoom = { charId: 'char-a', chatId: 'chat-a' };
+  clock = 400_000;
+  jevMode = '401';
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${baseSys}\nHP: 90` },
+    { role: 'user', memo: 'a1', content: '시작' },
+    { role: 'assistant', memo: 'a2', content: '응' },
+    { role: 'user', memo: 'a3', content: '다음' },
+    { role: 'system', content: heavyPost },
+  ], 'model');
+  jevMode = 'ok';
+  assert.equal((await ctrl.testConnection()).ok, true);
+  ctrl = makeCtrl(); // reload
+  clock = 401_000;
+  const callsM41 = jevCalls;
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${baseSys}\nHP: 80` },
+    { role: 'user', memo: 'a1', content: '시작' },
+    { role: 'assistant', memo: 'a2', content: '응' },
+    { role: 'user', memo: 'a3', content: '다음' },
+    { role: 'assistant', memo: 'a4', content: '응2' },
+    { role: 'user', memo: 'a5', content: '다음2' },
+    { role: 'system', content: heavyPost },
+  ], 'model');
+  assert.ok(jevCalls > callsM41, 'M4(1): verified testConnection must survive reload');
+
+  // M4 (2): Room A 401 at t = 500_000 -> reload -> testConnection() ok at SAME frozen t = 500_000 -> recovers immediately
+  clock = 500_000;
+  jevMode = '401';
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${baseSys}\nHP: 70` },
+    { role: 'user', memo: 'a1', content: '시작' },
+    { role: 'assistant', memo: 'a2', content: '응' },
+    { role: 'user', memo: 'a3', content: '다음' },
+    { role: 'assistant', memo: 'a4', content: '응2' },
+    { role: 'user', memo: 'a5', content: '다음2' },
+    { role: 'assistant', memo: 'a6', content: '응3' },
+    { role: 'user', memo: 'a7', content: '다음3' },
+    { role: 'system', content: heavyPost },
+  ], 'model');
+  ctrl = makeCtrl(); // reload at same frozen timestamp
+  jevMode = 'ok';
+  assert.equal((await ctrl.testConnection()).ok, true);
+  const callsM42 = jevCalls;
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${baseSys}\nHP: 60` },
+    { role: 'user', memo: 'a1', content: '시작' },
+    { role: 'assistant', memo: 'a2', content: '응' },
+    { role: 'user', memo: 'a3', content: '다음' },
+    { role: 'assistant', memo: 'a4', content: '응2' },
+    { role: 'user', memo: 'a5', content: '다음2' },
+    { role: 'assistant', memo: 'a6', content: '응3' },
+    { role: 'user', memo: 'a7', content: '다음3' },
+    { role: 'assistant', memo: 'a8', content: '응4' },
+    { role: 'user', memo: 'a9', content: '다음4' },
+    { role: 'system', content: heavyPost },
+  ], 'model');
+  assert.ok(jevCalls > callsM42, 'M4(2): same-timestamp post-reload testConnection must clear cooldown');
+
+  // M4 (3): Room A 401 -> reload -> Room D is blocked during cooldown, then succeeds (stale Room A snapshot still has future authFailCooldownUntil) -> Room A recovers immediately
+  clock = 600_000;
+  jevMode = '401';
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${baseSys}\nHP: 50` },
+    { role: 'user', memo: 'a1', content: '시작' },
+    { role: 'assistant', memo: 'a2', content: '응' },
+    { role: 'user', memo: 'a3', content: '다음' },
+    { role: 'assistant', memo: 'a4', content: '응2' },
+    { role: 'user', memo: 'a5', content: '다음2' },
+    { role: 'assistant', memo: 'a6', content: '응3' },
+    { role: 'user', memo: 'a7', content: '다음3' },
+    { role: 'assistant', memo: 'a8', content: '응4' },
+    { role: 'user', memo: 'a9', content: '다음4' },
+    { role: 'assistant', memo: 'a10', content: '응5' },
+    { role: 'user', memo: 'a11', content: '다음5' },
+    { role: 'system', content: heavyPost },
+  ], 'model');
+  ctrl = makeCtrl(); // reload
+  jevMode = 'ok';
+  activeRoom = { charId: 'char-d', chatId: 'chat-d' };
+  const callsDBlocked = jevCalls;
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${baseSys}\nHP: 100` },
+    { role: 'user', memo: 'd1', content: '방D 시작' },
+    { role: 'system', content: heavyPost },
+  ], 'model');
+  assert.equal(jevCalls, callsDBlocked, 'M4(3a): persisted cooldown must still suppress Room D immediately after reload');
+
+  // Clear only the device-local cooldown cache so Room D runs while Room A's scope snapshot still carries authFailCooldownUntil: 900_000
+  api._debug.localStore.delete('jevcache:local:auth-cooldown');
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${baseSys}\nHP: 95` },
+    { role: 'user', memo: 'd1', content: '방D 시작' },
+    { role: 'assistant', memo: 'd2', content: '응답' },
+    { role: 'user', memo: 'd3', content: '다음' },
+    { role: 'system', content: heavyPost },
+  ], 'model'); // Room D succeeds JEV stage with same key -> marks credHash verified!
+  assert.ok(jevCalls > callsDBlocked, 'M4(3b): Room D executes JEV call once local cooldown clears');
+  activeRoom = { charId: 'char-a', chatId: 'chat-a' };
+  const callsM43 = jevCalls;
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${baseSys}\nHP: 40` },
+    { role: 'user', memo: 'a1', content: '시작' },
+    { role: 'assistant', memo: 'a2', content: '응' },
+    { role: 'user', memo: 'a3', content: '다음' },
+    { role: 'assistant', memo: 'a4', content: '응2' },
+    { role: 'user', memo: 'a5', content: '다음2' },
+    { role: 'assistant', memo: 'a6', content: '응3' },
+    { role: 'user', memo: 'a7', content: '다음3' },
+    { role: 'assistant', memo: 'a8', content: '응4' },
+    { role: 'user', memo: 'a9', content: '다음4' },
+    { role: 'assistant', memo: 'a10', content: '응5' },
+    { role: 'user', memo: 'a11', content: '다음5' },
+    { role: 'assistant', memo: 'a12', content: '응6' },
+    { role: 'user', memo: 'a13', content: '다음6' },
+    { role: 'system', content: heavyPost },
+  ], 'model');
+  assert.ok(jevCalls > callsM43, 'M4(3): Room D success on same key must unblock Room A even when Room A snapshot still has future authFailCooldownUntil');
+
+  // M4 (4): Room A 401 for key A -> testConnection(other draft key) succeeds -> Room A stays in cooldown!
+  clock = 700_000;
+  jevMode = '401';
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${baseSys}\nHP: 30` },
+    { role: 'user', memo: 'a1', content: '시작' },
+    { role: 'assistant', memo: 'a2', content: '응' },
+    { role: 'user', memo: 'a3', content: '다음' },
+    { role: 'assistant', memo: 'a4', content: '응2' },
+    { role: 'user', memo: 'a5', content: '다음2' },
+    { role: 'assistant', memo: 'a6', content: '응3' },
+    { role: 'user', memo: 'a7', content: '다음3' },
+    { role: 'assistant', memo: 'a8', content: '응4' },
+    { role: 'user', memo: 'a9', content: '다음4' },
+    { role: 'assistant', memo: 'a10', content: '응5' },
+    { role: 'user', memo: 'a11', content: '다음5' },
+    { role: 'assistant', memo: 'a12', content: '응6' },
+    { role: 'user', memo: 'a13', content: '다음6' },
+    { role: 'assistant', memo: 'a14', content: '응7' },
+    { role: 'user', memo: 'a15', content: '다음7' },
+    { role: 'system', content: heavyPost },
+  ], 'model');
+  jevMode = 'ok';
+  assert.equal((await ctrl.testConnection('sk-or-v1-other-draft')).ok, true);
+  clock = 710_000;
+  const callsM44 = jevCalls;
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${baseSys}\nHP: 20` },
+    { role: 'user', memo: 'a1', content: '시작' },
+    { role: 'assistant', memo: 'a2', content: '응' },
+    { role: 'user', memo: 'a3', content: '다음' },
+    { role: 'assistant', memo: 'a4', content: '응2' },
+    { role: 'user', memo: 'a5', content: '다음2' },
+    { role: 'assistant', memo: 'a6', content: '응3' },
+    { role: 'user', memo: 'a7', content: '다음3' },
+    { role: 'assistant', memo: 'a8', content: '응4' },
+    { role: 'user', memo: 'a9', content: '다음4' },
+    { role: 'assistant', memo: 'a10', content: '응5' },
+    { role: 'user', memo: 'a11', content: '다음5' },
+    { role: 'assistant', memo: 'a12', content: '응6' },
+    { role: 'user', memo: 'a13', content: '다음6' },
+    { role: 'assistant', memo: 'a14', content: '응7' },
+    { role: 'user', memo: 'a15', content: '다음7' },
+    { role: 'assistant', memo: 'a16', content: '응8' },
+    { role: 'user', memo: 'a17', content: '다음8' },
+    { role: 'system', content: heavyPost },
+  ], 'model');
+  assert.equal(jevCalls, callsM44, 'M4(4): unrelated draft key test must NOT clear active key cooldown');
+
+  // m1: genuinely low-prefix missing_custom_config must NOT trigger auto-upload
+  await flushUploads();
+  const uploadsBeforeCustom = uploadCalls;
+  await ctrl.saveSettings({
+    ...(await ctrl.getSettings()),
+    apiProvider: 'custom',
+    customApiUrl: 'http://localhost:11434',
+    customModel: '',
+  });
+  clock = 800_000;
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: `${altSys}\nHP: 5` },
+    { role: 'user', memo: 'a1', content: '시작' },
+  ], 'model');
+  const logsCustom = await ctrl.getLogs();
+  assert.equal(logsCustom[0].event, 'request.fail_open');
+  assert.equal(logsCustom[0].details.reason, 'missing_custom_config');
+  assert.ok(
+    logsCustom[0].details.diag.prefix.prefixCharPct < 80,
+    `Fixture must produce genuinely low prefix for missing_custom_config, got ${logsCustom[0].details.diag.prefix.prefixCharPct}`
+  );
+  await flushUploads();
+  assert.equal(uploadCalls, uploadsBeforeCustom, 'low-prefix missing_custom_config must NOT trigger auto-upload');
+});
+
 

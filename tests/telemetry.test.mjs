@@ -3947,3 +3947,29 @@ test('v0.7.4-P2 (M1 & M3): quarantine never redirects mismatched response to wea
     assert.equal(usageLog?.details?.matchDiag?.skippedScaleMismatch, 1);
   }
 });
+
+test('v0.7.5-P2a: compareOutboundPrefix labels equal-text fingerprint diffs as metadata_diff', () => {
+  const prev = [
+    { role: 'system', content: 'Static world rules.' },
+    { role: 'user', name: 'alice', content: 'Hello there' },
+  ];
+  const currMetaDiff = [
+    { role: 'system', content: 'Static world rules.' },
+    { role: 'user', name: 'bob', content: 'Hello there' },
+  ];
+  const metaRes = compareOutboundPrefix(prev, currMetaDiff);
+  assert.equal(metaRes.firstDiff.diffKind, 'metadata_diff');
+  assert.equal(metaRes.firstDiff.seg, 2);
+  assert.equal(metaRes.firstDiff.offset, 'Hello there'.length);
+  assert.equal(metaRes.firstDiff.prevLen, 'Hello there'.length);
+  assert.equal(metaRes.firstDiff.currLen, 'Hello there'.length);
+
+  const currTextDiff = [
+    { role: 'system', content: 'Static world rules.' },
+    { role: 'user', name: 'alice', content: 'Hello world' },
+  ];
+  const textRes = compareOutboundPrefix(prev, currTextDiff);
+  assert.equal(textRes.firstDiff.diffKind, 'content_diff');
+  assert.equal(textRes.firstDiff.seg, 2);
+  assert.equal(textRes.firstDiff.offset, 6);
+});

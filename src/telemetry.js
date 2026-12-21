@@ -405,6 +405,8 @@ export function compareOutboundPrefix(previous, current) {
         diffKind = 'removed';
       } else if (diffIdx + 1 < currSnap.length && currSnap[diffIdx + 1].fp === pm.fp) {
         diffKind = 'inserted';
+      } else if (pm.text === cm.text) {
+        diffKind = 'metadata_diff';
       } else if (teleIsLeadingTagOnlyDiff(pm.text, cm.text)) {
         diffKind = 'leading_tag_only';
       } else {

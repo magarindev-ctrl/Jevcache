@@ -1353,5 +1353,59 @@ test('v0.7.4-P1: evaluateHunksWithJev reports two-wave wall-clock latency instea
   assert.ok(res.latencyMs >= 120, `expected wall-clock latency >= 120ms, got ${res.latencyMs}ms`);
 });
 
+test('v0.7.5-P2b: evaluateHunksWithJev preserves exact batchQuestions on timeout, network_error, and invalid_response', async () => {
+  const hunks = [
+    {
+      id: 'h_0',
+      changeKind: 'modified',
+      messageIndex: 0,
+      role: 'system',
+      beforeText: 'HP: 100',
+      afterText: 'HP: 80',
+      candidates: [{ level: 'L0_line', text: 'HP: 80' }],
+    },
+  ];
+  const expectedQuestions = Object.keys(
+    buildDecisionBatchPayload(hunks, DEFAULT_SETTINGS).questions
+  ).length;
+  assert.ok(expectedQuestions > 0);
+
+  const timeoutRes = await evaluateHunksWithJev({
+    hunks,
+    apiKey: 'sk-or-v1-test12345678',
+    settings: { ...DEFAULT_SETTINGS, maxJevCallsPerTurn: 1, maxHunksPerBatch: 12 },
+    fetchFn: async () => {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      throw err;
+    },
+  });
+  assert.equal(timeoutRes.ok, false);
+  assert.equal(timeoutRes.reason, 'timeout');
+  assert.equal(timeoutRes.batchQuestions, expectedQuestions);
+
+  const netRes = await evaluateHunksWithJev({
+    hunks,
+    apiKey: 'sk-or-v1-test12345678',
+    settings: { ...DEFAULT_SETTINGS, maxJevCallsPerTurn: 1, maxHunksPerBatch: 12 },
+    fetchFn: async () => {
+      throw new TypeError('fetch failed');
+    },
+  });
+  assert.equal(netRes.ok, false);
+  assert.equal(netRes.reason, 'network_error');
+  assert.equal(netRes.batchQuestions, expectedQuestions);
+
+  const invalidRes = await evaluateHunksWithJev({
+    hunks,
+    apiKey: 'sk-or-v1-test12345678',
+    settings: { ...DEFAULT_SETTINGS, maxJevCallsPerTurn: 1, maxHunksPerBatch: 12 },
+    fetchFn: async () => new Response(JSON.stringify({ model: 'jev-test' }), { status: 200 }),
+  });
+  assert.equal(invalidRes.ok, false);
+  assert.equal(invalidRes.reason, 'invalid_response');
+  assert.equal(invalidRes.batchQuestions, expectedQuestions);
+});
+
 
 

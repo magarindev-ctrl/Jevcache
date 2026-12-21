@@ -434,6 +434,7 @@ export async function callJevDecisions({
         reason: 'invalid_response',
         httpStatus: status,
         batchBytes,
+        questionCount,
         error: `${providerLabel} 응답에 answers 필드가 없습니다.`,
         latencyMs,
       };
@@ -479,6 +480,7 @@ export async function callJevDecisions({
     return {
       ok: false,
       batchBytes,
+      questionCount,
       reason: isAbort ? 'timeout' : 'network_error',
       error: redactString(isAbort ? `${providerLabel} 요청 시간 초과 (${timeoutMs}ms)` : err?.message || String(err)),
       latencyMs,

@@ -1,4 +1,4 @@
-export const VERSION = '0.7.4';
+export const VERSION = '0.7.5';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -47,6 +47,7 @@ export const STORAGE_KEYS = Object.freeze({
   localScopePrefix: 'jevcache:local:scope:',
   localBadges: 'jevcache:local:response-badges',
   localWireSnapshots: 'jevcache:local:wire-snapshots',
+  localAuthCooldown: 'jevcache:local:auth-cooldown',
 });
 
 export const MAX_SCOPES = 30;
@@ -56,6 +57,7 @@ export const LOG_UPLOAD_TIMEOUT_MS = 10_000;
 export const AUTO_UPLOAD_PREFIX_THRESHOLD = 80;
 export const AUTO_UPLOAD_CACHE_HIT_THRESHOLD = 60;
 export const AUTO_UPLOAD_COOLDOWN_MS = 60_000;
+export const AUTH_ERROR_COOLDOWN_MS = 5 * 60_000;
 export const RECENT_REQUEST_TTL_MS = 30_000;
 
 export const INSERT_POSITIONS = Object.freeze([
@@ -384,6 +386,13 @@ export function hasUsableProviderConfig(settings, apiKey) {
     return Boolean(resolveApiEndpoint(settings) && resolveModelSlug(settings));
   }
   return Boolean(typeof apiKey === 'string' && apiKey.trim());
+}
+
+export function computeAuthCredHash(settings, apiKey) {
+  const provider = resolveApiProvider(settings);
+  const endpoint = resolveApiEndpoint(settings);
+  const model = resolveModelSlug(settings);
+  return hashText([provider, endpoint, model, String(apiKey || '').trim()]);
 }
 
 /**

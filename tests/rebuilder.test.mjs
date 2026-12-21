@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_SETTINGS, hashText } from '../src/config.js';
+import { AUTH_ERROR_COOLDOWN_MS, DEFAULT_SETTINGS, hashText } from '../src/config.js';
 import { extractPrefixDiff, findCommonPrefix } from '../src/diff.js';
 import { computeSlotKey } from '../src/profiler.js';
 import {
@@ -7214,6 +7214,740 @@ test('v0.7.4-P3d: movingCardMiss reports maxLineOverlapPct on halfPrefixFail and
   assert.equal(h1.diag.movingCardMiss.headMismatch, 1);
   assert.equal(h1.diag.movingCardMiss.halfPrefixFail, undefined);
   assert.equal(h1.diag.movingCardMiss.maxLineOverlapPct, undefined);
+});
+
+test('v0.7.5-P1: isolated dynamic-lorebook 401 short-circuits Call #2, suppresses upgrade oscillation during 5m cooldown, handles probe 401, and recovers cleanly', async () => {
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    dynamicLorebookIsolation: true,
+    tailOptimizationEnabled: true,
+    preChatSystemPromotion: 'smart',
+    maxJevCallsPerTurn: 3,
+  };
+  const loreText = 'Ancient kingdom rules and guilds. '.repeat(25);
+  const loreEntries = [
+    {
+      key: 'kingdom',
+      name: 'Kingdom Lore',
+      content: loreText,
+      alwaysActive: false,
+      insertorder: 100,
+    },
+  ];
+  const baseSys = 'World system instructions. '.repeat(180);
+  const heavyPost = 'Dynamic memory tracker card. '.repeat(500);
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5', 'a5', 'u6']);
+
+  let tailCalls = 0;
+  let diffCalls = 0;
+  let jevMode = '401';
+  const evaluateTailLayoutFn = async ({ candidateSlots }) => {
+    tailCalls += 1;
+    if (jevMode === '401') {
+      return { ok: false, reason: 'auth_error', httpStatus: 401, error: 'Unauthorized', callCount: 1 };
+    }
+    return {
+      ok: true,
+      callCount: 1,
+      decisions: candidateSlots.map((s) => ({
+        slotIndex: s.slotIndex,
+        negOffset: s.negOffset,
+        action: 'keep_at_tail',
+        hoistRole: 'system',
+        updateMode: 'replace_state',
+        actionConfidence: 0.9,
+        recencyProb: 0.8,
+      })),
+    };
+  };
+  const evaluateJevFn = async ({ hunks }) => {
+    diffCalls += 1;
+    if (jevMode === '401') {
+      return { ok: false, reason: 'auth_error', httpStatus: 401, error: 'Unauthorized', callCount: 1 };
+    }
+    return makeMockJev({ boundaryLevel: 'L0_line', sourceCategory: 'status_tracker' })({ hunks });
+  };
+
+  // Turn 1: isolated baseline (small post establishes native post slot without calling Call #1)
+  const r0 = await processRequestTurn({
+    scopeKey: 'v075-p1-iso',
+    currRawMessages: [
+      { role: 'system', content: `${baseSys}\nHP: 100` },
+      { role: 'system', content: loreText },
+      { role: 'user', memo: 'u1', content: 'start' },
+      { role: 'system', content: 'Tiny note.' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings,
+    apiKey: 'sk-or-v1-bad',
+    evaluateJevFn,
+    evaluateTailLayoutFn,
+    nowMs: 0,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+  assert.equal(r0.nextScopeState.lorebookIsolatedBaseline, true);
+
+  // Turn 2 (t = 0): Call #1 hits 401 -> MUST short-circuit Call #2
+  const t2Raw = [
+    { role: 'system', content: `${baseSys}\nHP: 90` },
+    { role: 'system', content: loreText },
+    { role: 'user', memo: 'u1', content: 'start' },
+    { role: 'assistant', memo: 'a1', content: 'ok' },
+    { role: 'user', memo: 'u2', content: 'next' },
+    { role: 'system', content: heavyPost },
+  ];
+  const r1 = await processRequestTurn({
+    scopeKey: 'v075-p1-iso',
+    currRawMessages: t2Raw,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings,
+    apiKey: 'sk-or-v1-bad',
+    evaluateJevFn,
+    evaluateTailLayoutFn,
+    nowMs: 0,
+  });
+  assert.equal(r1.outcome, 'fail_open');
+  assert.equal(r1.reason, 'auth_error');
+  assert.equal(r1.jevResult.ok, false);
+  assert.equal(r1.jevResult.callCount, 1);
+  assert.equal(tailCalls, 1);
+  assert.equal(diffCalls, 0, 'Call #2 MUST be short-circuited after Call #1 401');
+  assert.equal(r1.nextScopeState.lorebookIsolatedBaseline, false);
+  assert.equal(r1.nextScopeState.authFailCooldownUntil, AUTH_ERROR_COOLDOWN_MS);
+
+  // Turns 3 & 4 (t = 60s, 120s): MUST NOT trigger dynamic_lorebook_baseline_upgrade or extend cooldown
+  const r2 = await processRequestTurn({
+    scopeKey: 'v075-p1-iso',
+    currRawMessages: [
+      ...t2Raw.slice(0, 5),
+      { role: 'assistant', memo: 'a2', content: 'ok2' },
+      { role: 'user', memo: 'u3', content: 'step3' },
+      { role: 'system', content: heavyPost },
+    ],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings,
+    apiKey: 'sk-or-v1-bad',
+    evaluateJevFn,
+    evaluateTailLayoutFn,
+    nowMs: 60_000,
+  });
+  assert.equal(r2.outcome, 'fail_open');
+  assert.equal(r2.reason, 'auth_error');
+  assert.equal(r2.diag.authCooldown, true);
+  assert.equal(tailCalls, 1);
+  assert.equal(diffCalls, 0);
+  assert.equal(r2.nextScopeState.authFailCooldownUntil, AUTH_ERROR_COOLDOWN_MS);
+
+  const r3 = await processRequestTurn({
+    scopeKey: 'v075-p1-iso',
+    currRawMessages: [
+      ...t2Raw.slice(0, 5),
+      { role: 'assistant', memo: 'a2', content: 'ok2' },
+      { role: 'user', memo: 'u3', content: 'step3' },
+      { role: 'assistant', memo: 'a3', content: 'ok3' },
+      { role: 'user', memo: 'u4', content: 'step4' },
+      { role: 'system', content: heavyPost },
+    ],
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings,
+    apiKey: 'sk-or-v1-bad',
+    evaluateJevFn,
+    evaluateTailLayoutFn,
+    nowMs: 120_000,
+  });
+  assert.equal(r3.outcome, 'fail_open');
+  assert.equal(r3.reason, 'auth_error');
+  assert.equal(r3.diag.authCooldown, true);
+  assert.equal(tailCalls, 1);
+  assert.equal(r3.nextScopeState.authFailCooldownUntil, AUTH_ERROR_COOLDOWN_MS);
+
+  // Turn 5a (t = 300s): 5-min probe still hits 401 -> stays raw fail_open (no oscillation) & refreshes deadline
+  const t5Raw = [
+    ...t2Raw.slice(0, 5),
+    { role: 'assistant', memo: 'a2', content: 'ok2' },
+    { role: 'user', memo: 'u3', content: 'step3' },
+    { role: 'assistant', memo: 'a3', content: 'ok3' },
+    { role: 'user', memo: 'u4', content: 'step4' },
+    { role: 'assistant', memo: 'a4', content: 'ok4' },
+    { role: 'user', memo: 'u5', content: 'step5' },
+    { role: 'system', content: heavyPost },
+  ];
+  const r4Probe = await processRequestTurn({
+    scopeKey: 'v075-p1-iso',
+    currRawMessages: t5Raw,
+    prevScopeState: r3.nextScopeState,
+    chatMessageIds: chatIds,
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings,
+    apiKey: 'sk-or-v1-bad',
+    evaluateJevFn,
+    evaluateTailLayoutFn,
+    nowMs: AUTH_ERROR_COOLDOWN_MS,
+  });
+  assert.equal(r4Probe.outcome, 'fail_open');
+  assert.equal(r4Probe.reason, 'auth_error');
+  assert.equal(tailCalls, 2);
+  assert.equal(diffCalls, 0);
+  assert.equal(r4Probe.nextScopeState.lorebookIsolatedBaseline, false);
+  assert.equal(r4Probe.nextScopeState.authFailCooldownUntil, AUTH_ERROR_COOLDOWN_MS * 2);
+
+  // Turn 5b: recovery via new apiKey (even inside cooldown window) upgrades cleanly
+  jevMode = 'ok';
+  const r5Key = await processRequestTurn({
+    scopeKey: 'v075-p1-iso',
+    currRawMessages: t5Raw,
+    prevScopeState: r4Probe.nextScopeState,
+    chatMessageIds: chatIds,
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings,
+    apiKey: 'sk-or-v1-good',
+    evaluateJevFn,
+    evaluateTailLayoutFn,
+    nowMs: AUTH_ERROR_COOLDOWN_MS + 10_000,
+  });
+  assert.equal(r5Key.outcome, 'auto_rebase');
+  assert.equal(r5Key.reason, 'dynamic_lorebook_baseline_upgrade');
+  assert.equal(r5Key.nextScopeState.lorebookIsolatedBaseline, true);
+  assert.equal(r5Key.nextScopeState.authFailCooldownUntil, undefined);
+
+  // Turn 5c: recovery via authVerifiedAt > authFailAt (same key) also upgrades cleanly
+  const r5Verified = await processRequestTurn({
+    scopeKey: 'v075-p1-iso',
+    currRawMessages: t5Raw,
+    prevScopeState: r4Probe.nextScopeState,
+    chatMessageIds: chatIds,
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings,
+    apiKey: 'sk-or-v1-bad',
+    authVerifiedAt: AUTH_ERROR_COOLDOWN_MS + 1,
+    evaluateJevFn,
+    evaluateTailLayoutFn,
+    nowMs: AUTH_ERROR_COOLDOWN_MS + 10_000,
+  });
+  assert.equal(r5Verified.outcome, 'auto_rebase');
+  assert.equal(r5Verified.reason, 'dynamic_lorebook_baseline_upgrade');
+  assert.equal(r5Verified.nextScopeState.lorebookIsolatedBaseline, true);
+  assert.equal(r5Verified.nextScopeState.authFailCooldownUntil, undefined);
+});
+
+test('v0.7.5-P1: non-isolated room suppresses promotion_mode_changed oscillation during 401 cooldown', async () => {
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    dynamicLorebookIsolation: false,
+    tailOptimizationEnabled: false,
+    preChatSystemPromotion: 'smart',
+  };
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3']);
+  const longSys = 'World system instructions and rules. '.repeat(25);
+  let diffCalls = 0;
+  const evaluateJevFn = async () => {
+    diffCalls += 1;
+    return { ok: false, reason: 'auth_error', httpStatus: 401, error: 'Unauthorized', callCount: 1 };
+  };
+
+  const r0 = await processRequestTurn({
+    scopeKey: 'v075-p1-noniso',
+    currRawMessages: [
+      { role: 'system', content: `${longSys}\nHP: 100` },
+      { role: 'user', memo: 'u1', content: 'hi' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-bad',
+    evaluateJevFn,
+    nowMs: 0,
+  });
+  assert.equal(r0.outcome, 'baseline_created');
+
+  const r1 = await processRequestTurn({
+    scopeKey: 'v075-p1-noniso',
+    currRawMessages: [
+      { role: 'system', content: `${longSys}\nHP: 80` },
+      { role: 'user', memo: 'u1', content: 'hi' },
+      { role: 'assistant', memo: 'a1', content: 'hello' },
+      { role: 'user', memo: 'u2', content: 'next' },
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-bad',
+    evaluateJevFn,
+    nowMs: 0,
+  });
+  assert.equal(r1.outcome, 'fail_open');
+  assert.equal(r1.reason, 'auth_error');
+  assert.equal(diffCalls, 1);
+  assert.equal(r1.nextScopeState.authFailCooldownUntil, AUTH_ERROR_COOLDOWN_MS);
+
+  const r2 = await processRequestTurn({
+    scopeKey: 'v075-p1-noniso',
+    currRawMessages: [
+      { role: 'system', content: `${longSys}\nHP: 60` },
+      { role: 'user', memo: 'u1', content: 'hi' },
+      { role: 'assistant', memo: 'a1', content: 'hello' },
+      { role: 'user', memo: 'u2', content: 'next' },
+      { role: 'assistant', memo: 'a2', content: 'ok' },
+      { role: 'user', memo: 'u3', content: 'third' },
+    ],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-bad',
+    evaluateJevFn,
+    nowMs: 60_000,
+  });
+  assert.equal(r2.outcome, 'fail_open');
+  assert.equal(r2.reason, 'auth_error');
+  assert.equal(r2.diag.authCooldown, true);
+  assert.equal(diffCalls, 1, 'No JEV call or promotion_mode_changed oscillation during cooldown');
+  assert.equal(r2.nextScopeState.authFailCooldownUntil, AUTH_ERROR_COOLDOWN_MS);
+});
+
+test('v0.7.5-M1: same-turn Call #1 401 short-circuits pre-JEV change_ratio_exceeded reset and confirmed blueprint relocation', async () => {
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    dynamicLorebookIsolation: false,
+    tailOptimizationEnabled: true,
+    preChatSystemPromotion: 'smart',
+    maxJevCallsPerTurn: 3,
+  };
+  const baseSys = 'World system instructions. '.repeat(180);
+  const altSys = 'Completely rewritten setting and rules in a distant metropolis. '.repeat(100);
+  const heavyPost = 'Dynamic memory tracker card. '.repeat(500);
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5']);
+
+  // M1a: Call #1 401 + large system rewrite (would trigger change_ratio_exceeded)
+  {
+    let tailCalls = 0;
+    let diffCalls = 0;
+    const r0 = await processRequestTurn({
+      scopeKey: 'v075-m1a',
+      currRawMessages: [
+        { role: 'system', content: `${baseSys}\nHP: 100` },
+        { role: 'user', memo: 'u1', content: 'start' },
+        { role: 'system', content: 'tiny' },
+      ],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-bad',
+      evaluateJevFn: async () => {
+        diffCalls += 1;
+        return { ok: false, reason: 'auth_error', httpStatus: 401, callCount: 1 };
+      },
+      evaluateTailLayoutFn: async () => {
+        tailCalls += 1;
+        return { ok: false, reason: 'auth_error', httpStatus: 401, error: 'Unauthorized', callCount: 1 };
+      },
+      nowMs: 1_000,
+    });
+    const r1 = await processRequestTurn({
+      scopeKey: 'v075-m1a',
+      currRawMessages: [
+        { role: 'system', content: `${altSys}\nHP: 90` },
+        { role: 'user', memo: 'u1', content: 'start' },
+        { role: 'assistant', memo: 'a1', content: 'ok' },
+        { role: 'user', memo: 'u2', content: 'next' },
+        { role: 'system', content: heavyPost },
+      ],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-bad',
+      evaluateJevFn: async () => {
+        diffCalls += 1;
+        return { ok: false, reason: 'auth_error', httpStatus: 401, callCount: 1 };
+      },
+      evaluateTailLayoutFn: async () => {
+        tailCalls += 1;
+        return { ok: false, reason: 'auth_error', httpStatus: 401, error: 'Unauthorized', callCount: 1 };
+      },
+      nowMs: 2_000,
+    });
+    assert.equal(r1.outcome, 'fail_open');
+    assert.equal(r1.reason, 'auth_error');
+    assert.equal(r1.jevResult.ok, false);
+    assert.equal(tailCalls, 1, 'Pre-JEV reset must NOT invoke tail_layout a second time');
+    assert.equal(diffCalls, 0);
+  }
+
+  // M1b: Call #1 401 on a nonzero-hunk turn with a learned/confirmed blueprint
+  {
+    let tailCalls = 0;
+    let diffCalls = 0;
+    let mode = 'ok';
+    const okJev = makeMockJev({ boundaryLevel: 'L0_line', sourceCategory: 'status_tracker' });
+    const evaluateJevFn = async (args) => {
+      diffCalls += 1;
+      if (mode === '401') {
+        return { ok: false, reason: 'auth_error', httpStatus: 401, error: 'Unauthorized', callCount: 1 };
+      }
+      return okJev(args);
+    };
+    const evaluateTailLayoutFn = async () => {
+      tailCalls += 1;
+      return { ok: false, reason: 'auth_error', httpStatus: 401, error: 'Unauthorized', callCount: 1 };
+    };
+    let st = (
+      await processRequestTurn({
+        scopeKey: 'v075-m1b',
+        currRawMessages: [
+          { role: 'system', content: `${baseSys}\nHP: 100` },
+          { role: 'user', memo: 'u1', content: 't1' },
+          { role: 'system', content: 'tiny' },
+        ],
+        prevScopeState: null,
+        chatMessageIds: chatIds,
+        settings,
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn,
+        evaluateTailLayoutFn,
+        nowMs: 1_000,
+      })
+    ).nextScopeState;
+    for (let i = 1; i <= 3; i++) {
+      const msgs = [{ role: 'system', content: `${baseSys}\nHP: ${100 - i * 10}` }];
+      for (let t = 1; t <= i + 1; t++) {
+        if (t > 1) msgs.push({ role: 'assistant', memo: `a${t - 1}`, content: `r${t - 1}` });
+        msgs.push({ role: 'user', memo: `u${t}`, content: `t${t}` });
+      }
+      msgs.push({ role: 'system', content: 'tiny' });
+      const res = await processRequestTurn({
+        scopeKey: 'v075-m1b',
+        currRawMessages: msgs,
+        prevScopeState: st,
+        chatMessageIds: chatIds,
+        settings,
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn,
+        evaluateTailLayoutFn,
+        nowMs: 1_000 + i * 1_000,
+      });
+      st = res.nextScopeState;
+    }
+    // Reset ledger via implicit TTL while preserving the learned/confirmed blueprint (turns.length === 0)
+    const ttlReset = await processRequestTurn({
+      scopeKey: 'v075-m1b',
+      currRawMessages: [
+        { role: 'system', content: `${baseSys}\nHP: 70` },
+        { role: 'user', memo: 'u1', content: 't1' },
+        { role: 'assistant', memo: 'a1', content: 'r1' },
+        { role: 'user', memo: 'u2', content: 't2' },
+        { role: 'assistant', memo: 'a2', content: 'r2' },
+        { role: 'user', memo: 'u3', content: 't3' },
+        { role: 'assistant', memo: 'a3', content: 'r3' },
+        { role: 'user', memo: 'u4', content: 't4' },
+        { role: 'assistant', memo: 'a4', content: 'r4' },
+        { role: 'user', memo: 'u5', content: 't5' },
+        { role: 'system', content: 'tiny' },
+      ],
+      prevScopeState: st,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn,
+      evaluateTailLayoutFn,
+      nowMs: 10_000 + 2 * 60 * 60_000,
+    });
+    assert.equal(ttlReset.outcome, 'auto_rebase');
+    assert.equal(ttlReset.reason, 'implicit_ttl_expired');
+    st = ttlReset.nextScopeState;
+
+    mode = '401';
+    const diffCallsBefore = diffCalls;
+    const rFail = await processRequestTurn({
+      scopeKey: 'v075-m1b',
+      currRawMessages: [
+        { role: 'system', content: `${baseSys}\nHP: 60` },
+        { role: 'user', memo: 'u1', content: 't1' },
+        { role: 'assistant', memo: 'a1', content: 'r1' },
+        { role: 'user', memo: 'u2', content: 't2' },
+        { role: 'assistant', memo: 'a2', content: 'r2' },
+        { role: 'user', memo: 'u3', content: 't3' },
+        { role: 'assistant', memo: 'a3', content: 'r3' },
+        { role: 'user', memo: 'u4', content: 't4' },
+        { role: 'assistant', memo: 'a4', content: 'r4' },
+        { role: 'user', memo: 'u5', content: 't5' },
+        { role: 'assistant', memo: 'a5', content: 'r5' },
+        { role: 'user', memo: 'u6', content: 't6' },
+        { role: 'system', content: heavyPost },
+      ],
+      prevScopeState: st,
+      chatMessageIds: new Set([...chatIds, 'a5', 'u6']),
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn,
+      evaluateTailLayoutFn,
+      nowMs: 11_000 + 2 * 60 * 60_000,
+    });
+    assert.equal(rFail.outcome, 'fail_open');
+    assert.equal(rFail.reason, 'auth_error');
+    assert.equal(rFail.jevResult.ok, false);
+    assert.equal(tailCalls, 1);
+    assert.equal(diffCalls, diffCallsBefore);
+  }
+});
+
+test('v0.7.5-M2: failed non-isolated promotion_mode_changed probe stores raw off-baseline so retry and next zero-hunk turn match raw role layout', async () => {
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    dynamicLorebookIsolation: false,
+    tailOptimizationEnabled: true,
+    preChatSystemPromotion: 'smart',
+  };
+  const baseSys = 'World system instructions. '.repeat(180);
+  const heavyPost = 'Dynamic memory tracker card. '.repeat(500);
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5']);
+  const authFail = { ok: false, reason: 'auth_error', error: 'Unauthorized', httpStatus: 401, callCount: 1 };
+  const makeRaw = (n, hp, post) => [
+    { role: 'system', content: `${baseSys}\nHP: ${hp}` },
+    ...Array.from({ length: n }, (_, i) => [
+      ...(i ? [{ role: 'assistant', memo: `a${i}`, content: `reply ${i}` }] : []),
+      { role: 'user', memo: `u${i + 1}`, content: `Next ${i + 1}` },
+    ]).flat(),
+    { role: 'system', content: post },
+  ];
+
+  const r0 = await processRequestTurn({
+    scopeKey: 'v075-m2',
+    currRawMessages: makeRaw(1, 100, 'tiny'),
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-bad',
+    evaluateJevFn: async () => authFail,
+    evaluateTailLayoutFn: async () => authFail,
+    nowMs: 1_000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'v075-m2',
+    currRawMessages: makeRaw(2, 90, heavyPost),
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-bad',
+    evaluateJevFn: async () => authFail,
+    evaluateTailLayoutFn: async () => authFail,
+    nowMs: 2_000,
+  });
+  assert.equal(r1.outcome, 'fail_open');
+
+  // Cooldown expires at 302_000 -> probe fails 401 again
+  const probeRaw = makeRaw(4, 70, heavyPost);
+  const rProbe = await processRequestTurn({
+    scopeKey: 'v075-m2',
+    currRawMessages: probeRaw,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-bad',
+    evaluateJevFn: async () => authFail,
+    evaluateTailLayoutFn: async () => authFail,
+    nowMs: 2_000 + AUTH_ERROR_COOLDOWN_MS,
+  });
+  assert.equal(rProbe.outcome, 'fail_open');
+  assert.equal(rProbe.reason, 'auth_error');
+  assert.equal(rProbe.nextScopeState.preChatPromotionMode, 'off');
+  assert.equal(rProbe.nextScopeState.hoistSystemPreChat, false);
+  assert.equal(rProbe.nextScopeState.tailOptimizationEnabled, false);
+  assert.equal(rProbe.messages.at(-1).role, 'system');
+
+  // Identical retry 1s later and subsequent 0-hunk turn MUST keep exact raw role layout ending in system
+  const rRetry = await processRequestTurn({
+    scopeKey: 'v075-m2',
+    currRawMessages: probeRaw,
+    prevScopeState: rProbe.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-bad',
+    evaluateJevFn: async () => authFail,
+    evaluateTailLayoutFn: async () => authFail,
+    nowMs: 3_000 + AUTH_ERROR_COOLDOWN_MS,
+  });
+  assert.deepEqual(
+    rRetry.messages.map((m) => m.role),
+    probeRaw.map((m) => m.role)
+  );
+  assert.equal(rRetry.messages.at(-1).role, 'system');
+
+  const nextRaw = makeRaw(5, 70, heavyPost);
+  const rNext = await processRequestTurn({
+    scopeKey: 'v075-m2',
+    currRawMessages: nextRaw,
+    prevScopeState: rRetry.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-bad',
+    evaluateJevFn: async () => authFail,
+    evaluateTailLayoutFn: async () => authFail,
+    nowMs: 10_000 + AUTH_ERROR_COOLDOWN_MS,
+  });
+  assert.equal(rNext.messages.at(-1).role, 'system');
+  assert.deepEqual(
+    rNext.messages.map((m) => m.role),
+    nextRaw.map((m) => m.role)
+  );
+});
+
+test('v0.7.5-M3: active history_cutoff defers pending rebuild during auth cooldown without oscillating and recovers after expiry', async () => {
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    dynamicLorebookIsolation: false,
+    tailOptimizationEnabled: false,
+    preChatSystemPromotion: 'smart',
+    historyCutoffEnabled: true,
+  };
+  const preChat = [
+    { role: 'system', content: 'World rules and static system prompt for cache baseline.' },
+    { role: 'system', content: '[Start a new chat]', memo: 'NewChat' },
+  ];
+  const makePair = (i) => [
+    { role: 'user', memo: `hu-${i}`, removable: true, content: `user turn ${i}` },
+    {
+      role: 'assistant',
+      memo: `ha-${i}`,
+      removable: true,
+      content: `하은: [장면 ${i}] ${'서사 기록과 감정 묘사가 길게 이어진다. '.repeat(22)}`,
+    },
+  ];
+  const allPairs = Array.from({ length: 40 }, (_, i) => makePair(i)).flat();
+  const mem = (hp) => ({ role: 'system', content: `[Memory Context]\nHP: ${hp}\n상태: 정상` });
+  const active = { role: 'user', memo: 'hu-active', content: '계속 진행' };
+  const chatIds = new Set(['hu-active', ...allPairs.map((m) => m.memo)]);
+
+  let jevCalls = 0;
+  let mode = '401';
+  const evaluateJevFn = async ({ hunks }) => {
+    jevCalls += 1;
+    if (mode === '401') {
+      return { ok: false, reason: 'auth_error', httpStatus: 401, error: 'Unauthorized', callCount: 1 };
+    }
+    return makeMockJev({ boundaryLevel: 'L0_line', sourceCategory: 'status_tracker' })({ hunks });
+  };
+
+  // Turn 0 baseline: 30 pairs (60 msgs)
+  const r0 = await processRequestTurn({
+    scopeKey: 'v075-m3',
+    currRawMessages: [...preChat, ...allPairs.slice(0, 60), mem(100), active],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 61 },
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    nowMs: 10_000,
+  });
+  // Turn 1 slides by 2 -> activates history_cutoff
+  const r1 = await processRequestTurn({
+    scopeKey: 'v075-m3',
+    currRawMessages: [...preChat, ...allPairs.slice(2, 62), mem(100), active],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 63 },
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    nowMs: 20_000,
+  });
+  assert.equal(r1.outcome, 'auto_rebase');
+  assert.equal(r1.reason, 'history_cutoff');
+  assert.ok(r1.messages.length < 64);
+
+  // Turn 2: memory HP changes -> Call #2 hits 401 -> full raw fallback + historyCutoffPending
+  const raw2 = [...preChat, ...allPairs.slice(4, 64), mem(80), active];
+  const r2 = await processRequestTurn({
+    scopeKey: 'v075-m3',
+    currRawMessages: raw2,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 65 },
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    nowMs: 30_000,
+  });
+  assert.equal(r2.outcome, 'fail_open');
+  assert.equal(r2.reason, 'auth_error');
+  assert.equal(r2.messages.length, raw2.length);
+  assert.equal(r2.nextScopeState.historyCutoffPending, true);
+  assert.equal(r2.nextScopeState.authFailCooldownUntil, 30_000 + AUTH_ERROR_COOLDOWN_MS);
+  assert.equal(jevCalls, 1);
+
+  // Turns 3 & 4 inside cooldown: MUST stay raw fail_open with 0 calls (zero history_cutoff oscillation!)
+  const raw3 = [...preChat, ...allPairs.slice(6, 66), mem(70), active];
+  const r3 = await processRequestTurn({
+    scopeKey: 'v075-m3',
+    currRawMessages: raw3,
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 67 },
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    nowMs: 60_000,
+  });
+  assert.equal(r3.outcome, 'fail_open');
+  assert.equal(r3.reason, 'auth_error');
+  assert.equal(r3.diag.authCooldown, true);
+  assert.equal(r3.messages.length, raw3.length);
+  assert.equal(r3.nextScopeState.historyCutoffPending, true);
+  assert.equal(r3.nextScopeState.authFailCooldownUntil, 30_000 + AUTH_ERROR_COOLDOWN_MS);
+  assert.equal(jevCalls, 1);
+
+  const raw4 = [...preChat, ...allPairs.slice(8, 68), mem(60), active];
+  const r4 = await processRequestTurn({
+    scopeKey: 'v075-m3',
+    currRawMessages: raw4,
+    prevScopeState: r3.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 69 },
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    nowMs: 120_000,
+  });
+  assert.equal(r4.outcome, 'fail_open');
+  assert.equal(r4.reason, 'auth_error');
+  assert.equal(r4.diag.authCooldown, true);
+  assert.equal(r4.messages.length, raw4.length);
+  assert.equal(r4.nextScopeState.historyCutoffPending, true);
+  assert.equal(r4.nextScopeState.authFailCooldownUntil, 30_000 + AUTH_ERROR_COOLDOWN_MS);
+  assert.equal(jevCalls, 1);
+
+  // After cooldown expiry, pending cutoff recovers cleanly
+  mode = 'ok';
+  const raw5 = [...preChat, ...allPairs.slice(10, 70), mem(50), active];
+  const r5 = await processRequestTurn({
+    scopeKey: 'v075-m3',
+    currRawMessages: raw5,
+    prevScopeState: r4.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 71 },
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn,
+    nowMs: 30_000 + AUTH_ERROR_COOLDOWN_MS,
+  });
+  assert.equal(r5.outcome, 'auto_rebase');
+  assert.equal(r5.reason, 'history_cutoff');
+  assert.ok(r5.messages.length < raw5.length);
+  assert.equal(r5.nextScopeState.authFailCooldownUntil, undefined);
 });
 
 

@@ -7,6 +7,8 @@ import {
   AUTO_UPLOAD_PREFIX_THRESHOLD,
   AUTO_UPLOAD_CACHE_HIT_THRESHOLD,
   AUTO_UPLOAD_COOLDOWN_MS,
+  AUTH_ERROR_COOLDOWN_MS,
+  computeAuthCredHash,
   normalizeSettings,
   resolveApiEndpoint,
   resolveApiProvider,
@@ -267,7 +269,14 @@ export function createJevcacheController(api, options = {}) {
     outboundPrefixCharPct,
   }) {
     if (autoUploadLogs !== true || outcome === 'baseline' || outcome === 'baseline_created') return;
-    if (outcome === 'fail_open' && requestReason === 'missing_api_key') return;
+    if (
+      outcome === 'fail_open' &&
+      (requestReason === 'missing_api_key' ||
+        requestReason === 'missing_custom_config' ||
+        requestReason === 'auth_error')
+    ) {
+      return;
+    }
     const rebase = outcome === 'auto_rebase';
     if (rebase && requestReason === 'implicit_ttl_expired') return;
     if (rebase && !rebasePattern && EXPECTED_AUTO_REBASE_REASONS.has(requestReason)) return;
@@ -432,11 +441,21 @@ export function createJevcacheController(api, options = {}) {
         return out;
       };
 
-      const [prevScopeState, apiKey] = await Promise.all([
+      const [prevScopeState, apiKey, authStateMap] = await Promise.all([
         storage.getScopeState(key),
         storage.getApiKey(provider),
+        storage.getAuthState(),
       ]);
       const ready = hasUsableProviderConfig(settings, apiKey);
+      const authCredHash = ready ? computeAuthCredHash(settings, apiKey) : null;
+      const authEntry = authCredHash ? authStateMap?.[authCredHash] || null : null;
+      const ctrlAuthCooldownActive = Boolean(
+        authEntry &&
+          authEntry.status === 'failed' &&
+          Number.isFinite(authEntry.until) &&
+          nowMs < authEntry.until
+      );
+      const authVerifiedForCred = Boolean(authEntry && authEntry.status === 'verified');
 
       if (ready && isOwnEmittedOutput(last, messages, rawLeadSys, scope.storeMessageCount, nowMs)) {
         const seal =
@@ -576,6 +595,9 @@ export function createJevcacheController(api, options = {}) {
         settings,
         apiKey,
         nowMs,
+        authCooldownActive: ctrlAuthCooldownActive,
+        authCooldownUntilMs: ctrlAuthCooldownActive ? authEntry.until : 0,
+        authVerifiedForCred,
         evaluateJevFn: ({ hunks, apiKey: keyVal, settings: cfg, threeTurnProfile, maxBatches, maxCalls }) =>
           evaluateHunksWithJev({
             hunks,
@@ -606,6 +628,23 @@ export function createJevcacheController(api, options = {}) {
             api,
           }),
       });
+
+      const jevStages = result.jevResult?.stages;
+      if (authCredHash && Array.isArray(jevStages)) {
+        if (jevStages.some((s) => s?.ok === false && s.reason === 'auth_error')) {
+          await storage
+            .setAuthEntry(authCredHash, {
+              status: 'failed',
+              at: nowMs,
+              until: nowMs + AUTH_ERROR_COOLDOWN_MS,
+            })
+            .catch(() => {});
+        } else if (jevStages.some((s) => s?.ok === true)) {
+          await storage
+            .setAuthEntry(authCredHash, { status: 'verified', at: nowMs })
+            .catch(() => {});
+        }
+      }
 
       let savedScopeState = null;
       if (result.nextScopeState && result.nextScopeState !== prevScopeState) {
@@ -819,6 +858,16 @@ export function createJevcacheController(api, options = {}) {
       await storage.deleteScopeState(scopeKey);
       recentRawCache.delete(scopeKey);
       emitted.delete(scopeKey);
+      const settings = await storage.getSettings();
+      const apiKey = await storage.getApiKey(resolveApiProvider(settings));
+      if (hasUsableProviderConfig(settings, apiKey)) {
+        await storage
+          .setAuthEntry(computeAuthCredHash(settings, apiKey), {
+            status: 'verified',
+            at: nowFn(),
+          })
+          .catch(() => {});
+      }
       telemetry.resetScope(scopeKey);
       return scope;
     });
@@ -936,6 +985,9 @@ export function createJevcacheController(api, options = {}) {
     async saveApiKey(keyVal, provider = 'openrouter') {
       const saved = await storage.setApiKey(keyVal, provider);
       recentRawCache.clear();
+      const settings = await storage.getSettings();
+      const credHash = computeAuthCredHash({ ...settings, apiProvider: provider }, keyVal);
+      await storage.setAuthEntry(credHash, { status: 'verified', at: nowFn() }).catch(() => {});
       return saved;
     },
     getLocalStorageKind: () => storage.getLocalStorageKind(),
@@ -980,6 +1032,10 @@ export function createJevcacheController(api, options = {}) {
         api,
       });
       if (res.ok) {
+        const testedCredHash = computeAuthCredHash(effectiveSettings, key);
+        await storage
+          .setAuthEntry(testedCredHash, { status: 'verified', at: nowFn() })
+          .catch(() => {});
         await storage.updateStats((st) => {
           st.jevCalls += 1;
           st.jevInputTokens += res.usage?.inputTokens || 0;

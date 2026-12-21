@@ -237,6 +237,10 @@ export function createStorage(api) {
     await removeLocalKey(STORAGE_KEYS.localWireSnapshots).catch(() => {});
   }
 
+  async function clearAuthStateInternal() {
+    await removeLocalKey(STORAGE_KEYS.localAuthCooldown).catch(() => {});
+  }
+
   return {
     getDiagnosticStatus() {
       return { ...diag };
@@ -429,6 +433,7 @@ export function createStorage(api) {
           await removeLocalKey(scopeStorageKey(k));
         }
         await clearWireSnapshotsInternal();
+        await clearAuthStateInternal();
         await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
       });
     },
@@ -576,6 +581,45 @@ export function createStorage(api) {
 
     async clearWireSnapshots() {
       return enqueue(() => clearWireSnapshotsInternal());
+    },
+
+    // --- Device-local credential-scoped auth cooldown / verification state (zero-PII hashes, max 8) ---
+    async getAuthState() {
+      try {
+        const raw = await readLocalJson(STORAGE_KEYS.localAuthCooldown, {});
+        return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+      } catch {
+        return {};
+      }
+    },
+
+    async setAuthEntry(credHash, entry) {
+      if (!credHash || typeof credHash !== 'string' || !entry || typeof entry !== 'object') {
+        return false;
+      }
+      return enqueue(async () => {
+        try {
+          const raw = await readLocalJson(STORAGE_KEYS.localAuthCooldown, {});
+          const next =
+            raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {};
+          next[credHash] = entry;
+          const entries = Object.entries(next);
+          if (entries.length > 8) {
+            entries.sort((a, b) => Number(b[1]?.at || 0) - Number(a[1]?.at || 0));
+            const trimmed = Object.fromEntries(entries.slice(0, 8));
+            await writeLocalJson(STORAGE_KEYS.localAuthCooldown, trimmed);
+          } else {
+            await writeLocalJson(STORAGE_KEYS.localAuthCooldown, next);
+          }
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    },
+
+    async clearAuthState() {
+      return enqueue(() => clearAuthStateInternal());
     },
   };
 }
