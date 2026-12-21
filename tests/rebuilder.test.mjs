@@ -6683,6 +6683,241 @@ test('debugLogging: depth-1 mutated large inline non_chat card emits movingCardM
   }
 });
 
+test('v0.7.3-P1: recordJevStage exposes zero-PII batchHunks, batchQuestions, and errorCode on HTTP 400 failure', async () => {
+  const sysBase = { role: 'system', content: LONG_STATIC_SYSTEM.repeat(10) };
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const r0 = await processRequestTurn({
+    scopeKey: 'v073-p1-diag',
+    currRawMessages: [
+      sysBase,
+      { role: 'system', content: 'Rule A v1' },
+      { role: 'user', memo: 'u1', content: 'start' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'v073-p1-diag',
+    currRawMessages: [
+      sysBase,
+      { role: 'system', content: 'Rule A v2 modified' },
+      { role: 'user', memo: 'u1', content: 'start' },
+      { role: 'assistant', memo: 'a1', content: 'reply' },
+      { role: 'user', memo: 'u2', content: 'next' },
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async () => ({
+      ok: false,
+      reason: 'http_error',
+      httpStatus: 400,
+      batchBytes: 15369,
+      batchHunks: 16,
+      batchQuestions: 64,
+      errorCode: 'too_many_questions',
+      error: 'Too many questions',
+      latencyMs: 320,
+      callCount: 3,
+      usage: { inputTokens: 7019, outputTokens: 0, costUsd: 0.000147 },
+    }),
+    nowMs: 2000,
+  });
+
+  assert.equal(r1.outcome, 'fail_open');
+  assert.equal(r1.jevResult.stages[0].httpStatus, 400);
+  assert.equal(r1.jevResult.stages[0].batchBytes, 15369);
+  assert.equal(r1.jevResult.stages[0].batchHunks, 16);
+  assert.equal(r1.jevResult.stages[0].batchQuestions, 64);
+  assert.equal(r1.jevResult.stages[0].errorCode, 'too_many_questions');
+});
+
+test('v0.7.3-P2: edited anonymous opening stays in assistant role during sliding window without dropping or becoming delta', async () => {
+  const pre = Array.from({ length: 9 }, (_, i) => ({
+    role: 'system',
+    content: `SYS_${i}: ` + 'Static system rule text. '.repeat(25),
+  }));
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const post = [{ role: 'user', content: 'Final output directive' }];
+  const openingA = { role: 'assistant', removable: true, content: 'Opening greeting version A. '.repeat(12) };
+  const openingB = { role: 'assistant', removable: true, content: 'Opening greeting version B edited. '.repeat(12) };
+  const baseMsgs = [
+    ...pre,
+    openingA,
+    { role: 'user', content: 'Mid inline context card alpha' },
+    { role: 'user', memo: 'u1', content: 'First player turn' },
+    ...post,
+  ];
+  const turn2Msgs = [
+    ...pre,
+    openingB,
+    { role: 'user', memo: 'u1', content: 'First player turn' },
+    { role: 'assistant', memo: 'a1', content: 'Assistant response one' },
+    { role: 'user', content: 'Mid inline context card alpha' },
+    { role: 'user', memo: 'u2', content: 'Second player turn' },
+    ...post,
+  ];
+
+  // Case 1: edited anonymous opening stays assistant right after preChat (even if JEV would ignore_keep_frozen)
+  const r0 = await processRequestTurn({
+    scopeKey: 'v073-p2-edited',
+    currRawMessages: baseMsgs,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'v073-p2-edited',
+    currRawMessages: turn2Msgs,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 2000,
+  });
+  assert.equal(r1.prefixPreserved, true);
+  assert.deepEqual(
+    r1.messages.filter((m) => m.content === openingB.content).map((m) => m.role),
+    ['assistant']
+  );
+  assert.equal(r1.messages.filter((m) => m.content === openingA.content).length, 0);
+  assert.equal(r1.messages.slice(0, 9).every((m, i) => m.content === pre[i].content), true);
+  assert.equal(r1.messages[9].content, openingB.content);
+  assert.equal(r1.messages[9].role, 'assistant');
+  assert.equal(r1.diag.hunkCount || 0, 0);
+
+  // Case 2: normal sliding where anonymous opening genuinely disappears omits opening cleanly
+  const rGone = await processRequestTurn({
+    scopeKey: 'v073-p2-edited',
+    currRawMessages: [
+      ...pre,
+      { role: 'user', memo: 'u1', content: 'First player turn' },
+      { role: 'assistant', memo: 'a1', content: 'Assistant response one' },
+      { role: 'user', memo: 'u2', content: 'Second player turn' },
+      ...post,
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'relocate_to_tail' }),
+    nowMs: 2000,
+  });
+  assert.equal(rGone.prefixPreserved, true);
+  assert.equal(rGone.messages.filter((m) => m.content === openingA.content).length, 0);
+  assert.equal(rGone.messages.filter((m) => m.content === openingB.content).length, 0);
+
+  // Case 3: regular system directive inserted before surviving u1 when anon A is trimmed stays in preChat diff
+  const injectedSys = { role: 'system', content: 'New global directive inserted before chat' };
+  let capturedHunks = [];
+  const rSys = await processRequestTurn({
+    scopeKey: 'v073-p2-edited',
+    currRawMessages: [
+      ...pre,
+      injectedSys,
+      { role: 'user', memo: 'u1', content: 'First player turn' },
+      { role: 'assistant', memo: 'a1', content: 'Assistant response one' },
+      { role: 'user', memo: 'u2', content: 'Second player turn' },
+      ...post,
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async (args) => {
+      capturedHunks = args.hunks;
+      return makeMockJev({ action: 'relocate_to_tail' })(args);
+    },
+    nowMs: 2000,
+  });
+  assert.equal(rSys.prefixPreserved, true);
+  assert.ok(capturedHunks.some((h) => h.afterText.includes(injectedSys.content)));
+
+  // Case 4: surviving pinned opening already in workingFrozenPreChat emits exactly once
+  const pinChatIds = new Set(['o1', 'u1', 'a1', 'u2']);
+  const p0 = await processRequestTurn({
+    scopeKey: 'v073-p2-pinned',
+    currRawMessages: [
+      ...pre,
+      { role: 'assistant', memo: 'o1', content: 'Pinned opening' },
+      { role: 'user', removable: true, content: 'Old anon user turn' },
+      { role: 'user', memo: 'u1', content: 'First player turn' },
+      ...post,
+    ],
+    prevScopeState: null,
+    chatMessageIds: pinChatIds,
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'relocate_to_tail' }),
+    nowMs: 1000,
+  });
+  const p1 = await processRequestTurn({
+    scopeKey: 'v073-p2-pinned',
+    currRawMessages: [
+      ...pre,
+      { role: 'assistant', memo: 'o1', content: 'Pinned opening' },
+      { role: 'user', removable: true, content: 'Different anon user turn' },
+      { role: 'user', memo: 'u1', content: 'First player turn' },
+      { role: 'assistant', memo: 'a1', content: 'Reply' },
+      { role: 'user', memo: 'u2', content: 'Next' },
+      ...post,
+    ],
+    prevScopeState: p0.nextScopeState,
+    chatMessageIds: pinChatIds,
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'relocate_to_tail' }),
+    nowMs: 2000,
+  });
+  assert.equal(p1.messages.filter((m) => m.content === 'Pinned opening').length, 1);
+});
+
+test('v0.7.3-P3: baseline_turn_rerolled emits sealedTailSystem matching baseline_created', async () => {
+  const sysBase = { role: 'system', content: LONG_STATIC_SYSTEM.repeat(8) };
+  const chatIds = new Set(['u1']);
+  const postSys = [
+    { role: 'system', content: 'Tail directive one' },
+    { role: 'system', content: 'Tail directive two' },
+  ];
+  const r0 = await processRequestTurn({
+    scopeKey: 'v073-p3-reroll',
+    currRawMessages: [sysBase, { role: 'user', memo: 'u1', content: 'Prompt v1' }, ...postSys],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 1, allChatIds: chatIds, disabledChatIds: new Set() },
+    settings: { ...DEFAULT_SETTINGS, hoistSystemPreChat: true, preChatSystemPromotion: 'smart' },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'v073-p3-reroll',
+    currRawMessages: [sysBase, { role: 'user', memo: 'u1', content: 'Prompt v2 rerolled' }, ...postSys],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 1, allChatIds: chatIds, disabledChatIds: new Set() },
+    settings: { ...DEFAULT_SETTINGS, hoistSystemPreChat: true, preChatSystemPromotion: 'smart' },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+
+  assert.equal(r0.outcome, 'baseline_created');
+  assert.equal(r0.diag.sealedTailSystem, 2);
+  assert.equal(r1.outcome, 'baseline_created');
+  assert.equal(r1.reason, 'baseline_turn_rerolled');
+  assert.equal(r1.diag.sealedTailSystem, 2);
+});
+
 
 
 

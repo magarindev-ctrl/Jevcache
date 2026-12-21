@@ -1078,5 +1078,127 @@ test('v0.6.5-B2 batches of 8 to 12 hunks fit 24000 bytes with useful previews', 
   }
 });
 
+test('v0.7.3-P1: buildDecisionBatchPayload sanitizes/preserves surrogate pairs and skips single-option boundary questions', () => {
+  const loneHigh = 'prefix-' + '\uD83D' + '-mid';
+  const emojiPad = 'x'.repeat(440) + '🔥'.repeat(20) + 'y'.repeat(440) + '🗡️';
+  const hunks = [
+    {
+      id: 'h_emoji',
+      changeKind: 'modified',
+      messageIndex: 0,
+      role: 'system',
+      beforeText: loneHigh + emojiPad,
+      afterText: emojiPad + '\uDC00',
+      prefixShare: 0.05,
+      candidates: [
+        { level: 'L2_section', text: emojiPad },
+        { level: 'L2_section', text: emojiPad + ' dup' },
+      ],
+      hints: {},
+    },
+  ];
+  const payload = buildDecisionBatchPayload(hunks, DEFAULT_SETTINGS);
+  assert.equal(payload.questions.h0_boundary, undefined, 'duplicate levels yielding 1 choice must omit _boundary');
+  const serialized = JSON.stringify(payload);
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(serialized), false);
+});
+
+test('v0.7.3-P1: evaluateHunksWithJev splits HTTP 400 batch once preserving order, usage, and callCount', async () => {
+  const hunks = Array.from({ length: 16 }, (_, i) => ({
+    id: `h_${i}`,
+    changeKind: 'modified',
+    messageIndex: i,
+    role: 'system',
+    beforeText: `before ${i}`,
+    afterText: `after ${i}`,
+    prefixShare: 0.01,
+    candidates: [{ level: 'L0_line', text: `after ${i}` }],
+    hints: {},
+  }));
+  const seenSizes = [];
+  const res = await evaluateHunksWithJev({
+    hunks,
+    apiKey: 'sk-or-v1-test12345678',
+    settings: { ...DEFAULT_SETTINGS, maxHunksPerBatch: 10 },
+    maxBatches: 1,
+    fetchFn: async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      const n = body.state.hunks.length;
+      seenSizes.push(n);
+      if (n === 16) {
+        return new Response(JSON.stringify({ error: { message: 'Too many questions in request' } }), { status: 400 });
+      }
+      const answers = {};
+      for (let i = 0; i < n; i++) {
+        answers[`h${i}_action`] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.9 };
+        answers[`h${i}_source`] = { type: 'choice', choice: i % 2 === 0 ? 'lorebook' : 'status_tracker', confidence: 0.9 };
+        answers[`h${i}_contradiction`] = { type: 'noul', noul: 0.1 };
+      }
+      return Response.json({
+        model: 'typesafe/jev-1.16-test',
+        answers,
+        usage: { input_tokens: 100 * n, output_tokens: 0, cost: 0.001 * n },
+      });
+    },
+  });
+
+  assert.deepEqual(seenSizes, [16, 8, 8]);
+  assert.equal(res.ok, true);
+  assert.equal(res.callCount, 3);
+  assert.equal(res.decisions.length, 16);
+  assert.deepEqual(
+    res.decisions.map((d) => d.hunkId),
+    hunks.map((h) => h.id)
+  );
+  assert.equal(res.usage.inputTokens, 1600);
+  assert.ok(Math.abs(res.usage.costUsd - 0.016) < 1e-9);
+});
+
+test('v0.7.3-P1: split retry still failing returns zero-PII batchHunks, batchQuestions, errorCode and partial usage', async () => {
+  const hunks = Array.from({ length: 16 }, (_, i) => ({
+    id: `h_${i}`,
+    changeKind: 'modified',
+    messageIndex: i,
+    role: 'system',
+    beforeText: `before ${i}`,
+    afterText: `after ${i}`,
+    prefixShare: 0.01,
+    candidates: [{ level: 'L0_line', text: `after ${i}` }],
+    hints: {},
+  }));
+  let call = 0;
+  const res = await evaluateHunksWithJev({
+    hunks,
+    apiKey: 'sk-or-v1-test12345678',
+    settings: { ...DEFAULT_SETTINGS, maxHunksPerBatch: 10 },
+    maxBatches: 1,
+    fetchFn: async (_url, opts) => {
+      call += 1;
+      const body = JSON.parse(opts.body);
+      const n = body.state.hunks.length;
+      if (call === 2) {
+        return Response.json({
+          model: 'typesafe/jev-1.16-test',
+          answers: {},
+          usage: { input_tokens: 777, output_tokens: 0, cost: 0.000777 },
+        });
+      }
+      return new Response(
+        JSON.stringify({ error: { message: 'Too many questions: secret-prompt-echo' } }),
+        { status: 400 }
+      );
+    },
+  });
+
+  assert.equal(res.ok, false);
+  assert.equal(res.callCount, 3);
+  assert.equal(res.httpStatus, 400);
+  assert.equal(res.batchHunks, 8);
+  assert.equal(res.batchQuestions, 24);
+  assert.equal(res.errorCode, 'too_many_questions');
+  assert.deepEqual(res.usage, { inputTokens: 777, outputTokens: 0, costUsd: 0.000777 });
+  assert.ok(res.batchBytes > 0);
+});
+
 
 

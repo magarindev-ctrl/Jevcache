@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.7.2
+//@display-name Jevcache v0.7.3
 //@api 3.0
-//@version 0.7.2
+//@version 0.7.3
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.7.2';
+const VERSION = '0.7.3';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -1026,12 +1026,53 @@ const CONTRADICTION_CRITERIA = Object.freeze({
   false: 'Tail update suffices',
 });
 
-function truncatePreview(text, maxChars) {
+function sanitizeSurrogates(text) {
   const s = typeof text === 'string' ? text : '';
+  if (typeof s.toWellFormed === 'function') return s.toWellFormed();
+  return s.replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    '\uFFFD'
+  );
+}
+
+function classifyApiErrorCode(apiMsg) {
+  const msg = String(apiMsg || '').toLowerCase();
+  if (/(?:too many|max(?:imum)?|limit).{0,24}question|question.{0,24}(?:limit|exceed|too many)/i.test(msg)) {
+    return 'too_many_questions';
+  }
+  if (/context.{0,16}(?:length|window|limit)|too many tokens|maximum context|token.{0,16}limit/i.test(msg)) {
+    return 'context_length';
+  }
+  if (/payload.{0,16}(?:too large|size)|request.{0,16}too large|body.{0,16}too large/i.test(msg)) {
+    return 'payload_too_large';
+  }
+  if (/invalid json|malformed json|json.{0,12}(?:parse|syntax)|unexpected token|surrogate|utf-?8/i.test(msg)) {
+    return 'invalid_json';
+  }
+  if (/question|criteria|choice|noul/i.test(msg)) {
+    return 'invalid_question';
+  }
+  if (/schema|validation|invalid.{0,16}(?:field|param|type|request)|required/i.test(msg)) {
+    return 'invalid_schema';
+  }
+  return 'bad_request';
+}
+
+function truncatePreview(text, maxChars) {
+  const s = sanitizeSurrogates(text);
   if (s.length <= maxChars) return s;
-  const head = Math.max(40, Math.floor(maxChars * 0.65));
-  const tail = Math.max(20, maxChars - head - 18);
-  return `${s.slice(0, head)}\n...[truncated]...\n${s.slice(-tail)}`;
+  let head = Math.max(40, Math.floor(maxChars * 0.65));
+  if (head > 0 && head <= s.length) {
+    const lastHeadCode = s.charCodeAt(head - 1);
+    if (lastHeadCode >= 0xd800 && lastHeadCode <= 0xdbff) head -= 1;
+  }
+  const tailLen = Math.max(20, maxChars - head - 18);
+  let tailStart = Math.max(head, s.length - tailLen);
+  if (tailStart > 0 && tailStart < s.length) {
+    const firstTailCode = s.charCodeAt(tailStart);
+    if (firstTailCode >= 0xdc00 && firstTailCode <= 0xdfff) tailStart += 1;
+  }
+  return `${s.slice(0, head)}\n...[truncated]...\n${s.slice(tailStart)}`;
 }
 
 function serializeHunkForState(hunk, previewBudget, trajectory = null) {
@@ -1127,11 +1168,13 @@ function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = null) {
         for (const c of cands) {
           boundaryCriteria[c.level] = `${c.text.length} chars`;
         }
-        questions[`${prefix}_boundary`] = {
-          type: 'choice',
-          instructions: `Smallest complete block for ${prefix}?`,
-          criteria: boundaryCriteria,
-        };
+        if (Object.keys(boundaryCriteria).length > 1) {
+          questions[`${prefix}_boundary`] = {
+            type: 'choice',
+            instructions: `Smallest complete block for ${prefix}?`,
+            criteria: boundaryCriteria,
+          };
+        }
       }
 
       questions[`${prefix}_source`] = {
@@ -1305,6 +1348,9 @@ async function callJevDecisions({
             ...(key ? { Authorization: `Bearer ${key}` } : {}),
           };
 
+  const questionCount =
+    questions && typeof questions === 'object' ? Object.keys(questions).length : 0;
+
   try {
     const body = JSON.stringify({ model: resolvedModelName, state, questions });
     batchBytes = utf8ByteLength(body);
@@ -1363,6 +1409,8 @@ async function callJevDecisions({
         reason,
         httpStatus: status,
         batchBytes,
+        questionCount,
+        ...(status === 400 || status === 422 ? { errorCode: classifyApiErrorCode(apiMsg) } : {}),
         error: redactString(String(apiMsg)),
         latencyMs,
       };
@@ -1587,19 +1635,46 @@ async function evaluateHunksWithJev({
     cursor += batch.length;
     planned.push({ batch, payload });
   }
-  const results = await Promise.all(
-    planned.map(({ batch, payload }) => {
-      return callJevDecisions({
-        apiKey,
-        provider,
-        endpointUrl,
-        model: payload.model,
-        state: payload.state,
-        questions: payload.questions,
-        timeoutMs: settings?.timeoutMs ?? 4000,
-        fetchFn,
-        api,
-      }).then((res) => ({ batch, res }));
+  const runBatch = ({ batch, payload }) =>
+    callJevDecisions({
+      apiKey,
+      provider,
+      endpointUrl,
+      model: payload.model,
+      state: payload.state,
+      questions: payload.questions,
+      timeoutMs: settings?.timeoutMs ?? 4000,
+      fetchFn,
+      api,
+    }).then((res) => ({ batch, res }));
+
+  const initialResults = await Promise.all(planned.map(runBatch));
+
+  const expandedGroups = await Promise.all(
+    initialResults.map(async ({ batch, res }) => {
+      const canSplit =
+        !res.ok &&
+        (res.httpStatus === 400 || res.httpStatus === 422) &&
+        batch.length > 1;
+      if (!canSplit) {
+        return { initialRes: res, items: [{ batch, res }], retriedSplit: false };
+      }
+
+      const mid = Math.ceil(batch.length / 2);
+      const halves = [batch.slice(0, mid), batch.slice(mid)];
+      const splitResults = await Promise.all(
+        halves.map(async (half) => {
+          const payload = buildDecisionBatchPayload(half, settings, threeTurnProfile);
+          if (!payload || payload.state.hunks.length < half.length) {
+            return {
+              batch: half,
+              res: { ok: false, reason: 'payload_too_large', callCount: 0, latencyMs: 0 },
+            };
+          }
+          return runBatch({ batch: half, payload });
+        })
+      );
+      return { initialRes: res, items: splitResults, retriedSplit: true };
     })
   );
 
@@ -1608,23 +1683,34 @@ async function evaluateHunksWithJev({
   let totalOutputTokens = 0;
   let totalCostUsd = 0;
   let maxLatencyMs = 0;
+  let totalCalls = 0;
+  let maxBatchBytes = 0;
   let resolvedModel = null;
   let firstFailure = null;
 
-  for (const { batch, res } of results) {
-    maxLatencyMs = Math.max(maxLatencyMs, res.latencyMs || 0);
-    if (!res.ok) {
-      firstFailure ??= res;
-      continue;
+  for (const { initialRes, items, retriedSplit } of expandedGroups) {
+    if (retriedSplit) {
+      totalCalls += 1;
+      const splitMaxLat = Math.max(0, ...items.map(({ res }) => res.latencyMs || 0));
+      maxLatencyMs = Math.max(maxLatencyMs, (initialRes.latencyMs || 0) + splitMaxLat);
     }
-    resolvedModel = res.resolvedModel || resolvedModel;
-    totalInputTokens += res.usage?.inputTokens || 0;
-    totalOutputTokens += res.usage?.outputTokens || 0;
-    totalCostUsd += res.usage?.costUsd || 0;
+    for (const { batch, res } of items) {
+      totalCalls += res.callCount ?? 1;
+      if (!retriedSplit) maxLatencyMs = Math.max(maxLatencyMs, res.latencyMs || 0);
+      maxBatchBytes = Math.max(maxBatchBytes, res.batchBytes || 0);
+      if (!res.ok) {
+        firstFailure ??= { batch, res };
+        continue;
+      }
+      resolvedModel = res.resolvedModel || resolvedModel;
+      totalInputTokens += res.usage?.inputTokens || 0;
+      totalOutputTokens += res.usage?.outputTokens || 0;
+      totalCostUsd += res.usage?.costUsd || 0;
 
-    if (firstFailure) continue;
-    for (let i = 0; i < batch.length; i++) {
-      decisions.push(interpretHunkDecision(batch[i], res.answers, i, settings));
+      if (firstFailure) continue;
+      for (let i = 0; i < batch.length; i++) {
+        decisions.push(interpretHunkDecision(batch[i], res.answers, i, settings));
+      }
     }
   }
 
@@ -1634,15 +1720,21 @@ async function evaluateHunksWithJev({
     costUsd: totalCostUsd,
   };
   if (firstFailure) {
+    const failRes = firstFailure.res;
     return {
       ok: false,
-      reason: firstFailure.reason,
-      httpStatus: firstFailure.httpStatus || null,
-      batchBytes: firstFailure.batchBytes,
-      error: firstFailure.error,
+      reason: failRes.reason,
+      httpStatus: failRes.httpStatus || null,
+      batchBytes: failRes.batchBytes,
+      batchHunks: firstFailure.batch.length,
+      ...(Number.isSafeInteger(failRes.questionCount) && failRes.questionCount > 0
+        ? { batchQuestions: failRes.questionCount }
+        : {}),
+      ...(failRes.errorCode ? { errorCode: failRes.errorCode } : {}),
+      error: failRes.error,
       ...(totalInputTokens || totalOutputTokens || totalCostUsd ? { resolvedModel, usage } : {}),
       latencyMs: maxLatencyMs,
-      callCount: results.length,
+      callCount: totalCalls,
     };
   }
 
@@ -1652,8 +1744,8 @@ async function evaluateHunksWithJev({
     resolvedModel,
     usage,
     latencyMs: maxLatencyMs,
-    batchBytes: Math.max(0, ...results.map(({ res }) => res.batchBytes || 0)),
-    callCount: results.length,
+    batchBytes: maxBatchBytes,
+    callCount: totalCalls,
   };
 }
 
@@ -4791,6 +4883,37 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
           const currIdx = currById.get(pe.id).index;
           if (currSlidingStartIdx === -1 || currIdx < currSlidingStartIdx) {
             currSlidingStartIdx = currIdx;
+          }
+        }
+      }
+      if (
+        currSlidingStartIdx > 0 &&
+        firstSurvivingPos > 0 &&
+        currPart.hasExplicitMarkers &&
+        prevPart.hasExplicitMarkers
+      ) {
+        const trimmedAnonRoles = new Set(
+          prevEntries
+            .slice(0, firstSurvivingPos)
+            .filter(
+              (pe) =>
+                pe.id.startsWith('anon:') &&
+                (pe.msg?.role === 'assistant' || pe.msg?.role === 'user')
+            )
+            .map((pe) => pe.msg.role)
+        );
+        if (trimmedAnonRoles.size > 0) {
+          for (const ce of currEntries) {
+            if (ce.index >= currSlidingStartIdx) break;
+            if (
+              ce.id.startsWith('anon:') &&
+              !prevById.has(ce.id) &&
+              !options?.slidingFrozenPreIds?.has(ce.id) &&
+              trimmedAnonRoles.has(ce.msg?.role)
+            ) {
+              currSlidingStartIdx = ce.index;
+              break;
+            }
           }
         }
       }
@@ -11406,6 +11529,12 @@ function recordJevStage(tracker, stageName, res, { fatal = false } = {}) {
     ...(Number.isInteger(res.httpStatus) && res.httpStatus >= 100 && res.httpStatus <= 599
       ? { httpStatus: res.httpStatus } : {}),
     ...(Number.isSafeInteger(res.batchBytes) && res.batchBytes > 0 ? { batchBytes: res.batchBytes } : {}),
+    ...(!res.ok && Number.isSafeInteger(res.batchHunks) && res.batchHunks > 0
+      ? { batchHunks: res.batchHunks } : {}),
+    ...(!res.ok && Number.isSafeInteger(res.batchQuestions) && res.batchQuestions > 0
+      ? { batchQuestions: res.batchQuestions } : {}),
+    ...(!res.ok && typeof res.errorCode === 'string' && res.errorCode
+      ? { errorCode: res.errorCode } : {}),
     ...(res.ok ? {} : { reason: res.reason || 'jev_error' }),
   });
 }
@@ -13359,6 +13488,9 @@ async function processTurnCore({
           activeRole: activeUser?.role || null,
           promotedSystem: fresh.promotedSystemCount || 0,
           hoistedSystem: fresh.hoistedSystemCount || 0,
+          ...(fresh.sealedTailSystemCount > 0
+            ? { sealedTailSystem: fresh.sealedTailSystemCount }
+            : {}),
           topSystemChars: fresh.topSystemChars || 0,
           hoistedTailSlots,
           frozenMemorySlots,

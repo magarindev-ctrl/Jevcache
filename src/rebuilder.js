@@ -1171,6 +1171,12 @@ function recordJevStage(tracker, stageName, res, { fatal = false } = {}) {
     ...(Number.isInteger(res.httpStatus) && res.httpStatus >= 100 && res.httpStatus <= 599
       ? { httpStatus: res.httpStatus } : {}),
     ...(Number.isSafeInteger(res.batchBytes) && res.batchBytes > 0 ? { batchBytes: res.batchBytes } : {}),
+    ...(!res.ok && Number.isSafeInteger(res.batchHunks) && res.batchHunks > 0
+      ? { batchHunks: res.batchHunks } : {}),
+    ...(!res.ok && Number.isSafeInteger(res.batchQuestions) && res.batchQuestions > 0
+      ? { batchQuestions: res.batchQuestions } : {}),
+    ...(!res.ok && typeof res.errorCode === 'string' && res.errorCode
+      ? { errorCode: res.errorCode } : {}),
     ...(res.ok ? {} : { reason: res.reason || 'jev_error' }),
   });
 }
@@ -3126,6 +3132,9 @@ async function processTurnCore({
           activeRole: activeUser?.role || null,
           promotedSystem: fresh.promotedSystemCount || 0,
           hoistedSystem: fresh.hoistedSystemCount || 0,
+          ...(fresh.sealedTailSystemCount > 0
+            ? { sealedTailSystem: fresh.sealedTailSystemCount }
+            : {}),
           topSystemChars: fresh.topSystemChars || 0,
           hoistedTailSlots,
           frozenMemorySlots,

@@ -2610,6 +2610,37 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
           }
         }
       }
+      if (
+        currSlidingStartIdx > 0 &&
+        firstSurvivingPos > 0 &&
+        currPart.hasExplicitMarkers &&
+        prevPart.hasExplicitMarkers
+      ) {
+        const trimmedAnonRoles = new Set(
+          prevEntries
+            .slice(0, firstSurvivingPos)
+            .filter(
+              (pe) =>
+                pe.id.startsWith('anon:') &&
+                (pe.msg?.role === 'assistant' || pe.msg?.role === 'user')
+            )
+            .map((pe) => pe.msg.role)
+        );
+        if (trimmedAnonRoles.size > 0) {
+          for (const ce of currEntries) {
+            if (ce.index >= currSlidingStartIdx) break;
+            if (
+              ce.id.startsWith('anon:') &&
+              !prevById.has(ce.id) &&
+              !options?.slidingFrozenPreIds?.has(ce.id) &&
+              trimmedAnonRoles.has(ce.msg?.role)
+            ) {
+              currSlidingStartIdx = ce.index;
+              break;
+            }
+          }
+        }
+      }
       if (currSlidingStartIdx === -1) {
         if (
           firstSurvivingPos >= 0 &&
