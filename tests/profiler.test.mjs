@@ -289,3 +289,99 @@ test('v0.6.5-B5: blueprint confirmation counts distinct turns per slot', () => {
     assert.equal(next.reusedDecisionsByIndex.size, learned === 3 ? 1 : 0);
   }
 });
+
+test('v0.7.0-H5+H6: computeSlotKey uses shifted-<offset> and :removed suffix, and blueprint guards isRemoved/legacy ignore_keep_frozen', () => {
+  // H5: positive integer shiftedPrefixTailOffset overrides messageIndex
+  assert.equal(
+    computeSlotKey({
+      role: 'user',
+      messageIndex: 19,
+      shiftedPrefixTailOffset: 3,
+      changeKind: 'modified',
+      hints: { enclosingTag: 'Memory' },
+    }),
+    'user:shifted-3:<Memory>'
+  );
+  // Zero/negative/non-integer falls back to messageIndex
+  assert.equal(
+    computeSlotKey({ role: 'user', messageIndex: 5, shiftedPrefixTailOffset: 0, changeKind: 'modified', hints: {} }),
+    'user:5:body'
+  );
+
+  // H6: :removed suffix appended when anchor !== 'removed', not doubled when anchor === 'removed'
+  const removedLore = {
+    id: 'r1',
+    role: 'system',
+    messageIndex: 2,
+    changeKind: 'removed',
+    beforeText: 'Lore entry',
+    afterText: '',
+    prefixShare: 0.02,
+    hints: { matchedLorebook: 'DragonLore' },
+    candidates: [],
+  };
+  const addedLore = {
+    ...removedLore,
+    id: 'a1',
+    changeKind: 'added',
+    beforeText: '',
+    afterText: 'Lore entry',
+    candidates: [{ level: 'L4_message', text: 'Lore entry' }],
+  };
+  const removedPlain = {
+    ...removedLore,
+    id: 'r2',
+    hints: {},
+  };
+  assert.equal(computeSlotKey(removedLore), 'system:2:DragonLore:removed');
+  assert.equal(computeSlotKey(addedLore), 'system:2:DragonLore');
+  assert.equal(computeSlotKey(removedPlain), 'system:2:removed');
+
+  // updateBlueprint saves isRemoved accurately
+  const bp = updateBlueprint({
+    prevBlueprint: createEmptyBlueprint('h6'),
+    epochId: 'h6',
+    hunks: [removedLore, addedLore],
+    decisions: [
+      { action: 'ignore_keep_frozen', actionConfidence: 0.95, boundaryLevel: 'L4_message' },
+      { action: 'relocate_to_tail', actionConfidence: 0.95, boundaryLevel: 'L4_message' },
+    ],
+    windowTurns: 3,
+    hunkTrajectories: { r1: { observedInRecentTurns: 3 }, a1: { observedInRecentTurns: 3 } },
+  });
+  assert.equal(bp.slots['system:2:DragonLore:removed'].isRemoved, true);
+  assert.equal(bp.slots['system:2:DragonLore'].isRemoved, false);
+
+  // Explicit isRemoved mismatch rejects reuse even if placed under the same key
+  const mismatchedBp = createEmptyBlueprint('h6-mismatch');
+  mismatchedBp.slots['system:2:DragonLore'] = {
+    action: 'ignore_keep_frozen',
+    boundaryLevel: 'L4_message',
+    confidence: 0.95,
+    learnedFromTurns: 3,
+    isRemoved: true,
+  };
+  assert.equal(matchHunksAgainstBlueprint([addedLore], mismatchedBp, DEFAULT_SETTINGS).hunksNeedingJev.length, 1);
+
+  // Legacy v0.6.19 blueprint (isRemoved undefined + ignore_keep_frozen) must NOT suppress non-removed hunk
+  const legacyBp = createEmptyBlueprint('h6-legacy');
+  legacyBp.slots['system:2:DragonLore'] = {
+    action: 'ignore_keep_frozen',
+    boundaryLevel: 'L4_message',
+    confidence: 0.95,
+    learnedFromTurns: 3,
+  };
+  legacyBp.slots['system:2:removed'] = {
+    action: 'ignore_keep_frozen',
+    boundaryLevel: 'L4_message',
+    confidence: 0.95,
+    learnedFromTurns: 3,
+  };
+  const mLegacyAdded = matchHunksAgainstBlueprint([addedLore], legacyBp, DEFAULT_SETTINGS);
+  assert.equal(mLegacyAdded.reusedDecisionsByIndex.size, 0);
+  assert.equal(mLegacyAdded.hunksNeedingJev.length, 1);
+
+  const mLegacyRemoved = matchHunksAgainstBlueprint([removedPlain], legacyBp, DEFAULT_SETTINGS);
+  assert.equal(mLegacyRemoved.reusedDecisionsByIndex.size, 1);
+  assert.equal(mLegacyRemoved.hunksNeedingJev.length, 0);
+});

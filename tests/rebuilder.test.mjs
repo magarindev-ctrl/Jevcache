@@ -9,7 +9,7 @@ import {
 } from '../src/rebuilder.js';
 import {
   CONTINUE_SENTINEL, DELTA_MSG_NAME, promotePreChatMessages,
-  cutsVerifiedChatTurn, partitionMessages, historyTokens,
+  cutsVerifiedChatTurn, partitionMessages, historyTokens, validateTailPlan,
 } from '../src/scope.js';
 
 function makeMockJev(overrides = {}) {
@@ -5420,6 +5420,808 @@ test('v0.6.5-B4: Call #3 uses selected memory savings and projected ledger usage
   assert.ok(near.delta < 1200 && near.savings < 350);
   assert.equal(near.total, 2636 * 0.75);
   assert.deepEqual(near.calls, [[3, 2]]);
+});
+
+test('v0.7.0-H1: invalidating a dynamicAppend tailPlan triggers tail_plan_invalidated rebase instead of duplicating or leaking', async () => {
+  const mkHeavyCard = (extra = '') =>
+    `<DynMem>\n${Array.from(
+      { length: 130 },
+      (_, i) => `- [Dynamic Item ${i}] World simulation state chronicle record ${i} covering guild alliances and logistics.`
+    ).join('\n')}${extra ? `\n${extra}` : ''}\n</DynMem>`;
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3']);
+  const settings = { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false };
+  const makeRaw = (turns, cardExtra = '', cardWithCacheControl = false) => [
+    { role: 'system', content: LONG_STATIC_SYSTEM },
+    ...turns,
+    {
+      role: 'system',
+      content: mkHeavyCard(cardExtra),
+      ...(cardWithCacheControl ? { cache_control: { type: 'ephemeral' } } : {}),
+    },
+    { role: 'user', content: 'Tiny post directive' },
+  ];
+
+  const mockLayout = async ({ candidateSlots }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: candidateSlots.map((s) => ({
+      negOffset: s.negOffset,
+      action: s.estimatedTokens >= 800 ? 'freeze_base_and_diff' : 'keep_at_tail',
+      hoistRole: 'keep_role',
+      actionConfidence: 0.9,
+      recencyProb: 0.3,
+    })),
+  });
+
+  // Turn 0: light post (no tailPlan yet)
+  const r0 = await processRequestTurn({
+    scopeKey: 'v070-h1',
+    currRawMessages: [
+      { role: 'system', content: LONG_STATIC_SYSTEM },
+      { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+      { role: 'user', content: 'Tiny post directive' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  assert.equal(r0.nextScopeState.tailPlan, null);
+
+  // Turn 1: heavy card dynamically append-frozen (dynamicAppend: true, prevInsertedTailCount === 0)
+  const r1 = await processRequestTurn({
+    scopeKey: 'v070-h1',
+    currRawMessages: makeRaw([
+      { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'hi there' },
+      { role: 'user', memo: 'u2', removable: true, content: 'continue' },
+    ]),
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.ok(r1.nextScopeState.frozenTailSlots.length > 0);
+  assert.equal(r1.nextScopeState.frozenTailSlots.every((s) => s.dynamicAppend), true);
+
+  // Turn 2: newly added cache_control on that dynamically frozen slot invalidates tailPlan -> auto_rebase('tail_plan_invalidated')
+  const r2 = await processRequestTurn({
+    scopeKey: 'v070-h1',
+    currRawMessages: makeRaw(
+      [
+        { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+        { role: 'assistant', memo: 'a1', removable: true, content: 'hi there' },
+        { role: 'user', memo: 'u2', removable: true, content: 'continue' },
+        { role: 'assistant', memo: 'a2', removable: true, content: 'next reply' },
+        { role: 'user', memo: 'u3', removable: true, content: 'third turn' },
+      ],
+      '- [Dynamic Item 999] Updated',
+      true
+    ),
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'auto_rebase');
+  assert.equal(r2.reason, 'tail_plan_invalidated');
+});
+
+test('v0.7.0-A3: simultaneous body edit + cache_control on Continue returns continue_passthrough_unchanged_state without mutating state', async () => {
+  const mkHeavyCard = (tag) =>
+    `<DynMem>\n${Array.from(
+      { length: 130 },
+      (_, i) => `- [Archive ${i}] Persistent world context entry ${i} (${tag}).`
+    ).join('\n')}\n</DynMem>`;
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const settings = { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false };
+  const mockLayout = async ({ candidateSlots }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: candidateSlots.map((s) => ({
+      negOffset: s.negOffset,
+      action: s.estimatedTokens >= 800 ? 'freeze_base_and_diff' : 'keep_at_tail',
+      hoistRole: 'keep_role',
+      actionConfidence: 0.9,
+      recencyProb: 0.3,
+    })),
+  });
+  const baseRaw = [
+    { role: 'system', content: LONG_STATIC_SYSTEM },
+    { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+    { role: 'assistant', memo: 'a1', removable: true, content: 'first reply' },
+    { role: 'user', memo: 'u2', removable: true, content: 'next question' },
+    { role: 'system', content: mkHeavyCard('v1') },
+    { role: 'user', content: 'Tiny directive' },
+  ];
+  const r0 = await processRequestTurn({
+    scopeKey: 'v070-a3',
+    currRawMessages: baseRaw,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  assert.ok(r0.nextScopeState.tailPlan);
+  assert.ok(r0.nextScopeState.frozenTailSlots.length > 0);
+
+  // Continue with BOTH body edit AND cache_control on the frozen slot
+  const contRaw = [
+    { role: 'system', content: LONG_STATIC_SYSTEM },
+    { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+    { role: 'assistant', memo: 'a1', removable: true, content: 'first reply' },
+    { role: 'user', memo: 'u2', removable: true, content: 'next question' },
+    { role: 'system', content: mkHeavyCard('v2-edited'), cache_control: { type: 'ephemeral' } },
+    { role: 'user', content: 'Tiny directive' },
+    { role: 'user', content: CONTINUE_SENTINEL },
+  ];
+  const rCont = await processRequestTurn({
+    scopeKey: 'v070-a3',
+    currRawMessages: contRaw,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(rCont.outcome, 'continue_transient');
+  assert.equal(rCont.reason, 'continue_passthrough_unchanged_state');
+  assert.equal(rCont.prefixPreserved, false);
+  assert.deepEqual(rCont.messages, contRaw);
+  assert.equal(rCont.nextScopeState, r0.nextScopeState);
+});
+
+test('v0.7.0-H2+A1: sliding trim ignores trimmed images, moved post detects newly added images (not text-only), and maxChangeRatio 0.95 still resets on added image', async () => {
+  const settings = { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false };
+  const imgA = [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAA' } }];
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const preChat = [
+    { role: 'system', content: LONG_STATIC_SYSTEM },
+    { role: 'system', memo: 'NewChat', content: '[Start a new chat]' },
+  ];
+
+  // 1. Sliding window with multimodal image inside the trimmed chat turns does NOT trigger multimodal_changed
+  const rSlide0 = await processRequestTurn({
+    scopeKey: 'v070-h2-slide',
+    currRawMessages: [
+      ...preChat,
+      { role: 'user', memo: 'u1', removable: true, content: 'turn 1 with img', multimodals: imgA },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'reply 1' },
+      { role: 'user', memo: 'u2', removable: true, content: 'turn 2' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  const rSlide1 = await processRequestTurn({
+    scopeKey: 'v070-h2-slide',
+    currRawMessages: [
+      ...preChat,
+      { role: 'user', memo: 'u2', removable: true, content: 'turn 2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'reply 2' },
+      { role: 'user', memo: 'u3', removable: true, content: 'turn 3' },
+    ],
+    prevScopeState: rSlide0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.notEqual(rSlide1.reason, 'multimodal_changed');
+  assert.equal(rSlide1.prefixPreserved, true);
+
+  // 2. Moved post: text-only edit does NOT trigger multimodal_changed, newly added image DOES
+  const mkPost = (body, multimodals = null) => ({
+    role: 'system',
+    content: body,
+    ...(multimodals ? { multimodals } : {}),
+  });
+  const rMove0 = await processRequestTurn({
+    scopeKey: 'v070-h2-move',
+    currRawMessages: [
+      { role: 'system', content: LONG_STATIC_SYSTEM },
+      { role: 'user', memo: 'u1', removable: true, content: 'opening turn 0' },
+      mkPost('[Memory Card] baseline text only content'),
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  const rMoveText = await processRequestTurn({
+    scopeKey: 'v070-h2-move',
+    currRawMessages: [
+      { role: 'system', content: LONG_STATIC_SYSTEM },
+      { role: 'user', memo: 'u1', removable: true, content: 'opening turn 0' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'reply turn 0' },
+      { role: 'user', memo: 'u2', removable: true, content: 'turn 1' },
+      mkPost('[Memory Card] edited text only content'),
+    ],
+    prevScopeState: rMove0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.notEqual(rMoveText.reason, 'multimodal_changed');
+
+  const rMoveImg = await processRequestTurn({
+    scopeKey: 'v070-h2-move',
+    currRawMessages: [
+      { role: 'system', content: LONG_STATIC_SYSTEM },
+      { role: 'user', memo: 'u1', removable: true, content: 'opening turn 0' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'reply turn 0' },
+      { role: 'user', memo: 'u2', removable: true, content: 'turn 1' },
+      mkPost('[Memory Card] baseline text only content', imgA),
+    ],
+    prevScopeState: rMove0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(rMoveImg.outcome, 'auto_rebase');
+  assert.equal(rMoveImg.reason, 'multimodal_changed');
+
+  // 3. A1: even with maxChangeRatio: 0.95, adding an image to an existing text message resets with change_ratio_exceeded
+  const highRatioSettings = {
+    ...DEFAULT_SETTINGS,
+    dynamicLorebookIsolation: false,
+    maxChangeRatio: 0.95,
+  };
+  const rA1_0 = await processRequestTurn({
+    scopeKey: 'v070-a1',
+    currRawMessages: [
+      { role: 'system', content: LONG_STATIC_SYSTEM.repeat(5) },
+      { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: highRatioSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  const rA1_1 = await processRequestTurn({
+    scopeKey: 'v070-a1',
+    currRawMessages: [
+      { role: 'system', content: LONG_STATIC_SYSTEM.repeat(5) },
+      { role: 'user', memo: 'u1', removable: true, content: 'hello', multimodals: imgA },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'reply' },
+      { role: 'user', memo: 'u2', removable: true, content: 'next' },
+    ],
+    prevScopeState: rA1_0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: highRatioSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(rA1_1.outcome, 'auto_rebase');
+  assert.equal(rA1_1.reason, 'change_ratio_exceeded');
+  assert.equal(rA1_1.diffSummary.multimodalPenaltyCount, 1);
+});
+
+test('v0.7.0-A2+M3: sendChatAsSystem + Depth-1 tail card validates without tail_plan_invalidated loop while cutting an earlier system turn fails', () => {
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const depthOneCard = {
+    role: 'assistant',
+    content: '<Memory Context>\nScene details and ongoing world notes.\n</Memory Context>',
+  };
+  const postSysCard = {
+    role: 'system',
+    content: '[Depth Note] Keep pacing tight and descriptive across every scene.',
+  };
+  const tailPlan = {
+    version: 1,
+    source: 'native_post',
+    postCount: 3,
+    slots: [
+      {
+        negOffset: 2,
+        role: 'system',
+        action: 'freeze_base_and_diff',
+        estimatedTokens: 300,
+        signature: {
+          headText: '[Depth Note] Keep pacing tight and descriptive across every scene.',
+          tailText: '[Depth Note] Keep pacing tight and descriptive across every scene.',
+          chars: postSysCard.content.length,
+        },
+      },
+    ],
+  };
+  const rawDepthOne = [
+    { role: 'system', content: LONG_STATIC_SYSTEM },
+    { role: 'system', memo: 'NewChat', content: '[Start a new chat]' },
+    { role: 'system', memo: 'u1', removable: true, content: 'user: hello' },
+    { role: 'system', memo: 'a1', removable: true, content: 'assistant: reply' },
+    depthOneCard,
+    postSysCard,
+    { role: 'system', memo: 'u2', removable: true, content: 'user: next prompt' },
+  ];
+  // fixedPostCount === 3 (depthOneCard + postSysCard + active u2): skipping chatEnd allows valid plan!
+  assert.equal(
+    validateTailPlan(tailPlan, rawDepthOne, 3, { chatMessageIds: chatIds }),
+    true
+  );
+
+  // Cutting an earlier real systemized chat turn (a1 at index 3 when postCount=4) is still rejected!
+  assert.equal(
+    validateTailPlan({ ...tailPlan, postCount: 4 }, rawDepthOne, 4, { chatMessageIds: chatIds }),
+    false
+  );
+});
+
+test('v0.7.0-M2: lorebook_pool_limit exits early before Call #1/#2/#3 (with and without post) and still optimizes the reset epoch', async () => {
+  const loreA = 'ChronicleA detail record. '.repeat(60);
+  const loreB = 'ChronicleB detail record. '.repeat(60);
+  const entries = [
+    { id: 'c1', comment: 'Chronicle A', content: loreA, alwaysActive: false },
+    { id: 'c2', comment: 'Chronicle B', content: loreB, alwaysActive: false },
+  ];
+  const makePost = (withPost) =>
+    withPost
+      ? [
+          {
+            role: 'system',
+            content: `<HeavyPost>\n${Array.from(
+              { length: 130 },
+              (_, i) => `- [Post Entry ${i}] Static heavy background context record ${i}.`
+            ).join('\n')}\n</HeavyPost>`,
+          },
+          { role: 'user', content: 'tiny directive' },
+        ]
+      : [];
+
+  for (const withPost of [false, true]) {
+    const calls = [];
+    const evalLayout = async ({ candidateSlots }) => {
+      calls.push('layout');
+      return {
+        ok: true,
+        callCount: 1,
+        decisions: candidateSlots.map((s) => ({
+          negOffset: s.negOffset,
+          action: s.estimatedTokens >= 800 ? 'freeze_base_and_diff' : 'keep_at_tail',
+          hoistRole: 'keep_role',
+          actionConfidence: 0.9,
+          recencyProb: 0.3,
+        })),
+      };
+    };
+    const evalJev = async ({ hunks }) => {
+      calls.push('diff');
+      return {
+        ok: true,
+        callCount: 1,
+        decisions: hunks.map((h) => ({
+          hunkId: h.id,
+          action: 'relocate_to_tail',
+          actionConfidence: 0.9,
+          boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+          sourceCategory: 'status_tracker',
+          contradictionProb: 0.2,
+          priorityScore: 1,
+        })),
+      };
+    };
+    const evalRefine = async () => {
+      calls.push('refine');
+      return { ok: true, callCount: 1, decisions: [] };
+    };
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      dynamicLorebookIsolation: true,
+      lorebookPoolMinTokens: 100,
+      maxLorebookPoolTokens: 20000,
+      maxLorebookPoolEntries: 1,
+    };
+    const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+    const sliceChat = (n) => {
+      const chat = [{ role: 'user', memo: 'u1', removable: true, content: 'user 1' }];
+      for (let i = 2; i <= n; i++) {
+        chat.push(
+          { role: 'assistant', memo: `a${i - 1}`, removable: true, content: `reply ${i - 1}` },
+          { role: 'user', memo: `u${i}`, removable: true, content: `user ${i}` }
+        );
+      }
+      return chat;
+    };
+    const turn = async (n, loreMsg, prevState, sysContent = LONG_STATIC_SYSTEM, includePost = false) =>
+      processRequestTurn({
+        scopeKey: `v070-m2-${withPost}`,
+        currRawMessages: [
+          { role: 'system', content: sysContent },
+          { role: 'system', content: loreMsg },
+          ...sliceChat(n),
+          ...makePost(includePost),
+        ],
+        prevScopeState: prevState,
+        chatMessageIds: chatIds,
+        lorebookEntries: entries,
+        settings,
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: evalJev,
+        evaluateTailLayoutFn: evalLayout,
+        evaluateTailRefinementFn: evalRefine,
+        nowMs: 1000 * n,
+      });
+
+    // Promote c1 on turn 2, observe c2 on turn 3, exceed pool limit on turn 4
+    let r = await turn(1, loreA, null);
+    r = await turn(2, loreA, r.nextScopeState);
+    assert.equal(r.diag.lorebookPoolPromoted, 1);
+    r = await turn(3, loreB, r.nextScopeState);
+    calls.length = 0;
+
+    // On turn 4 (with a prefix edit so Call #2 would otherwise run), M2 exits before Call #1/#2/#3;
+    // when heavy post is present on the new epoch, reset('lorebook_pool_limit') still runs Call #1!
+    r = await turn(4, loreB, r.nextScopeState, `${LONG_STATIC_SYSTEM}\nStatus: turn 4 edit`, withPost);
+    assert.equal(r.outcome, 'auto_rebase');
+    assert.equal(r.reason, 'lorebook_pool_limit');
+    assert.equal(calls.includes('diff'), false, `withPost=${withPost}: Call #2 must not run before pool_limit reset`);
+    assert.equal(calls.includes('refine'), false, `withPost=${withPost}: Call #3 must not run before pool_limit reset`);
+    assert.deepEqual(calls, withPost ? ['layout'] : []);
+  }
+});
+
+test('v0.7.0-H5: shifted prefix tail ledger keys use shifted-<offset> without mutating hunk.messageIndex', async () => {
+  const mkMemory = (items) =>
+    `[Memory]\n${items.map((x) => `- [Episode ${x}] Detailed archival note ${x} for the guild watch and northern road.`).join('\n')}`;
+  const baseMemItems = Array.from({ length: 30 }, (_, i) => i + 1);
+  const baseTailMem = Array.from(
+    { length: 28 },
+    (_, i) => `[Long Memory #${i}] Archival chronicle record ${i} with immutable background context for character motivation, district alliances, and plot history across the northern border.`
+  );
+  const makeRaw = (pastTurns, memItems, tailMem) => [
+    { role: 'system', content: '<policy>Platform Rules</policy>\n' + LONG_STATIC_SYSTEM.repeat(4) },
+    { role: 'system', content: 'Worldbook lore block\n' + 'Lore. '.repeat(80) },
+    ...pastTurns,
+    { role: 'system', content: '[Depth Card A] Static rule A '.repeat(5) },
+    { role: 'system', content: '[Depth Card B] Static rule B '.repeat(5) },
+    { role: 'user', content: '[Depth Card C] Anchor note' },
+    { role: 'user', removable: true, content: mkMemory(memItems) },
+    { role: 'user', content: 'Post card 1 (138 tok). '.repeat(14) },
+    { role: 'system', content: '<JevNameLine>Names</JevNameLine>' },
+    { role: 'system', content: `<RollingTail>\n${tailMem.join('\n\n')}\n</RollingTail>` },
+    { role: 'user', content: 'Tiny post directive' },
+  ];
+  const seenHunks = [];
+  const evalLayout = async ({ candidateSlots }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: candidateSlots.map((s) => ({
+      negOffset: s.negOffset,
+      action: s.estimatedTokens >= 800 ? 'freeze_base_and_diff' : 'keep_at_tail',
+      hoistRole: s.estimatedTokens >= 800 ? 'system' : 'keep_role',
+      actionConfidence: 0.9,
+      recencyProb: 0.3,
+    })),
+  });
+  const evalJev = async ({ hunks }) => {
+    seenHunks.push(...hunks.map((h) => ({ ...h })));
+    return {
+      ok: true,
+      callCount: 1,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.92,
+        boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+        sourceCategory: 'memory_summary',
+        contradictionProb: 0.25,
+        priorityScore: 1,
+      })),
+    };
+  };
+  const r0 = await processRequestTurn({
+    scopeKey: 'v070-h5',
+    currRawMessages: makeRaw(
+      [
+        { role: 'system', content: 'user: turn 0' },
+        { role: 'system', content: 'assistant: reply 0' },
+      ],
+      baseMemItems,
+      baseTailMem
+    ),
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: evalJev,
+    evaluateTailLayoutFn: evalLayout,
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'v070-h5',
+    currRawMessages: makeRaw(
+      [
+        { role: 'system', content: 'user: turn 0' },
+        { role: 'system', content: 'assistant: reply 0' },
+        { role: 'system', content: 'assistant: BRAND_NEW_REPLY_TURN_1' },
+        { role: 'user', content: 'BRAND_NEW_USER_TURN_1' },
+      ],
+      [...baseMemItems, 31],
+      [...baseTailMem, '[Long Memory #99] Brand new archival entry from turn 1.']
+    ),
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: evalJev,
+    evaluateTailLayoutFn: evalLayout,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  const shiftedHunk = seenHunks.find((h) => h.shiftedPrefixTailOffset > 0);
+  assert.ok(shiftedHunk, 'expected a shiftedPrefixTailOffset hunk');
+  // In raw1, [Memory] keeps numeric messageIndex while its ledger key uses shifted-<offset>.
+  assert.equal(typeof shiftedHunk.messageIndex, 'number');
+  const ledgerKeys = (r1.nextScopeState.ledger.turns || []).flatMap((t) =>
+    (t.items || []).map((it) => it.key)
+  );
+  const shiftedKey = ledgerKeys.find((k) => k.includes(`:shifted-${shiftedHunk.shiftedPrefixTailOffset}:`));
+  assert.ok(shiftedKey, `expected ledger key with shifted-${shiftedHunk.shiftedPrefixTailOffset}, got ${JSON.stringify(ledgerKeys)}`);
+});
+
+test('v0.7.0-A3-residual: unchanged frozen card followed by trailing CONTINUE_SENTINEL passes through without duplicating, calling Jev, or mutating state', async () => {
+  const mkHeavyCard = () =>
+    `<DynMem>\n${Array.from(
+      { length: 130 },
+      (_, i) => `- [Archive ${i}] Persistent world context entry ${i} for continue sentinel check.`
+    ).join('\n')}\n</DynMem>`;
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const settings = { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false };
+  let jevCalls = 0;
+  const mockLayout = async ({ candidateSlots }) => {
+    jevCalls += 1;
+    return {
+      ok: true,
+      callCount: 1,
+      decisions: candidateSlots.map((s) => ({
+        negOffset: s.negOffset,
+        action: s.estimatedTokens >= 800 ? 'freeze_base_and_diff' : 'keep_at_tail',
+        hoistRole: 'keep_role',
+        actionConfidence: 0.9,
+        recencyProb: 0.3,
+      })),
+    };
+  };
+  const mockJev = async ({ hunks }) => {
+    jevCalls += 1;
+    return makeMockJev()({ hunks });
+  };
+  const baseRaw = [
+    { role: 'system', content: LONG_STATIC_SYSTEM },
+    { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+    { role: 'assistant', memo: 'a1', removable: true, content: 'first reply' },
+    { role: 'user', memo: 'u2', removable: true, content: 'next question' },
+    { role: 'system', content: mkHeavyCard() },
+    { role: 'user', content: 'Tiny directive' },
+  ];
+  const r0 = await processRequestTurn({
+    scopeKey: 'v070-a3-unchanged',
+    currRawMessages: baseRaw,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: mockJev,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  assert.ok(r0.nextScopeState.frozenTailSlots.length > 0);
+  jevCalls = 0;
+
+  const contRaw = [...baseRaw, { role: 'user', content: CONTINUE_SENTINEL }];
+  const rCont = await processRequestTurn({
+    scopeKey: 'v070-a3-unchanged',
+    currRawMessages: contRaw,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: mockJev,
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(rCont.outcome, 'continue_transient');
+  assert.equal(rCont.reason, 'continue_passthrough_unchanged_state');
+  assert.equal(rCont.prefixPreserved, false);
+  assert.equal(jevCalls, 0);
+  assert.equal(rCont.nextScopeState, r0.nextScopeState);
+  assert.equal(
+    rCont.messages.filter((m) => String(m.content || '').includes('<DynMem>')).length,
+    1
+  );
+  assert.deepEqual(rCont.messages, contRaw);
+});
+
+test('v0.7.0-H1-residual: identical dynamic card changing role system -> user invalidates tailPlan while genuine disappearance stays valid', async () => {
+  const mkHeavyCard = () =>
+    `<DynMem>\n${Array.from(
+      { length: 130 },
+      (_, i) => `- [Dynamic Item ${i}] World simulation state chronicle record ${i} covering guild alliances and logistics.`
+    ).join('\n')}\n</DynMem>`;
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3']);
+  const settings = { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false };
+  const mockLayout = async ({ candidateSlots }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: candidateSlots.map((s) => ({
+      negOffset: s.negOffset,
+      action: s.estimatedTokens >= 800 ? 'freeze_base_and_diff' : 'keep_at_tail',
+      hoistRole: 'keep_role',
+      actionConfidence: 0.9,
+      recencyProb: 0.3,
+    })),
+  });
+  const baseCard = { role: 'system', content: mkHeavyCard() };
+  const makeTurns = (list) => list;
+
+  // Turn 0: light post
+  const r0 = await processRequestTurn({
+    scopeKey: 'v070-h1-role',
+    currRawMessages: [
+      { role: 'system', content: LONG_STATIC_SYSTEM },
+      { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+      { role: 'user', content: 'Tiny post directive' },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+
+  // Turn 1: heavy dynamicAppend card frozen as role: 'system'
+  const r1 = await processRequestTurn({
+    scopeKey: 'v070-h1-role',
+    currRawMessages: [
+      { role: 'system', content: LONG_STATIC_SYSTEM },
+      ...makeTurns([
+        { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+        { role: 'assistant', memo: 'a1', removable: true, content: 'hi there' },
+        { role: 'user', memo: 'u2', removable: true, content: 'continue' },
+      ]),
+      baseCard,
+      { role: 'user', content: 'Tiny post directive' },
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(r1.nextScopeState.frozenTailSlots.length, 1);
+  assert.equal(r1.nextScopeState.frozenTailSlots[0].dynamicAppend, true);
+
+  // Genuine disappearance (card absent): tailPlan stays valid!
+  assert.equal(
+    validateTailPlan(
+      r1.nextScopeState.tailPlan,
+      [
+        { role: 'system', content: LONG_STATIC_SYSTEM },
+        { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+        { role: 'assistant', memo: 'a1', removable: true, content: 'hi there' },
+        { role: 'user', memo: 'u2', removable: true, content: 'continue' },
+        { role: 'user', content: 'Tiny post directive' },
+      ],
+      1,
+      { chatMessageIds: chatIds, activeNeg: 2 }
+    ),
+    true
+  );
+
+  // Role change system -> user with identical content: must invalidate and rebase (no duplicate/double-freeze)!
+  const r2 = await processRequestTurn({
+    scopeKey: 'v070-h1-role',
+    currRawMessages: [
+      { role: 'system', content: LONG_STATIC_SYSTEM },
+      { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'hi there' },
+      { role: 'user', memo: 'u2', removable: true, content: 'continue' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'next reply' },
+      { role: 'user', memo: 'u3', removable: true, content: 'third turn' },
+      { role: 'user', content: baseCard.content },
+      { role: 'user', content: 'Tiny post directive' },
+    ],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 3000,
+  });
+  assert.equal(r2.outcome, 'auto_rebase');
+  assert.equal(r2.reason, 'tail_plan_invalidated');
+  assert.equal(
+    r2.messages.filter((m) => String(m.content || '').includes('<DynMem>')).length,
+    1
+  );
+  assert.equal(r2.nextScopeState.frozenTailSlots.length, 1);
+  assert.equal(r2.nextScopeState.frozenTailSlots[0].role, 'user');
+});
+
+test('v0.7.0-H2-residual: shrinking sliding window (drop 4, append 2) preserves unchanged post image without false multimodal rebase', async () => {
+  const settings = { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false };
+  const imgA = [{ type: 'image_url', image_url: { url: 'data:image/png;base64,SHRINK' } }];
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5']);
+  const preChat = [
+    { role: 'system', content: LONG_STATIC_SYSTEM },
+    { role: 'system', memo: 'NewChat', content: '[Start a new chat]' },
+  ];
+  const postImg = { role: 'system', content: '[Visual Anchor]', multimodals: imgA };
+
+  const r0 = await processRequestTurn({
+    scopeKey: 'v070-h2-shrink',
+    currRawMessages: [
+      ...preChat,
+      { role: 'user', memo: 'u1', removable: true, content: 'turn 1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'reply 1' },
+      { role: 'user', memo: 'u2', removable: true, content: 'turn 2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'reply 2' },
+      { role: 'user', memo: 'u3', removable: true, content: 'turn 3' },
+      { role: 'assistant', memo: 'a3', removable: true, content: 'reply 3' },
+      { role: 'user', memo: 'u4', removable: true, content: 'turn 4' },
+      postImg,
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+
+  // Drop 4 (u1, a1, u2, a2) and append 2 (a4, u5) => growth = -2, unchanged postImg moved 9 -> 7
+  const r1 = await processRequestTurn({
+    scopeKey: 'v070-h2-shrink',
+    currRawMessages: [
+      ...preChat,
+      { role: 'user', memo: 'u3', removable: true, content: 'turn 3' },
+      { role: 'assistant', memo: 'a3', removable: true, content: 'reply 3' },
+      { role: 'user', memo: 'u4', removable: true, content: 'turn 4' },
+      { role: 'assistant', memo: 'a4', removable: true, content: 'reply 4' },
+      { role: 'user', memo: 'u5', removable: true, content: 'turn 5' },
+      postImg,
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.notEqual(r1.reason, 'multimodal_changed');
+  assert.equal(r1.prefixPreserved, true);
 });
 
 

@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.6.19
+//@display-name Jevcache v0.7.0
 //@api 3.0
-//@version 0.6.19
+//@version 0.7.0
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.6.19';
+const VERSION = '0.7.0';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -537,6 +537,20 @@ function createStorage(api) {
     scopeSkipped: false,
   };
 
+  function isQuotaError(err) {
+    if (!err) return false;
+    const name = typeof err === 'object' ? String(err.name || '') : '';
+    const code = typeof err === 'object' ? err.code : undefined;
+    const msg = typeof err === 'object' ? String(err.message || '') : String(err);
+    return (
+      name === 'QuotaExceededError' ||
+      name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+      code === 22 ||
+      code === 1014 ||
+      /quota/i.test(msg)
+    );
+  }
+
   function enqueue(fn) {
     const next = writeChain.then(fn, fn);
     writeChain = next.catch(() => {});
@@ -672,8 +686,15 @@ function createStorage(api) {
       const normalized = normalizeSettings(next);
       if (!normalized.debugLogging) optedOut = true;
       return enqueue(async () => {
-        diag.lastSettingsWriteFailed = !(await writePluginJson(STORAGE_KEYS.settings, normalized));
-        if (!diag.lastSettingsWriteFailed) {
+        let ok = false;
+        try {
+          ok = await writePluginJson(STORAGE_KEYS.settings, normalized);
+        } catch {
+          diag.pluginWriteFailureCount += 1;
+          ok = false;
+        }
+        diag.lastSettingsWriteFailed = !ok;
+        if (ok) {
           optedOut = !normalized.debugLogging;
         }
         return normalized;
@@ -717,7 +738,50 @@ function createStorage(api) {
           turnCount: Array.isArray(payload.ledger?.turns) ? payload.ledger.turns.length : 0,
         };
 
-        // Enforce LRU cap (MAX_SCOPES)
+        const failSkip = async () => {
+          diag.scopeSkipped = true;
+          delete scopes[scopeKey];
+          await removeLocalKey(scopeStorageKey(scopeKey)).catch(() => {});
+          await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes }).catch(() => {});
+          return null;
+        };
+
+        const targetKey = scopeStorageKey(scopeKey);
+        let saved = false;
+        try {
+          await writeLocalJson(targetKey, payload);
+          saved = true;
+        } catch (err) {
+          if (!isQuotaError(err)) throw err;
+          if (payload.beforeLastTurn != null) {
+            payload.beforeLastTurn = null;
+            try {
+              await writeLocalJson(targetKey, payload);
+              saved = true;
+            } catch (retryErr) {
+              if (!isQuotaError(retryErr)) throw retryErr;
+            }
+          }
+          if (!saved) {
+            const oldestOthers = Object.entries(scopes)
+              .filter(([k]) => k !== scopeKey)
+              .sort((a, b) => String(a[1]?.updatedAt || '').localeCompare(String(b[1]?.updatedAt || '')))
+              .map(([k]) => k);
+            for (const oldKey of oldestOthers) {
+              delete scopes[oldKey];
+              await removeLocalKey(scopeStorageKey(oldKey)).catch(() => {});
+              try {
+                await writeLocalJson(targetKey, payload);
+                saved = true;
+                break;
+              } catch (retryErr) {
+                if (!isQuotaError(retryErr)) throw retryErr;
+              }
+            }
+          }
+          if (!saved) return failSkip();
+        }
+        // Enforce LRU cap (MAX_SCOPES) only after the new scope write succeeds.
         const sortedKeys = Object.entries(scopes)
           .sort((a, b) => String(b[1]?.updatedAt || '').localeCompare(String(a[1]?.updatedAt || '')))
           .map(([k]) => k);
@@ -726,9 +790,12 @@ function createStorage(api) {
           delete scopes[oldKey];
           await removeLocalKey(scopeStorageKey(oldKey));
         }
-
-        await writeLocalJson(scopeStorageKey(scopeKey), payload);
-        await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+        try {
+          await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+        } catch (idxErr) {
+          if (isQuotaError(idxErr)) return failSkip();
+          throw idxErr;
+        }
         return payload;
       });
     },
@@ -2055,7 +2122,6 @@ async function testJevConnection({ apiKey, settings, fetchFn = null, api = null 
   // ===== src/scope.js =====
 const CONTINUE_SENTINEL = '[Continue the last response]';
 const DELTA_MSG_NAME = '__jevcache_delta__';
-
 const NON_CHAT_MEMOS = new Set([
   'NewChat',
   'NewChatExample',
@@ -2304,10 +2370,11 @@ function systemStart(list, ids, marker) {
   return list.length;
 }
 
-function cutsSystemTurn(list, count, chatMessageIds = null) {
+function cutsSystemTurn(list, count, chatMessageIds = null, exceptIdx = -1) {
   const start = systemStart(list, chatMessageIds, list.findIndex(isNewChatMarker));
   const from = Math.max(start, list.length - count);
   for (let i = from; i < list.length; i++) {
+    if (i === exceptIdx) continue;
     if (isSystemizedChatTurn(list[i], chatMessageIds)) return true;
   }
   return false;
@@ -4028,7 +4095,10 @@ function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = null) {
   }
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
   if (curr.length <= postCount + 1) return false;
-  if (cutsSystemTurn(curr, postCount)) return false;
+  const currPart = partitionMessages(curr, ctx?.chatMessageIds || null, ctx?.chatMeta || null);
+  const exceptIdx =
+    currPart.fixedPostCount > 0 && currPart.fixedPostCount === postCount ? currPart.chatEnd : -1;
+  if (cutsSystemTurn(curr, postCount, ctx?.chatMessageIds || null, exceptIdx)) return false;
 
   const activeSlots = tailPlan.slots.filter(
     (s) => s && (s.action === 'hoist_static_to_prefix' || s.action === 'freeze_base_and_diff')
@@ -4067,6 +4137,14 @@ function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = null) {
         (!s.signature?.headText || scoreTailSlotSignature(s.signature, m) >= 0.45)
     );
     if (lockedStillPresent) return false;
+    const roleChangedStillPresent = postSlice.some(
+      (m, idx) =>
+        !matchInfo.matchedPostIndices.has(idx) &&
+        m?.role !== s.role &&
+        Boolean(s.signature?.headText) &&
+        scoreTailSlotSignature(s.signature, m) >= 0.65
+    );
+    if (roleChangedStillPresent) return false;
   }
 
   if (
@@ -5290,8 +5368,9 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
           (!/^assistant:/i.test(trimmed) && (run.length - cut) % 2 === 0)));
 
     if (boundary && unique(keys[cut]) === cut) {
+      const dropTokens = sizes.slice(from, cut).reduce((n, t) => n + t, 0);
+      const retainedTokens = sizes.slice(cut).reduce((n, t) => n + t, 0);
       if (!slide && projected <= budget) {
-        const dropTokens = sizes.slice(from, cut).reduce((n, t) => n + t, 0);
         if (dropTokens < budget * 0.10) {
           const chats = new Set(part.chatIndices);
           const dominantCard = clean.some(
@@ -5302,13 +5381,41 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
               m?.role === 'user' &&
               messageContentTokens(m) >= budget * 0.50
           );
-          if (dominantCard) return keep(diag('low_saving', slideShift, slideRewritten));
+          if (dominantCard) {
+            return keep({
+              ...diag('low_saving', slideShift, slideRewritten),
+              ...(debug && {
+                from,
+                cut,
+                rawSize,
+                projected,
+                retainedTokens,
+                dropTokens,
+                slide: false,
+              }),
+            });
+          }
         }
       }
       const anchor = { key: keys[cut], pinned, ...(chapters && { chapters }), ...(mixed && { mixed }) };
       if (ord && ord !== 'one') anchor.ord = ord;
       if (step && step !== 1) anchor.step = step;
-      return done(anchor, run.slice(pinned, cut), mixed && debug ? diag('activated', slideShift, slideRewritten) : null);
+      return done(
+        anchor,
+        run.slice(pinned, cut),
+        debug
+          ? {
+              ...diag('activated', slideShift, slideRewritten),
+              from,
+              cut,
+              rawSize,
+              projected: slide ? null : projected,
+              retainedTokens,
+              dropTokens,
+              slide,
+            }
+          : null
+      );
     }
     cut -= 1;
   }
@@ -7534,7 +7641,7 @@ function findEnclosingMarkdownSections(text, start, end) {
 
   const headings = [];
   for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].text.match(/^(#{1,4})\s+(.+)$/);
+    const m = lines[i].text.match(/^(#{1,4})\s+(.+?)\r?$/);
     if (m) {
       headings.push({ lineIdx: i, level: m[1].length, title: m[2].trim(), start: lines[i].start });
     }
@@ -7556,7 +7663,11 @@ function findEnclosingMarkdownSections(text, start, end) {
         break;
       }
     }
-    if (cur.start <= start && secEnd >= end) {
+    let effectiveEnd = end;
+    while (effectiveEnd > start && (text[effectiveEnd - 1] === '\r' || text[effectiveEnd - 1] === '\n')) {
+      effectiveEnd -= 1;
+    }
+    if (cur.start <= start && secEnd >= effectiveEnd) {
       sections.push({
         heading: cur.title,
         level: cur.level,
@@ -8033,6 +8144,16 @@ function alignPrefixMessages(prevPrefix, currPrefix, anchorLastChat = false) {
   // Build exact key for LCS alignment: exact fingerprint, or chat memo ID when both share a chat memo.
   const prevFps = prevPrefix.map(messageFingerprint);
   const currFps = currPrefix.map(messageFingerprint);
+  const prevMemoCounts = new Map();
+  const currMemoCounts = new Map();
+  for (let idx = 0; idx < prevPrefix.length; idx++) {
+    const memo = prevPrefix[idx]?.memo;
+    if (memo) prevMemoCounts.set(memo, (prevMemoCounts.get(memo) || 0) + 1);
+  }
+  for (let idx = 0; idx < currPrefix.length; idx++) {
+    const memo = currPrefix[idx]?.memo;
+    if (memo) currMemoCounts.set(memo, (currMemoCounts.get(memo) || 0) + 1);
+  }
 
   const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
   for (let i = m - 1; i >= 0; i--) {
@@ -8055,7 +8176,12 @@ function alignPrefixMessages(prevPrefix, currPrefix, anchorLastChat = false) {
       j += 1;
     } else if (
       prevPrefix[i]?.role === currPrefix[j]?.role &&
-      ((prevPrefix[i]?.memo && prevPrefix[i].memo === currPrefix[j]?.memo) ||
+      ((prevPrefix[i]?.memo &&
+        prevPrefix[i].memo === currPrefix[j]?.memo &&
+        prevPrefix[i].memo !== 'lorebook' &&
+        !NON_CHAT_MEMOS.has(prevPrefix[i].memo) &&
+        prevMemoCounts.get(prevPrefix[i].memo) === 1 &&
+        currMemoCounts.get(currPrefix[j].memo) === 1) ||
         dp[i + 1][j + 1] >= Math.max(dp[i + 1][j], dp[i][j + 1]))
     ) {
       pairs.push({ kind: 'modified', prevIdx: i, currIdx: j });
@@ -8408,6 +8534,8 @@ function filterReorderedFrozenTailHunks(
   const filtered = [];
   const baselineRefs = [];
   const seenBaselineHashes = new Set();
+  const consumedParaCounts = new Map();
+  const consumedLineCounts = new Map();
   let reorderedSavedChars = 0;
   let reorderedSavedTokens = 0;
   let baselineRefSavedChars = 0;
@@ -8418,6 +8546,7 @@ function filterReorderedFrozenTailHunks(
     const c = delParaCounts.get(para) || 0;
     if (c <= 0) return false;
     delParaCounts.set(para, c - 1);
+    consumedParaCounts.set(para, (consumedParaCounts.get(para) || 0) + 1);
     for (const rawLine of para.split('\n')) {
       const line = rawLine.trim();
       if (estimateTokens(line) >= MIN_REORDER_BLOCK_TOKENS) {
@@ -8426,6 +8555,44 @@ function filterReorderedFrozenTailHunks(
       }
     }
     return true;
+  };
+
+  const stripConsumedBeforeText = (rawBefore) => {
+    const beforeStr = String(rawBefore || '');
+    if (!beforeStr) return { text: '', stripped: false };
+    const paras = splitParagraphsPreserveTrim(beforeStr);
+    const keptParas = [];
+    let stripped = false;
+    for (const para of paras) {
+      const paraTok = estimateTokens(para);
+      if (paraTok >= MIN_REORDER_BLOCK_TOKENS && (consumedParaCounts.get(para) || 0) > 0) {
+        consumedParaCounts.set(para, consumedParaCounts.get(para) - 1);
+        stripped = true;
+        continue;
+      }
+      const lines = para.split('\n');
+      const keptLines = [];
+      let strippedLineInPara = false;
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        const lineTok = estimateTokens(line);
+        if (lineTok >= MIN_REORDER_BLOCK_TOKENS && (consumedLineCounts.get(line) || 0) > 0) {
+          consumedLineCounts.set(line, consumedLineCounts.get(line) - 1);
+          strippedLineInPara = true;
+          stripped = true;
+          continue;
+        }
+        keptLines.push(rawLine);
+      }
+      if (strippedLineInPara) {
+        const joined = keptLines.join('\n').trim();
+        if (joined) keptParas.push(joined);
+      } else {
+        keptParas.push(para);
+      }
+    }
+    if (!stripped) return { text: beforeStr, stripped: false };
+    return { text: keptParas.join('\n\n').trim(), stripped: true };
   };
 
   const recordBaselineRef = (block) => {
@@ -8445,38 +8612,54 @@ function filterReorderedFrozenTailHunks(
     baselineRefSavedTokens += tok;
   };
 
-  for (const h of list) {
+  // Pass 2a: Reserve whole-paragraph matches across all `afterText` hunks first so
+  // line-level matching in Pass 2b cannot decrement `delLineCounts` and leave the
+  // enclosing paragraph in `delParaCounts` for a second cancellation.
+  const stagedInputs = list.map((h) => {
     if (h.changeKind === 'removed') {
-      if (suppressRemovedFragments) {
-        removedFragmentChars += String(h.beforeText || '').length;
-        continue;
-      }
-      filtered.push(h);
-      continue;
+      return { h, after: '', paras: null, matched: null, strippedAny: false };
     }
-
     const after = String(h.afterText || '');
-    if (!after.trim()) continue;
-
+    if (!after.trim()) {
+      return { h, after: '', paras: null, matched: null, strippedAny: false };
+    }
     const paras = splitParagraphsPreserveTrim(after);
-    const keptParas = [];
+    const matched = new Array(paras.length).fill(false);
     let strippedAny = false;
-
-    for (const para of paras) {
+    for (let pIdx = 0; pIdx < paras.length; pIdx++) {
+      const para = paras[pIdx];
       const paraTok = estimateTokens(para);
       if (paraTok >= MIN_REORDER_BLOCK_TOKENS && consumeParaFromDel(para)) {
         reorderedSavedChars += para.length;
         reorderedSavedTokens += paraTok;
+        matched[pIdx] = true;
         strippedAny = true;
         continue;
       }
       if (paraTok >= MIN_BASELINE_REF_BLOCK_TOKENS && baseLongParas.has(para)) {
         recordBaselineRef(para);
+        matched[pIdx] = true;
         strippedAny = true;
-        continue;
       }
+    }
+    return { h, after, paras, matched, strippedAny };
+  });
 
-      // Check individual lines inside this paragraph
+  // Pass 2b: Match remaining unmatched paragraphs at individual-line granularity,
+  // preserving original paragraph order when reconstructing `nextAfter`.
+  const staged = [];
+  for (const entry of stagedInputs) {
+    const { h, after, paras, matched } = entry;
+    let strippedAny = entry.strippedAny;
+    if (!paras) {
+      staged.push({ h, nextAfter: '', strippedAfter: false });
+      continue;
+    }
+
+    const keptParas = [];
+    for (let pIdx = 0; pIdx < paras.length; pIdx++) {
+      if (matched[pIdx]) continue;
+      const para = paras[pIdx];
       const lines = para.split('\n');
       const keptLines = [];
       let strippedLineInPara = false;
@@ -8485,6 +8668,7 @@ function filterReorderedFrozenTailHunks(
         const lineTok = estimateTokens(line);
         if (lineTok >= MIN_REORDER_BLOCK_TOKENS && (delLineCounts.get(line) || 0) > 0) {
           delLineCounts.set(line, delLineCounts.get(line) - 1);
+          consumedLineCounts.set(line, (consumedLineCounts.get(line) || 0) + 1);
           reorderedSavedChars += line.length;
           reorderedSavedTokens += lineTok;
           strippedLineInPara = true;
@@ -8508,21 +8692,61 @@ function filterReorderedFrozenTailHunks(
       }
     }
 
-    if (!strippedAny) {
+    staged.push({
+      h,
+      nextAfter: strippedAny ? keptParas.join('\n\n').trim() : after,
+      strippedAfter: strippedAny,
+    });
+  }
+
+  // Pass 3: Bilaterally strip matched reorder blocks from `beforeText` while preserving
+  // genuine deletions (never truncating `beforeText` to `nextAfter.length`).
+  for (const { h, nextAfter, strippedAfter } of staged) {
+    if (h.changeKind === 'removed') {
+      const { text: nextBefore } = stripConsumedBeforeText(h.beforeText);
+      if (!nextBefore) continue;
+      if (suppressRemovedFragments) {
+        removedFragmentChars += nextBefore.length;
+        continue;
+      }
+      filtered.push({ ...h, beforeText: nextBefore });
+      continue;
+    }
+
+    const beforeRes =
+      h.changeKind === 'added'
+        ? { text: '', stripped: false }
+        : stripConsumedBeforeText(h.beforeText);
+    const nextBefore = beforeRes.text;
+
+    if (!nextAfter) {
+      if (!nextBefore) continue;
+      if (suppressRemovedFragments) {
+        removedFragmentChars += nextBefore.length;
+        continue;
+      }
+      filtered.push({
+        ...h,
+        changeKind: 'removed',
+        beforeText: nextBefore,
+        afterText: '',
+        afterEnd: h.afterStart,
+        bLineEnd: h.bLineStart,
+      });
+      continue;
+    }
+
+    if (!strippedAfter && !beforeRes.stripped) {
       filtered.push(h);
       continue;
     }
 
-    const nextAfter = keptParas.join('\n\n').trim();
-    if (!nextAfter) continue;
-
     filtered.push({
       ...h,
+      changeKind: !nextBefore ? 'added' : h.changeKind,
       afterText: nextAfter,
-      // When reordered/baseline text was stripped, clear redundant moved beforeText so
-      // `changedChars` reflects only the genuinely new/changed text!
-      beforeText: h.changeKind === 'added' ? '' : String(h.beforeText || '').slice(0, nextAfter.length),
-      compactCombined: true,
+      beforeText: nextBefore,
+      compactCombined: strippedAfter,
     });
   }
 
@@ -8823,14 +9047,13 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     const origPrevIdx = prevEntry.origIdx;
     const origCurrIdx = currEntry.origIdx;
 
-    // If only multimodal attachment changed while text is identical, skip text slicing
-    // and let prefix change ratio account for it safely.
+    // Account for multimodal attachment changes even when text also changed.
     const prevText = String(prevMsg?.content || '');
     const currText = String(currMsg?.content || '');
-    if (prevText === currText && multimodalFingerprint(prevMsg) !== multimodalFingerprint(currMsg)) {
+    if (multimodalFingerprint(prevMsg) !== multimodalFingerprint(currMsg)) {
       changedChars += Math.ceil(totalPrevChars * 0.4);
       multimodalPenaltyCount += 1;
-      continue;
+      if (prevText === currText) continue;
     }
 
     const textHunks = diffTextHunks(prevText, currText);
@@ -8885,27 +9108,25 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     if (messageFingerprint(sp.prevMsg) === messageFingerprint(sp.currMsg)) continue;
     const prevText = String(sp.prevMsg?.content || '');
     const currText = String(sp.currMsg?.content || '');
-    if (prevText === currText) {
-      if (multimodalFingerprint(sp.prevMsg) !== multimodalFingerprint(sp.currMsg)) {
-        changedChars += Math.ceil(totalPrevChars * 0.4);
-        multimodalPenaltyCount += 1;
-      }
-      continue;
+    if (multimodalFingerprint(sp.prevMsg) !== multimodalFingerprint(sp.currMsg)) {
+      changedChars += Math.ceil(totalPrevChars * 0.4);
+      multimodalPenaltyCount += 1;
     }
+    if (prevText === currText) continue;
 
     const isLargeRolling = currText.length >= MIN_ROLLING_CARD_CHARS;
     const rawTextHunks = diffTextHunks(prevText, currText);
     let textHunks = rawTextHunks;
     if (isLargeRolling) {
       const filtered = filterReorderedFrozenTailHunks(rawTextHunks, currText, {
-        suppressRemovedFragments: true,
+        suppressRemovedFragments: false,
       });
       textHunks = coalesceFrozenTailTextHunks(filtered.hunks, currText, 8);
     }
 
     for (const th of textHunks) {
       const deltaLen = th.compactCombined
-        ? Math.max(1, String(th.afterText || '').length)
+        ? Math.max(1, String(th.beforeText || '').length, String(th.afterText || '').length)
         : Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
       const candidates =
@@ -9198,7 +9419,7 @@ function extractFrozenTailSlotDiffs(
 
     for (const th of textHunks) {
       const deltaLen = th.compactCombined
-        ? Math.max(1, String(th.afterText || '').length)
+        ? Math.max(1, String(th.beforeText || '').length, String(th.afterText || '').length)
         : Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
       slotNetTokens += estimateTokens(String(th.afterText || ''));
@@ -9390,13 +9611,19 @@ function compactPreview(text, maxChars = 160) {
 function computeSlotKey(hunk) {
   if (!hunk || typeof hunk !== 'object') return 'unknown';
   const role = hunk.role || 'system';
-  const idx = Number.isInteger(hunk.messageIndex) ? hunk.messageIndex : -1;
+  const idx =
+    Number.isInteger(hunk.shiftedPrefixTailOffset) && hunk.shiftedPrefixTailOffset > 0
+      ? `shifted-${hunk.shiftedPrefixTailOffset}`
+      : Number.isInteger(hunk.messageIndex)
+        ? hunk.messageIndex
+        : -1;
   const anchor =
     hunk.hints?.matchedLorebook ||
     (hunk.hints?.enclosingTag ? `<${hunk.hints.enclosingTag}>` : '') ||
     (hunk.hints?.enclosingHeading ? `##${hunk.hints.enclosingHeading}` : '') ||
     (hunk.changeKind === 'added' || hunk.changeKind === 'removed' ? hunk.changeKind : 'body');
-  return `${role}:${idx}:${anchor}`;
+  const suffix = hunk.changeKind === 'removed' && anchor !== 'removed' ? ':removed' : '';
+  return `${role}:${idx}:${anchor}${suffix}`;
 }
 
 /**
@@ -9667,7 +9894,13 @@ function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
     const slotKey = computeSlotKey(hunk);
     const rule = blueprint.slots[slotKey];
 
-    if (!rule || rule.action === 'rebase_reset') {
+    const hunkIsRemoved = hunk.changeKind === 'removed';
+    if (
+      !rule ||
+      rule.action === 'rebase_reset' ||
+      (rule.isRemoved !== undefined && Boolean(rule.isRemoved) !== hunkIsRemoved) ||
+      (rule.isRemoved === undefined && rule.action === 'ignore_keep_frozen' && !hunkIsRemoved)
+    ) {
       hunksNeedingJev.push({ hunk, origIndex: i });
       continue;
     }
@@ -9787,6 +10020,7 @@ function updateBlueprint({
       confidence: dec.actionConfidence ?? 0,
       boundaryConfidence: dec.boundaryConfidence ?? 0,
       sourceConfidence: dec.sourceConfidence ?? 0,
+      isRemoved: hunk.changeKind === 'removed',
       learnedFromTurns:
         priorTurns >= 3 ? priorTurns : Math.min(3, Math.max(observations, priorTurns + 1)),
       typicalDeltaChars: existing
@@ -9953,6 +10187,10 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
   const heading = selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
   const lore = hunk.hints?.matchedLorebook || '';
   const anchor = lore || tag || heading || hunk.hints?.stableKeySeed || hunk.id;
+  const msgSlotKey =
+    Number.isInteger(hunk.shiftedPrefixTailOffset) && hunk.shiftedPrefixTailOffset > 0
+      ? `shifted-${hunk.shiftedPrefixTailOffset}`
+      : hunk.messageIndex;
   // Additive chronological entries and distinct RAG memory episodes inside a frozen rolling tail
   // slot must NOT overwrite/supersede each other merely because they landed at the same line index;
   // key them by content-prefix hash so each episode keeps its own identity and hits `mode: 'ref'`
@@ -9964,9 +10202,9 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
     (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph')
   ) {
     const stableAnchor = lore || tag || heading || 'mem';
-    return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`;
+    return `${decision.sourceCategory}:${hunk.role}:${msgSlotKey}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`;
   }
-  const baseKey = `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${anchor}`;
+  const baseKey = `${decision.sourceCategory}:${hunk.role}:${msgSlotKey}:${anchor}`;
   if (
     selectedCandidate &&
     (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph') &&
@@ -10272,7 +10510,10 @@ function evaluatePreJevEpochReset({
 
   // 4. Prefix change ratio exceeded threshold
   const maxChangeRatio = settings?.maxChangeRatio ?? 0.3;
-  if (diffSummary && diffSummary.changeRatio > maxChangeRatio) {
+  if (
+    diffSummary &&
+    (diffSummary.multimodalPenaltyCount > 0 || diffSummary.changeRatio > maxChangeRatio)
+  ) {
     return { shouldReset: true, reason: 'change_ratio_exceeded' };
   }
 
@@ -11440,7 +11681,15 @@ function changedSlots(a, b, stamp) {
   return key(a) !== key(b);
 }
 
-function hasFrozenMultimodalChange(oldList, newList, prev, curr, prevState, ids) {
+function hasFrozenMultimodalChange(
+  oldList,
+  newList,
+  prev,
+  curr,
+  prevState,
+  ids,
+  slidingTrimStart = -1
+) {
   if (changedSlots(oldList.slice(0, prev.chatStart), newList.slice(0, curr.chatStart), multimodalFingerprint)) {
     return true;
   }
@@ -11463,14 +11712,26 @@ function hasFrozenMultimodalChange(oldList, newList, prev, curr, prevState, ids)
   }
   const postStart = (list, p) => Math.min(p.postChatStart, list.length - (p.fixedPostCount ?? shifted));
   const start = postStart(oldList, prev);
-  const moved = growth > 0 && start + growth === postStart(newList, curr);
+  const newStart = postStart(newList, curr);
+  const moved =
+    growth !== 0 &&
+    start + growth === newStart &&
+    (growth > 0 || slidingTrimStart >= 0);
   for (let i = Math.min(prev.chatStart, curr.chatStart); i < oldList.length; i++) {
+    const isMovedPost =
+      moved &&
+      i >= start &&
+      !(prev.hasExplicitMarkers && prev.chatIndices.includes(i)) &&
+      i + growth >= 0 &&
+      i + growth < newList.length;
+    if (!isMovedPost && slidingTrimStart >= 0 && i >= slidingTrimStart && i < start) continue;
     const prevMm = multimodalFingerprint(oldList[i]);
-    if (!prevMm) continue;
-    if (moved && i >= start && !(prev.hasExplicitMarkers && prev.chatIndices.includes(i))) {
+    if (isMovedPost) {
+      if (!prevMm && !multimodalFingerprint(newList[i + growth])) continue;
       if (messageFingerprint(oldList[i]) !== messageFingerprint(newList[i + growth])) return true;
-    } else if (prevMm !== multimodalFingerprint(newList[i])) {
-      return true;
+    } else {
+      if (!prevMm) continue;
+      if (prevMm !== multimodalFingerprint(newList[i])) return true;
     }
   }
   return false;
@@ -11704,6 +11965,19 @@ async function processRequestTurn(args) {
     const defer = msg && canDefer(user, stateObj) && typeof user.content === 'string';
     return Math.max(0, DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS - historyTokens([msg, defer && user]));
   }
+  const checkPoolLimitExceeded = (stateObj) =>
+    isolated &&
+    Boolean(
+      stateObj &&
+        transition(
+          {
+            epochId: stateObj.epochId,
+            beforeLastTurn: stateObj,
+            detectedPostCount: stateObj.detectedPostCount,
+          },
+          null
+        ).poolLimitExceeded
+    );
   const reset = async (reason, previous = null) => {
     const mode = resolvePromotionMode(cfg);
     const fresh = buildResetState(
@@ -11829,7 +12103,12 @@ async function processRequestTurn(args) {
         extractedEntries: ext.extractedEntries,
         originalMessages: view.original,
         postBudgetFor,
+        checkPoolLimitExceeded,
       });
+
+  if (result.outcome === 'pool_limit_early_exit') {
+    result = await reset('lorebook_pool_limit');
+  }
 
   if (result.outcome === 'fail_open' && prev?.tailChurn && resolveTailOptEnabled(cfg)) {
     result.nextScopeState = { ...result.nextScopeState, tailChurn: prev.tailChurn };
@@ -11887,7 +12166,10 @@ async function processRequestTurn(args) {
     ...(view.removedCount > 0 ? { historyCutoffRemoved: view.removedCount } : {}),
     ...(cfg.debugLogging &&
     ((result.diag?.frontTrimmed > 0 && !view.state.historyCutoff && view.cutoffDiag) ||
-      view.cutoffDiag?.proj?.diffType || view.cutoffDiag?.proj?.mode)
+      view.cutoffDiag?.proj?.diffType ||
+      view.cutoffDiag?.proj?.mode ||
+      view.cutoffDiag?.stop === 'activated' ||
+      view.cutoffDiag?.stop === 'low_saving')
       ? { cutoffDiag: view.cutoffDiag }
       : {}),
   };
@@ -12148,6 +12430,7 @@ async function processTurnCore({
   originalMessages = null,
   hookOrderShifted = false,
   postBudgetFor = null,
+  checkPoolLimitExceeded = null,
   scopeKey,
   currRawMessages,
   prevScopeState,
@@ -12289,13 +12572,68 @@ async function processTurnCore({
   const prevRawPart = partitionMessages(prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
   const old = prevScopeState.lastRawMessages;
   const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
+  const detectSlidingHistory = (st, postOverride) => {
+    const pre = getFrozenPreChat(st, chatMessageIds);
+    const anchor = getSlidingAnchor(st);
+    const firstSynth = Array.isArray(st.frozenSentPrefix)
+      ? st.frozenSentPrefix.findIndex(isJevcacheSyntheticMessage)
+      : -1;
+    const preDelta = Array.isArray(st.frozenSentPrefix)
+      ? firstSynth >= 0
+        ? st.frozenSentPrefix.slice(0, firstSynth)
+        : st.frozenSentPrefix
+      : pre;
+    const frozenPreIds = new Set(
+      preDelta
+        .map((m, i) => (m && !isJevcacheSyntheticMessage(m) ? getTurnMessageId(m, i) : null))
+        .filter(Boolean)
+    );
+    return detectRewrittenHistory(st.lastRawMessages, rawList, chatMessageIds, {
+      liveChatMessageIds,
+      chatMeta,
+      postCountOverride: postOverride,
+      prevState: st,
+      prevStoreMessageCount: st.lastStoreMessageCount,
+      slidingAnchor: anchor,
+      ...(!st.historyCutoff?.chapters && {
+        slidingFrozenPreIds: frozenPreIds,
+        slidingPreChatCount: anchor ? st.turnHistory?.at(-1)?.preChatCount : null,
+      }),
+    });
+  };
+  let slidingTrimStart = -1;
+  const mmCheckStart = Math.min(prevRawPart.chatStart, rawCurrPart.chatStart);
+  if (
+    getFrozenPreChat(prevScopeState, chatMessageIds).length > 0 &&
+    old.slice(mmCheckStart).some((m) => multimodalFingerprint(m))
+  ) {
+    const mmPostOverride =
+      fixed > 0
+        ? fixed
+        : validateDetectedPostCount(
+            old,
+            rawList,
+            prevScopeState.detectedPostCount || 0,
+            chatMessageIds
+          ) || null;
+    const mmHistory = detectSlidingHistory(prevScopeState, mmPostOverride);
+    if (
+      mmHistory.frontTrimmedCount > 0 &&
+      mmHistory.midDeletedCount === 0 &&
+      !mmHistory.chatCleared &&
+      mmHistory.firstTrimmedPrevIdx >= 0
+    ) {
+      slidingTrimStart = mmHistory.firstTrimmedPrevIdx;
+    }
+  }
   const multimodalChanged = hasFrozenMultimodalChange(
     old,
     rawList,
     prevRawPart,
     rawCurrPart,
     prevScopeState,
-    chatMessageIds
+    chatMessageIds,
+    slidingTrimStart
   );
   let preChatCacheBreakpointChanged = changedSlots(
     old.slice(0, prevRawPart.chatStart),
@@ -12481,6 +12819,40 @@ async function processTurnCore({
       contPostCount || null,
       chatMeta
     );
+    const contNaturalPostCount =
+      rawCurrPart.chatEnd >= 0 ? Math.max(0, rawList.length - (rawCurrPart.chatEnd + 1)) : 0;
+    const contTrailingSentinel = isContinueMessage(rawList.at(-1));
+    const useTrimmedSentinel =
+      !contPostCount &&
+      !Array.isArray(fast.postMessages) &&
+      contNaturalPostCount === 0 &&
+      contTrailingSentinel;
+    const contTailPostCount =
+      contPostCount ||
+      (Array.isArray(fast.postMessages)
+        ? fast.postMessages.length
+        : contNaturalPostCount || (useTrimmedSentinel ? prevScopeState.tailPlan?.postCount || 0 : 0));
+    const contValidateTarget = useTrimmedSentinel ? rawList.slice(0, -1) : rawList;
+    const contValidateCtx =
+      useTrimmedSentinel && ctx
+        ? { ...ctx, activeNeg: ctx.activeNeg > 1 ? ctx.activeNeg - 1 : -1 }
+        : ctx;
+    if (
+      tailOptEnabled &&
+      prevScopeState.tailPlan &&
+      prevScopeState.frozenTailSlots?.length > 0 &&
+      contTailPostCount > 0 &&
+      !validateTailPlan(prevScopeState.tailPlan, contValidateTarget, contTailPostCount, contValidateCtx)
+    ) {
+      return {
+        outcome: 'continue_transient',
+        reason: 'continue_passthrough_unchanged_state',
+        messages: cloneMessages(originalMessages || rawList),
+        nextScopeState: prevScopeState,
+        prefixPreserved: false,
+        jevResult: null,
+      };
+    }
     if (fast.isFastPath && !(fast.slidingWindow && prevScopeState.preservedHiddenUsers?.length)) {
       const basePrefix = fast.slidingWindow
         ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
@@ -12488,7 +12860,6 @@ async function processTurnCore({
       if (fast.slidingWindow) {
         extendSlidingPreChat(basePrefix, prevScopeState, contHistory.firstTrimmedPrevIdx, hoistToTop);
       }
-      const contTailPostCount = contPostCount || fast.postMessages.length;
       const contPlan =
         tailOptEnabled &&
         contTailPostCount > 0 &&
@@ -12558,7 +12929,15 @@ async function processTurnCore({
         jevResult: null,
       };
     }
-    if (isolated || prevScopeState.preservedHiddenUsers?.length || prevScopeState.historyCutoff?.mixed) {
+    if (
+      isolated ||
+      prevScopeState.preservedHiddenUsers?.length ||
+      prevScopeState.historyCutoff?.mixed ||
+      (useTrimmedSentinel &&
+        tailOptEnabled &&
+        prevScopeState.tailPlan &&
+        prevScopeState.frozenTailSlots?.length > 0)
+    ) {
       return {
         outcome: 'continue_transient',
         reason: 'continue_passthrough_unchanged_state',
@@ -12795,37 +13174,7 @@ async function processTurnCore({
   const postCountOverride = effectivePostCount > 0 ? effectivePostCount : null;
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
-  const slidingAnchor = getSlidingAnchor(workingPrev);
-  const firstSynthIdx = Array.isArray(workingPrev.frozenSentPrefix)
-    ? workingPrev.frozenSentPrefix.findIndex(isJevcacheSyntheticMessage)
-    : -1;
-  const preDeltaPrefix = Array.isArray(workingPrev.frozenSentPrefix)
-    ? firstSynthIdx >= 0
-      ? workingPrev.frozenSentPrefix.slice(0, firstSynthIdx)
-      : workingPrev.frozenSentPrefix
-    : workingFrozenPreChat;
-  const slidingFrozenPreIds = new Set(
-    preDeltaPrefix
-      .map((m, i) => (m && !isJevcacheSyntheticMessage(m) ? getTurnMessageId(m, i) : null))
-      .filter(Boolean)
-  );
-  const rewrittenHistory = detectRewrittenHistory(
-    workingPrev.lastRawMessages,
-    rawList,
-    chatMessageIds,
-    {
-      liveChatMessageIds,
-      chatMeta,
-      postCountOverride,
-      prevState: workingPrev,
-      prevStoreMessageCount: workingPrev.lastStoreMessageCount,
-      slidingAnchor,
-      ...(!workingPrev.historyCutoff?.chapters && {
-        slidingFrozenPreIds,
-        slidingPreChatCount: slidingAnchor ? workingPrev.turnHistory?.at(-1)?.preChatCount : null,
-      }),
-    }
-  );
+  const rewrittenHistory = detectSlidingHistory(workingPrev, postCountOverride);
 
   if (rewrittenHistory.hiddenUser) {
     workingPrev = {
@@ -12931,6 +13280,16 @@ async function processTurnCore({
   const expectedPrefix = snapshotBeforeThisTurn.frozenSentPrefix.slice(
     0, isSlidingWindow ? workingFrozenPreChat.length : workingFrozenSentPrefix.length
   );
+  if (checkPoolLimitExceeded?.(workingPrev)) {
+    return {
+      outcome: 'pool_limit_early_exit',
+      reason: 'lorebook_pool_limit',
+      messages: cloneMessages(originalMessages || rawList),
+      nextScopeState: workingPrev,
+      prefixPreserved: false,
+      jevResult: null,
+    };
+  }
   const activeIdxInPost = ctx.activeNeg > 0 ? currZone.postMessages.length - ctx.activeNeg : -1;
   const effectivePostBudget =
     tailOptEnabled && currZone.postMessages.length && typeof postBudgetFor === 'function'
@@ -12968,9 +13327,9 @@ async function processTurnCore({
       activeFrozenTailSlots = Array.isArray(workingPrev.frozenTailSlots)
         ? workingPrev.frozenTailSlots
         : [];
-    } else if (workingPrev.tailPlan && prevInsertedTailCount > 0) {
-      // A previously baked `#1 system` tailPlan is no longer valid (e.g. a frozen slot gained
-      // a cache breakpoint or changed role): rebase cleanly instead of duplicating frozen + live cards.
+    } else if (workingPrev.tailPlan && workingPrev.frozenTailSlots?.length > 0) {
+      // A previously baked tailPlan (preChat or dynamicAppend) is no longer valid (e.g. a frozen
+      // slot gained a cache breakpoint or changed role): rebase cleanly instead of duplicating frozen + live cards.
       const baseFresh = buildResetState(
         scopeKey,
         rawList,
@@ -13034,7 +13393,7 @@ async function processTurnCore({
     } else if (
       tailPlanPostCount > 0 &&
       workingPrev.ledger.turns.length === 0 &&
-      prevInsertedTailCount === 0 &&
+      !workingPrev.frozenTailSlots?.length &&
       hasUsableProviderConfig(settings, apiKey) &&
       typeof evaluateTailLayoutFn === 'function' &&
       jevCallsUsed < maxJevCalls &&
@@ -16084,6 +16443,14 @@ function createCacheTelemetry({
     return null;
   }
 
+  function sameAttemptSnap(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i].role !== b[i].role || a[i].fp !== b[i].fp || a[i].pin !== b[i].pin) return false;
+    }
+    return true;
+  }
+
   function observeOutbound({
     scopeKey,
     charIdx,
@@ -16115,6 +16482,33 @@ function createCacheTelemetry({
       previousOutbound.get(scopeKey) ??
       (prevScopeState?.frozenSentPrefix?.length ? assembleBaselineMessages(prevScopeState) : null);
     const outbound = compareOutboundPrefix(prev, snap);
+    if (outcome === 'recent_replay' || outcome === 'reentrant_own_output_sealed') {
+      if (isTelemetryActive()) {
+        const latestId = latestAttemptByScope.get(scopeKey);
+        const latestPending = latestId != null ? pendingAttempts.get(latestId) : null;
+        if (
+          latestPending &&
+          !latestPending.loggedUnavailable &&
+          !latestPending.chatId &&
+          sameAttemptSnap(latestPending.snap, snap)
+        ) {
+          latestPending.startedAt = nowMs;
+          return { room: latestPending.room, attempt: latestPending.attempt, outbound, uploadInfo };
+        }
+      } else {
+        const prevSnap = previousOutbound.get(scopeKey);
+        const localOut = lastOutboundByScope.get(scopeKey);
+        if (prevSnap && localOut && !localOut.keysBound && sameAttemptSnap(prevSnap, snap)) {
+          const reusedAttempt = Number(localOut.badgeId.slice(localOut.badgeId.lastIndexOf(':') + 1));
+          return {
+            room,
+            attempt: Number.isFinite(reusedAttempt) ? reusedAttempt : attemptSeq,
+            outbound,
+            uploadInfo,
+          };
+        }
+      }
+    }
     setBounded(previousOutbound, scopeKey, snap, MAX_SNAPSHOT_ROOMS);
 
     attemptSeq += 1;
@@ -16184,7 +16578,67 @@ function createCacheTelemetry({
     return d.total ? 1 : 0;
   }
 
-  async function runScan({ preferredScopeKey = null, finalizeUnavailable = false, trigger = 'manual' } = {}) {
+  let inFlightFinalizers = null;
+
+  async function finalizeTargetUnavailable({
+    targetAttemptId,
+    preferredScopeKey,
+    pendingMatchedAttempts,
+    noMatchReason,
+    sawAmbiguous,
+    epoch,
+  }) {
+    if (pendingAttempts.size === 0) return;
+    let target;
+    if (targetAttemptId != null) {
+      target = pendingAttempts.get(targetAttemptId);
+      if (!target || target.loggedUnavailable) return;
+    } else if (preferredScopeKey) {
+      const targetId = latestAttemptByScope.get(preferredScopeKey);
+      target = targetId ? pendingAttempts.get(targetId) : null;
+      if (!target || target.loggedUnavailable) return;
+    } else {
+      target = [...pendingAttempts.values()].at(-1);
+      if (!target || target.loggedUnavailable) return;
+    }
+    target.loggedUnavailable = true;
+    const reason = pendingMatchedAttempts.has(target.attempt) ? 'stream_pending' : noMatchReason;
+    if (isTelemetryActive() && epoch === configEpoch && storage) {
+      const logged = await storage
+        .appendLog('info', 'response.cache_usage', {
+          v: VERSION,
+          room: target.room,
+          attempt: target.attempt,
+          evidence: 'unavailable',
+          matchDiag: target.matchDiag,
+          reason,
+          hitPct: null,
+          promptTokens: null,
+          cachedTokens: null,
+        })
+        .catch(() => {});
+      if (!sawAmbiguous && isTelemetryActive() && epoch === configEpoch) {
+        await storage
+          .updateStats((st) => {
+            st.lastServerEvidence = 'unavailable';
+            st.lastServerModel = null;
+            st.lastServerHitPct = null;
+            st.lastServerPromptTokens = null;
+            st.lastServerCachedTokens = null;
+            st.lastServerCostUsd = null;
+          })
+          .catch(() => {});
+      }
+      notifyCacheUsage(target, logged);
+    }
+  }
+
+  async function runScan({
+    preferredScopeKey = null,
+    finalizeUnavailable = false,
+    trigger = 'manual',
+    targetAttemptId = null,
+  } = {}) {
     if (!isTelemetryActive()) return { ok: false, reason: 'disabled', matched: 0 };
     if (permissionState !== 'granted') {
       return { ok: false, reason: permissionState, matched: 0 };
@@ -16193,9 +16647,16 @@ function createCacheTelemetry({
       permissionState = 'unavailable';
       return { ok: false, reason: 'unavailable', matched: 0 };
     }
-    if (scanInFlight) return scanInFlight;
-
     const epoch = configEpoch;
+    if (scanInFlight) {
+      if (finalizeUnavailable && inFlightFinalizers) {
+        inFlightFinalizers.push({ preferredScopeKey, targetAttemptId, epoch });
+      }
+      return scanInFlight;
+    }
+
+    inFlightFinalizers = finalizeUnavailable ? [{ preferredScopeKey, targetAttemptId, epoch }] : [];
+    const finalizers = inFlightFinalizers;
     scanInFlight = (async () => {
       try {
         const rawLogs = await api.getFetchLogs();
@@ -16492,41 +16953,18 @@ function createCacheTelemetry({
             : 'no_matching_fetch_log';
         lastScanReason = matchedCount > 0 ? 'ok' : pending ? 'stream_pending' : noMatchReason;
 
-        if (finalizeUnavailable && matchedCount === 0 && pendingAttempts.size > 0) {
-          const targetId = preferredScopeKey ? latestAttemptByScope.get(preferredScopeKey) : null;
-          const target = targetId ? pendingAttempts.get(targetId) : [...pendingAttempts.values()].at(-1);
-          if (target && !target.loggedUnavailable) {
-            target.loggedUnavailable = true;
-            const reason = pendingMatchedAttempts.has(target.attempt) ? 'stream_pending' : noMatchReason;
-            if (isTelemetryActive() && epoch === configEpoch && storage) {
-              const logged = await storage
-                .appendLog('info', 'response.cache_usage', {
-                  v: VERSION,
-                  room: target.room,
-                  attempt: target.attempt,
-                  evidence: 'unavailable',
-                  matchDiag: target.matchDiag,
-                  reason,
-                  hitPct: null,
-                  promptTokens: null,
-                  cachedTokens: null,
-                })
-                .catch(() => {});
-              if (!sawAmbiguous && isTelemetryActive() && epoch === configEpoch) {
-                await storage
-                  .updateStats((st) => {
-                    st.lastServerEvidence = 'unavailable';
-                    st.lastServerModel = null;
-                    st.lastServerHitPct = null;
-                    st.lastServerPromptTokens = null;
-                    st.lastServerCachedTokens = null;
-                    st.lastServerCostUsd = null;
-                  })
-                  .catch(() => {});
-              }
-              notifyCacheUsage(target, logged);
-            }
-          }
+        while (finalizers.length > 0) {
+          const req = finalizers.shift();
+          if (!isTelemetryActive() || req.epoch !== configEpoch) continue;
+          if (req.targetAttemptId == null && matchedCount > 0) continue;
+          await finalizeTargetUnavailable({
+            targetAttemptId: req.targetAttemptId,
+            preferredScopeKey: req.preferredScopeKey,
+            pendingMatchedAttempts,
+            noMatchReason,
+            sawAmbiguous,
+            epoch: req.epoch,
+          });
         }
 
         return { ok: true, reason: lastScanReason, matched: matchedCount, pending };
@@ -16535,6 +16973,7 @@ function createCacheTelemetry({
         return { ok: false, reason: 'scan_error', matched: 0 };
       } finally {
         scanInFlight = null;
+        inFlightFinalizers = null;
       }
     })();
 
@@ -16615,7 +17054,14 @@ function createCacheTelemetry({
     }
 
     // Unscoped afterRequest and script output still drive usage scans.
-    if (!isTelemetryActive() || permissionState !== 'granted' || pendingAttempts.size === 0) return;
+    if (
+      !isTelemetryActive() ||
+      permissionState !== 'granted' ||
+      pendingAttempts.size === 0 ||
+      (preferredScopeKey && !target)
+    ) {
+      return;
+    }
 
     const timerKey = preferredScopeKey || (target ? target.scopeKey : 'global');
     clearTimerForKey(timerKey);
@@ -16625,13 +17071,18 @@ function createCacheTelemetry({
         : DEFERRED_SCAN_DELAYS_MS;
 
     const epoch = configEpoch;
-    const watchedAttemptId = target?.attempt ?? null;
+    const watchedAttemptId =
+      target?.attempt ??
+      (!preferredScopeKey && pendingAttempts.size > 0
+        ? [...pendingAttempts.values()].at(-1)?.attempt ?? null
+        : null);
     const runStep = async (stepIdx) => {
       if (!isTelemetryActive() || epoch !== configEpoch) return;
       const isLast = stepIdx >= delays.length - 1;
       const res = await runScan({
         preferredScopeKey,
         finalizeUnavailable: isLast,
+        targetAttemptId: watchedAttemptId,
         trigger: ['chat_output', 'after_request', 'script_output'].includes(opts?.trigger)
           ? opts.trigger
           : event
@@ -17267,6 +17718,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
 
   function buildSettingsTab(settings, apiKeys, storageKind, currentScopeInfo) {
     const frag = document.createDocumentFragment();
+    const parseOptNum = (v, scale = 1) => (String(v ?? '').trim() === '' ? undefined : Number(v) / scale);
     const selectedProvider = uiProvider || resolveApiProvider(settings);
     const draft = {
       ...settings,
@@ -17458,22 +17910,32 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
             customApiUrl: draft.customApiUrl.trim(),
             customModel: draft.customModel.trim(),
           });
-          uiCustomUrlDraft = null;
-          uiCustomModelDraft = null;
-          setStatus(
-            'ok',
-            `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
-          );
+          if (controller.getDiagnosticStatus?.().lastSettingsWriteFailed) {
+            setStatus('err', 'API 키는 저장했으나 설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
+          } else {
+            uiCustomUrlDraft = null;
+            uiCustomModelDraft = null;
+            setStatus(
+              'ok',
+              `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
+            );
+          }
         } else {
+          let settingsFailed = false;
           if (targetProvider !== resolveApiProvider(settings)) {
             await controller.saveSettings({ ...settings, apiProvider: targetProvider });
+            settingsFailed = Boolean(controller.getDiagnosticStatus?.().lastSettingsWriteFailed);
           }
-          setStatus(
-            'ok',
-            keyInput.value.trim()
-              ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
-              : `저장된 ${meta.label} 키를 삭제했습니다.`
-          );
+          if (settingsFailed) {
+            setStatus('err', 'API 키는 저장했으나 설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
+          } else {
+            setStatus(
+              'ok',
+              keyInput.value.trim()
+                ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
+                : `저장된 ${meta.label} 키를 삭제했습니다.`
+            );
+          }
         }
         await render();
       },
@@ -17868,7 +18330,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
             step: 5,
             value: Math.round(draft.maxChangeRatio * 100),
             onInput: (e) => {
-              draft.maxChangeRatio = Number(e.target.value) / 100;
+              draft.maxChangeRatio = parseOptNum(e.target.value, 100);
             },
           }),
         ]),
@@ -17882,7 +18344,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
             step: 500,
             value: draft.maxDeltaTokens,
             onInput: (e) => {
-              draft.maxDeltaTokens = Number(e.target.value);
+              draft.maxDeltaTokens = parseOptNum(e.target.value);
             },
           }),
         ]),
@@ -17896,7 +18358,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
             step: 1,
             value: draft.maxFrozenTurns,
             onInput: (e) => {
-              draft.maxFrozenTurns = Number(e.target.value);
+              draft.maxFrozenTurns = parseOptNum(e.target.value);
             },
           }),
         ]),
@@ -17910,7 +18372,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
             step: 60,
             value: draft.implicitTtlSeconds,
             onInput: (e) => {
-              draft.implicitTtlSeconds = Number(e.target.value);
+              draft.implicitTtlSeconds = parseOptNum(e.target.value);
             },
           }),
         ]),
@@ -17928,7 +18390,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
               step: 500,
               value: draft.timeoutMs,
               onInput: (e) => {
-                draft.timeoutMs = Number(e.target.value);
+                draft.timeoutMs = parseOptNum(e.target.value);
               },
             }),
           ]),
@@ -17942,7 +18404,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
               step: 0.05,
               value: draft.actionConfidenceThreshold,
               onInput: (e) => {
-                draft.actionConfidenceThreshold = Number(e.target.value);
+                draft.actionConfidenceThreshold = parseOptNum(e.target.value);
               },
             }),
           ]),
@@ -17956,7 +18418,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
               step: 0.05,
               value: draft.boundaryConfidenceThreshold,
               onInput: (e) => {
-                draft.boundaryConfidenceThreshold = Number(e.target.value);
+                draft.boundaryConfidenceThreshold = parseOptNum(e.target.value);
               },
             }),
           ]),
@@ -17970,7 +18432,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
               step: 0.05,
               value: draft.contradictionWarningThreshold,
               onInput: (e) => {
-                draft.contradictionWarningThreshold = Number(e.target.value);
+                draft.contradictionWarningThreshold = parseOptNum(e.target.value);
               },
             }),
           ]),
@@ -17989,7 +18451,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 step,
                 value: draft[field],
                 onInput: (e) => {
-                  draft[field] = Number(e.target.value);
+                  draft[field] = parseOptNum(e.target.value);
                 },
               }),
             ])
@@ -18016,12 +18478,12 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 }
               }
               await controller.saveSettings(draft);
-              uiProvider = resolveApiProvider(draft);
-              uiCustomUrlDraft = null;
-              uiCustomModelDraft = null;
               if (controller.getDiagnosticStatus?.().lastSettingsWriteFailed) {
                 setStatus('err', '설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
               } else {
+                uiProvider = resolveApiProvider(draft);
+                uiCustomUrlDraft = null;
+                uiCustomModelDraft = null;
                 setStatus('ok', '설정을 저장했습니다.');
               }
               await render();
@@ -18059,12 +18521,12 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 debugLogging,
                 autoUploadLogs,
               });
-              uiProvider = apiProvider;
-              uiCustomUrlDraft = null;
-              uiCustomModelDraft = null;
               if (controller.getDiagnosticStatus?.().lastSettingsWriteFailed) {
                 setStatus('err', '추천 설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
               } else {
+                uiProvider = apiProvider;
+                uiCustomUrlDraft = null;
+                uiCustomModelDraft = null;
                 setStatus(
                   'ok',
                   '300K 입력 · 60K 출력 추천 설정으로 초기화했습니다. (TTL 1시간 · 델타 28k · 최대 24턴 · 로어북 풀 64k, API 키·프로바이더 유지)'
@@ -18079,10 +18541,14 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
             text: '기본값 복원',
             onClick: async () => {
               await controller.saveSettings(DEFAULT_SETTINGS);
-              uiProvider = DEFAULT_SETTINGS.apiProvider;
-              uiCustomUrlDraft = null;
-              uiCustomModelDraft = null;
-              setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
+              if (controller.getDiagnosticStatus?.().lastSettingsWriteFailed) {
+                setStatus('err', '기본값 복원 설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
+              } else {
+                uiProvider = DEFAULT_SETTINGS.apiProvider;
+                uiCustomUrlDraft = null;
+                uiCustomModelDraft = null;
+                setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
+              }
               await render();
             },
           }),
@@ -18627,6 +19093,18 @@ function createJevcacheController(api, options = {}) {
       evidence === 'reported' &&
       Number.isFinite(hitPct) &&
       hitPct < AUTO_UPLOAD_CACHE_HIT_THRESHOLD;
+    if (
+      !lowPrefix &&
+      !lowHit &&
+      rebase &&
+      requestReason === 'history_cutoff' &&
+      rebasePattern === 'alternating' &&
+      [wirePrefixCharPct, outboundPrefixCharPct].some(
+        (pct) => Number.isFinite(pct) && pct >= AUTO_UPLOAD_PREFIX_THRESHOLD
+      )
+    ) {
+      return;
+    }
     let reason;
     if (lowPrefix && lowHit) reason = 'low_prefix_and_cache_hit';
     else if (lowPrefix) reason = 'low_prefix';
@@ -18945,12 +19423,21 @@ function createJevcacheController(api, options = {}) {
       if (result.nextScopeState && result.nextScopeState !== prevScopeState) {
         const fresh = ['baseline_created', 'auto_rebase', 'fail_open'].includes(result.outcome);
         const replay = result.outcome === 'fast_path_replay';
-        await storage.saveScopeState(key, {
-          ...result.nextScopeState,
-          baselineHookOrder: replay ? prevScopeState?.baselineHookOrder : hookOrder,
-          baselineRawLeadSys: fresh ? rawLeadSys : prevBaselineRawLeadSys,
-          lastRawLeadSys: rawLeadSys,
-        });
+        try {
+          await storage.saveScopeState(key, {
+            ...result.nextScopeState,
+            baselineHookOrder: replay ? prevScopeState?.baselineHookOrder : hookOrder,
+            baselineRawLeadSys: fresh ? rawLeadSys : prevBaselineRawLeadSys,
+            lastRawLeadSys: rawLeadSys,
+          });
+        } catch (err) {
+          await storage
+            .appendLog('warn', 'scope.save_failed', {
+              room: hashText(key),
+              error: redactString(err?.message || String(err)),
+            })
+            .catch(() => {});
+        }
       }
 
       const outLeadSys = summarizeMessageShape(result.messages).leadSys;
@@ -19243,11 +19730,13 @@ function createJevcacheController(api, options = {}) {
     getSettings: () => storage.getSettings(),
     async saveSettings(next) {
       const saved = await storage.saveSettings(next);
-      telemetry.configure(saved);
-      if (saved.enabled !== false && saved.showResponseBadge !== false) {
-        const st = telemetry.getStatus();
-        if (st.domPermissionState === 'prompt') {
-          void controller.requestDomBadgePermission().catch(() => {});
+      if (!storage.getDiagnosticStatus().lastSettingsWriteFailed) {
+        telemetry.configure(saved);
+        if (saved.enabled !== false && saved.showResponseBadge !== false) {
+          const st = telemetry.getStatus();
+          if (st.domPermissionState === 'prompt') {
+            void controller.requestDomBadgePermission().catch(() => {});
+          }
         }
       }
       return saved;
@@ -19463,6 +19952,47 @@ async function initJevcachePlugin(options = {}) {
     scriptOutput: false,
   };
 
+  async function ensurePostHooks(replacerBound = true) {
+    if (unloaded || !controller) return;
+    if (replacerBound && !registeredHooks.afterRequest && typeof api.addRisuReplacer === 'function') {
+      try {
+        if ((await api.addRisuReplacer('afterRequest', controller.handleAfterRequest)) !== false) {
+          registeredHooks.afterRequest = true;
+        }
+      } catch {
+        // Ignore if host lacks afterRequest replacer
+      }
+    }
+    if (
+      !unloaded &&
+      !registeredHooks.chatOutput &&
+      (replacerBound || typeof api.requestPluginPermission !== 'function') &&
+      typeof api.addRisuChatListener === 'function'
+    ) {
+      try {
+        if ((await api.addRisuChatListener('output', controller.handleChatOutput)) !== false) {
+          registeredHooks.chatOutput = true;
+        }
+      } catch {
+        // Ignore if chat listener unavailable
+      }
+    }
+    if (
+      !unloaded &&
+      !registeredHooks.chatOutput &&
+      !registeredHooks.scriptOutput &&
+      typeof api.addRisuScriptHandler === 'function'
+    ) {
+      try {
+        if ((await api.addRisuScriptHandler('output', controller.handleScriptOutput)) !== false) {
+          registeredHooks.scriptOutput = true;
+        }
+      } catch {
+        // Ignore if script output handler unavailable
+      }
+    }
+  }
+
   controller = createJevcacheController(api, {
     ...options,
     hookStatus,
@@ -19471,7 +20001,9 @@ async function initJevcachePlugin(options = {}) {
     onRequestStarted: () => {
       started = true;
     },
-    onManualReset: () => bind(false),
+    onManualReset: async () => {
+      if (await bind(false)) await ensurePostHooks();
+    },
     onRequestCompleted: () => {
       // One-time deferred tail-rebind after the first main request settles (never during the
       // active beforeRequest Set iteration) so plugins that register hooks lazily on first chat
@@ -19561,39 +20093,8 @@ async function initJevcachePlugin(options = {}) {
     if (secondaryRebindDelayMs > rebindDelayMs) {
       scheduleTimer(startupRebind, secondaryRebindDelayMs);
     }
-    if (!unloaded && typeof api.addRisuReplacer === 'function') {
-      try {
-        if ((await api.addRisuReplacer('afterRequest', controller.handleAfterRequest)) !== false) {
-          registeredHooks.afterRequest = true;
-        }
-      } catch {
-        // Ignore if host lacks afterRequest replacer
-      }
-    }
   }
-
-  if (
-    !unloaded &&
-    (boundReplacer || typeof api.requestPluginPermission !== 'function') &&
-    typeof api.addRisuChatListener === 'function'
-  ) {
-    try {
-      if ((await api.addRisuChatListener('output', controller.handleChatOutput)) !== false) {
-        registeredHooks.chatOutput = true;
-      }
-    } catch {
-      // Ignore if chat listener unavailable
-    }
-  }
-  if (!unloaded && !registeredHooks.chatOutput && typeof api.addRisuScriptHandler === 'function') {
-    try {
-      if ((await api.addRisuScriptHandler('output', controller.handleScriptOutput)) !== false) {
-        registeredHooks.scriptOutput = true;
-      }
-    } catch {
-      // Ignore if script output handler unavailable
-    }
-  }
+  await ensurePostHooks(boundReplacer);
 
   void (async () => {
     if (

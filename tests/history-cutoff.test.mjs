@@ -1696,3 +1696,64 @@ test('P2-7: growth and sub-4k histories stay uncut', async () => {
     }
   }
 });
+
+test('v0.7.0-B2: debug cutoffDiag exposes boundary and token metrics for both activated and low_saving', async () => {
+  const { nextScopeState: prev } = await processRequestTurn({
+    ...cardTurn(20),
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false, debugLogging: true },
+  });
+  assert.equal(prev.historyCutoff.key, 'id:u17');
+
+  // low_saving case (debugLogging: true)
+  const lowArgs = {
+    ...cardTurn(24),
+    prevScopeState: { ...prev, historyTokenDelta: 0 },
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false, debugLogging: true },
+  };
+  const lowRes = await processRequestTurn(lowArgs);
+  assert.equal(lowRes.diag.cutoffDiag.stop, 'low_saving');
+  assert.equal(lowRes.diag.cutoffDiag.slide, false);
+  for (const field of ['from', 'cut', 'rawSize', 'projected', 'retainedTokens', 'dropTokens']) {
+    assert.equal(typeof lowRes.diag.cutoffDiag[field], 'number', `missing numeric ${field} on low_saving`);
+  }
+  assert.ok(lowRes.diag.cutoffDiag.cut > lowRes.diag.cutoffDiag.from);
+  assert.ok(lowRes.diag.cutoffDiag.dropTokens > 0);
+  assert.ok(lowRes.diag.cutoffDiag.retainedTokens > 0);
+
+  // activated case (non-slide proactive activation with debugLogging: true)
+  const actRes = await processRequestTurn({
+    ...cardTurn(24),
+    prevScopeState: { ...prev, historyTokenDelta: 9400 },
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false, debugLogging: true },
+  });
+  assert.equal(actRes.reason, 'history_cutoff');
+  assert.equal(actRes.diag.cutoffDiag.stop, 'activated');
+  assert.equal(actRes.diag.cutoffDiag.slide, false);
+  for (const field of ['from', 'cut', 'rawSize', 'projected', 'retainedTokens', 'dropTokens']) {
+    assert.equal(typeof actRes.diag.cutoffDiag[field], 'number', `missing numeric ${field} on activated`);
+  }
+  assert.equal(actRes.diag.cutoffDiag.projected, 171_189);
+  assert.ok(actRes.diag.cutoffDiag.cut > actRes.diag.cutoffDiag.from);
+
+  // activated slide case (projected is null when slide === true)
+  const slideBase = await processRequestTurn({
+    ...cardTurn(),
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false, debugLogging: true },
+  });
+  const slideRes = await processRequestTurn({
+    ...cardTurn(9, 8),
+    prevScopeState: slideBase.nextScopeState,
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false, debugLogging: true },
+  });
+  assert.equal(slideRes.diag.cutoffDiag.stop, 'activated');
+  assert.equal(slideRes.diag.cutoffDiag.slide, true);
+  assert.equal(slideRes.diag.cutoffDiag.projected, null);
+
+  // debugLogging: false hides cutoffDiag for activated
+  const quietRes = await processRequestTurn({
+    ...cardTurn(24),
+    prevScopeState: { ...prev, historyTokenDelta: 9400 },
+    settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false, debugLogging: false },
+  });
+  assert.equal(quietRes.diag?.cutoffDiag, undefined);
+});

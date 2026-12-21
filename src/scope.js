@@ -12,7 +12,7 @@ import {
 export const CONTINUE_SENTINEL = '[Continue the last response]';
 export const DELTA_MSG_NAME = '__jevcache_delta__';
 
-const NON_CHAT_MEMOS = new Set([
+export const NON_CHAT_MEMOS = new Set([
   'NewChat',
   'NewChatExample',
   'supaMemory',
@@ -274,10 +274,11 @@ function systemStart(list, ids, marker) {
   return list.length;
 }
 
-function cutsSystemTurn(list, count, chatMessageIds = null) {
+function cutsSystemTurn(list, count, chatMessageIds = null, exceptIdx = -1) {
   const start = systemStart(list, chatMessageIds, list.findIndex(isNewChatMarker));
   const from = Math.max(start, list.length - count);
   for (let i = from; i < list.length; i++) {
+    if (i === exceptIdx) continue;
     if (isSystemizedChatTurn(list[i], chatMessageIds)) return true;
   }
   return false;
@@ -2011,7 +2012,10 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = nul
   }
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
   if (curr.length <= postCount + 1) return false;
-  if (cutsSystemTurn(curr, postCount)) return false;
+  const currPart = partitionMessages(curr, ctx?.chatMessageIds || null, ctx?.chatMeta || null);
+  const exceptIdx =
+    currPart.fixedPostCount > 0 && currPart.fixedPostCount === postCount ? currPart.chatEnd : -1;
+  if (cutsSystemTurn(curr, postCount, ctx?.chatMessageIds || null, exceptIdx)) return false;
 
   const activeSlots = tailPlan.slots.filter(
     (s) => s && (s.action === 'hoist_static_to_prefix' || s.action === 'freeze_base_and_diff')
@@ -2050,6 +2054,14 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = nul
         (!s.signature?.headText || scoreTailSlotSignature(s.signature, m) >= 0.45)
     );
     if (lockedStillPresent) return false;
+    const roleChangedStillPresent = postSlice.some(
+      (m, idx) =>
+        !matchInfo.matchedPostIndices.has(idx) &&
+        m?.role !== s.role &&
+        Boolean(s.signature?.headText) &&
+        scoreTailSlotSignature(s.signature, m) >= 0.65
+    );
+    if (roleChangedStillPresent) return false;
   }
 
   if (
@@ -3282,8 +3294,9 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
           (!/^assistant:/i.test(trimmed) && (run.length - cut) % 2 === 0)));
 
     if (boundary && unique(keys[cut]) === cut) {
+      const dropTokens = sizes.slice(from, cut).reduce((n, t) => n + t, 0);
+      const retainedTokens = sizes.slice(cut).reduce((n, t) => n + t, 0);
       if (!slide && projected <= budget) {
-        const dropTokens = sizes.slice(from, cut).reduce((n, t) => n + t, 0);
         if (dropTokens < budget * 0.10) {
           const chats = new Set(part.chatIndices);
           const dominantCard = clean.some(
@@ -3294,13 +3307,41 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
               m?.role === 'user' &&
               messageContentTokens(m) >= budget * 0.50
           );
-          if (dominantCard) return keep(diag('low_saving', slideShift, slideRewritten));
+          if (dominantCard) {
+            return keep({
+              ...diag('low_saving', slideShift, slideRewritten),
+              ...(debug && {
+                from,
+                cut,
+                rawSize,
+                projected,
+                retainedTokens,
+                dropTokens,
+                slide: false,
+              }),
+            });
+          }
         }
       }
       const anchor = { key: keys[cut], pinned, ...(chapters && { chapters }), ...(mixed && { mixed }) };
       if (ord && ord !== 'one') anchor.ord = ord;
       if (step && step !== 1) anchor.step = step;
-      return done(anchor, run.slice(pinned, cut), mixed && debug ? diag('activated', slideShift, slideRewritten) : null);
+      return done(
+        anchor,
+        run.slice(pinned, cut),
+        debug
+          ? {
+              ...diag('activated', slideShift, slideRewritten),
+              from,
+              cut,
+              rawSize,
+              projected: slide ? null : projected,
+              retainedTokens,
+              dropTokens,
+              slide,
+            }
+          : null
+      );
     }
     cut -= 1;
   }

@@ -629,6 +629,344 @@ test('v0.3.9: CJK/Korean token-based thresholds deduplicate re-ranked 30-char Ko
   assert.equal(combined.includes('가을 축제 저녁 시계탑'), false);
 });
 
+test('v0.7.0-A1: multimodal change always adds penalty even when text also changed (normal prefix and shifted tail)', () => {
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  // 1. Normal prefix: text + multimodal both changed
+  const prevNormal = [
+    { role: 'system', content: 'Base world instructions '.repeat(10), images: ['img_v1'] },
+    { role: 'user', memo: 'u1', content: 'Start' },
+  ];
+  const currNormal = [
+    { role: 'system', content: 'Edited world instructions '.repeat(10), images: ['img_v2'] },
+    { role: 'user', memo: 'u1', content: 'Start' },
+    { role: 'assistant', memo: 'a1', content: 'Reply' },
+    { role: 'user', memo: 'u2', content: 'Next' },
+  ];
+  const dNormal = extractPrefixDiff(prevNormal, currNormal, { chatMessageIds: chatIds });
+  assert.equal(dNormal.multimodalPenaltyCount, 1);
+  assert.equal(dNormal.hunks.length, 1);
+  const textDelta = Math.max(prevNormal[0].content.length, currNormal[0].content.length);
+  assert.ok(
+    dNormal.changedChars >= Math.ceil(dNormal.totalPrevChars * 0.4) + textDelta,
+    `Expected penalty + text delta, got ${dNormal.changedChars}`
+  );
+
+  // Text identical + multimodal changed continues with 0 hunks
+  const currImgOnly = [
+    { ...prevNormal[0], images: ['img_v2'] },
+    ...currNormal.slice(1),
+  ];
+  const dImgOnly = extractPrefixDiff(prevNormal, currImgOnly, { chatMessageIds: chatIds });
+  assert.equal(dImgOnly.multimodalPenaltyCount, 1);
+  assert.equal(dImgOnly.hunks.length, 0);
+  assert.equal(dImgOnly.changedChars, Math.ceil(dImgOnly.totalPrevChars * 0.4));
+
+  // 2. Shifted tail (via detectInsertedSliceBeforeShiftedTail): text + multimodal both changed
+  const prevShift = [
+    { role: 'system', content: 'Rule 0' },
+    { role: 'system', content: 'Rule 1' },
+    { role: 'system', content: 'Past Turn 0' },
+    { role: 'system', content: 'Past Turn 1' },
+    { role: 'system', content: 'Shifted Card A: static depth rule '.repeat(4) },
+    { role: 'system', content: 'Shifted Card B: static formatting rule '.repeat(4) },
+    { role: 'user', content: 'Shifted Card C: dynamic tracker v1', images: ['card_v1'] },
+    { role: 'user', removable: true, content: '[Memory]\nStable memory block v1' },
+  ];
+  const currShift = [
+    ...prevShift.slice(0, 4),
+    { role: 'assistant', content: 'New Reply Turn 2' },
+    { role: 'user', content: 'New Input Turn 2' },
+    prevShift[4],
+    prevShift[5],
+    { role: 'user', content: 'Shifted Card C: dynamic tracker v2', images: ['card_v2'] },
+    prevShift[7],
+  ];
+  const dShift = extractPrefixDiff(prevShift, currShift, { chatMessageIds: new Set() });
+  assert.equal(dShift.shiftedTailInPrefix, 4);
+  assert.equal(dShift.multimodalPenaltyCount, 1);
+  assert.equal(dShift.hunks.length, 1);
+  const shiftPenalty = Math.ceil(dShift.totalPrevChars * 0.4);
+  assert.ok(
+    dShift.changedChars >= shiftPenalty + 'Shifted Card C: dynamic tracker v2'.length,
+    `Expected shifted penalty + text delta, got ${dShift.changedChars}`
+  );
+});
+
+test('v0.7.0-M5: duplicate, lorebook, and NON_CHAT_MEMOS do not bypass DP; unique chat memo does', () => {
+  const anchorA = { role: 'system', content: 'Anchor A unchanged rule block.' };
+  const anchorB = { role: 'system', content: 'Anchor B unchanged rule block.' };
+  const chatEnd = { role: 'user', memo: 'u1', content: 'go' };
+
+  // Duplicate memo, 'lorebook', and NON_CHAT_MEMOS ('supaMemory') must fall back to DP
+  // so inserting a new message with the same memo produces 'added', NOT a greedy 'modified' cascade.
+  for (const memo of ['dup_memo', 'lorebook', 'supaMemory']) {
+    const first = { role: 'system', memo, content: 'Existing card one content.' };
+    const second = { role: 'system', memo, content: 'Existing card two content.' };
+    const inserted = { role: 'system', memo, content: 'Newly injected entry before existing cards.' };
+    const prev = [anchorA, first, second, anchorB, chatEnd];
+    const curr = [anchorA, inserted, first, second, anchorB, chatEnd];
+    const diff = extractPrefixDiff(prev, curr, { chatMessageIds: new Set(['u1']) });
+    assert.equal(diff.hunks.length, 1, `memo=${memo} should align via DP into 1 added hunk`);
+    assert.equal(diff.hunks[0].changeKind, 'added');
+    assert.equal(diff.hunks[0].afterText, inserted.content);
+  }
+
+  // Unique chat memo bypasses DP even when both its text and an adjacent card change
+  const prevUnique = [
+    { role: 'system', content: 'Card old text' },
+    { role: 'user', memo: 'unique-turn-1', content: 'Old user text' },
+    { role: 'assistant', memo: 'a1', content: 'Reply' },
+  ];
+  const currUnique = [
+    { role: 'system', content: 'Card new text' },
+    { role: 'user', memo: 'unique-turn-1', content: 'Edited user text' },
+    { role: 'assistant', memo: 'a1', content: 'Reply' },
+    { role: 'user', memo: 'u2', content: 'Next' },
+  ];
+  const dUnique = extractPrefixDiff(prevUnique, currUnique, {
+    chatMessageIds: new Set(['unique-turn-1', 'a1', 'u2']),
+  });
+  const modHunk = dUnique.hunks.find((h) => h.memo === 'unique-turn-1');
+  assert.ok(modHunk);
+  assert.equal(modHunk.changeKind, 'modified');
+  assert.equal(modHunk.prevMessageIndex, 1);
+  assert.equal(modHunk.messageIndex, 1);
+});
+
+test('v0.7.0-M12: bilateral pure-reorder cancels to 0 hunks, preserves genuine deletions, avoids beforeText truncation, and keeps shiftedTail removals', () => {
+  const blockA =
+    '[Record A] On Monday morning Elena inspected the northern harbor gates and recorded every inbound cargo manifest in the iron ledger.';
+  const blockB =
+    '[Record B] On Tuesday evening Marcus crossed the stone aqueduct carrying sealed dispatches from the western citadel garrison.';
+  const blockD =
+    '[Record D] On Wednesday noon Clara archived the royal survey maps inside the lower vault behind the clocktower stairs.';
+
+  // 1. Pure A -> B to B -> A swap emits 0 hunks even with suppressRemovedFragments: false
+  const prevSwap = `${blockA}\n\n${blockB}`;
+  const currSwap = `${blockB}\n\n${blockA}`;
+  const resSwap = filterReorderedFrozenTailHunks(diffTextHunks(prevSwap, currSwap), currSwap, {
+    suppressRemovedFragments: false,
+  });
+  assert.equal(resSwap.hunks.length, 0);
+  assert.ok(resSwap.reorderedSavedChars >= blockA.length);
+
+  // 2. Genuine deletion D alongside pure reorder A <-> B preserves only D
+  const prevDel = `${blockA}\n\n${blockD}\n\n${blockB}`;
+  const currDel = `${blockB}\n\n${blockA}`;
+  const resDel = filterReorderedFrozenTailHunks(diffTextHunks(prevDel, currDel), currDel, {
+    suppressRemovedFragments: false,
+  });
+  assert.equal(resDel.hunks.length, 1);
+  assert.equal(resDel.hunks[0].changeKind, 'removed');
+  assert.equal(resDel.hunks[0].beforeText, blockD);
+  assert.equal(resDel.hunks[0].afterText, '');
+
+  // 3. Modified hunk where afterText partially strips reordered blockA must NOT truncate beforeText to nextAfter.length
+  const fullLongBefore = 'GENUINELY_REPLACED_LONG_BEFORE_DESCRIPTION_THAT_MUST_NOT_BE_TRUNCATED_AT_ALL';
+  const resNoTrunc = filterReorderedFrozenTailHunks(
+    [
+      {
+        changeKind: 'modified',
+        beforeText: fullLongBefore,
+        afterText: `${blockA}\n\nNEW`,
+        afterStart: 0,
+        afterEnd: blockA.length + 5,
+        bLineStart: 0,
+        bLineEnd: 3,
+      },
+      {
+        changeKind: 'removed',
+        beforeText: blockA,
+        afterText: '',
+        afterStart: 0,
+        afterEnd: 0,
+        bLineStart: 3,
+        bLineEnd: 3,
+      },
+    ],
+    `${blockA}\n\nNEW`,
+    { suppressRemovedFragments: false }
+  );
+  assert.equal(resNoTrunc.hunks.length, 1);
+  assert.equal(resNoTrunc.hunks[0].afterText, 'NEW');
+  assert.equal(resNoTrunc.hunks[0].beforeText, fullLongBefore);
+
+  // 4. Shifted tail rolling card (>= 2400 chars) keeps genuine deletion and drops pure reorder
+  const filler = 'Static immutable archive context line for rolling card padding.\n'.repeat(45);
+  const prevCard = `${filler}\n${blockA}\n\n${blockD}\n\n${blockB}`;
+  const currCard = `${filler}\n${blockB}\n\n${blockA}`;
+  assert.ok(currCard.length >= 2400);
+  const prevMsgs = [
+    { role: 'system', content: 'Rule 0' },
+    { role: 'system', content: 'Rule 1' },
+    { role: 'system', content: 'Past 0' },
+    { role: 'system', content: 'Past 1' },
+    { role: 'system', content: 'Static Depth Card A '.repeat(4) },
+    { role: 'system', content: 'Static Depth Card B '.repeat(4) },
+    { role: 'user', content: prevCard },
+    { role: 'user', removable: true, content: '[Memory]\nStable' },
+  ];
+  const currMsgs = [
+    ...prevMsgs.slice(0, 4),
+    { role: 'assistant', content: 'New reply' },
+    { role: 'user', content: 'New input' },
+    prevMsgs[4],
+    prevMsgs[5],
+    { role: 'user', content: currCard },
+    prevMsgs[7],
+  ];
+  const dShiftDel = extractPrefixDiff(prevMsgs, currMsgs, { chatMessageIds: new Set() });
+  assert.equal(dShiftDel.shiftedTailInPrefix, 4);
+  assert.equal(dShiftDel.hunks.length, 1);
+  assert.equal(dShiftDel.hunks[0].changeKind, 'removed');
+  assert.equal(dShiftDel.hunks[0].beforeText, blockD);
+});
+
+test('v0.7.0-L1: buildCandidateBoundaries handles CRLF markdown headings and preserves offsets', () => {
+  const doc = '## 기본 규칙\r\n항상 한국어로 답하라.\r\n\r\n## 현재 퀘스트\r\n- 고블린 처치\r\n\r\n## 말투\r\n친절하게.\r\n';
+  const target = '- 고블린 처치';
+  const idx = doc.indexOf(target);
+  const cands = buildCandidateBoundaries(doc, idx, idx + target.length);
+  const l2 = cands.find((c) => c.level === 'L2_section');
+  assert.ok(l2);
+  assert.equal(l2.enclosingHeading, '현재 퀘스트');
+  assert.equal(doc.slice(l2.start, l2.end), '## 현재 퀘스트\r\n- 고블린 처치');
+  assert.equal(l2.text, '## 현재 퀘스트\r\n- 고블린 처치');
+});
+
+test('v0.7.0-M12a: paragraph-first reorder cancellation prevents double-cancelling a shared line in a new entry', () => {
+  const sharedHeader =
+    '[Equipment Ledger] Standard iron expedition pack issued by the northern garrison quartermaster for scouting missions.';
+  const movedBody =
+    'Includes dry rations, flint striker, brass compass, oil lantern, and sealed dispatch satchel bound with leather straps.';
+  const newBody = 'Added enchanted silver rapier and moonlight cloak assigned exclusively to Elena.';
+  const movedPara = `${sharedHeader}\n${movedBody}`;
+  const newPara = `${sharedHeader}\n${newBody}`;
+  const anchor =
+    '[Record Anchor] Unchanged archival summary block separating moved equipment entries from the newly appended section.';
+
+  // Earlier added hunk contains a NEW entry reusing `sharedHeader`; later added hunk is the moved `movedPara`.
+  // Pass 2a must reserve `movedPara` whole first so `sharedHeader` is NOT cancelled twice and `newPara` survives intact.
+  const res = filterReorderedFrozenTailHunks(
+    [
+      {
+        changeKind: 'added',
+        beforeText: '',
+        afterText: `${newPara}\n\n${anchor}`,
+        afterStart: 0,
+        afterEnd: newPara.length + anchor.length + 2,
+        bLineStart: 0,
+        bLineEnd: 4,
+      },
+      {
+        changeKind: 'added',
+        beforeText: '',
+        afterText: movedPara,
+        afterStart: newPara.length + anchor.length + 4,
+        afterEnd: newPara.length + anchor.length + 4 + movedPara.length,
+        bLineStart: 5,
+        bLineEnd: 7,
+      },
+      {
+        changeKind: 'removed',
+        beforeText: movedPara,
+        afterText: '',
+        afterStart: 0,
+        afterEnd: 0,
+        bLineStart: 7,
+        bLineEnd: 7,
+      },
+    ],
+    `${newPara}\n\n${anchor}\n\n${movedPara}`,
+    { suppressRemovedFragments: false }
+  );
+
+  assert.equal(res.hunks.length, 1);
+  assert.equal(res.hunks[0].changeKind, 'added');
+  assert.equal(res.hunks[0].afterText, `${newPara}\n\n${anchor}`);
+
+  // Pure A -> B to B -> A swap still emits 0 hunks
+  const swapPrev = `${movedPara}\n\n${anchor}`;
+  const swapCurr = `${anchor}\n\n${movedPara}`;
+  const swapRes = filterReorderedFrozenTailHunks(diffTextHunks(swapPrev, swapCurr), swapCurr, {
+    suppressRemovedFragments: false,
+  });
+  assert.equal(swapRes.hunks.length, 0);
+});
+
+test('v0.7.0-M12b: compactCombined hunks count large beforeText length in changedChars and changeRatio', () => {
+  const movedA =
+    '[Moved Block A] Archival expedition note describing the northern harbor supply lines and lighthouse signals across winter.';
+  const movedB =
+    '[Moved Block B] Archival garrison note recording western citadel patrol schedules and courier changeover stations.';
+  const largeReplaced = Array.from(
+    { length: 30 },
+    (_, i) => `Legacy replaced record #${i}: obsolete chronicle details that were completely rewritten on this turn.`
+  ).join('\n');
+  assert.ok(largeReplaced.length > 2500);
+  const replacement = 'Short new state.';
+  const filler = 'Static immutable archive context line for rolling card padding.\n'.repeat(40);
+
+  // 1. Shifted tail rolling card in extractPrefixDiff (produces 1 compactCombined modified hunk with huge beforeText and 16-char afterText)
+  const prevCard = `${filler}\n${largeReplaced}\n\n${movedB}\n\n${movedA}`;
+  const currCard = `${filler}\n${movedA}\n\n${replacement}\n\n${movedB}`;
+  assert.ok(currCard.length >= 2400);
+  const direct = filterReorderedFrozenTailHunks(diffTextHunks(prevCard, currCard), currCard, {
+    suppressRemovedFragments: false,
+  });
+  assert.equal(direct.hunks.length, 1);
+  assert.equal(direct.hunks[0].compactCombined, true);
+  assert.equal(direct.hunks[0].afterText, replacement);
+  assert.ok(direct.hunks[0].beforeText.length >= largeReplaced.length);
+
+  const prevMsgs = [
+    { role: 'system', content: 'Rule 0' },
+    { role: 'system', content: 'Rule 1' },
+    { role: 'system', content: 'Past 0' },
+    { role: 'system', content: 'Past 1' },
+    { role: 'system', content: 'Static Depth Card A '.repeat(4) },
+    { role: 'system', content: 'Static Depth Card B '.repeat(4) },
+    { role: 'user', content: prevCard },
+    { role: 'user', removable: true, content: '[Memory]\nStable' },
+  ];
+  const currMsgs = [
+    ...prevMsgs.slice(0, 4),
+    { role: 'assistant', content: 'New reply' },
+    { role: 'user', content: 'New input' },
+    prevMsgs[4],
+    prevMsgs[5],
+    { role: 'user', content: currCard },
+    prevMsgs[7],
+  ];
+  const dShift = extractPrefixDiff(prevMsgs, currMsgs, { chatMessageIds: new Set() });
+  assert.equal(dShift.shiftedTailInPrefix, 4);
+  assert.equal(dShift.hunks.length, 1);
+  assert.ok(
+    dShift.changedChars >= largeReplaced.length,
+    `Expected shifted tail changedChars >= ${largeReplaced.length}, got ${dShift.changedChars}`
+  );
+  assert.ok(dShift.changeRatio >= 0.3, `Expected changeRatio >= 0.3, got ${dShift.changeRatio}`);
+
+  // 2. extractFrozenTailSlotDiffs with compactCombined hunk
+  const frozenPrev = [{ role: 'system', content: 'Prefix' }, { role: 'system', content: prevCard }];
+  const frozenCurr = [{ role: 'system', content: 'Prefix' }, { role: 'system', content: currCard }];
+  const dFrozen = extractFrozenTailSlotDiffs(
+    frozenPrev,
+    frozenCurr,
+    [{ negOffset: 1, role: 'system', action: 'freeze_base_and_diff', updateMode: 'replace_state', baseMessage: frozenPrev[1] }],
+    { totalPrevChars: prevCard.length }
+  );
+  assert.equal(dFrozen.hunks.length, 1);
+  assert.ok(
+    dFrozen.changedChars >= largeReplaced.length,
+    `Expected frozen tail changedChars >= ${largeReplaced.length}, got ${dFrozen.changedChars}`
+  );
+  assert.ok(
+    dFrozen.changedChars / prevCard.length >= 0.3,
+    `Expected frozen tail ratio >= 0.3, got ${dFrozen.changedChars / prevCard.length}`
+  );
+});
+
 
 
 

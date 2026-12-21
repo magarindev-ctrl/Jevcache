@@ -117,6 +117,20 @@ export function createStorage(api) {
     scopeSkipped: false,
   };
 
+  function isQuotaError(err) {
+    if (!err) return false;
+    const name = typeof err === 'object' ? String(err.name || '') : '';
+    const code = typeof err === 'object' ? err.code : undefined;
+    const msg = typeof err === 'object' ? String(err.message || '') : String(err);
+    return (
+      name === 'QuotaExceededError' ||
+      name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+      code === 22 ||
+      code === 1014 ||
+      /quota/i.test(msg)
+    );
+  }
+
   function enqueue(fn) {
     const next = writeChain.then(fn, fn);
     writeChain = next.catch(() => {});
@@ -252,8 +266,15 @@ export function createStorage(api) {
       const normalized = normalizeSettings(next);
       if (!normalized.debugLogging) optedOut = true;
       return enqueue(async () => {
-        diag.lastSettingsWriteFailed = !(await writePluginJson(STORAGE_KEYS.settings, normalized));
-        if (!diag.lastSettingsWriteFailed) {
+        let ok = false;
+        try {
+          ok = await writePluginJson(STORAGE_KEYS.settings, normalized);
+        } catch {
+          diag.pluginWriteFailureCount += 1;
+          ok = false;
+        }
+        diag.lastSettingsWriteFailed = !ok;
+        if (ok) {
           optedOut = !normalized.debugLogging;
         }
         return normalized;
@@ -297,7 +318,50 @@ export function createStorage(api) {
           turnCount: Array.isArray(payload.ledger?.turns) ? payload.ledger.turns.length : 0,
         };
 
-        // Enforce LRU cap (MAX_SCOPES)
+        const failSkip = async () => {
+          diag.scopeSkipped = true;
+          delete scopes[scopeKey];
+          await removeLocalKey(scopeStorageKey(scopeKey)).catch(() => {});
+          await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes }).catch(() => {});
+          return null;
+        };
+
+        const targetKey = scopeStorageKey(scopeKey);
+        let saved = false;
+        try {
+          await writeLocalJson(targetKey, payload);
+          saved = true;
+        } catch (err) {
+          if (!isQuotaError(err)) throw err;
+          if (payload.beforeLastTurn != null) {
+            payload.beforeLastTurn = null;
+            try {
+              await writeLocalJson(targetKey, payload);
+              saved = true;
+            } catch (retryErr) {
+              if (!isQuotaError(retryErr)) throw retryErr;
+            }
+          }
+          if (!saved) {
+            const oldestOthers = Object.entries(scopes)
+              .filter(([k]) => k !== scopeKey)
+              .sort((a, b) => String(a[1]?.updatedAt || '').localeCompare(String(b[1]?.updatedAt || '')))
+              .map(([k]) => k);
+            for (const oldKey of oldestOthers) {
+              delete scopes[oldKey];
+              await removeLocalKey(scopeStorageKey(oldKey)).catch(() => {});
+              try {
+                await writeLocalJson(targetKey, payload);
+                saved = true;
+                break;
+              } catch (retryErr) {
+                if (!isQuotaError(retryErr)) throw retryErr;
+              }
+            }
+          }
+          if (!saved) return failSkip();
+        }
+        // Enforce LRU cap (MAX_SCOPES) only after the new scope write succeeds.
         const sortedKeys = Object.entries(scopes)
           .sort((a, b) => String(b[1]?.updatedAt || '').localeCompare(String(a[1]?.updatedAt || '')))
           .map(([k]) => k);
@@ -306,9 +370,12 @@ export function createStorage(api) {
           delete scopes[oldKey];
           await removeLocalKey(scopeStorageKey(oldKey));
         }
-
-        await writeLocalJson(scopeStorageKey(scopeKey), payload);
-        await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+        try {
+          await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+        } catch (idxErr) {
+          if (isQuotaError(idxErr)) return failSkip();
+          throw idxErr;
+        }
         return payload;
       });
     },

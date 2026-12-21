@@ -279,6 +279,18 @@ export function createJevcacheController(api, options = {}) {
       evidence === 'reported' &&
       Number.isFinite(hitPct) &&
       hitPct < AUTO_UPLOAD_CACHE_HIT_THRESHOLD;
+    if (
+      !lowPrefix &&
+      !lowHit &&
+      rebase &&
+      requestReason === 'history_cutoff' &&
+      rebasePattern === 'alternating' &&
+      [wirePrefixCharPct, outboundPrefixCharPct].some(
+        (pct) => Number.isFinite(pct) && pct >= AUTO_UPLOAD_PREFIX_THRESHOLD
+      )
+    ) {
+      return;
+    }
     let reason;
     if (lowPrefix && lowHit) reason = 'low_prefix_and_cache_hit';
     else if (lowPrefix) reason = 'low_prefix';
@@ -597,12 +609,21 @@ export function createJevcacheController(api, options = {}) {
       if (result.nextScopeState && result.nextScopeState !== prevScopeState) {
         const fresh = ['baseline_created', 'auto_rebase', 'fail_open'].includes(result.outcome);
         const replay = result.outcome === 'fast_path_replay';
-        await storage.saveScopeState(key, {
-          ...result.nextScopeState,
-          baselineHookOrder: replay ? prevScopeState?.baselineHookOrder : hookOrder,
-          baselineRawLeadSys: fresh ? rawLeadSys : prevBaselineRawLeadSys,
-          lastRawLeadSys: rawLeadSys,
-        });
+        try {
+          await storage.saveScopeState(key, {
+            ...result.nextScopeState,
+            baselineHookOrder: replay ? prevScopeState?.baselineHookOrder : hookOrder,
+            baselineRawLeadSys: fresh ? rawLeadSys : prevBaselineRawLeadSys,
+            lastRawLeadSys: rawLeadSys,
+          });
+        } catch (err) {
+          await storage
+            .appendLog('warn', 'scope.save_failed', {
+              room: hashText(key),
+              error: redactString(err?.message || String(err)),
+            })
+            .catch(() => {});
+        }
       }
 
       const outLeadSys = summarizeMessageShape(result.messages).leadSys;
@@ -895,11 +916,13 @@ export function createJevcacheController(api, options = {}) {
     getSettings: () => storage.getSettings(),
     async saveSettings(next) {
       const saved = await storage.saveSettings(next);
-      telemetry.configure(saved);
-      if (saved.enabled !== false && saved.showResponseBadge !== false) {
-        const st = telemetry.getStatus();
-        if (st.domPermissionState === 'prompt') {
-          void controller.requestDomBadgePermission().catch(() => {});
+      if (!storage.getDiagnosticStatus().lastSettingsWriteFailed) {
+        telemetry.configure(saved);
+        if (saved.enabled !== false && saved.showResponseBadge !== false) {
+          const st = telemetry.getStatus();
+          if (st.domPermissionState === 'prompt') {
+            void controller.requestDomBadgePermission().catch(() => {});
+          }
         }
       }
       return saved;
@@ -1116,6 +1139,47 @@ export async function initJevcachePlugin(options = {}) {
     scriptOutput: false,
   };
 
+  async function ensurePostHooks(replacerBound = true) {
+    if (unloaded || !controller) return;
+    if (replacerBound && !registeredHooks.afterRequest && typeof api.addRisuReplacer === 'function') {
+      try {
+        if ((await api.addRisuReplacer('afterRequest', controller.handleAfterRequest)) !== false) {
+          registeredHooks.afterRequest = true;
+        }
+      } catch {
+        // Ignore if host lacks afterRequest replacer
+      }
+    }
+    if (
+      !unloaded &&
+      !registeredHooks.chatOutput &&
+      (replacerBound || typeof api.requestPluginPermission !== 'function') &&
+      typeof api.addRisuChatListener === 'function'
+    ) {
+      try {
+        if ((await api.addRisuChatListener('output', controller.handleChatOutput)) !== false) {
+          registeredHooks.chatOutput = true;
+        }
+      } catch {
+        // Ignore if chat listener unavailable
+      }
+    }
+    if (
+      !unloaded &&
+      !registeredHooks.chatOutput &&
+      !registeredHooks.scriptOutput &&
+      typeof api.addRisuScriptHandler === 'function'
+    ) {
+      try {
+        if ((await api.addRisuScriptHandler('output', controller.handleScriptOutput)) !== false) {
+          registeredHooks.scriptOutput = true;
+        }
+      } catch {
+        // Ignore if script output handler unavailable
+      }
+    }
+  }
+
   controller = createJevcacheController(api, {
     ...options,
     hookStatus,
@@ -1124,7 +1188,9 @@ export async function initJevcachePlugin(options = {}) {
     onRequestStarted: () => {
       started = true;
     },
-    onManualReset: () => bind(false),
+    onManualReset: async () => {
+      if (await bind(false)) await ensurePostHooks();
+    },
     onRequestCompleted: () => {
       // One-time deferred tail-rebind after the first main request settles (never during the
       // active beforeRequest Set iteration) so plugins that register hooks lazily on first chat
@@ -1214,39 +1280,8 @@ export async function initJevcachePlugin(options = {}) {
     if (secondaryRebindDelayMs > rebindDelayMs) {
       scheduleTimer(startupRebind, secondaryRebindDelayMs);
     }
-    if (!unloaded && typeof api.addRisuReplacer === 'function') {
-      try {
-        if ((await api.addRisuReplacer('afterRequest', controller.handleAfterRequest)) !== false) {
-          registeredHooks.afterRequest = true;
-        }
-      } catch {
-        // Ignore if host lacks afterRequest replacer
-      }
-    }
   }
-
-  if (
-    !unloaded &&
-    (boundReplacer || typeof api.requestPluginPermission !== 'function') &&
-    typeof api.addRisuChatListener === 'function'
-  ) {
-    try {
-      if ((await api.addRisuChatListener('output', controller.handleChatOutput)) !== false) {
-        registeredHooks.chatOutput = true;
-      }
-    } catch {
-      // Ignore if chat listener unavailable
-    }
-  }
-  if (!unloaded && !registeredHooks.chatOutput && typeof api.addRisuScriptHandler === 'function') {
-    try {
-      if ((await api.addRisuScriptHandler('output', controller.handleScriptOutput)) !== false) {
-        registeredHooks.scriptOutput = true;
-      }
-    } catch {
-      // Ignore if script output handler unavailable
-    }
-  }
+  await ensurePostHooks(boundReplacer);
 
   void (async () => {
     if (

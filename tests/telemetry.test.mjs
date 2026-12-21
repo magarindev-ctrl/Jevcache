@@ -2630,3 +2630,347 @@ test('v0.6.4-B3 skips a zero-token wire baseline and advances on missing usage',
   assert.equal(missing.promptTokens, null);
   assert.equal((await send('a3', a)).wirePrefixCharPct, 0);
 });
+
+test('v0.7.0-B1: signalOutput pins targetAttemptId, shares scanInFlight finalizers, and finalizes even when another room matches', async (t) => {
+  const timeout = setTimeout;
+  const scheduled = [];
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => {
+    if (ms < 3000) {
+      scheduled.push({ fn, ms });
+      return scheduled.length;
+    }
+    return timeout(fn, ms);
+  });
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+
+  const logs = [];
+  let releaseLogs = null;
+  let fetchCalls = 0;
+  const storage = createStorage({});
+  const tele = createCacheTelemetry({
+    api: {
+      getFetchLogs: async () => {
+        fetchCalls += 1;
+        if (releaseLogs) await releaseLogs.promise;
+        return logs;
+      },
+    },
+    storage,
+  });
+  t.after(() => tele.dispose());
+  await tele.requestPermission();
+
+  // Room A and Room B both send requests.
+  const msgsA = [sys('Room A sys'), usr('Hello from Room A')];
+  const msgsB = [sys('Room B sys'), usr('Hello from Room B')];
+  const attA = tele.observeOutbound({ scopeKey: 'char:a:chat:1', messages: msgsA });
+  const attB = tele.observeOutbound({ scopeKey: 'char:b:chat:1', messages: msgsB });
+  logs.push(makeUsageEntry('resp-b', msgsB));
+
+  // Gate getFetchLogs so Room A's finalizing scan joins an in-flight non-finalizing scanNow().
+  let resolveGate;
+  releaseLogs = {
+    promise: new Promise((r) => {
+      resolveGate = r;
+    }),
+  };
+  const callsBefore = fetchCalls;
+  const scanPromise = tele.scanNow();
+  // Fire Room A chat output while scanPromise is in flight.
+  tele.signalOutput({ char: { chaId: 'a' }, chat: { id: '1' } }, 0, { trigger: 'chat_output' });
+  assert.equal(fetchCalls, callsBefore + 1, 'signalOutput must share in-flight scan');
+  resolveGate();
+  releaseLogs = null;
+  const scanRes = await scanPromise;
+  assert.equal(scanRes.matched, 1, 'Room B must match');
+  await new Promise((r) => setImmediate(r));
+  // Flush Room A's remaining scheduled retries (none match Room A, Room B already matched).
+  while (scheduled.length > 0) {
+    const next = scheduled.shift();
+    next.fn();
+    await new Promise((r) => setImmediate(r));
+  }
+  await tele.waitForIdle();
+  const entries = await storage.getLogs();
+  const unavailableA = entries.find(
+    (e) => e.event === 'response.cache_usage' && e.details.attempt === attA.attempt && e.details.evidence === 'unavailable'
+  );
+  assert.ok(unavailableA, 'Room A targetAttemptId must be finalized unavailable even though Room B matched');
+  assert.ok(
+    entries.some((e) => e.event === 'response.cache_usage' && e.details.attempt === attB.attempt && e.details.evidence === 'reported'),
+    'Room B must remain reported'
+  );
+
+  // Verify shared scanInFlight preserves per-caller finalizeUnavailable on concurrent calls.
+  const msgsC = [sys('Room C sys'), usr('Hello from Room C')];
+  const msgsD = [sys('Room D sys'), usr('Hello from Room D')];
+  const attC = tele.observeOutbound({ scopeKey: 'char:c:chat:1', messages: msgsC });
+  const attD = tele.observeOutbound({ scopeKey: 'char:d:chat:1', messages: msgsD });
+  // Only Room D gets a wire response; Room C stays unmatched.
+  logs.push(makeUsageEntry('resp-d', msgsD));
+  let resolveShared;
+  releaseLogs = {
+    promise: new Promise((r) => {
+      resolveShared = r;
+    }),
+  };
+  const sharedScan = tele.scanNow(); // finalizeUnavailable: false
+  // Unscoped multi-pending signalOutput with initialDelayMs=0 starts runStep(0), then we advance
+  // to final step while sharedScan is still awaiting getFetchLogs? Easier: use one step delay via
+  // observing unscoped after firing while sharedScan is gated.
+  tele.signalOutput({ char: { chaId: 'c' }, chat: { id: '1' } }, 1, { trigger: 'script_output' });
+  // Trigger all 3 script_output steps synchronously so the finalizing step pushes into inFlightFinalizers!
+  assert.equal(scheduled.length, 1);
+  scheduled.shift().fn(); // step 0 -> queues? No, joins sharedScan.
+  resolveShared();
+  releaseLogs = null;
+  await sharedScan;
+  await new Promise((r) => setImmediate(r));
+  while (scheduled.length > 0) {
+    const next = scheduled.shift();
+    next.fn();
+    await new Promise((r) => setImmediate(r));
+  }
+  await tele.waitForIdle();
+  const afterCD = await storage.getLogs();
+  assert.ok(
+    afterCD.some((e) => e.event === 'response.cache_usage' && e.details.attempt === attD.attempt && e.details.evidence === 'reported')
+  );
+  assert.ok(
+    afterCD.some((e) => e.event === 'response.cache_usage' && e.details.attempt === attC.attempt && e.details.evidence === 'unavailable')
+  );
+
+  // Unscoped multi-pending pins .at(-1) at schedule time so a newer send is NOT finalized.
+  const msgsE = [sys('Room E sys'), usr('Hello from Room E')];
+  const msgsF = [sys('Room F sys'), usr('Hello from Room F')];
+  const msgsG = [sys('Room G sys'), usr('Hello from Room G')];
+  tele.observeOutbound({ scopeKey: 'char:e:chat:1', messages: msgsE });
+  const attF = tele.observeOutbound({ scopeKey: 'char:f:chat:1', messages: msgsF });
+  scheduled.length = 0;
+  // Unscoped output fires when E and F are pending -> pins F (.at(-1)).
+  tele.signalOutput(null, 600, { trigger: 'script_output' });
+  // Newer request G starts before F's scan timer runs.
+  const attG = tele.observeOutbound({ scopeKey: 'char:g:chat:1', messages: msgsG });
+  while (scheduled.length > 0) {
+    const next = scheduled.shift();
+    next.fn();
+    await new Promise((r) => setImmediate(r));
+  }
+  await tele.waitForIdle();
+  const afterEFG = await storage.getLogs();
+  assert.ok(
+    afterEFG.some((e) => e.event === 'response.cache_usage' && e.details.attempt === attF.attempt && e.details.evidence === 'unavailable'),
+    'pinned .at(-1) attempt F must be finalized'
+  );
+  assert.ok(
+    !afterEFG.some((e) => e.event === 'response.cache_usage' && e.details.attempt === attG.attempt),
+    'newer attempt G must not be finalized by earlier unscoped output timer'
+  );
+});
+
+test('v0.7.0-B1: concurrent finalizing callers sharing scanInFlight both finalize their targets', async (t) => {
+  const timeout = setTimeout;
+  const scheduled = [];
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => {
+    if (ms < 3000) {
+      scheduled.push({ fn, ms });
+      return scheduled.length;
+    }
+    return timeout(fn, ms);
+  });
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+
+  const logs = [];
+  let releaseLogs = null;
+  let fetchCalls = 0;
+  const storage = createStorage({});
+  const tele = createCacheTelemetry({
+    api: {
+      getFetchLogs: async () => {
+        fetchCalls += 1;
+        if (releaseLogs) await releaseLogs.promise;
+        return logs;
+      },
+    },
+    storage,
+  });
+  t.after(() => tele.dispose());
+  await tele.requestPermission();
+
+  const msgsA = [sys('A'), usr('Hello A')];
+  const msgsB = [sys('B'), usr('Hello B')];
+  const msgsMatch = [sys('M'), usr('Hello M')];
+  const attA = tele.observeOutbound({ scopeKey: 'char:a:chat:1', messages: msgsA });
+  const attB = tele.observeOutbound({ scopeKey: 'char:b:chat:1', messages: msgsB });
+  tele.observeOutbound({ scopeKey: 'char:m:chat:1', messages: msgsMatch });
+  logs.push(makeUsageEntry('resp-m', msgsMatch));
+
+  // Advance both A and B to their final (isLast=true) step first.
+  tele.signalOutput({ char: { chaId: 'a' }, chat: { id: '1' } }, 0, { trigger: 'chat_output' });
+  tele.signalOutput({ char: { chaId: 'b' }, chat: { id: '1' } }, 0, { trigger: 'chat_output' });
+  await new Promise((r) => setImmediate(r));
+  // Run steps 1 and 2 so step 3 (finalizing) is queued for both A and B.
+  for (let round = 0; round < 2; round += 1) {
+    const batch = scheduled.splice(0);
+    for (const item of batch) item.fn();
+    await new Promise((r) => setImmediate(r));
+  }
+  assert.equal(scheduled.length, 2, 'both rooms should have their final step queued');
+  let resolveGate;
+  releaseLogs = {
+    promise: new Promise((r) => {
+      resolveGate = r;
+    }),
+  };
+  const callsBeforeFinal = fetchCalls;
+  for (const item of scheduled.splice(0)) item.fn();
+  assert.equal(fetchCalls, callsBeforeFinal + 1, 'both finalizers must share a single scanInFlight');
+  resolveGate();
+  releaseLogs = null;
+  await tele.waitForIdle();
+  await new Promise((r) => setImmediate(r));
+
+  const entries = await storage.getLogs();
+  for (const att of [attA, attB]) {
+    assert.ok(
+      entries.some((e) => e.event === 'response.cache_usage' && e.details.attempt === att.attempt && e.details.evidence === 'unavailable'),
+      `attempt ${att.attempt} must be finalized unavailable via shared scanInFlight`
+    );
+  }
+});
+
+test('v0.7.0-H7: identical recent_replay and reentrant_own_output_sealed reuse pending attempt while modified snaps take normal path', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+  let now = 10_000;
+  const storage = createStorage({});
+  const logs = [];
+  const tele = createCacheTelemetry({
+    api: { getFetchLogs: async () => logs },
+    storage,
+    nowFn: () => now,
+  });
+  t.after(() => tele.dispose());
+  await tele.requestPermission();
+
+  const base = [sys('S'), usr('Q')];
+  const orig = tele.observeOutbound({
+    scopeKey: 'char:h:chat:1',
+    messages: base,
+    outcome: 'auto_rebase',
+    requestReason: 'context_window_shifted',
+  });
+  assert.equal(tele.getStatus().pendingAttempts, 1);
+
+  now = 15_000;
+  const replay = tele.observeOutbound({
+    scopeKey: 'char:h:chat:1',
+    messages: base,
+    outcome: 'recent_replay',
+    requestReason: 'recent_replay',
+  });
+  assert.equal(replay.attempt, orig.attempt);
+  assert.equal(tele.getStatus().pendingAttempts, 1);
+
+  now = 20_000;
+  const reentrant = tele.observeOutbound({
+    scopeKey: 'char:h:chat:1',
+    messages: base,
+    outcome: 'reentrant_own_output_sealed',
+    requestReason: 'reentrant_own_output_sealed',
+  });
+  assert.equal(reentrant.attempt, orig.attempt);
+  assert.equal(tele.getStatus().pendingAttempts, 1);
+
+  // Modified pin / fp / role takes the normal path and creates a new attempt.
+  const pinChanged = tele.observeOutbound({
+    scopeKey: 'char:h:chat:1',
+    messages: [{ ...base[0], cache_control: { type: 'ephemeral' } }, base[1]],
+    outcome: 'reentrant_own_output_sealed',
+    requestReason: 'reentrant_own_output_sealed',
+  });
+  assert.notEqual(pinChanged.attempt, orig.attempt);
+  assert.equal(tele.getStatus().pendingAttempts, 2);
+
+  // After chatId is bound via signalOutput, identical replay must NOT reuse.
+  tele.signalOutput({
+    characterIndex: 0,
+    chatIndex: 0,
+    char: { chaId: 'h' },
+    chat: { id: '1', message: [{ role: 'char', chatId: 'm1', data: 'ok' }] },
+    messageIndex: 0,
+  });
+  const afterBind = tele.observeOutbound({
+    scopeKey: 'char:h:chat:1',
+    messages: [{ ...base[0], cache_control: { type: 'ephemeral' } }, base[1]],
+    outcome: 'recent_replay',
+    requestReason: 'recent_replay',
+  });
+  assert.notEqual(afterBind.attempt, pinChanged.attempt);
+
+  // Local badge path (!isTelemetryActive) reuses unbound identical snap and splits after keysBound.
+  tele.configure({ ...DEFAULT_SETTINGS, serverCacheTelemetry: false, showResponseBadge: true });
+  const localOrig = tele.observeOutbound({ scopeKey: 'char:l:chat:1', messages: base });
+  const localReplay = tele.observeOutbound({
+    scopeKey: 'char:l:chat:1',
+    messages: base,
+    outcome: 'recent_replay',
+    requestReason: 'recent_replay',
+  });
+  assert.equal(localReplay.attempt, localOrig.attempt);
+  const localMod = tele.observeOutbound({
+    scopeKey: 'char:l:chat:1',
+    messages: [sys('S'), usr('Q2')],
+    outcome: 'recent_replay',
+    requestReason: 'recent_replay',
+  });
+  assert.notEqual(localMod.attempt, localOrig.attempt);
+});
+
+test('v0.7.0-B1: stale scoped output after completion does not schedule a retry that marks a newer same-room attempt unavailable', async (t) => {
+  const timeout = setTimeout;
+  const scheduled = [];
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => {
+    if (ms < 3000) {
+      scheduled.push({ fn, ms });
+      return scheduled.length;
+    }
+    return timeout(fn, ms);
+  });
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+
+  const logs = [];
+  const storage = createStorage({});
+  const tele = createCacheTelemetry({ api: { getFetchLogs: async () => logs }, storage });
+  t.after(() => tele.dispose());
+  await tele.requestPermission();
+
+  // Room B stays pending; Room A1 completes before its scoped output event arrives.
+  const msgsA1 = [sys('Room A sys'), usr('A1')];
+  const msgsB = [sys('Room B sys'), usr('B1')];
+  tele.observeOutbound({ scopeKey: 'char:a:chat:1', messages: msgsA1 });
+  tele.observeOutbound({ scopeKey: 'char:b:chat:1', messages: msgsB });
+  logs.push(makeUsageEntry('resp-a1', msgsA1));
+  assert.equal((await tele.scanNow()).matched, 1);
+
+  // Stale scoped output for completed A1 must NOT schedule a retry while B is still pending.
+  tele.signalOutput({ char: { chaId: 'a' }, chat: { id: '1' } }, 600, { trigger: 'chat_output' });
+  assert.equal(scheduled.length, 0);
+
+  // Newer same-room request A2 starts; flushing timers must leave A2 untouched.
+  const attA2 = tele.observeOutbound({ scopeKey: 'char:a:chat:1', messages: [sys('Room A sys'), usr('A2')] });
+  while (scheduled.length > 0) {
+    scheduled.shift().fn();
+    await new Promise((r) => setImmediate(r));
+  }
+  await tele.waitForIdle();
+  const entries = await storage.getLogs();
+  assert.ok(
+    !entries.some((e) => e.event === 'response.cache_usage' && e.details.attempt === attA2.attempt),
+    'newer same-room attempt A2 must not be marked unavailable by stale A1 output'
+  );
+  assert.equal(tele.getStatus().pendingAttempts, 2);
+});

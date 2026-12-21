@@ -1,5 +1,6 @@
 import { estimateTokens, hashText } from './config.js';
 import {
+  NON_CHAT_MEMOS,
   cacheStamp,
   hasMultimodal,
   isContinueMessage,
@@ -228,7 +229,7 @@ function findEnclosingMarkdownSections(text, start, end) {
 
   const headings = [];
   for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].text.match(/^(#{1,4})\s+(.+)$/);
+    const m = lines[i].text.match(/^(#{1,4})\s+(.+?)\r?$/);
     if (m) {
       headings.push({ lineIdx: i, level: m[1].length, title: m[2].trim(), start: lines[i].start });
     }
@@ -250,7 +251,11 @@ function findEnclosingMarkdownSections(text, start, end) {
         break;
       }
     }
-    if (cur.start <= start && secEnd >= end) {
+    let effectiveEnd = end;
+    while (effectiveEnd > start && (text[effectiveEnd - 1] === '\r' || text[effectiveEnd - 1] === '\n')) {
+      effectiveEnd -= 1;
+    }
+    if (cur.start <= start && secEnd >= effectiveEnd) {
       sections.push({
         heading: cur.title,
         level: cur.level,
@@ -727,6 +732,16 @@ function alignPrefixMessages(prevPrefix, currPrefix, anchorLastChat = false) {
   // Build exact key for LCS alignment: exact fingerprint, or chat memo ID when both share a chat memo.
   const prevFps = prevPrefix.map(messageFingerprint);
   const currFps = currPrefix.map(messageFingerprint);
+  const prevMemoCounts = new Map();
+  const currMemoCounts = new Map();
+  for (let idx = 0; idx < prevPrefix.length; idx++) {
+    const memo = prevPrefix[idx]?.memo;
+    if (memo) prevMemoCounts.set(memo, (prevMemoCounts.get(memo) || 0) + 1);
+  }
+  for (let idx = 0; idx < currPrefix.length; idx++) {
+    const memo = currPrefix[idx]?.memo;
+    if (memo) currMemoCounts.set(memo, (currMemoCounts.get(memo) || 0) + 1);
+  }
 
   const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
   for (let i = m - 1; i >= 0; i--) {
@@ -749,7 +764,12 @@ function alignPrefixMessages(prevPrefix, currPrefix, anchorLastChat = false) {
       j += 1;
     } else if (
       prevPrefix[i]?.role === currPrefix[j]?.role &&
-      ((prevPrefix[i]?.memo && prevPrefix[i].memo === currPrefix[j]?.memo) ||
+      ((prevPrefix[i]?.memo &&
+        prevPrefix[i].memo === currPrefix[j]?.memo &&
+        prevPrefix[i].memo !== 'lorebook' &&
+        !NON_CHAT_MEMOS.has(prevPrefix[i].memo) &&
+        prevMemoCounts.get(prevPrefix[i].memo) === 1 &&
+        currMemoCounts.get(currPrefix[j].memo) === 1) ||
         dp[i + 1][j + 1] >= Math.max(dp[i + 1][j], dp[i][j + 1]))
     ) {
       pairs.push({ kind: 'modified', prevIdx: i, currIdx: j });
@@ -1102,6 +1122,8 @@ export function filterReorderedFrozenTailHunks(
   const filtered = [];
   const baselineRefs = [];
   const seenBaselineHashes = new Set();
+  const consumedParaCounts = new Map();
+  const consumedLineCounts = new Map();
   let reorderedSavedChars = 0;
   let reorderedSavedTokens = 0;
   let baselineRefSavedChars = 0;
@@ -1112,6 +1134,7 @@ export function filterReorderedFrozenTailHunks(
     const c = delParaCounts.get(para) || 0;
     if (c <= 0) return false;
     delParaCounts.set(para, c - 1);
+    consumedParaCounts.set(para, (consumedParaCounts.get(para) || 0) + 1);
     for (const rawLine of para.split('\n')) {
       const line = rawLine.trim();
       if (estimateTokens(line) >= MIN_REORDER_BLOCK_TOKENS) {
@@ -1120,6 +1143,44 @@ export function filterReorderedFrozenTailHunks(
       }
     }
     return true;
+  };
+
+  const stripConsumedBeforeText = (rawBefore) => {
+    const beforeStr = String(rawBefore || '');
+    if (!beforeStr) return { text: '', stripped: false };
+    const paras = splitParagraphsPreserveTrim(beforeStr);
+    const keptParas = [];
+    let stripped = false;
+    for (const para of paras) {
+      const paraTok = estimateTokens(para);
+      if (paraTok >= MIN_REORDER_BLOCK_TOKENS && (consumedParaCounts.get(para) || 0) > 0) {
+        consumedParaCounts.set(para, consumedParaCounts.get(para) - 1);
+        stripped = true;
+        continue;
+      }
+      const lines = para.split('\n');
+      const keptLines = [];
+      let strippedLineInPara = false;
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        const lineTok = estimateTokens(line);
+        if (lineTok >= MIN_REORDER_BLOCK_TOKENS && (consumedLineCounts.get(line) || 0) > 0) {
+          consumedLineCounts.set(line, consumedLineCounts.get(line) - 1);
+          strippedLineInPara = true;
+          stripped = true;
+          continue;
+        }
+        keptLines.push(rawLine);
+      }
+      if (strippedLineInPara) {
+        const joined = keptLines.join('\n').trim();
+        if (joined) keptParas.push(joined);
+      } else {
+        keptParas.push(para);
+      }
+    }
+    if (!stripped) return { text: beforeStr, stripped: false };
+    return { text: keptParas.join('\n\n').trim(), stripped: true };
   };
 
   const recordBaselineRef = (block) => {
@@ -1139,38 +1200,54 @@ export function filterReorderedFrozenTailHunks(
     baselineRefSavedTokens += tok;
   };
 
-  for (const h of list) {
+  // Pass 2a: Reserve whole-paragraph matches across all `afterText` hunks first so
+  // line-level matching in Pass 2b cannot decrement `delLineCounts` and leave the
+  // enclosing paragraph in `delParaCounts` for a second cancellation.
+  const stagedInputs = list.map((h) => {
     if (h.changeKind === 'removed') {
-      if (suppressRemovedFragments) {
-        removedFragmentChars += String(h.beforeText || '').length;
-        continue;
-      }
-      filtered.push(h);
-      continue;
+      return { h, after: '', paras: null, matched: null, strippedAny: false };
     }
-
     const after = String(h.afterText || '');
-    if (!after.trim()) continue;
-
+    if (!after.trim()) {
+      return { h, after: '', paras: null, matched: null, strippedAny: false };
+    }
     const paras = splitParagraphsPreserveTrim(after);
-    const keptParas = [];
+    const matched = new Array(paras.length).fill(false);
     let strippedAny = false;
-
-    for (const para of paras) {
+    for (let pIdx = 0; pIdx < paras.length; pIdx++) {
+      const para = paras[pIdx];
       const paraTok = estimateTokens(para);
       if (paraTok >= MIN_REORDER_BLOCK_TOKENS && consumeParaFromDel(para)) {
         reorderedSavedChars += para.length;
         reorderedSavedTokens += paraTok;
+        matched[pIdx] = true;
         strippedAny = true;
         continue;
       }
       if (paraTok >= MIN_BASELINE_REF_BLOCK_TOKENS && baseLongParas.has(para)) {
         recordBaselineRef(para);
+        matched[pIdx] = true;
         strippedAny = true;
-        continue;
       }
+    }
+    return { h, after, paras, matched, strippedAny };
+  });
 
-      // Check individual lines inside this paragraph
+  // Pass 2b: Match remaining unmatched paragraphs at individual-line granularity,
+  // preserving original paragraph order when reconstructing `nextAfter`.
+  const staged = [];
+  for (const entry of stagedInputs) {
+    const { h, after, paras, matched } = entry;
+    let strippedAny = entry.strippedAny;
+    if (!paras) {
+      staged.push({ h, nextAfter: '', strippedAfter: false });
+      continue;
+    }
+
+    const keptParas = [];
+    for (let pIdx = 0; pIdx < paras.length; pIdx++) {
+      if (matched[pIdx]) continue;
+      const para = paras[pIdx];
       const lines = para.split('\n');
       const keptLines = [];
       let strippedLineInPara = false;
@@ -1179,6 +1256,7 @@ export function filterReorderedFrozenTailHunks(
         const lineTok = estimateTokens(line);
         if (lineTok >= MIN_REORDER_BLOCK_TOKENS && (delLineCounts.get(line) || 0) > 0) {
           delLineCounts.set(line, delLineCounts.get(line) - 1);
+          consumedLineCounts.set(line, (consumedLineCounts.get(line) || 0) + 1);
           reorderedSavedChars += line.length;
           reorderedSavedTokens += lineTok;
           strippedLineInPara = true;
@@ -1202,21 +1280,61 @@ export function filterReorderedFrozenTailHunks(
       }
     }
 
-    if (!strippedAny) {
+    staged.push({
+      h,
+      nextAfter: strippedAny ? keptParas.join('\n\n').trim() : after,
+      strippedAfter: strippedAny,
+    });
+  }
+
+  // Pass 3: Bilaterally strip matched reorder blocks from `beforeText` while preserving
+  // genuine deletions (never truncating `beforeText` to `nextAfter.length`).
+  for (const { h, nextAfter, strippedAfter } of staged) {
+    if (h.changeKind === 'removed') {
+      const { text: nextBefore } = stripConsumedBeforeText(h.beforeText);
+      if (!nextBefore) continue;
+      if (suppressRemovedFragments) {
+        removedFragmentChars += nextBefore.length;
+        continue;
+      }
+      filtered.push({ ...h, beforeText: nextBefore });
+      continue;
+    }
+
+    const beforeRes =
+      h.changeKind === 'added'
+        ? { text: '', stripped: false }
+        : stripConsumedBeforeText(h.beforeText);
+    const nextBefore = beforeRes.text;
+
+    if (!nextAfter) {
+      if (!nextBefore) continue;
+      if (suppressRemovedFragments) {
+        removedFragmentChars += nextBefore.length;
+        continue;
+      }
+      filtered.push({
+        ...h,
+        changeKind: 'removed',
+        beforeText: nextBefore,
+        afterText: '',
+        afterEnd: h.afterStart,
+        bLineEnd: h.bLineStart,
+      });
+      continue;
+    }
+
+    if (!strippedAfter && !beforeRes.stripped) {
       filtered.push(h);
       continue;
     }
 
-    const nextAfter = keptParas.join('\n\n').trim();
-    if (!nextAfter) continue;
-
     filtered.push({
       ...h,
+      changeKind: !nextBefore ? 'added' : h.changeKind,
       afterText: nextAfter,
-      // When reordered/baseline text was stripped, clear redundant moved beforeText so
-      // `changedChars` reflects only the genuinely new/changed text!
-      beforeText: h.changeKind === 'added' ? '' : String(h.beforeText || '').slice(0, nextAfter.length),
-      compactCombined: true,
+      beforeText: nextBefore,
+      compactCombined: strippedAfter,
     });
   }
 
@@ -1517,14 +1635,13 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     const origPrevIdx = prevEntry.origIdx;
     const origCurrIdx = currEntry.origIdx;
 
-    // If only multimodal attachment changed while text is identical, skip text slicing
-    // and let prefix change ratio account for it safely.
+    // Account for multimodal attachment changes even when text also changed.
     const prevText = String(prevMsg?.content || '');
     const currText = String(currMsg?.content || '');
-    if (prevText === currText && multimodalFingerprint(prevMsg) !== multimodalFingerprint(currMsg)) {
+    if (multimodalFingerprint(prevMsg) !== multimodalFingerprint(currMsg)) {
       changedChars += Math.ceil(totalPrevChars * 0.4);
       multimodalPenaltyCount += 1;
-      continue;
+      if (prevText === currText) continue;
     }
 
     const textHunks = diffTextHunks(prevText, currText);
@@ -1579,27 +1696,25 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     if (messageFingerprint(sp.prevMsg) === messageFingerprint(sp.currMsg)) continue;
     const prevText = String(sp.prevMsg?.content || '');
     const currText = String(sp.currMsg?.content || '');
-    if (prevText === currText) {
-      if (multimodalFingerprint(sp.prevMsg) !== multimodalFingerprint(sp.currMsg)) {
-        changedChars += Math.ceil(totalPrevChars * 0.4);
-        multimodalPenaltyCount += 1;
-      }
-      continue;
+    if (multimodalFingerprint(sp.prevMsg) !== multimodalFingerprint(sp.currMsg)) {
+      changedChars += Math.ceil(totalPrevChars * 0.4);
+      multimodalPenaltyCount += 1;
     }
+    if (prevText === currText) continue;
 
     const isLargeRolling = currText.length >= MIN_ROLLING_CARD_CHARS;
     const rawTextHunks = diffTextHunks(prevText, currText);
     let textHunks = rawTextHunks;
     if (isLargeRolling) {
       const filtered = filterReorderedFrozenTailHunks(rawTextHunks, currText, {
-        suppressRemovedFragments: true,
+        suppressRemovedFragments: false,
       });
       textHunks = coalesceFrozenTailTextHunks(filtered.hunks, currText, 8);
     }
 
     for (const th of textHunks) {
       const deltaLen = th.compactCombined
-        ? Math.max(1, String(th.afterText || '').length)
+        ? Math.max(1, String(th.beforeText || '').length, String(th.afterText || '').length)
         : Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
       const candidates =
@@ -1892,7 +2007,7 @@ export function extractFrozenTailSlotDiffs(
 
     for (const th of textHunks) {
       const deltaLen = th.compactCombined
-        ? Math.max(1, String(th.afterText || '').length)
+        ? Math.max(1, String(th.beforeText || '').length, String(th.afterText || '').length)
         : Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
       slotNetTokens += estimateTokens(String(th.afterText || ''));

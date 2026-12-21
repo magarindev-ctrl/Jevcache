@@ -504,6 +504,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
 
   function buildSettingsTab(settings, apiKeys, storageKind, currentScopeInfo) {
     const frag = document.createDocumentFragment();
+    const parseOptNum = (v, scale = 1) => (String(v ?? '').trim() === '' ? undefined : Number(v) / scale);
     const selectedProvider = uiProvider || resolveApiProvider(settings);
     const draft = {
       ...settings,
@@ -695,22 +696,32 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
             customApiUrl: draft.customApiUrl.trim(),
             customModel: draft.customModel.trim(),
           });
-          uiCustomUrlDraft = null;
-          uiCustomModelDraft = null;
-          setStatus(
-            'ok',
-            `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
-          );
+          if (controller.getDiagnosticStatus?.().lastSettingsWriteFailed) {
+            setStatus('err', 'API 키는 저장했으나 설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
+          } else {
+            uiCustomUrlDraft = null;
+            uiCustomModelDraft = null;
+            setStatus(
+              'ok',
+              `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
+            );
+          }
         } else {
+          let settingsFailed = false;
           if (targetProvider !== resolveApiProvider(settings)) {
             await controller.saveSettings({ ...settings, apiProvider: targetProvider });
+            settingsFailed = Boolean(controller.getDiagnosticStatus?.().lastSettingsWriteFailed);
           }
-          setStatus(
-            'ok',
-            keyInput.value.trim()
-              ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
-              : `저장된 ${meta.label} 키를 삭제했습니다.`
-          );
+          if (settingsFailed) {
+            setStatus('err', 'API 키는 저장했으나 설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
+          } else {
+            setStatus(
+              'ok',
+              keyInput.value.trim()
+                ? `${meta.label} 키를 기기 로컬 저장소에 저장했습니다.`
+                : `저장된 ${meta.label} 키를 삭제했습니다.`
+            );
+          }
         }
         await render();
       },
@@ -1105,7 +1116,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
             step: 5,
             value: Math.round(draft.maxChangeRatio * 100),
             onInput: (e) => {
-              draft.maxChangeRatio = Number(e.target.value) / 100;
+              draft.maxChangeRatio = parseOptNum(e.target.value, 100);
             },
           }),
         ]),
@@ -1119,7 +1130,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
             step: 500,
             value: draft.maxDeltaTokens,
             onInput: (e) => {
-              draft.maxDeltaTokens = Number(e.target.value);
+              draft.maxDeltaTokens = parseOptNum(e.target.value);
             },
           }),
         ]),
@@ -1133,7 +1144,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
             step: 1,
             value: draft.maxFrozenTurns,
             onInput: (e) => {
-              draft.maxFrozenTurns = Number(e.target.value);
+              draft.maxFrozenTurns = parseOptNum(e.target.value);
             },
           }),
         ]),
@@ -1147,7 +1158,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
             step: 60,
             value: draft.implicitTtlSeconds,
             onInput: (e) => {
-              draft.implicitTtlSeconds = Number(e.target.value);
+              draft.implicitTtlSeconds = parseOptNum(e.target.value);
             },
           }),
         ]),
@@ -1165,7 +1176,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
               step: 500,
               value: draft.timeoutMs,
               onInput: (e) => {
-                draft.timeoutMs = Number(e.target.value);
+                draft.timeoutMs = parseOptNum(e.target.value);
               },
             }),
           ]),
@@ -1179,7 +1190,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
               step: 0.05,
               value: draft.actionConfidenceThreshold,
               onInput: (e) => {
-                draft.actionConfidenceThreshold = Number(e.target.value);
+                draft.actionConfidenceThreshold = parseOptNum(e.target.value);
               },
             }),
           ]),
@@ -1193,7 +1204,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
               step: 0.05,
               value: draft.boundaryConfidenceThreshold,
               onInput: (e) => {
-                draft.boundaryConfidenceThreshold = Number(e.target.value);
+                draft.boundaryConfidenceThreshold = parseOptNum(e.target.value);
               },
             }),
           ]),
@@ -1207,7 +1218,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
               step: 0.05,
               value: draft.contradictionWarningThreshold,
               onInput: (e) => {
-                draft.contradictionWarningThreshold = Number(e.target.value);
+                draft.contradictionWarningThreshold = parseOptNum(e.target.value);
               },
             }),
           ]),
@@ -1226,7 +1237,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 step,
                 value: draft[field],
                 onInput: (e) => {
-                  draft[field] = Number(e.target.value);
+                  draft[field] = parseOptNum(e.target.value);
                 },
               }),
             ])
@@ -1253,12 +1264,12 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 }
               }
               await controller.saveSettings(draft);
-              uiProvider = resolveApiProvider(draft);
-              uiCustomUrlDraft = null;
-              uiCustomModelDraft = null;
               if (controller.getDiagnosticStatus?.().lastSettingsWriteFailed) {
                 setStatus('err', '설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
               } else {
+                uiProvider = resolveApiProvider(draft);
+                uiCustomUrlDraft = null;
+                uiCustomModelDraft = null;
                 setStatus('ok', '설정을 저장했습니다.');
               }
               await render();
@@ -1296,12 +1307,12 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 debugLogging,
                 autoUploadLogs,
               });
-              uiProvider = apiProvider;
-              uiCustomUrlDraft = null;
-              uiCustomModelDraft = null;
               if (controller.getDiagnosticStatus?.().lastSettingsWriteFailed) {
                 setStatus('err', '추천 설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
               } else {
+                uiProvider = apiProvider;
+                uiCustomUrlDraft = null;
+                uiCustomModelDraft = null;
                 setStatus(
                   'ok',
                   '300K 입력 · 60K 출력 추천 설정으로 초기화했습니다. (TTL 1시간 · 델타 28k · 최대 24턴 · 로어북 풀 64k, API 키·프로바이더 유지)'
@@ -1316,10 +1327,14 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
             text: '기본값 복원',
             onClick: async () => {
               await controller.saveSettings(DEFAULT_SETTINGS);
-              uiProvider = DEFAULT_SETTINGS.apiProvider;
-              uiCustomUrlDraft = null;
-              uiCustomModelDraft = null;
-              setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
+              if (controller.getDiagnosticStatus?.().lastSettingsWriteFailed) {
+                setStatus('err', '기본값 복원 설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
+              } else {
+                uiProvider = DEFAULT_SETTINGS.apiProvider;
+                uiCustomUrlDraft = null;
+                uiCustomModelDraft = null;
+                setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
+              }
               await render();
             },
           }),

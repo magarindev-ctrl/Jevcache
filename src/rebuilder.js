@@ -227,6 +227,10 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
   const heading = selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
   const lore = hunk.hints?.matchedLorebook || '';
   const anchor = lore || tag || heading || hunk.hints?.stableKeySeed || hunk.id;
+  const msgSlotKey =
+    Number.isInteger(hunk.shiftedPrefixTailOffset) && hunk.shiftedPrefixTailOffset > 0
+      ? `shifted-${hunk.shiftedPrefixTailOffset}`
+      : hunk.messageIndex;
   // Additive chronological entries and distinct RAG memory episodes inside a frozen rolling tail
   // slot must NOT overwrite/supersede each other merely because they landed at the same line index;
   // key them by content-prefix hash so each episode keeps its own identity and hits `mode: 'ref'`
@@ -238,9 +242,9 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
     (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph')
   ) {
     const stableAnchor = lore || tag || heading || 'mem';
-    return `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`;
+    return `${decision.sourceCategory}:${hunk.role}:${msgSlotKey}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`;
   }
-  const baseKey = `${decision.sourceCategory}:${hunk.role}:${hunk.messageIndex}:${anchor}`;
+  const baseKey = `${decision.sourceCategory}:${hunk.role}:${msgSlotKey}:${anchor}`;
   if (
     selectedCandidate &&
     (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph') &&
@@ -546,7 +550,10 @@ export function evaluatePreJevEpochReset({
 
   // 4. Prefix change ratio exceeded threshold
   const maxChangeRatio = settings?.maxChangeRatio ?? 0.3;
-  if (diffSummary && diffSummary.changeRatio > maxChangeRatio) {
+  if (
+    diffSummary &&
+    (diffSummary.multimodalPenaltyCount > 0 || diffSummary.changeRatio > maxChangeRatio)
+  ) {
     return { shouldReset: true, reason: 'change_ratio_exceeded' };
   }
 
@@ -1715,7 +1722,15 @@ function changedSlots(a, b, stamp) {
   return key(a) !== key(b);
 }
 
-function hasFrozenMultimodalChange(oldList, newList, prev, curr, prevState, ids) {
+function hasFrozenMultimodalChange(
+  oldList,
+  newList,
+  prev,
+  curr,
+  prevState,
+  ids,
+  slidingTrimStart = -1
+) {
   if (changedSlots(oldList.slice(0, prev.chatStart), newList.slice(0, curr.chatStart), multimodalFingerprint)) {
     return true;
   }
@@ -1738,14 +1753,26 @@ function hasFrozenMultimodalChange(oldList, newList, prev, curr, prevState, ids)
   }
   const postStart = (list, p) => Math.min(p.postChatStart, list.length - (p.fixedPostCount ?? shifted));
   const start = postStart(oldList, prev);
-  const moved = growth > 0 && start + growth === postStart(newList, curr);
+  const newStart = postStart(newList, curr);
+  const moved =
+    growth !== 0 &&
+    start + growth === newStart &&
+    (growth > 0 || slidingTrimStart >= 0);
   for (let i = Math.min(prev.chatStart, curr.chatStart); i < oldList.length; i++) {
+    const isMovedPost =
+      moved &&
+      i >= start &&
+      !(prev.hasExplicitMarkers && prev.chatIndices.includes(i)) &&
+      i + growth >= 0 &&
+      i + growth < newList.length;
+    if (!isMovedPost && slidingTrimStart >= 0 && i >= slidingTrimStart && i < start) continue;
     const prevMm = multimodalFingerprint(oldList[i]);
-    if (!prevMm) continue;
-    if (moved && i >= start && !(prev.hasExplicitMarkers && prev.chatIndices.includes(i))) {
+    if (isMovedPost) {
+      if (!prevMm && !multimodalFingerprint(newList[i + growth])) continue;
       if (messageFingerprint(oldList[i]) !== messageFingerprint(newList[i + growth])) return true;
-    } else if (prevMm !== multimodalFingerprint(newList[i])) {
-      return true;
+    } else {
+      if (!prevMm) continue;
+      if (prevMm !== multimodalFingerprint(newList[i])) return true;
     }
   }
   return false;
@@ -1980,6 +2007,19 @@ export async function processRequestTurn(args) {
     const defer = msg && canDefer(user, stateObj) && typeof user.content === 'string';
     return Math.max(0, DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS - historyTokens([msg, defer && user]));
   }
+  const checkPoolLimitExceeded = (stateObj) =>
+    isolated &&
+    Boolean(
+      stateObj &&
+        transition(
+          {
+            epochId: stateObj.epochId,
+            beforeLastTurn: stateObj,
+            detectedPostCount: stateObj.detectedPostCount,
+          },
+          null
+        ).poolLimitExceeded
+    );
   const reset = async (reason, previous = null) => {
     const mode = resolvePromotionMode(cfg);
     const fresh = buildResetState(
@@ -2105,7 +2145,12 @@ export async function processRequestTurn(args) {
         extractedEntries: ext.extractedEntries,
         originalMessages: view.original,
         postBudgetFor,
+        checkPoolLimitExceeded,
       });
+
+  if (result.outcome === 'pool_limit_early_exit') {
+    result = await reset('lorebook_pool_limit');
+  }
 
   if (result.outcome === 'fail_open' && prev?.tailChurn && resolveTailOptEnabled(cfg)) {
     result.nextScopeState = { ...result.nextScopeState, tailChurn: prev.tailChurn };
@@ -2163,7 +2208,10 @@ export async function processRequestTurn(args) {
     ...(view.removedCount > 0 ? { historyCutoffRemoved: view.removedCount } : {}),
     ...(cfg.debugLogging &&
     ((result.diag?.frontTrimmed > 0 && !view.state.historyCutoff && view.cutoffDiag) ||
-      view.cutoffDiag?.proj?.diffType || view.cutoffDiag?.proj?.mode)
+      view.cutoffDiag?.proj?.diffType ||
+      view.cutoffDiag?.proj?.mode ||
+      view.cutoffDiag?.stop === 'activated' ||
+      view.cutoffDiag?.stop === 'low_saving')
       ? { cutoffDiag: view.cutoffDiag }
       : {}),
   };
@@ -2424,6 +2472,7 @@ async function processTurnCore({
   originalMessages = null,
   hookOrderShifted = false,
   postBudgetFor = null,
+  checkPoolLimitExceeded = null,
   scopeKey,
   currRawMessages,
   prevScopeState,
@@ -2565,13 +2614,68 @@ async function processTurnCore({
   const prevRawPart = partitionMessages(prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
   const old = prevScopeState.lastRawMessages;
   const isContinue = detectContinueRequest(rawList, prevScopeState.lastRawMessages, chatMessageIds, chatMeta);
+  const detectSlidingHistory = (st, postOverride) => {
+    const pre = getFrozenPreChat(st, chatMessageIds);
+    const anchor = getSlidingAnchor(st);
+    const firstSynth = Array.isArray(st.frozenSentPrefix)
+      ? st.frozenSentPrefix.findIndex(isJevcacheSyntheticMessage)
+      : -1;
+    const preDelta = Array.isArray(st.frozenSentPrefix)
+      ? firstSynth >= 0
+        ? st.frozenSentPrefix.slice(0, firstSynth)
+        : st.frozenSentPrefix
+      : pre;
+    const frozenPreIds = new Set(
+      preDelta
+        .map((m, i) => (m && !isJevcacheSyntheticMessage(m) ? getTurnMessageId(m, i) : null))
+        .filter(Boolean)
+    );
+    return detectRewrittenHistory(st.lastRawMessages, rawList, chatMessageIds, {
+      liveChatMessageIds,
+      chatMeta,
+      postCountOverride: postOverride,
+      prevState: st,
+      prevStoreMessageCount: st.lastStoreMessageCount,
+      slidingAnchor: anchor,
+      ...(!st.historyCutoff?.chapters && {
+        slidingFrozenPreIds: frozenPreIds,
+        slidingPreChatCount: anchor ? st.turnHistory?.at(-1)?.preChatCount : null,
+      }),
+    });
+  };
+  let slidingTrimStart = -1;
+  const mmCheckStart = Math.min(prevRawPart.chatStart, rawCurrPart.chatStart);
+  if (
+    getFrozenPreChat(prevScopeState, chatMessageIds).length > 0 &&
+    old.slice(mmCheckStart).some((m) => multimodalFingerprint(m))
+  ) {
+    const mmPostOverride =
+      fixed > 0
+        ? fixed
+        : validateDetectedPostCount(
+            old,
+            rawList,
+            prevScopeState.detectedPostCount || 0,
+            chatMessageIds
+          ) || null;
+    const mmHistory = detectSlidingHistory(prevScopeState, mmPostOverride);
+    if (
+      mmHistory.frontTrimmedCount > 0 &&
+      mmHistory.midDeletedCount === 0 &&
+      !mmHistory.chatCleared &&
+      mmHistory.firstTrimmedPrevIdx >= 0
+    ) {
+      slidingTrimStart = mmHistory.firstTrimmedPrevIdx;
+    }
+  }
   const multimodalChanged = hasFrozenMultimodalChange(
     old,
     rawList,
     prevRawPart,
     rawCurrPart,
     prevScopeState,
-    chatMessageIds
+    chatMessageIds,
+    slidingTrimStart
   );
   let preChatCacheBreakpointChanged = changedSlots(
     old.slice(0, prevRawPart.chatStart),
@@ -2757,6 +2861,40 @@ async function processTurnCore({
       contPostCount || null,
       chatMeta
     );
+    const contNaturalPostCount =
+      rawCurrPart.chatEnd >= 0 ? Math.max(0, rawList.length - (rawCurrPart.chatEnd + 1)) : 0;
+    const contTrailingSentinel = isContinueMessage(rawList.at(-1));
+    const useTrimmedSentinel =
+      !contPostCount &&
+      !Array.isArray(fast.postMessages) &&
+      contNaturalPostCount === 0 &&
+      contTrailingSentinel;
+    const contTailPostCount =
+      contPostCount ||
+      (Array.isArray(fast.postMessages)
+        ? fast.postMessages.length
+        : contNaturalPostCount || (useTrimmedSentinel ? prevScopeState.tailPlan?.postCount || 0 : 0));
+    const contValidateTarget = useTrimmedSentinel ? rawList.slice(0, -1) : rawList;
+    const contValidateCtx =
+      useTrimmedSentinel && ctx
+        ? { ...ctx, activeNeg: ctx.activeNeg > 1 ? ctx.activeNeg - 1 : -1 }
+        : ctx;
+    if (
+      tailOptEnabled &&
+      prevScopeState.tailPlan &&
+      prevScopeState.frozenTailSlots?.length > 0 &&
+      contTailPostCount > 0 &&
+      !validateTailPlan(prevScopeState.tailPlan, contValidateTarget, contTailPostCount, contValidateCtx)
+    ) {
+      return {
+        outcome: 'continue_transient',
+        reason: 'continue_passthrough_unchanged_state',
+        messages: cloneMessages(originalMessages || rawList),
+        nextScopeState: prevScopeState,
+        prefixPreserved: false,
+        jevResult: null,
+      };
+    }
     if (fast.isFastPath && !(fast.slidingWindow && prevScopeState.preservedHiddenUsers?.length)) {
       const basePrefix = fast.slidingWindow
         ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
@@ -2764,7 +2902,6 @@ async function processTurnCore({
       if (fast.slidingWindow) {
         extendSlidingPreChat(basePrefix, prevScopeState, contHistory.firstTrimmedPrevIdx, hoistToTop);
       }
-      const contTailPostCount = contPostCount || fast.postMessages.length;
       const contPlan =
         tailOptEnabled &&
         contTailPostCount > 0 &&
@@ -2834,7 +2971,15 @@ async function processTurnCore({
         jevResult: null,
       };
     }
-    if (isolated || prevScopeState.preservedHiddenUsers?.length || prevScopeState.historyCutoff?.mixed) {
+    if (
+      isolated ||
+      prevScopeState.preservedHiddenUsers?.length ||
+      prevScopeState.historyCutoff?.mixed ||
+      (useTrimmedSentinel &&
+        tailOptEnabled &&
+        prevScopeState.tailPlan &&
+        prevScopeState.frozenTailSlots?.length > 0)
+    ) {
       return {
         outcome: 'continue_transient',
         reason: 'continue_passthrough_unchanged_state',
@@ -3071,37 +3216,7 @@ async function processTurnCore({
   const postCountOverride = effectivePostCount > 0 ? effectivePostCount : null;
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
-  const slidingAnchor = getSlidingAnchor(workingPrev);
-  const firstSynthIdx = Array.isArray(workingPrev.frozenSentPrefix)
-    ? workingPrev.frozenSentPrefix.findIndex(isJevcacheSyntheticMessage)
-    : -1;
-  const preDeltaPrefix = Array.isArray(workingPrev.frozenSentPrefix)
-    ? firstSynthIdx >= 0
-      ? workingPrev.frozenSentPrefix.slice(0, firstSynthIdx)
-      : workingPrev.frozenSentPrefix
-    : workingFrozenPreChat;
-  const slidingFrozenPreIds = new Set(
-    preDeltaPrefix
-      .map((m, i) => (m && !isJevcacheSyntheticMessage(m) ? getTurnMessageId(m, i) : null))
-      .filter(Boolean)
-  );
-  const rewrittenHistory = detectRewrittenHistory(
-    workingPrev.lastRawMessages,
-    rawList,
-    chatMessageIds,
-    {
-      liveChatMessageIds,
-      chatMeta,
-      postCountOverride,
-      prevState: workingPrev,
-      prevStoreMessageCount: workingPrev.lastStoreMessageCount,
-      slidingAnchor,
-      ...(!workingPrev.historyCutoff?.chapters && {
-        slidingFrozenPreIds,
-        slidingPreChatCount: slidingAnchor ? workingPrev.turnHistory?.at(-1)?.preChatCount : null,
-      }),
-    }
-  );
+  const rewrittenHistory = detectSlidingHistory(workingPrev, postCountOverride);
 
   if (rewrittenHistory.hiddenUser) {
     workingPrev = {
@@ -3207,6 +3322,16 @@ async function processTurnCore({
   const expectedPrefix = snapshotBeforeThisTurn.frozenSentPrefix.slice(
     0, isSlidingWindow ? workingFrozenPreChat.length : workingFrozenSentPrefix.length
   );
+  if (checkPoolLimitExceeded?.(workingPrev)) {
+    return {
+      outcome: 'pool_limit_early_exit',
+      reason: 'lorebook_pool_limit',
+      messages: cloneMessages(originalMessages || rawList),
+      nextScopeState: workingPrev,
+      prefixPreserved: false,
+      jevResult: null,
+    };
+  }
   const activeIdxInPost = ctx.activeNeg > 0 ? currZone.postMessages.length - ctx.activeNeg : -1;
   const effectivePostBudget =
     tailOptEnabled && currZone.postMessages.length && typeof postBudgetFor === 'function'
@@ -3244,9 +3369,9 @@ async function processTurnCore({
       activeFrozenTailSlots = Array.isArray(workingPrev.frozenTailSlots)
         ? workingPrev.frozenTailSlots
         : [];
-    } else if (workingPrev.tailPlan && prevInsertedTailCount > 0) {
-      // A previously baked `#1 system` tailPlan is no longer valid (e.g. a frozen slot gained
-      // a cache breakpoint or changed role): rebase cleanly instead of duplicating frozen + live cards.
+    } else if (workingPrev.tailPlan && workingPrev.frozenTailSlots?.length > 0) {
+      // A previously baked tailPlan (preChat or dynamicAppend) is no longer valid (e.g. a frozen
+      // slot gained a cache breakpoint or changed role): rebase cleanly instead of duplicating frozen + live cards.
       const baseFresh = buildResetState(
         scopeKey,
         rawList,
@@ -3310,7 +3435,7 @@ async function processTurnCore({
     } else if (
       tailPlanPostCount > 0 &&
       workingPrev.ledger.turns.length === 0 &&
-      prevInsertedTailCount === 0 &&
+      !workingPrev.frozenTailSlots?.length &&
       hasUsableProviderConfig(settings, apiKey) &&
       typeof evaluateTailLayoutFn === 'function' &&
       jevCallsUsed < maxJevCalls &&

@@ -585,3 +585,78 @@ test('header, shared busy buttons, saved opt-in and recommended reset', async (t
   await pending;
   assert.ok(buttons.every((b) => !b.disabled && b.textContent === '로그 송신'));
 });
+
+test('v0.7.0-B3: suppresses high-prefix normal history_cutoff alternating rebase while keeping consecutive and non-cutoff alternating', async () => {
+  const pre = [
+    { role: 'system', content: 'P'.repeat(250_000) },
+    { role: 'system', content: '[Start a new chat]', memo: 'NewChat' },
+  ];
+  const block = Array.from({ length: 240 }, (_, i) => ({
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    content: `turn-${i} ` + 'narrative '.repeat(40),
+    memo: `m${i}`,
+    removable: true,
+  }));
+  const active = { role: 'user', content: 'continue scene', memo: 'u_active', removable: true };
+
+  for (const mode of ['granted', 'disabled']) {
+    const { ctrl, sent, report } = fixture();
+    await ctrl.saveSettings({
+      autoUploadLogs: true,
+      serverCacheTelemetry: mode !== 'disabled',
+      tailOptimizationEnabled: false,
+      dynamicLorebookIsolation: false,
+    });
+    await ctrl.saveApiKey('local-only');
+    if (mode === 'granted') await ctrl.requestFetchLogsPermission();
+
+    const send = async (messages, expectedReason, hit = 99) => {
+      const out = await ctrl.handleBeforeRequest(messages);
+      const log = (await ctrl.getLogs())[0];
+      assert.equal(log.details.reason, expectedReason);
+      await flush();
+      if (mode === 'granted' && hit !== null) await report(out, hit);
+      return out;
+    };
+
+    // Case 1: alternating history_cutoff with high prefix & high hit -> suppressed!
+    await send([...pre, ...block.slice(0, 80), active], 'no_previous_baseline', 0);
+    await send([...pre, ...block.slice(2, 82), active], 'history_cutoff', 95);
+    assert.equal(sent.length, 0);
+
+    const active2 = { role: 'user', content: 'continue scene 2', memo: 'u_active2', removable: true };
+    // One successful turn bridges gap=1
+    await send([...pre, ...block.slice(2, 82), active, active2], 'exact_prefix_match', 95);
+    assert.equal(sent.length, 0);
+
+    // Second history_cutoff (evicts previous cutoff anchor) -> alternating with high prefix & high hit -> suppressed!
+    await send([...pre, ...block.slice(70, 150), active, active2], 'history_cutoff', 95);
+    assert.equal(sent.length, 0, `${mode}: high-Out normal history_cutoff alternating must not auto-upload`);
+
+    // Case 2: immediate consecutive history_cutoff -> still uploads!
+    const f2 = fixture();
+    await f2.ctrl.saveSettings({
+      autoUploadLogs: true,
+      serverCacheTelemetry: mode !== 'disabled',
+      tailOptimizationEnabled: false,
+      dynamicLorebookIsolation: false,
+    });
+    await f2.ctrl.saveApiKey('local-only');
+    if (mode === 'granted') await f2.ctrl.requestFetchLogsPermission();
+    const send2 = async (messages, expectedReason, hit = 99) => {
+      const out = await f2.ctrl.handleBeforeRequest(messages);
+      const log = (await f2.ctrl.getLogs())[0];
+      assert.equal(log.details.reason, expectedReason);
+      await flush();
+      if (mode === 'granted' && hit !== null) await f2.report(out, hit);
+      return out;
+    };
+    await send2([...pre, ...block.slice(0, 80), active], 'no_previous_baseline', 0);
+    await send2([...pre, ...block.slice(2, 82), active], 'history_cutoff', 95);
+    assert.equal(f2.sent.length, 0);
+    await send2([...pre, ...block.slice(70, 150), active], 'history_cutoff', 95);
+    assert.equal(f2.sent.length, 1, `${mode}: consecutive history_cutoff must still auto-upload`);
+    assert.equal(f2.sent[0].meta.reason, 'rebase_consecutive');
+    assert.equal(f2.sent[0].meta.metrics.rebaseReason, 'history_cutoff');
+  }
+});

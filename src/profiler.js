@@ -20,13 +20,19 @@ function compactPreview(text, maxChars = 160) {
 export function computeSlotKey(hunk) {
   if (!hunk || typeof hunk !== 'object') return 'unknown';
   const role = hunk.role || 'system';
-  const idx = Number.isInteger(hunk.messageIndex) ? hunk.messageIndex : -1;
+  const idx =
+    Number.isInteger(hunk.shiftedPrefixTailOffset) && hunk.shiftedPrefixTailOffset > 0
+      ? `shifted-${hunk.shiftedPrefixTailOffset}`
+      : Number.isInteger(hunk.messageIndex)
+        ? hunk.messageIndex
+        : -1;
   const anchor =
     hunk.hints?.matchedLorebook ||
     (hunk.hints?.enclosingTag ? `<${hunk.hints.enclosingTag}>` : '') ||
     (hunk.hints?.enclosingHeading ? `##${hunk.hints.enclosingHeading}` : '') ||
     (hunk.changeKind === 'added' || hunk.changeKind === 'removed' ? hunk.changeKind : 'body');
-  return `${role}:${idx}:${anchor}`;
+  const suffix = hunk.changeKind === 'removed' && anchor !== 'removed' ? ':removed' : '';
+  return `${role}:${idx}:${anchor}${suffix}`;
 }
 
 /**
@@ -299,7 +305,13 @@ export function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
     const slotKey = computeSlotKey(hunk);
     const rule = blueprint.slots[slotKey];
 
-    if (!rule || rule.action === 'rebase_reset') {
+    const hunkIsRemoved = hunk.changeKind === 'removed';
+    if (
+      !rule ||
+      rule.action === 'rebase_reset' ||
+      (rule.isRemoved !== undefined && Boolean(rule.isRemoved) !== hunkIsRemoved) ||
+      (rule.isRemoved === undefined && rule.action === 'ignore_keep_frozen' && !hunkIsRemoved)
+    ) {
       hunksNeedingJev.push({ hunk, origIndex: i });
       continue;
     }
@@ -419,6 +431,7 @@ export function updateBlueprint({
       confidence: dec.actionConfidence ?? 0,
       boundaryConfidence: dec.boundaryConfidence ?? 0,
       sourceConfidence: dec.sourceConfidence ?? 0,
+      isRemoved: hunk.changeKind === 'removed',
       learnedFromTurns:
         priorTurns >= 3 ? priorTurns : Math.min(3, Math.max(observations, priorTurns + 1)),
       typicalDeltaChars: existing

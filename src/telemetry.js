@@ -1812,6 +1812,14 @@ export function createCacheTelemetry({
     return null;
   }
 
+  function sameAttemptSnap(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i].role !== b[i].role || a[i].fp !== b[i].fp || a[i].pin !== b[i].pin) return false;
+    }
+    return true;
+  }
+
   function observeOutbound({
     scopeKey,
     charIdx,
@@ -1843,6 +1851,33 @@ export function createCacheTelemetry({
       previousOutbound.get(scopeKey) ??
       (prevScopeState?.frozenSentPrefix?.length ? assembleBaselineMessages(prevScopeState) : null);
     const outbound = compareOutboundPrefix(prev, snap);
+    if (outcome === 'recent_replay' || outcome === 'reentrant_own_output_sealed') {
+      if (isTelemetryActive()) {
+        const latestId = latestAttemptByScope.get(scopeKey);
+        const latestPending = latestId != null ? pendingAttempts.get(latestId) : null;
+        if (
+          latestPending &&
+          !latestPending.loggedUnavailable &&
+          !latestPending.chatId &&
+          sameAttemptSnap(latestPending.snap, snap)
+        ) {
+          latestPending.startedAt = nowMs;
+          return { room: latestPending.room, attempt: latestPending.attempt, outbound, uploadInfo };
+        }
+      } else {
+        const prevSnap = previousOutbound.get(scopeKey);
+        const localOut = lastOutboundByScope.get(scopeKey);
+        if (prevSnap && localOut && !localOut.keysBound && sameAttemptSnap(prevSnap, snap)) {
+          const reusedAttempt = Number(localOut.badgeId.slice(localOut.badgeId.lastIndexOf(':') + 1));
+          return {
+            room,
+            attempt: Number.isFinite(reusedAttempt) ? reusedAttempt : attemptSeq,
+            outbound,
+            uploadInfo,
+          };
+        }
+      }
+    }
     setBounded(previousOutbound, scopeKey, snap, MAX_SNAPSHOT_ROOMS);
 
     attemptSeq += 1;
@@ -1912,7 +1947,67 @@ export function createCacheTelemetry({
     return d.total ? 1 : 0;
   }
 
-  async function runScan({ preferredScopeKey = null, finalizeUnavailable = false, trigger = 'manual' } = {}) {
+  let inFlightFinalizers = null;
+
+  async function finalizeTargetUnavailable({
+    targetAttemptId,
+    preferredScopeKey,
+    pendingMatchedAttempts,
+    noMatchReason,
+    sawAmbiguous,
+    epoch,
+  }) {
+    if (pendingAttempts.size === 0) return;
+    let target;
+    if (targetAttemptId != null) {
+      target = pendingAttempts.get(targetAttemptId);
+      if (!target || target.loggedUnavailable) return;
+    } else if (preferredScopeKey) {
+      const targetId = latestAttemptByScope.get(preferredScopeKey);
+      target = targetId ? pendingAttempts.get(targetId) : null;
+      if (!target || target.loggedUnavailable) return;
+    } else {
+      target = [...pendingAttempts.values()].at(-1);
+      if (!target || target.loggedUnavailable) return;
+    }
+    target.loggedUnavailable = true;
+    const reason = pendingMatchedAttempts.has(target.attempt) ? 'stream_pending' : noMatchReason;
+    if (isTelemetryActive() && epoch === configEpoch && storage) {
+      const logged = await storage
+        .appendLog('info', 'response.cache_usage', {
+          v: VERSION,
+          room: target.room,
+          attempt: target.attempt,
+          evidence: 'unavailable',
+          matchDiag: target.matchDiag,
+          reason,
+          hitPct: null,
+          promptTokens: null,
+          cachedTokens: null,
+        })
+        .catch(() => {});
+      if (!sawAmbiguous && isTelemetryActive() && epoch === configEpoch) {
+        await storage
+          .updateStats((st) => {
+            st.lastServerEvidence = 'unavailable';
+            st.lastServerModel = null;
+            st.lastServerHitPct = null;
+            st.lastServerPromptTokens = null;
+            st.lastServerCachedTokens = null;
+            st.lastServerCostUsd = null;
+          })
+          .catch(() => {});
+      }
+      notifyCacheUsage(target, logged);
+    }
+  }
+
+  async function runScan({
+    preferredScopeKey = null,
+    finalizeUnavailable = false,
+    trigger = 'manual',
+    targetAttemptId = null,
+  } = {}) {
     if (!isTelemetryActive()) return { ok: false, reason: 'disabled', matched: 0 };
     if (permissionState !== 'granted') {
       return { ok: false, reason: permissionState, matched: 0 };
@@ -1921,9 +2016,16 @@ export function createCacheTelemetry({
       permissionState = 'unavailable';
       return { ok: false, reason: 'unavailable', matched: 0 };
     }
-    if (scanInFlight) return scanInFlight;
-
     const epoch = configEpoch;
+    if (scanInFlight) {
+      if (finalizeUnavailable && inFlightFinalizers) {
+        inFlightFinalizers.push({ preferredScopeKey, targetAttemptId, epoch });
+      }
+      return scanInFlight;
+    }
+
+    inFlightFinalizers = finalizeUnavailable ? [{ preferredScopeKey, targetAttemptId, epoch }] : [];
+    const finalizers = inFlightFinalizers;
     scanInFlight = (async () => {
       try {
         const rawLogs = await api.getFetchLogs();
@@ -2220,41 +2322,18 @@ export function createCacheTelemetry({
             : 'no_matching_fetch_log';
         lastScanReason = matchedCount > 0 ? 'ok' : pending ? 'stream_pending' : noMatchReason;
 
-        if (finalizeUnavailable && matchedCount === 0 && pendingAttempts.size > 0) {
-          const targetId = preferredScopeKey ? latestAttemptByScope.get(preferredScopeKey) : null;
-          const target = targetId ? pendingAttempts.get(targetId) : [...pendingAttempts.values()].at(-1);
-          if (target && !target.loggedUnavailable) {
-            target.loggedUnavailable = true;
-            const reason = pendingMatchedAttempts.has(target.attempt) ? 'stream_pending' : noMatchReason;
-            if (isTelemetryActive() && epoch === configEpoch && storage) {
-              const logged = await storage
-                .appendLog('info', 'response.cache_usage', {
-                  v: VERSION,
-                  room: target.room,
-                  attempt: target.attempt,
-                  evidence: 'unavailable',
-                  matchDiag: target.matchDiag,
-                  reason,
-                  hitPct: null,
-                  promptTokens: null,
-                  cachedTokens: null,
-                })
-                .catch(() => {});
-              if (!sawAmbiguous && isTelemetryActive() && epoch === configEpoch) {
-                await storage
-                  .updateStats((st) => {
-                    st.lastServerEvidence = 'unavailable';
-                    st.lastServerModel = null;
-                    st.lastServerHitPct = null;
-                    st.lastServerPromptTokens = null;
-                    st.lastServerCachedTokens = null;
-                    st.lastServerCostUsd = null;
-                  })
-                  .catch(() => {});
-              }
-              notifyCacheUsage(target, logged);
-            }
-          }
+        while (finalizers.length > 0) {
+          const req = finalizers.shift();
+          if (!isTelemetryActive() || req.epoch !== configEpoch) continue;
+          if (req.targetAttemptId == null && matchedCount > 0) continue;
+          await finalizeTargetUnavailable({
+            targetAttemptId: req.targetAttemptId,
+            preferredScopeKey: req.preferredScopeKey,
+            pendingMatchedAttempts,
+            noMatchReason,
+            sawAmbiguous,
+            epoch: req.epoch,
+          });
         }
 
         return { ok: true, reason: lastScanReason, matched: matchedCount, pending };
@@ -2263,6 +2342,7 @@ export function createCacheTelemetry({
         return { ok: false, reason: 'scan_error', matched: 0 };
       } finally {
         scanInFlight = null;
+        inFlightFinalizers = null;
       }
     })();
 
@@ -2343,7 +2423,14 @@ export function createCacheTelemetry({
     }
 
     // Unscoped afterRequest and script output still drive usage scans.
-    if (!isTelemetryActive() || permissionState !== 'granted' || pendingAttempts.size === 0) return;
+    if (
+      !isTelemetryActive() ||
+      permissionState !== 'granted' ||
+      pendingAttempts.size === 0 ||
+      (preferredScopeKey && !target)
+    ) {
+      return;
+    }
 
     const timerKey = preferredScopeKey || (target ? target.scopeKey : 'global');
     clearTimerForKey(timerKey);
@@ -2353,13 +2440,18 @@ export function createCacheTelemetry({
         : DEFERRED_SCAN_DELAYS_MS;
 
     const epoch = configEpoch;
-    const watchedAttemptId = target?.attempt ?? null;
+    const watchedAttemptId =
+      target?.attempt ??
+      (!preferredScopeKey && pendingAttempts.size > 0
+        ? [...pendingAttempts.values()].at(-1)?.attempt ?? null
+        : null);
     const runStep = async (stepIdx) => {
       if (!isTelemetryActive() || epoch !== configEpoch) return;
       const isLast = stepIdx >= delays.length - 1;
       const res = await runScan({
         preferredScopeKey,
         finalizeUnavailable: isLast,
+        targetAttemptId: watchedAttemptId,
         trigger: ['chat_output', 'after_request', 'script_output'].includes(opts?.trigger)
           ? opts.trigger
           : event
