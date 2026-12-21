@@ -1171,6 +1171,8 @@ function recordJevStage(tracker, stageName, res, { fatal = false } = {}) {
     ...(Number.isInteger(res.httpStatus) && res.httpStatus >= 100 && res.httpStatus <= 599
       ? { httpStatus: res.httpStatus } : {}),
     ...(Number.isSafeInteger(res.batchBytes) && res.batchBytes > 0 ? { batchBytes: res.batchBytes } : {}),
+    ...(Number.isSafeInteger(res.splitRetried) && res.splitRetried > 0
+      ? { splitRetried: res.splitRetried } : {}),
     ...(!res.ok && Number.isSafeInteger(res.batchHunks) && res.batchHunks > 0
       ? { batchHunks: res.batchHunks } : {}),
     ...(!res.ok && Number.isSafeInteger(res.batchQuestions) && res.batchQuestions > 0
@@ -2289,6 +2291,7 @@ export async function processRequestTurn(args) {
     ...(view.removedCount > 0 ? { historyCutoffRemoved: view.removedCount } : {}),
     ...(cfg.debugLogging &&
     ((result.diag?.frontTrimmed > 0 && !view.state.historyCutoff && view.cutoffDiag) ||
+      (result.reason === 'history_cutoff' && view.cutoffDiag) ||
       view.cutoffDiag?.proj?.diffType ||
       view.cutoffDiag?.proj?.mode ||
       view.cutoffDiag?.stop === 'activated' ||
@@ -2894,6 +2897,7 @@ async function processTurnCore({
         shiftedPost: fresh.detectedPostCount || 0,
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
+        ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
         topSystemChars: fresh.topSystemChars || 0,
         hoistedTailSlots,
         frozenMemorySlots,
@@ -4085,6 +4089,7 @@ async function processTurnCore({
         ...(preReset.ledgerEvict && { ledgerEvict: preReset.ledgerEvict }),
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
+        ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
         topSystemChars: fresh.topSystemChars || 0,
         hoistedTailSlots: freshTailKinds.hoistedTailSlots,
         frozenMemorySlots: freshTailKinds.frozenMemorySlots,
@@ -4251,7 +4256,7 @@ async function processTurnCore({
     }
 
     const remainingCallsBeforeCall2 = Math.max(1, maxJevCalls - jevCallsUsed);
-    const maxHunksPerWidenedBatch = resolveApiProvider(settings) === 'custom' ? 12 : 16;
+    const maxHunksPerWidenedBatch = 12;
     const shouldReserveForCall3 =
       settings?.adaptiveTailRefinement !== false &&
       typeof evaluateTailRefinementFn === 'function' &&
@@ -4266,6 +4271,7 @@ async function processTurnCore({
       settings,
       threeTurnProfile,
       maxBatches: remainingBatchesForCall2,
+      maxCalls: remainingCallsBeforeCall2,
     });
     jevCallsUsed += diffJevRes?.callCount ?? 1;
     recordJevStage(jevTracker, 'diff_decisions', diffJevRes, { fatal: true });
@@ -4333,6 +4339,7 @@ async function processTurnCore({
         ...buildDiag(diffSummary),
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
+        ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
         topSystemChars: fresh.topSystemChars || 0,
         hoistedTailSlots: freshTailKinds.hoistedTailSlots,
         frozenMemorySlots: freshTailKinds.frozenMemorySlots,

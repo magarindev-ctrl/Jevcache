@@ -3594,3 +3594,356 @@ test('v0.7.2: admin diagnostic logs include current VERSION', async () => {
     assert.equal(byEvent.get(name)?.v, VERSION, `${name} should include v=${VERSION}`);
   }
 });
+
+test('v0.7.4-P2: Pass-2 fallback quarantines extreme scale mismatch and preserves exact/normal matches', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+
+  const bigSys = sys('Shared long world system prompt anchor for scale mismatch test. '.repeat(400));
+  const bigHist = bot('Long canonical story scene paragraph providing shared anchor. '.repeat(950));
+  const mainMsgs = [bigSys, bigHist, usr('Main turn user input asking to continue the scene carefully.')];
+  const mismatchedWireMsgs = [
+    bigSys,
+    bigHist,
+    usr('Mutated wire tail payload that shares two anchors with the main request.'),
+  ];
+  const makeEntry = (id, messages, promptTokens, cachedTokens = 0) => ({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    timestamp: 60_000,
+    body: JSON.stringify({ model: 'google/gemini-3.8-flash', messages }),
+    response: JSON.stringify({
+      id,
+      model: 'google/gemini-3.8-flash',
+      usage: { prompt_tokens: promptTokens, prompt_tokens_details: { cached_tokens: cachedTokens } },
+    }),
+  });
+
+  // 1) Extreme scale mismatch (831 vs >20k estTokens on both emitted and wire, non-null firstDiff) is quarantined
+  {
+    const store = createStorage({});
+    let logs = [];
+    const tele = createCacheTelemetry({
+      api: { getFetchLogs: async () => logs },
+      storage: store,
+      nowFn: () => 60_000,
+      scheduleFn: queueMicrotask,
+    });
+    t.after(() => tele.dispose());
+    await tele.requestPermission();
+    tele.observeOutbound({
+      scopeKey: 'char:p2:chat:1',
+      messages: mainMsgs,
+      outcome: 'relocated',
+      settings: DEFAULT_SETTINGS,
+    });
+    logs = [makeEntry('bad-831', mismatchedWireMsgs, 831, 0)];
+    const r1 = await tele.scanNow();
+    assert.equal(r1.matched, 0, 'extreme scale mismatch must be quarantined');
+    assert.equal((await store.getStats()).serverUsageCount, 0);
+    assert.equal((await store.getLogs()).filter((e) => e.event === 'response.cache_usage').length, 0);
+
+    // Rescan with same bad entry does not pollute anything
+    const r2 = await tele.scanNow();
+    assert.equal(r2.matched, 0);
+
+    // Subsequent genuine response still matches the same pending attempt cleanly
+    logs = [makeEntry('real-main', mainMsgs, 22_000, 20_000), ...logs];
+    const r3 = await tele.scanNow();
+    assert.equal(r3.matched, 1);
+    const st = await store.getStats();
+    assert.equal(st.serverUsageCount, 1);
+    assert.equal(st.serverPromptTokens, 22_000);
+    assert.equal(st.serverCachedTokens, 20_000);
+  }
+
+  // 2) matchDiag reports skippedScaleMismatch === 1 when finalized unavailable
+  {
+    const store = createStorage({});
+    let logs = [];
+    const tele = createCacheTelemetry({
+      api: { getFetchLogs: async () => logs },
+      storage: store,
+      nowFn: () => 60_000,
+      scheduleFn: queueMicrotask,
+    });
+    t.after(() => tele.dispose());
+    await tele.requestPermission();
+    tele.observeOutbound({
+      scopeKey: 'char:p2:chat:2',
+      messages: mainMsgs,
+      outcome: 'relocated',
+      settings: DEFAULT_SETTINGS,
+    });
+    logs = [makeEntry('bad-diag', mismatchedWireMsgs, 831, 0)];
+    tele.signalOutput(null, 0, { trigger: 'after_request' });
+    await new Promise((resolve) => setImmediate(resolve));
+    await tele.waitForIdle();
+    const usageLog = (await store.getLogs()).find((e) => e.event === 'response.cache_usage');
+    assert.equal(usageLog?.details?.evidence, 'unavailable');
+    assert.equal(usageLog?.details?.matchDiag?.skippedScaleMismatch, 1);
+  }
+
+  // 3) Positive guards: Pass-1 exact, Pass-2 <20x ratio, Pass-2 <4000 estTokens, and Pass-1 collapsed lead system all match
+  {
+    const cases = [
+      {
+        name: 'pass1-exact-tiny',
+        attMsgs: mainMsgs,
+        wireMsgs: mainMsgs,
+        promptTokens: 831,
+      },
+      {
+        name: 'pass2-under-20x',
+        attMsgs: mainMsgs,
+        wireMsgs: mismatchedWireMsgs,
+        promptTokens: 2000,
+      },
+      {
+        name: 'pass2-both-under-4000',
+        attMsgs: [
+          sys('Anchor boundary system line. '.repeat(220)),
+          bot('Anchor boundary history line. '.repeat(200)),
+          usr('Short outbound tail.'),
+        ],
+        wireMsgs: [
+          sys('Anchor boundary system line. '.repeat(220)),
+          bot('Anchor boundary history line. '.repeat(200)),
+          usr('Short mutated wire tail.'),
+        ],
+        promptTokens: 100,
+        assertTokens: (attTok, wireTok) => {
+          assert.ok(attTok > 2000 && attTok < 4000, `attTok=${attTok}`);
+          assert.ok(wireTok > 2000 && wireTok < 4000, `wireTok=${wireTok}`);
+        },
+      },
+      {
+        name: 'pass2-wire-under-4000-asymmetric',
+        attMsgs: [
+          sys('Asymmetric anchor one. '.repeat(260)),
+          bot('Asymmetric anchor two. '.repeat(240)),
+          bigHist,
+          usr('Extra long history segment for asymmetric bound. '.repeat(500)),
+          usr('Long outbound tail.'),
+        ],
+        wireMsgs: [
+          sys('Asymmetric anchor one. '.repeat(260)),
+          bot('Asymmetric anchor two. '.repeat(240)),
+          usr('Short mutated asymmetric wire tail.'),
+        ],
+        promptTokens: 100,
+        assertTokens: (attTok, wireTok) => {
+          assert.ok(attTok > 20000, `attTok=${attTok}`);
+          assert.ok(wireTok > 2000 && wireTok < 4000, `wireTok=${wireTok}`);
+        },
+      },
+      {
+        name: 'pass1-collapsed-lead-sys',
+        attMsgs: [
+          sys('Lead system part one. '.repeat(200)),
+          sys('Lead system part two. '.repeat(200)),
+          bigHist,
+          usr('Main turn user input asking to continue the scene carefully.'),
+        ],
+        wireMsgs: [
+          sys('Lead system part one. '.repeat(200) + '\n\n' + 'Lead system part two. '.repeat(200)),
+          bigHist,
+          usr('Main turn user input asking to continue the scene carefully.'),
+        ],
+        promptTokens: 831,
+      },
+    ];
+    for (const c of cases) {
+      const store = createStorage({});
+      let logs = [];
+      const tele = createCacheTelemetry({
+        api: { getFetchLogs: async () => logs },
+        storage: store,
+        nowFn: () => 60_000,
+        scheduleFn: queueMicrotask,
+      });
+      t.after(() => tele.dispose());
+      await tele.requestPermission();
+      const out = tele.observeOutbound({
+        scopeKey: `char:p2:pos:${c.name}`,
+        messages: c.attMsgs,
+        outcome: 'relocated',
+        settings: DEFAULT_SETTINGS,
+      });
+      if (c.assertTokens) {
+        const wireTok = compareOutboundPrefix(null, c.wireMsgs).estTokens;
+        c.assertTokens(out.outbound.estTokens, wireTok);
+      }
+      logs = [makeEntry(c.name, c.wireMsgs, c.promptTokens, 0)];
+      const r = await tele.scanNow();
+      assert.equal(r.matched, 1, `expected positive guard ${c.name} to match`);
+      assert.equal((await store.getStats()).serverPromptTokens, c.promptTokens, c.name);
+    }
+  }
+});
+
+test('v0.7.4-P2 (M1 & M3): quarantine never redirects mismatched response to weaker room and preserves skippedScaleMismatch on equal-rank retry', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+
+  const world = sys('Shared system instructions. '.repeat(850));
+  const postA = usr('Use third-person narration, present tense. Keep the requested output format.');
+  const postB = usr('Include a full and updated status panel at the end of the scene.');
+  const mainA = [
+    world,
+    usr('Prior long chat scene. '.repeat(20700)),
+    bot('The fire settles into red embers at her feet.'),
+    usr('Wait a minute. Why is my name written here?'),
+    postA,
+    postB,
+  ];
+  const mainB = [
+    world,
+    usr('Short prior scene. '.repeat(250)),
+    bot('The captain joined the marchers in the city square.'),
+    usr('Follow him through the gates to the city.'),
+    postA,
+    postB,
+  ];
+  const editedA = [
+    ...mainA.slice(0, 3),
+    usr('Player: Wait a minute. Why is my name written here?'),
+    postA,
+    postB,
+  ];
+  const mkEntry = (ts, id, messages, promptTokens, cachedTokens = 0) => ({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    timestamp: ts,
+    body: JSON.stringify({ model: 'google/gemini-3.8-flash', messages }),
+    response: JSON.stringify({
+      id,
+      model: 'google/gemini-3.8-flash',
+      usage: { prompt_tokens: promptTokens, prompt_tokens_details: { cached_tokens: cachedTokens } },
+    }),
+  });
+
+  // M1a: stronger match A (both finalized and pending) prevents reassignment to weaker match B
+  for (const finalizedA of [false, true]) {
+    let now = 50_000;
+    let logs = [];
+    const store = createStorage({});
+    const tele = createCacheTelemetry({
+      api: { getFetchLogs: async () => logs },
+      storage: store,
+      nowFn: () => now,
+      scheduleFn: queueMicrotask,
+    });
+    t.after(() => tele.dispose());
+    await tele.requestPermission();
+    tele.observeOutbound({
+      scopeKey: 'char:m1:chat:A',
+      messages: mainA,
+      settings: DEFAULT_SETTINGS,
+      scopeStateUpdatedAt: '2026-12-21T12:00:00.000Z',
+    });
+    if (finalizedA) {
+      tele.signalOutput(null, 0, { trigger: 'after_request' });
+      await new Promise((resolve) => setImmediate(resolve));
+      await tele.waitForIdle();
+    }
+    now += 10_000;
+    tele.observeOutbound({
+      scopeKey: 'char:m1:chat:B',
+      messages: mainB,
+      settings: DEFAULT_SETTINGS,
+      scopeStateUpdatedAt: '2026-12-21T12:00:00.000Z',
+    });
+    logs = [mkEntry(now, 'bad-831', editedA, 831, 0)];
+    const rBad = await tele.scanNow();
+    assert.equal(rBad.matched, 0, `finalizedA=${finalizedA}: bad 831 must never redirect to B`);
+    assert.equal((await store.getStats()).serverUsageCount, 0);
+    assert.equal(await store.getWireSnapshot('char:m1:chat:B'), null);
+
+    logs = [mkEntry(now, 'real-B', mainB, 8136, 7198), ...logs];
+    const rReal = await tele.scanNow();
+    assert.equal(rReal.matched, 1, `finalizedA=${finalizedA}: genuine B response must match`);
+    assert.equal((await store.getStats()).serverPromptTokens, 8136);
+    assert.ok(await store.getWireSnapshot('char:m1:chat:B'), `finalizedA=${finalizedA}: genuine B must persist wire snapshot`);
+  }
+
+  // M1b: top-overlap tie containing a scale-mismatched room cannot be handed to another room via scoped signalOutput
+  {
+    let now = 70_000;
+    let logs = [];
+    const store = createStorage({});
+    const tele = createCacheTelemetry({
+      api: { getFetchLogs: async () => logs },
+      storage: store,
+      nowFn: () => now,
+      scheduleFn: queueMicrotask,
+    });
+    t.after(() => tele.dispose());
+    await tele.requestPermission();
+    tele.observeOutbound({
+      scopeKey: 'char:tie:chat:A',
+      messages: mainA,
+      settings: DEFAULT_SETTINGS,
+      scopeStateUpdatedAt: '2026-12-21T12:00:00.000Z',
+    });
+    now += 1_000;
+    const attB = tele.observeOutbound({
+      scopeKey: 'char:tie:chat:B',
+      messages: mainB,
+      settings: DEFAULT_SETTINGS,
+      scopeStateUpdatedAt: '2026-12-21T12:00:00.000Z',
+    });
+    const tiedWire = [
+      world,
+      usr('Tie long payload. '.repeat(20700)),
+      postA,
+      postB,
+      usr('Distinct ending message.'),
+    ];
+    logs = [mkEntry(now, 'bad-tie', tiedWire, 831, 0)];
+    tele.signalOutput(
+      { char: { chaId: 'tie' }, chat: { id: 'B', message: [{ role: 'char', chatId: 'B-out' }] }, messageIndex: 0 },
+      0
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    await tele.waitForIdle();
+    const usageLog = (await store.getLogs()).find((e) => e.event === 'response.cache_usage');
+    assert.equal(usageLog?.details?.attempt, attB.attempt);
+    assert.equal(usageLog?.details?.evidence, 'unavailable');
+    assert.equal(usageLog?.details?.matchDiag?.skippedScaleMismatch, 1);
+    assert.equal((await store.getStats()).serverUsageCount, 0);
+    assert.equal(await store.getWireSnapshot('char:tie:chat:B'), null);
+  }
+
+  // M3: equal-ranked retry scan preserves skippedScaleMismatch over earlier 2-msg aux scan
+  {
+    let now = 90_000;
+    let logs = [];
+    const store = createStorage({});
+    const tele = createCacheTelemetry({
+      api: { getFetchLogs: async () => logs },
+      storage: store,
+      nowFn: () => now,
+      scheduleFn: queueMicrotask,
+    });
+    t.after(() => tele.dispose());
+    await tele.requestPermission();
+    tele.observeOutbound({ scopeKey: 'char:m3:chat:1', messages: mainA, settings: DEFAULT_SETTINGS });
+    // Scan 1: excluded 2-message aux with overlap 2
+    logs = [mkEntry(now, 'aux-2msg', [world, postB], 500, 0)];
+    assert.equal((await tele.scanNow()).matched, 0);
+    // Scan 2: 3-message scale-mismatched wire with same overlap 2
+    now += 300;
+    logs = [
+      mkEntry(now, 'mis-3msg', [world, mainA[1], usr('Edited prompt before send.')], 831, 0),
+      ...logs,
+    ];
+    assert.equal((await tele.scanNow()).matched, 0);
+    tele.signalOutput(null, 0, { trigger: 'after_request' });
+    await new Promise((resolve) => setImmediate(resolve));
+    await tele.waitForIdle();
+    const usageLog = (await store.getLogs()).find((e) => e.event === 'response.cache_usage');
+    assert.equal(usageLog?.details?.evidence, 'unavailable');
+    assert.equal(usageLog?.details?.matchDiag?.skippedScaleMismatch, 1);
+  }
+});

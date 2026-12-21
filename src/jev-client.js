@@ -233,8 +233,9 @@ export function chunkHunksForJev(hunks, settings, maxBatches = 4) {
   const list = Array.isArray(hunks) ? hunks : [];
   if (list.length === 0) return [];
   const capBatches = Math.max(1, Math.trunc(Number(maxBatches) || 4));
-  // Ollama Cloud caps System One requests at 64 questions; 12 hunks * 5 questions = 60 <= 64.
-  const maxPerBatch = resolveApiProvider(settings) === 'custom' ? 12 : 16;
+  // OpenRouter /api/alpha/decisions empirically fails HTTP 400 on 16-hunk batches while
+  // <=12 hunks (<=48 questions) succeeds reliably; Ollama Cloud caps requests at 64 questions.
+  const maxPerBatch = 12;
   const configuredSize = Math.min(maxPerBatch, Math.max(1, settings?.maxHunksPerBatch || 8));
   // If hunk count exceeds `capBatches * configuredSize`, widen batch size up to `maxPerBatch`
   // so every hunk stays inside the strict per-turn call cap (byte-budget loop shrinks previews automatically).
@@ -619,10 +620,20 @@ export async function evaluateHunksWithJev({
   settings,
   threeTurnProfile = null,
   maxBatches = 4,
+  maxCalls = null,
   fetchFn = null,
   api = null,
 }) {
-  const batches = chunkHunksForJev(hunks, settings, maxBatches);
+  const requestedBatches = Math.max(1, Math.trunc(Number(maxBatches) || 4));
+  const settingsMaxCalls = Math.trunc(Number(settings?.maxJevCallsPerTurn) || 0);
+  const callBudget =
+    maxCalls !== null && Number.isFinite(Number(maxCalls)) && Number(maxCalls) >= 1
+      ? Math.trunc(Number(maxCalls))
+      : settingsMaxCalls >= 1
+        ? settingsMaxCalls
+        : requestedBatches;
+  const limit = Math.min(requestedBatches, callBudget);
+  const batches = chunkHunksForJev(hunks, settings, limit);
   if (batches.length === 0) {
     return {
       ok: true,
@@ -639,7 +650,6 @@ export async function evaluateHunksWithJev({
   // Only consume hunks actually sent. The rebuilder handles any unsent suffix.
   const planned = [];
   let cursor = 0;
-  const limit = Math.max(1, Math.trunc(Number(maxBatches) || 4));
   while (cursor < hunks.length && planned.length < limit) {
     const batch = hunks.slice(cursor, cursor + batches[0].length);
     const payload = buildDecisionBatchPayload(batch, settings, threeTurnProfile);
@@ -661,14 +671,23 @@ export async function evaluateHunksWithJev({
       api,
     }).then((res) => ({ batch, res }));
 
+  const evalStartedAt = Date.now();
   const initialResults = await Promise.all(planned.map(runBatch));
 
+  // Synchronously reserve split-retry calls before Wave 2 so concurrent splits cannot exceed callBudget.
+  let remainingSplitCalls = Math.max(0, callBudget - planned.length);
+  const splitPlan = initialResults.map(({ batch, res }) => {
+    const canSplit =
+      !res.ok &&
+      (res.httpStatus === 400 || res.httpStatus === 422) &&
+      batch.length > 1 &&
+      remainingSplitCalls >= 2;
+    if (canSplit) remainingSplitCalls -= 2;
+    return { batch, res, canSplit };
+  });
+
   const expandedGroups = await Promise.all(
-    initialResults.map(async ({ batch, res }) => {
-      const canSplit =
-        !res.ok &&
-        (res.httpStatus === 400 || res.httpStatus === 422) &&
-        batch.length > 1;
+    splitPlan.map(async ({ batch, res, canSplit }) => {
       if (!canSplit) {
         return { initialRes: res, items: [{ batch, res }], retriedSplit: false };
       }
@@ -697,6 +716,7 @@ export async function evaluateHunksWithJev({
   let totalCostUsd = 0;
   let maxLatencyMs = 0;
   let totalCalls = 0;
+  let splitRetried = 0;
   let maxBatchBytes = 0;
   let resolvedModel = null;
   let firstFailure = null;
@@ -704,6 +724,7 @@ export async function evaluateHunksWithJev({
   for (const { initialRes, items, retriedSplit } of expandedGroups) {
     if (retriedSplit) {
       totalCalls += 1;
+      splitRetried += 1;
       const splitMaxLat = Math.max(0, ...items.map(({ res }) => res.latencyMs || 0));
       maxLatencyMs = Math.max(maxLatencyMs, (initialRes.latencyMs || 0) + splitMaxLat);
     }
@@ -727,6 +748,8 @@ export async function evaluateHunksWithJev({
     }
   }
 
+  const wallElapsedMs = Math.max(0, Date.now() - evalStartedAt);
+  const latencyMs = Math.max(wallElapsedMs, maxLatencyMs);
   const usage = {
     inputTokens: totalInputTokens,
     outputTokens: totalOutputTokens,
@@ -746,8 +769,9 @@ export async function evaluateHunksWithJev({
       ...(failRes.errorCode ? { errorCode: failRes.errorCode } : {}),
       error: failRes.error,
       ...(totalInputTokens || totalOutputTokens || totalCostUsd ? { resolvedModel, usage } : {}),
-      latencyMs: maxLatencyMs,
+      latencyMs,
       callCount: totalCalls,
+      ...(splitRetried > 0 ? { splitRetried } : {}),
     };
   }
 
@@ -756,9 +780,10 @@ export async function evaluateHunksWithJev({
     decisions,
     resolvedModel,
     usage,
-    latencyMs: maxLatencyMs,
+    latencyMs,
     batchBytes: maxBatchBytes,
     callCount: totalCalls,
+    ...(splitRetried > 0 ? { splitRetried } : {}),
   };
 }
 

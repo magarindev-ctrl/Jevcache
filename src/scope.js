@@ -3286,7 +3286,7 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
 
   let projected = 0;
   if (!slide) {
-    const view = keep(diag(slideStop || 'budget_not_reached', slideShift, slideRewritten));
+    const view = keep(diag(slideStop || (reactive ? 'reactive_only' : 'budget_not_reached'), slideShift, slideRewritten));
     projected = view.sourceTokens + (prev?.historyTokenDelta || 0);
     if (!budget || reactive || projected < budget * 0.95) return view;
     if (prev && detectReroll(view.clean, prev, ids, meta).isReroll) {

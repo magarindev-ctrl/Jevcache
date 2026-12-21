@@ -3412,7 +3412,7 @@ test('Call #2 reserves 1 call for Call #3 tail refinement when 20+ hunks fit wit
       resolvedModel: 'typesafe/jev-1.14-test',
       usage: { inputTokens: 1500, outputTokens: 80, costUsd: 0.000063 },
       latencyMs: 120,
-      callCount: Math.min(maxBatches, Math.ceil(hunks.length / 16)),
+      callCount: Math.min(maxBatches, Math.ceil(hunks.length / 12)),
     };
   };
 
@@ -6916,6 +6916,304 @@ test('v0.7.3-P3: baseline_turn_rerolled emits sealedTailSystem matching baseline
   assert.equal(r1.outcome, 'baseline_created');
   assert.equal(r1.reason, 'baseline_turn_rerolled');
   assert.equal(r1.diag.sealedTailSystem, 2);
+});
+
+test('v0.7.4-P1: processRequestTurn enforces maxJevCallsPerTurn across HTTP 400 split retries and records splitRetried', async () => {
+  const { evaluateHunksWithJev } = await import('../src/jev-client.js');
+  const sysBase = { role: 'system', content: LONG_STATIC_SYSTEM.repeat(25) };
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const makeCards = (count, tag) =>
+    Array.from({ length: count }, (_, i) => ({
+      role: 'system',
+      content: `Dynamic card ${i} header\nValue: ${tag}-${i}\nShared footer line`,
+    }));
+  const runCase = async ({ count, maxJevCallsPerTurn, maxHunksPerBatch, fetchFn }) => {
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      dynamicLorebookIsolation: false,
+      tailOptimizationEnabled: false,
+      adaptiveTailRefinement: false,
+      maxChangeRatio: 0.95,
+      maxDeltaTokens: 50000,
+      maxJevCallsPerTurn,
+      maxHunksPerBatch,
+    };
+    const r0 = await processRequestTurn({
+      scopeKey: `v074-p1-${count}-${maxJevCallsPerTurn}`,
+      currRawMessages: [sysBase, ...makeCards(count, 'old'), { role: 'user', memo: 'u1', content: 'start' }],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: (req) => evaluateHunksWithJev({ ...req, fetchFn }),
+      nowMs: 1000,
+    });
+    return processRequestTurn({
+      scopeKey: `v074-p1-${count}-${maxJevCallsPerTurn}`,
+      currRawMessages: [
+        sysBase,
+        ...makeCards(count, 'new'),
+        { role: 'user', memo: 'u1', content: 'start' },
+        { role: 'assistant', memo: 'a1', content: 'ok' },
+        { role: 'user', memo: 'u2', content: 'next' },
+      ],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-test1234',
+      evaluateJevFn: (req) => evaluateHunksWithJev({ ...req, fetchFn }),
+      nowMs: 2000,
+    });
+  };
+
+  // cap=1, 7 hunks -> HTTP 400 stays at 1 call
+  const r1 = await runCase({
+    count: 7,
+    maxJevCallsPerTurn: 1,
+    maxHunksPerBatch: 8,
+    fetchFn: async () =>
+      new Response(JSON.stringify({ error: { message: 'Too many questions' } }), { status: 400 }),
+  });
+  assert.equal(r1.outcome, 'fail_open');
+  assert.equal(r1.diag.jevCallsUsed, 1);
+  assert.equal(r1.jevResult.callCount, 1);
+  assert.equal(r1.jevResult.stages[0].splitRetried, undefined);
+
+  // cap=3, 69 hunks -> 3x12 batches, HTTP 400 stays strictly at 3 calls (never 5 or 9)
+  const seen69 = [];
+  const r69 = await runCase({
+    count: 69,
+    maxJevCallsPerTurn: 3,
+    maxHunksPerBatch: 12,
+    fetchFn: async (_url, opts) => {
+      seen69.push(JSON.parse(opts.body).state.hunks.length);
+      return new Response(JSON.stringify({ error: { message: 'Too many questions' } }), { status: 400 });
+    },
+  });
+  assert.deepEqual(seen69, [12, 12, 12]);
+  assert.equal(r69.outcome, 'fail_open');
+  assert.equal(r69.diag.jevCallsUsed, 3);
+  assert.equal(r69.jevResult.callCount, 3);
+  assert.equal(r69.jevResult.stages[0].splitRetried, undefined);
+
+  // cap=3, 12 hunks -> initial 12-hunk HTTP 400 splits to 6+6 and recovers cleanly
+  const seen12 = [];
+  const r12 = await runCase({
+    count: 12,
+    maxJevCallsPerTurn: 3,
+    maxHunksPerBatch: 12,
+    fetchFn: async (_url, opts) => {
+      const n = JSON.parse(opts.body).state.hunks.length;
+      seen12.push(n);
+      if (n === 12) {
+        return new Response(JSON.stringify({ error: { message: 'Too many questions' } }), { status: 400 });
+      }
+      const answers = {};
+      for (let i = 0; i < n; i++) {
+        answers[`h${i}_action`] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.9 };
+        answers[`h${i}_source`] = { type: 'choice', choice: 'status_tracker', confidence: 0.9 };
+        answers[`h${i}_contradiction`] = { type: 'noul', noul: 0.1 };
+      }
+      return Response.json({
+        model: 'typesafe/jev-1.16-test',
+        answers,
+        usage: { input_tokens: 100 * n, output_tokens: 0, cost: 0.001 * n },
+      });
+    },
+  });
+  assert.deepEqual(seen12, [12, 6, 6]);
+  assert.equal(r12.outcome, 'relocated');
+  assert.equal(r12.diag.jevCallsUsed, 3);
+  assert.equal(r12.jevResult.stages[0].splitRetried, 1);
+});
+
+test('v0.7.4-P3a: non-reroll auto_rebase paths emit sealedTailSystem when tail system messages are sealed', async () => {
+  const sysBase = { role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) };
+  const postSys = [
+    { role: 'system', content: 'Tail directive one' },
+    { role: 'system', content: 'Tail directive two' },
+  ];
+  const baseChatIds = new Set(['u1', 'a1', 'u2']);
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    dynamicLorebookIsolation: false,
+    hoistSystemPreChat: true,
+    preChatSystemPromotion: 'smart',
+    maxChangeRatio: 0.3,
+  };
+  const r0 = await processRequestTurn({
+    scopeKey: 'v074-p3a-sealed',
+    currRawMessages: [
+      sysBase,
+      { role: 'user', memo: 'u1', content: 'Turn 1' },
+      { role: 'assistant', memo: 'a1', content: 'Reply 1' },
+      { role: 'user', memo: 'u2', content: 'Turn 2' },
+      ...postSys,
+    ],
+    prevScopeState: null,
+    chatMessageIds: baseChatIds,
+    chatMeta: { storeMessageCount: 3, allChatIds: baseChatIds, disabledChatIds: new Set() },
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  assert.equal(r0.diag.sealedTailSystem, 2);
+
+  // Early reset: hook_order_stabilized (avoids baseline_turn_rerolled)
+  const rEarly = await processRequestTurn({
+    scopeKey: 'v074-p3a-sealed',
+    currRawMessages: [
+      sysBase,
+      { role: 'user', memo: 'u1', content: 'Turn 1' },
+      { role: 'assistant', memo: 'a1', content: 'Reply 1' },
+      { role: 'user', memo: 'u2', content: 'Turn 2' },
+      ...postSys,
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: baseChatIds,
+    chatMeta: { storeMessageCount: 3, allChatIds: baseChatIds, disabledChatIds: new Set() },
+    hookOrderShifted: true,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(rEarly.outcome, 'auto_rebase');
+  assert.equal(rEarly.reason, 'hook_order_stabilized');
+  assert.equal(rEarly.diag.sealedTailSystem, 2);
+
+  // Pre-JEV reset: change_ratio_exceeded (new turn appended so it does not hit baseline_turn_rerolled)
+  const nextChatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3']);
+  const rPre = await processRequestTurn({
+    scopeKey: 'v074-p3a-sealed',
+    currRawMessages: [
+      { role: 'system', content: 'Completely rewritten system prompt. '.repeat(120) },
+      { role: 'user', memo: 'u1', content: 'Turn 1' },
+      { role: 'assistant', memo: 'a1', content: 'Reply 1' },
+      { role: 'user', memo: 'u2', content: 'Turn 2' },
+      { role: 'assistant', memo: 'a2', content: 'Reply 2' },
+      { role: 'user', memo: 'u3', content: 'Turn 3' },
+      ...postSys,
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: nextChatIds,
+    chatMeta: { storeMessageCount: 5, allChatIds: nextChatIds, disabledChatIds: new Set() },
+    settings: { ...settings, maxChangeRatio: 0.05 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 3000,
+  });
+  assert.equal(rPre.outcome, 'auto_rebase');
+  assert.equal(rPre.reason, 'change_ratio_exceeded');
+  assert.equal(rPre.diag.sealedTailSystem, 2);
+
+  // Post-JEV reset: severe_contradiction_detected
+  const postChatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3']);
+  const rPost = await processRequestTurn({
+    scopeKey: 'v074-p3a-sealed',
+    currRawMessages: [
+      { role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) + '\nNew rule override.' },
+      { role: 'user', memo: 'u1', content: 'Turn 1' },
+      { role: 'assistant', memo: 'a1', content: 'Reply 1' },
+      { role: 'user', memo: 'u2', content: 'Turn 2' },
+      { role: 'assistant', memo: 'a2', content: 'Reply 2' },
+      { role: 'user', memo: 'u3', content: 'Turn 3' },
+      ...postSys,
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: postChatIds,
+    chatMeta: { storeMessageCount: 5, allChatIds: postChatIds, disabledChatIds: new Set() },
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'rebase_reset', contradictionProb: 0.99 }),
+    nowMs: 4000,
+  });
+  assert.equal(rPost.outcome, 'auto_rebase');
+  assert.equal(rPost.reason, 'jev_rebase_reset');
+  assert.equal(rPost.diag.sealedTailSystem, 2);
+});
+
+test('v0.7.4-P3d: movingCardMiss reports maxLineOverlapPct on halfPrefixFail and omits it otherwise', async () => {
+  const chatIds = new Set(['a0', 'u1', 'a1', 'u2']);
+  const a0 = { role: 'assistant', memo: 'a0', content: 'opening' };
+  const u1 = { role: 'user', memo: 'u1', content: 'first turn' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'assistant reply' };
+  const u2 = { role: 'user', memo: 'u2', content: 'second turn' };
+  const sharedHeadLines = [
+    'Header line zero: ' + 'H'.repeat(130),
+    'Header line one: ' + 'I'.repeat(130),
+  ];
+  const sharedTailLines = Array.from(
+    { length: 20 },
+    (_, i) => `Shared body line ${i}: ` + 'S'.repeat(110)
+  );
+  const oldCard = {
+    role: 'system',
+    content: [...sharedHeadLines, 'Edited A: OLD-MARKER-1', 'Edited B: OLD-MARKER-2', ...sharedTailLines].join('\n'),
+  };
+  const newCard = {
+    role: 'system',
+    content: [...sharedHeadLines, 'Edited A: NEW-MARKER-1', 'Edited B: NEW-MARKER-2', ...sharedTailLines].join('\n'),
+  };
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    debugLogging: true,
+    dynamicLorebookIsolation: false,
+    tailOptimizationEnabled: false,
+    maxChangeRatio: 0.9,
+    maxDeltaTokens: 16000,
+  };
+  const r0 = await processRequestTurn({
+    scopeKey: 'v074-p3d-half-prefix',
+    currRawMessages: [{ role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) }, a0, oldCard, u1],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ boundaryLevel: 'L4_message', sourceCategory: 'memory_summary' }),
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'v074-p3d-half-prefix',
+    currRawMessages: [{ role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) }, a0, u1, a1, newCard, u2],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ boundaryLevel: 'L4_message', sourceCategory: 'memory_summary' }),
+    nowMs: 2000,
+  });
+  assert.equal(r1.diag.movingCardMiss.halfPrefixFail, 1);
+  assert.ok(r1.diag.movingCardMiss.maxLcpPct < 20);
+  assert.equal(r1.diag.movingCardMiss.maxLineOverlapPct, Math.floor((22 * 100) / 24));
+
+  // Without halfPrefixFail (head mismatch), maxLineOverlapPct is omitted
+  const headOld = { role: 'system', content: 'HEAD-OLD-'.repeat(20) + 'A'.repeat(2600) };
+  const headNew = { role: 'system', content: 'HEAD-NEW-'.repeat(20) + 'B'.repeat(2600) };
+  const h0 = await processRequestTurn({
+    scopeKey: 'v074-p3d-head-mismatch',
+    currRawMessages: [{ role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) }, a0, headOld, u1],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ boundaryLevel: 'L4_message', sourceCategory: 'memory_summary' }),
+    nowMs: 1000,
+  });
+  const h1 = await processRequestTurn({
+    scopeKey: 'v074-p3d-head-mismatch',
+    currRawMessages: [{ role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) }, a0, u1, a1, headNew, u2],
+    prevScopeState: h0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ boundaryLevel: 'L4_message', sourceCategory: 'memory_summary' }),
+    nowMs: 2000,
+  });
+  assert.equal(h1.diag.movingCardMiss.headMismatch, 1);
+  assert.equal(h1.diag.movingCardMiss.halfPrefixFail, undefined);
+  assert.equal(h1.diag.movingCardMiss.maxLineOverlapPct, undefined);
 });
 
 

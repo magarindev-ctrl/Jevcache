@@ -358,13 +358,18 @@ test('evaluateHunksWithJev reports the first error without usage or model when a
   assert.equal(res.resolvedModel, undefined);
 });
 
-test('chunkHunksForJev respects maxBatches budget by widening batch size without dropping hunks', () => {
-  const hunks = Array.from({ length: 14 }, (_, i) => ({ id: `h_${i}` }));
-  const batches1 = chunkHunksForJev(hunks, { maxHunksPerBatch: 8 }, 1);
-  assert.equal(batches1.length, 1);
-  assert.equal(batches1[0].length, 14);
+test('chunkHunksForJev respects maxBatches budget by widening batch size without dropping hunks up to 12', () => {
+  const hunks12 = Array.from({ length: 12 }, (_, i) => ({ id: `h_${i}` }));
+  const widened = chunkHunksForJev(hunks12, { maxHunksPerBatch: 8 }, 1);
+  assert.equal(widened.length, 1);
+  assert.equal(widened[0].length, 12);
 
-  const batches2 = chunkHunksForJev(hunks, { maxHunksPerBatch: 8 }, 2);
+  const hunks14 = Array.from({ length: 14 }, (_, i) => ({ id: `h_${i}` }));
+  const batches1 = chunkHunksForJev(hunks14, { maxHunksPerBatch: 8 }, 1);
+  assert.equal(batches1.length, 1);
+  assert.equal(batches1[0].length, 12);
+
+  const batches2 = chunkHunksForJev(hunks14, { maxHunksPerBatch: 8 }, 2);
   assert.equal(batches2.length, 2);
   assert.equal(batches2[0].length + batches2[1].length, 14);
 });
@@ -1103,7 +1108,7 @@ test('v0.7.3-P1: buildDecisionBatchPayload sanitizes/preserves surrogate pairs a
   assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(serialized), false);
 });
 
-test('v0.7.3-P1: evaluateHunksWithJev splits HTTP 400 batch once preserving order, usage, and callCount', async () => {
+test('v0.7.4-P1 (from v0.7.3-P1): evaluateHunksWithJev caps batches at 12 and splits HTTP 400 batch once preserving order, usage, callCount, and splitRetried', async () => {
   const hunks = Array.from({ length: 16 }, (_, i) => ({
     id: `h_${i}`,
     changeKind: 'modified',
@@ -1125,7 +1130,7 @@ test('v0.7.3-P1: evaluateHunksWithJev splits HTTP 400 batch once preserving orde
       const body = JSON.parse(opts.body);
       const n = body.state.hunks.length;
       seenSizes.push(n);
-      if (n === 16) {
+      if (n === 12) {
         return new Response(JSON.stringify({ error: { message: 'Too many questions in request' } }), { status: 400 });
       }
       const answers = {};
@@ -1142,19 +1147,20 @@ test('v0.7.3-P1: evaluateHunksWithJev splits HTTP 400 batch once preserving orde
     },
   });
 
-  assert.deepEqual(seenSizes, [16, 8, 8]);
+  assert.deepEqual(seenSizes, [12, 6, 6]);
   assert.equal(res.ok, true);
   assert.equal(res.callCount, 3);
-  assert.equal(res.decisions.length, 16);
+  assert.equal(res.splitRetried, 1);
+  assert.equal(res.decisions.length, 12);
   assert.deepEqual(
     res.decisions.map((d) => d.hunkId),
-    hunks.map((h) => h.id)
+    hunks.slice(0, 12).map((h) => h.id)
   );
-  assert.equal(res.usage.inputTokens, 1600);
-  assert.ok(Math.abs(res.usage.costUsd - 0.016) < 1e-9);
+  assert.equal(res.usage.inputTokens, 1200);
+  assert.ok(Math.abs(res.usage.costUsd - 0.012) < 1e-9);
 });
 
-test('v0.7.3-P1: split retry still failing returns zero-PII batchHunks, batchQuestions, errorCode and partial usage', async () => {
+test('v0.7.4-P1 (from v0.7.3-P1): split retry still failing returns zero-PII batchHunks, batchQuestions, errorCode, splitRetried and partial usage', async () => {
   const hunks = Array.from({ length: 16 }, (_, i) => ({
     id: `h_${i}`,
     changeKind: 'modified',
@@ -1172,10 +1178,8 @@ test('v0.7.3-P1: split retry still failing returns zero-PII batchHunks, batchQue
     apiKey: 'sk-or-v1-test12345678',
     settings: { ...DEFAULT_SETTINGS, maxHunksPerBatch: 10 },
     maxBatches: 1,
-    fetchFn: async (_url, opts) => {
+    fetchFn: async () => {
       call += 1;
-      const body = JSON.parse(opts.body);
-      const n = body.state.hunks.length;
       if (call === 2) {
         return Response.json({
           model: 'typesafe/jev-1.16-test',
@@ -1192,12 +1196,161 @@ test('v0.7.3-P1: split retry still failing returns zero-PII batchHunks, batchQue
 
   assert.equal(res.ok, false);
   assert.equal(res.callCount, 3);
+  assert.equal(res.splitRetried, 1);
   assert.equal(res.httpStatus, 400);
-  assert.equal(res.batchHunks, 8);
-  assert.equal(res.batchQuestions, 24);
+  assert.equal(res.batchHunks, 6);
+  assert.equal(res.batchQuestions, 18);
   assert.equal(res.errorCode, 'too_many_questions');
   assert.deepEqual(res.usage, { inputTokens: 777, outputTokens: 0, costUsd: 0.000777 });
   assert.ok(res.batchBytes > 0);
+});
+
+test('v0.7.4-P1: chunkHunksForJev caps OpenRouter and TypeSafe batches at 12 hunks (<= 48 questions)', () => {
+  const makeHunks = (count) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `h_${i}`,
+      changeKind: 'modified',
+      messageIndex: i,
+      role: 'system',
+      beforeText: `before ${i}`,
+      afterText: `after ${i}`,
+      candidates: [
+        { level: 'L0_line', text: `after ${i}` },
+        { level: 'L2_section', text: `<s${i}>after ${i}</s${i}>` },
+      ],
+    }));
+
+  for (const provider of ['openrouter', 'typesafe']) {
+    const settings = { ...DEFAULT_SETTINGS, apiProvider: provider, maxHunksPerBatch: 16 };
+    for (const total of [16, 69, 91]) {
+      const batches = chunkHunksForJev(makeHunks(total), settings, 3);
+      assert.ok(batches.length <= 3);
+      for (const batch of batches) {
+        assert.ok(batch.length <= 12, `${provider} total=${total} exceeded 12: ${batch.length}`);
+        const payload = buildDecisionBatchPayload(batch, settings);
+        assert.ok(
+          Object.keys(payload.questions).length <= 48,
+          `${provider} total=${total} exceeded 48 questions`
+        );
+      }
+    }
+  }
+});
+
+test('v0.7.4-P1: split-retry enforces physical maxCalls ceiling across cap=1, cap=3, and partial budget', async () => {
+  const makeHunks = (count) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `h_${i}`,
+      changeKind: 'modified',
+      messageIndex: i,
+      role: 'system',
+      beforeText: `before ${i}`,
+      afterText: `after ${i}`,
+      candidates: [{ level: 'L0_line', text: `after ${i}` }],
+    }));
+  const always400 = async () =>
+    new Response(JSON.stringify({ error: { message: 'Too many questions' } }), { status: 400 });
+
+  // cap=1, 7 hunks -> strictly 1 call, no split retry
+  const rCap1 = await evaluateHunksWithJev({
+    hunks: makeHunks(7),
+    apiKey: 'sk-or-v1-test12345678',
+    settings: { ...DEFAULT_SETTINGS, maxJevCallsPerTurn: 1, maxHunksPerBatch: 8 },
+    maxBatches: 1,
+    maxCalls: 1,
+    fetchFn: always400,
+  });
+  assert.equal(rCap1.ok, false);
+  assert.equal(rCap1.callCount, 1);
+  assert.equal(rCap1.splitRetried, undefined);
+
+  // M2: omitting both maxBatches and maxCalls still obeys settings.maxJevCallsPerTurn === 1
+  const rDefaultBudget = await evaluateHunksWithJev({
+    hunks: makeHunks(7),
+    apiKey: 'sk-or-v1-test12345678',
+    settings: { ...DEFAULT_SETTINGS, maxJevCallsPerTurn: 1, maxHunksPerBatch: 8 },
+    fetchFn: always400,
+  });
+  assert.equal(rDefaultBudget.ok, false);
+  assert.equal(rDefaultBudget.callCount, 1);
+  assert.equal(rDefaultBudget.splitRetried, undefined);
+
+  // cap=3, 69 hunks -> 3x12 initial batches, strictly 3 calls, no split retry
+  const seen69 = [];
+  const rCap3 = await evaluateHunksWithJev({
+    hunks: makeHunks(69),
+    apiKey: 'sk-or-v1-test12345678',
+    settings: { ...DEFAULT_SETTINGS, maxJevCallsPerTurn: 3, maxHunksPerBatch: 12 },
+    maxBatches: 3,
+    maxCalls: 3,
+    fetchFn: async (_url, opts) => {
+      seen69.push(JSON.parse(opts.body).state.hunks.length);
+      return always400();
+    },
+  });
+  assert.deepEqual(seen69, [12, 12, 12]);
+  assert.equal(rCap3.ok, false);
+  assert.equal(rCap3.callCount, 3);
+  assert.equal(rCap3.splitRetried, undefined);
+
+  // maxCalls=5, maxBatches=2 -> only first failed batch splits (2 initial + 2 halves = 4 <= 5)
+  const seenPartial = [];
+  const rPartial = await evaluateHunksWithJev({
+    hunks: makeHunks(24),
+    apiKey: 'sk-or-v1-test12345678',
+    settings: { ...DEFAULT_SETTINGS, maxJevCallsPerTurn: 5, maxHunksPerBatch: 12 },
+    maxBatches: 2,
+    maxCalls: 5,
+    fetchFn: async (_url, opts) => {
+      seenPartial.push(JSON.parse(opts.body).state.hunks.length);
+      return always400();
+    },
+  });
+  assert.deepEqual(seenPartial, [12, 12, 6, 6]);
+  assert.equal(rPartial.ok, false);
+  assert.equal(rPartial.callCount, 4);
+  assert.equal(rPartial.splitRetried, 1);
+});
+
+test('v0.7.4-P1: evaluateHunksWithJev reports two-wave wall-clock latency instead of single-group max', async () => {
+  const hunks = Array.from({ length: 24 }, (_, i) => ({
+    id: `h_${i}`,
+    changeKind: 'modified',
+    messageIndex: i,
+    role: 'system',
+    beforeText: `before ${i}`,
+    afterText: `after ${i}`,
+    candidates: [{ level: 'L0_line', text: `after ${i}` }],
+  }));
+  const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+  let initialIdx = 0;
+  const res = await evaluateHunksWithJev({
+    hunks,
+    apiKey: 'sk-or-v1-test12345678',
+    settings: { ...DEFAULT_SETTINGS, maxJevCallsPerTurn: 4, maxHunksPerBatch: 12 },
+    maxBatches: 2,
+    maxCalls: 4,
+    fetchFn: async (_url, opts) => {
+      const n = JSON.parse(opts.body).state.hunks.length;
+      if (n === 12) {
+        const myIdx = initialIdx++;
+        if (myIdx === 0) {
+          await delay(10);
+          return new Response(JSON.stringify({ error: { message: 'Too many questions' } }), { status: 400 });
+        }
+        await delay(90);
+        return Response.json({ model: 'jev-test', answers: {}, usage: { input_tokens: 100, output_tokens: 0, cost: 0.001 } });
+      }
+      await delay(60);
+      return Response.json({ model: 'jev-test', answers: {}, usage: { input_tokens: 50, output_tokens: 0, cost: 0.0005 } });
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.callCount, 4);
+  assert.equal(res.splitRetried, 1);
+  // Group 0 sum would be ~70ms and group 1 would be ~90ms; true two-wave wall time is ~150ms.
+  assert.ok(res.latencyMs >= 120, `expected wall-clock latency >= 120ms, got ${res.latencyMs}ms`);
 });
 
 

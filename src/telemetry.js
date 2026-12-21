@@ -241,6 +241,48 @@ function teleSnapLen(seg) {
   return typeof seg?.text === 'string' ? seg.text.length : Number.isFinite(seg?.len) ? seg.len : 0;
 }
 
+function teleSnapTokens(snap) {
+  if (!Array.isArray(snap)) return 0;
+  let total = 0;
+  for (let i = 0; i < snap.length; i += 1) {
+    total += snap[i]?.tok || 0;
+  }
+  return total;
+}
+
+function computeEmittedToWireFirstDiff(attSnap, wireSnap, wireFormat) {
+  const emittedCmp = compareOutboundPrefix(attSnap, wireSnap);
+  const hostConsolidatedLeadSys =
+    teleLeadSystemCount(attSnap) > 1 && teleLeadSystemCount(wireSnap) === 1;
+  const collapsedLead =
+    emittedCmp.firstDiff && hostConsolidatedLeadSys
+      ? teleCollapseLeadSystemSnap(attSnap)
+      : null;
+  let emittedToWireFirstDiff = collapsedLead
+    ? compareOutboundPrefix(collapsedLead, wireSnap).firstDiff
+    : emittedCmp.firstDiff;
+  if (emittedToWireFirstDiff && (wireFormat === 'gemini' || wireFormat === 'openai')) {
+    // Keep the longest matching wire prefix so sibling edits remain visible.
+    const base = collapsedLead || teleCollapseLeadSystemSnap(attSnap);
+    const forms = wireFormat === 'openai'
+      ? teleOpenAIForms(attSnap, base)
+      : TELE_GEMINI_JOINERS.map((joiner) => teleCollapseRoles(base, joiner));
+    for (const normalized of forms) {
+      const { firstDiff } = compareOutboundPrefix(normalized, wireSnap);
+      const best = emittedToWireFirstDiff;
+      if (
+        !firstDiff ||
+        firstDiff.seg > best.seg ||
+        (firstDiff.seg === best.seg && firstDiff.offset > best.offset)
+      ) {
+        emittedToWireFirstDiff = firstDiff;
+      }
+      if (!firstDiff) break;
+    }
+  }
+  return emittedToWireFirstDiff;
+}
+
 /**
  * Compare two emitted (or wire) message arrays and compute Anzzang-equivalent
  * zero-PII prefix match statistics and exact first divergence point.
@@ -1685,7 +1727,22 @@ export function createCacheTelemetry({
     for (const attId of reservedPendingAttempts) remainingAttempts.delete(attId);
 
     // Pass 2: multi-anchor fallback strictly requires >= 2 independent matching anchors.
+    const isPass2ScaleMismatch = (att, cand) => {
+      if (cand.usage?.evidence !== 'reported') return false;
+      const promptTokens = cand.usage.promptTokens;
+      if (!Number.isSafeInteger(promptTokens) || promptTokens <= 0) return false;
+      if (!Array.isArray(cand.wireSnap) || !Array.isArray(att?.snap)) return false;
+      const attEstTokens = Number.isFinite(att.outbound?.estTokens)
+        ? att.outbound.estTokens
+        : teleSnapTokens(att.snap);
+      const wireEstTokens = teleSnapTokens(cand.wireSnap);
+      if (attEstTokens < 4000 || wireEstTokens < 4000) return false;
+      if (promptTokens * 20 >= attEstTokens || promptTokens * 20 >= wireEstTokens) return false;
+      return computeEmittedToWireFirstDiff(att.snap, cand.wireSnap, cand.wire.format) !== null;
+    };
+
     const anchoredByAttempt = new Map();
+    const scaleMismatchIndices = new Set();
     for (let i = 0; i < wireEntries.length; i += 1) {
       if (assigned.has(i) || ambiguousEntries.has(i)) continue;
       const cand = wireEntries[i];
@@ -1713,6 +1770,10 @@ export function createCacheTelemetry({
         } else {
           const topOverlap = scored[0].overlap;
           let tied = scored.filter((s) => s.overlap === topOverlap);
+          if (tied.some(({ att }) => isPass2ScaleMismatch(att, cand))) {
+            scaleMismatchIndices.add(i);
+            continue;
+          }
           if (preferredScopeKey) {
             const scoped = tied.filter((s) => s.att.scopeKey === preferredScopeKey);
             if (scoped.length === 1) chosen = scoped[0];
@@ -1742,6 +1803,10 @@ export function createCacheTelemetry({
           }
         }
       }
+      if (chosen && isPass2ScaleMismatch(chosen.att, cand)) {
+        scaleMismatchIndices.add(i);
+        continue;
+      }
       // Finalized attempts still compete on rescans but cannot win a fallback match.
       if (chosen && !chosen.att.loggedUnavailable && !chosen.att.tiedResponseKeys?.has(cand.key)) {
         const id = chosen.att.attempt;
@@ -1766,7 +1831,12 @@ export function createCacheTelemetry({
       }
     }
 
-    return { assigned, ambiguousEntries, sawAmbiguous };
+    let scaleMismatchCount = 0;
+    for (const idx of scaleMismatchIndices) {
+      if (!assigned.has(idx)) scaleMismatchCount += 1;
+    }
+
+    return { assigned, ambiguousEntries, sawAmbiguous, scaleMismatchCount };
   };
 
   async function snapshotWatermark(prefetchedLogs = null) {
@@ -2199,6 +2269,9 @@ export function createCacheTelemetry({
         }
 
         const resolution = resolveCandidates(wireEntries, preferredScopeKey, reservedPendingAttempts);
+        if (resolution.scaleMismatchCount > 0) {
+          scan.skippedScaleMismatch = (scan.skippedScaleMismatch || 0) + resolution.scaleMismatchCount;
+        }
         if (resolution.sawAmbiguous) sawAmbiguous = true;
 
         const matchDiag = (att, { includePending = true } = {}) => {
@@ -2295,13 +2368,17 @@ export function createCacheTelemetry({
           const prevRank = prevDiag ? matchDiagRank(prevDiag) : -1;
           const emptyUsage = diag.unparsed?.emptyWithUsage || 0;
           const prevEmptyUsage = prevDiag?.unparsed?.emptyWithUsage || 0;
+          const pendingCmp = comparePendingDiag(diag.pendingDiag, prevDiag?.pendingDiag);
+          const scaleMismatch = diag.skippedScaleMismatch || 0;
+          const prevScaleMismatch = prevDiag?.skippedScaleMismatch || 0;
           if (
             !prevDiag ||
             rank > prevRank ||
             (rank === prevRank &&
               (emptyUsage > prevEmptyUsage ||
                 (emptyUsage === prevEmptyUsage &&
-                  comparePendingDiag(diag.pendingDiag, prevDiag.pendingDiag) > 0)))
+                  (pendingCmp > 0 ||
+                    (pendingCmp === 0 && scaleMismatch > prevScaleMismatch)))))
           ) {
             att.matchDiag = diag;
           }
@@ -2360,35 +2437,7 @@ export function createCacheTelemetry({
             }, MAX_SNAPSHOT_ROOMS);
           }
 
-          const emittedCmp = compareOutboundPrefix(att.snap, wireSnap);
-          const hostConsolidatedLeadSys =
-            teleLeadSystemCount(att.snap) > 1 && teleLeadSystemCount(wireSnap) === 1;
-          const collapsedLead =
-            emittedCmp.firstDiff && hostConsolidatedLeadSys
-              ? teleCollapseLeadSystemSnap(att.snap)
-              : null;
-          let emittedToWireFirstDiff = collapsedLead
-            ? compareOutboundPrefix(collapsedLead, wireSnap).firstDiff
-            : emittedCmp.firstDiff;
-          if (emittedToWireFirstDiff && (wire.format === 'gemini' || wire.format === 'openai')) {
-            // Keep the longest matching wire prefix so sibling edits remain visible.
-            const base = collapsedLead || teleCollapseLeadSystemSnap(att.snap);
-            const forms = wire.format === 'openai'
-              ? teleOpenAIForms(att.snap, base)
-              : TELE_GEMINI_JOINERS.map((joiner) => teleCollapseRoles(base, joiner));
-            for (const normalized of forms) {
-              const { firstDiff } = compareOutboundPrefix(normalized, wireSnap);
-              const best = emittedToWireFirstDiff;
-              if (
-                !firstDiff ||
-                firstDiff.seg > best.seg ||
-                (firstDiff.seg === best.seg && firstDiff.offset > best.offset)
-              ) {
-                emittedToWireFirstDiff = firstDiff;
-              }
-              if (!firstDiff) break;
-            }
-          }
+          const emittedToWireFirstDiff = computeEmittedToWireFirstDiff(att.snap, wireSnap, wire.format);
 
           const model = usage.model || wire.model || null;
           const hasBoundIdentity = isDomBadge(att);

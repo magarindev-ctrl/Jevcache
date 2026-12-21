@@ -1033,6 +1033,7 @@ test('movingCardMiss: two-gap merge sums counters and merges maxLcpPct', () => {
     halfPrefixFail: 1,
     headMismatch: 1,
     maxLcpPct: 40,
+    maxLineOverlapPct: 0,
   });
 
   // Flip LCP dominance so gap 2 (headMismatch at 8%, wait 300 > 260 so test gap 1 lower)
@@ -1103,6 +1104,7 @@ test('movingCardMiss: reports headMismatch, halfPrefixFail, removableBlocked, am
     halfPrefixFail: 1,
     headMismatch: 1,
     maxLcpPct: 36,
+    maxLineOverlapPct: 0,
   });
   // Verify zero-PII numeric-only values
   for (const val of Object.values(diagDiff.movingCardMiss)) {

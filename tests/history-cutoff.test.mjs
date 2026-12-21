@@ -11,7 +11,7 @@ import { extractDynamicLorebooksFromPreChat } from '../src/lorebook.js';
 import { processRequestTurn } from '../src/rebuilder.js';
 import { findCommonPrefix } from '../src/diff.js';
 import { createJevcacheController } from '../src/main.js';
-import { CONTINUE_SENTINEL, projectHistory, rawMessagesHash } from '../src/scope.js';
+import { CONTINUE_SENTINEL, historyTokens, projectHistory, rawMessagesHash } from '../src/scope.js';
 
 function makeHeavyReply(turnIdx, words = 260) {
   return `하은: [장면 ${turnIdx}] 어두운 복도 끝 창문으로 비가 들이쳤다. 진솔과 나눈 ${turnIdx}번째 대화의 여운이 남았다. ${`세부 서사 기록 ${turnIdx}번 단락의 감정과 행동 묘사가 길게 이어진다. `.repeat(Math.max(1, Math.floor(words / 12)))}`;
@@ -1756,4 +1756,80 @@ test('v0.7.0-B2: debug cutoffDiag exposes boundary and token metrics for both ac
     settings: { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false, debugLogging: false },
   });
   assert.equal(quietRes.diag?.cutoffDiag, undefined);
+});
+
+test('v0.7.4-P3b: history_cutoff release preserves cutoffDiag under debugLogging', async () => {
+  const settings = { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false, debugLogging: true };
+  const active = await processRequestTurn({ ...cardTurn(20), settings });
+  assert.equal(active.nextScopeState.historyCutoff.key, 'id:u17');
+
+  // Replace the sliding run with non-overlapping messages to trigger cutoff release.
+  const replacementBlock = makeSystemizedBlock(10, { repeatedUser: false });
+  const released = await processRequestTurn({
+    scopeKey: 'card-cutoff',
+    currRawMessages: [
+      ...PRE_CHAT,
+      ...replacementBlock,
+      { role: 'user', memo: 'u_new', content: 'fresh topic' },
+    ],
+    prevScopeState: active.nextScopeState,
+    chatMessageIds: new Set(['u_new']),
+    chatMeta: { storeMessageCount: 21 },
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 30_000,
+  });
+  assert.equal(released.outcome, 'auto_rebase');
+  assert.equal(released.reason, 'history_cutoff');
+  assert.equal(released.nextScopeState.historyCutoff, null);
+  assert.equal(released.diag.historyCutoffActive, undefined);
+  assert.ok(released.diag.cutoffDiag, 'cutoff release must preserve cutoffDiag under debugLogging');
+  assert.equal(typeof released.diag.cutoffDiag.stop, 'string');
+});
+
+test('v0.7.4-P3c: stale global budget reactive-only latch reports cutoffDiag.stop as reactive_only', async () => {
+  const block = makeSystemizedBlock(20, { repeatedUser: true });
+  for (let i = 1; i < block.length; i += 2) {
+    block[i].content = `assistant: ${makeHeavyReply(i, 900)}`;
+  }
+  const active = { role: 'system', content: 'user: 이어서 계속', removable: true };
+  const raw0 = [...PRE_CHAT, ...block.slice(0, 20), active];
+  const settings = { ...DEFAULT_SETTINGS, dynamicLorebookIsolation: false, debugLogging: true };
+  const tok0 = historyTokens(raw0);
+  const staleBudget = Math.floor(tok0 / 1.35);
+
+  const view = projectHistory(
+    raw0,
+    raw0,
+    null,
+    new Set(),
+    { storeMessageCount: 21 },
+    staleBudget,
+    true,
+    rawMessagesHash(raw0),
+    true
+  );
+  assert.equal(view.state.historyBudgetReactiveOnly, true);
+  assert.equal(view.cutoffDiag?.stop, 'reactive_only');
+
+  const res = await processRequestTurn({
+    scopeKey: 'v074-p3c-reactive-only',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    hostContextBudget: staleBudget,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 21 },
+    settings,
+    apiKey: 'sk-or-v1-test1234',
+    evaluateJevFn: async () => {
+      throw new Error('unexpected Jev call');
+    },
+    nowMs: 1000,
+  });
+  assert.equal(res.nextScopeState.historyBudgetReactiveOnly, true);
+  assert.equal(res.nextScopeState.historyCutoff, null);
+  assert.equal(res.diag.historyBudgetReactiveOnly, true);
 });

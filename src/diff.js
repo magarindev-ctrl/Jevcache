@@ -849,6 +849,29 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, 
     const pct = Math.floor((lcpLen(a, b) * 100) / minLen);
     missDiag.maxLcpPct = missDiag.maxLcpPct === null ? pct : Math.max(missDiag.maxLcpPct, pct);
   };
+  const lineOverlapPct = (a, b) => {
+    const norm = (s) => s.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const linesA = norm(a);
+    const linesB = norm(b);
+    const denom = Math.min(linesA.length, linesB.length);
+    if (denom <= 0) return 0;
+    const counts = new Map();
+    for (const line of linesA) counts.set(line, (counts.get(line) || 0) + 1);
+    let shared = 0;
+    for (const line of linesB) {
+      const left = counts.get(line) || 0;
+      if (left > 0) {
+        shared += 1;
+        counts.set(line, left - 1);
+      }
+    }
+    return Math.floor((shared * 100) / denom);
+  };
+  const bumpMaxLineOverlap = (a, b) => {
+    const pct = lineOverlapPct(a, b);
+    missDiag.maxLineOverlapPct =
+      missDiag.maxLineOverlapPct === null ? pct : Math.max(missDiag.maxLineOverlapPct, pct);
+  };
   const pairs = [];
   const recordMissDiag = (beforeMap, afterMap, skippedStationary, skippedHalfPrefix) => {
     const matchedPrev = new Set(pairs.map((p) => p.prevIdx));
@@ -923,6 +946,7 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, 
           handledPrev.add(prevIdx);
           handledCurr.add(currIdx);
           bumpMaxLcp(prev.prefixMessages[prevIdx].content, curr.prefixMessages[currIdx].content);
+          bumpMaxLineOverlap(prev.prefixMessages[prevIdx].content, curr.prefixMessages[currIdx].content);
         }
       }
     }
@@ -1530,6 +1554,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         halfPrefixFail: 0,
         headMismatch: 0,
         maxLcpPct: null,
+        maxLineOverlapPct: null,
       }
     : null;
 
@@ -1940,6 +1965,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
           ...(missDiag.halfPrefixFail > 0 ? { halfPrefixFail: missDiag.halfPrefixFail } : {}),
           ...(missDiag.headMismatch > 0 ? { headMismatch: missDiag.headMismatch } : {}),
           ...(missDiag.maxLcpPct !== null ? { maxLcpPct: missDiag.maxLcpPct } : {}),
+          ...(missDiag.maxLineOverlapPct !== null ? { maxLineOverlapPct: missDiag.maxLineOverlapPct } : {}),
         }
       : null;
 

@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.7.3
+//@display-name Jevcache v0.7.4
 //@api 3.0
-//@version 0.7.3
+//@version 0.7.4
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.7.3';
+const VERSION = '0.7.4';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -1223,8 +1223,9 @@ function chunkHunksForJev(hunks, settings, maxBatches = 4) {
   const list = Array.isArray(hunks) ? hunks : [];
   if (list.length === 0) return [];
   const capBatches = Math.max(1, Math.trunc(Number(maxBatches) || 4));
-  // Ollama Cloud caps System One requests at 64 questions; 12 hunks * 5 questions = 60 <= 64.
-  const maxPerBatch = resolveApiProvider(settings) === 'custom' ? 12 : 16;
+  // OpenRouter /api/alpha/decisions empirically fails HTTP 400 on 16-hunk batches while
+  // <=12 hunks (<=48 questions) succeeds reliably; Ollama Cloud caps requests at 64 questions.
+  const maxPerBatch = 12;
   const configuredSize = Math.min(maxPerBatch, Math.max(1, settings?.maxHunksPerBatch || 8));
   // If hunk count exceeds `capBatches * configuredSize`, widen batch size up to `maxPerBatch`
   // so every hunk stays inside the strict per-turn call cap (byte-budget loop shrinks previews automatically).
@@ -1606,10 +1607,20 @@ async function evaluateHunksWithJev({
   settings,
   threeTurnProfile = null,
   maxBatches = 4,
+  maxCalls = null,
   fetchFn = null,
   api = null,
 }) {
-  const batches = chunkHunksForJev(hunks, settings, maxBatches);
+  const requestedBatches = Math.max(1, Math.trunc(Number(maxBatches) || 4));
+  const settingsMaxCalls = Math.trunc(Number(settings?.maxJevCallsPerTurn) || 0);
+  const callBudget =
+    maxCalls !== null && Number.isFinite(Number(maxCalls)) && Number(maxCalls) >= 1
+      ? Math.trunc(Number(maxCalls))
+      : settingsMaxCalls >= 1
+        ? settingsMaxCalls
+        : requestedBatches;
+  const limit = Math.min(requestedBatches, callBudget);
+  const batches = chunkHunksForJev(hunks, settings, limit);
   if (batches.length === 0) {
     return {
       ok: true,
@@ -1626,7 +1637,6 @@ async function evaluateHunksWithJev({
   // Only consume hunks actually sent. The rebuilder handles any unsent suffix.
   const planned = [];
   let cursor = 0;
-  const limit = Math.max(1, Math.trunc(Number(maxBatches) || 4));
   while (cursor < hunks.length && planned.length < limit) {
     const batch = hunks.slice(cursor, cursor + batches[0].length);
     const payload = buildDecisionBatchPayload(batch, settings, threeTurnProfile);
@@ -1648,14 +1658,23 @@ async function evaluateHunksWithJev({
       api,
     }).then((res) => ({ batch, res }));
 
+  const evalStartedAt = Date.now();
   const initialResults = await Promise.all(planned.map(runBatch));
 
+  // Synchronously reserve split-retry calls before Wave 2 so concurrent splits cannot exceed callBudget.
+  let remainingSplitCalls = Math.max(0, callBudget - planned.length);
+  const splitPlan = initialResults.map(({ batch, res }) => {
+    const canSplit =
+      !res.ok &&
+      (res.httpStatus === 400 || res.httpStatus === 422) &&
+      batch.length > 1 &&
+      remainingSplitCalls >= 2;
+    if (canSplit) remainingSplitCalls -= 2;
+    return { batch, res, canSplit };
+  });
+
   const expandedGroups = await Promise.all(
-    initialResults.map(async ({ batch, res }) => {
-      const canSplit =
-        !res.ok &&
-        (res.httpStatus === 400 || res.httpStatus === 422) &&
-        batch.length > 1;
+    splitPlan.map(async ({ batch, res, canSplit }) => {
       if (!canSplit) {
         return { initialRes: res, items: [{ batch, res }], retriedSplit: false };
       }
@@ -1684,6 +1703,7 @@ async function evaluateHunksWithJev({
   let totalCostUsd = 0;
   let maxLatencyMs = 0;
   let totalCalls = 0;
+  let splitRetried = 0;
   let maxBatchBytes = 0;
   let resolvedModel = null;
   let firstFailure = null;
@@ -1691,6 +1711,7 @@ async function evaluateHunksWithJev({
   for (const { initialRes, items, retriedSplit } of expandedGroups) {
     if (retriedSplit) {
       totalCalls += 1;
+      splitRetried += 1;
       const splitMaxLat = Math.max(0, ...items.map(({ res }) => res.latencyMs || 0));
       maxLatencyMs = Math.max(maxLatencyMs, (initialRes.latencyMs || 0) + splitMaxLat);
     }
@@ -1714,6 +1735,8 @@ async function evaluateHunksWithJev({
     }
   }
 
+  const wallElapsedMs = Math.max(0, Date.now() - evalStartedAt);
+  const latencyMs = Math.max(wallElapsedMs, maxLatencyMs);
   const usage = {
     inputTokens: totalInputTokens,
     outputTokens: totalOutputTokens,
@@ -1733,8 +1756,9 @@ async function evaluateHunksWithJev({
       ...(failRes.errorCode ? { errorCode: failRes.errorCode } : {}),
       error: failRes.error,
       ...(totalInputTokens || totalOutputTokens || totalCostUsd ? { resolvedModel, usage } : {}),
-      latencyMs: maxLatencyMs,
+      latencyMs,
       callCount: totalCalls,
+      ...(splitRetried > 0 ? { splitRetried } : {}),
     };
   }
 
@@ -1743,9 +1767,10 @@ async function evaluateHunksWithJev({
     decisions,
     resolvedModel,
     usage,
-    latencyMs: maxLatencyMs,
+    latencyMs,
     batchBytes: maxBatchBytes,
     callCount: totalCalls,
+    ...(splitRetried > 0 ? { splitRetried } : {}),
   };
 }
 
@@ -5559,7 +5584,7 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
 
   let projected = 0;
   if (!slide) {
-    const view = keep(diag(slideStop || 'budget_not_reached', slideShift, slideRewritten));
+    const view = keep(diag(slideStop || (reactive ? 'reactive_only' : 'budget_not_reached'), slideShift, slideRewritten));
     projected = view.sourceTokens + (prev?.historyTokenDelta || 0);
     if (!budget || reactive || projected < budget * 0.95) return view;
     if (prev && detectReroll(view.clean, prev, ids, meta).isReroll) {
@@ -8493,6 +8518,29 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, 
     const pct = Math.floor((lcpLen(a, b) * 100) / minLen);
     missDiag.maxLcpPct = missDiag.maxLcpPct === null ? pct : Math.max(missDiag.maxLcpPct, pct);
   };
+  const lineOverlapPct = (a, b) => {
+    const norm = (s) => s.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const linesA = norm(a);
+    const linesB = norm(b);
+    const denom = Math.min(linesA.length, linesB.length);
+    if (denom <= 0) return 0;
+    const counts = new Map();
+    for (const line of linesA) counts.set(line, (counts.get(line) || 0) + 1);
+    let shared = 0;
+    for (const line of linesB) {
+      const left = counts.get(line) || 0;
+      if (left > 0) {
+        shared += 1;
+        counts.set(line, left - 1);
+      }
+    }
+    return Math.floor((shared * 100) / denom);
+  };
+  const bumpMaxLineOverlap = (a, b) => {
+    const pct = lineOverlapPct(a, b);
+    missDiag.maxLineOverlapPct =
+      missDiag.maxLineOverlapPct === null ? pct : Math.max(missDiag.maxLineOverlapPct, pct);
+  };
   const pairs = [];
   const recordMissDiag = (beforeMap, afterMap, skippedStationary, skippedHalfPrefix) => {
     const matchedPrev = new Set(pairs.map((p) => p.prevIdx));
@@ -8567,6 +8615,7 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, 
           handledPrev.add(prevIdx);
           handledCurr.add(currIdx);
           bumpMaxLcp(prev.prefixMessages[prevIdx].content, curr.prefixMessages[currIdx].content);
+          bumpMaxLineOverlap(prev.prefixMessages[prevIdx].content, curr.prefixMessages[currIdx].content);
         }
       }
     }
@@ -9174,6 +9223,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         halfPrefixFail: 0,
         headMismatch: 0,
         maxLcpPct: null,
+        maxLineOverlapPct: null,
       }
     : null;
 
@@ -9584,6 +9634,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           ...(missDiag.halfPrefixFail > 0 ? { halfPrefixFail: missDiag.halfPrefixFail } : {}),
           ...(missDiag.headMismatch > 0 ? { headMismatch: missDiag.headMismatch } : {}),
           ...(missDiag.maxLcpPct !== null ? { maxLcpPct: missDiag.maxLcpPct } : {}),
+          ...(missDiag.maxLineOverlapPct !== null ? { maxLineOverlapPct: missDiag.maxLineOverlapPct } : {}),
         }
       : null;
 
@@ -11529,6 +11580,8 @@ function recordJevStage(tracker, stageName, res, { fatal = false } = {}) {
     ...(Number.isInteger(res.httpStatus) && res.httpStatus >= 100 && res.httpStatus <= 599
       ? { httpStatus: res.httpStatus } : {}),
     ...(Number.isSafeInteger(res.batchBytes) && res.batchBytes > 0 ? { batchBytes: res.batchBytes } : {}),
+    ...(Number.isSafeInteger(res.splitRetried) && res.splitRetried > 0
+      ? { splitRetried: res.splitRetried } : {}),
     ...(!res.ok && Number.isSafeInteger(res.batchHunks) && res.batchHunks > 0
       ? { batchHunks: res.batchHunks } : {}),
     ...(!res.ok && Number.isSafeInteger(res.batchQuestions) && res.batchQuestions > 0
@@ -12645,6 +12698,7 @@ async function processRequestTurn(args) {
     ...(view.removedCount > 0 ? { historyCutoffRemoved: view.removedCount } : {}),
     ...(cfg.debugLogging &&
     ((result.diag?.frontTrimmed > 0 && !view.state.historyCutoff && view.cutoffDiag) ||
+      (result.reason === 'history_cutoff' && view.cutoffDiag) ||
       view.cutoffDiag?.proj?.diffType ||
       view.cutoffDiag?.proj?.mode ||
       view.cutoffDiag?.stop === 'activated' ||
@@ -13250,6 +13304,7 @@ async function processTurnCore({
         shiftedPost: fresh.detectedPostCount || 0,
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
+        ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
         topSystemChars: fresh.topSystemChars || 0,
         hoistedTailSlots,
         frozenMemorySlots,
@@ -14441,6 +14496,7 @@ async function processTurnCore({
         ...(preReset.ledgerEvict && { ledgerEvict: preReset.ledgerEvict }),
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
+        ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
         topSystemChars: fresh.topSystemChars || 0,
         hoistedTailSlots: freshTailKinds.hoistedTailSlots,
         frozenMemorySlots: freshTailKinds.frozenMemorySlots,
@@ -14607,7 +14663,7 @@ async function processTurnCore({
     }
 
     const remainingCallsBeforeCall2 = Math.max(1, maxJevCalls - jevCallsUsed);
-    const maxHunksPerWidenedBatch = resolveApiProvider(settings) === 'custom' ? 12 : 16;
+    const maxHunksPerWidenedBatch = 12;
     const shouldReserveForCall3 =
       settings?.adaptiveTailRefinement !== false &&
       typeof evaluateTailRefinementFn === 'function' &&
@@ -14622,6 +14678,7 @@ async function processTurnCore({
       settings,
       threeTurnProfile,
       maxBatches: remainingBatchesForCall2,
+      maxCalls: remainingCallsBeforeCall2,
     });
     jevCallsUsed += diffJevRes?.callCount ?? 1;
     recordJevStage(jevTracker, 'diff_decisions', diffJevRes, { fatal: true });
@@ -14689,6 +14746,7 @@ async function processTurnCore({
         ...buildDiag(diffSummary),
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
+        ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
         topSystemChars: fresh.topSystemChars || 0,
         hoistedTailSlots: freshTailKinds.hoistedTailSlots,
         frozenMemorySlots: freshTailKinds.frozenMemorySlots,
@@ -15371,6 +15429,48 @@ function teleNonNegInt(val) {
 
 function teleSnapLen(seg) {
   return typeof seg?.text === 'string' ? seg.text.length : Number.isFinite(seg?.len) ? seg.len : 0;
+}
+
+function teleSnapTokens(snap) {
+  if (!Array.isArray(snap)) return 0;
+  let total = 0;
+  for (let i = 0; i < snap.length; i += 1) {
+    total += snap[i]?.tok || 0;
+  }
+  return total;
+}
+
+function computeEmittedToWireFirstDiff(attSnap, wireSnap, wireFormat) {
+  const emittedCmp = compareOutboundPrefix(attSnap, wireSnap);
+  const hostConsolidatedLeadSys =
+    teleLeadSystemCount(attSnap) > 1 && teleLeadSystemCount(wireSnap) === 1;
+  const collapsedLead =
+    emittedCmp.firstDiff && hostConsolidatedLeadSys
+      ? teleCollapseLeadSystemSnap(attSnap)
+      : null;
+  let emittedToWireFirstDiff = collapsedLead
+    ? compareOutboundPrefix(collapsedLead, wireSnap).firstDiff
+    : emittedCmp.firstDiff;
+  if (emittedToWireFirstDiff && (wireFormat === 'gemini' || wireFormat === 'openai')) {
+    // Keep the longest matching wire prefix so sibling edits remain visible.
+    const base = collapsedLead || teleCollapseLeadSystemSnap(attSnap);
+    const forms = wireFormat === 'openai'
+      ? teleOpenAIForms(attSnap, base)
+      : TELE_GEMINI_JOINERS.map((joiner) => teleCollapseRoles(base, joiner));
+    for (const normalized of forms) {
+      const { firstDiff } = compareOutboundPrefix(normalized, wireSnap);
+      const best = emittedToWireFirstDiff;
+      if (
+        !firstDiff ||
+        firstDiff.seg > best.seg ||
+        (firstDiff.seg === best.seg && firstDiff.offset > best.offset)
+      ) {
+        emittedToWireFirstDiff = firstDiff;
+      }
+      if (!firstDiff) break;
+    }
+  }
+  return emittedToWireFirstDiff;
 }
 
 /**
@@ -16815,7 +16915,22 @@ function createCacheTelemetry({
     for (const attId of reservedPendingAttempts) remainingAttempts.delete(attId);
 
     // Pass 2: multi-anchor fallback strictly requires >= 2 independent matching anchors.
+    const isPass2ScaleMismatch = (att, cand) => {
+      if (cand.usage?.evidence !== 'reported') return false;
+      const promptTokens = cand.usage.promptTokens;
+      if (!Number.isSafeInteger(promptTokens) || promptTokens <= 0) return false;
+      if (!Array.isArray(cand.wireSnap) || !Array.isArray(att?.snap)) return false;
+      const attEstTokens = Number.isFinite(att.outbound?.estTokens)
+        ? att.outbound.estTokens
+        : teleSnapTokens(att.snap);
+      const wireEstTokens = teleSnapTokens(cand.wireSnap);
+      if (attEstTokens < 4000 || wireEstTokens < 4000) return false;
+      if (promptTokens * 20 >= attEstTokens || promptTokens * 20 >= wireEstTokens) return false;
+      return computeEmittedToWireFirstDiff(att.snap, cand.wireSnap, cand.wire.format) !== null;
+    };
+
     const anchoredByAttempt = new Map();
+    const scaleMismatchIndices = new Set();
     for (let i = 0; i < wireEntries.length; i += 1) {
       if (assigned.has(i) || ambiguousEntries.has(i)) continue;
       const cand = wireEntries[i];
@@ -16843,6 +16958,10 @@ function createCacheTelemetry({
         } else {
           const topOverlap = scored[0].overlap;
           let tied = scored.filter((s) => s.overlap === topOverlap);
+          if (tied.some(({ att }) => isPass2ScaleMismatch(att, cand))) {
+            scaleMismatchIndices.add(i);
+            continue;
+          }
           if (preferredScopeKey) {
             const scoped = tied.filter((s) => s.att.scopeKey === preferredScopeKey);
             if (scoped.length === 1) chosen = scoped[0];
@@ -16872,6 +16991,10 @@ function createCacheTelemetry({
           }
         }
       }
+      if (chosen && isPass2ScaleMismatch(chosen.att, cand)) {
+        scaleMismatchIndices.add(i);
+        continue;
+      }
       // Finalized attempts still compete on rescans but cannot win a fallback match.
       if (chosen && !chosen.att.loggedUnavailable && !chosen.att.tiedResponseKeys?.has(cand.key)) {
         const id = chosen.att.attempt;
@@ -16896,7 +17019,12 @@ function createCacheTelemetry({
       }
     }
 
-    return { assigned, ambiguousEntries, sawAmbiguous };
+    let scaleMismatchCount = 0;
+    for (const idx of scaleMismatchIndices) {
+      if (!assigned.has(idx)) scaleMismatchCount += 1;
+    }
+
+    return { assigned, ambiguousEntries, sawAmbiguous, scaleMismatchCount };
   };
 
   async function snapshotWatermark(prefetchedLogs = null) {
@@ -17329,6 +17457,9 @@ function createCacheTelemetry({
         }
 
         const resolution = resolveCandidates(wireEntries, preferredScopeKey, reservedPendingAttempts);
+        if (resolution.scaleMismatchCount > 0) {
+          scan.skippedScaleMismatch = (scan.skippedScaleMismatch || 0) + resolution.scaleMismatchCount;
+        }
         if (resolution.sawAmbiguous) sawAmbiguous = true;
 
         const matchDiag = (att, { includePending = true } = {}) => {
@@ -17425,13 +17556,17 @@ function createCacheTelemetry({
           const prevRank = prevDiag ? matchDiagRank(prevDiag) : -1;
           const emptyUsage = diag.unparsed?.emptyWithUsage || 0;
           const prevEmptyUsage = prevDiag?.unparsed?.emptyWithUsage || 0;
+          const pendingCmp = comparePendingDiag(diag.pendingDiag, prevDiag?.pendingDiag);
+          const scaleMismatch = diag.skippedScaleMismatch || 0;
+          const prevScaleMismatch = prevDiag?.skippedScaleMismatch || 0;
           if (
             !prevDiag ||
             rank > prevRank ||
             (rank === prevRank &&
               (emptyUsage > prevEmptyUsage ||
                 (emptyUsage === prevEmptyUsage &&
-                  comparePendingDiag(diag.pendingDiag, prevDiag.pendingDiag) > 0)))
+                  (pendingCmp > 0 ||
+                    (pendingCmp === 0 && scaleMismatch > prevScaleMismatch)))))
           ) {
             att.matchDiag = diag;
           }
@@ -17490,35 +17625,7 @@ function createCacheTelemetry({
             }, MAX_SNAPSHOT_ROOMS);
           }
 
-          const emittedCmp = compareOutboundPrefix(att.snap, wireSnap);
-          const hostConsolidatedLeadSys =
-            teleLeadSystemCount(att.snap) > 1 && teleLeadSystemCount(wireSnap) === 1;
-          const collapsedLead =
-            emittedCmp.firstDiff && hostConsolidatedLeadSys
-              ? teleCollapseLeadSystemSnap(att.snap)
-              : null;
-          let emittedToWireFirstDiff = collapsedLead
-            ? compareOutboundPrefix(collapsedLead, wireSnap).firstDiff
-            : emittedCmp.firstDiff;
-          if (emittedToWireFirstDiff && (wire.format === 'gemini' || wire.format === 'openai')) {
-            // Keep the longest matching wire prefix so sibling edits remain visible.
-            const base = collapsedLead || teleCollapseLeadSystemSnap(att.snap);
-            const forms = wire.format === 'openai'
-              ? teleOpenAIForms(att.snap, base)
-              : TELE_GEMINI_JOINERS.map((joiner) => teleCollapseRoles(base, joiner));
-            for (const normalized of forms) {
-              const { firstDiff } = compareOutboundPrefix(normalized, wireSnap);
-              const best = emittedToWireFirstDiff;
-              if (
-                !firstDiff ||
-                firstDiff.seg > best.seg ||
-                (firstDiff.seg === best.seg && firstDiff.offset > best.offset)
-              ) {
-                emittedToWireFirstDiff = firstDiff;
-              }
-              if (!firstDiff) break;
-            }
-          }
+          const emittedToWireFirstDiff = computeEmittedToWireFirstDiff(att.snap, wireSnap, wire.format);
 
           const model = usage.model || wire.model || null;
           const hasBoundIdentity = isDomBadge(att);
@@ -20063,13 +20170,14 @@ function createJevcacheController(api, options = {}) {
         settings,
         apiKey,
         nowMs,
-        evaluateJevFn: ({ hunks, apiKey: keyVal, settings: cfg, threeTurnProfile, maxBatches }) =>
+        evaluateJevFn: ({ hunks, apiKey: keyVal, settings: cfg, threeTurnProfile, maxBatches, maxCalls }) =>
           evaluateHunksWithJev({
             hunks,
             apiKey: keyVal,
             settings: cfg,
             threeTurnProfile,
             maxBatches,
+            maxCalls,
             fetchFn,
             api,
           }),

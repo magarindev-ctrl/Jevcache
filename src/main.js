@@ -576,13 +576,14 @@ export function createJevcacheController(api, options = {}) {
         settings,
         apiKey,
         nowMs,
-        evaluateJevFn: ({ hunks, apiKey: keyVal, settings: cfg, threeTurnProfile, maxBatches }) =>
+        evaluateJevFn: ({ hunks, apiKey: keyVal, settings: cfg, threeTurnProfile, maxBatches, maxCalls }) =>
           evaluateHunksWithJev({
             hunks,
             apiKey: keyVal,
             settings: cfg,
             threeTurnProfile,
             maxBatches,
+            maxCalls,
             fetchFn,
             api,
           }),

@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { VERSION } from '../src/config.js';
+import { DEFAULT_SETTINGS, VERSION } from '../src/config.js';
 import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
 import { DELTA_MSG_NAME } from '../src/scope.js';
 
@@ -545,6 +545,118 @@ test('End-to-end controller runs Call #1 tail layout + Call #2 diffs within 3-ca
   const lastDelta = out2.filter((m) => m.name === DELTA_MSG_NAME).at(-1);
   assert.ok(lastDelta && lastDelta.content.includes('Episode 3'));
   assert.ok(lastDelta.content.includes('HP: 80'));
+});
+
+test('v0.7.4-P1 (S2): controller forwards remaining maxCalls after Call #1 layout call, blocking HTTP 422 split retry', async () => {
+  const calls = [];
+  const mockFetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    if (body.state?.slots) {
+      calls.push('layout');
+      const answers = {};
+      for (const [i, s] of body.state.slots.entries()) {
+        answers[`s${i}_action`] = {
+          type: 'choice',
+          choice: s.isStaticAcrossTurns ? 'hoist_static_to_prefix' : 'freeze_base_and_diff',
+          confidence: 0.94,
+        };
+        answers[`s${i}_role`] = { type: 'choice', choice: 'system', confidence: 0.92 };
+        answers[`s${i}_recency`] = { type: 'noul', noul: 0.15 };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            id: `gen-layout-${calls.length}`,
+            model: 'typesafe/jev-1.14-20261201',
+            answers,
+            usage: { input_tokens: 100, output_tokens: 4, cost: 0.001 },
+          });
+        },
+      };
+    }
+    calls.push(`diff:${body.state.hunks.length}`);
+    return {
+      ok: false,
+      status: 422,
+      async text() {
+        return JSON.stringify({ error: { message: 'Validation rejected' } });
+      },
+    };
+  };
+
+  const api = createMockRisuApi({ nativeFetch: mockFetch });
+  api.getCharacter = async () => ({
+    chaId: 'char-cap-fwd',
+    name: 'Aria',
+    chats: [
+      {
+        id: 'chat-cap-fwd',
+        message: [
+          { chatId: 'm1', role: 'user', data: '첫 턴' },
+          { chatId: 'm2', role: 'char', data: '첫 응답' },
+          { chatId: 'm3', role: 'user', data: '둘째 턴' },
+        ],
+      },
+    ],
+  });
+
+  let clock = 200_000;
+  const ctrl = createJevcacheController(api, { nowFn: () => clock });
+  await ctrl.saveApiKey('sk-or-v1-capforward999');
+  await ctrl.saveSettings({
+    ...DEFAULT_SETTINGS,
+    autoUploadLogs: false,
+    debugLogging: true,
+    dynamicLorebookIsolation: false,
+    maxJevCallsPerTurn: 3,
+    maxChangeRatio: 0.9,
+    maxDeltaTokens: 50000,
+  });
+
+  const makeMsgs = (turn) => [
+    { role: 'system', content: 'Static policy for this story. '.repeat(760) },
+    ...Array.from({ length: 7 }, (_, i) => ({
+      role: 'system',
+      content: `Dynamic card ${i} header\nValue: day ${turn}-${i}\nShared footer line`,
+    })),
+    { role: 'system', content: '[Start a new chat]' },
+    ...(turn
+      ? [
+          { role: 'user', content: '첫 턴' },
+          { role: 'assistant', content: '첫 응답' },
+        ]
+      : []),
+    { role: 'user', content: '[Depth-1 Note] Keep prose vivid.' },
+    { role: 'user', content: turn ? '둘째 턴' : '첫 턴' },
+    { role: 'user', content: `## World Rules\n${'Static detailed lore card text.\n'.repeat(180)}` },
+    {
+      role: 'user',
+      content: `<memory>\n${'Episode 1: Arrived at the ancient gate. '.repeat(8)}${turn ? 'Episode 2: Entered the crystal hall. '.repeat(8) : ''}\n</memory>`,
+    },
+    { role: 'user', content: '[End] Reply now.' },
+  ];
+
+  await ctrl.handleBeforeRequest(makeMsgs(0), 'model');
+  assert.equal(calls.length, 0);
+
+  clock += 5000;
+  const raw1 = makeMsgs(1);
+  const out1 = await ctrl.handleBeforeRequest(raw1, 'model');
+  assert.deepEqual(calls, ['layout', 'diff:7']);
+  assert.deepEqual(out1, raw1);
+
+  const reqLog = (await ctrl.getLogs()).find((e) => e.event === 'request.fail_open');
+  assert.ok(reqLog);
+  assert.deepEqual(
+    reqLog.details.jev.stages.map((s) => s.stage),
+    ['tail_layout', 'diff_decisions']
+  );
+  assert.equal(reqLog.details.jev.stages[1].httpStatus, 422);
+  assert.equal(reqLog.details.jev.stages[1].calls, 1);
+  assert.equal(reqLog.details.jev.stages[1].splitRetried, undefined);
+  ctrl.disposeTelemetry();
 });
 
 test('Built dist/jevcache.js bundle has valid RisuAI v3 headers and initializes cleanly in sandbox', async () => {
