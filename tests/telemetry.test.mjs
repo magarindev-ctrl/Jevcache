@@ -3076,6 +3076,7 @@ test('v0.7.1: obscured-URL object-shaped Jev payloads are skipped as own request
   const d = await latest();
   assert.equal(d.evidence, 'unavailable');
   assert.equal(d.matchDiag.skippedOwn, 1);
+  assert.equal(d.matchDiag.skippedOwnPayload, 1);
   assert.equal(d.matchDiag.unparsed.other, 0);
   assert.equal(d.matchDiag.unparsed.total, 0);
 });
@@ -3323,4 +3324,273 @@ test('v0.7.1: completed matched attempt with usage_missing omits pendingDiag eve
   assert.equal(d.evidence, 'unavailable');
   assert.equal(d.reason, 'usage_missing');
   assert.equal(Object.hasOwn(d.matchDiag, 'pendingDiag'), false);
+});
+
+test('v0.7.2: persisted compact wire snapshot survives reload with zero PII and exact role_changed diff', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+  const local = new Map();
+  const storage = createStorage({ getLocalPluginStorage: async () => makeMapDriver(local) });
+  const logs = [];
+  const scopeKey = 'char:r:chat:1';
+  const makeTele = () =>
+    createCacheTelemetry({
+      api: { getFetchLogs: async () => logs },
+      storage,
+      nowFn: () => 50000,
+      scheduleFn: queueMicrotask,
+    });
+
+  const s1 = await storage.saveScopeState(scopeKey, { marker: 1 });
+  const turn1 = [sys('SECRET_SYS_ALPHA'), usr('SECRET_USER_ONE'), bot('SECRET_BOT_ONE')];
+  const tele1 = makeTele();
+  await tele1.requestPermission();
+  tele1.observeOutbound({
+    scopeKey,
+    messages: turn1,
+    prevScopeState: null,
+    scopeStateUpdatedAt: s1.updatedAt,
+  });
+  logs.unshift(makeUsageEntry('reload-1', turn1));
+  assert.equal((await tele1.scanNow()).matched, 1);
+  await tele1.dispose();
+
+  const persistedMap = local.get(STORAGE_KEYS.localWireSnapshots);
+  assert.ok(persistedMap && typeof persistedMap === 'object');
+  const serialized = JSON.stringify(persistedMap);
+  assert.equal(serialized.includes('SECRET_SYS_ALPHA'), false);
+  assert.equal(serialized.includes('SECRET_USER_ONE'), false);
+  assert.equal(serialized.includes('SECRET_BOT_ONE'), false);
+  const storedEntry = Object.values(persistedMap)[0];
+  assert.equal(storedEntry.throughUpdatedAt, s1.updatedAt);
+  for (const seg of storedEntry.snap) {
+    assert.deepEqual(Object.keys(seg).sort(), ['fp', 'len', 'pin', 'role', 'tok']);
+  }
+
+  const s2 = await storage.saveScopeState(scopeKey, { marker: 2 });
+  assert.notEqual(s2.updatedAt, s1.updatedAt);
+  const turn2 = [sys('SECRET_SYS_ALPHA'), usr('SECRET_USER_ONE'), usr('SECRET_USER_TWO')];
+  const tele2 = makeTele();
+  t.after(() => tele2.dispose());
+  await tele2.requestPermission();
+  tele2.observeOutbound({
+    scopeKey,
+    messages: turn2,
+    prevScopeState: s1,
+    scopeStateUpdatedAt: s2.updatedAt,
+  });
+  logs.unshift(makeUsageEntry('reload-2', turn2));
+  assert.equal((await tele2.scanNow()).matched, 1);
+  const d = (await storage.getLogs())[0].details;
+  assert.equal(d.v, VERSION);
+  assert.equal(d.wirePrefixCharPct, compareOutboundPrefix(turn1, turn2).prefixCharPct);
+  assert.deepEqual(d.wireFirstDiff, {
+    seg: 3,
+    mergedSeg: 3,
+    role: 'user',
+    offset: 0,
+    prevLen: 'SECRET_BOT_ONE'.length,
+    currLen: 'SECRET_USER_TWO'.length,
+    diffKind: 'role_changed',
+  });
+  assert.equal(Object.hasOwn(d.wireFirstDiff, 'compact'), false);
+});
+
+test('v0.7.2: compact wire snapshot reports content_diff offset 0 compact true on same-role change', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+  const local = new Map();
+  const storage = createStorage({ getLocalPluginStorage: async () => makeMapDriver(local) });
+  const logs = [];
+  const scopeKey = 'char:c:chat:1';
+  const makeTele = () =>
+    createCacheTelemetry({
+      api: { getFetchLogs: async () => logs },
+      storage,
+      nowFn: () => 50000,
+      scheduleFn: queueMicrotask,
+    });
+
+  const s1 = await storage.saveScopeState(scopeKey, { marker: 1 });
+  const turn1 = [sys('PREFIX_SYSTEM_BLOCK'), usr('OLD_USER_TEXT_1234')];
+  const tele1 = makeTele();
+  await tele1.requestPermission();
+  tele1.observeOutbound({
+    scopeKey,
+    messages: turn1,
+    prevScopeState: null,
+    scopeStateUpdatedAt: s1.updatedAt,
+  });
+  logs.unshift(makeUsageEntry('cmp-1', turn1));
+  assert.equal((await tele1.scanNow()).matched, 1);
+  await tele1.dispose();
+
+  const s2 = await storage.saveScopeState(scopeKey, { marker: 2 });
+  const turn2 = [sys('PREFIX_SYSTEM_BLOCK'), usr('NEW_USER_TEXT_123456')];
+  const tele2 = makeTele();
+  t.after(() => tele2.dispose());
+  await tele2.requestPermission();
+  tele2.observeOutbound({
+    scopeKey,
+    messages: turn2,
+    prevScopeState: s1,
+    scopeStateUpdatedAt: s2.updatedAt,
+  });
+  logs.unshift(makeUsageEntry('cmp-2', turn2));
+  assert.equal((await tele2.scanNow()).matched, 1);
+  const d = (await storage.getLogs())[0].details;
+  const expectedPct = Math.round(('PREFIX_SYSTEM_BLOCK'.length * 1000) / ('PREFIX_SYSTEM_BLOCK'.length + 'NEW_USER_TEXT_123456'.length)) / 10;
+  assert.equal(d.wirePrefixCharPct, expectedPct);
+  assert.deepEqual(d.wireFirstDiff, {
+    seg: 2,
+    mergedSeg: 2,
+    role: 'user',
+    offset: 0,
+    prevLen: 'OLD_USER_TEXT_1234'.length,
+    currLen: 'NEW_USER_TEXT_123456'.length,
+    diffKind: 'content_diff',
+    compact: true,
+  });
+});
+
+test('v0.7.2: wire snapshot invalidates on unmeasured gap, bridges zero-token turn across reload, and clears without deadlock', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+  const local = new Map();
+  const storage = createStorage({ getLocalPluginStorage: async () => makeMapDriver(local) });
+  const logs = [];
+  const scopeKey = 'char:z:chat:1';
+  const makeTele = () =>
+    createCacheTelemetry({
+      api: { getFetchLogs: async () => logs },
+      storage,
+      nowFn: () => 50000,
+      scheduleFn: queueMicrotask,
+    });
+
+  // 1) Zero-token bridge across two reloads
+  const s1 = await storage.saveScopeState(scopeKey, { t: 1 });
+  const alpha = [usr('alpha-turn')];
+  const beta = [usr('beta-zero')];
+  const tele1 = makeTele();
+  await tele1.requestPermission();
+  tele1.observeOutbound({ scopeKey, messages: alpha, scopeStateUpdatedAt: s1.updatedAt });
+  logs.unshift(makeUsageEntry('z-1', alpha));
+  assert.equal((await tele1.scanNow()).matched, 1);
+  await tele1.dispose();
+
+  const s2 = await storage.saveScopeState(scopeKey, { t: 2 });
+  const tele2 = makeTele();
+  await tele2.requestPermission();
+  tele2.observeOutbound({
+    scopeKey,
+    messages: beta,
+    prevScopeState: s1,
+    scopeStateUpdatedAt: s2.updatedAt,
+  });
+  const zeroEntry = makeUsageEntry('z-2', beta);
+  zeroEntry.response = JSON.stringify({ id: 'z-2', usage: { prompt_tokens: 0 } });
+  logs.unshift(zeroEntry);
+  assert.equal((await tele2.scanNow()).matched, 1);
+  await tele2.dispose();
+
+  const s3 = await storage.saveScopeState(scopeKey, { t: 3 });
+  const tele3 = makeTele();
+  await tele3.requestPermission();
+  tele3.observeOutbound({
+    scopeKey,
+    messages: alpha,
+    prevScopeState: s2,
+    scopeStateUpdatedAt: s3.updatedAt,
+  });
+  logs.unshift(makeUsageEntry('z-3', alpha));
+  assert.equal((await tele3.scanNow()).matched, 1);
+  assert.equal((await storage.getLogs())[0].details.wirePrefixCharPct, 100);
+  await tele3.dispose();
+
+  // 2) Unmeasured intermediate turn invalidates persisted wire snapshot
+  const s4 = await storage.saveScopeState(scopeKey, { t: 4 });
+  const tele4 = makeTele();
+  t.after(() => tele4.dispose());
+  await tele4.requestPermission();
+  tele4.observeOutbound({
+    scopeKey,
+    messages: [usr('unmatched-turn')],
+    prevScopeState: s3,
+    scopeStateUpdatedAt: s4.updatedAt,
+  });
+  tele4.signalOutput(null, 0, { trigger: 'after_request' });
+  await new Promise((resolve) => setImmediate(resolve));
+  await tele4.waitForIdle();
+  assert.equal(await storage.getWireSnapshot(scopeKey), null);
+
+  // 3) resetScope, deleteScopeState, clearAllScopes, and disable clear snapshot without deadlock
+  const seed = async () => {
+    await storage.saveWireSnapshot(scopeKey, {
+      throughUpdatedAt: s4.updatedAt,
+      savedAt: 50000,
+      snap: [{ role: 'user', fp: 'fp1', pin: '', tok: 1, len: 1 }],
+    });
+    assert.ok(await storage.getWireSnapshot(scopeKey));
+  };
+  await seed();
+  tele4.resetScope(scopeKey);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(await storage.getWireSnapshot(scopeKey), null);
+
+  await seed();
+  await storage.deleteScopeState(scopeKey);
+  assert.equal(await storage.getWireSnapshot(scopeKey), null);
+
+  await seed();
+  await storage.clearAllScopes();
+  assert.equal(await storage.getWireSnapshot(scopeKey), null);
+
+  await seed();
+  tele4.configure({ serverCacheTelemetry: false });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(await storage.getWireSnapshot(scopeKey), null);
+});
+
+test('v0.7.2: admin diagnostic logs include current VERSION', async () => {
+  const local = new Map();
+  const plugin = new Map();
+  const api = {
+    getLocalPluginStorage: async () => makeMapDriver(local),
+    pluginStorage: makeMapDriver(plugin),
+    getCharIndex: () => 0,
+    getChatIndex: () => 0,
+    getCharacter: async () => ({ chaId: 'c1', chats: [{ id: 'ch1', message: [] }] }),
+  };
+  let failConn = false;
+  const ctrl = createJevcacheController(api, {
+    fetchFn: async (url, opts) => {
+      if (failConn) {
+        return {
+          ok: false,
+          status: 401,
+          text: async () => JSON.stringify({ error: { message: 'unauthorized' } }),
+        };
+      }
+      return makeMockJevFetch()(url, opts);
+    },
+  });
+  await ctrl.saveApiKey('sk-or-test-key-1234567890');
+  await ctrl.saveSettings({ ...DEFAULT_SETTINGS, debugLogging: true });
+  await ctrl.manualResetCurrentScope();
+  await ctrl.clearAllScopes();
+  await ctrl.testConnection();
+  failConn = true;
+  await ctrl.testConnection();
+
+  const logs = await ctrl.getLogs();
+  const byEvent = new Map(logs.map((e) => [e.event, e.details]));
+  for (const name of [
+    'scope.manual_reset',
+    'scope.clear_all',
+    'connection.test_ok',
+    'connection.test_failed',
+  ]) {
+    assert.equal(byEvent.get(name)?.v, VERSION, `${name} should include v=${VERSION}`);
+  }
 });

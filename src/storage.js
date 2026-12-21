@@ -9,6 +9,8 @@ import {
 
 const SENSITIVE_KEY_RE =
   /^(authorization|api[-_]?key|x[-_]?api[-_]?key|openrouter[-_]?api[-_]?key|typesafe[-_]?api[-_]?key|custom[-_]?api[-_]?key|ollama[-_]?api[-_]?key|token|secret|password|private[-_]?key|cookie)$/i;
+const MAX_WIRE_SNAPSHOTS = 16;
+const MAX_WIRE_SNAPSHOT_ENTRY_BYTES = 64 * 1024;
 
 export function redactString(input) {
   if (typeof input !== 'string') return input;
@@ -110,6 +112,7 @@ export function createStorage(api) {
   const memPlugin = createMemoryDriver();
   let localDriverPromise = null;
   let writeChain = Promise.resolve();
+  let lastSavedAtMs = 0;
   let optedOut = false;
   const diag = {
     pluginWriteFailureCount: 0,
@@ -211,6 +214,29 @@ export function createStorage(api) {
     return `${STORAGE_KEYS.localScopePrefix}${hashText(scopeKey)}`;
   }
 
+  function wireScopeId(scopeKey) {
+    return hashText(scopeKey);
+  }
+
+  async function deleteWireSnapshotInternal(scopeKey) {
+    if (!scopeKey) return;
+    try {
+      const id = wireScopeId(scopeKey);
+      const raw = await readLocalJson(STORAGE_KEYS.localWireSnapshots, {});
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+      if (!Object.prototype.hasOwnProperty.call(raw, id)) return;
+      const next = { ...raw };
+      delete next[id];
+      await writeLocalJson(STORAGE_KEYS.localWireSnapshots, next);
+    } catch {
+      // Best-effort device-local cache cleanup
+    }
+  }
+
+  async function clearWireSnapshotsInternal() {
+    await removeLocalKey(STORAGE_KEYS.localWireSnapshots).catch(() => {});
+  }
+
   return {
     getDiagnosticStatus() {
       return { ...diag };
@@ -292,7 +318,9 @@ export function createStorage(api) {
     async saveScopeState(scopeKey, state) {
       if (!scopeKey || !state) return null;
       return enqueue(async () => {
-        const nowIso = new Date().toISOString();
+        const nowMs = Math.max(Date.now(), lastSavedAtMs + 1);
+        lastSavedAtMs = nowMs;
+        const nowIso = new Date(nowMs).toISOString();
         const payload = { ...state, scopeKey, updatedAt: nowIso };
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
         const scopes =
@@ -389,6 +417,7 @@ export function createStorage(api) {
           await writeLocalJson(STORAGE_KEYS.localScopeIndex, index);
         }
         await removeLocalKey(scopeStorageKey(scopeKey));
+        await deleteWireSnapshotInternal(scopeKey);
       });
     },
 
@@ -399,6 +428,7 @@ export function createStorage(api) {
         for (const k of keys) {
           await removeLocalKey(scopeStorageKey(k));
         }
+        await clearWireSnapshotsInternal();
         await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
       });
     },
@@ -470,6 +500,82 @@ export function createStorage(api) {
         await writeLocalJson(STORAGE_KEYS.localBadges, trimmed);
         return trimmed;
       });
+    },
+
+    // --- Device-local compact zero-PII wire snapshots (max 16 scopes) ---
+    async getWireSnapshot(scopeKey) {
+      if (!scopeKey) return null;
+      try {
+        const raw = await readLocalJson(STORAGE_KEYS.localWireSnapshots, {});
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+        const id = wireScopeId(scopeKey);
+        const entry = Object.prototype.hasOwnProperty.call(raw, id) ? raw[id] : null;
+        if (
+          entry &&
+          typeof entry === 'object' &&
+          typeof entry.throughUpdatedAt === 'string' &&
+          Array.isArray(entry.snap)
+        ) {
+          return entry;
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    },
+
+    async saveWireSnapshot(scopeKey, entry) {
+      if (
+        !scopeKey ||
+        !entry ||
+        typeof entry !== 'object' ||
+        typeof entry.throughUpdatedAt !== 'string' ||
+        !Array.isArray(entry.snap)
+      ) {
+        return false;
+      }
+      return enqueue(async () => {
+        const compactSnap = entry.snap.map((s) => ({
+          role: String(s?.role || 'user'),
+          fp: String(s?.fp || ''),
+          pin: typeof s?.pin === 'string' ? s.pin : '',
+          tok: Number.isFinite(s?.tok) ? s.tok : 0,
+          len: Number.isFinite(s?.len) ? s.len : typeof s?.text === 'string' ? s.text.length : 0,
+        }));
+        const rec = {
+          throughUpdatedAt: entry.throughUpdatedAt,
+          savedAt: Number.isFinite(entry.savedAt) ? entry.savedAt : Date.now(),
+          snap: compactSnap,
+        };
+        if (utf8ByteLength(JSON.stringify(rec)) > MAX_WIRE_SNAPSHOT_ENTRY_BYTES) {
+          await deleteWireSnapshotInternal(scopeKey);
+          return false;
+        }
+        try {
+          const id = wireScopeId(scopeKey);
+          const raw = await readLocalJson(STORAGE_KEYS.localWireSnapshots, {});
+          const next =
+            raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {};
+          delete next[id];
+          next[id] = rec;
+          while (Object.keys(next).length > MAX_WIRE_SNAPSHOTS) {
+            delete next[Object.keys(next)[0]];
+          }
+          await writeLocalJson(STORAGE_KEYS.localWireSnapshots, next);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    },
+
+    async deleteWireSnapshot(scopeKey) {
+      if (!scopeKey) return;
+      return enqueue(() => deleteWireSnapshotInternal(scopeKey));
+    },
+
+    async clearWireSnapshots() {
+      return enqueue(() => clearWireSnapshotsInternal());
     },
   };
 }

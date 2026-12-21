@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.7.1
+//@display-name Jevcache v0.7.2
 //@api 3.0
-//@version 0.7.1
+//@version 0.7.2
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.7.1';
+const VERSION = '0.7.2';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -54,6 +54,7 @@ const STORAGE_KEYS = Object.freeze({
   localScopeIndex: 'jevcache:local:scope-index',
   localScopePrefix: 'jevcache:local:scope:',
   localBadges: 'jevcache:local:response-badges',
+  localWireSnapshots: 'jevcache:local:wire-snapshots',
 });
 const MAX_SCOPES = 30;
 const MAX_LOG_ENTRIES = 80;
@@ -434,6 +435,8 @@ function utf8ByteLength(text) {
   // ===== src/storage.js =====
 const SENSITIVE_KEY_RE =
   /^(authorization|api[-_]?key|x[-_]?api[-_]?key|openrouter[-_]?api[-_]?key|typesafe[-_]?api[-_]?key|custom[-_]?api[-_]?key|ollama[-_]?api[-_]?key|token|secret|password|private[-_]?key|cookie)$/i;
+const MAX_WIRE_SNAPSHOTS = 16;
+const MAX_WIRE_SNAPSHOT_ENTRY_BYTES = 64 * 1024;
 function redactString(input) {
   if (typeof input !== 'string') return input;
   return input
@@ -530,6 +533,7 @@ function createStorage(api) {
   const memPlugin = createMemoryDriver();
   let localDriverPromise = null;
   let writeChain = Promise.resolve();
+  let lastSavedAtMs = 0;
   let optedOut = false;
   const diag = {
     pluginWriteFailureCount: 0,
@@ -631,6 +635,29 @@ function createStorage(api) {
     return `${STORAGE_KEYS.localScopePrefix}${hashText(scopeKey)}`;
   }
 
+  function wireScopeId(scopeKey) {
+    return hashText(scopeKey);
+  }
+
+  async function deleteWireSnapshotInternal(scopeKey) {
+    if (!scopeKey) return;
+    try {
+      const id = wireScopeId(scopeKey);
+      const raw = await readLocalJson(STORAGE_KEYS.localWireSnapshots, {});
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+      if (!Object.prototype.hasOwnProperty.call(raw, id)) return;
+      const next = { ...raw };
+      delete next[id];
+      await writeLocalJson(STORAGE_KEYS.localWireSnapshots, next);
+    } catch {
+      // Best-effort device-local cache cleanup
+    }
+  }
+
+  async function clearWireSnapshotsInternal() {
+    await removeLocalKey(STORAGE_KEYS.localWireSnapshots).catch(() => {});
+  }
+
   return {
     getDiagnosticStatus() {
       return { ...diag };
@@ -712,7 +739,9 @@ function createStorage(api) {
     async saveScopeState(scopeKey, state) {
       if (!scopeKey || !state) return null;
       return enqueue(async () => {
-        const nowIso = new Date().toISOString();
+        const nowMs = Math.max(Date.now(), lastSavedAtMs + 1);
+        lastSavedAtMs = nowMs;
+        const nowIso = new Date(nowMs).toISOString();
         const payload = { ...state, scopeKey, updatedAt: nowIso };
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
         const scopes =
@@ -809,6 +838,7 @@ function createStorage(api) {
           await writeLocalJson(STORAGE_KEYS.localScopeIndex, index);
         }
         await removeLocalKey(scopeStorageKey(scopeKey));
+        await deleteWireSnapshotInternal(scopeKey);
       });
     },
 
@@ -819,6 +849,7 @@ function createStorage(api) {
         for (const k of keys) {
           await removeLocalKey(scopeStorageKey(k));
         }
+        await clearWireSnapshotsInternal();
         await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
       });
     },
@@ -890,6 +921,82 @@ function createStorage(api) {
         await writeLocalJson(STORAGE_KEYS.localBadges, trimmed);
         return trimmed;
       });
+    },
+
+    // --- Device-local compact zero-PII wire snapshots (max 16 scopes) ---
+    async getWireSnapshot(scopeKey) {
+      if (!scopeKey) return null;
+      try {
+        const raw = await readLocalJson(STORAGE_KEYS.localWireSnapshots, {});
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+        const id = wireScopeId(scopeKey);
+        const entry = Object.prototype.hasOwnProperty.call(raw, id) ? raw[id] : null;
+        if (
+          entry &&
+          typeof entry === 'object' &&
+          typeof entry.throughUpdatedAt === 'string' &&
+          Array.isArray(entry.snap)
+        ) {
+          return entry;
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    },
+
+    async saveWireSnapshot(scopeKey, entry) {
+      if (
+        !scopeKey ||
+        !entry ||
+        typeof entry !== 'object' ||
+        typeof entry.throughUpdatedAt !== 'string' ||
+        !Array.isArray(entry.snap)
+      ) {
+        return false;
+      }
+      return enqueue(async () => {
+        const compactSnap = entry.snap.map((s) => ({
+          role: String(s?.role || 'user'),
+          fp: String(s?.fp || ''),
+          pin: typeof s?.pin === 'string' ? s.pin : '',
+          tok: Number.isFinite(s?.tok) ? s.tok : 0,
+          len: Number.isFinite(s?.len) ? s.len : typeof s?.text === 'string' ? s.text.length : 0,
+        }));
+        const rec = {
+          throughUpdatedAt: entry.throughUpdatedAt,
+          savedAt: Number.isFinite(entry.savedAt) ? entry.savedAt : Date.now(),
+          snap: compactSnap,
+        };
+        if (utf8ByteLength(JSON.stringify(rec)) > MAX_WIRE_SNAPSHOT_ENTRY_BYTES) {
+          await deleteWireSnapshotInternal(scopeKey);
+          return false;
+        }
+        try {
+          const id = wireScopeId(scopeKey);
+          const raw = await readLocalJson(STORAGE_KEYS.localWireSnapshots, {});
+          const next =
+            raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {};
+          delete next[id];
+          next[id] = rec;
+          while (Object.keys(next).length > MAX_WIRE_SNAPSHOTS) {
+            delete next[Object.keys(next)[0]];
+          }
+          await writeLocalJson(STORAGE_KEYS.localWireSnapshots, next);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    },
+
+    async deleteWireSnapshot(scopeKey) {
+      if (!scopeKey) return;
+      return enqueue(() => deleteWireSnapshotInternal(scopeKey));
+    },
+
+    async clearWireSnapshots() {
+      return enqueue(() => clearWireSnapshotsInternal());
     },
   };
 }
@@ -15130,6 +15237,10 @@ function teleNonNegInt(val) {
   return typeof val === 'number' && Number.isSafeInteger(val) && val >= 0 ? val : null;
 }
 
+function teleSnapLen(seg) {
+  return typeof seg?.text === 'string' ? seg.text.length : Number.isFinite(seg?.len) ? seg.len : 0;
+}
+
 /**
  * Compare two emitted (or wire) message arrays and compute Anzzang-equivalent
  * zero-PII prefix match statistics and exact first divergence point.
@@ -15167,7 +15278,7 @@ function compareOutboundPrefix(previous, current) {
     };
   }
 
-  const prevSnap = Array.isArray(previous) && previous[0]?.fp !== undefined
+  const prevSnap = Array.isArray(previous) && (previous.length === 0 || previous[0]?.fp !== undefined)
     ? previous
     : teleSnapshotMessages(previous);
   const prevPins = [];
@@ -15215,6 +15326,7 @@ function compareOutboundPrefix(previous, current) {
   let currLen = 0;
   let role = 'user';
   let prevTailTok = 0;
+  let compactIntraDiff = false;
 
   if (diffIdx >= prevSnap.length) {
     diffKind = 'inserted';
@@ -15222,13 +15334,13 @@ function compareOutboundPrefix(previous, current) {
     role = currSnap[diffIdx]?.role || 'user';
   } else if (diffIdx >= currSnap.length) {
     diffKind = 'removed';
-    prevLen = prevSnap[diffIdx]?.text.length || 0;
+    prevLen = teleSnapLen(prevSnap[diffIdx]);
     role = prevSnap[diffIdx]?.role || 'user';
     for (let j = diffIdx; j < prevSnap.length; j += 1) prevTailTok += prevSnap[j].tok;
   } else {
     const pm = prevSnap[diffIdx];
     const cm = currSnap[diffIdx];
-    prevLen = pm.text.length;
+    prevLen = teleSnapLen(pm);
     currLen = cm.text.length;
     role = cm.role;
 
@@ -15241,7 +15353,7 @@ function compareOutboundPrefix(previous, current) {
         diffKind = 'role_changed';
       }
       for (let j = diffIdx; j < prevSnap.length; j += 1) prevTailTok += prevSnap[j].tok;
-    } else {
+    } else if (typeof pm.text === 'string') {
       offset = teleFirstCharDiff(pm.text, cm.text);
       matchedChars += offset;
       if (offset > 0) {
@@ -15258,6 +15370,18 @@ function compareOutboundPrefix(previous, current) {
       }
       prevTailTok = estimateTokens(pm.text.slice(offset));
       for (let j = diffIdx + 1; j < prevSnap.length; j += 1) prevTailTok += prevSnap[j].tok;
+    } else {
+      offset = 0;
+      if (diffIdx + 1 < prevSnap.length && prevSnap[diffIdx + 1].fp === cm.fp) {
+        diffKind = 'removed';
+      } else if (diffIdx + 1 < currSnap.length && currSnap[diffIdx + 1].fp === pm.fp) {
+        diffKind = 'inserted';
+      } else {
+        diffKind = 'content_diff';
+        compactIntraDiff = true;
+      }
+      prevTailTok = pm.tok || 0;
+      for (let j = diffIdx + 1; j < prevSnap.length; j += 1) prevTailTok += prevSnap[j].tok || 0;
     }
   }
 
@@ -15284,6 +15408,7 @@ function compareOutboundPrefix(previous, current) {
       prevLen,
       currLen,
       diffKind,
+      ...(compactIntraDiff ? { compact: true } : {}),
     },
     ...pinStats,
     pinMoved,
@@ -16732,6 +16857,7 @@ function createCacheTelemetry({
     requestReason = null,
     settings,
     prevScopeState = null,
+    scopeStateUpdatedAt = null,
   }) {
     if (settings) configure(settings);
     if (isBadgeActive()) rememberScope(charIdx, chatIdx, scopeKey);
@@ -16798,6 +16924,10 @@ function createCacheTelemetry({
       const attempt = {
         attempt: attemptSeq,
         prevScopeAttempt: latestAttemptByScope.get(scopeKey),
+        prevScopeUpdatedAt:
+          typeof prevScopeState?.updatedAt === 'string' ? prevScopeState.updatedAt : null,
+        scopeStateUpdatedAt:
+          typeof scopeStateUpdatedAt === 'string' ? scopeStateUpdatedAt : null,
         badgeId,
         room,
         scopeKey,
@@ -16905,6 +17035,9 @@ function createCacheTelemetry({
           })
           .catch(() => {});
       }
+      if (storage && typeof storage.deleteWireSnapshot === 'function') {
+        await storage.deleteWireSnapshot(target.scopeKey).catch(() => {});
+      }
       notifyCacheUsage(target, logged);
     }
   }
@@ -16986,6 +17119,7 @@ function createCacheTelemetry({
           if (!wire?.messages.length) {
             if (isOwnSystemOnePayload(obj)) {
               scan.skippedOwn += 1;
+              scan.skippedOwnPayload = (scan.skippedOwnPayload || 0) + 1;
               continue;
             }
             const counts = scan.unparsed;
@@ -17187,19 +17321,40 @@ function createCacheTelemetry({
           }
 
           const { wire, usage, key, wireSnap } = wireEntries[i];
+          const prev = previousWire.get(att.scopeKey);
+          let prior = prev && prev.throughAttempt === att.prevScopeAttempt ? prev.snap : null;
+          if (
+            !prev &&
+            att.prevScopeAttempt == null &&
+            att.prevScopeUpdatedAt &&
+            storage &&
+            typeof storage.getWireSnapshot === 'function'
+          ) {
+            const persisted = await storage.getWireSnapshot(att.scopeKey).catch(() => null);
+            if (!isTelemetryActive() || epoch !== configEpoch) {
+              return { ok: false, reason: disposed ? 'disposed' : 'disabled', matched: matchedCount };
+            }
+            if (
+              persisted &&
+              persisted.throughUpdatedAt === att.prevScopeUpdatedAt &&
+              Array.isArray(persisted.snap)
+            ) {
+              prior = persisted.snap;
+            }
+          }
+
           setBounded(seenResponses, key, true, MAX_SEEN_RESPONSES);
           pendingAttempts.delete(att.attempt);
           matchedCount += 1;
 
-          const prev = previousWire.get(att.scopeKey);
-          const prior = prev && prev.throughAttempt === att.prevScopeAttempt ? prev.snap : null;
           const wireComp = compareOutboundPrefix(prior, wireSnap);
           const advances = !prev || att.attempt > prev.throughAttempt;
+          const nextWireSnap = usage.promptTokens === 0 ? prior : wireSnap;
           if (advances) {
             // A zero-token response bridges consecutive attempts, never a missing wire.
             setBounded(previousWire, att.scopeKey, {
               throughAttempt: att.attempt,
-              snap: usage.promptTokens === 0 ? prior : wireSnap,
+              snap: nextWireSnap,
             }, MAX_SNAPSHOT_ROOMS);
           }
 
@@ -17311,6 +17466,19 @@ function createCacheTelemetry({
                 }
               })
               .catch(() => {});
+            if (advances) {
+              if (nextWireSnap && att.scopeStateUpdatedAt && typeof storage.saveWireSnapshot === 'function') {
+                await storage
+                  .saveWireSnapshot(att.scopeKey, {
+                    throughUpdatedAt: att.scopeStateUpdatedAt,
+                    savedAt: nowMs,
+                    snap: nextWireSnap,
+                  })
+                  .catch(() => {});
+              } else if (typeof storage.deleteWireSnapshot === 'function') {
+                await storage.deleteWireSnapshot(att.scopeKey).catch(() => {});
+              }
+            }
             notifyCacheUsage(att, logged);
           }
         }
@@ -17503,6 +17671,7 @@ function createCacheTelemetry({
       latestAttemptByScope.clear();
       previousWire.clear();
       lastCompletedByScope.clear();
+      void storage?.clearWireSnapshots?.().catch(() => {});
     } else if (!prevActive && nextActive && permissionState === 'granted' && pendingAttempts.size === 0) {
       void snapshotWatermark();
     }
@@ -17534,6 +17703,7 @@ function createCacheTelemetry({
       for (const [id, att] of pendingAttempts.entries()) {
         if (att.scopeKey === scopeKey) pendingAttempts.delete(id);
       }
+      void storage?.deleteWireSnapshot?.(scopeKey).catch(() => {});
     } else {
       previousOutbound.clear();
       previousWire.clear();
@@ -17542,6 +17712,7 @@ function createCacheTelemetry({
       latestAttemptByScope.clear();
       lastOutboundByScope.clear();
       lastCompletedByScope.clear();
+      void storage?.clearWireSnapshots?.().catch(() => {});
     }
   }
 
@@ -19790,11 +19961,12 @@ function createJevcacheController(api, options = {}) {
           }),
       });
 
+      let savedScopeState = null;
       if (result.nextScopeState && result.nextScopeState !== prevScopeState) {
         const fresh = ['baseline_created', 'auto_rebase', 'fail_open'].includes(result.outcome);
         const replay = result.outcome === 'fast_path_replay';
         try {
-          await storage.saveScopeState(key, {
+          savedScopeState = await storage.saveScopeState(key, {
             ...result.nextScopeState,
             baselineHookOrder: replay ? prevScopeState?.baselineHookOrder : hookOrder,
             baselineRawLeadSys: fresh ? rawLeadSys : prevBaselineRawLeadSys,
@@ -19803,6 +19975,7 @@ function createJevcacheController(api, options = {}) {
         } catch (err) {
           await storage
             .appendLog('warn', 'scope.save_failed', {
+              v: VERSION,
               room: hashText(key),
               error: redactString(err?.message || String(err)),
             })
@@ -19887,6 +20060,7 @@ function createJevcacheController(api, options = {}) {
         requestReason: result.reason ?? null,
         settings,
         prevScopeState,
+        scopeStateUpdatedAt: savedScopeState?.updatedAt ?? null,
       });
 
       if (settings.debugLogging) {
@@ -19976,6 +20150,7 @@ function createJevcacheController(api, options = {}) {
           st.jevErrors += 1;
         });
         await storage.appendLog('error', 'request.unhandled_fail_open', {
+          v: VERSION,
           error: redactString(err?.message || String(err)),
         });
       } catch {
@@ -20022,7 +20197,7 @@ function createJevcacheController(api, options = {}) {
       storage.updateStats((st) => {
         st.manualRebaseCount += 1;
       }),
-      storage.appendLog('info', 'scope.manual_reset', { scopeKey }),
+      storage.appendLog('info', 'scope.manual_reset', { v: VERSION, scopeKey }),
     ]);
     return scope;
   }
@@ -20121,7 +20296,7 @@ function createJevcacheController(api, options = {}) {
     getDiagnosticStatus: () => storage.getDiagnosticStatus(),
     getHookStatus: () => ({ ...hookStatus, hookOrder: order() }),
     logHook: (event, reason) =>
-      storage.appendLog('warn', event, { reason, hookOrder: order() }).catch(() => {}),
+      storage.appendLog('warn', event, { v: VERSION, reason, hookOrder: order() }).catch(() => {}),
     getStats: () => storage.getStats(),
     resetStats: () => storage.resetStats(),
     getLogs: () => storage.getLogs(),
@@ -20132,7 +20307,7 @@ function createJevcacheController(api, options = {}) {
       recentRawCache.clear();
       emitted.clear();
       telemetry.resetScope();
-      await storage.appendLog('warn', 'scope.clear_all', {});
+      await storage.appendLog('warn', 'scope.clear_all', { v: VERSION });
     },
     async testConnection(keyOverride, settingsOverride = null) {
       const savedSettings = await storage.getSettings();
@@ -20168,6 +20343,7 @@ function createJevcacheController(api, options = {}) {
         });
         if (effectiveSettings.debugLogging) {
           await storage.appendLog('info', 'connection.test_ok', {
+            v: VERSION,
             provider,
             ...(customEndpoint ? { endpoint: customEndpoint } : {}),
             model: res.resolvedModel,
@@ -20178,6 +20354,7 @@ function createJevcacheController(api, options = {}) {
       } else {
         if (effectiveSettings.debugLogging) {
           await storage.appendLog('error', 'connection.test_failed', {
+            v: VERSION,
             provider,
             ...(customEndpoint ? { endpoint: customEndpoint } : {}),
             reason: res.reason,

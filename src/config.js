@@ -1,4 +1,4 @@
-export const VERSION = '0.7.1';
+export const VERSION = '0.7.2';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -46,6 +46,7 @@ export const STORAGE_KEYS = Object.freeze({
   localScopeIndex: 'jevcache:local:scope-index',
   localScopePrefix: 'jevcache:local:scope:',
   localBadges: 'jevcache:local:response-badges',
+  localWireSnapshots: 'jevcache:local:wire-snapshots',
 });
 
 export const MAX_SCOPES = 30;

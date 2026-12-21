@@ -606,11 +606,12 @@ export function createJevcacheController(api, options = {}) {
           }),
       });
 
+      let savedScopeState = null;
       if (result.nextScopeState && result.nextScopeState !== prevScopeState) {
         const fresh = ['baseline_created', 'auto_rebase', 'fail_open'].includes(result.outcome);
         const replay = result.outcome === 'fast_path_replay';
         try {
-          await storage.saveScopeState(key, {
+          savedScopeState = await storage.saveScopeState(key, {
             ...result.nextScopeState,
             baselineHookOrder: replay ? prevScopeState?.baselineHookOrder : hookOrder,
             baselineRawLeadSys: fresh ? rawLeadSys : prevBaselineRawLeadSys,
@@ -619,6 +620,7 @@ export function createJevcacheController(api, options = {}) {
         } catch (err) {
           await storage
             .appendLog('warn', 'scope.save_failed', {
+              v: VERSION,
               room: hashText(key),
               error: redactString(err?.message || String(err)),
             })
@@ -703,6 +705,7 @@ export function createJevcacheController(api, options = {}) {
         requestReason: result.reason ?? null,
         settings,
         prevScopeState,
+        scopeStateUpdatedAt: savedScopeState?.updatedAt ?? null,
       });
 
       if (settings.debugLogging) {
@@ -792,6 +795,7 @@ export function createJevcacheController(api, options = {}) {
           st.jevErrors += 1;
         });
         await storage.appendLog('error', 'request.unhandled_fail_open', {
+          v: VERSION,
           error: redactString(err?.message || String(err)),
         });
       } catch {
@@ -838,7 +842,7 @@ export function createJevcacheController(api, options = {}) {
       storage.updateStats((st) => {
         st.manualRebaseCount += 1;
       }),
-      storage.appendLog('info', 'scope.manual_reset', { scopeKey }),
+      storage.appendLog('info', 'scope.manual_reset', { v: VERSION, scopeKey }),
     ]);
     return scope;
   }
@@ -937,7 +941,7 @@ export function createJevcacheController(api, options = {}) {
     getDiagnosticStatus: () => storage.getDiagnosticStatus(),
     getHookStatus: () => ({ ...hookStatus, hookOrder: order() }),
     logHook: (event, reason) =>
-      storage.appendLog('warn', event, { reason, hookOrder: order() }).catch(() => {}),
+      storage.appendLog('warn', event, { v: VERSION, reason, hookOrder: order() }).catch(() => {}),
     getStats: () => storage.getStats(),
     resetStats: () => storage.resetStats(),
     getLogs: () => storage.getLogs(),
@@ -948,7 +952,7 @@ export function createJevcacheController(api, options = {}) {
       recentRawCache.clear();
       emitted.clear();
       telemetry.resetScope();
-      await storage.appendLog('warn', 'scope.clear_all', {});
+      await storage.appendLog('warn', 'scope.clear_all', { v: VERSION });
     },
     async testConnection(keyOverride, settingsOverride = null) {
       const savedSettings = await storage.getSettings();
@@ -984,6 +988,7 @@ export function createJevcacheController(api, options = {}) {
         });
         if (effectiveSettings.debugLogging) {
           await storage.appendLog('info', 'connection.test_ok', {
+            v: VERSION,
             provider,
             ...(customEndpoint ? { endpoint: customEndpoint } : {}),
             model: res.resolvedModel,
@@ -994,6 +999,7 @@ export function createJevcacheController(api, options = {}) {
       } else {
         if (effectiveSettings.debugLogging) {
           await storage.appendLog('error', 'connection.test_failed', {
+            v: VERSION,
             provider,
             ...(customEndpoint ? { endpoint: customEndpoint } : {}),
             reason: res.reason,

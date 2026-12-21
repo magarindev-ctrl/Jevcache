@@ -237,6 +237,10 @@ function teleNonNegInt(val) {
   return typeof val === 'number' && Number.isSafeInteger(val) && val >= 0 ? val : null;
 }
 
+function teleSnapLen(seg) {
+  return typeof seg?.text === 'string' ? seg.text.length : Number.isFinite(seg?.len) ? seg.len : 0;
+}
+
 /**
  * Compare two emitted (or wire) message arrays and compute Anzzang-equivalent
  * zero-PII prefix match statistics and exact first divergence point.
@@ -274,7 +278,7 @@ export function compareOutboundPrefix(previous, current) {
     };
   }
 
-  const prevSnap = Array.isArray(previous) && previous[0]?.fp !== undefined
+  const prevSnap = Array.isArray(previous) && (previous.length === 0 || previous[0]?.fp !== undefined)
     ? previous
     : teleSnapshotMessages(previous);
   const prevPins = [];
@@ -322,6 +326,7 @@ export function compareOutboundPrefix(previous, current) {
   let currLen = 0;
   let role = 'user';
   let prevTailTok = 0;
+  let compactIntraDiff = false;
 
   if (diffIdx >= prevSnap.length) {
     diffKind = 'inserted';
@@ -329,13 +334,13 @@ export function compareOutboundPrefix(previous, current) {
     role = currSnap[diffIdx]?.role || 'user';
   } else if (diffIdx >= currSnap.length) {
     diffKind = 'removed';
-    prevLen = prevSnap[diffIdx]?.text.length || 0;
+    prevLen = teleSnapLen(prevSnap[diffIdx]);
     role = prevSnap[diffIdx]?.role || 'user';
     for (let j = diffIdx; j < prevSnap.length; j += 1) prevTailTok += prevSnap[j].tok;
   } else {
     const pm = prevSnap[diffIdx];
     const cm = currSnap[diffIdx];
-    prevLen = pm.text.length;
+    prevLen = teleSnapLen(pm);
     currLen = cm.text.length;
     role = cm.role;
 
@@ -348,7 +353,7 @@ export function compareOutboundPrefix(previous, current) {
         diffKind = 'role_changed';
       }
       for (let j = diffIdx; j < prevSnap.length; j += 1) prevTailTok += prevSnap[j].tok;
-    } else {
+    } else if (typeof pm.text === 'string') {
       offset = teleFirstCharDiff(pm.text, cm.text);
       matchedChars += offset;
       if (offset > 0) {
@@ -365,6 +370,18 @@ export function compareOutboundPrefix(previous, current) {
       }
       prevTailTok = estimateTokens(pm.text.slice(offset));
       for (let j = diffIdx + 1; j < prevSnap.length; j += 1) prevTailTok += prevSnap[j].tok;
+    } else {
+      offset = 0;
+      if (diffIdx + 1 < prevSnap.length && prevSnap[diffIdx + 1].fp === cm.fp) {
+        diffKind = 'removed';
+      } else if (diffIdx + 1 < currSnap.length && currSnap[diffIdx + 1].fp === pm.fp) {
+        diffKind = 'inserted';
+      } else {
+        diffKind = 'content_diff';
+        compactIntraDiff = true;
+      }
+      prevTailTok = pm.tok || 0;
+      for (let j = diffIdx + 1; j < prevSnap.length; j += 1) prevTailTok += prevSnap[j].tok || 0;
     }
   }
 
@@ -391,6 +408,7 @@ export function compareOutboundPrefix(previous, current) {
       prevLen,
       currLen,
       diffKind,
+      ...(compactIntraDiff ? { compact: true } : {}),
     },
     ...pinStats,
     pinMoved,
@@ -1841,6 +1859,7 @@ export function createCacheTelemetry({
     requestReason = null,
     settings,
     prevScopeState = null,
+    scopeStateUpdatedAt = null,
   }) {
     if (settings) configure(settings);
     if (isBadgeActive()) rememberScope(charIdx, chatIdx, scopeKey);
@@ -1907,6 +1926,10 @@ export function createCacheTelemetry({
       const attempt = {
         attempt: attemptSeq,
         prevScopeAttempt: latestAttemptByScope.get(scopeKey),
+        prevScopeUpdatedAt:
+          typeof prevScopeState?.updatedAt === 'string' ? prevScopeState.updatedAt : null,
+        scopeStateUpdatedAt:
+          typeof scopeStateUpdatedAt === 'string' ? scopeStateUpdatedAt : null,
         badgeId,
         room,
         scopeKey,
@@ -2014,6 +2037,9 @@ export function createCacheTelemetry({
           })
           .catch(() => {});
       }
+      if (storage && typeof storage.deleteWireSnapshot === 'function') {
+        await storage.deleteWireSnapshot(target.scopeKey).catch(() => {});
+      }
       notifyCacheUsage(target, logged);
     }
   }
@@ -2095,6 +2121,7 @@ export function createCacheTelemetry({
           if (!wire?.messages.length) {
             if (isOwnSystemOnePayload(obj)) {
               scan.skippedOwn += 1;
+              scan.skippedOwnPayload = (scan.skippedOwnPayload || 0) + 1;
               continue;
             }
             const counts = scan.unparsed;
@@ -2296,19 +2323,40 @@ export function createCacheTelemetry({
           }
 
           const { wire, usage, key, wireSnap } = wireEntries[i];
+          const prev = previousWire.get(att.scopeKey);
+          let prior = prev && prev.throughAttempt === att.prevScopeAttempt ? prev.snap : null;
+          if (
+            !prev &&
+            att.prevScopeAttempt == null &&
+            att.prevScopeUpdatedAt &&
+            storage &&
+            typeof storage.getWireSnapshot === 'function'
+          ) {
+            const persisted = await storage.getWireSnapshot(att.scopeKey).catch(() => null);
+            if (!isTelemetryActive() || epoch !== configEpoch) {
+              return { ok: false, reason: disposed ? 'disposed' : 'disabled', matched: matchedCount };
+            }
+            if (
+              persisted &&
+              persisted.throughUpdatedAt === att.prevScopeUpdatedAt &&
+              Array.isArray(persisted.snap)
+            ) {
+              prior = persisted.snap;
+            }
+          }
+
           setBounded(seenResponses, key, true, MAX_SEEN_RESPONSES);
           pendingAttempts.delete(att.attempt);
           matchedCount += 1;
 
-          const prev = previousWire.get(att.scopeKey);
-          const prior = prev && prev.throughAttempt === att.prevScopeAttempt ? prev.snap : null;
           const wireComp = compareOutboundPrefix(prior, wireSnap);
           const advances = !prev || att.attempt > prev.throughAttempt;
+          const nextWireSnap = usage.promptTokens === 0 ? prior : wireSnap;
           if (advances) {
             // A zero-token response bridges consecutive attempts, never a missing wire.
             setBounded(previousWire, att.scopeKey, {
               throughAttempt: att.attempt,
-              snap: usage.promptTokens === 0 ? prior : wireSnap,
+              snap: nextWireSnap,
             }, MAX_SNAPSHOT_ROOMS);
           }
 
@@ -2420,6 +2468,19 @@ export function createCacheTelemetry({
                 }
               })
               .catch(() => {});
+            if (advances) {
+              if (nextWireSnap && att.scopeStateUpdatedAt && typeof storage.saveWireSnapshot === 'function') {
+                await storage
+                  .saveWireSnapshot(att.scopeKey, {
+                    throughUpdatedAt: att.scopeStateUpdatedAt,
+                    savedAt: nowMs,
+                    snap: nextWireSnap,
+                  })
+                  .catch(() => {});
+              } else if (typeof storage.deleteWireSnapshot === 'function') {
+                await storage.deleteWireSnapshot(att.scopeKey).catch(() => {});
+              }
+            }
             notifyCacheUsage(att, logged);
           }
         }
@@ -2612,6 +2673,7 @@ export function createCacheTelemetry({
       latestAttemptByScope.clear();
       previousWire.clear();
       lastCompletedByScope.clear();
+      void storage?.clearWireSnapshots?.().catch(() => {});
     } else if (!prevActive && nextActive && permissionState === 'granted' && pendingAttempts.size === 0) {
       void snapshotWatermark();
     }
@@ -2643,6 +2705,7 @@ export function createCacheTelemetry({
       for (const [id, att] of pendingAttempts.entries()) {
         if (att.scopeKey === scopeKey) pendingAttempts.delete(id);
       }
+      void storage?.deleteWireSnapshot?.(scopeKey).catch(() => {});
     } else {
       previousOutbound.clear();
       previousWire.clear();
@@ -2651,6 +2714,7 @@ export function createCacheTelemetry({
       latestAttemptByScope.clear();
       lastOutboundByScope.clear();
       lastCompletedByScope.clear();
+      void storage?.clearWireSnapshots?.().catch(() => {});
     }
   }
 
