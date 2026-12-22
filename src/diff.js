@@ -834,9 +834,9 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0, mis
 }
 
 function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, prevEnd, currStart, end, missDiag = null) {
-  // An omitted interior user precedes the entire depth-card gap.
+  // Only treat an index inside the retained overlap (< foundIdx) as stationary.
   const stationary = (i) =>
-    !omitted || i - omitted < foundIdx ? curr.prefixMessages[i - omitted] : null;
+    i - omitted < foundIdx ? curr.prefixMessages[i - omitted] : null;
   const lcpLen = (a, b) => {
     const minLen = Math.min(a.length, b.length);
     let i = 0;

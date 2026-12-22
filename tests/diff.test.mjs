@@ -1167,6 +1167,72 @@ test('movingCardMiss: reordered identical cards and stationary duplicate copies 
   assert.equal(dupDiag.movingCardMiss.maxLcpPct, undefined);
 });
 
+test('v0.7.7-P1: matchCardGap pairs moved cards even when omitted===0 and prevIdx >= foundIdx (no tail duplicate or fake removal)', () => {
+  const chatMessageIds = new Set(['a0', 'u1', 'a1', 'u2']);
+  const sys0 = { role: 'system', name: 'base', content: 'BASE-'.repeat(400) };
+  const drop1 = { role: 'system', name: 'drop1', content: 'DROP1-'.repeat(20) };
+  const drop2 = { role: 'system', name: 'drop2', content: 'DROP2-'.repeat(20) };
+  const a0 = { role: 'assistant', memo: 'a0', content: 'start' };
+  const u1 = { role: 'user', memo: 'u1', content: 'go' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply' };
+  const u2 = { role: 'user', memo: 'u2', content: 'next' };
+  const cardA = { role: 'system', name: 'cA', content: 'CARD-A-'.repeat(400) };
+  const cardB = { role: 'system', name: 'cB', content: 'CARD-B-'.repeat(400) };
+  const cardC = { role: 'system', name: 'cC', content: 'CARD-C-'.repeat(400) };
+
+  // Earlier system messages drop so foundIdx (index of u1 in curr) moves to 2,
+  // while prevIdx for cardA/cardB/cardC in prev is 4/5/6.
+  // Two new messages (u1@2, a1@3) precede the moved cards in curr -> cardA/cardB/cardC
+  // land at indices 4/5/6 — the exact same absolute indices as in prev, yet >= foundIdx!
+  const prev = [sys0, drop1, drop2, a0, cardA, cardB, cardC, u1];
+  const curr = [sys0, a0, u1, a1, cardA, cardB, cardC, u2];
+
+  const diff = extractPrefixDiff(prev, curr, { chatMessageIds, debugLogging: true });
+  assert.equal(diff.shiftedTailInPrefix, 3);
+  assert.deepEqual(
+    diff.newTailMessages.map((m) => m.memo || m.name),
+    ['a1', 'u2']
+  );
+  assert.equal(
+    diff.hunks.filter((h) => h.changeKind === 'removed' && (h.beforeText || '').includes('CARD-')).length,
+    0
+  );
+  assert.equal(diff.movingCardMiss, null);
+});
+
+test('v0.7.7-P1: matchCardGap prevents changeRatio inflation when omitted===0 and edited card lands at same index >= foundIdx', () => {
+  const chatMessageIds = new Set(['a0', 'u1', 'a1', 'u2']);
+  const sys0 = { role: 'system', name: 'base', content: 'BASE-'.repeat(400) };
+  const drop1 = { role: 'system', name: 'drop1', content: 'DROP1-'.repeat(10) };
+  const drop2 = { role: 'system', name: 'drop2', content: 'DROP2-'.repeat(10) };
+  const a0 = { role: 'assistant', memo: 'a0', content: 'start' };
+  const u1 = { role: 'user', memo: 'u1', content: 'go' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply' };
+  const u2 = { role: 'user', memo: 'u2', content: 'next' };
+  const sharedHead = 'MEM-HEAD-'.repeat(40);
+  const cardsPrev = Array.from({ length: 4 }, (_, i) => ({
+    role: 'system',
+    name: `m${i}`,
+    content: sharedHead + '\n' + Array.from({ length: 50 }, (_, j) => `SLOT-${i}-LINE-${j}`).join('\n').padEnd(2800, 'x'),
+  }));
+  const cardsCurr = cardsPrev.map((c, i) =>
+    i === 0 ? { ...c, content: c.content + '\nUPDATED_LINE_123' } : c
+  );
+
+  // foundIdx = 2 (u1 in curr); prev indices 4..7 match curr indices 4..7 (>= foundIdx)
+  const prev = [sys0, drop1, drop2, a0, ...cardsPrev, u1];
+  const curr = [sys0, a0, u1, a1, ...cardsCurr, u2];
+
+  const diff = extractPrefixDiff(prev, curr, { chatMessageIds, debugLogging: true });
+  assert.equal(diff.shiftedTailInPrefix, 4);
+  assert.deepEqual(
+    diff.newTailMessages.map((m) => m.memo || m.name),
+    ['a1', 'u2']
+  );
+  assert.ok(diff.changeRatio < 0.05, `expected low changeRatio, got ${diff.changeRatio}`);
+  assert.equal(diff.movingCardMiss, null);
+});
+
 
 
 
