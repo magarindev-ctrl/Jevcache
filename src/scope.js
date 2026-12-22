@@ -3,6 +3,9 @@ import {
   DELTA_TAGS,
   DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS,
   HISTORY_CUTOFF_KEEP_RATIO,
+  HISTORY_CUTOFF_MIN_KEEP_MESSAGES,
+  HISTORY_CUTOFF_MIN_KEEP_MIN,
+  HISTORY_CUTOFF_MIN_KEEP_MAX,
   LOREBOOK_POOL_MSG_NAME,
   LOREBOOK_TAGS,
   estimateTokens,
@@ -3166,7 +3169,18 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
   return { messages, ord, step, live, carried, end, offset, exactMatchCount, newCarryCount, opening };
 }
 
-export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debug = false) {
+export function projectHistory(
+  clean,
+  raw,
+  prev,
+  ids,
+  meta,
+  budget,
+  enabled,
+  hash,
+  debug = false,
+  minKeepMessages = HISTORY_CUTOFF_MIN_KEEP_MESSAGES
+) {
   const old = prev?.historyCutoff ?? null;
   const prior = prev?.lastRawMessages || [];
   const rawSize = enabled && budget ? historyTokens(raw) : 0;
@@ -3196,6 +3210,7 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
   let numbered = null;
   let live = [];
   let carried = [];
+  let newCarryCount = 0;
   const select = (anchor) => {
     if (!(anchor?.chapters || anchor?.mixed) || !numbered) return clean;
     // A fresh cutoff uses live projected text after verifying the overlap.
@@ -3274,9 +3289,16 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
     ...(proj && { proj }),
   });
   const chapters = !invalidChatOrRole && activeInStore && !hasNonAssistant && !hasMissingHistMemo;
-  const minKeep = chapters ? 4 : 8;
+  const rawMinKeep =
+    minKeepMessages === '' || minKeepMessages == null ? NaN : Number(minKeepMessages);
+  const baseMinKeep = Number.isFinite(rawMinKeep)
+    ? Math.min(HISTORY_CUTOFF_MIN_KEEP_MAX, Math.max(HISTORY_CUTOFF_MIN_KEEP_MIN, Math.trunc(rawMinKeep)))
+    : HISTORY_CUTOFF_MIN_KEEP_MESSAGES;
+  const minKeep = chapters ? Math.max(2, Math.floor(baseMinKeep / 2)) : baseMinKeep;
   const minRun = minKeep + 4;
   const shortProbe =
+    !chapters &&
+    baseMinKeep === HISTORY_CUTOFF_MIN_KEEP_MESSAGES &&
     shape === 4 &&
     run.length >= 8 &&
     run.length < minRun &&
@@ -3330,7 +3352,7 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
       prevCarried: prev?.carriedChapterMemos || null,
     });
     if (!result) return;
-    ({ messages: numbered, ord, step, live, carried } = result);
+    ({ messages: numbered, ord, step, live, carried, newCarryCount } = result);
     if (mixed) {
       mixedEnd = result.end;
       pinned = result.opening;
@@ -3435,8 +3457,12 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
 
   const sizes = run.map((i) => messageContentTokens(clean[i]));
   const total = sizes.slice(from).reduce((n, x) => n + x, 0);
-  const cutMinKeep = shortConfirmed ? 4 : minKeep;
-  const cutMinRun = shortConfirmed ? 8 : minRun;
+  const mixedCarryFloor =
+    mixed && (newCarryCount > 2 || (old?.carryKeep && carried.length > 2))
+      ? HISTORY_CUTOFF_MIN_KEEP_MESSAGES
+      : 0;
+  const cutMinKeep = shortConfirmed ? 4 : Math.max(minKeep, mixedCarryFloor);
+  const cutMinRun = shortConfirmed ? 8 : cutMinKeep + 4;
   const cutMinTotal = shortConfirmed ? 4000 : 8000;
   if (run.length - from < cutMinRun || total < cutMinTotal) {
     return keep(diag(run.length - from < cutMinRun ? 'short_run' : 'small_history', slideShift, slideRewritten));
@@ -3491,7 +3517,13 @@ export function projectHistory(clean, raw, prev, ids, meta, budget, enabled, has
           }
         }
       }
-      const anchor = { key: keys[cut], pinned, ...(chapters && { chapters }), ...(mixed && { mixed }) };
+      const anchor = {
+        key: keys[cut],
+        pinned,
+        ...(chapters && { chapters }),
+        ...(mixed && { mixed }),
+        ...(mixedCarryFloor > minKeep && { carryKeep: mixedCarryFloor }),
+      };
       if (ord && ord !== 'one') anchor.ord = ord;
       if (step && step !== 1) anchor.step = step;
       return done(

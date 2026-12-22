@@ -1,4 +1,4 @@
-export const VERSION = '0.7.8';
+export const VERSION = '0.7.9';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -82,6 +82,9 @@ export const ACTIVE_LOREBOOK_MSG_NAME = '__jevcache_active_lorebook__';
 export const LOREBOOK_POOL_MSG_NAME = '__jevcache_lorebook_pool__';
 export const LOREBOOK_ISOLATION_VERSION = 4;
 export const HISTORY_CUTOFF_KEEP_RATIO = 0.2;
+export const HISTORY_CUTOFF_MIN_KEEP_MESSAGES = 8;
+export const HISTORY_CUTOFF_MIN_KEEP_MIN = 6;
+export const HISTORY_CUTOFF_MIN_KEEP_MAX = 100;
 // Keep trailing un-frozen postMessages safely beneath the 2,049-token implicit cache deadzone
 // (leaving ~550 tokens of tokenizer-variance safety margin).
 export const DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS = 1500;
@@ -108,6 +111,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   settingsVersion: 3,
   enabled: true,
   historyCutoffEnabled: true,
+  historyCutoffMinKeepMessages: HISTORY_CUTOFF_MIN_KEEP_MESSAGES,
   apiProvider: 'openrouter',
   model: DEFAULT_JEV_MODEL,
   pinnedModel: '',
@@ -253,6 +257,15 @@ export function normalizeSettings(raw) {
     settingsVersion: DEFAULT_SETTINGS.settingsVersion,
     enabled: input.enabled !== false,
     historyCutoffEnabled: input.historyCutoffEnabled !== false,
+    historyCutoffMinKeepMessages: clampNumber(
+      input.historyCutoffMinKeepMessages === '' || input.historyCutoffMinKeepMessages == null
+        ? undefined
+        : input.historyCutoffMinKeepMessages,
+      DEFAULT_SETTINGS.historyCutoffMinKeepMessages,
+      HISTORY_CUTOFF_MIN_KEEP_MIN,
+      HISTORY_CUTOFF_MIN_KEEP_MAX,
+      true
+    ),
     apiProvider,
     model: apiProvider === 'custom' ? customModel : getDefaultModelForProvider(apiProvider),
     pinnedModel,

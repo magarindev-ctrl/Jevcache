@@ -5,6 +5,10 @@ import {
   DEFAULT_SETTINGS,
   LOREBOOK_ISOLATION_VERSION,
   HISTORY_CUTOFF_KEEP_RATIO,
+  HISTORY_CUTOFF_MIN_KEEP_MESSAGES,
+  HISTORY_CUTOFF_MIN_KEEP_MIN,
+  HISTORY_CUTOFF_MIN_KEEP_MAX,
+  normalizeSettings,
   hashText,
 } from '../src/config.js';
 import { extractDynamicLorebooksFromPreChat } from '../src/lorebook.js';
@@ -1832,4 +1836,267 @@ test('v0.7.4-P3c: stale global budget reactive-only latch reports cutoffDiag.sto
   assert.equal(res.nextScopeState.historyBudgetReactiveOnly, true);
   assert.equal(res.nextScopeState.historyCutoff, null);
   assert.equal(res.diag.historyBudgetReactiveOnly, true);
+});
+
+test('v0.7.9: historyCutoffMinKeepMessages defaults to 8, normalizes safely, controls retention, guards shortProbe, and scales chapters', async () => {
+  // 1) normalizeSettings clamping & blank/invalid fallback
+  assert.equal(HISTORY_CUTOFF_MIN_KEEP_MESSAGES, 8);
+  assert.equal(HISTORY_CUTOFF_MIN_KEEP_MIN, 6);
+  assert.equal(HISTORY_CUTOFF_MIN_KEEP_MAX, 100);
+  assert.equal(DEFAULT_SETTINGS.historyCutoffMinKeepMessages, 8);
+  assert.equal(normalizeSettings({}).historyCutoffMinKeepMessages, 8);
+  assert.equal(normalizeSettings({ historyCutoffMinKeepMessages: null }).historyCutoffMinKeepMessages, 8);
+  assert.equal(normalizeSettings({ historyCutoffMinKeepMessages: '' }).historyCutoffMinKeepMessages, 8);
+  assert.equal(normalizeSettings({ historyCutoffMinKeepMessages: Number.NaN }).historyCutoffMinKeepMessages, 8);
+  assert.equal(normalizeSettings({ historyCutoffMinKeepMessages: 1 }).historyCutoffMinKeepMessages, 6);
+  assert.equal(normalizeSettings({ historyCutoffMinKeepMessages: 5 }).historyCutoffMinKeepMessages, 6);
+  assert.equal(normalizeSettings({ historyCutoffMinKeepMessages: 150 }).historyCutoffMinKeepMessages, 100);
+  assert.equal(normalizeSettings({ historyCutoffMinKeepMessages: 14.8 }).historyCutoffMinKeepMessages, 14);
+
+  // 2) Custom higher minKeep (20) on an 80-message sliding window (where 20% = 16) retains 20 messages
+  const block80 = makeSystemizedBlock(50, { repeatedUser: true });
+  const activeSys = { role: 'system', content: 'user: 이어서 계속', removable: true };
+  const raw0 = [...PRE_CHAT, ...block80.slice(0, 80), activeSys];
+  const raw1 = [...PRE_CHAT, ...block80.slice(2, 82), activeSys];
+  const prev80 = { lastRawMessages: raw0, lastRawHash: rawMessagesHash(raw0), lastStoreMessageCount: 81 };
+  const vDefault = projectHistory(raw1, raw1, prev80, new Set(), { storeMessageCount: 83 }, 270_000, true, rawMessagesHash(raw1), true);
+  const vCustom20 = projectHistory(raw1, raw1, prev80, new Set(), { storeMessageCount: 83 }, 270_000, true, rawMessagesHash(raw1), true, 20);
+  const retainedDefault = 80 - vDefault.removedCount;
+  const retainedCustom20 = 80 - vCustom20.removedCount;
+  assert.ok(vCustom20.state.historyCutoff?.key, 'custom minKeep=20 must activate a cutoff anchor');
+  assert.ok(vCustom20.removedCount > 0, 'custom minKeep=20 must drop past messages');
+  assert.ok(retainedDefault >= 8 && retainedDefault < 20, `expected default retained < 20, got ${retainedDefault}`);
+  assert.equal(retainedCustom20, 20, `expected custom minKeep=20 to retain 20, got ${retainedCustom20}`);
+  assert.ok(vCustom20.removedCount < vDefault.removedCount);
+
+  // 3) Custom minimum minKeep (6) on a 10-message sliding run (>= 8000 tokens) activates immediately without shortProbe; direct lower value (2) clamps to 6
+  const heavyBlock = makeSystemizedBlock(10, { repeatedUser: false, withUuid: true });
+  for (let i = 1; i < heavyBlock.length; i += 2) {
+    heavyBlock[i].content = makeHeavyReply(i, 1200);
+  }
+  const ids10 = new Set([...heavyBlock.map((m) => m.memo), 'u_act0', 'u_act1']);
+  const meta10 = { allChatIds: ids10, disabledChatIds: new Set(), storeMessageCount: ids10.size };
+  const r10_0 = [...PRE_CHAT, ...heavyBlock.slice(0, 10), { role: 'user', memo: 'u_act0', removable: true, content: 'go0' }];
+  const r10_1 = [...PRE_CHAT, ...heavyBlock.slice(2, 12), { role: 'user', memo: 'u_act1', removable: true, content: 'go1' }];
+  const vLow6 = projectHistory(
+    r10_1,
+    r10_1,
+    { lastRawMessages: r10_0, lastRawHash: rawMessagesHash(r10_0), lastStoreMessageCount: 11 },
+    ids10,
+    meta10,
+    270_000,
+    true,
+    rawMessagesHash(r10_1),
+    true,
+    6
+  );
+  assert.ok(vLow6.state.historyCutoff?.key, 'minKeep=6 must activate immediately on 10-msg slide');
+  assert.equal(10 - vLow6.removedCount, 6, 'minKeep=6 must retain 6 past messages');
+  const vLow2 = projectHistory(
+    r10_1,
+    r10_1,
+    { lastRawMessages: r10_0, lastRawHash: rawMessagesHash(r10_0), lastStoreMessageCount: 11 },
+    ids10,
+    meta10,
+    270_000,
+    true,
+    rawMessagesHash(r10_1),
+    true,
+    2
+  );
+  assert.ok(vLow2.state.historyCutoff?.key, 'clamped minKeep=2 -> 6 must activate immediately on 10-msg slide');
+  assert.equal(10 - vLow2.removedCount, 6, 'direct minKeep=2 must clamp safely to 6');
+
+  // 4) Custom higher minKeep (12) on a 10-message 3-slide shortTurn window is NOT overridden down to 4 by shortProbe
+  let prevShort;
+  for (let i = 0; i <= 3; i += 1) {
+    const args = shortTurn(5 + i, prevShort, 5);
+    args.settings = { ...args.settings, historyCutoffMinKeepMessages: 12 };
+    const r = await processRequestTurn(args);
+    prevShort = r.nextScopeState;
+    assert.equal(prevShort.historyCutoff, null, `slide ${i}: minKeep=12 must not be overridden by shortProbe`);
+  }
+
+  // 5) Assistant-only chapter preset scales proportionally (half of baseMinKeep)
+  const preCh = [{ role: 'system', content: 'Chapter preset rules.' }];
+  const mkAsst = (n) => ({
+    role: 'assistant',
+    memo: `ch${n}`,
+    removable: true,
+    content: `Chapter ${n}: ${'narrative text '.repeat(260)}`,
+  });
+  const mkUser = (n) => ({ role: 'user', memo: `cu${n}`, removable: true, content: `Continue ${n}` });
+  const chIds = new Set([...Array.from({ length: 14 }, (_, i) => `ch${i + 1}`), 'cu0', 'cu1']);
+  const chMeta = { allChatIds: chIds, disabledChatIds: new Set(), storeMessageCount: chIds.size };
+  const ch0 = [...preCh, ...Array.from({ length: 12 }, (_, i) => mkAsst(i + 1)), mkUser(0)];
+  const ch1 = [...preCh, ...Array.from({ length: 12 }, (_, i) => mkAsst(i + 2)), mkUser(1)];
+  const chPrev = { lastRawMessages: ch0, lastRawHash: rawMessagesHash(ch0), detectedPostCount: 0, historyCutoff: null };
+  const vCh6 = projectHistory(ch1, ch1, chPrev, chIds, chMeta, 270_000, true, rawMessagesHash(ch1), true, 6);
+  const vChDefault = projectHistory(ch1, ch1, chPrev, chIds, chMeta, 270_000, true, rawMessagesHash(ch1), true, 8);
+  const vCh12 = projectHistory(ch1, ch1, chPrev, chIds, chMeta, 270_000, true, rawMessagesHash(ch1), true, 12);
+  assert.equal(vCh6.state.historyCutoff?.chapters, true);
+  assert.equal(12 - vCh6.removedCount, 3, 'min 6 must keep 3 chapters');
+  assert.equal(vChDefault.state.historyCutoff?.chapters, true);
+  assert.equal(12 - vChDefault.removedCount, 4, 'default 8 must keep 4 chapters');
+  assert.equal(vCh12.state.historyCutoff?.chapters, true);
+  assert.ok(12 - vCh12.removedCount >= 6, `custom 12 must keep >= 6 chapters, got ${12 - vCh12.removedCount}`);
+
+  // 6) DB-backed mixed lifecycle at minimum 6: activation, identical retry, 1-pair aging, hold, and rollover without insufficient_exact
+  const mixedMin6Turn = (last, prevScopeState, agedTailMemos = [], nowMs = 1_000) => {
+    const count = 5;
+    const chat = Array.from({ length: last * 2 + 1 }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      memo: (i % 2 ? 'a' : 'u') + (1 + (i >> 1)),
+      content: i % 2 ? ('private reply ' + i).padEnd(7000, 'x') : 'ask ' + i,
+    }));
+    const ids = new Set(chat.map((m) => m.memo));
+    const agedSet = new Set(agedTailMemos);
+    const chatIdToHash = new Map(chat.map((m) => [m.memo, hashText(m.content)]));
+    const raw = chat.slice(-count * 2 - 1).map((m) => (
+      agedSet.has(m.memo) ? { ...m, content: `${m.content} aged` } : { ...m }
+    ));
+    return {
+      scopeKey: 'v079-mixed-min6',
+      currRawMessages: [...PRE_CHAT, ...raw],
+      prevScopeState,
+      chatMessageIds: ids,
+      chatMeta: {
+        allChatIds: ids,
+        storeMessageCount: ids.size,
+        disabledChatIds: new Set(),
+        chatIdToHash,
+      },
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging: true,
+        dynamicLorebookIsolation: false,
+        tailOptimizationEnabled: false,
+        historyCutoffMinKeepMessages: 6,
+      },
+      apiKey: 'test',
+      hostContextBudget: 270_000,
+      nowMs,
+    };
+  };
+
+  const t0 = await processRequestTurn(mixedMin6Turn(5, null, [], 1_000));
+  assert.equal(t0.nextScopeState.historyCutoff, null);
+
+  const t1 = await processRequestTurn(mixedMin6Turn(6, t0.nextScopeState, [], 100_000));
+  assert.deepEqual(t1.nextScopeState.historyCutoff, { key: 'id:u4', pinned: 0, mixed: 'plain' });
+  assert.equal(t1.diag.historyCutoffRemoved, 4);
+  assert.equal(t1.nextScopeState.lastRawMessages.length, 9);
+
+  const t2 = await processRequestTurn(mixedMin6Turn(6, t1.nextScopeState, [], 200_000));
+  assert.equal(t2.outcome, 'fast_path_replay');
+  assert.equal(t2.reason, 'identical_request_replay');
+  assert.equal(t2.prefixPreserved, true);
+  assert.deepEqual(t2.nextScopeState.historyCutoff, { key: 'id:u4', pinned: 0, mixed: 'plain' });
+  assert.notEqual(t2.diag?.cutoffDiag?.proj?.stop, 'insufficient_exact');
+
+  const t3 = await processRequestTurn(mixedMin6Turn(7, t2.nextScopeState, ['u6', 'a6'], 300_000));
+  assert.deepEqual(t3.nextScopeState.historyCutoff, { key: 'id:u4', pinned: 0, mixed: 'plain' });
+  assert.deepEqual([...t3.nextScopeState.carriedChapterMemos].sort(), ['a6', 'u6']);
+  assert.notEqual(t3.diag?.cutoffDiag?.proj?.stop, 'insufficient_exact');
+  assert.notEqual(t3.outcome, 'auto_rebase');
+
+  const t4 = await processRequestTurn(mixedMin6Turn(8, t3.nextScopeState, ['u6', 'a6'], 400_000));
+  assert.deepEqual(t4.nextScopeState.historyCutoff, { key: 'id:u4', pinned: 0, mixed: 'plain' });
+  assert.notEqual(t4.diag?.cutoffDiag?.proj?.stop, 'insufficient_exact');
+
+  const t5 = await processRequestTurn(mixedMin6Turn(9, t4.nextScopeState, ['u6', 'a6'], 500_000));
+  assert.deepEqual(t5.nextScopeState.historyCutoff, { key: 'id:u7', pinned: 0, mixed: 'plain' });
+  assert.deepEqual(t5.nextScopeState.carriedChapterMemos, []);
+  assert.equal(t5.nextScopeState.lastRawMessages.length, 9);
+  assert.notEqual(t5.diag?.cutoffDiag?.stop, 'projection_failed');
+  assert.notEqual(t5.diag?.cutoffDiag?.proj?.stop, 'insufficient_exact');
+
+  // 7) Two-pair rendering aging (4 verified changes) at minKeep=6 raises effective floor to 8 without continuous rebasing
+  const mockAgingJev = async ({ hunks }) => ({
+    ok: true,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.94,
+      boundaryLevel: h.candidates[0]?.level || 'L4_message',
+      boundaryConfidence: 0.9,
+      sourceCategory: 'status_tracker',
+      sourceConfidence: 0.95,
+      contradictionProb: 0.25,
+      strongOverrideWarning: false,
+      severeContradiction: false,
+      priorityScore: 1.8,
+    })),
+    resolvedModel: 'typesafe/jev-1.14-test',
+    usage: { inputTokens: 600, outputTokens: 40, costUsd: 0.0000252 },
+    latencyMs: 120,
+    callCount: 1,
+  });
+  const twoPairAgingTurn = (scopeKey, last, prevScopeState, pairs, size, nowMs) => {
+    const chat = Array.from({ length: last * 2 + 1 }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      memo: (i % 2 ? 'a' : 'u') + (1 + (i >> 1)),
+      content: i % 2 ? ('private reply ' + i).padEnd(size, 'x') : 'ask ' + i,
+    }));
+    const ids = new Set(chat.map((m) => m.memo));
+    const chatIdToHash = new Map(chat.map((m) => [m.memo, hashText(m.content)]));
+    const raw = chat.slice(-pairs * 2 - 1).map((m) => ({ ...m }));
+    const hist = raw.slice(0, -1);
+    for (const m of hist.slice(-2)) m.content = `[Last turn] ${m.content}`;
+    for (const m of hist.slice(-4, -2)) m.content = `[Previous turn] ${m.content}`;
+    return {
+      scopeKey,
+      currRawMessages: [...PRE_CHAT, ...raw],
+      prevScopeState,
+      chatMessageIds: ids,
+      chatMeta: {
+        allChatIds: ids,
+        storeMessageCount: ids.size,
+        disabledChatIds: new Set(),
+        chatIdToHash,
+      },
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging: true,
+        dynamicLorebookIsolation: false,
+        tailOptimizationEnabled: false,
+        historyCutoffMinKeepMessages: 6,
+      },
+      apiKey: 'test',
+      hostContextBudget: 270_000,
+      nowMs,
+      evaluateJevFn: mockAgingJev,
+    };
+  };
+
+  // 7a) 16-message sliding window: Slide 1 retains 8 with carryKeep=8, Slides 2..5 hold same anchor (only 1 auto_rebase total)
+  let prev16 = null;
+  let slide1Key = null;
+  let rebases16 = 0;
+  for (let i = 0; i <= 5; i += 1) {
+    const r = await processRequestTurn(twoPairAgingTurn('v079-two-pair-16', 8 + i, prev16, 8, 4100, 1_000 + i * 60_000));
+    prev16 = r.nextScopeState;
+    if (r.outcome === 'auto_rebase') rebases16 += 1;
+    if (i === 0) {
+      assert.equal(prev16.historyCutoff, null);
+    } else if (i === 1) {
+      assert.equal(r.outcome, 'auto_rebase');
+      assert.equal(prev16.historyCutoff?.carryKeep, 8);
+      assert.equal(r.diag.historyCutoffRemoved, 8);
+      assert.equal(prev16.lastRawMessages.length, 11);
+      slide1Key = prev16.historyCutoff.key;
+    } else {
+      assert.equal(prev16.historyCutoff?.key, slide1Key, `slide ${i}: anchor must hold across two-pair aging`);
+      assert.notEqual(r.outcome, 'auto_rebase', `slide ${i}: must not rebase`);
+      assert.notEqual(r.diag?.cutoffDiag?.proj?.stop, 'insufficient_exact');
+    }
+  }
+  assert.equal(rebases16, 1, '16-msg two-pair aging at minKeep=6 must rebase only once across Slides 1..5');
+
+  // 7b) 10-message sliding window: avoids cutting to 6 when 4 messages age (short_run)
+  const s0 = await processRequestTurn(twoPairAgingTurn('v079-two-pair-10', 5, null, 5, 7000, 1_000));
+  assert.equal(s0.nextScopeState.historyCutoff, null);
+  const s1 = await processRequestTurn(twoPairAgingTurn('v079-two-pair-10', 6, s0.nextScopeState, 5, 7000, 61_000));
+  assert.equal(s1.nextScopeState.historyCutoff, null);
+  assert.equal(s1.diag.cutoffDiag?.stop, 'short_run');
 });

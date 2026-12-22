@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.7.8
+//@display-name Jevcache v0.7.9
 //@api 3.0
-//@version 0.7.8
+//@version 0.7.9
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.7.8';
+const VERSION = '0.7.9';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -85,6 +85,9 @@ const ACTIVE_LOREBOOK_MSG_NAME = '__jevcache_active_lorebook__';
 const LOREBOOK_POOL_MSG_NAME = '__jevcache_lorebook_pool__';
 const LOREBOOK_ISOLATION_VERSION = 4;
 const HISTORY_CUTOFF_KEEP_RATIO = 0.2;
+const HISTORY_CUTOFF_MIN_KEEP_MESSAGES = 8;
+const HISTORY_CUTOFF_MIN_KEEP_MIN = 6;
+const HISTORY_CUTOFF_MIN_KEEP_MAX = 100;
 // Keep trailing un-frozen postMessages safely beneath the 2,049-token implicit cache deadzone
 // (leaving ~550 tokens of tokenizer-variance safety margin).
 const DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS = 1500;
@@ -108,6 +111,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   settingsVersion: 3,
   enabled: true,
   historyCutoffEnabled: true,
+  historyCutoffMinKeepMessages: HISTORY_CUTOFF_MIN_KEEP_MESSAGES,
   apiProvider: 'openrouter',
   model: DEFAULT_JEV_MODEL,
   pinnedModel: '',
@@ -248,6 +252,15 @@ function normalizeSettings(raw) {
     settingsVersion: DEFAULT_SETTINGS.settingsVersion,
     enabled: input.enabled !== false,
     historyCutoffEnabled: input.historyCutoffEnabled !== false,
+    historyCutoffMinKeepMessages: clampNumber(
+      input.historyCutoffMinKeepMessages === '' || input.historyCutoffMinKeepMessages == null
+        ? undefined
+        : input.historyCutoffMinKeepMessages,
+      DEFAULT_SETTINGS.historyCutoffMinKeepMessages,
+      HISTORY_CUTOFF_MIN_KEEP_MIN,
+      HISTORY_CUTOFF_MIN_KEEP_MAX,
+      true
+    ),
     apiProvider,
     model: apiProvider === 'custom' ? customModel : getDefaultModelForProvider(apiProvider),
     pinnedModel,
@@ -5763,7 +5776,18 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
   if (mixed && (exactMatchCount < 4 || exactAssistants < (relaxed ? 2 : 1))) return reject('insufficient_exact');
   return { messages, ord, step, live, carried, end, offset, exactMatchCount, newCarryCount, opening };
 }
-function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debug = false) {
+function projectHistory(
+  clean,
+  raw,
+  prev,
+  ids,
+  meta,
+  budget,
+  enabled,
+  hash,
+  debug = false,
+  minKeepMessages = HISTORY_CUTOFF_MIN_KEEP_MESSAGES
+) {
   const old = prev?.historyCutoff ?? null;
   const prior = prev?.lastRawMessages || [];
   const rawSize = enabled && budget ? historyTokens(raw) : 0;
@@ -5793,6 +5817,7 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
   let numbered = null;
   let live = [];
   let carried = [];
+  let newCarryCount = 0;
   const select = (anchor) => {
     if (!(anchor?.chapters || anchor?.mixed) || !numbered) return clean;
     // A fresh cutoff uses live projected text after verifying the overlap.
@@ -5871,9 +5896,16 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
     ...(proj && { proj }),
   });
   const chapters = !invalidChatOrRole && activeInStore && !hasNonAssistant && !hasMissingHistMemo;
-  const minKeep = chapters ? 4 : 8;
+  const rawMinKeep =
+    minKeepMessages === '' || minKeepMessages == null ? NaN : Number(minKeepMessages);
+  const baseMinKeep = Number.isFinite(rawMinKeep)
+    ? Math.min(HISTORY_CUTOFF_MIN_KEEP_MAX, Math.max(HISTORY_CUTOFF_MIN_KEEP_MIN, Math.trunc(rawMinKeep)))
+    : HISTORY_CUTOFF_MIN_KEEP_MESSAGES;
+  const minKeep = chapters ? Math.max(2, Math.floor(baseMinKeep / 2)) : baseMinKeep;
   const minRun = minKeep + 4;
   const shortProbe =
+    !chapters &&
+    baseMinKeep === HISTORY_CUTOFF_MIN_KEEP_MESSAGES &&
     shape === 4 &&
     run.length >= 8 &&
     run.length < minRun &&
@@ -5927,7 +5959,7 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
       prevCarried: prev?.carriedChapterMemos || null,
     });
     if (!result) return;
-    ({ messages: numbered, ord, step, live, carried } = result);
+    ({ messages: numbered, ord, step, live, carried, newCarryCount } = result);
     if (mixed) {
       mixedEnd = result.end;
       pinned = result.opening;
@@ -6032,8 +6064,12 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
 
   const sizes = run.map((i) => messageContentTokens(clean[i]));
   const total = sizes.slice(from).reduce((n, x) => n + x, 0);
-  const cutMinKeep = shortConfirmed ? 4 : minKeep;
-  const cutMinRun = shortConfirmed ? 8 : minRun;
+  const mixedCarryFloor =
+    mixed && (newCarryCount > 2 || (old?.carryKeep && carried.length > 2))
+      ? HISTORY_CUTOFF_MIN_KEEP_MESSAGES
+      : 0;
+  const cutMinKeep = shortConfirmed ? 4 : Math.max(minKeep, mixedCarryFloor);
+  const cutMinRun = shortConfirmed ? 8 : cutMinKeep + 4;
   const cutMinTotal = shortConfirmed ? 4000 : 8000;
   if (run.length - from < cutMinRun || total < cutMinTotal) {
     return keep(diag(run.length - from < cutMinRun ? 'short_run' : 'small_history', slideShift, slideRewritten));
@@ -6088,7 +6124,13 @@ function projectHistory(clean, raw, prev, ids, meta, budget, enabled, hash, debu
           }
         }
       }
-      const anchor = { key: keys[cut], pinned, ...(chapters && { chapters }), ...(mixed && { mixed }) };
+      const anchor = {
+        key: keys[cut],
+        pinned,
+        ...(chapters && { chapters }),
+        ...(mixed && { mixed }),
+        ...(mixedCarryFloor > minKeep && { carryKeep: mixedCarryFloor }),
+      };
       if (ord && ord !== 'one') anchor.ord = ord;
       if (step && step !== 1) anchor.step = step;
       return done(
@@ -13215,7 +13257,8 @@ async function processRequestTurn(args) {
     args.hostContextBudget,
     ready && cfg.historyCutoffEnabled !== false,
     originalHash,
-    Boolean(cfg.debugLogging)
+    Boolean(cfg.debugLogging),
+    cfg.historyCutoffMinKeepMessages
   );
   const { clean } = view;
   const position = cfg.insertPosition || DEFAULT_SETTINGS.insertPosition;
@@ -20010,11 +20053,24 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
         draft.enabled = e.target.checked;
       },
     });
+    const historyMinKeepInput = el('input', {
+      className: 'jc-input',
+      type: 'number',
+      min: HISTORY_CUTOFF_MIN_KEEP_MIN,
+      max: HISTORY_CUTOFF_MIN_KEEP_MAX,
+      step: 1,
+      value: draft.historyCutoffMinKeepMessages,
+      disabled: draft.historyCutoffEnabled === false,
+      onInput: (e) => {
+        draft.historyCutoffMinKeepMessages = parseOptNum(e.target.value);
+      },
+    });
     const historyCheck = el('input', {
       type: 'checkbox',
       checked: draft.historyCutoffEnabled !== false,
       onChange: (e) => {
         draft.historyCutoffEnabled = e.target.checked;
+        historyMinKeepInput.disabled = !e.target.checked;
       },
     });
     const loreHintCheck = el('input', {
@@ -20154,6 +20210,16 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
       el('label', { className: 'jc-check' }, [
         historyCheck,
         '컨텍스트 한도에 가까워지면 최근 대화 약 20%부터 다시 누적 (저장된 대화는 유지)',
+      ]),
+      el('div', { className: 'jc-field', style: 'margin-left: 24px;' }, [
+        el('label', {
+          text: `대화 정리 후 최소 유지 과거 메시지 수 (${HISTORY_CUTOFF_MIN_KEEP_MIN}~${HISTORY_CUTOFF_MIN_KEEP_MAX} · 기본 ${HISTORY_CUTOFF_MIN_KEEP_MESSAGES} ≈ 4턴)`,
+        }),
+        historyMinKeepInput,
+        el('p', {
+          className: 'jc-help',
+          text: '대화 정리(컷오프) 후 최소한 이 개수만큼 최근 과거 메시지를 남깁니다(기본 8 = 유저·어시스턴트 약 4턴, 챕터형 프리셋은 절반 적용). 변경 사항은 기존 캐시를 보호하기 위해 이미 고정된 기준점은 유지한 채 다음 새 정리·롤오버부터 적용되며, 기본값(8)에서는 짧은 3회 연속 슬라이딩 창 최적화 시 최소 4개가 유지될 수 있습니다.',
+        }),
       ]),
       el('label', { className: 'jc-check' }, [
         blueprintCheck,
@@ -20449,6 +20515,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 ...DEFAULT_SETTINGS,
                 ...RECOMMENDED_300K_SETTINGS,
                 historyCutoffEnabled: settings.historyCutoffEnabled,
+                historyCutoffMinKeepMessages: settings.historyCutoffMinKeepMessages,
                 enabled,
                 apiProvider,
                 model,

@@ -962,3 +962,84 @@ test('v0.7.8-UI: reset confirmation popup blocks accidental clicks for current a
   await ctrl.closePanel();
   assert.equal(countModals(), 0);
 });
+
+test('v0.7.9-UI: historyCutoffMinKeepMessages setting input, disable toggle, 300K preserve, and default reset', async (t) => {
+  const data = new Map();
+  const api = {
+    pluginStorage: {
+      async getItem(k) { return data.has(k) ? data.get(k) : null; },
+      async setItem(k, v) { data.set(k, v); return true; },
+    },
+  };
+  const { ctrl, body, find } = panel(t, api);
+  const walk = (n) => [n, ...n.children.flatMap(walk)];
+  const findMinKeepInput = () => {
+    const field = walk(body).find(
+      (n) => n.className === 'jc-field' && n.children?.some((c) => c.textContent?.includes('대화 정리 후 최소 유지 과거 메시지 수'))
+    );
+    return field?.children?.find((c) => c.tag === 'input' && c.type === 'number') || null;
+  };
+  const findHistoryCheck = () => {
+    const lbl = walk(body).find(
+      (n) => n.className === 'jc-check' && n.children?.some((c) => c.textContent?.includes('최근 대화 약 20%'))
+    );
+    return lbl?.children?.find((c) => c.tag === 'input' && c.type === 'checkbox') || null;
+  };
+  const clickSave = () =>
+    walk(body).find((n) => n.tag === 'button' && n.textContent === '설정 저장').click();
+
+  await ctrl.openPanel();
+  // 1) Renders default 8 with min=6/max=100, clamps out-of-range low value 2 -> 6, and persists custom value 16
+  let inp = findMinKeepInput();
+  assert.ok(inp, 'historyCutoffMinKeepMessages input must render');
+  assert.equal(inp.value, '8');
+  assert.equal(Number(inp.min), 6);
+  assert.equal(Number(inp.max), 100);
+  assert.equal(inp.disabled, false);
+
+  inp.input({ target: { value: '2' } });
+  await clickSave();
+  assert.equal((await ctrl.getSettings()).historyCutoffMinKeepMessages, 6);
+  assert.equal(findMinKeepInput().value, '6');
+
+  findMinKeepInput().input({ target: { value: '16' } });
+  await clickSave();
+  assert.equal((await ctrl.getSettings()).historyCutoffMinKeepMessages, 16);
+  assert.equal(findMinKeepInput().value, '16');
+
+  // 2) Saving while historyCutoffEnabled is unchecked persists disabled state and custom numeric value across reopen
+  const histCheck = findHistoryCheck();
+  assert.ok(histCheck);
+  histCheck.change({ target: { checked: false } });
+  assert.equal(findMinKeepInput().disabled, true);
+  await clickSave();
+  await ctrl.closePanel();
+  await ctrl.openPanel();
+  assert.equal((await ctrl.getSettings()).historyCutoffEnabled, false);
+  assert.equal((await ctrl.getSettings()).historyCutoffMinKeepMessages, 16);
+  assert.equal(findMinKeepInput().disabled, true);
+  assert.equal(findMinKeepInput().value, '16');
+  findHistoryCheck().change({ target: { checked: true } });
+  await clickSave();
+  assert.equal((await ctrl.getSettings()).historyCutoffEnabled, true);
+  assert.equal(findMinKeepInput().disabled, false);
+
+  // 3) 300K preset preserves historyCutoffMinKeepMessages (16)
+  await find('추천 설정 초기화 (300K/60K)').click();
+  assert.equal((await ctrl.getSettings()).historyCutoffMinKeepMessages, 16);
+  assert.equal(findMinKeepInput().value, '16');
+
+  // 4) Clearing input and saving falls back to default 8
+  findMinKeepInput().input({ target: { value: '' } });
+  await clickSave();
+  assert.equal((await ctrl.getSettings()).historyCutoffMinKeepMessages, 8);
+  assert.equal(findMinKeepInput().value, '8');
+
+  // 5) Save custom 24 then default reset restores 8
+  findMinKeepInput().input({ target: { value: '24' } });
+  await clickSave();
+  assert.equal((await ctrl.getSettings()).historyCutoffMinKeepMessages, 24);
+  await find('기본값 복원').click();
+  assert.equal((await ctrl.getSettings()).historyCutoffMinKeepMessages, 8);
+  assert.equal(findMinKeepInput().value, '8');
+});

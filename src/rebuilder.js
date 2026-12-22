@@ -2246,7 +2246,8 @@ export async function processRequestTurn(args) {
     args.hostContextBudget,
     ready && cfg.historyCutoffEnabled !== false,
     originalHash,
-    Boolean(cfg.debugLogging)
+    Boolean(cfg.debugLogging),
+    cfg.historyCutoffMinKeepMessages
   );
   const { clean } = view;
   const position = cfg.insertPosition || DEFAULT_SETTINGS.insertPosition;

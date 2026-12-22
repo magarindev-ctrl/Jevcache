@@ -6,6 +6,9 @@ import {
   CUSTOM_PROVIDER_PRESETS,
   DEFAULT_SETTINGS,
   RECOMMENDED_300K_SETTINGS,
+  HISTORY_CUTOFF_MIN_KEEP_MESSAGES,
+  HISTORY_CUTOFF_MIN_KEEP_MIN,
+  HISTORY_CUTOFF_MIN_KEEP_MAX,
   getDefaultModelForProvider,
   normalizeCustomApiUrl,
   resolveApiProvider,
@@ -972,11 +975,24 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
         draft.enabled = e.target.checked;
       },
     });
+    const historyMinKeepInput = el('input', {
+      className: 'jc-input',
+      type: 'number',
+      min: HISTORY_CUTOFF_MIN_KEEP_MIN,
+      max: HISTORY_CUTOFF_MIN_KEEP_MAX,
+      step: 1,
+      value: draft.historyCutoffMinKeepMessages,
+      disabled: draft.historyCutoffEnabled === false,
+      onInput: (e) => {
+        draft.historyCutoffMinKeepMessages = parseOptNum(e.target.value);
+      },
+    });
     const historyCheck = el('input', {
       type: 'checkbox',
       checked: draft.historyCutoffEnabled !== false,
       onChange: (e) => {
         draft.historyCutoffEnabled = e.target.checked;
+        historyMinKeepInput.disabled = !e.target.checked;
       },
     });
     const loreHintCheck = el('input', {
@@ -1116,6 +1132,16 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
       el('label', { className: 'jc-check' }, [
         historyCheck,
         '컨텍스트 한도에 가까워지면 최근 대화 약 20%부터 다시 누적 (저장된 대화는 유지)',
+      ]),
+      el('div', { className: 'jc-field', style: 'margin-left: 24px;' }, [
+        el('label', {
+          text: `대화 정리 후 최소 유지 과거 메시지 수 (${HISTORY_CUTOFF_MIN_KEEP_MIN}~${HISTORY_CUTOFF_MIN_KEEP_MAX} · 기본 ${HISTORY_CUTOFF_MIN_KEEP_MESSAGES} ≈ 4턴)`,
+        }),
+        historyMinKeepInput,
+        el('p', {
+          className: 'jc-help',
+          text: '대화 정리(컷오프) 후 최소한 이 개수만큼 최근 과거 메시지를 남깁니다(기본 8 = 유저·어시스턴트 약 4턴, 챕터형 프리셋은 절반 적용). 변경 사항은 기존 캐시를 보호하기 위해 이미 고정된 기준점은 유지한 채 다음 새 정리·롤오버부터 적용되며, 기본값(8)에서는 짧은 3회 연속 슬라이딩 창 최적화 시 최소 4개가 유지될 수 있습니다.',
+        }),
       ]),
       el('label', { className: 'jc-check' }, [
         blueprintCheck,
@@ -1411,6 +1437,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 ...DEFAULT_SETTINGS,
                 ...RECOMMENDED_300K_SETTINGS,
                 historyCutoffEnabled: settings.historyCutoffEnabled,
+                historyCutoffMinKeepMessages: settings.historyCutoffMinKeepMessages,
                 enabled,
                 apiProvider,
                 model,
