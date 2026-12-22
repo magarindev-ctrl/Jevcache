@@ -367,6 +367,34 @@ test('baseline rerolls and isolated expected rebases suppress both low metrics',
   }
 });
 
+test('v0.7.6-m1: single prechat_cards_moved_to_chat rebase suppresses low-prefix auto-upload', async () => {
+  const pre = Array.from({ length: 4 }, (_, i) => ({
+    role: 'system',
+    content: `SYS_${i}: ` + 'Static rule. '.repeat(12),
+  }));
+  const card = {
+    role: 'user',
+    content: 'MOVED_CARD: ' + 'Substantial moved depth card content. '.repeat(55),
+  };
+  const opening = { role: 'assistant', removable: true, content: 'Opening scene. '.repeat(10) };
+  const u1 = { role: 'user', memo: 'u1', content: 'Turn 1' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'Reply 1' };
+  const u2 = { role: 'user', memo: 'u2', content: 'Turn 2' };
+  const post = [{ role: 'user', content: 'Post directive' }];
+
+  const { ctrl, sent } = fixture();
+  await ctrl.saveSettings({ autoUploadLogs: true, serverCacheTelemetry: false });
+  await ctrl.saveApiKey('local-only');
+  await ctrl.handleBeforeRequest([...pre, card, opening, u1, ...post]);
+  await ctrl.handleBeforeRequest([...pre, opening, u1, card, a1, u2, ...post]);
+  await flush();
+  const topLog = (await ctrl.getLogs())[0];
+  assert.equal(topLog.event, 'request.auto_rebase');
+  assert.equal(topLog.details.reason, 'prechat_cards_moved_to_chat');
+  assert.ok(topLog.details.diag.prefix.prefixCharPct < 80);
+  assert.equal(sent.length, 0);
+});
+
 test('one suspicious rebase still uploads on a low prefix', async () => {
   for (const mode of ['granted', 'disabled']) {
     const { send, sent } = await autoFixture(mode);

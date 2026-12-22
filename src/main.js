@@ -54,6 +54,8 @@ const EXPECTED_AUTO_REBASE_REASONS = new Set([
   'dynamic_lorebook_baseline_upgrade',
   'dynamic_lorebook_toggled',
   'insert_position_changed',
+  'prechat_cards_moved_to_chat',
+  'shifted_post_invalidated',
   'hook_order_stabilized',
 ]);
 

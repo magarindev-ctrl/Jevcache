@@ -52,6 +52,7 @@ import {
   validateTailPlan,
   getSlidingAnchor,
   collectVisibleUserDbHashes,
+  collectVisibleChatDbIds,
   frozenUserMatches,
   inspectPreservedHiddenUsers,
   detectReroll,
@@ -474,6 +475,7 @@ export function evaluatePreJevEpochReset({
   chatMeta = null,
   settings,
   postCountOverride = null,
+  shiftedPostInvalidated = false,
   nowMs = Date.now(),
 }) {
   if (!prevScopeState || !prevScopeState.ledger || !Array.isArray(prevScopeState.frozenSentPrefix)) {
@@ -541,6 +543,7 @@ export function evaluatePreJevEpochReset({
     if (
       !isBaselineShiftedSuffixTransition &&
       !rewrittenHistory?.growingMarkerShift &&
+      !rewrittenHistory?.anonOpeningMutated &&
       ledger.firstChatId &&
       currZone.part.firstChatId &&
       ledger.firstChatId !== currZone.part.firstChatId
@@ -622,6 +625,16 @@ export function evaluatePreJevEpochReset({
   const maxFrozenTurns = settings?.maxFrozenTurns ?? 12;
   if (ledger.frozenTurnCount >= maxFrozenTurns && ledger.turns.length > 0) {
     return { shouldReset: true, reason: 'frozen_turns_limit' };
+  }
+
+  // 3.5 Pre-chat depth cards moved into growing chat tail -> clean one-time baseline rebuild
+  if (diffSummary?.preChatMovedToChat?.count > 0) {
+    return { shouldReset: true, reason: 'prechat_cards_moved_to_chat' };
+  }
+
+  // 3.6 Previously adopted shifted post-chat suffix became invalid while frozen prefix omits it
+  if (shiftedPostInvalidated) {
+    return { shouldReset: true, reason: 'shifted_post_invalidated' };
   }
 
   // 4. Prefix change ratio exceeded threshold
@@ -820,6 +833,8 @@ const ROUTINE_RESET_REASONS = new Set([
   'dynamic_lorebook_toggled',
   'insert_position_changed',
   'lorebook_pool_limit',
+  'prechat_cards_moved_to_chat',
+  'shifted_post_invalidated',
   'history_cutoff',
 ]);
 
@@ -1115,6 +1130,106 @@ function extendSlidingPreChat(
     if (fp !== messageFingerprint(sealed) || cacheStamp(msg) !== cacheStamp(sealed)) break;
     basePre.push(cloneMessage(msg));
   }
+}
+
+function resolveUnabsorbedSlidingSplit(
+  basePre,
+  prevState,
+  rawList,
+  rawCurrPart,
+  history,
+  hoistToTop,
+  prevInsertedTailCount = countPreChatInsertedTailSlots(prevState.frozenTailSlots)
+) {
+  extendSlidingPreChat(
+    basePre,
+    prevState,
+    history.firstTrimmedPrevIdx,
+    hoistToTop,
+    prevInsertedTailCount
+  );
+  const expectedFrozenSplitIdx =
+    Number.isInteger(history.firstTrimmedPrevIdx) && history.firstTrimmedPrevIdx >= 0
+      ? history.firstTrimmedPrevIdx + prevInsertedTailCount
+      : -1;
+  if (
+    expectedFrozenSplitIdx <= basePre.length ||
+    basePre.length < prevInsertedTailCount
+  ) {
+    return { effectiveHistory: history, unabsorbed: false, reconciled: true };
+  }
+  if (!Number.isInteger(history.currSlidingStartIdx) || history.currSlidingStartIdx <= 0) {
+    return { effectiveHistory: history, unabsorbed: true, reconciled: false };
+  }
+  const absorbedPrevRawEnd = basePre.length - prevInsertedTailCount;
+  const unabsorbedPrevIds = new Set();
+  const unabsorbedPrevFps = new Set();
+  for (let i = absorbedPrevRawEnd; i < history.firstTrimmedPrevIdx; i++) {
+    const pm = prevState.lastRawMessages[i];
+    if (!pm) continue;
+    unabsorbedPrevIds.add(getTurnMessageId(pm, i));
+    unabsorbedPrevFps.add(messageFingerprint(pm));
+  }
+  const scanStart = Math.max(0, Math.min(rawCurrPart.chatStart, absorbedPrevRawEnd));
+  let pullBackCurrIdx = -1;
+  for (let j = scanStart; j < history.currSlidingStartIdx; j++) {
+    const cm = rawList[j];
+    if (!cm) continue;
+    if (
+      unabsorbedPrevIds.has(getTurnMessageId(cm, j)) ||
+      unabsorbedPrevFps.has(messageFingerprint(cm))
+    ) {
+      pullBackCurrIdx = j;
+      break;
+    }
+  }
+  if (pullBackCurrIdx >= 0 && pullBackCurrIdx < history.currSlidingStartIdx) {
+    return {
+      effectiveHistory: {
+        ...history,
+        firstTrimmedPrevIdx: absorbedPrevRawEnd,
+        currSlidingStartIdx: pullBackCurrIdx,
+      },
+      unabsorbed: true,
+      reconciled: true,
+    };
+  }
+  return { effectiveHistory: history, unabsorbed: true, reconciled: false };
+}
+
+function canTrimShiftedSuffixFromFrozenPrefix(prevState, shiftedPostCount, hoistToTop) {
+  const prevPostLen = prevState?.lastPostMessages?.length || 0;
+  if (prevPostLen >= shiftedPostCount) return true;
+  if (
+    !prevState ||
+    prevState.ledger?.turns?.length !== 0 ||
+    (prevState.frozenTailSlots?.length || 0) > 0 ||
+    !Array.isArray(prevState.frozenSentPrefix) ||
+    !Array.isArray(prevState.lastRawMessages)
+  ) {
+    return false;
+  }
+  const rawStart = prevState.lastRawMessages.length - shiftedPostCount;
+  if (
+    rawStart <= 0 ||
+    prevState.frozenSentPrefix.length !== prevState.lastRawMessages.length - prevPostLen
+  ) {
+    return false;
+  }
+  const frozenSlice = prevState.frozenSentPrefix.slice(rawStart);
+  const rawSlice = prevState.lastRawMessages.slice(
+    rawStart,
+    prevState.lastRawMessages.length - prevPostLen
+  );
+  const sealedRaw = sealPostPreChatSystemRoles(rawSlice, hoistToTop).messages;
+  return (
+    frozenSlice.length === sealedRaw.length &&
+    frozenSlice.every(
+      (fm, i) =>
+        messageFingerprint(fm) === messageFingerprint(sealedRaw[i]) &&
+        cacheStamp(fm) === cacheStamp(sealedRaw[i])
+    )
+  );
 }
 
 function createJevTracker() {
@@ -2650,6 +2765,7 @@ export async function processRequestTurn(args) {
     }
     state.lorebookIsolatedBaseline = false;
     state.lastUserDbHashes = collectVisibleUserDbHashes(clean, chatMeta);
+    state.lastVisibleChatIds = collectVisibleChatDbIds(clean, chatMeta);
     syncRetainedChatCacheBreakpoints(
       state.frozenSentPrefix,
       state.frozenPreChat.length,
@@ -2718,6 +2834,7 @@ export async function processRequestTurn(args) {
   }
 
   state.lastUserDbHashes = collectVisibleUserDbHashes(clean, chatMeta);
+  state.lastVisibleChatIds = collectVisibleChatDbIds(clean, chatMeta);
   syncRetainedChatCacheBreakpoints(
     prefix,
     preLen,
@@ -3169,17 +3286,77 @@ async function processTurnCore({
         prevScopeState.detectedPostCount || 0,
         chatMessageIds
       );
+    const prevContDetectedPost = Number(prevScopeState.detectedPostCount || 0);
+    const prevContNaturalPost = Math.max(
+      0,
+      prevScopeState.lastRawMessages.length - prevRawPart.postChatStart
+    );
+    if (
+      fixed == null &&
+      prevRawPart.fixedPostCount == null &&
+      prevContDetectedPost > 0 &&
+      prevContDetectedPost > Math.max(contPostCount || 0, prevContNaturalPost)
+    ) {
+      return {
+        outcome: 'continue_transient',
+        reason: 'continue_passthrough_unchanged_state',
+        messages: cloneMessages(originalMessages || rawList),
+        nextScopeState: prevScopeState,
+        prefixPreserved: false,
+        jevResult: null,
+      };
+    }
     const contHistory = detectRewrittenHistory(
       prevScopeState.lastRawMessages,
       rawList,
       chatMessageIds,
-      { liveChatMessageIds, chatMeta, postCountOverride: contPostCount || null }
+      {
+        liveChatMessageIds,
+        chatMeta,
+        prevState: prevScopeState,
+        prevStoreMessageCount: prevScopeState.lastStoreMessageCount,
+        postCountOverride: contPostCount || null,
+      }
     );
+    let effectiveContHistory = contHistory;
+    let contBasePre = null;
+    if (
+      contHistory.frontTrimmedCount > 0 &&
+      contHistory.midDeletedCount === 0 &&
+      !contHistory.chatCleared
+    ) {
+      const contInsertedTailCount = countPreChatInsertedTailSlots(prevScopeState.frozenTailSlots);
+      contBasePre = cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds));
+      const evictedAt = contBasePre.findIndex(
+        (m) => typeof m?.memo === 'string' && contHistory.frontTrimmedIds.has(m.memo.trim())
+      );
+      if (evictedAt >= 0) contBasePre.length = evictedAt;
+      const splitAdj = resolveUnabsorbedSlidingSplit(
+        contBasePre,
+        prevScopeState,
+        rawList,
+        rawCurrPart,
+        contHistory,
+        hoistToTop,
+        contInsertedTailCount
+      );
+      if (splitAdj.unabsorbed && !splitAdj.reconciled) {
+        return {
+          outcome: 'continue_transient',
+          reason: 'continue_passthrough_unchanged_state',
+          messages: cloneMessages(originalMessages || rawList),
+          nextScopeState: prevScopeState,
+          prefixPreserved: false,
+          jevResult: null,
+        };
+      }
+      effectiveContHistory = splitAdj.effectiveHistory;
+    }
     const fast = checkFastPath(
       prevScopeState.lastRawMessages,
       rawList,
       chatMessageIds,
-      contHistory,
+      effectiveContHistory,
       contPostCount || null,
       chatMeta
     );
@@ -3219,11 +3396,8 @@ async function processTurnCore({
     }
     if (fast.isFastPath && !(fast.slidingWindow && prevScopeState.preservedHiddenUsers?.length)) {
       const basePrefix = fast.slidingWindow
-        ? cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
+        ? contBasePre || cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds))
         : cloneMessages(prevScopeState.frozenSentPrefix);
-      if (fast.slidingWindow) {
-        extendSlidingPreChat(basePrefix, prevScopeState, contHistory.firstTrimmedPrevIdx, hoistToTop);
-      }
       const contPlan =
         tailOptEnabled &&
         contTailPostCount > 0 &&
@@ -3294,6 +3468,7 @@ async function processTurnCore({
       };
     }
     if (
+      contHistory.anonOpeningMutated ||
       isolated ||
       prevScopeState.preservedHiddenUsers?.length ||
       prevScopeState.historyCutoff?.mixed ||
@@ -3420,6 +3595,7 @@ async function processTurnCore({
         : null,
       preservedHiddenUsers: prevScopeState.beforeLastTurn.preservedHiddenUsers,
       lastUserDbHashes: prevScopeState.beforeLastTurn.lastUserDbHashes,
+      lastVisibleChatIds: prevScopeState.beforeLastTurn.lastVisibleChatIds,
       ledger: JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.ledger)),
       beforeLastTurn: prevScopeState.beforeLastTurn,
     };
@@ -3429,6 +3605,7 @@ async function processTurnCore({
   const snapshotBeforeThisTurn = {
     preservedHiddenUsers: workingPrev.preservedHiddenUsers,
     lastUserDbHashes: workingPrev.lastUserDbHashes,
+    lastVisibleChatIds: workingPrev.lastVisibleChatIds,
     lorebookPool: workingPrev.lorebookPool
       ? JSON.parse(JSON.stringify(workingPrev.lorebookPool))
       : null,
@@ -3504,10 +3681,7 @@ async function processTurnCore({
     } else {
       const shiftedPost = detectShiftedPostSuffix(workingPrev.lastRawMessages, rawList, chatMessageIds);
       if (shiftedPost.postCount > naturalPostCount) {
-        const canAdoptCleanly =
-          workingPrev.ledger.turns.length === 0 ||
-          (workingPrev.lastPostMessages?.length || 0) >= shiftedPost.postCount;
-        if (canAdoptCleanly) {
+        if (canTrimShiftedSuffixFromFrozenPrefix(workingPrev, shiftedPost.postCount, hoistToTop)) {
           detectedShiftedPostCount = shiftedPost.postCount;
         }
       }
@@ -3540,6 +3714,20 @@ async function processTurnCore({
   const effectivePostCount =
     fixed > 0 ? fixed : Math.max(detectedShiftedPostCount, lockedTailPlanPostCount);
   const postCountOverride = effectivePostCount > 0 ? effectivePostCount : null;
+  const prevPartForBoundary =
+    workingPrev === prevScopeState
+      ? prevRawPart
+      : partitionMessages(workingPrev.lastRawMessages, chatMessageIds, chatMeta);
+  const prevNaturalPostCount = Math.max(
+    0,
+    workingPrev.lastRawMessages.length - prevPartForBoundary.postChatStart
+  );
+  const shiftedPostInvalidated = Boolean(
+    fixed == null &&
+      prevPartForBoundary.fixedPostCount == null &&
+      prevDetectedPost > 0 &&
+      prevDetectedPost > Math.max(effectivePostCount, prevNaturalPostCount)
+  );
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
   const rewrittenHistory = detectSlidingHistory(workingPrev, postCountOverride);
@@ -3551,6 +3739,7 @@ async function processTurnCore({
     };
   }
 
+  let effectiveHistory = rewrittenHistory;
   const prevInsertedTailCount = countPreChatInsertedTailSlots(workingPrev.frozenTailSlots);
   if (
     rewrittenHistory.frontTrimmedCount > 0 &&
@@ -3561,25 +3750,26 @@ async function processTurnCore({
       (m) => typeof m?.memo === 'string' && rewrittenHistory.frontTrimmedIds.has(m.memo.trim())
     );
     if (evictedAt >= 0) workingFrozenPreChat.length = evictedAt;
-    extendSlidingPreChat(
+    effectiveHistory = resolveUnabsorbedSlidingSplit(
       workingFrozenPreChat,
       workingPrev,
-      rewrittenHistory.firstTrimmedPrevIdx,
+      rawList,
+      rawCurrPart,
+      rewrittenHistory,
       hoistToTop,
       prevInsertedTailCount
-    );
+    ).effectiveHistory;
   }
 
   let workingFrozenSentPrefix = cloneMessages(workingPrev.frozenSentPrefix);
   // On the baseline -> Turn 1 transition when a shifted post-chat suffix is first detected,
   // trim those trailing suffix messages off the baseline frozenSentPrefix so they stay cleanly
   // in `postMessages` and never sit frozen in the middle of subsequent turns!
+  const prevPostLen = workingPrev.lastPostMessages?.length || 0;
   if (
     detectedShiftedPostCount > 0 &&
-    workingPrev.ledger.turns.length === 0 &&
-    (workingPrev.lastPostMessages?.length || 0) < detectedShiftedPostCount &&
-    workingFrozenSentPrefix.length === workingPrev.lastRawMessages.length &&
-    workingFrozenSentPrefix.length > detectedShiftedPostCount
+    prevPostLen < detectedShiftedPostCount &&
+    canTrimShiftedSuffixFromFrozenPrefix(workingPrev, detectedShiftedPostCount, hoistToTop)
   ) {
     workingFrozenSentPrefix = workingFrozenSentPrefix.slice(
       0,
@@ -3599,16 +3789,16 @@ async function processTurnCore({
 
   const currPreChatSplitIdx =
     isSlidingWindow &&
-    Number.isInteger(rewrittenHistory.currSlidingStartIdx) &&
-    rewrittenHistory.currSlidingStartIdx >= 0
-      ? rewrittenHistory.currSlidingStartIdx
+    Number.isInteger(effectiveHistory.currSlidingStartIdx) &&
+    effectiveHistory.currSlidingStartIdx >= 0
+      ? effectiveHistory.currSlidingStartIdx
       : null;
 
   const prevZone = extractPrefixZone(
     workingPrev.lastRawMessages,
     chatMessageIds,
-    isSlidingWindow && Number.isInteger(rewrittenHistory.firstTrimmedPrevIdx)
-      ? rewrittenHistory.firstTrimmedPrevIdx
+    isSlidingWindow && Number.isInteger(effectiveHistory.firstTrimmedPrevIdx)
+      ? effectiveHistory.firstTrimmedPrevIdx
       : null,
     null,
     postCountOverride
@@ -3639,7 +3829,7 @@ async function processTurnCore({
     workingPrev.lastRawMessages,
     rawList,
     chatMessageIds,
-    rewrittenHistory,
+    effectiveHistory,
     postCountOverride,
     chatMeta
   );
@@ -3946,6 +4136,7 @@ async function processTurnCore({
       nativePost: nativePostCount,
       lockedTailPost: lockedTailPlanPostCount,
       ...(rewrittenHistory.growingMarkerShift ? { growingMarkerShift: true } : {}),
+      ...(rewrittenHistory.anonOpeningMutated ? { anonOpeningMutated: true } : {}),
       promotedSystem: Number(workingPrev.promotedSystemCount || 0),
       hoistedSystem: Number(workingPrev.hoistedSystemCount || 0),
       ...(totalSealedSystem > 0 ? { sealedTailSystem: totalSealedSystem } : {}),
@@ -3970,6 +4161,9 @@ async function processTurnCore({
             changeRatio: Number((diffSum.changeRatio || 0).toFixed(4)),
             ...(diffSum.shiftedTailInPrefix > 0
               ? { shiftedTailInPrefix: diffSum.shiftedTailInPrefix }
+              : {}),
+            ...(diffSum.preChatMovedToChat
+              ? { preChatMovedToChat: diffSum.preChatMovedToChat }
               : {}),
             ...(settings?.debugLogging !== false && diffSum.interiorMovedExact > 0
               ? { interiorMovedExact: diffSum.interiorMovedExact }
@@ -4009,6 +4203,7 @@ async function processTurnCore({
       chatMeta,
       settings,
       postCountOverride,
+      shiftedPostInvalidated,
       nowMs,
     });
     if (preReset.shouldReset) {
@@ -4057,6 +4252,7 @@ async function processTurnCore({
         jevResult: finalizeJevTracker(opt.jevTracker || jevTracker),
         diag: {
           ...buildDiag(),
+          preChatCount: fresh.frozenPreChat.length,
           ...(preReset.ledgerEvict && { ledgerEvict: preReset.ledgerEvict }),
           promotedSystem: fresh.promotedSystemCount || 0,
           hoistedSystem: fresh.hoistedSystemCount || 0,
@@ -4072,7 +4268,8 @@ async function processTurnCore({
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
     if (
       ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
-        rewrittenHistory.growingMarkerShift) &&
+        rewrittenHistory.growingMarkerShift ||
+        rewrittenHistory.anonOpeningMutated) &&
       currZone.part.firstChatId
     ) {
       nextLedger.firstChatId = currZone.part.firstChatId;
@@ -4218,10 +4415,11 @@ async function processTurnCore({
     chatMessageIds,
     chatMeta,
     lorebookHints,
-    hiddenLiveChatIds: rewrittenHistory.hiddenLiveChatIds,
-    frontTrimmedIds: isSlidingWindow ? rewrittenHistory.frontTrimmedIds : new Set(),
-    prevPreChatSplitIdx: isSlidingWindow ? rewrittenHistory.firstTrimmedPrevIdx : null,
+    hiddenLiveChatIds: effectiveHistory.hiddenLiveChatIds,
+    frontTrimmedIds: isSlidingWindow ? effectiveHistory.frontTrimmedIds : new Set(),
+    prevPreChatSplitIdx: isSlidingWindow ? effectiveHistory.firstTrimmedPrevIdx : null,
     currPreChatSplitIdx,
+    anonOpeningMutated: Boolean(effectiveHistory.anonOpeningMutated),
     postCountOverride,
     debugLogging: settings?.debugLogging !== false,
   });
@@ -4306,6 +4504,7 @@ async function processTurnCore({
     chatMeta,
     settings,
     postCountOverride,
+    shiftedPostInvalidated,
     nowMs,
   });
 
@@ -4360,6 +4559,7 @@ async function processTurnCore({
       },
       diag: {
         ...buildDiag(diffSummary),
+        preChatCount: fresh.frozenPreChat.length,
         ...(preReset.ledgerEvict && { ledgerEvict: preReset.ledgerEvict }),
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
@@ -4378,7 +4578,8 @@ async function processTurnCore({
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
     if (
       ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
-        rewrittenHistory.growingMarkerShift) &&
+        rewrittenHistory.growingMarkerShift ||
+        rewrittenHistory.anonOpeningMutated) &&
       currZone.part.firstChatId
     ) {
       nextLedger.firstChatId = currZone.part.firstChatId;
@@ -4611,6 +4812,7 @@ async function processTurnCore({
       jevResult: finalizeJevTracker(jevTracker),
       diag: {
         ...buildDiag(diffSummary),
+        preChatCount: fresh.frozenPreChat.length,
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
         ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
@@ -4636,7 +4838,8 @@ async function processTurnCore({
   const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
   if (
     ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
-      rewrittenHistory.growingMarkerShift) &&
+      rewrittenHistory.growingMarkerShift ||
+      rewrittenHistory.anonOpeningMutated) &&
     currZone.part.firstChatId
   ) {
     nextLedger.firstChatId = currZone.part.firstChatId;
@@ -4899,6 +5102,7 @@ async function processTurnCore({
       diag: {
         ...diag,
         ...deltaDiag,
+        preChatCount: fresh.frozenPreChat.length,
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
         ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),

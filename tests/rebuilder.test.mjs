@@ -7950,6 +7950,1118 @@ test('v0.7.5-M3: active history_cutoff defers pending rebuild during auth cooldo
   assert.equal(r5.nextScopeState.authFailCooldownUntil, undefined);
 });
 
+test('v0.7.6-P2-1: preChat depth cards moving into growing chat tail trigger clean one-time baseline rebuild without duplication', async () => {
+  const pre = Array.from({ length: 8 }, (_, i) => ({
+    role: 'system',
+    content: `SYS_BASE_${i}: ` + 'Static instruction block. '.repeat(25),
+  }));
+  const cards = Array.from({ length: 7 }, (_, i) => ({
+    role: 'user',
+    content: `DEPTH_CARD_${i}: ` + `World context payload ${i}. `.repeat(35),
+  }));
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3']);
+  const post = Array.from({ length: 5 }, (_, i) => ({
+    role: 'user',
+    content: `POST_${i}: output directive`,
+  }));
+  const opening = { role: 'assistant', removable: true, content: 'Opening greeting scene. '.repeat(12) };
+  const baseMsgs = [
+    ...pre,
+    ...cards,
+    opening,
+    { role: 'user', memo: 'u1', content: 'First player prompt' },
+    ...post,
+  ];
+  const turn1Msgs = [
+    ...pre,
+    opening,
+    { role: 'user', memo: 'u1', content: 'First player prompt' },
+    ...cards,
+    { role: 'assistant', memo: 'a1', content: 'Assistant turn one reply. '.repeat(20) },
+    { role: 'user', memo: 'u2', content: 'Second player prompt' },
+    ...post,
+  ];
+
+  // Case A: contiguous 7 depth cards move from preChat into growing tail -> clean baseline rebuild
+  const r0 = await processRequestTurn({
+    scopeKey: 'v076-p2-1-contiguous',
+    currRawMessages: baseMsgs,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 1 },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'v076-p2-1-contiguous',
+    currRawMessages: turn1Msgs,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 3 },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'auto_rebase');
+  assert.equal(r1.reason, 'prechat_cards_moved_to_chat');
+  assert.equal(r1.diag.preChatMovedToChat?.count, 7);
+  assert.equal(r1.diag.preChatCount, 8);
+  assert.equal(r1.diag.jevCallsUsed, 0);
+  assert.equal(r1.messages.length, turn1Msgs.length);
+  for (const card of cards) {
+    assert.equal(r1.messages.filter((m) => m.content === card.content).length, 1);
+  }
+
+  // Turn 2 normal append keeps prefixPreserved and zero card duplication
+  const turn2Msgs = [
+    ...pre,
+    opening,
+    { role: 'user', memo: 'u1', content: 'First player prompt' },
+    ...cards,
+    { role: 'assistant', memo: 'a1', content: 'Assistant turn one reply. '.repeat(20) },
+    { role: 'user', memo: 'u2', content: 'Second player prompt' },
+    { role: 'assistant', memo: 'a2', content: 'Assistant turn two reply. '.repeat(20) },
+    { role: 'user', memo: 'u3', content: 'Third player prompt' },
+    ...post,
+  ];
+  const r2 = await processRequestTurn({
+    scopeKey: 'v076-p2-1-contiguous',
+    currRawMessages: turn2Msgs,
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 5 },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 3000,
+  });
+  assert.equal(r2.prefixPreserved, true);
+  for (const card of cards) {
+    assert.equal(r2.messages.filter((m) => m.content === card.content).length, 1);
+  }
+
+  // Case B: split cards around a1 still detected cleanly
+  const turn1Split = [
+    ...pre,
+    opening,
+    { role: 'user', memo: 'u1', content: 'First player prompt' },
+    ...cards.slice(0, 4),
+    { role: 'assistant', memo: 'a1', content: 'Assistant turn one reply. '.repeat(20) },
+    ...cards.slice(4),
+    { role: 'user', memo: 'u2', content: 'Second player prompt' },
+    ...post,
+  ];
+  const rs = await processRequestTurn({
+    scopeKey: 'v076-p2-1-split',
+    currRawMessages: turn1Split,
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 3 },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 2000,
+  });
+  assert.equal(rs.outcome, 'auto_rebase');
+  assert.equal(rs.reason, 'prechat_cards_moved_to_chat');
+  assert.equal(rs.diag.preChatMovedToChat?.count, 7);
+  assert.equal(rs.messages.length, turn1Split.length);
+
+  // Negative control 1: tiny 10-char separator card does NOT trigger prechat_cards_moved_to_chat
+  const tinyCard = { role: 'user', content: '----------' };
+  const t0 = await processRequestTurn({
+    scopeKey: 'v076-p2-1-tiny',
+    currRawMessages: [
+      ...pre,
+      tinyCard,
+      opening,
+      { role: 'user', memo: 'u1', content: 'First player prompt' },
+      ...post,
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 1 },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 1000,
+  });
+  const t1 = await processRequestTurn({
+    scopeKey: 'v076-p2-1-tiny',
+    currRawMessages: [
+      ...pre,
+      opening,
+      { role: 'user', memo: 'u1', content: 'First player prompt' },
+      tinyCard,
+      { role: 'assistant', memo: 'a1', content: 'Assistant turn one reply.' },
+      { role: 'user', memo: 'u2', content: 'Second player prompt' },
+      ...post,
+    ],
+    prevScopeState: t0.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 3 },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 2000,
+  });
+  assert.notEqual(t1.reason, 'prechat_cards_moved_to_chat');
+
+  // Negative control 2: card still present in preChat (duplicated, not moved) does NOT trigger
+  const d1 = await processRequestTurn({
+    scopeKey: 'v076-p2-1-dup',
+    currRawMessages: [
+      ...pre,
+      ...cards,
+      opening,
+      { role: 'user', memo: 'u1', content: 'First player prompt' },
+      ...cards,
+      { role: 'assistant', memo: 'a1', content: 'Assistant turn one reply. '.repeat(20) },
+      { role: 'user', memo: 'u2', content: 'Second player prompt' },
+      ...post,
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 3 },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 2000,
+  });
+  assert.notEqual(d1.reason, 'prechat_cards_moved_to_chat');
+});
+
+test('v0.7.6-M3/m2: moved preChat card triggers clean rebuild even when same-role replacement occupies its slot and reports fresh preChatCount', async () => {
+  const pre = Array.from({ length: 8 }, (_, i) => ({
+    role: 'system',
+    content: `SYS_BASE_${i}: ` + 'Static instruction block. '.repeat(25),
+  }));
+  const movedCard = {
+    role: 'user',
+    content: 'MOVED_DEPTH_CARD: ' + 'Substantial world state card text. '.repeat(65),
+  };
+  const replacementCard = {
+    role: 'user',
+    content: 'NEW_LOREBOOK_SLOT: ' + 'Fresh replacement rule at same index. '.repeat(25),
+  };
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+  const post = [{ role: 'user', content: 'Final output directive' }];
+  const opening = { role: 'assistant', removable: true, content: 'Opening greeting scene. '.repeat(12) };
+
+  const r0 = await processRequestTurn({
+    scopeKey: 'v076-m3',
+    currRawMessages: [
+      ...pre,
+      movedCard,
+      opening,
+      { role: 'user', memo: 'u1', content: 'First player prompt' },
+      ...post,
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 1 },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'v076-m3',
+    currRawMessages: [
+      ...pre,
+      replacementCard,
+      opening,
+      { role: 'user', memo: 'u1', content: 'First player prompt' },
+      movedCard,
+      { role: 'assistant', memo: 'a1', content: 'Assistant reply one. '.repeat(20) },
+      { role: 'user', memo: 'u2', content: 'Second player prompt' },
+      ...post,
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 3 },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'auto_rebase');
+  assert.equal(r1.reason, 'prechat_cards_moved_to_chat');
+  assert.equal(r1.diag.preChatMovedToChat?.count, 1);
+  assert.equal(r1.diag.preChatCount, 9);
+  assert.equal(r1.messages.filter((m) => m.content === movedCard.content).length, 1);
+  assert.equal(r1.messages.filter((m) => m.content === replacementCard.content).length, 1);
+});
+
+test('v0.7.6-B1: anonymous chat with minor opening edit and moving depth card preserves assistant reply and avoids duplication', async () => {
+  const pre = Array.from({ length: 8 }, (_, i) => ({
+    role: 'system',
+    content: `SYS_${i}: ` + 'Static system rule text. '.repeat(35),
+  }));
+  const openingBefore = 'The adventure begins... '.repeat(11) + ' [aging-tag-that-will-be-stripped] ' + 'Everyone was silent. '.repeat(23);
+  const openingAfter = 'The adventure begins... '.repeat(11) + ' ' + 'Everyone was silent. '.repeat(23);
+  const depth = { role: 'system', content: 'World lore ' + 'A large block of context. '.repeat(24) };
+  const u1 = { role: 'user', removable: true, content: 'User turn 1 go on.' };
+  const a1 = { role: 'assistant', removable: true, content: 'Assistant reply 1. ' + 'Scene description. '.repeat(21) };
+  const u2 = { role: 'user', removable: true, content: 'User turn 2 go on.' };
+  const a2 = { role: 'assistant', removable: true, content: 'Assistant reply 2. ' + 'Unique plot twist. '.repeat(21) };
+  const u3 = { role: 'user', removable: true, content: 'User turn 3 go on.' };
+  const a3 = { role: 'assistant', removable: true, content: 'Assistant reply 3. ' + 'Follow-up detail. '.repeat(21) };
+  const u4 = { role: 'user', removable: true, content: 'User turn 4 go on.' };
+
+  for (const post of [[], [{ role: 'user', content: 'Final output directive' }]]) {
+    for (const action of ['ignore_keep_frozen', 'relocate_to_tail']) {
+      const r0 = await processRequestTurn({
+        scopeKey: `v076-b1-${post.length}-${action}`,
+        currRawMessages: [...pre, { role: 'assistant', removable: true, content: openingBefore }, u1, a1, depth, u2, ...post],
+        prevScopeState: null,
+        chatMessageIds: new Set(),
+        chatMeta: { storeMessageCount: 4 },
+        settings: { ...DEFAULT_SETTINGS },
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: makeMockJev({ action }),
+        nowMs: 1000,
+      });
+      const r1 = await processRequestTurn({
+        scopeKey: `v076-b1-${post.length}-${action}`,
+        currRawMessages: [...pre, { role: 'assistant', removable: true, content: openingAfter }, u1, a1, u2, a2, depth, u3, ...post],
+        prevScopeState: r0.nextScopeState,
+        chatMessageIds: new Set(),
+        chatMeta: { storeMessageCount: 6 },
+        settings: { ...DEFAULT_SETTINGS },
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: makeMockJev({ action }),
+        nowMs: 2000,
+      });
+      assert.equal(r1.diag.frontTrimmed, 0);
+      assert.equal(r1.diag.anonOpeningMutated, true);
+      assert.ok(r1.messages.some((m) => m.role === 'assistant' && m.content === a2.content));
+      assert.equal(r1.messages.filter((m) => m.content === u2.content).length, 1);
+      assert.equal(r1.messages.filter((m) => m.content === depth.content).length, 1);
+
+      const r2 = await processRequestTurn({
+        scopeKey: `v076-b1-${post.length}-${action}`,
+        currRawMessages: [...pre, { role: 'assistant', removable: true, content: openingAfter }, u1, a1, u2, a2, u3, a3, depth, u4, ...post],
+        prevScopeState: r1.nextScopeState,
+        chatMessageIds: new Set(),
+        chatMeta: { storeMessageCount: 8 },
+        settings: { ...DEFAULT_SETTINGS },
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: makeMockJev({ action }),
+        nowMs: 3000,
+      });
+      assert.ok(r2.messages.some((m) => m.role === 'assistant' && m.content === a2.content));
+      assert.equal(r2.messages.filter((m) => m.content === u2.content).length, 1);
+      assert.equal(r2.messages.filter((m) => m.content === depth.content).length, 1);
+    }
+  }
+});
+
+test('v0.7.6-M1: split-window sliding after anon opening aging retains unabsorbed opening exactly once', async () => {
+  const pre = Array.from({ length: 8 }, (_, i) => ({
+    role: 'system',
+    content: `SYS_${i}: ` + 'Static system rule text. '.repeat(30),
+  }));
+  const openingBefore = 'A'.repeat(247) + ' [aging-tag-that-will-be-stripped] ' + 'B'.repeat(492);
+  const openingAfter = 'A'.repeat(247) + ' ' + 'B'.repeat(492);
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5']);
+  const post = [{ role: 'user', content: 'Final output directive' }];
+  const u = (i) => ({ role: 'user', memo: `u${i}`, removable: true, content: `User turn ${i}` });
+  const a = (i) => ({ role: 'assistant', memo: `a${i}`, removable: true, content: `Assistant reply ${i}. `.repeat(30) });
+
+  for (const action of ['ignore_keep_frozen', 'relocate_to_tail']) {
+    const r0 = await processRequestTurn({
+      scopeKey: `v076-m1-${action}`,
+      currRawMessages: [...pre, { role: 'assistant', removable: true, content: openingBefore }, u(1), a(1), u(2), ...post],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      chatMeta: { storeMessageCount: 3, allChatIds: chatIds, disabledChatIds: new Set() },
+      settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ action }),
+      nowMs: 1000,
+    });
+    const r1 = await processRequestTurn({
+      scopeKey: `v076-m1-${action}`,
+      currRawMessages: [...pre, { role: 'assistant', removable: true, content: openingAfter }, u(1), a(1), u(2), a(2), u(3), ...post],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: chatIds,
+      chatMeta: { storeMessageCount: 5, allChatIds: chatIds, disabledChatIds: new Set() },
+      settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ action }),
+      nowMs: 2000,
+    });
+    assert.equal(r1.diag.anonOpeningMutated, true);
+
+    const r2 = await processRequestTurn({
+      scopeKey: `v076-m1-${action}`,
+      currRawMessages: [...pre, { role: 'assistant', removable: true, content: openingAfter }, u(2), a(2), u(3), a(3), u(4), ...post],
+      prevScopeState: r1.nextScopeState,
+      chatMessageIds: chatIds,
+      chatMeta: { storeMessageCount: 7, allChatIds: chatIds, disabledChatIds: new Set() },
+      settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ action }),
+      nowMs: 3000,
+    });
+    assert.equal(r2.messages.filter((m) => m.role === 'assistant' && m.content === openingAfter).length, 1);
+    assert.equal(r2.messages.some((m) => m.memo === 'u1' || m.memo === 'a1'), false);
+
+    const r3 = await processRequestTurn({
+      scopeKey: `v076-m1-${action}`,
+      currRawMessages: [...pre, { role: 'assistant', removable: true, content: openingAfter }, u(2), a(2), u(3), a(3), u(4), a(4), u(5), ...post],
+      prevScopeState: r2.nextScopeState,
+      chatMessageIds: chatIds,
+      chatMeta: { storeMessageCount: 9, allChatIds: chatIds, disabledChatIds: new Set() },
+      settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ action }),
+      nowMs: 4000,
+    });
+    assert.equal(r3.messages.filter((m) => m.role === 'assistant' && m.content === openingAfter).length, 1);
+    assert.equal(r3.messages.some((m) => m.memo === 'u1' || m.memo === 'a1'), false);
+  }
+});
+
+test('v0.7.6-M2: deleted memo-only historical user triggers past_chat_deleted even alongside minor anon opening aging', async () => {
+  const pre = Array.from({ length: 8 }, (_, i) => ({
+    role: 'system',
+    content: `SYS_${i}: ` + 'Static system rule text. '.repeat(30),
+  }));
+  const openingBefore = 'A'.repeat(247) + ' [aging-tag-that-will-be-stripped] ' + 'B'.repeat(492);
+  const openingAfter = 'A'.repeat(247) + ' ' + 'B'.repeat(492);
+  const post = [{ role: 'user', content: 'Final output directive' }];
+  // Memo-only historical user (NO removable: true)
+  const u1 = { role: 'user', memo: 'u1', content: 'Deleted historical player turn secret' };
+  const a1 = { role: 'assistant', memo: 'a1', removable: true, content: 'Assistant reply 1. '.repeat(20) };
+  const u2 = { role: 'user', memo: 'u2', removable: true, content: 'User turn 2' };
+  const a2 = { role: 'assistant', memo: 'a2', removable: true, content: 'Assistant reply 2. '.repeat(20) };
+  const u3 = { role: 'user', memo: 'u3', removable: true, content: 'User turn 3' };
+  const a3 = { role: 'assistant', memo: 'a3', removable: true, content: 'Assistant reply 3. '.repeat(20) };
+  const u4 = { role: 'user', memo: 'u4', removable: true, content: 'User turn 4' };
+
+  const prevIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3']);
+  const prevHashes = new Map([
+    ['u1', hashText(u1.content)],
+    ['u2', hashText(u2.content)],
+    ['u3', hashText(u3.content)],
+  ]);
+  const r0 = await processRequestTurn({
+    scopeKey: 'v076-m2',
+    currRawMessages: [...pre, { role: 'assistant', removable: true, content: openingBefore }, u1, a1, u2, a2, u3, ...post],
+    prevScopeState: null,
+    chatMessageIds: prevIds,
+    chatMeta: {
+      storeMessageCount: 5,
+      allChatIds: prevIds,
+      disabledChatIds: new Set(),
+      chatIdToHash: prevHashes,
+      chatIdToIndex: new Map([['u1', 0], ['a1', 1], ['u2', 2], ['a2', 3], ['u3', 4]]),
+    },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 1000,
+  });
+
+  // Store deletes u1 while adding a3 and u4 (count 5 -> 6) and opening ages
+  const currIds = new Set(['a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const currHashes = new Map([
+    ['u2', hashText(u2.content)],
+    ['u3', hashText(u3.content)],
+    ['u4', hashText(u4.content)],
+  ]);
+  const r1 = await processRequestTurn({
+    scopeKey: 'v076-m2',
+    currRawMessages: [...pre, { role: 'assistant', removable: true, content: openingAfter }, a1, u2, a2, u3, a3, u4, ...post],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: currIds,
+    chatMeta: {
+      storeMessageCount: 6,
+      allChatIds: currIds,
+      disabledChatIds: new Set(),
+      chatIdToHash: currHashes,
+      chatIdToIndex: new Map([['a1', 0], ['u2', 1], ['a2', 2], ['u3', 3], ['a3', 4], ['u4', 5]]),
+    },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'auto_rebase');
+  assert.equal(r1.reason, 'past_chat_deleted');
+  assert.equal(r1.messages.some((m) => m.memo === 'u1' || m.content === u1.content), false);
+});
+
+test('v0.7.6-P2-2: minor in-place anon opening aging edit routes through diff + JEV instead of false frontTrim sliding window', async () => {
+  const pre = Array.from({ length: 8 }, (_, i) => ({
+    role: 'system',
+    content: `SYS_${i}: ` + 'Static system rule text. '.repeat(30),
+  }));
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const post = [{ role: 'user', content: 'Final output directive' }];
+  const openingBefore =
+    'A'.repeat(247) + ' [aging-tag-that-will-be-stripped] ' + 'B'.repeat(492);
+  const openingAfter = 'A'.repeat(247) + ' ' + 'B'.repeat(492);
+  const openingWholesale = 'Completely rewritten opening dialogue scene. '.repeat(18);
+
+  const turn2Msgs = [
+    ...pre,
+    { role: 'assistant', removable: true, content: openingBefore },
+    { role: 'user', memo: 'u1', content: 'User turn 1' },
+    { role: 'assistant', memo: 'a1', content: 'Assistant turn 1. '.repeat(40) },
+    { role: 'user', memo: 'u2', content: 'User turn 2' },
+    ...post,
+  ];
+  const turn3MinorMsgs = [
+    ...pre,
+    { role: 'assistant', removable: true, content: openingAfter },
+    { role: 'user', memo: 'u1', content: 'User turn 1' },
+    { role: 'assistant', memo: 'a1', content: 'Assistant turn 1. '.repeat(40) },
+    { role: 'user', memo: 'u2', content: 'User turn 2' },
+    { role: 'assistant', memo: 'a2', content: 'Assistant turn 2. '.repeat(40) },
+    { role: 'user', memo: 'u3', content: 'User turn 3' },
+    ...post,
+  ];
+  const turn4Msgs = [
+    ...pre,
+    { role: 'assistant', removable: true, content: openingAfter },
+    { role: 'user', memo: 'u1', content: 'User turn 1' },
+    { role: 'assistant', memo: 'a1', content: 'Assistant turn 1. '.repeat(40) },
+    { role: 'user', memo: 'u2', content: 'User turn 2' },
+    { role: 'assistant', memo: 'a2', content: 'Assistant turn 2. '.repeat(40) },
+    { role: 'user', memo: 'u3', content: 'User turn 3' },
+    { role: 'assistant', memo: 'a3', content: 'Assistant turn 3. '.repeat(40) },
+    { role: 'user', memo: 'u4', content: 'User turn 4' },
+    ...post,
+  ];
+
+  // Case A: JEV ignores aging noise -> stays frozen, no false frontTrim, Turn 4 hits fast_path
+  const r2 = await processRequestTurn({
+    scopeKey: 'v076-p2-2-ignore',
+    currRawMessages: turn2Msgs,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 3 },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 1000,
+  });
+  const r3 = await processRequestTurn({
+    scopeKey: 'v076-p2-2-ignore',
+    currRawMessages: turn3MinorMsgs,
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 5 },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 2000,
+  });
+  assert.equal(r3.outcome, 'frozen_noise_ignored');
+  assert.equal(r3.diag.frontTrimmed, 0);
+  assert.equal(r3.diag.anonOpeningMutated, true);
+  assert.equal(r3.prefixPreserved, true);
+  assert.equal(r3.messages.some((m) => m.content === openingBefore), true);
+
+  const r4 = await processRequestTurn({
+    scopeKey: 'v076-p2-2-ignore',
+    currRawMessages: turn4Msgs,
+    prevScopeState: r3.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 7 },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 3000,
+  });
+  assert.equal(r4.outcome, 'fast_path');
+  assert.equal(r4.reason, 'exact_prefix_match');
+  assert.equal(r4.prefixPreserved, true);
+
+  // Case B: JEV relocates meaningful small plot edit to delta tail while preserving prefix
+  const r3Reloc = await processRequestTurn({
+    scopeKey: 'v076-p2-2-reloc',
+    currRawMessages: turn3MinorMsgs,
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 5 },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'relocate_to_tail' }),
+    nowMs: 2000,
+  });
+  assert.equal(r3Reloc.outcome, 'relocated');
+  assert.equal(r3Reloc.diag.frontTrimmed, 0);
+  assert.equal(r3Reloc.diag.anonOpeningMutated, true);
+  assert.equal(r3Reloc.prefixPreserved, true);
+
+  // Negative control: wholesale opening rewrite (< 75% common prefix+suffix) still uses sliding window
+  const turn3WholesaleMsgs = [
+    ...pre,
+    { role: 'assistant', removable: true, content: openingWholesale },
+    { role: 'user', memo: 'u1', content: 'User turn 1' },
+    { role: 'assistant', memo: 'a1', content: 'Assistant turn 1. '.repeat(40) },
+    { role: 'user', memo: 'u2', content: 'User turn 2' },
+    { role: 'assistant', memo: 'a2', content: 'Assistant turn 2. '.repeat(40) },
+    { role: 'user', memo: 'u3', content: 'User turn 3' },
+    ...post,
+  ];
+  const rw = await processRequestTurn({
+    scopeKey: 'v076-p2-2-wholesale',
+    currRawMessages: turn3WholesaleMsgs,
+    prevScopeState: r2.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: { storeMessageCount: 5 },
+    settings: { ...DEFAULT_SETTINGS, maxChangeRatio: 0.9 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+    nowMs: 2000,
+  });
+  assert.equal(rw.reason, 'sliding_window_prechat_match');
+  assert.equal(rw.diag.frontTrimmed, 1);
+  assert.equal(rw.diag.anonOpeningMutated, undefined);
+  assert.equal(rw.messages.filter((m) => m.content === openingWholesale).length, 1);
+  assert.equal(rw.messages.filter((m) => m.content === openingBefore).length, 0);
+});
+
+test('v0.7.6-B2: delayed shifted-post detection declines mismatching frozen trim and preserves assistant reply without duplicating moving card', async () => {
+  const pre = Array.from({ length: 8 }, (_, i) => ({
+    role: 'system',
+    content: `SYS_${i}: ` + 'Rich world description. '.repeat(35),
+  }));
+  const opening = { role: 'assistant', removable: true, content: 'Opening scene. '.repeat(25) };
+  const depth = { role: 'system', content: 'World lore ' + 'A large block of context. '.repeat(24) };
+  const u = (i) => ({ role: 'user', removable: true, content: `User turn ${i} go on.` });
+  const a = (i) => ({
+    role: 'assistant',
+    removable: true,
+    content: `Assistant reply ${i}. ` + 'Scene depiction description. '.repeat(21),
+  });
+  const chats = (n) => Array.from({ length: n * 2 - 1 }, (_, i) => (i % 2 ? a((i + 1) / 2) : u(1 + i / 2)));
+
+  let r = null;
+  for (let n = 2; n <= 5; n++) {
+    const raw = [
+      ...pre,
+      opening,
+      ...chats(n).slice(0, -1),
+      depth,
+      u(n),
+      { role: 'user', content: `Current date: 2026-12-${n === 2 ? '21' : '22'}` },
+    ];
+    r = await processRequestTurn({
+      scopeKey: 'v076-b2',
+      currRawMessages: raw,
+      prevScopeState: r?.nextScopeState || null,
+      chatMessageIds: new Set(),
+      chatMeta: { storeMessageCount: n * 2 - 1 },
+      settings: { ...DEFAULT_SETTINGS },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+      nowMs: n * 1000,
+    });
+    if (n >= 3) {
+      assert.ok(r.messages.some((m) => m.role === 'assistant' && m.content === a(2).content));
+    }
+    if (n >= 4) {
+      assert.ok(r.messages.some((m) => m.role === 'assistant' && m.content === a(3).content));
+    }
+    assert.equal(r.messages.filter((m) => m.content === depth.content).length, 1);
+  }
+});
+
+test('v0.7.6-B3: marker-stripped NewChat fallback rejects anonOpeningMutated on aging turn and preserves aging-turn assistant reply without extra duplication', async () => {
+  const pre = [
+    ...Array.from({ length: 8 }, (_, i) => ({
+      role: 'system',
+      content: `SYS_${i}: ` + 'Rich world description. '.repeat(35),
+    })),
+    { role: 'system', memo: 'NewChat', content: '[Start a new chat]' },
+  ];
+  const opening = (aged) => ({
+    role: 'assistant',
+    content:
+      'The adventure begins... '.repeat(11) +
+      (aged ? ' ' : ' [aging-tag-that-will-be-stripped] ') +
+      'Everyone was silent. '.repeat(23),
+  });
+  const depth = { role: 'system', content: 'World lore ' + 'A large block of context. '.repeat(24) };
+  const u = (i) => ({ role: 'user', content: `User turn ${i} go on.` });
+  const a = (i) => ({
+    role: 'assistant',
+    content: `Assistant reply ${i}. ` + 'Scene depiction description. '.repeat(21),
+  });
+  const chats = (n) => Array.from({ length: n * 2 - 1 }, (_, i) => (i % 2 ? a((i + 1) / 2) : u(1 + i / 2)));
+
+  for (const action of ['ignore_keep_frozen', 'relocate_to_tail']) {
+    let r = null;
+    for (let n = 2; n <= 3; n++) {
+      const raw = [...pre, opening(n > 2), ...chats(n).slice(0, -1), depth, u(n)];
+      r = await processRequestTurn({
+        scopeKey: `v076-b3-${action}`,
+        currRawMessages: raw,
+        prevScopeState: r?.nextScopeState || null,
+        chatMessageIds: new Set(),
+        chatMeta: { storeMessageCount: n * 2 - 1 },
+        settings: { ...DEFAULT_SETTINGS },
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: makeMockJev({ action }),
+        nowMs: n * 1000,
+      });
+      if (n === 3) {
+        assert.equal(r.diag.anonOpeningMutated, undefined);
+        assert.equal(r.diag.frontTrimmed, 1);
+        assert.equal(r.messages.filter((m) => m.role === 'assistant' && m.content === a(2).content).length, 1);
+        assert.equal(r.messages.filter((m) => m.content === depth.content).length, 1);
+      }
+    }
+  }
+});
+
+test('v0.7.6-M4: Continue after anon opening aging and split-window slide retains unabsorbed opening exactly once', async () => {
+  const pre = Array.from({ length: 8 }, (_, i) => ({
+    role: 'system',
+    content: `SYS_${i}: ` + 'Rich world description. '.repeat(35),
+  }));
+  const openingBefore =
+    'The adventure begins... '.repeat(11) +
+    ' [aging-tag-that-will-be-stripped] ' +
+    'Everyone was silent. '.repeat(23);
+  const openingAfter = 'The adventure begins... '.repeat(11) + ' ' + 'Everyone was silent. '.repeat(23);
+  const post = [{ role: 'user', content: 'Final output directive' }];
+  const u = (i) => ({ role: 'user', memo: `u${i}`, removable: true, content: `User turn ${i} go on.` });
+  const a = (i) => ({
+    role: 'assistant',
+    memo: `a${i}`,
+    removable: true,
+    content: `Assistant reply ${i}. ` + 'Scene depiction description. '.repeat(21),
+  });
+  const makeMeta = (list) => {
+    const ids = new Set(list.map((m) => m.memo));
+    return {
+      ids,
+      meta: {
+        storeMessageCount: list.length,
+        allChatIds: ids,
+        disabledChatIds: new Set(),
+        chatIdToIndex: new Map(list.map((m, i) => [m.memo, i])),
+        chatIdToHash: new Map(list.map((m) => [m.memo, hashText(m.content)])),
+      },
+    };
+  };
+
+  for (const action of ['ignore_keep_frozen', 'relocate_to_tail']) {
+    const c2 = [u(1), a(1), u(2)];
+    const m2 = makeMeta(c2);
+    const r0 = await processRequestTurn({
+      scopeKey: `v076-m4-${action}`,
+      currRawMessages: [...pre, { role: 'assistant', removable: true, content: openingBefore }, ...c2, ...post],
+      prevScopeState: null,
+      chatMessageIds: m2.ids,
+      chatMeta: m2.meta,
+      settings: { ...DEFAULT_SETTINGS },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ action }),
+      nowMs: 1000,
+    });
+
+    const c3 = [u(1), a(1), u(2), a(2), u(3)];
+    const m3 = makeMeta(c3);
+    const r1 = await processRequestTurn({
+      scopeKey: `v076-m4-${action}`,
+      currRawMessages: [...pre, { role: 'assistant', removable: true, content: openingAfter }, ...c3, ...post],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: m3.ids,
+      chatMeta: m3.meta,
+      settings: { ...DEFAULT_SETTINGS },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ action }),
+      nowMs: 2000,
+    });
+    assert.equal(r1.diag.anonOpeningMutated, true);
+
+    const cCont = [u(1), a(1), u(2), a(2), u(3), a(3)];
+    const mCont = makeMeta(cCont);
+    const rc = await processRequestTurn({
+      scopeKey: `v076-m4-${action}`,
+      currRawMessages: [
+        ...pre,
+        { role: 'assistant', removable: true, content: openingAfter },
+        u(2),
+        a(2),
+        u(3),
+        a(3),
+        { role: 'user', content: CONTINUE_SENTINEL },
+        ...post,
+      ],
+      prevScopeState: r1.nextScopeState,
+      chatMessageIds: mCont.ids,
+      chatMeta: { ...mCont.meta, lastActiveUserChatId: 'u3', lastActiveUserData: u(3).content },
+      settings: { ...DEFAULT_SETTINGS },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ action }),
+      nowMs: 3000,
+    });
+    assert.equal(rc.outcome, 'continue_transient');
+    assert.equal(
+      rc.messages.filter((m) => m.role === 'assistant' && m.content === openingAfter).length,
+      1
+    );
+    assert.equal(rc.messages.some((m) => m.memo === 'u1' || m.memo === 'a1'), false);
+  }
+});
+
+test('v0.7.6-M5/m3: deleted historical assistant or user triggers past_chat_deleted with exact midDeleted=1 regardless of historyCutoffEnabled or removable', async () => {
+  const pre = Array.from({ length: 8 }, (_, i) => ({
+    role: 'system',
+    content: `SYS_${i}: ` + 'Rich world description. '.repeat(35),
+  }));
+  const opening = (aged) => ({
+    role: 'assistant',
+    removable: true,
+    content:
+      'The adventure begins... '.repeat(11) +
+      (aged ? ' ' : ' [aging-tag-that-will-be-stripped] ') +
+      'Everyone was silent. '.repeat(23),
+  });
+  const post = [{ role: 'user', content: 'Final output directive' }];
+  const u = (i, rem) => ({ role: 'user', memo: `u${i}`, removable: rem, content: `User turn ${i} go on.` });
+  const a = (i, rem) => ({
+    role: 'assistant',
+    memo: `a${i}`,
+    removable: rem,
+    content: `Assistant reply ${i}. ` + 'Scene depiction description. '.repeat(21),
+  });
+  const chats = (n, rem) =>
+    Array.from({ length: n * 2 - 1 }, (_, i) => (i % 2 ? a((i + 1) / 2, rem) : u(1 + i / 2, rem)));
+
+  for (const historyCutoffEnabled of [true, false]) {
+    for (const deleted of ['a1', 'u2']) {
+      for (const rem of [true, false]) {
+        const runTurn = (n, prev, drop) => {
+          const all = chats(n, rem).filter((m) => m.memo !== drop);
+          const ids = new Set(all.map((m) => m.memo));
+          const store = {
+            storeMessageCount: all.length,
+            allChatIds: ids,
+            disabledChatIds: new Set(),
+            chatIdToIndex: new Map(all.map((m, i) => [m.memo, i])),
+            chatIdToHash: new Map(all.map((m) => [m.memo, hashText(m.content)])),
+          };
+          return processRequestTurn({
+            scopeKey: `v076-m5-${historyCutoffEnabled}-${deleted}-${rem}`,
+            currRawMessages: [...pre, opening(Boolean(drop)), ...all, ...post],
+            prevScopeState: prev?.nextScopeState || null,
+            chatMessageIds: ids,
+            liveChatMessageIds: ids,
+            chatMeta: store,
+            settings: { ...DEFAULT_SETTINGS, historyCutoffEnabled },
+            apiKey: 'sk-or-v1-test',
+            evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+            nowMs: n * 1000,
+          });
+        };
+        const r0 = await runTurn(3, null, null);
+        const r1 = await runTurn(4, r0, deleted);
+        assert.equal(r1.outcome, 'auto_rebase');
+        assert.equal(r1.reason, 'past_chat_deleted');
+        assert.equal(r1.diag.midDeleted, 1);
+        assert.equal(r1.messages.some((m) => m.memo === deleted), false);
+        assert.equal(r1.nextScopeState.frozenSentPrefix.some((m) => m.memo === deleted), false);
+      }
+    }
+  }
+});
+
+test('v0.7.6-B4: invalidated shifted-post suffix rebuilds cleanly without dropping previous user or depth card', async () => {
+  const pre = Array.from({ length: 8 }, (_, i) => ({
+    role: 'system',
+    content: `SYS_${i}: ` + 'Rich world description. '.repeat(35),
+  }));
+  const opening = (aged) => ({
+    role: 'assistant',
+    removable: true,
+    content:
+      'The adventure begins... '.repeat(11) +
+      (aged ? ' ' : ' [aging-tag-that-will-be-stripped] ') +
+      'Everyone was silent. '.repeat(23),
+  });
+  const depth = { role: 'system', content: 'World lore ' + 'A large block of context. '.repeat(24) };
+  const u = (i) => ({ role: 'user', removable: true, content: `User turn ${i} go on.` });
+  const a = (i) => ({
+    role: 'assistant',
+    removable: true,
+    content: `Assistant reply ${i}. ` + 'Scene depiction description. '.repeat(21),
+  });
+  const chats = (n) => Array.from({ length: n * 2 - 1 }, (_, i) => (i % 2 ? a((i + 1) / 2) : u(1 + i / 2)));
+
+  for (const aged of [false, true]) {
+    let r = null;
+    for (let n = 2; n <= 5; n++) {
+      const raw = [
+        ...pre,
+        opening(aged && n >= 4),
+        ...chats(n).slice(0, -1),
+        depth,
+        u(n),
+        { role: 'user', content: `Current date: 2026-12-${n < 4 ? '21' : '22'}` },
+      ];
+      r = await processRequestTurn({
+        scopeKey: `v076-b4-${aged}`,
+        currRawMessages: raw,
+        prevScopeState: r?.nextScopeState || null,
+        chatMessageIds: new Set(),
+        chatMeta: { storeMessageCount: n * 2 - 1 },
+        settings: { ...DEFAULT_SETTINGS },
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+        nowMs: n * 1000,
+      });
+      if (n === 3) assert.equal(r.diag.shiftedPost, 3);
+      if (n === 4) {
+        assert.equal(r.outcome, 'auto_rebase');
+        assert.equal(r.reason, 'shifted_post_invalidated');
+      }
+      assert.equal(r.messages.filter((m) => m.content === depth.content).length, 1);
+      for (const m of chats(n)) {
+        assert.equal(r.messages.filter((x) => x.content === m.content).length, 1);
+      }
+    }
+  }
+});
+
+test('v0.7.6-M6: minor anon opening aging on Continue itself preserves transient state without committing sentinel or calling JEV', async () => {
+  const pre = Array.from({ length: 8 }, (_, i) => ({
+    role: 'system',
+    content: `SYS_${i}: ` + 'Rich world description. '.repeat(35),
+  }));
+  const openingBefore =
+    'The adventure begins... '.repeat(11) +
+    ' [aging-tag-that-will-be-stripped] ' +
+    'Everyone was silent. '.repeat(23);
+  const openingAfter = 'The adventure begins... '.repeat(11) + ' ' + 'Everyone was silent. '.repeat(23);
+  const u = (i) => ({ role: 'user', memo: `u${i}`, removable: true, content: `User turn ${i} go on.` });
+  const a = (i) => ({
+    role: 'assistant',
+    memo: `a${i}`,
+    removable: true,
+    content: `Assistant reply ${i}. ` + 'Scene depiction description. '.repeat(21),
+  });
+  const makeMeta = (list) => {
+    const ids = new Set(list.map((m) => m.memo));
+    return {
+      ids,
+      meta: {
+        storeMessageCount: list.length,
+        allChatIds: ids,
+        disabledChatIds: new Set(),
+        chatIdToIndex: new Map(list.map((m, i) => [m.memo, i])),
+        chatIdToHash: new Map(list.map((m) => [m.memo, hashText(m.content)])),
+      },
+    };
+  };
+
+  for (const post of [[], [{ role: 'user', content: 'Final output directive' }]]) {
+    let jevCalls = 0;
+    const c2 = [u(1), a(1), u(2)];
+    const m2 = makeMeta(c2);
+    const r0 = await processRequestTurn({
+      scopeKey: `v076-m6-${post.length}`,
+      currRawMessages: [...pre, { role: 'assistant', removable: true, content: openingBefore }, ...c2, ...post],
+      prevScopeState: null,
+      chatMessageIds: m2.ids,
+      chatMeta: m2.meta,
+      settings: { ...DEFAULT_SETTINGS },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async (args) => {
+        jevCalls += 1;
+        return makeMockJev({ action: 'relocate_to_tail' })(args);
+      },
+      nowMs: 1000,
+    });
+
+    const cCont = [u(1), a(1), u(2), a(2)];
+    const mCont = makeMeta(cCont);
+    const rc = await processRequestTurn({
+      scopeKey: `v076-m6-${post.length}`,
+      currRawMessages: [
+        ...pre,
+        { role: 'assistant', removable: true, content: openingAfter },
+        ...cCont,
+        { role: 'user', content: CONTINUE_SENTINEL },
+        ...post,
+      ],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: mCont.ids,
+      chatMeta: { ...mCont.meta, lastActiveUserChatId: 'u2', lastActiveUserData: u(2).content },
+      settings: { ...DEFAULT_SETTINGS },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async (args) => {
+        jevCalls += 1;
+        return makeMockJev({ action: 'relocate_to_tail' })(args);
+      },
+      nowMs: 2000,
+    });
+    assert.equal(rc.outcome, 'continue_transient');
+    assert.equal(rc.reason, 'continue_passthrough_unchanged_state');
+    assert.equal(rc.nextScopeState, r0.nextScopeState);
+    assert.equal(rc.nextScopeState.ledger.turns.length, 0);
+    assert.equal(jevCalls, 0);
+    assert.equal(rc.messages.filter((m) => m.content === openingAfter).length, 1);
+
+    // Following ordinary turn processes cleanly from unchanged r0 state
+    const c3 = [u(1), a(1), u(2), a(2), u(3)];
+    const m3 = makeMeta(c3);
+    const r2 = await processRequestTurn({
+      scopeKey: `v076-m6-${post.length}`,
+      currRawMessages: [...pre, { role: 'assistant', removable: true, content: openingAfter }, ...c3, ...post],
+      prevScopeState: rc.nextScopeState,
+      chatMessageIds: m3.ids,
+      chatMeta: m3.meta,
+      settings: { ...DEFAULT_SETTINGS },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async (args) => {
+        jevCalls += 1;
+        return makeMockJev({ action: 'ignore_keep_frozen' })(args);
+      },
+      nowMs: 3000,
+    });
+    assert.equal(r2.outcome, 'frozen_noise_ignored');
+    assert.equal(r2.diag.anonOpeningMutated, true);
+    assert.equal(r2.messages.some((m) => m.content === CONTINUE_SENTINEL), false);
+  }
+});
+
+test('v0.7.6-B5/M7: growing post-chat cards and Continue after shifted-post adoption preserve previous user and depth card', async () => {
+  const pre = Array.from({ length: 8 }, (_, i) => ({
+    role: 'system',
+    content: `SYS_${i}: ` + 'Rich world description. '.repeat(35),
+  }));
+  const opening = (aged) => ({
+    role: 'assistant',
+    removable: true,
+    content:
+      'The adventure begins... '.repeat(11) +
+      (aged ? ' ' : ' [aging-tag-that-will-be-stripped] ') +
+      'Everyone was silent. '.repeat(23),
+  });
+  const depth = { role: 'system', content: 'World lore ' + 'A large block of context. '.repeat(24) };
+  const u = (i) => ({ role: 'user', removable: true, content: `User turn ${i} go on.` });
+  const a = (i) => ({
+    role: 'assistant',
+    removable: true,
+    content: `Assistant reply ${i}. ` + 'Scene depiction description. '.repeat(21),
+  });
+  const chats = (n) => Array.from({ length: n * 2 - 1 }, (_, i) => (i % 2 ? a((i + 1) / 2) : u(1 + i / 2)));
+
+  // B5: two extra post-chat cards appear on n=4 while footer stays unchanged (with and without opening aging)
+  for (const aged of [false, true]) {
+    let r = null;
+    for (let n = 2; n <= 5; n++) {
+      const extras =
+        n >= 4
+          ? [
+              { role: 'system', content: '[Memory] Previous scene summary.' },
+              { role: 'user', content: '[Lore] New event rules.' },
+            ]
+          : [];
+      const raw = [
+        ...pre,
+        opening(aged && n >= 4),
+        ...chats(n).slice(0, -1),
+        depth,
+        u(n),
+        ...extras,
+        { role: 'user', content: 'Current date: 2026-12-21' },
+      ];
+      r = await processRequestTurn({
+        scopeKey: `v076-b5-${aged}`,
+        currRawMessages: raw,
+        prevScopeState: r?.nextScopeState || null,
+        chatMessageIds: new Set(),
+        chatMeta: { storeMessageCount: n * 2 - 1 },
+        settings: { ...DEFAULT_SETTINGS },
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+        nowMs: n * 1000,
+      });
+      if (n === 3) assert.equal(r.diag.shiftedPost, 3);
+      if (n === 4) {
+        assert.equal(r.outcome, 'auto_rebase');
+        assert.equal(r.reason, 'shifted_post_invalidated');
+      }
+      assert.equal(r.messages.filter((m) => m.content === depth.content).length, 1);
+      for (const m of chats(n)) {
+        assert.equal(r.messages.filter((x) => x.content === m.content).length, 1);
+      }
+    }
+  }
+
+  // M7: Continue after 3-msg shifted-post adoption falls back to unchanged-state passthrough retaining U3 and depth
+  let jevCalls = 0;
+  let prev = null;
+  for (let n = 2; n <= 3; n++) {
+    prev = await processRequestTurn({
+      scopeKey: 'v076-m7',
+      currRawMessages: [
+        ...pre,
+        opening(false),
+        ...chats(n).slice(0, -1),
+        depth,
+        u(n),
+        { role: 'user', content: 'Current date: 2026-12-21' },
+      ],
+      prevScopeState: prev?.nextScopeState || null,
+      chatMessageIds: new Set(),
+      chatMeta: { storeMessageCount: n * 2 - 1 },
+      settings: { ...DEFAULT_SETTINGS },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async (args) => {
+        jevCalls += 1;
+        return makeMockJev({ action: 'ignore_keep_frozen' })(args);
+      },
+      nowMs: n * 1000,
+    });
+  }
+  assert.equal(prev.diag.shiftedPost, 3);
+
+  const rc = await processRequestTurn({
+    scopeKey: 'v076-m7',
+    currRawMessages: [
+      ...pre,
+      opening(false),
+      ...chats(3).slice(0, -1),
+      depth,
+      u(3),
+      a(3),
+      { role: 'user', content: CONTINUE_SENTINEL },
+      { role: 'user', content: 'Current date: 2026-12-21' },
+    ],
+    prevScopeState: prev.nextScopeState,
+    chatMessageIds: new Set(),
+    chatMeta: { storeMessageCount: 6 },
+    settings: { ...DEFAULT_SETTINGS },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async (args) => {
+      jevCalls += 1;
+      return makeMockJev({ action: 'ignore_keep_frozen' })(args);
+    },
+    nowMs: 4000,
+  });
+  assert.equal(rc.outcome, 'continue_transient');
+  assert.equal(rc.reason, 'continue_passthrough_unchanged_state');
+  assert.equal(rc.nextScopeState, prev.nextScopeState);
+  assert.equal(jevCalls, 0);
+  assert.equal(rc.messages.filter((m) => m.content === u(3).content).length, 1);
+  assert.equal(rc.messages.filter((m) => m.content === depth.content).length, 1);
+});
+
 
 
 

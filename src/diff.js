@@ -1049,6 +1049,107 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, 
   return pairs;
 }
 
+function detectPreChatCardsMovedToChat({
+  alignments,
+  prevCompareEntries,
+  currCompareEntries,
+  newTailEntries,
+  prevZone,
+  currZone,
+  chatMessageIds,
+}) {
+  if (
+    currZone.part.chatIndices.length <= prevZone.part.chatIndices.length ||
+    prevZone.preChatMessages.length === 0 ||
+    prevZone.part.chatIndices.length === 0 ||
+    newTailEntries.length === 0
+  ) {
+    return null;
+  }
+
+  const prevChatIdxSet = new Set(prevZone.part.chatIndices);
+  const currChatIdxSet = new Set(currZone.part.chatIndices);
+  const isMovableCard = (msg, origIdx, part, chatIdxSet) =>
+    Boolean(
+      msg &&
+        typeof msg.content === 'string' &&
+        msg.content.trim().length > 0 &&
+        !chatIdxSet.has(origIdx) &&
+        !part.rescuedAnchors?.has(origIdx) &&
+        !(typeof msg.memo === 'string' && chatMessageIds?.has(msg.memo)) &&
+        !hasMultimodal(msg) &&
+        !cacheStamp(msg) &&
+        !isJevcacheSyntheticMessage(msg) &&
+        !isContinueMessage(msg)
+    );
+  const cardKey = (msg) =>
+    `${msg.role || ''}\0${msg.name || ''}\0${msg.memo || ''}\0${messageFingerprint(msg)}`;
+
+  const removedPreCards = [];
+  for (const pair of alignments) {
+    if (pair.kind !== 'removed' && pair.kind !== 'modified') continue;
+    const entry = prevCompareEntries[pair.prevIdx];
+    if (!entry || entry.origIdx >= prevZone.preChatMessages.length) continue;
+    if (isMovableCard(entry.msg, entry.origIdx, prevZone.part, prevChatIdxSet)) {
+      removedPreCards.push(entry);
+    }
+  }
+  if (removedPreCards.length === 0) return null;
+
+  const tailNonChatCards = newTailEntries.filter((entry) =>
+    isMovableCard(entry.msg, entry.origIdx, currZone.part, currChatIdxSet)
+  );
+  if (tailNonChatCards.length === 0) return null;
+
+  const currOverlapKeys = new Set(currCompareEntries.map((e) => cardKey(e.msg)));
+  const removedByKey = new Map();
+  for (const entry of removedPreCards) {
+    const k = cardKey(entry.msg);
+    let list = removedByKey.get(k);
+    if (!list) {
+      list = [];
+      removedByKey.set(k, list);
+    }
+    list.push(entry);
+  }
+  const tailByKey = new Map();
+  for (const entry of tailNonChatCards) {
+    const k = cardKey(entry.msg);
+    let list = tailByKey.get(k);
+    if (!list) {
+      list = [];
+      tailByKey.set(k, list);
+    }
+    list.push(entry);
+  }
+
+  let matchedCount = 0;
+  let matchedTokens = 0;
+  for (const [k, remList] of removedByKey.entries()) {
+    if (currOverlapKeys.has(k)) continue;
+    const tailList = tailByKey.get(k);
+    if (!tailList || tailList.length !== remList.length) continue;
+    let exact = true;
+    for (let i = 0; i < remList.length; i++) {
+      if (
+        remList[i].msg.content !== tailList[i].msg.content ||
+        remList[i].msg.role !== tailList[i].msg.role
+      ) {
+        exact = false;
+        break;
+      }
+    }
+    if (!exact) continue;
+    matchedCount += remList.length;
+    matchedTokens += remList.reduce((sum, e) => sum + estimateTokens(e.msg.content), 0);
+  }
+
+  if ((matchedCount >= 2 && matchedTokens >= 150) || (matchedCount >= 1 && matchedTokens >= 400)) {
+    return { count: matchedCount, tokens: matchedTokens };
+  }
+  return null;
+}
+
 function pairMovedInteriorCards(alignments, prev, curr, prevPart, currPart, chatMessageIds) {
   const prevChats = new Set(prevPart.chatIndices);
   const currChats = new Set(currPart.chatIndices);
@@ -1537,11 +1638,14 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
 
   let currOverlapPrefix;
   let newTailMessages;
+  let newTailEntries = [];
   let prevCompareEntries;
   let currCompareEntries;
   let shiftedTailPairs = [];
   let shiftedTailInPrefix = 0;
   let anchorLastChat = false;
+  let anchoredPrevLastChat = false;
+  let hasShiftedInsert = false;
   let canPairInterior = false;
   const missDiag = options.debugLogging === true
     ? {
@@ -1597,8 +1701,17 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       (growth === 1 || growth === 2) && prevChats.every((idx, i) => {
         const a = prevRawMessages[idx];
         const b = currRawMessages[currChats[i]];
-        return !hasDistinctLiveChatUuids(a, b, chatMessageIds) &&
-          messageFingerprint(a) === messageFingerprint(b);
+        if (hasDistinctLiveChatUuids(a, b, chatMessageIds)) return false;
+        if (
+          i === 0 &&
+          options.anonOpeningMutated &&
+          idx === currChats[0] &&
+          a?.role === b?.role &&
+          a?.memo === b?.memo
+        ) {
+          return true;
+        }
+        return messageFingerprint(a) === messageFingerprint(b);
       });
 
     if (hasUniquePrevLastChatId || anonAppend) {
@@ -1606,6 +1719,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         ? currChats[prevChats.length - 1]
         : currZone.prefixMessages.findIndex((m, idx) => getTurnMessageId(m, idx) === prevLastChatId);
       if (foundIdx >= 0) {
+        anchoredPrevLastChat = true;
         currOverlapEnd = foundIdx + 1;
         if (
           !isSlidingWindow &&
@@ -1625,6 +1739,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         (m, idx) => idx < prevPrefixEnd && getTurnMessageId(m, idx) === prevLastChatId
       );
       if (foundIdx >= 0) {
+        anchoredPrevLastChat = true;
         currOverlapEnd = foundIdx + 1;
       } else {
         currOverlapEnd = currZone.preChatMessages.length;
@@ -1646,6 +1761,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         : null;
 
     if (shiftedInsert) {
+      hasShiftedInsert = true;
       shiftedTailInPrefix = shiftedInsert.tailLen;
       const headEnd = shiftedInsert.insertStart;
       const tailStartCurr = shiftedInsert.insertEnd;
@@ -1672,6 +1788,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     } else {
       currOverlapPrefix = currZone.prefixMessages.slice(0, currOverlapEnd);
       newTailMessages = currZone.prefixMessages.slice(currOverlapEnd);
+      newTailEntries = newTailMessages.map((msg, i) => ({ origIdx: currOverlapEnd + i, msg }));
 
       prevCompareEntries = [];
       for (let idx = 0; idx < prevZone.prefixMessages.length; idx++) {
@@ -1688,7 +1805,8 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         const movedPrev = new Set(shiftedTailPairs.map((p) => p.prevIdx));
         const movedCurr = new Set(shiftedTailPairs.map((p) => p.currIdx));
         prevCompareEntries = prevCompareEntries.filter((e) => !movedPrev.has(e.origIdx));
-        newTailMessages = newTailMessages.filter((_, i) => !movedCurr.has(currOverlapEnd + i));
+        newTailEntries = newTailEntries.filter((e) => !movedCurr.has(e.origIdx));
+        newTailMessages = newTailEntries.map((e) => e.msg);
       }
     }
   }
@@ -1711,6 +1829,18 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         alignments, prevCompareEntries, currCompareEntries, prevZone.part, currZone.part, chatMessageIds
       )
     : { interiorMovedExact: 0, interiorMovedEdited: 0 };
+  const preChatMovedToChat =
+    !isSlidingWindow && anchoredPrevLastChat && !hasShiftedInsert
+      ? detectPreChatCardsMovedToChat({
+          alignments,
+          prevCompareEntries,
+          currCompareEntries,
+          newTailEntries,
+          prevZone,
+          currZone,
+          chatMessageIds,
+        })
+      : null;
   const hunks = [];
   let changedChars = 0;
   let multimodalPenaltyCount = 0;
@@ -1979,6 +2109,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     shiftedTailInPrefix,
     interiorMovedExact,
     interiorMovedEdited,
+    preChatMovedToChat,
     movingCardMiss,
     prevPrefixLength: prevZone.prefixMessages.length,
     currOverlapPrefix,

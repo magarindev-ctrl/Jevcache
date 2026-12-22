@@ -1053,6 +1053,9 @@ export async function evaluateTailLayoutWithJev({
       error: res.error,
       latencyMs: res.latencyMs || 0,
       batchBytes: res.batchBytes,
+      ...(Number.isSafeInteger(res.questionCount) && res.questionCount > 0
+        ? { batchQuestions: res.questionCount }
+        : {}),
       callCount: 1,
     };
   }
@@ -1307,6 +1310,9 @@ export async function evaluateTailRefinementWithJev({
       error: res.error,
       latencyMs: res.latencyMs || 0,
       batchBytes: res.batchBytes,
+      ...(Number.isSafeInteger(res.questionCount) && res.questionCount > 0
+        ? { batchQuestions: res.questionCount }
+        : {}),
       callCount: 1,
     };
   }

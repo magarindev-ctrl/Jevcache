@@ -2119,6 +2119,95 @@ function isAnonymousActiveReplacement(prev, curr, prevCount, currCount, slidingA
     prev.slice(0, -1).every(({ id, fp }, i) => id === curr[i].id && fp === curr[i].fp);
 }
 
+function isMinorInPlaceAnonOpeningMutation(prev, curr, prevCount, currCount, slidingAnchor) {
+  if (!Array.isArray(prev) || !Array.isArray(curr) || prev.length < 3 || curr.length <= prev.length) {
+    return false;
+  }
+  if (prevCount > 0 && currCount > 0 && currCount <= prevCount) return false;
+  const a = prev[0];
+  const b = curr[0];
+  if (
+    !a ||
+    !b ||
+    a.id === slidingAnchor ||
+    a.id === b.id ||
+    !a.id.startsWith('anon:') ||
+    !b.id.startsWith('anon:') ||
+    a.index !== b.index ||
+    a.msg?.role !== b.msg?.role ||
+    (a.msg.role !== 'assistant' && a.msg.role !== 'user') ||
+    a.msg?.memo !== b.msg?.memo ||
+    !prev[1]?.id ||
+    !curr[1]?.id ||
+    prev[1].id !== curr[1].id ||
+    hasMultimodal(a.msg) ||
+    hasMultimodal(b.msg) ||
+    cacheStamp(a.msg) ||
+    cacheStamp(b.msg) ||
+    isContinueMessage(a.msg) ||
+    isContinueMessage(b.msg) ||
+    typeof a.msg.content !== 'string' ||
+    typeof b.msg.content !== 'string'
+  ) {
+    return false;
+  }
+  const sa = a.msg.content;
+  const sb = b.msg.content;
+  const maxLen = Math.max(sa.length, sb.length);
+  if (maxLen <= 0) return false;
+  const minLen = Math.min(sa.length, sb.length);
+  let lcp = 0;
+  while (lcp < minLen && sa[lcp] === sb[lcp]) lcp += 1;
+  let lcs = 0;
+  while (lcs < minLen - lcp && sa[sa.length - 1 - lcs] === sb[sb.length - 1 - lcs]) lcs += 1;
+  if ((lcp + lcs) / maxLen < 0.75) return false;
+  if (prev.at(-1).id.startsWith('anon:')) {
+    const growth = curr.length - prev.length;
+    if (
+      (growth !== 1 && growth !== 2) ||
+      !prev.slice(1).every((pe, k) => pe.id === curr[k + 1]?.id && pe.fp === curr[k + 1]?.fp)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function inspectDeletedPriorLiveChat(
+  prevState,
+  prevById,
+  currById,
+  allStoreIds,
+  disabledStoreIds,
+  chatIdToIndex,
+  minCurrStoreIdx
+) {
+  let hasAnyDeleted = false;
+  let missingFromPrevCount = 0;
+  if (!prevState || !allStoreIds || allStoreIds.size === 0) {
+    return { hasAnyDeleted, missingFromPrevCount };
+  }
+  const priorIds = new Set([
+    ...Object.keys(prevState.lastUserDbHashes || {}),
+    ...Object.keys(prevState.chapterSourceHashes || {}),
+    ...(Array.isArray(prevState.lastVisibleChatIds) ? prevState.lastVisibleChatIds : []),
+  ]);
+  for (const id of priorIds) {
+    if (!id || currById.has(id)) continue;
+    let deleted = false;
+    if (!allStoreIds.has(id)) {
+      deleted = true;
+    } else if (disabledStoreIds && disabledStoreIds.has(id)) {
+      const storeIdx = chatIdToIndex && chatIdToIndex.has(id) ? chatIdToIndex.get(id) : null;
+      if (storeIdx === null || storeIdx >= minCurrStoreIdx) deleted = true;
+    }
+    if (!deleted) continue;
+    hasAnyDeleted = true;
+    if (!prevById.has(id)) missingFromPrevCount += 1;
+  }
+  return { hasAnyDeleted, missingFromPrevCount };
+}
+
 export function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null) {
   if (!prevScopeState || !prevScopeState.ledger) return { isReroll: false, sameUserContent: false };
   const activeTurn = findActiveTurn(messages, chatMessageIds, chatMeta);
@@ -2262,6 +2351,18 @@ export function collectVisibleUserDbHashes(messages, meta) {
   return count > 0 ? out : null;
 }
 
+export function collectVisibleChatDbIds(messages, meta) {
+  if (!Array.isArray(messages) || !meta?.allChatIds?.size) return null;
+  const seen = new Set();
+  for (const m of messages) {
+    if (!m || (m.role !== 'user' && m.role !== 'assistant') || typeof m.memo !== 'string') continue;
+    const id = m.memo.trim();
+    if (!id || !meta.allChatIds.has(id)) continue;
+    seen.add(id);
+  }
+  return seen.size > 0 ? [...seen] : null;
+}
+
 export function inspectPreservedHiddenUsers(state, meta, messages) {
   const users = state?.preservedHiddenUsers;
   if (!users?.length) return null;
@@ -2359,6 +2460,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     hiddenLiveChatIds: new Set(),
     survivingChatIds: new Set(),
     chatCleared: false,
+    anonOpeningMutated: false,
     rewrittenIndices: [],
     prevChatCount: 0,
     currChatCount: 0,
@@ -2446,6 +2548,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
   let midDeletedCount = 0;
   let chatCleared = false;
   let growingMarkerShift = false;
+  let anonOpeningMutated = false;
   let firstTrimmedPrevIdx = -1;
 
   const markTrimmed = (pe) => {
@@ -2489,8 +2592,39 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
       }
     }
   } else {
-    for (let p = 0; p < firstSurvivingPos; p++) {
-      markTrimmed(prevEntries[p]);
+    const inPlaceAnonOpeningCandidate =
+      firstSurvivingPos === 1 &&
+      hasNewTailTurns &&
+      (!prevEntries.at(-1)?.id?.startsWith('anon:') ||
+        (prevPart.hasExplicitMarkers && currPart.hasExplicitMarkers)) &&
+      isMinorInPlaceAnonOpeningMutation(
+        prevEntries,
+        currEntries,
+        options?.prevStoreMessageCount,
+        chatMeta?.storeMessageCount,
+        options?.slidingAnchor
+      );
+    const priorLiveDel = inPlaceAnonOpeningCandidate
+      ? inspectDeletedPriorLiveChat(
+          options?.prevState,
+          prevById,
+          currById,
+          allStoreIds,
+          disabledStoreIds,
+          chatIdToIndex,
+          minCurrStoreIdx
+        )
+      : { hasAnyDeleted: false, missingFromPrevCount: 0 };
+    if (inPlaceAnonOpeningCandidate && priorLiveDel.hasAnyDeleted) {
+      midDeletedCount += priorLiveDel.missingFromPrevCount;
+    } else if (inPlaceAnonOpeningCandidate) {
+      anonOpeningMutated = true;
+      rewrittenCount += 1;
+      rewrittenIndices.push(currEntries[0].index);
+    } else {
+      for (let p = 0; p < firstSurvivingPos; p++) {
+        markTrimmed(prevEntries[p]);
+      }
     }
 
     // Check whether missing entries after firstSurvivingPos form a single contiguous gap
@@ -2672,6 +2806,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     survivingChatIds,
     chatCleared,
     growingMarkerShift,
+    anonOpeningMutated,
     rewrittenIndices,
     prevChatCount: prevEntries.length,
     currChatCount: currPart.chatIndices.length,

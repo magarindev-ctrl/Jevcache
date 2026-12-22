@@ -1407,5 +1407,78 @@ test('v0.7.5-P2b: evaluateHunksWithJev preserves exact batchQuestions on timeout
   assert.equal(invalidRes.batchQuestions, expectedQuestions);
 });
 
+test('v0.7.6-P2-3: evaluateTailLayoutWithJev and evaluateTailRefinementWithJev forward exact batchQuestions on failure', async () => {
+  const candidateSlots = [
+    {
+      negOffset: 2,
+      slotIdx: 0,
+      role: 'system',
+      isStatic: false,
+      estimatedTokens: 800,
+      currContent: 'Long memory summary block. '.repeat(30),
+    },
+    {
+      negOffset: 3,
+      slotIdx: 1,
+      role: 'user',
+      isStatic: true,
+      estimatedTokens: 600,
+      currContent: 'Dynamic instruction block. '.repeat(25),
+    },
+  ];
+  const contextInfo = { totalMessages: 20, postCount: 4, estimatedPostTokens: 2000, postBudgetTokens: 1200 };
+  const expectedLayoutQuestions = Object.keys(
+    buildTailLayoutPayload(candidateSlots, contextInfo, DEFAULT_SETTINGS).questions
+  ).length;
+  assert.ok(expectedLayoutQuestions > 0);
+
+  const layoutFail = await evaluateTailLayoutWithJev({
+    candidateSlots,
+    contextInfo,
+    apiKey: 'sk-or-v1-test12345678',
+    settings: DEFAULT_SETTINGS,
+    fetchFn: async () => {
+      throw new TypeError('network down');
+    },
+  });
+  assert.equal(layoutFail.ok, false);
+  assert.equal(layoutFail.reason, 'network_error');
+  assert.equal(layoutFail.batchQuestions, expectedLayoutQuestions);
+
+  const candidates = [
+    {
+      hunkId: 'cand_0',
+      sourceCategory: 'lorebook_entry',
+      positionLabel: 'System #4',
+      selectedLevel: 'L2_section',
+      selectedTokens: 350,
+      selectedText: 'Refinement candidate block. '.repeat(20),
+      minimalLevel: 'L0_line',
+      minimalTokens: 80,
+      minimalText: 'Refinement candidate block.',
+    },
+  ];
+  const tailContext = { preliminaryDeltaTokens: 1500, keptPostTokens: 600 };
+  const expectedRefQuestions = Object.keys(
+    buildTailRefinementPayload(candidates, tailContext, DEFAULT_SETTINGS).questions
+  ).length;
+  assert.ok(expectedRefQuestions > 0);
+
+  const refFail = await evaluateTailRefinementWithJev({
+    candidates,
+    tailContext,
+    apiKey: 'sk-or-v1-test12345678',
+    settings: DEFAULT_SETTINGS,
+    fetchFn: async () => {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      throw err;
+    },
+  });
+  assert.equal(refFail.ok, false);
+  assert.equal(refFail.reason, 'timeout');
+  assert.equal(refFail.batchQuestions, expectedRefQuestions);
+});
+
 
 
