@@ -11,6 +11,194 @@ const SENSITIVE_KEY_RE =
   /^(authorization|api[-_]?key|x[-_]?api[-_]?key|openrouter[-_]?api[-_]?key|typesafe[-_]?api[-_]?key|custom[-_]?api[-_]?key|ollama[-_]?api[-_]?key|token|secret|password|private[-_]?key|cookie)$/i;
 const MAX_WIRE_SNAPSHOTS = 16;
 const MAX_WIRE_SNAPSHOT_ENTRY_BYTES = 64 * 1024;
+const STR_POOL_KEY = '__jevStrPool';
+const STR_REF_KEY = '__jevStrRef';
+const STR_POOL_MIN_LEN = 256;
+const MAX_SCOPE_BYTES = 4 * 1024 * 1024;
+const EXPAND_FAIL = Symbol('expand_fail');
+
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function defineSafeProp(obj, key, value) {
+  if (key === '__proto__') {
+    Object.defineProperty(obj, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    obj[key] = value;
+  }
+}
+
+function deepCloneValue(value) {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      out[i] = deepCloneValue(value[i]);
+    }
+    return out;
+  }
+  if (value instanceof Date) return new Date(value.getTime());
+  if (!isPlainObject(value)) return value;
+  const out = {};
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    defineSafeProp(out, k, deepCloneValue(value[k]));
+  }
+  return out;
+}
+
+function compactScopePayload(payload) {
+  if (!isPlainObject(payload)) return payload;
+  if (hasOwn(payload, STR_POOL_KEY) || hasOwn(payload, STR_REF_KEY)) return payload;
+
+  const counts = new Map();
+  let hasCollision = false;
+
+  const scan = (node) => {
+    if (hasCollision) return;
+    if (typeof node === 'string') {
+      if (node.length >= STR_POOL_MIN_LEN) {
+        counts.set(node, (counts.get(node) || 0) + 1);
+      }
+      return;
+    }
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        scan(node[i]);
+        if (hasCollision) return;
+      }
+      return;
+    }
+    if (!isPlainObject(node)) return;
+    if (hasOwn(node, STR_POOL_KEY) || hasOwn(node, STR_REF_KEY)) {
+      hasCollision = true;
+      return;
+    }
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i += 1) {
+      scan(node[keys[i]]);
+      if (hasCollision) return;
+    }
+  };
+
+  const rootKeys = Object.keys(payload);
+  for (let i = 0; i < rootKeys.length; i += 1) {
+    const k = rootKeys[i];
+    if (k === 'scopeKey' || k === 'updatedAt') continue;
+    scan(payload[k]);
+    if (hasCollision) return payload;
+  }
+
+  const pool = [];
+  const poolIndex = new Map();
+  for (const [str, count] of counts) {
+    if (count >= 2) {
+      poolIndex.set(str, pool.length);
+      pool.push(str);
+    }
+  }
+  if (pool.length === 0) return payload;
+
+  const replace = (node) => {
+    if (typeof node === 'string') {
+      const idx = poolIndex.get(node);
+      return idx !== undefined ? { [STR_REF_KEY]: idx } : node;
+    }
+    if (!node || typeof node !== 'object') return node;
+    if (Array.isArray(node)) {
+      const out = new Array(node.length);
+      for (let i = 0; i < node.length; i += 1) {
+        out[i] = replace(node[i]);
+      }
+      return out;
+    }
+    if (!isPlainObject(node)) return node;
+    const out = {};
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      defineSafeProp(out, k, replace(node[k]));
+    }
+    return out;
+  };
+
+  const compacted = {};
+  for (let i = 0; i < rootKeys.length; i += 1) {
+    const k = rootKeys[i];
+    if (k === 'scopeKey' || k === 'updatedAt') {
+      defineSafeProp(compacted, k, payload[k]);
+    } else {
+      defineSafeProp(compacted, k, replace(payload[k]));
+    }
+  }
+  compacted[STR_POOL_KEY] = pool;
+  return compacted;
+}
+
+function expandScopePayload(data) {
+  if (!isPlainObject(data)) return null;
+  if (!hasOwn(data, STR_POOL_KEY)) return data;
+  const pool = data[STR_POOL_KEY];
+  if (!Array.isArray(pool)) return null;
+  for (let i = 0; i < pool.length; i += 1) {
+    if (typeof pool[i] !== 'string') return null;
+  }
+
+  const expand = (node) => {
+    if (!node || typeof node !== 'object') return node;
+    if (Array.isArray(node)) {
+      const out = new Array(node.length);
+      for (let i = 0; i < node.length; i += 1) {
+        const val = expand(node[i]);
+        if (val === EXPAND_FAIL) return EXPAND_FAIL;
+        out[i] = val;
+      }
+      return out;
+    }
+    if (!isPlainObject(node)) return node;
+    const keys = Object.keys(node);
+    if (keys.length === 1 && keys[0] === STR_REF_KEY) {
+      const idx = node[STR_REF_KEY];
+      if (!Number.isInteger(idx) || idx < 0 || idx >= pool.length) {
+        return EXPAND_FAIL;
+      }
+      return pool[idx];
+    }
+    const out = {};
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      const val = expand(node[k]);
+      if (val === EXPAND_FAIL) return EXPAND_FAIL;
+      defineSafeProp(out, k, val);
+    }
+    return out;
+  };
+
+  const out = {};
+  const rootKeys = Object.keys(data);
+  for (let i = 0; i < rootKeys.length; i += 1) {
+    const k = rootKeys[i];
+    if (k === STR_POOL_KEY) continue;
+    const val = expand(data[k]);
+    if (val === EXPAND_FAIL) return null;
+    defineSafeProp(out, k, val);
+  }
+  return out;
+}
 
 export function redactString(input) {
   if (typeof input !== 'string') return input;
@@ -110,6 +298,7 @@ function createMemoryDriver() {
 export function createStorage(api) {
   const memLocal = createMemoryDriver();
   const memPlugin = createMemoryDriver();
+  const memBeforeLastTurn = new Map();
   let localDriverPromise = null;
   let writeChain = Promise.resolve();
   let lastSavedAtMs = 0;
@@ -119,6 +308,18 @@ export function createStorage(api) {
     lastSettingsWriteFailed: false,
     scopeSkipped: false,
   };
+
+  function setMemBeforeLastTurn(scopeKey, updatedAt, snapshot) {
+    memBeforeLastTurn.delete(scopeKey);
+    memBeforeLastTurn.set(scopeKey, {
+      updatedAt,
+      snapshot: deepCloneValue(snapshot),
+    });
+    while (memBeforeLastTurn.size > MAX_SCOPES) {
+      const oldestKey = memBeforeLastTurn.keys().next().value;
+      memBeforeLastTurn.delete(oldestKey);
+    }
+  }
 
   function isQuotaError(err) {
     if (!err) return false;
@@ -314,9 +515,28 @@ export function createStorage(api) {
     // --- Per-chat Scope State (Baseline Snapshot + Append Ledger) in device-local LRU ---
     async getScopeState(scopeKey) {
       if (!scopeKey) return null;
+      const preReadEntry = memBeforeLastTurn.get(scopeKey);
       const data = await readLocalJson(scopeStorageKey(scopeKey), null);
-      if (!data || typeof data !== 'object' || data.scopeKey !== scopeKey) return null;
-      return data;
+      if (!data || typeof data !== 'object' || Array.isArray(data) || data.scopeKey !== scopeKey) {
+        return null;
+      }
+      const expanded = expandScopePayload(data);
+      if (!expanded) return null;
+      if (expanded.beforeLastTurn == null) {
+        const entry = memBeforeLastTurn.get(scopeKey);
+        if (entry) {
+          if (entry.updatedAt === expanded.updatedAt) {
+            return {
+              ...expanded,
+              beforeLastTurn: deepCloneValue(entry.snapshot),
+            };
+          }
+          if (entry === preReadEntry) {
+            memBeforeLastTurn.delete(scopeKey);
+          }
+        }
+      }
+      return expanded;
     },
 
     async saveScopeState(scopeKey, state) {
@@ -325,19 +545,27 @@ export function createStorage(api) {
         const nowMs = Math.max(Date.now(), lastSavedAtMs + 1);
         lastSavedAtMs = nowMs;
         const nowIso = new Date(nowMs).toISOString();
+        const origBeforeLastTurn = state.beforeLastTurn != null ? state.beforeLastTurn : null;
+        let strippedBeforeLastTurn = false;
         const payload = { ...state, scopeKey, updatedAt: nowIso };
+        let diskPayload = compactScopePayload(payload);
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
         const scopes =
           index && typeof index.scopes === 'object' && !Array.isArray(index.scopes)
             ? { ...index.scopes }
             : {};
 
-        const tooLarge = () => utf8ByteLength(JSON.stringify(payload)) > 4 * 1024 * 1024;
+        const tooLarge = (obj) => utf8ByteLength(JSON.stringify(obj)) > MAX_SCOPE_BYTES;
         diag.scopeSkipped = false;
-        if (tooLarge()) {
-          payload.beforeLastTurn = null;
-          if (tooLarge()) {
+        if (tooLarge(diskPayload)) {
+          if (payload.beforeLastTurn != null) {
+            payload.beforeLastTurn = null;
+            strippedBeforeLastTurn = true;
+            diskPayload = compactScopePayload(payload);
+          }
+          if (tooLarge(diskPayload)) {
             diag.scopeSkipped = true;
+            memBeforeLastTurn.delete(scopeKey);
             delete scopes[scopeKey];
             await removeLocalKey(scopeStorageKey(scopeKey));
             await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
@@ -352,6 +580,7 @@ export function createStorage(api) {
 
         const failSkip = async () => {
           diag.scopeSkipped = true;
+          memBeforeLastTurn.delete(scopeKey);
           delete scopes[scopeKey];
           await removeLocalKey(scopeStorageKey(scopeKey)).catch(() => {});
           await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes }).catch(() => {});
@@ -361,14 +590,16 @@ export function createStorage(api) {
         const targetKey = scopeStorageKey(scopeKey);
         let saved = false;
         try {
-          await writeLocalJson(targetKey, payload);
+          await writeLocalJson(targetKey, diskPayload);
           saved = true;
         } catch (err) {
           if (!isQuotaError(err)) throw err;
           if (payload.beforeLastTurn != null) {
             payload.beforeLastTurn = null;
+            strippedBeforeLastTurn = true;
+            diskPayload = compactScopePayload(payload);
             try {
-              await writeLocalJson(targetKey, payload);
+              await writeLocalJson(targetKey, diskPayload);
               saved = true;
             } catch (retryErr) {
               if (!isQuotaError(retryErr)) throw retryErr;
@@ -381,9 +612,10 @@ export function createStorage(api) {
               .map(([k]) => k);
             for (const oldKey of oldestOthers) {
               delete scopes[oldKey];
+              memBeforeLastTurn.delete(oldKey);
               await removeLocalKey(scopeStorageKey(oldKey)).catch(() => {});
               try {
-                await writeLocalJson(targetKey, payload);
+                await writeLocalJson(targetKey, diskPayload);
                 saved = true;
                 break;
               } catch (retryErr) {
@@ -393,6 +625,11 @@ export function createStorage(api) {
           }
           if (!saved) return failSkip();
         }
+        if (strippedBeforeLastTurn && origBeforeLastTurn != null) {
+          setMemBeforeLastTurn(scopeKey, nowIso, origBeforeLastTurn);
+        } else {
+          memBeforeLastTurn.delete(scopeKey);
+        }
         // Enforce LRU cap (MAX_SCOPES) only after the new scope write succeeds.
         const sortedKeys = Object.entries(scopes)
           .sort((a, b) => String(b[1]?.updatedAt || '').localeCompare(String(a[1]?.updatedAt || '')))
@@ -400,6 +637,7 @@ export function createStorage(api) {
         const evicted = sortedKeys.slice(MAX_SCOPES);
         for (const oldKey of evicted) {
           delete scopes[oldKey];
+          memBeforeLastTurn.delete(oldKey);
           await removeLocalKey(scopeStorageKey(oldKey));
         }
         try {
@@ -415,6 +653,7 @@ export function createStorage(api) {
     async deleteScopeState(scopeKey) {
       if (!scopeKey) return;
       return enqueue(async () => {
+        memBeforeLastTurn.delete(scopeKey);
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
         if (index && index.scopes && Object.prototype.hasOwnProperty.call(index.scopes, scopeKey)) {
           delete index.scopes[scopeKey];
@@ -427,6 +666,7 @@ export function createStorage(api) {
 
     async clearAllScopes() {
       return enqueue(async () => {
+        memBeforeLastTurn.clear();
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
         const keys = index && index.scopes ? Object.keys(index.scopes) : [];
         for (const k of keys) {

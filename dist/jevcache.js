@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.7.7
+//@display-name Jevcache v0.7.8
 //@api 3.0
-//@version 0.7.7
+//@version 0.7.8
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.7.7';
+const VERSION = '0.7.8';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -445,6 +445,194 @@ const SENSITIVE_KEY_RE =
   /^(authorization|api[-_]?key|x[-_]?api[-_]?key|openrouter[-_]?api[-_]?key|typesafe[-_]?api[-_]?key|custom[-_]?api[-_]?key|ollama[-_]?api[-_]?key|token|secret|password|private[-_]?key|cookie)$/i;
 const MAX_WIRE_SNAPSHOTS = 16;
 const MAX_WIRE_SNAPSHOT_ENTRY_BYTES = 64 * 1024;
+const STR_POOL_KEY = '__jevStrPool';
+const STR_REF_KEY = '__jevStrRef';
+const STR_POOL_MIN_LEN = 256;
+const MAX_SCOPE_BYTES = 4 * 1024 * 1024;
+const EXPAND_FAIL = Symbol('expand_fail');
+
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function defineSafeProp(obj, key, value) {
+  if (key === '__proto__') {
+    Object.defineProperty(obj, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    obj[key] = value;
+  }
+}
+
+function deepCloneValue(value) {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      out[i] = deepCloneValue(value[i]);
+    }
+    return out;
+  }
+  if (value instanceof Date) return new Date(value.getTime());
+  if (!isPlainObject(value)) return value;
+  const out = {};
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    defineSafeProp(out, k, deepCloneValue(value[k]));
+  }
+  return out;
+}
+
+function compactScopePayload(payload) {
+  if (!isPlainObject(payload)) return payload;
+  if (hasOwn(payload, STR_POOL_KEY) || hasOwn(payload, STR_REF_KEY)) return payload;
+
+  const counts = new Map();
+  let hasCollision = false;
+
+  const scan = (node) => {
+    if (hasCollision) return;
+    if (typeof node === 'string') {
+      if (node.length >= STR_POOL_MIN_LEN) {
+        counts.set(node, (counts.get(node) || 0) + 1);
+      }
+      return;
+    }
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        scan(node[i]);
+        if (hasCollision) return;
+      }
+      return;
+    }
+    if (!isPlainObject(node)) return;
+    if (hasOwn(node, STR_POOL_KEY) || hasOwn(node, STR_REF_KEY)) {
+      hasCollision = true;
+      return;
+    }
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i += 1) {
+      scan(node[keys[i]]);
+      if (hasCollision) return;
+    }
+  };
+
+  const rootKeys = Object.keys(payload);
+  for (let i = 0; i < rootKeys.length; i += 1) {
+    const k = rootKeys[i];
+    if (k === 'scopeKey' || k === 'updatedAt') continue;
+    scan(payload[k]);
+    if (hasCollision) return payload;
+  }
+
+  const pool = [];
+  const poolIndex = new Map();
+  for (const [str, count] of counts) {
+    if (count >= 2) {
+      poolIndex.set(str, pool.length);
+      pool.push(str);
+    }
+  }
+  if (pool.length === 0) return payload;
+
+  const replace = (node) => {
+    if (typeof node === 'string') {
+      const idx = poolIndex.get(node);
+      return idx !== undefined ? { [STR_REF_KEY]: idx } : node;
+    }
+    if (!node || typeof node !== 'object') return node;
+    if (Array.isArray(node)) {
+      const out = new Array(node.length);
+      for (let i = 0; i < node.length; i += 1) {
+        out[i] = replace(node[i]);
+      }
+      return out;
+    }
+    if (!isPlainObject(node)) return node;
+    const out = {};
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      defineSafeProp(out, k, replace(node[k]));
+    }
+    return out;
+  };
+
+  const compacted = {};
+  for (let i = 0; i < rootKeys.length; i += 1) {
+    const k = rootKeys[i];
+    if (k === 'scopeKey' || k === 'updatedAt') {
+      defineSafeProp(compacted, k, payload[k]);
+    } else {
+      defineSafeProp(compacted, k, replace(payload[k]));
+    }
+  }
+  compacted[STR_POOL_KEY] = pool;
+  return compacted;
+}
+
+function expandScopePayload(data) {
+  if (!isPlainObject(data)) return null;
+  if (!hasOwn(data, STR_POOL_KEY)) return data;
+  const pool = data[STR_POOL_KEY];
+  if (!Array.isArray(pool)) return null;
+  for (let i = 0; i < pool.length; i += 1) {
+    if (typeof pool[i] !== 'string') return null;
+  }
+
+  const expand = (node) => {
+    if (!node || typeof node !== 'object') return node;
+    if (Array.isArray(node)) {
+      const out = new Array(node.length);
+      for (let i = 0; i < node.length; i += 1) {
+        const val = expand(node[i]);
+        if (val === EXPAND_FAIL) return EXPAND_FAIL;
+        out[i] = val;
+      }
+      return out;
+    }
+    if (!isPlainObject(node)) return node;
+    const keys = Object.keys(node);
+    if (keys.length === 1 && keys[0] === STR_REF_KEY) {
+      const idx = node[STR_REF_KEY];
+      if (!Number.isInteger(idx) || idx < 0 || idx >= pool.length) {
+        return EXPAND_FAIL;
+      }
+      return pool[idx];
+    }
+    const out = {};
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      const val = expand(node[k]);
+      if (val === EXPAND_FAIL) return EXPAND_FAIL;
+      defineSafeProp(out, k, val);
+    }
+    return out;
+  };
+
+  const out = {};
+  const rootKeys = Object.keys(data);
+  for (let i = 0; i < rootKeys.length; i += 1) {
+    const k = rootKeys[i];
+    if (k === STR_POOL_KEY) continue;
+    const val = expand(data[k]);
+    if (val === EXPAND_FAIL) return null;
+    defineSafeProp(out, k, val);
+  }
+  return out;
+}
 function redactString(input) {
   if (typeof input !== 'string') return input;
   return input
@@ -539,6 +727,7 @@ function createMemoryDriver() {
 function createStorage(api) {
   const memLocal = createMemoryDriver();
   const memPlugin = createMemoryDriver();
+  const memBeforeLastTurn = new Map();
   let localDriverPromise = null;
   let writeChain = Promise.resolve();
   let lastSavedAtMs = 0;
@@ -548,6 +737,18 @@ function createStorage(api) {
     lastSettingsWriteFailed: false,
     scopeSkipped: false,
   };
+
+  function setMemBeforeLastTurn(scopeKey, updatedAt, snapshot) {
+    memBeforeLastTurn.delete(scopeKey);
+    memBeforeLastTurn.set(scopeKey, {
+      updatedAt,
+      snapshot: deepCloneValue(snapshot),
+    });
+    while (memBeforeLastTurn.size > MAX_SCOPES) {
+      const oldestKey = memBeforeLastTurn.keys().next().value;
+      memBeforeLastTurn.delete(oldestKey);
+    }
+  }
 
   function isQuotaError(err) {
     if (!err) return false;
@@ -743,9 +944,28 @@ function createStorage(api) {
     // --- Per-chat Scope State (Baseline Snapshot + Append Ledger) in device-local LRU ---
     async getScopeState(scopeKey) {
       if (!scopeKey) return null;
+      const preReadEntry = memBeforeLastTurn.get(scopeKey);
       const data = await readLocalJson(scopeStorageKey(scopeKey), null);
-      if (!data || typeof data !== 'object' || data.scopeKey !== scopeKey) return null;
-      return data;
+      if (!data || typeof data !== 'object' || Array.isArray(data) || data.scopeKey !== scopeKey) {
+        return null;
+      }
+      const expanded = expandScopePayload(data);
+      if (!expanded) return null;
+      if (expanded.beforeLastTurn == null) {
+        const entry = memBeforeLastTurn.get(scopeKey);
+        if (entry) {
+          if (entry.updatedAt === expanded.updatedAt) {
+            return {
+              ...expanded,
+              beforeLastTurn: deepCloneValue(entry.snapshot),
+            };
+          }
+          if (entry === preReadEntry) {
+            memBeforeLastTurn.delete(scopeKey);
+          }
+        }
+      }
+      return expanded;
     },
 
     async saveScopeState(scopeKey, state) {
@@ -754,19 +974,27 @@ function createStorage(api) {
         const nowMs = Math.max(Date.now(), lastSavedAtMs + 1);
         lastSavedAtMs = nowMs;
         const nowIso = new Date(nowMs).toISOString();
+        const origBeforeLastTurn = state.beforeLastTurn != null ? state.beforeLastTurn : null;
+        let strippedBeforeLastTurn = false;
         const payload = { ...state, scopeKey, updatedAt: nowIso };
+        let diskPayload = compactScopePayload(payload);
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
         const scopes =
           index && typeof index.scopes === 'object' && !Array.isArray(index.scopes)
             ? { ...index.scopes }
             : {};
 
-        const tooLarge = () => utf8ByteLength(JSON.stringify(payload)) > 4 * 1024 * 1024;
+        const tooLarge = (obj) => utf8ByteLength(JSON.stringify(obj)) > MAX_SCOPE_BYTES;
         diag.scopeSkipped = false;
-        if (tooLarge()) {
-          payload.beforeLastTurn = null;
-          if (tooLarge()) {
+        if (tooLarge(diskPayload)) {
+          if (payload.beforeLastTurn != null) {
+            payload.beforeLastTurn = null;
+            strippedBeforeLastTurn = true;
+            diskPayload = compactScopePayload(payload);
+          }
+          if (tooLarge(diskPayload)) {
             diag.scopeSkipped = true;
+            memBeforeLastTurn.delete(scopeKey);
             delete scopes[scopeKey];
             await removeLocalKey(scopeStorageKey(scopeKey));
             await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
@@ -781,6 +1009,7 @@ function createStorage(api) {
 
         const failSkip = async () => {
           diag.scopeSkipped = true;
+          memBeforeLastTurn.delete(scopeKey);
           delete scopes[scopeKey];
           await removeLocalKey(scopeStorageKey(scopeKey)).catch(() => {});
           await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes }).catch(() => {});
@@ -790,14 +1019,16 @@ function createStorage(api) {
         const targetKey = scopeStorageKey(scopeKey);
         let saved = false;
         try {
-          await writeLocalJson(targetKey, payload);
+          await writeLocalJson(targetKey, diskPayload);
           saved = true;
         } catch (err) {
           if (!isQuotaError(err)) throw err;
           if (payload.beforeLastTurn != null) {
             payload.beforeLastTurn = null;
+            strippedBeforeLastTurn = true;
+            diskPayload = compactScopePayload(payload);
             try {
-              await writeLocalJson(targetKey, payload);
+              await writeLocalJson(targetKey, diskPayload);
               saved = true;
             } catch (retryErr) {
               if (!isQuotaError(retryErr)) throw retryErr;
@@ -810,9 +1041,10 @@ function createStorage(api) {
               .map(([k]) => k);
             for (const oldKey of oldestOthers) {
               delete scopes[oldKey];
+              memBeforeLastTurn.delete(oldKey);
               await removeLocalKey(scopeStorageKey(oldKey)).catch(() => {});
               try {
-                await writeLocalJson(targetKey, payload);
+                await writeLocalJson(targetKey, diskPayload);
                 saved = true;
                 break;
               } catch (retryErr) {
@@ -822,6 +1054,11 @@ function createStorage(api) {
           }
           if (!saved) return failSkip();
         }
+        if (strippedBeforeLastTurn && origBeforeLastTurn != null) {
+          setMemBeforeLastTurn(scopeKey, nowIso, origBeforeLastTurn);
+        } else {
+          memBeforeLastTurn.delete(scopeKey);
+        }
         // Enforce LRU cap (MAX_SCOPES) only after the new scope write succeeds.
         const sortedKeys = Object.entries(scopes)
           .sort((a, b) => String(b[1]?.updatedAt || '').localeCompare(String(a[1]?.updatedAt || '')))
@@ -829,6 +1066,7 @@ function createStorage(api) {
         const evicted = sortedKeys.slice(MAX_SCOPES);
         for (const oldKey of evicted) {
           delete scopes[oldKey];
+          memBeforeLastTurn.delete(oldKey);
           await removeLocalKey(scopeStorageKey(oldKey));
         }
         try {
@@ -844,6 +1082,7 @@ function createStorage(api) {
     async deleteScopeState(scopeKey) {
       if (!scopeKey) return;
       return enqueue(async () => {
+        memBeforeLastTurn.delete(scopeKey);
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
         if (index && index.scopes && Object.prototype.hasOwnProperty.call(index.scopes, scopeKey)) {
           delete index.scopes[scopeKey];
@@ -856,6 +1095,7 @@ function createStorage(api) {
 
     async clearAllScopes() {
       return enqueue(async () => {
+        memBeforeLastTurn.clear();
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
         const keys = index && index.scopes ? Object.keys(index.scopes) : [];
         for (const k of keys) {
@@ -18922,6 +19162,11 @@ html, body {
 .jc-check { display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; font-size: 13px; }
 details.jc-details { border-top: 1px solid var(--jc-border); padding-top: 10px; }
 details.jc-details summary { cursor: pointer; font-size: 12.5px; color: var(--jc-muted); font-weight: 600; }
+.jc-modal-backdrop { position: fixed; inset: 0; background: rgba(7, 10, 16, 0.72); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 9999; }
+.jc-modal { background: var(--jc-surface); border: 1px solid var(--jc-border); border-radius: 12px; max-width: 400px; width: 100%; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55); }
+.jc-modal-title { margin: 0; font-size: 15px; font-weight: 700; color: var(--jc-text); }
+.jc-modal-body { margin: 0; font-size: 13px; color: var(--jc-muted); line-height: 1.55; }
+.jc-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 `;
 
 function el(tag, attrs = {}, children = []) {
@@ -18968,6 +19213,8 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
   let cancelLoad;
   let resetting = false;
   let resetButton;
+  let activeModal = null;
+  let confirming = false;
   let activeTab = 'settings';
   let statusBanner = null; // { tone: 'ok'|'err'|'warn'|'', text: string }
   let statusNode;
@@ -19026,8 +19273,87 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
     return ++renderSeq;
   }
 
+  function closeConfirmModal() {
+    if (!activeModal) return;
+    const { backdrop, onKeyDown } = activeModal;
+    activeModal = null;
+    if (
+      onKeyDown &&
+      typeof document !== 'undefined' &&
+      typeof document.removeEventListener === 'function'
+    ) {
+      document.removeEventListener('keydown', onKeyDown);
+    }
+    if (typeof backdrop.remove === 'function') {
+      backdrop.remove();
+    } else if (
+      typeof document !== 'undefined' &&
+      document.body &&
+      Array.isArray(document.body.children)
+    ) {
+      const idx = document.body.children.indexOf(backdrop);
+      if (idx >= 0) document.body.children.splice(idx, 1);
+    }
+  }
+
+  function openConfirmModal({ title, message, confirmText, onConfirm }) {
+    if (!isOpen || resetting || activeModal || confirming) return;
+    if (typeof document === 'undefined' || !document.body) return;
+
+    const cancelBtn = el('button', {
+      className: 'jc-btn',
+      type: 'button',
+      text: '취소',
+      onClick: () => closeConfirmModal(),
+    });
+    const confirmBtn = el('button', {
+      className: 'jc-btn danger',
+      type: 'button',
+      text: confirmText,
+      onClick: async () => {
+        if (confirming) return;
+        confirming = true;
+        confirmBtn.disabled = true;
+        cancelBtn.disabled = true;
+        closeConfirmModal();
+        try {
+          await onConfirm();
+        } finally {
+          confirming = false;
+        }
+      },
+    });
+    const backdrop = el(
+      'div',
+      {
+        className: 'jc-modal-backdrop',
+        role: 'dialog',
+        'aria-modal': 'true',
+        onClick: (e) => {
+          if (e && e.target === backdrop) closeConfirmModal();
+        },
+      },
+      [
+        el('div', { className: 'jc-modal' }, [
+          el('h2', { className: 'jc-modal-title', text: title }),
+          el('p', { className: 'jc-modal-body', text: message }),
+          el('div', { className: 'jc-modal-actions' }, [cancelBtn, confirmBtn]),
+        ]),
+      ]
+    );
+    const onKeyDown = (e) => {
+      if (e && e.key === 'Escape') closeConfirmModal();
+    };
+    activeModal = { backdrop, onKeyDown };
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('keydown', onKeyDown);
+    }
+    document.body.appendChild(backdrop);
+  }
+
   function cancelPending() {
     isOpen = false;
+    closeConfirmModal();
     nextRender();
   }
 
@@ -19043,6 +19369,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
   function mountNotice(message, retry) {
     statusNode = null;
     uploadButtons.length = 0;
+    closeConfirmModal();
     mountBody(
       el('div', { className: 'jc-shell' }, [
         el('header', { className: 'jc-header' }, [
@@ -19092,7 +19419,10 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
         timer = setTimeout(() => reject(timeout), uiLoadTimeoutMs);
       });
       const data = await Promise.race([loadData(), deadline]);
-      if (isCurrent(seq)) mountBody(buildShell(data));
+      if (isCurrent(seq)) {
+        closeConfirmModal();
+        mountBody(buildShell(data));
+      }
     } catch (err) {
       if (!isCurrent(seq)) return;
       try {
@@ -19137,6 +19467,24 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
     }
   }
 
+  async function resetAllScopes() {
+    if (!isOpen || resetting) return;
+    const seq = renderSeq;
+    resetting = true;
+    if (resetButton) resetButton.disabled = true;
+    try {
+      await controller.clearAllScopes();
+      if (!isCurrent(seq)) return;
+      setStatus('warn', '저장된 모든 채팅의 캐시 기준점을 초기화했습니다.');
+      await render();
+    } catch {
+      if (isCurrent(seq)) setStatus('err', '전체 기준점을 초기화하지 못했습니다.');
+    } finally {
+      resetting = false;
+      if (resetButton) resetButton.disabled = false;
+    }
+  }
+
   function buildShell(data) {
     const [
       settings,
@@ -19171,7 +19519,14 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
       type: 'button',
       text: '기준점 초기화',
       disabled: resetting,
-      onClick: resetCurrent,
+      onClick: () =>
+        openConfirmModal({
+          title: '기준점 초기화 확인',
+          message:
+            '현재 채팅의 캐시 기준점을 초기화할까요? 다음 전송부터 새 기준점이 생성되며 기존 프리픽스 캐시가 초기화됩니다.',
+          confirmText: '초기화 실행',
+          onConfirm: resetCurrent,
+        }),
     });
     const header = el('header', { className: 'jc-header' }, [
       el('div', { className: 'jc-title-wrap' }, [
@@ -20141,11 +20496,14 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
           className: 'jc-btn danger',
           type: 'button',
           text: '전체 채팅 기준점 초기화',
-          onClick: async () => {
-            await controller.clearAllScopes();
-            setStatus('warn', '저장된 모든 채팅의 캐시 기준점을 초기화했습니다.');
-            await render();
-          },
+          onClick: () =>
+            openConfirmModal({
+              title: '전체 채팅 기준점 초기화 확인',
+              message:
+                '저장된 모든 채팅의 캐시 기준점을 초기화할까요? 모든 채팅방의 기존 프리픽스 캐시가 초기화됩니다.',
+              confirmText: '전체 초기화',
+              onConfirm: resetAllScopes,
+            }),
         }),
       ]),
     ]);

@@ -123,6 +123,11 @@ html, body {
 .jc-check { display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; font-size: 13px; }
 details.jc-details { border-top: 1px solid var(--jc-border); padding-top: 10px; }
 details.jc-details summary { cursor: pointer; font-size: 12.5px; color: var(--jc-muted); font-weight: 600; }
+.jc-modal-backdrop { position: fixed; inset: 0; background: rgba(7, 10, 16, 0.72); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 9999; }
+.jc-modal { background: var(--jc-surface); border: 1px solid var(--jc-border); border-radius: 12px; max-width: 400px; width: 100%; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55); }
+.jc-modal-title { margin: 0; font-size: 15px; font-weight: 700; color: var(--jc-text); }
+.jc-modal-body { margin: 0; font-size: 13px; color: var(--jc-muted); line-height: 1.55; }
+.jc-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 `;
 
 function el(tag, attrs = {}, children = []) {
@@ -170,6 +175,8 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
   let cancelLoad;
   let resetting = false;
   let resetButton;
+  let activeModal = null;
+  let confirming = false;
   let activeTab = 'settings';
   let statusBanner = null; // { tone: 'ok'|'err'|'warn'|'', text: string }
   let statusNode;
@@ -228,8 +235,87 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
     return ++renderSeq;
   }
 
+  function closeConfirmModal() {
+    if (!activeModal) return;
+    const { backdrop, onKeyDown } = activeModal;
+    activeModal = null;
+    if (
+      onKeyDown &&
+      typeof document !== 'undefined' &&
+      typeof document.removeEventListener === 'function'
+    ) {
+      document.removeEventListener('keydown', onKeyDown);
+    }
+    if (typeof backdrop.remove === 'function') {
+      backdrop.remove();
+    } else if (
+      typeof document !== 'undefined' &&
+      document.body &&
+      Array.isArray(document.body.children)
+    ) {
+      const idx = document.body.children.indexOf(backdrop);
+      if (idx >= 0) document.body.children.splice(idx, 1);
+    }
+  }
+
+  function openConfirmModal({ title, message, confirmText, onConfirm }) {
+    if (!isOpen || resetting || activeModal || confirming) return;
+    if (typeof document === 'undefined' || !document.body) return;
+
+    const cancelBtn = el('button', {
+      className: 'jc-btn',
+      type: 'button',
+      text: '취소',
+      onClick: () => closeConfirmModal(),
+    });
+    const confirmBtn = el('button', {
+      className: 'jc-btn danger',
+      type: 'button',
+      text: confirmText,
+      onClick: async () => {
+        if (confirming) return;
+        confirming = true;
+        confirmBtn.disabled = true;
+        cancelBtn.disabled = true;
+        closeConfirmModal();
+        try {
+          await onConfirm();
+        } finally {
+          confirming = false;
+        }
+      },
+    });
+    const backdrop = el(
+      'div',
+      {
+        className: 'jc-modal-backdrop',
+        role: 'dialog',
+        'aria-modal': 'true',
+        onClick: (e) => {
+          if (e && e.target === backdrop) closeConfirmModal();
+        },
+      },
+      [
+        el('div', { className: 'jc-modal' }, [
+          el('h2', { className: 'jc-modal-title', text: title }),
+          el('p', { className: 'jc-modal-body', text: message }),
+          el('div', { className: 'jc-modal-actions' }, [cancelBtn, confirmBtn]),
+        ]),
+      ]
+    );
+    const onKeyDown = (e) => {
+      if (e && e.key === 'Escape') closeConfirmModal();
+    };
+    activeModal = { backdrop, onKeyDown };
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('keydown', onKeyDown);
+    }
+    document.body.appendChild(backdrop);
+  }
+
   function cancelPending() {
     isOpen = false;
+    closeConfirmModal();
     nextRender();
   }
 
@@ -245,6 +331,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
   function mountNotice(message, retry) {
     statusNode = null;
     uploadButtons.length = 0;
+    closeConfirmModal();
     mountBody(
       el('div', { className: 'jc-shell' }, [
         el('header', { className: 'jc-header' }, [
@@ -294,7 +381,10 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
         timer = setTimeout(() => reject(timeout), uiLoadTimeoutMs);
       });
       const data = await Promise.race([loadData(), deadline]);
-      if (isCurrent(seq)) mountBody(buildShell(data));
+      if (isCurrent(seq)) {
+        closeConfirmModal();
+        mountBody(buildShell(data));
+      }
     } catch (err) {
       if (!isCurrent(seq)) return;
       try {
@@ -339,6 +429,24 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
     }
   }
 
+  async function resetAllScopes() {
+    if (!isOpen || resetting) return;
+    const seq = renderSeq;
+    resetting = true;
+    if (resetButton) resetButton.disabled = true;
+    try {
+      await controller.clearAllScopes();
+      if (!isCurrent(seq)) return;
+      setStatus('warn', '저장된 모든 채팅의 캐시 기준점을 초기화했습니다.');
+      await render();
+    } catch {
+      if (isCurrent(seq)) setStatus('err', '전체 기준점을 초기화하지 못했습니다.');
+    } finally {
+      resetting = false;
+      if (resetButton) resetButton.disabled = false;
+    }
+  }
+
   function buildShell(data) {
     const [
       settings,
@@ -373,7 +481,14 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
       type: 'button',
       text: '기준점 초기화',
       disabled: resetting,
-      onClick: resetCurrent,
+      onClick: () =>
+        openConfirmModal({
+          title: '기준점 초기화 확인',
+          message:
+            '현재 채팅의 캐시 기준점을 초기화할까요? 다음 전송부터 새 기준점이 생성되며 기존 프리픽스 캐시가 초기화됩니다.',
+          confirmText: '초기화 실행',
+          onConfirm: resetCurrent,
+        }),
     });
     const header = el('header', { className: 'jc-header' }, [
       el('div', { className: 'jc-title-wrap' }, [
@@ -1343,11 +1458,14 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
           className: 'jc-btn danger',
           type: 'button',
           text: '전체 채팅 기준점 초기화',
-          onClick: async () => {
-            await controller.clearAllScopes();
-            setStatus('warn', '저장된 모든 채팅의 캐시 기준점을 초기화했습니다.');
-            await render();
-          },
+          onClick: () =>
+            openConfirmModal({
+              title: '전체 채팅 기준점 초기화 확인',
+              message:
+                '저장된 모든 채팅의 캐시 기준점을 초기화할까요? 모든 채팅방의 기존 프리픽스 캐시가 초기화됩니다.',
+              confirmText: '전체 초기화',
+              onConfirm: resetAllScopes,
+            }),
         }),
       ]),
     ]);
