@@ -2187,17 +2187,17 @@ test('a finalized Gemini tie still blocks fallback on rescan but allows an exact
   }
 });
 
-test('unparsed input_msgs counts message arrays once per body and is omitted at zero', async (t) => {
+test('unparsed input_msgs counts non-message input arrays while Responses API message inputs parse cleanly', async (t) => {
   for (const withMessages of [false, true]) {
     const { logs, tele, messages, latest } = await matchFixture(t);
     const inputs = ['text', ['a', 'b'], [1, 2, 3], [usr(null)]];
     if (withMessages) inputs.push(messages, [{ type: 'reasoning' }, usr('hello')]);
     for (const input of inputs) logs.push({ body: { input } });
     tele.signalOutput();
-    const { unparsed } = (await latest()).matchDiag;
-    assert.equal(unparsed.input, inputs.length);
-    if (withMessages) assert.equal(unparsed.input_msgs, 2);
-    else assert.ok(!Object.hasOwn(unparsed, 'input_msgs'));
+    const diag = (await latest()).matchDiag;
+    assert.equal(diag.unparsed.input, 4);
+    assert.ok(!Object.hasOwn(diag.unparsed, 'input_msgs'));
+    assert.equal(diag.parsedWire, withMessages ? 2 : 0);
   }
 });
 
@@ -2509,7 +2509,8 @@ test('v0.6.3-C: Gemini role consolidation, same-room retries and competing respo
     const anthropic = makeUsageEntry('anthropic', joined);
     anthropic.body = { system: 'Rules\n\nLore', messages: joined };
     assert.equal((await scan(openai)).matched, 0);
-    assert.equal((await scan(anthropic)).matched, 0);
+    // RisuAI anthropic.ts merges consecutive same-role messages with "\n\n".
+    assert.equal((await scan(anthropic)).matched, 1);
   }
 });
 
@@ -4397,5 +4398,557 @@ test('v0.7.11: unscoped fallback does not hijack an older orphaned attempt when 
       (e) => e.event === 'response.cache_usage' && e.details.attempt === orphaned.attempt
     );
     assert.equal(orphanLog, undefined, `${trigger}: older orphaned attempt must not be finalized unavailable`);
+  }
+});
+
+test('v0.7.12: OpenAI Responses API parses input/instructions/developer and SSE response.completed usage end-to-end', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+
+  assert.equal(extractWireMessages({ input: 'text' }), null);
+  assert.equal(extractWireMessages({ input: ['a', 'b'] }), null);
+  assert.equal(extractWireMessages({ input: [1, 2, 3] }), null);
+
+  const wireReq = {
+    model: 'openai/gpt-4.1',
+    instructions: 'Static world instructions.',
+    input: [
+      { type: 'reasoning', summary: [] },
+      { role: 'developer', content: [{ type: 'input_text', text: 'Developer rule.' }] },
+      { role: 'user', content: [{ type: 'input_text', text: 'Hello hero.' }] },
+      { type: 'function_call', call_id: 'c1', name: 'noop', arguments: '{}' },
+      { role: 'assistant', content: [{ type: 'output_text', text: 'Greetings traveler.' }] },
+    ],
+  };
+  const parsedWire = extractWireMessages(wireReq);
+  assert.equal(parsedWire.format, 'openai');
+  assert.equal(parsedWire.model, 'openai/gpt-4.1');
+  assert.deepEqual(
+    parsedWire.messages.map((m) => m.role),
+    ['system', 'system', 'user', 'assistant']
+  );
+
+  const respSse = [
+    'event: response.created',
+    'data: ' + JSON.stringify({
+      type: 'response.created',
+      response: { id: 'resp_sse_1', model: 'gpt-4.1-2025-04-14', usage: null },
+    }),
+    '',
+    'event: response.completed',
+    'data: ' + JSON.stringify({
+      type: 'response.completed',
+      response: {
+        id: 'resp_sse_1',
+        model: 'gpt-4.1-2025-04-14',
+        usage: {
+          input_tokens: 1000,
+          input_tokens_details: { cached_tokens: 750 },
+          output_tokens: 120,
+          output_tokens_details: { reasoning_tokens: 30 },
+        },
+      },
+    }),
+    '',
+  ].join('\n');
+  const sseUsage = parseServerUsage(respSse);
+  assert.equal(sseUsage.evidence, 'reported');
+  assert.equal(sseUsage.format, 'openai');
+  assert.equal(sseUsage.responseId, 'resp_sse_1');
+  assert.equal(sseUsage.promptTokens, 1000);
+  assert.equal(sseUsage.cachedTokens, 750);
+  assert.equal(sseUsage.completionTokens, 120);
+  assert.equal(sseUsage.reasoningTokens, 30);
+  assert.equal(sseUsage.hitPct, 75);
+
+  const jsonUsage = parseServerUsage({
+    id: 'resp_json_1',
+    model: 'gpt-4.1',
+    usage: {
+      input_tokens: 2000,
+      input_tokens_details: { cached_tokens: 1600 },
+      output_tokens: 80,
+    },
+  });
+  assert.equal(jsonUsage.evidence, 'reported');
+  assert.equal(jsonUsage.hitPct, 80);
+
+  // End-to-end exact Pass-1 scan matching using input_text/output_text and developer->system.
+  const store = createStorage({});
+  const logs = [];
+  const tele = createCacheTelemetry({
+    api: { getFetchLogs: async () => logs },
+    storage: store,
+    nowFn: () => 10_000,
+    scheduleFn: queueMicrotask,
+  });
+  t.after(() => tele.dispose());
+  await tele.requestPermission();
+
+  const emitted = [
+    sys('Static world instructions.'),
+    sys('Developer rule.'),
+    usr('Hello hero.'),
+    bot('Greetings traveler.'),
+  ];
+  const att = tele.observeOutbound({ scopeKey: 'char:resp:chat:1', messages: emitted });
+  logs.push({
+    url: 'https://api.openai.com/v1/responses',
+    timestamp: 10_000,
+    body: JSON.stringify(wireReq),
+    response: respSse,
+  });
+  assert.equal((await tele.scanNow()).matched, 1);
+  const cu = (await store.getLogs()).find(
+    (e) => e.event === 'response.cache_usage' && e.details.attempt === att.attempt
+  );
+  assert.equal(cu?.details?.evidence, 'reported');
+  assert.equal(cu?.details?.hitPct, 75);
+  assert.equal(cu?.details?.promptTokens, 1000);
+  assert.equal(cu?.details?.cachedTokens, 750);
+  assert.equal(cu?.details?.emittedToWireFirstDiff, null);
+});
+
+test('v0.7.12: wrapped Gemini/Vertex {request,response}, Bedrock Converse camelCase usage, and collapsed Anthropic matching', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+
+  // 1. Wrapped Gemini/Vertex proxy request & SSE response
+  const wrappedReq = {
+    model: 'gemini-4-carbon',
+    request: {
+      systemInstruction: { parts: [{ text: 'System world.' }] },
+      contents: [
+        { role: 'user', parts: [{ text: 'User turn one.' }] },
+        { role: 'model', parts: [{ text: 'Model reply one.' }] },
+      ],
+    },
+  };
+  const wrappedWire = extractWireMessages(wrappedReq);
+  assert.equal(wrappedWire.format, 'gemini');
+  assert.equal(wrappedWire.model, 'gemini-4-carbon');
+  assert.deepEqual(
+    wrappedWire.messages.map((m) => m.role),
+    ['system', 'user', 'assistant']
+  );
+  const wrappedSse =
+    'data: ' +
+    JSON.stringify({
+      response: {
+        modelVersion: 'gemini-4-carbon',
+        responseId: 'gem-wrap-1',
+        usageMetadata: {
+          promptTokenCount: 2000,
+          cachedContentTokenCount: 1500,
+          candidatesTokenCount: 100,
+          thoughtsTokenCount: 40,
+        },
+      },
+    }) +
+    '\n\n';
+  const gemU = parseServerUsage(wrappedSse);
+  assert.equal(gemU.evidence, 'reported');
+  assert.equal(gemU.format, 'gemini');
+  assert.equal(gemU.responseId, 'gem-wrap-1');
+  assert.equal(gemU.hitPct, 75);
+  assert.equal(gemU.reasoningTokens, 40);
+
+  // 2. Bedrock Converse camelCase usage: reported, explicit 0%, and missing cacheReadInputTokens
+  const brReported = parseServerUsage({
+    metadata: {
+      usage: {
+        inputTokens: 200,
+        cacheReadInputTokens: 700,
+        cacheWriteInputTokens: 100,
+        outputTokens: 50,
+      },
+    },
+  });
+  assert.equal(brReported.evidence, 'reported');
+  assert.equal(brReported.format, 'anthropic');
+  assert.equal(brReported.promptTokens, 1000);
+  assert.equal(brReported.cachedTokens, 700);
+  assert.equal(brReported.cacheWriteTokens, 100);
+  assert.equal(brReported.completionTokens, 50);
+  assert.equal(brReported.hitPct, 70);
+
+  const brZero = parseServerUsage({
+    metadata: { usage: { inputTokens: 800, cacheReadInputTokens: 0, outputTokens: 20 } },
+  });
+  assert.equal(brZero.evidence, 'reported');
+  assert.equal(brZero.hitPct, 0);
+
+  const brMissing = parseServerUsage({
+    metadata: { usage: { inputTokens: 800, outputTokens: 20 } },
+  });
+  assert.equal(brMissing.evidence, 'unavailable');
+  assert.equal(brMissing.reason, 'cached_tokens_missing');
+
+  // 3. End-to-end Bedrock Converse cachePoint cleanup + collapsed adjacent user matching
+  const store = createStorage({});
+  const logs = [];
+  const tele = createCacheTelemetry({
+    api: { getFetchLogs: async () => logs },
+    storage: store,
+    nowFn: () => 20_000,
+    scheduleFn: queueMicrotask,
+  });
+  t.after(() => tele.dispose());
+  await tele.requestPermission();
+
+  const emittedBedrock = [
+    sys('World rules A.'),
+    usr('First user line.'),
+    usr('Second user line.'),
+  ];
+  const brAtt = tele.observeOutbound({ scopeKey: 'char:br:chat:1', messages: emittedBedrock });
+  const bedrockWire = {
+    model: 'anthropic/claude-sonnet-4',
+    system: [{ text: 'World rules A.' }, { cachePoint: { type: 'default' } }],
+    messages: [
+      {
+        role: 'user',
+        content: [{ text: 'First user line.\nSecond user line.' }, { cachePoint: { type: 'default' } }],
+      },
+    ],
+  };
+  logs.push({
+    url: 'https://bedrock-runtime.us-east-1.amazonaws.com/model/converse-stream',
+    timestamp: 20_000,
+    body: JSON.stringify(bedrockWire),
+    response: JSON.stringify({
+      metadata: {
+        usage: {
+          inputTokens: 200,
+          cacheReadInputTokens: 700,
+          cacheWriteInputTokens: 100,
+          outputTokens: 50,
+        },
+      },
+    }),
+  });
+  assert.equal((await tele.scanNow()).matched, 1);
+  const brLog = (await store.getLogs()).find(
+    (e) => e.event === 'response.cache_usage' && e.details.attempt === brAtt.attempt
+  );
+  assert.equal(brLog?.details?.evidence, 'reported');
+  assert.equal(brLog?.details?.format, 'anthropic');
+  assert.equal(brLog?.details?.hitPct, 70);
+  assert.equal(brLog?.details?.promptTokens, 1000);
+
+  // 4. Standard Anthropic provider collapsing adjacent user turns with '\n\n'
+  const emittedAnth = [sys('World rules B.'), usr('Alpha prompt.'), usr('Beta prompt.')];
+  const anthAtt = tele.observeOutbound({ scopeKey: 'char:anth:chat:1', messages: emittedAnth });
+  logs.push({
+    url: 'https://api.anthropic.com/v1/messages',
+    timestamp: 20_000,
+    body: JSON.stringify({
+      model: 'claude-sonnet-4-20250514',
+      system: [{ type: 'text', text: 'World rules B.' }],
+      messages: [{ role: 'user', content: 'Alpha prompt.\n\nBeta prompt.' }],
+    }),
+    response: JSON.stringify({
+      id: 'msg_anth_collapse_1',
+      model: 'claude-sonnet-4-20250514',
+      type: 'message',
+      usage: { input_tokens: 100, cache_read_input_tokens: 900, output_tokens: 40 },
+    }),
+  });
+  assert.equal((await tele.scanNow()).matched, 1);
+  const anthLog = (await store.getLogs()).find(
+    (e) => e.event === 'response.cache_usage' && e.details.attempt === anthAtt.attempt
+  );
+  assert.equal(anthLog?.details?.evidence, 'reported');
+  assert.equal(anthLog?.details?.hitPct, 90);
+});
+
+test('v0.7.12: Pass-2 full-prompt tie-breaker resolves stale-wire snowball with 6 static tail cards while keeping genuine reroll ties ambiguous', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+
+  const staticTail = Array.from({ length: 6 }, (_, i) =>
+    usr(`Static post-chat instruction card #${i + 1} with stable wording.`)
+  );
+  const baseSys = sys('Long base system prompt. '.repeat(20));
+  const turn1 = [baseSys, usr('Opening turn message.'), bot('Opening assistant reply.'), ...staticTail];
+  const turn2 = [
+    baseSys,
+    usr('Opening turn message.'),
+    bot('Opening assistant reply.'),
+    usr('Turn two player action.'),
+    bot('Turn two narrator response.'),
+    ...staticTail,
+  ];
+  const turn3 = [
+    ...turn2.slice(0, -staticTail.length),
+    usr('Turn three player action.'),
+    bot('Turn three narrator response.'),
+    ...staticTail,
+  ];
+  const downstreamWire = (msgs) => [
+    msgs[0],
+    sys('Sibling injected marker at seg 2.'),
+    ...msgs.slice(1),
+  ];
+
+  const store = createStorage({});
+  const logs = [];
+  const tele = createCacheTelemetry({
+    api: { getFetchLogs: async () => logs },
+    storage: store,
+    nowFn: () => 30_000,
+    scheduleFn: queueMicrotask,
+  });
+  t.after(() => tele.dispose());
+  await tele.requestPermission();
+
+  // Turn 2 arrives with BOTH stale Turn 1 wire and true Turn 2 wire (no timestamps, both overlap=6).
+  const att2 = tele.observeOutbound({ scopeKey: 'char:snow:chat:1', messages: turn2 });
+  logs.push(
+    {
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      body: JSON.stringify({ model: 'google/gemini-3.8-flash', messages: downstreamWire(turn1) }),
+      response: JSON.stringify({
+        id: 'stale-t1',
+        usage: { prompt_tokens: 1000, prompt_tokens_details: { cached_tokens: 100 } },
+      }),
+    },
+    {
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      body: JSON.stringify({ model: 'google/gemini-3.8-flash', messages: downstreamWire(turn2) }),
+      response: JSON.stringify({
+        id: 'real-t2',
+        usage: { prompt_tokens: 1200, prompt_tokens_details: { cached_tokens: 960 } },
+      }),
+    }
+  );
+  assert.equal((await tele.scanNow()).matched, 1);
+  const cu2 = (await store.getLogs()).find(
+    (e) => e.event === 'response.cache_usage' && e.details.attempt === att2.attempt
+  );
+  assert.equal(cu2?.details?.evidence, 'reported');
+  assert.equal(cu2?.details?.hitPct, 80);
+
+  // Stale Turn 1 wire was marked seen, so Turn 3 matches cleanly without snowballing.
+  const att3 = tele.observeOutbound({ scopeKey: 'char:snow:chat:1', messages: turn3 });
+  logs.unshift({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    body: JSON.stringify({ model: 'google/gemini-3.8-flash', messages: downstreamWire(turn3) }),
+    response: JSON.stringify({
+      id: 'real-t3',
+      usage: { prompt_tokens: 1400, prompt_tokens_details: { cached_tokens: 1190 } },
+    }),
+  });
+  assert.equal((await tele.scanNow()).matched, 1);
+  const cu3 = (await store.getLogs()).find(
+    (e) => e.event === 'response.cache_usage' && e.details.attempt === att3.attempt
+  );
+  assert.equal(cu3?.details?.evidence, 'reported');
+  assert.equal(cu3?.details?.hitPct, 85);
+
+  // Genuine reroll tie (same length and identical non-diff content) stays ambiguous.
+  const sharedTail = [bot('Shared assistant response before reroll.'), usr('Shared user question for reroll.')];
+  tele.observeOutbound({ scopeKey: 'char:tie-reroll:chat:1', messages: [sys('Original system'), ...sharedTail] });
+  tele.observeOutbound({ scopeKey: 'char:tie-reroll:chat:1', messages: [sys('Reroll system!!'), ...sharedTail] });
+  logs.unshift({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    body: JSON.stringify({
+      model: 'google/gemini-3.8-flash',
+      messages: [sys('Edited system!!'), ...sharedTail],
+    }),
+    response: JSON.stringify({
+      id: 'ambig-reroll',
+      usage: { prompt_tokens: 1000, prompt_tokens_details: { cached_tokens: 500 } },
+    }),
+  });
+  const res = await tele.scanNow();
+  assert.equal(res.matched, 0);
+  assert.equal(res.reason, 'ambiguous');
+});
+
+test('v0.7.12: Astra review regressions — matched-first tie-break, Anthropic 2-msg aux guard, split-system collapse, system-less Anthropic/Bedrock, and Responses prompt_cache_breakpoint', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+
+  const mkFixture = async () => {
+    const storage = createStorage({});
+    const logs = [];
+    const tele = createCacheTelemetry({
+      api: { getFetchLogs: async () => logs },
+      storage,
+      nowFn: () => 30_000,
+      scheduleFn: queueMicrotask,
+    });
+    t.after(() => tele.dispose());
+    await tele.requestPermission();
+    return {
+      storage,
+      logs,
+      tele,
+      latest: async () => (await storage.getLogs()).find((e) => e.event === 'response.cache_usage')?.details,
+    };
+  };
+
+  // MAJOR 1a (Location 2): prefer strictly more matched segments over smaller symDiff.
+  {
+    const { logs, tele, latest } = await mkFixture();
+    const tail = Array.from({ length: 6 }, (_, i) => usr(`Static post-chat instruction card #${i + 1} with stable wording.`));
+    const baseSys = sys('Long base system prompt. '.repeat(20));
+    const header = [baseSys, usr('Opening turn message.'), bot('Opening assistant reply.'), usr('Let me through!')];
+    const t1 = [...header, ...tail];
+    const t2 = [...header, bot('The captain waves you through.'), usr('I run down the stairs.'), ...tail];
+    const inject = (msgs, n) => [msgs[0], ...Array.from({ length: n }, (_, i) => sys(`Retrieved memory #${i + 1}`)), ...msgs.slice(1)];
+    tele.observeOutbound({ scopeKey: 'char:c:chat:a', messages: t2 });
+    logs.push(
+      {
+        body: { messages: inject(t1, 1) },
+        response: { id: 'stale-inj', usage: { prompt_tokens: 1000, prompt_tokens_details: { cached_tokens: 100 } } },
+      },
+      {
+        body: { messages: inject(t2, 4) },
+        response: { id: 'live-inj', usage: { prompt_tokens: 1000, prompt_tokens_details: { cached_tokens: 800 } } },
+      }
+    );
+    assert.equal((await tele.scanNow()).matched, 1);
+    assert.equal((await latest())?.hitPct, 80);
+  }
+
+  // MAJOR 1b (Location 1): equal matched counts must NOT override preferredScopeKey with shorter other-room attempt.
+  {
+    const { logs, tele, storage, latest } = await mkFixture();
+    const tail = Array.from({ length: 6 }, (_, i) => usr(`Static post-chat instruction card #${i + 1} with stable wording.`));
+    const baseSys = sys('Long base system prompt. '.repeat(20));
+    const header = [baseSys, usr('Opening turn message.'), bot('Opening assistant reply.'), usr('Let me through!')];
+    const t1 = [...header, ...tail];
+    const t2 = [...header, bot('The captain waves you through.'), usr('I run down the stairs.'), ...tail];
+    const spk = (msgs) =>
+      msgs.map((m, i) => (i > 0 && i < msgs.length - 6 ? { ...m, content: `${m.role === 'assistant' ? 'Captain' : 'Player'}: ${m.content}` } : m));
+    tele.observeOutbound({ scopeKey: 'char:c:chat:b', messages: t1 });
+    const attA = tele.observeOutbound({ scopeKey: 'char:c:chat:a', messages: t2 });
+    logs.push({
+      body: { messages: spk(t2) },
+      response: { id: 'room-a-wire', usage: { prompt_tokens: 1000, prompt_tokens_details: { cached_tokens: 800 } } },
+    });
+    tele.signalOutput({ char: { chaId: 'c' }, chat: { id: 'a' } });
+    await new Promise((resolve) => setImmediate(resolve));
+    await tele.waitForIdle();
+    const cu = await latest();
+    assert.equal(cu?.attempt, attA.attempt);
+    assert.equal(cu?.hitPct, 80);
+    assert.equal((await storage.getStats()).serverUsageCount, 1);
+  }
+
+  // MAJOR 2: 2-message Anthropic auxiliary must not steal multi-turn main, while 2-msg main still passes Pass 1.
+  {
+    const { logs, tele, latest } = await mkFixture();
+    const s1 = 'Act as the narrator of a medieval fantasy setting.';
+    const s2 = 'Keep all actions consistent with prior world history.';
+    const last = 'Please have the guard open the gates at dawn.';
+    const msgs = [sys(s1), sys(s2), usr('I have a pass from the king.'), bot('The captain nods and hands back your pass.'), usr(last)];
+    const row = (id, m, read) => ({
+      body: { system: `${s1}\n\n${s2}`, messages: m },
+      response: { id, type: 'message', usage: { cache_read_input_tokens: read, input_tokens: 2000 - read } },
+    });
+    tele.observeOutbound({ scopeKey: 'char:anth:aux', messages: msgs });
+    logs.push(row('aux-2msg', [usr(last)], 0));
+    assert.equal((await tele.scanNow()).matched, 0);
+    logs.unshift(row('main-full', msgs.slice(2), 1600));
+    assert.equal((await tele.scanNow()).matched, 1);
+    assert.equal((await latest())?.hitPct, 80);
+
+    // Exact Pass-1 match for legitimate 2-message Anthropic main request still works.
+    const twoMsg = [sys(s1), sys(s2), usr(last)];
+    const att2 = tele.observeOutbound({ scopeKey: 'char:anth:two', messages: twoMsg });
+    logs.unshift(row('main-2msg', [usr(last)], 1400));
+    assert.equal((await tele.scanNow()).matched, 1);
+    assert.equal((await latest())?.attempt, att2.attempt);
+    assert.equal((await latest())?.hitPct, 70);
+  }
+
+  // MINOR 3: separate leading system blocks + collapsed adjacent user messages match Pass 1 exactly.
+  for (const isBedrock of [false, true]) {
+    const { logs, tele, latest } = await mkFixture();
+    const s1 = 'Long character rules. '.repeat(20);
+    const s2 = 'Long dynamic lore card. '.repeat(10);
+    const mark = { cachePoint: { type: 'default' } };
+    tele.observeOutbound({
+      scopeKey: `char:split:${isBedrock}`,
+      messages: [sys(s1), sys(s2), usr('Hello'), usr('World')],
+    });
+    const body = isBedrock
+      ? {
+          system: [{ text: s1 }, mark, { text: s2 }],
+          messages: [{ role: 'user', content: [{ text: 'Hello\nWorld' }, mark] }],
+        }
+      : {
+          system: [{ type: 'text', text: s1, cache_control: { type: 'ephemeral' } }, { type: 'text', text: s2 }],
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'Hello\n\nWorld' }] }],
+        };
+    const response = isBedrock
+      ? { metadata: { usage: { inputTokens: 200, cacheReadInputTokens: 800 } } }
+      : { id: 'anth-split-1', type: 'message', model: 'claude-sonnet-4', usage: { input_tokens: 200, cache_read_input_tokens: 800 } };
+    logs.push({ body, response });
+    assert.equal((await tele.scanNow()).matched, 1);
+    const cu = await latest();
+    assert.equal(cu?.hitPct, 80);
+    assert.equal(cu?.emittedToWireFirstDiff, null);
+  }
+
+  // MINOR 4: system-less Anthropic & Bedrock classify as 'anthropic'; OpenRouter OpenAI stays 'openai'.
+  {
+    const anthNoSys = extractWireMessages({
+      model: 'claude-sonnet-4',
+      max_tokens: 2048,
+      messages: [usr([{ type: 'text', text: 'Hello\n\nWorld' }])],
+    });
+    assert.equal(anthNoSys.format, 'anthropic');
+
+    const brNoSys = extractWireMessages({
+      messages: [usr([{ text: 'Hello\n\nWorld' }, { cachePoint: { type: 'default' } }])],
+    });
+    assert.equal(brNoSys.format, 'anthropic');
+
+    const orOai = extractWireMessages({
+      model: 'anthropic/claude-sonnet-4',
+      messages: [usr('Hello\n\nWorld')],
+    });
+    assert.equal(orOai.format, 'openai');
+
+    const { logs, tele, latest } = await mkFixture();
+    tele.observeOutbound({ scopeKey: 'char:nosys:anth', messages: [usr('Hello'), usr('World')] });
+    logs.push({
+      body: { model: 'claude-sonnet-4', max_tokens: 2048, messages: [usr([{ type: 'text', text: 'Hello\n\nWorld' }])] },
+      response: { id: 'anth-nosys-1', type: 'message', usage: { input_tokens: 200, cache_read_input_tokens: 800 } },
+    });
+    assert.equal((await tele.scanNow()).matched, 1);
+    assert.equal((await latest())?.hitPct, 80);
+  }
+
+  // MINOR 5: Responses API prompt_cache_breakpoint projects onto wirePinCount & wirePinSegs.
+  {
+    const { logs, tele, latest } = await mkFixture();
+    const emitted = [sys('Pinned instructions.', { cachePoint: true }), usr('Player turn.')];
+    const att = tele.observeOutbound({ scopeKey: 'char:resp:pin', messages: emitted });
+    assert.equal(att.outbound.pinCount, 1);
+    logs.push({
+      url: 'https://api.openai.com/v1/responses',
+      body: {
+        model: 'gpt-5',
+        input: [
+          { role: 'developer', content: [{ type: 'input_text', text: 'Pinned instructions.', prompt_cache_breakpoint: true }] },
+          { role: 'user', content: [{ type: 'input_text', text: 'Player turn.' }] },
+        ],
+      },
+      response: {
+        id: 'resp-pin-1',
+        usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 900 } },
+      },
+    });
+    assert.equal((await tele.scanNow()).matched, 1);
+    const cu = await latest();
+    assert.equal(cu?.hitPct, 90);
+    assert.equal(cu?.wirePinCount, 1);
+    assert.deepEqual(cu?.wirePinSegs, [1]);
+    assert.equal(cu?.emittedToWireFirstDiff, null);
   }
 });

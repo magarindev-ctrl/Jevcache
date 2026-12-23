@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.7.11
+//@display-name Jevcache v0.7.12
 //@api 3.0
-//@version 0.7.11
+//@version 0.7.12
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.7.11';
+const VERSION = '0.7.12';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -16697,6 +16697,8 @@ function* teleOpenAIForms(snap, merged) {
     const single = teleCollapseLeadSystemSnap(snap, '\n');
     yield single;
     if (roles.length < merged.length) yield teleCollapseRoles(single);
+    const snapRoles = teleCollapseRoles(snap);
+    if (snapRoles.length < snap.length) yield snapRoles;
   }
 }
 
@@ -16737,7 +16739,13 @@ function teleSnapshotMessages(messages) {
         : m;
     const part = Array.isArray(fpMsg?.content) && fpMsg.content.length === 1 ? fpMsg.content[0] : null;
     const normFpMsg =
-      part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string'
+      part &&
+      typeof part === 'object' &&
+      (part.type === 'text' ||
+        part.type === 'input_text' ||
+        part.type === 'output_text' ||
+        part.type === undefined) &&
+      typeof part.text === 'string'
         ? { ...fpMsg, content: part.text }
         : fpMsg;
     const content = m?.content ?? m?.parts;
@@ -16791,12 +16799,19 @@ function computeEmittedToWireFirstDiff(attSnap, wireSnap, wireFormat) {
   let emittedToWireFirstDiff = collapsedLead
     ? compareOutboundPrefix(collapsedLead, wireSnap).firstDiff
     : emittedCmp.firstDiff;
-  if (emittedToWireFirstDiff && (wireFormat === 'gemini' || wireFormat === 'openai')) {
+  if (emittedToWireFirstDiff && (wireFormat === 'gemini' || wireFormat === 'openai' || wireFormat === 'anthropic')) {
     // Keep the longest matching wire prefix so sibling edits remain visible.
     const base = collapsedLead || teleCollapseLeadSystemSnap(attSnap);
-    const forms = wireFormat === 'openai'
-      ? teleOpenAIForms(attSnap, base)
-      : TELE_GEMINI_JOINERS.map((joiner) => teleCollapseRoles(base, joiner));
+    const forms = [];
+    if (wireFormat === 'openai' || wireFormat === 'anthropic') {
+      forms.push(...teleOpenAIForms(attSnap, base));
+    }
+    if (wireFormat === 'gemini' || wireFormat === 'anthropic') {
+      forms.push(...TELE_GEMINI_JOINERS.map((joiner) => teleCollapseRoles(base, joiner)));
+      if (wireFormat === 'anthropic' && base !== attSnap) {
+        forms.push(...TELE_GEMINI_JOINERS.map((joiner) => teleCollapseRoles(attSnap, joiner)));
+      }
+    }
     for (const normalized of forms) {
       const { firstDiff } = compareOutboundPrefix(normalized, wireSnap);
       const best = emittedToWireFirstDiff;
@@ -17073,15 +17088,25 @@ function parseServerUsage(response) {
 
   for (const item of payloads) {
     if (!item || typeof item !== 'object') continue;
-    if (typeof item.model === 'string' && !model) model = teleSanitizeModel(item.model);
-    if (typeof item.modelVersion === 'string' && !model) model = teleSanitizeModel(item.modelVersion);
-    if (typeof item.id === 'string' && !responseId) responseId = item.id;
-    if (typeof item.responseId === 'string' && !responseId) responseId = item.responseId;
+    const respObj = item.response && typeof item.response === 'object' ? item.response : null;
+    const metaObj = item.metadata && typeof item.metadata === 'object' ? item.metadata : null;
+    const src = respObj && (respObj.usageMetadata || respObj.usage) ? respObj : item;
 
-    if (item.usageMetadata && typeof item.usageMetadata === 'object') {
-      gemUsage = item.usageMetadata;
+    const itemModel = src.model ?? respObj?.model ?? item.model;
+    if (typeof itemModel === 'string' && !model) model = teleSanitizeModel(itemModel);
+    const itemModelVersion = src.modelVersion ?? respObj?.modelVersion ?? item.modelVersion;
+    if (typeof itemModelVersion === 'string' && !model) model = teleSanitizeModel(itemModelVersion);
+    const itemId = src.id ?? respObj?.id ?? item.id;
+    if (typeof itemId === 'string' && !responseId) responseId = itemId;
+    const itemResponseId = src.responseId ?? respObj?.responseId ?? item.responseId;
+    if (typeof itemResponseId === 'string' && !responseId) responseId = itemResponseId;
+
+    if (src.usageMetadata && typeof src.usageMetadata === 'object') {
+      gemUsage = src.usageMetadata;
       format = 'gemini';
-      if (typeof item.modelVersion === 'string') model = teleSanitizeModel(item.modelVersion) || model;
+      if (typeof src.modelVersion === 'string') {
+        model = teleSanitizeModel(src.modelVersion) || model;
+      }
       continue;
     }
 
@@ -17116,19 +17141,40 @@ function parseServerUsage(response) {
       continue;
     }
 
-    if (item.usage && typeof item.usage === 'object') {
+    const usageObj =
+      src.usage && typeof src.usage === 'object'
+        ? src.usage
+        : metaObj?.usage && typeof metaObj.usage === 'object'
+          ? metaObj.usage
+          : null;
+    if (usageObj) {
       if (
-        item.usage.input_tokens !== undefined &&
-        item.usage.prompt_tokens === undefined &&
-        (item.usage.cache_read_input_tokens !== undefined ||
-          item.usage.cache_creation_input_tokens !== undefined ||
-          item.stop_reason !== undefined)
+        usageObj.inputTokens !== undefined &&
+        usageObj.prompt_tokens === undefined &&
+        usageObj.input_tokens === undefined
       ) {
         anthSeen = true;
         format = 'anthropic';
-        Object.assign(anthUsage, item.usage);
+        if (usageObj.inputTokens !== undefined) anthUsage.input_tokens = usageObj.inputTokens;
+        if (usageObj.cacheReadInputTokens !== undefined) {
+          anthUsage.cache_read_input_tokens = usageObj.cacheReadInputTokens;
+        }
+        if (usageObj.cacheWriteInputTokens !== undefined) {
+          anthUsage.cache_creation_input_tokens = usageObj.cacheWriteInputTokens;
+        }
+        if (usageObj.outputTokens !== undefined) anthUsage.output_tokens = usageObj.outputTokens;
+      } else if (
+        usageObj.input_tokens !== undefined &&
+        usageObj.prompt_tokens === undefined &&
+        (usageObj.cache_read_input_tokens !== undefined ||
+          usageObj.cache_creation_input_tokens !== undefined ||
+          src.stop_reason !== undefined)
+      ) {
+        anthSeen = true;
+        format = 'anthropic';
+        Object.assign(anthUsage, usageObj);
       } else {
-        oaiUsage = item.usage;
+        oaiUsage = usageObj;
         format = 'openai';
       }
     }
@@ -17249,12 +17295,35 @@ function teleNormalizeGeminiParts(parts) {
 function isOwnSystemOnePayload(obj) {
   return Boolean(obj && typeof obj === 'object' && obj.state && obj.questions && typeof obj.questions === 'object');
 }
-function extractWireMessages(body) {
+
+function isPureCachePointBlock(block) {
+  return Boolean(
+    block &&
+      typeof block === 'object' &&
+      typeof block.text !== 'string' &&
+      block.cachePoint !== undefined &&
+      Object.keys(block).every((k) => k === 'cachePoint')
+  );
+}
+
+function extractWireMessagesInner(body, depth) {
   const obj = teleSafeJsonParse(body);
   if (!obj || typeof obj !== 'object') return null;
   if (isOwnSystemOnePayload(obj)) return null;
 
   const model = teleSanitizeModel(obj.model);
+
+  if (
+    depth < 1 &&
+    obj.request &&
+    typeof obj.request === 'object' &&
+    !Array.isArray(obj.contents) &&
+    !Array.isArray(obj.messages) &&
+    !Array.isArray(obj.input)
+  ) {
+    const inner = extractWireMessagesInner(obj.request, depth + 1);
+    if (inner) return { ...inner, model: inner.model || model };
+  }
 
   if (Array.isArray(obj.contents)) {
     const messages = [];
@@ -17280,7 +17349,28 @@ function extractWireMessages(body) {
       obj.anthropic_version !== undefined ||
       (Array.isArray(obj.messages) &&
         obj.messages.some(
-          (m) => Array.isArray(m?.content) && m.content.some((b) => b && b.type === 'tool_result')
+          (m) =>
+            Array.isArray(m?.content) &&
+            m.content.some(
+              (b) =>
+                b &&
+                typeof b === 'object' &&
+                (b.type === 'tool_result' ||
+                  b.type === 'tool_use' ||
+                  isPureCachePointBlock(b) ||
+                  (typeof b.text === 'string' && b.type === undefined))
+            )
+        )) ||
+      (typeof model === 'string' &&
+        /^claude/i.test(model) &&
+        typeof obj.max_tokens === 'number' &&
+        Array.isArray(obj.messages) &&
+        obj.messages.some(
+          (m) =>
+            Array.isArray(m?.content) &&
+            m.content.some(
+              (b) => b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string'
+            )
         ));
     const messages = [];
     if (isAnthropic && obj.system !== undefined) {
@@ -17291,10 +17381,21 @@ function extractWireMessages(body) {
           if (typeof blk === 'string') {
             messages.push({ role: 'system', content: blk });
           } else if (blk && typeof blk === 'object') {
+            if (
+              typeof blk.text !== 'string' &&
+              !blk.cache_control &&
+              blk.cachePoint !== undefined
+            ) {
+              if (messages.length > 0 && messages[messages.length - 1].cachePoint === undefined) {
+                messages[messages.length - 1].cachePoint = blk.cachePoint;
+              }
+              continue;
+            }
             messages.push({
               role: 'system',
               content: typeof blk.text === 'string' ? blk.text : '',
               ...(blk.cache_control ? { cache_control: blk.cache_control } : {}),
+              ...(blk.cachePoint !== undefined ? { cachePoint: blk.cachePoint } : {}),
             });
           }
         }
@@ -17302,18 +17403,75 @@ function extractWireMessages(body) {
     }
     for (const m of obj.messages) {
       if (!m || typeof m !== 'object') continue;
+      let content = m.content;
+      let cachePoint = m.cachePoint;
+      if (Array.isArray(m.content) && m.content.some(isPureCachePointBlock)) {
+        const cleaned = [];
+        for (const p of m.content) {
+          if (isPureCachePointBlock(p)) {
+            if (cachePoint === undefined) cachePoint = p.cachePoint ?? true;
+          } else {
+            cleaned.push(p);
+          }
+        }
+        content = cleaned;
+      }
       messages.push({
-        role: String(m.role || 'user'),
-        content: m.content,
+        role: m.role === 'developer' ? 'system' : String(m.role || 'user'),
+        content,
         ...(m.cache_control ? { cache_control: m.cache_control } : {}),
-        ...(m.cachePoint !== undefined ? { cachePoint: m.cachePoint } : {}),
+        ...(cachePoint !== undefined ? { cachePoint } : {}),
         ...(Array.isArray(m.multimodals) ? { multimodals: m.multimodals } : {}),
       });
     }
     return { format: isAnthropic ? 'anthropic' : 'openai', model, messages };
   }
 
+  if (
+    Array.isArray(obj.input) &&
+    obj.input.some(
+      (item) => item && typeof item === 'object' && typeof item.role === 'string' && item.content != null
+    )
+  ) {
+    const messages = [];
+    if (typeof obj.instructions === 'string' && obj.instructions.length > 0) {
+      messages.push({ role: 'system', content: obj.instructions });
+    }
+    for (const item of obj.input) {
+      if (!item || typeof item !== 'object' || typeof item.role !== 'string' || item.content == null) {
+        continue;
+      }
+      let content = item.content;
+      let cachePoint = item.cachePoint;
+      if (item.prompt_cache_breakpoint) cachePoint = true;
+      if (
+        Array.isArray(item.content) &&
+        item.content.some(
+          (p) => p && typeof p === 'object' && (p.prompt_cache_breakpoint || p.cachePoint !== undefined)
+        )
+      ) {
+        content = item.content.map((p) => {
+          if (!p || typeof p !== 'object') return p;
+          if (!p.prompt_cache_breakpoint && p.cachePoint === undefined) return p;
+          if (cachePoint === undefined) cachePoint = p.prompt_cache_breakpoint ? true : p.cachePoint;
+          const { prompt_cache_breakpoint: _pcb, cachePoint: _cp, ...rest } = p;
+          return rest;
+        });
+      }
+      messages.push({
+        role: item.role === 'developer' ? 'system' : String(item.role),
+        content,
+        ...(item.cache_control ? { cache_control: item.cache_control } : {}),
+        ...(cachePoint !== undefined ? { cachePoint } : {}),
+      });
+    }
+    return { format: 'openai', model, messages };
+  }
+
   return null;
+}
+function extractWireMessages(body) {
+  return extractWireMessagesInner(body, 0);
 }
 
 /**
@@ -17401,12 +17559,59 @@ function teleAnchorOverlap(att, { wire, wireAnchors }) {
     return n;
   };
   let best = score(att.anchors);
-  if (wire.format === 'openai') {
+  if (wire.format === 'openai' || wire.format === 'anthropic') {
     for (const anchors of att.openAIForms.values()) best = Math.max(best, score(anchors));
-  } else if (wire.format === 'gemini') {
+  }
+  if (wire.format === 'gemini' || wire.format === 'anthropic') {
     for (const anchors of att.geminiAnchors) best = Math.max(best, score(anchors));
   }
   return best;
+}
+
+function teleSnapDiffScore(formSnap, wireSnap) {
+  const counts = new Map();
+  for (let i = 0; i < formSnap.length; i += 1) {
+    const k = `${formSnap[i].role}\0${formSnap[i].text}`;
+    counts.set(k, (counts.get(k) || 0) + 1);
+  }
+  let matched = 0;
+  for (let i = 0; i < wireSnap.length; i += 1) {
+    const k = `${wireSnap[i].role}\0${wireSnap[i].text}`;
+    const c = counts.get(k) || 0;
+    if (c > 0) {
+      matched += 1;
+      counts.set(k, c - 1);
+    }
+  }
+  return { symDiff: formSnap.length + wireSnap.length - 2 * matched, matched };
+}
+
+function teleFullPromptScore(att, wireSnap, wireFormat) {
+  const forms = [att.snap];
+  const merged = teleCollapseLeadSystemSnap(att.snap);
+  if (merged !== att.snap) forms.push(merged);
+  if (wireFormat === 'openai' || wireFormat === 'anthropic') {
+    for (const f of teleOpenAIForms(att.snap, merged)) forms.push(f);
+  }
+  if (wireFormat === 'gemini' || wireFormat === 'anthropic') {
+    for (const joiner of TELE_GEMINI_JOINERS) forms.push(teleCollapseRoles(merged, joiner));
+    if (wireFormat === 'anthropic' && merged !== att.snap) {
+      for (const joiner of TELE_GEMINI_JOINERS) forms.push(teleCollapseRoles(att.snap, joiner));
+    }
+  }
+  let best = null;
+  for (const form of forms) {
+    const cur = teleSnapDiffScore(form, wireSnap);
+    if (
+      !best ||
+      cur.matched > best.matched ||
+      (cur.matched === best.matched && cur.symDiff < best.symDiff)
+    ) {
+      best = cur;
+      if (best.symDiff === 0) break;
+    }
+  }
+  return best || { symDiff: Infinity, matched: 0 };
 }
 
 function teleIsOwnSystemOneUrl(url, customUrl) {
@@ -18195,8 +18400,8 @@ function createCacheTelemetry({
   const matchesExact = (att, format, wireSeqHash, wireMergedHash) =>
     att.seqHash === wireSeqHash ||
     att.mergedSeqHash === wireMergedHash ||
-    (format === 'openai' && att.openAIForms.has(wireSeqHash)) ||
-    (format === 'gemini' && att.geminiSeqHashes.has(wireSeqHash));
+    ((format === 'openai' || format === 'anthropic') && att.openAIForms.has(wireSeqHash)) ||
+    ((format === 'gemini' || format === 'anthropic') && att.geminiSeqHashes.has(wireSeqHash));
 
   const resolveCandidates = (wireEntries, preferredScopeKey, reservedPendingAttempts) => {
     const remainingAttempts = new Map(pendingAttempts);
@@ -18278,7 +18483,7 @@ function createCacheTelemetry({
       const cand = wireEntries[i];
       if (cand.wireAnchors.size < 2) continue;
       // Short auxiliary calls often copy both the system and the last user message.
-      if (cand.wire.messages.length === 2 && ['openai', 'gemini'].includes(cand.wire.format)) continue;
+      if (cand.wire.messages.length === 2 && ['openai', 'gemini', 'anthropic'].includes(cand.wire.format)) continue;
 
       const scored = [];
       for (const att of remainingAttempts.values()) {
@@ -18304,7 +18509,19 @@ function createCacheTelemetry({
             scaleMismatchIndices.add(i);
             continue;
           }
-          if (preferredScopeKey) {
+          if (topOverlap >= 6 && Array.isArray(cand.wireSnap)) {
+            const scoredTie = tied.map((s) => ({
+              ...s,
+              full: teleFullPromptScore(s.att, cand.wireSnap, cand.wire.format),
+            }));
+            scoredTie.sort(
+              (a, b) => b.full.matched - a.full.matched || a.full.symDiff - b.full.symDiff
+            );
+            if (scoredTie[0].full.matched > scoredTie[1].full.matched) {
+              chosen = scoredTie[0];
+            }
+          }
+          if (!chosen && preferredScopeKey) {
             const scoped = tied.filter((s) => s.att.scopeKey === preferredScopeKey);
             if (scoped.length === 1) chosen = scoped[0];
             else if (scoped.length > 1) tied = scoped;
@@ -18355,6 +18572,26 @@ function createCacheTelemetry({
           assigned.set(list[0].idx, list[0].att);
           remainingAttempts.delete(attId);
         } else {
+          const topOverlap = list[0].overlap;
+          const topList = list.filter((x) => x.overlap === topOverlap);
+          if (topOverlap >= 6 && topList.every((x) => Array.isArray(wireEntries[x.idx]?.wireSnap))) {
+            const scoredTie = topList.map((x) => ({
+              ...x,
+              full: teleFullPromptScore(
+                x.att,
+                wireEntries[x.idx].wireSnap,
+                wireEntries[x.idx].wire.format
+              ),
+            }));
+            scoredTie.sort(
+              (a, b) => b.full.matched - a.full.matched || a.full.symDiff - b.full.symDiff
+            );
+            if (scoredTie[0].full.matched > scoredTie[1].full.matched) {
+              assigned.set(scoredTie[0].idx, scoredTie[0].att);
+              remainingAttempts.delete(attId);
+              continue;
+            }
+          }
           sawAmbiguous = true;
           for (const item of list) ambiguousEntries.add(item.idx);
         }
@@ -18555,6 +18792,12 @@ function createCacheTelemetry({
     if (isTelemetryActive()) {
       const mergedSnap = teleCollapseLeadSystemSnap(snap);
       const geminiForms = TELE_GEMINI_JOINERS.map((joiner) => teleCollapseRoles(mergedSnap, joiner));
+      if (mergedSnap !== snap) {
+        for (const joiner of TELE_GEMINI_JOINERS) {
+          const form = teleCollapseRoles(snap, joiner);
+          if (form.length < snap.length) geminiForms.push(form);
+        }
+      }
       const attempt = {
         attempt: attemptSeq,
         reentrantDivergent: isReentrantDivergent,
@@ -18889,7 +19132,7 @@ function createCacheTelemetry({
               const owner = pendingResolution.assigned.get(i);
               const fallbackBlocked =
                 cand.wire.messages.length === 2 &&
-                (cand.wire.format === 'openai' || cand.wire.format === 'gemini');
+                ['openai', 'gemini', 'anthropic'].includes(cand.wire.format);
               if (!owner && shapes.length < 3) {
                 shapes.push([
                   cand.wire.format,
