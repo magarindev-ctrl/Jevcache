@@ -1954,18 +1954,46 @@ export function createCacheTelemetry({
       previousOutbound.get(scopeKey) ??
       (prevScopeState?.frozenSentPrefix?.length ? assembleBaselineMessages(prevScopeState) : null);
     const outbound = compareOutboundPrefix(prev, snap);
+    const isReentrantDivergent =
+      outcome === 'reentrant_own_output_sealed' &&
+      outbound?.prefixCharPct != null &&
+      outbound.prefixCharPct < 50;
     if (outcome === 'recent_replay' || outcome === 'reentrant_own_output_sealed') {
       if (isTelemetryActive()) {
         const latestId = latestAttemptByScope.get(scopeKey);
-        const latestPending = latestId != null ? pendingAttempts.get(latestId) : null;
-        if (
-          latestPending &&
-          !latestPending.loggedUnavailable &&
-          !latestPending.chatId &&
-          sameAttemptSnap(latestPending.snap, snap)
-        ) {
-          latestPending.startedAt = nowMs;
-          return { room: latestPending.room, attempt: latestPending.attempt, outbound, uploadInfo };
+        let reusablePending = null;
+        if (isReentrantDivergent) {
+          reusablePending =
+            [...pendingAttempts.values()]
+              .reverse()
+              .find(
+                (cand) =>
+                  cand.reentrantDivergent === true &&
+                  cand.scopeKey === scopeKey &&
+                  cand.prevScopeAttempt === latestId &&
+                  !cand.loggedUnavailable &&
+                  !cand.chatId &&
+                  sameAttemptSnap(cand.snap, snap)
+              ) || null;
+        } else {
+          const latestPending = latestId != null ? pendingAttempts.get(latestId) : null;
+          if (
+            latestPending &&
+            !latestPending.loggedUnavailable &&
+            !latestPending.chatId &&
+            sameAttemptSnap(latestPending.snap, snap)
+          ) {
+            reusablePending = latestPending;
+          }
+        }
+        if (reusablePending) {
+          reusablePending.startedAt = nowMs;
+          return {
+            room: reusablePending.room,
+            attempt: reusablePending.attempt,
+            outbound,
+            uploadInfo,
+          };
         }
       } else {
         const prevSnap = previousOutbound.get(scopeKey);
@@ -1981,22 +2009,27 @@ export function createCacheTelemetry({
         }
       }
     }
-    setBounded(previousOutbound, scopeKey, snap, MAX_SNAPSHOT_ROOMS);
+    if (!isReentrantDivergent) {
+      setBounded(previousOutbound, scopeKey, snap, MAX_SNAPSHOT_ROOMS);
+    }
 
     attemptSeq += 1;
     const badgeId = `${sessionNonce}:${attemptSeq}`;
-    setBounded(
-      lastOutboundByScope,
-      scopeKey,
-      { badgeId, outbound, keysBound: false },
-      MAX_SNAPSHOT_ROOMS
-    );
+    if (!isReentrantDivergent) {
+      setBounded(
+        lastOutboundByScope,
+        scopeKey,
+        { badgeId, outbound, keysBound: false },
+        MAX_SNAPSHOT_ROOMS
+      );
+    }
 
     if (isTelemetryActive()) {
       const mergedSnap = teleCollapseLeadSystemSnap(snap);
       const geminiForms = TELE_GEMINI_JOINERS.map((joiner) => teleCollapseRoles(mergedSnap, joiner));
       const attempt = {
         attempt: attemptSeq,
+        reentrantDivergent: isReentrantDivergent,
         prevScopeAttempt: latestAttemptByScope.get(scopeKey),
         prevScopeUpdatedAt:
           typeof prevScopeState?.updatedAt === 'string' ? prevScopeState.updatedAt : null,
@@ -2027,7 +2060,9 @@ export function createCacheTelemetry({
         }
       }
       setBounded(pendingAttempts, attempt.attempt, attempt, MAX_PENDING_ATTEMPTS);
-      latestAttemptByScope.set(scopeKey, attempt.attempt);
+      if (!isReentrantDivergent) {
+        latestAttemptByScope.set(scopeKey, attempt.attempt);
+      }
     }
     return { room, attempt: attemptSeq, outbound, uploadInfo };
   }
@@ -2056,6 +2091,26 @@ export function createCacheTelemetry({
 
   let inFlightFinalizers = null;
 
+  function pickFallbackPendingAttempt() {
+    let newest = null;
+    for (const att of pendingAttempts.values()) {
+      if (!att.loggedUnavailable) newest = att;
+    }
+    if (!newest) return [...pendingAttempts.values()].at(-1) || null;
+    if (newest.reentrantDivergent && newest.prevScopeAttempt != null) {
+      const parent = pendingAttempts.get(newest.prevScopeAttempt);
+      if (
+        parent &&
+        !parent.loggedUnavailable &&
+        !parent.reentrantDivergent &&
+        parent.scopeKey === newest.scopeKey
+      ) {
+        return parent;
+      }
+    }
+    return newest;
+  }
+
   async function finalizeTargetUnavailable({
     targetAttemptId,
     preferredScopeKey,
@@ -2074,7 +2129,7 @@ export function createCacheTelemetry({
       target = targetId ? pendingAttempts.get(targetId) : null;
       if (!target || target.loggedUnavailable) return;
     } else {
-      target = [...pendingAttempts.values()].at(-1);
+      target = pickFallbackPendingAttempt();
       if (!target || target.loggedUnavailable) return;
     }
     target.loggedUnavailable = true;
@@ -2097,7 +2152,7 @@ export function createCacheTelemetry({
           cachedTokens: null,
         })
         .catch(() => {});
-      if (!sawAmbiguous && isTelemetryActive() && epoch === configEpoch) {
+      if (!sawAmbiguous && !target.reentrantDivergent && isTelemetryActive() && epoch === configEpoch) {
         await storage
           .updateStats((st) => {
             st.lastServerEvidence = 'unavailable';
@@ -2109,7 +2164,7 @@ export function createCacheTelemetry({
           })
           .catch(() => {});
       }
-      if (storage && typeof storage.deleteWireSnapshot === 'function') {
+      if (!target.reentrantDivergent && storage && typeof storage.deleteWireSnapshot === 'function') {
         await storage.deleteWireSnapshot(target.scopeKey).catch(() => {});
       }
       notifyCacheUsage(target, logged);
@@ -2429,7 +2484,7 @@ export function createCacheTelemetry({
           matchedCount += 1;
 
           const wireComp = compareOutboundPrefix(prior, wireSnap);
-          const advances = !prev || att.attempt > prev.throughAttempt;
+          const advances = !att.reentrantDivergent && (!prev || att.attempt > prev.throughAttempt);
           const nextWireSnap = usage.promptTokens === 0 ? prior : wireSnap;
           if (advances) {
             // A zero-token response bridges consecutive attempts, never a missing wire.
@@ -2495,30 +2550,32 @@ export function createCacheTelemetry({
             if (!isTelemetryActive() || epoch !== configEpoch) {
               return { ok: false, reason: disposed ? 'disposed' : 'disabled', matched: matchedCount };
             }
-            await storage
-              .updateStats((st) => {
-                st.lastServerEvidence = usage.evidence;
-                st.lastServerModel = model;
-                if (usage.evidence === 'reported') {
-                  st.serverUsageCount = (st.serverUsageCount || 0) + 1;
-                  st.serverPromptTokens = (st.serverPromptTokens || 0) + usage.promptTokens;
-                  st.serverCachedTokens = (st.serverCachedTokens || 0) + usage.cachedTokens;
-                  if (Number.isSafeInteger(usage.cacheWriteTokens)) {
-                    st.serverCacheWriteTokens =
-                      (st.serverCacheWriteTokens || 0) + usage.cacheWriteTokens;
+            if (!att.reentrantDivergent) {
+              await storage
+                .updateStats((st) => {
+                  st.lastServerEvidence = usage.evidence;
+                  st.lastServerModel = model;
+                  if (usage.evidence === 'reported') {
+                    st.serverUsageCount = (st.serverUsageCount || 0) + 1;
+                    st.serverPromptTokens = (st.serverPromptTokens || 0) + usage.promptTokens;
+                    st.serverCachedTokens = (st.serverCachedTokens || 0) + usage.cachedTokens;
+                    if (Number.isSafeInteger(usage.cacheWriteTokens)) {
+                      st.serverCacheWriteTokens =
+                        (st.serverCacheWriteTokens || 0) + usage.cacheWriteTokens;
+                    }
+                    st.lastServerHitPct = usage.hitPct;
+                    st.lastServerPromptTokens = usage.promptTokens;
+                    st.lastServerCachedTokens = usage.cachedTokens;
+                    st.lastServerCostUsd = usage.costUsd ?? null;
+                  } else {
+                    st.lastServerHitPct = null;
+                    st.lastServerPromptTokens = usage.promptTokens ?? null;
+                    st.lastServerCachedTokens = null;
+                    st.lastServerCostUsd = null;
                   }
-                  st.lastServerHitPct = usage.hitPct;
-                  st.lastServerPromptTokens = usage.promptTokens;
-                  st.lastServerCachedTokens = usage.cachedTokens;
-                  st.lastServerCostUsd = usage.costUsd ?? null;
-                } else {
-                  st.lastServerHitPct = null;
-                  st.lastServerPromptTokens = usage.promptTokens ?? null;
-                  st.lastServerCachedTokens = null;
-                  st.lastServerCostUsd = null;
-                }
-              })
-              .catch(() => {});
+                })
+                .catch(() => {});
+            }
             if (advances) {
               if (nextWireSnap && att.scopeStateUpdatedAt && typeof storage.saveWireSnapshot === 'function') {
                 await storage
@@ -2665,7 +2722,7 @@ export function createCacheTelemetry({
     const watchedAttemptId =
       target?.attempt ??
       (!preferredScopeKey && pendingAttempts.size > 0
-        ? [...pendingAttempts.values()].at(-1)?.attempt ?? null
+        ? pickFallbackPendingAttempt()?.attempt ?? null
         : null);
     const runStep = async (stepIdx) => {
       if (!isTelemetryActive() || epoch !== configEpoch) return;

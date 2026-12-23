@@ -3973,3 +3973,429 @@ test('v0.7.5-P2a: compareOutboundPrefix labels equal-text fingerprint diffs as m
   assert.equal(textRes.firstDiff.seg, 2);
   assert.equal(textRes.firstDiff.offset, 6);
 });
+
+test('v0.7.11: head-divergent reentrant_own_output_sealed isolates snapshots and stats while non-divergent keeps advancing', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+  const scopeKey = 'char:reent:chat:1';
+  let now = 20_000;
+  let logs = [];
+  const store = createStorage({});
+  const tele = createCacheTelemetry({
+    api: { getFetchLogs: async () => logs },
+    storage: store,
+    nowFn: () => now,
+    scheduleFn: queueMicrotask,
+  });
+  t.after(() => tele.dispose());
+  await tele.requestPermission();
+
+  const mkEntry = (id, messages, promptTokens, cachedTokens) => ({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    timestamp: now,
+    body: JSON.stringify({ model: 'google/gemini-3.8-flash', messages }),
+    response: JSON.stringify({
+      id,
+      model: 'google/gemini-3.8-flash',
+      usage: cachedTokens == null
+        ? { prompt_tokens: promptTokens }
+        : { prompt_tokens: promptTokens, prompt_tokens_details: { cached_tokens: cachedTokens } },
+    }),
+  });
+
+  const turn1 = [sys('World rules ' + 'A'.repeat(4000)), usr('Turn 1 main request.')];
+  const att1 = tele.observeOutbound({
+    scopeKey,
+    messages: turn1,
+    outcome: 'relocated',
+    requestReason: 'jev_relocated_to_tail',
+    scopeStateUpdatedAt: '2026-12-23T11:30:00.000Z',
+  });
+  logs = [mkEntry('t1', turn1, 1200, 960)];
+  assert.equal((await tele.scanNow()).matched, 1);
+  assert.equal((await store.getStats()).lastServerHitPct, 80);
+  const turn1Wire = await store.getWireSnapshot(scopeKey);
+  assert.ok(turn1Wire);
+
+  // Divergent sibling re-entrant call 1 & 2 mutate the leading system segment (< 50% prefix).
+  now += 2_000;
+  const sib1 = [sys('Mutated sibling head ' + 'Z'.repeat(2000)), usr('Turn 1 main request.')];
+  const att2 = tele.observeOutbound({
+    scopeKey,
+    messages: sib1,
+    outcome: 'reentrant_own_output_sealed',
+    requestReason: 'reentrant_own_output_sealed',
+    scopeStateUpdatedAt: '2026-12-23T11:30:00.000Z',
+  });
+  assert.ok(att2.outbound.prefixCharPct < 50);
+
+  now += 1_000;
+  const sib2 = [...sib1, usr('Sibling follow-up.')];
+  const att3 = tele.observeOutbound({
+    scopeKey,
+    messages: sib2,
+    outcome: 'reentrant_own_output_sealed',
+    requestReason: 'reentrant_own_output_sealed',
+    scopeStateUpdatedAt: '2026-12-23T11:30:00.000Z',
+  });
+  // Must still compare against Turn 1 (not sib1).
+  assert.ok(att3.outbound.prefixCharPct < 50);
+
+  // Sibling 1 resolves with 0% / missing cached_tokens; must not clobber stats or wire snapshot.
+  logs = [mkEntry('s1', sib1, 600, null), ...logs];
+  assert.equal((await tele.scanNow()).matched, 1);
+  assert.equal((await store.getStats()).lastServerHitPct, 80);
+  assert.equal((await store.getStats()).serverUsageCount, 1);
+  assert.deepEqual(await store.getWireSnapshot(scopeKey), turn1Wire);
+
+  // Sibling 2 remains unmatched and finalizes unavailable without deleting wire snapshot or clobbering stats.
+  tele.signalOutput(null, 0, { trigger: 'after_request' });
+  await new Promise((resolve) => setImmediate(resolve));
+  await tele.waitForIdle();
+  assert.equal((await store.getStats()).lastServerHitPct, 80);
+  assert.deepEqual(await store.getWireSnapshot(scopeKey), turn1Wire);
+  const sib3Log = (await store.getLogs()).find(
+    (e) => e.event === 'response.cache_usage' && e.details.attempt === att3.attempt
+  );
+  assert.equal(sib3Log?.details?.evidence, 'unavailable');
+
+  // Main-chat Turn 2 extends Turn 1 and must see high outbound and wire prefix percentages.
+  now += 3_000;
+  const turn2 = [...turn1, usr('Turn 2 main request.')];
+  const att4 = tele.observeOutbound({
+    scopeKey,
+    messages: turn2,
+    outcome: 'relocated',
+    requestReason: 'jev_relocated_to_tail',
+    scopeStateUpdatedAt: '2026-12-23T11:36:00.000Z',
+  });
+  assert.ok(att4.outbound.prefixCharPct > 80);
+  logs = [mkEntry('t2', turn2, 1300, 1060), ...logs];
+  assert.equal((await tele.scanNow()).matched, 1);
+  const turn2Log = (await store.getLogs()).find(
+    (e) => e.event === 'response.cache_usage' && e.details.attempt === att4.attempt
+  );
+  assert.ok(turn2Log?.details?.wirePrefixCharPct > 80);
+  assert.equal(turn2Log?.details?.hitPct, 81.5);
+  assert.notEqual(att1.attempt, att4.attempt);
+
+  // Non-divergent reentrant_own_output_sealed (>= 50% prefix) still advances previousOutbound and latestAttemptByScope.
+  now += 2_000;
+  const minorReentrant = [...turn2, usr('Tail tweak.')];
+  const att5 = tele.observeOutbound({
+    scopeKey,
+    messages: minorReentrant,
+    outcome: 'reentrant_own_output_sealed',
+    requestReason: 'reentrant_own_output_sealed',
+    scopeStateUpdatedAt: '2026-12-23T11:36:00.000Z',
+  });
+  assert.ok(att5.outbound.prefixCharPct >= 50);
+  logs = [mkEntry('r5', minorReentrant, 1350, 1200), ...logs];
+  assert.equal((await tele.scanNow()).matched, 1);
+
+  now += 2_000;
+  const turn3 = [...minorReentrant, usr('Turn 3 extends minor reentrant.')];
+  const att6 = tele.observeOutbound({
+    scopeKey,
+    messages: turn3,
+    outcome: 'relocated',
+    requestReason: 'jev_relocated_to_tail',
+    scopeStateUpdatedAt: '2026-12-23T11:40:00.000Z',
+  });
+  assert.ok(att6.outbound.prefixCharPct > 90);
+  logs = [mkEntry('t3', turn3, 1400, 1300), ...logs];
+  assert.equal((await tele.scanNow()).matched, 1);
+  const turn3Log = (await store.getLogs()).find(
+    (e) => e.event === 'response.cache_usage' && e.details.attempt === att6.attempt
+  );
+  assert.ok(turn3Log?.details?.wirePrefixCharPct > 90);
+});
+
+test('v0.7.11: identical divergent reentrant_own_output_sealed retries reuse pending attempt and never cause ambiguous main matching', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+  const scopeKey = 'char:reent-dup:chat:1';
+  const common = [
+    usr('What do I find at the end of the road?'),
+    bot('There is a school at the end of the road.'),
+    usr('I want to talk to the teacher about a course.'),
+  ];
+  const world = sys('World rules: ' + 'This is a world full of magic. '.repeat(260));
+  const base = [world, ...common];
+  const sib = [sys('Summarize the following for the memory archive'), ...base.slice(1)];
+  const main = [...base, bot('Why of course.'), usr('What now?')];
+  const editedMainWire = [sys('Additional lorebook context\n' + world.content), ...main.slice(1)];
+
+  let now = 5_000;
+  let logs = [];
+  const store = createStorage({});
+  const tele = createCacheTelemetry({
+    api: { getFetchLogs: async () => logs },
+    storage: store,
+    nowFn: () => now,
+    scheduleFn: queueMicrotask,
+  });
+  t.after(() => tele.dispose());
+  await tele.requestPermission();
+
+  const mkEntry = (id, messages, promptTokens, cachedTokens) => ({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    timestamp: now,
+    body: JSON.stringify({ model: 'google/gemini-3.8-flash', messages }),
+    response: JSON.stringify({
+      id,
+      model: 'google/gemini-3.8-flash',
+      usage: {
+        prompt_tokens: promptTokens,
+        prompt_tokens_details: { cached_tokens: cachedTokens },
+      },
+    }),
+  });
+
+  // Turn 1 establishes reported stats and persisted wire snapshot.
+  tele.observeOutbound({
+    scopeKey,
+    messages: base,
+    outcome: 'relocated',
+    scopeStateUpdatedAt: '2026-12-23T12:00:00.000Z',
+  });
+  logs = [mkEntry('b1', base, 2300, 1840)];
+  assert.equal((await tele.scanNow()).matched, 1);
+  assert.equal((await store.getStats()).lastServerHitPct, 80);
+
+  // Two identical head-divergent reentrant retries before response arrives must share one attempt.
+  now += 10_000;
+  const attSib1 = tele.observeOutbound({
+    scopeKey,
+    messages: sib,
+    outcome: 'reentrant_own_output_sealed',
+    requestReason: 'reentrant_own_output_sealed',
+    scopeStateUpdatedAt: null,
+  });
+  const attSib2 = tele.observeOutbound({
+    scopeKey,
+    messages: sib,
+    outcome: 'reentrant_own_output_sealed',
+    requestReason: 'reentrant_own_output_sealed',
+    scopeStateUpdatedAt: null,
+  });
+  assert.ok(attSib1.outbound.prefixCharPct < 50);
+  assert.ok(attSib2.outbound.prefixCharPct < 50);
+  assert.equal(attSib2.attempt, attSib1.attempt);
+  assert.equal(tele.getStatus().pendingAttempts, 1);
+
+  // One sibling response clears the single pending attempt without clobbering main stats.
+  logs = [mkEntry('s1', sib, 2300, 0), ...logs];
+  assert.equal((await tele.scanNow()).matched, 1);
+  assert.equal(tele.getStatus().pendingAttempts, 0);
+  assert.equal((await store.getStats()).lastServerHitPct, 80);
+
+  // Subsequent downstream-edited main turn must match cleanly (not ambiguous).
+  now += 5_000;
+  tele.observeOutbound({
+    scopeKey,
+    messages: main,
+    outcome: 'relocated',
+    scopeStateUpdatedAt: '2026-12-23T12:05:00.000Z',
+  });
+  logs = [mkEntry('m2', editedMainWire, 2300, 2070), ...logs];
+  assert.equal((await tele.scanNow()).matched, 1);
+  assert.equal(tele.getStatus().pendingAttempts, 0);
+  const st = await store.getStats();
+  assert.equal(st.lastServerHitPct, 90);
+  assert.equal(st.serverUsageCount, 2);
+  assert.equal((await store.getWireSnapshot(scopeKey))?.throughUpdatedAt, '2026-12-23T12:05:00.000Z');
+});
+
+test('v0.7.11: unscoped after_request and script_output watch streaming main attempt over completed divergent sibling', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+  const scopeKey = 'char:reent-unscoped:chat:1';
+  const common = [
+    usr('What do I find at the end of the road?'),
+    bot('There is a school at the end of the road.'),
+    usr('I want to talk to the teacher about a course.'),
+  ];
+  const world = sys('World rules: ' + 'This is a world full of magic. '.repeat(260));
+  const base = [world, ...common];
+  const main = [...base, bot('The teacher waits for you in the hall.'), usr('I ask about the subject and schedule.')];
+  const sib = [sys('Summarize the following for the memory archive'), ...main.slice(1)];
+
+  for (const trigger of ['after_request', 'script_output']) {
+    let now = 5_000;
+    let logs = [];
+    const queued = [];
+    const store = createStorage({});
+    const tele = createCacheTelemetry({
+      api: { getFetchLogs: async () => logs },
+      storage: store,
+      nowFn: () => now,
+      scheduleFn: (fn) => queued.push(fn),
+    });
+    t.after(() => tele.dispose());
+    await tele.requestPermission();
+
+    const mkEntry = (id, messages, cachedTokens, pending = false) => ({
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      timestamp: now,
+      body: JSON.stringify({ model: 'google/gemini-3.8-flash', messages }),
+      response: pending
+        ? 'Streaming'
+        : JSON.stringify({
+            id,
+            model: 'google/gemini-3.8-flash',
+            usage: {
+              prompt_tokens: 2300,
+              prompt_tokens_details: { cached_tokens: cachedTokens },
+            },
+          }),
+    });
+
+    tele.observeOutbound({
+      scopeKey,
+      messages: base,
+      outcome: 'relocated',
+      scopeStateUpdatedAt: '2026-12-23T12:00:00.000Z',
+    });
+    logs = [mkEntry('b1', base, 1840)];
+    assert.equal((await tele.scanNow()).matched, 1);
+    assert.equal((await store.getStats()).lastServerHitPct, 80);
+
+    // Main and divergent sibling overlap; sibling finishes while main is still streaming.
+    now += 10_000;
+    tele.observeOutbound({
+      scopeKey,
+      messages: main,
+      outcome: 'relocated',
+      scopeStateUpdatedAt: '2026-12-23T12:10:00.000Z',
+    });
+    tele.observeOutbound({
+      scopeKey,
+      messages: sib,
+      outcome: 'reentrant_own_output_sealed',
+      requestReason: 'reentrant_own_output_sealed',
+      scopeStateUpdatedAt: null,
+    });
+    logs = [mkEntry('s1', sib, 0), mkEntry('m1', main, 2070, true), ...logs];
+
+    tele.signalOutput(null, trigger === 'script_output' ? 600 : 0, { trigger });
+    if (trigger === 'script_output') await queued.shift()();
+    await new Promise((resolve) => setImmediate(resolve));
+    await tele.waitForIdle();
+
+    assert.equal(tele.getStatus().pendingAttempts, 1, `${trigger}: main must remain pending`);
+    assert.ok(queued.length > 0, `${trigger}: deferred scan timer must remain scheduled for main`);
+    assert.equal((await store.getStats()).lastServerHitPct, 80);
+
+    // Main completes; draining deferred scans must resolve main and persist wire snapshot.
+    logs[1] = mkEntry('m1', main, 2070, false);
+    while (queued.length) {
+      await queued.shift()();
+      await new Promise((resolve) => setImmediate(resolve));
+      await tele.waitForIdle();
+    }
+    assert.equal(tele.getStatus().pendingAttempts, 0, `${trigger}: main must resolve`);
+    const st = await store.getStats();
+    assert.equal(st.lastServerHitPct, 90, `${trigger}: stats must reflect main`);
+    assert.equal(st.serverUsageCount, 2, `${trigger}: serverUsageCount must increment once for main`);
+    assert.equal((await store.getWireSnapshot(scopeKey))?.throughUpdatedAt, '2026-12-23T12:10:00.000Z');
+  }
+});
+
+test('v0.7.11: unscoped fallback does not hijack an older orphaned attempt when a divergent sibling\'s parent already completed', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+  const scopeKey = 'char:school:chat:1';
+  const prompts = (question) => [sys('School rules. '.repeat(350)), usr(question)];
+  const mkEntry = (id, messages, cachedTokens, status = 200) => ({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    body: { messages, model: 'google/gemini-3.8-flash' },
+    status,
+    response: status >= 400
+      ? 'Service Unavailable'
+      : {
+          id,
+          usage: {
+            prompt_tokens: 1000,
+            prompt_tokens_details: { cached_tokens: cachedTokens },
+          },
+        },
+  });
+
+  for (const trigger of ['after_request', 'script_output']) {
+    let now = 50_000;
+    const queue = [];
+    const logs = [];
+    const store = createStorage({});
+    const tele = createCacheTelemetry({
+      api: { getFetchLogs: async () => logs },
+      storage: store,
+      nowFn: () => now,
+      scheduleFn: (fn, ms) => queue.push({ fn, ms }),
+    });
+    t.after(() => tele.dispose());
+    await tele.requestPermission();
+
+    const drain = async () => {
+      await new Promise((r) => setImmediate(r));
+      await tele.waitForIdle();
+      while (queue.length) {
+        const item = queue.shift();
+        now += item.ms;
+        await item.fn();
+        await tele.waitForIdle();
+      }
+    };
+    const emit = (messages, outcome = 'relocated') =>
+      tele.observeOutbound({
+        scopeKey,
+        messages,
+        outcome,
+        scopeStateUpdatedAt: outcome === 'reentrant_own_output_sealed' ? null : new Date(now).toISOString(),
+      });
+
+    // Turn 1 completes with 80%.
+    const t1 = prompts('Explain this place.');
+    emit(t1);
+    logs.unshift(mkEntry('t1', t1, 800));
+    assert.equal((await tele.scanNow()).matched, 1);
+    assert.equal((await store.getStats()).lastServerHitPct, 80);
+    now += 10_000;
+
+    // Older Turn 2 fails with HTTP 503 and remains pending/orphaned.
+    const t2 = prompts('Take me to the old library.');
+    const orphaned = emit(t2);
+    logs.unshift(mkEntry('t2-fail', t2, 0, 503));
+    now += 30_000;
+
+    // Turn 3 completes with 90% and updates persisted wire snapshot.
+    const t3 = prompts('Show me the path.');
+    const t3UpdatedAt = new Date(now).toISOString();
+    emit(t3);
+    logs.unshift(mkEntry('t3', t3, 900));
+    tele.signalOutput(null, trigger === 'after_request' ? 0 : 600, { trigger });
+    await drain();
+    assert.equal((await store.getStats()).lastServerHitPct, 90);
+    assert.equal((await store.getWireSnapshot(scopeKey))?.throughUpdatedAt, t3UpdatedAt);
+    now += 10_000;
+
+    // Divergent sibling for completed Turn 3 resolves with 0% and fires unscoped output.
+    const sib = [sys('Summarize this turn for the memory archive.'), t3[1]];
+    const sibAtt = emit(sib, 'reentrant_own_output_sealed');
+    assert.ok(sibAtt.outbound.prefixCharPct < 50);
+    logs.unshift(mkEntry('sib', sib, 0));
+    tele.signalOutput(null, trigger === 'after_request' ? 0 : 600, { trigger });
+    await drain();
+
+    assert.equal((await store.getStats()).lastServerHitPct, 90, `${trigger}: must keep Turn 3 hitPct`);
+    assert.equal(
+      (await store.getWireSnapshot(scopeKey))?.throughUpdatedAt,
+      t3UpdatedAt,
+      `${trigger}: must preserve Turn 3 wire snapshot`
+    );
+    const orphanLog = (await store.getLogs()).find(
+      (e) => e.event === 'response.cache_usage' && e.details.attempt === orphaned.attempt
+    );
+    assert.equal(orphanLog, undefined, `${trigger}: older orphaned attempt must not be finalized unavailable`);
+  }
+});

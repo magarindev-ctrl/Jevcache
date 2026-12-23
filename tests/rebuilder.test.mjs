@@ -11,6 +11,7 @@ import {
 import {
   CONTINUE_SENTINEL, DELTA_MSG_NAME, promotePreChatMessages,
   cutsVerifiedChatTurn, partitionMessages, historyTokens, validateTailPlan,
+  resolveChurnKeeps,
 } from '../src/scope.js';
 
 function makeMockJev(overrides = {}) {
@@ -2507,9 +2508,28 @@ test('v0.6.18: K reserves both expensive slots after two hits without evicting t
 
 test('v0.6.18: K, H and J control slots stay frozen through repeated changes', async () => {
   for (const [neg, raw, cost] of [
-    [4, 7664, 81], [5, 1139, 881], [7, 1886, 693], [101, 2261, 2143],
+    [4, 7664, 81], [5, 1139, 881], [7, 1886, 693],
     [14, 2331, 1459], [11, 1948, 140],
+    [1, 2143, 1499], [1, 3000, 2099],
   ]) await checkChurn(neg, raw, cost, false);
+});
+
+test('v0.7.11: extreme-ratio churn (>= 1500 tok & >= 70%) promotes in two turns and demotes on rebase', async () => {
+  for (const [neg, raw, cost] of [
+    [101, 2261, 2143],
+    [1, 2100, 1750],
+    [1, 2140, 1500],
+  ]) await checkChurn(neg, raw, cost, true);
+
+  const turn = churnTurns({ maxDeltaTokens: 3000 });
+  const base = (await turn(0, [churnCard('a', 2100, 1750)])).nextScopeState;
+  const hit = (await turn(1, [churnCard('b', 2100, 1750)], base)).nextScopeState;
+  assert.deepEqual(hit.tailChurn, { [churnKey]: 1 });
+  const r = await turn(2, [churnCard('c', 2100, 1750)], hit);
+  assert.equal(r.reason, 'delta_tokens_limit_projected');
+  assert.equal(r.diag.churnDemotedSlots, 1);
+  assert.deepEqual(r.nextScopeState.tailChurn, { [churnKey]: 'keep' });
+  assert.equal(r.nextScopeState.tailPlan.slots[0].action, 'keep_at_tail');
 });
 
 async function firstChurnHit(turn) {
@@ -2520,7 +2540,7 @@ async function firstChurnHit(turn) {
 }
 
 test('v0.6.18: both cost limits are inclusive and quiet or cheap turns break the streak', async () => {
-  for (const [raw, cost, hot] of [[7998, 3999, false], [8000, 4000, true], [10000, 4990, false]]) {
+  for (const [raw, cost, hot] of [[8748, 3499, false], [8000, 4000, true], [10000, 3999, false]]) {
     await checkChurn(1, raw, cost, hot);
   }
   const turn = churnTurns();
@@ -2534,6 +2554,63 @@ test('v0.6.18: both cost limits are inclusive and quiet or cheap turns break the
     assert.ok(!Object.hasOwn(gap, 'tailChurn'));
     assert.deepEqual((await turn(3, [churnCard('d')], gap)).nextScopeState.tailChurn, hit.tailChurn);
   }
+});
+
+test('v0.7.11: heavy sawtooth tier progresses h1 -> h2 -> 2, clears on quiet turn, cross-promotes, and protects confirmed keys', async () => {
+  for (const [raw, cost] of [[7998, 3999], [10000, 4990]]) {
+    const turn = churnTurns();
+    const post = (ch) => [archive, churnCard(ch, raw, cost)];
+    let state = (await turn(0, post('a'))).nextScopeState;
+    for (const [i, expected] of [[1, 'h1'], [2, 'h2'], [3, 2]]) {
+      const r = await turn(i, post('abcd'[i]), state);
+      const [s] = r.diag.tailSlotDiff;
+      assert.deepEqual([s.neg, s.rawTok, s.diffTok, s.deltaTok], [1, raw, cost, cost]);
+      state = r.nextScopeState;
+      assert.deepEqual(state.tailChurn, { [churnKey]: expected });
+      const keeps = resolveChurnKeeps(post('abcd'[i]), state.tailChurn, { includePending: true });
+      assert.equal(keeps.indices.size, expected === 2 ? 1 : 0);
+    }
+  }
+
+  // Quiet or cheap turn clears h1 and h2 cleanly.
+  const quietTurn = churnTurns();
+  const baseQ = (await quietTurn(0, [churnCard('a', 8356, 3695)])).nextScopeState;
+  const h1 = (await quietTurn(1, [churnCard('b', 8356, 3695)], baseQ)).nextScopeState;
+  assert.deepEqual(h1.tailChurn, { [churnKey]: 'h1' });
+  const h1Gap = (await quietTurn(2, [churnCard('b', 8356, 3695)], h1)).nextScopeState;
+  assert.ok(!Object.hasOwn(h1Gap, 'tailChurn'));
+  const h2 = (await quietTurn(2, [churnCard('c', 8356, 3695)], h1)).nextScopeState;
+  assert.deepEqual(h2.tailChurn, { [churnKey]: 'h2' });
+  const h2Gap = (await quietTurn(3, [sysCard(churnCard('c', 8356, 3695).content + '\nsmall change')], h2)).nextScopeState;
+  assert.ok(!Object.hasOwn(h2Gap, 'tailChurn'));
+
+  // Bidirectional sawtooth promotion in 2 turns: strong -> heavy and heavy -> strong (fixed raw size).
+  const shTurn = churnTurns();
+  const shBase = (await shTurn(0, [churnCard('a', 8356, 4625)])).nextScopeState;
+  const shHit1 = (await shTurn(1, [churnCard('b', 8356, 4625)], shBase)).nextScopeState;
+  assert.deepEqual(shHit1.tailChurn, { [churnKey]: 1 });
+  const shHit2 = (await shTurn(2, [churnCard('c', 8356, 3695)], shHit1)).nextScopeState;
+  assert.deepEqual(shHit2.tailChurn, { [churnKey]: 2 });
+
+  const hsTurn = churnTurns({ maxDeltaTokens: 8000 });
+  const hsBase = (await hsTurn(0, [churnCard('a', 8356, 3695)])).nextScopeState;
+  const hsHit1 = (await hsTurn(1, [churnCard('b', 8356, 3695)], hsBase)).nextScopeState;
+  assert.deepEqual(hsHit1.tailChurn, { [churnKey]: 'h1' });
+  const hsRebase = await hsTurn(2, [churnCard('c', 8356, 4625)], hsHit1);
+  assert.equal(hsRebase.reason, 'delta_tokens_limit_projected');
+  assert.equal(hsRebase.diag.churnDemotedSlots, 1);
+  assert.deepEqual(hsRebase.nextScopeState.tailChurn, { [churnKey]: 'keep' });
+
+  // Eviction at MAX_TAIL_CHURN_KEYS=32 drops pending entries before confirmed ('keep' / 2) entries.
+  const evTurn = churnTurns();
+  const evBase = (await evTurn(0, [churnCard('a')])).nextScopeState;
+  const confirmed = Object.fromEntries(
+    Array.from({ length: 32 }, (_, i) => [`confirmed_${i}`, i % 2 ? 'keep' : 2])
+  );
+  const evRes = await evTurn(1, [churnCard('b')], { ...evBase, tailChurn: confirmed });
+  assert.equal(Object.keys(evRes.nextScopeState.tailChurn).length, 32);
+  assert.ok(!Object.hasOwn(evRes.nextScopeState.tailChurn, churnKey));
+  assert.deepEqual(evRes.nextScopeState.tailChurn, confirmed);
 });
 
 test('v0.6.18: deltaTok sums new full/update bodies once, excluding refs and carry', async () => {

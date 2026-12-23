@@ -891,31 +891,49 @@ function resolveMaxJevCalls(settings) {
 }
 
 const MIN_CHURN_TOKENS = 4000;
+const MIN_EXTREME_CHURN_TOKENS = 1500;
+const MIN_HEAVY_CHURN_TOKENS = 3500;
 const MAX_TAIL_CHURN_KEYS = 32;
 
+function isPendingTailChurn(value) {
+  return value === 1 || value === 'h1' || value === 'h2';
+}
+
 function observeTailChurn(previous, slotStats, frozenSlots, rawPost, matchedByNegOffset) {
-  // A single hit expires on the next advancing turn unless confirmed again.
+  // Single/pending hits expire on the next advancing turn unless confirmed again.
   const next = { ...previous };
   for (const key of Object.keys(next)) {
-    if (next[key] === 1) delete next[key];
+    if (isPendingTailChurn(next[key])) delete next[key];
   }
   let indices;
   for (const stat of slotStats) {
-    if (stat.deltaTok == null) continue;
+    if (stat.deltaTok == null || !(stat.rawTok > 0)) continue;
     const cost = Math.min(stat.diffTok, stat.deltaTok);
-    if (!(stat.rawTok > 0 && cost >= MIN_CHURN_TOKENS && cost * 2 >= stat.rawTok)) continue;
+    const isStrong = cost >= MIN_CHURN_TOKENS && cost * 2 >= stat.rawTok;
+    const isExtreme = cost >= MIN_EXTREME_CHURN_TOKENS && cost * 10 >= stat.rawTok * 7;
+    const isHeavy = cost >= MIN_HEAVY_CHURN_TOKENS && cost * 5 >= stat.rawTok * 2;
+    if (!isStrong && !isExtreme && !isHeavy) continue;
     const slot = frozenSlots.find((s) => s.negOffset === stat.neg);
     const key = tailChurnKey(slot?.role, slot?.signature);
     const i = matchedByNegOffset.get(stat.neg);
     if (!key || !Number.isInteger(i) || i < 0) continue;
     indices ??= tailChurnIndices(rawPost);
     if (indices.get(key) !== i) continue;
+    const prevVal = previous?.[key];
     delete next[key];
-    next[key] = previous?.[key] === 'keep' ? 'keep' : previous?.[key] ? 2 : 1;
+    if (prevVal === 'keep') {
+      next[key] = 'keep';
+    } else if (prevVal === 2) {
+      next[key] = 2;
+    } else if (isStrong || isExtreme) {
+      next[key] = isPendingTailChurn(prevVal) ? 2 : 1;
+    } else {
+      next[key] = prevVal === 1 || prevVal === 'h2' ? 2 : prevVal === 'h1' ? 'h2' : 'h1';
+    }
   }
   const keys = Object.keys(next);
   if (keys.length > MAX_TAIL_CHURN_KEYS) {
-    keys.sort((a, b) => Number(next[b] === 1) - Number(next[a] === 1));
+    keys.sort((a, b) => Number(isPendingTailChurn(next[b])) - Number(isPendingTailChurn(next[a])));
     for (const key of keys.slice(0, -MAX_TAIL_CHURN_KEYS)) delete next[key];
   }
   return next;

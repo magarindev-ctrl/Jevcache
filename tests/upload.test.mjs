@@ -688,3 +688,50 @@ test('v0.7.0-B3: suppresses high-prefix normal history_cutoff alternating rebase
     assert.equal(f2.sent[0].meta.metrics.rebaseReason, 'history_cutoff');
   }
 });
+
+test('v0.7.11: low-prefix reentrant_own_output_sealed does not trigger auto-upload in local or telemetry mode', async () => {
+  const sys = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const usr = (content, extra = {}) => ({ role: 'user', content, ...extra });
+  const NEW_CHAT = sys('[Start a new chat]', { memo: 'NewChat' });
+  const pre = [
+    sys('Base rules. '.repeat(200)),
+    usr('Static block A. '.repeat(40)),
+    usr('Static block B. '.repeat(40)),
+    usr('Static block C. '.repeat(40)),
+    usr('Static block D. '.repeat(40)),
+    usr('Static block E. '.repeat(40)),
+    NEW_CHAT,
+  ];
+  const active = usr('Hello scene', { memo: 'u1', removable: true });
+
+  for (const mode of ['disabled', 'granted']) {
+    const { ctrl, sent, report } = fixture();
+    await ctrl.saveSettings({
+      autoUploadLogs: true,
+      debugLogging: true,
+      serverCacheTelemetry: mode === 'granted',
+      tailOptimizationEnabled: false,
+      dynamicLorebookIsolation: false,
+    });
+    await ctrl.saveApiKey('local-only');
+    if (mode === 'granted') await ctrl.requestFetchLogsPermission();
+
+    const baseOut = await ctrl.handleBeforeRequest([...pre, active], 'model');
+    assert.equal((await ctrl.getLogs())[0].details.reason, 'no_previous_baseline');
+    assert.equal(baseOut.slice(0, 7).every((m) => m.role === 'system'), true);
+    await flush();
+    if (mode === 'granted') await report(baseOut, 0);
+
+    // Mutate leading system message so outbound prefix drops well below 50% while staying re-entrant.
+    const sib = baseOut.map((m, i) => (i === 0 ? { ...m, content: 'Sibling override. '.repeat(180) } : m));
+    await ctrl.handleBeforeRequest(sib, 'model');
+    const reLog = (await ctrl.getLogs())[0];
+    assert.equal(reLog.event, 'request.passthrough');
+    assert.equal(reLog.details.reason, 'reentrant_own_output_sealed');
+    assert.ok(reLog.details.prefix.prefixCharPct < 50);
+    await flush();
+
+    if (mode === 'granted') await report(sib, 0);
+    assert.equal(sent.length, 0, `${mode}: reentrant_own_output_sealed must never trigger auto-upload`);
+  }
+});

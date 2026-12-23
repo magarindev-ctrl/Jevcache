@@ -5027,7 +5027,7 @@ test('v0.6.18: legacy state, storage round-trip, toggle and manual reset', async
   await store.saveScopeState(scopeKey, legacy);
   const next = await planTurn(1, [rolling], await store.getScopeState(scopeKey), { scopeKey });
   assert.equal(next.outcome, 'fast_path');
-  const tailChurn = { [rollingKey]: 'keep', once: 1, pending: 2 };
+  const tailChurn = { [rollingKey]: 'keep', once: 1, pending: 2, heavy1: 'h1', heavy2: 'h2' };
   await store.saveScopeState(scopeKey, { ...next.nextScopeState, tailChurn });
   const saved = await createStorage(api).getScopeState(scopeKey);
   assert.deepEqual(saved.tailChurn, tailChurn);

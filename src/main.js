@@ -282,7 +282,14 @@ export function createJevcacheController(api, options = {}) {
     wirePrefixCharPct,
     outboundPrefixCharPct,
   }) {
-    if (autoUploadLogs !== true || outcome === 'baseline' || outcome === 'baseline_created') return;
+    if (
+      autoUploadLogs !== true ||
+      outcome === 'baseline' ||
+      outcome === 'baseline_created' ||
+      outcome === 'reentrant_own_output_sealed'
+    ) {
+      return;
+    }
     if (
       outcome === 'fail_open' &&
       (requestReason === 'missing_api_key' ||
