@@ -2527,7 +2527,7 @@ export function createCacheTelemetry({
           if (usage.pending) {
             scan.skippedPending += 1;
             pendingWireEntries.push({
-              wire, wireSeqHash, wireMergedHash, ts,
+              wire, wireSnap, wireSeqHash, wireMergedHash, ts,
               wireAnchors: teleBuildAttemptAnchors(wireSnap),
             });
             for (const att of pendingAttempts.values()) {

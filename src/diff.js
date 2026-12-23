@@ -183,7 +183,7 @@ export function checkFastPath(
  * Find enclosing balanced XML/HTML tags around a character span [start, end].
  */
 function findEnclosingXmlBlocks(text, start, end) {
-  const blocks = [];
+  const allBlocks = [];
   const tagRe = /<(\/?)([A-Za-z가-힣_][A-Za-z0-9가-힣_:-]*)(?:\s[^<>]*)?(\/?)>/g;
   const stack = [];
   let match;
@@ -199,16 +199,27 @@ function findEnclosingXmlBlocks(text, start, end) {
         if (stack[s].name.toLowerCase() === name.toLowerCase()) {
           const open = stack.splice(s, 1)[0];
           const closeEnd = match.index + match[0].length;
-          if (open.openStart <= start && closeEnd >= end) {
-            blocks.push({
-              tag: open.name,
-              start: open.openStart,
-              end: closeEnd,
-            });
-          }
+          allBlocks.push({
+            tag: open.name,
+            tagLower: open.name.toLowerCase(),
+            start: open.openStart,
+            end: closeEnd,
+          });
           break;
         }
       }
+    }
+  }
+  const blocks = [];
+  for (const b of allBlocks) {
+    if (b.start <= start && b.end >= end) {
+      const sectionIndex = allBlocks.filter((x) => x.tagLower === b.tagLower && x.start < b.start).length;
+      blocks.push({
+        tag: b.tag,
+        start: b.start,
+        end: b.end,
+        sectionIndex,
+      });
     }
   }
   // Sort innermost to outermost
@@ -256,11 +267,15 @@ function findEnclosingMarkdownSections(text, start, end) {
       effectiveEnd -= 1;
     }
     if (cur.start <= start && secEnd >= effectiveEnd) {
+      const sectionIndex = headings
+        .slice(0, h)
+        .filter((prevH) => prevH.title.toLowerCase() === cur.title.toLowerCase()).length;
       sections.push({
         heading: cur.title,
         level: cur.level,
         start: cur.start,
         end: secEnd,
+        sectionIndex,
       });
     }
   }
@@ -328,6 +343,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
       label: `<${b.tag}>`,
       enclosingTag: b.tag,
       enclosingHeading: null,
+      sectionIndex: b.sectionIndex,
     })),
     ...mdSections.map((s) => ({
       start: s.start,
@@ -335,6 +351,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
       label: `## ${s.heading}`,
       enclosingTag: null,
       enclosingHeading: s.heading,
+      sectionIndex: s.sectionIndex,
     })),
   ].sort((a, b) => (a.end - a.start) - (b.end - b.start));
 
@@ -381,6 +398,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
       description: `Enclosing structural section (${compactStructural[0].label})`,
       enclosingTag: compactStructural[0].enclosingTag,
       enclosingHeading: compactStructural[0].enclosingHeading,
+      sectionIndex: compactStructural[0].sectionIndex,
     });
   }
 
@@ -392,6 +410,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
       description: `Outer parent container (${compactStructural[1].label})`,
       enclosingTag: compactStructural[1].enclosingTag,
       enclosingHeading: compactStructural[1].enclosingHeading,
+      sectionIndex: compactStructural[1].sectionIndex,
     });
   }
 
@@ -428,6 +447,7 @@ export function buildCandidateBoundaries(text, spanStart, spanEnd, options = {})
       description: `${c.description} (${sliced.length} chars)`,
       enclosingTag: c.enclosingTag || null,
       enclosingHeading: c.enclosingHeading || null,
+      sectionIndex: Number.isInteger(c.sectionIndex) ? c.sectionIndex : null,
     };
     const existing = bySpan.get(spanKey);
     if (!existing || (priorityRank[candidate.level] || 0) > (priorityRank[existing.level] || 0)) {
@@ -1607,6 +1627,115 @@ export function filterReorderedFrozenTailHunks(
   };
 }
 
+export function resolveGrowingMarkerShiftBoundary(
+  prevRawMessages,
+  currRawMessages,
+  prevZone,
+  currZone,
+  prevHistoryStartIdx = null,
+  chatMeta = null
+) {
+  const prevPrefixEnd = prevZone?.prefixMessages?.length || 0;
+  const prevLastIdx = prevZone?.part?.chatEnd ?? -1;
+  if (prevLastIdx < 0 || prevLastIdx !== prevPrefixEnd - 1) return null;
+
+  const currChatStart = currZone?.part?.chatStart ?? -1;
+  if (currChatStart <= 0 || currChatStart > (currZone?.prefixMessages?.length || 0)) return null;
+
+  let histStart =
+    Number.isInteger(prevHistoryStartIdx) &&
+    prevHistoryStartIdx >= 0 &&
+    prevHistoryStartIdx <= prevLastIdx
+      ? prevHistoryStartIdx
+      : (prevZone?.part?.chatStart ?? -1);
+  if (histStart < 0 || histStart > prevLastIdx) return null;
+  if (prevHistoryStartIdx == null) {
+    const storeTurnFps =
+      chatMeta?.storeTurnFingerprints instanceof Set && chatMeta.storeTurnFingerprints.size > 0
+        ? chatMeta.storeTurnFingerprints
+        : null;
+    const storeContentHashes =
+      !storeTurnFps && chatMeta?.chatIdToHash instanceof Map && chatMeta.chatIdToHash.size > 0
+        ? new Set(chatMeta.chatIdToHash.values())
+        : null;
+    const isHistoricalDialogueMsg = (m) => {
+      if (!m || (m.role !== 'user' && m.role !== 'assistant')) return false;
+      if (isJevcacheSyntheticMessage(m) || isRemovableMemoryCard(m)) return false;
+      if (typeof m.name === 'string' && m.name.startsWith('example_')) return false;
+      const memo = typeof m.memo === 'string' ? m.memo.trim() : '';
+      if (memo && (NON_CHAT_MEMOS.has(memo) || memo === 'lorebook')) return false;
+      if (storeTurnFps) {
+        return storeTurnFps.has(`${m.role}\0${String(m.content || '').trim()}`);
+      }
+      if (storeContentHashes) {
+        const raw = typeof m.content === 'string' ? m.content : '';
+        return storeContentHashes.has(hashText(raw)) || storeContentHashes.has(hashText(raw.trim()));
+      }
+      return true;
+    };
+    while (histStart > 0 && isHistoricalDialogueMsg(prevRawMessages[histStart - 1])) {
+      histStart -= 1;
+    }
+  }
+
+  if (currChatStart > prevLastIdx) {
+    let exactZeroShift = true;
+    for (let i = 0; i <= prevLastIdx; i++) {
+      if (messageFingerprint(prevRawMessages[i]) !== messageFingerprint(currRawMessages[i])) {
+        exactZeroShift = false;
+        break;
+      }
+    }
+    if (exactZeroShift) {
+      return {
+        matchedLastIdx: prevLastIdx,
+        shift: 0,
+        prevHistoryStart: histStart,
+        currHistoryStart: histStart,
+      };
+    }
+  }
+
+  const prevSeqFps = [];
+  for (let i = histStart; i <= prevLastIdx; i++) {
+    prevSeqFps.push(messageFingerprint(prevRawMessages[i]));
+  }
+  const seqLen = prevSeqFps.length;
+  if (seqLen <= 0 || seqLen > currChatStart) return null;
+
+  const matches = [];
+  for (let c = seqLen - 1; c < currChatStart; c++) {
+    let ok = true;
+    for (let k = 0; k < seqLen; k++) {
+      if (messageFingerprint(currRawMessages[c - seqLen + 1 + k]) !== prevSeqFps[k]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) matches.push(c);
+  }
+  if (matches.length !== 1) return null;
+
+  const matchedLastIdx = matches[0];
+  if (seqLen === 1 && prevLastIdx > 0) {
+    const prevBeforeFp = messageFingerprint(prevRawMessages[prevLastIdx - 1]);
+    const precedesMatch =
+      matchedLastIdx > 0 && messageFingerprint(currRawMessages[matchedLastIdx - 1]) === prevBeforeFp;
+    if (!precedesMatch) {
+      for (let j = matchedLastIdx + 1; j < currChatStart; j++) {
+        if (messageFingerprint(currRawMessages[j]) === prevBeforeFp) return null;
+      }
+    }
+  }
+  const shift = matchedLastIdx - prevLastIdx;
+  return {
+    matchedLastIdx,
+    shift,
+    prevHistoryStart: histStart,
+    currHistoryStart: histStart + shift,
+  };
+}
+
 /**
  * Extract all prefix diff hunks between previous raw messages and current raw messages,
  * with L0..L4 candidate boundaries and zero-cost structural source hints.
@@ -1684,6 +1813,13 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       : null;
 
     let currOverlapEnd = Math.min(currZone.prefixMessages.length, prevPrefixEnd);
+    const growingShiftPrevLastIdx =
+      !isSlidingWindow &&
+      Number.isInteger(options.growingShiftPrevLastIdx) &&
+      options.growingShiftPrevLastIdx >= 0 &&
+      options.growingShiftPrevLastIdx < currZone.prefixMessages.length
+        ? options.growingShiftPrevLastIdx
+        : -1;
     const hasUniquePrevLastChatId =
       Boolean(prevLastChatId) &&
       !prevLastChatId.startsWith('idx:') &&
@@ -1733,6 +1869,8 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         }
       } else if (isSlidingWindow) {
         currOverlapEnd = currZone.preChatMessages.length;
+      } else if (growingShiftPrevLastIdx >= 0) {
+        currOverlapEnd = growingShiftPrevLastIdx + 1;
       }
     } else if (isSlidingWindow && prevLastChatId) {
       const foundIdx = currZone.prefixMessages.findIndex(
@@ -1744,6 +1882,8 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       } else {
         currOverlapEnd = currZone.preChatMessages.length;
       }
+    } else if (growingShiftPrevLastIdx >= 0) {
+      currOverlapEnd = growingShiftPrevLastIdx + 1;
     }
 
     // Check whether new chat turns were inserted right before a shifted trailing card/memory block
@@ -1752,6 +1892,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     // the shifted trailing cards pairwise instead of emitting fake added/removed hunks + duplicates!
     const shiftedInsert =
       !isSlidingWindow && !hasUniquePrevLastChatId && !anonAppend &&
+      growingShiftPrevLastIdx < 0 &&
       currZone.prefixMessages.length > prevPrefixEnd
         ? detectInsertedSliceBeforeShiftedTail(
             prevZone.prefixMessages,
@@ -1963,6 +2104,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
       const enclosingTag = sectionCand?.enclosingTag || null;
       const enclosingHeading = sectionCand?.enclosingHeading || null;
+      const sectionIndex = Number.isInteger(sectionCand?.sectionIndex) ? sectionCand.sectionIndex : 0;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -1990,6 +2132,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         hints: {
           enclosingTag,
           enclosingHeading,
+          sectionIndex,
           matchedLorebook,
           positionLabel: `${capitalizeRole(currMsg.role)} #${origCurrIdx + 1}`,
           stableKeySeed: `${currMsg.role || 'system'}:${origCurrIdx}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
@@ -2046,6 +2189,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
       const enclosingTag = sectionCand?.enclosingTag || null;
       const enclosingHeading = sectionCand?.enclosingHeading || null;
+      const sectionIndex = Number.isInteger(sectionCand?.sectionIndex) ? sectionCand.sectionIndex : 0;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -2075,6 +2219,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         hints: {
           enclosingTag,
           enclosingHeading,
+          sectionIndex,
           matchedLorebook,
           positionLabel: `Trailing-Slot -${sp.shiftedTailOffset} (${capitalizeRole(sp.currMsg.role)})`,
           stableKeySeed: `shifted_tail:${sp.shiftedTailOffset}:${sp.currMsg.role || 'user'}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
@@ -2107,6 +2252,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     changeRatio: changedChars / totalPrevChars,
     slidingWindow: isSlidingWindow,
     shiftedTailInPrefix,
+    hasShiftedInsert,
     interiorMovedExact,
     interiorMovedEdited,
     preChatMovedToChat,
@@ -2358,6 +2504,7 @@ export function extractFrozenTailSlotDiffs(
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
       const enclosingTag = sectionCand?.enclosingTag || null;
       const enclosingHeading = sectionCand?.enclosingHeading || null;
+      const sectionIndex = Number.isInteger(sectionCand?.sectionIndex) ? sectionCand.sectionIndex : 0;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -2390,6 +2537,7 @@ export function extractFrozenTailSlotDiffs(
         hints: {
           enclosingTag,
           enclosingHeading,
+          sectionIndex,
           matchedLorebook,
           positionLabel: `Post-Slot -${neg} (${capitalizeRole(cm.role)})`,
           stableKeySeed: `tail:${neg}:${cm.role || 'system'}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,

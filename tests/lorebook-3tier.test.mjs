@@ -3047,3 +3047,66 @@ test('v0.6.14: duplicate templates promote on turn two, collisions stay excluded
   assert.equal(first.promotedCount, 0);
   assert.equal(turn(first.nextPool).promotedCount, 1);
 });
+
+test('v0.7.13-P2-3: jev_rebase_reset warm-carries verified unchanged lorebook pool hashes and skips mutated entries', async () => {
+  const turns = Array.from({ length: 5 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    memo: 'jr' + i,
+    content: 'Turn ' + i,
+    removable: true,
+  }));
+  const run = (prevScopeState, n, nowMs, value, rebaseReset = false) => {
+    const chat = turns.slice(0, n);
+    const chatMeta = makeChatMeta(chat);
+    const rules = 'World rules. '.repeat(80) + '\nHP=' + (n === 1 ? 100 : n === 3 ? 90 : 80);
+    const evalJev = rebaseReset
+      ? async ({ hunks }) => ({
+          ok: true,
+          decisions: hunks.map((h) => ({
+            hunkId: h.id,
+            action: 'rebase_reset',
+            actionConfidence: 0.95,
+            boundaryLevel: 'L0_line',
+            boundaryConfidence: 0.9,
+            sourceCategory: 'system_directive',
+            sourceConfidence: 0.9,
+            contradictionProb: 0.9,
+            strongOverrideWarning: true,
+            severeContradiction: true,
+            priorityScore: 2,
+          })),
+          raw: {},
+          model: 'mock-jev',
+          provider: 'openrouter',
+          latencyMs: 5,
+          inputTokens: 100,
+          costUsd: 0,
+        })
+      : makeStatusJevMock();
+    return processRequestTurn({
+      scopeKey: 'jev-reset-warm',
+      prevScopeState,
+      nowMs,
+      chatMeta,
+      chatMessageIds: chatMeta.allChatIds,
+      currRawMessages: [{ role: 'system', content: rules }, gateMessage(value), ...chat],
+      lorebookEntries: [gateLore],
+      settings: makeSettings({ lorebookPoolMinTokens: 100 }),
+      apiKey: TEST_API_KEY,
+      evaluateJevFn: evalJev,
+    });
+  };
+  const first = await run(null, 1, 1000, 'open');
+  const pooled = await run(first.nextScopeState, 3, 2000, 'open');
+  assert.equal(pooled.diag.lorebookPoolPromoted, 1);
+  assert.equal(pooled.diag.lorebookPoolRefs, 1);
+
+  for (const value of ['open', 'closed']) {
+    const r = await run(pooled.nextScopeState, 5, 3000, value, true);
+    assert.equal(r.outcome, 'auto_rebase');
+    assert.equal(r.reason, 'jev_rebase_reset');
+    const expected = value === 'open' ? 1 : 0;
+    assert.equal(r.diag.lorebookPoolPromoted, expected);
+    assert.equal(r.diag.lorebookPoolRefs, expected);
+  }
+});

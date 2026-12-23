@@ -9139,6 +9139,1057 @@ test('v0.7.6-B5/M7: growing post-chat cards and Continue after shifted-post adop
   assert.equal(rc.messages.filter((m) => m.content === depth.content).length, 1);
 });
 
+test('v0.7.13-P1-1: growingMarkerShift recovers verified memo-backed ledger turns and still rebases on unsafe changes', async () => {
+  const sysBase = { role: 'system', content: 'World rules. '.repeat(120) };
+  const status = (hp) => ({ role: 'system', content: `HP=${hp}\nLocation=Keep` });
+  const m0 = { role: 'user', memo: 'm0', removable: true, content: 'Opening move.' };
+  const a0 = { role: 'assistant', memo: 'a0', removable: true, content: 'Opening reply.' };
+  const m1Text = 'Go north carefully past the watchtower.';
+  const m2Text = 'Knock twice on the oak gate.';
+  const m3Text = 'Ask the captain for the seal.';
+  const m1 = { role: 'user', memo: 'm1', removable: true, content: m1Text };
+  const a1 = { role: 'assistant', memo: 'a1', removable: true, content: 'You reach the gate.' };
+  const m2 = { role: 'user', memo: 'm2', removable: true, content: m2Text };
+  const a2 = { role: 'assistant', memo: 'a2', removable: true, content: 'The gate opens.' };
+  const m3 = { role: 'user', memo: 'm3', removable: true, content: m3Text };
+
+  const baseTexts = {
+    m0: m0.content,
+    a0: a0.content,
+    m1: m1Text,
+    a1: a1.content,
+    m2: m2Text,
+    a2: a2.content,
+    m3: m3Text,
+  };
+  const makeMeta = (ids, hashes, disabled = new Set(), texts = baseTexts) => {
+    const activeUserIds = ids.filter((id) => id.startsWith('m') && !disabled.has(id));
+    const lastUid = activeUserIds.at(-1) || '';
+    const storeTurnFingerprints = new Set(
+      ids
+        .filter((id) => !disabled.has(id) && typeof texts[id] === 'string' && texts[id].trim())
+        .map(
+          (id) =>
+            `${id.startsWith('a') || id.startsWith('ra') ? 'assistant' : 'user'}\0${texts[id].trim()}`
+        )
+    );
+    return {
+      allChatIds: new Set(ids),
+      storeMessageCount: ids.length,
+      disabledChatIds: disabled,
+      storeTurnFingerprints,
+      chatIdToHash: new Map(
+        Object.entries(hashes).filter(([id]) => ids.includes(id) && !disabled.has(id))
+      ),
+      chatIdToIndex: new Map(ids.map((id, i) => [id, i])),
+      lastActiveUserData: texts[lastUid] || '',
+      lastActiveUserChatId: lastUid,
+    };
+  };
+  const baseHashes = {
+    m0: hashText(m0.content),
+    a0: hashText(a0.content),
+    m1: hashText(m1Text),
+    a1: hashText(a1.content),
+    m2: hashText(m2Text),
+    a2: hashText(a2.content),
+    m3: hashText(m3Text),
+  };
+  const cfg = {
+    ...DEFAULT_SETTINGS,
+    dynamicLorebookIsolation: false,
+    tailOptimizationEnabled: false,
+    debugLogging: true,
+  };
+  const jev = makeMockJev({
+    action: 'relocate_to_tail',
+    boundaryLevel: 'L0_line',
+    sourceCategory: 'status_tracker',
+  });
+
+  // 1) Plain user stripped memo across 3 turns (T1 -> T2 -> T3), verifying sourceDbHash carries recovery.
+  const t0 = await processRequestTurn({
+    scopeKey: 'p1-1-plain',
+    currRawMessages: [sysBase, status(100), m0],
+    prevScopeState: null,
+    chatMessageIds: new Set(['m0']),
+    chatMeta: makeMeta(['m0'], baseHashes),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  const t1 = await processRequestTurn({
+    scopeKey: 'p1-1-plain',
+    currRawMessages: [sysBase, status(90), m0, a0, m1],
+    prevScopeState: t0.nextScopeState,
+    chatMessageIds: new Set(['m0', 'a0', 'm1']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1'], baseHashes),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(t1.outcome, 'relocated');
+  assert.equal(t1.nextScopeState.ledger.turns[0].id, 'm1');
+  assert.equal(t1.nextScopeState.ledger.turns[0].sourceDbHash, baseHashes.m1);
+
+  const stripped = (m) => ({ role: m.role, content: m.content });
+  const t2 = await processRequestTurn({
+    scopeKey: 'p1-1-plain',
+    currRawMessages: [sysBase, status(90), stripped(m0), stripped(a0), stripped(m1), stripped(a1), m2],
+    prevScopeState: t1.nextScopeState,
+    chatMessageIds: new Set(['m2']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2'], baseHashes),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.notEqual(t2.outcome, 'auto_rebase');
+  assert.equal(t2.prefixPreserved, true);
+  assert.equal(t2.diag.growingMarkerShift, true);
+
+  const t3 = await processRequestTurn({
+    scopeKey: 'p1-1-plain',
+    currRawMessages: [
+      sysBase,
+      status(80),
+      stripped(m0),
+      stripped(a0),
+      stripped(m1),
+      stripped(a1),
+      stripped(m2),
+      stripped(a2),
+      m3,
+    ],
+    prevScopeState: t2.nextScopeState,
+    chatMessageIds: new Set(['m3']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2', 'a2', 'm3'], baseHashes),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  assert.notEqual(t3.outcome, 'auto_rebase');
+  assert.equal(t3.prefixPreserved, true);
+  assert.equal(t3.diag.growingMarkerShift, true);
+
+  // 2) sendChatAsSystem stripped role:'system' variant recovers cleanly.
+  const sysM1 = { role: 'system', memo: 'm1', removable: true, content: `User: ${m1Text}` };
+  const sysHashes = { ...baseHashes, m1: hashText(sysM1.content) };
+  const sysTexts = { ...baseTexts, m1: sysM1.content };
+  const s0 = await processRequestTurn({
+    scopeKey: 'p1-1-sys',
+    currRawMessages: [sysBase, status(100), m0],
+    prevScopeState: null,
+    chatMessageIds: new Set(['m0']),
+    chatMeta: makeMeta(['m0'], sysHashes, new Set(), sysTexts),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  const s1 = await processRequestTurn({
+    scopeKey: 'p1-1-sys',
+    currRawMessages: [sysBase, status(90), m0, a0, sysM1],
+    prevScopeState: s0.nextScopeState,
+    chatMessageIds: new Set(['m0', 'a0', 'm1']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1'], sysHashes, new Set(), sysTexts),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(s1.outcome, 'relocated');
+  const s2 = await processRequestTurn({
+    scopeKey: 'p1-1-sys',
+    currRawMessages: [sysBase, status(90), stripped(m0), stripped(a0), stripped(sysM1), stripped(a1), m2],
+    prevScopeState: s1.nextScopeState,
+    chatMessageIds: new Set(['m2']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2'], sysHashes, new Set(), sysTexts),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.notEqual(s2.outcome, 'auto_rebase');
+  assert.equal(s2.prefixPreserved, true);
+  assert.equal(s2.diag.growingMarkerShift, true);
+
+  // 2a-bis) Multi-turn sendChatAsSystem disabled turn (with earlier unmarked systemized sysM1 visible): MUST rebase as past_chat_deleted.
+  const s3DisSys = await processRequestTurn({
+    scopeKey: 'p1-1-sys',
+    currRawMessages: [
+      sysBase,
+      status(90),
+      stripped(sysM1),
+      stripped(a1),
+      stripped(a2),
+      m3,
+    ],
+    prevScopeState: s2.nextScopeState,
+    chatMessageIds: new Set(['m3']),
+    chatMeta: makeMeta(
+      ['m0', 'a0', 'm1', 'a1', 'm2', 'a2', 'm3'],
+      sysHashes,
+      new Set(['m0', 'a0', 'm2']),
+      sysTexts
+    ),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  assert.equal(s3DisSys.outcome, 'auto_rebase');
+  assert.equal(s3DisSys.reason, 'past_chat_deleted');
+  assert.ok(s3DisSys.diag.midDeleted >= 1);
+
+  // 2b) Pre-chat card added during growingMarkerShift (t1 -> t2 -> t3): no duplicated m1, a1 stays assistant, card relocated.
+  const addedCard = { role: 'system', content: 'The active location is the tower.' };
+  const t2CardAdd = await processRequestTurn({
+    scopeKey: 'p1-1-card-add',
+    currRawMessages: [sysBase, addedCard, status(90), stripped(m0), stripped(a0), stripped(m1), stripped(a1), m2],
+    prevScopeState: t1.nextScopeState,
+    chatMessageIds: new Set(['m2']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2'], baseHashes),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(t2CardAdd.outcome, 'relocated');
+  assert.equal(t2CardAdd.prefixPreserved, true);
+  assert.equal(t2CardAdd.diag.growingMarkerShift, true);
+  assert.equal(
+    t2CardAdd.messages.filter((m) => typeof m.content === 'string' && m.content.includes(m1Text)).length,
+    1
+  );
+  assert.equal(
+    t2CardAdd.messages.some((m) => m.role === 'assistant' && m.content === a1.content),
+    true
+  );
+  assert.ok(t2CardAdd.nextScopeState.ledger.turns.at(-1).text.includes('The active location is the tower.'));
+
+  const t3CardAdd = await processRequestTurn({
+    scopeKey: 'p1-1-card-add',
+    currRawMessages: [
+      sysBase,
+      addedCard,
+      status(90),
+      stripped(m0),
+      stripped(a0),
+      stripped(m1),
+      stripped(a1),
+      stripped(m2),
+      stripped(a2),
+      m3,
+    ],
+    prevScopeState: t2CardAdd.nextScopeState,
+    chatMessageIds: new Set(['m3']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2', 'a2', 'm3'], baseHashes),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  assert.notEqual(t3CardAdd.outcome, 'auto_rebase');
+  assert.equal(t3CardAdd.prefixPreserved, true);
+  assert.equal(
+    t3CardAdd.messages.filter((m) => typeof m.content === 'string' && m.content.includes(m1Text)).length,
+    1
+  );
+
+  // 2c) Pre-chat card removed during growingMarkerShift (t1 -> t2): a1 stays assistant (never relocated into delta).
+  const t2CardRm = await processRequestTurn({
+    scopeKey: 'p1-1-card-rm',
+    currRawMessages: [sysBase, stripped(m0), stripped(a0), stripped(m1), stripped(a1), m2],
+    prevScopeState: t1.nextScopeState,
+    chatMessageIds: new Set(['m2']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2'], baseHashes),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.notEqual(t2CardRm.outcome, 'auto_rebase');
+  assert.equal(t2CardRm.prefixPreserved, true);
+  assert.equal(t2CardRm.diag.growingMarkerShift, true);
+  assert.equal(
+    t2CardRm.messages.some((m) => m.role === 'assistant' && m.content === a1.content),
+    true
+  );
+  assert.equal(
+    t2CardRm.nextScopeState.ledger.turns.some((t) => (t.text || '').includes(a1.content)),
+    false
+  );
+  assert.equal(
+    t2CardRm.messages.filter((m) => typeof m.content === 'string' && m.content.includes(m1Text)).length,
+    1
+  );
+
+  // 2c-bis) Reroll after card-removal growingMarkerShift MUST preserve growingShiftHistoryStart and relocate cleanly.
+  const m2Edited = { ...m2, content: 'Knock three times instead.' };
+  const t2CardRmReroll = await processRequestTurn({
+    scopeKey: 'p1-1-card-rm',
+    currRawMessages: [sysBase, stripped(m0), stripped(a0), stripped(m1), stripped(a1), m2Edited],
+    prevScopeState: t2CardRm.nextScopeState,
+    chatMessageIds: new Set(['m2']),
+    chatMeta: makeMeta(
+      ['m0', 'a0', 'm1', 'a1', 'm2'],
+      { ...baseHashes, m2: hashText(m2Edited.content) },
+      new Set(),
+      { ...baseTexts, m2: m2Edited.content }
+    ),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 3500,
+  });
+  assert.equal(t2CardRmReroll.outcome, 'relocated');
+  assert.equal(t2CardRmReroll.prefixPreserved, true);
+
+  // 2d) Omitted short "Continue" turn with unrelated system prompt containing "Continue the story" MUST rebase.
+  const m1Cont = { role: 'user', memo: 'm1', removable: true, content: 'Continue' };
+  const contSys = { role: 'system', content: 'Always Continue the story vividly.' };
+  const contHashes = { ...baseHashes, m1: hashText(m1Cont.content) };
+  const contTexts = { ...baseTexts, m1: m1Cont.content };
+  const c0 = await processRequestTurn({
+    scopeKey: 'p1-1-continue',
+    currRawMessages: [sysBase, contSys, status(100), m0],
+    prevScopeState: null,
+    chatMessageIds: new Set(['m0']),
+    chatMeta: makeMeta(['m0'], contHashes, new Set(), contTexts),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  const c1 = await processRequestTurn({
+    scopeKey: 'p1-1-continue',
+    currRawMessages: [sysBase, contSys, status(90), m0, a0, m1Cont],
+    prevScopeState: c0.nextScopeState,
+    chatMessageIds: new Set(['m0', 'a0', 'm1']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1'], contHashes, new Set(), contTexts),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(c1.outcome, 'relocated');
+  const c2Omit = await processRequestTurn({
+    scopeKey: 'p1-1-continue',
+    currRawMessages: [sysBase, contSys, status(90), stripped(m0), stripped(a0), stripped(a1), m2],
+    prevScopeState: c1.nextScopeState,
+    chatMessageIds: new Set(['m2']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2'], contHashes, new Set(), contTexts),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(c2Omit.outcome, 'auto_rebase');
+  assert.equal(c2Omit.reason, 'ledger_turn_evicted');
+
+  // 2e) Duplicate "Continue." turns (m0 & m1 identical): omitting m1 on t1->t2 AND t2->t3 MUST rebase.
+  const dm0 = { role: 'user', memo: 'm0', removable: true, content: 'Continue.' };
+  const dm1 = { role: 'user', memo: 'm1', removable: true, content: 'Continue.' };
+  const dupHashes = { ...baseHashes, m0: hashText('Continue.'), m1: hashText('Continue.') };
+  const dupTexts = { ...baseTexts, m0: 'Continue.', m1: 'Continue.' };
+  const d0 = await processRequestTurn({
+    scopeKey: 'p1-1-dup-cont',
+    currRawMessages: [sysBase, status(100), dm0],
+    prevScopeState: null,
+    chatMessageIds: new Set(['m0']),
+    chatMeta: makeMeta(['m0'], dupHashes, new Set(), dupTexts),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  const d1 = await processRequestTurn({
+    scopeKey: 'p1-1-dup-cont',
+    currRawMessages: [sysBase, status(90), dm0, a0, dm1],
+    prevScopeState: d0.nextScopeState,
+    chatMessageIds: new Set(['m0', 'a0', 'm1']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1'], dupHashes, new Set(), dupTexts),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(d1.outcome, 'relocated');
+  const d2Omit = await processRequestTurn({
+    scopeKey: 'p1-1-dup-cont',
+    currRawMessages: [sysBase, status(90), stripped(dm0), stripped(a0), stripped(a1), m2],
+    prevScopeState: d1.nextScopeState,
+    chatMessageIds: new Set(['m2']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2'], dupHashes, new Set(), dupTexts),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(d2Omit.outcome, 'auto_rebase');
+  assert.equal(d2Omit.reason, 'ledger_turn_evicted');
+  const d2 = await processRequestTurn({
+    scopeKey: 'p1-1-dup-cont',
+    currRawMessages: [sysBase, status(90), stripped(dm0), stripped(a0), stripped(dm1), stripped(a1), m2],
+    prevScopeState: d1.nextScopeState,
+    chatMessageIds: new Set(['m2']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2'], dupHashes, new Set(), dupTexts),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.notEqual(d2.outcome, 'auto_rebase');
+  const d3Omit = await processRequestTurn({
+    scopeKey: 'p1-1-dup-cont',
+    currRawMessages: [
+      sysBase,
+      status(80),
+      stripped(dm0),
+      stripped(a0),
+      stripped(a1),
+      stripped(m2),
+      stripped(a2),
+      m3,
+    ],
+    prevScopeState: d2.nextScopeState,
+    chatMessageIds: new Set(['m3']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2', 'a2', 'm3'], dupHashes, new Set(), dupTexts),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  assert.equal(d3Omit.outcome, 'auto_rebase');
+  assert.equal(d3Omit.reason, 'ledger_turn_evicted');
+
+  // 2f) Single-marker repeated "Continue." baseline: clean append keeps exact_prefix_match, and omitting m1 rebases without duplicating a0.
+  let repState = null;
+  for (let n = 2; n <= 4; n++) {
+    const repChat = Array.from({ length: n * 2 + 1 }, (_, i) =>
+      i % 2
+        ? { role: 'assistant', memo: `ra${i}`, removable: true, content: `Reply ${i}` }
+        : { role: 'user', memo: `rm${i}`, removable: true, content: 'Continue.' }
+    );
+    const repIds = repChat.map((m) => m.memo);
+    const repHashes = Object.fromEntries(repChat.map((m) => [m.memo, hashText(m.content)]));
+    const repTexts = Object.fromEntries(repChat.map((m) => [m.memo, m.content]));
+    const repRaw = [sysBase, ...repChat.slice(0, -1).map(stripped), repChat.at(-1)];
+    const repRes = await processRequestTurn({
+      scopeKey: 'p1-1-single-marker-rep',
+      currRawMessages: repRaw,
+      prevScopeState: repState,
+      chatMessageIds: new Set([repChat.at(-1).memo]),
+      chatMeta: makeMeta(repIds, repHashes, new Set(), repTexts),
+      settings: cfg,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: jev,
+      nowMs: n * 1000,
+    });
+    if (n === 2) {
+      assert.equal(repRes.outcome, 'baseline_created');
+    } else {
+      assert.equal(repRes.outcome, 'fast_path');
+      assert.equal(repRes.reason, 'exact_prefix_match');
+      assert.equal(repRes.prefixPreserved, true);
+    }
+    repState = repRes.nextScopeState;
+  }
+
+  const smBase = await processRequestTurn({
+    scopeKey: 'p1-1-single-marker-omit',
+    currRawMessages: [sysBase, status(90), stripped(dm0), stripped(a0), dm1],
+    prevScopeState: null,
+    chatMessageIds: new Set(['m1']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1'], dupHashes, new Set(), dupTexts),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  const smOmit = await processRequestTurn({
+    scopeKey: 'p1-1-single-marker-omit',
+    currRawMessages: [sysBase, status(90), stripped(dm0), stripped(a0), stripped(a1), m2],
+    prevScopeState: smBase.nextScopeState,
+    chatMessageIds: new Set(['m2']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2'], dupHashes, new Set(), dupTexts),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(smOmit.outcome, 'auto_rebase');
+  assert.equal(
+    smOmit.messages.filter((m) => m.content === a0.content).length,
+    1
+  );
+
+  // 3) Negative cases: edited DB hash, disabled ID, deleted ID, and omitted text MUST still rebase.
+  const t1NegCases = [
+    {
+      name: 'edited_hash',
+      raw: [sysBase, status(90), stripped(m0), stripped(a0), stripped(m1), stripped(a1), m2],
+      meta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2'], { ...baseHashes, m1: hashText('edited content') }),
+      reason: 'ledger_turn_evicted',
+    },
+    {
+      name: 'disabled_id_from_t1',
+      raw: [sysBase, status(90), stripped(m0), stripped(a0), stripped(m1), stripped(a1), m2],
+      meta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2'], baseHashes, new Set(['m1'])),
+      reason: 'past_chat_deleted',
+    },
+    {
+      name: 'deleted_id_from_t1',
+      raw: [sysBase, status(90), stripped(m0), stripped(a0), stripped(m1), stripped(a1), m2],
+      meta: makeMeta(['m0', 'a0', 'a1', 'm2'], baseHashes),
+      reason: 'past_chat_deleted',
+    },
+    {
+      name: 'omitted_text',
+      raw: [
+        sysBase,
+        status(90),
+        stripped(m0),
+        stripped(a0),
+        { role: 'user', content: 'Completely unrelated pre-chat replacement text.' },
+        stripped(a1),
+        m2,
+      ],
+      meta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2'], baseHashes),
+      reason: 'ledger_turn_evicted',
+    },
+  ];
+  for (const nc of t1NegCases) {
+    const res = await processRequestTurn({
+      scopeKey: 'p1-1-plain',
+      currRawMessages: nc.raw,
+      prevScopeState: t1.nextScopeState,
+      chatMessageIds: new Set(['m2']),
+      chatMeta: nc.meta,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: jev,
+      nowMs: 3000,
+    });
+    assert.equal(res.outcome, 'auto_rebase', nc.name);
+    assert.equal(res.reason, nc.reason, nc.name);
+  }
+
+  // Branch from t2 (m1 already stripped, m2 alive -> growingMarkerShift === true on T3):
+  // disabling or deleting m1 directly hits evaluatePreJevEpochReset's memo recovery guard.
+  const t3Raw = [
+    sysBase,
+    status(80),
+    stripped(m0),
+    stripped(a0),
+    stripped(m1),
+    stripped(a1),
+    stripped(m2),
+    stripped(a2),
+    m3,
+  ];
+  for (const nc of [
+    {
+      name: 'disabled_id_on_growing_shift',
+      meta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2', 'a2', 'm3'], baseHashes, new Set(['m1'])),
+    },
+    {
+      name: 'deleted_id_on_growing_shift',
+      meta: makeMeta(['m0', 'a0', 'a1', 'm2', 'a2', 'm3'], baseHashes),
+    },
+  ]) {
+    const res = await processRequestTurn({
+      scopeKey: 'p1-1-plain',
+      currRawMessages: t3Raw,
+      prevScopeState: t2.nextScopeState,
+      chatMessageIds: new Set(['m3']),
+      chatMeta: nc.meta,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: jev,
+      nowMs: 4000,
+    });
+    assert.equal(res.outcome, 'auto_rebase', nc.name);
+    assert.equal(res.reason, 'ledger_turn_evicted', nc.name);
+  }
+
+  // 4) Mid-window disabled turn WITH production chatIdToIndex MUST rebase as past_chat_deleted.
+  const midDisT2 = await processRequestTurn({
+    scopeKey: 'p1-1-plain',
+    currRawMessages: [sysBase, status(90), stripped(m0), stripped(a0), stripped(a1), m2],
+    prevScopeState: t1.nextScopeState,
+    chatMessageIds: new Set(['m2']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2'], baseHashes, new Set(['m1'])),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(midDisT2.outcome, 'auto_rebase');
+  assert.equal(midDisT2.reason, 'past_chat_deleted');
+  assert.ok(midDisT2.diag.midDeleted >= 1);
+
+  const midDisT3 = await processRequestTurn({
+    scopeKey: 'p1-1-plain',
+    currRawMessages: [
+      sysBase,
+      status(80),
+      stripped(m0),
+      stripped(a0),
+      stripped(m1),
+      stripped(a1),
+      stripped(a2),
+      m3,
+    ],
+    prevScopeState: t2.nextScopeState,
+    chatMessageIds: new Set(['m3']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2', 'a2', 'm3'], baseHashes, new Set(['m2'])),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  assert.equal(midDisT3.outcome, 'auto_rebase');
+  assert.equal(midDisT3.reason, 'past_chat_deleted');
+  assert.ok(midDisT3.diag.midDeleted >= 1);
+
+  // 5) Legitimate HypaMemory / allBefore prefix disable WITH production chatIdToIndex stays sliding window.
+  const prefixDisT2 = await processRequestTurn({
+    scopeKey: 'p1-1-plain',
+    currRawMessages: [sysBase, status(90), stripped(a1), stripped(m2), stripped(a2), m3],
+    prevScopeState: t1.nextScopeState,
+    chatMessageIds: new Set(['m3']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2', 'a2', 'm3'], baseHashes, new Set(['m0', 'a0', 'm1'])),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.equal(prefixDisT2.outcome, 'relocated');
+  assert.equal(prefixDisT2.reason, 'jev_relocated_sliding_window');
+  assert.equal(prefixDisT2.diag.frontTrimmed, 3);
+  assert.equal(prefixDisT2.diag.midDeleted, 0);
+
+  // 6) Partially surviving markers: disabled turn before firstSurvivingPos while older unmarked dialogue remains visible MUST rebase.
+  const t2Partial = await processRequestTurn({
+    scopeKey: 'p1-1-partial-strip',
+    currRawMessages: [sysBase, status(90), stripped(m0), stripped(a0), m1, a1, m2],
+    prevScopeState: t1.nextScopeState,
+    chatMessageIds: new Set(['m1', 'a1', 'm2']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2'], baseHashes),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 3000,
+  });
+  assert.notEqual(t2Partial.outcome, 'auto_rebase');
+  const t3Partial = await processRequestTurn({
+    scopeKey: 'p1-1-partial-strip',
+    currRawMessages: [sysBase, status(90), stripped(m0), stripped(a0), a1, m2, a2, m3],
+    prevScopeState: t2Partial.nextScopeState,
+    chatMessageIds: new Set(['a1', 'm2', 'a2', 'm3']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2', 'a2', 'm3'], baseHashes, new Set(['m1'])),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  assert.equal(t3Partial.outcome, 'auto_rebase');
+  assert.equal(t3Partial.reason, 'past_chat_deleted');
+  assert.ok(t3Partial.diag.midDeleted >= 1);
+
+  const t3PartialDel = await processRequestTurn({
+    scopeKey: 'p1-1-partial-strip',
+    currRawMessages: [sysBase, status(90), stripped(m0), stripped(a0), a1, m2, a2, m3],
+    prevScopeState: t2Partial.nextScopeState,
+    chatMessageIds: new Set(['a1', 'm2', 'a2', 'm3']),
+    chatMeta: makeMeta(['m0', 'a0', 'a1', 'm2', 'a2', 'm3'], baseHashes),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 4000,
+  });
+  assert.equal(t3PartialDel.outcome, 'auto_rebase');
+  assert.equal(t3PartialDel.reason, 'past_chat_deleted');
+  assert.ok(t3PartialDel.diag.midDeleted >= 1);
+
+  // 7) Dynamic user-role pre-chat cards immediately before stripped dialogue MUST NOT cause false context_window_shifted rebases.
+  const fullSeq = [m0, a0, m1, a1, m2, a2, m3];
+  const fullIds = fullSeq.map((m) => m.memo);
+  const cardVariants = [
+    {
+      scopeKey: 'p1-1-user-hypa-card',
+      card: (day) => ({ role: 'user', memo: 'hypaMemory', content: `Summary day ${day}` }),
+    },
+    {
+      scopeKey: 'p1-1-user-lore-card',
+      card: (day) => ({ role: 'user', content: `Lorebook\n<Status>\nDay: ${day}\n</Status>\nTail` }),
+    },
+  ];
+  for (const cv of cardVariants) {
+    let prevCardState = null;
+    for (let turn = 1; turn <= 3; turn++) {
+      const chat = fullSeq.slice(0, turn * 2 + 1);
+      const ids = fullIds.slice(0, turn * 2 + 1);
+      const raw = [sysBase, cv.card(turn), ...chat.slice(0, -1).map(stripped), chat.at(-1)];
+      const res = await processRequestTurn({
+        scopeKey: cv.scopeKey,
+        currRawMessages: raw,
+        prevScopeState: prevCardState,
+        chatMessageIds: new Set([chat.at(-1).memo]),
+        chatMeta: makeMeta(ids, baseHashes, new Set(), baseTexts),
+        settings: cfg,
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: jev,
+        nowMs: turn * 1000,
+      });
+      if (turn === 1) {
+        assert.equal(res.outcome, 'baseline_created', cv.scopeKey);
+      } else {
+        assert.equal(res.outcome, 'relocated', `${cv.scopeKey} turn ${turn}: ${res.reason}`);
+        assert.equal(res.prefixPreserved, true, `${cv.scopeKey} turn ${turn}`);
+      }
+      prevCardState = res.nextScopeState;
+    }
+  }
+
+  // Omitting an earlier duplicate "Continue." after a changing unmarked user-role card MUST still rebase cleanly without duplicating a0.
+  const loreCard = (day) => ({ role: 'user', content: `Lorebook\n<Status>\nDay: ${day}\n</Status>\nTail` });
+  const smCardBase = await processRequestTurn({
+    scopeKey: 'p1-1-user-card-omit',
+    currRawMessages: [sysBase, loreCard(1), stripped(dm0), stripped(a0), dm1],
+    prevScopeState: null,
+    chatMessageIds: new Set(['m1']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1'], dupHashes, new Set(), dupTexts),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 1000,
+  });
+  const smCardOmit = await processRequestTurn({
+    scopeKey: 'p1-1-user-card-omit',
+    currRawMessages: [sysBase, loreCard(2), stripped(dm0), stripped(a0), stripped(a1), m2],
+    prevScopeState: smCardBase.nextScopeState,
+    chatMessageIds: new Set(['m2']),
+    chatMeta: makeMeta(['m0', 'a0', 'm1', 'a1', 'm2'], dupHashes, new Set(), dupTexts),
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: jev,
+    nowMs: 2000,
+  });
+  assert.equal(smCardOmit.outcome, 'auto_rebase');
+  assert.equal(smCardOmit.messages.filter((m) => m.content === a0.content).length, 1);
+});
+
+test('v0.7.13-P2-1: budget-aware lossless memory_summary tightening prefers L1_paragraph, falls back to L0_line, and rolls back on unsafe/impossible cases', async () => {
+  const fillerTop = Array.from({ length: 130 }, (_, i) => `Archive entry ${i}: quiet market day in the capital.`).join('\n');
+  const fillerBot = Array.from({ length: 130 }, (_, i) => `Archive note ${i}: harbor taxes stayed unchanged.`).join('\n');
+  const paraContext =
+    `${'Paragraph context line A. '.repeat(23)}\n${'Paragraph context line B. '.repeat(23)}`;
+  const changedLine = (loc) => `Current location: ${loc}. ${'Detail record note. '.repeat(72)}`;
+  const makeMem = (loc) =>
+    `<memory>\n${fillerTop}\n\n${paraContext}\n${changedLine(loc)}\n\n${fillerBot}\n</memory>`;
+
+  const baseSys = { role: 'system', content: 'Narrator instructions. '.repeat(120) };
+  const c0 = { role: 'user', memo: 'c0', removable: true, content: 'Start.' };
+  const a0 = { role: 'assistant', memo: 'a0', removable: true, content: 'Started.' };
+  const c1 = { role: 'user', memo: 'c1', removable: true, content: 'Travel onward.' };
+  const ids0 = new Set(['c0']);
+  const ids1 = new Set(['c0', 'a0', 'c1']);
+
+  const runPair = async ({ maxDeltaTokens, sourceCategory = 'memory_summary', severeContradiction = false }) => {
+    const cfg = {
+      ...DEFAULT_SETTINGS,
+      dynamicLorebookIsolation: false,
+      tailOptimizationEnabled: false,
+      adaptiveTailRefinement: false,
+      debugLogging: true,
+      maxDeltaTokens,
+    };
+    const jev = async ({ hunks }) => ({
+      ok: true,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.9,
+        boundaryLevel: 'L2_section',
+        boundaryConfidence: 0.9,
+        sourceCategory,
+        sourceConfidence: 0.9,
+        contradictionProb: severeContradiction ? 0.95 : 0.05,
+        strongOverrideWarning: severeContradiction,
+        severeContradiction,
+        priorityScore: 1,
+      })),
+      raw: {},
+      model: 'mock-jev',
+      provider: 'openrouter',
+      latencyMs: 5,
+      inputTokens: 100,
+      costUsd: 0,
+    });
+    const r0 = await processRequestTurn({
+      scopeKey: `p2-1-${maxDeltaTokens}-${sourceCategory}-${severeContradiction}`,
+      currRawMessages: [baseSys, { role: 'system', content: makeMem('Silverwood Keep') }, c0],
+      prevScopeState: null,
+      chatMessageIds: ids0,
+      chatMeta: { storeMessageCount: 1, allChatIds: ids0, disabledChatIds: new Set() },
+      settings: cfg,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: jev,
+      nowMs: 1000,
+    });
+    return processRequestTurn({
+      scopeKey: `p2-1-${maxDeltaTokens}-${sourceCategory}-${severeContradiction}`,
+      currRawMessages: [baseSys, { role: 'system', content: makeMem('Ironhaven Port') }, c0, a0, c1],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: ids1,
+      chatMeta: { storeMessageCount: 3, allChatIds: ids1, disabledChatIds: new Set() },
+      settings: cfg,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: jev,
+      nowMs: 2000,
+    });
+  };
+
+  // A) Fits with L1_paragraph -> prefers paragraph over bare L0_line.
+  const rPara = await runPair({ maxDeltaTokens: 1200 });
+  assert.equal(rPara.outcome, 'relocated');
+  assert.equal(rPara.prefixPreserved, true);
+  assert.equal(rPara.diag.budgetTightenedCount, 1);
+  const paraDeltaText = rPara.nextScopeState.ledger.turns[0].text;
+  assert.ok(paraDeltaText.includes('Paragraph context line A.'));
+  assert.ok(paraDeltaText.includes('Current location: Ironhaven Port'));
+
+  // B) Tighter budget where L1_paragraph does not fit -> falls back to L0_line.
+  const rLine = await runPair({ maxDeltaTokens: 650 });
+  assert.equal(rLine.outcome, 'relocated');
+  assert.equal(rLine.prefixPreserved, true);
+  assert.equal(rLine.diag.budgetTightenedCount, 1);
+  const lineDeltaText = rLine.nextScopeState.ledger.turns[0].text;
+  assert.equal(lineDeltaText.includes('Paragraph context line A.'), false);
+  assert.ok(lineDeltaText.includes('Current location: Ironhaven Port'));
+
+  // C) severeContradiction must NOT be tightened.
+  const rSevere = await runPair({ maxDeltaTokens: 1200, severeContradiction: true });
+  assert.equal(rSevere.outcome, 'auto_rebase');
+  assert.equal(rSevere.reason, 'delta_tokens_limit_projected');
+  assert.equal(rSevere.diag.budgetTightenedCount, undefined);
+
+  // D) Non-memory_summary must NOT be tightened.
+  const rDir = await runPair({ maxDeltaTokens: 1200, sourceCategory: 'system_directive' });
+  assert.equal(rDir.outcome, 'auto_rebase');
+  assert.equal(rDir.reason, 'delta_tokens_limit_projected');
+  assert.equal(rDir.diag.budgetTightenedCount, undefined);
+
+  // E) Even L0_line exceeds ceiling -> rolls back cleanly to original L2_section and records oversizedMinTok.
+  const rImpossible = await runPair({ maxDeltaTokens: 300 });
+  assert.equal(rImpossible.outcome, 'auto_rebase');
+  assert.equal(rImpossible.reason, 'delta_tokens_limit_projected');
+  assert.equal(rImpossible.diag.budgetTightenedCount, undefined);
+  assert.ok(rImpossible.diag.oversizedMinTok > 0);
+  assert.ok(rImpossible.diag.maxBlockTok >= 4000);
+
+  // Helper for F–I tests.
+  const runMemTurn = async ({ scopeKey, prev, memContent, turnIdx, maxDeltaTokens, pickLevel }) => {
+    const turns = [
+      c0,
+      a0,
+      c1,
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Arrived.' },
+      { role: 'user', memo: 'c2', removable: true, content: 'Look around.' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'Quiet.' },
+      { role: 'user', memo: 'c3', removable: true, content: 'Head east.' },
+    ];
+    const chat = turns.slice(0, turnIdx * 2 + 1);
+    const ids = new Set(chat.map((m) => m.memo));
+    const cfg = {
+      ...DEFAULT_SETTINGS,
+      dynamicLorebookIsolation: false,
+      tailOptimizationEnabled: false,
+      adaptiveTailRefinement: false,
+      debugLogging: true,
+      maxDeltaTokens,
+    };
+    const jev = async ({ hunks }) => ({
+      ok: true,
+      decisions: hunks.map((h, i) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.9,
+        boundaryLevel: typeof pickLevel === 'function' ? pickLevel(h, i) : pickLevel || 'L2_section',
+        boundaryConfidence: 0.9,
+        sourceCategory: 'memory_summary',
+        sourceConfidence: 0.9,
+        contradictionProb: 0.05,
+        strongOverrideWarning: false,
+        severeContradiction: false,
+        priorityScore: 1,
+      })),
+      raw: {},
+      model: 'mock-jev',
+      provider: 'openrouter',
+      latencyMs: 5,
+      inputTokens: 100,
+      costUsd: 0,
+    });
+    return processRequestTurn({
+      scopeKey,
+      currRawMessages: [baseSys, { role: 'system', content: memContent }, ...chat],
+      prevScopeState: prev?.nextScopeState || null,
+      chatMessageIds: ids,
+      chatMeta: { storeMessageCount: chat.length, allChatIds: ids, disabledChatIds: new Set() },
+      settings: cfg,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: jev,
+      nowMs: (turnIdx + 1) * 1000,
+    });
+  };
+
+  // F) Dual <memory> sections (same turn): Elara oversized L2_section + Tobias L0_line with identical "Current location:" label.
+  const dualMem = (elaraLoc, tobiasLoc) =>
+    `<memory>\nCharacter: Elara\n${fillerTop}\n\n${paraContext}\n${changedLine(elaraLoc)}\n\n${fillerBot}\n</memory>\n\n<memory>\nCharacter: Tobias\n\nCurrent location: ${tobiasLoc}.\n\nRecent activity: Resting.\n</memory>`;
+  const f0 = await runMemTurn({
+    scopeKey: 'p2-1-dual-same',
+    prev: null,
+    memContent: dualMem('Silverwood Keep', 'Harbor'),
+    turnIdx: 0,
+    maxDeltaTokens: 720,
+  });
+  const f1 = await runMemTurn({
+    scopeKey: 'p2-1-dual-same',
+    prev: f0,
+    memContent: dualMem('Ironhaven Port', 'Crown Plaza'),
+    turnIdx: 1,
+    maxDeltaTokens: 720,
+    pickLevel: (h, i) => (i ? 'L0_line' : 'L2_section'),
+  });
+  assert.equal(f1.outcome, 'relocated');
+  assert.equal(f1.diag.budgetTightenedCount, 1);
+  assert.equal(f1.messages.some((m) => typeof m.content === 'string' && m.content.includes('Ironhaven Port')), true);
+  assert.equal(f1.messages.some((m) => typeof m.content === 'string' && m.content.includes('Crown Plaza')), true);
+  const f1Items = f1.nextScopeState.ledger.turns.at(-1).items;
+  assert.equal(new Set(f1Items.map((it) => it.key)).size, f1Items.length);
+  assert.equal(validateLedgerIntegrity(f1.nextScopeState.ledger, null).valid, true);
+
+  // G) Dual <memory> sections (multi-turn supersedes): Elara tightening does NOT supersede Tobias's T1-1, and Turn 3 updates Elara's T2-1.
+  const g0 = await runMemTurn({
+    scopeKey: 'p2-1-dual-multi',
+    prev: null,
+    memContent: dualMem('Silverwood Keep', 'Harbor'),
+    turnIdx: 0,
+    maxDeltaTokens: 720,
+  });
+  const g1 = await runMemTurn({
+    scopeKey: 'p2-1-dual-multi',
+    prev: g0,
+    memContent: dualMem('Silverwood Keep', 'Crown Plaza'),
+    turnIdx: 1,
+    maxDeltaTokens: 720,
+    pickLevel: () => 'L0_line',
+  });
+  assert.equal(g1.outcome, 'relocated');
+  assert.equal(g1.nextScopeState.ledger.turns.at(-1).items[0].contentLabel, 'T1-1');
+  const g2 = await runMemTurn({
+    scopeKey: 'p2-1-dual-multi',
+    prev: g1,
+    memContent: dualMem('Ironhaven Port', 'Crown Plaza'),
+    turnIdx: 2,
+    maxDeltaTokens: 720,
+    pickLevel: () => 'L2_section',
+  });
+  assert.equal(g2.outcome, 'relocated');
+  assert.equal(g2.diag.budgetTightenedCount, 1);
+  const g2Item = g2.nextScopeState.ledger.turns.at(-1).items[0];
+  assert.equal(g2Item.contentLabel, 'T2-1');
+  assert.equal(g2Item.mode, 'full');
+  assert.equal(g2Item.replaces, undefined);
+  const g3 = await runMemTurn({
+    scopeKey: 'p2-1-dual-multi',
+    prev: g2,
+    memContent: dualMem('Faraway', 'Crown Plaza'),
+    turnIdx: 3,
+    maxDeltaTokens: 1300,
+    pickLevel: () => 'L2_section',
+  });
+  assert.equal(g3.outcome, 'relocated');
+  const g3Item = g3.nextScopeState.ledger.turns.at(-1).items[0];
+  assert.equal(g3Item.contentLabel, 'T3-1');
+  assert.equal(g3Item.mode, 'update');
+  assert.equal(g3Item.replaces, 'T2-1');
+  assert.equal(validateLedgerIntegrity(g3.nextScopeState.ledger, null).valid, true);
+
+  // H) Foreign replaces rollback guard: Tobias first (secIdx=0), Elara oversized second (secIdx=1); removing Tobias shifts Elara to secIdx=0 and MUST roll back through delta_tokens_limit_projected.
+  const tobiasFirstDual = (tobiasLoc, elaraLoc) =>
+    `<memory>\nCharacter: Tobias\n\nCurrent location: ${tobiasLoc}.\n\nRecent activity: Resting.\n</memory>\n\n<memory>\nCharacter: Elara\n${fillerTop}\n\n${paraContext}\n${changedLine(elaraLoc)}\n\n${fillerBot}\n</memory>`;
+  const elaraOnly = (elaraLoc) =>
+    `<memory>\nCharacter: Elara\n${fillerTop}\n\n${paraContext}\n${changedLine(elaraLoc)}\n\n${fillerBot}\n</memory>`;
+  const h0 = await runMemTurn({
+    scopeKey: 'p2-1-foreign-replaces',
+    prev: null,
+    memContent: tobiasFirstDual('Harbor', 'Silverwood Keep'),
+    turnIdx: 0,
+    maxDeltaTokens: 720,
+  });
+  const h1 = await runMemTurn({
+    scopeKey: 'p2-1-foreign-replaces',
+    prev: h0,
+    memContent: tobiasFirstDual('Crown Plaza', 'Silverwood Keep'),
+    turnIdx: 1,
+    maxDeltaTokens: 720,
+    pickLevel: () => 'L0_line',
+  });
+  assert.equal(h1.outcome, 'relocated');
+  assert.equal(h1.nextScopeState.ledger.turns.at(-1).items[0].contentLabel, 'T1-1');
+  const h2 = await runMemTurn({
+    scopeKey: 'p2-1-foreign-replaces',
+    prev: h1,
+    memContent: elaraOnly('Ironhaven Port'),
+    turnIdx: 2,
+    maxDeltaTokens: 850,
+    pickLevel: () => 'L2_section',
+  });
+  assert.equal(h2.outcome, 'auto_rebase');
+  assert.equal(h2.reason, 'delta_tokens_limit_projected');
+  assert.equal(h2.diag.budgetTightenedCount, undefined);
+  const h2Turns = h2.nextScopeState.ledger.turns;
+  const wrongSupersedes = h2Turns.some((t) =>
+    (t.items || []).some(
+      (it) => it.replaces === 'T1-1' && typeof it.text === 'string' && it.text.includes('Ironhaven Port')
+    )
+  );
+  assert.equal(wrongSupersedes, false);
+
+  // I) Two separated hunks inside ONE oversized <memory> section both selecting L2_section tighten iteratively and fit within 1500 tok.
+  const twoHunkMem = (loc, weather) =>
+    `<memory>\n${fillerTop}\n\n${paraContext}\n${changedLine(loc)}\n\n${fillerBot}\n\nWeather: ${weather}. ${'The current temperature is mild. '.repeat(47)}\n</memory>`;
+  const i0 = await runMemTurn({
+    scopeKey: 'p2-1-two-hunks',
+    prev: null,
+    memContent: twoHunkMem('Silverwood Keep', 'warm'),
+    turnIdx: 0,
+    maxDeltaTokens: 1500,
+  });
+  const i1 = await runMemTurn({
+    scopeKey: 'p2-1-two-hunks',
+    prev: i0,
+    memContent: twoHunkMem('Ironhaven Port', 'snowing'),
+    turnIdx: 1,
+    maxDeltaTokens: 1500,
+    pickLevel: () => 'L2_section',
+  });
+  assert.equal(i1.outcome, 'relocated');
+  assert.equal(i1.diag.budgetTightenedCount, 2);
+  assert.ok(i1.diag.projectedDeltaTok <= 1500);
+  assert.equal(i1.messages.some((m) => typeof m.content === 'string' && m.content.includes('Ironhaven Port')), true);
+  assert.equal(i1.messages.some((m) => typeof m.content === 'string' && m.content.includes('snowing')), true);
+  assert.equal(validateLedgerIntegrity(i1.nextScopeState.ledger, null).valid, true);
+});
+
 
 
 

@@ -73,6 +73,7 @@ import {
   hasFrozenTailSlotChanges,
   extractFrozenTailSlotDiffs,
   findCommonPrefix,
+  resolveGrowingMarkerShiftBoundary,
 } from './diff.js';
 import {
   createTurnHistoryEntry,
@@ -303,7 +304,16 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
   const tag = selectedCandidate?.enclosingTag || hunk.hints?.enclosingTag || '';
   const heading = selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
   const lore = hunk.hints?.matchedLorebook || '';
-  const anchor = lore || tag || heading || hunk.hints?.stableKeySeed || hunk.id;
+  const secIdx =
+    selectedCandidate?.enclosingTag || selectedCandidate?.enclosingHeading
+      ? Number.isInteger(selectedCandidate.sectionIndex)
+        ? selectedCandidate.sectionIndex
+        : 0
+      : Number.isInteger(hunk.hints?.sectionIndex)
+        ? hunk.hints.sectionIndex
+        : 0;
+  const anchorBase = lore || tag || heading || hunk.hints?.stableKeySeed || hunk.id;
+  const anchor = secIdx > 0 && (lore || tag || heading) ? `${anchorBase}#${secIdx}` : anchorBase;
   const msgSlotKey =
     Number.isInteger(hunk.shiftedPrefixTailOffset) && hunk.shiftedPrefixTailOffset > 0
       ? `shifted-${hunk.shiftedPrefixTailOffset}`
@@ -318,7 +328,8 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
     selectedCandidate &&
     (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph')
   ) {
-    const stableAnchor = lore || tag || heading || 'mem';
+    const stableAnchorBase = lore || tag || heading || 'mem';
+    const stableAnchor = secIdx > 0 ? `${stableAnchorBase}#${secIdx}` : stableAnchorBase;
     return `${decision.sourceCategory}:${hunk.role}:${msgSlotKey}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`;
   }
   const baseKey = `${decision.sourceCategory}:${hunk.role}:${msgSlotKey}:${anchor}`;
@@ -476,6 +487,7 @@ export function evaluatePreJevEpochReset({
   settings,
   postCountOverride = null,
   shiftedPostInvalidated = false,
+  growingShiftBoundary = undefined,
   nowMs = Date.now(),
 }) {
   if (!prevScopeState || !prevScopeState.ledger || !Array.isArray(prevScopeState.frozenSentPrefix)) {
@@ -513,6 +525,48 @@ export function evaluatePreJevEpochReset({
   // In append-only mode with stripped `memo` (`anon:` content-hash IDs), a sibling plugin may
   // slightly reformat a prior turn's text while the chat grows cleanly. Because that turn's delta
   // remains verbatim inside `prevScopeState.frozenSentPrefix`, its refs/replaces stay 100% intact.
+function hasExactFrozenDelta(frozenSentPrefix, turn) {
+  if (!turn?.text || !Array.isArray(frozenSentPrefix)) return false;
+  const suffix = '\n\n' + turn.text;
+  return frozenSentPrefix.some(
+    (m) =>
+      m &&
+      ((m.name === DELTA_MSG_NAME && m.content === turn.text) ||
+        (m.memo === turn.id && typeof m.content === 'string' && m.content.endsWith(suffix)))
+  );
+}
+
+function extractFrozenUserBaseText(frozenSentPrefix, turn) {
+  const user = Array.isArray(frozenSentPrefix)
+    ? frozenSentPrefix.find((m) => m && m.memo === turn.id && typeof m.content === 'string')
+    : null;
+  if (!user) return null;
+  const suffix = turn?.text ? '\n\n' + turn.text : '';
+  return suffix && user.content.endsWith(suffix)
+    ? user.content.slice(0, -suffix.length)
+    : user.content;
+}
+
+  const shiftBoundary =
+    growingShiftBoundary !== undefined
+      ? growingShiftBoundary
+      : !isSlidingWindow && rewrittenHistory?.growingMarkerShift
+        ? resolveGrowingMarkerShiftBoundary(
+            prevScopeState.lastRawMessages,
+            currRawMessages,
+            extractPrefixZone(
+              prevScopeState.lastRawMessages,
+              chatMessageIds,
+              null,
+              null,
+              postCountOverride
+            ),
+            currZone,
+            prevScopeState.growingShiftHistoryStart ?? null,
+            chatMeta
+          )
+        : null;
+
   const isCleanGrowingAppend = Boolean(
     !isSlidingWindow &&
       rewrittenHistory &&
@@ -524,15 +578,59 @@ export function evaluatePreJevEpochReset({
   );
   if (isCleanGrowingAppend && Array.isArray(ledger.turns) && ledger.turns.length > 0) {
     for (const t of ledger.turns) {
-      if (!t || !t.id || activeTurnIds.has(t.id) || !t.id.startsWith('anon:')) continue;
-      if (
-        t.text &&
-        prevScopeState.frozenSentPrefix.some(
-          (m) => m && typeof m.content === 'string' && m.content.includes(t.text)
-        )
-      ) {
-        activeTurnIds.add(t.id);
+      if (!t || !t.id || activeTurnIds.has(t.id)) continue;
+      if (t.id.startsWith('anon:')) {
+        if (
+          t.text &&
+          prevScopeState.frozenSentPrefix.some(
+            (m) => m && typeof m.content === 'string' && m.content.includes(t.text)
+          )
+        ) {
+          activeTurnIds.add(t.id);
+        }
+        continue;
       }
+      if (!rewrittenHistory.growingMarkerShift || describeIdKind(t.id) !== 'memo') continue;
+      if (!shiftBoundary) continue;
+      if (!chatMeta?.allChatIds?.has(t.id) || chatMeta?.disabledChatIds?.has(t.id)) continue;
+      if (!hasExactFrozenDelta(prevScopeState.frozenSentPrefix, t)) continue;
+      if (chatMeta?.chatIdToHash instanceof Map) {
+        const expectedDbHash = t.sourceDbHash ?? prevScopeState.lastUserDbHashes?.[t.id] ?? null;
+        if (
+          typeof expectedDbHash !== 'string' ||
+          !expectedDbHash ||
+          chatMeta.chatIdToHash.get(t.id) !== expectedDbHash
+        ) {
+          continue;
+        }
+      }
+      const prevRawList = Array.isArray(prevScopeState.lastRawMessages)
+        ? prevScopeState.lastRawMessages
+        : [];
+      let prevIdx = prevRawList.findIndex((m, idx) => getTurnMessageId(m, idx) === t.id);
+      if (prevIdx < 0 && Number.isInteger(t.rawIndex)) prevIdx = t.rawIndex;
+      if (prevIdx < 0) continue;
+      const currIdx = prevIdx + shiftBoundary.shift;
+      if (currIdx < shiftBoundary.currHistoryStart || currIdx > shiftBoundary.matchedLastIdx) {
+        continue;
+      }
+      const currMsg = currRawMessages[currIdx];
+      if (!currMsg) continue;
+      if (typeof t.sourceFp === 'string' && t.sourceFp) {
+        if (messageFingerprint(currMsg) !== t.sourceFp) continue;
+      } else {
+        const prevMsg = prevRawList[prevIdx];
+        const baseText = extractFrozenUserBaseText(prevScopeState.frozenSentPrefix, t);
+        if (
+          !prevMsg ||
+          messageFingerprint(currMsg) !== messageFingerprint(prevMsg) ||
+          typeof baseText !== 'string' ||
+          currMsg.content !== baseText
+        ) {
+          continue;
+        }
+      }
+      activeTurnIds.add(t.id);
     }
   }
 
@@ -592,6 +690,9 @@ export function evaluatePreJevEpochReset({
     }
     if (!integrity.valid) {
       return { shouldReset: true, reason: integrity.reason };
+    }
+    if (rewrittenHistory?.growingMarkerShift && !shiftBoundary && !diffSummary?.hasShiftedInsert) {
+      return { shouldReset: true, reason: 'context_window_shifted' };
     }
   } else {
     if (hasInvalidatedChapterAnchor(ledger, chatMeta)) {
@@ -1422,6 +1523,100 @@ function findSmallestStrictCandidate(hunk, selectedCandidate) {
   return best;
 }
 
+function collectKnownTurnFingerprints(rawMessages, chatMessageIds, chatMeta, prevKnown = null) {
+  const next = prevKnown && typeof prevKnown === 'object' ? { ...prevKnown } : {};
+  const liveIds =
+    chatMeta?.allChatIds instanceof Set && chatMeta.allChatIds.size > 0
+      ? chatMeta.allChatIds
+      : chatMessageIds instanceof Set && chatMessageIds.size > 0
+        ? chatMessageIds
+        : null;
+  const list = Array.isArray(rawMessages) ? rawMessages : [];
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    const id = getTurnMessageId(m, i);
+    if (id && !id.startsWith('idx:') && !id.startsWith('anon:') && (!liveIds || liveIds.has(id))) {
+      next[id] = messageFingerprint(m);
+    }
+  }
+  const keys = Object.keys(next);
+  if (keys.length > 128) {
+    for (let i = 0; i < keys.length - 128; i++) {
+      delete next[keys[i]];
+    }
+  }
+  return next;
+}
+
+function updateLedgerTurnRawPositions(ledger, prevRawMessages, currRawMessages, growingShiftBoundary) {
+  if (!ledger || !Array.isArray(ledger.turns) || ledger.turns.length === 0) return;
+  const currById = new Map();
+  const currList = Array.isArray(currRawMessages) ? currRawMessages : [];
+  for (let i = 0; i < currList.length; i++) {
+    const id = getTurnMessageId(currList[i], i);
+    if (id && !id.startsWith('idx:') && !id.startsWith('anon:') && !currById.has(id)) {
+      currById.set(id, i);
+    }
+  }
+  const prevById = new Map();
+  const prevList = Array.isArray(prevRawMessages) ? prevRawMessages : [];
+  for (let i = 0; i < prevList.length; i++) {
+    const id = getTurnMessageId(prevList[i], i);
+    if (id && !id.startsWith('idx:') && !id.startsWith('anon:') && !prevById.has(id)) {
+      prevById.set(id, i);
+    }
+  }
+  for (const t of ledger.turns) {
+    if (!t || !t.id) continue;
+    if (currById.has(t.id)) {
+      const idx = currById.get(t.id);
+      t.rawIndex = idx;
+      if (!t.sourceFp && currList[idx]) {
+        t.sourceFp = messageFingerprint(currList[idx]);
+      }
+    } else if (growingShiftBoundary && describeIdKind(t.id) === 'memo') {
+      const prevIdx = prevById.has(t.id)
+        ? prevById.get(t.id)
+        : Number.isInteger(t.rawIndex)
+          ? t.rawIndex
+          : -1;
+      if (prevIdx >= 0) {
+        t.rawIndex = prevIdx + growingShiftBoundary.shift;
+      }
+    }
+  }
+}
+
+function isTightenedDeltaSafe(origDelta, candDelta, resolvedEntries, priorLatestByKey) {
+  const origCollisionSet = new Set(origDelta.keyCollisionIndices || []);
+  for (const idx of candDelta.keyCollisionIndices || []) {
+    if (!origCollisionSet.has(idx)) return false;
+  }
+  for (const idx of origDelta.emittedByEntryIdx.keys()) {
+    if (!candDelta.emittedByEntryIdx.has(idx) && !candDelta.coveredByEntryIdx.has(idx)) {
+      return false;
+    }
+  }
+  for (const idx of origDelta.coveredByEntryIdx) {
+    if (!candDelta.emittedByEntryIdx.has(idx) && !candDelta.coveredByEntryIdx.has(idx)) {
+      return false;
+    }
+  }
+  for (const [idx, candItem] of candDelta.emittedByEntryIdx.entries()) {
+    if (candItem.mode !== 'update' || !candItem.replaces) continue;
+    const origItem = origDelta.emittedByEntryIdx.get(idx);
+    if (origItem && origItem.key === candItem.key && origItem.replaces === candItem.replaces) {
+      continue;
+    }
+    const prior = priorLatestByKey.get(candItem.key);
+    const priorText = typeof prior?.text === 'string' ? prior.text.trim() : '';
+    const beforeText = String(resolvedEntries[idx]?.hunk?.beforeText || '').trim();
+    if (!priorText || !beforeText) return false;
+    if (!priorText.includes(beforeText) && !beforeText.includes(priorText)) return false;
+  }
+  return true;
+}
+
 const MIN_EPOCH_CONTENT_REF_TOKENS = 42;
 
 function buildTurnItemsFromResolvedEntries(
@@ -1438,9 +1633,30 @@ function buildTurnItemsFromResolvedEntries(
   const turnItems = [];
   const activeEntryIndices = [];
   const deltaTokByNeg = new Map();
+  const emittedByEntryIdx = new Map();
+  const coveredByEntryIdx = new Set();
+  const keyCollisionIndices = [];
   let seq = 0;
 
-  for (let idx = 0; idx < resolvedEntries.length; idx++) {
+  const firstPosByMsg = new Map();
+  const visitOrder = [];
+  for (let i = 0; i < resolvedEntries.length; i++) {
+    const entry = resolvedEntries[i];
+    if (entry?.hunk && !firstPosByMsg.has(entry.hunk.messageIndex)) {
+      firstPosByMsg.set(entry.hunk.messageIndex, i);
+    }
+    visitOrder.push(i);
+  }
+  visitOrder.sort((ia, ib) => {
+    const a = resolvedEntries[ia];
+    const b = resolvedEntries[ib];
+    const aMsgPos = a?.hunk ? firstPosByMsg.get(a.hunk.messageIndex) ?? ia : ia;
+    const bMsgPos = b?.hunk ? firstPosByMsg.get(b.hunk.messageIndex) ?? ib : ib;
+    if (aMsgPos !== bMsgPos) return aMsgPos - bMsgPos;
+    return (b?.spanWidth ?? 0) - (a?.spanWidth ?? 0) || (a?.origOrder ?? ia) - (b?.origOrder ?? ib);
+  });
+
+  for (const idx of visitOrder) {
     const entry = resolvedEntries[idx];
     if (!entry || entry.droppedByRefinement) continue;
     const { hunk, decision, selectedCandidate, blockText } = entry;
@@ -1452,14 +1668,23 @@ function buildTurnItemsFromResolvedEntries(
       const covered = existingSpans.some(
         (sp) => sp.start <= selectedCandidate.start && selectedCandidate.end <= sp.end
       );
-      if (covered) continue;
-      existingSpans.push({ start: selectedCandidate.start, end: selectedCandidate.end });
-      selectedSpansByMsg.set(hunk.messageIndex, existingSpans);
+      if (covered) {
+        coveredByEntryIdx.add(idx);
+        continue;
+      }
     }
 
     const blockKey = buildBlockKey(hunk, decision, selectedCandidate);
-    if (seenKeysThisTurn.has(blockKey)) continue;
+    if (seenKeysThisTurn.has(blockKey)) {
+      keyCollisionIndices.push(idx);
+      continue;
+    }
     seenKeysThisTurn.add(blockKey);
+    if (selectedCandidate) {
+      const existingSpans = selectedSpansByMsg.get(hunk.messageIndex) || [];
+      existingSpans.push({ start: selectedCandidate.start, end: selectedCandidate.end });
+      selectedSpansByMsg.set(hunk.messageIndex, existingSpans);
+    }
 
     const contentHash = hashText(blockText);
     const blockTokens = estimateTokens(blockText);
@@ -1472,6 +1697,12 @@ function buildTurnItemsFromResolvedEntries(
         : null;
 
     if (prior && prior.hash === contentHash) {
+      emittedByEntryIdx.set(idx, {
+        key: blockKey,
+        mode: 'ref',
+        contentLabel: prior.contentLabel,
+        replaces: undefined,
+      });
       if (!seenRefLabelsThisTurn.has(prior.contentLabel)) {
         seenRefLabelsThisTurn.add(prior.contentLabel);
         turnItems.push({
@@ -1490,6 +1721,12 @@ function buildTurnItemsFromResolvedEntries(
         });
       }
     } else if (activeByHash) {
+      emittedByEntryIdx.set(idx, {
+        key: activeByHash.key || blockKey,
+        mode: 'ref',
+        contentLabel: activeByHash.contentLabel,
+        replaces: undefined,
+      });
       if (!seenRefLabelsThisTurn.has(activeByHash.contentLabel)) {
         seenRefLabelsThisTurn.add(activeByHash.contentLabel);
         turnItems.push({
@@ -1511,6 +1748,12 @@ function buildTurnItemsFromResolvedEntries(
       seq += 1;
       const contentLabel = `T${turnLabel}-${seq}`;
       activeEntryIndices.push(idx);
+      emittedByEntryIdx.set(idx, {
+        key: blockKey,
+        mode: prior ? 'update' : 'full',
+        contentLabel,
+        replaces: prior ? prior.contentLabel : undefined,
+      });
       const neg = hunk.tailNegOffset;
       if (hunk.isFrozenTailSlot && Number.isInteger(neg)) {
         deltaTokByNeg.set(neg, (deltaTokByNeg.get(neg) ?? 0) + blockTokens);
@@ -1572,7 +1815,16 @@ function buildTurnItemsFromResolvedEntries(
 
   const deltaText = formatDeltaMarkdown(turnLabel, turnItems);
   const deltaTokens = estimateTokens(deltaText);
-  return { turnItems, deltaText, deltaTokens, activeEntryIndices, deltaTokByNeg };
+  return {
+    turnItems,
+    deltaText,
+    deltaTokens,
+    activeEntryIndices,
+    deltaTokByNeg,
+    emittedByEntryIdx,
+    coveredByEntryIdx,
+    keyCollisionIndices,
+  };
 }
 
 export function assembleBaselineMessages(state) {
@@ -1721,6 +1973,8 @@ function buildBaselineState(
     lastActiveUserHash: activeTurn?.messageHash || null,
     lastStoreMessageCount: Number(chatMeta?.storeMessageCount || 0),
     lastRequestAtMs: nowMs,
+    growingShiftHistoryStart: null,
+    knownTurnFingerprints: collectKnownTurnFingerprints(currRawMessages, chatMessageIds, chatMeta, null),
     beforeLastTurn: null,
     turnHistory: appendTurnHistory(baseHistory, entry),
     blueprint,
@@ -2802,7 +3056,9 @@ export async function processRequestTurn(args) {
     const warm =
       pool &&
       !old &&
-      (ROUTINE_RESET_REASONS.has(resetReason) || resetReason === 'context_window_shifted') &&
+      (ROUTINE_RESET_REASONS.has(resetReason) ||
+        resetReason === 'context_window_shifted' ||
+        resetReason === 'jev_rebase_reset') &&
       resetReason !== 'lorebook_pool_limit' &&
       !(prev.detectedPostCount > 0 && !detectedPostCount);
     pending = evaluateLorebookPoolTransition(
@@ -3615,6 +3871,10 @@ async function processTurnCore({
       preservedHiddenUsers: prevScopeState.beforeLastTurn.preservedHiddenUsers,
       lastUserDbHashes: prevScopeState.beforeLastTurn.lastUserDbHashes,
       lastVisibleChatIds: prevScopeState.beforeLastTurn.lastVisibleChatIds,
+      growingShiftHistoryStart: prevScopeState.beforeLastTurn.growingShiftHistoryStart ?? null,
+      knownTurnFingerprints: prevScopeState.beforeLastTurn.knownTurnFingerprints
+        ? { ...prevScopeState.beforeLastTurn.knownTurnFingerprints }
+        : null,
       ledger: JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.ledger)),
       beforeLastTurn: prevScopeState.beforeLastTurn,
     };
@@ -3625,6 +3885,10 @@ async function processTurnCore({
     preservedHiddenUsers: workingPrev.preservedHiddenUsers,
     lastUserDbHashes: workingPrev.lastUserDbHashes,
     lastVisibleChatIds: workingPrev.lastVisibleChatIds,
+    growingShiftHistoryStart: workingPrev.growingShiftHistoryStart ?? null,
+    knownTurnFingerprints: workingPrev.knownTurnFingerprints
+      ? { ...workingPrev.knownTurnFingerprints }
+      : null,
     lorebookPool: workingPrev.lorebookPool
       ? JSON.parse(JSON.stringify(workingPrev.lorebookPool))
       : null,
@@ -3829,6 +4093,17 @@ async function processTurnCore({
     chatMeta,
     postCountOverride
   );
+  const growingShiftBoundary =
+    !isSlidingWindow && rewrittenHistory.growingMarkerShift
+      ? resolveGrowingMarkerShiftBoundary(
+          workingPrev.lastRawMessages,
+          rawList,
+          prevZone,
+          currZone,
+          workingPrev.growingShiftHistoryStart ?? null,
+          chatMeta
+        )
+      : null;
   const activeTurnIds = new Set(
     currZone.part.chatIndices.map(
       (i) => currZone.part.rescuedAnchors.get(i) || getTurnMessageId(rawList[i], i)
@@ -4223,6 +4498,7 @@ async function processTurnCore({
       settings,
       postCountOverride,
       shiftedPostInvalidated,
+      growingShiftBoundary,
       nowMs,
     });
     if (preReset.shouldReset) {
@@ -4285,6 +4561,7 @@ async function processTurnCore({
     }
 
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+    updateLedgerTurnRawPositions(nextLedger, workingPrev.lastRawMessages, rawList, growingShiftBoundary);
     if (
       ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
         rewrittenHistory.growingMarkerShift ||
@@ -4393,6 +4670,13 @@ async function processTurnCore({
         lastActiveUserHash: activeUser.messageHash,
         lastStoreMessageCount: currStoreCount,
         lastRequestAtMs: nowMs,
+        growingShiftHistoryStart: growingShiftBoundary ? growingShiftBoundary.currHistoryStart : null,
+        knownTurnFingerprints: collectKnownTurnFingerprints(
+          rawList,
+          chatMessageIds,
+          chatMeta,
+          workingPrev.knownTurnFingerprints
+        ),
         beforeLastTurn: snapshotBeforeThisTurn,
         turnHistory: nextTurnHistory,
         blueprint: workingPrev.blueprint || createEmptyBlueprint(workingPrev.epochId),
@@ -4439,6 +4723,7 @@ async function processTurnCore({
     prevPreChatSplitIdx: isSlidingWindow ? effectiveHistory.firstTrimmedPrevIdx : null,
     currPreChatSplitIdx,
     anonOpeningMutated: Boolean(effectiveHistory.anonOpeningMutated),
+    growingShiftPrevLastIdx: growingShiftBoundary ? growingShiftBoundary.matchedLastIdx : null,
     postCountOverride,
     debugLogging: settings?.debugLogging !== false,
   });
@@ -4524,6 +4809,7 @@ async function processTurnCore({
     settings,
     postCountOverride,
     shiftedPostInvalidated,
+    growingShiftBoundary,
     nowMs,
   });
 
@@ -4595,6 +4881,7 @@ async function processTurnCore({
   // or trailing post-chat instruction changed while semantic prefix stayed identical)
   if (diffSummary.hunks.length === 0 && !(diffSummary.baselineRefs?.length > 0)) {
     const nextLedger = JSON.parse(JSON.stringify(workingPrev.ledger));
+    updateLedgerTurnRawPositions(nextLedger, workingPrev.lastRawMessages, rawList, growingShiftBoundary);
     if (
       ((effectivePostCount > 0 && nextLedger.turns.length === 0) ||
         rewrittenHistory.growingMarkerShift ||
@@ -4687,6 +4974,13 @@ async function processTurnCore({
         lastActiveUserHash: activeUser.messageHash,
         lastStoreMessageCount: currStoreCount,
         lastRequestAtMs: nowMs,
+        growingShiftHistoryStart: growingShiftBoundary ? growingShiftBoundary.currHistoryStart : null,
+        knownTurnFingerprints: collectKnownTurnFingerprints(
+          rawList,
+          chatMessageIds,
+          chatMeta,
+          workingPrev.knownTurnFingerprints
+        ),
         beforeLastTurn: snapshotBeforeThisTurn,
         turnHistory: nextTurnHistory,
         blueprint: workingPrev.blueprint || createEmptyBlueprint(workingPrev.epochId),
@@ -4874,9 +5168,13 @@ async function processTurnCore({
   const carriedEvictedItems = [];
 
   const priorLatestByKey = new Map();
+  const textByLabel = new Map();
   for (const turn of nextLedger.turns) {
     for (const item of turn.items || []) {
       if (item.mode === 'baseline_ref') continue;
+      if (typeof item.text === 'string' && item.contentLabel) {
+        textByLabel.set(item.contentLabel, item.text);
+      }
       const textLen = typeof item.text === 'string' ? item.text.length : Number(item.textLen || 0);
       const textTokens =
         typeof item.text === 'string'
@@ -4888,6 +5186,10 @@ async function processTurnCore({
         shortLabel: item.shortLabel,
         textLen,
         textTokens,
+        text:
+          typeof item.text === 'string'
+            ? item.text
+            : (priorLatestByKey.get(item.key)?.text ?? textByLabel.get(item.contentLabel) ?? null),
       });
     }
   }
@@ -4981,6 +5283,12 @@ async function processTurnCore({
   const prevDeltaTok = nextLedger.totalDeltaTokens;
   const nearLimit = prevDeltaTok + builtDelta.deltaTokens >= maxDeltaTokens * 0.75;
 
+  const isDialogue = ({ decision, hunk }) =>
+    decision.sourceCategory === 'chat_correction' ||
+    (hunk.changeKind === 'added' &&
+      currZone.part.hasExplicitMarkers &&
+      currZone.part.chatIndices.includes(hunk.messageIndex));
+
   if (
     settings?.adaptiveTailRefinement !== false &&
     typeof evaluateTailRefinementFn === 'function' &&
@@ -4990,10 +5298,6 @@ async function processTurnCore({
     jevCallsUsed < maxJevCalls &&
     (largeDelta || nearLimit)
   ) {
-    const isDialogue = ({ decision, hunk }) =>
-      decision.sourceCategory === 'chat_correction' ||
-      (hunk.changeKind === 'added' && currZone.part.hasExplicitMarkers &&
-        currZone.part.chatIndices.includes(hunk.messageIndex));
     const refineCandidates = [];
     for (const entryIdx of builtDelta.activeEntryIndices) {
       const entry = resolvedEntries[entryIdx];
@@ -5076,6 +5380,99 @@ async function processTurnCore({
     }
   }
 
+  let budgetTightenedCount = 0;
+  let oversizedMinTok = 0;
+  if (builtDelta.deltaText && prevDeltaTok + builtDelta.deltaTokens > maxDeltaTokens) {
+    const remainingBudget = Math.max(0, maxDeltaTokens - prevDeltaTok);
+    const saved = new Map();
+    let candidateDelta = builtDelta;
+    let iter = 0;
+    const maxIters = Math.max(1, resolvedEntries.length * 4);
+    while (iter < maxIters && prevDeltaTok + candidateDelta.deltaTokens > maxDeltaTokens) {
+      iter += 1;
+      const excess = prevDeltaTok + candidateDelta.deltaTokens - maxDeltaTokens;
+      const eligible = [];
+      for (const entryIdx of candidateDelta.activeEntryIndices) {
+        const entry = resolvedEntries[entryIdx];
+        if (
+          !entry ||
+          entry.droppedByRefinement ||
+          entry.decision?.sourceCategory !== 'memory_summary' ||
+          entry.decision?.severeContradiction ||
+          isDialogue(entry) ||
+          !entry.selectedCandidate?.text
+        ) {
+          continue;
+        }
+        const currentTok = estimateTokens(entry.blockText);
+        const origSelectedTok = saved.has(entry) ? saved.get(entry).selectedTok : currentTok;
+        if (origSelectedTok < 4000 || origSelectedTok <= remainingBudget) continue;
+        const selectedLen = entry.selectedCandidate.text.length;
+        const smallerCands = (Array.isArray(entry.hunk?.candidates) ? entry.hunk.candidates : [])
+          .filter(
+            (c) =>
+              c &&
+              c.text &&
+              c.level !== entry.selectedCandidate.level &&
+              c.text.length < selectedLen * 0.75
+          )
+          .sort((a, b) => b.text.length - a.text.length);
+        if (smallerCands.length === 0) continue;
+        const smallestTok = estimateTokens(smallerCands[smallerCands.length - 1].text);
+        if (!saved.has(entry) && smallestTok > oversizedMinTok) {
+          oversizedMinTok = smallestTok;
+        }
+        eligible.push({ entry, smallerCands, currentTok, smallestTok });
+      }
+      if (eligible.length === 0) break;
+      eligible.sort(
+        (a, b) => b.currentTok - b.smallestTok - (a.currentTok - a.smallestTok)
+      );
+      const { entry, smallerCands, currentTok } = eligible[0];
+      let chosen = null;
+      for (const c of smallerCands) {
+        if (currentTok - estimateTokens(c.text) >= excess) {
+          chosen = c;
+          break;
+        }
+      }
+      if (!chosen) chosen = smallerCands[smallerCands.length - 1];
+      if (!saved.has(entry)) {
+        saved.set(entry, {
+          selectedCandidate: entry.selectedCandidate,
+          blockText: entry.blockText,
+          spanWidth: entry.spanWidth,
+          selectedTok: currentTok,
+        });
+      }
+      entry.selectedCandidate = chosen;
+      entry.blockText = chosen.text;
+      entry.spanWidth = chosen.end - chosen.start;
+      candidateDelta = buildTurnItemsFromResolvedEntries(
+        resolvedEntries,
+        priorLatestByKey,
+        carriedEvictedItems,
+        turnLabel,
+        priorActiveByContentHash,
+        tailBaselineRefs
+      );
+    }
+    if (
+      saved.size > 0 &&
+      prevDeltaTok + candidateDelta.deltaTokens <= maxDeltaTokens &&
+      isTightenedDeltaSafe(builtDelta, candidateDelta, resolvedEntries, priorLatestByKey)
+    ) {
+      builtDelta = candidateDelta;
+      budgetTightenedCount = saved.size;
+    } else if (saved.size > 0) {
+      for (const [entry, orig] of saved.entries()) {
+        entry.selectedCandidate = orig.selectedCandidate;
+        entry.blockText = orig.blockText;
+        entry.spanWidth = orig.spanWidth;
+      }
+    }
+  }
+
   const { turnItems, deltaText, deltaTokens } = builtDelta;
   advanceChurn(postPart, diffSummary.tailSlotStats, builtDelta.deltaTokByNeg);
   const projectedDeltaTok = prevDeltaTok + deltaTokens;
@@ -5087,7 +5484,14 @@ async function processTurnCore({
         maxBlockTok = Math.max(maxBlockTok, item.textTokens ?? 0);
       }
     }
-    Object.assign(deltaDiag, { maxDeltaTokens, prevDeltaTok, projectedDeltaTok, maxBlockTok });
+    Object.assign(deltaDiag, {
+      maxDeltaTokens,
+      prevDeltaTok,
+      projectedDeltaTok,
+      maxBlockTok,
+      ...(budgetTightenedCount > 0 ? { budgetTightenedCount } : {}),
+      ...(oversizedMinTok > 0 && projectedDeltaTok > maxDeltaTokens ? { oversizedMinTok } : {}),
+    });
   }
   const finalizedJev = finalizeJevTracker(jevTracker);
 
@@ -5185,9 +5589,18 @@ async function processTurnCore({
 
   const outMessages = [...nextFrozenPrefix, ...postPart.keptPostMessages];
 
+  updateLedgerTurnRawPositions(nextLedger, workingPrev.lastRawMessages, rawList, growingShiftBoundary);
   if (deltaText) {
+    const sourceDbHash =
+      chatMeta?.chatIdToHash instanceof Map && typeof activeUser.id === 'string'
+        ? chatMeta.chatIdToHash.get(activeUser.id) || null
+        : null;
+    const sourceFp = rawList[activeUser.index] ? messageFingerprint(rawList[activeUser.index]) : null;
     nextLedger.turns.push({
       id: activeUser.id,
+      ...(sourceDbHash ? { sourceDbHash } : {}),
+      ...(Number.isInteger(activeUser.index) ? { rawIndex: activeUser.index } : {}),
+      ...(sourceFp ? { sourceFp } : {}),
       ...(workingPrev.historyCutoff?.chapters &&
       activeUser.role === 'user' &&
       activeUser.precedingId
@@ -5247,6 +5660,13 @@ async function processTurnCore({
       lastActiveUserHash: activeUser.messageHash,
       lastStoreMessageCount: currStoreCount,
       lastRequestAtMs: nowMs,
+      growingShiftHistoryStart: growingShiftBoundary ? growingShiftBoundary.currHistoryStart : null,
+      knownTurnFingerprints: collectKnownTurnFingerprints(
+        rawList,
+        chatMessageIds,
+        chatMeta,
+        workingPrev.knownTurnFingerprints
+      ),
       beforeLastTurn: snapshotBeforeThisTurn,
       turnHistory: threeTurnProfile.nextTurnHistory,
       blueprint: nextBlueprint,

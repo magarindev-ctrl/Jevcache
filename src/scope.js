@@ -2533,6 +2533,51 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     }
   }
 
+  let effectiveMinCurrStoreIdx = minCurrStoreIdx;
+  if (hasLiveStore && chatIdToIndex && currPart.chatStart > 0) {
+    const currPreFps = new Set();
+    const currPreChatHashes = new Set();
+    for (let i = 0; i < currPart.chatStart; i++) {
+      const m = currRawMessages[i];
+      if (!m) continue;
+      currPreFps.add(messageFingerprint(m));
+      if ((m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string') {
+        currPreChatHashes.add(hashText(m.content));
+        currPreChatHashes.add(hashText(m.content.trim()));
+      }
+    }
+    for (const pe of prevEntries) {
+      if (
+        !pe.id.startsWith('anon:') &&
+        !pe.id.startsWith('idx:') &&
+        allStoreIds.has(pe.id) &&
+        !(disabledStoreIds && disabledStoreIds.has(pe.id)) &&
+        chatIdToIndex.has(pe.id) &&
+        currPreFps.has(pe.fp)
+      ) {
+        const sIdx = chatIdToIndex.get(pe.id);
+        if (sIdx < effectiveMinCurrStoreIdx) effectiveMinCurrStoreIdx = sIdx;
+      }
+    }
+    if (chatMeta?.chatIdToHash instanceof Map) {
+      for (const [cid, h] of chatMeta.chatIdToHash.entries()) {
+        if (disabledStoreIds && disabledStoreIds.has(cid)) continue;
+        if (!chatIdToIndex.has(cid) || !currPreChatHashes.has(h)) continue;
+        const sIdx = chatIdToIndex.get(cid);
+        if (sIdx < effectiveMinCurrStoreIdx) effectiveMinCurrStoreIdx = sIdx;
+      }
+    }
+    const prevKnownFps = options?.prevState?.knownTurnFingerprints;
+    if (prevKnownFps && typeof prevKnownFps === 'object') {
+      for (const [cid, fp] of Object.entries(prevKnownFps)) {
+        if (!allStoreIds.has(cid) || (disabledStoreIds && disabledStoreIds.has(cid))) continue;
+        if (!chatIdToIndex.has(cid) || !currPreFps.has(fp)) continue;
+        const sIdx = chatIdToIndex.get(cid);
+        if (sIdx < effectiveMinCurrStoreIdx) effectiveMinCurrStoreIdx = sIdx;
+      }
+    }
+  }
+
   // Find first and last surviving previous chat positions.
   let firstSurvivingPos = -1;
   let lastSurvivingPos = -1;
@@ -2590,6 +2635,15 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
       } else {
         // Ultra-narrow sliding window where all previous turns slid out together.
         for (const pe of prevEntries) {
+          if (hasLiveStore && !pe.id.startsWith('anon:') && !pe.id.startsWith('idx:')) {
+            const existsInStore = allStoreIds.has(pe.id);
+            const isDisabled = Boolean(disabledStoreIds && disabledStoreIds.has(pe.id));
+            const storeIdx = chatIdToIndex && chatIdToIndex.has(pe.id) ? chatIdToIndex.get(pe.id) : null;
+            if (!existsInStore || (isDisabled && !(storeIdx !== null && storeIdx < effectiveMinCurrStoreIdx))) {
+              midDeletedCount += 1;
+              continue;
+            }
+          }
           markTrimmed(pe);
         }
       }
@@ -2615,7 +2669,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
           allStoreIds,
           disabledStoreIds,
           chatIdToIndex,
-          minCurrStoreIdx
+          effectiveMinCurrStoreIdx
         )
       : { hasAnyDeleted: false, missingFromPrevCount: 0 };
     if (inPlaceAnonOpeningCandidate && priorLiveDel.hasAnyDeleted) {
@@ -2626,7 +2680,28 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
       rewrittenIndices.push(currEntries[0].index);
     } else {
       for (let p = 0; p < firstSurvivingPos; p++) {
-        markTrimmed(prevEntries[p]);
+        const pe = prevEntries[p];
+        if (hasLiveStore && !pe.id.startsWith('anon:') && !pe.id.startsWith('idx:')) {
+          const existsInStore = allStoreIds.has(pe.id);
+          const isDisabled = Boolean(disabledStoreIds && disabledStoreIds.has(pe.id));
+          const storeIdx = chatIdToIndex && chatIdToIndex.has(pe.id) ? chatIdToIndex.get(pe.id) : null;
+          const deletedMidUnmarked =
+            !existsInStore &&
+            effectiveMinCurrStoreIdx < minCurrStoreIdx &&
+            Boolean(
+              options?.prevState?.knownTurnFingerprints?.[pe.id] ||
+                options?.prevState?.lastUserDbHashes?.[pe.id] ||
+                options?.prevState?.lastVisibleChatIds?.includes(pe.id)
+            );
+          if (
+            deletedMidUnmarked ||
+            (existsInStore && isDisabled && !(storeIdx !== null && storeIdx < effectiveMinCurrStoreIdx))
+          ) {
+            midDeletedCount += 1;
+            continue;
+          }
+        }
+        markTrimmed(pe);
       }
     }
 
@@ -2688,7 +2763,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
             if (!(p > lastSurvivingPos && isGrowingChat) || pe.id === options?.slidingAnchor) {
               markTrimmed(pe);
             }
-          } else if (existsInStore && isDisabled && storeIdx !== null && storeIdx < minCurrStoreIdx) {
+          } else if (existsInStore && isDisabled && storeIdx !== null && storeIdx < effectiveMinCurrStoreIdx) {
             markTrimmed(pe);
           } else {
             midDeletedCount += 1;
@@ -3296,6 +3371,30 @@ export function projectHistory(
     : HISTORY_CUTOFF_MIN_KEEP_MESSAGES;
   const minKeep = chapters ? Math.max(2, Math.floor(baseMinKeep / 2)) : baseMinKeep;
   const minRun = minKeep + 4;
+  const shortBudget = budget || prev?.historyBudgetKey || null;
+  const shortRawSize = enabled && shortBudget ? (budget ? rawSize : historyTokens(raw)) : 0;
+  let nearShortBudget = Boolean(shortBudget) && shortRawSize >= shortBudget * 0.90;
+  if (
+    !nearShortBudget &&
+    shortBudget &&
+    !chapters &&
+    baseMinKeep === HISTORY_CUTOFF_MIN_KEEP_MESSAGES &&
+    shape === 4 &&
+    run.length >= 8 &&
+    run.length < minRun &&
+    shortRawSize >= shortBudget * 0.70
+  ) {
+    const rSizes = run.map((i) => messageContentTokens(clean[i]));
+    const rTotal = rSizes.reduce((n, x) => n + x, 0);
+    let maxPair = 0;
+    for (let i = 0; i < rSizes.length; i += 2) {
+      const pairTok = rSizes[i] + (rSizes[i + 1] || 0);
+      if (pairTok > maxPair) maxPair = pairTok;
+    }
+    if (rTotal >= 8000 && shortRawSize * 1.15 + maxPair >= shortBudget * 0.90) {
+      nearShortBudget = true;
+    }
+  }
   const shortProbe =
     !chapters &&
     baseMinKeep === HISTORY_CUTOFF_MIN_KEEP_MESSAGES &&
@@ -3303,8 +3402,7 @@ export function projectHistory(
     run.length >= 8 &&
     run.length < minRun &&
     prior.length > 0 &&
-    Boolean(budget) &&
-    rawSize >= budget * 0.90 &&
+    nearShortBudget &&
     Number.isInteger(meta?.storeMessageCount) &&
     Number.isInteger(prev?.lastStoreMessageCount) &&
     meta.storeMessageCount - prev.lastStoreMessageCount === 2;

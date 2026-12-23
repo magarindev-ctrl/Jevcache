@@ -4952,3 +4952,80 @@ test('v0.7.12: Astra review regressions — matched-first tie-break, Anthropic 2
     assert.equal(cu?.emittedToWireFirstDiff, null);
   }
 });
+
+test('v0.7.13-P2-2: pendingWireEntries retain wireSnap for 6-anchor full-prompt disambiguation while keeping indistinguishable ties unresolved', async (t) => {
+  const staticTail = Array.from({ length: 6 }, (_, i) =>
+    usr(`Static post-chat instruction card #${i + 1} with stable wording.`)
+  );
+  const baseSys = sys('Long base system prompt. '.repeat(20));
+  const turn1 = [baseSys, usr('Opening turn message.'), bot('Opening assistant reply.'), ...staticTail];
+  const turn2 = [
+    baseSys,
+    usr('Opening turn message.'),
+    bot('Opening assistant reply.'),
+    usr('Turn two player action.'),
+    bot('Turn two narrator response.'),
+    ...staticTail,
+  ];
+  const downstreamWire = (msgs) => [
+    msgs[0],
+    sys('Sibling injected marker at seg 2.'),
+    ...msgs.slice(1),
+  ];
+
+  // 1) Distinguishable 6-anchor pending logs resolve uniquely to turn2 -> stream_pending.
+  {
+    const { logs, tele, latest } = await matchFixture(t);
+    const att = tele.observeOutbound({ scopeKey: 'char:pend:chat:1', messages: turn2 });
+    logs.push(
+      {
+        url: 'https://openrouter.ai/api/v1/chat/completions',
+        timestamp: 50_000,
+        body: JSON.stringify({ model: 'google/gemini-3.8-flash', messages: downstreamWire(turn1) }),
+        response: 'Streamed Fetch',
+      },
+      {
+        url: 'https://openrouter.ai/api/v1/chat/completions',
+        timestamp: 50_000,
+        body: JSON.stringify({ model: 'google/gemini-3.8-flash', messages: downstreamWire(turn2) }),
+        response: 'Streamed Fetch',
+      }
+    );
+    const scan = await tele.scanNow();
+    assert.equal(scan.matched, 0);
+    assert.equal(scan.pending, true);
+    tele.signalOutput({ char: { chaId: 'pend' }, chat: { id: '1' } });
+    const d = await latest();
+    assert.equal(d.attempt, att.attempt);
+    assert.equal(d.reason, 'stream_pending');
+    assert.equal(Object.hasOwn(d.matchDiag, 'pendingDiag'), false);
+  }
+
+  // 2) Indistinguishable 6-anchor pending logs stay unresolved -> no_matching_fetch_log + pendingDiag.ambiguous === 2.
+  {
+    const { logs, tele, latest } = await matchFixture(t);
+    const att = tele.observeOutbound({ scopeKey: 'char:pend:chat:2', messages: turn2 });
+    logs.push(
+      {
+        url: 'https://openrouter.ai/api/v1/chat/completions',
+        timestamp: 50_000,
+        body: JSON.stringify({ model: 'google/gemini-3.8-flash', messages: downstreamWire(turn2) }),
+        response: 'Streamed Fetch',
+      },
+      {
+        url: 'https://openrouter.ai/api/v1/chat/completions',
+        timestamp: 50_000,
+        body: JSON.stringify({ model: 'google/gemini-3.8-flash', messages: downstreamWire(turn2) }),
+        response: 'Streamed Fetch',
+      }
+    );
+    const scan = await tele.scanNow();
+    assert.equal(scan.matched, 0);
+    assert.equal(scan.pending, false);
+    tele.signalOutput({ char: { chaId: 'pend' }, chat: { id: '2' } });
+    const d = await latest();
+    assert.equal(d.attempt, att.attempt);
+    assert.equal(d.reason, 'no_matching_fetch_log');
+    assert.equal(d.matchDiag.pendingDiag?.ambiguous, 2);
+  }
+});

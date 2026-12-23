@@ -2124,3 +2124,58 @@ test('v0.7.9: historyCutoffMinKeepMessages defaults to 8, normalizes safely, con
   assert.equal(s1.nextScopeState.historyCutoff, null);
   assert.equal(s1.diag.cutoffDiag?.stop, 'short_run');
 });
+
+test('v0.7.13-P1-2: large-turn 10-message sliding window enters shortProbe at 70-90% budget and survives transient null budget', async () => {
+  const buildLargeTurn = (last, prevScopeState, budget) => {
+    const count = 5; // 10 history messages (+ active user = 11)
+    const chat = Array.from({ length: last * 2 + 1 }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      memo: (i % 2 ? 'a' : 'u') + (1 + (i >> 1)),
+      content: i % 2 ? (`large reply ${i} `).padEnd(52_000, 'x') : `ask ${i}`,
+    }));
+    const ids = new Set(chat.map((m) => m.memo));
+    const raw = chat.slice(-count * 2 - 1);
+    return {
+      scopeKey: 'v0713-shortprobe-large',
+      currRawMessages: [...PRE_CHAT, ...raw],
+      prevScopeState,
+      chatMessageIds: ids,
+      chatMeta: {
+        allChatIds: ids,
+        storeMessageCount: ids.size,
+        disabledChatIds: new Set(),
+        chatIdToHash: new Map(chat.map((m) => [m.memo, hashText(m.content)])),
+      },
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging: true,
+        dynamicLorebookIsolation: false,
+        tailOptimizationEnabled: false,
+      },
+      apiKey: 'test',
+      hostContextBudget: budget,
+    };
+  };
+
+  // ~69k estimated tokens vs 90k budget (~76.7%) with ~13.7k max pair -> enters shortProbe
+  const t0 = await processRequestTurn(buildLargeTurn(5, null, 90_000));
+  assert.equal(t0.nextScopeState.historyCutoff, null);
+
+  const t1 = await processRequestTurn(buildLargeTurn(6, t0.nextScopeState, 90_000));
+  assert.equal(t1.nextScopeState.historyCutoff, null);
+  assert.equal(t1.nextScopeState.shortSlides, 1);
+  assert.equal(t1.diag.cutoffDiag?.stop, 'short_run');
+
+  // Transient null budget falls back to prev.historyBudgetKey (90_000) without dropping shortSlides.
+  const t2 = await processRequestTurn(buildLargeTurn(7, t1.nextScopeState, null));
+  assert.equal(t2.nextScopeState.historyCutoff, null);
+  assert.equal(t2.nextScopeState.shortSlides, 2);
+  assert.equal(t2.diag.cutoffDiag?.stop, 'short_run');
+
+  const t3 = await processRequestTurn(buildLargeTurn(8, t2.nextScopeState, 90_000));
+  assert.equal(t3.outcome, 'auto_rebase');
+  assert.equal(t3.reason, 'history_cutoff');
+  assert.equal(t3.nextScopeState.shortSlides, 3);
+  assert.ok(t3.nextScopeState.historyCutoff?.key);
+  assert.equal(t3.diag.cutoffDiag?.stop, 'activated');
+});
