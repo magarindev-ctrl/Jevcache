@@ -563,7 +563,13 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
           className: 'jc-status warn',
           text: [
             diagStatus?.pluginWriteFailureCount ? '플러그인 저장 실패' : null,
-            diagStatus?.scopeSkipped ? '캐시 용량 초과' : null,
+            diagStatus?.scopeSkipped
+              ? ['write_false_mem_fallback', 'write_unverified_mem_fallback'].includes(
+                  diagStatus.lastSkippedSaveOutcome ?? diagStatus.lastScopeSaveOutcome
+                )
+                ? '캐시 저장 제한(임시 유지)'
+                : '캐시 용량 초과'
+              : null,
             hookStatus?.registrationState,
             hookStatus?.hookOrder,
           ]

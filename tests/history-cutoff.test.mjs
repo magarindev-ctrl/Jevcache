@@ -1612,6 +1612,11 @@ async function checkRollover(pairs, removed) {
     const renewed = n === removed[0];
     assert.equal(r.reason, renewed ? 'history_cutoff' : 'exact_prefix_match');
     assert.equal(state.historyCutoff.key !== prev.historyCutoff?.key, renewed);
+    if (renewed) {
+      assert.equal(r.diag?.cutoffDiag?.stop, 'activated');
+      assert.equal(r.diag?.cutoffDiag?.cfgMinKeep, 8);
+      assert.equal(r.diag?.cutoffDiag?.minKeep, 4);
+    }
     prev = state;
   }
 }
@@ -1868,6 +1873,12 @@ test('v0.7.9: historyCutoffMinKeepMessages defaults to 8, normalizes safely, con
   assert.ok(retainedDefault >= 8 && retainedDefault < 20, `expected default retained < 20, got ${retainedDefault}`);
   assert.equal(retainedCustom20, 20, `expected custom minKeep=20 to retain 20, got ${retainedCustom20}`);
   assert.ok(vCustom20.removedCount < vDefault.removedCount);
+  assert.equal(vDefault.cutoffDiag?.stop, 'activated');
+  assert.equal(vDefault.cutoffDiag?.cfgMinKeep, 8);
+  assert.equal(vDefault.cutoffDiag?.minKeep, 8);
+  assert.equal(vCustom20.cutoffDiag?.stop, 'activated');
+  assert.equal(vCustom20.cutoffDiag?.cfgMinKeep, 20);
+  assert.equal(vCustom20.cutoffDiag?.minKeep, 20);
 
   // 3) Custom minimum minKeep (6) on a 10-message sliding run (>= 8000 tokens) activates immediately without shortProbe; direct lower value (2) clamps to 6
   const heavyBlock = makeSystemizedBlock(10, { repeatedUser: false, withUuid: true });
@@ -1906,6 +1917,9 @@ test('v0.7.9: historyCutoffMinKeepMessages defaults to 8, normalizes safely, con
   );
   assert.ok(vLow2.state.historyCutoff?.key, 'clamped minKeep=2 -> 6 must activate immediately on 10-msg slide');
   assert.equal(10 - vLow2.removedCount, 6, 'direct minKeep=2 must clamp safely to 6');
+  assert.equal(vLow2.cutoffDiag?.stop, 'activated');
+  assert.equal(vLow2.cutoffDiag?.cfgMinKeep, 6);
+  assert.equal(vLow2.cutoffDiag?.minKeep, 6);
 
   // 4) Custom higher minKeep (12) on a 10-message 3-slide shortTurn window is NOT overridden down to 4 by shortProbe
   let prevShort;
@@ -1940,6 +1954,12 @@ test('v0.7.9: historyCutoffMinKeepMessages defaults to 8, normalizes safely, con
   assert.equal(12 - vChDefault.removedCount, 4, 'default 8 must keep 4 chapters');
   assert.equal(vCh12.state.historyCutoff?.chapters, true);
   assert.ok(12 - vCh12.removedCount >= 6, `custom 12 must keep >= 6 chapters, got ${12 - vCh12.removedCount}`);
+  assert.equal(vCh6.cutoffDiag?.cfgMinKeep, 6);
+  assert.equal(vCh6.cutoffDiag?.minKeep, 3);
+  assert.equal(vChDefault.cutoffDiag?.cfgMinKeep, 8);
+  assert.equal(vChDefault.cutoffDiag?.minKeep, 4);
+  assert.equal(vCh12.cutoffDiag?.cfgMinKeep, 12);
+  assert.equal(vCh12.cutoffDiag?.minKeep, 6);
 
   // 6) DB-backed mixed lifecycle at minimum 6: activation, identical retry, 1-pair aging, hold, and rollover without insufficient_exact
   const mixedMin6Turn = (last, prevScopeState, agedTailMemos = [], nowMs = 1_000) => {
@@ -1986,6 +2006,8 @@ test('v0.7.9: historyCutoffMinKeepMessages defaults to 8, normalizes safely, con
   assert.deepEqual(t1.nextScopeState.historyCutoff, { key: 'id:u4', pinned: 0, mixed: 'plain' });
   assert.equal(t1.diag.historyCutoffRemoved, 4);
   assert.equal(t1.nextScopeState.lastRawMessages.length, 9);
+  assert.equal(t1.diag?.cutoffDiag?.cfgMinKeep, 6);
+  assert.equal(t1.diag?.cutoffDiag?.minKeep, 6);
 
   const t2 = await processRequestTurn(mixedMin6Turn(6, t1.nextScopeState, [], 200_000));
   assert.equal(t2.outcome, 'fast_path_replay');
@@ -2084,6 +2106,8 @@ test('v0.7.9: historyCutoffMinKeepMessages defaults to 8, normalizes safely, con
       assert.equal(prev16.historyCutoff?.carryKeep, 8);
       assert.equal(r.diag.historyCutoffRemoved, 8);
       assert.equal(prev16.lastRawMessages.length, 11);
+      assert.equal(r.diag?.cutoffDiag?.cfgMinKeep, 6);
+      assert.equal(r.diag?.cutoffDiag?.minKeep, 8);
       slide1Key = prev16.historyCutoff.key;
     } else {
       assert.equal(prev16.historyCutoff?.key, slide1Key, `slide ${i}: anchor must hold across two-pair aging`);

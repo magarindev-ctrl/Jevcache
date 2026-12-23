@@ -15,6 +15,7 @@ const STR_POOL_KEY = '__jevStrPool';
 const STR_REF_KEY = '__jevStrRef';
 const STR_POOL_MIN_LEN = 256;
 const MAX_SCOPE_BYTES = 4 * 1024 * 1024;
+const MAX_MEM_FALLBACK_SCOPES = 4;
 const EXPAND_FAIL = Symbol('expand_fail');
 
 function hasOwn(obj, key) {
@@ -24,7 +25,11 @@ function hasOwn(obj, key) {
 function isPlainObject(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+  if (proto === Object.prototype || proto === null) return true;
+  return (
+    Object.prototype.toString.call(value) === '[object Object]' &&
+    Object.getPrototypeOf(proto) === null
+  );
 }
 
 function defineSafeProp(obj, key, value) {
@@ -49,7 +54,9 @@ function deepCloneValue(value) {
     }
     return out;
   }
-  if (value instanceof Date) return new Date(value.getTime());
+  if (value instanceof Date || Object.prototype.toString.call(value) === '[object Date]') {
+    return new Date(value.getTime());
+  }
   if (!isPlainObject(value)) return value;
   const out = {};
   const keys = Object.keys(value);
@@ -299,6 +306,10 @@ export function createStorage(api) {
   const memLocal = createMemoryDriver();
   const memPlugin = createMemoryDriver();
   const memBeforeLastTurn = new Map();
+  const memScopeFallback = new Map();
+  const scopeDiagByKey = new Map();
+  const skippedScopes = new Map();
+  let lastSaveScopeKey = null;
   let localDriverPromise = null;
   let writeChain = Promise.resolve();
   let lastSavedAtMs = 0;
@@ -307,7 +318,21 @@ export function createStorage(api) {
     pluginWriteFailureCount: 0,
     lastSettingsWriteFailed: false,
     scopeSkipped: false,
+    lastScopeReadOutcome: null,
+    lastScopeSaveOutcome: null,
+    lastSkippedSaveOutcome: null,
   };
+
+  function syncScopeSkipped() {
+    diag.scopeSkipped = skippedScopes.size > 0;
+    if (skippedScopes.size === 0) {
+      diag.lastSkippedSaveOutcome = null;
+    } else {
+      let latest = null;
+      for (const reason of skippedScopes.values()) latest = reason;
+      diag.lastSkippedSaveOutcome = latest;
+    }
+  }
 
   function setMemBeforeLastTurn(scopeKey, updatedAt, snapshot) {
     memBeforeLastTurn.delete(scopeKey);
@@ -318,6 +343,35 @@ export function createStorage(api) {
     while (memBeforeLastTurn.size > MAX_SCOPES) {
       const oldestKey = memBeforeLastTurn.keys().next().value;
       memBeforeLastTurn.delete(oldestKey);
+    }
+  }
+
+  function setMemScopeFallback(scopeKey, updatedAt, payload, diskCleanupFailed = false) {
+    memScopeFallback.delete(scopeKey);
+    memScopeFallback.set(scopeKey, {
+      updatedAt,
+      payload: deepCloneValue(payload),
+      diskCleanupFailed: Boolean(diskCleanupFailed),
+    });
+    while (memScopeFallback.size > MAX_MEM_FALLBACK_SCOPES) {
+      const oldestKey = memScopeFallback.keys().next().value;
+      memScopeFallback.delete(oldestKey);
+    }
+  }
+
+  function recordScopeDiag(scopeKey, patch) {
+    if (!scopeKey || !patch || typeof patch !== 'object') return;
+    const prev = scopeDiagByKey.get(scopeKey);
+    scopeDiagByKey.delete(scopeKey);
+    scopeDiagByKey.set(scopeKey, { ...(prev || {}), ...patch });
+    while (scopeDiagByKey.size > MAX_SCOPES) {
+      const oldestKey = scopeDiagByKey.keys().next().value;
+      scopeDiagByKey.delete(oldestKey);
+    }
+    if (hasOwn(patch, 'read')) diag.lastScopeReadOutcome = patch.read;
+    if (hasOwn(patch, 'save')) {
+      diag.lastScopeSaveOutcome = patch.save;
+      lastSaveScopeKey = scopeKey;
     }
   }
 
@@ -388,14 +442,13 @@ export function createStorage(api) {
 
   async function writeLocalJson(key, value) {
     const { driver, structured } = await getLocalDriver();
-    await driver.setItem(key, structured ? value : JSON.stringify(value));
+    return (await driver.setItem(key, structured ? value : JSON.stringify(value))) !== false;
   }
 
   async function removeLocalKey(key) {
     const { driver } = await getLocalDriver();
-    if (typeof driver.removeItem === 'function') {
-      await driver.removeItem(key);
-    }
+    if (typeof driver.removeItem !== 'function') return false;
+    return (await driver.removeItem(key)) !== false;
   }
 
   async function readPluginJson(key, fallback) {
@@ -445,6 +498,12 @@ export function createStorage(api) {
   return {
     getDiagnosticStatus() {
       return { ...diag };
+    },
+
+    getScopeDiagnostic(scopeKey) {
+      return scopeKey && scopeDiagByKey.has(scopeKey)
+        ? { ...scopeDiagByKey.get(scopeKey) }
+        : {};
     },
 
     async getLocalStorageKind() {
@@ -516,12 +575,54 @@ export function createStorage(api) {
     async getScopeState(scopeKey) {
       if (!scopeKey) return null;
       const preReadEntry = memBeforeLastTurn.get(scopeKey);
-      const data = await readLocalJson(scopeStorageKey(scopeKey), null);
-      if (!data || typeof data !== 'object' || Array.isArray(data) || data.scopeKey !== scopeKey) {
+      const preReadFallback = memScopeFallback.get(scopeKey);
+      let data;
+      try {
+        data = await readLocalJson(scopeStorageKey(scopeKey), null);
+      } catch (err) {
+        const fb = memScopeFallback.get(scopeKey);
+        if (fb) {
+          recordScopeDiag(scopeKey, { read: 'read_error_mem_fallback' });
+          return deepCloneValue(fb.payload);
+        }
+        recordScopeDiag(scopeKey, { read: 'read_error' });
+        throw err;
+      }
+      if (data == null) {
+        const fb = memScopeFallback.get(scopeKey);
+        if (fb) {
+          recordScopeDiag(scopeKey, { read: 'mem_fallback' });
+          return deepCloneValue(fb.payload);
+        }
+        recordScopeDiag(scopeKey, { read: 'missing' });
+        return null;
+      }
+      if (typeof data !== 'object' || Array.isArray(data)) {
+        recordScopeDiag(scopeKey, { read: 'invalid_type' });
+        return null;
+      }
+      if (data.scopeKey !== scopeKey) {
+        recordScopeDiag(scopeKey, { read: 'scope_mismatch' });
         return null;
       }
       const expanded = expandScopePayload(data);
-      if (!expanded) return null;
+      if (!expanded) {
+        recordScopeDiag(scopeKey, { read: 'expand_failed' });
+        return null;
+      }
+      const curFallback = memScopeFallback.get(scopeKey);
+      if (
+        curFallback &&
+        curFallback.diskCleanupFailed &&
+        String(expanded.updatedAt || '') < String(curFallback.updatedAt || '')
+      ) {
+        recordScopeDiag(scopeKey, { read: 'mem_fallback' });
+        return deepCloneValue(curFallback.payload);
+      }
+      if (curFallback === preReadFallback) {
+        memScopeFallback.delete(scopeKey);
+      }
+      recordScopeDiag(scopeKey, { read: 'disk' });
       if (expanded.beforeLastTurn == null) {
         const entry = memBeforeLastTurn.get(scopeKey);
         if (entry) {
@@ -547,84 +648,150 @@ export function createStorage(api) {
         const nowIso = new Date(nowMs).toISOString();
         const origBeforeLastTurn = state.beforeLastTurn != null ? state.beforeLastTurn : null;
         let strippedBeforeLastTurn = false;
-        const payload = { ...state, scopeKey, updatedAt: nowIso };
-        let diskPayload = compactScopePayload(payload);
-        const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
+        const logicalPayload = { ...state, scopeKey, updatedAt: nowIso };
+        let diskSource = logicalPayload;
+        let diskPayload = compactScopePayload(diskSource);
+        let index;
+        try {
+          index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
+        } catch (idxReadErr) {
+          recordScopeDiag(scopeKey, { save: 'error' });
+          throw idxReadErr;
+        }
         const scopes =
           index && typeof index.scopes === 'object' && !Array.isArray(index.scopes)
             ? { ...index.scopes }
             : {};
 
         const tooLarge = (obj) => utf8ByteLength(JSON.stringify(obj)) > MAX_SCOPE_BYTES;
-        diag.scopeSkipped = false;
         if (tooLarge(diskPayload)) {
-          if (payload.beforeLastTurn != null) {
-            payload.beforeLastTurn = null;
+          if (logicalPayload.beforeLastTurn != null) {
+            logicalPayload.beforeLastTurn = null;
+            diskSource = logicalPayload;
             strippedBeforeLastTurn = true;
-            diskPayload = compactScopePayload(payload);
+            diskPayload = compactScopePayload(diskSource);
           }
           if (tooLarge(diskPayload)) {
-            diag.scopeSkipped = true;
+            skippedScopes.set(scopeKey, 'oversized_skip');
+            syncScopeSkipped();
+            recordScopeDiag(scopeKey, { save: 'oversized_skip' });
             memBeforeLastTurn.delete(scopeKey);
-            delete scopes[scopeKey];
-            await removeLocalKey(scopeStorageKey(scopeKey));
-            await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+            memScopeFallback.delete(scopeKey);
+            const removed = await removeLocalKey(scopeStorageKey(scopeKey));
+            if (removed) {
+              delete scopes[scopeKey];
+              await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+            }
             return null;
           }
         }
 
         scopes[scopeKey] = {
           updatedAt: nowIso,
-          turnCount: Array.isArray(payload.ledger?.turns) ? payload.ledger.turns.length : 0,
-        };
-
-        const failSkip = async () => {
-          diag.scopeSkipped = true;
-          memBeforeLastTurn.delete(scopeKey);
-          delete scopes[scopeKey];
-          await removeLocalKey(scopeStorageKey(scopeKey)).catch(() => {});
-          await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes }).catch(() => {});
-          return null;
+          turnCount: Array.isArray(logicalPayload.ledger?.turns) ? logicalPayload.ledger.turns.length : 0,
         };
 
         const targetKey = scopeStorageKey(scopeKey);
-        let saved = false;
-        try {
-          await writeLocalJson(targetKey, diskPayload);
-          saved = true;
-        } catch (err) {
-          if (!isQuotaError(err)) throw err;
-          if (payload.beforeLastTurn != null) {
-            payload.beforeLastTurn = null;
-            strippedBeforeLastTurn = true;
-            diskPayload = compactScopePayload(payload);
-            try {
-              await writeLocalJson(targetKey, diskPayload);
-              saved = true;
-            } catch (retryErr) {
-              if (!isQuotaError(retryErr)) throw retryErr;
-            }
+        const failSkipWithFallback = async (reason) => {
+          let removed = false;
+          try {
+            removed = await removeLocalKey(targetKey);
+          } catch {
+            removed = false;
           }
-          if (!saved) {
-            const oldestOthers = Object.entries(scopes)
-              .filter(([k]) => k !== scopeKey)
-              .sort((a, b) => String(a[1]?.updatedAt || '').localeCompare(String(b[1]?.updatedAt || '')))
-              .map(([k]) => k);
-            for (const oldKey of oldestOthers) {
-              delete scopes[oldKey];
-              memBeforeLastTurn.delete(oldKey);
-              await removeLocalKey(scopeStorageKey(oldKey)).catch(() => {});
-              try {
-                await writeLocalJson(targetKey, diskPayload);
-                saved = true;
-                break;
-              } catch (retryErr) {
-                if (!isQuotaError(retryErr)) throw retryErr;
-              }
-            }
+          if (removed) {
+            delete scopes[scopeKey];
+            await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes }).catch(() => {});
           }
-          if (!saved) return failSkip();
+          skippedScopes.set(scopeKey, `${reason}_mem_fallback`);
+          syncScopeSkipped();
+          recordScopeDiag(scopeKey, { save: `${reason}_mem_fallback` });
+          memBeforeLastTurn.delete(scopeKey);
+          setMemScopeFallback(scopeKey, nowIso, logicalPayload, !removed);
+          return null;
+        };
+
+        const tryPersistScope = async (diskObj) => {
+          const wrote = await writeLocalJson(targetKey, diskObj);
+          if (!wrote) return 'write_false';
+          const { driver, kind } = await getLocalDriver();
+          if (kind === 'memory') return 'ok';
+          try {
+            const rawBack = await driver.getItem(targetKey);
+            const parsed = typeof rawBack === 'string' ? safeJsonParse(rawBack, null) : rawBack;
+            if (
+              !parsed ||
+              typeof parsed !== 'object' ||
+              Array.isArray(parsed) ||
+              !isPlainObject(parsed) ||
+              parsed.scopeKey !== scopeKey
+            ) {
+              return 'write_unverified';
+            }
+            if (typeof parsed.updatedAt === 'string' && parsed.updatedAt > nowIso) {
+              return !hasOwn(parsed, STR_POOL_KEY) || Array.isArray(parsed[STR_POOL_KEY])
+                ? 'superseded'
+                : 'write_unverified';
+            }
+            if (parsed.updatedAt !== nowIso) return 'write_unverified';
+            if (hasOwn(diskObj, STR_POOL_KEY)) {
+              return hasOwn(parsed, STR_POOL_KEY) &&
+                Array.isArray(parsed[STR_POOL_KEY]) &&
+                parsed[STR_POOL_KEY].length === diskObj[STR_POOL_KEY].length
+                ? 'ok'
+                : 'write_unverified';
+            }
+            return !hasOwn(parsed, STR_POOL_KEY) || Array.isArray(parsed[STR_POOL_KEY])
+              ? 'ok'
+              : 'write_unverified';
+          } catch {
+            return 'write_unverified';
+          }
+        };
+
+        const attemptWrite = async (diskObj) => {
+          try {
+            return await tryPersistScope(diskObj);
+          } catch (err) {
+            if (isQuotaError(err)) return 'quota';
+            recordScopeDiag(scopeKey, { save: 'error' });
+            throw err;
+          }
+        };
+
+        let status = await attemptWrite(diskPayload);
+        if (status !== 'ok' && status !== 'superseded' && diskSource.beforeLastTurn != null) {
+          diskSource = { ...logicalPayload, beforeLastTurn: null };
+          strippedBeforeLastTurn = true;
+          diskPayload = compactScopePayload(diskSource);
+          status = await attemptWrite(diskPayload);
         }
+        if (status === 'quota') {
+          const oldestOthers = Object.entries(scopes)
+            .filter(([k]) => k !== scopeKey)
+            .sort((a, b) => String(a[1]?.updatedAt || '').localeCompare(String(b[1]?.updatedAt || '')))
+            .map(([k]) => k);
+          for (const oldKey of oldestOthers) {
+            delete scopes[oldKey];
+            memBeforeLastTurn.delete(oldKey);
+            memScopeFallback.delete(oldKey);
+            skippedScopes.delete(oldKey);
+            await removeLocalKey(scopeStorageKey(oldKey)).catch(() => {});
+            status = await attemptWrite(diskPayload);
+            if (status !== 'quota') break;
+          }
+        }
+        if (status === 'superseded') {
+          memScopeFallback.delete(scopeKey);
+          memBeforeLastTurn.delete(scopeKey);
+          skippedScopes.delete(scopeKey);
+          syncScopeSkipped();
+          recordScopeDiag(scopeKey, { save: 'superseded' });
+          return null;
+        }
+        if (status !== 'ok') return failSkipWithFallback(status);
+
+        memScopeFallback.delete(scopeKey);
         if (strippedBeforeLastTurn && origBeforeLastTurn != null) {
           setMemBeforeLastTurn(scopeKey, nowIso, origBeforeLastTurn);
         } else {
@@ -638,43 +805,111 @@ export function createStorage(api) {
         for (const oldKey of evicted) {
           delete scopes[oldKey];
           memBeforeLastTurn.delete(oldKey);
+          memScopeFallback.delete(oldKey);
+          skippedScopes.delete(oldKey);
           await removeLocalKey(scopeStorageKey(oldKey));
         }
         try {
-          await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+          const idxWrote = await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
+          if (!idxWrote) return failSkipWithFallback('write_false');
         } catch (idxErr) {
-          if (isQuotaError(idxErr)) return failSkip();
+          if (isQuotaError(idxErr)) return failSkipWithFallback('quota');
+          recordScopeDiag(scopeKey, { save: 'error' });
           throw idxErr;
         }
-        return payload;
+        skippedScopes.delete(scopeKey);
+        syncScopeSkipped();
+        recordScopeDiag(scopeKey, { save: strippedBeforeLastTurn ? 'disk_stripped' : 'disk' });
+        return diskSource;
       });
     },
 
     async deleteScopeState(scopeKey) {
       if (!scopeKey) return;
       return enqueue(async () => {
+        const targetKey = scopeStorageKey(scopeKey);
+        const removed = await removeLocalKey(targetKey);
+        if (!removed && (await readLocalJson(targetKey, null)) != null) {
+          throw new Error('scope_delete_failed');
+        }
         memBeforeLastTurn.delete(scopeKey);
+        memScopeFallback.delete(scopeKey);
+        scopeDiagByKey.delete(scopeKey);
+        skippedScopes.delete(scopeKey);
+        syncScopeSkipped();
+        if (lastSaveScopeKey === scopeKey) {
+          diag.lastScopeSaveOutcome = null;
+          lastSaveScopeKey = null;
+        }
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
         if (index && index.scopes && Object.prototype.hasOwnProperty.call(index.scopes, scopeKey)) {
           delete index.scopes[scopeKey];
           await writeLocalJson(STORAGE_KEYS.localScopeIndex, index);
         }
-        await removeLocalKey(scopeStorageKey(scopeKey));
         await deleteWireSnapshotInternal(scopeKey);
       });
     },
 
     async clearAllScopes() {
       return enqueue(async () => {
-        memBeforeLastTurn.clear();
         const index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
-        const keys = index && index.scopes ? Object.keys(index.scopes) : [];
+        const scopesObj =
+          index && typeof index.scopes === 'object' && !Array.isArray(index.scopes)
+            ? index.scopes
+            : {};
+        const keys = Object.keys(scopesObj);
+        const remainingScopes = {};
+        const failedKeys = new Set();
+        let firstErr = null;
         for (const k of keys) {
-          await removeLocalKey(scopeStorageKey(k));
+          const targetKey = scopeStorageKey(k);
+          let removed = false;
+          try {
+            removed = await removeLocalKey(targetKey);
+          } catch (err) {
+            firstErr ??= err;
+            removed = false;
+          }
+          if (!removed) {
+            let stillPresent = true;
+            try {
+              stillPresent = (await readLocalJson(targetKey, null)) != null;
+            } catch {
+              stillPresent = true;
+            }
+            if (stillPresent) {
+              remainingScopes[k] = scopesObj[k];
+              failedKeys.add(k);
+              continue;
+            }
+          }
+          memBeforeLastTurn.delete(k);
+          memScopeFallback.delete(k);
+          scopeDiagByKey.delete(k);
+          skippedScopes.delete(k);
         }
+        for (const map of [memBeforeLastTurn, memScopeFallback, scopeDiagByKey, skippedScopes]) {
+          for (const k of [...map.keys()]) {
+            if (!failedKeys.has(k)) map.delete(k);
+          }
+        }
+        if (failedKeys.size > 0) {
+          await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: remainingScopes }).catch(() => {});
+          syncScopeSkipped();
+          if (lastSaveScopeKey && !failedKeys.has(lastSaveScopeKey)) {
+            diag.lastScopeSaveOutcome = null;
+            lastSaveScopeKey = null;
+          }
+          throw firstErr || new Error('scope_clear_failed');
+        }
+        await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
+        diag.scopeSkipped = false;
+        diag.lastScopeReadOutcome = null;
+        diag.lastScopeSaveOutcome = null;
+        diag.lastSkippedSaveOutcome = null;
+        lastSaveScopeKey = null;
         await clearWireSnapshotsInternal();
         await clearAuthStateInternal();
-        await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
       });
     },
 

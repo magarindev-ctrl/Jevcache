@@ -168,7 +168,12 @@ export function createJevcacheController(api, options = {}) {
       if (auto && (settings.autoUploadLogs !== true || settings.debugLogging === false)) {
         return { ok: false };
       }
-      const [logs, stats] = await Promise.all([storage.getLogs(), storage.getStats()]);
+      const [logs, stats, localStorageKind] = await Promise.all([
+        storage.getLogs(),
+        storage.getStats(),
+        storage.getLocalStorageKind(),
+      ]);
+      const diagStatus = storage.getDiagnosticStatus();
       if (!logs.length) return { ok: false, error: '송신할 진단 로그가 없습니다.' };
       const key = `${logs[0].time}${logs[0].event}`;
       if (auto && key === lastAutoKey) return { ok: false };
@@ -194,6 +199,13 @@ export function createJevcacheController(api, options = {}) {
           ...(metrics ? { metrics: redactObject(metrics) } : {}),
           provider: resolveApiProvider(settings),
           debugLogging: Boolean(settings.debugLogging),
+          storage: {
+            localKind: localStorageKind,
+            ...(diagStatus.scopeSkipped ? { scopeSkipped: true } : {}),
+            ...(diagStatus.lastScopeSaveOutcome && diagStatus.lastScopeSaveOutcome !== 'disk'
+              ? { lastSave: diagStatus.lastScopeSaveOutcome }
+              : {}),
+          },
           stats: summary,
         },
         logs: redactObject(logs),
@@ -448,6 +460,7 @@ export function createJevcacheController(api, options = {}) {
         storage.getApiKey(provider),
         storage.getAuthState(),
       ]);
+      const scopeReadOutcome = storage.getScopeDiagnostic(key).read ?? null;
       const ready = hasUsableProviderConfig(settings, apiKey);
       const authCredHash = ready ? computeAuthCredHash(settings, apiKey) : null;
       const authEntry = authCredHash ? authStateMap?.[authCredHash] || null : null;
@@ -649,6 +662,7 @@ export function createJevcacheController(api, options = {}) {
       }
 
       let savedScopeState = null;
+      let scopeSaveOutcome = null;
       if (result.nextScopeState && result.nextScopeState !== prevScopeState) {
         const fresh = ['baseline_created', 'auto_rebase', 'fail_open'].includes(result.outcome);
         const replay = result.outcome === 'fast_path_replay';
@@ -659,7 +673,9 @@ export function createJevcacheController(api, options = {}) {
             baselineRawLeadSys: fresh ? rawLeadSys : prevBaselineRawLeadSys,
             lastRawLeadSys: rawLeadSys,
           });
+          scopeSaveOutcome = storage.getScopeDiagnostic(key).save ?? null;
         } catch (err) {
+          scopeSaveOutcome = 'error';
           await storage
             .appendLog('warn', 'scope.save_failed', {
               v: VERSION,
@@ -752,11 +768,29 @@ export function createJevcacheController(api, options = {}) {
 
       if (settings.debugLogging) {
         const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
+        const localKind = await storage.getLocalStorageKind();
+        const includeScopeStorage =
+          scopeReadOutcome === 'mem_fallback' ||
+          scopeReadOutcome === 'read_error_mem_fallback' ||
+          (result.outcome === 'baseline_created' &&
+            (scopeReadOutcome !== 'missing' ||
+              Number.isFinite(outObs.outbound?.prefixCharPct) ||
+              (scopeSaveOutcome != null && scopeSaveOutcome !== 'disk'))) ||
+          (scopeSaveOutcome != null && scopeSaveOutcome !== 'disk');
         const diagPayload = {
           ...(result.diag || {}),
           room: outObs.room,
           attempt: outObs.attempt,
           prefix: outObs.outbound,
+          ...(includeScopeStorage
+            ? {
+                scopeStorage: {
+                  driver: localKind,
+                  read: scopeReadOutcome,
+                  ...(scopeSaveOutcome ? { save: scopeSaveOutcome } : {}),
+                },
+              }
+            : {}),
           lbCatalog: scope.lorebookEntries.length,
           ...(scope.lorebookCatalogFailed ? { lbFailed: true } : {}),
           hookOrder,

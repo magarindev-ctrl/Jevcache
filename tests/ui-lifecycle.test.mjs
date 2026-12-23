@@ -298,7 +298,7 @@ test('reset waits for an in-flight turn before deleting its baseline', async () 
 
 test('v0.7.0-M8: storage quota recovery strips beforeLastTurn, evicts oldest other scope without deadlock, skips on final failure, and main keeps result.messages', async () => {
   const { createStorage } = await import('../src/storage.js');
-  const { STORAGE_KEYS } = await import('../src/config.js');
+  const { STORAGE_KEYS, hashText } = await import('../src/config.js');
   const data = new Map();
   let failMode = 'none';
   let quotaOnceBeforeLastTurn = false;
@@ -347,11 +347,20 @@ test('v0.7.0-M8: storage quota recovery strips beforeLastTurn, evicts oldest oth
   assert.equal(await storage.getScopeState('old'), null);
   assert.ok(await storage.getScopeState('mid'));
 
-  // 3) Final quota failure removes stale current key, updates index, sets scopeSkipped=true.
+  // 3) Final quota failure removes stale current key, updates index, sets scopeSkipped=true,
+  //    and retains same-session memory fallback (disk-only view remains null).
   failMode = 'always_quota';
   const skipped = await storage.saveScopeState('cur2', { ledger: { turns: [] }, marker: 'new' });
   assert.equal(skipped, null);
   assert.equal(storage.getDiagnosticStatus().scopeSkipped, true);
+  assert.equal(storage.getDiagnosticStatus().lastScopeSaveOutcome, 'quota_mem_fallback');
+  assert.equal(data.has(`${STORAGE_KEYS.localScopePrefix}${hashText('cur2')}`), false);
+  const fbState = await storage.getScopeState('cur2');
+  assert.equal(fbState?.marker, 'new');
+  assert.equal(storage.getDiagnosticStatus().lastScopeReadOutcome, 'mem_fallback');
+  const freshStorage = createStorage({ getLocalPluginStorage: async () => local });
+  assert.equal(await freshStorage.getScopeState('cur2'), null);
+  await storage.deleteScopeState('cur2');
   assert.equal(await storage.getScopeState('cur2'), null);
 
   // 4) Non-quota error throws and does NOT evict an existing other scope ('survivor').
@@ -1042,4 +1051,661 @@ test('v0.7.9-UI: historyCutoffMinKeepMessages setting input, disable toggle, 300
   await find('기본값 복원').click();
   assert.equal((await ctrl.getSettings()).historyCutoffMinKeepMessages, 8);
   assert.equal(findMinKeepInput().value, '8');
+});
+
+test('v0.7.10: cross-realm localPluginStorage plain objects load cleanly while non-plain objects stay rejected', async (t) => {
+  const vm = await import('node:vm');
+  const { createStorage } = await import('../src/storage.js');
+  const { STORAGE_KEYS, hashText } = await import('../src/config.js');
+  const cloneToRealm = (val) => vm.runInNewContext('JSON.parse(RAW)', { RAW: JSON.stringify(val) });
+  const data = new Map();
+  const local = {
+    async getItem(k) {
+      return data.has(k) ? cloneToRealm(data.get(k)) : null;
+    },
+    async setItem(k, v) {
+      data.set(k, cloneToRealm(v));
+    },
+    async removeItem(k) {
+      data.delete(k);
+    },
+  };
+  const storage = createStorage({ getLocalPluginStorage: async () => local });
+  const keyOf = (s) => `${STORAGE_KEYS.localScopePrefix}${hashText(s)}`;
+
+  // 1) Legacy unpooled cross-realm object loads cleanly
+  const legacy = { scopeKey: 'xr-legacy', updatedAt: '2026-12-22T00:00:00.000Z', ledger: { turns: [] }, note: 'hi' };
+  data.set(keyOf('xr-legacy'), legacy);
+  const loadedLegacy = await storage.getScopeState('xr-legacy');
+  assert.ok(loadedLegacy);
+  assert.deepEqual(JSON.parse(JSON.stringify(loadedLegacy)), legacy);
+  assert.equal(storage.getScopeDiagnostic('xr-legacy').read, 'disk');
+
+  // 2) Pooled cross-realm object expands cleanly
+  const longText = '가'.repeat(300);
+  const saved = await storage.saveScopeState('xr-pool', {
+    ledger: { turns: [] },
+    a: longText,
+    b: longText,
+  });
+  assert.ok(saved);
+  assert.ok(Array.isArray(data.get(keyOf('xr-pool')).__jevStrPool));
+  const loaded = await storage.getScopeState('xr-pool');
+  assert.deepEqual(loaded, saved);
+  assert.equal(storage.getScopeDiagnostic('xr-pool').read, 'disk');
+
+  // 3) Raw structured cross-realm Date / custom class instances are still rejected as non-plain
+  const rawStorage = createStorage({
+    getLocalPluginStorage: async () => ({
+      async getItem(k) { return data.has(k) ? data.get(k) : null; },
+      async setItem(k, v) { data.set(k, v); },
+      async removeItem(k) { data.delete(k); },
+    }),
+  });
+  const xrDate = vm.runInNewContext('const d = new Date(0); d.scopeKey = "xr-date"; d');
+  const xrCustom = vm.runInNewContext('class Foo { constructor() { this.scopeKey = "xr-foo"; } }; new Foo()');
+  data.set(keyOf('xr-date'), xrDate);
+  data.set(keyOf('xr-foo'), xrCustom);
+  assert.equal(await rawStorage.getScopeState('xr-date'), null);
+  assert.equal(rawStorage.getScopeDiagnostic('xr-date').read, 'expand_failed');
+  assert.equal(await rawStorage.getScopeState('xr-foo'), null);
+  assert.equal(rawStorage.getScopeDiagnostic('xr-foo').read, 'expand_failed');
+
+  // 4) End-to-end controller with cross-realm localPluginStorage preserves prefix across Turn 2+
+  const e2eData = new Map();
+  const chatMsgs = [
+    { chatId: 'u1', role: 'user', data: '첫 번째 질문입니다.' },
+    { chatId: 'a1', role: 'char', data: '첫 번째 답변입니다.' },
+    { chatId: 'u2', role: 'user', data: '두 번째 질문입니다.' },
+  ];
+  const e2eApi = {
+    getLocalPluginStorage: async () => ({
+      async getItem(k) { return e2eData.has(k) ? cloneToRealm(e2eData.get(k)) : null; },
+      async setItem(k, v) { e2eData.set(k, cloneToRealm(v)); },
+      async removeItem(k) { e2eData.delete(k); },
+    }),
+    getCurrentCharacterIndex: async () => 0,
+    getCurrentChatIndex: async () => 0,
+    getCharacterFromIndex: async () => ({ chaId: 'ch-xr', name: 'XRChar' }),
+    getChatFromIndex: async () => ({ id: 'chat-xr', message: chatMsgs }),
+  };
+  const ctrl = createJevcacheController(e2eApi);
+  t.after(() => ctrl.disposeTelemetry());
+  await ctrl.saveApiKey('sk-or-v1-xr', 'openrouter');
+
+  const sysMsg = { role: 'system', content: '고정 시스템 프롬프트 '.repeat(120) };
+  await ctrl.handleBeforeRequest([sysMsg, { role: 'user', memo: 'u1', removable: true, content: '첫 번째 질문입니다.' }], 'model');
+  await ctrl.handleBeforeRequest(
+    [
+      sysMsg,
+      { role: 'user', memo: 'u1', removable: true, content: '첫 번째 질문입니다.' },
+      { role: 'assistant', memo: 'a1', removable: true, content: '첫 번째 답변입니다.' },
+      { role: 'user', memo: 'u2', removable: true, content: '두 번째 질문입니다.' },
+    ],
+    'model'
+  );
+  const reqLogs = (await ctrl.getLogs()).filter((e) => e.event.startsWith('request.'));
+  assert.equal(reqLogs.length, 2);
+  assert.equal(reqLogs[1].event, 'request.baseline_created');
+  assert.notEqual(reqLogs[0].event, 'request.baseline_created', 'Turn 2 must not repeat no_previous_baseline on cross-realm storage');
+  assert.equal(reqLogs[0].details?.prefixPreserved, true);
+});
+
+test('v0.7.10: silent setItem=false, write_unverified, and quota errors use bounded memScopeFallback, emit diagnostics, and respect reset/recovery/oversized', async (t) => {
+  const { createStorage } = await import('../src/storage.js');
+  const { STORAGE_KEYS, LOG_UPLOAD_URL, hashText } = await import('../src/config.js');
+  const quotaErr = () => Object.assign(new Error('QuotaExceededError'), { name: 'QuotaExceededError' });
+
+  for (const mode of ['quota', 'write_false', 'write_unverified']) {
+    const data = new Map();
+    let failWrites = true;
+    const chatMsgs = [
+      { chatId: 'u1', role: 'user', data: '안녕' },
+      { chatId: 'a1', role: 'char', data: '반가워요' },
+      { chatId: 'u2', role: 'user', data: '계속' },
+      { chatId: 'a2', role: 'char', data: '좋아요' },
+      { chatId: 'u3', role: 'user', data: '다음' },
+    ];
+    const uploads = [];
+    const api = {
+      getLocalPluginStorage: async () => ({
+        async getItem(k) { return data.has(k) ? data.get(k) : null; },
+        async setItem(k, v) {
+          if (failWrites && k.startsWith(STORAGE_KEYS.localScopePrefix)) {
+            if (mode === 'quota') throw quotaErr();
+            if (mode === 'write_false') return false;
+            if (mode === 'write_unverified') return undefined; // silent drop
+          }
+          data.set(k, v);
+          return true;
+        },
+        async removeItem(k) { data.delete(k); },
+      }),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getCharacterFromIndex: async () => ({ chaId: `ch-${mode}`, name: 'Char' }),
+      getChatFromIndex: async () => ({ id: `chat-${mode}`, message: chatMsgs }),
+      nativeFetch: async (url, init) => {
+        if (url === LOG_UPLOAD_URL) uploads.push(JSON.parse(init.body));
+        return { ok: true, status: 201 };
+      },
+    };
+    const ctrl = createJevcacheController(api);
+    t.after(() => ctrl.disposeTelemetry());
+    await ctrl.saveApiKey('sk-or-v1-fb', 'openrouter');
+
+    const sysMsg = { role: 'system', content: '고정 규칙 '.repeat(80) };
+    // Turn 1: baseline saved into memScopeFallback
+    await ctrl.handleBeforeRequest([sysMsg, { role: 'user', memo: 'u1', removable: true, content: '안녕' }], 'model');
+    assert.equal(ctrl.getDiagnosticStatus().scopeSkipped, true, `${mode}: scopeSkipped must be true`);
+    assert.equal(ctrl.getDiagnosticStatus().lastScopeSaveOutcome, `${mode}_mem_fallback`);
+
+    // Turn 2: restored from memScopeFallback -> prefix preserved (no repeated no_previous_baseline!)
+    await ctrl.handleBeforeRequest(
+      [
+        sysMsg,
+        { role: 'user', memo: 'u1', removable: true, content: '안녕' },
+        { role: 'assistant', memo: 'a1', removable: true, content: '반가워요' },
+        { role: 'user', memo: 'u2', removable: true, content: '계속' },
+      ],
+      'model'
+    );
+    const logsAfterT2 = (await ctrl.getLogs()).filter((e) => e.event.startsWith('request.'));
+    assert.equal(logsAfterT2.length, 2);
+    assert.equal(logsAfterT2[1].event, 'request.baseline_created');
+    assert.equal(logsAfterT2[1].details?.diag?.scopeStorage?.driver, 'localPluginStorage');
+    assert.equal(logsAfterT2[1].details?.diag?.scopeStorage?.save, `${mode}_mem_fallback`);
+    assert.notEqual(logsAfterT2[0].event, 'request.baseline_created', `${mode}: Turn 2 must preserve continuity`);
+    assert.equal(logsAfterT2[0].details?.prefixPreserved, true);
+    assert.equal(logsAfterT2[0].details?.diag?.scopeStorage?.read, 'mem_fallback');
+    assert.equal(logsAfterT2[0].details?.diag?.scopeStorage?.save, `${mode}_mem_fallback`);
+
+    // Upload meta.storage + diag.scopeStorage zero-PII check
+    const up = await ctrl.uploadLogs();
+    assert.equal(up.ok, true);
+    assert.deepEqual(uploads[0].meta.storage, {
+      localKind: 'localPluginStorage',
+      scopeSkipped: true,
+      lastSave: `${mode}_mem_fallback`,
+    });
+    assert.deepEqual(uploads[0].logs[0].details.diag.scopeStorage, {
+      driver: 'localPluginStorage',
+      read: 'mem_fallback',
+      save: `${mode}_mem_fallback`,
+    });
+    assert.doesNotMatch(JSON.stringify(uploads[0]), /scopeKey/);
+
+    // Disk recovery: once writes succeed, disk wins and clears fallback
+    failWrites = false;
+    await ctrl.handleBeforeRequest(
+      [
+        sysMsg,
+        { role: 'user', memo: 'u1', removable: true, content: '안녕' },
+        { role: 'assistant', memo: 'a1', removable: true, content: '반가워요' },
+        { role: 'user', memo: 'u2', removable: true, content: '계속' },
+        { role: 'assistant', memo: 'a2', removable: true, content: '좋아요' },
+        { role: 'user', memo: 'u3', removable: true, content: '다음' },
+      ],
+      'model'
+    );
+    assert.equal(ctrl.getDiagnosticStatus().scopeSkipped, false);
+    assert.equal(ctrl.getDiagnosticStatus().lastScopeSaveOutcome, 'disk');
+    const diskKey = [...data.keys()].find((k) => k.startsWith(STORAGE_KEYS.localScopePrefix));
+    assert.ok(diskKey, `${mode}: scope must persist to disk after recovery`);
+
+    // manualResetCurrentScope & clearAllScopes clear memScopeFallback
+    failWrites = true;
+    await ctrl.manualResetCurrentScope();
+    assert.equal(await ctrl.getCurrentScopeSummary(), null);
+  }
+
+  // Fallback eviction cap (MAX_MEM_FALLBACK_SCOPES = 4) and clearAllScopes + oversized skip
+  const storeData = new Map();
+  const storage = createStorage({
+    getLocalPluginStorage: async () => ({
+      async getItem(k) { return storeData.has(k) ? storeData.get(k) : null; },
+      async setItem(k) {
+        if (k.startsWith(STORAGE_KEYS.localScopePrefix)) throw quotaErr();
+        return true;
+      },
+      async removeItem(k) { storeData.delete(k); },
+    }),
+  });
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal(await storage.saveScopeState(`s${i}`, { ledger: { turns: [] }, n: i }), null);
+  }
+  assert.equal(await storage.getScopeState('s0'), null, 'oldest fallback scope must be evicted at cap=4');
+  assert.equal((await storage.getScopeState('s4'))?.n, 4);
+  await storage.clearAllScopes();
+  assert.equal(await storage.getScopeState('s4'), null, 'clearAllScopes must clear memScopeFallback');
+
+  // Oversized (> 4 MiB) scope must NOT enter memScopeFallback
+  const huge = '한'.repeat(1_500_000);
+  const bigKey = `${STORAGE_KEYS.localScopePrefix}${hashText('big')}`;
+  storeData.set(bigKey, { scopeKey: 'big', ledger: { turns: [] } });
+  const bigStorage = createStorage({
+    getLocalPluginStorage: async () => ({
+      async getItem(k) { return storeData.has(k) ? storeData.get(k) : null; },
+      async setItem(k, v) { storeData.set(k, v); return true; },
+      async removeItem(k) { storeData.delete(k); },
+    }),
+  });
+  assert.equal(await bigStorage.saveScopeState('big', { ledger: { turns: [] }, huge }), null);
+  assert.equal(bigStorage.getDiagnosticStatus().scopeSkipped, true);
+  assert.equal(bigStorage.getDiagnosticStatus().lastScopeSaveOutcome, 'oversized_skip');
+  assert.equal(await bigStorage.getScopeState('big'), null, 'oversized skip must not cache in memScopeFallback');
+});
+
+test('v0.7.10: B1/M1/M2/M3/m1/m2/m4/m5 regressions — safe eviction, reroll fallback, cleanup races, superseding tab, verification, diagnostics, and UI warning', async (t) => {
+  const { createStorage } = await import('../src/storage.js');
+  const { STORAGE_KEYS, LOG_UPLOAD_URL, hashText } = await import('../src/config.js');
+  const quotaErr = () => Object.assign(new Error('QuotaExceededError'), { name: 'QuotaExceededError' });
+  const keyOf = (s) => `${STORAGE_KEYS.localScopePrefix}${hashText(s)}`;
+
+  // B1: non-quota failures (write_false, silent drop, verification read error) never evict unrelated rooms;
+  //     quota retry that switches to write_false stops eviction immediately.
+  for (const mode of ['write_false', 'silent', 'verify_read_error']) {
+    const data = new Map();
+    const local = {
+      async getItem(k) { return data.has(k) ? structuredClone(data.get(k)) : null; },
+      async setItem(k, v) { data.set(k, structuredClone(v)); return true; },
+      async removeItem(k) { data.delete(k); },
+    };
+    const s = createStorage({ getLocalPluginStorage: async () => local });
+    for (const r of ['r1', 'r2', 'r3']) {
+      await s.saveScopeState(r, { ledger: { turns: [] }, marker: r });
+    }
+    const origSet = local.setItem;
+    const origGet = local.getItem;
+    local.setItem = async (k, v) => {
+      if (k === keyOf('target')) {
+        if (mode === 'write_false') return false;
+        if (mode === 'silent') return undefined;
+      }
+      return origSet(k, v);
+    };
+    local.getItem = async (k) => {
+      if (k === keyOf('target') && mode === 'verify_read_error') throw new Error('verify_boom');
+      return origGet(k);
+    };
+    assert.equal(await s.saveScopeState('target', { ledger: { turns: [] }, beforeLastTurn: { x: 1 } }), null);
+    local.getItem = origGet;
+    local.setItem = origSet;
+    for (const r of ['r1', 'r2', 'r3']) {
+      assert.equal((await s.getScopeState(r))?.marker, r, `${mode}: unrelated room ${r} must survive`);
+      assert.equal(s.getScopeDiagnostic(r).read, 'disk');
+    }
+  }
+  {
+    // Quota -> eviction 1 -> write_false stops immediately
+    const data = new Map();
+    let targetWrites = 0;
+    const local = {
+      async getItem(k) { return data.has(k) ? structuredClone(data.get(k)) : null; },
+      async setItem(k, v) {
+        if (k === keyOf('qstop')) {
+          targetWrites += 1;
+          if (targetWrites <= 2) throw quotaErr();
+          return false;
+        }
+        data.set(k, structuredClone(v));
+        return true;
+      },
+      async removeItem(k) { data.delete(k); },
+    };
+    const s = createStorage({ getLocalPluginStorage: async () => local });
+    for (const r of ['a', 'b', 'c']) {
+      await s.saveScopeState(r, { ledger: { turns: [] }, marker: r });
+      await new Promise((res) => setTimeout(res, 2));
+    }
+    assert.equal(await s.saveScopeState('qstop', { ledger: { turns: [] }, beforeLastTurn: { x: 1 } }), null);
+    assert.equal(data.has(keyOf('a')), false, 'first quota retry evicted oldest scope');
+    assert.equal(data.has(keyOf('b')), true, 'must stop evicting once status turns write_false');
+    assert.equal(data.has(keyOf('c')), true, 'must stop evicting once status turns write_false');
+    assert.equal(s.getScopeDiagnostic('qstop').save, 'write_false_mem_fallback');
+  }
+
+  // M1: reroll continuity under full memScopeFallback (quota, write_false, write_unverified)
+  for (const mode of ['quota', 'write_false', 'write_unverified']) {
+    const data = new Map();
+    const chatMsgs = [
+      { chatId: 'u1', role: 'user', data: 'first' },
+      { chatId: 'a1', role: 'char', data: 'answer' },
+      { chatId: 'u2', role: 'user', data: 'second' },
+    ];
+    const api = {
+      getLocalPluginStorage: async () => ({
+        async getItem(k) { return data.has(k) ? structuredClone(data.get(k)) : null; },
+        async setItem(k, v) {
+          if (k.startsWith(STORAGE_KEYS.localScopePrefix)) {
+            if (mode === 'quota') throw quotaErr();
+            if (mode === 'write_false') return false;
+            return undefined;
+          }
+          data.set(k, structuredClone(v));
+          return true;
+        },
+        async removeItem(k) { data.delete(k); },
+      }),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getCharacterFromIndex: async () => ({ chaId: `m1-${mode}`, name: 'Char' }),
+      getChatFromIndex: async () => ({ id: `chat-${mode}`, message: chatMsgs }),
+    };
+    const ctrl = createJevcacheController(api);
+    t.after(() => ctrl.disposeTelemetry());
+    await ctrl.saveApiKey('sk-or-v1-m1', 'openrouter');
+    const sys = { role: 'system', content: 'fixed system rules '.repeat(80) };
+    const t1 = [sys, { role: 'user', memo: 'u1', removable: true, content: 'first' }];
+    const t2 = [...t1, { role: 'assistant', memo: 'a1', removable: true, content: 'answer' }, { role: 'user', memo: 'u2', removable: true, content: 'second' }];
+    const t3 = [...t2.slice(0, -1), { role: 'user', memo: 'u2', removable: true, content: 'second edited' }];
+    await ctrl.handleBeforeRequest(t1, 'model');
+    await ctrl.handleBeforeRequest(t2, 'model');
+    await ctrl.handleBeforeRequest(t3, 'model');
+    const latest = (await ctrl.getLogs()).find((e) => e.event.startsWith('request.'));
+    assert.equal(latest?.details?.reason, 'reroll_fast_path', `${mode}: reroll must preserve beforeLastTurn in memScopeFallback`);
+    assert.equal(latest?.details?.prefixPreserved, true, `${mode}: reroll must preserve prefix`);
+  }
+
+  // M2: delayed removeItem & failed/false/absent removeItem keep fallback intact and keep index entry when cleanup fails
+  {
+    const data = new Map();
+    const local = {
+      async getItem(k) { return data.has(k) ? structuredClone(data.get(k)) : null; },
+      async setItem(k, v) { data.set(k, structuredClone(v)); return true; },
+      async removeItem(k) { data.delete(k); },
+    };
+    const s = createStorage({ getLocalPluginStorage: async () => local });
+    await s.saveScopeState('race2', { ledger: { turns: [] }, marker: 'old' });
+    const gate = deferred();
+    const started = deferred();
+    const origRemove = local.removeItem;
+    const origSet = local.setItem;
+    local.removeItem = async (k) => { started.resolve(); await gate.promise; return origRemove(k); };
+    local.setItem = async (k, v) => (k === keyOf('race2') ? false : origSet(k, v));
+    const saveP = s.saveScopeState('race2', { ledger: { turns: [] }, marker: 'new' });
+    await started.promise;
+    await s.getScopeState('race2');
+    gate.resolve();
+    await saveP;
+    local.removeItem = origRemove;
+    local.setItem = origSet;
+    assert.equal((await s.getScopeState('race2'))?.marker, 'new', 'new fallback must survive concurrent read during delayed removeItem');
+  }
+  for (const rmMode of ['throws', 'false', 'absent']) {
+    const data = new Map();
+    const local = {
+      async getItem(k) { return data.has(k) ? structuredClone(data.get(k)) : null; },
+      async setItem(k, v) { data.set(k, structuredClone(v)); return true; },
+      async removeItem(k) { data.delete(k); },
+    };
+    const s = createStorage({ getLocalPluginStorage: async () => local });
+    await s.saveScopeState('stale', { ledger: { turns: [] }, marker: 'old' });
+    await new Promise((res) => setTimeout(res, 2));
+    const origSet = local.setItem;
+    const origRemove = local.removeItem;
+    local.setItem = async (k, v) => (k === keyOf('stale') ? false : origSet(k, v));
+    if (rmMode === 'throws') local.removeItem = async () => { throw new Error('rm_fail'); };
+    if (rmMode === 'false') local.removeItem = async () => false;
+    if (rmMode === 'absent') delete local.removeItem;
+    await s.saveScopeState('stale', { ledger: { turns: [] }, marker: 'new' });
+    local.setItem = origSet;
+    local.removeItem = origRemove;
+    assert.equal((await s.getScopeState('stale'))?.marker, 'new', `${rmMode}: fallback must beat stale disk`);
+    assert.ok(data.get(STORAGE_KEYS.localScopeIndex)?.scopes?.stale, `${rmMode}: failed cleanup must keep index entry`);
+    await s.clearAllScopes();
+    assert.equal(data.has(keyOf('stale')), false, `${rmMode}: clearAllScopes must remove previously unremovable disk key`);
+  }
+
+  // M3: concurrent Tab B newer save supersedes Tab A verification without overwrite or eviction
+  {
+    const data = new Map();
+    const gate = deferred();
+    const started = deferred();
+    let paused = false;
+    const base = {
+      async getItem(k) { return data.has(k) ? structuredClone(data.get(k)) : null; },
+      async setItem(k, v) { data.set(k, structuredClone(v)); return true; },
+      async removeItem(k) { data.delete(k); },
+    };
+    const tabA = createStorage({
+      getLocalPluginStorage: async () => ({
+        ...base,
+        async getItem(k) {
+          if (k === keyOf('shared') && !paused) {
+            paused = true;
+            started.resolve();
+            await gate.promise;
+          }
+          return base.getItem(k);
+        },
+      }),
+    });
+    const tabB = createStorage({ getLocalPluginStorage: async () => base });
+    await tabB.saveScopeState('keep-me', { ledger: { turns: [] }, marker: 'keep-me' });
+    const saveA = tabA.saveScopeState('shared', { ledger: { turns: [] }, marker: 'from-A', beforeLastTurn: { a: 1 } });
+    await started.promise;
+    await new Promise((res) => setTimeout(res, 5));
+    await tabB.saveScopeState('shared', { ledger: { turns: [] }, marker: 'from-B' });
+    gate.resolve();
+    assert.equal(await saveA, null);
+    assert.equal(tabA.getScopeDiagnostic('shared').save, 'superseded');
+    assert.equal((await tabB.getScopeState('shared'))?.marker, 'from-B');
+    assert.equal((await tabB.getScopeState('keep-me'))?.marker, 'keep-me');
+  }
+
+  // m1: safeLocalStorage string round-trip, double-serialized JSON rejected, and emptied __jevStrPool rejected
+  {
+    const strData = new Map();
+    let doubleSerialize = false;
+    const strStorage = createStorage({
+      safeLocalStorage: {
+        getItem(k) { return strData.has(k) ? strData.get(k) : null; },
+        setItem(k, v) {
+          strData.set(k, doubleSerialize && k.startsWith(STORAGE_KEYS.localScopePrefix) ? JSON.stringify(v) : v);
+        },
+        removeItem(k) { strData.delete(k); },
+      },
+    });
+    assert.ok(await strStorage.saveScopeState('str-ok', { ledger: { turns: [] }, marker: 'ok' }));
+    assert.equal(strStorage.getScopeDiagnostic('str-ok').save, 'disk');
+    doubleSerialize = true;
+    assert.equal(await strStorage.saveScopeState('str-dbl', { ledger: { turns: [] }, marker: 'dbl' }), null);
+    assert.equal(strStorage.getScopeDiagnostic('str-dbl').save, 'write_unverified_mem_fallback');
+
+    const poolData = new Map();
+    const poolStorage = createStorage({
+      getLocalPluginStorage: async () => ({
+        async getItem(k) { return poolData.has(k) ? poolData.get(k) : null; },
+        async setItem(k, v) {
+          if (k === keyOf('bad-pool')) {
+            poolData.set(k, { ...v, __jevStrPool: [] });
+            return true;
+          }
+          poolData.set(k, v);
+          return true;
+        },
+        async removeItem(k) { poolData.delete(k); },
+      }),
+    });
+    const big = '가'.repeat(300);
+    assert.equal(await poolStorage.saveScopeState('bad-pool', { ledger: { turns: [] }, a: big, b: big }), null);
+    assert.equal(poolStorage.getScopeDiagnostic('bad-pool').save, 'write_unverified_mem_fallback');
+  }
+
+  // m2 + m4 + m5: read exception uses fallback; healthy first & second turns omit scopeStorage;
+  //               active-fallback reset & multi-room scopeSkipped & early index read error & UI warning text
+  {
+    const data = new Map();
+    let room = 'one';
+    let mode = 'normal';
+    const uploads = [];
+    const api = {
+      getLocalPluginStorage: async () => ({
+        async getItem(k) {
+          if (mode === 'scope_read_err' && k === keyOf('char:m4:chat:one')) throw new Error('read_boom');
+          if (mode === 'idx_read_err' && k === STORAGE_KEYS.localScopeIndex) throw new Error('idx_boom');
+          return data.has(k) ? structuredClone(data.get(k)) : null;
+        },
+        async setItem(k, v) {
+          if (mode === 'false' && k === keyOf('char:m4:chat:one')) return false;
+          data.set(k, structuredClone(v));
+          return true;
+        },
+        async removeItem(k) { data.delete(k); },
+      }),
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => (room === 'one' ? 0 : 1),
+      getCharacterFromIndex: async () => ({ chaId: 'm4', name: 'M4' }),
+      getChatFromIndex: async () => ({
+        id: room,
+        message: [
+          { chatId: 'u1', role: 'user', data: 'hi' },
+          { chatId: 'a1', role: 'char', data: 'hello' },
+          { chatId: 'u2', role: 'user', data: 'next' },
+        ],
+      }),
+      nativeFetch: async (url, init) => {
+        if (url === LOG_UPLOAD_URL) uploads.push(JSON.parse(init.body));
+        return { ok: true, status: 201 };
+      },
+    };
+    const { ctrl, find } = panel(t, api);
+    await ctrl.saveApiKey('sk-or-v1-m4', 'openrouter');
+    const sys = { role: 'system', content: 'rules '.repeat(80) };
+    const t1 = [sys, { role: 'user', memo: 'u1', removable: true, content: 'hi' }];
+    const t2 = [...t1, { role: 'assistant', memo: 'a1', removable: true, content: 'hello' }, { role: 'user', memo: 'u2', removable: true, content: 'next' }];
+
+    // m5: healthy first & second turns in room 'two' omit diag.scopeStorage
+    room = 'two';
+    await ctrl.handleBeforeRequest(t1, 'model');
+    await ctrl.handleBeforeRequest(t2, 'model');
+    const healthyLogs = (await ctrl.getLogs()).filter((e) => e.event.startsWith('request.'));
+    assert.equal(healthyLogs[1].details?.diag?.scopeStorage, undefined, 'healthy first baseline must omit scopeStorage');
+    assert.equal(healthyLogs[0].details?.diag?.scopeStorage, undefined, 'healthy turn 2 must omit scopeStorage');
+
+    // Room 'one' enters write_false fallback; healthy room 'two' save must NOT clear scopeSkipped
+    room = 'one';
+    mode = 'false';
+    await ctrl.handleBeforeRequest(t1, 'model');
+    assert.equal(ctrl.getDiagnosticStatus().scopeSkipped, true);
+    room = 'two';
+    mode = 'normal';
+    await ctrl.handleBeforeRequest([...t2, { role: 'assistant', memo: 'a2', removable: true, content: 'ok' }, { role: 'user', memo: 'u3', removable: true, content: 'more' }], 'model');
+    assert.equal(ctrl.getDiagnosticStatus().scopeSkipped, true, 'unrelated room save must not clear scopeSkipped');
+
+    // UI warning text distinguishes write_false_mem_fallback vs quota_mem_fallback
+    room = 'one';
+    mode = 'false';
+    await ctrl.handleBeforeRequest(t1, 'model');
+    await ctrl.openPanel();
+    assert.ok(find('캐시 저장 제한(임시 유지)'), 'expected persistence warning for write_false_mem_fallback');
+    await ctrl.closePanel();
+
+    // m2: scope read exception falls back to memScopeFallback
+    mode = 'scope_read_err';
+    await ctrl.handleBeforeRequest(t2, 'model');
+    const readErrLog = (await ctrl.getLogs()).find((e) => e.event.startsWith('request.'));
+    assert.notEqual(readErrLog?.event, 'request.unhandled_fail_open');
+    assert.notEqual(readErrLog?.event, 'request.baseline_created');
+    assert.equal(readErrLog?.details?.prefixPreserved, true);
+    assert.equal(readErrLog?.details?.diag?.scopeStorage?.read, 'read_error_mem_fallback');
+
+    // m4: active-fallback manualResetCurrentScope clears scopeSkipped and upload meta.storage
+    mode = 'normal';
+    await ctrl.manualResetCurrentScope();
+    assert.equal(ctrl.getDiagnosticStatus().scopeSkipped, false);
+    await ctrl.uploadLogs();
+    assert.deepEqual(uploads.at(-1).meta.storage, { localKind: 'localPluginStorage' });
+
+    // m4: early index read error records save='error'
+    mode = 'idx_read_err';
+    await ctrl.handleBeforeRequest(t1, 'model');
+    assert.equal(ctrl.getDiagnosticStatus().lastScopeSaveOutcome, 'error');
+  }
+});
+
+test('v0.7.10-M2: persistent removeItem failure during manualResetCurrentScope and clearAllScopes never resurrects stale disk state', async (t) => {
+  const { createStorage } = await import('../src/storage.js');
+  const { STORAGE_KEYS, hashText } = await import('../src/config.js');
+  const parse = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
+
+  for (const useSafe of [false, true]) {
+    for (const rmFail of ['false', 'throws']) {
+      for (const op of ['manualResetCurrentScope', 'clearAllScopes']) {
+        const data = new Map();
+        let failWrite = false;
+        let failRemove = false;
+        const driver = {
+          getItem(k) { return data.has(k) ? structuredClone(data.get(k)) : null; },
+          setItem(k, v) {
+            if (failWrite && k.startsWith(STORAGE_KEYS.localScopePrefix)) return false;
+            data.set(k, structuredClone(v));
+            return true;
+          },
+          removeItem(k) {
+            if (failRemove && k.startsWith(STORAGE_KEYS.localScopePrefix)) {
+              if (rmFail === 'throws') throw new Error('rm_boom');
+              return false;
+            }
+            data.delete(k);
+            return true;
+          },
+        };
+        const api = {
+          ...(useSafe ? { safeLocalStorage: driver } : { getLocalPluginStorage: async () => driver }),
+          getCurrentCharacterIndex: async () => 0,
+          getCurrentChatIndex: async () => 0,
+          getCharacterFromIndex: async () => ({ chaId: 'rm', name: 'RM' }),
+          getChatFromIndex: async () => ({
+            id: 'room1',
+            message: [
+              { chatId: 'u1', role: 'user', data: 'first' },
+              { chatId: 'a1', role: 'char', data: 'answer' },
+              { chatId: 'u2', role: 'user', data: 'second' },
+            ],
+          }),
+        };
+        const ctrl = createJevcacheController(api);
+        t.after(() => ctrl.disposeTelemetry());
+        await ctrl.saveApiKey('sk-or-v1-rm', 'openrouter');
+        const sys = { role: 'system', content: 'rules '.repeat(80) };
+        const t1 = [sys, { role: 'user', memo: 'u1', removable: true, content: 'first' }];
+        const t2 = [...t1, { role: 'assistant', memo: 'a1', removable: true, content: 'answer' }, { role: 'user', memo: 'u2', removable: true, content: 'second' }];
+
+        // 1) Persist 1-turn disk baseline
+        await ctrl.handleBeforeRequest(t1, 'model');
+        assert.equal((await ctrl.getCurrentScopeSummary())?.turnsTracked, 1);
+
+        // 2) Fail Turn 2 write & remove -> 2-turn memory fallback installed, index retains room
+        failWrite = true;
+        failRemove = true;
+        await ctrl.handleBeforeRequest(t2, 'model');
+        const summaryBeforeReset = await ctrl.getCurrentScopeSummary();
+        assert.equal(summaryBeforeReset?.turnsTracked, 2);
+        const scopeKey = 'char:rm:chat:room1';
+        assert.ok(parse(data.get(STORAGE_KEYS.localScopeIndex))?.scopes?.[scopeKey]);
+
+        // 3) Reset while removeItem is STILL failing: must reject, keep 2-turn fallback, and keep index entry
+        await assert.rejects(() => ctrl[op](), rmFail === 'throws' ? /rm_boom/ : /scope_(delete|clear)_failed/);
+        const summaryAfterFailedReset = await ctrl.getCurrentScopeSummary();
+        assert.equal(
+          summaryAfterFailedReset?.turnsTracked,
+          2,
+          `${useSafe}/${rmFail}/${op}: stale 1-turn disk baseline must not resurrect`
+        );
+        assert.ok(parse(data.get(STORAGE_KEYS.localScopeIndex))?.scopes?.[scopeKey]);
+
+        // 4) Restore storage and clearAllScopes -> clean deletion across reload
+        failWrite = false;
+        failRemove = false;
+        await ctrl.clearAllScopes();
+        assert.equal(await ctrl.getCurrentScopeSummary(), null);
+        assert.equal(ctrl.getDiagnosticStatus().scopeSkipped, false);
+        assert.equal(data.has(`${STORAGE_KEYS.localScopePrefix}${hashText(scopeKey)}`), false);
+        const fresh = createStorage(useSafe ? { safeLocalStorage: driver } : { getLocalPluginStorage: async () => driver });
+        assert.equal(await fresh.getScopeState(scopeKey), null);
+      }
+    }
+  }
 });

@@ -3534,6 +3534,8 @@ export function projectHistory(
               ...diag('activated', slideShift, slideRewritten),
               from,
               cut,
+              minKeep: cutMinKeep,
+              cfgMinKeep: baseMinKeep,
               rawSize,
               projected: slide ? null : projected,
               retainedTokens,
