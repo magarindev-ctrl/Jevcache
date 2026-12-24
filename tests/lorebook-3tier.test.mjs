@@ -3110,3 +3110,129 @@ test('v0.7.13-P2-3: jev_rebase_reset warm-carries verified unchanged lorebook po
     assert.equal(r.diag.lorebookPoolRefs, expected);
   }
 });
+
+test('P3: baseline_turn_rerolled preserves verified unchanged lorebook pool entries and skips mutated ones', async () => {
+  const alphaText = makeLargeLoreText('AlphaVault', 20);
+  const betaText = makeLargeLoreText('BetaArchive', 20);
+  const gammaText = makeLargeLoreText('GammaLedger', 20);
+  const gammaMutated = gammaText.replace('ancient guild', 'shattered order');
+  const catalog = [
+    { id: 'lb-alpha', comment: 'AlphaVault', content: alphaText, alwaysActive: false },
+    { id: 'lb-beta', comment: 'BetaArchive', content: betaText, alwaysActive: false },
+    { id: 'lb-gamma', comment: 'GammaLedger', content: gammaText, alwaysActive: false },
+  ];
+  const mutatedCatalog = [
+    catalog[0],
+    catalog[1],
+    { ...catalog[2], content: gammaMutated },
+  ];
+  const heavyPost = {
+    role: 'system',
+    content: 'Long post-history rule note. '.repeat(260),
+  };
+  const turns = Array.from({ length: 7 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    memo: 'br' + i,
+    content: 'Turn ' + i,
+    removable: true,
+  }));
+  const settings = makeSettings({
+    tailOptimizationEnabled: true,
+    lorebookPoolMinTokens: 100,
+    implicitTtlSeconds: 60,
+    debugLogging: true,
+  });
+  let capturedPostBudget = null;
+  const mockTailLayout = async ({ candidateSlots, contextInfo }) => {
+    capturedPostBudget = contextInfo?.postBudgetTokens ?? null;
+    return {
+      ok: true,
+      decisions: candidateSlots.map((slot) => ({
+        negOffset: slot.negOffset,
+        slotIdx: slot.slotIdx,
+        role: slot.role,
+        isStatic: Boolean(slot.isStatic),
+        action: 'keep_at_tail',
+        hoistRole: 'keep_role',
+        updateMode: null,
+        actionConfidence: 0.95,
+        recencyProb: 0.9,
+        locked: false,
+        fallbackReason: null,
+      })),
+      resolvedModel: 'mock-jev',
+      usage: { inputTokens: 100, outputTokens: 20, costUsd: 0 },
+      latencyMs: 5,
+      callCount: 1,
+    };
+  };
+
+  const run = (prevScopeState, n, nowMs, { hp = 100, loreMsgs = [alphaText, betaText, gammaText], entries = catalog } = {}) => {
+    const chat = turns.slice(0, n);
+    const chatMeta = makeChatMeta(chat);
+    const rules = 'World rules. '.repeat(80) + '\nHP=' + hp;
+    return processRequestTurn({
+      scopeKey: 'baseline-reroll-warm-pool',
+      prevScopeState,
+      nowMs,
+      chatMeta,
+      chatMessageIds: chatMeta.allChatIds,
+      currRawMessages: [
+        { role: 'system', content: rules },
+        ...loreMsgs.map((content) => ({ role: 'system', content })),
+        ...chat,
+        heavyPost,
+      ],
+      lorebookEntries: entries,
+      settings,
+      apiKey: TEST_API_KEY,
+      evaluateJevFn: makeStatusJevMock(),
+      evaluateTailLayoutFn: mockTailLayout,
+    });
+  };
+
+  const t0 = await run(null, 1, 1000);
+  const t1 = await run(t0.nextScopeState, 3, 2000, { hp: 95 });
+  assert.equal(t1.diag.lorebookPoolPromoted, 3);
+  assert.equal(t1.diag.lorebookPoolRefs, 3);
+
+  // Trigger routine TTL warm rebase -> baseline state with beforeLastTurn === null & detectedPostCount === 0
+  const rebased = await run(t1.nextScopeState, 5, 200_000, { hp: 90 });
+  assert.equal(rebased.outcome, 'auto_rebase');
+  assert.equal(rebased.reason, 'implicit_ttl_expired');
+  assert.equal(rebased.nextScopeState.beforeLastTurn, null);
+  assert.equal(rebased.nextScopeState.detectedPostCount, 0);
+  assert.equal(rebased.diag.lorebookPoolRefs, 3);
+
+  // Immediate same-turn reroll: Alpha & Beta unchanged, Gamma mutated
+  capturedPostBudget = null;
+  const rerolled = await run(rebased.nextScopeState, 5, 201_000, {
+    hp: 75,
+    loreMsgs: [alphaText, betaText, gammaMutated],
+    entries: mutatedCatalog,
+  });
+  assert.equal(rerolled.outcome, 'baseline_created');
+  assert.equal(rerolled.reason, 'baseline_turn_rerolled');
+  assert.equal(rerolled.diag.lorebookPoolRefs, 2, 'unchanged verified entries stay warm-promoted on baseline reroll');
+  assert.equal(rerolled.diag.lorebookPoolPromoted, 2);
+  assert.equal(rerolled.diag.lbPool.firstSeen, 1, 'only mutated Gamma is treated as first-seen');
+  const rerollActive = rerolled.nextScopeState.lastActiveLorebookMsg;
+  assert.ok(rerollActive && typeof rerollActive.content === 'string');
+  assert.ok(!rerollActive.content.includes(alphaText), 'Alpha must stay pooled, not dumped verbatim');
+  assert.ok(!rerollActive.content.includes(betaText), 'Beta must stay pooled, not dumped verbatim');
+  assert.ok(rerollActive.content.includes(gammaMutated), 'mutated Gamma must render verbatim, not stale ref');
+  assert.ok(
+    typeof capturedPostBudget === 'number' && capturedPostBudget > 0 && capturedPostBudget < 1500,
+    `postBudgetFor must account for mutated active lorebook msg (got ${capturedPostBudget})`
+  );
+
+  // Advancing one normal turn preserves prefix without re-promoting Alpha/Beta from scratch
+  const next = await run(rerolled.nextScopeState, 7, 202_000, {
+    hp: 75,
+    loreMsgs: [alphaText, betaText, gammaMutated],
+    entries: mutatedCatalog,
+  });
+  assert.equal(next.prefixPreserved, true);
+  assert.equal(next.diag.lorebookPoolRefs, 3);
+  assert.equal(next.diag.lorebookPoolPromoted, 1, 'only newly stabilized mutated Gamma promotes on the next turn');
+});

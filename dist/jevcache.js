@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.7.13
+//@display-name Jevcache v0.7.14
 //@api 3.0
-//@version 0.7.13
+//@version 0.7.14
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.7.13';
+const VERSION = '0.7.14';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -14550,7 +14550,8 @@ async function processRequestTurn(args) {
       !old &&
       (ROUTINE_RESET_REASONS.has(resetReason) ||
         resetReason === 'context_window_shifted' ||
-        resetReason === 'jev_rebase_reset') &&
+        resetReason === 'jev_rebase_reset' ||
+        resetReason === 'baseline_turn_rerolled') &&
       resetReason !== 'lorebook_pool_limit' &&
       !(prev.detectedPostCount > 0 && !detectedPostCount);
     pending = evaluateLorebookPoolTransition(
@@ -15287,6 +15288,7 @@ async function processTurnCore({
         evaluateTailLayoutFn,
         maxJevCalls,
         postBudgetFor,
+        resetReason: 'baseline_turn_rerolled',
         authCooldownActive,
         nowMs,
       });

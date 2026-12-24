@@ -3058,7 +3058,8 @@ export async function processRequestTurn(args) {
       !old &&
       (ROUTINE_RESET_REASONS.has(resetReason) ||
         resetReason === 'context_window_shifted' ||
-        resetReason === 'jev_rebase_reset') &&
+        resetReason === 'jev_rebase_reset' ||
+        resetReason === 'baseline_turn_rerolled') &&
       resetReason !== 'lorebook_pool_limit' &&
       !(prev.detectedPostCount > 0 && !detectedPostCount);
     pending = evaluateLorebookPoolTransition(
@@ -3795,6 +3796,7 @@ async function processTurnCore({
         evaluateTailLayoutFn,
         maxJevCalls,
         postBudgetFor,
+        resetReason: 'baseline_turn_rerolled',
         authCooldownActive,
         nowMs,
       });
