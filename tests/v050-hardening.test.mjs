@@ -33,6 +33,7 @@ import {
   multimodalFingerprint,
   partitionMessages,
   partitionPostMessagesByTailPlan,
+  projectHistory,
   extractTailSlotSignature,
   historyTokens,
   resolveChurnKeeps,
@@ -5680,4 +5681,56 @@ test('v0.7.1: tailChurnKey hashes short structural opening tags without altering
     tailChurnKey('system', extractTailSlotSignature({ content: '## A\nbody' })),
     null
   );
+});
+
+test('Stage 2-B: projectHistory recovers overlap_changed via verified plain-slide carry only when DB source hash is unchanged', () => {
+  const sys = { role: 'system', content: 'World rules '.repeat(60) };
+  const makeMsg = (i, content = `History turn ${i} ` + 'detail '.repeat(260)) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    memo: `h${i}`,
+    removable: true,
+    content,
+  });
+  const longAll = Array.from({ length: 28 }, (_, i) => makeMsg(i));
+  const longIds = new Set(longAll.map((m) => m.memo));
+  const longMeta = {
+    allChatIds: longIds,
+    disabledChatIds: new Set(),
+    chatIdToHash: new Map(longAll.map((m) => [m.memo, hashText(m.content)])),
+    chatIdToIndex: new Map(longAll.map((m, i) => [m.memo, i])),
+    storeMessageCount: longAll.length,
+  };
+  const longPrevRaw = [sys, ...longAll.slice(0, 20)];
+  const longPrev = {
+    historyCutoff: { key: 'id:h2', pinned: 0 },
+    lastRawMessages: longPrevRaw,
+    lastRawHash: 'lp-hash',
+    chapterSourceHashes: Object.fromEntries(longAll.slice(0, 20).map((m) => [m.memo, hashText(m.content)])),
+    carriedChapterMemos: [],
+  };
+  const longCurr = [
+    sys,
+    ...longAll.slice(4, 23).map((m) =>
+      m.memo === 'h16' ? { ...m, content: `${m.content} (aged)` } : m
+    ),
+  ];
+
+  // Case 1: front-slide evicts old.key (h2) AND one recent overlapping turn (h16) has display-aged text
+  // with UNCHANGED DB chatIdToHash -> recovers as verified `mixed: 'plain'` cutoff anchor!
+  const rec = projectHistory(longCurr, longCurr, longPrev, longIds, longMeta, 50000, true, 'lc-hash-ok', true);
+  assert.equal(rec.state.historyCutoff?.mixed, 'plain');
+  assert.equal(rec.cutoffDiag?.stop, 'activated');
+  assert.equal(rec.cutoffDiag?.proj?.recoveredOverlap, true);
+  assert.ok(rec.clean.some((m) => m.memo === 'h16' && m.content.includes('(aged)')));
+
+  // Case 2: SAME scenario, but h16's DB source hash ALSO changed (genuine user edit) -> MUST NOT recover!
+  const editedMeta = {
+    ...longMeta,
+    chatIdToHash: new Map(longMeta.chatIdToHash),
+  };
+  editedMeta.chatIdToHash.set('h16', hashText('genuinely edited user/assistant text'));
+  const rej = projectHistory(longCurr, longCurr, longPrev, longIds, editedMeta, 50000, true, 'lc-hash-edit', true);
+  assert.equal(rej.state.historyCutoff, null);
+  assert.equal(rej.cutoffDiag?.stop, 'overlap_changed');
+  assert.equal(rej.cutoffDiag?.proj?.stop, 'source');
 });

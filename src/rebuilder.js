@@ -16,6 +16,7 @@ import {
   DELTA_MSG_NAME,
   TAIL_PLAN_VERSION,
   BASELINE_TAIL_OPT_MIN_TOKENS,
+  DYNAMIC_TAIL_MIN_SLOT_TOKENS,
   historyTokens,
   projectHistory,
   cloneMessage,
@@ -42,6 +43,7 @@ import {
   analyzeShiftedTailSlots,
   analyzeSingleTurnTailSlots,
   extractTailSlotSignature,
+  scoreTailSlotSignature,
   tailChurnKey,
   tailChurnIndices,
   resolveChurnKeeps,
@@ -376,12 +378,12 @@ export function formatDeltaMarkdown(turnLabel, items) {
 
   const lines = [
     `<${DELTA_TAGS.envelope} turn="${turnLabel}" authority="latest_overrides_earlier">`,
-    '> System reference block (NOT spoken by the user). These entries are newly activated or updated context for this turn, relocated here to keep the earlier prompt prefix cacheable. If any entry conflicts with earlier context, ALWAYS treat this block as the current authoritative truth.',
+    '> System reference (not user speech): newly active or updated context relocated for caching. Treat this block as authoritative over earlier conflicts.',
   ];
 
   const hasSupersedes = sortedActive.some((it) => it.mode === 'update' && it.replaces);
   if (hasSupersedes) {
-    lines.push('> Entries with `supersedes` completely replace the referenced earlier entry.');
+    lines.push('> Entries with `supersedes` replace the referenced earlier entry.');
   }
 
   for (const item of sortedActive) {
@@ -398,17 +400,9 @@ export function formatDeltaMarkdown(turnLabel, items) {
       attrs.push('conflict_override="true"');
     }
 
-    const mdMeta = [`ref: ${item.contentLabel}`];
-    if (item.mode === 'update' && item.replaces) {
-      mdMeta.push(`supersedes: ${item.replaces}`);
-    }
-    if (item.strongOverrideWarning) {
-      mdMeta.push('latest overrides earlier');
-    }
-
     lines.push('');
     lines.push(`<${DELTA_TAGS.entry} ${attrs.join(' ')}>`);
-    lines.push(`### [${item.sourceLabel}] (${mdMeta.map((m) => `\`${m}\``).join(', ')})`);
+    lines.push(`### [${item.sourceLabel}]${item.strongOverrideWarning ? ' (override)' : ''}`);
     lines.push(escapeDeltaTagContent(item.text));
     lines.push(`</${DELTA_TAGS.entry}>`);
   }
@@ -417,7 +411,7 @@ export function formatDeltaMarkdown(turnLabel, items) {
     const refs = refItems.map((r) => `\`${r.contentLabel}\` (${r.shortLabel})`).join(', ');
     lines.push('');
     lines.push(`<${DELTA_TAGS.retained}>`);
-    lines.push(`Still active from earlier updates without change (do not discard): ${refs}`);
+    lines.push(`Still active (unchanged): ${refs}`);
     lines.push(`</${DELTA_TAGS.retained}>`);
   }
 
@@ -474,6 +468,24 @@ function partitionSlidingLedgerTurns(ledger, activeTurnIds, currentActiveUserId 
   return { pinnedTurns, anchoredTurns };
 }
 
+export function resolveEffectiveMaxDeltaTokens(settings, budgetCtx = null) {
+  const base = settings?.maxDeltaTokens ?? DEFAULT_SETTINGS.maxDeltaTokens;
+  if (!Number.isFinite(base) || base < 16000) return base;
+  const budget = Number(budgetCtx?.historyBudget);
+  const projected = Number(budgetCtx?.projectedContextTokens);
+  if (
+    !Number.isFinite(budget) ||
+    budget < 100000 ||
+    budgetCtx?.reactiveOnly === true ||
+    !Number.isFinite(projected) ||
+    projected >= budget * 0.95
+  ) {
+    return base;
+  }
+  const bonusCap = Math.min(Math.round(base * 1.2), Math.floor(budget * 0.25));
+  return Math.max(base, bonusCap);
+}
+
 /**
  * Check automatic Epoch Reset (break-even / TTL / integrity / rewrite) conditions BEFORE calling Jev.
  */
@@ -488,6 +500,7 @@ export function evaluatePreJevEpochReset({
   postCountOverride = null,
   shiftedPostInvalidated = false,
   growingShiftBoundary = undefined,
+  historyBudgetContext = null,
   nowMs = Date.now(),
 }) {
   if (!prevScopeState || !prevScopeState.ledger || !Array.isArray(prevScopeState.frozenSentPrefix)) {
@@ -718,8 +731,8 @@ function extractFrozenUserBaseText(frozenSentPrefix, turn) {
   }
 
   // 3. Break-even thresholds: accumulated delta tokens or consecutive frozen turns exceeded
-  const maxDeltaTokens = settings?.maxDeltaTokens ?? 16000;
-  if (ledger.totalDeltaTokens >= maxDeltaTokens && ledger.turns.length > 0) {
+  const maxDeltaTokens = resolveEffectiveMaxDeltaTokens(settings, historyBudgetContext);
+  if (ledger.totalDeltaTokens > maxDeltaTokens && ledger.turns.length > 0) {
     return { shouldReset: true, reason: 'delta_tokens_limit' };
   }
 
@@ -774,7 +787,23 @@ export function evaluatePostJevEpochReset(hunks, decisions, settings) {
         d.action = 'ignore_keep_frozen';
         continue;
       }
-      return { shouldReset: true, reason: 'jev_rebase_reset', hunkId: h?.id };
+      return {
+        shouldReset: true,
+        reason: 'jev_rebase_reset',
+        hunkId: h?.id,
+        diag: {
+          hunkId: h?.id ?? null,
+          source:
+            typeof d.sourceCategory === 'string' &&
+            Object.prototype.hasOwnProperty.call(SOURCE_CATEGORY_LABELS, d.sourceCategory)
+              ? d.sourceCategory
+              : null,
+          changeKind: h?.changeKind || null,
+          actionConf: Number.isFinite(d.actionConfidence) ? Number(d.actionConfidence.toFixed(2)) : null,
+          contradiction: Number.isFinite(d.contradictionProb) ? Number(d.contradictionProb.toFixed(2)) : null,
+          prefixShare: Number.isFinite(h?.prefixShare) ? Number(h.prefixShare.toFixed(4)) : null,
+        },
+      };
     }
     if (d.severeContradiction) {
       severeCount += 1;
@@ -783,7 +812,14 @@ export function evaluatePostJevEpochReset(hunks, decisions, settings) {
   }
 
   if (severeCount >= 2 || rebaseShare >= maxChangeRatio * 0.6) {
-    return { shouldReset: true, reason: 'jev_severe_contradiction' };
+    return {
+      shouldReset: true,
+      reason: 'jev_severe_contradiction',
+      diag: {
+        severeCount,
+        rebaseShare: Number(rebaseShare.toFixed(4)),
+      },
+    };
   }
 
   return { shouldReset: false, reason: null };
@@ -1193,6 +1229,71 @@ function buildFrozenTailSlotsFromPlan(
   }
 
   return { ...part, frozenTailSlots };
+}
+
+function summarizeKeptTailReasons(
+  rawPost,
+  keptOriginalIndices,
+  { activeTailPlan = null, churnKeepIndices = null, activeTurnIndexInPost = -1, chatMessageIds = null, chatMeta = null } = {}
+) {
+  if (!Array.isArray(rawPost) || !Array.isArray(keptOriginalIndices) || keptOriginalIndices.length === 0) {
+    return null;
+  }
+  const explicitKeepSlots = Array.isArray(activeTailPlan?.slots)
+    ? activeTailPlan.slots.filter(
+        (s) =>
+          s &&
+          !s.churnKeep &&
+          !s.locked &&
+          s.action === 'keep_at_tail' &&
+          !(s.unevaluated ?? (s.lockReason === null && s.actionConfidence === undefined))
+      )
+    : [];
+  const counts = {
+    churnKeepTok: 0,
+    explicitKeepTok: 0,
+    assistantLockedTok: 0,
+    activeOrChatTok: 0,
+    unplannedTok: 0,
+  };
+  let any = false;
+  for (const idx of keptOriginalIndices) {
+    const m = rawPost[idx];
+    if (!m) continue;
+    const tok = historyTokens([m]);
+    if (tok < DYNAMIC_TAIL_MIN_SLOT_TOKENS) continue;
+    any = true;
+    if (churnKeepIndices?.has(idx)) {
+      counts.churnKeepTok += tok;
+      continue;
+    }
+    if (
+      idx === activeTurnIndexInPost ||
+      (typeof m.memo === 'string' && chatMessageIds?.has(m.memo)) ||
+      (m.removable === true && !isRemovableMemoryCard(m, chatMeta))
+    ) {
+      counts.activeOrChatTok += tok;
+      continue;
+    }
+    const rawNeg = rawPost.length - idx;
+    const isExplicitKeep = explicitKeepSlots.some((ks) => {
+      if (ks.role && m.role !== ks.role) return false;
+      if (ks.signature?.headText) {
+        return scoreTailSlotSignature(ks.signature, m) >= 0.45;
+      }
+      return rawPost.length === activeTailPlan?.postCount && ks.negOffset === rawNeg;
+    });
+    if (isExplicitKeep) {
+      counts.explicitKeepTok += tok;
+      continue;
+    }
+    if (getTailSlotLockReason(m) === 'assistant_tail_card') {
+      counts.assistantLockedTok += tok;
+      continue;
+    }
+    counts.unplannedTok += tok;
+  }
+  return any ? counts : null;
 }
 
 function countTailSlotKinds(frozenTailSlots) {
@@ -2556,6 +2657,18 @@ export async function processRequestTurn(args) {
           null
         ).poolLimitExceeded
     );
+  const lorebookExtraTokFor = (stateObj) => {
+    if (!isolated || !stateObj) return 0;
+    const tr = transition(
+      {
+        epochId: stateObj.epochId,
+        beforeLastTurn: stateObj,
+        detectedPostCount: stateObj.detectedPostCount,
+      },
+      null
+    );
+    return historyTokens([tr.activeLorebookMsg, tr.newlyPooledMsg].filter(Boolean));
+  };
   const reset = async (reason, previous = null) => {
     const mode = resolvePromotionMode(cfg);
     const fresh = buildResetState(
@@ -2718,6 +2831,14 @@ export async function processRequestTurn(args) {
     };
   }
 
+  const historyBudgetContext =
+    args.hostContextBudget && view.sourceTokens > 0
+      ? {
+          historyBudget: args.hostContextBudget,
+          reactiveOnly: Boolean(view.state.historyBudgetReactiveOnly),
+          projectedContextTokens: view.sourceTokens + (prev?.historyTokenDelta || 0),
+        }
+      : null;
   let result = reason
     ? await reset(reason)
     : await processTurnCore({
@@ -2732,6 +2853,8 @@ export async function processRequestTurn(args) {
         originalMessages: view.original,
         postBudgetFor,
         checkPoolLimitExceeded,
+        lorebookExtraTokFor,
+        historyBudgetContext,
         authCooldownActive: effectiveAuthCooldown,
       });
 
@@ -2920,6 +3043,10 @@ export async function processRequestTurn(args) {
     if (cfg.debugLogging) {
       if (result.outcome === 'auto_rebase' && result.diag?.projectedDeltaTok == null) {
         cutoffDiag.maxDeltaTokens = cfg.maxDeltaTokens ?? DEFAULT_SETTINGS.maxDeltaTokens;
+        const eff = resolveEffectiveMaxDeltaTokens(cfg, historyBudgetContext);
+        if (eff !== cutoffDiag.maxDeltaTokens) {
+          cutoffDiag.effectiveMaxDeltaTokens = eff;
+        }
         cutoffDiag.prevDeltaTok = prev?.ledger?.totalDeltaTokens ?? 0;
       }
       const post = state.lastPostMessages || [];
@@ -3088,6 +3215,10 @@ export async function processRequestTurn(args) {
   const pins = collectPinnedLorebookPoolMessages(oldPool, prefix);
   if (pins.length > 0) {
     prefix.splice(preLen, 0, ...pins);
+    if (cfg.debugLogging) {
+      cutoffDiag.poolRestoredCount = pins.length;
+      cutoffDiag.poolRestoredTok = historyTokens(pins);
+    }
   }
 
   const deferred = [];
@@ -3155,6 +3286,8 @@ async function processTurnCore({
   hookOrderShifted = false,
   postBudgetFor = null,
   checkPoolLimitExceeded = null,
+  lorebookExtraTokFor = null,
+  historyBudgetContext = null,
   scopeKey,
   currRawMessages,
   prevScopeState,
@@ -4171,11 +4304,12 @@ async function processTurnCore({
 
   const keeps = resolveChurnKeeps(currZone.postMessages, workingPrev.tailChurn);
   ctx.churnKeepIndices = keeps.indices;
+  const tailInvalidDiag = {};
   if (tailOptEnabled && (currTailCheckCount || tailPlanPostCount || workingPrev.tailPlan || workingPrev.frozenTailSlots?.length)) {
     if (
       workingPrev.tailPlan &&
       (!hasActiveSlots || !currTailCheckCount ||
-        validateTailPlan(workingPrev.tailPlan, rawList, currTailCheckCount, ctx))
+        validateTailPlan(workingPrev.tailPlan, rawList, currTailCheckCount, ctx, tailInvalidDiag))
     ) {
       // Reuse existing validated Epoch tail layout (0 Jev calls!)
       activeTailPlan = workingPrev.tailPlan;
@@ -4240,6 +4374,9 @@ async function processTurnCore({
           hoistedTailSlots: freshTailKinds.hoistedTailSlots,
           frozenMemorySlots: freshTailKinds.frozenMemorySlots,
           ...(opt.keptTailTokens !== null ? { keptTailTokens: opt.keptTailTokens } : {}),
+          ...(settings?.debugLogging && tailInvalidDiag.reason
+            ? { tailInvalidReason: tailInvalidDiag.reason }
+            : {}),
           jevCallsUsed: opt.jevCallsUsed,
           ...(opt.jevTracker?.stages?.length
             ? { jevStages: opt.jevTracker.stages.map((s) => s.stage) }
@@ -4444,6 +4581,28 @@ async function processTurnCore({
       pinnedSlidingTurns:
         pinnedCount ?? (workingPrev.ledger?.turns || []).filter((t) => t?.pinnedToPrefix).length,
       ...(extraPostPart ? { keptTailTokens: extraPostPart.keptEstimatedTokens } : {}),
+      ...(settings?.debugLogging && extraPostPart
+        ? (() => {
+            const rawPost = currZone.postMessages;
+            const postStartInRaw = rawList.length - (Array.isArray(rawPost) ? rawPost.length : 0);
+            const activeIdxInPost =
+              Number.isInteger(activeUser?.index) && activeUser.index >= postStartInRaw
+                ? activeUser.index - postStartInRaw
+                : -1;
+            const keptTailDiag = summarizeKeptTailReasons(
+              rawPost,
+              extraPostPart.keptOriginalIndices,
+              {
+                activeTailPlan,
+                churnKeepIndices: keeps.indices,
+                activeTurnIndexInPost: activeIdxInPost,
+                chatMessageIds,
+                chatMeta,
+              }
+            );
+            return keptTailDiag ? { keptTailDiag } : {};
+          })()
+        : {}),
       jevCallsUsed,
       ...(jevTracker.stages.length > 0
         ? { jevStages: jevTracker.stages.map((s) => s.stage) }
@@ -4501,6 +4660,7 @@ async function processTurnCore({
       postCountOverride,
       shiftedPostInvalidated,
       growingShiftBoundary,
+      historyBudgetContext,
       nowMs,
     });
     if (preReset.shouldReset) {
@@ -4801,6 +4961,34 @@ async function processTurnCore({
   }
 
   // 7. Pre-Jev automatic Epoch Reset check (saves Call #2 when reset is already required!)
+  const preJevExtraIso =
+    typeof lorebookExtraTokFor === 'function'
+      ? lorebookExtraTokFor(workingPrev)
+      : workingPrev.lastActiveLorebookMsg
+        ? historyTokens([workingPrev.lastActiveLorebookMsg])
+        : 0;
+  const preJevAssembledEst = isSlidingWindow
+    ? historyTokens(workingFrozenPreChat) +
+      historyTokens(
+        collectPinnedLorebookPoolMessages(workingPrev.lorebookPool, workingFrozenPreChat)
+      ) +
+      historyTokens(currZone.chatMessages) +
+      (effectivePrevForReset.ledger?.totalDeltaTokens || 0) +
+      historyTokens(workingPrev.lastPostMessages || []) +
+      preJevExtraIso
+    : historyTokens(workingFrozenSentPrefix) +
+      historyTokens(diffSummary.newTailMessages || []) +
+      historyTokens(workingPrev.lastPostMessages || []) +
+      preJevExtraIso;
+  const preJevBudgetContext = historyBudgetContext
+    ? {
+        ...historyBudgetContext,
+        projectedContextTokens: Math.max(
+          historyBudgetContext.projectedContextTokens,
+          preJevAssembledEst
+        ),
+      }
+    : null;
   const preReset = evaluatePreJevEpochReset({
     prevScopeState: effectivePrevForReset,
     currRawMessages: rawList,
@@ -4812,6 +5000,7 @@ async function processTurnCore({
     postCountOverride,
     shiftedPostInvalidated,
     growingShiftBoundary,
+    historyBudgetContext: preJevBudgetContext,
     nowMs,
   });
 
@@ -5134,6 +5323,7 @@ async function processTurnCore({
         topSystemChars: fresh.topSystemChars || 0,
         hoistedTailSlots: freshTailKinds.hoistedTailSlots,
         frozenMemorySlots: freshTailKinds.frozenMemorySlots,
+        ...(settings?.debugLogging && postReset.diag ? { jevRebaseDiag: postReset.diag } : {}),
       },
     };
   }
@@ -5282,8 +5472,50 @@ async function processTurnCore({
   let refinedDroppedCount = 0;
   const largeDelta = builtDelta.deltaTokens >= 1200 || builtDelta.deltaTokens + keptPostTokens > 1800;
   const maxDeltaTokens = settings?.maxDeltaTokens ?? DEFAULT_SETTINGS.maxDeltaTokens;
+  const extraIsolatedTok =
+    typeof lorebookExtraTokFor === 'function'
+      ? lorebookExtraTokFor(workingPrev)
+      : workingPrev.lastActiveLorebookMsg
+        ? historyTokens([workingPrev.lastActiveLorebookMsg])
+        : 0;
+  const assembledBaseTok = isSlidingWindow
+    ? historyTokens(workingFrozenPreChat) +
+      historyTokens(
+        collectPinnedDynamicTailMessages(
+          activeFrozenTailSlots,
+          hoistToTop,
+          postPart.newlyDynamicNegOffsets
+        ).messages
+      ) +
+      historyTokens(
+        collectPinnedLorebookPoolMessages(workingPrev.lorebookPool, workingFrozenPreChat)
+      ) +
+      historyTokens(currZone.chatMessages) +
+      slidingPinnedTurns.reduce((s, t) => s + (t.tokens || 0) + 4, 0) +
+      slidingAnchoredTurns.reduce((s, t) => s + (t.tokens || 0) + 4, 0) +
+      historyTokens(postPart.dynamicAppendedMessages) +
+      historyTokens(postPart.keptPostMessages) +
+      extraIsolatedTok
+    : historyTokens(workingFrozenSentPrefix) +
+      historyTokens(diffSummary.newTailMessages) +
+      historyTokens(postPart.dynamicAppendedMessages) +
+      historyTokens(postPart.keptPostMessages) +
+      extraIsolatedTok;
+  const effectiveLimitFor = (extraDeltaTokens) => {
+    if (!historyBudgetContext) return maxDeltaTokens;
+    const deltaAdd = Number(extraDeltaTokens) || 0;
+    const projected = Math.max(
+      historyBudgetContext.projectedContextTokens + deltaAdd,
+      assembledBaseTok + (deltaAdd > 0 ? deltaAdd + 4 : 0)
+    );
+    return resolveEffectiveMaxDeltaTokens(settings, {
+      ...historyBudgetContext,
+      projectedContextTokens: projected,
+    });
+  };
   const prevDeltaTok = nextLedger.totalDeltaTokens;
-  const nearLimit = prevDeltaTok + builtDelta.deltaTokens >= maxDeltaTokens * 0.75;
+  const preRefineLimit = effectiveLimitFor(builtDelta.deltaTokens);
+  const nearLimit = prevDeltaTok + builtDelta.deltaTokens >= preRefineLimit * 0.75;
 
   const isDialogue = ({ decision, hunk }) =>
     decision.sourceCategory === 'chat_correction' ||
@@ -5384,15 +5616,16 @@ async function processTurnCore({
 
   let budgetTightenedCount = 0;
   let oversizedMinTok = 0;
-  if (builtDelta.deltaText && prevDeltaTok + builtDelta.deltaTokens > maxDeltaTokens) {
-    const remainingBudget = Math.max(0, maxDeltaTokens - prevDeltaTok);
+  let candLimit = effectiveLimitFor(builtDelta.deltaTokens);
+  if (builtDelta.deltaText && prevDeltaTok + builtDelta.deltaTokens > candLimit) {
     const saved = new Map();
     let candidateDelta = builtDelta;
     let iter = 0;
     const maxIters = Math.max(1, resolvedEntries.length * 4);
-    while (iter < maxIters && prevDeltaTok + candidateDelta.deltaTokens > maxDeltaTokens) {
+    while (iter < maxIters && prevDeltaTok + candidateDelta.deltaTokens > candLimit) {
       iter += 1;
-      const excess = prevDeltaTok + candidateDelta.deltaTokens - maxDeltaTokens;
+      const remainingBudget = Math.max(0, candLimit - prevDeltaTok);
+      const excess = prevDeltaTok + candidateDelta.deltaTokens - candLimit;
       const eligible = [];
       for (const entryIdx of candidateDelta.activeEntryIndices) {
         const entry = resolvedEntries[entryIdx];
@@ -5458,10 +5691,11 @@ async function processTurnCore({
         priorActiveByContentHash,
         tailBaselineRefs
       );
+      candLimit = effectiveLimitFor(candidateDelta.deltaTokens);
     }
     if (
       saved.size > 0 &&
-      prevDeltaTok + candidateDelta.deltaTokens <= maxDeltaTokens &&
+      prevDeltaTok + candidateDelta.deltaTokens <= candLimit &&
       isTightenedDeltaSafe(builtDelta, candidateDelta, resolvedEntries, priorLatestByKey)
     ) {
       builtDelta = candidateDelta;
@@ -5478,6 +5712,7 @@ async function processTurnCore({
   const { turnItems, deltaText, deltaTokens } = builtDelta;
   advanceChurn(postPart, diffSummary.tailSlotStats, builtDelta.deltaTokByNeg);
   const projectedDeltaTok = prevDeltaTok + deltaTokens;
+  const effectiveMaxDeltaTokens = effectiveLimitFor(deltaTokens);
   const deltaDiag = {};
   if ((settings ?? DEFAULT_SETTINGS).debugLogging) {
     let maxBlockTok = 0;
@@ -5488,17 +5723,20 @@ async function processTurnCore({
     }
     Object.assign(deltaDiag, {
       maxDeltaTokens,
+      ...(effectiveMaxDeltaTokens !== maxDeltaTokens ? { effectiveMaxDeltaTokens } : {}),
       prevDeltaTok,
       projectedDeltaTok,
       maxBlockTok,
       ...(budgetTightenedCount > 0 ? { budgetTightenedCount } : {}),
-      ...(oversizedMinTok > 0 && projectedDeltaTok > maxDeltaTokens ? { oversizedMinTok } : {}),
+      ...(oversizedMinTok > 0 && projectedDeltaTok > effectiveMaxDeltaTokens
+        ? { oversizedMinTok }
+        : {}),
     });
   }
   const finalizedJev = finalizeJevTracker(jevTracker);
 
   // Check if adding this delta would cross the break-even token ceiling right now.
-  if (deltaText && projectedDeltaTok > maxDeltaTokens) {
+  if (deltaText && projectedDeltaTok > effectiveMaxDeltaTokens) {
     const fresh = buildResetState(
       scopeKey,
       rawList,

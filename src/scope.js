@@ -2003,7 +2003,11 @@ export function freezeHeavyKeptTailSlots(
  * strictly preserving exact-offset validation for legacy plans without signatures.
  * Transient `dynamicAppend` slots disappearing later never invalidate a valid baseline `tailPlan`.
  */
-export function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = null) {
+export function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = null, diagOut = null) {
+  const fail = (reason) => {
+    if (diagOut) diagOut.reason = reason;
+    return false;
+  };
   if (
     !tailPlan ||
     tailPlan.version !== TAIL_PLAN_VERSION ||
@@ -2013,31 +2017,37 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = nul
     !Number.isInteger(postCount) ||
     postCount <= 0
   ) {
-    return false;
+    return fail('invalid_args');
   }
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
-  if (curr.length <= postCount + 1) return false;
+  if (curr.length <= postCount + 1) return fail('too_short');
   const currPart = partitionMessages(curr, ctx?.chatMessageIds || null, ctx?.chatMeta || null);
   const exceptIdx =
     currPart.fixedPostCount > 0 && currPart.fixedPostCount === postCount ? currPart.chatEnd : -1;
-  if (cutsSystemTurn(curr, postCount, ctx?.chatMessageIds || null, exceptIdx)) return false;
+  if (cutsSystemTurn(curr, postCount, ctx?.chatMessageIds || null, exceptIdx)) {
+    return fail('cuts_system_turn');
+  }
 
   const activeSlots = tailPlan.slots.filter(
     (s) => s && (s.action === 'hoist_static_to_prefix' || s.action === 'freeze_base_and_diff')
   );
-  if (activeSlots.length === 0) return postCount >= tailPlan.postCount;
+  if (activeSlots.length === 0) return postCount >= tailPlan.postCount || fail('post_shrunk');
 
   const hasSignatures = activeSlots.some((s) => Boolean(s.signature?.headText));
   if (!hasSignatures) {
-    if (postCount < tailPlan.postCount || curr.length <= tailPlan.postCount + 1) return false;
+    if (postCount < tailPlan.postCount || curr.length <= tailPlan.postCount + 1) {
+      return fail('post_shrunk');
+    }
     for (const s of activeSlots) {
       if (!Number.isInteger(s.negOffset) || s.negOffset < 1 || s.negOffset > tailPlan.postCount) {
-        return false;
+        return fail('legacy_slot_mismatch');
       }
       const cm = curr[curr.length - s.negOffset];
-      if (!cm || isProtectedTailTurn(cm, s.negOffset, ctx)) return false;
-      if (cm.role !== s.role) return false;
-      if (getTailSlotLockReason(cm) || hasMultimodal(cm) || isContinueMessage(cm) || isNewChatMarker(cm)) return false;
+      if (!cm || isProtectedTailTurn(cm, s.negOffset, ctx)) return fail('legacy_slot_mismatch');
+      if (cm.role !== s.role) return fail('role_changed');
+      if (getTailSlotLockReason(cm) || hasMultimodal(cm) || isContinueMessage(cm) || isNewChatMarker(cm)) {
+        return fail('legacy_slot_mismatch');
+      }
     }
     return true;
   }
@@ -2050,7 +2060,7 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = nul
   // instead of duplicating the frozen `#1 system` copy alongside the live tail copy.
   for (const s of activeSlots) {
     if (matchInfo.matchesByNegOffset.has(s.negOffset)) continue;
-    if (s.reviewAssistant) return false;
+    if (s.reviewAssistant) return fail('review_assistant_missing');
     const lockedStillPresent = postSlice.some(
       (m, idx) =>
         !matchInfo.matchedPostIndices.has(idx) &&
@@ -2058,7 +2068,7 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = nul
         getTailSlotLockReason(m) === 'cache_breakpoint' &&
         (!s.signature?.headText || scoreTailSlotSignature(s.signature, m) >= 0.45)
     );
-    if (lockedStillPresent) return false;
+    if (lockedStillPresent) return fail('cache_breakpoint_added');
     const roleChangedStillPresent = postSlice.some(
       (m, idx) =>
         !matchInfo.matchedPostIndices.has(idx) &&
@@ -2066,7 +2076,7 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = nul
         Boolean(s.signature?.headText) &&
         scoreTailSlotSignature(s.signature, m) >= 0.65
     );
-    if (roleChangedStillPresent) return false;
+    if (roleChangedStillPresent) return fail('role_changed');
   }
 
   if (
@@ -2089,14 +2099,15 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = nul
   const checkTotalWeight =
     matchInfo.baselineActiveCount > 0 ? matchInfo.baselineTotalWeight : matchInfo.totalWeight;
 
-  if (checkMatched === 0) return false;
+  if (checkMatched === 0) return fail('coverage_low');
   if (checkMatched === checkActive) return true;
   // Allow 1-2 transient cards (e.g. conditional lorebook) to disappear without invalidating the
   // entire Epoch tailPlan as long as the majority of frozen slots (>= 50% count AND >= 60% weight)
   // still match cleanly inside `postSlice`.
   return (
-    checkMatched >= Math.ceil(checkActive * 0.5) &&
-    checkMatchedWeight >= checkTotalWeight * 0.6
+    (checkMatched >= Math.ceil(checkActive * 0.5) &&
+      checkMatchedWeight >= checkTotalWeight * 0.6) ||
+    fail('coverage_low')
   );
 }
 
@@ -3524,8 +3535,74 @@ export function projectHistory(
         slide = before.slice(k + shift).every((f, i) => f === slideFp[k + i]);
         if (slide) from = pinned = k;
         else slideStop = 'overlap_changed';
+        if (
+          slideStop === 'overlap_changed' &&
+          old &&
+          !old.mixed &&
+          !old.chapters &&
+          found < 0 &&
+          h.frontTrimmedCount > 0 &&
+          !detectReroll(clean, prev, ids, meta).isReroll &&
+          shape === 4 &&
+          meta?.chatIdToHash instanceof Map &&
+          !prev?.preservedHiddenUsers?.length &&
+          run.some((i) => clean[i].role === 'user') &&
+          run.some((i) => clean[i].role === 'assistant') &&
+          !run.some((i) => looksNumbered(clean[i])) &&
+          !meta.disabledChatIds?.has(activeId) &&
+          !run.some((i) => clean[i].memo === activeId)
+        ) {
+          const recResult = projectNumberedChapters(clean, run, prior, ids, meta, post, {
+            old,
+            found,
+            pinned: old.pinned || 0,
+            reject: (stop, ch, extra) => {
+              proj = { stop, ...(ch != null && { ch }), mode: 'plain', ...(debug ? extra : {}) };
+              return null;
+            },
+            debug,
+            prevSourceHashes,
+            mixed: 'plain',
+            stats: null,
+            prevCarried: prev?.carriedChapterMemos || null,
+          });
+          if (recResult) {
+            const candFp = run.map((i) => messageFingerprint(recResult.messages[i]));
+            const candJ = recResult.end - 1;
+            const candShift = before.length - candJ - 2;
+            const candK = recResult.opening;
+            if (
+              candJ >= 0 &&
+              candShift > 0 &&
+              candJ + 2 < candFp.length &&
+              before.slice(candK + candShift).every((f, i) => f === candFp[candK + i])
+            ) {
+              numbered = recResult.messages;
+              live = recResult.live;
+              carried = recResult.carried;
+              newCarryCount = recResult.newCarryCount;
+              mixed = 'plain';
+              mixedEnd = recResult.end;
+              from = pinned = candK;
+              slideShift = candShift;
+              slide = true;
+              slideStop = null;
+              if (debug) {
+                proj = {
+                  mode: 'plain',
+                  stop: 'ok',
+                  offset: recResult.offset,
+                  exact: recResult.exactMatchCount,
+                  newCarry: recResult.newCarryCount,
+                  priorCarry: carried.length - recResult.newCarryCount,
+                  recoveredOverlap: true,
+                };
+              }
+            }
+          }
+        }
         smallSlide = shortProbe && slide && Boolean(mixed) && Boolean(numbered) &&
-          pinned === 0 && h.frontTrimmedCount === 2 && shift === 2 && before.length === run.length;
+          pinned === 0 && h.frontTrimmedCount === 2 && slideShift === 2 && before.length === run.length;
       }
     } else if (h.growingMarkerShift) {
       slideStop = 'growing_marker';

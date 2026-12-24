@@ -2596,7 +2596,11 @@ test('v0.6.14: scoped wire gaps, late responses, zero bridges and reset', async 
   emit('zero');
   await finish('zero', true);
   emit('again');
-  assert.equal((await finish('again')).wirePrefixCharPct, null);
+  const again = await finish('again');
+  assert.equal(again.wirePrefixCharPct, null);
+  assert.equal(again.prevModelSame, undefined);
+  assert.equal(again.prevCacheRead, undefined);
+  assert.equal(again.prevGapSec, undefined);
   tele.resetScope('A');
   emit('reset');
   assert.equal((await finish('reset')).wirePrefixCharPct, null);
@@ -5028,4 +5032,107 @@ test('v0.7.13-P2-2: pendingWireEntries retain wireSnap for 6-anchor full-prompt 
     assert.equal(d.reason, 'no_matching_fetch_log');
     assert.equal(d.matchDiag.pendingDiag?.ambiguous, 2);
   }
+});
+
+test('Stage 1-B: response.cache_usage logs prevModelSame, prevCacheRead, prevGapSec, and emittedPrefixCharPct gap', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+  let now = 50_000;
+  const advance = (ms) => {
+    now += ms;
+  };
+  const logs = [];
+  const storage = createStorage({});
+  const tele = createCacheTelemetry({
+    api: { getFetchLogs: async () => logs },
+    storage,
+    nowFn: () => now,
+    scheduleFn: queueMicrotask,
+  });
+  t.after(() => tele.dispose());
+  await tele.requestPermission();
+  const latest = async () => {
+    await new Promise((r) => setImmediate(r));
+    return (await storage.getLogs())[0].details;
+  };
+
+  const scopeKey = 'char:diag1b:chat:1';
+  const baseSys = { role: 'system', content: 'A'.repeat(2000) };
+  const turn1 = [baseSys, { role: 'user', content: 'turn 1 question with enough anchor text' }];
+  const turn2 = [baseSys, { role: 'user', content: 'turn 1 question with enough anchor text' }, { role: 'assistant', content: 'reply 1 with enough anchor text' }, { role: 'user', content: 'turn 2 question with enough anchor text' }];
+  const turn3 = [...turn2, { role: 'assistant', content: 'reply 2 with enough anchor text' }, { role: 'user', content: 'turn 3 question with enough anchor text' }];
+  const turn4 = [...turn3, { role: 'assistant', content: 'reply 3 with enough anchor text' }, { role: 'user', content: 'turn 4 question with enough anchor text' }];
+  const turn5 = [...turn4, { role: 'assistant', content: 'reply 4 with enough anchor text' }, { role: 'user', content: 'turn 5 question with enough anchor text' }];
+
+  const send = async (msgs, model, cached, prompt, mutatedWireSys = null) => {
+    tele.observeOutbound({ scopeKey, messages: msgs, outcome: 'relocated' });
+    const wireMsgs = mutatedWireSys ? [{ role: 'system', content: mutatedWireSys }, ...msgs.slice(1)] : msgs;
+    logs.push({
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      status: 200,
+      timestamp: now,
+      body: JSON.stringify({ model, messages: wireMsgs }),
+      response: JSON.stringify({ model, usage: { prompt_tokens: prompt, prompt_tokens_details: { cached_tokens: cached }, completion_tokens: 10 } }),
+    });
+    await tele.scanNow();
+    return latest();
+  };
+
+  const d1 = await send(turn1, 'google/gemini-4-carbon', 900, 1000);
+  assert.equal(d1.prevModelSame, undefined);
+  assert.equal(d1.prevCacheRead, undefined);
+  assert.equal(d1.prevGapSec, undefined);
+
+  advance(12_000);
+  const d2 = await send(turn2, 'google/gemini-4-carbon', 0, 1200);
+  assert.equal(d2.prevModelSame, true);
+  assert.equal(d2.prevCacheRead, true);
+  assert.equal(d2.prevGapSec, 12);
+  assert.equal(d2.emittedPrefixCharPct, undefined);
+
+  advance(5_000);
+  const d3 = await send(turn3, 'google/gemini-helium', 0, 1400, 'B'.repeat(2000));
+  assert.equal(d3.prevModelSame, false);
+  assert.equal(d3.prevCacheRead, false);
+  assert.equal(d3.prevGapSec, 5);
+  assert.ok(typeof d3.emittedPrefixCharPct === 'number' && d3.emittedPrefixCharPct > d3.wirePrefixCharPct);
+
+  advance(7_000);
+  await send(turn4, 'google/gemini-helium', 0, 0);
+
+  advance(3_000);
+  const d5 = await send(turn5, 'google/gemini-helium', 100, 1500);
+  assert.equal(d5.prevModelSame, true);
+  assert.equal(d5.prevCacheRead, false);
+  assert.equal(d5.prevGapSec, 10);
+
+  // Delayed batch scan: two requests logged 90s apart scanned together must report prevGapSec === 90.
+  const scope2 = 'char:diag1b:chat:2';
+  const t1 = now;
+  const t2 = t1 + 90_000;
+  const { room: room2 } = tele.observeOutbound({ scopeKey: scope2, messages: turn1, outcome: 'relocated' });
+  logs.unshift({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    timestamp: t1,
+    body: JSON.stringify({ model: 'google/gemini-4-carbon', messages: turn1 }),
+    response: JSON.stringify({ model: 'google/gemini-4-carbon', usage: { prompt_tokens: 1000, prompt_tokens_details: { cached_tokens: 800 }, completion_tokens: 10 } }),
+  });
+  now = t2;
+  tele.observeOutbound({ scopeKey: scope2, messages: turn2, outcome: 'relocated' });
+  logs.unshift({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    timestamp: t2,
+    body: JSON.stringify({ model: 'google/gemini-4-carbon', messages: turn2 }),
+    response: JSON.stringify({ model: 'google/gemini-4-carbon', usage: { prompt_tokens: 1200, prompt_tokens_details: { cached_tokens: 0 }, completion_tokens: 10 } }),
+  });
+  now = t2 + 20_000;
+  await tele.scanNow();
+  await new Promise((r) => setImmediate(r));
+  const batchEntries = (await storage.getLogs())
+    .filter((l) => l.event === 'response.cache_usage' && l.details.room === room2);
+  const second = batchEntries.find((l) => l.details.promptTokens === 1200)?.details;
+  assert.ok(second, 'expected second batch entry');
+  assert.equal(second.prevGapSec, 90);
 });

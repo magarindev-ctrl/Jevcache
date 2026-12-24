@@ -2699,7 +2699,7 @@ export function createCacheTelemetry({
             return { ok: false, reason: disposed ? 'disposed' : 'disabled', matched: matchedCount };
           }
 
-          const { wire, usage, key, wireSnap } = wireEntries[i];
+          const { wire, usage, key, wireSnap, ts } = wireEntries[i];
           const prev = previousWire.get(att.scopeKey);
           let prior = prev && prev.throughAttempt === att.prevScopeAttempt ? prev.snap : null;
           if (
@@ -2726,20 +2726,47 @@ export function createCacheTelemetry({
           pendingAttempts.delete(att.attempt);
           matchedCount += 1;
 
+          const model = usage.model || wire.model || null;
+          const wireAtMs = Number.isFinite(ts) ? ts : att.startedAt;
           const wireComp = compareOutboundPrefix(prior, wireSnap);
           const advances = !att.reentrantDivergent && (!prev || att.attempt > prev.throughAttempt);
           const nextWireSnap = usage.promptTokens === 0 ? prior : wireSnap;
+          const prevMatched = Boolean(
+            prev && prior && prev.throughAttempt === att.prevScopeAttempt && !att.reentrantDivergent
+          );
+          const prevModelSame =
+            prevMatched && prev.model && model ? prev.model === model : null;
+          const prevCacheRead =
+            prevMatched && typeof prev.hitPct === 'number' ? prev.hitPct > 0 : null;
+          const prevGapSec =
+            prevMatched && Number.isFinite(prev.atMs) && Number.isFinite(wireAtMs)
+              ? Math.max(0, Math.round((wireAtMs - prev.atMs) / 1000))
+              : null;
+          const emittedPrefixCharPct =
+            wireComp.prefixCharPct != null &&
+            att.outbound?.prefixCharPct != null &&
+            att.outbound.prefixCharPct - wireComp.prefixCharPct >= 5
+              ? att.outbound.prefixCharPct
+              : null;
           if (advances) {
+            const isZeroPrompt = usage.promptTokens === 0;
+            const canBridge = isZeroPrompt && prevMatched;
             // A zero-token response bridges consecutive attempts, never a missing wire.
             setBounded(previousWire, att.scopeKey, {
               throughAttempt: att.attempt,
               snap: nextWireSnap,
+              model: isZeroPrompt ? (canBridge ? prev.model : null) : model,
+              hitPct: isZeroPrompt
+                ? (canBridge ? prev.hitPct : null)
+                : usage.evidence === 'reported'
+                  ? usage.hitPct
+                  : null,
+              atMs: isZeroPrompt ? (canBridge ? prev.atMs : null) : wireAtMs,
             }, MAX_SNAPSHOT_ROOMS);
           }
 
           const emittedToWireFirstDiff = computeEmittedToWireFirstDiff(att.snap, wireSnap, wire.format);
 
-          const model = usage.model || wire.model || null;
           const hasBoundIdentity = isDomBadge(att);
           const completedBadge = {
             badgeId: att.badgeId,
@@ -2784,6 +2811,10 @@ export function createCacheTelemetry({
             wirePinCount: wireComp.pinCount,
             ...(wireComp.pinSegs ? { wirePinSegs: wireComp.pinSegs } : {}),
             wirePrefixCharPct: wireComp.prefixCharPct,
+            ...(emittedPrefixCharPct !== null ? { emittedPrefixCharPct } : {}),
+            ...(prevModelSame !== null ? { prevModelSame } : {}),
+            ...(prevCacheRead !== null ? { prevCacheRead } : {}),
+            ...(prevGapSec !== null ? { prevGapSec } : {}),
             wireFirstDiff: wireComp.firstDiff,
             emittedToWireFirstDiff,
           };

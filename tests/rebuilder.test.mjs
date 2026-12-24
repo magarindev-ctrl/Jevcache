@@ -3,9 +3,14 @@ import assert from 'node:assert/strict';
 import { AUTH_ERROR_COOLDOWN_MS, DEFAULT_SETTINGS, hashText } from '../src/config.js';
 import { extractPrefixDiff, findCommonPrefix } from '../src/diff.js';
 import { computeSlotKey } from '../src/profiler.js';
+import { evaluateHunksWithJev } from '../src/jev-client.js';
 import {
   processRequestTurn,
   escapeDeltaTagContent,
+  formatDeltaMarkdown,
+  evaluatePreJevEpochReset,
+  evaluatePostJevEpochReset,
+  resolveEffectiveMaxDeltaTokens,
   validateLedgerIntegrity,
 } from '../src/rebuilder.js';
 import {
@@ -176,7 +181,6 @@ test('Multi-turn byte-exact prefix freezing + Fast Path + update/replaces + ref 
   assert.ok(delta1);
   assert.ok(delta1.content.includes('<turn_context_updates turn="1" authority="latest_overrides_earlier">'));
   assert.ok(delta1.content.includes('<update_entry id="T1-1" category="status_tracker"'));
-  assert.ok(delta1.content.includes('ref: T1-1'));
   assert.ok(delta1.content.includes('HP: 80/100'));
 
   // Turn 3: Status stays HP: 80 -> Fast Path! 0 extra Jev calls, byte-exact match with Turn 2!
@@ -5494,10 +5498,16 @@ test('v0.6.5-B4: Call #3 uses selected memory savings and projected ledger usage
   assert.deepEqual(enough.calls, [[2, 2]]);
   assert.deepEqual((await run(150, 380, { count: 9 })).calls, [[2, 8]]);
 
-  const near = await run(450, 1000, { maxDeltaTokens: 2636, turns: 3 });
+  const near = await run(449, 1000, { maxDeltaTokens: 2504, turns: 3 });
   assert.ok(near.delta < 1200 && near.savings < 350);
-  assert.equal(near.total, 2636 * 0.75);
+  assert.equal(near.total, 1878);
+  assert.equal(near.total, 2504 * 0.75);
   assert.deepEqual(near.calls, [[3, 2]]);
+
+  const below = await run(449, 1000, { maxDeltaTokens: 2505, turns: 3 });
+  assert.equal(below.total, 1878);
+  assert.ok(below.total < 2505 * 0.75);
+  assert.deepEqual(below.calls, []);
 });
 
 test('v0.7.0-H1: invalidating a dynamicAppend tailPlan triggers tail_plan_invalidated rebase instead of duplicating or leaking', async () => {
@@ -10188,6 +10198,695 @@ test('v0.7.13-P2-1: budget-aware lossless memory_summary tightening prefers L1_p
   assert.equal(i1.messages.some((m) => typeof m.content === 'string' && m.content.includes('Ironhaven Port')), true);
   assert.equal(i1.messages.some((m) => typeof m.content === 'string' && m.content.includes('snowing')), true);
   assert.equal(validateLedgerIntegrity(i1.nextScopeState.ledger, null).valid, true);
+});
+
+test('Stage 1-A: formatDeltaMarkdown compacts wrapper and removes redundant heading metadata while preserving semantics', () => {
+  const md = formatDeltaMarkdown(3, [
+    {
+      mode: 'update',
+      contentLabel: 'T3-1',
+      replaces: 'T1-1',
+      sourceCategory: 'status_tracker',
+      sourceLabel: '상태창 · 출처: `<status>`',
+      plainOrigin: '<status>',
+      priority: 1,
+      strongOverrideWarning: true,
+      text: 'HP: 60/100',
+    },
+    {
+      mode: 'full',
+      contentLabel: 'T3-2',
+      sourceCategory: 'lorebook',
+      sourceLabel: '로어북 · 출처: `Cave`',
+      plainOrigin: 'Cave',
+      priority: 0.5,
+      strongOverrideWarning: false,
+      text: 'Cold cavern.',
+    },
+    {
+      mode: 'ref',
+      contentLabel: 'T2-1',
+      shortLabel: '기억 · 요약',
+    },
+  ]);
+
+  assert.ok(md.includes('<turn_context_updates turn="3" authority="latest_overrides_earlier">'));
+  assert.ok(md.includes('> System reference (not user speech): newly active or updated context relocated for caching.'));
+  assert.ok(md.includes('> Entries with `supersedes` replace the referenced earlier entry.'));
+  assert.ok(md.includes('id="T3-1" category="status_tracker" origin="&lt;status&gt;" priority="normal" supersedes="T1-1" conflict_override="true"'));
+  assert.ok(md.includes('### [상태창 · 출처: `<status>`] (override)'));
+  assert.ok(md.includes('### [로어북 · 출처: `Cave`]\n'));
+  assert.ok(!md.includes('`ref: T3-1`'));
+  assert.ok(!md.includes('`supersedes: T1-1`'));
+  assert.ok(md.includes('<retained_references>\nStill active (unchanged): `T2-1` (기억 · 요약)\n</retained_references>'));
+  assert.ok(md.includes('</turn_context_updates>'));
+});
+
+test('Stage 1-B: evaluatePostJevEpochReset and validateTailPlan expose zero-PII diagnostic reasons', () => {
+  const rebase = evaluatePostJevEpochReset(
+    [{ id: 'msg_1_hunk_0', changeKind: 'modified', prefixShare: 0.12345 }],
+    [{ action: 'rebase_reset', sourceCategory: 'system_directive', actionConfidence: 0.716, contradictionProb: 0.614 }],
+    DEFAULT_SETTINGS
+  );
+  assert.equal(rebase.shouldReset, true);
+  assert.equal(rebase.reason, 'jev_rebase_reset');
+  assert.deepEqual(rebase.diag, {
+    hunkId: 'msg_1_hunk_0',
+    source: 'system_directive',
+    changeKind: 'modified',
+    actionConf: 0.72,
+    contradiction: 0.61,
+    prefixShare: 0.1235,
+  });
+
+  const severe = evaluatePostJevEpochReset(
+    [{ id: 'a', prefixShare: 0.05 }, { id: 'b', prefixShare: 0.06 }],
+    [
+      { action: 'relocate_to_tail', severeContradiction: true },
+      { action: 'relocate_to_tail', severeContradiction: true },
+    ],
+    DEFAULT_SETTINGS
+  );
+  assert.equal(severe.reason, 'jev_severe_contradiction');
+  assert.deepEqual(severe.diag, { severeCount: 2, rebaseShare: 0.11 });
+
+  const d1 = {};
+  assert.equal(validateTailPlan(null, [], 0, null, d1), false);
+  assert.equal(d1.reason, 'invalid_args');
+
+  const d2 = {};
+  const plan = {
+    version: 1,
+    postCount: 2,
+    slots: [
+      {
+        slotIdx: 0,
+        negOffset: 2,
+        role: 'system',
+        action: 'freeze_base_and_diff',
+        signature: { headText: '[Memory] old unique header block text', chars: 1200 },
+      },
+    ],
+  };
+  const raw = [
+    { role: 'system', content: 'Root rules' },
+    { role: 'user', content: 'Hello', memo: 'u1', removable: true },
+    { role: 'system', content: '[Memory] old unique header block text', cachePoint: true },
+    { role: 'user', content: 'Footer' },
+  ];
+  assert.equal(validateTailPlan(plan, raw, 2, { chatMessageIds: new Set(['u1']) }, d2), false);
+  assert.equal(d2.reason, 'cache_breakpoint_added');
+
+  const d3 = {};
+  const rawRole = [...raw.slice(0, 2), { role: 'user', content: '[Memory] old unique header block text' }, raw[3]];
+  assert.equal(validateTailPlan(plan, rawRole, 2, { chatMessageIds: new Set(['u1']) }, d3), false);
+  assert.equal(d3.reason, 'role_changed');
+});
+
+test('Stage 2-A: resolveEffectiveMaxDeltaTokens grants bounded +20% headroom only on healthy large-budget contexts', () => {
+  const s28 = { maxDeltaTokens: 28000 };
+  const s12 = { maxDeltaTokens: 12000 };
+  assert.equal(resolveEffectiveMaxDeltaTokens(s28, null), 28000);
+  assert.equal(resolveEffectiveMaxDeltaTokens(s28, { historyBudget: 90000, projectedContextTokens: 50000 }), 28000);
+  assert.equal(resolveEffectiveMaxDeltaTokens(s28, { historyBudget: 200000, projectedContextTokens: 150000, reactiveOnly: true }), 28000);
+  assert.equal(resolveEffectiveMaxDeltaTokens(s28, { historyBudget: 200000, projectedContextTokens: 190000 }), 28000);
+  assert.equal(resolveEffectiveMaxDeltaTokens(s12, { historyBudget: 200000, projectedContextTokens: 100000 }), 12000);
+  // Healthy 200k budget below 95%: +20% = 33600 (<= 25% of 200k = 50000)
+  assert.equal(resolveEffectiveMaxDeltaTokens(s28, { historyBudget: 200000, projectedContextTokens: 150000 }), 33600);
+  // Capped at 25% of budget when base * 1.2 exceeds it (120k * 0.25 = 30k < 33.6k)
+  assert.equal(resolveEffectiveMaxDeltaTokens(s28, { historyBudget: 120000, projectedContextTokens: 80000 }), 30000);
+});
+
+test('Stage 2-A: end-to-end healthy 200k budget avoids premature delta_tokens_limit_projected between base and base*1.2', async () => {
+  const rules = (n) => `World Rules.\n${'Static guide. '.repeat(200)}\nState: turn-${n}`;
+  const makeTurns = (k) =>
+    Array.from({ length: k }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      memo: `m${i}`,
+      removable: true,
+      content: `Dialogue turn ${i}`,
+    }));
+  const largeDeltaBody = 'Long updated world status record. '.repeat(500);
+  const run = async (prevScopeState, n, maxDeltaTokens, hostContextBudget, { bigUpdate = false, turnSuffix = '' } = {}) => {
+    const chat = makeTurns(n);
+    const ids = new Set(chat.map((c) => c.memo));
+    const sysContent = bigUpdate
+      ? `World Rules.\n${'Static guide. '.repeat(200)}\n<status>\n${largeDeltaBody}${turnSuffix}\n</status>`
+      : rules(n);
+    return processRequestTurn({
+      scopeKey: 'stage2a-headroom',
+      prevScopeState,
+      currRawMessages: [{ role: 'system', content: sysContent }, ...chat],
+      chatMessageIds: ids,
+      hostContextBudget,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        tailOptimizationEnabled: false,
+        adaptiveTailRefinement: false,
+        maxDeltaTokens,
+        debugLogging: true,
+      },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ boundaryLevel: 'L2_section', sourceCategory: 'status_tracker' }),
+      nowMs: 1000 + n * 1000,
+    });
+  };
+
+  // Establish baseline with large static prefix so the ~17k delta stays under maxChangeRatio (0.30)
+  const filler = 'Delta status line. '.repeat(3500);
+  const staticPad = 'Static lorebook reference sentence for ratio stability. '.repeat(6000);
+  const t0 = await processRequestTurn({
+    scopeKey: 'stage2a-e2e',
+    prevScopeState: null,
+    currRawMessages: [{ role: 'system', content: `${staticPad}\n<status>\nInit.\n</status>` }, ...makeTurns(1)],
+    chatMessageIds: new Set(['m0']),
+    hostContextBudget: 200000,
+    settings: { ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, adaptiveTailRefinement: false, maxDeltaTokens: 16000, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ boundaryLevel: 'L2_section', sourceCategory: 'status_tracker' }),
+    nowMs: 1000,
+  });
+  const t1 = await processRequestTurn({
+    scopeKey: 'stage2a-e2e',
+    prevScopeState: t0.nextScopeState,
+    currRawMessages: [{ role: 'system', content: `${staticPad}\n<status>\n${filler}\n</status>` }, ...makeTurns(3)],
+    chatMessageIds: new Set(['m0', 'm1', 'm2']),
+    hostContextBudget: 200000,
+    settings: { ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, adaptiveTailRefinement: false, maxDeltaTokens: 16000, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ boundaryLevel: 'L2_section', sourceCategory: 'status_tracker' }),
+    nowMs: 2000,
+  });
+  // First delta sits in (16000, 19200]
+  assert.ok(t1.diag.projectedDeltaTok > 16000 && t1.diag.projectedDeltaTok <= 19200, `expected projectedDeltaTok in (16000, 19200], got ${t1.diag.projectedDeltaTok}`);
+  assert.equal(t1.outcome, 'relocated');
+  assert.equal(t1.diag.effectiveMaxDeltaTokens, 19200);
+
+  // Without a 100k+ budget, the exact same delta triggers delta_tokens_limit_projected at 16000
+  const t1NoBudget = await processRequestTurn({
+    scopeKey: 'stage2a-e2e-nobudget',
+    prevScopeState: t0.nextScopeState,
+    currRawMessages: [{ role: 'system', content: `${staticPad}\n<status>\n${filler}\n</status>` }, ...makeTurns(3)],
+    chatMessageIds: new Set(['m0', 'm1', 'm2']),
+    hostContextBudget: 80000,
+    settings: { ...DEFAULT_SETTINGS, tailOptimizationEnabled: false, adaptiveTailRefinement: false, maxDeltaTokens: 16000, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ boundaryLevel: 'L2_section', sourceCategory: 'status_tracker' }),
+    nowMs: 2000,
+  });
+  assert.equal(t1NoBudget.outcome, 'auto_rebase');
+  assert.equal(t1NoBudget.reason, 'delta_tokens_limit_projected');
+  void run;
+});
+
+test('Stage 1-B: buildDiag emits keptTailDiag for large kept post slots', async () => {
+  const bigCard = 'Long kept assistant card. '.repeat(200);
+  const turns = [
+    { role: 'user', memo: 'u0', removable: true, content: 'Start' },
+    { role: 'assistant', memo: 'a0', removable: true, content: 'Reply' },
+    { role: 'user', memo: 'u1', removable: true, content: 'Next' },
+  ];
+  const makeRaw = (n, hp) => [
+    { role: 'system', content: `${LONG_STATIC_SYSTEM}\nHP=${hp}` },
+    ...turns.slice(0, n),
+    { role: 'assistant', content: bigCard },
+  ];
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    tailOptimizationEnabled: true,
+    adaptiveTailRefinement: false,
+    debugLogging: true,
+  };
+  const r0 = await processRequestTurn({
+    scopeKey: 'kept-tail-diag',
+    prevScopeState: null,
+    currRawMessages: makeRaw(1, 100),
+    chatMessageIds: new Set(['u0']),
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'kept-tail-diag',
+    prevScopeState: r0.nextScopeState,
+    currRawMessages: makeRaw(3, 80),
+    chatMessageIds: new Set(['u0', 'a0', 'u1']),
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.ok(r1.diag.keptTailDiag);
+  assert.ok(r1.diag.keptTailDiag.assistantLockedTok >= 400);
+  assert.equal(r1.diag.keptTailDiag.churnKeepTok, 0);
+});
+
+test('Astra M1: shrinking frozen memory card revokes headroom when actual assembled prompt hits 95% of budget', async () => {
+  const makeTurns = (n) =>
+    Array.from({ length: n }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      memo: `m${i}`,
+      removable: true,
+      content: `Dialogue turn ${i} `.padEnd(45, 'd'),
+    }));
+  const sys = (loc, weather, rainCount) => [
+    { role: 'system', content: 'Static instructions and character descriptions. '.repeat(4450) },
+    {
+      role: 'system',
+      content:
+        '<memory>\n' +
+        'A long entry about a quest. '.repeat(1100) +
+        `\n\nLocation: ${loc} ` +
+        'Recent activity for this character. '.repeat(180) +
+        '\n\nAdditional context line.\n</memory>',
+    },
+    {
+      role: 'system',
+      content:
+        '<memory>\n' +
+        'Another long entry about lore. '.repeat(400) +
+        `\n\nWeather: ${weather} ` +
+        'Rain swept the city. '.repeat(rainCount) +
+        '\n\n' +
+        'Additional information. '.repeat(120) +
+        '\n</memory>',
+    },
+  ];
+  const run = async (prev, n, loc, weather, rainCount) => {
+    const chat = makeTurns(n);
+    const ids = new Set(chat.map((m) => m.memo));
+    const currRawMessages = [...sys(loc, weather, rainCount), ...chat];
+    const res = await processRequestTurn({
+      scopeKey: 'astra-m1',
+      prevScopeState: prev,
+      currRawMessages,
+      chatMessageIds: ids,
+      chatMeta: {
+        storeMessageCount: chat.length,
+        allChatIds: ids,
+        disabledChatIds: new Set(),
+        chatIdToHash: new Map(chat.map((m) => [m.memo, hashText(m.content)])),
+        chatIdToIndex: new Map(chat.map((m, i) => [m.memo, i])),
+      },
+      hostContextBudget: 100000,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        tailOptimizationEnabled: false,
+        adaptiveTailRefinement: false,
+        debugLogging: true,
+      },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ boundaryLevel: 'L2_section', sourceCategory: 'status_tracker' }),
+      nowMs: 1000 * n,
+    });
+    return { res, currRawMessages };
+  };
+  const { res: t0 } = await run(null, 1, 'City', 'Cloudy', 2200);
+  const { res: t1 } = await run(t0.nextScopeState, 3, 'Beach', 'Cloudy', 2200);
+  const { res: t2, currRawMessages: t2Raw } = await run(t1.nextScopeState, 5, 'Beach', 'Sunny', 800);
+  const newDelta = t2.diag.projectedDeltaTok - t1.nextScopeState.ledger.totalDeltaTokens;
+  const naiveProj = historyTokens(t2Raw) + (t1.nextScopeState.historyTokenDelta || 0) + newDelta;
+  assert.ok(naiveProj < 95000, `naive projection ${naiveProj} should be below 95% of 100k budget`);
+  assert.ok(historyTokens(t1.messages) + newDelta > 100000, 'actual assembled prompt would exceed 100k budget if relocated');
+  assert.ok(t2.diag.projectedDeltaTok > 16000 && t2.diag.projectedDeltaTok <= 19200);
+  assert.equal(t2.outcome, 'auto_rebase');
+  assert.equal(t2.reason, 'delta_tokens_limit_projected');
+  assert.equal(t2.diag.effectiveMaxDeltaTokens, undefined);
+  assert.ok(historyTokens(t2.messages) <= 100000);
+});
+
+test('Astra M1-b: simultaneous memory shrink and dynamic lorebook activation revokes headroom to stay within budget', async () => {
+  const makeTurns = (n) =>
+    Array.from({ length: n }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      memo: `m${i}`,
+      removable: true,
+      content: `Dialogue turn ${i} `.padEnd(i % 2 ? 1100 : 48, 'd'),
+    }));
+  const archive = (loc, size, pad = 3930) => [
+    'Static instructions and character descriptions. '.repeat(pad),
+    '<memory>\n' +
+      'A long entry about a quest. '.repeat(980) +
+      `\n\nLocation: ${loc} ` +
+      'Recent activity for this character. '.repeat(200) +
+      '\n\nAdditional context line.\n</memory>',
+    '<memory>\n' +
+      'A recap of the previous session. '.repeat(3500).slice(0, Math.round(3.8 * size)) +
+      '\n</memory>',
+  ];
+  const entries = ['Dragon', 'Knight', 'Castle', 'Raven'].map((tag) => ({
+    id: tag,
+    comment: tag,
+    key: tag,
+    alwaysActive: false,
+    content: (
+      `[${tag} Lorebook Entry] The ancient guild of ${tag} guards the eastern sea routes with strict maritime treaties and lantern beacons across every cliffside tower.\n`
+    )
+      .repeat(41)
+      .trim(),
+  }));
+  const run = async (prev, n, loc, size, activateLore) => {
+    const chat = makeTurns(n);
+    const ids = new Set(chat.map((m) => m.memo));
+    const sys = [
+      ...archive(loc, size),
+      ...(activateLore ? entries.map((e) => e.content) : []),
+    ].map((content) => ({ role: 'system', content }));
+    return processRequestTurn({
+      scopeKey: 'astra-m1b',
+      prevScopeState: prev,
+      currRawMessages: [...sys, ...chat],
+      chatMessageIds: ids,
+      chatMeta: {
+        storeMessageCount: chat.length,
+        allChatIds: ids,
+        disabledChatIds: new Set(),
+        chatIdToHash: new Map(chat.map((m) => [m.memo, hashText(m.content)])),
+        chatIdToIndex: new Map(chat.map((m, i) => [m.memo, i])),
+      },
+      lorebookEntries: entries,
+      hostContextBudget: 100000,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging: true,
+      },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ boundaryLevel: 'L2_section', sourceCategory: 'memory_summary' }),
+      nowMs: 1000 * n,
+    });
+  };
+  const t0 = await run(null, 19, 'City', 15200, false);
+  const t1 = await run(t0.nextScopeState, 21, 'Beach', 15200, false);
+  const t2 = await run(t1.nextScopeState, 23, 'Beach', 8000, true);
+  assert.equal(t2.outcome, 'auto_rebase');
+  assert.equal(t2.reason, 'delta_tokens_limit_projected');
+  assert.equal(t2.diag.effectiveMaxDeltaTokens, undefined);
+  assert.ok(historyTokens(t2.messages) <= 100000);
+});
+
+test('Astra M1-c: dynamic lorebook deactivation does not count stale previous active lorebook into pre-Jev reset', async () => {
+  const makeTurns = (n) =>
+    Array.from({ length: n }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      memo: `m${i}`,
+      removable: true,
+      content: `Dialogue turn ${i} `.padEnd(i % 2 ? (i === 23 ? 2700 : 1100) : 48, 'd'),
+    }));
+  const archive = (loc, size, hp, swapRecap = false, pad = 3930) => {
+    const cards = [
+      'Static instructions and character descriptions. '.repeat(pad) + `\n<status>\nHP: ${hp}\n</status>`,
+      '<memory>\n' +
+        'A long entry about a quest. '.repeat(980) +
+        `\n\nLocation: ${loc} ` +
+        'Recent activity for this character. '.repeat(200) +
+        '\n\nAdditional context line.\n</memory>',
+      '<memory>\n' +
+        'A recap of the previous session. '.repeat(3500).slice(0, Math.round(3.8 * size)) +
+        '\n</memory>',
+    ];
+    if (swapRecap) cards[2] = cards[2].replace('A recap', 'A story');
+    return cards;
+  };
+  const entries = ['Dragon', 'Knight', 'Castle', 'Raven'].map((tag) => ({
+    id: tag,
+    comment: tag,
+    key: tag,
+    alwaysActive: false,
+    content: (
+      `[${tag} Lorebook Entry] The ancient guild of ${tag} guards the eastern sea routes with strict maritime treaties and lantern beacons across every cliffside tower.\n`
+    )
+      .repeat(41)
+      .trim(),
+  }));
+  const run = async (prev, n, loc, hp, { swapRecap = false, activateLore = false, budget = 100000 } = {}) => {
+    const chat = makeTurns(n);
+    const ids = new Set(chat.map((m) => m.memo));
+    const sys = [
+      ...archive(loc, 8000, hp, swapRecap),
+      ...(activateLore ? entries.map((e) => e.content) : []),
+    ].map((content) => ({ role: 'system', content }));
+    return processRequestTurn({
+      scopeKey: 'astra-m1c',
+      prevScopeState: prev,
+      currRawMessages: [...sys, ...chat],
+      chatMessageIds: ids,
+      chatMeta: {
+        storeMessageCount: chat.length,
+        allChatIds: ids,
+        disabledChatIds: new Set(),
+        chatIdToHash: new Map(chat.map((m) => [m.memo, hashText(m.content)])),
+        chatIdToIndex: new Map(chat.map((m, i) => [m.memo, i])),
+      },
+      lorebookEntries: entries,
+      hostContextBudget: budget,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging: true,
+      },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ boundaryLevel: 'L2_section', sourceCategory: 'memory_summary' }),
+      nowMs: 1000 * n,
+    });
+  };
+  const t0 = await run(null, 19, 'City', 98);
+  const t1 = await run(t0.nextScopeState, 21, 'Beach', 98);
+  const t2 = await run(t1.nextScopeState, 23, 'Beach', 98, { swapRecap: true, activateLore: true });
+  assert.equal(t2.outcome, 'relocated');
+  assert.ok(t2.diag.projectedDeltaTok > 16000 && t2.diag.projectedDeltaTok <= 19200);
+  const t3 = await run(t2.nextScopeState, 25, 'Beach', 99, { swapRecap: true, activateLore: false });
+  assert.equal(t3.outcome, 'relocated');
+  assert.equal(t3.prefixPreserved, true);
+  assert.ok(historyTokens(t3.messages) < 95000);
+});
+
+test('Astra M2: sourceCategory allowlist blocks prompt text from entering jevRebaseDiag.source', async () => {
+  const secret = 'Mira met Theo at the pier';
+  const res = await evaluateHunksWithJev({
+    hunks: [
+      {
+        id: 'h0',
+        changeKind: 'modified',
+        messageIndex: 0,
+        prefixShare: 0.05,
+        afterPreview: secret,
+        candidates: [{ level: 'L2_section', text: secret, start: 0, end: 1 }],
+        hints: {},
+      },
+    ],
+    settings: { ...DEFAULT_SETTINGS },
+    apiKey: 'sk-or-v1-test',
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        answers: {
+          h0_action: { choice: 'rebase_reset', confidence: 0.95 },
+          h0_source: { choice: secret, confidence: 0.9 },
+        },
+      }),
+    }),
+  });
+  assert.equal(res.decisions[0].sourceCategory, 'other_dynamic');
+
+  const direct = evaluatePostJevEpochReset(
+    [{ id: 'h0', changeKind: 'modified', prefixShare: 0.05 }],
+    [
+      {
+        action: 'rebase_reset',
+        actionConfidence: 0.95,
+        sourceCategory: secret,
+        contradictionProb: 0.2,
+      },
+    ],
+    DEFAULT_SETTINGS
+  );
+  assert.equal(direct.shouldReset, true);
+  assert.equal(direct.diag.source, null);
+});
+
+test('Astra m3: tightening loop recalculates effective limit as candidate shrinks below 95% budget', async () => {
+  const makeTurns = (n) =>
+    Array.from({ length: n }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      memo: `m${i}`,
+      removable: true,
+      content: `Dialogue turn ${i} `.padEnd(45, 'd'),
+    }));
+  const sys = (loc, weather) => [
+    { role: 'system', content: 'Static instructions and character descriptions. '.repeat(4350) },
+    {
+      role: 'system',
+      content:
+        '<memory>\n' +
+        'A long entry about a quest. '.repeat(1300) +
+        `\n\nLocation: ${loc} ` +
+        'Recent activity for this character. '.repeat(220) +
+        '\n\nAdditional context line.\n</memory>',
+    },
+    {
+      role: 'system',
+      content:
+        '<memory>\n' +
+        'Another long entry about lore. '.repeat(550) +
+        `\n\nWeather: ${weather} ` +
+        'Rain swept the city. '.repeat(910) +
+        '\n\n' +
+        'Additional information. '.repeat(200) +
+        '\n</memory>',
+    },
+  ];
+  const run = async (prev, n, loc, weather, level = 'L2_section') => {
+    const chat = makeTurns(n);
+    const ids = new Set(chat.map((m) => m.memo));
+    return processRequestTurn({
+      scopeKey: 'astra-m3',
+      prevScopeState: prev,
+      currRawMessages: [...sys(loc, weather), ...chat],
+      chatMessageIds: ids,
+      chatMeta: {
+        storeMessageCount: chat.length,
+        allChatIds: ids,
+        disabledChatIds: new Set(),
+        chatIdToHash: new Map(chat.map((m) => [m.memo, hashText(m.content)])),
+        chatIdToIndex: new Map(chat.map((m, i) => [m.memo, i])),
+      },
+      hostContextBudget: 100000,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        tailOptimizationEnabled: false,
+        adaptiveTailRefinement: false,
+        debugLogging: true,
+      },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ boundaryLevel: level, sourceCategory: 'memory_summary' }),
+      nowMs: 1000 * n,
+    });
+  };
+  const t0 = await run(null, 1, 'City', 'Cloudy');
+  const t1 = await run(t0.nextScopeState, 3, 'Beach', 'Cloudy');
+  const t2 = await run(t1.nextScopeState, 5, 'Beach', 'Sunny', 'L2_section');
+  assert.equal(t2.outcome, 'relocated');
+  assert.ok(t2.diag.budgetTightenedCount >= 1);
+  assert.ok(historyTokens(t2.messages) < 95000);
+  assert.equal(t2.diag.effectiveMaxDeltaTokens, 19200);
+});
+
+test('Astra m4: evaluatePreJevEpochReset matches inclusive limit semantics at exact effective ceiling', () => {
+  const raw = [
+    { role: 'system', content: 'rules' },
+    { role: 'user', memo: 'u0', removable: true, content: 'hi' },
+  ];
+  const baseState = {
+    frozenSentPrefix: raw,
+    lastRawMessages: raw,
+    lastRawHash: 'h',
+    createdAtMs: 1000,
+    lastRequestAtMs: 1000,
+    ledger: {
+      version: 1,
+      turns: [{ id: 'u0', tokens: 19200, text: 'd' }],
+      totalDeltaTokens: 19200,
+      frozenTurnCount: 1,
+    },
+  };
+  const budgetCtx = { historyBudget: 200000, projectedContextTokens: 100000, reactiveOnly: false };
+  const atLimit = evaluatePreJevEpochReset({
+    prevScopeState: baseState,
+    currRawMessages: raw,
+    settings: { ...DEFAULT_SETTINGS, maxDeltaTokens: 16000 },
+    historyBudgetContext: budgetCtx,
+    nowMs: 2000,
+  });
+  assert.equal(atLimit.shouldReset, false);
+
+  const overLimit = evaluatePreJevEpochReset({
+    prevScopeState: {
+      ...baseState,
+      ledger: { ...baseState.ledger, totalDeltaTokens: 19201 },
+    },
+    currRawMessages: raw,
+    settings: { ...DEFAULT_SETTINGS, maxDeltaTokens: 16000 },
+    historyBudgetContext: budgetCtx,
+    nowMs: 2000,
+  });
+  assert.equal(overLimit.shouldReset, true);
+  assert.equal(overLimit.reason, 'delta_tokens_limit');
+});
+
+test('Astra m5: keptTailDiag classifies explicitly kept interior assistant cards under explicitKeepTok', async () => {
+  const rulesCard = `[Rules]\n${'Core formatting directive line. '.repeat(80)}`;
+  const card1 = `[Log A]\n${'Recorded assistant summary line A. '.repeat(160)}`;
+  const card2 = `[Log B]\n${'Recorded assistant summary line B. '.repeat(160)}`;
+  const turns = [
+    { role: 'user', memo: 'u0', removable: true, content: 'Start' },
+    { role: 'assistant', memo: 'a0', removable: true, content: 'Reply' },
+    { role: 'user', memo: 'u1', removable: true, content: 'Next' },
+  ];
+  const ids = new Set(turns.map((t) => t.memo));
+  const makeChatMeta = (list) => ({
+    allChatIds: ids,
+    storeMessageCount: list.length,
+    storeTurnFingerprints: new Set(list.map((m) => `${m.role}\0${m.content.trim()}`)),
+  });
+  const makeRaw = (n, hp) => [
+    { role: 'system', content: `${LONG_STATIC_SYSTEM}\nHP=${hp}` },
+    ...turns.slice(0, n),
+    { role: 'system', content: rulesCard },
+    { role: 'assistant', content: card1 },
+    { role: 'system', content: 'Cue note' },
+    { role: 'assistant', content: card2 },
+    { role: 'user', content: 'Continue prompt directive' },
+  ];
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    tailOptimizationEnabled: true,
+    adaptiveTailRefinement: false,
+    debugLogging: true,
+  };
+  const mockLayout = async ({ candidateSlots }) => ({
+    ok: true,
+    decisions: candidateSlots.map((s) => ({
+      negOffset: s.negOffset,
+      slotIdx: s.slotIdx,
+      action: 'keep_at_tail',
+      hoistRole: 'keep_role',
+      actionConfidence: 0.95,
+      recencyProb: 0.8,
+      riskLevel: 'high',
+      riskConfidence: 0.9,
+    })),
+    callCount: 1,
+  });
+  const r0 = await processRequestTurn({
+    scopeKey: 'kept-tail-explicit-assistant',
+    prevScopeState: null,
+    currRawMessages: makeRaw(1, 100),
+    chatMessageIds: new Set(['u0']),
+    chatMeta: makeChatMeta(turns.slice(0, 1)),
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'kept-tail-explicit-assistant',
+    prevScopeState: r0.nextScopeState,
+    currRawMessages: makeRaw(3, 80),
+    chatMessageIds: ids,
+    chatMeta: makeChatMeta(turns),
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    evaluateTailLayoutFn: mockLayout,
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.ok(r1.diag.keptTailDiag);
+  assert.ok(r1.diag.keptTailDiag.explicitKeepTok >= 2400, `expected explicitKeepTok >= 2400, got ${JSON.stringify(r1.diag.keptTailDiag)}`);
+  assert.equal(r1.diag.keptTailDiag.assistantLockedTok, 0);
 });
 
 

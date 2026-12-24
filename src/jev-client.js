@@ -583,7 +583,12 @@ export function interpretHunkDecision(hunk, answers, index, settings) {
     }
   }
 
-  const sourceCategory = sourceAns?.choice || (hunk.hints?.matchedLorebook ? 'lorebook' : 'other_dynamic');
+  const rawSourceChoice = typeof sourceAns?.choice === 'string' ? sourceAns.choice : '';
+  const sourceCategory = Object.prototype.hasOwnProperty.call(SOURCE_CRITERIA, rawSourceChoice)
+    ? rawSourceChoice
+    : hunk.hints?.matchedLorebook
+      ? 'lorebook'
+      : 'other_dynamic';
   const sourceConfidence = Number(sourceAns?.confidence ?? 0);
 
   const contradictionProb = Number(contradictionAns?.noul ?? 0);

@@ -3236,3 +3236,33 @@ test('P3: baseline_turn_rerolled preserves verified unchanged lorebook pool entr
   assert.equal(next.diag.lorebookPoolRefs, 3);
   assert.equal(next.diag.lorebookPoolPromoted, 1, 'only newly stabilized mutated Gamma promotes on the next turn');
 });
+
+test('Stage 1-B: debugLogging emits poolRestoredCount and poolRestoredTok when pinned pool splices back in sliding window', async () => {
+  const bigLore = makeLargeLoreText('SilverOrderDiag', 40);
+  const lorebookEntries = [
+    { id: 'lb-silver-diag', comment: 'Silver Order Diag', key: 'silver', content: bigLore, alwaysActive: false },
+  ];
+  const settings = makeSettings({ lorebookPoolMinTokens: 200, debugLogging: true });
+  const sysMsg = { role: 'system', content: 'Campaign core instructions.' };
+  const turns = [
+    { role: 'user', memo: 'u1', removable: true, content: 'turn 1' },
+    { role: 'assistant', memo: 'a1', removable: true, content: 'reply 1' },
+    { role: 'user', memo: 'u2', removable: true, content: 'turn 2' },
+    { role: 'assistant', memo: 'a2', removable: true, content: 'reply 2' },
+    { role: 'user', memo: 'u3', removable: true, content: 'turn 3' },
+    { role: 'assistant', memo: 'a3', removable: true, content: 'reply 3' },
+    { role: 'user', memo: 'u4', removable: true, content: 'turn 4' },
+  ];
+  const allIds = new Set(turns.map((t) => t.memo));
+  const evalJev = makeStatusJevMock();
+  const base = { scopeKey: 's7-diag', chatMessageIds: allIds, lorebookEntries, settings, apiKey: TEST_API_KEY, evaluateJevFn: evalJev };
+
+  const r0 = await processRequestTurn({ ...base, currRawMessages: [sysMsg, turns[0]], prevScopeState: null, chatMeta: makeChatMeta(turns.slice(0, 1)), nowMs: 1000 });
+  const r1 = await processRequestTurn({ ...base, currRawMessages: [sysMsg, { role: 'system', content: bigLore }, ...turns.slice(0, 3)], prevScopeState: r0.nextScopeState, chatMeta: makeChatMeta(turns.slice(0, 3)), nowMs: 2000 });
+  const r2 = await processRequestTurn({ ...base, currRawMessages: [sysMsg, { role: 'system', content: bigLore }, ...turns.slice(0, 5)], prevScopeState: r1.nextScopeState, chatMeta: makeChatMeta(turns.slice(0, 5)), nowMs: 3000 });
+  const r3 = await processRequestTurn({ ...base, currRawMessages: [sysMsg, { role: 'system', content: bigLore }, ...turns.slice(2, 7)], prevScopeState: r2.nextScopeState, chatMeta: makeChatMeta(turns.slice(0, 7)), nowMs: 4000 });
+
+  assert.equal(r3.outcome, 'fast_path');
+  assert.equal(r3.diag.poolRestoredCount, 1);
+  assert.ok(r3.diag.poolRestoredTok > 0);
+});
