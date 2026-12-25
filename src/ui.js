@@ -186,6 +186,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
   let uploadingLogs = false;
   const uploadButtons = [];
   let testingConnection = false;
+  let saveMutationEpoch = 0;
   let showKey = false;
   let uiProvider = null;
   let uiCustomUrlDraft = null;
@@ -825,6 +826,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
           } else {
             uiCustomUrlDraft = null;
             uiCustomModelDraft = null;
+            saveMutationEpoch += 1;
             setStatus(
               'ok',
               `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
@@ -839,6 +841,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
           if (settingsFailed) {
             setStatus('err', 'API 키는 저장했으나 설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
           } else {
+            saveMutationEpoch += 1;
             setStatus(
               'ok',
               keyInput.value.trim()
@@ -929,6 +932,10 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
             onClick: async () => {
               const targetProvider = draft.apiProvider;
               const meta = getProviderMeta(targetProvider);
+              const enteredKey = keyInput.value.trim();
+              const testedCustomUrl = String(draft.customApiUrl || '').trim();
+              const testedCustomModel = String(draft.customModel || '').trim();
+              const startSaveEpoch = saveMutationEpoch;
               uiKeyDrafts[targetProvider] = keyInput.value;
               uiProvider = targetProvider;
               if (targetProvider === 'custom') {
@@ -941,8 +948,8 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
               try {
                 const keyToTest =
                   targetProvider === 'custom'
-                    ? keyInput.value.trim()
-                    : keyInput.value.trim() || apiKeys?.[targetProvider] || '';
+                    ? enteredKey
+                    : enteredKey || apiKeys?.[targetProvider] || '';
                 const res = await controller.testConnection(keyToTest, {
                   apiProvider: targetProvider,
                   pinnedModel: draft.pinnedModel,
@@ -950,15 +957,44 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                   customModel: draft.customModel,
                 });
                 if (res.ok) {
+                  const [latestSettings, latestSavedKeyRaw] = await Promise.all([
+                    controller.getSettings(),
+                    controller.getApiKey(targetProvider),
+                  ]);
+                  const latestSavedProvider = resolveApiProvider(latestSettings);
+                  const latestSavedKey = String(latestSavedKeyRaw || '').trim();
+                  const isProviderUnsaved = targetProvider !== latestSavedProvider;
+                  const usedSavedKeyFallback =
+                    targetProvider !== 'custom' &&
+                    enteredKey === '' &&
+                    latestSavedKey !== '' &&
+                    keyToTest === latestSavedKey;
+                  const isKeyUnsaved =
+                    targetProvider === 'custom'
+                      ? enteredKey !== latestSavedKey
+                      : enteredKey !== '' && enteredKey !== latestSavedKey;
+                  const isCustomUnsaved =
+                    targetProvider === 'custom' &&
+                    (testedCustomUrl !== String(latestSettings.customApiUrl || '').trim() ||
+                      testedCustomModel !== String(latestSettings.customModel || '').trim());
+                  const hasUnsavedConfig = isProviderUnsaved || isKeyUnsaved || isCustomUnsaved;
+                  if (saveMutationEpoch !== startSaveEpoch && hasUnsavedConfig) {
+                    return;
+                  }
+                  const saveReminder = !hasUnsavedConfig
+                    ? ''
+                    : usedSavedKeyFallback && isProviderUnsaved && !isKeyUnsaved
+                      ? ` · 저장된 키로 연결되었으나 공급자 선택은 아직 저장되지 않았습니다 — 아래 '설정 저장' 버튼을 눌러 적용하세요 (빈 입력창에서 '${meta.saveButtonText}'을 누르면 저장된 키가 삭제됩니다).`
+                      : ` · 아직 저장되지 않았습니다 — '${meta.saveButtonText}' 버튼을 눌러야 실제 요청에 적용됩니다.`;
                   const costOrTok =
                     targetProvider === 'custom' && !(res.usage?.costUsd > 0)
                       ? `입력 ${res.usage?.inputTokens || 0} tok`
                       : `비용: ${formatUsd(res.usage?.costUsd)}`;
                   setStatus(
                     'ok',
-                    `${meta.label} 연결 성공 · 모델: ${res.resolvedModel} · 지연: ${res.latencyMs}ms · ${costOrTok}`
+                    `${meta.label} 연결 성공 · 모델: ${res.resolvedModel} · 지연: ${res.latencyMs}ms · ${costOrTok}${saveReminder}`
                   );
-                } else {
+                } else if (saveMutationEpoch === startSaveEpoch) {
                   setStatus('err', `${meta.label} 연결 실패 (${res.reason}): ${res.error}`);
                 }
               } finally {
@@ -1417,6 +1453,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 uiProvider = resolveApiProvider(draft);
                 uiCustomUrlDraft = null;
                 uiCustomModelDraft = null;
+                saveMutationEpoch += 1;
                 setStatus('ok', '설정을 저장했습니다.');
               }
               await render();

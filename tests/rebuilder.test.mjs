@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AUTH_ERROR_COOLDOWN_MS, DEFAULT_SETTINGS, hashText } from '../src/config.js';
+import { AUTH_ERROR_COOLDOWN_MS, DEFAULT_SETTINGS, estimateTokens, hashText } from '../src/config.js';
 import { extractPrefixDiff, findCommonPrefix } from '../src/diff.js';
 import { computeSlotKey } from '../src/profiler.js';
 import { evaluateHunksWithJev } from '../src/jev-client.js';
@@ -11848,6 +11848,2413 @@ test('v0.7.17-R3: direct ledger-key reuse checks sectionOrigin for same-ordinal 
     });
     const d3 = r3.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1)?.content || '';
     assert.equal(d3, d2, `turn 3 must preserve turn 2 delta cleanly (debug=${debugLogging})`);
+  }
+});
+
+test('v0.7.18-P1/P2/P3: ordinary hunk coalescing, narrow overflow fallback, lossless compact multi-entry delta, and diagnostics', async () => {
+  const { DELTA_MSG_NAME } = await import('../src/scope.js');
+  const { estimateTokens } = await import('../src/config.js');
+  const a0 = { role: 'assistant', memo: 'a0', content: 'opening' };
+  const u1 = { role: 'user', memo: 'u1', content: 'turn 1' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply 1' };
+  const u2 = { role: 'user', memo: 'u2', content: 'turn 2' };
+  const chatIds = new Set(['a0', 'u1', 'a1', 'u2']);
+  const staticTail = { role: 'system', content: 'Tail static note. '.repeat(20) };
+
+  // 1) P1: 40 scattered edits in large msg_0 coalesce to <=12 hunks and prevent batch saturation
+  const makeMsg0 = (edited) => {
+    const out = ['# Giant World Doc'];
+    for (let s = 0; s < 2; s++) {
+      out.push(`## Section_${s}`);
+      for (let i = 0; i < 20; i++) {
+        out.push(`- Item ${s}_${i}: ${edited ? `UPDATED_${s}_${i}` : `ORIGINAL_${s}_${i}`}`);
+        for (let k = 0; k < 5; k++) {
+          out.push(`  Padding line ${s}_${i}_${k}: unchanged background archive lore entry.`);
+        }
+      }
+    }
+    return out.join('\n');
+  };
+  let seenHunkCount = 0;
+  const r0 = await processRequestTurn({
+    scopeKey: 'v0718-p1-coalesce',
+    currRawMessages: [{ role: 'system', content: makeMsg0(false) }, staticTail, a0],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => {
+      seenHunkCount = hunks.length;
+      return {
+        ok: true,
+        callCount: 1,
+        decisions: hunks.map((h) => ({
+          hunkId: h.id,
+          action: 'relocate_to_tail',
+          actionConfidence: 0.9,
+          boundaryLevel: h.candidates[0]?.level || 'L4_message',
+          boundaryConfidence: 0.9,
+          sourceCategory: 'memory_summary',
+          sourceConfidence: 0.9,
+          contradictionProb: 0.1,
+          priorityScore: 1,
+        })),
+      };
+    },
+    nowMs: 1000,
+  });
+  const r1 = await processRequestTurn({
+    scopeKey: 'v0718-p1-coalesce',
+    currRawMessages: [{ role: 'system', content: makeMsg0(true) }, staticTail, a0, u1],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => {
+      seenHunkCount = hunks.length;
+      return {
+        ok: true,
+        callCount: 1,
+        decisions: hunks.map((h) => ({
+          hunkId: h.id,
+          action: 'relocate_to_tail',
+          actionConfidence: 0.9,
+          boundaryLevel: h.candidates[0]?.level || 'L4_message',
+          boundaryConfidence: 0.9,
+          sourceCategory: 'memory_summary',
+          sourceConfidence: 0.9,
+          contradictionProb: 0.1,
+          priorityScore: 1,
+        })),
+      };
+    },
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.ok(seenHunkCount <= 12, `expected coalesced <=12 hunks sent to JEV, got ${seenHunkCount}`);
+  assert.equal(r1.diag.overflowFallbackCount ?? 0, 0);
+  const d1 = r1.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+  for (let s = 0; s < 2; s++) {
+    for (let i = 0; i < 20; i++) {
+      assert.ok(d1.includes(`UPDATED_${s}_${i}`), `missing UPDATED_${s}_${i} in delta`);
+    }
+  }
+
+  // 2) P1 + P3: Forced overflow picks narrow L0_line/small L1_paragraph over giant L2_section and emits debug-only metrics
+  const makeMultiSec = (edited) => {
+    const out = ['# Multi'];
+    for (let s = 0; s < 14; s++) {
+      out.push(`## BigSec_${s}`);
+      out.push(`- Flag_${s}: ${edited ? `ON_${s}` : `OFF_${s}`}`);
+      out.push('');
+      for (let k = 0; k < 28; k++) {
+        out.push(`  Unchanged detail ${s}_${k}: long narrative background text repeating steady facts for size.`);
+      }
+    }
+    return out.join('\n');
+  };
+  let offMsgs;
+  let onMsgs;
+  for (const debugLogging of [true, false]) {
+    const o0 = await processRequestTurn({
+      scopeKey: `v0718-p1-overflow-${debugLogging}`,
+      currRawMessages: [{ role: 'system', content: makeMultiSec(false) }, a0],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging, maxJevCallsPerTurn: 1 },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.slice(0, 12).map(() => null) }),
+      nowMs: 1000,
+    });
+    const o1 = await processRequestTurn({
+      scopeKey: `v0718-p1-overflow-${debugLogging}`,
+      currRawMessages: [{ role: 'system', content: makeMultiSec(true) }, a0, u1],
+      prevScopeState: o0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging, maxJevCallsPerTurn: 1 },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: [] }),
+      nowMs: 2000,
+    });
+    assert.equal(o1.outcome, 'relocated');
+    const delta = o1.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+    assert.ok(estimateTokens(delta) < 1200, `narrow overflow fallback must stay compact, got ${estimateTokens(delta)} tok`);
+    for (let s = 0; s < 14; s++) {
+      assert.ok(delta.includes(`ON_${s}`), `missing ON_${s}`);
+    }
+    if (debugLogging) {
+      assert.equal(o1.diag.overflowFallbackCount, 14);
+      assert.ok(o1.diag.overflowFallbackTok > 0 && o1.diag.overflowFallbackTok < 1200);
+      onMsgs = o1.messages;
+    } else {
+      assert.equal(o1.diag.overflowFallbackCount, undefined);
+      assert.equal(o1.diag.overflowFallbackTok, undefined);
+      offMsgs = o1.messages;
+    }
+  }
+  assert.deepEqual(onMsgs, offMsgs, 'debugLogging must not alter emitted messages');
+
+  // 3) P2: formatDeltaMarkdown stays unchanged for <8 items and compacts losslessly for >=8 items
+  const sampleItems = Array.from({ length: 12 }, (_, i) => ({
+    mode: i === 0 ? 'update' : 'full',
+    contentLabel: `T2-${i + 1}`,
+    ...(i === 0 ? { replaces: 'T1-1' } : {}),
+    sourceCategory: 'memory_summary',
+    sourceLabel: `기억·요약 · 출처: \`Active\` · System #${i + 1}`,
+    plainOrigin: `Active / System #${i + 1}`,
+    priority: i === 1 ? 1.8 : 1,
+    strongOverrideWarning: i === 1,
+    text: `Fact ${i + 1}: steady entry value.`,
+  }));
+  const normalMd = formatDeltaMarkdown(2, sampleItems, { compact: false });
+  const compactMd = formatDeltaMarkdown(2, sampleItems);
+  assert.ok(normalMd.includes('### [기억·요약'), 'non-compact mode preserves ### heading');
+  assert.ok(!compactMd.includes('### [기억·요약'), 'compact mode (>=8 active) omits duplicate ### heading');
+  assert.ok(compactMd.includes('supersedes="T1-1"'));
+  assert.ok(compactMd.includes('priority="high"'));
+  assert.ok(compactMd.includes('conflict_override="true"'));
+  assert.ok(!compactMd.includes('priority="normal"'), 'compact mode omits default priority="normal"');
+  for (const it of sampleItems) {
+    assert.ok(compactMd.includes(it.text), `compact mode must be lossless: missing ${it.text}`);
+    assert.ok(compactMd.includes(`origin="${it.plainOrigin}"`));
+  }
+  assert.ok(estimateTokens(compactMd) < estimateTokens(normalMd), 'compact mode must save tokens');
+
+  // Verify a 16-entry delta stays relocated when compact formatting fits under maxDeltaTokens while verbose would exceed it
+  const sixteenItems = Array.from({ length: 16 }, (_, i) => ({
+    mode: 'full',
+    contentLabel: `T1-${i + 1}`,
+    sourceCategory: 'memory_summary',
+    sourceLabel: `기억·요약 · 출처: \`BigSec_${i}\` · System #1`,
+    plainOrigin: `BigSec_${i} / System #1`,
+    priority: 1,
+    strongOverrideWarning: false,
+    text: `- Flag_${i}: ON_${i}`,
+  }));
+  const verbose16Tok = estimateTokens(formatDeltaMarkdown(1, sixteenItems, { compact: false }));
+  const compact16Tok = estimateTokens(formatDeltaMarkdown(1, sixteenItems));
+  assert.ok(compact16Tok < verbose16Tok, `expected compact16 (${compact16Tok}) < verbose16 (${verbose16Tok})`);
+
+  // 4) P3: continuityFallbackMatched surfaces only when debugLogging=true
+  const head = 'Session instructions: Use this archive to track the party and its quests across the region. '.repeat(3);
+  const body = Array.from(
+    { length: 36 },
+    (_, i) => `Day ${i + 1}. Steady expedition record stored in the logbook with port watch details.`
+  ).join('\n');
+  const staticSys = { role: 'system', content: 'STATIC_SYS '.repeat(40) };
+  let cfOnMsgs;
+  let cfOffMsgs;
+  for (const debugLogging of [true, false]) {
+    const c0 = await processRequestTurn({
+      scopeKey: `v0718-p3-cf-${debugLogging}`,
+      currRawMessages: [staticSys, a0, { role: 'system', content: [head, 'Loc: Inn', body].join('\n') }, u1],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async ({ hunks }) => ({
+        ok: true,
+        callCount: 1,
+        decisions: hunks.map((h) => ({
+          hunkId: h.id,
+          action: 'relocate_to_tail',
+          actionConfidence: 0.9,
+          boundaryLevel: h.candidates[0]?.level || 'L4_message',
+          boundaryConfidence: 0.9,
+          sourceCategory: 'memory_summary',
+          sourceConfidence: 0.9,
+          contradictionProb: 0.1,
+          priorityScore: 1,
+        })),
+      }),
+      nowMs: 1000,
+    });
+    const c1 = await processRequestTurn({
+      scopeKey: `v0718-p3-cf-${debugLogging}`,
+      currRawMessages: [staticSys, a0, u1, a1, { role: 'system', content: [head, 'Loc: Pier', body].join('\n') }, u2],
+      prevScopeState: c0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async ({ hunks }) => ({
+        ok: true,
+        callCount: 1,
+        decisions: hunks.map((h) => ({
+          hunkId: h.id,
+          action: 'relocate_to_tail',
+          actionConfidence: 0.9,
+          boundaryLevel: h.candidates[0]?.level || 'L4_message',
+          boundaryConfidence: 0.9,
+          sourceCategory: 'memory_summary',
+          sourceConfidence: 0.9,
+          contradictionProb: 0.1,
+          priorityScore: 1,
+        })),
+      }),
+      nowMs: 2000,
+    });
+    if (debugLogging) {
+      assert.equal(c1.diag.continuityFallbackMatched, 1);
+      cfOnMsgs = c1.messages;
+    } else {
+      assert.equal(c1.diag.continuityFallbackMatched, undefined);
+      cfOffMsgs = c1.messages;
+    }
+  }
+  assert.deepEqual(cfOnMsgs, cfOffMsgs);
+});
+
+test('v0.7.18-round2: B1, M1-M6, N1-N2, and S1 regressions', async () => {
+  const a0 = { role: 'assistant', memo: 'a0', content: 'opening' };
+  const u1 = { role: 'user', memo: 'u1', content: 'turn 1' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply 1' };
+  const u2 = { role: 'user', memo: 'u2', content: 'turn 2' };
+  const a2 = { role: 'assistant', memo: 'a2', content: 'reply 2' };
+  const u3 = { role: 'user', memo: 'u3', content: 'turn 3' };
+  const a3 = { role: 'assistant', memo: 'a3', content: 'reply 3' };
+  const u4 = { role: 'user', memo: 'u4', content: 'turn 4' };
+  const chatIds = new Set(['a0', 'u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const reloc = (h, level = 'L0_line', cat = 'other_dynamic') => ({
+    hunkId: h.id,
+    action: 'relocate_to_tail',
+    actionConfidence: 0.95,
+    boundaryLevel: level,
+    boundaryConfidence: 0.95,
+    sourceCategory: cat,
+    sourceConfidence: 0.95,
+    contradictionProb: 0.05,
+    priorityScore: 1,
+  });
+
+  // B1: 38 hunks with 3-call limit (evaluateHunksWithJev real batching [12, 12, 12] + 2 overflow)
+  // Two overflow additions in shifted rolling memory share their first 64 chars -> both kept & ref on re-retrieval
+  const sharedHeader =
+    'Campaign Log 2026-12-25 | Source: Harbor Watch Dispatch Archive — ';
+  const memHead =
+    'Session rolling memory ledger tracking harbor watch events across turns. '.repeat(3);
+  const memFillA = Array.from(
+    { length: 20 },
+    (_, i) => `Static record A${i}: steady patrol report stored at the northern stone quay.`
+  ).join('\n');
+  const memFillB = Array.from(
+    { length: 12 },
+    (_, i) => `Static record B${i}: steady patrol report stored at the southern stone quay.`
+  ).join('\n');
+  const memFillC = Array.from(
+    { length: 4 },
+    (_, i) => `Static record C${i}: steady patrol report stored at the eastern stone quay.`
+  ).join('\n');
+  const memFillD = Array.from(
+    { length: 4 },
+    (_, i) => `Static record D${i}: steady patrol report stored at the western stone quay.`
+  ).join('\n');
+  const tailSections = Array.from({ length: 36 }, (_, i) => [
+    `## Sec${i}`,
+    `Value ${i}: steady baseline text before edit.`,
+  ]);
+  const makeB1Raw = (mode) => {
+    const sysMsgs = tailSections.map(([h, line], i) => ({
+      role: 'system',
+      content: `${h}\n${mode >= 1 ? `Value ${i}: edited entry ${mode} value.` : line}\n${'Padding detail for section. '.repeat(4)}`,
+    }));
+    const hasExtras = mode === 1 || mode === 3;
+    const memText = [
+      memHead,
+      memFillA,
+      ...(hasExtras ? [`${sharedHeader}Episode Alpha: northern gate opened.`] : []),
+      memFillB,
+      ...(hasExtras ? [`${sharedHeader}Episode Beta: harbor beacon lit.`] : []),
+      memFillC,
+      ...(mode === 2 ? [`${sharedHeader}Episode Gamma: lantern signal sent.`] : []),
+      memFillD,
+    ].join('\n');
+    return [
+      ...sysMsgs,
+      a0,
+      ...(mode === 0
+        ? [{ role: 'system', content: memText }, u1]
+        : mode === 1
+          ? [u1, a1, { role: 'system', content: memText }, u2]
+          : mode === 2
+            ? [u1, a1, u2, a2, { role: 'system', content: memText }, u3]
+            : [u1, a1, u2, a2, u3, a3, { role: 'system', content: memText }, u4]),
+    ];
+  };
+  const b1BatchSizes = [];
+  const b1Fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const ids = new Set();
+    for (const qk of Object.keys(body.questions || {})) {
+      const m = /^(h\d+)_/.exec(qk);
+      if (m) ids.add(m[1]);
+    }
+    b1BatchSizes.push(ids.size);
+    const answers = {};
+    for (const qk of Object.keys(body.questions || {})) {
+      if (qk.endsWith('_action')) answers[qk] = { choice: 'relocate_to_tail', confidence: 0.95 };
+      else if (qk.endsWith('_boundary')) answers[qk] = { choice: 'L0_line', confidence: 0.95 };
+      else if (qk.endsWith('_source')) answers[qk] = { choice: 'memory_summary', confidence: 0.95 };
+      else if (qk.endsWith('_contradiction')) answers[qk] = { choice: 'false', confidence: 0.95 };
+      else if (qk.endsWith('_priority')) answers[qk] = { choice: 'normal', confidence: 0.95 };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({ model: 'mock-jev', answers, usage: { input_tokens: 10, cost: 0 } });
+      },
+    };
+  };
+  const b1Settings = {
+    ...DEFAULT_SETTINGS,
+    debugLogging: true,
+    maxJevCallsPerTurn: 3,
+    adaptiveTailRefinement: false,
+    maxChangeRatio: 0.8,
+  };
+  const b1r0 = await processRequestTurn({
+    scopeKey: 'v0718-b1',
+    currRawMessages: makeB1Raw(0),
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: b1Settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: b1Fetch }),
+    nowMs: 1000,
+  });
+  const b1r1 = await processRequestTurn({
+    scopeKey: 'v0718-b1',
+    currRawMessages: makeB1Raw(1),
+    prevScopeState: b1r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: b1Settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: b1Fetch }),
+    nowMs: 2000,
+  });
+  assert.equal(b1r1.outcome, 'relocated');
+  assert.deepEqual(b1BatchSizes, [12, 12, 12], 'expected 3x12 batching with 2 overflow');
+  const b1Delta = b1r1.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+  assert.ok(b1Delta.includes('Episode Alpha'), 'first shared-prefix overflow entry must be kept');
+  assert.ok(b1Delta.includes('Episode Beta'), 'second shared-prefix overflow entry must not be dropped');
+  assert.equal(b1r1.diag.overflowFallbackCount, 2);
+  // T2 drops both entries, T3 re-retrieves both exact entries -> both hit mode: 'ref'
+  const b1r2 = await processRequestTurn({
+    scopeKey: 'v0718-b1',
+    currRawMessages: makeB1Raw(2),
+    prevScopeState: b1r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: b1Settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h, 'L0_line', 'other_dynamic')) }),
+    nowMs: 3000,
+  });
+  const b1r3 = await processRequestTurn({
+    scopeKey: 'v0718-b1',
+    currRawMessages: makeB1Raw(3),
+    prevScopeState: b1r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: b1Settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h, 'L0_line', 'other_dynamic')) }),
+    nowMs: 4000,
+  });
+  const b1r3Items = b1r3.nextScopeState.ledger.turns.at(-1).items;
+  assert.ok(b1r3Items.filter((i) => i.mode === 'ref').length >= 2, 're-retrieved shared-prefix entries must hit mode: ref');
+
+  // M1: 16 scattered HP edits + unchanged biographies stay relocated
+  const stats = (v) =>
+    [
+      '## Party',
+      ...Array.from({ length: 16 }, (_, i) => [
+        `Member ${i} HP: ${v ? 70 : 90}`,
+        `Biography ${i}: ${'A member of the southern guard, trained at the old keep and a veteran of several expeditions. '.repeat(2)}`,
+      ]).flat(),
+    ].join('\n');
+  const m1r0 = await processRequestTurn({
+    scopeKey: 'v0718-m1',
+    currRawMessages: [{ role: 'system', content: stats(0) }, a0],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h)) }),
+    nowMs: 1000,
+  });
+  const m1r1 = await processRequestTurn({
+    scopeKey: 'v0718-m1',
+    currRawMessages: [{ role: 'system', content: stats(1) }, a0, u1],
+    prevScopeState: m1r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h)) }),
+    nowMs: 2000,
+  });
+  assert.equal(m1r1.outcome, 'relocated');
+  assert.ok(m1r1.diag.changeRatio < 0.1, `expected raw changeRatio < 0.1, got ${m1r1.diag.changeRatio}`);
+
+  // M2: 24 distinct inventory items removed under ## Inventory keep every item name in compact removals
+  const inv = (more) =>
+    [
+      '## Inventory',
+      ...Array.from({ length: 24 }, (_, i) => [
+        ...(more ? [`- Expired potion ${i}`] : []),
+        `- Journal ${i}: Unchanged account of past travels and meetings from the first campaign in the northern coastal region.`,
+      ]).flat(),
+    ].join('\n');
+  const m2r0 = await processRequestTurn({
+    scopeKey: 'v0718-m2',
+    currRawMessages: [{ role: 'system', content: inv(true) }, a0],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h)) }),
+    nowMs: 1000,
+  });
+  const m2r1 = await processRequestTurn({
+    scopeKey: 'v0718-m2',
+    currRawMessages: [{ role: 'system', content: inv(false) }, a0, u1],
+    prevScopeState: m2r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h)) }),
+    nowMs: 2000,
+  });
+  assert.equal(m2r1.outcome, 'relocated');
+  const m2Delta = m2r1.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+  assert.ok(m2Delta.includes('Inventory'), 'removal must keep section origin');
+  for (let i = 0; i < 24; i++) {
+    assert.ok(m2Delta.includes(`Expired potion ${i}`), `missing removed item Expired potion ${i}`);
+  }
+
+  // M3: changing compact group membership must NOT supersede still-active facts (including after blueprint reuse)
+  const partyDoc = (v, skip = -1) =>
+    [
+      '## Party',
+      ...Array.from({ length: 24 }, (_, i) => [
+        `Member ${i} HP: ${i === skip ? 60 : v}`,
+        ...Array.from({ length: 5 }, (_, j) => `Backstory ${i}-${j}: original character record`),
+      ]).flat(),
+    ].join('\n');
+  const m3Turns = [partyDoc(50), partyDoc(60), partyDoc(70, 1), partyDoc(80, 1), partyDoc(90, 1)];
+  let m3Prev = null;
+  const m3Results = [];
+  const m3Chat = [[a0], [a0, u1], [a0, u1, a1, u2], [a0, u1, a1, u2, a2, u3], [a0, u1, a1, u2, a2, u3, a3, u4]];
+  for (let t = 0; t < m3Turns.length; t++) {
+    const r = await processRequestTurn({
+      scopeKey: 'v0718-m3',
+      currRawMessages: [{ role: 'system', content: m3Turns[t] }, ...m3Chat[t]],
+      prevScopeState: m3Prev,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h)) }),
+      nowMs: 1000 + t * 1000,
+    });
+    m3Prev = r.nextScopeState;
+    m3Results.push(r);
+  }
+  const m3t1Item = m3Results[1].nextScopeState.ledger.turns.at(-1).items.find((i) => i.text?.startsWith('Member 0 '));
+  const m3t2Item = m3Results[2].nextScopeState.ledger.turns.at(-1).items.find((i) => i.text?.startsWith('Member 0 '));
+  const m3t3Item = m3Results[3].nextScopeState.ledger.turns.at(-1).items.find((i) => i.text?.startsWith('Member 0 '));
+  const m3t4Item = m3Results[4].nextScopeState.ledger.turns.at(-1).items.find((i) => i.text?.startsWith('Member 0 '));
+  assert.equal(m3t2Item.replaces, undefined, 'T2 group with different members must not supersede T1');
+  assert.equal(m3t3Item.replaces, m3t2Item.contentLabel, 'T3 group with identical members should supersede T2');
+  assert.equal(m3t4Item.replaces, m3t3Item.contentLabel, 'T4 (blueprint reuse) should still supersede T3');
+  assert.notEqual(m3t1Item.key, m3t2Item.key);
+
+  // M5: adjacent headings without blank line & single-line XML with oversized paragraph
+  const makeM5Doc = (v) => {
+    const active = `## Active\nQuest A: ${v ? 'Defend the bridge now.' : 'Hold the western gate.'}`;
+    const completed = `## Completed\nQuest B: Deliver letter.`;
+    const giantPara = `<status>${v ? 'HP 77' : 'HP 88'}</status>\n${'Long lore paragraph sentence without any blank line separator. '.repeat(45)}`;
+    const fillers = Array.from({ length: 13 }, (_, i) => `## Extra_${i}\nFlag_${i}: ${v ? 'ON' : 'OFF'}`).join('\n\n');
+    return [active, completed, giantPara, fillers].join('\n\n').replace(`${active}\n\n${completed}`, `${active}\n${completed}`);
+  };
+  const m5r0 = await processRequestTurn({
+    scopeKey: 'v0718-m5',
+    currRawMessages: [{ role: 'system', content: makeM5Doc(false) }, a0],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, maxJevCallsPerTurn: 1 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async () => ({ ok: true, callCount: 1, decisions: [] }),
+    nowMs: 1000,
+  });
+  const m5r1 = await processRequestTurn({
+    scopeKey: 'v0718-m5',
+    currRawMessages: [{ role: 'system', content: makeM5Doc(true) }, a0, u1],
+    prevScopeState: m5r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, maxJevCallsPerTurn: 1 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async () => ({ ok: true, callCount: 1, decisions: [] }),
+    nowMs: 2000,
+  });
+  const m5Delta = m5r1.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+  assert.ok(m5Delta.includes('Defend the bridge now.'));
+  assert.equal(m5Delta.includes('Quest B: Deliver letter.'), false, 'overflow must not cross into ## Completed');
+  assert.ok(m5Delta.includes('<status>HP 77</status>'));
+  assert.equal(m5Delta.includes('Long lore paragraph sentence'), false, 'deduplicated L0 XML must pick compact L2 over giant paragraph');
+
+  // M6: overflow L0 <-> L1 boundary changes & mixed L0 -> L2 -> L0 never emit stale ref
+  const m6Static = { role: 'system', content: 'Archive world lore unchanged. '.repeat(120) };
+  const makeM6Doc = (loc, step) => {
+    const pad = Array.from(
+      { length: 14 },
+      (_, i) => `## Pad_${i}\nKey_${i}: ${step}`
+    ).join('\n\n');
+    return `## Scene\nLocation: ${loc}\nWeather: cloudy with light rain.\n\nSupplies in good condition, weather favorable, no sign of raiders. ${'Trail steady. '.repeat(8)}\n\n${pad}`;
+  };
+  const m6LongLoc = 'The abandoned watch tower by the pier';
+  // T0 baseline has Initial; T1 Cliffs (L0), T2 long watch tower (L1), T3 Cliffs (L0)
+  const m6Docs = [
+    makeM6Doc('Initial', 0),
+    makeM6Doc('Cliffs', 1),
+    makeM6Doc(m6LongLoc, 2),
+    makeM6Doc('Cliffs', 3),
+  ];
+  let m6Prev = null;
+  const m6Out = [];
+  for (let t = 0; t < m6Docs.length; t++) {
+    const r = await processRequestTurn({
+      scopeKey: 'v0718-m6',
+      currRawMessages: [m6Static, { role: 'system', content: m6Docs[t] }, ...m3Chat[t]],
+      prevScopeState: m6Prev,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true, maxJevCallsPerTurn: 1 },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async () => ({ ok: true, callCount: 1, decisions: [] }),
+      nowMs: 1000 + t * 1000,
+    });
+    m6Prev = r.nextScopeState;
+    m6Out.push(r);
+  }
+  const m6Items = (idx) =>
+    m6Out[idx].nextScopeState.ledger.turns.at(-1).items.filter((i) => i.plainOrigin?.includes('Scene'));
+  const t1Loc = m6Items(1)[0];
+  const t2Loc = m6Items(2)[0];
+  const t3Loc = m6Items(3)[0];
+  assert.equal(t1Loc.text.includes('Weather:'), false, 'T1 Cliffs must select L0_line');
+  assert.equal(t2Loc.text.includes('Weather:'), true, 'T2 long watch tower must select L1_paragraph');
+  assert.equal(t3Loc.text.includes('Weather:'), false, 'T3 Cliffs must select L0_line');
+  assert.equal(t1Loc.mode, 'full');
+  assert.equal(t2Loc.mode, 'update');
+  assert.equal(t2Loc.replaces, t1Loc.contentLabel);
+  assert.equal(t3Loc.mode, 'update', 'returning to Cliffs after intervening watchtower must NOT emit stale ref');
+  assert.equal(t3Loc.replaces, t2Loc.contentLabel);
+
+  // Mixed boundary L0 -> L2 -> L0 must also refuse stale ref
+  const makeMixDoc = (loc, extra) =>
+    `## Scene\nLocation: ${loc}\nNote: ${extra}\n\n${'Background archive text line. '.repeat(90)}`;
+  const mx0 = await processRequestTurn({
+    scopeKey: 'v0718-m6-mix',
+    currRawMessages: [{ role: 'system', content: makeMixDoc('Inn', 'calm') }, a0],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h, 'L0_line')) }),
+    nowMs: 1000,
+  });
+  const mx1 = await processRequestTurn({
+    scopeKey: 'v0718-m6-mix',
+    currRawMessages: [{ role: 'system', content: makeMixDoc('Cliffs', 'calm') }, a0, u1],
+    prevScopeState: mx0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h, 'L0_line')) }),
+    nowMs: 2000,
+  });
+  const mx2 = await processRequestTurn({
+    scopeKey: 'v0718-m6-mix',
+    currRawMessages: [{ role: 'system', content: makeMixDoc('Harbor', 'windy') }, a0, u1, a1, u2],
+    prevScopeState: mx1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h, 'L2_section')) }),
+    nowMs: 3000,
+  });
+  const mx3 = await processRequestTurn({
+    scopeKey: 'v0718-m6-mix',
+    currRawMessages: [{ role: 'system', content: makeMixDoc('Cliffs', 'windy') }, a0, u1, a1, u2, a2, u3],
+    prevScopeState: mx2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h, 'L0_line')) }),
+    nowMs: 4000,
+  });
+  const mx3Loc = mx3.nextScopeState.ledger.turns.at(-1).items.find((i) => i.plainOrigin?.includes('Scene'));
+  assert.notEqual(mx3Loc?.mode, 'ref', 'L0->L2->L0 must refuse stale ref');
+
+  // N1: compact groups covered by a selected contiguous L2_section deduplicate to 1 entry and stay under maxDeltaTokens: 1000
+  const n1Doc = (v) =>
+    [
+      '## Party',
+      ...Array.from({ length: 23 }, (_, i) => [
+        `Member ${i} HP: ${v ? 70 : 60}`,
+        ...Array.from({ length: 5 }, (_, j) => `Notes ${i}-${j}: on duty`),
+      ]).flat(),
+    ].join('\n');
+  assert.ok(n1Doc(false).length < 4000, `expected <4000 chars for L2_section candidate, got ${n1Doc(false).length}`);
+  const n1r0 = await processRequestTurn({
+    scopeKey: 'v0718-n1',
+    currRawMessages: [{ role: 'system', content: n1Doc(false) }, a0],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, maxDeltaTokens: 1000 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => ({
+      ok: true,
+      callCount: 1,
+      decisions: hunks.map((h) => reloc(h, h.candidates.some((c) => c.level === 'L2_section') ? 'L2_section' : 'L0_line')),
+    }),
+    nowMs: 1000,
+  });
+  const n1r1 = await processRequestTurn({
+    scopeKey: 'v0718-n1',
+    currRawMessages: [{ role: 'system', content: n1Doc(true) }, a0, u1],
+    prevScopeState: n1r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, maxDeltaTokens: 1000 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => ({
+      ok: true,
+      callCount: 1,
+      decisions: hunks.map((h) => reloc(h, h.candidates.some((c) => c.level === 'L2_section') ? 'L2_section' : 'L0_line')),
+    }),
+    nowMs: 2000,
+  });
+  const n1Delta = n1r1.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+  assert.equal(n1r1.outcome, 'relocated');
+  assert.equal(n1r1.nextScopeState.ledger.turns.at(-1).items.length, 1, 'L2_section must deduplicate compact groups to 1 entry');
+  assert.ok(n1r1.diag.projectedDeltaTok <= 1000, `expected <=1000 delta tok, got ${n1r1.diag.projectedDeltaTok}`);
+  assert.equal((n1Delta.match(/Member 0 HP: 70/g) || []).length, 1, 'Member 0 must appear exactly once');
+
+  // N2: overflowFallbackCount counts all assigned overflow decisions even when ref-only (overflowFallbackTok === 0)
+  const n2Static = Array.from({ length: 12 }, (_, i) => ({
+    role: 'system',
+    content: `## Town ${i}\nPassage: open\nEstablished location ${i}: ${'Standing orders for the northern sentry. '.repeat(3)}`,
+  }));
+  const n2Edited = (step) =>
+    n2Static.map((m, i) => ({
+      role: 'system',
+      content: m.content.replace('Passage: open', `Passage: step_${step}_${i}`),
+    }));
+  const n2Common = '- [Royal expedition record | Day 16 | Northern capital | Patrol report] ';
+  const n2Card = (hasEntries) =>
+    [
+      '# Patrol log',
+      'The party is stationed in the northern capital. '.repeat(48),
+      '## Reports',
+      ...Array.from({ length: 10 }, (_, i) => [
+        ...(hasEntries && i === 1 ? [`${n2Common}Alina recovered the key.`] : []),
+        ...(hasEntries && i === 8 ? [`${n2Common}Marek is missing.`] : []),
+        `Archive note ${i}: the watch continues at dawn on every day of the week.`,
+      ]).flat(),
+    ].join('\n');
+  const n2Raw = (t) => [
+    ...n2Edited(t),
+    a0,
+    ...(t === 0
+      ? [{ role: 'system', content: n2Card(false) }, u1]
+      : t === 1
+        ? [u1, a1, { role: 'system', content: n2Card(true) }, u2]
+        : t === 2
+          ? [u1, a1, u2, a2, { role: 'system', content: n2Card(false) }, u3]
+          : [u1, a1, u2, a2, u3, a3, { role: 'system', content: n2Card(true) }, u4]),
+  ];
+  const n2Fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const answers = {};
+    for (const qk of Object.keys(body.questions || {})) {
+      if (qk.endsWith('_action')) answers[qk] = { choice: 'relocate_to_tail', confidence: 0.98 };
+      else if (qk.endsWith('_boundary')) answers[qk] = { choice: 'L0_line', confidence: 0.98 };
+      else if (qk.endsWith('_source')) answers[qk] = { choice: 'other_dynamic', confidence: 0.98 };
+      else if (qk.endsWith('_contradiction')) answers[qk] = { choice: 'false', confidence: 0.98 };
+      else if (qk.endsWith('_priority')) answers[qk] = { choice: 'normal', confidence: 0.98 };
+    }
+    return { ok: true, status: 200, async text() { return JSON.stringify({ model: 'mock-jev', answers, usage: { input_tokens: 10, cost: 0 } }); } };
+  };
+  const n2Settings = {
+    ...DEFAULT_SETTINGS,
+    debugLogging: true,
+    maxJevCallsPerTurn: 1,
+    adaptiveTailRefinement: false,
+    blueprintReuseEnabled: false,
+  };
+  const n2r0 = await processRequestTurn({
+    scopeKey: 'v0718-n2',
+    currRawMessages: n2Raw(0),
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: n2Settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: n2Fetch }),
+    nowMs: 1000,
+  });
+  const n2r1 = await processRequestTurn({
+    scopeKey: 'v0718-n2',
+    currRawMessages: n2Raw(1),
+    prevScopeState: n2r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: n2Settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: n2Fetch }),
+    nowMs: 2000,
+  });
+  assert.equal(n2r1.diag.overflowFallbackCount, 2);
+  assert.ok(n2r1.diag.overflowFallbackTok > 0);
+  const n2r2 = await processRequestTurn({
+    scopeKey: 'v0718-n2',
+    currRawMessages: n2Raw(2),
+    prevScopeState: n2r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: n2Settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: n2Fetch }),
+    nowMs: 3000,
+  });
+  const n2r3 = await processRequestTurn({
+    scopeKey: 'v0718-n2',
+    currRawMessages: n2Raw(3),
+    prevScopeState: n2r2.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: n2Settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: n2Fetch }),
+    nowMs: 4000,
+  });
+  const n2r3Shifted = n2r3.nextScopeState.ledger.turns.at(-1).items.filter((i) => i.key.includes('shifted'));
+  assert.equal(n2r3Shifted.length, 2);
+  assert.ok(n2r3Shifted.every((i) => i.mode === 'ref'), 'both re-retrieved overflow entries must be ref');
+  assert.equal(n2r3.diag.overflowFallbackCount, 2);
+  assert.equal(n2r3.diag.overflowFallbackTok, 0, 'reference-only overflow must report 0 active overflow tokens');
+
+  // S1: real 16-entry processRequestTurn budget stays relocated under ceiling where verbose would rebase
+  const s1Static = { role: 'system', content: 'Archive static rules. '.repeat(120) };
+  const s1Doc = (v) =>
+    Array.from({ length: 16 }, (_, i) => `## Sec_${i}\n- Flag_${i}: ${v ? `ON_${i}` : `OFF_${i}`}`).join('\n\n');
+  const s1Items = Array.from({ length: 16 }, (_, i) => ({
+    mode: 'full',
+    contentLabel: `T1-${i + 1}`,
+    sourceCategory: 'memory_summary',
+    sourceLabel: `기억·요약 · 출처: \`Sec_${i}\` · System #1`,
+    plainOrigin: `Sec_${i} / System #1`,
+    priority: 1,
+    strongOverrideWarning: false,
+    text: `- Flag_${i}: ON_${i}`,
+  }));
+  const s1VerboseTok = estimateTokens(formatDeltaMarkdown(1, s1Items, { compact: false }));
+  const s1CompactTok = estimateTokens(formatDeltaMarkdown(1, s1Items));
+  const s1Ceiling = Math.floor((s1VerboseTok + s1CompactTok) / 2);
+  const s1r0 = await processRequestTurn({
+    scopeKey: 'v0718-s1',
+    currRawMessages: [s1Static, { role: 'system', content: s1Doc(false) }, a0],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, maxDeltaTokens: s1Ceiling, maxJevCallsPerTurn: 2 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => ({
+      ok: true,
+      callCount: 1,
+      decisions: hunks.map((h) => reloc(h, 'L0_line', 'memory_summary')),
+    }),
+    nowMs: 1000,
+  });
+  const s1r1 = await processRequestTurn({
+    scopeKey: 'v0718-s1',
+    currRawMessages: [s1Static, { role: 'system', content: s1Doc(true) }, a0, u1],
+    prevScopeState: s1r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, maxDeltaTokens: s1Ceiling, maxJevCallsPerTurn: 2 },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async ({ hunks }) => ({
+      ok: true,
+      callCount: 1,
+      decisions: hunks.map((h) => reloc(h, 'L0_line', 'memory_summary')),
+    }),
+    nowMs: 2000,
+  });
+  assert.equal(s1r1.outcome, 'relocated', `expected relocated under ceiling ${s1Ceiling} (compact=${s1CompactTok}, verbose=${s1VerboseTok})`);
+});
+
+test('v0.7.18-round3: bracketed multi-section identity (B1), sparse/grouped + equals + unlabeled conflict checks (M1), multi-field overflow non-supersession (M2)', async () => {
+  const a0 = { role: 'assistant', memo: 'a0', content: 'opening' };
+  const u1 = { role: 'user', memo: 'u1', content: 'turn 1' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply 1' };
+  const u2 = { role: 'user', memo: 'u2', content: 'turn 2' };
+  const a2 = { role: 'assistant', memo: 'a2', content: 'reply 2' };
+  const u3 = { role: 'user', memo: 'u3', content: 'turn 3' };
+  const a3 = { role: 'assistant', memo: 'a3', content: 'reply 3' };
+  const u4 = { role: 'user', memo: 'u4', content: 'turn 4' };
+  const chatIds = new Set(['a0', 'u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const chatHist = [
+    [a0],
+    [a0, u1],
+    [a0, u1, a1, u2],
+    [a0, u1, a1, u2, a2, u3],
+    [a0, u1, a1, u2, a2, u3, a3, u4],
+  ];
+  const reloc = (h, level = 'L0_line', cat = 'other_dynamic') => ({
+    hunkId: h.id,
+    action: 'relocate_to_tail',
+    actionConfidence: 0.95,
+    boundaryLevel: level,
+    boundaryConfidence: 0.95,
+    sourceCategory: cat,
+    sourceConfidence: 0.95,
+    contradictionProb: 0.05,
+    priorityScore: 1,
+  });
+
+  // B1: 8 bracketed [Member 1]..[Member 8] sections under ## Party with identical HP/Mana layouts
+  const makeBracketSheet = (v) =>
+    [
+      '## Party',
+      ...Array.from({ length: 8 }, (_, i) => {
+        const n = i + 1;
+        return [
+          `[Member ${n}]`,
+          `HP: ${v ? 70 + i : 90 + i}`,
+          `Biography ${n}: ${'Veteran guard trained at the southern watchtower who accompanied the expedition across the coastal ridge. '.repeat(3)}`,
+          `Mana: ${v ? 40 + i : 60 + i}`,
+          '',
+        ].join('\n');
+      }),
+    ].join('\n');
+  assert.ok(makeBracketSheet(false).length >= 2400, `expected >=2400 chars, got ${makeBracketSheet(false).length}`);
+  for (const level of ['L0_line', 'L1_paragraph']) {
+    const b0 = await processRequestTurn({
+      scopeKey: `v0718-r3-b1-${level}`,
+      currRawMessages: [{ role: 'system', content: makeBracketSheet(false) }, a0],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h, level)) }),
+      nowMs: 1000,
+    });
+    const b1 = await processRequestTurn({
+      scopeKey: `v0718-r3-b1-${level}`,
+      currRawMessages: [{ role: 'system', content: makeBracketSheet(true) }, a0, u1],
+      prevScopeState: b0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h, level)) }),
+      nowMs: 2000,
+    });
+    assert.equal(b1.outcome, 'relocated');
+    const items = b1.nextScopeState.ledger.turns.at(-1).items;
+    assert.equal(items.length, 8, `${level}: all 8 bracketed member groups must survive`);
+    assert.equal(new Set(items.map((it) => it.key)).size, 8, `${level}: all 8 keys must be distinct`);
+    const delta = b1.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+    for (let i = 0; i < 8; i++) {
+      assert.ok(delta.includes(`HP: ${70 + i}`), `${level}: missing HP ${70 + i}`);
+      assert.ok(delta.includes(`Mana: ${40 + i}`), `${level}: missing Mana ${40 + i}`);
+      assert.ok(
+        items.some((it) => it.sectionOrigin === `Member ${i + 1}`),
+        `${level}: missing innermost Member ${i + 1} origin`
+      );
+    }
+  }
+
+  // M1 (1): 24-member >5KB ## Party sheet alternating sparse -> grouped -> sparse refuses stale ref
+  const makeParty = (vals) =>
+    [
+      '## Party',
+      ...Array.from({ length: 24 }, (_, i) => [
+        `Member ${i} HP: ${vals(i)}`,
+        ...Array.from({ length: 5 }, (_, j) => `Backstory ${i}-${j}: original character record`),
+      ]).flat(),
+    ].join('\n');
+  assert.ok(makeParty(() => 50).length > 5000);
+  const m1Docs = [
+    makeParty(() => 50),
+    makeParty((i) => (i <= 1 ? 60 : 50)),
+    makeParty(() => 70),
+    makeParty((i) => (i <= 1 ? 60 : 70)),
+  ];
+  let m1Prev = null;
+  const m1Out = [];
+  for (let t = 0; t < m1Docs.length; t++) {
+    const r = await processRequestTurn({
+      scopeKey: 'v0718-r3-m1-party',
+      currRawMessages: [{ role: 'system', content: m1Docs[t] }, ...chatHist[t]],
+      prevScopeState: m1Prev,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h)) }),
+      nowMs: 1000 + t * 1000,
+    });
+    m1Prev = r.nextScopeState;
+    m1Out.push(r);
+  }
+  const m1t3Items = m1Out[3].nextScopeState.ledger.turns.at(-1).items;
+  assert.ok(
+    m1t3Items.length >= 2 && m1t3Items.every((it) => it.mode !== 'ref'),
+    `sparse->grouped->sparse must NOT emit stale ref: ${JSON.stringify(m1t3Items.map((i) => [i.mode, i.key]))}`
+  );
+
+  // M1 (2): equals-delimited HP = 60 with blueprint reuse refuses stale ref
+  const makeEqDoc = (hp, note) =>
+    `## Status\nMember 0 HP = ${hp}\nNote = ${note}\n\n${'Static lore archive sentence for size. '.repeat(90)}`;
+  const eqDocs = [
+    makeEqDoc(50, 'calm'),
+    makeEqDoc(60, 'calm'),
+    makeEqDoc(70, 'alert'),
+    makeEqDoc(60, 'alert'),
+  ];
+  let eqPrev = null;
+  const eqOut = [];
+  for (let t = 0; t < eqDocs.length; t++) {
+    const r = await processRequestTurn({
+      scopeKey: 'v0718-r3-m1-eq',
+      currRawMessages: [{ role: 'system', content: eqDocs[t] }, ...chatHist[t]],
+      prevScopeState: eqPrev,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async ({ hunks }) => ({
+        ok: true,
+        callCount: 1,
+        decisions: hunks.map((h) => reloc(h, t === 2 ? 'L2_section' : 'L0_line')),
+      }),
+      nowMs: 1000 + t * 1000,
+    });
+    eqPrev = r.nextScopeState;
+    eqOut.push(r);
+  }
+  const eqT3 = eqOut[3].nextScopeState.ledger.turns.at(-1).items.find((i) => i.plainOrigin?.includes('Status'));
+  assert.notEqual(eqT3?.mode, 'ref', 'equals-delimited field reversal after intervening L2 update must refuse stale ref');
+
+  // M1 (3): unlabeled positional lines alternating sparse -> grouped -> sparse refuse stale ref
+  const makeUnlab = (vals) =>
+    [
+      '## Supplies',
+      ...Array.from({ length: 24 }, (_, i) => [
+        `Member ${i} carries ${vals(i)} torches`,
+        ...Array.from({ length: 5 }, (_, j) => `Crate ${i}-${j} stays sealed in storage`),
+      ]).flat(),
+    ].join('\n');
+  const unDocs = [
+    makeUnlab(() => 3),
+    makeUnlab((i) => (i <= 1 ? 5 : 3)),
+    makeUnlab(() => 7),
+    makeUnlab((i) => (i <= 1 ? 5 : 7)),
+  ];
+  let unPrev = null;
+  const unOut = [];
+  for (let t = 0; t < unDocs.length; t++) {
+    const r = await processRequestTurn({
+      scopeKey: 'v0718-r3-m1-unlab',
+      currRawMessages: [{ role: 'system', content: unDocs[t] }, ...chatHist[t]],
+      prevScopeState: unPrev,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h)) }),
+      nowMs: 1000 + t * 1000,
+    });
+    unPrev = r.nextScopeState;
+    unOut.push(r);
+  }
+  const unT3Items = unOut[3].nextScopeState.ledger.turns.at(-1).items;
+  assert.ok(
+    unT3Items.length >= 2 && unT3Items.every((it) => it.mode !== 'ref'),
+    `unlabeled sparse->grouped->sparse must NOT emit stale ref: ${JSON.stringify(unT3Items.map((i) => [i.mode, i.key]))}`
+  );
+
+  // M1 (4): distinct ## Member 1 and ## Member 2 both having HP: do NOT false-conflict on valid mode: 'ref'
+  // (for BOTH L0_line and L2_section intervening updates on Member 2!)
+  const makeTwoRef = (includeM1, m1Hp, m2Hp) =>
+    [
+      '# Party',
+      ...(includeM1
+        ? ['## Member 1', `HP: ${m1Hp}`, 'Bio 1: steady guard record kept unchanged.', '']
+        : []),
+      '## Member 2',
+      `HP: ${m2Hp}`,
+      'Bio 2: steady guard record kept unchanged.',
+      '',
+      'Common archive padding sentence. '.repeat(60),
+    ].join('\n');
+  for (const m2Level of ['L0_line', 'L2_section']) {
+    const tr0 = await processRequestTurn({
+      scopeKey: `v0718-r3-m1-sibref-${m2Level}`,
+      currRawMessages: [{ role: 'system', content: makeTwoRef(false, 80, 90) }, a0],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h)) }),
+      nowMs: 1000,
+    });
+    const tr1 = await processRequestTurn({
+      scopeKey: `v0718-r3-m1-sibref-${m2Level}`,
+      currRawMessages: [{ role: 'system', content: makeTwoRef(true, 80, 90) }, a0, u1],
+      prevScopeState: tr0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h, 'L2_section')) }),
+      nowMs: 2000,
+    });
+    const tr2 = await processRequestTurn({
+      scopeKey: `v0718-r3-m1-sibref-${m2Level}`,
+      currRawMessages: [{ role: 'system', content: makeTwoRef(false, 80, 70) }, a0, u1, a1, u2],
+      prevScopeState: tr1.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h, m2Level)) }),
+      nowMs: 3000,
+    });
+    const tr3 = await processRequestTurn({
+      scopeKey: `v0718-r3-m1-sibref-${m2Level}`,
+      currRawMessages: [{ role: 'system', content: makeTwoRef(true, 80, 70) }, a0, u1, a1, u2, a2, u3],
+      prevScopeState: tr2.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h, 'L2_section')) }),
+      nowMs: 4000,
+    });
+    const tr1M1 = tr1.nextScopeState.ledger.turns.at(-1).items.find((i) => i.sectionOrigin === 'Member 1');
+    const tr2M2 = tr2.nextScopeState.ledger.turns.at(-1).items.find((i) => i.sectionOrigin === 'Member 2');
+    const tr3M1 = tr3.nextScopeState.ledger.turns.at(-1).items.find((i) => i.sectionOrigin === 'Member 1');
+    assert.ok(tr1M1 && tr2M2 && tr3M1, `${m2Level}: expected Member 1 & Member 2 items`);
+    assert.equal(tr3M1.mode, 'ref', `${m2Level}: sibling [Member 2] HP update must NOT false-conflict with [Member 1] ref`);
+    assert.equal(tr3M1.contentLabel, tr1M1.contentLabel);
+  }
+
+  // Round 3 M1: bracketed sparse -> grouped -> sparse AND grouped -> sparse -> grouped refuse stale ref
+  const makeBrSeq = (hp, mana, others, otherMana) =>
+    [
+      '## Party',
+      ...Array.from({ length: 8 }, (_, i) =>
+        [
+          `[Member ${i + 1}]`,
+          `HP: ${i ? others + i : hp}`,
+          `Biography ${i}: ${'A member of the southern guard, trained at the old keep and a veteran of several expeditions. '.repeat(2)}`,
+          `Mana: ${i ? otherMana + i : mana}`,
+          `Specialty ${i}: Trained in combat and skilled in the use of swords, bows and shields.`,
+          '',
+        ].join('\n')
+      ),
+    ].join('\n');
+  for (const [label, seq, levels, expectedHp, expectedMana] of [
+    [
+      'sparse->grouped->sparse',
+      [
+        makeBrSeq(90, 60, 90, 60),
+        makeBrSeq(80, 60, 90, 60),
+        makeBrSeq(70, 40, 70, 40),
+        makeBrSeq(80, 40, 70, 40),
+      ],
+      ['L0_line'],
+      'HP: 80',
+      null,
+    ],
+    [
+      'grouped->sparse->grouped(16->2->16)',
+      [
+        makeBrSeq(90, 60, 90, 60),
+        makeBrSeq(70, 40, 70, 40),
+        makeBrSeq(80, 50, 70, 40),
+        makeBrSeq(70, 40, 60, 30),
+      ],
+      ['L0_line', 'L1_paragraph'],
+      'HP: 70',
+      'Mana: 40',
+    ],
+  ]) {
+    for (const level of levels) {
+      let prev = null;
+      let last = null;
+      for (let t = 0; t < seq.length; t++) {
+        last = await processRequestTurn({
+          scopeKey: `v0718-r3-m1-br-${label}-${level}`,
+          currRawMessages: [{ role: 'system', content: seq[t] }, ...chatHist[t]],
+          prevScopeState: prev,
+          chatMessageIds: chatIds,
+          settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+          apiKey: 'sk-or-v1-test',
+          evaluateJevFn: async ({ hunks }) => ({
+            ok: true,
+            callCount: 1,
+            decisions: hunks.map((h) => reloc(h, level, 'status_tracker')),
+          }),
+          nowMs: 1000 + t * 1000,
+        });
+        prev = last.nextScopeState;
+      }
+      const items = last.nextScopeState.ledger.turns.at(-1).items;
+      const m1Item = items.find((i) => i.sectionOrigin === 'Member 1' || i.text?.includes(expectedHp));
+      assert.ok(m1Item && m1Item.mode === 'update', `${label} (${level}): Member 1 T3 must be update, got ${m1Item?.mode}`);
+      assert.ok(m1Item.text.includes(expectedHp), `${label} (${level}): missing ${expectedHp}`);
+      if (expectedMana) {
+        assert.ok(m1Item.text.includes(expectedMana), `${label} (${level}): missing ${expectedMana}`);
+      }
+      assert.equal(last.reason === 'jev_ref_only', false, `${label} (${level}): T3 must NOT be jev_ref_only`);
+    }
+  }
+
+  // Round 4 M1: whole-section L2_section selection records Party conflict scope (default blueprint reuse)
+  const makeBrCustom = (m1Hp, m1Mana, othersHp, othersMana, m8Hp = othersHp, m8Mana = othersMana) =>
+    [
+      '## Party',
+      ...Array.from({ length: 8 }, (_, i) => {
+        const hp = i === 0 ? m1Hp : i === 7 ? m8Hp : othersHp + i;
+        const mana = i === 0 ? m1Mana : i === 7 ? m8Mana : othersMana + i;
+        return [
+          `[Member ${i + 1}]`,
+          `HP: ${hp}`,
+          `Biography ${i}: ${'A member of the southern guard, trained at the old keep and a veteran of several expeditions. '.repeat(2)}`,
+          `Mana: ${mana}`,
+          `Specialty ${i}: Trained in combat and skilled in the use of swords, bows and shields.`,
+          '',
+        ].join('\n');
+      }),
+    ].join('\n');
+  const r4m1Seq = [
+    makeBrCustom(90, 60, 90, 60),
+    makeBrCustom(80, 50, 80, 50),
+    makeBrCustom(70, 40, 70, 40),
+    makeBrCustom(80, 50, 80, 50, 70, 40),
+  ];
+  let r4m1Prev = null;
+  const r4m1Out = [];
+  for (let t = 0; t < r4m1Seq.length; t++) {
+    const r = await processRequestTurn({
+      scopeKey: 'v0718-r4-m1',
+      currRawMessages: [{ role: 'system', content: r4m1Seq[t] }, ...chatHist[t]],
+      prevScopeState: r4m1Prev,
+      chatMessageIds: chatIds,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async ({ hunks }) => ({
+        ok: true,
+        callCount: 1,
+        decisions: hunks.map((h) =>
+          reloc(
+            h,
+            t === 2 && h.hints?.enclosingHeading === 'Member 8' ? 'L2_section' : 'L0_line',
+            'status_tracker'
+          )
+        ),
+      }),
+      nowMs: 1000 + t * 1000,
+    });
+    r4m1Prev = r.nextScopeState;
+    r4m1Out.push(r);
+  }
+  const r4t2Items = r4m1Out[2].nextScopeState.ledger.turns.at(-1).items;
+  assert.equal(r4t2Items.length, 1);
+  assert.equal(r4t2Items[0].sectionOrigin, 'Party', 'L2_section selection must record Party conflict scope');
+  const r4t3Items = r4m1Out[3].nextScopeState.ledger.turns.at(-1).items;
+  assert.notEqual(r4m1Out[3].reason, 'blueprint_reused_ref_only', 'T3 must NOT emit stale blueprint_reused_ref_only');
+  assert.equal(r4t3Items.length, 7);
+  assert.ok(r4t3Items.every((i) => i.mode === 'update'), 'all 7 restored members must emit explicit updates');
+
+  // M2: narrower single-field update must NOT supersede a multi-field overflow entry
+  const m2Static = Array.from({ length: 12 }, (_, i) => ({
+    role: 'system',
+    content: `## Town ${i}\nPassage: open\nEstablished location ${i}: ${'Standing orders for the northern sentry. '.repeat(3)}`,
+  }));
+  const m2Towns = (step) =>
+    m2Static.map((m, i) => ({
+      role: 'system',
+      content: m.content.replace('Passage: open', `Passage: step_${step}_${i}`),
+    }));
+  const m2Camp = (loc, weather) =>
+    `## Camp\nLocation: ${loc}\nWeather: ${weather}\n\nSupplies in good condition, weather favorable, no sign of raiders. ${'Trail steady. '.repeat(8)}`;
+  const m2Fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const answers = {};
+    for (const qk of Object.keys(body.questions || {})) {
+      if (qk.endsWith('_action')) answers[qk] = { choice: 'relocate_to_tail', confidence: 0.98 };
+      else if (qk.endsWith('_boundary')) answers[qk] = { choice: 'L0_line', confidence: 0.98 };
+      else if (qk.endsWith('_source')) answers[qk] = { choice: 'other_dynamic', confidence: 0.98 };
+      else if (qk.endsWith('_contradiction')) answers[qk] = { choice: 'false', confidence: 0.98 };
+      else if (qk.endsWith('_priority')) answers[qk] = { choice: 'normal', confidence: 0.98 };
+    }
+    return { ok: true, status: 200, async text() { return JSON.stringify({ model: 'mock-jev', answers, usage: { input_tokens: 10, cost: 0 } }); } };
+  };
+  const m2Settings = { ...DEFAULT_SETTINGS, debugLogging: true, maxJevCallsPerTurn: 1, adaptiveTailRefinement: false };
+  const m2r0 = await processRequestTurn({
+    scopeKey: 'v0718-r3-m2',
+    currRawMessages: [...m2Towns(0), { role: 'system', content: m2Camp('Inn', 'Sunny') }, a0],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: m2Settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: m2Fetch }),
+    nowMs: 1000,
+  });
+  const m2r1 = await processRequestTurn({
+    scopeKey: 'v0718-r3-m2',
+    currRawMessages: [...m2Towns(1), { role: 'system', content: m2Camp('The abandoned watch tower by the pier', 'Cloudy with light rain') }, a0, u1],
+    prevScopeState: m2r0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: m2Settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: m2Fetch }),
+    nowMs: 2000,
+  });
+  const m2r2 = await processRequestTurn({
+    scopeKey: 'v0718-r3-m2',
+    currRawMessages: [...m2Towns(2), { role: 'system', content: m2Camp('Cliffs', 'Cloudy with light rain') }, a0, u1, a1, u2],
+    prevScopeState: m2r1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: m2Settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: m2Fetch }),
+    nowMs: 3000,
+  });
+  const m2t1Camp = m2r1.nextScopeState.ledger.turns.at(-1).items.find((i) => i.sectionOrigin === 'Camp');
+  const m2t2Camp = m2r2.nextScopeState.ledger.turns.at(-1).items.find((i) => i.sectionOrigin === 'Camp');
+  assert.ok(m2t1Camp && m2t1Camp.text.includes('Weather: Cloudy with light rain'), 'T1 must include both changed fields');
+  assert.ok(m2t2Camp && m2t2Camp.text.includes('Location: Cliffs'), 'T2 must include Location: Cliffs');
+  assert.equal(
+    m2t2Camp.replaces,
+    undefined,
+    'narrower single-field T2 update must NOT supersede multi-field T1 entry containing Weather'
+  );
+
+  // Round 3 M2: equals-delimited (1-call & 3-call) and unheaded colon-delimited multi-field overflow L0_line
+  for (const [label, townCount, maxCalls, cardFn, findItem] of [
+    [
+      'equals-1call',
+      12,
+      1,
+      (loc, weather) => `## Camp\nLocation = ${loc}\nWeather = ${weather}`,
+      (items) => items.find((i) => i.sectionOrigin === 'Camp'),
+    ],
+    [
+      'equals-3call',
+      36,
+      3,
+      (loc, weather) => `## Camp\nLocation = ${loc}\nWeather = ${weather}`,
+      (items) => items.find((i) => i.sectionOrigin === 'Camp'),
+    ],
+    [
+      'unheaded-colon-1call',
+      12,
+      1,
+      (loc, weather) => `Location: ${loc}\nWeather: ${weather}`,
+      (items) => items.find((i) => i.key.includes('system:12:')),
+    ],
+  ]) {
+    const towns = (step) =>
+      Array.from({ length: townCount }, (_, i) => ({
+        role: 'system',
+        content: `## Town ${i}\nPassage: step_${step}_${i}\nEstablished location ${i}: ${'Standing orders for the northern sentry. '.repeat(3)}`,
+      }));
+    const cfg = { ...DEFAULT_SETTINGS, debugLogging: true, maxJevCallsPerTurn: maxCalls, adaptiveTailRefinement: false };
+    const e0 = await processRequestTurn({
+      scopeKey: `v0718-r3-m2-${label}`,
+      currRawMessages: [...towns(0), { role: 'system', content: cardFn('Inn', 'Sunny') }, a0],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: m2Fetch }),
+      nowMs: 1000,
+    });
+    const e1 = await processRequestTurn({
+      scopeKey: `v0718-r3-m2-${label}`,
+      currRawMessages: [...towns(1), { role: 'system', content: cardFn('The abandoned watch tower by the pier', 'Cloudy with light rain') }, a0, u1],
+      prevScopeState: e0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: m2Fetch }),
+      nowMs: 2000,
+    });
+    const e2 = await processRequestTurn({
+      scopeKey: `v0718-r3-m2-${label}`,
+      currRawMessages: [...towns(2), { role: 'system', content: cardFn('Cliffs', 'Cloudy with light rain') }, a0, u1, a1, u2],
+      prevScopeState: e1.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: cfg,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: m2Fetch }),
+      nowMs: 3000,
+    });
+    const t1It = findItem(e1.nextScopeState.ledger.turns.at(-1).items);
+    const t2It = findItem(e2.nextScopeState.ledger.turns.at(-1).items);
+    assert.ok(t1It && t1It.text.includes('Cloudy with light rain'), `${label}: T1 must include Weather`);
+    assert.ok(t2It && t2It.text.includes('Cliffs'), `${label}: T2 must include Cliffs`);
+    assert.equal(t2It.replaces, undefined, `${label}: narrower T2 update must NOT supersede multi-field T1 entry`);
+  }
+
+  // Round 4 N1: unheaded multi-field value-length changes preserve full -> update -> update chain
+  const r4n1Turns = [
+    ['Inn', 'Sunny'],
+    ['The abandoned watch tower by the pier', 'Cloudy with light rain'],
+    ['Cliffs', 'Cold'],
+    ['The old pier', 'Heavy rain'],
+  ];
+  for (const mode of ['ordinary', 'overflow']) {
+    const towns = (step) =>
+      mode === 'overflow'
+        ? Array.from({ length: 12 }, (_, i) => ({
+            role: 'system',
+            content: `## Town ${i}\nPassage: step_${step}_${i}\nEstablished location ${i}: ${'Standing orders for the northern sentry. '.repeat(3)}`,
+          }))
+        : [{ role: 'system', content: 'Static archive prefix. '.repeat(40) }];
+    const cardIdx = mode === 'overflow' ? 12 : 1;
+    const cfg =
+      mode === 'overflow'
+        ? { ...DEFAULT_SETTINGS, debugLogging: true, maxJevCallsPerTurn: 1, adaptiveTailRefinement: false }
+        : { ...DEFAULT_SETTINGS, debugLogging: true };
+    const evalFn =
+      mode === 'overflow'
+        ? (args) => evaluateHunksWithJev({ ...args, fetchFn: m2Fetch })
+        : async ({ hunks }) => ({ ok: true, callCount: 1, decisions: hunks.map((h) => reloc(h, 'L0_line')) });
+    let prev = null;
+    const res = [];
+    for (let t = 0; t < r4n1Turns.length; t++) {
+      const [loc, w] = r4n1Turns[t];
+      const r = await processRequestTurn({
+        scopeKey: `v0718-r4-n1-${mode}`,
+        currRawMessages: [...towns(t), { role: 'system', content: `Location: ${loc}\nWeather: ${w}` }, ...chatHist[t]],
+        prevScopeState: prev,
+        chatMessageIds: chatIds,
+        settings: cfg,
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: evalFn,
+        nowMs: 1000 + t * 1000,
+      });
+      prev = r.nextScopeState;
+      res.push(r);
+    }
+    const pick = (r) =>
+      r.nextScopeState.ledger.turns.at(-1).items.find((i) => i.key.includes(`system:${cardIdx}:`));
+    const u1It = pick(res[1]);
+    const u2It = pick(res[2]);
+    const u3It = pick(res[3]);
+    assert.equal(u1It?.mode, 'full', `${mode}: T1 must be full`);
+    assert.equal(u2It?.mode, 'update', `${mode}: T2 must be update`);
+    assert.equal(u2It?.replaces, u1It?.contentLabel, `${mode}: T2 must supersede T1`);
+    assert.equal(u3It?.mode, 'update', `${mode}: T3 must be update`);
+    assert.equal(u3It?.replaces, u2It?.contentLabel, `${mode}: T3 must supersede T2`);
+  }
+});
+
+// Helper wrapping rpTurn with chronological DB `chatIdToIndex` matching live RisuAI chatMeta.
+function rpTurnIndexed(n, hidden = [], prev = null, opts = {}) {
+  const args = rpTurn(n, hidden, prev, opts);
+  const chatIdToIndex = new Map();
+  for (let i = 0; i < 2 * n - 1; i++) {
+    const memo = (i % 2 ? 'a' : 'u') + (1 + (i >> 1));
+    chatIdToIndex.set(memo, i);
+  }
+  args.chatMeta.chatIdToIndex = chatIdToIndex;
+  return args;
+}
+
+test('v0.7.18-P2: hidden just-answered active user avoids ledger_turn_evicted across all insert positions', async () => {
+  for (const position of ['before_last_user', 'after_last_user', 'append_last_user']) {
+    const turn = (n, hidden, prev, status = 'day 2', opts = {}) =>
+      processRequestTurn(
+        rpTurnIndexed(n, hidden, prev, { position, status, ...opts })
+      );
+
+    const base = await turn(8, [], null, 'day 1');
+    // Turn 9 anchors a ledger delta on active user `u9`.
+    const withDelta = await turn(9, [], base.nextScopeState, 'day 2');
+    assert.equal(withDelta.outcome, 'relocated');
+    const deltaText = withDelta.nextScopeState.ledger.turns.at(-1).text;
+    assert.equal(withDelta.nextScopeState.ledger.turns.at(-1).id, 'u9');
+
+    // Turn 10 hides `u9` right after `a9` answers while growing DB by `[a9, u10]`.
+    const hiddenU9 = await turn(10, ['u9'], withDelta.nextScopeState, 'day 2');
+    assert.notEqual(hiddenU9.reason, 'ledger_turn_evicted', position);
+    assert.equal(hiddenU9.prefixPreserved, true, position);
+    assert.equal(hiddenU9.diag.frontTrimmed, 0, position);
+    assert.deepEqual(
+      hiddenU9.nextScopeState.preservedHiddenUsers.map((u) => u.id),
+      ['u9'],
+      position
+    );
+    assert.equal(
+      hiddenU9.messages.filter((m) => m.content.includes(deltaText)).length,
+      1,
+      position
+    );
+
+    // Zero-hunk follow-up keeping `u9` hidden preserves prefix and ledger intact.
+    const quiet = await turn(11, ['u9'], hiddenU9.nextScopeState, 'day 2');
+    assert.equal(quiet.outcome, 'fast_path', position);
+    assert.equal(quiet.prefixPreserved, true, position);
+    assert.equal(
+      quiet.messages.filter((m) => m.content.includes(deltaText)).length,
+      1,
+      position
+    );
+
+    // Reroll on Turn 11 keeps `u9` hidden cleanly.
+    const reroll = await turn(11, ['u9'], quiet.nextScopeState, 'day 3');
+    assert.notEqual(reroll.reason, 'ledger_turn_evicted', position);
+    assert.equal(reroll.prefixPreserved, true, position);
+    assert.deepEqual(
+      reroll.nextScopeState.preservedHiddenUsers.map((u) => u.id),
+      ['u9'],
+      position
+    );
+
+    // Consecutive multi-turn active-user hiding (`u10` then `u11` hidden immediately after answer).
+    const hiddenU10 = await turn(12, ['u9', 'u10'], reroll.nextScopeState, 'day 3');
+    assert.notEqual(hiddenU10.reason, 'ledger_turn_evicted', position);
+    assert.equal(hiddenU10.prefixPreserved, true, position);
+    assert.deepEqual(
+      hiddenU10.nextScopeState.preservedHiddenUsers.map((u) => u.id),
+      ['u9', 'u10'],
+      position
+    );
+    const hiddenU11 = await turn(13, ['u9', 'u10', 'u11'], hiddenU10.nextScopeState, 'day 3');
+    assert.notEqual(hiddenU11.reason, 'ledger_turn_evicted', position);
+    assert.equal(hiddenU11.prefixPreserved, true, position);
+    assert.deepEqual(
+      hiddenU11.nextScopeState.preservedHiddenUsers.map((u) => u.id),
+      ['u9', 'u10', 'u11'],
+      position
+    );
+  }
+});
+
+test('v0.7.18-P2: deferred active user + hidden active user + moving card + growing preChat avoids ledger_turn_evicted', async () => {
+  const loreText = 'DYNAMIC_LORE_ENTRY: Ancient harbor watchtower notes. '.repeat(8);
+  const loreEntries = [{ id: 'lb-harbor', content: loreText, keys: ['harbor'], constant: false }];
+  const cardV1 = 'MOVING_STATUS_CARD_HEADER '.repeat(100) + '\nLocation: Old Harbor\nMood: Calm';
+  const cardV2 = 'MOVING_STATUS_CARD_HEADER '.repeat(100) + '\nLocation: Old Harbor\nMood: Alert';
+  const chatIds = new Set(['u1', 'a1', 'u2', 'a2', 'u3']);
+  const buildMeta = (n) => {
+    const ids = [];
+    for (let i = 1; i <= n; i++) {
+      ids.push(`u${i}`);
+      if (i < n) ids.push(`a${i}`);
+    }
+    const chatIdToIndex = new Map(ids.map((id, i) => [id, i]));
+    const chatIdToHash = new Map(ids.map((id) => [id, hashText(id)]));
+    return {
+      allChatIds: new Set(ids),
+      disabledChatIds: new Set(),
+      storeMessageCount: ids.length,
+      chatIdToIndex,
+      chatIdToHash,
+    };
+  };
+  const cfg = {
+    ...DEFAULT_SETTINGS,
+    dynamicLorebookIsolation: true,
+    preChatSystemPromotion: 'off',
+    insertPosition: 'before_last_user',
+    debugLogging: true,
+  };
+  const basePre = [
+    { role: 'system', content: 'STATIC_RULE_0: ' + 'World rules text. '.repeat(40) },
+    { role: 'system', content: 'STATIC_RULE_1: ' + 'Formatting directive. '.repeat(20) },
+  ];
+
+  const r0 = await processRequestTurn({
+    scopeKey: 'v0718-p2-deferred-hidden',
+    currRawMessages: [
+      ...basePre,
+      { role: 'user', memo: 'u1', content: 'u1', removable: true },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    chatMeta: buildMeta(1),
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+
+  // Turn 1 activates dynamic lorebook -> defers active user `u2` into `lastDeferredTailMessages`
+  // and modifies `basePre[1]` so a ledger delta is anchored to `u2`, with a moving card between `a1` and `u2`.
+  const r1Pre = [
+    basePre[0],
+    { role: 'system', content: 'STATIC_RULE_1: ' + 'Formatting directive. '.repeat(20) + '\nDay: 2' },
+  ];
+  const r1 = await processRequestTurn({
+    scopeKey: 'v0718-p2-deferred-hidden',
+    currRawMessages: [
+      ...r1Pre,
+      { role: 'system', content: loreText },
+      { role: 'user', memo: 'u1', content: 'u1', removable: true },
+      { role: 'assistant', memo: 'a1', content: 'a1_v1', removable: true },
+      { role: 'system', content: cardV1 },
+      { role: 'user', memo: 'u2', content: 'u2', removable: true },
+    ],
+    prevScopeState: r0.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: buildMeta(2),
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(r1.outcome, 'relocated');
+  assert.equal(r1.nextScopeState.lastDeferredTailMessages.some((m) => m.memo === 'u2'), true);
+  assert.equal(r1.nextScopeState.ledger.turns.at(-1).id, 'u2');
+
+  // Turn 2 hides `u2`, grows preChat (shifting indexes forward!), edits `a1`, and moves+updates card before `u3`.
+  let seenHunks = [];
+  const r2 = await processRequestTurn({
+    scopeKey: 'v0718-p2-deferred-hidden',
+    currRawMessages: [
+      ...r1Pre,
+      { role: 'system', content: 'PRECHAT_SHIFTED_NOTE: Extra guideline inserted before chat.' },
+      { role: 'system', content: loreText },
+      { role: 'user', memo: 'u1', content: 'u1', removable: true },
+      { role: 'assistant', memo: 'a1', content: 'a1_v2_edited', removable: true },
+      { role: 'assistant', memo: 'a2', content: 'a2', removable: true },
+      { role: 'system', content: cardV2 },
+      { role: 'user', memo: 'u3', content: 'u3', removable: true },
+    ],
+    prevScopeState: r1.nextScopeState,
+    chatMessageIds: chatIds,
+    chatMeta: buildMeta(3),
+    lorebookEntries: loreEntries,
+    lorebookCatalogLoaded: true,
+    settings: cfg,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: async (req) => {
+      seenHunks = req.hunks;
+      return makeMockJev()(req);
+    },
+    nowMs: 3000,
+  });
+
+  assert.notEqual(r2.reason, 'ledger_turn_evicted');
+  assert.equal(r2.prefixPreserved, true);
+  assert.equal(r2.diag.frontTrimmed, 0);
+  assert.deepEqual(r2.nextScopeState.preservedHiddenUsers.map((u) => u.id), ['u2']);
+  assert.ok(seenHunks.every((h) => h.memo !== 'u2' || h.changeKind !== 'removed'));
+  assert.ok(seenHunks.some((h) => h.memo === 'a1' && h.changeKind === 'modified'));
+  assert.ok(seenHunks.some((h) => h.afterText?.includes('Mood: Alert')));
+  assert.equal(r2.diag.shiftedTailInPrefix, 1);
+  // Moving card must NOT falsely match shifted preChat as stationary or duplicate `PRECHAT_SHIFTED_NOTE` as card edit.
+  assert.equal(
+    r2.messages.filter((m) => typeof m.content === 'string' && m.content.includes('MOVING_STATUS_CARD_HEADER')).length,
+    1
+  );
+});
+
+test('v0.7.18-P2: hidden just-answered active user rejects unsafe edge cases', async () => {
+  for (const mode of ['deleted', 'disabled', 'edited', 'chars', 'tokens', 'pin', 'media', 'out_of_order']) {
+    const text = { u9: mode === 'chars' ? 'x'.repeat(1501) : '가'.repeat(mode === 'tokens' ? 901 : 120) };
+    const baseArgs = rpTurnIndexed(9, [], null, { text });
+    baseArgs.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    const u9 = baseArgs.currRawMessages.find((m) => m.memo === 'u9');
+    if (mode === 'pin') u9.cachePoint = true;
+    if (mode === 'media') u9.images = ['portrait'];
+    const base = await processRequestTurn(baseArgs);
+
+    const nextArgs = rpTurnIndexed(10, ['u9'], base.nextScopeState, { text });
+    nextArgs.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    if (mode === 'deleted') nextArgs.chatMeta.allChatIds.delete('u9');
+    if (mode === 'disabled') nextArgs.chatMeta.disabledChatIds.add('u9');
+    if (mode === 'edited') nextArgs.chatMeta.chatIdToHash.set('u9', hashText('tampered'));
+    if (mode === 'out_of_order') {
+      // Place `u9` before surviving `a8` in DB order -> invalid chronological order.
+      nextArgs.chatMeta.chatIdToIndex.set('u9', nextArgs.chatMeta.chatIdToIndex.get('a8') - 1);
+    }
+    const r = await processRequestTurn(nextArgs);
+    assert.ok(!r.nextScopeState.preservedHiddenUsers?.length, `${mode}: must not preserve hidden u9`);
+    assert.equal(r.outcome, 'auto_rebase', `${mode}: must cleanly rebase instead of leaving frozen user untracked`);
+    if (mode === 'deleted' || mode === 'disabled') {
+      assert.equal(r.reason, 'past_chat_deleted', mode);
+    } else if (mode === 'media') {
+      assert.equal(r.reason, 'multimodal_changed', mode);
+    } else {
+      assert.equal(r.reason, 'context_window_shifted', mode);
+    }
+    assert.equal(
+      r.messages.filter((m) => m.memo === 'u9' || m.content === text.u9).length,
+      0,
+      `${mode}: rejected u9 must not remain in outgoing messages`
+    );
+    assert.equal(
+      r.messages.filter((m) => m.role === 'assistant' && m.memo === 'a9').length,
+      1,
+      `${mode}: a9 must be emitted as a proper assistant message`
+    );
+    assert.equal(
+      r.messages.filter((m) => m.memo === 'u10').length,
+      1,
+      `${mode}: u10 must appear exactly once`
+    );
+  }
+
+  // `prevEntries.length === 1` (`firstSurvivingPos === -1`): must NOT falsely preserve hidden user.
+  const singleChatIds = new Set(['u1', 'a1', 'u2']);
+  const buildSingleMeta = (n) => {
+    const ids = n === 1 ? ['u1'] : ['u1', 'a1', 'u2'];
+    return {
+      allChatIds: new Set(ids),
+      disabledChatIds: new Set(),
+      storeMessageCount: ids.length,
+      chatIdToIndex: new Map(ids.map((id, i) => [id, i])),
+      chatIdToHash: new Map(ids.map((id) => [id, hashText(id)])),
+    };
+  };
+  const s0 = await processRequestTurn({
+    scopeKey: 'v0718-p2-single-prev',
+    currRawMessages: [
+      { role: 'system', content: 'Rules. '.repeat(20) },
+      { role: 'user', memo: 'u1', content: 'u1', removable: true },
+    ],
+    prevScopeState: null,
+    chatMessageIds: singleChatIds,
+    chatMeta: buildSingleMeta(1),
+    settings: { ...DEFAULT_SETTINGS, preChatSystemPromotion: 'off' },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+  });
+  const s1 = await processRequestTurn({
+    scopeKey: 'v0718-p2-single-prev',
+    currRawMessages: [
+      { role: 'system', content: 'Rules. '.repeat(20) },
+      { role: 'assistant', memo: 'a1', content: 'a1', removable: true },
+      { role: 'user', memo: 'u2', content: 'u2', removable: true },
+    ],
+    prevScopeState: s0.nextScopeState,
+    chatMessageIds: singleChatIds,
+    chatMeta: buildSingleMeta(2),
+    settings: { ...DEFAULT_SETTINGS, preChatSystemPromotion: 'off' },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+  });
+  assert.ok(!s1.nextScopeState.preservedHiddenUsers?.length);
+});
+
+test('v0.7.18-P3: finalizeJevTracker reports ok=false on auth_error and all-failed optional stages while keeping partial success ok=true', async () => {
+  const heavyPost = 'Dynamic memory tracker card. '.repeat(500);
+  const sysBase = { role: 'system', content: LONG_STATIC_SYSTEM.repeat(4) };
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+
+  // 1) baseline_created with heavy post tail where tail_layout returns HTTP 401 auth_error
+  const b0 = await processRequestTurn({
+    scopeKey: 'v0718-p3-baseline-401',
+    currRawMessages: [
+      sysBase,
+      { role: 'user', memo: 'u1', content: 'start' },
+      { role: 'system', content: heavyPost },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, tailOptimizationEnabled: true, debugLogging: true },
+    apiKey: 'sk-or-v1-bad',
+    evaluateJevFn: makeMockJev(),
+    evaluateTailLayoutFn: async () => ({
+      ok: false,
+      reason: 'auth_error',
+      httpStatus: 401,
+      error: 'Unauthorized',
+      callCount: 1,
+      latencyMs: 120,
+    }),
+    nowMs: 1000,
+  });
+  assert.equal(b0.outcome, 'baseline_created');
+  assert.equal(b0.jevResult.ok, false);
+  assert.equal(b0.jevResult.reason, 'auth_error');
+  assert.equal(b0.jevResult.httpStatus, 401);
+  assert.equal(b0.jevResult.stages[0].ok, false);
+  assert.equal(b0.nextScopeState.authFailCooldownUntil, 1000 + AUTH_ERROR_COOLDOWN_MS);
+
+  // 2) diff_decisions succeeds, optional tail_refinement fails with transient 500 -> ok stays true;
+  //    tail_refinement fails with 401 auth_error -> ok becomes false with reason=auth_error.
+  for (const refFail of [
+    { ok: false, reason: 'http_error', httpStatus: 500, error: 'Server error', callCount: 1 },
+    { ok: false, reason: 'auth_error', httpStatus: 401, error: 'Unauthorized', callCount: 1 },
+  ]) {
+    const header = { role: 'system', content: LONG_STATIC_SYSTEM.repeat(72) };
+    const refChatIds = new Set(['u1', 'a1', 'u2', 'u3']);
+    const base = await processRequestTurn({
+      scopeKey: `v0718-p3-ref-${refFail.httpStatus}`,
+      currRawMessages: [
+        header,
+        { role: 'user', memo: 'u1', content: 'start' },
+        { role: 'user', memo: 'u2', content: 'next' },
+      ],
+      prevScopeState: null,
+      chatMessageIds: refChatIds,
+      settings: { ...DEFAULT_SETTINGS, adaptiveTailRefinement: true, debugLogging: true },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev(),
+      nowMs: 1000,
+    });
+    const r1 = await processRequestTurn({
+      scopeKey: `v0718-p3-ref-${refFail.httpStatus}`,
+      currRawMessages: [
+        header,
+        { role: 'system', content: 'Correction '.repeat(160) },
+        { role: 'system', content: 'Noise A '.repeat(300) },
+        { role: 'system', content: 'Noise B '.repeat(300) },
+        { role: 'user', memo: 'u1', content: 'start' },
+        { role: 'assistant', memo: 'a1', content: 'reply' },
+        { role: 'user', memo: 'u2', content: 'next' },
+        { role: 'user', memo: 'u3', content: 'follow' },
+      ],
+      prevScopeState: base.nextScopeState,
+      chatMessageIds: refChatIds,
+      settings: { ...DEFAULT_SETTINGS, adaptiveTailRefinement: true, debugLogging: true },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: async (args) => {
+        const res = await makeMockJev({ sourceCategory: 'other_dynamic' })(args);
+        res.decisions[0].sourceCategory = 'chat_correction';
+        return res;
+      },
+      evaluateTailRefinementFn: async () => refFail,
+      nowMs: 2000,
+    });
+    assert.equal(r1.outcome, 'relocated');
+    assert.equal(r1.jevResult.stages.some((s) => s.stage === 'tail_refinement' && s.ok === false), true);
+    if (refFail.httpStatus === 500) {
+      assert.equal(r1.jevResult.ok, true);
+    } else {
+      assert.equal(r1.jevResult.ok, false);
+      assert.equal(r1.jevResult.reason, 'auth_error');
+      assert.equal(r1.jevResult.httpStatus, 401);
+      // N1: mixed auth failure must preserve scope-level cooldown even though diff_decisions succeeded.
+      assert.equal(r1.nextScopeState.authFailCooldownUntil, 2000 + AUTH_ERROR_COOLDOWN_MS);
+      let nextJevCalled = 0;
+      const r2 = await processRequestTurn({
+        scopeKey: `v0718-p3-ref-${refFail.httpStatus}`,
+        currRawMessages: [
+          header,
+          { role: 'system', content: 'Correction '.repeat(160) },
+          { role: 'system', content: 'Noise A '.repeat(300) },
+          { role: 'system', content: 'Noise B '.repeat(300) },
+          { role: 'system', content: 'New dynamic note '.repeat(80) },
+          { role: 'user', memo: 'u1', content: 'start' },
+          { role: 'assistant', memo: 'a1', content: 'reply' },
+          { role: 'user', memo: 'u2', content: 'next' },
+          { role: 'user', memo: 'u3', content: 'follow' },
+        ],
+        prevScopeState: r1.nextScopeState,
+        chatMessageIds: refChatIds,
+        settings: { ...DEFAULT_SETTINGS, adaptiveTailRefinement: true, debugLogging: true },
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: async (args) => {
+          nextJevCalled += 1;
+          return makeMockJev()(args);
+        },
+        nowMs: 3000,
+      });
+      assert.equal(nextJevCalled, 0, 'scope cooldown must skip JEV on subsequent turn without global auth metadata');
+      assert.equal(r2.outcome, 'fail_open');
+      assert.equal(r2.reason, 'auth_error');
+      assert.equal(r2.diag.authCooldown, true);
+    }
+  }
+});
+
+test('v0.7.18-R2-M1: marker-stripped just-answered user is emitted exactly once (including +1 raw growth)', async () => {
+  for (const dropPreChatCard of [false, true]) {
+    const prompt = 'I set down my lantern and open the gates.';
+    const text = { u9: prompt };
+    const baseArgs = rpTurnIndexed(9, [], null, { text, status: 'day 1' });
+    baseArgs.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    if (dropPreChatCard) {
+      baseArgs.currRawMessages.splice(1, 0, { role: 'system', content: 'TEMP_PRECHAT_CARD '.repeat(10) });
+    }
+    const base = await processRequestTurn(baseArgs);
+
+    const turn10Args = rpTurnIndexed(10, [], base.nextScopeState, { text, status: 'day 2' });
+    turn10Args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    const u9 = turn10Args.currRawMessages.find((m) => m.memo === 'u9');
+    delete u9.removable;
+    delete u9.memo;
+    if (dropPreChatCard) {
+      assert.equal(turn10Args.currRawMessages.length, baseArgs.currRawMessages.length + 1);
+    }
+    const r10 = await processRequestTurn(turn10Args);
+    assert.ok(!r10.nextScopeState.preservedHiddenUsers?.length, `dropPreChat=${dropPreChatCard}: must not classify marker-stripped u9 as hidden`);
+    assert.equal(
+      r10.messages.filter((m) => typeof m.content === 'string' && m.content.includes(prompt)).length,
+      1,
+      `dropPreChat=${dropPreChatCard}: marker-stripped u9 must appear exactly once`
+    );
+    assert.equal(
+      r10.messages.filter((m) => m.role === 'assistant' && m.memo === 'a9').length,
+      1,
+      `dropPreChat=${dropPreChatCard}: a9 must remain an assistant message`
+    );
+
+    const turn11Args = rpTurnIndexed(11, [], r10.nextScopeState, { text, status: 'day 2' });
+    turn11Args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    const u9Next = turn11Args.currRawMessages.find((m) => m.memo === 'u9');
+    delete u9Next.removable;
+    delete u9Next.memo;
+    const r11 = await processRequestTurn(turn11Args);
+    assert.equal(
+      r11.messages.filter((m) => typeof m.content === 'string' && m.content.includes(prompt)).length,
+      1,
+      `dropPreChat=${dropPreChatCard}: subsequent turn must retain exact 1 copy`
+    );
+  }
+});
+
+test('v0.7.18-R2-M2: depth-2 moving [Memory] card stays at 1 copy across 4 hidden-user turns and non-hidden edited follow-up', async () => {
+  const prompt = 'I set down my lantern and open the gates.';
+  const body = '[Memory]\n' + 'The crew arrived at the harbor.\n'.repeat(100);
+  const text = { u9: prompt };
+
+  for (const position of ['before_last_user', 'after_last_user', 'append_last_user']) {
+    let state = null;
+    for (const [n, day] of [
+      [8, 1],
+      [9, 2],
+      [10, 2],
+      [11, 2],
+      [12, 2],
+    ]) {
+      const hidden = Array.from({ length: Math.max(n - 9, 0) }, (_, i) => 'u' + (9 + i));
+      const args = rpTurnIndexed(n, hidden, state, { text, status: `day ${day}`, position });
+      args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+      args.currRawMessages.splice(-2, 0, { role: 'user', content: `${body}Day 2` });
+      let seenHunks = [];
+      const mock = args.evaluateJevFn;
+      args.evaluateJevFn = (req) => {
+        seenHunks = req.hunks || [];
+        return mock(req);
+      };
+      const r = await processRequestTurn(args);
+      assert.notEqual(r.reason, 'ledger_turn_evicted', `${position} turn ${n}`);
+      assert.equal(
+        r.messages.filter((m) => typeof m.content === 'string' && m.content.startsWith(body)).length,
+        1,
+        `${position} turn ${n}: [Memory] card must appear exactly once`
+      );
+      if (n >= 9) {
+        assert.equal(
+          r.messages.filter((m) => typeof m.content === 'string' && m.content.includes(prompt)).length,
+          1,
+          `${position} turn ${n}: u9 prompt must appear exactly once`
+        );
+      }
+      assert.ok(
+        !seenHunks.some((h) => h.changeKind === 'removed' && String(h.beforeText || '').includes('[Memory]')),
+        `${position} turn ${n}: must not emit false [Memory] removal hunk`
+      );
+      state = r.nextScopeState;
+    }
+  }
+
+  // Follow-up turn that does NOT hide `u10` (while `u9` stays in preservedHiddenUsers) with edited [Memory].
+  let state = null;
+  for (const [n, hidden, day, memDay] of [
+    [8, [], 1, 2],
+    [9, [], 2, 2],
+    [10, ['u9'], 2, 2],
+    [11, ['u9'], 2, 3],
+  ]) {
+    const args = rpTurnIndexed(n, hidden, state, { text, status: `day ${day}`, position: 'before_last_user' });
+    args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    args.currRawMessages.splice(-2, 0, { role: 'user', content: `${body}Day ${memDay}` });
+    let seenHunks = [];
+    const mock = args.evaluateJevFn;
+    args.evaluateJevFn = (req) => {
+      seenHunks = req.hunks || [];
+      return mock(req);
+    };
+    const r = await processRequestTurn(args);
+    state = r.nextScopeState;
+    if (n === 11) {
+      assert.equal(state.preservedHiddenUsers?.length, 1);
+      assert.equal(
+        r.messages.filter((m) => typeof m.content === 'string' && m.content.startsWith(body)).length,
+        1,
+        'edited [Memory] card on non-hidden follow-up must stay at 1 copy'
+      );
+      assert.equal(seenHunks.length, 1, 'should emit a single small modified hunk for the edited [Memory] card');
+      assert.equal(seenHunks[0].changeKind, 'modified');
+      assert.equal(seenHunks[0].afterText, 'Day 3');
+    }
+  }
+});
+
+test('v0.7.18-R2-M3: overflow L1_paragraph uses group key for multi-hunk updates separated by unchanged line, field key for single hunk', async () => {
+  const [a0, u1, a1, u2] = ['a0', 'u1', 'a1', 'u2'].map((memo) => ({
+    memo,
+    role: memo.startsWith('a') ? 'assistant' : 'user',
+    content: memo,
+  }));
+  const chatIds = new Set(['a0', 'u1', 'a1', 'u2']);
+  const makeCamp = (loc, weather) =>
+    `## Camp\nLocation: ${loc}\nTime: Noon\nWeather: ${weather}\n\nSupplies in good condition, weather favorable, no sign of raiders. ${'Trail steady. '.repeat(8)}`;
+  const makeFetch = () => async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const answers = {};
+    for (const qk of Object.keys(body.questions || {})) {
+      if (qk.endsWith('_action')) answers[qk] = { choice: 'relocate_to_tail', confidence: 0.98 };
+      else if (qk.endsWith('_boundary')) answers[qk] = { choice: 'L0_line', confidence: 0.98 };
+      else if (qk.endsWith('_source')) answers[qk] = { choice: 'other_dynamic', confidence: 0.98 };
+      else if (qk.endsWith('_contradiction')) answers[qk] = { choice: 'false', confidence: 0.98 };
+      else if (qk.endsWith('_priority')) answers[qk] = { choice: 'normal', confidence: 0.98 };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({ model: 'mock-jev', answers, usage: { input_tokens: 10, cost: 0 } });
+      },
+    };
+  };
+
+  for (const [label, townCount, maxCalls] of [
+    ['1-call', 12, 1],
+    ['3-call', 36, 3],
+  ]) {
+    const towns = (step) =>
+      Array.from({ length: townCount }, (_, i) => ({
+        role: 'system',
+        content: `## Town ${i}\nPassage: step_${step}_${i}\nEstablished location ${i}: ${'Standing orders for the northern sentry. '.repeat(3)}`,
+      }));
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      debugLogging: true,
+      maxJevCallsPerTurn: maxCalls,
+      adaptiveTailRefinement: false,
+    };
+    const r0 = await processRequestTurn({
+      scopeKey: `v0718-r2-m3-${label}`,
+      currRawMessages: [...towns(0), { role: 'system', content: makeCamp('Inn', 'Sunny') }, a0],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: makeFetch() }),
+      nowMs: 1000,
+    });
+    const r1 = await processRequestTurn({
+      scopeKey: `v0718-r2-m3-${label}`,
+      currRawMessages: [
+        ...towns(1),
+        { role: 'system', content: makeCamp('The abandoned watch tower by the pier', 'Cloudy with light rain') },
+        a0,
+        u1,
+      ],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: makeFetch() }),
+      nowMs: 2000,
+    });
+    const r2 = await processRequestTurn({
+      scopeKey: `v0718-r2-m3-${label}`,
+      currRawMessages: [
+        ...towns(2),
+        { role: 'system', content: makeCamp('Cliffs', 'Cloudy with light rain') },
+        a0,
+        u1,
+        a1,
+        u2,
+      ],
+      prevScopeState: r1.nextScopeState,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: makeFetch() }),
+      nowMs: 3000,
+    });
+    const t1Camp = r1.nextScopeState.ledger.turns.at(-1).items.find((i) => i.sectionOrigin === 'Camp');
+    const t2Camp = r2.nextScopeState.ledger.turns.at(-1).items.find((i) => i.sectionOrigin === 'Camp');
+    assert.ok(t1Camp?.key.includes(':group:'), `${label}: multi-hunk overflow L1_paragraph must use :group: key`);
+    assert.ok(t1Camp?.text.includes('Weather: Cloudy with light rain'), `${label}: T1 must include Weather`);
+    assert.ok(t2Camp?.key.includes(':field:'), `${label}: single-field T2 must use :field: key`);
+    assert.equal(t2Camp?.replaces, undefined, `${label}: T2 Location edit must NOT supersede T1 group containing Weather`);
+  }
+
+  // Single-hunk overflow inside the same 3-line paragraph must retain :field: identity and supersede cleanly.
+  const singleTowns = (step) =>
+    Array.from({ length: 12 }, (_, i) => ({
+      role: 'system',
+      content: `## Town ${i}\nPassage: step_${step}_${i}\nEstablished location ${i}: ${'Standing orders for the northern sentry. '.repeat(3)}`,
+    }));
+  const singleSettings = {
+    ...DEFAULT_SETTINGS,
+    debugLogging: true,
+    maxJevCallsPerTurn: 1,
+    adaptiveTailRefinement: false,
+  };
+  const s0 = await processRequestTurn({
+    scopeKey: 'v0718-r2-m3-single',
+    currRawMessages: [...singleTowns(0), { role: 'system', content: makeCamp('Inn', 'Sunny') }, a0],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: singleSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: makeFetch() }),
+    nowMs: 1000,
+  });
+  const s1 = await processRequestTurn({
+    scopeKey: 'v0718-r2-m3-single',
+    currRawMessages: [...singleTowns(1), { role: 'system', content: makeCamp('Harbor', 'Sunny') }, a0, u1],
+    prevScopeState: s0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: singleSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: makeFetch() }),
+    nowMs: 2000,
+  });
+  const s2 = await processRequestTurn({
+    scopeKey: 'v0718-r2-m3-single',
+    currRawMessages: [...singleTowns(2), { role: 'system', content: makeCamp('Cliffs', 'Sunny') }, a0, u1, a1, u2],
+    prevScopeState: s1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: singleSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: (args) => evaluateHunksWithJev({ ...args, fetchFn: makeFetch() }),
+    nowMs: 3000,
+  });
+  const st1 = s1.nextScopeState.ledger.turns.at(-1).items.find((i) => i.sectionOrigin === 'Camp');
+  const st2 = s2.nextScopeState.ledger.turns.at(-1).items.find((i) => i.sectionOrigin === 'Camp');
+  assert.ok(st1?.key.includes(':field:'), 'single-hunk overflow paragraph must keep :field: key');
+  assert.equal(st2?.replaces, st1?.contentLabel, 'single-hunk T2 must cleanly supersede T1');
+});
+
+test('v0.7.18-R2-S1: standalone HTTP 500 optional tail_layout failure sets ok=false without auth cooldown', async () => {
+  const heavyPost = 'Dynamic memory tracker card. '.repeat(500);
+  const sysBase = { role: 'system', content: LONG_STATIC_SYSTEM.repeat(4) };
+  const chatIds = new Set(['u1', 'a1', 'u2']);
+
+  const r = await processRequestTurn({
+    scopeKey: 'v0718-r2-s1-baseline-500',
+    currRawMessages: [
+      sysBase,
+      { role: 'user', memo: 'u1', content: 'start' },
+      { role: 'system', content: heavyPost },
+    ],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: { ...DEFAULT_SETTINGS, tailOptimizationEnabled: true, debugLogging: true },
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    evaluateTailLayoutFn: async () => ({
+      ok: false,
+      reason: 'http_error',
+      httpStatus: 500,
+      error: 'Internal Server Error',
+      callCount: 1,
+      latencyMs: 95,
+    }),
+    nowMs: 1000,
+  });
+  assert.equal(r.outcome, 'baseline_created');
+  assert.equal(r.jevResult.ok, false);
+  assert.equal(r.jevResult.reason, 'http_error');
+  assert.equal(r.jevResult.httpStatus, 500);
+  assert.equal(r.nextScopeState.authFailCooldownUntil, undefined);
+});
+
+test('v0.7.18-R3-M1: wrapped, systemized, and CRLF marker-stripped users emit 1 copy while archive cards stay excluded', async () => {
+  for (const [label, prompt, transform] of [
+    [
+      'wrapped-user',
+      'I set down my lantern and open the gates.',
+      (m, p) => {
+        delete m.removable;
+        delete m.memo;
+        m.content = `[Player input]\n${p}`;
+      },
+    ],
+    [
+      'systemized-user',
+      'I set down my lantern and open the gates.',
+      (m, p) => {
+        delete m.removable;
+        delete m.memo;
+        m.role = 'system';
+        m.content = `User: ${p}`;
+      },
+    ],
+    [
+      'crlf-multiline-user',
+      'I set down my lantern.\nI open the gates.',
+      (m, p) => {
+        delete m.removable;
+        delete m.memo;
+        m.content = p.replace(/\n/g, '\r\n');
+      },
+    ],
+  ]) {
+    const text = { u9: prompt };
+    const baseArgs = rpTurnIndexed(9, [], null, { text, status: 'day 1' });
+    baseArgs.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    const base = await processRequestTurn(baseArgs);
+
+    const turn10Args = rpTurnIndexed(10, [], base.nextScopeState, { text, status: 'day 2' });
+    turn10Args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    transform(turn10Args.currRawMessages.find((m) => m.memo === 'u9'), prompt);
+    const r10 = await processRequestTurn(turn10Args);
+    assert.ok(!r10.nextScopeState.preservedHiddenUsers?.length, `${label}: must not preserve wrapped/reformatted user as hidden`);
+    const markerText = prompt.replace(/\n/g, '\r\n').split('\r\n')[0];
+    assert.equal(
+      r10.messages.filter((m) => typeof m.content === 'string' && m.content.includes(markerText)).length,
+      1,
+      `${label}: transition turn must emit exact 1 copy`
+    );
+    assert.equal(
+      r10.messages.filter((m) => m.role === 'assistant' && m.memo === 'a9').length,
+      1,
+      `${label}: a9 must remain an assistant message`
+    );
+
+    const turn11Args = rpTurnIndexed(11, [], r10.nextScopeState, { text, status: 'day 2' });
+    turn11Args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    transform(turn11Args.currRawMessages.find((m) => m.memo === 'u9'), prompt);
+    const r11 = await processRequestTurn(turn11Args);
+    assert.equal(
+      r11.messages.filter((m) => typeof m.content === 'string' && m.content.includes(markerText)).length,
+      1,
+      `${label}: following turn must retain exact 1 copy`
+    );
+  }
+
+  // Negative guard: short English & Korean archive cards quoting hidden `u9` must NOT cancel preservation.
+  const prompt = 'I set down my lantern and open the gates.';
+  const text = { u9: prompt };
+  for (const heading of ['[Memory]', '[장기기억]', '[로어북]', '## Summary', '## 요약']) {
+    const negBaseArgs = rpTurnIndexed(9, [], null, { text, status: 'day 1' });
+    negBaseArgs.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    const negBase = await processRequestTurn(negBaseArgs);
+
+    const neg10Args = rpTurnIndexed(10, ['u9'], negBase.nextScopeState, { text, status: 'day 2' });
+    neg10Args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    neg10Args.currRawMessages.splice(-2, 0, { role: 'user', content: `${heading}\n${prompt}` });
+    const neg10 = await processRequestTurn(neg10Args);
+    assert.notEqual(neg10.outcome, 'auto_rebase', `${heading}: archive card must not trigger rebase`);
+    assert.deepEqual(
+      neg10.nextScopeState.preservedHiddenUsers?.map((u) => u.id),
+      ['u9'],
+      `${heading}: archive card in gap must not be mistaken for marker-stripped u9`
+    );
+  }
+});
+
+test('v0.7.18-R4-M1: short wrapped replies and reformatted DB text wrapped as historical user emit 1 copy', async () => {
+  // 1) Short wrapped replies (`계속해`, `Yes`, `문을 연다`)
+  for (const [label, prompt, transform] of [
+    [
+      'short-kr-bracket-header',
+      '계속해',
+      (m, p) => {
+        delete m.removable;
+        delete m.memo;
+        m.content = `[Player input]\n${p}`;
+      },
+    ],
+    [
+      'short-en-bracket-header',
+      'Yes',
+      (m, p) => {
+        delete m.removable;
+        delete m.memo;
+        m.content = `[Player input]\n${p}`;
+      },
+    ],
+    [
+      'short-kr-bracket-pair',
+      '문을 연다',
+      (m, p) => {
+        delete m.removable;
+        delete m.memo;
+        m.content = `[Player input]\n${p}\n[/Player input]`;
+      },
+    ],
+  ]) {
+    const text = { u9: prompt };
+    const baseArgs = rpTurnIndexed(9, [], null, { text, status: 'day 1' });
+    baseArgs.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    const base = await processRequestTurn(baseArgs);
+
+    const turn10Args = rpTurnIndexed(10, [], base.nextScopeState, { text, status: 'day 2' });
+    turn10Args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    transform(turn10Args.currRawMessages.find((m) => m.memo === 'u9'), prompt);
+    const r10 = await processRequestTurn(turn10Args);
+    assert.ok(!r10.nextScopeState.preservedHiddenUsers?.length, `${label}: must not preserve wrapped short user as hidden`);
+    assert.equal(
+      r10.messages.filter((m) => typeof m.content === 'string' && m.content.includes(prompt)).length,
+      1,
+      `${label}: transition turn must emit exact 1 copy`
+    );
+    assert.equal(
+      r10.messages.filter((m) => m.role === 'assistant' && m.memo === 'a9').length,
+      1,
+      `${label}: a9 must remain an assistant message`
+    );
+
+    const turn11Args = rpTurnIndexed(11, [], r10.nextScopeState, { text, status: 'day 2' });
+    turn11Args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    transform(turn11Args.currRawMessages.find((m) => m.memo === 'u9'), prompt);
+    const r11 = await processRequestTurn(turn11Args);
+    assert.equal(
+      r11.messages.filter((m) => typeof m.content === 'string' && m.content.includes(prompt)).length,
+      1,
+      `${label}: following turn must retain exact 1 copy`
+    );
+  }
+
+  // 2) Turn 9 rendered with `user: <!--OOC--> <text>`, Turn 10+ wrapped using underlying DB text
+  const dbPrompt = '문을 열고 안으로 들어간다.';
+  const oocFormat = (d, memo) => (memo === 'u9' ? `user: <!--OOC--> ${d}` : d);
+  for (const [label, transform] of [
+    [
+      'db-to-system-speaker',
+      (m, p) => {
+        delete m.removable;
+        delete m.memo;
+        m.role = 'system';
+        m.content = `User: ${p}`;
+      },
+    ],
+    [
+      'db-to-bracket-header',
+      (m, p) => {
+        delete m.removable;
+        delete m.memo;
+        m.content = `[Player input]\n${p}`;
+      },
+    ],
+    [
+      'db-to-tag-wrapper',
+      (m, p) => {
+        delete m.removable;
+        delete m.memo;
+        m.content = `<user>${p}</user>`;
+      },
+    ],
+  ]) {
+    const text = { u9: dbPrompt };
+    const baseArgs = rpTurnIndexed(9, [], null, { text, status: 'day 1', formatUser: oocFormat });
+    baseArgs.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    const base = await processRequestTurn(baseArgs);
+
+    const turn10Args = rpTurnIndexed(10, [], base.nextScopeState, { text, status: 'day 2', formatUser: oocFormat });
+    turn10Args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    transform(turn10Args.currRawMessages.find((m) => m.memo === 'u9'), dbPrompt);
+    const r10 = await processRequestTurn(turn10Args);
+    assert.ok(!r10.nextScopeState.preservedHiddenUsers?.length, `${label}: must match wrapped DB payload`);
+    assert.equal(
+      r10.messages.filter((m) => typeof m.content === 'string' && m.content.includes(dbPrompt)).length,
+      1,
+      `${label}: transition turn must emit exact 1 copy`
+    );
+    assert.equal(
+      r10.messages.filter((m) => m.role === 'assistant' && m.memo === 'a9').length,
+      1,
+      `${label}: a9 must remain an assistant message`
+    );
+
+    const turn11Args = rpTurnIndexed(11, [], r10.nextScopeState, { text, status: 'day 2', formatUser: oocFormat });
+    turn11Args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    transform(turn11Args.currRawMessages.find((m) => m.memo === 'u9'), dbPrompt);
+    const r11 = await processRequestTurn(turn11Args);
+    assert.equal(
+      r11.messages.filter((m) => typeof m.content === 'string' && m.content.includes(dbPrompt)).length,
+      1,
+      `${label}: following turn must retain exact 1 copy`
+    );
+  }
+});
+
+test('v0.7.18-R3-M2: depth-2 moving [Memory] card stays at 1 copy after fresh baseline and post-M4 rebase', async () => {
+  const body = '[Memory]\n' + 'The crew arrived at the harbor.\n'.repeat(100);
+
+  for (const position of ['before_last_user', 'after_last_user', 'append_last_user']) {
+    // 1) Fresh baseline where historical users (`u1`, `u2`, `u3`) are already omitted.
+    let state = null;
+    for (const [n, hidden, day] of [
+      [4, ['u3'], 1],
+      [5, ['u3', 'u4'], 2],
+      [6, ['u3', 'u4', 'u5'], 2],
+    ]) {
+      const args = rpTurnIndexed(n, hidden, state, { status: `day ${day}`, position });
+      args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+      args.currRawMessages.splice(-2, 0, { role: 'user', content: `${body}Day 2` });
+      let seenHunks = [];
+      const mock = args.evaluateJevFn;
+      args.evaluateJevFn = (req) => {
+        seenHunks = req.hunks || [];
+        return mock(req);
+      };
+      const r = await processRequestTurn(args);
+      assert.equal(
+        r.messages.filter((m) => typeof m.content === 'string' && m.content.startsWith(body)).length,
+        1,
+        `fresh-baseline ${position} turn ${n}: [Memory] card must stay at 1 copy`
+      );
+      assert.ok(
+        !seenHunks.some((h) => h.changeKind === 'removed' && String(h.beforeText || '').includes('[Memory]')),
+        `fresh-baseline ${position} turn ${n}: must not emit false [Memory] removal hunk`
+      );
+      state = r.nextScopeState;
+    }
+
+    // 2) Post-M4 rebase after rejecting pinned `u9`, tested with `u10` both hidden and visible.
+    const r8Args = rpTurnIndexed(8, [], null, { status: 'day 1', position });
+    r8Args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    r8Args.currRawMessages.splice(-2, 0, { role: 'user', content: `${body}Day 2` });
+    const r8 = await processRequestTurn(r8Args);
+
+    const r9Args = rpTurnIndexed(9, [], r8.nextScopeState, { status: 'day 1', position });
+    r9Args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    r9Args.currRawMessages.splice(-2, 0, { role: 'user', content: `${body}Day 2` });
+    r9Args.currRawMessages.find((m) => m.memo === 'u9').cachePoint = true;
+    const r9 = await processRequestTurn(r9Args);
+
+    const r10Args = rpTurnIndexed(10, ['u9'], r9.nextScopeState, { status: 'day 1', position });
+    r10Args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+    r10Args.currRawMessages.splice(-2, 0, { role: 'user', content: `${body}Day 2` });
+    const r10 = await processRequestTurn(r10Args);
+    assert.equal(r10.outcome, 'auto_rebase');
+    assert.equal(r10.reason, 'context_window_shifted');
+
+    for (const [branch, hidden11] of [
+      ['u10-hidden', ['u9', 'u10']],
+      ['u10-visible', ['u9']],
+    ]) {
+      const r11Args = rpTurnIndexed(11, hidden11, r10.nextScopeState, { status: 'day 1', position });
+      r11Args.currRawMessages[0].content = LONG_STATIC_SYSTEM.repeat(40);
+      r11Args.currRawMessages.splice(-2, 0, { role: 'user', content: `${body}Day 2` });
+      let seenHunks = [];
+      const mock = r11Args.evaluateJevFn;
+      r11Args.evaluateJevFn = (req) => {
+        seenHunks = req.hunks || [];
+        return mock(req);
+      };
+      const r11 = await processRequestTurn(r11Args);
+      assert.equal(
+        r11.messages.filter((m) => typeof m.content === 'string' && m.content.startsWith(body)).length,
+        1,
+        `post-M4 ${position} ${branch}: [Memory] card must stay at 1 copy`
+      );
+      assert.ok(
+        !seenHunks.some((h) => h.changeKind === 'removed' && String(h.beforeText || '').includes('[Memory]')),
+        `post-M4 ${position} ${branch}: must not emit false [Memory] removal hunk`
+      );
+    }
   }
 });
 

@@ -55,7 +55,7 @@ export function cloneMessages(messages) {
 }
 
 const ASSISTANT_ARCHIVE_HEADER_RE =
-  /^(?:<(?:memory|memories|world|lore|lorebook|archive|summary|recap|rules|world_rules|setting|settings|context|reference|knowledge)\b|#{1,4}\s+(?:post\s+)?(?:world|lore|lorebook|memory|memories|rules|setting|settings|archive|summary|reference|세계관|로어북|장기기억|기억|요약|규칙|설정)\b|\[(?:memory|world|lore|lorebook|rules|archive|summary|장기기억|세계관|로어북|규칙)\b)/i;
+  /^(?:<(?:memory|memories|world|lore|lorebook|archive|summary|recap|rules|world_rules|setting|settings|context|reference|knowledge)\b|#{1,4}\s+(?:post\s+)?(?:(?:world|lore|lorebook|memory|memories|rules|setting|settings|archive|summary|reference)\b|(?:세계관|로어북|장기기억|기억|요약|규칙|설정)(?![가-힣A-Za-z0-9_]))|\[(?:(?:memory|world|lore|lorebook|rules|archive|summary)\b|(?:장기기억|세계관|로어북|기억|요약|규칙|설정)(?![가-힣A-Za-z0-9_])))/i;
 
 function mediaParts(msg) {
   if (!msg || typeof msg !== 'object') return [];
@@ -2425,8 +2425,95 @@ export function hasStalePreservedHiddenUsers(state, meta, messages) {
   return inspectPreservedHiddenUsers(state, meta, messages) !== null;
 }
 
+function matchesStrippedUserInGap(rawMsg, msg, dbHash, meta) {
+  if (!rawMsg || typeof rawMsg.content !== 'string') return false;
+  if (rawMsg.role !== 'user' && rawMsg.role !== 'system') return false;
+  if (isJevcacheSyntheticMessage(rawMsg) || isRemovableMemoryCard(rawMsg, meta)) return false;
+  if (typeof rawMsg.name === 'string' && rawMsg.name.startsWith('example_')) return false;
+  if (typeof rawMsg.memo === 'string' && NON_CHAT_MEMOS.has(rawMsg.memo)) return false;
+
+  const normMsg = msg.content.replace(/\r\n?/g, '\n');
+  const normTarget = normMsg.trim();
+  const normRaw = rawMsg.content.replace(/\r\n?/g, '\n');
+  const normRawTrim = normRaw.trim();
+  if (!normTarget || !normRawTrim) return false;
+  if (ASSISTANT_ARCHIVE_HEADER_RE.test(normRawTrim)) return false;
+
+  const matchesPayload = (candidate) => {
+    if (typeof candidate !== 'string' || !candidate) return false;
+    const trimmed = candidate.trim();
+    if (!trimmed) return false;
+    return (
+      candidate === normMsg ||
+      trimmed === normTarget ||
+      hashText(candidate) === dbHash ||
+      hashText(trimmed) === dbHash ||
+      (trimmed.includes('\n') && hashText(trimmed.replace(/\n/g, '\r\n')) === dbHash)
+    );
+  };
+
+  if (
+    rawMsg.content === msg.content ||
+    hashText(rawMsg.content) === dbHash ||
+    matchesPayload(normRaw)
+  ) {
+    return true;
+  }
+
+  const maxWrapperLen =
+    rawMsg.role === 'system'
+      ? Math.min(2000, normTarget.length + 120)
+      : Math.min(2000, Math.max(normTarget.length + 240, normTarget.length * 4));
+  if (normRawTrim.length > maxWrapperLen) return false;
+
+  // Single-line speaker prefix (e.g. "User: <text>", "Player: <text>", "<Name>: <text>")
+  const speakerMatch = normRawTrim.match(/^[^\n:：]{1,40}[:：][ \t]*([\s\S]+)$/);
+  if (speakerMatch && matchesPayload(speakerMatch[1])) {
+    return true;
+  }
+
+  // Tight single-tag wrapper (e.g. "<user><text></user>" or "<player_input><text></player_input>")
+  const tagMatch = normRawTrim.match(/^<([a-zA-Z][\w-]{0,30})(?:\s[^>\n]{0,60})?>([\s\S]+)<\/\1>$/);
+  if (tagMatch && matchesPayload(tagMatch[2])) {
+    return true;
+  }
+
+  // Explicit paired bracket wrapper (e.g. "[Player input]\n<text>\n[/Player input]")
+  const bracketPairMatch = normRawTrim.match(/^\[([^\n\[\]]{1,40})\][ \t]*\n([\s\S]+?)\n\[\/\1\]$/);
+  if (bracketPairMatch && matchesPayload(bracketPairMatch[2])) {
+    return true;
+  }
+
+  // Explicit single-line bracket header wrapper (e.g. "[Player input]\n<text>")
+  const bracketHeadMatch = normRawTrim.match(/^\[[^\n\[\]]{1,40}\][ \t]*\n([\s\S]+)$/);
+  if (bracketHeadMatch && matchesPayload(bracketHeadMatch[1])) {
+    return true;
+  }
+
+  // Bounded suffix after newline (e.g. "header\n<text>")
+  if (
+    normTarget.length >= 4 &&
+    normRawTrim.length > normTarget.length &&
+    normRawTrim.endsWith(normTarget) &&
+    normRawTrim[normRawTrim.length - normTarget.length - 1] === '\n'
+  ) {
+    return true;
+  }
+
+  // Bounded line-delimited wrapper (e.g. multi-line header/footer around <text>)
+  if (
+    normTarget.length >= 6 &&
+    normRaw.length > normTarget.length &&
+    hasLineBoundedText(normRaw, normTarget)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 // One older user disappears while the DB appends exactly one reply and one prompt.
-function hiddenLiveUser(prev, curr, pos, options) {
+function hiddenLiveUser(prev, curr, pos, options, currRawMessages) {
   const { chatMeta: meta, prevState: state, prevStoreMessageCount: count } = options;
   if (
     !state ||
@@ -2490,6 +2577,30 @@ function hiddenLiveUser(prev, curr, pos, options) {
   ) {
     return null;
   }
+  if (pos === prev.length - 1 && meta.chatIdToIndex instanceof Map) {
+    const prevSurvIdx = meta.chatIdToIndex.get(curr.at(-3).id);
+    const hiddenIdx = meta.chatIdToIndex.get(id);
+    const replyIdx = meta.chatIdToIndex.get(curr.at(-2).id);
+    const nextUserIdx = meta.chatIdToIndex.get(curr.at(-1).id);
+    if (
+      !Number.isInteger(prevSurvIdx) ||
+      !Number.isInteger(hiddenIdx) ||
+      !Number.isInteger(replyIdx) ||
+      !Number.isInteger(nextUserIdx) ||
+      !(prevSurvIdx < hiddenIdx && hiddenIdx < replyIdx && replyIdx < nextUserIdx)
+    ) {
+      return null;
+    }
+  }
+  if (Array.isArray(currRawMessages)) {
+    const gapStart = pos > 0 ? curr[pos - 1].index + 1 : 0;
+    const gapEnd = curr[pos].index;
+    for (let i = gapStart; i < gapEnd; i++) {
+      if (matchesStrippedUserInGap(currRawMessages[i], msg, dbHash, meta)) {
+        return null;
+      }
+    }
+  }
   return { id, sourceHash: dbHash, contentHash, tokens };
 }
 
@@ -2504,6 +2615,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     survivingChatIds: new Set(),
     chatCleared: false,
     anonOpeningMutated: false,
+    untrackedTailOmission: false,
     rewrittenIndices: [],
     prevChatCount: 0,
     currChatCount: 0,
@@ -2630,6 +2742,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
   }
 
   let hiddenUser = null;
+  let untrackedTailOmission = false;
   const frontTrimmedIds = new Set();
   const survivingChatIds = new Set();
   const rewrittenIndices = [];
@@ -2808,10 +2921,17 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
 
     if (
       firstSurvivingPos === 0 &&
-      lastSurvivingPos === prevEntries.length - 1 &&
+      (lastSurvivingPos === prevEntries.length - 1 ||
+        (prevEntries.length >= 2 && lastSurvivingPos === prevEntries.length - 2)) &&
       missingAfterPositions.length === 1
     ) {
-      hiddenUser = hiddenLiveUser(prevEntries, currEntries, missingAfterPositions[0], options);
+      hiddenUser = hiddenLiveUser(
+        prevEntries,
+        currEntries,
+        missingAfterPositions[0],
+        options,
+        currRawMessages
+      );
     }
 
     const isGrowingChat = hasNewTailTurns && currEntries.length > prevEntries.length;
@@ -2847,6 +2967,8 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
           if (existsInStore && !isDisabled) {
             if (!(p > lastSurvivingPos && isGrowingChat) || pe.id === options?.slidingAnchor) {
               markTrimmed(pe);
+            } else {
+              untrackedTailOmission = true;
             }
           } else if (existsInStore && isDisabled && storeIdx !== null && storeIdx < effectiveMinCurrStoreIdx) {
             markTrimmed(pe);
@@ -2985,6 +3107,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     chatCleared,
     growingMarkerShift,
     anonOpeningMutated,
+    untrackedTailOmission,
     rewrittenIndices,
     prevChatCount: prevEntries.length,
     currChatCount: currPart.chatIndices.length,

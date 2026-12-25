@@ -426,22 +426,24 @@ function lookupEnclosing(index, start, end) {
   return { xml, md, bracket, s, effectiveEnd };
 }
 
-function lookupSectionKey(index, start, end) {
+function lookupSectionKey(index, start, end, options = {}) {
   const { xml, md, bracket, s, effectiveEnd } = lookupEnclosing(index, start, end);
-  const strictXml = xml.filter((b) => b.start < s || b.end > effectiveEnd);
+  const xmlList = options?.includeSelfXml
+    ? xml
+    : xml.filter((b) => b.start < s || b.end > effectiveEnd);
   const parts = [];
-  if (strictXml.length > 0) {
-    parts.push(`xml:${strictXml.map((x) => `${x.tagLower}#${x.sectionIndex}`).join('/')}`);
+  if (xmlList.length > 0) {
+    parts.push(`xml:${xmlList.map((x) => `${x.tagLower}#${x.sectionIndex}`).join('/')}`);
   }
   if (md.length > 0) parts.push(`md:${md.map((x) => `h${x.level}:${x.headingLower}#${x.sectionIndex}`).join('/')}`);
   if (bracket.length > 0) parts.push(`br:${bracket.map((x) => `${x.headingLower}#${x.sectionIndex}`).join('/')}`);
   return parts.join('|');
 }
 
-function lookupSectionHints(index, start, end) {
+function lookupSectionHints(index, start, end, options = {}) {
   const { xml, md, bracket, s, effectiveEnd } = lookupEnclosing(index, start, end);
   const strictXml = xml.filter((b) => b.start < s || b.end > effectiveEnd);
-  const xmlHit = strictXml[0] || xml[0] || null;
+  const xmlHit = options?.includeSelfXml ? xml[0] || null : strictXml[0] || xml[0] || null;
   const mdHit = md[0] || null;
   const brHit = bracket[0] || null;
   const candidates = [];
@@ -483,6 +485,23 @@ function lookupSectionHints(index, start, end) {
     sectionIndex: winner.sectionIndex,
     span: winner.span,
   };
+}
+
+function collectAncestorOrigins(index, start, end, ownOrigin, ownSpan) {
+  if (!index) return [];
+  const { xml, md, bracket } = lookupEnclosing(index, start, end);
+  const out = [];
+  const seen = new Set(ownOrigin ? [ownOrigin] : []);
+  const add = (origin, span) => {
+    if (!origin || seen.has(origin)) return;
+    if (Number.isFinite(ownSpan) && span <= ownSpan) return;
+    seen.add(origin);
+    out.push(origin);
+  };
+  for (const x of xml) add(`<${x.tag}>`, x.end - x.start);
+  for (const m of md) add(m.heading, m.end - m.start);
+  for (const b of bracket) add(b.heading, b.end - b.start);
+  return out;
 }
 
 /**
@@ -1191,21 +1210,46 @@ function evaluateMovingCardContinuity(prevText, currText) {
 
 // Cards immediately before the active turn can move as new chat arrives.
 // Match in order within the two gaps between partitioned chat turns.
-function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0, missDiag = null) {
+function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0, missDiag = null, opts = {}) {
+  const { prevLastHidden = false, hasPreservedHidden = false, chatIdToIndex = null } = opts;
   const a = prev.part.chatIndices;
   const b = curr.part.chatIndices;
+  const hasOmittedTurnBetween = (zone, idxA, idxB) => {
+    if (!(chatIdToIndex instanceof Map) || idxA == null || idxB == null) return false;
+    const idA = zone.part.rescuedAnchors?.get(idxA) || zone.prefixMessages[idxA]?.memo;
+    const idB = zone.part.rescuedAnchors?.get(idxB) || zone.prefixMessages[idxB]?.memo;
+    if (typeof idA !== 'string' || typeof idB !== 'string') return false;
+    const posA = chatIdToIndex.get(idA);
+    const posB = chatIdToIndex.get(idB);
+    return Number.isInteger(posA) && Number.isInteger(posB) && posB > posA + 1;
+  };
+  const gap1Delta = prevLastHidden ? null : -(omitted || 0);
   const pairs = matchCardGap(
-    prev, curr, foundIdx, chatMessageIds, omitted,
+    prev, curr, foundIdx, chatMessageIds, gap1Delta,
     (a.at(-2) ?? -1) + 1, prev.part.chatEnd,
     Math.max(foundIdx, b.at(-2) ?? -1) + 1, curr.part.chatEnd,
     missDiag
   );
-  const betweenTurns = (zone, indices) =>
-    zone.prefixMessages[indices.at(-3)]?.role === 'user' &&
-    zone.prefixMessages[indices.at(-2)]?.role === 'assistant';
-  if (b.at(-3) >= foundIdx && betweenTurns(prev, a) && betweenTurns(curr, b)) {
+  const betweenTurns = (zone, indices, allowAdjacentAssistants = false) => {
+    const prevRole = zone.prefixMessages[indices.at(-3)]?.role;
+    const replyRole = zone.prefixMessages[indices.at(-2)]?.role;
+    return (
+      (prevRole === 'user' || (allowAdjacentAssistants && prevRole === 'assistant')) &&
+      replyRole === 'assistant'
+    );
+  };
+  const allowPrevAdj = Boolean(
+    hasPreservedHidden || hasOmittedTurnBetween(prev, a.at(-3), a.at(-2))
+  );
+  const allowCurrAdj = Boolean(prevLastHidden && b.at(-3) === foundIdx);
+  const gap2Delta = prevLastHidden ? foundIdx - a.at(-2) : -(omitted || 0);
+  if (
+    b.at(-3) >= foundIdx &&
+    betweenTurns(prev, a, allowPrevAdj) &&
+    betweenTurns(curr, b, allowCurrAdj)
+  ) {
     pairs.push(...matchCardGap(
-      prev, curr, foundIdx, chatMessageIds, omitted,
+      prev, curr, foundIdx, chatMessageIds, gap2Delta,
       a.at(-3) + 1, a.at(-2), b.at(-3) + 1, b.at(-2),
       missDiag
     ));
@@ -1213,10 +1257,13 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0, mis
   return pairs;
 }
 
-function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, prevEnd, currStart, end, missDiag = null) {
+function matchCardGap(prev, curr, foundIdx, chatMessageIds, stationaryDelta, prevStart, prevEnd, currStart, end, missDiag = null) {
   // Only treat an index inside the retained overlap (< foundIdx) as stationary.
-  const stationary = (i) =>
-    i - omitted < foundIdx ? curr.prefixMessages[i - omitted] : null;
+  const stationary = (i) => {
+    if (!Number.isInteger(stationaryDelta)) return null;
+    const j = i + stationaryDelta;
+    return j >= 0 && j < foundIdx ? curr.prefixMessages[j] : null;
+  };
   const lcpLen = (a, b) => {
     const minLen = Math.min(a.length, b.length);
     let i = 0;
@@ -2234,12 +2281,28 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       !prevLastChatId.startsWith('idx:') &&
       !prevLastChatId.startsWith('anon:');
 
-    const hidden = !isSlidingWindow && hasUniquePrevLastChatId ? options.hiddenLiveChatIds : null;
-
     // Anonymous text can repeat. Anchor by ordinal only after verifying the entire chat prefix.
     const prevChats = prevZone.part.chatIndices;
     const currChats = currZone.part.chatIndices;
     const growth = currChats.length - prevChats.length;
+    const hidden = !isSlidingWindow && hasUniquePrevLastChatId ? options.hiddenLiveChatIds : null;
+    const prevLastHidden = Boolean(hidden?.has(prevLastChatId));
+    const prevAnchorChatIdx =
+      prevLastHidden && prevChats.length >= 2
+        ? prevChats[prevChats.length - 2]
+        : prevZone.part.chatEnd;
+    const prevAnchorChat =
+      prevAnchorChatIdx >= 0 ? prevZone.prefixMessages[prevAnchorChatIdx] : null;
+    const prevAnchorChatId = prevLastHidden
+      ? prevAnchorChat
+        ? prevZone.part.rescuedAnchors?.get(prevAnchorChatIdx) ||
+          getTurnMessageId(prevAnchorChat, prevAnchorChatIdx)
+        : null
+      : prevLastChatId;
+    const hasUniquePrevAnchorId =
+      Boolean(prevAnchorChatId) &&
+      !prevAnchorChatId.startsWith('idx:') &&
+      !prevAnchorChatId.startsWith('anon:');
     const anonAppend = !isSlidingWindow && prevLastChatId?.startsWith('anon:') &&
       prevZone.part.hasExplicitMarkers && currZone.part.hasExplicitMarkers &&
       currZone.part.chatEnd < currZone.prefixMessages.length &&
@@ -2259,10 +2322,14 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         return messageFingerprint(a) === messageFingerprint(b);
       });
 
-    if (hasUniquePrevLastChatId || anonAppend) {
+    if (hasUniquePrevAnchorId || anonAppend) {
       const foundIdx = anonAppend
         ? currChats[prevChats.length - 1]
-        : currZone.prefixMessages.findIndex((m, idx) => getTurnMessageId(m, idx) === prevLastChatId);
+        : currZone.prefixMessages.findIndex(
+            (m, idx) =>
+              (currZone.part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx)) ===
+              prevAnchorChatId
+          );
       if (foundIdx >= 0) {
         anchoredPrevLastChat = true;
         currOverlapEnd = foundIdx + 1;
@@ -2271,9 +2338,22 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
           currZone.part.chatEnd > foundIdx &&
           currZone.part.chatEnd < currZone.prefixMessages.length
         ) {
-          shiftedTailPairs = matchMovingCards(prevZone, currZone, foundIdx, chatMessageIds, hidden?.size, missDiag);
+          shiftedTailPairs = matchMovingCards(
+            prevZone,
+            currZone,
+            foundIdx,
+            chatMessageIds,
+            hidden?.size || 0,
+            missDiag,
+            {
+              prevLastHidden,
+              hasPreservedHidden: Boolean(options.hasPreservedHiddenUsers),
+              chatIdToIndex: options.chatMeta?.chatIdToIndex || null,
+            }
+          );
           shiftedTailInPrefix = shiftedTailPairs.length;
-          anchorLastChat = shiftedTailInPrefix > 0 && prevZone.part.chatEnd === prevPrefixEnd - 1;
+          anchorLastChat =
+            shiftedTailInPrefix > 0 && !prevLastHidden && prevZone.part.chatEnd === prevPrefixEnd - 1;
           canPairInterior = prevZone.part.hasExplicitMarkers && currZone.part.hasExplicitMarkers;
         }
       } else if (isSlidingWindow) {
@@ -2300,7 +2380,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     // removable). When detected, route the inserted turns cleanly to `newTailMessages` and compare
     // the shifted trailing cards pairwise instead of emitting fake added/removed hunks + duplicates!
     const shiftedInsert =
-      !isSlidingWindow && !hasUniquePrevLastChatId && !anonAppend &&
+      !isSlidingWindow && !hasUniquePrevAnchorId && !anonAppend &&
       growingShiftPrevLastIdx < 0 &&
       currZone.prefixMessages.length > prevPrefixEnd
         ? detectInsertedSliceBeforeShiftedTail(
@@ -2501,19 +2581,81 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       if (prevText === currText) continue;
     }
 
-    const textHunks = diffTextHunks(prevText, currText);
+    const rawTextHunks = diffTextHunks(prevText, currText);
+    let ordCurrSecIndex = null;
+    let ordPrevSecIndex = null;
+    let textHunks = rawTextHunks;
+    if (currText.length >= MIN_ROLLING_CARD_CHARS && rawTextHunks.length > 12) {
+      ordCurrSecIndex = buildSectionIndex(currText);
+      if (rawTextHunks.some((h) => h.changeKind === 'removed')) {
+        ordPrevSecIndex = buildSectionIndex(prevText);
+      }
+      textHunks = coalesceOrdinaryTextHunks(
+        rawTextHunks,
+        currText,
+        prevText,
+        ordCurrSecIndex,
+        ordPrevSecIndex,
+        12
+      );
+    }
     for (const th of textHunks) {
-      const deltaLen = Math.max(th.beforeText.length, th.afterText.length);
+      const deltaLen = Number.isFinite(th._rawDeltaLen)
+        ? th._rawDeltaLen
+        : th.compactCombined
+          ? Math.max(1, String(th.beforeText || '').length, String(th.afterText || '').length)
+          : Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
       const candidates =
         th.changeKind === 'removed'
           ? []
-          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd);
+          : th.compactCombined
+            ? [
+                {
+                  level: 'L0_line',
+                  start: th.afterStart,
+                  end: th.afterEnd,
+                  text: String(th.afterText || '').trim(),
+                  description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
+                  enclosingTag: null,
+                  enclosingHeading: null,
+                  compactCombined: true,
+                },
+              ].filter((c) => Boolean(c.text))
+            : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd);
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
-      const enclosingTag = sectionCand?.enclosingTag || null;
-      const enclosingHeading = sectionCand?.enclosingHeading || null;
-      const sectionIndex = Number.isInteger(sectionCand?.sectionIndex) ? sectionCand.sectionIndex : 0;
+      let enclosingTag = sectionCand?.enclosingTag || null;
+      let enclosingHeading = sectionCand?.enclosingHeading || null;
+      let sectionIndex = Number.isInteger(sectionCand?.sectionIndex) ? sectionCand.sectionIndex : 0;
+      let ancestorOrigins = [];
+      if (th.compactCombined || (th.changeKind !== 'removed' && ordCurrSecIndex)) {
+        const hintIndex = th.changeKind === 'removed' ? ordPrevSecIndex : ordCurrSecIndex;
+        const hintStart =
+          th._hintStart ?? (th.changeKind === 'removed' ? th.beforeStart : th.afterStart);
+        const hintEnd =
+          th._hintEnd ?? (th.changeKind === 'removed' ? th.beforeEnd : th.afterEnd);
+        const secHints = lookupSectionHints(hintIndex, hintStart, hintEnd, { includeSelfXml: true });
+        const secHintsHasSection = Boolean(secHints.enclosingTag || secHints.enclosingHeading);
+        const hasSectionFromCand = Boolean(enclosingTag || enclosingHeading);
+        const candSpan =
+          sectionCand && Number.isInteger(sectionCand.start) && Number.isInteger(sectionCand.end)
+            ? sectionCand.end - sectionCand.start
+            : Infinity;
+        const appliedSecHints =
+          th.compactCombined ||
+          (secHintsHasSection && (!hasSectionFromCand || secHints.span < candSpan));
+        if (appliedSecHints) {
+          enclosingTag = secHints.enclosingTag;
+          enclosingHeading = secHints.enclosingHeading;
+          sectionIndex = secHints.sectionIndex;
+        }
+        if (th.changeKind !== 'removed' && hintIndex) {
+          const ownOrigin = enclosingTag ? `<${enclosingTag}>` : enclosingHeading || '';
+          const ownSpan = appliedSecHints ? secHints.span : candSpan;
+          ancestorOrigins = collectAncestorOrigins(hintIndex, hintStart, hintEnd, ownOrigin, ownSpan);
+        }
+      }
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -2525,6 +2667,8 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       hunks.push({
         id: `msg_${origCurrIdx}_hunk_${hunks.length}`,
         changeKind: th.changeKind,
+        ...(th.compactCombined ? { compactCombined: true } : {}),
+        ...(th.groupMemberSig ? { groupMemberSig: th.groupMemberSig } : {}),
         messageIndex: origCurrIdx,
         prevMessageIndex: origPrevIdx,
         inPreChat: origCurrIdx < currZone.preChatMessages.length,
@@ -2534,6 +2678,11 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         afterText: th.afterText,
         afterStart: th.afterStart,
         afterEnd: th.afterEnd,
+        bLineStart: th.bLineStart,
+        bLineEnd: th.bLineEnd,
+        ...(Array.isArray(th.memberLines) && th.memberLines.length > 0
+          ? { memberLines: th.memberLines }
+          : {}),
         contextBefore: ctxBefore,
         contextAfter: ctxAfter,
         prefixShare: deltaLen / totalPrevChars,
@@ -2542,6 +2691,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
           enclosingTag,
           enclosingHeading,
           sectionIndex,
+          ...(ancestorOrigins.length > 0 ? { ancestorOrigins } : {}),
           matchedLorebook,
           positionLabel: `${capitalizeRole(currMsg.role)} #${origCurrIdx + 1}`,
           stableKeySeed: `${currMsg.role || 'system'}:${origCurrIdx}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
@@ -2551,6 +2701,10 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
   }
 
   // Pairwise diff any shifted trailing cards/memory blocks right after the inserted chat turns
+  const continuityFallbackMatched =
+    options.debugLogging === true
+      ? shiftedTailPairs.filter((sp) => sp.viaContinuityFallback).length
+      : 0;
   for (const sp of shiftedTailPairs) {
     if (messageFingerprint(sp.prevMsg) === messageFingerprint(sp.currMsg)) continue;
     const prevText = String(sp.prevMsg?.content || '');
@@ -2600,6 +2754,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
                   description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
                   enclosingTag: null,
                   enclosingHeading: null,
+                  compactCombined: true,
                 },
               ].filter((c) => Boolean(c.text))
             : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
@@ -2709,6 +2864,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     changeRatio: changedChars / totalPrevChars,
     slidingWindow: isSlidingWindow,
     shiftedTailInPrefix,
+    continuityFallbackMatched,
     hasShiftedInsert,
     interiorMovedExact,
     interiorMovedEdited,
@@ -2952,6 +3108,7 @@ export function extractFrozenTailSlotDiffs(
                   description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
                   enclosingTag: null,
                   enclosingHeading: null,
+                  compactCombined: true,
                 },
               ].filter((c) => Boolean(c.text))
             : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
@@ -3105,6 +3262,260 @@ function coalesceFrozenTailTextHunks(textHunks, currText, maxHunks = 8) {
       bLineStart: firstRem.bLineStart,
       bLineEnd: lastRem.bLineEnd,
     });
+  }
+
+  return out;
+}
+
+/**
+ * Coalesce scattered hunks inside a large ordinary modified message (e.g. giant `msg_0`
+ * emitting 60+ hunks and saturating JEV's batching cap) without crossing section boundaries
+ * or losing any changed line.
+ */
+function extractOrdFieldLabel(line) {
+  const label = /^([^:\r\n：=]+)(?:[:：]|\s*=\s*)/u.exec(String(line || '').trim())?.[1]?.trim();
+  return label && label.length <= 48 ? label : null;
+}
+
+function coalesceOrdinaryTextHunks(
+  rawTextHunks,
+  currText,
+  prevText,
+  currSecIndex,
+  prevSecIndex,
+  maxHunks = 12
+) {
+  const list = Array.isArray(rawTextHunks) ? rawTextHunks : [];
+  if (list.length <= maxHunks) return list;
+
+  const currLines = String(currText || '').split('\n');
+  const lineStarts = new Array(currLines.length);
+  let pos = 0;
+  for (let i = 0; i < currLines.length; i++) {
+    lineStarts[i] = pos;
+    pos += currLines[i].length + 1;
+  }
+  const offsetToLineIdx = (charOffset) => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    let ans = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (lineStarts[mid] <= charOffset) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return ans;
+  };
+  const computeMemberMeta = (h) => {
+    const afterStr = String(h?.afterText || '');
+    if (!afterStr) return { ids: [], lines: [] };
+    const { xml, md, bracket } = lookupEnclosing(currSecIndex, h.afterStart, h.afterEnd);
+    const encCands = [];
+    if (xml[0]) encCands.push(xml[0]);
+    if (md[0]) encCands.push(md[0]);
+    if (bracket[0]) encCands.push(bracket[0]);
+    encCands.sort((a, b) => (a.end - a.start) - (b.end - b.start));
+    const secStart = encCands[0] ? encCands[0].start : 0;
+    const secLineStart = offsetToLineIdx(secStart);
+    const baseLine = Number.isInteger(h.bLineStart) ? h.bLineStart : offsetToLineIdx(h.afterStart);
+    const splitLines = afterStr.split('\n');
+    const ids = [];
+    const memberLines = [];
+    for (let offset = 0; offset < splitLines.length; offset++) {
+      const line = splitLines[offset];
+      if (!line.trim()) continue;
+      const li = baseLine + offset;
+      memberLines.push(li);
+      const label = extractOrdFieldLabel(line);
+      if (label) {
+        let occ = 0;
+        for (let k = secLineStart; k < li && k < currLines.length; k++) {
+          if (extractOrdFieldLabel(currLines[k]) === label) occ += 1;
+        }
+        ids.push(`f:${label}:${occ}`);
+      } else {
+        ids.push(`l:${li}`);
+      }
+    }
+    return { ids, lines: memberLines };
+  };
+
+  const tagged = list.map((h) => {
+    const isRemoved = h.changeKind === 'removed';
+    const secKey = isRemoved
+      ? lookupSectionKey(prevSecIndex, h.beforeStart, h.beforeEnd, { includeSelfXml: true })
+      : lookupSectionKey(currSecIndex, h.afterStart, h.afterEnd, { includeSelfXml: true });
+    const rawDeltaLen = Math.max(String(h.beforeText || '').length, String(h.afterText || '').length);
+    const meta = isRemoved ? { ids: [], lines: [] } : computeMemberMeta(h);
+    return {
+      ...h,
+      _secKey: secKey,
+      _rawDeltaLen: rawDeltaLen,
+      _memberIds: meta.ids,
+      _memberLines: meta.lines,
+      _mergedCount: 1,
+    };
+  });
+
+  // Pass 1: merge nearby non-removed hunks inside the exact same section along raw boundaries.
+  const merged = [];
+  for (const h of tagged) {
+    const prev = merged[merged.length - 1];
+    if (
+      prev &&
+      !prev.compactCombined &&
+      !h.compactCombined &&
+      prev.changeKind !== 'removed' &&
+      h.changeKind !== 'removed' &&
+      prev._secKey === h._secKey &&
+      Number.isInteger(h.bLineStart) &&
+      Number.isInteger(prev.bLineEnd) &&
+      h.bLineStart - prev.bLineEnd <= 4 &&
+      h.afterEnd - prev.afterStart <= 1800
+    ) {
+      prev.changeKind = prev.changeKind === 'added' && h.changeKind === 'added' ? 'added' : 'modified';
+      prev.beforeText = [prev.beforeText, h.beforeText].filter(Boolean).join('\n');
+      if (Number.isInteger(prev.beforeStart) && Number.isInteger(h.beforeStart)) {
+        prev.beforeStart = Math.min(prev.beforeStart, h.beforeStart);
+      }
+      if (Number.isInteger(prev.beforeEnd) && Number.isInteger(h.beforeEnd)) {
+        prev.beforeEnd = Math.max(prev.beforeEnd, h.beforeEnd);
+      }
+      prev.afterStart = Math.min(prev.afterStart, h.afterStart);
+      prev.afterEnd = Math.max(prev.afterEnd, h.afterEnd);
+      prev.afterText = currText.slice(prev.afterStart, prev.afterEnd);
+      prev.bLineEnd = Math.max(prev.bLineEnd, h.bLineEnd);
+      prev._rawDeltaLen += h._rawDeltaLen;
+      prev._memberIds.push(...h._memberIds);
+      prev._memberLines.push(...h._memberLines);
+      prev._mergedCount += h._mergedCount;
+    } else {
+      merged.push({ ...h, _memberIds: [...h._memberIds], _memberLines: [...h._memberLines] });
+    }
+  }
+
+  const finalizeHunk = ({ _secKey, _memberIds, _memberLines, _mergedCount, ...rest }) => {
+    const isContiguousMerged = rest.changeKind !== 'removed' && _mergedCount > 1;
+    const outMemberLines =
+      rest.changeKind === 'removed'
+        ? []
+        : isContiguousMerged && Number.isInteger(rest.bLineStart)
+          ? String(rest.afterText || '')
+              .split('\n')
+              .map((line, offset) => ({ line, li: rest.bLineStart + offset }))
+              .filter((x) => x.line.trim().length > 0)
+              .map((x) => x.li)
+          : _memberLines;
+    return {
+      ...rest,
+      ...(isContiguousMerged && _memberIds.length > 0
+        ? { groupMemberSig: hashText(`${_secKey || ''}\0${_memberIds.join('\0')}`) }
+        : {}),
+      ...(outMemberLines.length > 0 ? { memberLines: outMemberLines } : {}),
+    };
+  };
+  if (merged.length <= maxHunks) return merged.map(finalizeHunk);
+
+  // Pass 2: partition into contiguous same-(isRemoved, sectionKey) runs and bucket losslessly.
+  const runs = [];
+  for (const h of merged) {
+    const isRemoved = h.changeKind === 'removed';
+    const lastRun = runs[runs.length - 1];
+    if (lastRun && lastRun.isRemoved === isRemoved && lastRun.secKey === h._secKey) {
+      lastRun.items.push(h);
+    } else {
+      runs.push({ isRemoved, secKey: h._secKey, items: [h] });
+    }
+  }
+
+  const quotas = runs.map(() => 1);
+  if (runs.length < maxHunks) {
+    let remaining = maxHunks - runs.length;
+    while (remaining > 0) {
+      let bestIdx = -1;
+      let bestScore = 0;
+      for (let i = 0; i < runs.length; i++) {
+        if (quotas[i] >= runs[i].items.length) continue;
+        const score = runs[i].items.length / quotas[i];
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx < 0) break;
+      quotas[bestIdx] += 1;
+      remaining -= 1;
+    }
+  }
+
+  const out = [];
+  for (let r = 0; r < runs.length; r++) {
+    const { isRemoved, secKey, items } = runs[r];
+    const quota = quotas[r];
+    let idx = 0;
+    for (let q = 0; q < quota && idx < items.length; q++) {
+      const size = Math.ceil((items.length - idx) / (quota - q));
+      const slice = items.slice(idx, idx + size);
+      idx += size;
+      if (slice.length === 1) {
+        out.push(finalizeHunk(slice[0]));
+        continue;
+      }
+      const first = slice[0];
+      const last = slice[slice.length - 1];
+      const rawDeltaLen = slice.reduce((sum, s) => sum + (s._rawDeltaLen || 0), 0);
+      if (isRemoved) {
+        out.push({
+          changeKind: 'removed',
+          beforeText: slice.map((s) => String(s.beforeText || '').trim()).filter(Boolean).join('\n'),
+          afterText: '',
+          ...(Number.isInteger(first.beforeStart) && Number.isInteger(last.beforeEnd)
+            ? { beforeStart: first.beforeStart, beforeEnd: last.beforeEnd }
+            : {}),
+          afterStart: first.afterStart,
+          afterEnd: first.afterStart,
+          bLineStart: first.bLineStart,
+          bLineEnd: last.bLineEnd,
+          _rawDeltaLen: rawDeltaLen,
+          compactCombined: true,
+          _hintStart: first.beforeStart,
+          _hintEnd: first.beforeEnd,
+        });
+      } else {
+        const memberIds = slice.flatMap((s) => s._memberIds || []);
+        const memberLines = slice.flatMap((s) => {
+          const splitLines = String(s.afterText || '').split('\n');
+          if (s._mergedCount > 1 && Number.isInteger(s.bLineStart)) {
+            return splitLines
+              .map((line, offset) => ({ line, li: s.bLineStart + offset }))
+              .filter((x) => x.line.trim().length > 0)
+              .map((x) => x.li);
+          }
+          return s._memberLines || [];
+        });
+        out.push({
+          changeKind: slice.every((s) => s.changeKind === 'added') ? 'added' : 'modified',
+          beforeText: slice.map((s) => s.beforeText).filter(Boolean).join('\n'),
+          afterText: slice.map((s) => String(s.afterText || '').trim()).filter(Boolean).join('\n'),
+          afterStart: first.afterStart,
+          afterEnd: last.afterEnd,
+          bLineStart: first.bLineStart,
+          bLineEnd: last.bLineEnd,
+          _rawDeltaLen: rawDeltaLen,
+          compactCombined: true,
+          ...(memberIds.length > 0
+            ? { groupMemberSig: hashText(`${secKey || ''}\0${memberIds.join('\0')}`) }
+            : {}),
+          ...(memberLines.length > 0 ? { memberLines } : {}),
+          _hintStart: first.afterStart,
+          _hintEnd: first.afterEnd,
+        });
+      }
+    }
   }
 
   return out;

@@ -1713,3 +1713,133 @@ test('v0.7.10-M2: persistent removeItem failure during manualResetCurrentScope a
     }
   }
 });
+
+test('v0.7.18-P2: 연결 테스트 warns when credentials/provider/custom URL are unsaved without auto-saving', async (t) => {
+  const data = new Map();
+  const api = {
+    pluginStorage: {
+      async getItem(k) { return data.has(k) ? data.get(k) : null; },
+      async setItem(k, v) { data.set(k, v); return true; },
+    },
+  };
+  const fetchFn = async () => ({
+    ok: true,
+    status: 200,
+    async text() {
+      return JSON.stringify({
+        model: 'typesafe/jev-1.16-20261216',
+        answers: {
+          ready: { choice: 'true', confidence: 0.99 },
+        },
+        usage: { input_tokens: 10, cost: 0.0001 },
+      });
+    },
+  });
+  const { ctrl, body, find } = panel(t, api, { fetchFn });
+  const walk = (n) => [n, ...n.children.flatMap(walk)];
+  const findKeyInput = () =>
+    walk(body).find((n) => n.tag === 'input' && (n.type === 'password' || n.type === 'text') && n.placeholder?.includes('sk-or-'));
+  const clickTest = () =>
+    walk(body).find((n) => n.tag === 'button' && n.textContent === '연결 테스트').click();
+  const clickSaveKey = () =>
+    walk(body).find((n) => n.tag === 'button' && n.textContent === '키 저장').click();
+
+  await ctrl.openPanel();
+  // 1) Testing an unsaved OpenRouter key shows save reminder and does NOT persist the key
+  const ki = findKeyInput();
+  ki.value = 'sk-or-v1-unsaved-test';
+  ki.input({ target: { value: 'sk-or-v1-unsaved-test' } });
+  await clickTest();
+  assert.ok(find('연결 성공'), 'expected success status');
+  assert.ok(find('아직 저장되지 않았습니다'), 'must remind user to save unsaved key');
+  assert.equal(await ctrl.getApiKey('openrouter'), '', 'connection test must not auto-save key');
+
+  // 2) After saving the key, testing again shows clean success WITHOUT save reminder
+  await clickSaveKey();
+  assert.equal(await ctrl.getApiKey('openrouter'), 'sk-or-v1-unsaved-test');
+  await clickTest();
+  assert.ok(find('연결 성공'));
+  assert.equal(find('아직 저장되지 않았습니다'), undefined, 'saved key test must not show unsaved reminder');
+
+  // 3) Switching to unsaved custom provider/URL shows save reminder
+  const select = walk(body).find((n) => n.tag === 'select');
+  select.change({ target: { value: 'custom' } });
+  const urlInp = walk(body).find((n) => n.placeholder?.includes('localhost:11434'));
+  urlInp.value = 'http://localhost:11434/v1/systemone';
+  urlInp.input({ target: { value: 'http://localhost:11434/v1/systemone' } });
+  const modelInp = walk(body).find((n) => n.placeholder?.includes('clef-flash'));
+  modelInp.value = 'clef-flash';
+  modelInp.input({ target: { value: 'clef-flash' } });
+  await clickTest();
+  assert.ok(find('연결 성공'));
+  assert.ok(find('아직 저장되지 않았습니다'), 'unsaved provider switch / custom URL must show reminder');
+});
+
+test('v0.7.18-round2: N3 saved-key fallback directs to 설정 저장 & N4 in-flight test does not overwrite newer save', async (t) => {
+  const data = new Map();
+  const api = {
+    pluginStorage: {
+      async getItem(k) { return data.has(k) ? data.get(k) : null; },
+      async setItem(k, v) { data.set(k, v); return true; },
+    },
+  };
+  let releaseTest = null;
+  let holdTest = false;
+  const fetchFn = async () => {
+    if (holdTest) {
+      await new Promise((resolve) => {
+        releaseTest = resolve;
+      });
+    }
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          model: 'jev-1.16',
+          answers: {
+            ready: { choice: 'true', confidence: 0.99 },
+          },
+          usage: { input_tokens: 10, cost: 0.0001 },
+        });
+      },
+    };
+  };
+  const { ctrl, body, find } = panel(t, api, { fetchFn });
+  const walk = (n) => [n, ...n.children.flatMap(walk)];
+  const findKeyInput = () =>
+    walk(body).find((n) => n.tag === 'input' && (n.type === 'password' || n.type === 'text') && /sk-/.test(n.placeholder || ''));
+  const clickBtn = (text) =>
+    walk(body).find((n) => n.tag === 'button' && n.textContent === text).click();
+
+  // Pre-seed a saved TypeSafe key while active provider remains OpenRouter
+  await ctrl.saveApiKey('sk-ts-saved-1234', 'typesafe');
+  await ctrl.saveSettings({ ...(await ctrl.getSettings()), apiProvider: 'openrouter' });
+  await ctrl.openPanel();
+
+  // N3: switch to TypeSafe, clear key field, run 연결 테스트 -> directs to '설정 저장' and warns against empty '키 저장'
+  const select = walk(body).find((n) => n.tag === 'select');
+  select.change({ target: { value: 'typesafe' } });
+  const tsInput = findKeyInput();
+  tsInput.value = '';
+  tsInput.input({ target: { value: '' } });
+  await clickBtn('연결 테스트');
+  assert.ok(find('설정 저장'), 'must direct user to 설정 저장 when testing with saved-key fallback');
+  assert.ok(find('저장된 키가 삭제됩니다'), 'must warn that empty 키 저장 deletes the saved key');
+  assert.equal(await ctrl.getApiKey('typesafe'), 'sk-ts-saved-1234');
+
+  // N4: start slow 연결 테스트 with unsaved key, save key before test resolves -> must NOT overwrite save confirmation
+  const tsInputLive = findKeyInput();
+  tsInputLive.value = 'sk-ts-new-5678';
+  tsInputLive.input({ target: { value: 'sk-ts-new-5678' } });
+  holdTest = true;
+  const pendingTest = clickBtn('연결 테스트');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await clickBtn('키 저장');
+  assert.equal(await ctrl.getApiKey('typesafe'), 'sk-ts-new-5678');
+  assert.ok(find('저장했습니다'), 'expected save confirmation banner');
+  releaseTest();
+  holdTest = false;
+  await pendingTest;
+  assert.equal(find('아직 저장되지 않았습니다'), undefined, 'stale in-flight test must not show unsaved warning');
+});

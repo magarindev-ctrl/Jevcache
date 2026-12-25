@@ -374,7 +374,8 @@ test('an optional tail layout auth failure counts as a call and an error on the 
 
   const [log] = await ctrl.getLogs();
   assert.equal(log.event, 'request.fast_path');
-  assert.equal(log.details.jev.ok, true);
+  assert.equal(log.details.jev.ok, false);
+  assert.equal(log.details.jev.reason ?? log.details.jev.stages[0].reason, 'auth_error');
   assert.equal(log.details.jev.stages[0].stage, 'tail_layout');
   assert.equal(log.details.jev.stages[0].reason, 'auth_error');
   assert.ok(out.some((m) => m.content === heavy));

@@ -1511,6 +1511,259 @@ test('v0.7.17-R2: XML sibling reorder cancels, cross-container XML move preserve
   }
 });
 
+test('v0.7.18-P1: large ordinary msg_0 with 30 scattered edits across 2 sections coalesces to <=12 hunks losslessly without crossing sections', () => {
+  const makeDoc = (edited) => {
+    const chars = [];
+    for (let i = 0; i < 15; i++) {
+      chars.push(`- Character ${i}: ${edited ? `NEW_CHAR_STATUS_${i}` : `OLD_CHAR_STATUS_${i}`}`);
+      chars.push(`  Unchanged character filler line A${i}: steady chronicle record in the archive ledger.`);
+      chars.push(`  Unchanged character filler line B${i}: steady chronicle record in the archive ledger.`);
+      chars.push(`  Unchanged character filler line C${i}: steady chronicle record in the archive ledger.`);
+      chars.push(`  Unchanged character filler line D${i}: steady chronicle record in the archive ledger.`);
+      chars.push(`  Unchanged character filler line E${i}: steady chronicle record in the archive ledger.`);
+    }
+    const world = [];
+    for (let i = 0; i < 15; i++) {
+      world.push(`- Region ${i}: ${edited ? `NEW_WORLD_STATE_${i}` : `OLD_WORLD_STATE_${i}`}`);
+      world.push(`  Unchanged world filler line A${i}: constant geographic note stored in the compendium.`);
+      world.push(`  Unchanged world filler line B${i}: constant geographic note stored in the compendium.`);
+      world.push(`  Unchanged world filler line C${i}: constant geographic note stored in the compendium.`);
+      world.push(`  Unchanged world filler line D${i}: constant geographic note stored in the compendium.`);
+      world.push(`  Unchanged world filler line E${i}: constant geographic note stored in the compendium.`);
+    }
+    return ['# Archive', '## Characters', ...chars, '## World', ...world].join('\n');
+  };
+  const prevDoc = makeDoc(false);
+  const currDoc = makeDoc(true);
+  assert.ok(currDoc.length >= 4000, `expected large msg_0 doc, got ${currDoc.length}`);
+  const a0 = { role: 'assistant', memo: 'a0', content: 'opening' };
+  const u1 = { role: 'user', memo: 'u1', content: 'turn 1' };
+  const chatIds = new Set(['a0', 'u1']);
 
+  const diff = extractPrefixDiff(
+    [{ role: 'system', content: prevDoc }, a0],
+    [{ role: 'system', content: currDoc }, a0, u1],
+    { chatMessageIds: chatIds }
+  );
+  assert.ok(diff.hunks.length > 0 && diff.hunks.length <= 12, `expected <=12 hunks, got ${diff.hunks.length}`);
+  const allAfter = diff.hunks.map((h) => h.afterText).join('\n');
+  for (let i = 0; i < 15; i++) {
+    assert.ok(allAfter.includes(`NEW_CHAR_STATUS_${i}`), `missing NEW_CHAR_STATUS_${i}`);
+    assert.ok(allAfter.includes(`NEW_WORLD_STATE_${i}`), `missing NEW_WORLD_STATE_${i}`);
+  }
+  for (const h of diff.hunks) {
+    assert.ok(
+      h.hints.enclosingHeading === 'Characters' || h.hints.enclosingHeading === 'World',
+      `unexpected enclosingHeading: ${h.hints.enclosingHeading}`
+    );
+    const hasChar = h.afterText.includes('NEW_CHAR_STATUS_');
+    const hasWorld = h.afterText.includes('NEW_WORLD_STATE_');
+    assert.equal(hasChar && hasWorld, false, 'coalesced hunk must never cross section boundaries');
+  }
 
+  // <= 12 scattered edits must stay untouched (no coalescing)
+  const makeSmall = (edited) => {
+    const lines = ['# Archive', '## Characters'];
+    for (let i = 0; i < 8; i++) {
+      lines.push(`- Entry ${i}: ${edited ? `NEW_${i}` : `OLD_${i}`}`);
+      for (let k = 0; k < 6; k++) {
+        lines.push(`  Filler ${i}_${k}: unchanging archive padding line to exceed 4000 chars safely.`);
+      }
+    }
+    return lines.join('\n');
+  };
+  const smallDiff = extractPrefixDiff(
+    [{ role: 'system', content: makeSmall(false) }, a0],
+    [{ role: 'system', content: makeSmall(true) }, a0, u1],
+    { chatMessageIds: chatIds }
+  );
+  assert.equal(smallDiff.hunks.length, 8, '<=12 hunks must remain uncoalesced');
+  assert.equal(smallDiff.hunks.some((h) => h.compactCombined), false);
+});
+
+test('v0.7.18-P3: extractPrefixDiff reports continuityFallbackMatched accurately', () => {
+  const sys0 = { role: 'system', content: 'STATIC_SYS '.repeat(40) };
+  const a0 = { role: 'assistant', memo: 'a0', content: 'opening' };
+  const u1 = { role: 'user', memo: 'u1', content: 'turn 1' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply 1' };
+  const u2 = { role: 'user', memo: 'u2', content: 'turn 2' };
+  const chatIds = new Set(['a0', 'u1', 'a1', 'u2']);
+  const head =
+    'Session instructions: Use this archive to track the party and its quests across the region. '.repeat(3);
+  const body = Array.from(
+    { length: 36 },
+    (_, i) => `Day ${i + 1}. Steady expedition record stored in the logbook with port watch details.`
+  ).join('\n');
+
+  // Continuity fallback case (top line edited right after head -> fails halfPrefix, passes continuity)
+  const contPrev = [head, 'Location: Inn', body].join('\n');
+  const contCurr = [head, 'Location: Pier', body].join('\n');
+  const contDiff = extractPrefixDiff(
+    [sys0, a0, { role: 'system', content: contPrev }, u1],
+    [sys0, a0, u1, a1, { role: 'system', content: contCurr }, u2],
+    { chatMessageIds: chatIds, debugLogging: true }
+  );
+  assert.equal(contDiff.shiftedTailInPrefix, 1);
+  assert.equal(contDiff.continuityFallbackMatched, 1);
+
+  // Normal half-prefix match case (edit only near bottom -> passes halfPrefix directly)
+  const normPrev = [head, body, 'Tail: Alpha'].join('\n');
+  const normCurr = [head, body, 'Tail: Beta'].join('\n');
+  const normDiff = extractPrefixDiff(
+    [sys0, a0, { role: 'system', content: normPrev }, u1],
+    [sys0, a0, u1, a1, { role: 'system', content: normCurr }, u2],
+    { chatMessageIds: chatIds, debugLogging: true }
+  );
+  assert.equal(normDiff.shiftedTailInPrefix, 1);
+  assert.equal(normDiff.continuityFallbackMatched, 0);
+});
+
+test('v0.7.18-round2: M1 raw changedChars/changeRatio/prefixShare, M4 XML section boundaries & Pass 1 hints, N2 debugLogging gate', () => {
+  const a0 = { role: 'assistant', memo: 'a0', content: 'opening' };
+  const u1 = { role: 'user', memo: 'u1', content: 'turn 1' };
+  const chatIds = new Set(['a0', 'u1', 'a1', 'u2']);
+
+  // M1: 16 scattered HP edits separated by unchanged biographies keep raw changeRatio (~7%)
+  const stats = (v) =>
+    [
+      '## Party',
+      ...Array.from({ length: 16 }, (_, i) => [
+        `Member ${i} HP: ${v ? 70 : 90}`,
+        `Biography ${i}: ${'A member of the southern guard, trained at the old keep and a veteran of several expeditions. '.repeat(2)}`,
+      ]).flat(),
+    ].join('\n');
+  const pStats = stats(0);
+  const cStats = stats(1);
+  const rawDelta = diffTextHunks(pStats, cStats).reduce(
+    (sum, h) => sum + Math.max(h.beforeText.length, h.afterText.length),
+    0
+  );
+  const statDiff = extractPrefixDiff(
+    [{ role: 'system', content: pStats }, a0],
+    [{ role: 'system', content: cStats }, a0, u1],
+    { chatMessageIds: chatIds }
+  );
+  assert.equal(statDiff.changedChars, rawDelta, 'coalesced changedChars must match raw hunk delta');
+  assert.ok(statDiff.changeRatio < 0.1, `expected low changeRatio, got ${statDiff.changeRatio}`);
+  const shareSum = statDiff.hunks.reduce((sum, h) => sum + h.prefixShare, 0);
+  assert.ok(Math.abs(shareSum - statDiff.changeRatio) < 1e-9, 'prefixShare sum must match raw changeRatio');
+  assert.ok(statDiff.hunks.every((h) => h.hints.enclosingHeading === 'Party'), 'Pass 1 merged group must restore enclosingHeading');
+
+  // M4: separate complete XML elements (<active> and <completed>) never coalesce together
+  const xmlDoc = (v) => {
+    const out = [
+      `<active>Active task state version ${v ? 'two' : 'one'}</active>`,
+      'Unchanged bridge line A between XML elements.',
+      'Unchanged bridge line B between XML elements.',
+      `<completed>Completed task state version ${v ? 'two' : 'one'}</completed>`,
+      'Unchanged bridge line C after XML elements.',
+    ];
+    for (let i = 0; i < 12; i++) {
+      out.push(`- Note ${i}: ${v ? `NEW_${i}` : `OLD_${i}`}`);
+      for (let k = 0; k < 5; k++) {
+        out.push(`  Filler ${i}_${k}: unchanging archive padding text to keep document large.`);
+      }
+    }
+    return out.join('\n');
+  };
+  const xmlDiff = extractPrefixDiff(
+    [{ role: 'system', content: xmlDoc(0) }, a0],
+    [{ role: 'system', content: xmlDoc(1) }, a0, u1],
+    { chatMessageIds: chatIds }
+  );
+  const activeHunk = xmlDiff.hunks.find((h) => h.afterText.includes('<active>'));
+  const completedHunk = xmlDiff.hunks.find((h) => h.afterText.includes('<completed>'));
+  assert.ok(activeHunk && completedHunk, 'both XML element hunks must be present');
+  assert.notEqual(activeHunk, completedHunk, 'distinct complete XML elements must not coalesce');
+  assert.equal(activeHunk.hints.enclosingTag, 'active');
+  assert.equal(completedHunk.hints.enclosingTag, 'completed');
+
+  // M4: rolling-memory sibling reorder filtering remains intact
+  const sibA = '<entry>Alpha archive event that stays identical after reordering between turns for testing.</entry>';
+  const sibB = '<entry>Beta archive event that stays identical after reordering between turns for testing.</entry>';
+  const reorderPrev = `${sibA}\n${sibB}\nFooter unchanged.`;
+  const reorderCurr = `${sibB}\n${sibA}\nFooter unchanged.`;
+  const reordered = filterReorderedFrozenTailHunks(
+    diffTextHunks(reorderPrev, reorderCurr),
+    reorderCurr,
+    { prevText: reorderPrev, preserveCrossSectionMoves: true }
+  );
+  assert.equal(reordered.hunks.length, 0, 'pure sibling XML reorder in rolling memory must still be filtered');
+
+  // N2: debugLogging=false gates raw continuityFallbackMatched to 0
+  const sys0 = { role: 'system', content: 'STATIC_SYS '.repeat(40) };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply 1' };
+  const u2 = { role: 'user', memo: 'u2', content: 'turn 2' };
+  const head =
+    'Session instructions: Use this archive to track the party and its quests across the region. '.repeat(3);
+  const body = Array.from(
+    { length: 36 },
+    (_, i) => `Day ${i + 1}. Steady expedition record stored in the logbook with port watch details.`
+  ).join('\n');
+  const contDiffOff = extractPrefixDiff(
+    [sys0, a0, { role: 'system', content: [head, 'Location: Inn', body].join('\n') }, u1],
+    [sys0, a0, u1, a1, { role: 'system', content: [head, 'Location: Pier', body].join('\n') }, u2],
+    { chatMessageIds: chatIds, debugLogging: false }
+  );
+  assert.equal(contDiffOff.continuityFallbackMatched, 0);
+});
+
+test('v0.7.18-R2-M2: stationary gap-2 card before anchor is not falsely paired during prevLastHidden', () => {
+  const [u8, a8, u9, a9, u10] = ['u8', 'a8', 'u9', 'a9', 'u10'].map((memo, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    memo,
+    content: memo,
+  }));
+  const body = '[Memory]\n' + 'Harbor watch log line.\n'.repeat(160);
+  const card = { role: 'user', content: body + 'Day 2' };
+  const lore = { role: 'system', content: 'Dynamic lorebook prelude' };
+  const chatMessageIds = new Set(['u8', 'a8', 'u9', 'a9', 'u10']);
+
+  // Check unchanged (0), +1 inserted pre-chat message, and -1 removed pre-chat message.
+  for (const [label, prePrev, preCurr] of [
+    ['shift-0', [], []],
+    ['shift-+1', [], [lore]],
+    ['shift--1', [lore], []],
+  ]) {
+    const d = extractPrefixDiff(
+      [...prePrev, u8, card, a8, u9],
+      [...preCurr, u8, card, a8, card, a9, u10],
+      {
+        chatMessageIds,
+        hiddenLiveChatIds: new Set(['u9']),
+        hasPreservedHiddenUsers: false,
+      }
+    );
+    assert.equal(d.shiftedTailInPrefix, 0, `${label}: stationary gap-2 card must not pair with a later copy`);
+    assert.deepEqual(d.newTailMessages, [card, a9, u10], label);
+    assert.ok(
+      !d.hunks.some((h) => String(h.afterText || '').includes('[Memory]')),
+      `${label}: must not emit false added hunk for stationary gap-2 card`
+    );
+  }
+
+  // Positive control: genuinely moving card pairs across +1 and -1 pre-chat shifts during prevLastHidden.
+  for (const [label, prePrev, preCurr] of [
+    ['move-shift-+1', [], [lore]],
+    ['move-shift--1', [lore], []],
+  ]) {
+    const d = extractPrefixDiff(
+      [...prePrev, u8, card, a8, u9],
+      [...preCurr, u8, a8, card, a9, u10],
+      {
+        chatMessageIds,
+        hiddenLiveChatIds: new Set(['u9']),
+        hasPreservedHiddenUsers: false,
+      }
+    );
+    assert.equal(d.shiftedTailInPrefix, 1, `${label}: genuinely moved gap-2 card must pair`);
+    assert.deepEqual(d.newTailMessages, [a9, u10], label);
+    assert.ok(
+      !d.hunks.some(
+        (h) => String(h.beforeText || '').includes('[Memory]') || String(h.afterText || '').includes('[Memory]')
+      ),
+      `${label}: must not emit [Memory] hunk when moving card paired`
+    );
+  }
+});
 

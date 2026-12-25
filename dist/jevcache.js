@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.7.17
+//@display-name Jevcache v0.7.18
 //@api 3.0
-//@version 0.7.17
+//@version 0.7.18
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.7.17';
+const VERSION = '0.7.18';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -2937,7 +2937,7 @@ function cloneMessages(messages) {
 }
 
 const ASSISTANT_ARCHIVE_HEADER_RE =
-  /^(?:<(?:memory|memories|world|lore|lorebook|archive|summary|recap|rules|world_rules|setting|settings|context|reference|knowledge)\b|#{1,4}\s+(?:post\s+)?(?:world|lore|lorebook|memory|memories|rules|setting|settings|archive|summary|reference|세계관|로어북|장기기억|기억|요약|규칙|설정)\b|\[(?:memory|world|lore|lorebook|rules|archive|summary|장기기억|세계관|로어북|규칙)\b)/i;
+  /^(?:<(?:memory|memories|world|lore|lorebook|archive|summary|recap|rules|world_rules|setting|settings|context|reference|knowledge)\b|#{1,4}\s+(?:post\s+)?(?:(?:world|lore|lorebook|memory|memories|rules|setting|settings|archive|summary|reference)\b|(?:세계관|로어북|장기기억|기억|요약|규칙|설정)(?![가-힣A-Za-z0-9_]))|\[(?:(?:memory|world|lore|lorebook|rules|archive|summary)\b|(?:장기기억|세계관|로어북|기억|요약|규칙|설정)(?![가-힣A-Za-z0-9_])))/i;
 
 function mediaParts(msg) {
   if (!msg || typeof msg !== 'object') return [];
@@ -5276,8 +5276,95 @@ function hasStalePreservedHiddenUsers(state, meta, messages) {
   return inspectPreservedHiddenUsers(state, meta, messages) !== null;
 }
 
+function matchesStrippedUserInGap(rawMsg, msg, dbHash, meta) {
+  if (!rawMsg || typeof rawMsg.content !== 'string') return false;
+  if (rawMsg.role !== 'user' && rawMsg.role !== 'system') return false;
+  if (isJevcacheSyntheticMessage(rawMsg) || isRemovableMemoryCard(rawMsg, meta)) return false;
+  if (typeof rawMsg.name === 'string' && rawMsg.name.startsWith('example_')) return false;
+  if (typeof rawMsg.memo === 'string' && NON_CHAT_MEMOS.has(rawMsg.memo)) return false;
+
+  const normMsg = msg.content.replace(/\r\n?/g, '\n');
+  const normTarget = normMsg.trim();
+  const normRaw = rawMsg.content.replace(/\r\n?/g, '\n');
+  const normRawTrim = normRaw.trim();
+  if (!normTarget || !normRawTrim) return false;
+  if (ASSISTANT_ARCHIVE_HEADER_RE.test(normRawTrim)) return false;
+
+  const matchesPayload = (candidate) => {
+    if (typeof candidate !== 'string' || !candidate) return false;
+    const trimmed = candidate.trim();
+    if (!trimmed) return false;
+    return (
+      candidate === normMsg ||
+      trimmed === normTarget ||
+      hashText(candidate) === dbHash ||
+      hashText(trimmed) === dbHash ||
+      (trimmed.includes('\n') && hashText(trimmed.replace(/\n/g, '\r\n')) === dbHash)
+    );
+  };
+
+  if (
+    rawMsg.content === msg.content ||
+    hashText(rawMsg.content) === dbHash ||
+    matchesPayload(normRaw)
+  ) {
+    return true;
+  }
+
+  const maxWrapperLen =
+    rawMsg.role === 'system'
+      ? Math.min(2000, normTarget.length + 120)
+      : Math.min(2000, Math.max(normTarget.length + 240, normTarget.length * 4));
+  if (normRawTrim.length > maxWrapperLen) return false;
+
+  // Single-line speaker prefix (e.g. "User: <text>", "Player: <text>", "<Name>: <text>")
+  const speakerMatch = normRawTrim.match(/^[^\n:：]{1,40}[:：][ \t]*([\s\S]+)$/);
+  if (speakerMatch && matchesPayload(speakerMatch[1])) {
+    return true;
+  }
+
+  // Tight single-tag wrapper (e.g. "<user><text></user>" or "<player_input><text></player_input>")
+  const tagMatch = normRawTrim.match(/^<([a-zA-Z][\w-]{0,30})(?:\s[^>\n]{0,60})?>([\s\S]+)<\/\1>$/);
+  if (tagMatch && matchesPayload(tagMatch[2])) {
+    return true;
+  }
+
+  // Explicit paired bracket wrapper (e.g. "[Player input]\n<text>\n[/Player input]")
+  const bracketPairMatch = normRawTrim.match(/^\[([^\n\[\]]{1,40})\][ \t]*\n([\s\S]+?)\n\[\/\1\]$/);
+  if (bracketPairMatch && matchesPayload(bracketPairMatch[2])) {
+    return true;
+  }
+
+  // Explicit single-line bracket header wrapper (e.g. "[Player input]\n<text>")
+  const bracketHeadMatch = normRawTrim.match(/^\[[^\n\[\]]{1,40}\][ \t]*\n([\s\S]+)$/);
+  if (bracketHeadMatch && matchesPayload(bracketHeadMatch[1])) {
+    return true;
+  }
+
+  // Bounded suffix after newline (e.g. "header\n<text>")
+  if (
+    normTarget.length >= 4 &&
+    normRawTrim.length > normTarget.length &&
+    normRawTrim.endsWith(normTarget) &&
+    normRawTrim[normRawTrim.length - normTarget.length - 1] === '\n'
+  ) {
+    return true;
+  }
+
+  // Bounded line-delimited wrapper (e.g. multi-line header/footer around <text>)
+  if (
+    normTarget.length >= 6 &&
+    normRaw.length > normTarget.length &&
+    hasLineBoundedText(normRaw, normTarget)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 // One older user disappears while the DB appends exactly one reply and one prompt.
-function hiddenLiveUser(prev, curr, pos, options) {
+function hiddenLiveUser(prev, curr, pos, options, currRawMessages) {
   const { chatMeta: meta, prevState: state, prevStoreMessageCount: count } = options;
   if (
     !state ||
@@ -5341,6 +5428,30 @@ function hiddenLiveUser(prev, curr, pos, options) {
   ) {
     return null;
   }
+  if (pos === prev.length - 1 && meta.chatIdToIndex instanceof Map) {
+    const prevSurvIdx = meta.chatIdToIndex.get(curr.at(-3).id);
+    const hiddenIdx = meta.chatIdToIndex.get(id);
+    const replyIdx = meta.chatIdToIndex.get(curr.at(-2).id);
+    const nextUserIdx = meta.chatIdToIndex.get(curr.at(-1).id);
+    if (
+      !Number.isInteger(prevSurvIdx) ||
+      !Number.isInteger(hiddenIdx) ||
+      !Number.isInteger(replyIdx) ||
+      !Number.isInteger(nextUserIdx) ||
+      !(prevSurvIdx < hiddenIdx && hiddenIdx < replyIdx && replyIdx < nextUserIdx)
+    ) {
+      return null;
+    }
+  }
+  if (Array.isArray(currRawMessages)) {
+    const gapStart = pos > 0 ? curr[pos - 1].index + 1 : 0;
+    const gapEnd = curr[pos].index;
+    for (let i = gapStart; i < gapEnd; i++) {
+      if (matchesStrippedUserInGap(currRawMessages[i], msg, dbHash, meta)) {
+        return null;
+      }
+    }
+  }
   return { id, sourceHash: dbHash, contentHash, tokens };
 }
 function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds, options = {}) {
@@ -5354,6 +5465,7 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
     survivingChatIds: new Set(),
     chatCleared: false,
     anonOpeningMutated: false,
+    untrackedTailOmission: false,
     rewrittenIndices: [],
     prevChatCount: 0,
     currChatCount: 0,
@@ -5480,6 +5592,7 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
   }
 
   let hiddenUser = null;
+  let untrackedTailOmission = false;
   const frontTrimmedIds = new Set();
   const survivingChatIds = new Set();
   const rewrittenIndices = [];
@@ -5658,10 +5771,17 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
 
     if (
       firstSurvivingPos === 0 &&
-      lastSurvivingPos === prevEntries.length - 1 &&
+      (lastSurvivingPos === prevEntries.length - 1 ||
+        (prevEntries.length >= 2 && lastSurvivingPos === prevEntries.length - 2)) &&
       missingAfterPositions.length === 1
     ) {
-      hiddenUser = hiddenLiveUser(prevEntries, currEntries, missingAfterPositions[0], options);
+      hiddenUser = hiddenLiveUser(
+        prevEntries,
+        currEntries,
+        missingAfterPositions[0],
+        options,
+        currRawMessages
+      );
     }
 
     const isGrowingChat = hasNewTailTurns && currEntries.length > prevEntries.length;
@@ -5697,6 +5817,8 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
           if (existsInStore && !isDisabled) {
             if (!(p > lastSurvivingPos && isGrowingChat) || pe.id === options?.slidingAnchor) {
               markTrimmed(pe);
+            } else {
+              untrackedTailOmission = true;
             }
           } else if (existsInStore && isDisabled && storeIdx !== null && storeIdx < effectiveMinCurrStoreIdx) {
             markTrimmed(pe);
@@ -5835,6 +5957,7 @@ function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMessageIds
     chatCleared,
     growingMarkerShift,
     anonOpeningMutated,
+    untrackedTailOmission,
     rewrittenIndices,
     prevChatCount: prevEntries.length,
     currChatCount: currPart.chatIndices.length,
@@ -9146,22 +9269,24 @@ function lookupEnclosing(index, start, end) {
   return { xml, md, bracket, s, effectiveEnd };
 }
 
-function lookupSectionKey(index, start, end) {
+function lookupSectionKey(index, start, end, options = {}) {
   const { xml, md, bracket, s, effectiveEnd } = lookupEnclosing(index, start, end);
-  const strictXml = xml.filter((b) => b.start < s || b.end > effectiveEnd);
+  const xmlList = options?.includeSelfXml
+    ? xml
+    : xml.filter((b) => b.start < s || b.end > effectiveEnd);
   const parts = [];
-  if (strictXml.length > 0) {
-    parts.push(`xml:${strictXml.map((x) => `${x.tagLower}#${x.sectionIndex}`).join('/')}`);
+  if (xmlList.length > 0) {
+    parts.push(`xml:${xmlList.map((x) => `${x.tagLower}#${x.sectionIndex}`).join('/')}`);
   }
   if (md.length > 0) parts.push(`md:${md.map((x) => `h${x.level}:${x.headingLower}#${x.sectionIndex}`).join('/')}`);
   if (bracket.length > 0) parts.push(`br:${bracket.map((x) => `${x.headingLower}#${x.sectionIndex}`).join('/')}`);
   return parts.join('|');
 }
 
-function lookupSectionHints(index, start, end) {
+function lookupSectionHints(index, start, end, options = {}) {
   const { xml, md, bracket, s, effectiveEnd } = lookupEnclosing(index, start, end);
   const strictXml = xml.filter((b) => b.start < s || b.end > effectiveEnd);
-  const xmlHit = strictXml[0] || xml[0] || null;
+  const xmlHit = options?.includeSelfXml ? xml[0] || null : strictXml[0] || xml[0] || null;
   const mdHit = md[0] || null;
   const brHit = bracket[0] || null;
   const candidates = [];
@@ -9203,6 +9328,23 @@ function lookupSectionHints(index, start, end) {
     sectionIndex: winner.sectionIndex,
     span: winner.span,
   };
+}
+
+function collectAncestorOrigins(index, start, end, ownOrigin, ownSpan) {
+  if (!index) return [];
+  const { xml, md, bracket } = lookupEnclosing(index, start, end);
+  const out = [];
+  const seen = new Set(ownOrigin ? [ownOrigin] : []);
+  const add = (origin, span) => {
+    if (!origin || seen.has(origin)) return;
+    if (Number.isFinite(ownSpan) && span <= ownSpan) return;
+    seen.add(origin);
+    out.push(origin);
+  };
+  for (const x of xml) add(`<${x.tag}>`, x.end - x.start);
+  for (const m of md) add(m.heading, m.end - m.start);
+  for (const b of bracket) add(b.heading, b.end - b.start);
+  return out;
 }
 
 /**
@@ -9911,21 +10053,46 @@ function evaluateMovingCardContinuity(prevText, currText) {
 
 // Cards immediately before the active turn can move as new chat arrives.
 // Match in order within the two gaps between partitioned chat turns.
-function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0, missDiag = null) {
+function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0, missDiag = null, opts = {}) {
+  const { prevLastHidden = false, hasPreservedHidden = false, chatIdToIndex = null } = opts;
   const a = prev.part.chatIndices;
   const b = curr.part.chatIndices;
+  const hasOmittedTurnBetween = (zone, idxA, idxB) => {
+    if (!(chatIdToIndex instanceof Map) || idxA == null || idxB == null) return false;
+    const idA = zone.part.rescuedAnchors?.get(idxA) || zone.prefixMessages[idxA]?.memo;
+    const idB = zone.part.rescuedAnchors?.get(idxB) || zone.prefixMessages[idxB]?.memo;
+    if (typeof idA !== 'string' || typeof idB !== 'string') return false;
+    const posA = chatIdToIndex.get(idA);
+    const posB = chatIdToIndex.get(idB);
+    return Number.isInteger(posA) && Number.isInteger(posB) && posB > posA + 1;
+  };
+  const gap1Delta = prevLastHidden ? null : -(omitted || 0);
   const pairs = matchCardGap(
-    prev, curr, foundIdx, chatMessageIds, omitted,
+    prev, curr, foundIdx, chatMessageIds, gap1Delta,
     (a.at(-2) ?? -1) + 1, prev.part.chatEnd,
     Math.max(foundIdx, b.at(-2) ?? -1) + 1, curr.part.chatEnd,
     missDiag
   );
-  const betweenTurns = (zone, indices) =>
-    zone.prefixMessages[indices.at(-3)]?.role === 'user' &&
-    zone.prefixMessages[indices.at(-2)]?.role === 'assistant';
-  if (b.at(-3) >= foundIdx && betweenTurns(prev, a) && betweenTurns(curr, b)) {
+  const betweenTurns = (zone, indices, allowAdjacentAssistants = false) => {
+    const prevRole = zone.prefixMessages[indices.at(-3)]?.role;
+    const replyRole = zone.prefixMessages[indices.at(-2)]?.role;
+    return (
+      (prevRole === 'user' || (allowAdjacentAssistants && prevRole === 'assistant')) &&
+      replyRole === 'assistant'
+    );
+  };
+  const allowPrevAdj = Boolean(
+    hasPreservedHidden || hasOmittedTurnBetween(prev, a.at(-3), a.at(-2))
+  );
+  const allowCurrAdj = Boolean(prevLastHidden && b.at(-3) === foundIdx);
+  const gap2Delta = prevLastHidden ? foundIdx - a.at(-2) : -(omitted || 0);
+  if (
+    b.at(-3) >= foundIdx &&
+    betweenTurns(prev, a, allowPrevAdj) &&
+    betweenTurns(curr, b, allowCurrAdj)
+  ) {
     pairs.push(...matchCardGap(
-      prev, curr, foundIdx, chatMessageIds, omitted,
+      prev, curr, foundIdx, chatMessageIds, gap2Delta,
       a.at(-3) + 1, a.at(-2), b.at(-3) + 1, b.at(-2),
       missDiag
     ));
@@ -9933,10 +10100,13 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0, mis
   return pairs;
 }
 
-function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, prevEnd, currStart, end, missDiag = null) {
+function matchCardGap(prev, curr, foundIdx, chatMessageIds, stationaryDelta, prevStart, prevEnd, currStart, end, missDiag = null) {
   // Only treat an index inside the retained overlap (< foundIdx) as stationary.
-  const stationary = (i) =>
-    i - omitted < foundIdx ? curr.prefixMessages[i - omitted] : null;
+  const stationary = (i) => {
+    if (!Number.isInteger(stationaryDelta)) return null;
+    const j = i + stationaryDelta;
+    return j >= 0 && j < foundIdx ? curr.prefixMessages[j] : null;
+  };
   const lcpLen = (a, b) => {
     const minLen = Math.min(a.length, b.length);
     let i = 0;
@@ -10953,12 +11123,28 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       !prevLastChatId.startsWith('idx:') &&
       !prevLastChatId.startsWith('anon:');
 
-    const hidden = !isSlidingWindow && hasUniquePrevLastChatId ? options.hiddenLiveChatIds : null;
-
     // Anonymous text can repeat. Anchor by ordinal only after verifying the entire chat prefix.
     const prevChats = prevZone.part.chatIndices;
     const currChats = currZone.part.chatIndices;
     const growth = currChats.length - prevChats.length;
+    const hidden = !isSlidingWindow && hasUniquePrevLastChatId ? options.hiddenLiveChatIds : null;
+    const prevLastHidden = Boolean(hidden?.has(prevLastChatId));
+    const prevAnchorChatIdx =
+      prevLastHidden && prevChats.length >= 2
+        ? prevChats[prevChats.length - 2]
+        : prevZone.part.chatEnd;
+    const prevAnchorChat =
+      prevAnchorChatIdx >= 0 ? prevZone.prefixMessages[prevAnchorChatIdx] : null;
+    const prevAnchorChatId = prevLastHidden
+      ? prevAnchorChat
+        ? prevZone.part.rescuedAnchors?.get(prevAnchorChatIdx) ||
+          getTurnMessageId(prevAnchorChat, prevAnchorChatIdx)
+        : null
+      : prevLastChatId;
+    const hasUniquePrevAnchorId =
+      Boolean(prevAnchorChatId) &&
+      !prevAnchorChatId.startsWith('idx:') &&
+      !prevAnchorChatId.startsWith('anon:');
     const anonAppend = !isSlidingWindow && prevLastChatId?.startsWith('anon:') &&
       prevZone.part.hasExplicitMarkers && currZone.part.hasExplicitMarkers &&
       currZone.part.chatEnd < currZone.prefixMessages.length &&
@@ -10978,10 +11164,14 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         return messageFingerprint(a) === messageFingerprint(b);
       });
 
-    if (hasUniquePrevLastChatId || anonAppend) {
+    if (hasUniquePrevAnchorId || anonAppend) {
       const foundIdx = anonAppend
         ? currChats[prevChats.length - 1]
-        : currZone.prefixMessages.findIndex((m, idx) => getTurnMessageId(m, idx) === prevLastChatId);
+        : currZone.prefixMessages.findIndex(
+            (m, idx) =>
+              (currZone.part.rescuedAnchors?.get(idx) || getTurnMessageId(m, idx)) ===
+              prevAnchorChatId
+          );
       if (foundIdx >= 0) {
         anchoredPrevLastChat = true;
         currOverlapEnd = foundIdx + 1;
@@ -10990,9 +11180,22 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           currZone.part.chatEnd > foundIdx &&
           currZone.part.chatEnd < currZone.prefixMessages.length
         ) {
-          shiftedTailPairs = matchMovingCards(prevZone, currZone, foundIdx, chatMessageIds, hidden?.size, missDiag);
+          shiftedTailPairs = matchMovingCards(
+            prevZone,
+            currZone,
+            foundIdx,
+            chatMessageIds,
+            hidden?.size || 0,
+            missDiag,
+            {
+              prevLastHidden,
+              hasPreservedHidden: Boolean(options.hasPreservedHiddenUsers),
+              chatIdToIndex: options.chatMeta?.chatIdToIndex || null,
+            }
+          );
           shiftedTailInPrefix = shiftedTailPairs.length;
-          anchorLastChat = shiftedTailInPrefix > 0 && prevZone.part.chatEnd === prevPrefixEnd - 1;
+          anchorLastChat =
+            shiftedTailInPrefix > 0 && !prevLastHidden && prevZone.part.chatEnd === prevPrefixEnd - 1;
           canPairInterior = prevZone.part.hasExplicitMarkers && currZone.part.hasExplicitMarkers;
         }
       } else if (isSlidingWindow) {
@@ -11019,7 +11222,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     // removable). When detected, route the inserted turns cleanly to `newTailMessages` and compare
     // the shifted trailing cards pairwise instead of emitting fake added/removed hunks + duplicates!
     const shiftedInsert =
-      !isSlidingWindow && !hasUniquePrevLastChatId && !anonAppend &&
+      !isSlidingWindow && !hasUniquePrevAnchorId && !anonAppend &&
       growingShiftPrevLastIdx < 0 &&
       currZone.prefixMessages.length > prevPrefixEnd
         ? detectInsertedSliceBeforeShiftedTail(
@@ -11220,19 +11423,81 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       if (prevText === currText) continue;
     }
 
-    const textHunks = diffTextHunks(prevText, currText);
+    const rawTextHunks = diffTextHunks(prevText, currText);
+    let ordCurrSecIndex = null;
+    let ordPrevSecIndex = null;
+    let textHunks = rawTextHunks;
+    if (currText.length >= MIN_ROLLING_CARD_CHARS && rawTextHunks.length > 12) {
+      ordCurrSecIndex = buildSectionIndex(currText);
+      if (rawTextHunks.some((h) => h.changeKind === 'removed')) {
+        ordPrevSecIndex = buildSectionIndex(prevText);
+      }
+      textHunks = coalesceOrdinaryTextHunks(
+        rawTextHunks,
+        currText,
+        prevText,
+        ordCurrSecIndex,
+        ordPrevSecIndex,
+        12
+      );
+    }
     for (const th of textHunks) {
-      const deltaLen = Math.max(th.beforeText.length, th.afterText.length);
+      const deltaLen = Number.isFinite(th._rawDeltaLen)
+        ? th._rawDeltaLen
+        : th.compactCombined
+          ? Math.max(1, String(th.beforeText || '').length, String(th.afterText || '').length)
+          : Math.max(th.beforeText.length, th.afterText.length);
       changedChars += deltaLen;
       const candidates =
         th.changeKind === 'removed'
           ? []
-          : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd);
+          : th.compactCombined
+            ? [
+                {
+                  level: 'L0_line',
+                  start: th.afterStart,
+                  end: th.afterEnd,
+                  text: String(th.afterText || '').trim(),
+                  description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
+                  enclosingTag: null,
+                  enclosingHeading: null,
+                  compactCombined: true,
+                },
+              ].filter((c) => Boolean(c.text))
+            : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd);
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
-      const enclosingTag = sectionCand?.enclosingTag || null;
-      const enclosingHeading = sectionCand?.enclosingHeading || null;
-      const sectionIndex = Number.isInteger(sectionCand?.sectionIndex) ? sectionCand.sectionIndex : 0;
+      let enclosingTag = sectionCand?.enclosingTag || null;
+      let enclosingHeading = sectionCand?.enclosingHeading || null;
+      let sectionIndex = Number.isInteger(sectionCand?.sectionIndex) ? sectionCand.sectionIndex : 0;
+      let ancestorOrigins = [];
+      if (th.compactCombined || (th.changeKind !== 'removed' && ordCurrSecIndex)) {
+        const hintIndex = th.changeKind === 'removed' ? ordPrevSecIndex : ordCurrSecIndex;
+        const hintStart =
+          th._hintStart ?? (th.changeKind === 'removed' ? th.beforeStart : th.afterStart);
+        const hintEnd =
+          th._hintEnd ?? (th.changeKind === 'removed' ? th.beforeEnd : th.afterEnd);
+        const secHints = lookupSectionHints(hintIndex, hintStart, hintEnd, { includeSelfXml: true });
+        const secHintsHasSection = Boolean(secHints.enclosingTag || secHints.enclosingHeading);
+        const hasSectionFromCand = Boolean(enclosingTag || enclosingHeading);
+        const candSpan =
+          sectionCand && Number.isInteger(sectionCand.start) && Number.isInteger(sectionCand.end)
+            ? sectionCand.end - sectionCand.start
+            : Infinity;
+        const appliedSecHints =
+          th.compactCombined ||
+          (secHintsHasSection && (!hasSectionFromCand || secHints.span < candSpan));
+        if (appliedSecHints) {
+          enclosingTag = secHints.enclosingTag;
+          enclosingHeading = secHints.enclosingHeading;
+          sectionIndex = secHints.sectionIndex;
+        }
+        if (th.changeKind !== 'removed' && hintIndex) {
+          const ownOrigin = enclosingTag ? `<${enclosingTag}>` : enclosingHeading || '';
+          const ownSpan = appliedSecHints ? secHints.span : candSpan;
+          ancestorOrigins = collectAncestorOrigins(hintIndex, hintStart, hintEnd, ownOrigin, ownSpan);
+        }
+      }
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
@@ -11244,6 +11509,8 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
       hunks.push({
         id: `msg_${origCurrIdx}_hunk_${hunks.length}`,
         changeKind: th.changeKind,
+        ...(th.compactCombined ? { compactCombined: true } : {}),
+        ...(th.groupMemberSig ? { groupMemberSig: th.groupMemberSig } : {}),
         messageIndex: origCurrIdx,
         prevMessageIndex: origPrevIdx,
         inPreChat: origCurrIdx < currZone.preChatMessages.length,
@@ -11253,6 +11520,11 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
         afterText: th.afterText,
         afterStart: th.afterStart,
         afterEnd: th.afterEnd,
+        bLineStart: th.bLineStart,
+        bLineEnd: th.bLineEnd,
+        ...(Array.isArray(th.memberLines) && th.memberLines.length > 0
+          ? { memberLines: th.memberLines }
+          : {}),
         contextBefore: ctxBefore,
         contextAfter: ctxAfter,
         prefixShare: deltaLen / totalPrevChars,
@@ -11261,6 +11533,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
           enclosingTag,
           enclosingHeading,
           sectionIndex,
+          ...(ancestorOrigins.length > 0 ? { ancestorOrigins } : {}),
           matchedLorebook,
           positionLabel: `${capitalizeRole(currMsg.role)} #${origCurrIdx + 1}`,
           stableKeySeed: `${currMsg.role || 'system'}:${origCurrIdx}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
@@ -11270,6 +11543,10 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
   }
 
   // Pairwise diff any shifted trailing cards/memory blocks right after the inserted chat turns
+  const continuityFallbackMatched =
+    options.debugLogging === true
+      ? shiftedTailPairs.filter((sp) => sp.viaContinuityFallback).length
+      : 0;
   for (const sp of shiftedTailPairs) {
     if (messageFingerprint(sp.prevMsg) === messageFingerprint(sp.currMsg)) continue;
     const prevText = String(sp.prevMsg?.content || '');
@@ -11319,6 +11596,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
                   description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
                   enclosingTag: null,
                   enclosingHeading: null,
+                  compactCombined: true,
                 },
               ].filter((c) => Boolean(c.text))
             : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
@@ -11428,6 +11706,7 @@ function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}) {
     changeRatio: changedChars / totalPrevChars,
     slidingWindow: isSlidingWindow,
     shiftedTailInPrefix,
+    continuityFallbackMatched,
     hasShiftedInsert,
     interiorMovedExact,
     interiorMovedEdited,
@@ -11671,6 +11950,7 @@ function extractFrozenTailSlotDiffs(
                   description: `Compact changed lines only (${String(th.afterText || '').trim().length} chars)`,
                   enclosingTag: null,
                   enclosingHeading: null,
+                  compactCombined: true,
                 },
               ].filter((c) => Boolean(c.text))
             : buildCandidateBoundaries(currText, th.afterStart, th.afterEnd, {
@@ -11824,6 +12104,260 @@ function coalesceFrozenTailTextHunks(textHunks, currText, maxHunks = 8) {
       bLineStart: firstRem.bLineStart,
       bLineEnd: lastRem.bLineEnd,
     });
+  }
+
+  return out;
+}
+
+/**
+ * Coalesce scattered hunks inside a large ordinary modified message (e.g. giant `msg_0`
+ * emitting 60+ hunks and saturating JEV's batching cap) without crossing section boundaries
+ * or losing any changed line.
+ */
+function extractOrdFieldLabel(line) {
+  const label = /^([^:\r\n：=]+)(?:[:：]|\s*=\s*)/u.exec(String(line || '').trim())?.[1]?.trim();
+  return label && label.length <= 48 ? label : null;
+}
+
+function coalesceOrdinaryTextHunks(
+  rawTextHunks,
+  currText,
+  prevText,
+  currSecIndex,
+  prevSecIndex,
+  maxHunks = 12
+) {
+  const list = Array.isArray(rawTextHunks) ? rawTextHunks : [];
+  if (list.length <= maxHunks) return list;
+
+  const currLines = String(currText || '').split('\n');
+  const lineStarts = new Array(currLines.length);
+  let pos = 0;
+  for (let i = 0; i < currLines.length; i++) {
+    lineStarts[i] = pos;
+    pos += currLines[i].length + 1;
+  }
+  const offsetToLineIdx = (charOffset) => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    let ans = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (lineStarts[mid] <= charOffset) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return ans;
+  };
+  const computeMemberMeta = (h) => {
+    const afterStr = String(h?.afterText || '');
+    if (!afterStr) return { ids: [], lines: [] };
+    const { xml, md, bracket } = lookupEnclosing(currSecIndex, h.afterStart, h.afterEnd);
+    const encCands = [];
+    if (xml[0]) encCands.push(xml[0]);
+    if (md[0]) encCands.push(md[0]);
+    if (bracket[0]) encCands.push(bracket[0]);
+    encCands.sort((a, b) => (a.end - a.start) - (b.end - b.start));
+    const secStart = encCands[0] ? encCands[0].start : 0;
+    const secLineStart = offsetToLineIdx(secStart);
+    const baseLine = Number.isInteger(h.bLineStart) ? h.bLineStart : offsetToLineIdx(h.afterStart);
+    const splitLines = afterStr.split('\n');
+    const ids = [];
+    const memberLines = [];
+    for (let offset = 0; offset < splitLines.length; offset++) {
+      const line = splitLines[offset];
+      if (!line.trim()) continue;
+      const li = baseLine + offset;
+      memberLines.push(li);
+      const label = extractOrdFieldLabel(line);
+      if (label) {
+        let occ = 0;
+        for (let k = secLineStart; k < li && k < currLines.length; k++) {
+          if (extractOrdFieldLabel(currLines[k]) === label) occ += 1;
+        }
+        ids.push(`f:${label}:${occ}`);
+      } else {
+        ids.push(`l:${li}`);
+      }
+    }
+    return { ids, lines: memberLines };
+  };
+
+  const tagged = list.map((h) => {
+    const isRemoved = h.changeKind === 'removed';
+    const secKey = isRemoved
+      ? lookupSectionKey(prevSecIndex, h.beforeStart, h.beforeEnd, { includeSelfXml: true })
+      : lookupSectionKey(currSecIndex, h.afterStart, h.afterEnd, { includeSelfXml: true });
+    const rawDeltaLen = Math.max(String(h.beforeText || '').length, String(h.afterText || '').length);
+    const meta = isRemoved ? { ids: [], lines: [] } : computeMemberMeta(h);
+    return {
+      ...h,
+      _secKey: secKey,
+      _rawDeltaLen: rawDeltaLen,
+      _memberIds: meta.ids,
+      _memberLines: meta.lines,
+      _mergedCount: 1,
+    };
+  });
+
+  // Pass 1: merge nearby non-removed hunks inside the exact same section along raw boundaries.
+  const merged = [];
+  for (const h of tagged) {
+    const prev = merged[merged.length - 1];
+    if (
+      prev &&
+      !prev.compactCombined &&
+      !h.compactCombined &&
+      prev.changeKind !== 'removed' &&
+      h.changeKind !== 'removed' &&
+      prev._secKey === h._secKey &&
+      Number.isInteger(h.bLineStart) &&
+      Number.isInteger(prev.bLineEnd) &&
+      h.bLineStart - prev.bLineEnd <= 4 &&
+      h.afterEnd - prev.afterStart <= 1800
+    ) {
+      prev.changeKind = prev.changeKind === 'added' && h.changeKind === 'added' ? 'added' : 'modified';
+      prev.beforeText = [prev.beforeText, h.beforeText].filter(Boolean).join('\n');
+      if (Number.isInteger(prev.beforeStart) && Number.isInteger(h.beforeStart)) {
+        prev.beforeStart = Math.min(prev.beforeStart, h.beforeStart);
+      }
+      if (Number.isInteger(prev.beforeEnd) && Number.isInteger(h.beforeEnd)) {
+        prev.beforeEnd = Math.max(prev.beforeEnd, h.beforeEnd);
+      }
+      prev.afterStart = Math.min(prev.afterStart, h.afterStart);
+      prev.afterEnd = Math.max(prev.afterEnd, h.afterEnd);
+      prev.afterText = currText.slice(prev.afterStart, prev.afterEnd);
+      prev.bLineEnd = Math.max(prev.bLineEnd, h.bLineEnd);
+      prev._rawDeltaLen += h._rawDeltaLen;
+      prev._memberIds.push(...h._memberIds);
+      prev._memberLines.push(...h._memberLines);
+      prev._mergedCount += h._mergedCount;
+    } else {
+      merged.push({ ...h, _memberIds: [...h._memberIds], _memberLines: [...h._memberLines] });
+    }
+  }
+
+  const finalizeHunk = ({ _secKey, _memberIds, _memberLines, _mergedCount, ...rest }) => {
+    const isContiguousMerged = rest.changeKind !== 'removed' && _mergedCount > 1;
+    const outMemberLines =
+      rest.changeKind === 'removed'
+        ? []
+        : isContiguousMerged && Number.isInteger(rest.bLineStart)
+          ? String(rest.afterText || '')
+              .split('\n')
+              .map((line, offset) => ({ line, li: rest.bLineStart + offset }))
+              .filter((x) => x.line.trim().length > 0)
+              .map((x) => x.li)
+          : _memberLines;
+    return {
+      ...rest,
+      ...(isContiguousMerged && _memberIds.length > 0
+        ? { groupMemberSig: hashText(`${_secKey || ''}\0${_memberIds.join('\0')}`) }
+        : {}),
+      ...(outMemberLines.length > 0 ? { memberLines: outMemberLines } : {}),
+    };
+  };
+  if (merged.length <= maxHunks) return merged.map(finalizeHunk);
+
+  // Pass 2: partition into contiguous same-(isRemoved, sectionKey) runs and bucket losslessly.
+  const runs = [];
+  for (const h of merged) {
+    const isRemoved = h.changeKind === 'removed';
+    const lastRun = runs[runs.length - 1];
+    if (lastRun && lastRun.isRemoved === isRemoved && lastRun.secKey === h._secKey) {
+      lastRun.items.push(h);
+    } else {
+      runs.push({ isRemoved, secKey: h._secKey, items: [h] });
+    }
+  }
+
+  const quotas = runs.map(() => 1);
+  if (runs.length < maxHunks) {
+    let remaining = maxHunks - runs.length;
+    while (remaining > 0) {
+      let bestIdx = -1;
+      let bestScore = 0;
+      for (let i = 0; i < runs.length; i++) {
+        if (quotas[i] >= runs[i].items.length) continue;
+        const score = runs[i].items.length / quotas[i];
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx < 0) break;
+      quotas[bestIdx] += 1;
+      remaining -= 1;
+    }
+  }
+
+  const out = [];
+  for (let r = 0; r < runs.length; r++) {
+    const { isRemoved, secKey, items } = runs[r];
+    const quota = quotas[r];
+    let idx = 0;
+    for (let q = 0; q < quota && idx < items.length; q++) {
+      const size = Math.ceil((items.length - idx) / (quota - q));
+      const slice = items.slice(idx, idx + size);
+      idx += size;
+      if (slice.length === 1) {
+        out.push(finalizeHunk(slice[0]));
+        continue;
+      }
+      const first = slice[0];
+      const last = slice[slice.length - 1];
+      const rawDeltaLen = slice.reduce((sum, s) => sum + (s._rawDeltaLen || 0), 0);
+      if (isRemoved) {
+        out.push({
+          changeKind: 'removed',
+          beforeText: slice.map((s) => String(s.beforeText || '').trim()).filter(Boolean).join('\n'),
+          afterText: '',
+          ...(Number.isInteger(first.beforeStart) && Number.isInteger(last.beforeEnd)
+            ? { beforeStart: first.beforeStart, beforeEnd: last.beforeEnd }
+            : {}),
+          afterStart: first.afterStart,
+          afterEnd: first.afterStart,
+          bLineStart: first.bLineStart,
+          bLineEnd: last.bLineEnd,
+          _rawDeltaLen: rawDeltaLen,
+          compactCombined: true,
+          _hintStart: first.beforeStart,
+          _hintEnd: first.beforeEnd,
+        });
+      } else {
+        const memberIds = slice.flatMap((s) => s._memberIds || []);
+        const memberLines = slice.flatMap((s) => {
+          const splitLines = String(s.afterText || '').split('\n');
+          if (s._mergedCount > 1 && Number.isInteger(s.bLineStart)) {
+            return splitLines
+              .map((line, offset) => ({ line, li: s.bLineStart + offset }))
+              .filter((x) => x.line.trim().length > 0)
+              .map((x) => x.li);
+          }
+          return s._memberLines || [];
+        });
+        out.push({
+          changeKind: slice.every((s) => s.changeKind === 'added') ? 'added' : 'modified',
+          beforeText: slice.map((s) => s.beforeText).filter(Boolean).join('\n'),
+          afterText: slice.map((s) => String(s.afterText || '').trim()).filter(Boolean).join('\n'),
+          afterStart: first.afterStart,
+          afterEnd: last.afterEnd,
+          bLineStart: first.bLineStart,
+          bLineEnd: last.bLineEnd,
+          _rawDeltaLen: rawDeltaLen,
+          compactCombined: true,
+          ...(memberIds.length > 0
+            ? { groupMemberSig: hashText(`${secKey || ''}\0${memberIds.join('\0')}`) }
+            : {}),
+          ...(memberLines.length > 0 ? { memberLines } : {}),
+          _hintStart: first.afterStart,
+          _hintEnd: first.afterEnd,
+        });
+      }
+    }
   }
 
   return out;
@@ -12455,20 +12989,51 @@ function resolveRemovedLabelHunk(hunk, emittedPrefix, prevRawMessages) {
 /**
  * Build a human/LLM-friendly source label combining Jev's category + deterministic structural hints.
  */
-function buildSourceLabel(hunk, decision) {
+function shouldUseSelectedSectionScope(hunk, selectedCandidate) {
+  if (
+    !selectedCandidate ||
+    (selectedCandidate.level !== 'L2_section' && selectedCandidate.level !== 'L3_parent') ||
+    !(selectedCandidate.enclosingTag || selectedCandidate.enclosingHeading)
+  ) {
+    return false;
+  }
+  const candStart = selectedCandidate.start;
+  const candEnd = selectedCandidate.end;
+  const hunkStart = hunk?.afterStart;
+  const hunkEnd = hunk?.afterEnd;
+  if (
+    Number.isInteger(candStart) &&
+    Number.isInteger(candEnd) &&
+    Number.isInteger(hunkStart) &&
+    Number.isInteger(hunkEnd) &&
+    selectedCandidate.enclosingTag &&
+    candStart >= hunkStart &&
+    candEnd <= hunkEnd
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function buildSourceLabel(hunk, decision, selectedCandidate = null) {
   const catLabel = SOURCE_CATEGORY_LABELS[decision.sourceCategory] || SOURCE_CATEGORY_LABELS.other_dynamic;
   const mdParts = [];
   const plainParts = [];
+  const useCandScope = shouldUseSelectedSectionScope(hunk, selectedCandidate);
+  const enclosingTag = useCandScope ? selectedCandidate.enclosingTag : hunk.hints?.enclosingTag;
+  const enclosingHeading = useCandScope
+    ? selectedCandidate.enclosingHeading
+    : hunk.hints?.enclosingHeading;
   if (hunk.hints?.matchedLorebook) {
     mdParts.push(`\`${hunk.hints.matchedLorebook}\``);
     plainParts.push(hunk.hints.matchedLorebook);
   }
-  if (hunk.hints?.enclosingTag) {
-    mdParts.push(`\`<${hunk.hints.enclosingTag}>\``);
-    plainParts.push(`<${hunk.hints.enclosingTag}>`);
-  } else if (hunk.hints?.enclosingHeading) {
-    mdParts.push(`\`${hunk.hints.enclosingHeading}\``);
-    plainParts.push(hunk.hints.enclosingHeading);
+  if (enclosingTag) {
+    mdParts.push(`\`<${enclosingTag}>\``);
+    plainParts.push(`<${enclosingTag}>`);
+  } else if (enclosingHeading) {
+    mdParts.push(`\`${enclosingHeading}\``);
+    plainParts.push(enclosingHeading);
   } else if (!hunk.hints?.matchedLorebook && hunk.hints?.removedCue) {
     mdParts.push(`"${hunk.hints.removedCue}"`);
     plainParts.push(`"${hunk.hints.removedCue}"`);
@@ -12488,11 +13053,42 @@ function buildSourceLabel(hunk, decision) {
 }
 
 function extractSectionOriginFromHunk(hunk, selectedCandidate = null) {
+  if (shouldUseSelectedSectionScope(hunk, selectedCandidate)) {
+    if (selectedCandidate.enclosingTag) return `<${selectedCandidate.enclosingTag}>`;
+    if (selectedCandidate.enclosingHeading) return String(selectedCandidate.enclosingHeading);
+  }
   if (hunk?.hints?.enclosingTag) return `<${hunk.hints.enclosingTag}>`;
   if (hunk?.hints?.enclosingHeading) return String(hunk.hints.enclosingHeading);
   if (selectedCandidate?.enclosingTag) return `<${selectedCandidate.enclosingTag}>`;
   if (selectedCandidate?.enclosingHeading) return String(selectedCandidate.enclosingHeading);
   return '';
+}
+
+function extractAncestorOrigins(hunk, sectionOrigin, selectedCandidate = null) {
+  const out = [];
+  const seen = new Set(sectionOrigin ? [sectionOrigin] : []);
+  const add = (origin) => {
+    if (origin && !seen.has(origin)) {
+      seen.add(origin);
+      out.push(origin);
+    }
+  };
+  for (const a of hunk?.hints?.ancestorOrigins || []) add(a);
+  const selSpan =
+    selectedCandidate &&
+    Number.isInteger(selectedCandidate.start) &&
+    Number.isInteger(selectedCandidate.end)
+      ? selectedCandidate.end - selectedCandidate.start
+      : -1;
+  for (const c of hunk?.candidates || []) {
+    if (c.level !== 'L2_section' && c.level !== 'L3_parent') continue;
+    const cSpan =
+      Number.isInteger(c.start) && Number.isInteger(c.end) ? c.end - c.start : -1;
+    if (selSpan >= 0 && cSpan >= 0 && cSpan <= selSpan) continue;
+    if (c.enclosingTag) add(`<${c.enclosingTag}>`);
+    else if (c.enclosingHeading) add(String(c.enclosingHeading));
+  }
+  return out;
 }
 
 function deriveSectionOriginFromLedgerItem(item) {
@@ -12516,11 +13112,104 @@ function extractFieldLabel(text) {
   return label && label.length <= 48 ? label : null;
 }
 
+function extractConflictLabel(line) {
+  const label = /^([^:\r\n：=]+)(?:[:：]|\s*=\s*)/u.exec(String(line || '').trim())?.[1]?.trim();
+  return label && label.length <= 48 ? label : null;
+}
+
+function extractConflictLabelsInText(text) {
+  const labels = new Set();
+  for (const line of String(text || '').split('\n')) {
+    const lbl = extractConflictLabel(line);
+    if (lbl) labels.add(lbl);
+  }
+  return labels;
+}
+
+function extractMsgKeyFromBlockKey(key) {
+  const parts = String(key || '').split(':');
+  return parts.length >= 3 ? `${parts[1]}:${parts[2]}` : '';
+}
+
+function computeUnlabeledLines(hunk) {
+  if (!hunk || hunk.changeKind === 'removed') return [];
+  const afterLines = String(hunk.afterText || '')
+    .split('\n')
+    .filter((line) => line.trim().length > 0);
+  if (afterLines.length === 0) return [];
+  const memberLines = Array.isArray(hunk.memberLines) ? hunk.memberLines : null;
+  const lineIndices =
+    memberLines && memberLines.length === afterLines.length
+      ? memberLines
+      : Number.isInteger(hunk.bLineStart)
+        ? String(hunk.afterText || '')
+            .split('\n')
+            .map((line, offset) => ({ line, li: hunk.bLineStart + offset }))
+            .filter((x) => x.line.trim().length > 0)
+            .map((x) => x.li)
+        : null;
+  if (!lineIndices) return [];
+  const out = new Set();
+  for (let i = 0; i < afterLines.length; i++) {
+    if (extractConflictLabel(afterLines[i]) === null && Number.isInteger(lineIndices[i])) {
+      out.add(lineIndices[i]);
+    }
+  }
+  return [...out].sort((a, b) => a - b);
+}
+
+const REMOVAL_KEY_RE = /:rem:[0-9a-f]{16}$/;
+const MUTABLE_SUBKEY_RE = /:(?:field:[0-9a-f]{16}:\d+|at:\d+|group:[0-9a-f]{16})$/;
+const ROLLING_CONTENT_KEY_RE =
+  /^[^:]+:[^:]+:(?:shifted-\d+|-\d+):.+:[0-9a-f]{16}(?::full:[0-9a-f]{16})?$/;
+
+function isRollingContentKey(key) {
+  return (
+    typeof key === 'string' &&
+    !REMOVAL_KEY_RE.test(key) &&
+    !MUTABLE_SUBKEY_RE.test(key) &&
+    ROLLING_CONTENT_KEY_RE.test(key)
+  );
+}
+
+function collectBlockKeyGroupMembers(hunk, keyCand, sec, members, localLabelOcc, seenMembers = null) {
+  const keyRawLines = String(keyCand.text || '').split('\n');
+  let lineOffset = keyCand.start;
+  for (let rawIdx = 0; rawIdx < keyRawLines.length; rawIdx++) {
+    const rawLine = keyRawLines[rawIdx];
+    const trimmed = rawLine.trim();
+    if (trimmed) {
+      const lbl = extractConflictLabel(trimmed);
+      let token;
+      if (lbl && sec) {
+        const preceding = sec.text.slice(0, Math.max(0, lineOffset - sec.start));
+        const occ = preceding
+          .split('\n')
+          .filter((line) => extractConflictLabel(line) === lbl).length;
+        token = `f:${lbl}:${occ}`;
+      } else if (lbl) {
+        const occ = localLabelOcc.get(lbl) || 0;
+        localLabelOcc.set(lbl, occ + 1);
+        const linePos = Number.isInteger(hunk.bLineStart) ? hunk.bLineStart + rawIdx : rawIdx;
+        token = `f:${lbl}:${occ}@l${linePos}`;
+      } else {
+        const linePos = Number.isInteger(hunk.bLineStart) ? hunk.bLineStart + rawIdx : rawIdx;
+        token = `l:${linePos}`;
+      }
+      if (!seenMembers || !seenMembers.has(token)) {
+        if (seenMembers) seenMembers.add(token);
+        members.push(token);
+      }
+    }
+    lineOffset += rawLine.length + 1;
+  }
+}
+
 /**
  * Build a stable ledger key for a relocated block so future updates to the same block
  * produce `update` + `replaces` instead of duplicates.
  */
-function buildBlockKey(hunk, decision, selectedCandidate) {
+function buildBlockKey(hunk, decision, selectedCandidate, coveredEntries = null) {
   const tag = selectedCandidate?.enclosingTag || hunk.hints?.enclosingTag || '';
   const heading = selectedCandidate?.enclosingHeading || hunk.hints?.enclosingHeading || '';
   const lore = hunk.hints?.matchedLorebook || '';
@@ -12540,15 +13229,15 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
       : hunk.messageIndex;
   if (
     hunk.changeKind === 'removed' &&
-    Number.isInteger(hunk.shiftedPrefixTailOffset) &&
-    hunk.shiftedPrefixTailOffset > 0
+    ((Number.isInteger(hunk.shiftedPrefixTailOffset) && hunk.shiftedPrefixTailOffset > 0) ||
+      Boolean(hunk.compactCombined))
   ) {
     const removedSig = hashText(String(hunk.beforeText || '').trim());
     return `${decision.sourceCategory}:${hunk.role}:${msgSlotKey}:${anchor}:rem:${removedSig}`;
   }
   // Additive chronological entries and distinct RAG memory episodes inside a frozen rolling tail
   // slot must NOT overwrite/supersede each other merely because they landed at the same line index;
-  // key them by content-prefix hash so each episode keeps its own identity and hits `mode: 'ref'`
+  // key them by content hash so each episode keeps its own identity and hits `mode: 'ref'`
   // when re-retrieved at any line position!
   if (
     hunk.isFrozenTailSlot &&
@@ -12558,31 +13247,110 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
   ) {
     const stableAnchorBase = lore || tag || heading || 'mem';
     const stableAnchor = secIdx > 0 ? `${stableAnchorBase}#${secIdx}` : stableAnchorBase;
-    return `${decision.sourceCategory}:${hunk.role}:${msgSlotKey}:${stableAnchor}:${hashText(selectedCandidate.text.slice(0, 64))}`;
+    const keyText =
+      hunk.changeKind === 'added'
+        ? selectedCandidate.text
+        : selectedCandidate.text.slice(0, 64);
+    return `${decision.sourceCategory}:${hunk.role}:${msgSlotKey}:${stableAnchor}:${hashText(keyText)}`;
   }
   const baseKey = `${decision.sourceCategory}:${hunk.role}:${msgSlotKey}:${anchor}`;
   if (
     selectedCandidate &&
     (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph') &&
-    Boolean(lore || tag || heading)
+    hunk.groupMemberSig
   ) {
-    const label = extractFieldLabel(selectedCandidate.text);
+    return `${baseKey}:group:${hunk.groupMemberSig}`;
+  }
+  if (
+    selectedCandidate &&
+    (selectedCandidate.level === 'L0_line' || selectedCandidate.level === 'L1_paragraph')
+  ) {
+    if (
+      decision.overflowFallback &&
+      selectedCandidate.level === 'L1_paragraph' &&
+      Array.isArray(coveredEntries) &&
+      coveredEntries.length >= 2
+    ) {
+      const sec = Array.isArray(hunk.candidates)
+        ? hunk.candidates.find(
+            (c) =>
+              c.level === 'L2_section' &&
+              typeof c.text === 'string' &&
+              selectedCandidate.start >= c.start &&
+              selectedCandidate.start <= c.end
+          )
+        : null;
+      const members = [];
+      const localLabelOcc = new Map();
+      const seenMembers = new Set();
+      for (const ce of coveredEntries) {
+        const ceKeyCand =
+          (Array.isArray(ce.hunk?.candidates) &&
+            ce.hunk.candidates.find(
+              (c) =>
+                c.level === 'L0_line' &&
+                typeof c.text === 'string' &&
+                c.start >= selectedCandidate.start &&
+                c.end <= selectedCandidate.end
+            )) ||
+          ce.selectedCandidate;
+        if (!ceKeyCand) continue;
+        collectBlockKeyGroupMembers(ce.hunk, ceKeyCand, sec, members, localLabelOcc, seenMembers);
+      }
+      if (members.length >= 2) {
+        return `${baseKey}:group:${hashText(members.join('\0'))}`;
+      }
+    }
+    const l0Cand =
+      decision.overflowFallback &&
+      selectedCandidate.level === 'L1_paragraph' &&
+      Array.isArray(hunk.candidates)
+        ? hunk.candidates.find(
+            (c) =>
+              c.level === 'L0_line' &&
+              typeof c.text === 'string' &&
+              c.start >= selectedCandidate.start &&
+              c.end <= selectedCandidate.end
+          ) || null
+        : null;
+    const keyCand = l0Cand || selectedCandidate;
     const sec = Array.isArray(hunk.candidates)
       ? hunk.candidates.find(
           (c) =>
             c.level === 'L2_section' &&
             typeof c.text === 'string' &&
-            selectedCandidate.start >= c.start &&
-            selectedCandidate.start <= c.end
+            keyCand.start >= c.start &&
+            keyCand.start <= c.end
         )
       : null;
-    if (label && sec) {
-      // L2 sections start at '<' or '#', so trimming preserves the section's start offset.
-      const preceding = sec.text.slice(0, selectedCandidate.start - sec.start);
-      const occ = preceding.split('\n').filter((line) => extractFieldLabel(line) === label).length;
-      return `${baseKey}:field:${hashText(label)}:${occ}`;
+    const keyNonEmptyLines = String(keyCand.text || '')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const keyFieldLines = keyNonEmptyLines.filter((l) => extractConflictLabel(l) !== null);
+    const isMultiLineOverflow = Boolean(
+      decision.overflowFallback &&
+        (selectedCandidate.level === 'L0_line' || Boolean(l0Cand)) &&
+        keyNonEmptyLines.length >= 2
+    );
+    if (keyFieldLines.length >= 2 || isMultiLineOverflow) {
+      const members = [];
+      const localLabelOcc = new Map();
+      collectBlockKeyGroupMembers(hunk, keyCand, sec, members, localLabelOcc);
+      if (members.length >= 2) {
+        return `${baseKey}:group:${hashText(members.join('\0'))}`;
+      }
     }
-    return `${baseKey}:at:${selectedCandidate.start}`;
+    if (Boolean(lore || tag || heading)) {
+      const label = extractFieldLabel(keyCand.text);
+      if (label && sec) {
+        // L2 sections start at '<' or '#', so trimming preserves the section's start offset.
+        const preceding = sec.text.slice(0, keyCand.start - sec.start);
+        const occ = preceding.split('\n').filter((line) => extractFieldLabel(line) === label).length;
+        return `${baseKey}:field:${hashText(label)}:${occ}`;
+      }
+      return `${baseKey}:at:${keyCand.start}`;
+    }
   }
   return baseKey;
 }
@@ -12590,7 +13358,7 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
 /**
  * Format the structured XML + Markdown tail block for the current turn's relocated items.
  */
-function formatDeltaMarkdown(turnLabel, items) {
+function formatDeltaMarkdown(turnLabel, items, options = {}) {
   const activeItems = items.filter((it) => it.mode !== 'ref' && it.mode !== 'baseline_ref');
   const refItems = items.filter((it) => it.mode === 'ref' || it.mode === 'baseline_ref');
 
@@ -12598,13 +13366,18 @@ function formatDeltaMarkdown(turnLabel, items) {
     return '';
   }
 
+  const compact =
+    options?.compact === true || (options?.compact !== false && activeItems.length >= 8);
+
   // Sort active items by priority ascending so highest-priority blocks sit closest to the end
   // (strongest LLM recency attention).
   const sortedActive = [...activeItems].sort((a, b) => (a.priority ?? 1) - (b.priority ?? 1));
 
   const lines = [
     `<${DELTA_TAGS.envelope} turn="${turnLabel}" authority="latest_overrides_earlier">`,
-    '> System reference (not user speech): newly active or updated context relocated for caching. Treat this block as authoritative over earlier conflicts.',
+    compact
+      ? '> System reference (not user speech): relocated context updates; latest overrides earlier.'
+      : '> System reference (not user speech): newly active or updated context relocated for caching. Treat this block as authoritative over earlier conflicts.',
   ];
 
   const hasSupersedes = sortedActive.some((it) => it.mode === 'update' && it.replaces);
@@ -12613,12 +13386,15 @@ function formatDeltaMarkdown(turnLabel, items) {
   }
 
   for (const item of sortedActive) {
+    const tier = priorityTier(item.priority);
     const attrs = [
       `id="${escapeXmlAttr(item.contentLabel)}"`,
       `category="${escapeXmlAttr(item.sourceCategory || 'other_dynamic')}"`,
       `origin="${escapeXmlAttr(item.plainOrigin || item.shortLabel || 'prompt')}"`,
-      `priority="${priorityTier(item.priority)}"`,
     ];
+    if (!compact || tier !== 'normal') {
+      attrs.push(`priority="${tier}"`);
+    }
     if (item.mode === 'update' && item.replaces) {
       attrs.push(`supersedes="${escapeXmlAttr(item.replaces)}"`);
     }
@@ -12626,9 +13402,13 @@ function formatDeltaMarkdown(turnLabel, items) {
       attrs.push('conflict_override="true"');
     }
 
-    lines.push('');
+    if (!compact) {
+      lines.push('');
+    }
     lines.push(`<${DELTA_TAGS.entry} ${attrs.join(' ')}>`);
-    lines.push(`### [${item.sourceLabel}]${item.strongOverrideWarning ? ' (override)' : ''}`);
+    if (!compact) {
+      lines.push(`### [${item.sourceLabel}]${item.strongOverrideWarning ? ' (override)' : ''}`);
+    }
     lines.push(escapeDeltaTagContent(item.text));
     lines.push(`</${DELTA_TAGS.entry}>`);
   }
@@ -12985,6 +13765,9 @@ function extractFrozenUserBaseText(frozenSentPrefix, turn) {
     }
     if (!integrity.valid) {
       return { shouldReset: true, reason: integrity.reason };
+    }
+    if (rewrittenHistory?.untrackedTailOmission) {
+      return { shouldReset: true, reason: 'context_window_shifted' };
     }
     if (rewrittenHistory?.growingMarkerShift && !shiftBoundary && !diffSummary?.hasShiftedInsert) {
       return { shouldReset: true, reason: 'context_window_shifted' };
@@ -13833,6 +14616,30 @@ function finalizeJevTracker(tracker) {
       refinementDecisions: tracker.refinementDecisions,
     };
   }
+  const failedStage =
+    tracker.stages.find((s) => s?.ok === false && s.reason === 'auth_error') ||
+    (!tracker.stages.some((s) => s?.ok === true)
+      ? tracker.stages.find((s) => s?.ok === false)
+      : null);
+  if (failedStage) {
+    return {
+      ok: false,
+      reason: failedStage.reason || 'jev_error',
+      ...(Number.isInteger(failedStage.httpStatus) ? { httpStatus: failedStage.httpStatus } : {}),
+      resolvedModel: tracker.resolvedModel,
+      latencyMs: tracker.latencyMs,
+      callCount: tracker.callCount,
+      usage: {
+        inputTokens: tracker.inputTokens,
+        outputTokens: tracker.outputTokens,
+        costUsd: tracker.costUsd,
+      },
+      stages: tracker.stages,
+      decisions: tracker.decisions,
+      tailLayoutDecisions: tracker.tailLayoutDecisions,
+      refinementDecisions: tracker.refinementDecisions,
+    };
+  }
   return {
     ok: true,
     resolvedModel: tracker.resolvedModel,
@@ -13876,17 +14683,49 @@ function isStateAuthCooldownActive(prev, credHash, nowMs, authVerifiedAt = 0, au
 }
 
 function makeOverflowFallbackDecision(hunk) {
-  const levels = (hunk?.candidates || []).map((c) => c.level);
-  const boundaryLevel = levels.includes('L2_section')
-    ? 'L2_section'
-    : levels.includes('L1_paragraph')
-      ? 'L1_paragraph'
-      : levels[0] || 'L4_message';
+  const cands = (Array.isArray(hunk?.candidates) ? hunk.candidates : []).filter(
+    (c) => c && typeof c.text === 'string' && c.text.trim().length > 0
+  );
+  const l0 = cands.find((c) => c.level === 'L0_line') || null;
+  const l1 = cands.find((c) => c.level === 'L1_paragraph') || null;
+  const l2 = cands.find((c) => c.level === 'L2_section') || null;
+  const isWithin = (inner, outer) =>
+    Number.isInteger(inner?.start) &&
+    Number.isInteger(inner?.end) &&
+    Number.isInteger(outer?.start) &&
+    Number.isInteger(outer?.end) &&
+    inner.start >= outer.start &&
+    inner.end <= outer.end;
+  const l1CrossesHeading = Boolean(
+    l1 && l0 && /\n#{1,4}\s+/.test(l1.text) && !/\n#{1,4}\s+/.test(l0.text)
+  );
+  const l1WithinSection = Boolean(l1 && (!l2 || isWithin(l1, l2)) && !l1CrossesHeading);
+  const sizeAnchor = l0 || (l2 && l1 && l2.text.length < l1.text.length ? l2 : null);
+  let boundaryLevel;
+  if (
+    l1 &&
+    l1WithinSection &&
+    estimateTokens(l1.text) <= 250 &&
+    (!sizeAnchor || l1.text.length <= sizeAnchor.text.length * 3)
+  ) {
+    boundaryLevel = 'L1_paragraph';
+  } else if (l0) {
+    boundaryLevel = 'L0_line';
+  } else if (l2 && (!l1 || !l1WithinSection || l2.text.length <= l1.text.length)) {
+    boundaryLevel = 'L2_section';
+  } else if (l1) {
+    boundaryLevel = 'L1_paragraph';
+  } else if (l2) {
+    boundaryLevel = 'L2_section';
+  } else {
+    boundaryLevel = cands[0]?.level || 'L4_message';
+  }
   return {
     hunkId: hunk?.id || 'overflow',
     action: 'relocate_to_tail',
     actionConfidence: 0.5,
     lowActionConfidenceFallback: true,
+    overflowFallback: true,
     boundaryLevel,
     boundaryConfidence: 0.5,
     lowBoundaryConfidencePromoted: false,
@@ -14017,10 +14856,11 @@ function buildTurnItemsFromResolvedEntries(
   carriedEvictedItems,
   turnLabel,
   priorActiveByContentHash = null,
-  baselineRefs = []
+  baselineRefs = [],
+  priorConflictState = null
 ) {
   const selectedSpansByMsg = new Map();
-  const seenKeysThisTurn = new Set();
+  const seenKeysThisTurn = new Map();
   const seenRefLabelsThisTurn = new Set();
   const turnItems = [];
   const activeEntryIndices = [];
@@ -14029,6 +14869,67 @@ function buildTurnItemsFromResolvedEntries(
   const coveredByEntryIdx = new Set();
   const keyCollisionIndices = [];
   let seq = 0;
+
+  const hasNewerConflict = (
+    priorInfo,
+    blockText,
+    sectionOrigin,
+    blockKey,
+    baseKey,
+    unlabeledLines,
+    ancestorOrigins
+  ) => {
+    if (!priorConflictState || !Number.isFinite(priorInfo?.order)) return false;
+    if (REMOVAL_KEY_RE.test(blockKey) || isRollingContentKey(blockKey)) return false;
+    if (baseKey && blockKey !== baseKey) {
+      if ((priorConflictState.latestKeyOrder.get(baseKey) ?? -1) > priorInfo.order) {
+        return true;
+      }
+    }
+    const isNewerHit = (hit) =>
+      Boolean(hit && hit.order > priorInfo.order && hit.contentLabel !== priorInfo.contentLabel);
+    const msgKey = extractMsgKeyFromBlockKey(blockKey);
+    for (const lbl of extractConflictLabelsInText(blockText)) {
+      if (sectionOrigin) {
+        if (
+          isNewerHit(
+            priorConflictState.latestFieldOrderByMsgSection.get(
+              `${msgKey}\0${sectionOrigin}\0${lbl}`
+            )
+          ) ||
+          isNewerHit(priorConflictState.latestFieldOrderByMsgSection.get(`${msgKey}\0\0${lbl}`)) ||
+          isNewerHit(
+            priorConflictState.latestFieldOrderByMsgDescendant?.get(
+              `${msgKey}\0${sectionOrigin}\0${lbl}`
+            )
+          )
+        ) {
+          return true;
+        }
+        for (const anc of ancestorOrigins || []) {
+          if (
+            isNewerHit(
+              priorConflictState.latestFieldOrderByMsgSection.get(`${msgKey}\0${anc}\0${lbl}`)
+            )
+          ) {
+            return true;
+          }
+        }
+      } else if (
+        isNewerHit(priorConflictState.latestFieldOrderByMsgAny.get(`${msgKey}\0${lbl}`))
+      ) {
+        return true;
+      }
+    }
+    for (const li of unlabeledLines) {
+      if (
+        isNewerHit(priorConflictState.latestUnlabeledLineOrderByMsg.get(`${msgKey}\0${li}`))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const firstPosByMsg = new Map();
   const visitOrder = [];
@@ -14054,42 +14955,138 @@ function buildTurnItemsFromResolvedEntries(
     const { hunk, decision, selectedCandidate, blockText } = entry;
     if (!blockText) continue;
 
-    // Deduplicate identical or strictly contained character spans within the same message
+    // Deduplicate identical or strictly contained character spans within the same message.
+    // Compact combined candidates never register covering spans, and are only considered
+    // covered when an already-selected contiguous span demonstrably contains every line.
     if (selectedCandidate) {
       const existingSpans = selectedSpansByMsg.get(hunk.messageIndex) || [];
-      const covered = existingSpans.some(
-        (sp) => sp.start <= selectedCandidate.start && selectedCandidate.end <= sp.end
-      );
+      let covered = false;
+      if (!selectedCandidate.compactCombined) {
+        covered = existingSpans.some(
+          (sp) => sp.start <= selectedCandidate.start && selectedCandidate.end <= sp.end
+        );
+      } else {
+        const compactLines = String(selectedCandidate.text || '')
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean);
+        if (compactLines.length > 0) {
+          covered = existingSpans.some(
+            (sp) =>
+              sp.start <= selectedCandidate.start &&
+              selectedCandidate.end <= sp.end &&
+              typeof sp.text === 'string' &&
+              compactLines.every((line) => sp.text.includes(line))
+          );
+        }
+      }
       if (covered) {
         coveredByEntryIdx.add(idx);
         continue;
       }
     }
 
-    const blockKey = buildBlockKey(hunk, decision, selectedCandidate);
-    if (seenKeysThisTurn.has(blockKey)) {
-      keyCollisionIndices.push(idx);
-      continue;
+    const contentHash = hashText(blockText);
+    let coveredEntries = null;
+    if (
+      decision.overflowFallback &&
+      selectedCandidate?.level === 'L1_paragraph' &&
+      !selectedCandidate.compactCombined
+    ) {
+      const matched = resolvedEntries.filter((other) => {
+        if (!other || other.droppedByRefinement || !other.blockText) return false;
+        if (other.hunk.messageIndex !== hunk.messageIndex || !other.selectedCandidate) return false;
+        if (
+          other.selectedCandidate.start < selectedCandidate.start ||
+          other.selectedCandidate.end > selectedCandidate.end
+        ) {
+          return false;
+        }
+        if (other.selectedCandidate.compactCombined) {
+          const compactLines = String(other.selectedCandidate.text || '')
+            .split('\n')
+            .map((line) => line.trim())
+            .filter(Boolean);
+          return (
+            compactLines.length > 0 &&
+            typeof selectedCandidate.text === 'string' &&
+            compactLines.every((line) => selectedCandidate.text.includes(line))
+          );
+        }
+        return true;
+      });
+      if (matched.length >= 2) {
+        const getL0Start = (e) => {
+          const l0 = Array.isArray(e.hunk?.candidates)
+            ? e.hunk.candidates.find(
+                (c) =>
+                  c.level === 'L0_line' &&
+                  typeof c.text === 'string' &&
+                  c.start >= selectedCandidate.start &&
+                  c.end <= selectedCandidate.end
+              )
+            : null;
+          return l0 ? l0.start : e.selectedCandidate.start;
+        };
+        matched.sort((a, b) => getL0Start(a) - getL0Start(b) || a.origOrder - b.origOrder);
+        coveredEntries = matched;
+      }
     }
-    seenKeysThisTurn.add(blockKey);
-    if (selectedCandidate) {
+    let blockKey = buildBlockKey(hunk, decision, selectedCandidate, coveredEntries);
+    if (seenKeysThisTurn.has(blockKey)) {
+      if (
+        seenKeysThisTurn.get(blockKey) !== contentHash &&
+        hunk.isFrozenTailSlot &&
+        (hunk.changeKind === 'added' || decision.sourceCategory === 'memory_summary')
+      ) {
+        blockKey = `${blockKey}:full:${contentHash}`;
+      }
+      if (seenKeysThisTurn.has(blockKey)) {
+        keyCollisionIndices.push(idx);
+        continue;
+      }
+    }
+    seenKeysThisTurn.set(blockKey, contentHash);
+    if (selectedCandidate && !selectedCandidate.compactCombined) {
       const existingSpans = selectedSpansByMsg.get(hunk.messageIndex) || [];
-      existingSpans.push({ start: selectedCandidate.start, end: selectedCandidate.end });
+      existingSpans.push({
+        start: selectedCandidate.start,
+        end: selectedCandidate.end,
+        text: selectedCandidate.text,
+      });
       selectedSpansByMsg.set(hunk.messageIndex, existingSpans);
     }
 
-    const contentHash = hashText(blockText);
     const blockTokens = estimateTokens(blockText);
     const displayHunk = entry.labelHunk ?? hunk;
-    const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(displayHunk, decision);
+    const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(displayHunk, decision, selectedCandidate);
     const sectionOrigin = extractSectionOriginFromHunk(displayHunk, selectedCandidate);
     const prior = priorLatestByKey.get(blockKey);
     const activeByHash =
       !prior && blockTokens >= MIN_EPOCH_CONTENT_REF_TOKENS && priorActiveByContentHash
         ? priorActiveByContentHash.get(`${contentHash}\0${sectionOrigin}`)
         : null;
+    const baseKey = blockKey.replace(MUTABLE_SUBKEY_RE, '');
+    const isMutableTracked = !REMOVAL_KEY_RE.test(blockKey) && !isRollingContentKey(blockKey);
+    const unlabeledLines = isMutableTracked ? computeUnlabeledLines(hunk) : [];
+    const ancestorOrigins = isMutableTracked
+      ? extractAncestorOrigins(displayHunk, sectionOrigin, selectedCandidate)
+      : [];
 
-    if (prior && prior.hash === contentHash && (prior.sectionOrigin || '') === sectionOrigin) {
+    if (
+      prior &&
+      prior.hash === contentHash &&
+      (prior.sectionOrigin || '') === sectionOrigin &&
+      !hasNewerConflict(
+        prior,
+        blockText,
+        sectionOrigin,
+        blockKey,
+        baseKey,
+        unlabeledLines,
+        ancestorOrigins
+      )
+    ) {
       emittedByEntryIdx.set(idx, {
         key: blockKey,
         mode: 'ref',
@@ -14114,7 +15111,18 @@ function buildTurnItemsFromResolvedEntries(
           strongOverrideWarning: false,
         });
       }
-    } else if (activeByHash) {
+    } else if (
+      activeByHash &&
+      !hasNewerConflict(
+        activeByHash,
+        blockText,
+        sectionOrigin,
+        blockKey,
+        baseKey,
+        unlabeledLines,
+        ancestorOrigins
+      )
+    ) {
       emittedByEntryIdx.set(idx, {
         key: activeByHash.key || blockKey,
         mode: 'ref',
@@ -14168,6 +15176,8 @@ function buildTurnItemsFromResolvedEntries(
         sectionOrigin,
         priority: decision.priorityScore,
         strongOverrideWarning: Boolean(decision.strongOverrideWarning),
+        ...(unlabeledLines.length > 0 ? { unlabeledLines } : {}),
+        ...(ancestorOrigins.length > 0 ? { ancestorOrigins } : {}),
         text: blockText,
       });
     }
@@ -14176,7 +15186,7 @@ function buildTurnItemsFromResolvedEntries(
   // Carry forward any active items from evicted sliding-window turns that weren't updated this turn.
   for (const carried of carriedEvictedItems) {
     if (seenKeysThisTurn.has(carried.key)) continue;
-    seenKeysThisTurn.add(carried.key);
+    seenKeysThisTurn.set(carried.key, carried.hash || '');
     seq += 1;
     turnItems.push({
       ...carried,
@@ -14192,7 +15202,7 @@ function buildTurnItemsFromResolvedEntries(
     if (!bref || !bref.hash) continue;
     const bKey = `baseline_ref:${bref.slotNeg}:${bref.hash}`;
     if (seenKeysThisTurn.has(bKey)) continue;
-    seenKeysThisTurn.add(bKey);
+    seenKeysThisTurn.set(bKey, bref.hash);
     const label = `Baseline-Slot-${bref.slotNeg}`;
     turnItems.push({
       key: bKey,
@@ -15410,12 +16420,12 @@ async function processRequestTurn(args) {
       if (excessTok > 0) cutoffDiag.excessTok = excessTok;
     }
     if (!(view.transient && prev)) {
-      if (hasSucceededJevStage(result.jevResult)) {
+      if (freshAuthFail) {
+        Object.assign(state, authFailMeta);
+      } else if (hasSucceededJevStage(result.jevResult)) {
         delete state.authFailAt;
         delete state.authFailCooldownUntil;
         delete state.authFailCredHash;
-      } else if (freshAuthFail) {
-        Object.assign(state, authFailMeta);
       } else if (
         state.authFailCooldownUntil &&
         (authVerifiedForCred ||
@@ -16466,6 +17476,7 @@ async function processTurnCore({
 
   // Detect history relationship (normal growth vs maxContext/split-range sliding trim vs genuine deletion)
   const rewrittenHistory = detectSlidingHistory(workingPrev, postCountOverride);
+  const hadPreservedHiddenUsers = Boolean(workingPrev.preservedHiddenUsers?.length);
 
   if (rewrittenHistory.hiddenUser) {
     workingPrev = {
@@ -16934,6 +17945,9 @@ async function processTurnCore({
             ...(diffSum.shiftedTailInPrefix > 0
               ? { shiftedTailInPrefix: diffSum.shiftedTailInPrefix }
               : {}),
+            ...(settings?.debugLogging !== false && diffSum.continuityFallbackMatched > 0
+              ? { continuityFallbackMatched: diffSum.continuityFallbackMatched }
+              : {}),
             ...(diffSum.preChatMovedToChat
               ? { preChatMovedToChat: diffSum.preChatMovedToChat }
               : {}),
@@ -17199,6 +18213,7 @@ async function processTurnCore({
     chatMeta,
     lorebookHints,
     hiddenLiveChatIds: effectiveHistory.hiddenLiveChatIds,
+    hasPreservedHiddenUsers: hadPreservedHiddenUsers,
     frontTrimmedIds: isSlidingWindow ? effectiveHistory.frontTrimmedIds : new Set(),
     prevPreChatSplitIdx: isSlidingWindow ? effectiveHistory.firstTrimmedPrevIdx : null,
     currPreChatSplitIdx,
@@ -17680,31 +18695,84 @@ async function processTurnCore({
 
   const priorLatestByKey = new Map();
   const textByLabel = new Map();
+  const latestFieldOrderByMsgSection = new Map();
+  const latestFieldOrderByMsgDescendant = new Map();
+  const latestFieldOrderByMsgAny = new Map();
+  const latestUnlabeledLineOrderByMsg = new Map();
+  const latestKeyOrder = new Map();
+  let ledgerItemOrder = 0;
   for (const turn of nextLedger.turns) {
     for (const item of turn.items || []) {
       if (item.mode === 'baseline_ref') continue;
+      ledgerItemOrder += 1;
       if (typeof item.text === 'string' && item.contentLabel) {
         textByLabel.set(item.contentLabel, item.text);
       }
+      const secOrigin = deriveSectionOriginFromLedgerItem(item);
       const textLen = typeof item.text === 'string' ? item.text.length : Number(item.textLen || 0);
       const textTokens =
         typeof item.text === 'string'
           ? estimateTokens(item.text)
           : Number(item.textTokens || Math.ceil(textLen / 4));
+      const resolvedText =
+        typeof item.text === 'string'
+          ? item.text
+          : (priorLatestByKey.get(item.key)?.text ?? textByLabel.get(item.contentLabel) ?? null);
       priorLatestByKey.set(item.key, {
         hash: item.hash,
         contentLabel: item.contentLabel,
         shortLabel: item.shortLabel,
-        sectionOrigin: deriveSectionOriginFromLedgerItem(item),
+        sectionOrigin: secOrigin,
         textLen,
         textTokens,
-        text:
-          typeof item.text === 'string'
-            ? item.text
-            : (priorLatestByKey.get(item.key)?.text ?? textByLabel.get(item.contentLabel) ?? null),
+        text: resolvedText,
+        order: ledgerItemOrder,
       });
+      latestKeyOrder.set(item.key, ledgerItemOrder);
+      if (
+        (item.mode === 'full' || item.mode === 'update') &&
+        !REMOVAL_KEY_RE.test(item.key) &&
+        !isRollingContentKey(item.key)
+      ) {
+        const msgKey = extractMsgKeyFromBlockKey(item.key);
+        if (typeof item.text === 'string') {
+          for (const lbl of extractConflictLabelsInText(item.text)) {
+            latestFieldOrderByMsgSection.set(`${msgKey}\0${secOrigin}\0${lbl}`, {
+              order: ledgerItemOrder,
+              contentLabel: item.contentLabel,
+            });
+            latestFieldOrderByMsgAny.set(`${msgKey}\0${lbl}`, {
+              order: ledgerItemOrder,
+              contentLabel: item.contentLabel,
+            });
+            if (Array.isArray(item.ancestorOrigins)) {
+              for (const anc of item.ancestorOrigins) {
+                latestFieldOrderByMsgDescendant.set(`${msgKey}\0${anc}\0${lbl}`, {
+                  order: ledgerItemOrder,
+                  contentLabel: item.contentLabel,
+                });
+              }
+            }
+          }
+        }
+        if (Array.isArray(item.unlabeledLines)) {
+          for (const li of item.unlabeledLines) {
+            latestUnlabeledLineOrderByMsg.set(`${msgKey}\0${li}`, {
+              order: ledgerItemOrder,
+              contentLabel: item.contentLabel,
+            });
+          }
+        }
+      }
     }
   }
+  const priorConflictState = {
+    latestFieldOrderByMsgSection,
+    latestFieldOrderByMsgDescendant,
+    latestFieldOrderByMsgAny,
+    latestUnlabeledLineOrderByMsg,
+    latestKeyOrder,
+  };
   const priorActiveByContentHash = new Map();
   for (const [key, info] of priorLatestByKey.entries()) {
     const hashSecKey = `${info.hash}\0${info.sectionOrigin || ''}`;
@@ -17745,6 +18813,16 @@ async function processTurnCore({
         blockText = `(이전 컨텍스트의 일부 항목 제거됨: ${label.removedLabel})`;
         const removedSnippet = String(hunk.beforeText || '').trim().slice(0, 400);
         if (removedSnippet) blockText += `\n${removedSnippet}`;
+      } else if (hunk.compactCombined) {
+        blockText = `(이전 컨텍스트의 일부 항목 제거됨: ${label.removedLabel})`;
+        const removedLines = String(hunk.beforeText || '')
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((l) => (l.length > 160 ? `${l.slice(0, 157)}...` : l));
+        if (removedLines.length > 0) {
+          blockText += `\n${removedLines.join('\n')}`;
+        }
       } else {
         blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.removedLabel})`;
         if (hunk.updateMode === 'replace_state') {
@@ -17789,7 +18867,8 @@ async function processTurnCore({
     carriedEvictedItems,
     turnLabel,
     priorActiveByContentHash,
-    tailBaselineRefs
+    tailBaselineRefs,
+    priorConflictState
   );
 
   // ============================================================================
@@ -17934,7 +19013,8 @@ async function processTurnCore({
             carriedEvictedItems,
             turnLabel,
             priorActiveByContentHash,
-            tailBaselineRefs
+            tailBaselineRefs,
+            priorConflictState
           );
         }
       }
@@ -18016,7 +19096,8 @@ async function processTurnCore({
         carriedEvictedItems,
         turnLabel,
         priorActiveByContentHash,
-        tailBaselineRefs
+        tailBaselineRefs,
+        priorConflictState
       );
       candLimit = effectiveLimitFor(candidateDelta.deltaTokens);
     }
@@ -18048,6 +19129,14 @@ async function processTurnCore({
         maxBlockTok = Math.max(maxBlockTok, item.textTokens ?? 0);
       }
     }
+    const overflowFallbackCount = decisions.filter((d) => d?.overflowFallback).length;
+    let overflowFallbackTok = 0;
+    for (const entryIdx of builtDelta.activeEntryIndices) {
+      const entry = resolvedEntries[entryIdx];
+      if (entry?.decision?.overflowFallback) {
+        overflowFallbackTok += estimateTokens(entry.blockText);
+      }
+    }
     Object.assign(deltaDiag, {
       maxDeltaTokens,
       ...(effectiveMaxDeltaTokens !== maxDeltaTokens ? { effectiveMaxDeltaTokens } : {}),
@@ -18055,6 +19144,7 @@ async function processTurnCore({
       projectedDeltaTok,
       maxBlockTok,
       ...(budgetTightenedCount > 0 ? { budgetTightenedCount } : {}),
+      ...(overflowFallbackCount > 0 ? { overflowFallbackCount, overflowFallbackTok } : {}),
       ...(oversizedMinTok > 0 && projectedDeltaTok > effectiveMaxDeltaTokens
         ? { oversizedMinTok }
         : {}),
@@ -21607,6 +22697,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
   let uploadingLogs = false;
   const uploadButtons = [];
   let testingConnection = false;
+  let saveMutationEpoch = 0;
   let showKey = false;
   let uiProvider = null;
   let uiCustomUrlDraft = null;
@@ -22246,6 +23337,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
           } else {
             uiCustomUrlDraft = null;
             uiCustomModelDraft = null;
+            saveMutationEpoch += 1;
             setStatus(
               'ok',
               `커스텀 API(${draft.customModel.trim()} · ${normalizeCustomApiUrl(draft.customApiUrl)}) 설정을 저장했습니다.${keyInput.value.trim() ? ' (API 키 포함)' : ' (무인증 모드)'}`
@@ -22260,6 +23352,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
           if (settingsFailed) {
             setStatus('err', 'API 키는 저장했으나 설정 저장에 실패했습니다 (플러그인 저장소 쓰기 오류).');
           } else {
+            saveMutationEpoch += 1;
             setStatus(
               'ok',
               keyInput.value.trim()
@@ -22350,6 +23443,10 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
             onClick: async () => {
               const targetProvider = draft.apiProvider;
               const meta = getProviderMeta(targetProvider);
+              const enteredKey = keyInput.value.trim();
+              const testedCustomUrl = String(draft.customApiUrl || '').trim();
+              const testedCustomModel = String(draft.customModel || '').trim();
+              const startSaveEpoch = saveMutationEpoch;
               uiKeyDrafts[targetProvider] = keyInput.value;
               uiProvider = targetProvider;
               if (targetProvider === 'custom') {
@@ -22362,8 +23459,8 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
               try {
                 const keyToTest =
                   targetProvider === 'custom'
-                    ? keyInput.value.trim()
-                    : keyInput.value.trim() || apiKeys?.[targetProvider] || '';
+                    ? enteredKey
+                    : enteredKey || apiKeys?.[targetProvider] || '';
                 const res = await controller.testConnection(keyToTest, {
                   apiProvider: targetProvider,
                   pinnedModel: draft.pinnedModel,
@@ -22371,15 +23468,44 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                   customModel: draft.customModel,
                 });
                 if (res.ok) {
+                  const [latestSettings, latestSavedKeyRaw] = await Promise.all([
+                    controller.getSettings(),
+                    controller.getApiKey(targetProvider),
+                  ]);
+                  const latestSavedProvider = resolveApiProvider(latestSettings);
+                  const latestSavedKey = String(latestSavedKeyRaw || '').trim();
+                  const isProviderUnsaved = targetProvider !== latestSavedProvider;
+                  const usedSavedKeyFallback =
+                    targetProvider !== 'custom' &&
+                    enteredKey === '' &&
+                    latestSavedKey !== '' &&
+                    keyToTest === latestSavedKey;
+                  const isKeyUnsaved =
+                    targetProvider === 'custom'
+                      ? enteredKey !== latestSavedKey
+                      : enteredKey !== '' && enteredKey !== latestSavedKey;
+                  const isCustomUnsaved =
+                    targetProvider === 'custom' &&
+                    (testedCustomUrl !== String(latestSettings.customApiUrl || '').trim() ||
+                      testedCustomModel !== String(latestSettings.customModel || '').trim());
+                  const hasUnsavedConfig = isProviderUnsaved || isKeyUnsaved || isCustomUnsaved;
+                  if (saveMutationEpoch !== startSaveEpoch && hasUnsavedConfig) {
+                    return;
+                  }
+                  const saveReminder = !hasUnsavedConfig
+                    ? ''
+                    : usedSavedKeyFallback && isProviderUnsaved && !isKeyUnsaved
+                      ? ` · 저장된 키로 연결되었으나 공급자 선택은 아직 저장되지 않았습니다 — 아래 '설정 저장' 버튼을 눌러 적용하세요 (빈 입력창에서 '${meta.saveButtonText}'을 누르면 저장된 키가 삭제됩니다).`
+                      : ` · 아직 저장되지 않았습니다 — '${meta.saveButtonText}' 버튼을 눌러야 실제 요청에 적용됩니다.`;
                   const costOrTok =
                     targetProvider === 'custom' && !(res.usage?.costUsd > 0)
                       ? `입력 ${res.usage?.inputTokens || 0} tok`
                       : `비용: ${formatUsd(res.usage?.costUsd)}`;
                   setStatus(
                     'ok',
-                    `${meta.label} 연결 성공 · 모델: ${res.resolvedModel} · 지연: ${res.latencyMs}ms · ${costOrTok}`
+                    `${meta.label} 연결 성공 · 모델: ${res.resolvedModel} · 지연: ${res.latencyMs}ms · ${costOrTok}${saveReminder}`
                   );
-                } else {
+                } else if (saveMutationEpoch === startSaveEpoch) {
                   setStatus('err', `${meta.label} 연결 실패 (${res.reason}): ${res.error}`);
                 }
               } finally {
@@ -22838,6 +23964,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 uiProvider = resolveApiProvider(draft);
                 uiCustomUrlDraft = null;
                 uiCustomModelDraft = null;
+                saveMutationEpoch += 1;
                 setStatus('ok', '설정을 저장했습니다.');
               }
               await render();
