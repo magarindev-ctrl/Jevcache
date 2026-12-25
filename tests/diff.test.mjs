@@ -1233,6 +1233,284 @@ test('v0.7.7-P1: matchCardGap prevents changeRatio inflation when omitted===0 an
   assert.equal(diff.movingCardMiss, null);
 });
 
+test('v0.7.17-P2: order-preserving moving-card continuity fallback matches top-edited and FIFO cards and rejects unsafe candidates', () => {
+  const chatMessageIds = new Set(['a0', 'u1', 'a1', 'u2']);
+  const sys0 = { role: 'system', content: 'S'.repeat(8000) };
+  const a0 = { role: 'assistant', memo: 'a0', content: 'start' };
+  const u1 = { role: 'user', memo: 'u1', content: 'go' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply' };
+  const u2 = { role: 'user', memo: 'u2', content: 'next' };
+  const head = 'MEMORY-HEADER: ' + 'H'.repeat(280);
+
+  // 1) Positive: large top-edited moving card (~40K chars, LCP < 10%, > 95% ordered survival)
+  const bodyLines = Array.from({ length: 42 }, (_, i) => `Body paragraph ${i}: ` + String.fromCharCode(65 + (i % 26)).repeat(920));
+  const topOld = { role: 'system', content: [head, 'TOP_LINE_A: old_value_1', 'TOP_LINE_B: old_value_2', ...bodyLines].join('\n') };
+  const topNew = { role: 'system', content: [head, 'TOP_LINE_A: new_value_1', 'TOP_LINE_B: new_value_2', ...bodyLines].join('\n') };
+  const posNoDiag = extractPrefixDiff([sys0, a0, topOld, u1], [sys0, a0, u1, a1, topNew, u2], { chatMessageIds, debugLogging: false });
+  const posDiag = extractPrefixDiff([sys0, a0, topOld, u1], [sys0, a0, u1, a1, topNew, u2], { chatMessageIds, debugLogging: true });
+  assert.equal(posDiag.shiftedTailInPrefix, 1);
+  assert.equal(posDiag.movingCardMiss, null);
+  assert.equal(posDiag.hunks.length, 1);
+  assert.ok(posDiag.changeRatio < 0.02, `expected tiny changeRatio, got ${posDiag.changeRatio}`);
+  assert.deepEqual(posDiag.hunks, posNoDiag.hunks);
+  assert.equal(posDiag.shiftedTailInPrefix, posNoDiag.shiftedTailInPrefix);
+  assert.equal(posDiag.changeRatio, posNoDiag.changeRatio);
+
+  // 2) Positive: FIFO rolling-window moving card (top line dropped + bottom line appended, ~90% survival)
+  const fifoLines = Array.from({ length: 20 }, (_, i) => `FIFO-${i}: ` + 'F'.repeat(160));
+  const fifoOld = { role: 'system', content: [head, 'FIFO-OLD-FIRST: ' + 'O'.repeat(160), ...fifoLines].join('\n') };
+  const fifoNew = { role: 'system', content: [head, ...fifoLines, 'FIFO-NEW-LAST: ' + 'N'.repeat(160)].join('\n') };
+  const fifoDiff = extractPrefixDiff([sys0, a0, fifoOld, u1], [sys0, a0, u1, a1, fifoNew, u2], { chatMessageIds, debugLogging: true });
+  assert.equal(fifoDiff.shiftedTailInPrefix, 1);
+  assert.equal(fifoDiff.movingCardMiss, null);
+  assert.ok(fifoDiff.changeRatio < 0.1, `expected low changeRatio, got ${fifoDiff.changeRatio}`);
+
+  // 3) Negative: reversed/shuffled lines (100% unordered overlap, broken order) must be rejected
+  const shufLines = Array.from({ length: 16 }, (_, i) => `SHUF-${i}: ` + 'X'.repeat(160));
+  const shufOld = { role: 'system', content: [head, ...shufLines].join('\n') };
+  const shufNew = { role: 'system', content: [head, ...[...shufLines].reverse()].join('\n') };
+  const shufDiff = extractPrefixDiff([sys0, a0, shufOld, u1], [sys0, a0, u1, a1, shufNew, u2], { chatMessageIds, debugLogging: true });
+  assert.equal(shufDiff.shiftedTailInPrefix, 0);
+  assert.equal(shufDiff.movingCardMiss.halfPrefixFail, 1);
+  assert.equal(shufDiff.movingCardMiss.maxLineOverlapPct, 100);
+
+  // 4) Negative: repetitive filler lines + large rewritten narrative (>25% chars changed despite >75% line overlap)
+  const fillerLines = Array.from({ length: 20 }, (_, i) => `---`);
+  const narrOld = { role: 'system', content: [head, ...fillerLines, 'OLD_NARRATIVE: ' + 'A'.repeat(2800)].join('\n') };
+  const narrNew = { role: 'system', content: [head, ...fillerLines, 'NEW_NARRATIVE: ' + 'B'.repeat(2800)].join('\n') };
+  const narrDiff = extractPrefixDiff([sys0, a0, narrOld, u1], [sys0, a0, u1, a1, narrNew, u2], { chatMessageIds, debugLogging: true });
+  assert.equal(narrDiff.shiftedTailInPrefix, 0);
+  assert.equal(narrDiff.movingCardMiss.halfPrefixFail, 1);
+  assert.ok(narrDiff.movingCardMiss.maxLineOverlapPct >= 75);
+
+  // 5) Negative: low-overlap heavy rewrite (~30% overlap) must be rejected
+  const shared8 = Array.from({ length: 8 }, (_, i) => `Keep-${i}: ` + 'K'.repeat(130));
+  const lowOld = { role: 'system', content: [head, ...Array.from({ length: 16 }, (_, i) => `Old-${i}: ` + 'O'.repeat(130)), ...shared8].join('\n') };
+  const lowNew = { role: 'system', content: [head, ...Array.from({ length: 16 }, (_, i) => `New-${i}: ` + 'N'.repeat(130)), ...shared8].join('\n') };
+  const lowDiff = extractPrefixDiff([sys0, a0, lowOld, u1], [sys0, a0, u1, a1, lowNew, u2], { chatMessageIds, debugLogging: true });
+  assert.equal(lowDiff.shiftedTailInPrefix, 0);
+  assert.equal(lowDiff.movingCardMiss.halfPrefixFail, 1);
+
+  // 6) Negative: length ratio violation (minLen / maxLen < 0.75) must be rejected when falling back past halfPrefix
+  const lenBase = Array.from({ length: 18 }, (_, i) => `Len-${i}: ` + 'L'.repeat(140));
+  const lenOld = { role: 'system', content: [head, 'TOP: old', ...lenBase].join('\n') };
+  const lenNew = { role: 'system', content: [head, 'TOP: new', ...lenBase, 'EXTRA: ' + 'E'.repeat(1600)].join('\n') };
+  const lenDiff = extractPrefixDiff([sys0, a0, lenOld, u1], [sys0, a0, u1, a1, lenNew, u2], { chatMessageIds, debugLogging: true });
+  assert.equal(lenDiff.shiftedTailInPrefix, 0);
+  assert.equal(lenDiff.movingCardMiss.halfPrefixFail, 1);
+
+  // 7) Negative: existing guards (ambiguous head, stationary copy, live chat memo, removable non-memory, multimodal)
+  const ambOld1 = { ...topOld };
+  const ambOld2 = { ...topOld, content: topOld.content + '\nDUP' };
+  const ambDiff = extractPrefixDiff([sys0, a0, ambOld1, ambOld2, u1], [sys0, a0, u1, a1, topNew, u2], { chatMessageIds, debugLogging: true });
+  assert.equal(ambDiff.shiftedTailInPrefix, 0);
+  assert.equal(ambDiff.movingCardMiss.ambiguousHead, 1);
+
+  const statDiff = extractPrefixDiff([sys0, a0, topOld, u1], [sys0, a0, topOld, u1, a1, topNew, u2], { chatMessageIds, debugLogging: true });
+  assert.equal(statDiff.shiftedTailInPrefix, 0);
+  assert.equal(statDiff.movingCardMiss.stationaryCopy, 1);
+
+  const remOld = { ...topOld, memo: 'lorebook', removable: true };
+  const remNew = { ...topNew, memo: 'lorebook', removable: true };
+  const remDiff = extractPrefixDiff([sys0, a0, remOld, u1], [sys0, a0, u1, a1, remNew, u2], { chatMessageIds, debugLogging: true });
+  assert.equal(remDiff.shiftedTailInPrefix, 0);
+  assert.equal(remDiff.movingCardMiss.removableBlocked, 2);
+
+  const mmOld = { ...topOld, multimodals: [{ type: 'image', base64: 'AAA' }] };
+  const mmNew = { ...topNew, multimodals: [{ type: 'image', base64: 'AAA' }] };
+  const mmDiff = extractPrefixDiff([sys0, a0, mmOld, u1], [sys0, a0, u1, a1, mmNew, u2], { chatMessageIds, debugLogging: true });
+  assert.equal(mmDiff.shiftedTailInPrefix, 0);
+});
+
+test('v0.7.17-M1: filterReorderedFrozenTailHunks preserves cross-section moves when preserveCrossSectionMoves is enabled while cancelling same-section reorders', () => {
+  const quest =
+    '- Retrieve the surveyor’s notes from the library and bring them back to the navigator at the port.';
+  const q2 =
+    '- Ask the captain about the mysterious ship that passed through the bay last week.';
+  const q3 =
+    '- Pick up the shipment of rare medicines from the apothecary outside the city walls.';
+  const jA =
+    '- Journal Entry A: The crew repaired the starboard rudder before the northern storm arrived at dawn.';
+  const jB =
+    '- Journal Entry B: The quartermaster counted the remaining water barrels beside the lighthouse pier.';
+  const prevDoc = [
+    '# Memory',
+    '## Active Quests',
+    quest,
+    q2,
+    '## Completed Quests',
+    q3,
+    '## Journal',
+    jA,
+    '',
+    jB,
+  ].join('\n');
+  const currDoc = [
+    '# Memory',
+    '## Active Quests',
+    q2,
+    '## Completed Quests',
+    quest,
+    q3,
+    '## Journal',
+    jB,
+    '',
+    jA,
+  ].join('\n');
+  const raw = diffTextHunks(prevDoc, currDoc);
+  const res = filterReorderedFrozenTailHunks(raw, currDoc, {
+    prevText: prevDoc,
+    preserveCrossSectionMoves: true,
+    suppressRemovedFragments: false,
+  });
+  assert.equal(
+    res.hunks.some((h) => h.changeKind === 'removed' && h.beforeText.includes('surveyor’s notes')),
+    true,
+    'cross-section removal from Active Quests must be preserved'
+  );
+  assert.equal(
+    res.hunks.some((h) => h.changeKind !== 'removed' && h.afterText.includes('surveyor’s notes')),
+    true,
+    'cross-section insertion into Completed Quests must be preserved'
+  );
+  assert.equal(
+    res.hunks.some((h) => h.beforeText.includes('Journal Entry') || h.afterText.includes('Journal Entry')),
+    false,
+    'pure same-section reorder inside Journal must still cancel'
+  );
+});
+
+test('v0.7.17-R2: XML sibling reorder cancels, cross-container XML move preserves, DP pure-insertion cursor is exact, and innermost destination hints survive', () => {
+  // MINOR #4: Swapping two complete <entry> blocks inside <memory> cancels, moving across <active> -> <completed> preserves
+  const entryA =
+    '<entry id="1">The courier delivered the sealed harbor ledger before the lighthouse fogbell sounded at midnight.</entry>';
+  const entryB =
+    '<entry id="2">The quartermaster inspected the cedar crates stacked beside the eastern drydock gate at sunrise.</entry>';
+  const entryC =
+    '<entry id="3">The archivist catalogued three copper astrolabes wrapped inside oiled canvas on the upper shelf.</entry>';
+  const xmlSwapPrev = `<memory>\n${entryA}\n\n${entryB}\n\n${entryC}\n</memory>`;
+  const xmlSwapCurr = `<memory>\n${entryB}\n\n${entryA}\n\n${entryC}\n</memory>`;
+  const xmlSwapRes = filterReorderedFrozenTailHunks(diffTextHunks(xmlSwapPrev, xmlSwapCurr), xmlSwapCurr, {
+    prevText: xmlSwapPrev,
+    preserveCrossSectionMoves: true,
+    suppressRemovedFragments: false,
+  });
+  assert.equal(xmlSwapRes.hunks.length, 0, 'swapping sibling <entry> elements inside <memory> must cancel to 0 hunks');
+
+  const xmlMovePrev = `<memory>\n<active>\n${entryA}\n\n${entryB}\n</active>\n<completed>\n${entryC}\n</completed>\n</memory>`;
+  const xmlMoveCurr = `<memory>\n<active>\n${entryB}\n</active>\n<completed>\n${entryA}\n\n${entryC}\n</completed>\n</memory>`;
+  const xmlMoveRes = filterReorderedFrozenTailHunks(diffTextHunks(xmlMovePrev, xmlMoveCurr), xmlMoveCurr, {
+    prevText: xmlMovePrev,
+    preserveCrossSectionMoves: true,
+    suppressRemovedFragments: false,
+  });
+  assert.equal(
+    xmlMoveRes.hunks.some((h) => h.changeKind === 'removed' && h.beforeText.includes('harbor ledger')),
+    true,
+    'moving <entry> from <active> to <completed> must preserve removal'
+  );
+  assert.equal(
+    xmlMoveRes.hunks.some((h) => h.changeKind !== 'removed' && h.afterText.includes('harbor ledger')),
+    true,
+    'moving <entry> from <active> to <completed> must preserve insertion'
+  );
+
+  // MINOR #6: Multi-hunk DP diff reports exact beforeStart/beforeEnd on pure tail insertion
+  const middleLines = Array.from({ length: 20 }, (_, i) => `Middle line ${i}: steady log entry for archive verification.`);
+  const dpPrev = ['Top line removed during FIFO rotation.', ...middleLines].join('\n');
+  const dpCurr = [...middleLines, 'Bottom line appended at the very end of the rolling card.'].join('\n');
+  const dpHunks = diffTextHunks(dpPrev, dpCurr);
+  const removedHunk = dpHunks.find((h) => h.changeKind === 'removed');
+  const addedHunk = dpHunks.find((h) => h.changeKind === 'added');
+  assert.ok(removedHunk, 'expected pure removal hunk');
+  assert.ok(addedHunk, 'expected pure tail insertion hunk');
+  assert.equal(removedHunk.afterStart, removedHunk.afterEnd, 'pure removal must have zero-length after span');
+  assert.equal(addedHunk.beforeStart, dpPrev.length, 'pure tail insertion beforeStart must point at end of prevText');
+  assert.equal(addedHunk.beforeEnd, dpPrev.length, 'pure tail insertion beforeEnd must point at end of prevText');
+
+  // MAJOR #3 (unit): extractPrefixDiff preserves innermost section hints for [Bracket], large ## Heading, large <xml>, and <memory>-wrapped sections
+  const sys0 = { role: 'system', content: 'STATIC_SYS '.repeat(40) };
+  const a0 = { role: 'assistant', memo: 'a0', content: 'opening' };
+  const u1 = { role: 'user', memo: 'u1', content: 'turn 1' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply 1' };
+  const u2 = { role: 'user', memo: 'u2', content: 'turn 2' };
+  const chatIds = new Set(['a0', 'u1', 'a1', 'u2']);
+  const movedQuest =
+    '- Escort the cartographer across the basalt causeway before the lantern convoy departs at dusk.';
+  const cardHead =
+    'Session instructions: Use this archive to track the party and its quests as they move through the region. '.repeat(3);
+  const filler = (label, n) =>
+    Array.from(
+      { length: n },
+      (_, i) => `- ${label} ${i + 1}: Routine field report confirming supply wagons reached the northern ridge safely.`
+    ).join('\n');
+
+  const cases = [
+    {
+      name: 'bracket',
+      prev: `${cardHead}\n[Active]\n${movedQuest}\n${filler('Active', 22)}\n[Completed]\n${filler('Done', 22)}`,
+      curr: `${cardHead}\n[Active]\n${filler('Active', 22)}\n[Completed]\n${movedQuest}\n${filler('Done', 22)}`,
+      srcKey: 'enclosingHeading',
+      srcVal: 'Active',
+      dstKey: 'enclosingHeading',
+      dstVal: 'Completed',
+    },
+    {
+      name: 'large-md',
+      prev: `# Archive\n${cardHead}\n## Active Quests\n${movedQuest}\n${filler('Active', 45)}\n## Completed Quests\n${filler('Done', 45)}`,
+      curr: `# Archive\n${cardHead}\n## Active Quests\n${filler('Active', 45)}\n## Completed Quests\n${movedQuest}\n${filler('Done', 45)}`,
+      srcKey: 'enclosingHeading',
+      srcVal: 'Active Quests',
+      dstKey: 'enclosingHeading',
+      dstVal: 'Completed Quests',
+    },
+    {
+      name: 'large-xml',
+      prev: `<archive>\n${cardHead}\n<active>\n${movedQuest}\n${filler('Active', 45)}\n</active>\n<completed>\n${filler('Done', 45)}\n</completed>\n</archive>`,
+      curr: `<archive>\n${cardHead}\n<active>\n${filler('Active', 45)}\n</active>\n<completed>\n${movedQuest}\n${filler('Done', 45)}\n</completed>\n</archive>`,
+      srcKey: 'enclosingTag',
+      srcVal: 'active',
+      dstKey: 'enclosingTag',
+      dstVal: 'completed',
+    },
+    {
+      name: 'xml-wrapped-md',
+      prev: `<memory>\n${cardHead}\n## Active Quests\n${movedQuest}\n${filler('Active', 22)}\n## Completed Quests\n${filler('Done', 22)}\n</memory>`,
+      curr: `<memory>\n${cardHead}\n## Active Quests\n${filler('Active', 22)}\n## Completed Quests\n${movedQuest}\n${filler('Done', 22)}\n</memory>`,
+      srcKey: 'enclosingHeading',
+      srcVal: 'Active Quests',
+      dstKey: 'enclosingHeading',
+      dstVal: 'Completed Quests',
+    },
+    {
+      name: 'xml-wrapped-bracket',
+      prev: `<memory>\n${cardHead}\n[Active]\n${movedQuest}\n${filler('Active', 22)}\n[Completed]\n${filler('Done', 22)}\n</memory>`,
+      curr: `<memory>\n${cardHead}\n[Active]\n${filler('Active', 22)}\n[Completed]\n${movedQuest}\n${filler('Done', 22)}\n</memory>`,
+      srcKey: 'enclosingHeading',
+      srcVal: 'Active',
+      dstKey: 'enclosingHeading',
+      dstVal: 'Completed',
+    },
+  ];
+
+  for (const c of cases) {
+    const diff = extractPrefixDiff(
+      [sys0, a0, { role: 'system', content: c.prev }, u1],
+      [sys0, a0, u1, a1, { role: 'system', content: c.curr }, u2],
+      { chatMessageIds: chatIds }
+    );
+    const rem = diff.hunks.find((h) => h.changeKind === 'removed' && h.beforeText.includes('cartographer'));
+    const add = diff.hunks.find((h) => h.changeKind !== 'removed' && h.afterText.includes('cartographer'));
+    assert.ok(rem, `${c.name}: removal hunk missing`);
+    assert.ok(add, `${c.name}: addition hunk missing`);
+    assert.equal(rem.hints[c.srcKey], c.srcVal, `${c.name}: removal hint mismatch`);
+    assert.equal(add.hints[c.dstKey], c.dstVal, `${c.name}: addition hint mismatch`);
+    if (c.dstKey === 'enclosingHeading') {
+      assert.equal(add.hints.enclosingTag, null, `${c.name}: outer XML tag must not shadow inner heading`);
+    }
+  }
+});
+
 
 
 

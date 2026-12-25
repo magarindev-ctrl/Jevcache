@@ -293,6 +293,30 @@ function buildSourceLabel(hunk, decision) {
   };
 }
 
+function extractSectionOriginFromHunk(hunk, selectedCandidate = null) {
+  if (hunk?.hints?.enclosingTag) return `<${hunk.hints.enclosingTag}>`;
+  if (hunk?.hints?.enclosingHeading) return String(hunk.hints.enclosingHeading);
+  if (selectedCandidate?.enclosingTag) return `<${selectedCandidate.enclosingTag}>`;
+  if (selectedCandidate?.enclosingHeading) return String(selectedCandidate.enclosingHeading);
+  return '';
+}
+
+function deriveSectionOriginFromLedgerItem(item) {
+  if (typeof item?.sectionOrigin === 'string') return item.sectionOrigin;
+  const plain = String(item?.plainOrigin || '').trim();
+  if (!plain || plain === 'prompt') return '';
+  const parts = plain
+    .split(' / ')
+    .map((p) => p.trim())
+    .filter(
+      (p) =>
+        p &&
+        !/^(System|User|Assistant)\s+#\d+$/i.test(p) &&
+        !/^(Trailing|Post)-Slot\s+-\d+/i.test(p)
+    );
+  return parts.length > 0 ? parts[parts.length - 1] : '';
+}
+
 function extractFieldLabel(text) {
   const label = /^([^:\r\n：]+)[:：]/u.exec(text)?.[1].trim();
   return label && label.length <= 48 ? label : null;
@@ -320,6 +344,14 @@ function buildBlockKey(hunk, decision, selectedCandidate) {
     Number.isInteger(hunk.shiftedPrefixTailOffset) && hunk.shiftedPrefixTailOffset > 0
       ? `shifted-${hunk.shiftedPrefixTailOffset}`
       : hunk.messageIndex;
+  if (
+    hunk.changeKind === 'removed' &&
+    Number.isInteger(hunk.shiftedPrefixTailOffset) &&
+    hunk.shiftedPrefixTailOffset > 0
+  ) {
+    const removedSig = hashText(String(hunk.beforeText || '').trim());
+    return `${decision.sourceCategory}:${hunk.role}:${msgSlotKey}:${anchor}:rem:${removedSig}`;
+  }
   // Additive chronological entries and distinct RAG memory episodes inside a frozen rolling tail
   // slot must NOT overwrite/supersede each other merely because they landed at the same line index;
   // key them by content-prefix hash so each episode keeps its own identity and hits `mode: 'ref'`
@@ -1857,13 +1889,14 @@ function buildTurnItemsFromResolvedEntries(
     const blockTokens = estimateTokens(blockText);
     const displayHunk = entry.labelHunk ?? hunk;
     const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(displayHunk, decision);
+    const sectionOrigin = extractSectionOriginFromHunk(displayHunk, selectedCandidate);
     const prior = priorLatestByKey.get(blockKey);
     const activeByHash =
       !prior && blockTokens >= MIN_EPOCH_CONTENT_REF_TOKENS && priorActiveByContentHash
-        ? priorActiveByContentHash.get(contentHash)
+        ? priorActiveByContentHash.get(`${contentHash}\0${sectionOrigin}`)
         : null;
 
-    if (prior && prior.hash === contentHash) {
+    if (prior && prior.hash === contentHash && (prior.sectionOrigin || '') === sectionOrigin) {
       emittedByEntryIdx.set(idx, {
         key: blockKey,
         mode: 'ref',
@@ -1883,6 +1916,7 @@ function buildTurnItemsFromResolvedEntries(
           sourceLabel: fullLabel,
           shortLabel: prior.shortLabel || shortLabel,
           plainOrigin,
+          sectionOrigin,
           priority: decision.priorityScore,
           strongOverrideWarning: false,
         });
@@ -1907,6 +1941,7 @@ function buildTurnItemsFromResolvedEntries(
           sourceLabel: fullLabel,
           shortLabel: activeByHash.shortLabel || shortLabel,
           plainOrigin,
+          sectionOrigin,
           priority: decision.priorityScore,
           strongOverrideWarning: false,
         });
@@ -1937,6 +1972,7 @@ function buildTurnItemsFromResolvedEntries(
         sourceLabel: fullLabel,
         shortLabel,
         plainOrigin,
+        sectionOrigin,
         priority: decision.priorityScore,
         strongOverrideWarning: Boolean(decision.strongOverrideWarning),
         text: blockText,
@@ -5468,6 +5504,7 @@ async function processTurnCore({
         hash: item.hash,
         contentLabel: item.contentLabel,
         shortLabel: item.shortLabel,
+        sectionOrigin: deriveSectionOriginFromLedgerItem(item),
         textLen,
         textTokens,
         text:
@@ -5479,12 +5516,13 @@ async function processTurnCore({
   }
   const priorActiveByContentHash = new Map();
   for (const [key, info] of priorLatestByKey.entries()) {
+    const hashSecKey = `${info.hash}\0${info.sectionOrigin || ''}`;
     if (
       info.hash &&
       info.textTokens >= MIN_EPOCH_CONTENT_REF_TOKENS &&
-      !priorActiveByContentHash.has(info.hash)
+      !priorActiveByContentHash.has(hashSecKey)
     ) {
-      priorActiveByContentHash.set(info.hash, { ...info, key });
+      priorActiveByContentHash.set(hashSecKey, { ...info, key });
     }
   }
   const tailBaselineRefs = Array.isArray(diffSummary.baselineRefs) ? diffSummary.baselineRefs : [];
@@ -5512,10 +5550,16 @@ async function processTurnCore({
     let blockText = '';
     if (hunk.changeKind === 'removed') {
       const label = buildSourceLabel(labelHunk, decision);
-      blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.removedLabel})`;
-      if (hunk.updateMode === 'replace_state') {
+      if (hunk.shiftedPrefixTailOffset != null) {
+        blockText = `(이전 컨텍스트의 일부 항목 제거됨: ${label.removedLabel})`;
         const removedSnippet = String(hunk.beforeText || '').trim().slice(0, 400);
         if (removedSnippet) blockText += `\n${removedSnippet}`;
+      } else {
+        blockText = `(이전 컨텍스트에서 제거/비활성화됨: ${label.removedLabel})`;
+        if (hunk.updateMode === 'replace_state') {
+          const removedSnippet = String(hunk.beforeText || '').trim().slice(0, 400);
+          if (removedSnippet) blockText += `\n${removedSnippet}`;
+        }
       }
     } else {
       selectedCandidate =

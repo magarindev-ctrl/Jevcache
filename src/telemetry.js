@@ -2354,6 +2354,14 @@ export function createCacheTelemetry({
     return newest;
   }
 
+  const isFetchBodyUnavailableDiag = (diag) =>
+    Boolean(
+      diag &&
+        diag.parsedWire === 0 &&
+        diag.unparsed?.empty > 0 &&
+        diag.unparsed.empty === diag.unparsed.total
+    );
+
   async function finalizeTargetUnavailable({
     targetAttemptId,
     preferredScopeKey,
@@ -2376,7 +2384,13 @@ export function createCacheTelemetry({
       if (!target || target.loggedUnavailable) return;
     }
     target.loggedUnavailable = true;
-    const reason = pendingMatchedAttempts.has(target.attempt) ? 'stream_pending' : noMatchReason;
+    const effectiveNoMatchReason =
+      noMatchReason === 'fetch_body_unavailable' &&
+      target.matchDiag &&
+      !isFetchBodyUnavailableDiag(target.matchDiag)
+        ? 'no_matching_fetch_log'
+        : noMatchReason;
+    const reason = pendingMatchedAttempts.has(target.attempt) ? 'stream_pending' : effectiveNoMatchReason;
     const matchDiagToLog =
       reason === 'stream_pending' && target.matchDiag?.pendingDiag
         ? (({ pendingDiag: _pd, ...rest }) => rest)(target.matchDiag)
@@ -2868,11 +2882,14 @@ export function createCacheTelemetry({
         }
 
         const pending = pendingMatchedAttempts.size > 0;
+        const fetchBodyUnavailable = isFetchBodyUnavailableDiag(scan);
         const noMatchReason = sawAmbiguous
           ? 'ambiguous'
           : entries.length === 0
             ? 'empty_logs'
-            : 'no_matching_fetch_log';
+            : fetchBodyUnavailable
+              ? 'fetch_body_unavailable'
+              : 'no_matching_fetch_log';
         lastScanReason = matchedCount > 0 ? 'ok' : pending ? 'stream_pending' : noMatchReason;
 
         while (finalizers.length > 0) {
@@ -3138,6 +3155,7 @@ export function createCacheTelemetry({
   }
 
   return {
+    getRoomId,
     observeOutbound,
     signalOutput,
     requestPermission,

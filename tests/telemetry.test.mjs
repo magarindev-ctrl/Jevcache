@@ -5136,3 +5136,96 @@ test('Stage 1-B: response.cache_usage logs prevModelSame, prevCacheRead, prevGap
   assert.ok(second, 'expected second batch entry');
   assert.equal(second.prevGapSec, 90);
 });
+
+test('v0.7.17-P3: classifies all-empty-body fetch logs as fetch_body_unavailable without hiding mixed or prior parsedWire scans', async (t) => {
+  // 1) All unparsed entries are empty body -> fetch_body_unavailable (including when own Jev logs are skipped)
+  {
+    const { logs, tele, latest } = await matchFixture(t);
+    logs.push(
+      { url: 'https://openrouter.ai/api/alpha/decisions', body: '{}', response: '{}' },
+      { url: 'https://openrouter.ai/api/v1/chat/completions', body: '', response: 'Streamed Fetch' },
+      { url: 'https://openrouter.ai/api/v1/chat/completions', body: null, response: {} }
+    );
+    const scan = await tele.scanNow();
+    assert.equal(scan.reason, 'fetch_body_unavailable');
+    tele.signalOutput(null, 0, { trigger: 'after_request' });
+    const d = await latest();
+    assert.equal(d.reason, 'fetch_body_unavailable');
+    assert.equal(d.matchDiag.parsedWire, 0);
+    assert.equal(d.matchDiag.unparsed.empty, 2);
+    assert.equal(d.matchDiag.unparsed.total, 2);
+  }
+
+  // 2) Mixed unparsed (input + empty) stays no_matching_fetch_log
+  {
+    const { logs, tele, latest } = await matchFixture(t);
+    logs.push(
+      { url: 'https://proxy.example/v1/responses', body: { input: 'plain' } },
+      { url: 'https://proxy.example/v1/chat/completions', body: '' }
+    );
+    const scan = await tele.scanNow();
+    assert.equal(scan.reason, 'no_matching_fetch_log');
+    tele.signalOutput(null, 0, { trigger: 'after_request' });
+    assert.equal((await latest()).reason, 'no_matching_fetch_log');
+  }
+
+  // 3) parsedWire > 0 with empty entries stays no_matching_fetch_log
+  {
+    const { logs, tele, latest } = await matchFixture(t);
+    logs.push(
+      { url: 'https://proxy.example/v1/chat/completions', body: '' },
+      { url: 'https://proxy.example/v1/chat/completions', body: { messages: [usr('unrelated'.repeat(5))] }, timestamp: 50000, response: {} }
+    );
+    const scan = await tele.scanNow();
+    assert.equal(scan.reason, 'no_matching_fetch_log');
+    tele.signalOutput(null, 0, { trigger: 'after_request' });
+    assert.equal((await latest()).reason, 'no_matching_fetch_log');
+  }
+
+  // 4) Empty fetchLogs array stays empty_logs
+  {
+    const { tele, latest } = await matchFixture(t);
+    const scan = await tele.scanNow();
+    assert.equal(scan.reason, 'empty_logs');
+    tele.signalOutput(null, 0, { trigger: 'after_request' });
+    assert.equal((await latest()).reason, 'empty_logs');
+  }
+
+  // 5) Prior scan saw parsedWire > 0; finalization scan sees all-empty bodies -> target keeps no_matching_fetch_log
+  {
+    const { logs, tele, latest } = await matchFixture(t);
+    logs.push({
+      url: 'https://proxy.example/v1/chat/completions',
+      body: { messages: [usr('unrelated-wire-msg'.repeat(4))] },
+      timestamp: 50000,
+      response: { usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 0 } } },
+    });
+    assert.equal((await tele.scanNow()).reason, 'no_matching_fetch_log');
+    logs.length = 0;
+    logs.push({ url: 'https://proxy.example/v1/chat/completions', body: '', response: 'Streamed Fetch' });
+    tele.signalOutput(null, 0, { trigger: 'after_request' });
+    const d = await latest();
+    assert.equal(d.reason, 'no_matching_fetch_log');
+    assert.equal(d.matchDiag.parsedWire, 1);
+  }
+
+  // 6) Prior scan had mixed unparsed (input + empty); retry scan has all-empty -> lastScanReason is fetch_body_unavailable,
+  //    while finalized response.cache_usage retains mixed matchDiag and emits no_matching_fetch_log (no contradiction).
+  {
+    const { logs, tele, latest } = await matchFixture(t);
+    logs.push(
+      { url: 'https://proxy.example/v1/responses', body: { input: 'plain' } },
+      { url: 'https://proxy.example/v1/chat/completions', body: '' }
+    );
+    assert.equal((await tele.scanNow()).reason, 'no_matching_fetch_log');
+    logs.length = 0;
+    logs.push({ url: 'https://proxy.example/v1/chat/completions', body: '', response: 'Streamed Fetch' });
+    tele.signalOutput(null, 0, { trigger: 'after_request' });
+    const d = await latest();
+    assert.equal(tele.getStatus().lastScanReason, 'fetch_body_unavailable');
+    assert.equal(d.reason, 'no_matching_fetch_log');
+    assert.equal(d.matchDiag.unparsed.total, 2);
+    assert.equal(d.matchDiag.unparsed.input, 1);
+    assert.equal(d.matchDiag.unparsed.empty, 1);
+  }
+});

@@ -284,6 +284,207 @@ function findEnclosingMarkdownSections(text, start, end) {
   return sections;
 }
 
+function buildSectionIndex(text) {
+  const src = typeof text === 'string' ? text : '';
+  const xmlBlocks = [];
+  const tagRe = /<(\/?)([A-Za-z가-힣_][A-Za-z0-9가-힣_:-]*)(?:\s[^<>]*)?(\/?)>/g;
+  const stack = [];
+  let match;
+  while ((match = tagRe.exec(src)) !== null) {
+    const isClose = match[1] === '/';
+    const name = match[2];
+    const isSelfClose = match[3] === '/';
+    if (isSelfClose) continue;
+    if (!isClose) {
+      stack.push({ name, openStart: match.index });
+    } else {
+      for (let s = stack.length - 1; s >= 0; s--) {
+        if (stack[s].name.toLowerCase() === name.toLowerCase()) {
+          const open = stack.splice(s, 1)[0];
+          const closeEnd = match.index + match[0].length;
+          const tagLower = open.name.toLowerCase();
+          xmlBlocks.push({
+            tag: open.name,
+            tagLower,
+            start: open.openStart,
+            end: closeEnd,
+            sectionIndex: 0,
+          });
+          break;
+        }
+      }
+    }
+  }
+  xmlBlocks.sort((a, b) => a.start - b.start || b.end - a.end);
+  const xmlTagCounts = new Map();
+  for (const b of xmlBlocks) {
+    const idx = xmlTagCounts.get(b.tagLower) || 0;
+    b.sectionIndex = idx;
+    xmlTagCounts.set(b.tagLower, idx + 1);
+  }
+
+  const lines = [];
+  let offset = 0;
+  for (const rawLine of src.split('\n')) {
+    lines.push({ text: rawLine, start: offset, end: offset + rawLine.length });
+    offset += rawLine.length + 1;
+  }
+
+  const mdHeadings = [];
+  const bracketHeadings = [];
+  for (let i = 0; i < lines.length; i++) {
+    const md = lines[i].text.match(/^(#{1,4})\s+(.+?)\r?$/);
+    if (md) {
+      mdHeadings.push({ lineIdx: i, level: md[1].length, title: md[2].trim(), start: lines[i].start });
+      continue;
+    }
+    const br = lines[i].text.match(/^\[([^\[\]\r\n]{1,60})\]\r?$/);
+    if (br) {
+      bracketHeadings.push({ lineIdx: i, title: br[1].trim(), start: lines[i].start });
+    }
+  }
+
+  const trimTrailingNewlines = (pos, floor) => {
+    let end = pos;
+    while (end > floor && (src[end - 1] === '\n' || src[end - 1] === '\r')) end -= 1;
+    return end;
+  };
+
+  const mdEndPos = new Array(mdHeadings.length).fill(src.length);
+  const mdLevelStack = [];
+  for (let h = 0; h < mdHeadings.length; h++) {
+    const cur = mdHeadings[h];
+    while (
+      mdLevelStack.length > 0 &&
+      mdHeadings[mdLevelStack[mdLevelStack.length - 1]].level >= cur.level
+    ) {
+      const prevIdx = mdLevelStack.pop();
+      mdEndPos[prevIdx] = trimTrailingNewlines(cur.start, mdHeadings[prevIdx].start);
+    }
+    mdLevelStack.push(h);
+  }
+  const mdTitleCounts = new Map();
+  const mdSections = mdHeadings.map((cur, h) => {
+    const titleLower = cur.title.toLowerCase();
+    const sectionIndex = mdTitleCounts.get(titleLower) || 0;
+    mdTitleCounts.set(titleLower, sectionIndex + 1);
+    return {
+      heading: cur.title,
+      headingLower: titleLower,
+      level: cur.level,
+      start: cur.start,
+      end: mdEndPos[h],
+      sectionIndex,
+    };
+  });
+
+  const mdStarts = mdHeadings.map((h) => h.start);
+  let mdCursor = 0;
+  const brTitleCounts = new Map();
+  const bracketSections = bracketHeadings.map((cur, b) => {
+    let secEnd = src.length;
+    if (b + 1 < bracketHeadings.length) secEnd = Math.min(secEnd, bracketHeadings[b + 1].start);
+    while (mdCursor < mdStarts.length && mdStarts[mdCursor] <= cur.start) {
+      mdCursor += 1;
+    }
+    if (mdCursor < mdStarts.length) {
+      secEnd = Math.min(secEnd, mdStarts[mdCursor]);
+    }
+    secEnd = trimTrailingNewlines(secEnd, cur.start);
+    const titleLower = cur.title.toLowerCase();
+    const sectionIndex = brTitleCounts.get(titleLower) || 0;
+    brTitleCounts.set(titleLower, sectionIndex + 1);
+    return {
+      heading: cur.title,
+      headingLower: titleLower,
+      start: cur.start,
+      end: secEnd,
+      sectionIndex,
+    };
+  });
+
+  return { src, xmlBlocks, mdSections, bracketSections };
+}
+
+function lookupEnclosing(index, start, end) {
+  if (!index) return { xml: [], md: [], bracket: [], s: 0, effectiveEnd: 0 };
+  const s = Math.max(0, Number.isInteger(start) ? start : 0);
+  const rawEnd = Math.max(s, Number.isInteger(end) ? end : s);
+  let effectiveEnd = rawEnd;
+  while (
+    effectiveEnd > s &&
+    (index.src[effectiveEnd - 1] === '\r' || index.src[effectiveEnd - 1] === '\n')
+  ) {
+    effectiveEnd -= 1;
+  }
+  const bySpanAsc = (a, b) => (a.end - a.start) - (b.end - b.start);
+  const xml = index.xmlBlocks.filter((b) => b.start <= s && b.end >= effectiveEnd).sort(bySpanAsc);
+  const md = index.mdSections.filter((b) => b.start <= s && b.end >= effectiveEnd).sort(bySpanAsc);
+  const bracket = index.bracketSections
+    .filter((b) => b.start <= s && b.end >= effectiveEnd)
+    .sort(bySpanAsc);
+  return { xml, md, bracket, s, effectiveEnd };
+}
+
+function lookupSectionKey(index, start, end) {
+  const { xml, md, bracket, s, effectiveEnd } = lookupEnclosing(index, start, end);
+  const strictXml = xml.filter((b) => b.start < s || b.end > effectiveEnd);
+  const parts = [];
+  if (strictXml.length > 0) {
+    parts.push(`xml:${strictXml.map((x) => `${x.tagLower}#${x.sectionIndex}`).join('/')}`);
+  }
+  if (md.length > 0) parts.push(`md:${md.map((x) => `h${x.level}:${x.headingLower}#${x.sectionIndex}`).join('/')}`);
+  if (bracket.length > 0) parts.push(`br:${bracket.map((x) => `${x.headingLower}#${x.sectionIndex}`).join('/')}`);
+  return parts.join('|');
+}
+
+function lookupSectionHints(index, start, end) {
+  const { xml, md, bracket, s, effectiveEnd } = lookupEnclosing(index, start, end);
+  const strictXml = xml.filter((b) => b.start < s || b.end > effectiveEnd);
+  const xmlHit = strictXml[0] || xml[0] || null;
+  const mdHit = md[0] || null;
+  const brHit = bracket[0] || null;
+  const candidates = [];
+  if (xmlHit) {
+    candidates.push({
+      span: xmlHit.end - xmlHit.start,
+      rank: 0,
+      enclosingTag: xmlHit.tag,
+      enclosingHeading: null,
+      sectionIndex: xmlHit.sectionIndex,
+    });
+  }
+  if (mdHit) {
+    candidates.push({
+      span: mdHit.end - mdHit.start,
+      rank: 1,
+      enclosingTag: null,
+      enclosingHeading: mdHit.heading,
+      sectionIndex: mdHit.sectionIndex,
+    });
+  }
+  if (brHit) {
+    candidates.push({
+      span: brHit.end - brHit.start,
+      rank: 2,
+      enclosingTag: null,
+      enclosingHeading: brHit.heading,
+      sectionIndex: brHit.sectionIndex,
+    });
+  }
+  if (candidates.length === 0) {
+    return { enclosingTag: null, enclosingHeading: null, sectionIndex: 0, span: Infinity };
+  }
+  candidates.sort((a, b) => a.span - b.span || a.rank - b.rank);
+  const winner = candidates[0];
+  return {
+    enclosingTag: winner.enclosingTag,
+    enclosingHeading: winner.enclosingHeading,
+    sectionIndex: winner.sectionIndex,
+    span: winner.span,
+  };
+}
+
 /**
  * Expand [start, end] to full line boundaries and enclosing double-newline paragraph boundaries.
  */
@@ -528,7 +729,19 @@ function computeUniqueLineAnchors(aLines, bLines, aStart, aEnd, bStart, bEnd) {
   return anchors;
 }
 
-function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, bEnd, depth = 0) {
+function diffLineRange(
+  aLines,
+  bLines,
+  aOffsets,
+  aStrLen,
+  bOffsets,
+  bStrLen,
+  aStart,
+  aEnd,
+  bStart,
+  bEnd,
+  depth = 0
+) {
   // Trim identical leading and trailing lines within this range
   let sA = aStart;
   let sB = bStart;
@@ -548,6 +761,13 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
   if (m === 0 && n === 0) return [];
 
   if (m === 0 || n === 0) {
+    const beforeStart =
+      m > 0
+        ? aOffsets[sA].start
+        : sA < aOffsets.length
+          ? aOffsets[sA].start
+          : aStrLen;
+    const beforeEnd = m > 0 ? aOffsets[eA - 1].end : beforeStart;
     const startOff =
       n > 0
         ? bOffsets[sB].start
@@ -560,6 +780,8 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
         changeKind: m === 0 ? 'added' : 'removed',
         beforeText: aLines.slice(sA, eA).join('\n'),
         afterText: bLines.slice(sB, eB).join('\n'),
+        beforeStart,
+        beforeEnd,
         afterStart: startOff,
         afterEnd: endOff,
         bLineStart: sB,
@@ -578,7 +800,19 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
         for (const anc of anchors) {
           if (anc.aIdx > curA || anc.bIdx > curB) {
             splitHunks.push(
-              ...diffLineRange(aLines, bLines, bOffsets, bStrLen, curA, anc.aIdx, curB, anc.bIdx, depth + 1)
+              ...diffLineRange(
+                aLines,
+                bLines,
+                aOffsets,
+                aStrLen,
+                bOffsets,
+                bStrLen,
+                curA,
+                anc.aIdx,
+                curB,
+                anc.bIdx,
+                depth + 1
+              )
             );
           }
           curA = anc.aIdx + 1;
@@ -586,12 +820,26 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
         }
         if (eA > curA || eB > curB) {
           splitHunks.push(
-            ...diffLineRange(aLines, bLines, bOffsets, bStrLen, curA, eA, curB, eB, depth + 1)
+            ...diffLineRange(
+              aLines,
+              bLines,
+              aOffsets,
+              aStrLen,
+              bOffsets,
+              bStrLen,
+              curA,
+              eA,
+              curB,
+              eB,
+              depth + 1
+            )
           );
         }
         return splitHunks;
       }
     }
+    const beforeStart = aOffsets[sA].start;
+    const beforeEnd = aOffsets[eA - 1].end;
     const startOff = bOffsets[sB].start;
     const endOff = bOffsets[eB - 1].end;
     return [
@@ -599,6 +847,8 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
         changeKind: 'modified',
         beforeText: aLines.slice(sA, eA).join('\n'),
         afterText: bLines.slice(sB, eB).join('\n'),
+        beforeStart,
+        beforeEnd,
         afterStart: startOff,
         afterEnd: endOff,
         bLineStart: sB,
@@ -647,19 +897,27 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
   // Group consecutive non-eq ops (merging hunks separated by <= 1 blank/eq line to avoid fragmentation)
   const hunks = [];
   let k = 0;
+  let aCursor = sA;
+  let bCursor = sB;
   while (k < ops.length) {
     if (ops[k].type === 'eq') {
+      aCursor = ops[k].aIdx + 1;
+      bCursor = ops[k].bIdx + 1;
       k += 1;
       continue;
     }
-    const delLines = [];
+    const hunkStartACursor = aCursor;
+    const hunkStartBCursor = bCursor;
+    const delIndices = [];
     const insIndices = [];
     while (k < ops.length) {
       if (ops[k].type === 'del') {
-        delLines.push(aLines[ops[k].aIdx]);
+        delIndices.push(ops[k].aIdx);
+        aCursor = ops[k].aIdx + 1;
         k += 1;
       } else if (ops[k].type === 'ins') {
         insIndices.push(ops[k].bIdx);
+        bCursor = ops[k].bIdx + 1;
         k += 1;
       } else if (
         k + 1 < ops.length &&
@@ -667,15 +925,27 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
         !bLines[ops[k].bIdx].trim()
       ) {
         // Bridge single blank line between adjacent changes
-        delLines.push(aLines[ops[k].aIdx]);
+        delIndices.push(ops[k].aIdx);
         insIndices.push(ops[k].bIdx);
+        aCursor = ops[k].aIdx + 1;
+        bCursor = ops[k].bIdx + 1;
         k += 1;
       } else {
         break;
       }
     }
 
-    const bStartLine = insIndices.length > 0 ? insIndices[0] : Math.min(bLines.length, sB);
+    const aStartLine = delIndices.length > 0 ? delIndices[0] : Math.min(aLines.length, hunkStartACursor);
+    const aEndLine = delIndices.length > 0 ? delIndices[delIndices.length - 1] + 1 : aStartLine;
+    const beforeStart =
+      delIndices.length > 0
+        ? aOffsets[aStartLine].start
+        : aStartLine < aOffsets.length
+          ? aOffsets[aStartLine].start
+          : aStrLen;
+    const beforeEnd = delIndices.length > 0 ? aOffsets[aEndLine - 1].end : beforeStart;
+
+    const bStartLine = insIndices.length > 0 ? insIndices[0] : Math.min(bLines.length, hunkStartBCursor);
     const bEndLine = insIndices.length > 0 ? insIndices[insIndices.length - 1] + 1 : bStartLine;
     const afterStart =
       insIndices.length > 0
@@ -686,9 +956,11 @@ function diffLineRange(aLines, bLines, bOffsets, bStrLen, aStart, aEnd, bStart, 
     const afterEnd = insIndices.length > 0 ? bOffsets[bEndLine - 1].end : afterStart;
 
     hunks.push({
-      changeKind: delLines.length === 0 ? 'added' : insIndices.length === 0 ? 'removed' : 'modified',
-      beforeText: delLines.join('\n'),
+      changeKind: delIndices.length === 0 ? 'added' : insIndices.length === 0 ? 'removed' : 'modified',
+      beforeText: delIndices.map((idx) => aLines[idx]).join('\n'),
       afterText: insIndices.map((idx) => bLines[idx]).join('\n'),
+      beforeStart,
+      beforeEnd,
       afterStart,
       afterEnd,
       bLineStart: bStartLine,
@@ -711,6 +983,13 @@ export function diffTextHunks(beforeText, afterText) {
   const aLines = aStr ? aStr.split('\n') : [];
   const bLines = bStr ? bStr.split('\n') : [];
 
+  const aOffsets = [];
+  let aOff = 0;
+  for (const l of aLines) {
+    aOffsets.push({ start: aOff, end: aOff + l.length });
+    aOff += l.length + 1;
+  }
+
   const bOffsets = [];
   let off = 0;
   for (const l of bLines) {
@@ -718,7 +997,19 @@ export function diffTextHunks(beforeText, afterText) {
     off += l.length + 1;
   }
 
-  const hunks = diffLineRange(aLines, bLines, bOffsets, bStr.length, 0, aLines.length, 0, bLines.length, 0);
+  const hunks = diffLineRange(
+    aLines,
+    bLines,
+    aOffsets,
+    aStr.length,
+    bOffsets,
+    bStr.length,
+    0,
+    aLines.length,
+    0,
+    bLines.length,
+    0
+  );
   return hunks.flatMap((h) => {
     if (h.afterText.trim()) return [h];
     if (!h.beforeText.trim()) return [];
@@ -828,6 +1119,75 @@ function hasDistinctLiveChatUuids(pm, cm, chatMessageIds) {
 }
 
 const MIN_ROLLING_CARD_CHARS = 2400;
+const MOVING_CARD_MIN_LINES = 6;
+const MOVING_CARD_MIN_LEN_RATIO = 0.75;
+const MOVING_CARD_MIN_LINE_OVERLAP_PCT = 75;
+const MOVING_CARD_MIN_ORDERED_CHAR_SURVIVAL = 0.75;
+const MOVING_CARD_MAX_CHANGED_CHAR_RATIO = 0.25;
+
+function splitTrimmedNonEmptyLines(text) {
+  return String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+}
+
+function lineOverlapPctFromLines(linesA, linesB) {
+  const denom = Math.min(linesA.length, linesB.length);
+  if (denom <= 0) return 0;
+  const counts = new Map();
+  for (const line of linesA) counts.set(line, (counts.get(line) || 0) + 1);
+  let shared = 0;
+  for (const line of linesB) {
+    const left = counts.get(line) || 0;
+    if (left > 0) {
+      shared += 1;
+      counts.set(line, left - 1);
+    }
+  }
+  return Math.floor((shared * 100) / denom);
+}
+
+function lineOverlapPct(a, b) {
+  return lineOverlapPctFromLines(splitTrimmedNonEmptyLines(a), splitTrimmedNonEmptyLines(b));
+}
+
+function evaluateMovingCardContinuity(prevText, currText) {
+  if (typeof prevText !== 'string' || typeof currText !== 'string') return null;
+  const minLen = Math.min(prevText.length, currText.length);
+  const maxLen = Math.max(prevText.length, currText.length);
+  if (maxLen <= 0 || minLen < maxLen * MOVING_CARD_MIN_LEN_RATIO) return null;
+
+  const linesA = splitTrimmedNonEmptyLines(prevText);
+  const linesB = splitTrimmedNonEmptyLines(currText);
+  const minLines = Math.min(linesA.length, linesB.length);
+  const maxLines = Math.max(linesA.length, linesB.length);
+  if (minLines < MOVING_CARD_MIN_LINES || minLines < maxLines * MOVING_CARD_MIN_LEN_RATIO) {
+    return null;
+  }
+
+  if (lineOverlapPctFromLines(linesA, linesB) < MOVING_CARD_MIN_LINE_OVERLAP_PCT) return null;
+
+  const rawTextHunks = diffTextHunks(prevText, currText);
+  let removedChars = 0;
+  let addedChars = 0;
+  let maxSideChangedChars = 0;
+  for (const h of rawTextHunks) {
+    const bLen = String(h.beforeText || '').length;
+    const aLen = String(h.afterText || '').length;
+    removedChars += bLen;
+    addedChars += aLen;
+    maxSideChangedChars += Math.max(bLen, aLen);
+  }
+  const prevSurvived = Math.max(0, prevText.length - removedChars);
+  const currSurvived = Math.max(0, currText.length - addedChars);
+  if (
+    prevSurvived < prevText.length * MOVING_CARD_MIN_ORDERED_CHAR_SURVIVAL ||
+    currSurvived < currText.length * MOVING_CARD_MIN_ORDERED_CHAR_SURVIVAL ||
+    maxSideChangedChars > maxLen * MOVING_CARD_MAX_CHANGED_CHAR_RATIO
+  ) {
+    return null;
+  }
+
+  return { rawTextHunks };
+}
 
 // Cards immediately before the active turn can move as new chat arrives.
 // Match in order within the two gaps between partitioned chat turns.
@@ -868,24 +1228,6 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, 
     if (minLen <= 0) return;
     const pct = Math.floor((lcpLen(a, b) * 100) / minLen);
     missDiag.maxLcpPct = missDiag.maxLcpPct === null ? pct : Math.max(missDiag.maxLcpPct, pct);
-  };
-  const lineOverlapPct = (a, b) => {
-    const norm = (s) => s.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const linesA = norm(a);
-    const linesB = norm(b);
-    const denom = Math.min(linesA.length, linesB.length);
-    if (denom <= 0) return 0;
-    const counts = new Map();
-    for (const line of linesA) counts.set(line, (counts.get(line) || 0) + 1);
-    let shared = 0;
-    for (const line of linesB) {
-      const left = counts.get(line) || 0;
-      if (left > 0) {
-        shared += 1;
-        counts.set(line, left - 1);
-      }
-    }
-    return Math.floor((shared * 100) / denom);
   };
   const bumpMaxLineOverlap = (a, b) => {
     const pct = lineOverlapPct(a, b);
@@ -1057,13 +1399,27 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, omitted, prevStart, 
       if (missDiag) skippedStationary.add(prevIdx);
       continue;
     }
-    // A shared template header alone is insufficient.
+    // A shared template header alone is insufficient unless ordered content continuity is strong.
     const half = Math.floor(Math.min(prevMsg.content.length, currMsg.content.length) / 2);
+    let precomputedRawHunks = null;
+    let viaContinuityFallback = false;
     if (!currMsg.content.startsWith(prevMsg.content.slice(0, half))) {
-      if (missDiag) skippedHalfPrefix.push([prevIdx, currIdx]);
-      continue;
+      const continuity = evaluateMovingCardContinuity(prevMsg.content, currMsg.content);
+      if (!continuity) {
+        if (missDiag) skippedHalfPrefix.push([prevIdx, currIdx]);
+        continue;
+      }
+      precomputedRawHunks = continuity.rawTextHunks;
+      viaContinuityFallback = true;
     }
-    pairs.push({ prevIdx, currIdx, prevMsg, currMsg, shiftedTailOffset: curr.part.chatEnd - currIdx });
+    pairs.push({
+      prevIdx,
+      currIdx,
+      prevMsg,
+      currMsg,
+      shiftedTailOffset: curr.part.chatEnd - currIdx,
+      ...(precomputedRawHunks ? { precomputedRawHunks, viaContinuityFallback } : {}),
+    });
   }
   if (missDiag) recordMissDiag(before, after, skippedStationary, skippedHalfPrefix);
   return pairs;
@@ -1346,7 +1702,15 @@ function splitParagraphsPreserveTrim(text) {
 export function filterReorderedFrozenTailHunks(
   rawHunks,
   currText,
-  { baseText = '', slotNeg = 0, suppressRemovedFragments = false } = {}
+  {
+    baseText = '',
+    slotNeg = 0,
+    suppressRemovedFragments = false,
+    prevText = '',
+    preserveCrossSectionMoves = false,
+    prevSecIndex = null,
+    currSecIndex = null,
+  } = {}
 ) {
   const list = Array.isArray(rawHunks) ? rawHunks : [];
   if (list.length === 0) {
@@ -1361,6 +1725,28 @@ export function filterReorderedFrozenTailHunks(
     };
   }
 
+  const sectionAware = Boolean(
+    preserveCrossSectionMoves && typeof prevText === 'string' && prevText.length > 0
+  );
+  const resolvedPrevSecIndex = sectionAware ? prevSecIndex || buildSectionIndex(prevText) : null;
+  const resolvedCurrSecIndex = sectionAware ? currSecIndex || buildSectionIndex(currText) : null;
+  const resolveBlockSecKey = (doc, secIndex, hStart, hEnd, block) => {
+    if (!sectionAware || !secIndex || !block) return '';
+    const text = String(doc || '');
+    const start = Math.max(0, Number.isInteger(hStart) ? hStart : 0);
+    const end = Math.max(start, Number.isInteger(hEnd) ? hEnd : text.length);
+    const localIdx = text.slice(start, end).indexOf(block);
+    if (localIdx >= 0) {
+      return lookupSectionKey(secIndex, start + localIdx, start + localIdx + block.length);
+    }
+    const fallbackIdx = text.indexOf(block);
+    if (fallbackIdx >= 0 && text.indexOf(block, fallbackIdx + 1) < 0) {
+      return lookupSectionKey(secIndex, fallbackIdx, fallbackIdx + block.length);
+    }
+    return lookupSectionKey(secIndex, start, end);
+  };
+  const scopedKey = (secKey, text) => (secKey ? `${secKey}\0${text}` : text);
+
   // Pass 1: Build multiset of deleted paragraphs & long lines from `beforeText`
   const delParaCounts = new Map();
   const delLineCounts = new Map();
@@ -1369,13 +1755,21 @@ export function filterReorderedFrozenTailHunks(
     if (!before) continue;
     for (const para of splitParagraphsPreserveTrim(before)) {
       if (estimateTokens(para) >= MIN_REORDER_BLOCK_TOKENS) {
-        delParaCounts.set(para, (delParaCounts.get(para) || 0) + 1);
+        const key = scopedKey(
+          resolveBlockSecKey(prevText, resolvedPrevSecIndex, h.beforeStart, h.beforeEnd, para),
+          para
+        );
+        delParaCounts.set(key, (delParaCounts.get(key) || 0) + 1);
       }
     }
     for (const rawLine of before.split('\n')) {
       const line = rawLine.trim();
       if (estimateTokens(line) >= MIN_REORDER_BLOCK_TOKENS) {
-        delLineCounts.set(line, (delLineCounts.get(line) || 0) + 1);
+        const key = scopedKey(
+          resolveBlockSecKey(prevText, resolvedPrevSecIndex, h.beforeStart, h.beforeEnd, line),
+          line
+        );
+        delLineCounts.set(key, (delLineCounts.get(key) || 0) + 1);
       }
     }
   }
@@ -1408,31 +1802,37 @@ export function filterReorderedFrozenTailHunks(
   let baselineRefSavedTokens = 0;
   let removedFragmentChars = 0;
 
-  const consumeParaFromDel = (para) => {
-    const c = delParaCounts.get(para) || 0;
+  const consumeParaFromDel = (secKey, para) => {
+    const key = scopedKey(secKey, para);
+    const c = delParaCounts.get(key) || 0;
     if (c <= 0) return false;
-    delParaCounts.set(para, c - 1);
-    consumedParaCounts.set(para, (consumedParaCounts.get(para) || 0) + 1);
+    delParaCounts.set(key, c - 1);
+    consumedParaCounts.set(key, (consumedParaCounts.get(key) || 0) + 1);
     for (const rawLine of para.split('\n')) {
       const line = rawLine.trim();
       if (estimateTokens(line) >= MIN_REORDER_BLOCK_TOKENS) {
-        const lc = delLineCounts.get(line) || 0;
-        if (lc > 0) delLineCounts.set(line, lc - 1);
+        const lineKey = scopedKey(secKey, line);
+        const lc = delLineCounts.get(lineKey) || 0;
+        if (lc > 0) delLineCounts.set(lineKey, lc - 1);
       }
     }
     return true;
   };
 
-  const stripConsumedBeforeText = (rawBefore) => {
-    const beforeStr = String(rawBefore || '');
+  const stripConsumedBeforeText = (h) => {
+    const beforeStr = String(h?.beforeText || '');
     if (!beforeStr) return { text: '', stripped: false };
     const paras = splitParagraphsPreserveTrim(beforeStr);
     const keptParas = [];
     let stripped = false;
     for (const para of paras) {
       const paraTok = estimateTokens(para);
-      if (paraTok >= MIN_REORDER_BLOCK_TOKENS && (consumedParaCounts.get(para) || 0) > 0) {
-        consumedParaCounts.set(para, consumedParaCounts.get(para) - 1);
+      const paraKey = scopedKey(
+        resolveBlockSecKey(prevText, resolvedPrevSecIndex, h.beforeStart, h.beforeEnd, para),
+        para
+      );
+      if (paraTok >= MIN_REORDER_BLOCK_TOKENS && (consumedParaCounts.get(paraKey) || 0) > 0) {
+        consumedParaCounts.set(paraKey, consumedParaCounts.get(paraKey) - 1);
         stripped = true;
         continue;
       }
@@ -1442,8 +1842,12 @@ export function filterReorderedFrozenTailHunks(
       for (const rawLine of lines) {
         const line = rawLine.trim();
         const lineTok = estimateTokens(line);
-        if (lineTok >= MIN_REORDER_BLOCK_TOKENS && (consumedLineCounts.get(line) || 0) > 0) {
-          consumedLineCounts.set(line, consumedLineCounts.get(line) - 1);
+        const lineKey = scopedKey(
+          resolveBlockSecKey(prevText, resolvedPrevSecIndex, h.beforeStart, h.beforeEnd, line),
+          line
+        );
+        if (lineTok >= MIN_REORDER_BLOCK_TOKENS && (consumedLineCounts.get(lineKey) || 0) > 0) {
+          consumedLineCounts.set(lineKey, consumedLineCounts.get(lineKey) - 1);
           strippedLineInPara = true;
           stripped = true;
           continue;
@@ -1495,7 +1899,8 @@ export function filterReorderedFrozenTailHunks(
     for (let pIdx = 0; pIdx < paras.length; pIdx++) {
       const para = paras[pIdx];
       const paraTok = estimateTokens(para);
-      if (paraTok >= MIN_REORDER_BLOCK_TOKENS && consumeParaFromDel(para)) {
+      const secKey = resolveBlockSecKey(currText, resolvedCurrSecIndex, h.afterStart, h.afterEnd, para);
+      if (paraTok >= MIN_REORDER_BLOCK_TOKENS && consumeParaFromDel(secKey, para)) {
         reorderedSavedChars += para.length;
         reorderedSavedTokens += paraTok;
         matched[pIdx] = true;
@@ -1532,9 +1937,13 @@ export function filterReorderedFrozenTailHunks(
       for (const rawLine of lines) {
         const line = rawLine.trim();
         const lineTok = estimateTokens(line);
-        if (lineTok >= MIN_REORDER_BLOCK_TOKENS && (delLineCounts.get(line) || 0) > 0) {
-          delLineCounts.set(line, delLineCounts.get(line) - 1);
-          consumedLineCounts.set(line, (consumedLineCounts.get(line) || 0) + 1);
+        const lineKey = scopedKey(
+          resolveBlockSecKey(currText, resolvedCurrSecIndex, h.afterStart, h.afterEnd, line),
+          line
+        );
+        if (lineTok >= MIN_REORDER_BLOCK_TOKENS && (delLineCounts.get(lineKey) || 0) > 0) {
+          delLineCounts.set(lineKey, delLineCounts.get(lineKey) - 1);
+          consumedLineCounts.set(lineKey, (consumedLineCounts.get(lineKey) || 0) + 1);
           reorderedSavedChars += line.length;
           reorderedSavedTokens += lineTok;
           strippedLineInPara = true;
@@ -1569,7 +1978,7 @@ export function filterReorderedFrozenTailHunks(
   // genuine deletions (never truncating `beforeText` to `nextAfter.length`).
   for (const { h, nextAfter, strippedAfter } of staged) {
     if (h.changeKind === 'removed') {
-      const { text: nextBefore } = stripConsumedBeforeText(h.beforeText);
+      const { text: nextBefore } = stripConsumedBeforeText(h);
       if (!nextBefore) continue;
       if (suppressRemovedFragments) {
         removedFragmentChars += nextBefore.length;
@@ -1582,7 +1991,7 @@ export function filterReorderedFrozenTailHunks(
     const beforeRes =
       h.changeKind === 'added'
         ? { text: '', stripped: false }
-        : stripConsumedBeforeText(h.beforeText);
+        : stripConsumedBeforeText(h);
     const nextBefore = beforeRes.text;
 
     if (!nextAfter) {
@@ -2153,11 +2562,22 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     if (prevText === currText) continue;
 
     const isLargeRolling = currText.length >= MIN_ROLLING_CARD_CHARS;
-    const rawTextHunks = diffTextHunks(prevText, currText);
+    const rawTextHunks = sp.precomputedRawHunks ?? diffTextHunks(prevText, currText);
     let textHunks = rawTextHunks;
+    let prevSecIndex = null;
+    let currSecIndex = null;
     if (isLargeRolling) {
+      const preserveCrossSectionMoves = Boolean(sp.viaContinuityFallback);
+      if (preserveCrossSectionMoves && rawTextHunks.length > 0 && prevText.length > 0) {
+        prevSecIndex = buildSectionIndex(prevText);
+        currSecIndex = buildSectionIndex(currText);
+      }
       const filtered = filterReorderedFrozenTailHunks(rawTextHunks, currText, {
         suppressRemovedFragments: false,
+        prevText,
+        preserveCrossSectionMoves,
+        prevSecIndex,
+        currSecIndex,
       });
       textHunks = coalesceFrozenTailTextHunks(filtered.hunks, currText, 8);
     }
@@ -2187,13 +2607,49 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
               });
 
       const sectionCand = candidates.find((c) => c.level === 'L2_section') || candidates[0] || null;
-      const enclosingTag = sectionCand?.enclosingTag || null;
-      const enclosingHeading = sectionCand?.enclosingHeading || null;
-      const sectionIndex = Number.isInteger(sectionCand?.sectionIndex) ? sectionCand.sectionIndex : 0;
+      let enclosingTag = sectionCand?.enclosingTag || null;
+      let enclosingHeading = sectionCand?.enclosingHeading || null;
+      let sectionIndex = Number.isInteger(sectionCand?.sectionIndex) ? sectionCand.sectionIndex : 0;
       const matchedLorebook = matchLorebookHint(
         sectionCand?.text || th.afterText || th.beforeText,
         lorebookHints
       );
+      let removedCue = null;
+      if (th.changeKind === 'removed') {
+        prevSecIndex ??= buildSectionIndex(prevText);
+        const remHints = lookupSectionHints(prevSecIndex, th.beforeStart, th.beforeEnd);
+        enclosingTag = remHints.enclosingTag;
+        enclosingHeading = remHints.enclosingHeading;
+        sectionIndex = remHints.sectionIndex;
+        if (!matchedLorebook && !enclosingTag && !enclosingHeading) {
+          const firstLine = String(th.beforeText || '')
+            .split('\n')
+            .map((l) => l.trim())
+            .find(Boolean);
+          if (firstLine) {
+            removedCue = firstLine.replace(/`/g, "'").replace(/\s+/g, ' ').trim().slice(0, 60).trim();
+          }
+        }
+      } else {
+        currSecIndex ??= buildSectionIndex(currText);
+        const currHints = lookupSectionHints(currSecIndex, th.afterStart, th.afterEnd);
+        const currHintsHasSection = Boolean(currHints.enclosingTag || currHints.enclosingHeading);
+        const hasSectionFromCand = Boolean(enclosingTag || enclosingHeading);
+        const candSpan =
+          sectionCand && Number.isInteger(sectionCand.start) && Number.isInteger(sectionCand.end)
+            ? sectionCand.end - sectionCand.start
+            : Infinity;
+        const isSelfXmlTag = Boolean(
+          sectionCand?.enclosingTag &&
+            currHints.enclosingTag !== sectionCand.enclosingTag &&
+            candSpan <= Math.max(0, th.afterEnd - th.afterStart)
+        );
+        if (currHintsHasSection && (!hasSectionFromCand || currHints.span < candSpan || isSelfXmlTag)) {
+          enclosingTag = currHints.enclosingTag;
+          enclosingHeading = currHints.enclosingHeading;
+          sectionIndex = currHints.sectionIndex;
+        }
+      }
       const ctxBefore = currText.slice(Math.max(0, th.afterStart - 220), th.afterStart);
       const ctxAfter = currText.slice(th.afterEnd, Math.min(currText.length, th.afterEnd + 220));
 
@@ -2221,6 +2677,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
           enclosingHeading,
           sectionIndex,
           matchedLorebook,
+          ...(removedCue ? { removedCue } : {}),
           positionLabel: `Trailing-Slot -${sp.shiftedTailOffset} (${capitalizeRole(sp.currMsg.role)})`,
           stableKeySeed: `shifted_tail:${sp.shiftedTailOffset}:${sp.currMsg.role || 'user'}:${enclosingTag || enclosingHeading || matchedLorebook || `line${th.bLineStart}`}`,
         },
@@ -2631,13 +3088,18 @@ function coalesceFrozenTailTextHunks(textHunks, currText, maxHunks = 8) {
     }
   }
 
-  if (removedOnly.length > 0) {
+  if (removedOnly.length === 1) {
+    out.push(removedOnly[0]);
+  } else if (removedOnly.length > 1) {
     const firstRem = removedOnly[0];
     const lastRem = removedOnly[removedOnly.length - 1];
     out.push({
       changeKind: 'removed',
       beforeText: removedOnly.map((s) => s.beforeText).filter(Boolean).join('\n'),
       afterText: '',
+      ...(Number.isInteger(firstRem.beforeStart) && Number.isInteger(lastRem.beforeEnd)
+        ? { beforeStart: firstRem.beforeStart, beforeEnd: lastRem.beforeEnd }
+        : {}),
       afterStart: firstRem.afterStart,
       afterEnd: firstRem.afterStart,
       bLineStart: firstRem.bLineStart,

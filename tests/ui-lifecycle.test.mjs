@@ -384,7 +384,11 @@ test('v0.7.0-M8: storage quota recovery strips beforeLastTurn, evicts oldest oth
   const input = [{ role: 'user', content: 'first' }, { role: 'system', content: 'late-sys' }];
   const out = await ctrl.handleBeforeRequest(input, 'model');
   const mainLogs = await ctrl.getLogs();
-  assert.ok(mainLogs.some((e) => e.event === 'scope.save_failed'), 'saveScopeState error must be logged as scope.save_failed');
+  const saveFailedLog = mainLogs.find((e) => e.event === 'scope.save_failed');
+  assert.ok(saveFailedLog, 'saveScopeState error must be logged as scope.save_failed');
+  assert.equal(typeof saveFailedLog.details.room, 'number', 'scope.save_failed must log ephemeral numeric room id');
+  assert.ok(saveFailedLog.details.room >= 1, 'ephemeral numeric room id must be >= 1');
+  assert.doesNotMatch(String(saveFailedLog.details.room), /^[0-9a-f]{16}$/i);
   assert.ok(!mainLogs.some((e) => e.event === 'request.unhandled_fail_open'), 'must not fall into unhandled_fail_open');
   assert.ok(mainLogs.some((e) => e.event === 'request.baseline_created'), 'baseline_created must complete normally');
   assert.ok(Array.isArray(out) && out.length === 2);

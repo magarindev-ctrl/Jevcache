@@ -233,7 +233,9 @@ export function createJevcacheController(api, options = {}) {
       const init = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload, (k, v) => (omit.test(k) ? undefined : v)),
+        body: JSON.stringify(payload, (k, v) =>
+          omit.test(k) || (k === 'room' && typeof v === 'string') ? undefined : v
+        ),
         ...(abort ? { signal: abort.signal } : {}),
       };
       const deadline = new Promise((_, reject) => {
@@ -686,7 +688,7 @@ export function createJevcacheController(api, options = {}) {
           await storage
             .appendLog('warn', 'scope.save_failed', {
               v: VERSION,
-              room: hashText(key),
+              ...(typeof telemetry?.getRoomId === 'function' ? { room: telemetry.getRoomId(key) } : {}),
               error: redactString(err?.message || String(err)),
             })
             .catch(() => {});

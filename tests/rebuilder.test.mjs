@@ -7221,7 +7221,7 @@ test('v0.7.4-P3a: non-reroll auto_rebase paths emit sealedTailSystem when tail s
   assert.equal(rPost.diag.sealedTailSystem, 2);
 });
 
-test('v0.7.4-P3d: movingCardMiss reports maxLineOverlapPct on halfPrefixFail and omits it otherwise', async () => {
+test('v0.7.4-P3d: top-edited rolling card matches via continuity fallback while low-continuity halfPrefixFail reports maxLineOverlapPct', async () => {
   const chatIds = new Set(['a0', 'u1', 'a1', 'u2']);
   const a0 = { role: 'assistant', memo: 'a0', content: 'opening' };
   const u1 = { role: 'user', memo: 'u1', content: 'first turn' };
@@ -7248,7 +7248,7 @@ test('v0.7.4-P3d: movingCardMiss reports maxLineOverlapPct on halfPrefixFail and
     debugLogging: true,
     dynamicLorebookIsolation: false,
     tailOptimizationEnabled: false,
-    maxChangeRatio: 0.9,
+    maxChangeRatio: 0.3,
     maxDeltaTokens: 16000,
   };
   const r0 = await processRequestTurn({
@@ -7271,9 +7271,81 @@ test('v0.7.4-P3d: movingCardMiss reports maxLineOverlapPct on halfPrefixFail and
     evaluateJevFn: makeMockJev({ boundaryLevel: 'L4_message', sourceCategory: 'memory_summary' }),
     nowMs: 2000,
   });
-  assert.equal(r1.diag.movingCardMiss.halfPrefixFail, 1);
-  assert.ok(r1.diag.movingCardMiss.maxLcpPct < 20);
-  assert.equal(r1.diag.movingCardMiss.maxLineOverlapPct, Math.floor((22 * 100) / 24));
+  assert.notEqual(r1.reason, 'change_ratio_exceeded');
+  assert.equal(r1.diag.movingCardMiss, undefined);
+  assert.ok(r1.diag.changeRatio < 0.05, `expected small changeRatio, got ${r1.diag.changeRatio}`);
+
+  // Large ~40K-char top-edited moving card also avoids change_ratio_exceeded under default 0.30 threshold
+  const largeSharedLines = Array.from(
+    { length: 40 },
+    (_, i) => `Large body line ${i}: ` + String.fromCharCode(65 + (i % 26)).repeat(950)
+  );
+  const largeOld = {
+    role: 'system',
+    content: [...sharedHeadLines, 'Edited A: LARGE-OLD-1', 'Edited B: LARGE-OLD-2', ...largeSharedLines].join('\n'),
+  };
+  const largeNew = {
+    role: 'system',
+    content: [...sharedHeadLines, 'Edited A: LARGE-NEW-1', 'Edited B: LARGE-NEW-2', ...largeSharedLines].join('\n'),
+  };
+  const l0 = await processRequestTurn({
+    scopeKey: 'v0717-p2-large-card',
+    currRawMessages: [{ role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) }, a0, largeOld, u1],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ boundaryLevel: 'L4_message', sourceCategory: 'memory_summary' }),
+    nowMs: 1000,
+  });
+  const l1 = await processRequestTurn({
+    scopeKey: 'v0717-p2-large-card',
+    currRawMessages: [{ role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) }, a0, u1, a1, largeNew, u2],
+    prevScopeState: l0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ boundaryLevel: 'L4_message', sourceCategory: 'memory_summary' }),
+    nowMs: 2000,
+  });
+  assert.notEqual(l1.reason, 'change_ratio_exceeded');
+  assert.equal(l1.diag.movingCardMiss, undefined);
+  assert.ok(l1.diag.changeRatio < 0.02, `expected tiny changeRatio, got ${l1.diag.changeRatio}`);
+
+  // Genuinely low-continuity card (8/24 shared lines = 33%) still reports halfPrefixFail + maxLineOverlapPct
+  const lowSharedTail = Array.from({ length: 6 }, (_, i) => `Shared tail ${i}: ` + 'S'.repeat(110));
+  const lowOld = {
+    role: 'system',
+    content: [...sharedHeadLines, ...Array.from({ length: 16 }, (_, i) => `Old line ${i}: ` + 'O'.repeat(110)), ...lowSharedTail].join('\n'),
+  };
+  const lowNew = {
+    role: 'system',
+    content: [...sharedHeadLines, ...Array.from({ length: 16 }, (_, i) => `New line ${i}: ` + 'N'.repeat(110)), ...lowSharedTail].join('\n'),
+  };
+  const lowSettings = { ...settings, maxChangeRatio: 0.9 };
+  const lw0 = await processRequestTurn({
+    scopeKey: 'v074-p3d-low-continuity',
+    currRawMessages: [{ role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) }, a0, lowOld, u1],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: lowSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ boundaryLevel: 'L4_message', sourceCategory: 'memory_summary' }),
+    nowMs: 1000,
+  });
+  const lw1 = await processRequestTurn({
+    scopeKey: 'v074-p3d-low-continuity',
+    currRawMessages: [{ role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) }, a0, u1, a1, lowNew, u2],
+    prevScopeState: lw0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: lowSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev({ boundaryLevel: 'L4_message', sourceCategory: 'memory_summary' }),
+    nowMs: 2000,
+  });
+  assert.equal(lw1.diag.movingCardMiss.halfPrefixFail, 1);
+  assert.ok(lw1.diag.movingCardMiss.maxLcpPct < 20);
+  assert.equal(lw1.diag.movingCardMiss.maxLineOverlapPct, Math.floor((8 * 100) / 24));
 
   // Without halfPrefixFail (head mismatch), maxLineOverlapPct is omitted
   const headOld = { role: 'system', content: 'HEAD-OLD-'.repeat(20) + 'A'.repeat(2600) };
@@ -7283,7 +7355,7 @@ test('v0.7.4-P3d: movingCardMiss reports maxLineOverlapPct on halfPrefixFail and
     currRawMessages: [{ role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) }, a0, headOld, u1],
     prevScopeState: null,
     chatMessageIds: chatIds,
-    settings,
+    settings: lowSettings,
     apiKey: 'sk-or-v1-test',
     evaluateJevFn: makeMockJev({ boundaryLevel: 'L4_message', sourceCategory: 'memory_summary' }),
     nowMs: 1000,
@@ -7293,7 +7365,7 @@ test('v0.7.4-P3d: movingCardMiss reports maxLineOverlapPct on halfPrefixFail and
     currRawMessages: [{ role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) }, a0, u1, a1, headNew, u2],
     prevScopeState: h0.nextScopeState,
     chatMessageIds: chatIds,
-    settings,
+    settings: lowSettings,
     apiKey: 'sk-or-v1-test',
     evaluateJevFn: makeMockJev({ boundaryLevel: 'L4_message', sourceCategory: 'memory_summary' }),
     nowMs: 2000,
@@ -7301,6 +7373,137 @@ test('v0.7.4-P3d: movingCardMiss reports maxLineOverlapPct on halfPrefixFail and
   assert.equal(h1.diag.movingCardMiss.headMismatch, 1);
   assert.equal(h1.diag.movingCardMiss.halfPrefixFail, undefined);
   assert.equal(h1.diag.movingCardMiss.maxLineOverlapPct, undefined);
+});
+
+test('v0.7.17-M1/M2: cross-section quest move preserves removal/addition across turns and FIFO update names the specific expired entry', async () => {
+  const { DELTA_MSG_NAME } = await import('../src/scope.js');
+  const a0 = { role: 'assistant', memo: 'a0', content: 'opening' };
+  const u1 = { role: 'user', memo: 'u1', content: 'start' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply' };
+  const u2 = { role: 'user', memo: 'u2', content: 'next' };
+  const a2 = { role: 'assistant', memo: 'a2', content: 'another reply' };
+  const u3 = { role: 'user', memo: 'u3', content: 'go' };
+  const chatIds = new Set(['a0', 'u1', 'a1', 'u2', 'a2', 'u3']);
+  const staticSys = {
+    role: 'system',
+    content: 'You are a storyteller. Maintain continuity and respect the relevant details of the story. '.repeat(33),
+  };
+  const head =
+    '# Long-term Memory\n' +
+    'Session instructions: Use this archive to track the party and its quests as they move through the region. '.repeat(3);
+  const bodyLines = Array.from(
+    { length: 30 },
+    (_, i) =>
+      `Day ${i + 1}. The group negotiated a price for the next voyage and returned to the north gate for inspection. The guard noted the safe return of all the crew in the notebook.`
+  );
+  const body = bodyLines.join('\n');
+  const quest =
+    '- Retrieve the surveyor’s notes from the library and bring them back to the navigator at the port.';
+  const q2 =
+    '- Ask the captain about the mysterious ship that passed through the bay last week.';
+  const q3 =
+    '- Pick up the shipment of rare medicines from the apothecary outside the city walls.';
+  const makeRelocateJev = (counter) => async ({ hunks }) => {
+    counter.calls += 1;
+    return {
+      ok: true,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.94,
+        boundaryLevel: h.candidates[0]?.level || 'L4_message',
+        boundaryConfidence: 0.95,
+        sourceCategory: 'memory_summary',
+        sourceConfidence: 0.95,
+        contradictionProb: 0.15,
+        priorityScore: 1.8,
+      })),
+      callCount: 1,
+    };
+  };
+
+  // M1: Cross-section quest move (## Active Quests -> ## Completed Quests) across 3 turns, both debug modes
+  const questOld = [head, '## Active Quests', quest, q2, '## Completed Quests', q3, '## Journal', body].join('\n');
+  const questNew = [head, '## Active Quests', q2, '## Completed Quests', quest, q3, '## Journal', body].join('\n');
+  for (const debugLogging of [true, false]) {
+    const counter = { calls: 0 };
+    const settings = { ...DEFAULT_SETTINGS, debugLogging };
+    const r0 = await processRequestTurn({
+      scopeKey: `v0717-m1-${debugLogging}`,
+      currRawMessages: [staticSys, a0, { role: 'system', content: questOld }, u1],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeRelocateJev(counter),
+      nowMs: 1000,
+    });
+    const r1 = await processRequestTurn({
+      scopeKey: `v0717-m1-${debugLogging}`,
+      currRawMessages: [staticSys, a0, u1, a1, { role: 'system', content: questNew }, u2],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeRelocateJev(counter),
+      nowMs: 2000,
+    });
+    assert.notEqual(r1.outcome, 'fast_path', 'cross-section quest move must not silently collapse to fast_path');
+    assert.equal(counter.calls, 1, 'must invoke JEV for cross-section quest move');
+    const delta1 = r1.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+    assert.match(delta1, /일부 항목 제거됨: .*Active Quests/);
+    assert.ok(delta1.includes(quest), 'delta must include moved quest text');
+    assert.match(delta1, /Completed Quests/);
+
+    const r2 = await processRequestTurn({
+      scopeKey: `v0717-m1-${debugLogging}`,
+      currRawMessages: [staticSys, a0, u1, a1, u2, a2, { role: 'system', content: questNew }, u3],
+      prevScopeState: r1.nextScopeState,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeRelocateJev(counter),
+      nowMs: 3000,
+    });
+    const emitted2 = r2.messages.map((m) => m.content).join('\n');
+    assert.match(emitted2, /Completed Quests/);
+    assert.ok(emitted2.includes(quest), 'turn 2 must preserve completed quest delta');
+  }
+
+  // M2: FIFO rolling update drops Day 1 and appends Day 31 -> low change ratio, names Day 1, no unqualified whole-card notice
+  const fifoOld = [head, ...bodyLines].join('\n');
+  const fifoNew = [
+    head,
+    ...bodyLines.slice(1),
+    'Day 31. The group boarded the ship in time to leave on the morning tide.',
+  ].join('\n');
+  const fifoCounter = { calls: 0 };
+  const f0 = await processRequestTurn({
+    scopeKey: 'v0717-m2-fifo',
+    currRawMessages: [staticSys, a0, { role: 'system', content: fifoOld }, u1],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeRelocateJev(fifoCounter),
+    nowMs: 1000,
+  });
+  const f1 = await processRequestTurn({
+    scopeKey: 'v0717-m2-fifo',
+    currRawMessages: [staticSys, a0, u1, a1, { role: 'system', content: fifoNew }, u2],
+    prevScopeState: f0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeRelocateJev(fifoCounter),
+    nowMs: 2000,
+  });
+  assert.notEqual(f1.reason, 'change_ratio_exceeded');
+  assert.ok(f1.diag.changeRatio < 0.1, `expected low changeRatio, got ${f1.diag.changeRatio}`);
+  const fifoDelta = f1.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+  assert.ok(fifoDelta.includes('Day 31.'), 'delta must include newly appended Day 31 entry');
+  assert.match(fifoDelta, /이전 컨텍스트의 일부 항목 제거됨: [^\n]*Long-term Memory[^\n]*\nDay 1\./);
+  assert.doesNotMatch(fifoDelta, /이전 컨텍스트에서 제거\/비활성화됨: 기억·요약 · Trailing-Slot -1 \(System\)/);
 });
 
 test('v0.7.5-P1: isolated dynamic-lorebook 401 short-circuits Call #2, suppresses upgrade oscillation during 5m cooldown, handles probe 401, and recovers cleanly', async () => {
@@ -11334,6 +11537,318 @@ test('v0.7.16: past_chat_deleted emits zero-PII deleteDiag across rewritten_hist
     missingCount: 1,
     disabledCount: 1,
   });
+});
+
+test('v0.7.17-R2: multi-removal collision fix, section-scoped content-hash ref fix, and innermost destination labels', async () => {
+  const { DELTA_MSG_NAME } = await import('../src/scope.js');
+  const a0 = { role: 'assistant', memo: 'a0', content: 'opening' };
+  const u1 = { role: 'user', memo: 'u1', content: 'turn 1' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply 1' };
+  const u2 = { role: 'user', memo: 'u2', content: 'turn 2' };
+  const a2 = { role: 'assistant', memo: 'a2', content: 'reply 2' };
+  const u3 = { role: 'user', memo: 'u3', content: 'turn 3' };
+  const chatIds = new Set(['a0', 'u1', 'a1', 'u2', 'a2', 'u3']);
+  const staticSys = {
+    role: 'system',
+    content: 'You are a storyteller. Maintain continuity and respect the relevant details of the story. '.repeat(33),
+  };
+  const makeRelocateJev = () => async ({ hunks }) => ({
+    ok: true,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.94,
+      boundaryLevel: h.candidates[0]?.level || 'L4_message',
+      boundaryConfidence: 0.95,
+      sourceCategory: 'memory_summary',
+      sourceConfidence: 0.95,
+      contradictionProb: 0.15,
+      priorityScore: 1.8,
+    })),
+    callCount: 1,
+  });
+  const filler = (label, n) =>
+    Array.from(
+      { length: n },
+      (_, i) => `- ${label} ${i + 1}: Routine archive entry recording the patrol route and lantern count.`
+    ).join('\n');
+
+  // MAJOR #1: Removing two non-adjacent items from ## Inventory must emit BOTH removals and persist cleanly
+  const invHead =
+    '# Inventory Archive\n' +
+    'Session note: Track carried equipment accurately across every chapter of the journey. '.repeat(3);
+  const invItem1 = '- Brass key engraved with the harbor lighthouse crest and salt tarnish.';
+  const invItem2 = '- Bottle of red ink stoppered with beeswax inside a leather satchel.';
+  const invMid = filler('Pack', 14);
+  const invOld = [invHead, '## Inventory', invItem1, invMid, invItem2, '## Journal', filler('Day', 20)].join('\n');
+  const invNew = [invHead, '## Inventory', invMid, '## Journal', filler('Day', 20)].join('\n');
+  const m0 = await processRequestTurn({
+    scopeKey: 'v0717-r2-major1',
+    currRawMessages: [staticSys, a0, { role: 'system', content: invOld }, u1],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeRelocateJev(),
+    nowMs: 1000,
+  });
+  const m1 = await processRequestTurn({
+    scopeKey: 'v0717-r2-major1',
+    currRawMessages: [staticSys, a0, u1, a1, { role: 'system', content: invNew }, u2],
+    prevScopeState: m0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeRelocateJev(),
+    nowMs: 2000,
+  });
+  const m1Delta = m1.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+  assert.ok(m1Delta.includes('Brass key'), 'first removed inventory item must be present');
+  assert.ok(m1Delta.includes('Bottle of red ink'), 'second removed inventory item must not be dropped by blockKey collision');
+  const m2 = await processRequestTurn({
+    scopeKey: 'v0717-r2-major1',
+    currRawMessages: [staticSys, a0, u1, a1, u2, a2, { role: 'system', content: invNew }, u3],
+    prevScopeState: m1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeRelocateJev(),
+    nowMs: 3000,
+  });
+  const m2All = m2.messages.map((m) => m.content).join('\n');
+  assert.ok(m2All.includes('Brass key') && m2All.includes('Bottle of red ink'), 'both removals must persist into Turn 2');
+
+  // MAJOR #2: Long (~59-token) quest added in Turn 1 under ## Active Quests, moved verbatim in Turn 2 to ## Completed Quests
+  const longQuest =
+    '- Recover the stolen astronomical brass ledger from the flooded vault beneath the old cathedral before the equinox tide rises, verify every star chart against the navigator seal, and deliver the intact satchel directly to the port master waiting inside the north lighthouse watchtower.';
+  const cardHead =
+    'Session instructions: Use this archive to track the party and its quests as they move through the region. '.repeat(3);
+  const qHead = `# Campaign Ledger\n${cardHead}`;
+  const qJournal = '## Journal\n' + filler('Entry', 24);
+  const qBase = [qHead, '## Active Quests', filler('Act', 5), '## Completed Quests', filler('Done', 5), qJournal].join('\n');
+  const qTurn1 = [qHead, '## Active Quests', longQuest, filler('Act', 5), '## Completed Quests', filler('Done', 5), qJournal].join('\n');
+  const qTurn2 = [qHead, '## Active Quests', filler('Act', 5), '## Completed Quests', longQuest, filler('Done', 5), qJournal].join('\n');
+
+  const q0 = await processRequestTurn({
+    scopeKey: 'v0717-r2-major2',
+    currRawMessages: [staticSys, a0, { role: 'system', content: qBase }, u1],
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeRelocateJev(),
+    nowMs: 1000,
+  });
+  const q1 = await processRequestTurn({
+    scopeKey: 'v0717-r2-major2',
+    currRawMessages: [staticSys, a0, u1, a1, { role: 'system', content: qTurn1 }, u2],
+    prevScopeState: q0.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeRelocateJev(),
+    nowMs: 2000,
+  });
+  const q1Delta = q1.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+  assert.ok(q1Delta.includes('Active Quests') && q1Delta.includes('astronomical brass ledger'));
+
+  const q2 = await processRequestTurn({
+    scopeKey: 'v0717-r2-major2',
+    currRawMessages: [staticSys, a0, u1, a1, u2, a2, { role: 'system', content: qTurn2 }, u3],
+    prevScopeState: q1.nextScopeState,
+    chatMessageIds: chatIds,
+    settings: DEFAULT_SETTINGS,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeRelocateJev(),
+    nowMs: 3000,
+  });
+  const q2Delta = q2.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1)?.content || '';
+  assert.match(q2Delta, /turn="2"/, 'expected Turn 2 delta envelope');
+  assert.match(q2Delta, /일부 항목 제거됨: .*Active Quests/);
+  assert.match(q2Delta, /origin="Completed Quests/, 'Turn 2 must emit destination entry under Completed Quests');
+  assert.doesNotMatch(q2Delta, /Still active \(unchanged\):[^\n]*Active Quests/, 'cross-section move must NOT collapse into Still active (unchanged)');
+  assert.ok(q2Delta.includes('astronomical brass ledger'));
+
+  // MAJOR #3 (e2e): Destination labels survive for [Completed], large ## Completed Quests, large <completed>, and <memory>-wrapped ## Completed Quests
+  const shortQuest = '- Escort the cartographer across the basalt causeway before the lantern convoy departs at dusk.';
+  const dstCases = [
+    {
+      name: 'bracket',
+      prev: `${cardHead}\n[Active]\n${shortQuest}\n${filler('Active', 22)}\n[Completed]\n${filler('Done', 22)}`,
+      curr: `${cardHead}\n[Active]\n${filler('Active', 22)}\n[Completed]\n${shortQuest}\n${filler('Done', 22)}`,
+      expectedOrigin: 'origin="Completed / ',
+      expectedRem: /일부 항목 제거됨: .*Active/,
+    },
+    {
+      name: 'large-md',
+      prev: `# Archive\n${cardHead}\n## Active Quests\n${shortQuest}\n${filler('Active', 45)}\n## Completed Quests\n${filler('Done', 45)}`,
+      curr: `# Archive\n${cardHead}\n## Active Quests\n${filler('Active', 45)}\n## Completed Quests\n${shortQuest}\n${filler('Done', 45)}`,
+      expectedOrigin: 'origin="Completed Quests / ',
+      expectedRem: /일부 항목 제거됨: .*Active Quests/,
+    },
+    {
+      name: 'large-xml',
+      prev: `<archive>\n${cardHead}\n<active>\n${shortQuest}\n${filler('Active', 45)}\n</active>\n<completed>\n${filler('Done', 45)}\n</completed>\n</archive>`,
+      curr: `<archive>\n${cardHead}\n<active>\n${filler('Active', 45)}\n</active>\n<completed>\n${shortQuest}\n${filler('Done', 45)}\n</completed>\n</archive>`,
+      expectedOrigin: 'origin="&lt;completed&gt; / ',
+      expectedRem: /일부 항목 제거됨: .*<active>/,
+    },
+    {
+      name: 'wrapped-md',
+      prev: `<memory>\n${cardHead}\n## Active Quests\n${shortQuest}\n${filler('Active', 22)}\n## Completed Quests\n${filler('Done', 22)}\n</memory>`,
+      curr: `<memory>\n${cardHead}\n## Active Quests\n${filler('Active', 22)}\n## Completed Quests\n${shortQuest}\n${filler('Done', 22)}\n</memory>`,
+      expectedOrigin: 'origin="Completed Quests / ',
+      expectedRem: /일부 항목 제거됨: .*Active Quests/,
+    },
+  ];
+
+  for (const c of dstCases) {
+    const d0 = await processRequestTurn({
+      scopeKey: `v0717-r2-major3-${c.name}`,
+      currRawMessages: [staticSys, a0, { role: 'system', content: c.prev }, u1],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings: DEFAULT_SETTINGS,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeRelocateJev(),
+      nowMs: 1000,
+    });
+    const d1 = await processRequestTurn({
+      scopeKey: `v0717-r2-major3-${c.name}`,
+      currRawMessages: [staticSys, a0, u1, a1, { role: 'system', content: c.curr }, u2],
+      prevScopeState: d0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings: DEFAULT_SETTINGS,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeRelocateJev(),
+      nowMs: 2000,
+    });
+    const d1Delta = d1.messages.find((m) => m.name === DELTA_MSG_NAME)?.content || '';
+    assert.match(d1Delta, c.expectedRem, `${c.name}: removal label mismatch`);
+    assert.ok(d1Delta.includes(c.expectedOrigin), `${c.name}: expected ${c.expectedOrigin} in delta:\n${d1Delta}`);
+    assert.ok(d1Delta.includes(shortQuest), `${c.name}: moved quest text missing`);
+  }
+});
+
+test('v0.7.17-R3: direct ledger-key reuse checks sectionOrigin for same-ordinal XML <entry> moves', async () => {
+  const { DELTA_MSG_NAME } = await import('../src/scope.js');
+  const a0 = { role: 'assistant', memo: 'a0', content: 'opening' };
+  const u1 = { role: 'user', memo: 'u1', content: 'turn 1' };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'reply 1' };
+  const u2 = { role: 'user', memo: 'u2', content: 'turn 2' };
+  const a2 = { role: 'assistant', memo: 'a2', content: 'reply 2' };
+  const u3 = { role: 'user', memo: 'u3', content: 'turn 3' };
+  const a3 = { role: 'assistant', memo: 'a3', content: 'reply 3' };
+  const u4 = { role: 'user', memo: 'u4', content: 'turn 4' };
+  const chatIds = new Set(['a0', 'u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const staticSys = {
+    role: 'system',
+    content: 'You are a storyteller. Maintain continuity and respect the relevant details of the story. '.repeat(33),
+  };
+  const head =
+    '# Long-term Memory\n' +
+    'Session instructions: Use this archive to track the party and its quests as they move through the region. '.repeat(3);
+  const body = Array.from(
+    { length: 30 },
+    (_, i) =>
+      `Day ${i + 1}. The group negotiated a price for the next voyage and returned to the north gate for inspection. The guard noted the safe return of all the crew in the notebook.`
+  ).join('\n');
+  const q2 =
+    '- Ask the captain about the mysterious ship that passed through the bay last week.';
+  const q3 =
+    '- Pick up the shipment of rare medicines from the apothecary outside the city walls.';
+  const longQuest =
+    '- Retrieve the surveyor’s notes from the library and bring them back to the navigator at the port. The surveyor mentioned a second set of notes hidden in a locked desk in the captain’s quarters. Bring the matching brass key.';
+  const entry = (t) => `<entry>${t}</entry>`;
+  const makeBoard = (phase) =>
+    [
+      head,
+      '<memory>',
+      '<active>',
+      entry(q2),
+      ...(phase === 1 ? [entry(longQuest)] : []),
+      '</active>',
+      '<completed>',
+      ...(phase === 2 ? [entry(longQuest)] : []),
+      entry(q3),
+      '</completed>',
+      '</memory>',
+      '## Journal',
+      body,
+    ].join('\n');
+
+  const makeL2RelocateJev = () => async ({ hunks }) => ({
+    ok: true,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.96,
+      boundaryLevel: h.candidates.find((c) => c.level === 'L2_section')?.level || h.candidates[0]?.level || 'L4_message',
+      boundaryConfidence: 0.95,
+      sourceCategory: 'memory_summary',
+      sourceConfidence: 0.95,
+      contradictionProb: 0.15,
+      priorityScore: 1.8,
+    })),
+    callCount: 1,
+  });
+
+  for (const debugLogging of [true, false]) {
+    const settings = { ...DEFAULT_SETTINGS, debugLogging };
+    const r0 = await processRequestTurn({
+      scopeKey: `v0717-r3-xml-ord-${debugLogging}`,
+      currRawMessages: [staticSys, a0, { role: 'system', content: makeBoard(0) }, u1],
+      prevScopeState: null,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeL2RelocateJev(),
+      nowMs: 1000,
+    });
+    const r1 = await processRequestTurn({
+      scopeKey: `v0717-r3-xml-ord-${debugLogging}`,
+      currRawMessages: [staticSys, a0, u1, a1, { role: 'system', content: makeBoard(1) }, u2],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeL2RelocateJev(),
+      nowMs: 2000,
+    });
+    const d1 = r1.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1)?.content || '';
+    assert.ok(d1.includes('origin="&lt;active&gt; / '), `turn 1 origin mismatch (debug=${debugLogging}):\n${d1}`);
+    assert.ok(d1.includes(longQuest), `turn 1 missing quest text (debug=${debugLogging})`);
+
+    const r2 = await processRequestTurn({
+      scopeKey: `v0717-r3-xml-ord-${debugLogging}`,
+      currRawMessages: [staticSys, a0, u1, a1, u2, a2, { role: 'system', content: makeBoard(2) }, u3],
+      prevScopeState: r1.nextScopeState,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeL2RelocateJev(),
+      nowMs: 3000,
+    });
+    const d2 = r2.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1)?.content || '';
+    assert.match(d2, /일부 항목 제거됨: .*<active>/, `turn 2 must report removal from <active> (debug=${debugLogging})`);
+    assert.ok(d2.includes('origin="&lt;completed&gt; / '), `turn 2 must emit <completed> destination (debug=${debugLogging}):\n${d2}`);
+    assert.ok(d2.includes('supersedes="T1-1"'), `turn 2 must supersede T1-1 (debug=${debugLogging}):\n${d2}`);
+    assert.ok(d2.includes(longQuest), `turn 2 missing moved quest text (debug=${debugLogging})`);
+    assert.doesNotMatch(d2, /Still active \(unchanged\)/, `turn 2 must NOT collapse into Still active (debug=${debugLogging})`);
+
+    const r3 = await processRequestTurn({
+      scopeKey: `v0717-r3-xml-ord-${debugLogging}`,
+      currRawMessages: [staticSys, a0, u1, a1, u2, a2, u3, a3, { role: 'system', content: makeBoard(2) }, u4],
+      prevScopeState: r2.nextScopeState,
+      chatMessageIds: chatIds,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeL2RelocateJev(),
+      nowMs: 4000,
+    });
+    const d3 = r3.messages.filter((m) => m.name === DELTA_MSG_NAME).at(-1)?.content || '';
+    assert.equal(d3, d2, `turn 3 must preserve turn 2 delta cleanly (debug=${debugLogging})`);
+  }
 });
 
 

@@ -493,6 +493,44 @@ test('failed telemetry match keeps the original rebase pattern and usage reason'
   assert.equal(sent[0].logs[0].details.reason, 'no_matching_fetch_log');
 });
 
+test('v0.7.17-m4: upload serialization strips legacy string room hashes while retaining numeric room IDs', async () => {
+  const { STORAGE_KEYS, hashText } = await import('../src/config.js');
+  const legacyHash = hashText('char:demo:chat:legacy-room');
+  const logs = [
+    {
+      time: '2026-12-24T01:00:00.000Z',
+      severity: 'warn',
+      event: 'scope.save_failed',
+      details: { v: '0.7.16', room: legacyHash },
+    },
+    {
+      time: '2026-12-25T01:00:00.000Z',
+      severity: 'warn',
+      event: 'scope.save_failed',
+      details: { v: '0.7.17', room: 1 },
+    },
+  ];
+  let uploadedRaw = '';
+  let uploaded = null;
+  const ctrl = createJevcacheController({
+    pluginStorage: {
+      getItem: (k) => (k === STORAGE_KEYS.logs ? logs : null),
+      setItem: () => true,
+    },
+    nativeFetch: async (_url, init) => {
+      uploadedRaw = init.body;
+      uploaded = JSON.parse(init.body);
+      return { ok: true, status: 201 };
+    },
+  });
+  const res = await ctrl.uploadLogs();
+  assert.equal(res.ok, true);
+  assert.equal(uploadedRaw.includes(legacyHash), false, 'legacy 16-hex room hash must be stripped on upload');
+  assert.equal(Object.hasOwn(uploaded.logs[0].details, 'room'), false);
+  assert.equal(uploaded.logs[1].details.room, 1);
+  await ctrl.disposeTelemetry();
+});
+
 test('manual reset discards a pending pattern before the next baseline', async () => {
   const { ctrl, send, toggle, sent } = await rebasePair('granted', 'consecutive');
   assert.equal(ctrl.getTelemetryStatus().pendingAttempts, 1);
