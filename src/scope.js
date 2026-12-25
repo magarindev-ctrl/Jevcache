@@ -611,6 +611,35 @@ export function detectShiftedPostSuffix(prevRawMessages, currRawMessages, chatMe
     }
   }
 
+  // A newly surfaced `[Start a new chat]` marker (optionally accompanied by pre-chat memory/RAG
+  // cards) shifts the retained DB-backed chat right by `growth`. Never mistake that shifted
+  // conversation for a trailing post-chat suffix.
+  const growth = currLen - prevLen;
+  if (prevNewChatIdx < 0 && growth >= 1 && chatMessageIds?.size > 0) {
+    const currNewChatIdx = curr.findIndex(isNewChatMarker);
+    if (currNewChatIdx >= 0 && currNewChatIdx < currLen - 1) {
+      const prevStart = currNewChatIdx + 1 - growth;
+      let matchedDbTurns = 0;
+      let allDbAligned = true;
+      for (let pIdx = Math.max(0, prevStart); pIdx < prevLen; pIdx++) {
+        const pm = prev[pIdx];
+        const cm = curr[pIdx + growth];
+        const pmIsDb = Boolean(typeof pm?.memo === 'string' && chatMessageIds.has(pm.memo));
+        const cmIsDb = Boolean(typeof cm?.memo === 'string' && chatMessageIds.has(cm.memo));
+        if (pmIsDb || cmIsDb) {
+          if (!pmIsDb || !cmIsDb || pm.memo !== cm.memo) {
+            allDbAligned = false;
+            break;
+          }
+          matchedDbTurns += 1;
+        }
+      }
+      if (allDbAligned && matchedDbTurns >= 2) {
+        return { postCount: 0, exactMatchCount: 0 };
+      }
+    }
+  }
+
   const maxScan = Math.min(12, prevLen - 1 - Math.max(0, prevNewChatIdx));
   let k = 0;
   let exactMatchCount = 0;
@@ -2480,6 +2509,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     currChatCount: 0,
     firstTrimmedPrevIdx: -1,
     currSlidingStartIdx: -1,
+    deleteDiag: null,
   };
   if (!Array.isArray(prevRawMessages) || !Array.isArray(currRawMessages)) {
     return empty;
@@ -2609,6 +2639,43 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
   let growingMarkerShift = false;
   let anonOpeningMutated = false;
   let firstTrimmedPrevIdx = -1;
+  const midDeleteSamples = [];
+
+  const recordMidDelete = (branch, pe, pos, storeStatus) => {
+    if (midDeleteSamples.length >= 4) return;
+    const idKind = !pe
+      ? 'memo'
+      : pe.id.startsWith('anon:')
+        ? 'anon'
+        : pe.id.startsWith('idx:')
+          ? 'idx'
+          : 'memo';
+    const role = pe?.msg?.role || null;
+    const posFromEnd = pos >= 0 ? prevEntries.length - 1 - pos : -1;
+    const prevSurvived = pos > 0 ? currById.has(prevEntries[pos - 1].id) : null;
+    const nextSurvived =
+      pos >= 0 && pos + 1 < prevEntries.length ? currById.has(prevEntries[pos + 1].id) : null;
+    const samePosCand =
+      pos >= 0 && pos < currEntries.length && prevEntries.length === currEntries.length
+        ? currEntries[pos]
+        : pos === prevEntries.length - 1
+          ? currEntries.at(-1)
+          : null;
+    const replacedAtPos = Boolean(
+      pe && samePosCand && !prevById.has(samePosCand.id) && samePosCand.msg?.role === role
+    );
+    midDeleteSamples.push({
+      branch,
+      idKind,
+      role,
+      pos,
+      posFromEnd,
+      storeStatus,
+      prevSurvived,
+      nextSurvived,
+      replacedAtPos,
+    });
+  };
 
   const markTrimmed = (pe) => {
     frontTrimmedIds.add(pe.id);
@@ -2645,13 +2712,15 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
         midDeletedCount = prevEntries.length;
       } else {
         // Ultra-narrow sliding window where all previous turns slid out together.
-        for (const pe of prevEntries) {
+        for (let p = 0; p < prevEntries.length; p++) {
+          const pe = prevEntries[p];
           if (hasLiveStore && !pe.id.startsWith('anon:') && !pe.id.startsWith('idx:')) {
             const existsInStore = allStoreIds.has(pe.id);
             const isDisabled = Boolean(disabledStoreIds && disabledStoreIds.has(pe.id));
             const storeIdx = chatIdToIndex && chatIdToIndex.has(pe.id) ? chatIdToIndex.get(pe.id) : null;
             if (!existsInStore || (isDisabled && !(storeIdx !== null && storeIdx < effectiveMinCurrStoreIdx))) {
               midDeletedCount += 1;
+              recordMidDelete('all_missing', pe, p, !existsInStore ? 'missing' : 'disabled');
               continue;
             }
           }
@@ -2685,6 +2754,9 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
       : { hasAnyDeleted: false, missingFromPrevCount: 0 };
     if (inPlaceAnonOpeningCandidate && priorLiveDel.hasAnyDeleted) {
       midDeletedCount += priorLiveDel.missingFromPrevCount;
+      if (priorLiveDel.missingFromPrevCount > 0) {
+        recordMidDelete('prior_live', null, -1, 'missing_or_disabled');
+      }
     } else if (inPlaceAnonOpeningCandidate) {
       anonOpeningMutated = true;
       rewrittenCount += 1;
@@ -2709,6 +2781,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
             (existsInStore && isDisabled && !(storeIdx !== null && storeIdx < effectiveMinCurrStoreIdx))
           ) {
             midDeletedCount += 1;
+            recordMidDelete('before_first', pe, p, !existsInStore ? 'missing' : 'disabled');
             continue;
           }
         }
@@ -2761,6 +2834,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
             markTrimmed(pe);
           } else {
             midDeletedCount += 1;
+            recordMidDelete('anon', pe, p, 'no_store');
           }
         } else if (hasLiveStore) {
           // Ground truth from RisuAI DB:
@@ -2778,11 +2852,18 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
             markTrimmed(pe);
           } else {
             midDeletedCount += 1;
+            recordMidDelete(
+              'live_store',
+              pe,
+              p,
+              !existsInStore ? 'missing' : isDisabled ? 'disabled' : 'active'
+            );
           }
         } else if (isContiguousSplitSlide) {
           markTrimmed(pe);
         } else {
           midDeletedCount += 1;
+          recordMidDelete('no_store', pe, p, 'no_store');
         }
       } else {
         survivingChatIds.add(pe.id);
@@ -2884,6 +2965,14 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     }
   }
 
+  const storeDelta =
+    Number.isInteger(options?.prevStoreMessageCount) &&
+    options.prevStoreMessageCount > 0 &&
+    Number.isInteger(chatMeta?.storeMessageCount) &&
+    chatMeta.storeMessageCount >= 0
+      ? chatMeta.storeMessageCount - options.prevStoreMessageCount
+      : null;
+
   return {
     rewrittenCount,
     deletedCount: midDeletedCount,
@@ -2901,6 +2990,16 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
     currChatCount: currPart.chatIndices.length,
     firstTrimmedPrevIdx,
     currSlidingStartIdx,
+    deleteDiag:
+      midDeletedCount > 0 || chatCleared
+        ? {
+            source: chatCleared ? 'chat_cleared' : 'rewritten_history',
+            firstSurvivingPos,
+            lastSurvivingPos,
+            storeDelta,
+            ...(midDeleteSamples.length > 0 ? { entries: midDeleteSamples } : {}),
+          }
+        : null,
   };
 }
 
@@ -3021,6 +3120,14 @@ const looksNumbered = (m) =>
 
 function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
   const { old, found, pinned, reject, debug, prevSourceHashes, prevCarried, mixed } = options;
+  if (old && prevSourceHashes && meta?.allChatIds instanceof Set) {
+    for (let i = 0; i < prior.length; i += 1) {
+      const memo = prior[i]?.memo;
+      if (!memo || !prevSourceHashes[memo]) continue;
+      if (!meta.allChatIds.has(memo)) return reject('missing', i + 1);
+      if (meta.disabledChatIds?.has(memo)) return reject('disabled', i + 1);
+    }
+  }
   const prev = historyRun(prior, partitionMessages(prior, ids, meta), post).map((i) => prior[i]);
   const curr = run.map((i) => clean[i]);
   if (prev.length < 2) return reject('short_prev');
@@ -3080,12 +3187,13 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
   const fail = (stop, tags, i, extra) => {
     if (mixed) return reject(stop, i + 1, { side: tags === before ? 'prev' : 'curr' });
     if (!debug) return reject(stop, stop === 'alignment' ? undefined : i + 1);
+    const tag = tags[i] ?? tags.at(-1);
     return reject(stop, i + 1, {
       side: tags === before ? 'prev' : 'curr',
-      n0: tags[0].n,
-      n1: tags[1].n,
-      n: tags[i].n,
-      step: tags[1].n - tags[0].n,
+      n0: tags[0]?.n,
+      n1: tags[1]?.n,
+      n: tag?.n,
+      step: tags[1] && tags[0] ? tags[1].n - tags[0].n : undefined,
       ...extra,
     });
   };
@@ -3095,7 +3203,18 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     for (let i = 0; i < list.length; i += 1) {
       const { role, memo } = list[i];
       // A dropped greeting may have no DB row. Never use it as overlap evidence.
-      if (mixed && !old && list === prev && i >= opening && i < opening + shift && !meta.allChatIds.has(memo) && !prevSourceHashes?.[memo]) {
+      if (
+        !meta?.allChatIds?.has(memo) &&
+        !prevSourceHashes?.[memo] &&
+        ((mixed && !old && list === prev && i >= opening && i < opening + shift) ||
+          (old &&
+            found >= 0 &&
+            list === curr &&
+            i >= (mixed ? opening : pinned) &&
+            i < start &&
+            (role === 'assistant' || (mixed && role === 'user')) &&
+            (mixed === 'plain' || !looksNumbered(list[i]))))
+      ) {
         continue;
       }
       if (role !== 'assistant' && !(mixed && role === 'user')) return reject('role', i + 1);
@@ -3158,7 +3277,8 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
   const last = !plain && curr.slice(start, end + 1).findLast((m) => byMessage.has(m));
   const offset = last ? before.at(-1).n - byMessage.get(last).n : 0;
   if (!plain && (!last || !Number.isSafeInteger(offset) || offset % step || offset / step < (mixed ? 0 : 1))) {
-    return fail('alignment', after, end, { end, start, shift, offset });
+    const lastTagIdx = last ? after.indexOf(byMessage.get(last)) : -1;
+    return fail('alignment', after, lastTagIdx >= 0 ? lastTagIdx : Math.max(0, after.length - 1), { end, start, shift, offset });
   }
 
   const priorCarried = new Set(Array.isArray(prevCarried) ? prevCarried : []);
@@ -3179,7 +3299,8 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     if (tag) {
       const { n, open, close } = tag;
       if (!Number.isSafeInteger(n + offset)) {
-        return fail('alignment', after, j, { end, start, shift, offset });
+        const tagIdx = after.indexOf(tag);
+        return fail('alignment', after, tagIdx >= 0 ? tagIdx : Math.max(0, after.length - 1), { end, start, shift, offset });
       }
       const next = String(n + offset);
       const at = open[1].length;
@@ -3374,7 +3495,47 @@ export function projectHistory(
     rewritten,
     ...(proj && { proj }),
   });
-  const chapters = !invalidChatOrRole && activeInStore && !hasNonAssistant && !hasMissingHistMemo;
+  let fp = null;
+  let keys = null;
+  let unique = null;
+  const initKeys = () => {
+    if (keys) return;
+    fp = run.map((i) => messageFingerprint(clean[i]));
+    keys = run.map((i, j) =>
+      ids?.has(clean[i].memo) ? `id:${clean[i].memo}` : `${fp[j]}/${fp[j + 1]}`
+    );
+    unique = (key) =>
+      keys.indexOf(key) === keys.lastIndexOf(key) ? keys.indexOf(key) : -1;
+  };
+  let found = -1;
+  let pinned = 0;
+  let from = 0;
+  if (old) {
+    initKeys();
+    found = unique(old.key);
+    pinned = found >= 0 ? Math.min(found, old.pinned) : 0;
+    from = found >= 0 ? found : 0;
+  }
+  const isDroppedGreetingAt = (msg, pos) =>
+    Boolean(
+      old &&
+        found >= 0 &&
+        pos >= pinned &&
+        pos < found &&
+        !meta?.allChatIds?.has(msg?.memo) &&
+        !prevSourceHashes?.[msg?.memo] &&
+        (msg?.role === 'assistant' || (old.mixed && msg?.role === 'user')) &&
+        (old.mixed === 'plain' || !looksNumbered(msg))
+    );
+  const hasMissingKeptHistMemo =
+    old && found >= 0
+      ? run.some(
+          (idx, pos) =>
+            !meta?.allChatIds?.has(clean[idx].memo) &&
+            !isDroppedGreetingAt(clean[idx], pos)
+        )
+      : hasMissingHistMemo;
+  const chapters = !invalidChatOrRole && activeInStore && !hasNonAssistant && !hasMissingKeptHistMemo;
   const rawMinKeep =
     minKeepMessages === '' || minKeepMessages == null ? NaN : Number(minKeepMessages);
   const baseMinKeep = Number.isFinite(rawMinKeep)
@@ -3421,20 +3582,14 @@ export function projectHistory(
     return done(null, [], diag('short_run'));
   }
 
-  const fp = run.map((i) => messageFingerprint(clean[i]));
-  const keys = run.map((i, j) =>
-    ids?.has(clean[i].memo) ? `id:${clean[i].memo}` : `${fp[j]}/${fp[j + 1]}`
-  );
-
-  const unique = (key) =>
-    keys.indexOf(key) === keys.lastIndexOf(key) ? keys.indexOf(key) : -1;
-
-  const found = old ? unique(old.key) : -1;
-  let pinned = found >= 0 ? Math.min(found, old.pinned) : 0;
-  let from = found >= 0 ? found : 0;
-  const canMix = shape === 4 && meta?.chatIdToHash instanceof Map &&
-    !prev?.preservedHiddenUsers?.length && (!old || old.mixed) &&
-    run.some((i) => clean[i].role === 'user') && run.some((i) => clean[i].role === 'assistant');
+  initKeys();
+  const canMix =
+    (shape === 4 || (old?.mixed && found >= 0 && (shape & ~8) === 4 && !hasMissingKeptHistMemo)) &&
+    meta?.chatIdToHash instanceof Map &&
+    !prev?.preservedHiddenUsers?.length &&
+    (!old || old.mixed) &&
+    run.some((i, pos) => !isDroppedGreetingAt(clean[i], pos) && clean[i].role === 'user') &&
+    run.some((i, pos) => !isDroppedGreetingAt(clean[i], pos) && clean[i].role === 'assistant');
   let mixed;
   let mixedEnd;
   const keep = (cutoffDiag = null) =>
@@ -3451,7 +3606,7 @@ export function projectHistory(
       return null;
     };
     if (canMix) {
-      const tagged = run.filter((i) => looksNumbered(clean[i]));
+      const tagged = run.filter((i, pos) => !isDroppedGreetingAt(clean[i], pos) && looksNumbered(clean[i]));
       mixed = !tagged.length ? 'plain' : tagged.some((i) => clean[i].role === 'user') ? 'all' : 'assistant';
       if (old && old.mixed !== mixed) return reject('mode');
       if (meta.disabledChatIds?.has(activeId) || run.some((i) => clean[i].memo === activeId)) return reject('active');
@@ -3488,6 +3643,9 @@ export function projectHistory(
     return keep(diag('identical'));
   }
   if (old?.chapters && !chapters) return done(null, [], diag('shape_changed'));
+  if (old?.chapters && found >= 0 && !numbered && (proj?.stop === 'missing' || proj?.stop === 'disabled')) {
+    return done(null, [], diag('projection_failed'));
+  }
   if (old?.mixed && (hasStaleCarriedChapters(prev, meta) || (found >= 0 && !numbered))) {
     return done(null, [], diag('projection_failed'));
   }

@@ -2179,3 +2179,528 @@ test('v0.7.13-P1-2: large-turn 10-message sliding window enters shortProbe at 70
   assert.ok(t3.nextScopeState.historyCutoff?.key);
   assert.equal(t3.diag.cutoffDiag?.stop, 'activated');
 });
+
+test('v0.7.16: active mixed cutoff survives DB-less greeting re-entering dropped prefix (shape 12)', async () => {
+  const mockJev = async ({ hunks }) => ({
+    ok: true,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'ignore_noise',
+      actionConfidence: 0.95,
+      boundaryLevel: 'L4_message',
+      boundaryConfidence: 0.9,
+      sourceCategory: 'other',
+      sourceConfidence: 0.9,
+      contradictionProb: 0.1,
+      priorityScore: 0.5,
+    })),
+    resolvedModel: 'typesafe/jev-test',
+    usage: { inputTokens: 100, outputTokens: 10, costUsd: 0 },
+    latencyMs: 5,
+    callCount: 1,
+  });
+  const makeDbTurn = (last, count, prevScopeState, extraPrefix = [], opts = {}) => {
+    const chat = Array.from({ length: last * 2 + 1 }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      memo: (i % 2 ? 'a' : 'u') + (1 + (i >> 1)),
+      content: i % 2 ? ('private reply ' + i).padEnd(4100, 'x') : 'ask ' + i,
+    }));
+    const ids = new Set(chat.map((m) => m.memo));
+    const slice = chat.slice(-count * 2 - 1);
+    const raw = slice.map((m, i) => {
+      if (i === slice.length - 1 || !opts.mode || opts.mode === 'plain') return { ...m };
+      if (opts.mode === 'assistant' && m.role !== 'assistant') return { ...m };
+      const n = 1 + (i >> 1);
+      return { ...m, content: `<${n}>${m.content}</${n}>` };
+    });
+    return {
+      scopeKey: opts.scopeKey || 'v0716-greeting-reentry',
+      currRawMessages: [...PRE_CHAT, ...extraPrefix, ...raw],
+      prevScopeState,
+      chatMessageIds: new Set(ids),
+      chatMeta: {
+        allChatIds: new Set(ids),
+        storeMessageCount: ids.size,
+        disabledChatIds: new Set(),
+        chatIdToHash: new Map(chat.map((m) => [m.memo, hashText(m.content)])),
+      },
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging: true,
+        dynamicLorebookIsolation: false,
+        tailOptimizationEnabled: false,
+        historyCutoffMinKeepMessages: 14,
+      },
+      apiKey: 'test',
+      hostContextBudget: 126_000,
+      evaluateJevFn: mockJev,
+    };
+  };
+
+  // End-to-end mixed: 'plain' reproducing reporter attempts 18 -> 21 -> 22 -> 23
+  const t0 = await processRequestTurn(makeDbTurn(14, 14, null));
+  assert.equal(t0.nextScopeState.historyCutoff, null);
+  // Slide window forward so mixed: 'plain' activates (like attempt 18)
+  const t1 = await processRequestTurn(makeDbTurn(16, 14, t0.nextScopeState));
+  assert.equal(t1.outcome, 'auto_rebase');
+  assert.equal(t1.reason, 'history_cutoff');
+  assert.equal(t1.nextScopeState.historyCutoff?.mixed, 'plain');
+  const anchorKey = t1.nextScopeState.historyCutoff.key;
+  const frozenPre = t1.nextScopeState.frozenPreChat;
+
+  // Next turn grows normally (like attempt 21)
+  const t2 = await processRequestTurn(makeDbTurn(17, 15, t1.nextScopeState));
+  assert.equal(t2.nextScopeState.historyCutoff?.key, anchorKey);
+  assert.notEqual(t2.outcome, 'auto_rebase');
+
+  // Transient maxContext expansion re-admits [Start a new chat] + DB-less greeting (shape: 12, like attempt 22)
+  const greeting = { role: 'assistant', removable: true, content: 'Opening greeting scene without DB memo.' };
+  const newChatMarker = { role: 'system', content: '[Start a new chat]' };
+  const t3Args = makeDbTurn(18, 16, t2.nextScopeState, [newChatMarker, greeting]);
+  const t3View = projectHistory(
+    t3Args.currRawMessages,
+    t3Args.currRawMessages,
+    t2.nextScopeState,
+    t3Args.chatMessageIds,
+    t3Args.chatMeta,
+    t3Args.hostContextBudget,
+    true,
+    rawMessagesHash(t3Args.currRawMessages),
+    true,
+    14
+  );
+  assert.equal(t3View.cutoffDiag?.shape, 12);
+  assert.notEqual(t3View.cutoffDiag?.stop, 'projection_failed');
+  assert.deepEqual(t3View.state.historyCutoff, t2.nextScopeState.historyCutoff);
+  assert.equal(t3View.changed, false);
+  assert.ok(!t3View.clean.some((m) => m.content === greeting.content));
+
+  const t3 = await processRequestTurn(t3Args);
+  assert.notEqual(t3.outcome, 'auto_rebase', 'DB-less greeting in dropped prefix must NOT cause auto_rebase');
+  assert.equal(t3.nextScopeState.historyCutoff?.key, anchorKey);
+  assert.deepEqual(t3.nextScopeState.frozenPreChat, frozenPre);
+
+  // Subsequent turn when greeting exits again (like attempt 23) — no cascade rebase!
+  const t4 = await processRequestTurn(makeDbTurn(19, 17, t3.nextScopeState));
+  assert.notEqual(t4.outcome, 'auto_rebase', 'turn after greeting exit must NOT cascade-rebase');
+  assert.equal(t4.nextScopeState.historyCutoff?.key, anchorKey);
+
+  // User-role DB-less greeting in mixed: 'plain' also survives cleanly
+  const userGreetingArgs = makeDbTurn(18, 16, t2.nextScopeState, [
+    newChatMarker,
+    { role: 'user', removable: true, content: 'User opening card without DB memo.' },
+  ]);
+  const ugView = mixedView(userGreetingArgs);
+  assert.equal(ugView.cutoffDiag?.shape, 12);
+  assert.notEqual(ugView.cutoffDiag?.stop, 'projection_failed');
+  assert.deepEqual(ugView.state.historyCutoff, t2.nextScopeState.historyCutoff);
+
+  // Negative safety checks on t3Args:
+  // 1) Missing DB memo inside KEPT history (pos >= found) MUST still fail
+  const badKept = makeDbTurn(18, 16, t2.nextScopeState);
+  const keptMemo = badKept.currRawMessages[badKept.currRawMessages.length - 5].memo;
+  badKept.chatMeta.allChatIds.delete(keptMemo);
+  const badKeptView = mixedView(badKept);
+  assert.equal(badKeptView.cutoffDiag?.shape, 12);
+  assert.equal(badKeptView.state.historyCutoff, null);
+  assert.equal(badKeptView.cutoffDiag?.stop, 'projection_failed');
+
+  // 2) Previously DB-backed message (in chapterSourceHashes) deleted from DB even at pos < found MUST still fail
+  const badDeleted = makeDbTurn(18, 16, t2.nextScopeState);
+  const droppedMemo = badDeleted.currRawMessages[PRE_CHAT.length].memo;
+  assert.ok(t2.nextScopeState.chapterSourceHashes?.[droppedMemo], 'dropped memo should be in prior chapterSourceHashes');
+  badDeleted.chatMeta.allChatIds.delete(droppedMemo);
+  const badDeletedView = mixedView(badDeleted);
+  assert.equal(badDeletedView.cutoffDiag?.shape, 12);
+  assert.equal(badDeletedView.state.historyCutoff, null);
+  assert.equal(badDeletedView.cutoffDiag?.stop, 'projection_failed');
+
+  // 3) Missing DB memo inside pinned opening (pos < pinned) MUST still fail
+  const pinnedPrev = structuredClone(t2.nextScopeState);
+  pinnedPrev.historyCutoff = { ...pinnedPrev.historyCutoff, pinned: 1 };
+  const badPinned = makeDbTurn(18, 16, pinnedPrev, [greeting]);
+  const badPinnedView = mixedView(badPinned);
+  assert.equal(badPinnedView.state.historyCutoff, null);
+  assert.equal(badPinnedView.cutoffDiag?.stop, 'projection_failed');
+
+  // 4) Non-plain mode ('assistant'): plain DB-less greeting accepted, numbered DB-less greeting rejected
+  const a0 = await processRequestTurn(makeDbTurn(14, 14, null, [], { mode: 'assistant', scopeKey: 'v0716-asst-greeting' }));
+  const a1 = await processRequestTurn(makeDbTurn(16, 14, a0.nextScopeState, [], { mode: 'assistant', scopeKey: 'v0716-asst-greeting' }));
+  assert.equal(a1.nextScopeState.historyCutoff?.mixed, 'assistant');
+  const a2Ok = mixedView(makeDbTurn(17, 15, a1.nextScopeState, [greeting], { mode: 'assistant', scopeKey: 'v0716-asst-greeting' }));
+  assert.equal(a2Ok.cutoffDiag?.shape, 12);
+  assert.notEqual(a2Ok.cutoffDiag?.stop, 'projection_failed');
+  assert.deepEqual(a2Ok.state.historyCutoff, a1.nextScopeState.historyCutoff);
+
+  const a2Num = mixedView(
+    makeDbTurn(17, 15, a1.nextScopeState, [{ role: 'assistant', removable: true, content: '<1>numbered greeting</1>' }], {
+      mode: 'assistant',
+      scopeKey: 'v0716-asst-greeting',
+    })
+  );
+  assert.equal(a2Num.state.historyCutoff, null);
+  assert.equal(a2Num.cutoffDiag?.stop, 'projection_failed');
+
+  // 5) Pure chapters mode (assistant-only numbered turns): plain DB-less assistant greeting re-entering < found survives
+  const makeChaptersTurn = (last, count, prevScopeState, extraPrefix = []) => {
+    const msgs = Array.from({ length: last }, (_, i) => ({
+      role: 'assistant',
+      memo: 'ch' + (i + 1),
+      content: `<${i + 1}>` + ('chapter body ' + i).padEnd(4100, 'x') + `</${i + 1}>`,
+    }));
+    const active = { role: 'user', memo: 'u-act-' + last, content: 'continue' };
+    const all = [...msgs, active];
+    const ids = new Set(all.map((m) => m.memo));
+    const slice = msgs.slice(-count);
+    return {
+      scopeKey: 'v0716-chapters-greeting',
+      currRawMessages: [...PRE_CHAT, ...extraPrefix, ...slice, active],
+      prevScopeState,
+      chatMessageIds: new Set(ids),
+      chatMeta: {
+        allChatIds: new Set(ids),
+        storeMessageCount: ids.size,
+        disabledChatIds: new Set(),
+        chatIdToHash: new Map(all.map((m) => [m.memo, hashText(m.content)])),
+      },
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging: true,
+        dynamicLorebookIsolation: false,
+        tailOptimizationEnabled: false,
+        historyCutoffMinKeepMessages: 10,
+      },
+      apiKey: 'test',
+      hostContextBudget: 120_000,
+    };
+  };
+  const ch0 = await processRequestTurn(makeChaptersTurn(10, 10, null));
+  const ch1 = await processRequestTurn(makeChaptersTurn(12, 10, ch0.nextScopeState));
+  assert.equal(ch1.nextScopeState.historyCutoff?.chapters, true);
+  const ch2View = mixedView(makeChaptersTurn(13, 11, ch1.nextScopeState, [greeting]));
+  assert.notEqual(ch2View.cutoffDiag?.stop, 'projection_failed');
+  assert.notEqual(ch2View.cutoffDiag?.stop, 'shape_changed');
+  assert.deepEqual(ch2View.state.historyCutoff, ch1.nextScopeState.historyCutoff);
+  assert.ok(!ch2View.clean.some((m) => m.content === greeting.content));
+});
+
+test('v0.7.16-B1/M1: greeting re-entry rejects deleted retained memo-only history and survives pure-chapter reroll/retry', async () => {
+  const mockJev = async ({ hunks }) => ({
+    ok: true,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'ignore_noise',
+      actionConfidence: 0.95,
+      boundaryLevel: 'L4_message',
+      boundaryConfidence: 0.9,
+      sourceCategory: 'other',
+      sourceConfidence: 0.9,
+      contradictionProb: 0.1,
+      priorityScore: 0.5,
+    })),
+    resolvedModel: 'typesafe/jev-test',
+    usage: { inputTokens: 100, outputTokens: 10, costUsd: 0 },
+    latencyMs: 5,
+    callCount: 1,
+  });
+  const greeting = { role: 'assistant', removable: true, content: 'Opening greeting scene.' };
+  const newChatMarker = { role: 'system', content: '[Start a new chat]', memo: 'NewChat' };
+
+  // B1: live-DB deletion removes message from currRawMessages, chatMessageIds, AND allChatIds
+  const makeLiveDbTurn = (last, count, prevScopeState, opts = {}) => {
+    const allChat = Array.from({ length: last * 2 + 1 }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      memo: (i % 2 ? 'a' : 'u') + (1 + (i >> 1)),
+      content: i % 2 ? ('private reply ' + i).padEnd(4100, 'x') : `secret ask ${1 + (i >> 1)}`,
+    })).filter((m) => m.memo !== opts.deletedMemo);
+    const ids = new Set(allChat.map((m) => m.memo));
+    const slice = allChat.slice(-count * 2 - 1);
+    const extra = opts.greet ? [newChatMarker, greeting] : [];
+    return {
+      scopeKey: 'v0716-b1-live-delete',
+      currRawMessages: [...PRE_CHAT, ...extra, ...slice],
+      prevScopeState,
+      chatMessageIds: new Set(ids),
+      chatMeta: {
+        allChatIds: new Set(ids),
+        storeMessageCount: ids.size,
+        disabledChatIds: new Set(),
+        chatIdToHash: new Map(allChat.map((m) => [m.memo, hashText(m.content)])),
+      },
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging: true,
+        dynamicLorebookIsolation: false,
+        tailOptimizationEnabled: false,
+        historyCutoffMinKeepMessages: 14,
+      },
+      apiKey: 'test',
+      hostContextBudget: 126_000,
+      evaluateJevFn: opts.evaluateJevFn || mockJev,
+    };
+  };
+
+  const b0 = await processRequestTurn(makeLiveDbTurn(14, 14, null));
+  const b1 = await processRequestTurn(makeLiveDbTurn(16, 14, b0.nextScopeState));
+  const b2 = await processRequestTurn(makeLiveDbTurn(17, 15, b1.nextScopeState));
+  assert.equal(b2.nextScopeState.historyCutoff?.mixed, 'plain');
+  assert.ok(b2.nextScopeState.lastRawMessages.some((m) => m.memo === 'u12'));
+
+  // Deleting retained memo-only `u12` when greeting returns MUST reject & rebase (no leak to Jev or main prompt)
+  const jevHunks = [];
+  const delReq = makeLiveDbTurn(18, 18, b2.nextScopeState, {
+    deletedMemo: 'u12',
+    greet: true,
+    evaluateJevFn: async (args) => {
+      jevHunks.push(...(args.hunks || []));
+      return mockJev(args);
+    },
+  });
+  const delView = projectHistory(
+    delReq.currRawMessages,
+    delReq.currRawMessages,
+    b2.nextScopeState,
+    delReq.chatMessageIds,
+    delReq.chatMeta,
+    delReq.hostContextBudget,
+    true,
+    rawMessagesHash(delReq.currRawMessages),
+    true,
+    14
+  );
+  assert.equal(delView.state.historyCutoff, null);
+  assert.equal(delView.cutoffDiag?.proj?.stop, 'missing');
+
+  const delRes = await processRequestTurn(delReq);
+  assert.equal(delRes.outcome, 'auto_rebase');
+  assert.equal(delRes.reason, 'history_cutoff');
+  assert.ok(!delRes.messages.some((m) => m.memo === 'u12' || String(m.content || '').includes('secret ask 12')));
+  assert.ok(!JSON.stringify(jevHunks).includes('secret ask 12'));
+
+  // Deleting already-discarded pre-cutoff `u4` (not in b2.lastRawMessages) when greeting returns MUST keep cutoff
+  assert.ok(!b2.nextScopeState.lastRawMessages.some((m) => m.memo === 'u4'));
+  const oldDelReq = makeLiveDbTurn(18, 18, b2.nextScopeState, { deletedMemo: 'u4', greet: true });
+  const oldDelRes = await processRequestTurn(oldDelReq);
+  assert.notEqual(oldDelRes.outcome, 'auto_rebase');
+  assert.equal(oldDelRes.nextScopeState.historyCutoff?.key, b2.nextScopeState.historyCutoff?.key);
+
+  // M1: pure window-relative numbered chapters + returning plain greeting + zero-offset reroll/retry
+  const numberedChapters = (last, count, prevScopeState, greet = false, revise = '') => {
+    const db = [];
+    const raw = [PRE_CHAT[0]];
+    if (greet) raw.push(newChatMarker, greeting);
+    for (let j = 1; j <= last; j++) {
+      const u = { role: 'user', memo: 'cu' + j, content: 'Chapter ' + j, removable: true };
+      const a = { role: 'assistant', memo: 'ca' + j, content: ('chapter ' + j).padEnd(4100, 'x'), removable: true };
+      const n = j - last + count;
+      db.push(u, a);
+      if (n > 0) raw.push({ ...a, content: `<${n}>${a.content}</${n}>` });
+    }
+    const active = { role: 'user', memo: 'cu' + (last + 1), removable: true, content: 'continue ' + last + revise };
+    db.push(active);
+    raw.push(active);
+    const ids = new Set(db.map((m) => m.memo));
+    return {
+      scopeKey: 'v0716-m1-chapters-reroll',
+      currRawMessages: raw,
+      prevScopeState,
+      chatMessageIds: ids,
+      chatMeta: {
+        allChatIds: ids,
+        storeMessageCount: ids.size,
+        disabledChatIds: new Set(),
+        chatIdToHash: new Map(db.map((m) => [m.memo, hashText(m.content)])),
+      },
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging: true,
+        dynamicLorebookIsolation: false,
+        tailOptimizationEnabled: false,
+        historyCutoffMinKeepMessages: 10,
+      },
+      apiKey: 'test',
+      hostContextBudget: 120_000,
+      evaluateJevFn: mockJev,
+    };
+  };
+
+  let prev = null;
+  let rerollOut = null;
+  const seq = [
+    [12, 12, false, ''],
+    [13, 12, false, ''],
+    [13, 13, true, ' revised'],
+    [13, 13, true, ' revised'],
+    [14, 14, true, ''],
+    [14, 14, true, ''],
+    [14, 14, true, ' rev2'],
+  ];
+  for (let i = 0; i < seq.length; i++) {
+    const [last, count, greet, revise] = seq[i];
+    const req = numberedChapters(last, count, prev, greet, revise);
+    const res = await processRequestTurn({ ...req, nowMs: 100_000 + i * 60_000 });
+    assert.ok(res.outcome);
+    assert.notEqual(res.outcome, 'fail_open');
+    assert.notEqual(res.reason, 'shifted_post_invalidated');
+    assert.equal(res.nextScopeState.detectedPostCount || 0, 0);
+    if (i === 2) rerollOut = res.messages;
+    if (i === 3) {
+      assert.notEqual(res.outcome, 'auto_rebase');
+      assert.deepEqual(res.messages, rerollOut);
+      assert.equal(res.nextScopeState.historyCutoff?.chapters, true);
+    }
+    prev = res.nextScopeState;
+  }
+  assert.equal(prev.historyCutoff?.chapters, true);
+
+  // M2: controller-level check (60s gap > 30s recent cache) for pure chapters AND mixed plain
+  // across none, DEPTH_ONE_MEMORY, and two trailing post-chat cards, with tail opt off & on.
+  const makeCtrl = async (minKeep, tailOptimizationEnabled = false) => {
+    let clock = 100_000;
+    const chat = { id: 'm2-room', message: [] };
+    const ctrl = createJevcacheController(
+      {
+        getCurrentCharacterIndex: async () => 0,
+        getCurrentChatIndex: async () => 0,
+        getChatFromIndex: async () => chat,
+      },
+      {
+        nowFn: () => clock,
+        fetchFn: async () => ({
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              answers: {
+                h0_action: { type: 'choice', choice: 'ignore_keep_frozen', confidence: 0.94 },
+                h0_boundary: { type: 'choice', choice: 'L4_message', confidence: 0.94 },
+                h0_source: { type: 'choice', choice: 'other_dynamic', confidence: 0.95 },
+                h0_contradiction: { type: 'noul', noul: 0.1 },
+                h0_priority: { type: 'score', score: 0.5 },
+              },
+              model: 'typesafe/jev-test',
+              usage: { input_tokens: 50, output_tokens: 5, cost: 0 },
+            }),
+        }),
+      }
+    );
+    await ctrl.saveSettings({
+      ...DEFAULT_SETTINGS,
+      dynamicLorebookIsolation: false,
+      serverCacheTelemetry: false,
+      tailOptimizationEnabled,
+      historyCutoffMinKeepMessages: minKeep,
+    });
+    await ctrl.saveApiKey('test');
+    const send = async (raw, dbRows) => {
+      clock += 60_000;
+      chat.message = dbRows.map((m) => ({
+        chatId: m.memo,
+        role: m.role === 'assistant' ? 'char' : 'user',
+        data: m.content,
+      }));
+      const out = await ctrl.handleBeforeRequest(raw, 'model');
+      return { out, log: (await ctrl.getLogs())[0] };
+    };
+    return { ctrl, send };
+  };
+
+  const chDb = (last, revise = '') => {
+    const db = [];
+    for (let j = 1; j <= last; j++) {
+      db.push(
+        { role: 'user', memo: 'cu' + j, content: 'Chapter ' + j },
+        { role: 'assistant', memo: 'ca' + j, content: ('chapter ' + j).padEnd(4100, 'x') }
+      );
+    }
+    db.push({ role: 'user', memo: 'cu' + (last + 1), content: 'continue ' + last + revise });
+    return db;
+  };
+  const mkRawAndDb = (last, count, greet, revise = '') => {
+    const db = makeLiveDbTurn(last, last, null).currRawMessages.slice(PRE_CHAT.length);
+    db.at(-1).content += revise;
+    const allNoMarker = makeLiveDbTurn(last, count, null, { greet }).currRawMessages;
+    const raw = [PRE_CHAT[0], ...allNoMarker.slice(PRE_CHAT.length)];
+    raw.at(-1).content += revise;
+    return { raw, db };
+  };
+  const postSys = { role: 'system', content: '[OOC] Preserve continuity and stay in character.' };
+  const postAsst = { role: 'assistant', content: '[OOC] Respond in character.' };
+  const preMemCard = { role: 'system', content: '[Memory] Amane remembers the events in the old lighthouse.' };
+  const variants = [
+    ['none', () => {}],
+    ['depth1', (raw) => raw.splice(-1, 0, DEPTH_ONE_MEMORY)],
+    ['postPair', (raw) => raw.push(postSys, postAsst)],
+    ['preMemOnReroll', (raw, stepIdx) => { if (stepIdx >= 2) raw.splice(1, 0, preMemCard); }],
+    ['preMemAfterMarker', (raw, stepIdx) => {
+      if (stepIdx >= 2) {
+        const mIdx = raw.findIndex((m) => m.memo === 'NewChat');
+        raw.splice(mIdx >= 0 ? mIdx + 1 : 1, 0, preMemCard);
+      }
+    }],
+  ];
+
+  for (const tailOpt of [false, true]) {
+    for (const [label, mutate] of variants) {
+      // Pure chapters via controller
+      const chCtrl = await makeCtrl(10, tailOpt);
+      try {
+        const chStep = (last, count, greet, revise = '', stepIdx = 0) => {
+          const raw = numberedChapters(last, count, null, greet, revise).currRawMessages;
+          mutate(raw, stepIdx);
+          return { raw, db: chDb(last, revise) };
+        };
+        const s0 = chStep(12, 12, false, '', 0);
+        await chCtrl.send(s0.raw, s0.db);
+        const s1 = chStep(13, 12, false, '', 1);
+        const ch1Res = await chCtrl.send(s1.raw, s1.db);
+        assert.equal(ch1Res.log.details.reason, 'history_cutoff', `chapter/${label}/${tailOpt} step 1`);
+        const s2 = chStep(13, 13, true, ' revised', 2);
+        const ch2Res = await chCtrl.send(s2.raw, s2.db);
+        assert.notEqual(ch2Res.log.details.reason, 'post_chat_only_change', `chapter/${label}/${tailOpt} step 2`);
+        assert.equal(ch2Res.log.details.diag?.shiftedPost || 0, 0, `chapter/${label}/${tailOpt} shiftedPost`);
+        const s3 = chStep(13, 13, true, ' revised', 3);
+        const ch3Res = await chCtrl.send(s3.raw, s3.db);
+        assert.notEqual(ch3Res.log.event, 'request.auto_rebase', `chapter/${label}/${tailOpt} step 3`);
+        assert.deepEqual(ch3Res.out, ch2Res.out, `chapter/${label}/${tailOpt} retry equality`);
+        assert.equal(ch3Res.log.event, 'request.fast_path_replay', `chapter/${label}/${tailOpt} replay`);
+        const s4 = chStep(14, 14, true, '', 4);
+        const ch4Res = await chCtrl.send(s4.raw, s4.db);
+        assert.notEqual(ch4Res.log.details.reason, 'shifted_post_invalidated', `chapter/${label}/${tailOpt} step 4`);
+        assert.equal(ch4Res.log.details.diag?.historyCutoffActive, true, `chapter/${label}/${tailOpt} cutoff active`);
+      } finally {
+        chCtrl.ctrl.disposeTelemetry();
+      }
+
+      // Mixed plain via controller
+      const mxCtrl = await makeCtrl(8, tailOpt);
+      try {
+        const mxStep = (last, count, greet, revise = '', stepIdx = 0) => {
+          const step = mkRawAndDb(last, count, greet, revise);
+          mutate(step.raw, stepIdx);
+          return step;
+        };
+        const m0 = mxStep(14, 14, false, '', 0);
+        await mxCtrl.send(m0.raw, m0.db);
+        const m1 = mxStep(16, 14, false, '', 1);
+        const m1Res = await mxCtrl.send(m1.raw, m1.db);
+        assert.equal(m1Res.log.details.reason, 'history_cutoff', `plain/${label}/${tailOpt} step 1`);
+        const m2 = mxStep(16, 16, true, ' revised', 2);
+        const m2Res = await mxCtrl.send(m2.raw, m2.db);
+        assert.notEqual(m2Res.log.details.reason, 'post_chat_only_change', `plain/${label}/${tailOpt} step 2`);
+        assert.equal(m2Res.log.details.diag?.shiftedPost || 0, 0, `plain/${label}/${tailOpt} shiftedPost`);
+        const m3 = mxStep(16, 16, true, ' revised', 3);
+        const m3Res = await mxCtrl.send(m3.raw, m3.db);
+        assert.notEqual(m3Res.log.event, 'request.auto_rebase', `plain/${label}/${tailOpt} step 3`);
+        assert.deepEqual(m3Res.out, m2Res.out, `plain/${label}/${tailOpt} retry equality`);
+        assert.equal(m3Res.log.event, 'request.fast_path_replay', `plain/${label}/${tailOpt} replay`);
+        const m4 = mxStep(17, 17, true, '', 4);
+        const m4Res = await mxCtrl.send(m4.raw, m4.db);
+        assert.notEqual(m4Res.log.details.reason, 'shifted_post_invalidated', `plain/${label}/${tailOpt} step 4`);
+        assert.equal(m4Res.log.details.diag?.historyCutoffActive, true, `plain/${label}/${tailOpt} cutoff active`);
+      } finally {
+        mxCtrl.ctrl.disposeTelemetry();
+      }
+    }
+  }
+});

@@ -429,6 +429,51 @@ function getFrozenPreChat(scopeState, chatMessageIds) {
   return [];
 }
 
+function buildInvalidatedChapterDiag(ledger, chatMeta, prevStoreCount, currStoreCount) {
+  let missingCount = 0;
+  let disabledCount = 0;
+  for (const t of ledger?.turns || []) {
+    if (!t?.chapterId) continue;
+    if (!chatMeta?.allChatIds?.has(t.id)) missingCount += 1;
+    else if (chatMeta?.disabledChatIds?.has(t.id)) disabledCount += 1;
+  }
+  const storeDelta =
+    Number.isInteger(prevStoreCount) &&
+    prevStoreCount > 0 &&
+    Number.isInteger(currStoreCount) &&
+    currStoreCount >= 0
+      ? currStoreCount - prevStoreCount
+      : null;
+  return {
+    source: 'invalidated_chapter_anchor',
+    storeDelta,
+    missingCount,
+    disabledCount,
+  };
+}
+
+function buildPreservedHiddenDeleteDiag(prevState, chatMeta) {
+  let missingCount = 0;
+  let disabledCount = 0;
+  for (const u of prevState?.preservedHiddenUsers || []) {
+    if (!chatMeta?.allChatIds?.has(u.id)) missingCount += 1;
+    else if (chatMeta?.disabledChatIds?.has(u.id)) disabledCount += 1;
+  }
+  const storeDelta =
+    Number.isInteger(prevState?.lastStoreMessageCount) &&
+    prevState.lastStoreMessageCount > 0 &&
+    Number.isInteger(chatMeta?.storeMessageCount) &&
+    chatMeta.storeMessageCount >= 0
+      ? chatMeta.storeMessageCount - prevState.lastStoreMessageCount
+      : null;
+  return {
+    source: 'preserved_hidden_user',
+    storeDelta,
+    missingCount,
+    disabledCount,
+  };
+}
+
 function hasInvalidatedChapterAnchor(ledger, chatMeta) {
   return Boolean(
     ledger?.turns?.some(
@@ -513,7 +558,11 @@ export function evaluatePreJevEpochReset({
 
   // Genuine mid-chat deletion or chat clear always triggers reset.
   if (rewrittenHistory && (rewrittenHistory.midDeletedCount > 0 || rewrittenHistory.chatCleared)) {
-    return { shouldReset: true, reason: 'past_chat_deleted' };
+    return {
+      shouldReset: true,
+      reason: 'past_chat_deleted',
+      ...(rewrittenHistory.deleteDiag ? { deleteDiag: rewrittenHistory.deleteDiag } : {}),
+    };
   }
 
   const hidden = prevScopeState.preservedHiddenUsers;
@@ -675,7 +724,15 @@ function extractFrozenUserBaseText(frozenSentPrefix, turn) {
     }
     if (hidden?.length) {
       const reason = inspectPreservedHiddenUsers(prevScopeState, chatMeta, currRawMessages);
-      if (reason) return { shouldReset: true, reason };
+      if (reason) {
+        return {
+          shouldReset: true,
+          reason,
+          ...(reason === 'past_chat_deleted'
+            ? { deleteDiag: buildPreservedHiddenDeleteDiag(prevScopeState, chatMeta) }
+            : {}),
+        };
+      }
       for (const t of ledger.turns) {
         const user = hidden.find((u) => u.id === t.id);
         if (user && frozenUserMatches(prevScopeState, t.id, user.contentHash ?? user.sourceHash, t)) {
@@ -709,7 +766,16 @@ function extractFrozenUserBaseText(frozenSentPrefix, turn) {
     }
   } else {
     if (hasInvalidatedChapterAnchor(ledger, chatMeta)) {
-      return { shouldReset: true, reason: 'past_chat_deleted' };
+      return {
+        shouldReset: true,
+        reason: 'past_chat_deleted',
+        deleteDiag: buildInvalidatedChapterDiag(
+          ledger,
+          chatMeta,
+          prevScopeState?.lastStoreMessageCount,
+          chatMeta?.storeMessageCount
+        ),
+      };
     }
     // In sliding-window mode, evicted turns stay pinned verbatim right after frozenPreChat,
     // so internal ref/replaces integrity holds across the entire Epoch (verify internal consistency).
@@ -2725,6 +2791,9 @@ export async function processRequestTurn(args) {
       jevResult: finalizeJevTracker(opt.jevTracker),
       diag: {
         ...(previous?.diag?.tailSlotDiff && { tailSlotDiff: previous.diag.tailSlotDiff }),
+        ...(reason === 'past_chat_deleted' && {
+          deleteDiag: buildPreservedHiddenDeleteDiag(prev, chatMeta),
+        }),
         promotedSystem: opt.state.promotedSystemCount || 0,
         hoistedSystem: opt.state.hoistedSystemCount || 0,
         ...(opt.state.sealedTailSystemCount > 0
@@ -3644,6 +3713,27 @@ async function processTurnCore({
       jevResult: finalizeJevTracker(opt.jevTracker),
       diag: {
         ...(reason === 'cache_breakpoint_changed' && pinSyncFail && { pinSyncFail }),
+        ...(reason === 'past_chat_deleted' && {
+          deleteDiag: replacedActiveUser
+            ? {
+                source: 'replaced_active_user',
+                storeDelta:
+                  Number.isInteger(prevScopeState?.lastStoreMessageCount) &&
+                  prevScopeState.lastStoreMessageCount > 0 &&
+                  Number.isInteger(chatMeta?.storeMessageCount) &&
+                  chatMeta.storeMessageCount >= 0
+                    ? chatMeta.storeMessageCount - prevScopeState.lastStoreMessageCount
+                    : null,
+                prevActiveIdKind: describeIdKind(prevId),
+                activeIdKind: describeIdKind(activeUser?.id),
+              }
+            : buildInvalidatedChapterDiag(
+                prevScopeState.ledger,
+                chatMeta,
+                prevScopeState?.lastStoreMessageCount,
+                chatMeta?.storeMessageCount
+              ),
+        }),
         totalMsgs: rawList.length,
         preChatCount: fresh.frozenPreChat.length,
         storeChatIds: storeChatIdsCount,
@@ -4711,6 +4801,7 @@ async function processTurnCore({
           ...buildDiag(),
           preChatCount: fresh.frozenPreChat.length,
           ...(preReset.ledgerEvict && { ledgerEvict: preReset.ledgerEvict }),
+          ...(preReset.deleteDiag && { deleteDiag: preReset.deleteDiag }),
           promotedSystem: fresh.promotedSystemCount || 0,
           hoistedSystem: fresh.hoistedSystemCount || 0,
           ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
@@ -5057,6 +5148,7 @@ async function processTurnCore({
         ...buildDiag(diffSummary),
         preChatCount: fresh.frozenPreChat.length,
         ...(preReset.ledgerEvict && { ledgerEvict: preReset.ledgerEvict }),
+        ...(preReset.deleteDiag && { deleteDiag: preReset.deleteDiag }),
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
         ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),

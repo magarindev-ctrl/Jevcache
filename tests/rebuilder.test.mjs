@@ -10889,6 +10889,453 @@ test('Astra m5: keptTailDiag classifies explicitly kept interior assistant cards
   assert.equal(r1.diag.keptTailDiag.assistantLockedTok, 0);
 });
 
+test('v0.7.16: past_chat_deleted emits zero-PII deleteDiag across rewritten_history, replaced_active_user, invalidated_chapter_anchor, preserved_hidden_user', async () => {
+  const secretToken = 'SECRET_USER_PAYLOAD_XYZ_987';
+  const makeChatMeta = (list, disabled = new Set()) => {
+    const all = new Set(list.map((m) => m.memo));
+    return {
+      allChatIds: all,
+      storeMessageCount: all.size,
+      disabledChatIds: disabled,
+      chatIdToIndex: new Map(list.map((m, i) => [m.memo, i])),
+      chatIdToHash: new Map(list.map((m) => [m.memo, hashText(m.content)])),
+    };
+  };
+  const pre = [{ role: 'system', content: LONG_STATIC_SYSTEM.repeat(4) }];
+  const makeMsgs = (arr) => [...pre, ...arr];
+  const baseSettings = {
+    ...DEFAULT_SETTINGS,
+    dynamicLorebookIsolation: false,
+    tailOptimizationEnabled: false,
+    debugLogging: true,
+  };
+  const turns = [
+    { role: 'user', memo: 'uuid-secret-u0', removable: true, content: `hello ${secretToken} 0` },
+    { role: 'assistant', memo: 'uuid-secret-a0', removable: true, content: `reply ${secretToken} 0` },
+    { role: 'user', memo: 'uuid-secret-u1', removable: true, content: `hello ${secretToken} 1` },
+    { role: 'assistant', memo: 'uuid-secret-a1', removable: true, content: `reply ${secretToken} 1` },
+    { role: 'user', memo: 'uuid-secret-u2', removable: true, content: `hello ${secretToken} 2` },
+  ];
+  const t0 = await processRequestTurn({
+    scopeKey: 'del-diag',
+    currRawMessages: makeMsgs(turns),
+    chatMessageIds: new Set(turns.map((m) => m.memo)),
+    chatMeta: makeChatMeta(turns),
+    settings: baseSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  assert.equal(t0.diag?.deleteDiag, undefined);
+
+  // Normal append -> no deleteDiag
+  const turnsGrow = [
+    ...turns,
+    { role: 'assistant', memo: 'uuid-secret-a2', removable: true, content: `reply ${secretToken} 2` },
+    { role: 'user', memo: 'uuid-secret-u3', removable: true, content: `hello ${secretToken} 3` },
+  ];
+  const tGrow = await processRequestTurn({
+    scopeKey: 'del-diag',
+    prevScopeState: t0.nextScopeState,
+    currRawMessages: makeMsgs(turnsGrow),
+    chatMessageIds: new Set(turnsGrow.map((m) => m.memo)),
+    chatMeta: makeChatMeta(turnsGrow),
+    settings: baseSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(tGrow.diag?.deleteDiag, undefined);
+
+  // 1) Replaced active removable memo user (rewritten_history, posFromEnd: 0, replacedAtPos: true, storeDelta: 0)
+  const turnsReplacedActive = [
+    ...turns.slice(0, 4),
+    { role: 'user', memo: 'uuid-secret-u2-new', removable: true, content: `replaced ${secretToken}` },
+  ];
+  const rTailReplaced = await processRequestTurn({
+    scopeKey: 'del-diag',
+    prevScopeState: t0.nextScopeState,
+    currRawMessages: makeMsgs(turnsReplacedActive),
+    chatMessageIds: new Set(turnsReplacedActive.map((m) => m.memo)),
+    chatMeta: makeChatMeta(turnsReplacedActive),
+    settings: baseSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(rTailReplaced.outcome, 'auto_rebase');
+  assert.equal(rTailReplaced.reason, 'past_chat_deleted');
+  assert.deepEqual(rTailReplaced.diag.deleteDiag, {
+    source: 'rewritten_history',
+    firstSurvivingPos: 0,
+    lastSurvivingPos: 3,
+    storeDelta: 0,
+    entries: [
+      {
+        branch: 'live_store',
+        idKind: 'memo',
+        role: 'user',
+        pos: 4,
+        posFromEnd: 0,
+        storeStatus: 'missing',
+        prevSurvived: true,
+        nextSurvived: null,
+        replacedAtPos: true,
+      },
+    ],
+  });
+  const tailJson = JSON.stringify(rTailReplaced.diag.deleteDiag);
+  assert.ok(!tailJson.includes(secretToken));
+  assert.ok(!tailJson.includes('uuid-secret'));
+
+  // 1b) Replaced active memo-only user (earlyReason: replaced_active_user) with storeDelta: 0
+  const memoOnlyTurns = turns.map(({ removable: _r, ...rest }) => rest);
+  const tMemoOnly = await processRequestTurn({
+    scopeKey: 'del-diag-memo-only',
+    currRawMessages: makeMsgs(memoOnlyTurns),
+    chatMessageIds: new Set(memoOnlyTurns.map((m) => m.memo)),
+    chatMeta: makeChatMeta(memoOnlyTurns),
+    settings: baseSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  const memoOnlyReplaced = [
+    ...memoOnlyTurns.slice(0, 4),
+    { role: 'user', memo: 'uuid-secret-u2-new', content: `replaced ${secretToken}` },
+  ];
+  const rEarlyReplaced = await processRequestTurn({
+    scopeKey: 'del-diag-memo-only',
+    prevScopeState: tMemoOnly.nextScopeState,
+    currRawMessages: makeMsgs(memoOnlyReplaced),
+    chatMessageIds: new Set(memoOnlyReplaced.map((m) => m.memo)),
+    chatMeta: makeChatMeta(memoOnlyReplaced),
+    settings: baseSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(rEarlyReplaced.outcome, 'auto_rebase');
+  assert.equal(rEarlyReplaced.reason, 'past_chat_deleted');
+  assert.deepEqual(rEarlyReplaced.diag.deleteDiag, {
+    source: 'replaced_active_user',
+    storeDelta: 0,
+    prevActiveIdKind: 'memo',
+    activeIdKind: 'memo',
+  });
+  const earlyJson = JSON.stringify(rEarlyReplaced.diag.deleteDiag);
+  assert.ok(!earlyJson.includes(secretToken));
+  assert.ok(!earlyJson.includes('uuid-secret'));
+
+  // 2) Interior mid-chat deletion (rewritten_history, storeDelta: -1)
+  const turnsMidDel = [
+    turns[0], // u0
+    turns[1], // a0
+    turns[3], // a1 (u1 deleted between a0 and a1)
+    { role: 'assistant', memo: 'uuid-secret-a2', removable: true, content: `reply ${secretToken} 2` }, // u2 deleted between a1 and a2
+    { role: 'user', memo: 'uuid-secret-u3', removable: true, content: `hello ${secretToken} 3` },
+    { role: 'user', memo: 'uuid-secret-u4', removable: true, content: `hello ${secretToken} 4` }, // new active user avoids reroll rollback
+  ]; // store 7 -> 6 (storeDelta: -1)
+  const rMidDel = await processRequestTurn({
+    scopeKey: 'del-diag',
+    prevScopeState: tGrow.nextScopeState,
+    currRawMessages: makeMsgs(turnsMidDel),
+    chatMessageIds: new Set(turnsMidDel.map((m) => m.memo)),
+    chatMeta: makeChatMeta(turnsMidDel),
+    settings: baseSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 3000,
+  });
+  assert.equal(rMidDel.outcome, 'auto_rebase');
+  assert.equal(rMidDel.reason, 'past_chat_deleted');
+  assert.equal(rMidDel.diag.deleteDiag.source, 'rewritten_history');
+  assert.equal(rMidDel.diag.deleteDiag.storeDelta, -1);
+  assert.equal(rMidDel.diag.deleteDiag.entries.length, 2);
+  assert.deepEqual(rMidDel.diag.deleteDiag.entries[0], {
+    branch: 'live_store',
+    idKind: 'memo',
+    role: 'user',
+    pos: 2,
+    posFromEnd: 4,
+    storeStatus: 'missing',
+    prevSurvived: true,
+    nextSurvived: true,
+    replacedAtPos: false,
+  });
+  assert.deepEqual(rMidDel.diag.deleteDiag.entries[1], {
+    branch: 'live_store',
+    idKind: 'memo',
+    role: 'user',
+    pos: 4,
+    posFromEnd: 2,
+    storeStatus: 'missing',
+    prevSurvived: true,
+    nextSurvived: true,
+    replacedAtPos: false,
+  });
+
+  // 3) Replaced tail memo user directly via evaluatePreJevEpochReset (live_store, posFromEnd: 0, replacedAtPos: true)
+  const prevRaw = makeMsgs(turns);
+  const currRawReplaced = makeMsgs(turnsReplacedActive);
+  const rwTail = {
+    rewrittenCount: 0,
+    deletedCount: 1,
+    midDeletedCount: 1,
+    frontTrimmedCount: 0,
+    chatCleared: false,
+    deleteDiag: {
+      source: 'rewritten_history',
+      firstSurvivingPos: 0,
+      lastSurvivingPos: 3,
+      storeDelta: 0,
+      entries: [
+        {
+          branch: 'live_store',
+          idKind: 'memo',
+          role: 'user',
+          pos: 4,
+          posFromEnd: 0,
+          storeStatus: 'missing',
+          prevSurvived: true,
+          nextSurvived: null,
+          replacedAtPos: true,
+        },
+      ],
+    },
+  };
+  const preEval = evaluatePreJevEpochReset({
+    prevScopeState: t0.nextScopeState,
+    currRawMessages: currRawReplaced,
+    diffSummary: { hunks: [], changeRatio: 0 },
+    rewrittenHistory: rwTail,
+    chatMessageIds: new Set(turnsReplacedActive.map((m) => m.memo)),
+    chatMeta: makeChatMeta(turnsReplacedActive),
+    settings: baseSettings,
+  });
+  assert.equal(preEval.shouldReset, true);
+  assert.equal(preEval.reason, 'past_chat_deleted');
+  assert.deepEqual(preEval.deleteDiag, rwTail.deleteDiag);
+
+  // 4) Entries capped at 4 and zero PII even when >4 turns deleted
+  const many = Array.from({ length: 12 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    memo: `uuid-many-${i}`,
+    removable: true,
+    content: `${secretToken}-${i}`,
+  }));
+  const manyBase = await processRequestTurn({
+    scopeKey: 'del-diag-many',
+    currRawMessages: makeMsgs(many),
+    chatMessageIds: new Set(many.map((m) => m.memo)),
+    chatMeta: makeChatMeta(many),
+    settings: baseSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  const manyAfter = [
+    many[0],
+    many[1],
+    many[10],
+    many[11],
+    { role: 'assistant', memo: 'uuid-many-12', removable: true, content: `${secretToken}-12` },
+    { role: 'user', memo: 'uuid-many-13', removable: true, content: `${secretToken}-13` },
+  ]; // 8 interior deleted while advancing to new active turn
+  const rMany = await processRequestTurn({
+    scopeKey: 'del-diag-many',
+    prevScopeState: manyBase.nextScopeState,
+    currRawMessages: makeMsgs(manyAfter),
+    chatMessageIds: new Set(manyAfter.map((m) => m.memo)),
+    chatMeta: makeChatMeta(manyAfter),
+    settings: baseSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(rMany.reason, 'past_chat_deleted');
+  assert.equal(rMany.diag.deleteDiag.entries.length, 4);
+  const manyJson = JSON.stringify(rMany.diag.deleteDiag);
+  assert.ok(!manyJson.includes(secretToken));
+  assert.ok(!manyJson.includes('uuid-many'));
+  assert.ok(!manyJson.includes(hashText(many[2].content)));
+
+  // 5) Invalidated chapter anchor (earlyReason)
+  const prevChapter = structuredClone(t0.nextScopeState);
+  prevChapter.ledger.turns.push({
+    id: 'uuid-secret-ch-miss',
+    chapterId: 1,
+    role: 'assistant',
+    rawIndex: 1,
+    messageHash: 'h',
+  });
+  prevChapter.ledger.turns.push({
+    id: 'uuid-secret-u1',
+    chapterId: 2,
+    role: 'user',
+    rawIndex: 2,
+    messageHash: 'h2',
+  });
+  const rCh = await processRequestTurn({
+    scopeKey: 'del-diag',
+    prevScopeState: prevChapter,
+    currRawMessages: prevRaw,
+    chatMessageIds: new Set(turns.map((m) => m.memo)),
+    chatMeta: makeChatMeta(turns, new Set(['uuid-secret-u1'])),
+    settings: baseSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(rCh.outcome, 'auto_rebase');
+  assert.equal(rCh.reason, 'past_chat_deleted');
+  assert.deepEqual(rCh.diag.deleteDiag, {
+    source: 'invalidated_chapter_anchor',
+    storeDelta: 0,
+    missingCount: 1,
+    disabledCount: 1,
+  });
+
+  // 6) Preserved hidden user deleted/disabled
+  const prevHidden = structuredClone(t0.nextScopeState);
+  prevHidden.preservedHiddenUsers = [
+    { id: 'uuid-hidden-missing', sourceHash: 'h1' },
+    { id: 'uuid-secret-u0', sourceHash: hashText(turns[0].content) },
+  ];
+  const rHidden = await processRequestTurn({
+    scopeKey: 'del-diag',
+    prevScopeState: prevHidden,
+    currRawMessages: makeMsgs(turns.slice(1)),
+    chatMessageIds: new Set(turns.map((m) => m.memo)),
+    chatMeta: makeChatMeta(turns, new Set(['uuid-secret-u0'])),
+    settings: baseSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(rHidden.outcome, 'auto_rebase');
+  assert.equal(rHidden.reason, 'past_chat_deleted');
+  assert.deepEqual(rHidden.diag.deleteDiag, {
+    source: 'preserved_hidden_user',
+    storeDelta: 0,
+    missingCount: 1,
+    disabledCount: 1,
+  });
+
+  // 7) Live storeDelta is null when storeMessageCount metadata is absent
+  const metaNoCount = makeChatMeta(turnsMidDel);
+  delete metaNoCount.storeMessageCount;
+  const rNullDelta = await processRequestTurn({
+    scopeKey: 'del-diag',
+    prevScopeState: { ...tGrow.nextScopeState, lastStoreMessageCount: null },
+    currRawMessages: makeMsgs(turnsMidDel),
+    chatMessageIds: new Set(turnsMidDel.map((m) => m.memo)),
+    chatMeta: metaNoCount,
+    settings: baseSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 3000,
+  });
+  assert.equal(rNullDelta.reason, 'past_chat_deleted');
+  assert.equal(rNullDelta.diag.deleteDiag.storeDelta, null);
+
+  // 8) m1: minor anon-opening aging + deletion of removable DB-backed historical turn emits 1 entry (no duplicate prior_live)
+  const anonPre = Array.from({ length: 8 }, (_, i) => ({
+    role: 'system',
+    content: `SYS_${i}: ` + 'Rich world description. '.repeat(35),
+  }));
+  const anonOpening = (aged) => ({
+    role: 'assistant',
+    removable: true,
+    content:
+      'The adventure begins... '.repeat(11) +
+      (aged ? ' ' : ' [aging-tag-that-will-be-stripped] ') +
+      'Everyone was silent. '.repeat(23),
+  });
+  const anonChats = (n) =>
+    Array.from({ length: n * 2 - 1 }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      memo: (i % 2 ? 'ma' : 'mu') + (i % 2 ? (i + 1) / 2 : 1 + i / 2),
+      removable: true,
+      content: i % 2 ? 'Scene depiction. '.repeat(21) : `Turn ${i}`,
+    }));
+  const runAnonTurn = (n, prev, drop) => {
+    const all = anonChats(n).filter((m) => m.memo !== drop);
+    const ids = new Set(all.map((m) => m.memo));
+    return processRequestTurn({
+      scopeKey: 'del-diag-m1',
+      currRawMessages: [...anonPre, anonOpening(Boolean(drop)), ...all, { role: 'user', content: 'Directive' }],
+      prevScopeState: prev?.nextScopeState || null,
+      chatMessageIds: ids,
+      liveChatMessageIds: ids,
+      chatMeta: {
+        storeMessageCount: all.length,
+        allChatIds: ids,
+        disabledChatIds: new Set(),
+        chatIdToIndex: new Map(all.map((m, i) => [m.memo, i])),
+        chatIdToHash: new Map(all.map((m) => [m.memo, hashText(m.content)])),
+      },
+      settings: baseSettings,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ action: 'ignore_keep_frozen' }),
+      nowMs: n * 1000,
+    });
+  };
+  const aBase = await runAnonTurn(3, null, null);
+  const aDel = await runAnonTurn(4, aBase, 'ma1');
+  assert.equal(aDel.outcome, 'auto_rebase');
+  assert.equal(aDel.reason, 'past_chat_deleted');
+  assert.equal(aDel.diag.midDeleted, 1);
+  assert.equal(aDel.diag.deleteDiag.entries.length, 1);
+  assert.equal(aDel.diag.deleteDiag.entries[0].branch, 'live_store');
+
+  // 9) m2: baseline created without store metadata (lastStoreMessageCount: 0) -> restored metadata reports storeDelta: null
+  const noMetaBase = await processRequestTurn({
+    scopeKey: 'del-diag-m2',
+    currRawMessages: makeMsgs(turns),
+    chatMessageIds: new Set(turns.map((m) => m.memo)),
+    chatMeta: null,
+    settings: baseSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  assert.equal(noMetaBase.nextScopeState.lastStoreMessageCount, 0);
+  const noMetaDel = await processRequestTurn({
+    scopeKey: 'del-diag-m2',
+    prevScopeState: noMetaBase.nextScopeState,
+    currRawMessages: makeMsgs(turnsMidDel),
+    chatMessageIds: new Set(turnsMidDel.map((m) => m.memo)),
+    chatMeta: makeChatMeta(turnsMidDel),
+    settings: baseSettings,
+    apiKey: 'sk-or-v1-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(noMetaDel.outcome, 'auto_rebase');
+  assert.equal(noMetaDel.reason, 'past_chat_deleted');
+  assert.equal(noMetaDel.diag.deleteDiag.storeDelta, null);
+
+  // 10) S1: direct evaluatePreJevEpochReset() with deleted preserved hidden user attaches deleteDiag
+  const directHidden = evaluatePreJevEpochReset({
+    prevScopeState: prevHidden,
+    currRawMessages: makeMsgs(turns),
+    diffSummary: { hunks: [], changeRatio: 0 },
+    rewrittenHistory: { midDeletedCount: 0, chatCleared: false, frontTrimmedCount: 0 },
+    chatMessageIds: new Set(turns.map((m) => m.memo)),
+    chatMeta: makeChatMeta(turns, new Set(['uuid-secret-u0'])),
+    settings: baseSettings,
+  });
+  assert.equal(directHidden.shouldReset, true);
+  assert.equal(directHidden.reason, 'past_chat_deleted');
+  assert.deepEqual(directHidden.deleteDiag, {
+    source: 'preserved_hidden_user',
+    storeDelta: 0,
+    missingCount: 1,
+    disabledCount: 1,
+  });
+});
+
 
 
 
