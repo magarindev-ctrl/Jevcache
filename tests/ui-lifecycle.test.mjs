@@ -1283,7 +1283,7 @@ test('v0.7.10: silent setItem=false, write_unverified, and quota errors use boun
   await storage.clearAllScopes();
   assert.equal(await storage.getScopeState('s4'), null, 'clearAllScopes must clear memScopeFallback');
 
-  // Oversized (> 4 MiB) scope must NOT enter memScopeFallback
+  // Oversized (4 MiB < size <= 12 MiB) enters bounded memScopeFallback and removes stale disk entry
   const huge = '한'.repeat(1_500_000);
   const bigKey = `${STORAGE_KEYS.localScopePrefix}${hashText('big')}`;
   storeData.set(bigKey, { scopeKey: 'big', ledger: { turns: [] } });
@@ -1296,8 +1296,18 @@ test('v0.7.10: silent setItem=false, write_unverified, and quota errors use boun
   });
   assert.equal(await bigStorage.saveScopeState('big', { ledger: { turns: [] }, huge }), null);
   assert.equal(bigStorage.getDiagnosticStatus().scopeSkipped, true);
+  assert.equal(bigStorage.getDiagnosticStatus().lastScopeSaveOutcome, 'oversized_mem_fallback');
+  assert.equal(storeData.has(bigKey), false, 'stale disk entry must be removed');
+  assert.equal((await bigStorage.getScopeState('big'))?.huge, huge);
+  assert.equal(bigStorage.getScopeDiagnostic('big').read, 'mem_fallback');
+  await bigStorage.deleteScopeState('big');
+  assert.equal(await bigStorage.getScopeState('big'), null, 'deleteScopeState must clear oversized_mem_fallback');
+
+  // > 12 MiB still skips memScopeFallback to protect memory (oversized_skip)
+  const huge12m = '한'.repeat(4_200_000);
+  assert.equal(await bigStorage.saveScopeState('huge12m', { ledger: { turns: [] }, huge12m }), null);
   assert.equal(bigStorage.getDiagnosticStatus().lastScopeSaveOutcome, 'oversized_skip');
-  assert.equal(await bigStorage.getScopeState('big'), null, 'oversized skip must not cache in memScopeFallback');
+  assert.equal(await bigStorage.getScopeState('huge12m'), null, 'oversized_skip (>12MiB) must not cache in memScopeFallback');
 });
 
 test('v0.7.10: B1/M1/M2/M3/m1/m2/m4/m5 regressions — safe eviction, reroll fallback, cleanup races, superseding tab, verification, diagnostics, and UI warning', async (t) => {
@@ -1842,4 +1852,346 @@ test('v0.7.18-round2: N3 saved-key fallback directs to 설정 저장 & N4 in-fli
   holdTest = false;
   await pendingTest;
   assert.equal(find('아직 저장되지 않았습니다'), undefined, 'stale in-flight test must not show unsaved warning');
+});
+
+test('v0.7.19-P1-1: lossless __jevStrPatch compaction, validation, byte-bounded memScopeFallback, and UI banner', async (t) => {
+  const { createStorage } = await import('../src/storage.js');
+  const { STORAGE_KEYS, hashText } = await import('../src/config.js');
+  const keyOf = (s) => `${STORAGE_KEYS.localScopePrefix}${hashText(s)}`;
+
+  // 1) Three 1.5MB strings differing by one line (~4.5MB raw > 4MiB) patch-compact cleanly to disk and round-trip losslessly.
+  const data = new Map();
+  const storage = createStorage({
+    getLocalPluginStorage: async () => ({
+      async getItem(k) { return data.has(k) ? structuredClone(data.get(k)) : null; },
+      async setItem(k, v) { data.set(k, structuredClone(v)); return true; },
+      async removeItem(k) { data.delete(k); },
+    }),
+  });
+  const head = 'A'.repeat(750_000);
+  const tail = 'B'.repeat(750_000);
+  const sA = `${head}\nLINE_ALPHA\n${tail}`;
+  const sB = `${head}\nLINE_BRAVO\n${tail}`;
+  const sC = `${head}\nLINE_CHARLIE\n${tail}`;
+  const saved = await storage.saveScopeState('patch-ok', {
+    ledger: { turns: [] },
+    frozenPreChat: [{ role: 'system', content: sA }],
+    frozenSentPrefix: [{ role: 'system', content: sB }],
+    lastRawMessages: [{ role: 'system', content: sC }],
+  });
+  assert.ok(saved, 'patch-compacted scope should persist to disk');
+  assert.equal(storage.getDiagnosticStatus().lastScopeSaveOutcome, 'disk');
+  const onDisk = data.get(keyOf('patch-ok'));
+  assert.ok(Array.isArray(onDisk.__jevStrPool) && onDisk.__jevStrPool.length === 1);
+  assert.ok(onDisk.frozenPreChat[0].content.__jevStrPatch || onDisk.frozenSentPrefix[0].content.__jevStrPatch);
+  const loaded = await storage.getScopeState('patch-ok');
+  assert.equal(loaded.frozenPreChat[0].content, sA);
+  assert.equal(loaded.frozenSentPrefix[0].content, sB);
+  assert.equal(loaded.lastRawMessages[0].content, sC);
+  assert.equal(storage.getScopeDiagnostic('patch-ok').read, 'disk');
+
+  // 2) Corrupted __jevStrPatch tuples return null (expand_failed).
+  const baseStr = 'x'.repeat(5000);
+  const badCases = [
+    ['oob_idx', [1, 10, 10, 'm']],
+    ['neg_p', [0, -1, 10, 'm']],
+    ['neg_q', [0, 10, -1, 'm']],
+    ['overflow_pq', [0, 3000, 3000, 'm']],
+    ['non_string_mid', [0, 10, 10, 123]],
+    ['wrong_len', [0, 10, 10]],
+  ];
+  for (const [label, tuple] of badCases) {
+    const sk = `bad-patch-${label}`;
+    data.set(keyOf(sk), {
+      scopeKey: sk,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      __jevStrPool: [baseStr],
+      val: { __jevStrPatch: tuple },
+    });
+    assert.equal(await storage.getScopeState(sk), null, `${label}: must reject corrupted patch`);
+    assert.equal(storage.getScopeDiagnostic(sk).read, 'expand_failed', label);
+  }
+
+  // 3) Key collision with __jevStrPatch skips compaction safely.
+  const dup = 'z'.repeat(400);
+  const colRes = await storage.saveScopeState('patch-collision', {
+    ledger: { turns: [] },
+    a: dup,
+    b: dup,
+    literal: { __jevStrPatch: [0, 0, 0, 'x'] },
+  });
+  assert.ok(colRes);
+  assert.equal(Object.prototype.hasOwnProperty.call(data.get(keyOf('patch-collision')), '__jevStrPool'), false);
+
+  // 4) Total-byte cap (16 MiB) evicts oldest fallback entry when two ~9 MB scopes are stored.
+  const big9mA = '한'.repeat(3_000_000);
+  const big9mB = '가'.repeat(3_000_000);
+  assert.equal(await storage.saveScopeState('m1', { ledger: { turns: [] }, big9mA }), null);
+  assert.equal(storage.getDiagnosticStatus().lastScopeSaveOutcome, 'oversized_mem_fallback');
+  assert.equal(await storage.saveScopeState('m2', { ledger: { turns: [] }, big9mB }), null);
+  assert.equal(storage.getDiagnosticStatus().lastScopeSaveOutcome, 'oversized_mem_fallback');
+  assert.equal(await storage.getScopeState('m1'), null, 'oldest fallback must be evicted at 16MiB total cap');
+  assert.equal((await storage.getScopeState('m2'))?.big9mB, big9mB);
+
+  // 5) UI banner shows '캐시 저장 제한(임시 유지)' for oversized_mem_fallback.
+  const uiData = new Map();
+  const uiApi = {
+    getLocalPluginStorage: async () => ({
+      async getItem(k) { return uiData.has(k) ? uiData.get(k) : null; },
+      async setItem(k, v) { uiData.set(k, v); return true; },
+      async removeItem(k) { uiData.delete(k); },
+    }),
+  };
+  const { ctrl, find } = panel(t, uiApi);
+  await ctrl.saveApiKey('local-only');
+  await ctrl.handleBeforeRequest([
+    { role: 'system', content: '한'.repeat(1_500_000) },
+    { role: 'user', memo: 'u1', content: 'hi' },
+  ]);
+  await ctrl.openPanel();
+  assert.ok(find('캐시 저장 제한(임시 유지)'), 'expected temporary-retention banner for oversized_mem_fallback');
+
+  // 6) M2: fallback stores compact form and enforces 12MiB single / 16MiB total even on write_false & multimodal scopes.
+  {
+    const { processRequestTurn } = await import('../src/rebuilder.js');
+    const { DEFAULT_SETTINGS } = await import('../src/config.js');
+    const mmData = new Map();
+    const mmStorage = createStorage({
+      getLocalPluginStorage: async () => ({
+        async getItem(k) { return mmData.has(k) ? mmData.get(k) : null; },
+        async setItem(k, v) { mmData.set(k, v); return true; },
+        async removeItem(k) { mmData.delete(k); },
+      }),
+    });
+    for (const k of ['photo1', 'photo2']) {
+      const input = [
+        { role: 'system', content: 'Use these instructions.' },
+        {
+          role: 'user',
+          memo: 'u1',
+          removable: true,
+          content: 'Describe this image.',
+          multimodals: [{ type: 'image', base64: 'data:image/jpeg;base64,' + 'ZA'.repeat(3_400_000) }],
+        },
+      ];
+      const r = await processRequestTurn({
+        scopeKey: k,
+        currRawMessages: input,
+        prevScopeState: null,
+        chatMessageIds: new Set(['u1']),
+        chatMeta: { storeMessageCount: 1, allChatIds: new Set(['u1']), disabledChatIds: new Set() },
+        settings: { ...DEFAULT_SETTINGS, tailOptimizationEnabled: false },
+        apiKey: 'test',
+      });
+      await mmStorage.saveScopeState(k, r.nextScopeState);
+    }
+    assert.ok(await mmStorage.getScopeState('photo1'));
+    assert.ok(await mmStorage.getScopeState('photo2'));
+    // a) Compactable <4MiB first write fails while beforeLastTurn >12MiB -> strips snapshot into write_false_mem_fallback.
+    let wfWrites = 0;
+    const wfStorage = createStorage({
+      getLocalPluginStorage: async () => ({
+        async getItem() { return null; },
+        async setItem(k) { if (k === keyOf('wf-strip')) wfWrites += 1; return false; },
+        async removeItem() { return true; },
+      }),
+    });
+    await wfStorage.saveScopeState('wf-strip', {
+      ledger: { turns: [] },
+      frozenPreChat: [{ role: 'system', content: 'now' }],
+      beforeLastTurn: { frozenSentPrefix: [{ role: 'system', content: '한'.repeat(4_200_000) }] },
+    });
+    assert.equal(wfWrites, 1, 'must attempt disk write once before stripping oversized beforeLastTurn');
+    assert.equal(wfStorage.getDiagnosticStatus().lastScopeSaveOutcome, 'write_false_mem_fallback');
+    const wfBack = await wfStorage.getScopeState('wf-strip');
+    assert.ok(wfBack);
+    assert.equal(wfBack.beforeLastTurn, null);
+
+    // b) Uncompactable >12MiB scope skips fallback cleanly (oversized_skip).
+    let hugeWrites = 0;
+    const hugeStorage = createStorage({
+      getLocalPluginStorage: async () => ({
+        async getItem() { return null; },
+        async setItem(k) { if (k === keyOf('wf-huge')) hugeWrites += 1; return false; },
+        async removeItem() { return true; },
+      }),
+    });
+    await hugeStorage.saveScopeState('wf-huge', {
+      ledger: { turns: [] },
+      raw: '한'.repeat(4_200_000),
+    });
+    assert.equal(hugeWrites, 0);
+    assert.equal(hugeStorage.getDiagnosticStatus().lastScopeSaveOutcome, 'oversized_skip');
+    assert.equal(await hugeStorage.getScopeState('wf-huge'), null);
+  }
+
+  // 7) M3: failed removeItem records staleDiskCutoffByKey so evicted / skipped scopes never resurrect old disk baseline.
+  {
+    const staleData = new Map();
+    let allowRemove = false;
+    const staleStorage = createStorage({
+      getLocalPluginStorage: async () => ({
+        async getItem(k) { return staleData.has(k) ? staleData.get(k) : null; },
+        async setItem(k, v) { staleData.set(k, v); return true; },
+        async removeItem(k) { if (!allowRemove) return false; staleData.delete(k); return true; },
+      }),
+    });
+    const oldState = await staleStorage.saveScopeState('A', { ledger: { turns: [] }, marker: 'old' });
+    await staleStorage.saveScopeState('A', { ledger: { turns: [] }, marker: 'new', huge: '한'.repeat(3_000_000) });
+    assert.equal((await staleStorage.getScopeState('A'))?.marker, 'new');
+    // Evict A via B (~9MB).
+    await staleStorage.saveScopeState('B', { ledger: { turns: [] }, huge: '나'.repeat(3_000_000) });
+    assert.equal(await staleStorage.getScopeState('A'), null, 'must not resurrect old disk state after fallback eviction');
+    assert.equal(staleStorage.getScopeDiagnostic('A').read, 'stale_disk_ignored');
+    // >12MiB oversized_skip must also keep stale disk ignored.
+    await staleStorage.saveScopeState('A', { ledger: { turns: [] }, marker: 'huge', huge: '다'.repeat(4_200_000) });
+    assert.equal(await staleStorage.getScopeState('A'), null);
+    assert.equal(staleStorage.getScopeDiagnostic('A').read, 'stale_disk_ignored');
+    // A genuinely newer disk write from another tab is still accepted and clears skippedScopes (MINOR-3).
+    const newerIso = new Date(Date.parse(oldState.updatedAt) + 60_000).toISOString();
+    staleData.set(keyOf('A'), { scopeKey: 'A', updatedAt: newerIso, marker: 'other_tab', ledger: { turns: [] } });
+    assert.equal((await staleStorage.getScopeState('A'))?.marker, 'other_tab');
+    allowRemove = true;
+    await staleStorage.deleteScopeState('B');
+    assert.equal(staleStorage.getDiagnosticStatus().scopeSkipped, false);
+    assert.equal(staleStorage.getDiagnosticStatus().lastSkippedSaveOutcome, null);
+    await staleStorage.deleteScopeState('A');
+  }
+
+  // 8) m1: oversized_mem_fallback preserves beforeLastTurn for same-session rerolls.
+  {
+    const rrData = new Map();
+    const rrApi = {
+      getLocalPluginStorage: async () => ({
+        async getItem(k) { return rrData.has(k) ? rrData.get(k) : null; },
+        async setItem(k, v) { rrData.set(k, v); return true; },
+        async removeItem(k) { rrData.delete(k); return true; },
+      }),
+      getCurrentCharacterIndex: () => 0,
+      getCurrentChatIndex: () => 0,
+      getCharacterFromIndex: () => ({ chaId: 'A', name: 'A' }),
+      getChatFromIndex: () => ({
+        id: 'rr-big',
+        message: [
+          { role: 'user', chatId: 'u1', data: 'first' },
+          { role: 'char', chatId: 'a1', data: 'answer' },
+          { role: 'user', chatId: 'u2', data: 'second' },
+        ],
+      }),
+    };
+    const { ctrl: rrCtrl } = panel(t, rrApi);
+    await rrCtrl.saveApiKey('local-only');
+    await rrCtrl.saveSettings({ debugLogging: true, serverCacheTelemetry: false, tailOptimizationEnabled: false });
+    const bigSys = { role: 'system', content: '한'.repeat(1_500_000) };
+    const t1 = [bigSys, { role: 'user', memo: 'u1', removable: true, content: 'first' }];
+    const t2 = [...t1, { role: 'assistant', memo: 'a1', removable: true, content: 'answer' }, { role: 'user', memo: 'u2', removable: true, content: 'second' }];
+    const t3 = [...t2.slice(0, -1), { ...t2.at(-1), content: 'second edited' }];
+    await rrCtrl.handleBeforeRequest(t1, 'model');
+    await rrCtrl.handleBeforeRequest(t2, 'model');
+    await rrCtrl.handleBeforeRequest(t3, 'model');
+    const latestReq = (await rrCtrl.getLogs()).find((e) => e.event.startsWith('request.'));
+    assert.equal(latestReq?.details?.reason, 'reroll_fast_path');
+    assert.equal(latestReq?.details?.prefixPreserved, true);
+  }
+
+  // 9) m2: true LRU touch on fallback reads and scopeSkipped cleanup on eviction.
+  {
+    const lruData = new Map();
+    const lruStorage = createStorage({
+      getLocalPluginStorage: async () => ({
+        async getItem(k) { return lruData.has(k) ? lruData.get(k) : null; },
+        async setItem(k, v) { lruData.set(k, v); return true; },
+        async removeItem(k) { lruData.delete(k); return true; },
+      }),
+    });
+    const payload = (ch) => ({ ledger: { turns: [] }, big: ch.repeat(1_900_000) });
+    await lruStorage.saveScopeState('A', payload('가'));
+    await lruStorage.saveScopeState('B', payload('나'));
+    assert.ok(await lruStorage.getScopeState('A')); // refreshes A as MRU
+    await lruStorage.saveScopeState('C', payload('다')); // evicts B (oldest)
+    assert.ok(await lruStorage.getScopeState('A'));
+    assert.equal(await lruStorage.getScopeState('B'), null);
+    assert.ok(await lruStorage.getScopeState('C'));
+    // Evicting/deleting remaining fallback entries clears scopeSkipped.
+    await lruStorage.deleteScopeState('A');
+    await lruStorage.deleteScopeState('C');
+    assert.equal(lruStorage.getDiagnosticStatus().scopeSkipped, false);
+  }
+
+  // 10) m3 / MINOR-4: full payload compacts <4MiB using beforeLastTurn base; first write fails; stripped retry >4MiB skips disk.
+  {
+    const rtData = new Map();
+    const rtWrites = [];
+    const rtStorage = createStorage({
+      getLocalPluginStorage: async () => ({
+        async getItem(k) { return rtData.has(k) ? rtData.get(k) : null; },
+        async setItem(k, v) {
+          if (k === keyOf('retry-big')) {
+            rtWrites.push(Buffer.byteLength(JSON.stringify(v)));
+            return false;
+          }
+          rtData.set(k, v);
+          return true;
+        },
+        async removeItem(k) { rtData.delete(k); return true; },
+      }),
+    });
+    const base = 'a'.repeat(2_200_000);
+    const msg = (content) => [{ role: 'system', content }];
+    const rtPayload = {
+      ledger: { turns: [] },
+      frozenPreChat: msg('b' + base.slice(1)),
+      lastRawMessages: msg(base.slice(0, -1) + 'c'),
+      beforeLastTurn: {
+        frozenPreChat: msg(base),
+        frozenSentPrefix: msg(base),
+      },
+    };
+    await rtStorage.saveScopeState('retry-big', rtPayload);
+    assert.equal(rtWrites.length, 1, 'must attempt only the compact <4MiB write, never the >4MiB stripped retry');
+    assert.ok(rtWrites[0] <= 4 * 1024 * 1024, `disk write exceeded 4MiB: ${rtWrites[0]}`);
+    assert.equal(rtStorage.getDiagnosticStatus().lastScopeSaveOutcome, 'oversized_mem_fallback');
+    const rtBack = await rtStorage.getScopeState('retry-big');
+    assert.ok(rtBack);
+    assert.ok(rtBack.beforeLastTurn);
+  }
+});
+
+test('v0.7.19-C4: stats tab displays exact server promptTokens when cachedTokens is unavailable', async (t) => {
+  const { ctrl, find } = panel(t, {});
+  ctrl.getStats = async () => ({
+    totalRequests: 5,
+    jevCalls: 2,
+    jevErrors: 0,
+    prefixKeptCount: 4,
+    serverUsageCount: 2,
+    serverPromptTokens: 40000,
+    serverCachedTokens: 30000,
+    lastServerEvidence: 'unavailable',
+    lastServerHitPct: null,
+    lastServerPromptTokens: 29789,
+    lastServerCachedTokens: null,
+    lastServerModel: 'gemini-helium',
+  });
+  await ctrl.openPanel();
+  await find('통계').click();
+  assert.ok(find('캐시토큰 - / 총토큰 29,789t · gemini-helium'));
+
+  ctrl.getStats = async () => ({
+    totalRequests: 5,
+    jevCalls: 2,
+    jevErrors: 0,
+    prefixKeptCount: 4,
+    serverUsageCount: 2,
+    serverPromptTokens: 40000,
+    serverCachedTokens: 30000,
+    lastServerEvidence: 'unavailable',
+    lastServerHitPct: null,
+    lastServerPromptTokens: null,
+    lastServerCachedTokens: null,
+    lastServerModel: 'gemini-helium',
+  });
+  await ctrl.openPanel();
+  await find('통계').click();
+  assert.ok(find('최근 모델: gemini-helium'));
 });

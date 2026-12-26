@@ -565,9 +565,11 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
           text: [
             diagStatus?.pluginWriteFailureCount ? '플러그인 저장 실패' : null,
             diagStatus?.scopeSkipped
-              ? ['write_false_mem_fallback', 'write_unverified_mem_fallback'].includes(
-                  diagStatus.lastSkippedSaveOutcome ?? diagStatus.lastScopeSaveOutcome
-                )
+              ? [
+                  'write_false_mem_fallback',
+                  'write_unverified_mem_fallback',
+                  'oversized_mem_fallback',
+                ].includes(diagStatus.lastSkippedSaveOutcome ?? diagStatus.lastScopeSaveOutcome)
                 ? '캐시 저장 제한(임시 유지)'
                 : '캐시 용량 초과'
               : null,
@@ -1565,9 +1567,11 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
       Number.isSafeInteger(stats.lastServerCachedTokens) &&
       Number.isSafeInteger(stats.lastServerPromptTokens)
         ? `캐시토큰 ${stats.lastServerCachedTokens.toLocaleString()}t / 총토큰 ${stats.lastServerPromptTokens.toLocaleString()}t`
-        : stats.lastServerModel
-          ? `최근 모델: ${stats.lastServerModel}`
-          : '실측 이력 없음';
+        : Number.isSafeInteger(stats.lastServerPromptTokens) && stats.lastServerPromptTokens > 0
+          ? `캐시토큰 - / 총토큰 ${stats.lastServerPromptTokens.toLocaleString()}t${stats.lastServerModel ? ` · ${stats.lastServerModel}` : ''}`
+          : stats.lastServerModel
+            ? `최근 모델: ${stats.lastServerModel}`
+            : '실측 이력 없음';
     const domPermLabel =
       teleStatus.domPermissionState === 'granted'
         ? '채팅 배지(mainDom) 실시간 표시 활성'

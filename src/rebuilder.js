@@ -752,6 +752,44 @@ function buildPreservedHiddenDeleteDiag(prevState, chatMeta) {
   };
 }
 
+function canRetirePreservedHiddenUsersOnSlide(prevScopeState, currRawMessages, currZone, chatMeta) {
+  const hidden = prevScopeState?.preservedHiddenUsers;
+  if (!Array.isArray(hidden) || hidden.length === 0) return false;
+  if (inspectPreservedHiddenUsers(prevScopeState, chatMeta, currRawMessages) !== null) {
+    return false;
+  }
+  const chatIdToIndex = chatMeta?.chatIdToIndex;
+  const chatIndices = currZone?.part?.chatIndices;
+  if (!(chatIdToIndex instanceof Map) || !Array.isArray(chatIndices) || chatIndices.length === 0) {
+    return false;
+  }
+  let minCurrStoreIdx = Infinity;
+  for (const idx of chatIndices) {
+    const m = currRawMessages[idx];
+    const memo = typeof m?.memo === 'string' ? m.memo.trim() : '';
+    if (!memo || !chatIdToIndex.has(memo)) return false;
+    const storeIdx = chatIdToIndex.get(memo);
+    if (!Number.isInteger(storeIdx)) return false;
+    if (storeIdx < minCurrStoreIdx) minCurrStoreIdx = storeIdx;
+  }
+  const hiddenIds = new Set();
+  for (const u of hidden) {
+    if (!u || typeof u.id !== 'string' || !chatIdToIndex.has(u.id)) return false;
+    const uIdx = chatIdToIndex.get(u.id);
+    if (!Number.isInteger(uIdx) || !(uIdx < minCurrStoreIdx)) return false;
+    hiddenIds.add(u.id);
+  }
+  if (
+    Array.isArray(prevScopeState.frozenPreChat) &&
+    prevScopeState.frozenPreChat.some(
+      (m) => m && typeof m.memo === 'string' && hiddenIds.has(m.memo.trim())
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function hasInvalidatedChapterAnchor(ledger, chatMeta) {
   return Boolean(
     ledger?.turns?.some(
@@ -824,6 +862,8 @@ export function evaluatePreJevEpochReset({
   shiftedPostInvalidated = false,
   growingShiftBoundary = undefined,
   historyBudgetContext = null,
+  unresolvedReconciledSplit = false,
+  slidingPreChatMovedToChat = false,
   nowMs = Date.now(),
 }) {
   if (!prevScopeState || !prevScopeState.ledger || !Array.isArray(prevScopeState.frozenSentPrefix)) {
@@ -842,10 +882,11 @@ export function evaluatePreJevEpochReset({
       ...(rewrittenHistory.deleteDiag ? { deleteDiag: rewrittenHistory.deleteDiag } : {}),
     };
   }
-
-  const hidden = prevScopeState.preservedHiddenUsers;
-  if (hidden?.length && rewrittenHistory?.frontTrimmedCount) {
+  if (unresolvedReconciledSplit) {
     return { shouldReset: true, reason: 'context_window_shifted' };
+  }
+  if (slidingPreChatMovedToChat) {
+    return { shouldReset: true, reason: 'prechat_cards_moved_to_chat' };
   }
 
   const isSlidingWindow = Boolean(
@@ -855,6 +896,25 @@ export function evaluatePreJevEpochReset({
       !rewrittenHistory.chatCleared &&
       frozenPreChat.length > 0
   );
+
+  const hidden = prevScopeState.preservedHiddenUsers;
+  if (hidden?.length && rewrittenHistory?.frontTrimmedCount) {
+    const hiddenReason = inspectPreservedHiddenUsers(prevScopeState, chatMeta, currRawMessages);
+    if (hiddenReason === 'past_chat_deleted') {
+      return {
+        shouldReset: true,
+        reason: 'past_chat_deleted',
+        deleteDiag: buildPreservedHiddenDeleteDiag(prevScopeState, chatMeta),
+      };
+    }
+    if (
+      !isSlidingWindow ||
+      hiddenReason !== null ||
+      !canRetirePreservedHiddenUsersOnSlide(prevScopeState, currRawMessages, currZone, chatMeta)
+    ) {
+      return { shouldReset: true, reason: 'context_window_shifted' };
+    }
+  }
 
   const activeTurnIds = new Set(
     currZone.part.chatIndices.map(
@@ -1673,7 +1733,8 @@ function extendSlidingPreChat(
   prevState,
   firstTrimmedPrevIdx,
   hoistToTop,
-  prevInsertedTailCount = countPreChatInsertedTailSlots(prevState.frozenTailSlots)
+  prevInsertedTailCount = countPreChatInsertedTailSlots(prevState.frozenTailSlots),
+  blockedRawFps = null
 ) {
   const prevSent = prevState.frozenSentPrefix;
   if (
@@ -1692,11 +1753,75 @@ function extendSlidingPreChat(
     const raw = prevState.lastRawMessages[k - prevInsertedTailCount];
     if (!msg || !raw || isJevcacheSyntheticMessage(msg)) break;
     const fp = messageFingerprint(msg);
-    if (pinned.has(fp)) break;
+    if (pinned.has(fp) || blockedRawFps?.has(messageFingerprint(raw))) break;
     const [sealed] = sealPostPreChatSystemRoles([raw], hoistToTop).messages;
     if (fp !== messageFingerprint(sealed) || cacheStamp(msg) !== cacheStamp(sealed)) break;
     basePre.push(cloneMessage(msg));
   }
+}
+
+function collectCurrSlidingTailFingerprints(rawList, rawCurrPart, currSlidingStartIdx) {
+  const fps = new Set();
+  if (!Array.isArray(rawList) || !Number.isInteger(currSlidingStartIdx) || currSlidingStartIdx < 0) {
+    return fps;
+  }
+  const end =
+    Number.isInteger(rawCurrPart?.chatEnd) && rawCurrPart.chatEnd >= 0
+      ? Math.min(rawList.length, rawCurrPart.chatEnd + 1)
+      : rawList.length;
+  if (currSlidingStartIdx >= end) return fps;
+  for (let j = currSlidingStartIdx; j < end; j++) {
+    const cm = rawList[j];
+    if (!cm || isJevcacheSyntheticMessage(cm)) continue;
+    fps.add(messageFingerprint(cm));
+  }
+  return fps;
+}
+
+function hasMovingCardContinuity(prevMsg, currMsg) {
+  if (
+    !prevMsg ||
+    !currMsg ||
+    prevMsg.role !== currMsg.role ||
+    isJevcacheSyntheticMessage(prevMsg) ||
+    isJevcacheSyntheticMessage(currMsg) ||
+    cacheStamp(prevMsg) ||
+    cacheStamp(currMsg) ||
+    multimodalFingerprint(prevMsg) ||
+    multimodalFingerprint(currMsg) ||
+    typeof prevMsg.content !== 'string' ||
+    typeof currMsg.content !== 'string'
+  ) {
+    return false;
+  }
+  const a = prevMsg.content.trim();
+  const b = currMsg.content.trim();
+  if (a.length < 40 || b.length < 40) return false;
+  const minLen = Math.min(a.length, b.length);
+  let lcp = 0;
+  while (lcp < minLen && a[lcp] === b[lcp]) lcp += 1;
+  if (lcp >= 32 && lcp * 2 >= minLen) return true;
+
+  const aLines = a.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const bLines = b.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (aLines.length < 2 || bLines.length < 2) return false;
+  const counts = new Map();
+  for (const line of aLines) counts.set(line, (counts.get(line) || 0) + 1);
+  let commonLines = 0;
+  let commonChars = 0;
+  for (const line of bLines) {
+    const n = counts.get(line) || 0;
+    if (n > 0) {
+      counts.set(line, n - 1);
+      commonLines += 1;
+      commonChars += line.length;
+    }
+  }
+  return (
+    commonLines >= 2 &&
+    commonLines * 2 >= Math.max(aLines.length, bLines.length) &&
+    commonChars * 2 >= minLen
+  );
 }
 
 function resolveUnabsorbedSlidingSplit(
@@ -1706,14 +1831,29 @@ function resolveUnabsorbedSlidingSplit(
   rawCurrPart,
   history,
   hoistToTop,
-  prevInsertedTailCount = countPreChatInsertedTailSlots(prevState.frozenTailSlots)
+  prevInsertedTailCount = countPreChatInsertedTailSlots(prevState.frozenTailSlots),
+  chatMessageIds = null,
+  chatMeta = null
 ) {
+  const currTailRawFps = collectCurrSlidingTailFingerprints(
+    rawList,
+    rawCurrPart,
+    history.currSlidingStartIdx
+  );
+  const reconciledFps = new Set(
+    Array.isArray(prevState?.reconciledInteriorFps)
+      ? prevState.reconciledInteriorFps.filter(Boolean)
+      : []
+  );
+  const blockedRawFps = new Set(currTailRawFps);
+  for (const fp of reconciledFps) blockedRawFps.add(fp);
   extendSlidingPreChat(
     basePre,
     prevState,
     history.firstTrimmedPrevIdx,
     hoistToTop,
-    prevInsertedTailCount
+    prevInsertedTailCount,
+    blockedRawFps
   );
   const expectedFrozenSplitIdx =
     Number.isInteger(history.firstTrimmedPrevIdx) && history.firstTrimmedPrevIdx >= 0
@@ -1725,19 +1865,185 @@ function resolveUnabsorbedSlidingSplit(
   ) {
     return { effectiveHistory: history, unabsorbed: false, reconciled: true };
   }
-  if (!Number.isInteger(history.currSlidingStartIdx) || history.currSlidingStartIdx <= 0) {
-    return { effectiveHistory: history, unabsorbed: true, reconciled: false };
-  }
   const absorbedPrevRawEnd = basePre.length - prevInsertedTailCount;
+  const prevChatSet = new Set(
+    partitionMessages(prevState.lastRawMessages, chatMessageIds, chatMeta).chatIndices
+  );
+  const lastTurnEntry =
+    Array.isArray(prevState?.turnHistory) && prevState.turnHistory.length > 0
+      ? prevState.turnHistory[prevState.turnHistory.length - 1]
+      : null;
+  const prevTurnPreChatCount = Number.isInteger(lastTurnEntry?.preChatCount)
+    ? lastTurnEntry.preChatCount
+    : 0;
+  const prevPreChatLimit = Math.min(history.firstTrimmedPrevIdx, prevTurnPreChatCount);
+  let prevUnabsorbedPreEnd = absorbedPrevRawEnd;
+  while (prevUnabsorbedPreEnd < prevPreChatLimit) {
+    const pm = prevState.lastRawMessages[prevUnabsorbedPreEnd];
+    if (
+      !pm ||
+      isJevcacheSyntheticMessage(pm) ||
+      prevChatSet.has(prevUnabsorbedPreEnd) ||
+      reconciledFps.has(messageFingerprint(pm))
+    ) {
+      break;
+    }
+    const sig = Array.isArray(lastTurnEntry?.preChatSigs)
+      ? lastTurnEntry.preChatSigs[prevUnabsorbedPreEnd]
+      : null;
+    if (sig && sig.fp !== messageFingerprint(pm)) break;
+    prevUnabsorbedPreEnd += 1;
+  }
+  const hasUnabsorbedPreChat = prevUnabsorbedPreEnd > absorbedPrevRawEnd;
+  let alignedUnabsorbedPreChat = false;
+  if (
+    hasUnabsorbedPreChat &&
+    Number.isInteger(history.currSlidingStartIdx) &&
+    history.currSlidingStartIdx >= prevUnabsorbedPreEnd
+  ) {
+    const currChatSet = new Set(rawCurrPart.chatIndices);
+    alignedUnabsorbedPreChat = true;
+    for (let i = absorbedPrevRawEnd; i < prevUnabsorbedPreEnd; i++) {
+      const pm = prevState.lastRawMessages[i];
+      const cm = rawList[i];
+      if (
+        !cm ||
+        isJevcacheSyntheticMessage(cm) ||
+        currChatSet.has(i) ||
+        messageFingerprint(cm) !== messageFingerprint(pm)
+      ) {
+        alignedUnabsorbedPreChat = false;
+        break;
+      }
+    }
+  }
+  const effectivePreEnd =
+    hasUnabsorbedPreChat && alignedUnabsorbedPreChat
+      ? prevUnabsorbedPreEnd
+      : absorbedPrevRawEnd;
+  const firstUnabsorbed = prevState.lastRawMessages[effectivePreEnd];
+  const blockedByReconciled = Boolean(
+    firstUnabsorbed && reconciledFps.has(messageFingerprint(firstUnabsorbed))
+  );
+  if (hasUnabsorbedPreChat && !alignedUnabsorbedPreChat) {
+    return {
+      effectiveHistory: history,
+      unabsorbed: true,
+      reconciled: false,
+      blockedByReconciled,
+      blockedByUnabsorbedPreChat: true,
+    };
+  }
+  if (effectivePreEnd >= history.firstTrimmedPrevIdx) {
+    return { effectiveHistory: history, unabsorbed: true, reconciled: true };
+  }
+  if (!Number.isInteger(history.currSlidingStartIdx) || history.currSlidingStartIdx <= 0) {
+    return { effectiveHistory: history, unabsorbed: true, reconciled: false, blockedByReconciled };
+  }
+  if (reconciledFps.size > 0 && effectivePreEnd < history.firstTrimmedPrevIdx) {
+    let allPrevReconciled = true;
+    for (let i = effectivePreEnd; i < history.firstTrimmedPrevIdx; i++) {
+      const pm = prevState.lastRawMessages[i];
+      if (
+        !pm ||
+        isJevcacheSyntheticMessage(pm) ||
+        prevChatSet.has(i) ||
+        !reconciledFps.has(messageFingerprint(pm))
+      ) {
+        allPrevReconciled = false;
+        break;
+      }
+    }
+    if (allPrevReconciled) {
+      if (effectivePreEnd === history.currSlidingStartIdx) {
+        return {
+          effectiveHistory: {
+            ...history,
+            firstTrimmedPrevIdx: effectivePreEnd,
+          },
+          unabsorbed: true,
+          reconciled: true,
+          reconciledFpsOut: [],
+        };
+      }
+      if (
+        effectivePreEnd < history.currSlidingStartIdx
+      ) {
+        const unaccountedPrev = [];
+        for (let i = effectivePreEnd; i < history.firstTrimmedPrevIdx; i++) {
+          const pm = prevState.lastRawMessages[i];
+          if (!pm || currTailRawFps.has(messageFingerprint(pm))) continue;
+          unaccountedPrev.push({ msg: pm, fp: messageFingerprint(pm), used: false });
+        }
+        const currLeadingCount = history.currSlidingStartIdx - effectivePreEnd;
+        const currChatSet = new Set(rawCurrPart.chatIndices);
+        const prevPreFps = new Set();
+        for (let i = 0; i < Math.min(effectivePreEnd, prevState.lastRawMessages.length); i++) {
+          const pm = prevState.lastRawMessages[i];
+          if (pm && !isJevcacheSyntheticMessage(pm)) prevPreFps.add(messageFingerprint(pm));
+        }
+        const frozenPreFps = new Set();
+        for (let i = 0; i < basePre.length; i++) {
+          const fm = basePre[i];
+          if (fm && !isJevcacheSyntheticMessage(fm)) frozenPreFps.add(messageFingerprint(fm));
+        }
+        let validEditedLeading = currLeadingCount <= unaccountedPrev.length;
+        const reconciledFpsOut = [];
+        for (let j = effectivePreEnd; validEditedLeading && j < history.currSlidingStartIdx; j++) {
+          const cm = rawList[j];
+          const fp = cm ? messageFingerprint(cm) : '';
+          if (
+            !cm ||
+            isJevcacheSyntheticMessage(cm) ||
+            currChatSet.has(j) ||
+            prevPreFps.has(fp) ||
+            frozenPreFps.has(fp)
+          ) {
+            validEditedLeading = false;
+            break;
+          }
+          const exactIdx = unaccountedPrev.findIndex((u) => !u.used && u.fp === fp);
+          if (exactIdx >= 0) {
+            unaccountedPrev[exactIdx].used = true;
+          } else {
+            const contMatches = unaccountedPrev.filter(
+              (u) => !u.used && hasMovingCardContinuity(u.msg, cm)
+            );
+            if (contMatches.length !== 1) {
+              validEditedLeading = false;
+              break;
+            }
+            contMatches[0].used = true;
+          }
+          reconciledFpsOut.push(fp);
+        }
+        if (validEditedLeading) {
+          return {
+            effectiveHistory: {
+              ...history,
+              firstTrimmedPrevIdx: effectivePreEnd,
+              currSlidingStartIdx: effectivePreEnd,
+            },
+            unabsorbed: true,
+            reconciled: true,
+            reconciledFpsOut,
+          };
+        }
+      }
+      return { effectiveHistory: history, unabsorbed: true, reconciled: false, blockedByReconciled: true };
+    }
+  }
   const unabsorbedPrevIds = new Set();
   const unabsorbedPrevFps = new Set();
-  for (let i = absorbedPrevRawEnd; i < history.firstTrimmedPrevIdx; i++) {
+  for (let i = effectivePreEnd; i < history.firstTrimmedPrevIdx; i++) {
     const pm = prevState.lastRawMessages[i];
     if (!pm) continue;
     unabsorbedPrevIds.add(getTurnMessageId(pm, i));
     unabsorbedPrevFps.add(messageFingerprint(pm));
   }
-  const scanStart = Math.max(0, Math.min(rawCurrPart.chatStart, absorbedPrevRawEnd));
+  const scanStart = hasUnabsorbedPreChat
+    ? effectivePreEnd
+    : Math.max(0, Math.min(rawCurrPart.chatStart, effectivePreEnd));
   let pullBackCurrIdx = -1;
   for (let j = scanStart; j < history.currSlidingStartIdx; j++) {
     const cm = rawList[j];
@@ -1754,14 +2060,209 @@ function resolveUnabsorbedSlidingSplit(
     return {
       effectiveHistory: {
         ...history,
-        firstTrimmedPrevIdx: absorbedPrevRawEnd,
+        firstTrimmedPrevIdx: effectivePreEnd,
         currSlidingStartIdx: pullBackCurrIdx,
       },
       unabsorbed: true,
       reconciled: true,
     };
   }
-  return { effectiveHistory: history, unabsorbed: true, reconciled: false };
+  if (currTailRawFps.size > 0 && effectivePreEnd < history.firstTrimmedPrevIdx) {
+    let allMovedToTail = true;
+    for (let i = effectivePreEnd; i < history.firstTrimmedPrevIdx; i++) {
+      const pm = prevState.lastRawMessages[i];
+      if (
+        !pm ||
+        isJevcacheSyntheticMessage(pm) ||
+        prevChatSet.has(i) ||
+        !currTailRawFps.has(messageFingerprint(pm))
+      ) {
+        allMovedToTail = false;
+        break;
+      }
+    }
+    if (allMovedToTail) {
+      return {
+        effectiveHistory: {
+          ...history,
+          firstTrimmedPrevIdx: effectivePreEnd,
+        },
+        unabsorbed: true,
+        reconciled: true,
+      };
+    }
+  }
+  return { effectiveHistory: history, unabsorbed: true, reconciled: false, blockedByReconciled };
+}
+
+function reconcileInteriorNonChatSlidingSplit(
+  basePre,
+  prevState,
+  rawList,
+  rawCurrPart,
+  history,
+  chatMessageIds,
+  chatMeta,
+  postCountOverride
+) {
+  const origSplit = Number.isInteger(history?.currSlidingStartIdx)
+    ? history.currSlidingStartIdx
+    : -1;
+  const prevList = prevState?.lastRawMessages;
+  if (origSplit <= 0 || !Array.isArray(rawList) || !Array.isArray(prevList)) {
+    return { effectiveHistory: history, pulledBack: 0, matchedInterior: 0 };
+  }
+  const prevPart = partitionMessages(prevList, chatMessageIds, chatMeta);
+  const prevChatSet = new Set(prevPart.chatIndices);
+  const currChatSet = new Set(rawCurrPart.chatIndices);
+  const effectivePrevPost =
+    prevPart.fixedPostCount > 0
+      ? prevPart.fixedPostCount
+      : Math.max(0, Number(postCountOverride) || 0);
+  const prevDefaultEnd = prevPart.chatEnd >= 0 ? prevPart.chatEnd + 1 : prevList.length;
+  const prevEnd =
+    effectivePrevPost > 0 && prevList.length - effectivePrevPost >= 1
+      ? Math.min(prevDefaultEnd, prevList.length - effectivePrevPost)
+      : prevDefaultEnd;
+  const prevStart =
+    Number.isInteger(history.firstTrimmedPrevIdx) && history.firstTrimmedPrevIdx >= 0
+      ? history.firstTrimmedPrevIdx
+      : Math.max(0, prevPart.chatStart);
+  const prevInteriorEntries = [];
+  for (let i = Math.max(0, prevStart); i < prevEnd; i++) {
+    const pm = prevList[i];
+    if (!pm || isJevcacheSyntheticMessage(pm) || prevChatSet.has(i)) continue;
+    prevInteriorEntries.push({ msg: pm, fp: messageFingerprint(pm), used: false });
+  }
+  if (prevInteriorEntries.length === 0) {
+    return { effectiveHistory: history, pulledBack: 0, matchedInterior: 0, pulledBackFps: [] };
+  }
+
+  // Pre-consume previous interior cards already accounted for by exact copies in the current sliding tail.
+  const currTailEnd =
+    rawCurrPart.chatEnd >= 0 ? Math.min(rawList.length, rawCurrPart.chatEnd + 1) : rawList.length;
+  for (let k = origSplit; k < currTailEnd; k++) {
+    const cm = rawList[k];
+    if (!cm || isJevcacheSyntheticMessage(cm) || currChatSet.has(k)) continue;
+    const fp = messageFingerprint(cm);
+    const exactEntry = prevInteriorEntries.find((entry) => !entry.used && entry.fp === fp);
+    if (exactEntry) exactEntry.used = true;
+  }
+
+  const prevPreFps = new Set();
+  const prevPreMsgs = [];
+  for (let i = 0; i < Math.min(Math.max(0, prevStart), prevList.length); i++) {
+    const pm = prevList[i];
+    if (!pm || isJevcacheSyntheticMessage(pm)) continue;
+    prevPreFps.add(messageFingerprint(pm));
+    prevPreMsgs.push(pm);
+  }
+  const frozenPreFps = new Set();
+  const frozenPreContentHashes = new Set();
+  const frozenPreMsgs = [];
+  const preArr = Array.isArray(basePre) ? basePre : [];
+  for (let i = 0; i < preArr.length; i++) {
+    const fm = preArr[i];
+    if (!fm || isJevcacheSyntheticMessage(fm)) continue;
+    frozenPreFps.add(messageFingerprint(fm));
+    frozenPreMsgs.push(fm);
+    if (typeof fm.content === 'string') {
+      const trimmed = fm.content.trim();
+      if (trimmed.length >= 20) frozenPreContentHashes.add(hashText(trimmed));
+    }
+  }
+
+  // Pass 1: find stopIdx and reserve all exact matches before any continuity matching.
+  const scanTop = Math.min(origSplit - 1, rawList.length - 1);
+  let stopIdx = -1;
+  const exactMatchedAt = new Set();
+  for (let j = scanTop; j >= 0; j--) {
+    const cm = rawList[j];
+    if (!cm || isJevcacheSyntheticMessage(cm) || currChatSet.has(j)) {
+      stopIdx = j;
+      break;
+    }
+    const fp = messageFingerprint(cm);
+    const trimmed = typeof cm.content === 'string' ? cm.content.trim() : '';
+    if (
+      prevPreFps.has(fp) ||
+      frozenPreFps.has(fp) ||
+      (trimmed.length >= 20 && frozenPreContentHashes.has(hashText(trimmed)))
+    ) {
+      stopIdx = j;
+      break;
+    }
+    const exactEntry = prevInteriorEntries.find((entry) => !entry.used && entry.fp === fp);
+    if (exactEntry) {
+      exactEntry.used = true;
+      exactMatchedAt.add(j);
+    }
+  }
+
+  // Pass 2: walk backward and allow unique continuity matches only against remaining unused cards.
+  let bestPullIdx = origSplit;
+  let bestMatchedCount = 0;
+  let bestMatchedChars = 0;
+  let matchedCount = 0;
+  let matchedChars = 0;
+  for (let j = scanTop; j > stopIdx; j--) {
+    const cm = rawList[j];
+    const trimmed = typeof cm.content === 'string' ? cm.content.trim() : '';
+    let isMatched = exactMatchedAt.has(j);
+    if (
+      !isMatched &&
+      trimmed.length >= 40 &&
+      !prevPreMsgs.some((pm) => hasMovingCardContinuity(pm, cm)) &&
+      !frozenPreMsgs.some((fm) => hasMovingCardContinuity(fm, cm))
+    ) {
+      const contMatches = prevInteriorEntries.filter(
+        (entry) =>
+          !entry.used &&
+          typeof entry.msg.content === 'string' &&
+          entry.msg.content.trim().length >= 40 &&
+          hasMovingCardContinuity(entry.msg, cm)
+      );
+      if (contMatches.length === 1) {
+        contMatches[0].used = true;
+        isMatched = true;
+      }
+    }
+    if (isMatched) {
+      matchedCount += 1;
+      matchedChars += trimmed.length;
+      const extLen = bestPullIdx - j;
+      const extMatched = matchedCount - bestMatchedCount;
+      const extChars = matchedChars - bestMatchedChars;
+      const extQualifies =
+        bestMatchedCount === 0
+          ? matchedCount >= 2 || (matchedCount === 1 && matchedChars >= 40)
+          : extMatched >= 2 || (extMatched === 1 && (extLen === 1 || extChars >= 40));
+      if (extQualifies && extMatched * 2 >= extLen) {
+        bestPullIdx = j;
+        bestMatchedCount = matchedCount;
+        bestMatchedChars = matchedChars;
+      }
+    }
+  }
+
+  if (bestMatchedCount === 0 || bestPullIdx < 0 || bestPullIdx >= origSplit) {
+    return { effectiveHistory: history, pulledBack: 0, matchedInterior: 0, pulledBackFps: [] };
+  }
+  const pulledBackFps = [];
+  for (let j = bestPullIdx; j < origSplit; j++) {
+    const cm = rawList[j];
+    if (!cm || isJevcacheSyntheticMessage(cm)) continue;
+    pulledBackFps.push(messageFingerprint(cm));
+  }
+  return {
+    effectiveHistory: {
+      ...history,
+      currSlidingStartIdx: bestPullIdx,
+    },
+    pulledBack: origSplit - bestPullIdx,
+    matchedInterior: bestMatchedCount,
+    pulledBackFps,
+  };
 }
 
 function canTrimShiftedSuffixFromFrozenPrefix(prevState, shiftedPostCount, hoistToTop) {
@@ -2091,7 +2592,491 @@ function updateLedgerTurnRawPositions(ledger, prevRawMessages, currRawMessages, 
   }
 }
 
-function isTightenedDeltaSafe(origDelta, candDelta, resolvedEntries, priorLatestByKey) {
+function firstNonTagLine(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    if (/^<[a-zA-Z][\w:-]*(?:\s[^>]*)?>$/.test(trimmed)) continue;
+    if (/^<\/[a-zA-Z][\w:-]*>$/.test(trimmed)) continue;
+    return trimmed;
+  }
+  return '';
+}
+
+function firstFieldLabel(line) {
+  const lbl = extractConflictLabel(line);
+  return lbl ? lbl.toLowerCase() : '';
+}
+
+function extractSectionAttributionHeader(origText, chosenText) {
+  const lines = String(origText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  let i = 0;
+  if (i < lines.length && /^<[a-zA-Z][\w:-]*(?:\s[^>]*)?>$/.test(lines[i])) {
+    i += 1;
+  }
+  const hdr = lines[i] || '';
+  const nextLine = lines[i + 1] || '';
+  if (!hdr || hdr.length < 2 || hdr.length > 120) return null;
+  if (/^<\/[^>]+>$/.test(hdr)) return null;
+  if (typeof chosenText === 'string' && chosenText.includes(hdr)) return null;
+
+  if (/^#{1,6}\s+\S/.test(hdr)) return hdr;
+  if (/^(?:\[[^\]\n]{1,80}\]|\*\*[^*\n]{1,80}\*\*)\s*$/.test(hdr)) return hdr;
+
+  const kv = /^([^:\r\n：=]{1,48})(?:[:：]\s*|\s*=\s*)\S/u.exec(hdr);
+  if (kv) {
+    const keyPart = kv[1].trim();
+    const chosenFirstKey = firstFieldLabel(firstNonTagLine(chosenText));
+    if (chosenFirstKey && chosenFirstKey === keyPart.toLowerCase()) return null;
+    if (nextLine) {
+      const stripNum = (s) => s.replace(/\d+/g, '#').trim().toLowerCase();
+      const hdrKeyNorm = stripNum(keyPart);
+      const nextKv = /^([^:\r\n：=]{1,48})(?:[:：]\s*|\s*=\s*)\S/u.exec(nextLine);
+      if (nextKv && stripNum(nextKv[1]) === hdrKeyNorm) return null;
+    }
+    return hdr;
+  }
+  return null;
+}
+
+function resolveEnclosingStructuralCandidates(entry, cand, origCand = null) {
+  const tStart = Number.isInteger(cand?.start)
+    ? cand.start
+    : Number.isInteger(entry?.hunk?.afterStart)
+      ? entry.hunk.afterStart
+      : null;
+  const tEnd = Number.isInteger(cand?.end)
+    ? cand.end
+    : Number.isInteger(entry?.hunk?.afterEnd)
+      ? entry.hunk.afterEnd
+      : null;
+  const hasSpan = tStart !== null && tEnd !== null;
+  const pool = [
+    cand,
+    origCand,
+    ...(Array.isArray(entry?.hunk?.candidates) ? entry.hunk.candidates : []),
+  ];
+  let sectionCand = null;
+  let bestSecWidth = Infinity;
+  for (const c of pool) {
+    if (
+      !c ||
+      c.level !== 'L2_section' ||
+      typeof c.text !== 'string' ||
+      !c.text.trim() ||
+      !Number.isInteger(c.start) ||
+      !Number.isInteger(c.end)
+    ) {
+      continue;
+    }
+    if (hasSpan && (c.start > tStart || c.end < tEnd)) continue;
+    const width = c.end - c.start;
+    if (width < bestSecWidth) {
+      sectionCand = c;
+      bestSecWidth = width;
+    }
+  }
+  let parentCand = null;
+  let bestParentWidth = Infinity;
+  for (const c of pool) {
+    if (
+      !c ||
+      c.level !== 'L3_parent' ||
+      typeof c.text !== 'string' ||
+      !c.text.trim() ||
+      !Number.isInteger(c.start) ||
+      !Number.isInteger(c.end)
+    ) {
+      continue;
+    }
+    if (hasSpan && (c.start > tStart || c.end < tEnd)) continue;
+    const width = c.end - c.start;
+    if (sectionCand) {
+      if (
+        c.start > sectionCand.start ||
+        c.end < sectionCand.end ||
+        width <= sectionCand.end - sectionCand.start
+      ) {
+        continue;
+      }
+    }
+    if (width < bestParentWidth) {
+      parentCand = c;
+      bestParentWidth = width;
+    }
+  }
+  return { sectionCand, parentCand };
+}
+
+function resolveEnclosingSectionCandidate(entry, cand, origCand = null) {
+  return resolveEnclosingStructuralCandidates(entry, cand, origCand).sectionCand;
+}
+
+function resolveHunkMessageContent(entry, rawList, origCand = null, frozenTailSlotContents = null) {
+  const msgIdx = entry?.hunk?.messageIndex;
+  if (entry?.hunk?.isFrozenTailSlot) {
+    const neg = Number.isInteger(entry.hunk.tailNegOffset)
+      ? entry.hunk.tailNegOffset
+      : Number.isInteger(msgIdx) && msgIdx < 0
+        ? -msgIdx
+        : null;
+    if (
+      neg !== null &&
+      frozenTailSlotContents instanceof Map &&
+      frozenTailSlotContents.has(neg)
+    ) {
+      return frozenTailSlotContents.get(neg);
+    }
+    if (
+      Number.isInteger(msgIdx) &&
+      msgIdx >= 0 &&
+      Array.isArray(rawList) &&
+      msgIdx < rawList.length &&
+      typeof rawList[msgIdx]?.content === 'string'
+    ) {
+      return rawList[msgIdx].content;
+    }
+  } else if (
+    Number.isInteger(msgIdx) &&
+    msgIdx >= 0 &&
+    Array.isArray(rawList) &&
+    msgIdx < rawList.length &&
+    typeof rawList[msgIdx]?.content === 'string'
+  ) {
+    return rawList[msgIdx].content;
+  }
+  if (origCand?.level === 'L4_message' && typeof origCand.text === 'string' && origCand.text) {
+    return origCand.text;
+  }
+  const l4 = Array.isArray(entry?.hunk?.candidates)
+    ? entry.hunk.candidates.find(
+        (c) => c && c.level === 'L4_message' && typeof c.text === 'string' && c.text
+      )
+    : null;
+  return l4 ? l4.text : '';
+}
+
+function collectChangedLineInfo(entry) {
+  const lines = new Set();
+  const fields = new Set();
+  for (const rawLine of String(entry?.hunk?.afterText || '').split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (/^<[a-zA-Z][\w:-]*(?:\s[^>]*)?>$/.test(trimmed)) continue;
+    if (/^<\/[a-zA-Z][\w:-]*>$/.test(trimmed)) continue;
+    lines.add(trimmed);
+    const lbl = firstFieldLabel(trimmed);
+    if (lbl) fields.add(lbl);
+  }
+  return { lines, fields };
+}
+
+function isDisqualifiedAttributionHeader(hdr, changedInfo) {
+  const trimmed = String(hdr || '').trim();
+  if (!trimmed) return true;
+  if (!changedInfo) return false;
+  if (changedInfo.lines.has(trimmed)) return true;
+  const lbl = firstFieldLabel(trimmed);
+  if (lbl && changedInfo.fields.has(lbl)) return true;
+  return false;
+}
+
+function isSingleOwnerParentCandidate(parentCand, sectionCand, msgContent, changedFields) {
+  if (!parentCand || !sectionCand) return false;
+  const parentHdr = extractSectionAttributionHeader(parentCand.text, '');
+  if (!parentHdr) return false;
+  const outsideParent = getOutsideSectionText(msgContent, parentCand);
+  if (outsideParent && hasTrimmedLine(outsideParent, parentHdr)) return false;
+
+  let parentSiblings = '';
+  if (
+    msgContent &&
+    Number.isInteger(parentCand.start) &&
+    Number.isInteger(parentCand.end) &&
+    Number.isInteger(sectionCand.start) &&
+    Number.isInteger(sectionCand.end) &&
+    parentCand.start >= 0 &&
+    parentCand.end <= msgContent.length &&
+    parentCand.start <= sectionCand.start &&
+    sectionCand.end <= parentCand.end &&
+    msgContent.slice(parentCand.start, parentCand.end).trim() === parentCand.text
+  ) {
+    parentSiblings = `${msgContent.slice(parentCand.start, sectionCand.start)}\n${msgContent.slice(sectionCand.end, parentCand.end)}`;
+  } else {
+    parentSiblings = getOutsideSectionText(parentCand.text, sectionCand);
+  }
+  if (!parentSiblings) return false;
+
+  const secHdr = extractSectionAttributionHeader(sectionCand.text, '');
+  if (secHdr && hasTrimmedLine(parentSiblings, secHdr)) return false;
+
+  if (sectionCand.enclosingTag) {
+    const tagName = sectionCand.enclosingTag.replace(/^[<\s]+|[>\s]+$/g, '').split(/\s+/)[0];
+    if (tagName) {
+      const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`<${escaped}(?:\\s[^>]*)?>`, 'i').test(parentSiblings)) return false;
+    }
+  }
+
+  if (sectionCand.enclosingHeading) {
+    const parentLines = String(parentCand.text || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const parentOwnFirstHeading =
+      parentLines.find((l) => /^#{1,6}\s+\S/.test(l)) || '';
+    const secFirstHeading = String(sectionCand.text || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => /^(#{1,6})\s+\S/.test(l));
+    const secDepth = secFirstHeading ? /^(#{1,6})\s/.exec(secFirstHeading)[1].length : 6;
+    const maxForbiddenDepth = parentCand.enclosingHeading ? secDepth - 1 : secDepth;
+    for (const rawLine of parentSiblings.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      const hm = /^(#{1,6})\s+\S/.exec(trimmed);
+      if (hm && hm[1].length <= maxForbiddenDepth && trimmed !== parentOwnFirstHeading) {
+        return false;
+      }
+    }
+  }
+
+  if (changedFields && changedFields.size > 0) {
+    for (const f of changedFields) {
+      if (hasFieldLabelLine(parentSiblings, f)) return false;
+    }
+  }
+
+  if (parentCand.enclosingTag && !parentCand.enclosingHeading && sectionCand.text) {
+    const pos = parentCand.text.indexOf(sectionCand.text);
+    if (pos > 0) {
+      const beforeSec = parentCand.text.slice(0, pos);
+      if (/<\/[a-zA-Z][\w:-]*>/.test(beforeSec)) return false;
+    }
+  }
+
+  return true;
+}
+
+function resolveVerifiedAttributionHeader(
+  entry,
+  cand,
+  origCand,
+  rawList,
+  frozenTailSlotContents = null
+) {
+  const { sectionCand, parentCand } = resolveEnclosingStructuralCandidates(entry, cand, origCand);
+  const msgContent = resolveHunkMessageContent(entry, rawList, origCand, frozenTailSlotContents);
+  const changedInfo = collectChangedLineInfo(entry);
+  if (!sectionCand) {
+    return {
+      header: null,
+      sourceCand: null,
+      sectionCand: null,
+      parentCand,
+      outside: '',
+      fromParent: false,
+      changedInfo,
+    };
+  }
+  const secHdr = extractSectionAttributionHeader(sectionCand.text, '');
+  const outsideSec = getOutsideSectionText(msgContent, sectionCand);
+  if (
+    secHdr &&
+    !isDisqualifiedAttributionHeader(secHdr, changedInfo) &&
+    (!outsideSec || !hasTrimmedLine(outsideSec, secHdr))
+  ) {
+    return {
+      header: secHdr,
+      sourceCand: sectionCand,
+      sectionCand,
+      parentCand,
+      outside: outsideSec,
+      fromParent: false,
+      changedInfo,
+    };
+  }
+  if (
+    parentCand &&
+    isSingleOwnerParentCandidate(parentCand, sectionCand, msgContent, changedInfo.fields)
+  ) {
+    const parentHdr = extractSectionAttributionHeader(parentCand.text, '');
+    if (parentHdr && !isDisqualifiedAttributionHeader(parentHdr, changedInfo)) {
+      return {
+        header: parentHdr,
+        sourceCand: parentCand,
+        sectionCand,
+        parentCand,
+        outside: getOutsideSectionText(msgContent, parentCand),
+        fromParent: true,
+        changedInfo,
+      };
+    }
+  }
+  return {
+    header: null,
+    sourceCand: null,
+    sectionCand,
+    parentCand,
+    outside: outsideSec,
+    fromParent: false,
+    changedInfo,
+  };
+}
+
+function getOutsideSectionText(msgContent, sectionCand) {
+  if (!msgContent || !sectionCand) return '';
+  if (
+    Number.isInteger(sectionCand.start) &&
+    Number.isInteger(sectionCand.end) &&
+    sectionCand.start >= 0 &&
+    sectionCand.end <= msgContent.length &&
+    msgContent.slice(sectionCand.start, sectionCand.end).trim() === sectionCand.text
+  ) {
+    return `${msgContent.slice(0, sectionCand.start)}\n${msgContent.slice(sectionCand.end)}`;
+  }
+  if (sectionCand.text) {
+    const pos = msgContent.indexOf(sectionCand.text);
+    if (pos >= 0) {
+      return `${msgContent.slice(0, pos)}\n${msgContent.slice(pos + sectionCand.text.length)}`;
+    }
+  }
+  return '';
+}
+
+function hasTrimmedLine(text, target) {
+  const needle = String(target || '').trim();
+  if (!needle) return false;
+  return String(text || '')
+    .split(/\r?\n/)
+    .some((l) => l.trim() === needle);
+}
+
+function hasFieldLabelLine(text, targetField) {
+  const needle = String(targetField || '').toLowerCase();
+  if (!needle) return false;
+  return String(text || '')
+    .split(/\r?\n/)
+    .some((l) => firstFieldLabel(l) === needle);
+}
+
+function countFieldLabelLines(text, targetField) {
+  const needle = String(targetField || '').toLowerCase();
+  if (!needle) return 0;
+  let count = 0;
+  for (const l of String(text || '').split(/\r?\n/)) {
+    if (firstFieldLabel(l) === needle) count += 1;
+  }
+  return count;
+}
+
+function collectTightenedChangedFields(entry, text) {
+  const fields = new Set(collectChangedLineInfo(entry).fields);
+  for (const l of String(text || '').split(/\r?\n/)) {
+    const lbl = firstFieldLabel(l);
+    if (lbl) fields.add(lbl);
+  }
+  return fields;
+}
+
+function isDistinctSectionPair(aEntry, aOrigCand, bEntry, bOrigCand) {
+  const aSec =
+    resolveEnclosingSectionCandidate(aEntry, aEntry?.selectedCandidate, aOrigCand) || aOrigCand;
+  const bSec =
+    resolveEnclosingSectionCandidate(bEntry, bEntry?.selectedCandidate, bOrigCand) || bOrigCand;
+  const sa = aSec?.sectionIndex ?? aEntry?.hunk?.hints?.sectionIndex;
+  const sb = bSec?.sectionIndex ?? bEntry?.hunk?.hints?.sectionIndex;
+  if (Number.isInteger(sa) && Number.isInteger(sb) && sa !== sb) return true;
+  if (
+    aSec &&
+    bSec &&
+    Number.isInteger(aSec.start) &&
+    Number.isInteger(aSec.end) &&
+    Number.isInteger(bSec.start) &&
+    Number.isInteger(bSec.end)
+  ) {
+    return aSec.end <= bSec.start || bSec.end <= aSec.start;
+  }
+  return false;
+}
+
+function isMultiSectionEntry(
+  entry,
+  activeIndices,
+  resolvedEntries,
+  rawList,
+  origCand = null,
+  frozenTailSlotContents = null
+) {
+  const sectionCand = resolveEnclosingSectionCandidate(entry, entry?.selectedCandidate, origCand);
+  if (
+    [
+      sectionCand?.sectionIndex,
+      entry?.hunk?.hints?.sectionIndex,
+      entry?.selectedCandidate?.sectionIndex,
+      origCand?.sectionIndex,
+    ].some((s) => Number.isInteger(s) && s > 0)
+  ) {
+    return true;
+  }
+  const msgContent = resolveHunkMessageContent(entry, rawList, origCand, frozenTailSlotContents);
+  if (msgContent) {
+    const tag =
+      sectionCand?.enclosingTag ||
+      entry?.hunk?.hints?.enclosingTag ||
+      entry?.selectedCandidate?.enclosingTag ||
+      origCand?.enclosingTag ||
+      '';
+    if (tag) {
+      const tagName = tag.replace(/^[<\s]+|[>\s]+$/g, '').split(/\s+/)[0];
+      if (tagName) {
+        const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const matches = msgContent.match(new RegExp(`<${escaped}(?:\\s[^>]*)?>`, 'gi'));
+        if (matches && matches.length >= 2) return true;
+      }
+    }
+    const heading =
+      sectionCand?.enclosingHeading ||
+      entry?.hunk?.hints?.enclosingHeading ||
+      entry?.selectedCandidate?.enclosingHeading ||
+      origCand?.enclosingHeading ||
+      '';
+    if (heading) {
+      const hdMatches = msgContent.match(/^#{1,6}\s+\S/gm);
+      if (hdMatches && hdMatches.length >= 2) return true;
+    }
+  }
+  if (Array.isArray(activeIndices) && Array.isArray(resolvedEntries)) {
+    const msgIdx = entry?.hunk?.messageIndex;
+    const origin = extractSectionOriginFromHunk(entry.hunk, entry.selectedCandidate);
+    for (const idx of activeIndices) {
+      const other = resolvedEntries[idx];
+      if (!other || other === entry || other.hunk?.messageIndex !== msgIdx) continue;
+      const otherOrigin = extractSectionOriginFromHunk(other.hunk, other.selectedCandidate);
+      if (
+        origin &&
+        otherOrigin === origin &&
+        isDistinctSectionPair(entry, origCand, other, other.selectedCandidate)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isTightenedDeltaSafe(
+  origDelta,
+  candDelta,
+  resolvedEntries,
+  priorLatestByKey,
+  saved = null,
+  rawList = null,
+  frozenTailSlotContents = null
+) {
   const origCollisionSet = new Set(origDelta.keyCollisionIndices || []);
   for (const idx of candDelta.keyCollisionIndices || []) {
     if (!origCollisionSet.has(idx)) return false;
@@ -2117,6 +3102,147 @@ function isTightenedDeltaSafe(origDelta, candDelta, resolvedEntries, priorLatest
     const beforeText = String(resolvedEntries[idx]?.hunk?.beforeText || '').trim();
     if (!priorText || !beforeText) return false;
     if (!priorText.includes(beforeText) && !beforeText.includes(priorText)) return false;
+  }
+  if (saved && saved.size > 0) {
+    const groups = new Map();
+    for (const idx of candDelta.emittedByEntryIdx.keys()) {
+      const entry = resolvedEntries[idx];
+      if (!entry) continue;
+      const origin =
+        buildSourceLabel(
+          entry.labelHunk ?? entry.hunk,
+          entry.decision,
+          entry.selectedCandidate
+        ).plainOrigin || '';
+      const groupKey = `${entry.hunk?.messageIndex ?? -1}\0${origin}`;
+      let list = groups.get(groupKey);
+      if (!list) {
+        list = [];
+        groups.set(groupKey, list);
+      }
+      const origRec = saved.get(entry) || null;
+      list.push({
+        entry,
+        text: entry.blockText || '',
+        tightened: Boolean(origRec),
+        origCand: origRec?.selectedCandidate ?? entry.selectedCandidate,
+        origText: origRec?.blockText ?? entry.blockText,
+        chosenText: entry.selectedCandidate?.text ?? entry.blockText ?? '',
+      });
+    }
+    for (const group of groups.values()) {
+      if (!group.some((g) => g.tightened)) continue;
+      for (const a of group) {
+        if (!a.tightened) continue;
+        const cand = a.entry.selectedCandidate;
+        const multiSection = isMultiSectionEntry(
+          a.entry,
+          candDelta.activeEntryIndices,
+          resolvedEntries,
+          rawList,
+          a.origCand,
+          frozenTailSlotContents
+        );
+        const msgContent = resolveHunkMessageContent(
+          a.entry,
+          rawList,
+          a.origCand,
+          frozenTailSlotContents
+        );
+        const changedFields = collectTightenedChangedFields(a.entry, a.text);
+        if (multiSection) {
+          const attr = resolveVerifiedAttributionHeader(
+            a.entry,
+            cand,
+            a.origCand,
+            rawList,
+            frozenTailSlotContents
+          );
+          if (
+            attr.sectionCand?.text &&
+            [...changedFields].some((f) => countFieldLabelLines(attr.sectionCand.text, f) >= 2)
+          ) {
+            return false;
+          }
+          const origSpannedMulti =
+            a.origCand?.level === 'L4_message' || a.origCand?.level === 'L3_parent';
+          const outsideForField = attr.sectionCand
+            ? getOutsideSectionText(msgContent, attr.sectionCand)
+            : '';
+          const hasCrossSectionSameField = Boolean(
+            outsideForField && [...changedFields].some((f) => hasFieldLabelLine(outsideForField, f))
+          );
+          const needsAttribution =
+            cand?.level !== 'L2_section'
+              ? origSpannedMulti || hasCrossSectionSameField
+              : Boolean(origSpannedMulti && hasCrossSectionSameField);
+          if (needsAttribution) {
+            if (!attr.sectionCand || !attr.header || !a.text.includes(attr.header)) return false;
+          }
+        } else if (cand?.level !== a.origCand?.level) {
+          const scopeText = msgContent || a.origCand?.text || '';
+          const repeatedFields = [...changedFields].filter(
+            (f) => scopeText && countFieldLabelLines(scopeText, f) >= 2
+          );
+          if (repeatedFields.length > 0) {
+            const attr = resolveVerifiedAttributionHeader(
+              a.entry,
+              cand,
+              a.origCand,
+              rawList,
+              frozenTailSlotContents
+            );
+            if (
+              !attr.header ||
+              !a.text.includes(attr.header) ||
+              !attr.sectionCand?.text ||
+              repeatedFields.some((f) => countFieldLabelLines(attr.sectionCand.text, f) >= 2)
+            ) {
+              return false;
+            }
+          }
+        }
+        if (group.length < 2) continue;
+        const aLine = firstNonTagLine(a.text);
+        const aField =
+          firstFieldLabel(firstNonTagLine(a.entry.hunk?.afterText || '')) ||
+          firstFieldLabel(aLine);
+        if (!aField) continue;
+        const aChosenLine = firstNonTagLine(a.chosenText);
+        const aOrigHdr = resolveVerifiedAttributionHeader(
+          a.entry,
+          a.entry.selectedCandidate,
+          a.origCand,
+          rawList,
+          frozenTailSlotContents
+        ).header;
+        for (const b of group) {
+          if (a === b || !isDistinctSectionPair(a.entry, a.origCand, b.entry, b.origCand)) continue;
+          const bLine = firstNonTagLine(b.text);
+          const bField =
+            firstFieldLabel(firstNonTagLine(b.entry.hunk?.afterText || '')) ||
+            firstFieldLabel(bLine);
+          if (bField && bField === aField) {
+            const bOrigHdr = resolveVerifiedAttributionHeader(
+              b.entry,
+              b.entry.selectedCandidate,
+              b.origCand,
+              rawList,
+              frozenTailSlotContents
+            ).header;
+            const aHasPreservedOrigHdr = Boolean(
+              aOrigHdr &&
+                a.text.includes(aOrigHdr) &&
+                aOrigHdr !== bOrigHdr &&
+                !b.text.includes(aOrigHdr)
+            );
+            const preservedDistinctHeader =
+              aHasPreservedOrigHdr || (aLine !== bLine && aLine !== aChosenLine);
+            if (!preservedDistinctHeader) return false;
+          }
+        }
+      }
+    }
   }
   return true;
 }
@@ -3685,14 +4811,22 @@ export async function processRequestTurn(args) {
           ? old.slice(0, n).findIndex((m, i) => cacheStamp(m) !== cacheStamp(messages[i]))
           : -1,
       });
+      const outTokens = historyTokens(messages);
       const rawTok =
         view.sourceTokens > 0
           ? view.sourceTokens
           : !view.removedCount
             ? historyTokens(view.original)
             : 0;
-      const excessTok = rawTok > 0 ? historyTokens(messages) - rawTok : 0;
+      const excessTok = rawTok > 0 ? outTokens - rawTok : 0;
       if (excessTok > 0) cutoffDiag.excessTok = excessTok;
+      const budgetCap =
+        Number.isFinite(args.hostContextBudget) && args.hostContextBudget > 0
+          ? args.hostContextBudget
+          : 0;
+      if (budgetCap > 0 && outTokens > budgetCap) {
+        cutoffDiag.assembledOverBudget = outTokens - budgetCap;
+      }
     }
     if (!(view.transient && prev)) {
       if (freshAuthFail) {
@@ -4349,7 +5483,9 @@ async function processTurnCore({
         rawCurrPart,
         contHistory,
         hoistToTop,
-        contInsertedTailCount
+        contInsertedTailCount,
+        chatMessageIds,
+        chatMeta
       );
       if (splitAdj.unabsorbed && !splitAdj.reconciled) {
         return {
@@ -4361,7 +5497,16 @@ async function processTurnCore({
           jevResult: null,
         };
       }
-      effectiveContHistory = splitAdj.effectiveHistory;
+      effectiveContHistory = reconcileInteriorNonChatSlidingSplit(
+        contBasePre,
+        prevScopeState,
+        rawList,
+        rawCurrPart,
+        splitAdj.effectiveHistory,
+        chatMessageIds,
+        chatMeta,
+        contPostCount || null
+      ).effectiveHistory;
     }
     const fast = checkFastPath(
       prevScopeState.lastRawMessages,
@@ -4427,16 +5572,49 @@ async function processTurnCore({
         hasPriorNonSystem: contHasPriorNonSystem,
         ctx,
       }).keptPostMessages;
-      const contTailSealed = sealPostPreChatSystemRoles(fast.newTailMessages, hoistToTop).messages;
+      const contTailSealed = (() => {
+        if (!fast.slidingWindow) {
+          return sealPostPreChatSystemRoles(fast.newTailMessages, hoistToTop).messages;
+        }
+        const contSplit =
+          Number.isInteger(effectiveContHistory?.currSlidingStartIdx) &&
+          effectiveContHistory.currSlidingStartIdx >= 0
+            ? effectiveContHistory.currSlidingStartIdx
+            : null;
+        const contZone = extractPrefixZone(
+          rawList,
+          chatMessageIds,
+          contSplit,
+          chatMeta,
+          contPostCount || null
+        );
+        const contActiveTurnIds = new Set(
+          contZone.part.chatIndices.map(
+            (i) => contZone.part.rescuedAnchors.get(i) || getTurnMessageId(rawList[i], i)
+          )
+        );
+        const contLedger = JSON.parse(JSON.stringify(prevScopeState.ledger || { turns: [] }));
+        const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
+          contLedger,
+          contActiveTurnIds,
+          null
+        );
+        const contSlidingChat = assembleSlidingChatWithDeltas(
+          contZone.chatMessages,
+          contZone.preChatMessages.length,
+          pinnedTurns,
+          anchoredTurns,
+          null,
+          '',
+          settings?.insertPosition || 'before_last_user'
+        );
+        return sealPostPreChatSystemRoles(contSlidingChat, hoistToTop).messages;
+      })();
       const contPost = sealPostPreChatSystemRoles(rawContPost, hoistToTop).messages;
       const pinnedContDyn = fast.slidingWindow
         ? collectPinnedDynamicTailMessages(prevScopeState.frozenTailSlots, hoistToTop).messages
         : [];
-      const pinnedContDeltas = fast.slidingWindow
-        ? (prevScopeState.ledger?.turns || [])
-            .filter((t) => t && t.pinnedToPrefix && t.text)
-            .map((t) => ({ role: 'user', name: DELTA_MSG_NAME, content: t.text }))
-        : [];
+      const pinnedContDeltas = [];
       const contLore = isolated
         ? evaluateLorebookPoolTransition(prevScopeState.lorebookPool, extractedEntries, settings, {
             epochId: prevScopeState.epochId,
@@ -4612,9 +5790,15 @@ async function processTurnCore({
       knownTurnFingerprints: prevScopeState.beforeLastTurn.knownTurnFingerprints
         ? { ...prevScopeState.beforeLastTurn.knownTurnFingerprints }
         : null,
+      reconciledInteriorFps:
+        Array.isArray(prevScopeState.beforeLastTurn.reconciledInteriorFps) &&
+        prevScopeState.beforeLastTurn.reconciledInteriorFps.length > 0
+          ? [...prevScopeState.beforeLastTurn.reconciledInteriorFps]
+          : undefined,
       ledger: JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.ledger)),
       beforeLastTurn: prevScopeState.beforeLastTurn,
     };
+    if (!workingPrev.reconciledInteriorFps) delete workingPrev.reconciledInteriorFps;
   }
 
   let workingFrozenPreChat = cloneMessages(getFrozenPreChat(workingPrev, chatMessageIds));
@@ -4626,6 +5810,10 @@ async function processTurnCore({
     knownTurnFingerprints: workingPrev.knownTurnFingerprints
       ? { ...workingPrev.knownTurnFingerprints }
       : null,
+    ...(Array.isArray(workingPrev.reconciledInteriorFps) &&
+    workingPrev.reconciledInteriorFps.length > 0
+      ? { reconciledInteriorFps: [...workingPrev.reconciledInteriorFps] }
+      : {}),
     lorebookPool: workingPrev.lorebookPool
       ? JSON.parse(JSON.stringify(workingPrev.lorebookPool))
       : null,
@@ -4761,6 +5949,9 @@ async function processTurnCore({
   }
 
   let effectiveHistory = rewrittenHistory;
+  let slidingSplitMeta = null;
+  let pulledBackInteriorFps = [];
+  let unresolvedReconciledSplit = false;
   const prevInsertedTailCount = countPreChatInsertedTailSlots(workingPrev.frozenTailSlots);
   if (
     rewrittenHistory.frontTrimmedCount > 0 &&
@@ -4771,15 +5962,45 @@ async function processTurnCore({
       (m) => typeof m?.memo === 'string' && rewrittenHistory.frontTrimmedIds.has(m.memo.trim())
     );
     if (evictedAt >= 0) workingFrozenPreChat.length = evictedAt;
-    effectiveHistory = resolveUnabsorbedSlidingSplit(
+    const origCurrSlidingStartIdx = rewrittenHistory.currSlidingStartIdx;
+    const unabsorbedRes = resolveUnabsorbedSlidingSplit(
       workingFrozenPreChat,
       workingPrev,
       rawList,
       rawCurrPart,
       rewrittenHistory,
       hoistToTop,
-      prevInsertedTailCount
-    ).effectiveHistory;
+      prevInsertedTailCount,
+      chatMessageIds,
+      chatMeta
+    );
+    unresolvedReconciledSplit = Boolean(
+      (unabsorbedRes.blockedByReconciled || unabsorbedRes.blockedByUnabsorbedPreChat) &&
+        !unabsorbedRes.reconciled
+    );
+    const interiorRes = reconcileInteriorNonChatSlidingSplit(
+      workingFrozenPreChat,
+      workingPrev,
+      rawList,
+      rawCurrPart,
+      unabsorbedRes.effectiveHistory,
+      chatMessageIds,
+      chatMeta,
+      postCountOverride
+    );
+    effectiveHistory = interiorRes.effectiveHistory;
+    pulledBackInteriorFps = [
+      ...(unabsorbedRes.reconciledFpsOut || []),
+      ...(interiorRes.pulledBackFps || []),
+    ];
+    slidingSplitMeta = {
+      origSplit: origCurrSlidingStartIdx,
+      finalSplit: effectiveHistory.currSlidingStartIdx,
+      pulledBack: interiorRes.pulledBack,
+      matchedInterior: interiorRes.matchedInterior,
+      unabsorbed: Boolean(unabsorbedRes.unabsorbed),
+      reconciled: Boolean(unabsorbedRes.reconciled),
+    };
   }
 
   let workingFrozenSentPrefix = cloneMessages(workingPrev.frozenSentPrefix);
@@ -4831,6 +6052,126 @@ async function processTurnCore({
     chatMeta,
     postCountOverride
   );
+  const nextReconciledInteriorFps = (() => {
+    const prevList = Array.isArray(workingPrev.reconciledInteriorFps)
+      ? workingPrev.reconciledInteriorFps
+      : [];
+    if (prevList.length === 0 && pulledBackInteriorFps.length === 0) return [];
+    const rawScanStart = Math.min(
+      currZone.preChatMessages.length,
+      Math.max(0, workingFrozenPreChat.length - prevInsertedTailCount)
+    );
+    const rawScanEnd = currZone.preChatMessages.length + currZone.chatMessages.length;
+    const currNonFrozenFps = new Set();
+    for (let i = rawScanStart; i < rawScanEnd; i++) {
+      const m = rawList[i];
+      if (!m || isJevcacheSyntheticMessage(m)) continue;
+      currNonFrozenFps.add(messageFingerprint(m));
+    }
+    const kept = [];
+    const seen = new Set();
+    for (const fp of [...prevList, ...pulledBackInteriorFps]) {
+      if (!fp || seen.has(fp) || !currNonFrozenFps.has(fp)) continue;
+      seen.add(fp);
+      kept.push(fp);
+    }
+    return kept.length > 64 ? kept.slice(-64) : kept;
+  })();
+  const reconciledLeadingEditedNonSliding = (() => {
+    if (isSlidingWindow || unresolvedReconciledSplit) return false;
+    const prevReconciled = Array.isArray(workingPrev.reconciledInteriorFps)
+      ? workingPrev.reconciledInteriorFps.filter(Boolean)
+      : [];
+    if (prevReconciled.length === 0) return false;
+    const prevRecSet = new Set(prevReconciled);
+    const rawFrozenEnd = Math.max(0, workingFrozenPreChat.length - prevInsertedTailCount);
+    const prevLeadReconciled = [];
+    const prevRaw = workingPrev.lastRawMessages || [];
+    for (let i = rawFrozenEnd; i < Math.min(prevZone.preChatMessages.length, prevRaw.length); i++) {
+      const pm = prevRaw[i];
+      if (!pm || isJevcacheSyntheticMessage(pm)) continue;
+      const fp = messageFingerprint(pm);
+      if (prevRecSet.has(fp)) prevLeadReconciled.push({ msg: pm, fp });
+    }
+    if (prevLeadReconciled.length === 0) return false;
+    const currLeadFps = new Set();
+    const currLeadMsgs = [];
+    for (let i = rawFrozenEnd; i < currZone.preChatMessages.length; i++) {
+      const cm = rawList[i];
+      if (!cm || isJevcacheSyntheticMessage(cm)) continue;
+      currLeadFps.add(messageFingerprint(cm));
+      currLeadMsgs.push(cm);
+    }
+    const currChatMsgs = currZone.chatMessages.filter((m) => m && !isJevcacheSyntheticMessage(m));
+    for (const prevCard of prevLeadReconciled) {
+      if (currLeadFps.has(prevCard.fp)) continue;
+      if (
+        currLeadMsgs.length > 0 ||
+        currChatMsgs.some(
+          (cm) => messageFingerprint(cm) === prevCard.fp || hasMovingCardContinuity(prevCard.msg, cm)
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  })();
+  const slidingPreChatMovedToChat = (() => {
+    if (!isSlidingWindow || unresolvedReconciledSplit) return false;
+    const currPreFps = new Set();
+    for (const m of currZone.preChatMessages) {
+      if (!m || isJevcacheSyntheticMessage(m)) continue;
+      currPreFps.add(messageFingerprint(m));
+    }
+    const currChatSet = new Set(rawCurrPart.chatIndices);
+    const currChatOffset = currZone.preChatMessages.length;
+    const currChatNonChatFps = new Set();
+    const currChatNonChatMsgs = [];
+    for (let idx = 0; idx < currZone.chatMessages.length; idx++) {
+      const m = currZone.chatMessages[idx];
+      const currRawIdx = currChatOffset + idx;
+      if (
+        !m ||
+        isJevcacheSyntheticMessage(m) ||
+        currChatSet.has(currRawIdx) ||
+        currRawIdx <= currZone.part.chatStart
+      ) {
+        continue;
+      }
+      currChatNonChatFps.add(messageFingerprint(m));
+      currChatNonChatMsgs.push({ msg: m, fp: messageFingerprint(m) });
+    }
+    if (currChatNonChatFps.size === 0) return false;
+    const prevChatSet = new Set(prevZone.part.chatIndices);
+    const prevChatNonChatFps = new Set();
+    const prevChatNonChatMsgs = [];
+    const prevChatOffset = prevZone.preChatMessages.length;
+    for (let idx = 0; idx < prevZone.chatMessages.length; idx++) {
+      const m = prevZone.chatMessages[idx];
+      if (!m || isJevcacheSyntheticMessage(m) || prevChatSet.has(prevChatOffset + idx)) continue;
+      prevChatNonChatFps.add(messageFingerprint(m));
+      prevChatNonChatMsgs.push(m);
+    }
+    const prevPreLimit = Math.min(prevZone.preChatMessages.length, prevZone.part.chatStart);
+    for (let i = 0; i < prevPreLimit; i++) {
+      const pm = prevZone.preChatMessages[i];
+      if (!pm || isJevcacheSyntheticMessage(pm) || prevChatSet.has(i)) continue;
+      const fp = messageFingerprint(pm);
+      if (currPreFps.has(fp)) continue;
+      if (currChatNonChatFps.has(fp)) return true;
+      if (currZone.preChatMessages.some((cp) => cp && !isJevcacheSyntheticMessage(cp) && hasMovingCardContinuity(pm, cp))) {
+        continue;
+      }
+      const contMatches = currChatNonChatMsgs.filter(
+        (cand) =>
+          !prevChatNonChatFps.has(cand.fp) &&
+          !prevChatNonChatMsgs.some((pc) => hasMovingCardContinuity(pc, cand.msg)) &&
+          hasMovingCardContinuity(pm, cand.msg)
+      );
+      if (contMatches.length === 1) return true;
+    }
+    return false;
+  })();
   const growingShiftBoundary =
     !isSlidingWindow && rewrittenHistory.growingMarkerShift
       ? resolveGrowingMarkerShiftBoundary(
@@ -5210,6 +6551,9 @@ async function processTurnCore({
       ...(jevTracker.stages.length > 0
         ? { jevStages: jevTracker.stages.map((s) => s.stage) }
         : {}),
+      ...(settings?.debugLogging && isSlidingWindow && slidingSplitMeta
+        ? { slidingSplitDiag: slidingSplitMeta }
+        : {}),
       ...(diffSum
         ? {
             hunkCount: diffSum.hunks.length,
@@ -5267,6 +6611,8 @@ async function processTurnCore({
       shiftedPostInvalidated,
       growingShiftBoundary,
       historyBudgetContext,
+      unresolvedReconciledSplit: unresolvedReconciledSplit || reconciledLeadingEditedNonSliding,
+      slidingPreChatMovedToChat,
       nowMs,
     });
     if (preReset.shouldReset) {
@@ -5411,6 +6757,41 @@ async function processTurnCore({
     const { hoistedTailSlots, frozenMemorySlots, dynamicFrozenSlots } =
       countTailSlotKinds(activeFrozenTailSlots);
 
+    const nextScopeState = {
+      ...workingPrev,
+      frozenPreChat: workingFrozenPreChat,
+      frozenSentPrefix: nextFrozenPrefix,
+      tailOptimizationEnabled: tailOptEnabled,
+      tailPlan: activeTailPlan,
+      frozenTailSlots: activeFrozenTailSlots,
+      topSystemChars: workingTopSystemChars,
+      detectedPostCount: detectedShiftedPostCount,
+      lastRawMessages: cloneMessages(rawList),
+      lastRawHash: currRawHash,
+      lastPostMessages: postPart.keptPostMessages,
+      lastActiveUserId: activeUser.id,
+      lastActiveUserHash: activeUser.messageHash,
+      lastStoreMessageCount: currStoreCount,
+      lastRequestAtMs: nowMs,
+      growingShiftHistoryStart: growingShiftBoundary ? growingShiftBoundary.currHistoryStart : null,
+      knownTurnFingerprints: collectKnownTurnFingerprints(
+        rawList,
+        chatMessageIds,
+        chatMeta,
+        workingPrev.knownTurnFingerprints
+      ),
+      beforeLastTurn: snapshotBeforeThisTurn,
+      reconciledInteriorFps:
+        nextReconciledInteriorFps.length > 0 ? nextReconciledInteriorFps : undefined,
+      turnHistory: nextTurnHistory,
+      blueprint: workingPrev.blueprint || createEmptyBlueprint(workingPrev.epochId),
+      ledger: nextLedger,
+    };
+    if (!nextScopeState.reconciledInteriorFps) delete nextScopeState.reconciledInteriorFps;
+    if (fastPath.slidingWindow && nextScopeState.preservedHiddenUsers) {
+      delete nextScopeState.preservedHiddenUsers;
+    }
+
     return {
       outcome: tailOptimizedNow ? 'relocated' : 'fast_path',
       reason: tailOptimizedNow
@@ -5423,34 +6804,7 @@ async function processTurnCore({
               ? 'sliding_window_prechat_match'
               : 'exact_prefix_match',
       messages: outMessages,
-      nextScopeState: {
-        ...workingPrev,
-        frozenPreChat: workingFrozenPreChat,
-        frozenSentPrefix: nextFrozenPrefix,
-        tailOptimizationEnabled: tailOptEnabled,
-        tailPlan: activeTailPlan,
-        frozenTailSlots: activeFrozenTailSlots,
-        topSystemChars: workingTopSystemChars,
-        detectedPostCount: detectedShiftedPostCount,
-        lastRawMessages: cloneMessages(rawList),
-        lastRawHash: currRawHash,
-        lastPostMessages: postPart.keptPostMessages,
-        lastActiveUserId: activeUser.id,
-        lastActiveUserHash: activeUser.messageHash,
-        lastStoreMessageCount: currStoreCount,
-        lastRequestAtMs: nowMs,
-        growingShiftHistoryStart: growingShiftBoundary ? growingShiftBoundary.currHistoryStart : null,
-        knownTurnFingerprints: collectKnownTurnFingerprints(
-          rawList,
-          chatMessageIds,
-          chatMeta,
-          workingPrev.knownTurnFingerprints
-        ),
-        beforeLastTurn: snapshotBeforeThisTurn,
-        turnHistory: nextTurnHistory,
-        blueprint: workingPrev.blueprint || createEmptyBlueprint(workingPrev.epochId),
-        ledger: nextLedger,
-      },
+      nextScopeState,
       prefixPreserved: verify.preserved,
       jevResult: finalizedJev,
       diag: buildDiag(null, postPart, pinnedCount, fastSealedTailCount),
@@ -5498,6 +6852,7 @@ async function processTurnCore({
     debugLogging: settings?.debugLogging !== false,
   });
 
+  let frozenTailSlotContents = null;
   if (!tailPlanJustCreated && activeFrozenTailSlots.length > 0) {
     let frozenSlotPrevChars = 0;
     for (const s of activeFrozenTailSlots) {
@@ -5517,6 +6872,7 @@ async function processTurnCore({
         ctx,
       }
     );
+    frozenTailSlotContents = tailSlotDiff.matchedSlotContents || null;
     if (tailSlotDiff.hunks.length > 0) {
       diffSummary.hunks.push(...tailSlotDiff.hunks);
       diffSummary.changedChars += tailSlotDiff.changedChars;
@@ -5609,6 +6965,8 @@ async function processTurnCore({
     shiftedPostInvalidated,
     growingShiftBoundary,
     historyBudgetContext: preJevBudgetContext,
+    unresolvedReconciledSplit: unresolvedReconciledSplit || reconciledLeadingEditedNonSliding,
+    slidingPreChatMovedToChat,
     nowMs,
   });
 
@@ -5750,6 +7108,40 @@ async function processTurnCore({
     );
     const outMessages = [...nextFrozenPrefix, ...postPart.keptPostMessages];
     const tailOptimizedNow = tailPlanJustCreated && activeFrozenTailSlots.length > 0;
+    const nextScopeState = {
+      ...workingPrev,
+      frozenPreChat: workingFrozenPreChat,
+      frozenSentPrefix: nextFrozenPrefix,
+      tailOptimizationEnabled: tailOptEnabled,
+      tailPlan: activeTailPlan,
+      frozenTailSlots: activeFrozenTailSlots,
+      topSystemChars: workingTopSystemChars,
+      detectedPostCount: detectedShiftedPostCount,
+      lastRawMessages: cloneMessages(rawList),
+      lastRawHash: currRawHash,
+      lastPostMessages: postPart.keptPostMessages,
+      lastActiveUserId: activeUser.id,
+      lastActiveUserHash: activeUser.messageHash,
+      lastStoreMessageCount: currStoreCount,
+      lastRequestAtMs: nowMs,
+      growingShiftHistoryStart: growingShiftBoundary ? growingShiftBoundary.currHistoryStart : null,
+      knownTurnFingerprints: collectKnownTurnFingerprints(
+        rawList,
+        chatMessageIds,
+        chatMeta,
+        workingPrev.knownTurnFingerprints
+      ),
+      beforeLastTurn: snapshotBeforeThisTurn,
+      reconciledInteriorFps:
+        nextReconciledInteriorFps.length > 0 ? nextReconciledInteriorFps : undefined,
+      turnHistory: nextTurnHistory,
+      blueprint: workingPrev.blueprint || createEmptyBlueprint(workingPrev.epochId),
+      ledger: nextLedger,
+    };
+    if (!nextScopeState.reconciledInteriorFps) delete nextScopeState.reconciledInteriorFps;
+    if (isSlidingWindow && nextScopeState.preservedHiddenUsers) {
+      delete nextScopeState.preservedHiddenUsers;
+    }
     return {
       outcome: tailOptimizedNow ? 'relocated' : 'fast_path',
       reason: tailOptimizedNow
@@ -5758,34 +7150,7 @@ async function processTurnCore({
           ? 'dynamic_tail_frozen'
           : 'post_chat_only_change',
       messages: outMessages,
-      nextScopeState: {
-        ...workingPrev,
-        frozenPreChat: workingFrozenPreChat,
-        frozenSentPrefix: nextFrozenPrefix,
-        tailOptimizationEnabled: tailOptEnabled,
-        tailPlan: activeTailPlan,
-        frozenTailSlots: activeFrozenTailSlots,
-        topSystemChars: workingTopSystemChars,
-        detectedPostCount: detectedShiftedPostCount,
-        lastRawMessages: cloneMessages(rawList),
-        lastRawHash: currRawHash,
-        lastPostMessages: postPart.keptPostMessages,
-        lastActiveUserId: activeUser.id,
-        lastActiveUserHash: activeUser.messageHash,
-        lastStoreMessageCount: currStoreCount,
-        lastRequestAtMs: nowMs,
-        growingShiftHistoryStart: growingShiftBoundary ? growingShiftBoundary.currHistoryStart : null,
-        knownTurnFingerprints: collectKnownTurnFingerprints(
-          rawList,
-          chatMessageIds,
-          chatMeta,
-          workingPrev.knownTurnFingerprints
-        ),
-        beforeLastTurn: snapshotBeforeThisTurn,
-        turnHistory: nextTurnHistory,
-        blueprint: workingPrev.blueprint || createEmptyBlueprint(workingPrev.epochId),
-        ledger: nextLedger,
-      },
+      nextScopeState,
       prefixPreserved: verify.preserved,
       jevResult: finalizeJevTracker(jevTracker),
       diag: buildDiag(diffSummary, postPart, pinnedCount, zeroHunkSealedTailCount),
@@ -6301,12 +7666,30 @@ async function processTurnCore({
   let candLimit = effectiveLimitFor(builtDelta.deltaTokens);
   if (builtDelta.deltaText && prevDeltaTok + builtDelta.deltaTokens > candLimit) {
     const saved = new Map();
+    const candidateTextFor = (entry, cand, origCand, origSelectedTok, multiSection) => {
+      if (multiSection) {
+        const attr = resolveVerifiedAttributionHeader(
+          entry,
+          cand,
+          origCand,
+          rawList,
+          frozenTailSlotContents
+        );
+        if (attr.header && !cand.text.includes(attr.header)) {
+          const needPrepend = cand?.level !== 'L2_section' || attr.fromParent;
+          if (needPrepend) {
+            const withHdr = `${attr.header}\n${cand.text}`;
+            if (estimateTokens(withHdr) < origSelectedTok) return withHdr;
+          }
+        }
+      }
+      return cand.text;
+    };
     let candidateDelta = builtDelta;
     let iter = 0;
     const maxIters = Math.max(1, resolvedEntries.length * 4);
     while (iter < maxIters && prevDeltaTok + candidateDelta.deltaTokens > candLimit) {
       iter += 1;
-      const remainingBudget = Math.max(0, candLimit - prevDeltaTok);
       const excess = prevDeltaTok + candidateDelta.deltaTokens - candLimit;
       const eligible = [];
       for (const entryIdx of candidateDelta.activeEntryIndices) {
@@ -6322,8 +7705,18 @@ async function processTurnCore({
           continue;
         }
         const currentTok = estimateTokens(entry.blockText);
-        const origSelectedTok = saved.has(entry) ? saved.get(entry).selectedTok : currentTok;
-        if (origSelectedTok < 4000 || origSelectedTok <= remainingBudget) continue;
+        const origRec = saved.get(entry);
+        const origSelectedTok = origRec ? origRec.selectedTok : currentTok;
+        if (origSelectedTok < 1000) continue;
+        const origCand = origRec ? origRec.selectedCandidate : entry.selectedCandidate;
+        const multiSection = isMultiSectionEntry(
+          entry,
+          candidateDelta.activeEntryIndices,
+          resolvedEntries,
+          rawList,
+          origCand,
+          frozenTailSlotContents
+        );
         const selectedLen = entry.selectedCandidate.text.length;
         const smallerCands = (Array.isArray(entry.hunk?.candidates) ? entry.hunk.candidates : [])
           .filter(
@@ -6333,9 +7726,20 @@ async function processTurnCore({
               c.level !== entry.selectedCandidate.level &&
               c.text.length < selectedLen * 0.75
           )
-          .sort((a, b) => b.text.length - a.text.length);
+          .sort((a, b) => b.text.length - a.text.length)
+          .map((c) => {
+            const text = candidateTextFor(
+              entry,
+              c,
+              origCand,
+              origSelectedTok,
+              multiSection
+            );
+            return { cand: c, text, tok: estimateTokens(text) };
+          })
+          .filter((item) => item.tok < currentTok);
         if (smallerCands.length === 0) continue;
-        const smallestTok = estimateTokens(smallerCands[smallerCands.length - 1].text);
+        const smallestTok = smallerCands[smallerCands.length - 1].tok;
         if (!saved.has(entry) && smallestTok > oversizedMinTok) {
           oversizedMinTok = smallestTok;
         }
@@ -6347,9 +7751,9 @@ async function processTurnCore({
       );
       const { entry, smallerCands, currentTok } = eligible[0];
       let chosen = null;
-      for (const c of smallerCands) {
-        if (currentTok - estimateTokens(c.text) >= excess) {
-          chosen = c;
+      for (const item of smallerCands) {
+        if (currentTok - item.tok >= excess) {
+          chosen = item;
           break;
         }
       }
@@ -6362,9 +7766,9 @@ async function processTurnCore({
           selectedTok: currentTok,
         });
       }
-      entry.selectedCandidate = chosen;
+      entry.selectedCandidate = chosen.cand;
       entry.blockText = chosen.text;
-      entry.spanWidth = chosen.end - chosen.start;
+      entry.spanWidth = chosen.cand.end - chosen.cand.start;
       candidateDelta = buildTurnItemsFromResolvedEntries(
         resolvedEntries,
         priorLatestByKey,
@@ -6379,7 +7783,15 @@ async function processTurnCore({
     if (
       saved.size > 0 &&
       prevDeltaTok + candidateDelta.deltaTokens <= candLimit &&
-      isTightenedDeltaSafe(builtDelta, candidateDelta, resolvedEntries, priorLatestByKey)
+      isTightenedDeltaSafe(
+        builtDelta,
+        candidateDelta,
+        resolvedEntries,
+        priorLatestByKey,
+        saved,
+        rawList,
+        frozenTailSlotContents
+      )
     ) {
       builtDelta = candidateDelta;
       budgetTightenedCount = saved.size;
@@ -6572,38 +7984,46 @@ async function processTurnCore({
           ? 'blueprint_reused_ignored_noise'
           : 'jev_ignored_noise';
 
+  const nextScopeState = {
+    ...workingPrev,
+    frozenPreChat: workingFrozenPreChat,
+    frozenSentPrefix: nextFrozenPrefix,
+    tailOptimizationEnabled: tailOptEnabled,
+    tailPlan: activeTailPlan,
+    frozenTailSlots: activeFrozenTailSlots,
+    topSystemChars: workingTopSystemChars,
+    detectedPostCount: detectedShiftedPostCount,
+    lastRawMessages: cloneMessages(rawList),
+    lastRawHash: currRawHash,
+    lastPostMessages: postPart.keptPostMessages,
+    lastActiveUserId: activeUser.id,
+    lastActiveUserHash: activeUser.messageHash,
+    lastStoreMessageCount: currStoreCount,
+    lastRequestAtMs: nowMs,
+    growingShiftHistoryStart: growingShiftBoundary ? growingShiftBoundary.currHistoryStart : null,
+    knownTurnFingerprints: collectKnownTurnFingerprints(
+      rawList,
+      chatMessageIds,
+      chatMeta,
+      workingPrev.knownTurnFingerprints
+    ),
+    beforeLastTurn: snapshotBeforeThisTurn,
+    reconciledInteriorFps:
+      nextReconciledInteriorFps.length > 0 ? nextReconciledInteriorFps : undefined,
+    turnHistory: threeTurnProfile.nextTurnHistory,
+    blueprint: nextBlueprint,
+    ledger: nextLedger,
+  };
+  if (!nextScopeState.reconciledInteriorFps) delete nextScopeState.reconciledInteriorFps;
+  if (isSlidingWindow && nextScopeState.preservedHiddenUsers) {
+    delete nextScopeState.preservedHiddenUsers;
+  }
+
   return {
     outcome: relocatedCount > 0 || refCount > 0 ? 'relocated' : 'frozen_noise_ignored',
     reason,
     messages: outMessages,
-    nextScopeState: {
-      ...workingPrev,
-      frozenPreChat: workingFrozenPreChat,
-      frozenSentPrefix: nextFrozenPrefix,
-      tailOptimizationEnabled: tailOptEnabled,
-      tailPlan: activeTailPlan,
-      frozenTailSlots: activeFrozenTailSlots,
-      topSystemChars: workingTopSystemChars,
-      detectedPostCount: detectedShiftedPostCount,
-      lastRawMessages: cloneMessages(rawList),
-      lastRawHash: currRawHash,
-      lastPostMessages: postPart.keptPostMessages,
-      lastActiveUserId: activeUser.id,
-      lastActiveUserHash: activeUser.messageHash,
-      lastStoreMessageCount: currStoreCount,
-      lastRequestAtMs: nowMs,
-      growingShiftHistoryStart: growingShiftBoundary ? growingShiftBoundary.currHistoryStart : null,
-      knownTurnFingerprints: collectKnownTurnFingerprints(
-        rawList,
-        chatMessageIds,
-        chatMeta,
-        workingPrev.knownTurnFingerprints
-      ),
-      beforeLastTurn: snapshotBeforeThisTurn,
-      turnHistory: threeTurnProfile.nextTurnHistory,
-      blueprint: nextBlueprint,
-      ledger: nextLedger,
-    },
+    nextScopeState,
     prefixPreserved: prefixCheck.preserved,
     jevResult: finalizedJev,
     diag: {

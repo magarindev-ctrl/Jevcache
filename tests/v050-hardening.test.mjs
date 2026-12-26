@@ -5721,6 +5721,7 @@ test('Stage 2-B: projectHistory recovers overlap_changed via verified plain-slid
   assert.equal(rec.state.historyCutoff?.mixed, 'plain');
   assert.equal(rec.cutoffDiag?.stop, 'activated');
   assert.equal(rec.cutoffDiag?.proj?.recoveredOverlap, true);
+  assert.equal(rec.cutoffDiag?.transition, 'recovered');
   assert.ok(rec.clean.some((m) => m.memo === 'h16' && m.content.includes('(aged)')));
 
   // Case 2: SAME scenario, but h16's DB source hash ALSO changed (genuine user edit) -> MUST NOT recover!

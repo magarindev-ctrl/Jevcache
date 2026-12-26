@@ -967,9 +967,11 @@ export function formatResponseBadgeLabel(badge) {
     Number.isSafeInteger(badge.cachedTokens) &&
     Number.isSafeInteger(badge.promptTokens)
       ? `캐시토큰 ${badge.cachedTokens.toLocaleString('en-US')}t/총토큰 ${badge.promptTokens.toLocaleString('en-US')}t`
-      : Number.isSafeInteger(badge.estTokens) && badge.estTokens > 0
-        ? `캐시토큰 -/총토큰 ~${badge.estTokens.toLocaleString('en-US')}t`
-        : '캐시토큰 -/총토큰 -';
+      : Number.isSafeInteger(badge.promptTokens) && badge.promptTokens > 0
+        ? `캐시토큰 -/총토큰 ${badge.promptTokens.toLocaleString('en-US')}t`
+        : Number.isSafeInteger(badge.estTokens) && badge.estTokens > 0
+          ? `캐시토큰 -/총토큰 ~${badge.estTokens.toLocaleString('en-US')}t`
+          : '캐시토큰 -/총토큰 -';
 
   return `[JC] 캐싱율 ${hitText} , 프리픽스 ${prefixText}, ${tokText}`;
 }
@@ -2317,6 +2319,7 @@ export function createCacheTelemetry({
         onCacheUsageLogged({
           ...entry.details,
           ...att.uploadInfo,
+          scopeKey: att.scopeKey,
           autoUploadLogs: att.autoUploadLogs,
           outboundPrefixCharPct: att.outbound?.prefixCharPct,
         })
@@ -2716,6 +2719,16 @@ export function createCacheTelemetry({
           const { wire, usage, key, wireSnap, ts } = wireEntries[i];
           const prev = previousWire.get(att.scopeKey);
           let prior = prev && prev.throughAttempt === att.prevScopeAttempt ? prev.snap : null;
+          let priorEmittedDiffSeg =
+            prev &&
+            prev.throughAttempt === att.prevScopeAttempt &&
+            Number.isInteger(prev.emittedDiffSeg) &&
+            prev.emittedDiffSeg > 0
+              ? prev.emittedDiffSeg
+              : null;
+          let priorBridgedZero = Boolean(
+            prev && prev.throughAttempt === att.prevScopeAttempt && prev.bridgedZero
+          );
           if (
             !prev &&
             att.prevScopeAttempt == null &&
@@ -2733,6 +2746,11 @@ export function createCacheTelemetry({
               Array.isArray(persisted.snap)
             ) {
               prior = persisted.snap;
+              priorEmittedDiffSeg =
+                Number.isInteger(persisted.emittedDiffSeg) && persisted.emittedDiffSeg > 0
+                  ? persisted.emittedDiffSeg
+                  : null;
+              priorBridgedZero = Boolean(persisted.bridgedZero);
             }
           }
 
@@ -2762,13 +2780,20 @@ export function createCacheTelemetry({
             att.outbound.prefixCharPct - wireComp.prefixCharPct >= 5
               ? att.outbound.prefixCharPct
               : null;
+          const emittedToWireFirstDiff = computeEmittedToWireFirstDiff(att.snap, wireSnap, wire.format);
+          const isZeroPrompt = usage.promptTokens === 0;
+          const canBridge = isZeroPrompt && prevMatched;
+          const nextEmittedDiffSeg = isZeroPrompt
+            ? (prior ? priorEmittedDiffSeg : null)
+            : (emittedToWireFirstDiff?.seg ?? null);
+          const nextBridgedZero = isZeroPrompt ? Boolean(prior) : false;
           if (advances) {
-            const isZeroPrompt = usage.promptTokens === 0;
-            const canBridge = isZeroPrompt && prevMatched;
             // A zero-token response bridges consecutive attempts, never a missing wire.
             setBounded(previousWire, att.scopeKey, {
               throughAttempt: att.attempt,
               snap: nextWireSnap,
+              emittedDiffSeg: nextEmittedDiffSeg,
+              bridgedZero: nextBridgedZero,
               model: isZeroPrompt ? (canBridge ? prev.model : null) : model,
               hitPct: isZeroPrompt
                 ? (canBridge ? prev.hitPct : null)
@@ -2779,7 +2804,17 @@ export function createCacheTelemetry({
             }, MAX_SNAPSHOT_ROOMS);
           }
 
-          const emittedToWireFirstDiff = computeEmittedToWireFirstDiff(att.snap, wireSnap, wire.format);
+          const wireCompactLowerBound = Boolean(wireComp.firstDiff?.compact);
+          const compactWireTrustedOut =
+            wireCompactLowerBound &&
+            !priorBridgedZero &&
+            Number.isFinite(att.outbound?.prefixCharPct) &&
+            (!emittedToWireFirstDiff || emittedToWireFirstDiff.seg > wireComp.firstDiff.seg) &&
+            (!priorEmittedDiffSeg || priorEmittedDiffSeg > wireComp.firstDiff.seg) &&
+            (wireComp.prefixCharPct == null || att.outbound.prefixCharPct > wireComp.prefixCharPct);
+          const badgePrefixPct = compactWireTrustedOut
+            ? att.outbound.prefixCharPct
+            : (wireComp.prefixCharPct ?? att.outbound?.prefixCharPct ?? null);
 
           const hasBoundIdentity = isDomBadge(att);
           const completedBadge = {
@@ -2790,7 +2825,7 @@ export function createCacheTelemetry({
             evidence: usage.evidence,
             permission: permissionState,
             hitPct: usage.hitPct ?? null,
-            prefixPct: wireComp.prefixCharPct ?? att.outbound?.prefixCharPct ?? null,
+            prefixPct: badgePrefixPct,
             cachedTokens: usage.cachedTokens ?? null,
             promptTokens: usage.promptTokens ?? null,
             estTokens: att.outbound?.estTokens ?? null,
@@ -2871,6 +2906,8 @@ export function createCacheTelemetry({
                     throughUpdatedAt: att.scopeStateUpdatedAt,
                     savedAt: nowMs,
                     snap: nextWireSnap,
+                    ...(nextEmittedDiffSeg != null ? { emittedDiffSeg: nextEmittedDiffSeg } : {}),
+                    ...(nextBridgedZero ? { bridgedZero: true } : {}),
                   })
                   .catch(() => {});
               } else if (typeof storage.deleteWireSnapshot === 'function') {

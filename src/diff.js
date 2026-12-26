@@ -2985,10 +2985,11 @@ export function extractFrozenTailSlotDiffs(
   const hunks = [];
   const baselineRefs = [];
   const slotStats = [];
+  const matchedSlotContents = new Map();
   let changedChars = 0;
 
   if (slots.length === 0) {
-    return { hunks, changedChars, baselineRefs, slotStats };
+    return { hunks, changedChars, baselineRefs, slotStats, matchedSlotContents };
   }
 
   const prevCtx = ctx ? { chatMessageIds: ctx.chatMessageIds, chatMeta: ctx.chatMeta } : undefined;
@@ -3068,6 +3069,7 @@ export function extractFrozenTailSlotDiffs(
 
     const prevText = String(pm.content || '');
     const currText = String(cm.content || '');
+    matchedSlotContents.set(neg, currText);
     if (prevText === currText) continue;
 
     const isRollingMemory = (slot.action || 'freeze_base_and_diff') === 'freeze_base_and_diff';
@@ -3169,7 +3171,7 @@ export function extractFrozenTailSlotDiffs(
     });
   }
 
-  return { hunks, changedChars, baselineRefs, slotStats };
+  return { hunks, changedChars, baselineRefs, slotStats, matchedSlotContents };
 }
 
 /**

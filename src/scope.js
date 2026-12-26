@@ -3550,8 +3550,17 @@ export function projectHistory(
     return numbered;
   };
   let nextShortSlides = 0;
+  let proj;
   const done = (anchor = null, dropIndices = [], cutoffDiag = null) => {
     const shortSlides = anchor && anchor === old ? (prev?.shortSlides || 0) : nextShortSlides;
+    let transition = null;
+    if (proj?.recoveredOverlap && anchor) transition = 'recovered';
+    else if (!old && anchor) transition = 'activated';
+    else if (old && anchor === old) transition = 'retained';
+    else if (old && anchor && anchor !== old) transition = 'advanced';
+    else if (old && !anchor) transition = 'cleared';
+    const nextCutoffDiag =
+      debug && transition && cutoffDiag ? { ...cutoffDiag, transition } : cutoffDiag;
     const nextCarried = anchor && anchor === old
       ? (hash === prev?.lastRawHash ? prev.carriedChapterMemos : carried) || []
       : [];
@@ -3577,7 +3586,7 @@ export function projectHistory(
       sourceTokens: rawSize
         ? rawSize - dropIndices.reduce((n, idx) => n + messageContentTokens(clean[idx]), 0)
         : 0,
-      ...(cutoffDiag ? { cutoffDiag } : {}),
+      ...(nextCutoffDiag ? { cutoffDiag: nextCutoffDiag } : {}),
     };
   };
 
@@ -3607,7 +3616,6 @@ export function projectHistory(
     (hasNonAssistant ? 4 : 0) |
     (hasMissingHistMemo ? 8 : 0) |
     (invalidChatOrRole ? 16 : 0);
-  let proj;
   let ord;
   let step;
   const diag = (stop, shift = -1, rewritten = null) => ({

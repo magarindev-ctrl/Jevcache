@@ -5229,3 +5229,256 @@ test('v0.7.17-P3: classifies all-empty-body fetch logs as fetch_body_unavailable
     assert.equal(d.matchDiag.unparsed.empty, 1);
   }
 });
+
+test('v0.7.19-P2: completedBadge.prefixPct uses outbound prefix on compact wire lower bound unless emittedToWireFirstDiff is at or before it', async (t) => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+
+  const runCase = async ({
+    mutateWireSeg2 = false,
+    mutatePrevWire = false,
+    bridgeZero = false,
+    changedZeroRetry = false,
+  }) => {
+    const local = new Map();
+    const storage = createStorage({ getLocalPluginStorage: async () => makeMapDriver(local) });
+    const logs = [];
+    const makeEl = () => {
+      const attrs = new Map();
+      const el = {
+        children: [],
+        parent: null,
+        async getParent() { return el.parent; },
+        async setAttribute(k, v) { attrs.set(k, String(v)); },
+        async getAttribute(k) { return attrs.get(k) ?? null; },
+        async setText() {},
+        async setStyle() {},
+        async appendChild(c) { c.parent = el; el.children.push(c); },
+        async removeChild() {},
+        async remove() {},
+        async addEventListener() {},
+        async getBoundingClientRect() { return { width: 1280, height: 800 }; },
+      };
+      return el;
+    };
+    const wrapper = makeEl();
+    const chatText = makeEl();
+    chatText.parent = wrapper;
+    wrapper.children.push(chatText);
+    const rootDoc = {
+      async querySelector(sel) {
+        if (sel === 'body') return makeEl();
+        if (sel.includes('.chattext')) return chatText;
+        return null;
+      },
+      async querySelectorAll() {
+        return { async length() { return 0; }, async at() { return null; } };
+      },
+      async createElement() { return makeEl(); },
+    };
+    const scopeKey = 'char:badge:chat:1';
+    const makeTele = () =>
+      createCacheTelemetry({
+        api: { getFetchLogs: async () => logs, getRootDocument: () => rootDoc },
+        storage,
+        nowFn: () => 50000,
+        scheduleFn: queueMicrotask,
+      });
+
+    const tailSeg = usr('TAIL_ANCHOR_'.repeat(5));
+    const turn1 = [
+      sys((changedZeroRetry ? 'Q' : 'P').repeat(700)),
+      usr('A'.repeat(250) + '1'.repeat(50)),
+      tailSeg,
+    ];
+    const prevWire = mutatePrevWire
+      ? [sys('[Memory] ' + turn1[0].content), ...turn1.slice(1)]
+      : turn1;
+    const s1 = await storage.saveScopeState(scopeKey, { marker: 1, frozenSentPrefix: turn1 });
+    const tele1 = makeTele();
+    await tele1.requestPermission();
+    tele1.observeOutbound({
+      scopeKey,
+      messages: turn1,
+      prevScopeState: null,
+      scopeStateUpdatedAt: s1.updatedAt,
+    });
+    logs.unshift(makeUsageEntry('b-1', prevWire));
+    assert.equal((await tele1.scanNow()).matched, 1);
+    await tele1.dispose();
+
+    const emitted2 = [sys('P'.repeat(700)), usr('A'.repeat(250) + '2'.repeat(50)), tailSeg];
+    let prevStateFor2 = s1;
+    if (bridgeZero || changedZeroRetry) {
+      const zeroMessages = changedZeroRetry ? emitted2 : turn1;
+      const z = makeTele();
+      await z.requestPermission();
+      const zeroState = await storage.saveScopeState(scopeKey, {
+        marker: 'zero',
+        frozenSentPrefix: zeroMessages,
+      });
+      z.observeOutbound({
+        scopeKey,
+        messages: zeroMessages,
+        prevScopeState: s1,
+        scopeStateUpdatedAt: zeroState.updatedAt,
+      });
+      const zEntry = makeUsageEntry('zero', zeroMessages);
+      zEntry.response = JSON.stringify({ id: 'zero', usage: { prompt_tokens: 0 } });
+      logs.unshift(zEntry);
+      assert.equal((await z.scanNow()).matched, 1);
+      await z.dispose();
+      prevStateFor2 = zeroState;
+    }
+
+    const s2 = await storage.saveScopeState(scopeKey, { marker: 2 });
+    const wire2 = mutateWireSeg2
+      ? [sys('P'.repeat(700)), usr('A'.repeat(250) + '2'.repeat(49) + 'Z'), tailSeg]
+      : emitted2;
+    const tele2 = makeTele();
+    t.after(() => tele2.dispose());
+    await tele2.requestPermission();
+    await tele2.requestDomPermission();
+    tele2.observeOutbound({
+      scopeKey,
+      messages: emitted2,
+      prevScopeState: prevStateFor2,
+      scopeStateUpdatedAt: s2.updatedAt,
+    });
+    logs.unshift(makeUsageEntry('b-2', wire2));
+    assert.equal((await tele2.scanNow()).matched, 1);
+    tele2.signalOutput({
+      char: { chaId: 'badge' },
+      chat: { id: '1', message: [{ role: 'char', data: 'ok', chatId: 'b-msg-2' }] },
+      messageIndex: 0,
+    });
+    await new Promise(setImmediate);
+    const log = (await storage.getLogs())[0].details;
+    const badge = (await storage.getResponseBadges()).find((b) => b.chatId === 'b-msg-2');
+    const persistedSnap = await storage.getWireSnapshot(scopeKey);
+    return { log, badge, persistedSnap };
+  };
+
+  // No earlier emittedToWireFirstDiff -> badge uses outbound 89.6%, while log preserves raw compact wire 66.0%.
+  const clean = await runCase({ mutateWireSeg2: false });
+  assert.equal(clean.log.wireFirstDiff.compact, true);
+  assert.equal(clean.log.wirePrefixCharPct, 66);
+  assert.equal(clean.log.emittedToWireFirstDiff, null);
+  assert.equal(clean.badge.prefixPct, 89.6);
+
+  // Downstream mutation at seg 2 (<= wireFirstDiff.seg) -> badge stays conservative at 66.0%.
+  const mutated = await runCase({ mutateWireSeg2: true });
+  assert.equal(mutated.log.wireFirstDiff.compact, true);
+  assert.equal(mutated.log.emittedToWireFirstDiff.seg, 2);
+  assert.equal(mutated.badge.prefixPct, 66);
+
+  // m4: previous-turn downstream mutation at seg 1 (emittedDiffSeg <= wireFirstDiff.seg) -> badge stays conservative at 0%.
+  const prevMutated = await runCase({ mutatePrevWire: true });
+  assert.equal(prevMutated.log.wireFirstDiff.compact, true);
+  assert.equal(prevMutated.log.wirePrefixCharPct, 0);
+  assert.equal(prevMutated.log.emittedToWireFirstDiff, null);
+  assert.equal(prevMutated.badge.prefixPct, 0);
+
+  // MINOR-2: previous mutation survives reload + zero-token bridge (emittedDiffSeg preserved, badge stays 0%).
+  const prevBridged = await runCase({ mutatePrevWire: true, bridgeZero: true });
+  assert.equal(prevBridged.log.wireFirstDiff.compact, true);
+  assert.equal(prevBridged.log.wirePrefixCharPct, 0);
+  assert.equal(prevBridged.badge.prefixPct, 0);
+
+  // MINOR-2: changed zero-token request followed by identical retry after reload stays 0% (no false 100%).
+  const changedZero = await runCase({ changedZeroRetry: true });
+  assert.equal(changedZero.log.wireFirstDiff.compact, true);
+  assert.equal(changedZero.log.wirePrefixCharPct, 0);
+  assert.equal(changedZero.badge.prefixPct, 0);
+  assert.equal(changedZero.persistedSnap.bridgedZero, undefined);
+});
+
+test('v0.7.19-C4: response badge and telemetry show exact server promptTokens when cachedTokens is missing', async () => {
+  // 1) Pure label formatting: positive promptTokens beats estTokens; missing/zero falls back to ~estTokens.
+  assert.equal(
+    formatResponseBadgeLabel({
+      evidence: 'unavailable',
+      permission: 'granted',
+      prefixPct: 92.4,
+      promptTokens: 29789,
+      cachedTokens: null,
+      estTokens: 33623,
+    }),
+    '[JC] 캐싱율 미측정 , 프리픽스 92.4%, 캐시토큰 -/총토큰 29,789t'
+  );
+  assert.equal(
+    formatResponseBadgeLabel({
+      evidence: 'unavailable',
+      permission: 'granted',
+      prefixPct: null,
+      promptTokens: null,
+      estTokens: 33623,
+    }),
+    '[JC] 캐싱율 미측정 , 프리픽스 기준턴, 캐시토큰 -/총토큰 ~33,623t'
+  );
+  assert.equal(
+    formatResponseBadgeLabel({
+      evidence: 'unavailable',
+      permission: 'granted',
+      prefixPct: null,
+      promptTokens: 0,
+      estTokens: 1200,
+    }),
+    '[JC] 캐싱율 미측정 , 프리픽스 기준턴, 캐시토큰 -/총토큰 ~1,200t'
+  );
+
+  // 2) End-to-end Gemini cached_tokens_missing scan persists promptTokens into stats and badge.
+  const local = new Map();
+  const driver = {
+    getItem: async (k) => (local.has(k) ? local.get(k) : null),
+    setItem: async (k, v) => {
+      local.set(k, v);
+      return true;
+    },
+    removeItem: async (k) => {
+      local.delete(k);
+      return true;
+    },
+  };
+  const wire = [];
+  const api = {
+    getCharacterIndex: async () => 0,
+    getChatIndex: async () => 0,
+    getCurrentChat: async () => ({ id: 'gem-c4', message: [{ role: 'char', data: 'hi', chatId: 'gem-msg-1' }] }),
+    getLocalPluginStorage: async () => driver,
+    getFetchLogs: async () => wire,
+  };
+  const ctrl = createJevcacheController(api, { nowFn: () => 1_000_000 });
+  await ctrl.saveSettings({ serverCacheTelemetry: true, showResponseBadge: true, debugLogging: true });
+  await ctrl.requestFetchLogsPermission();
+  const reqMsgs = [
+    { role: 'system', content: 'Rules' },
+    { role: 'user', memo: 'gem-u1', content: 'Hello Gemini' },
+  ];
+  const out = await ctrl.handleBeforeRequest(reqMsgs, 'model');
+  wire.push({
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-helium:generateContent',
+    body: { contents: [{ role: 'user', parts: [{ text: 'Hello Gemini' }] }], systemInstruction: { parts: [{ text: 'Rules' }] } },
+    response: {
+      modelVersion: 'gemini-4-helium',
+      usageMetadata: { promptTokenCount: 29789 },
+    },
+  });
+  ctrl.handleChatOutput({
+    char: { chaId: 'c0' },
+    chat: { id: 'gem-c4', message: [{ role: 'char', data: 'hi', chatId: 'gem-msg-1' }] },
+    messageIndex: 0,
+  });
+  assert.equal((await ctrl.scanServerCacheNow()).matched, 1);
+  await new Promise(setImmediate);
+  const stats = await ctrl.getStats();
+  assert.equal(stats.lastServerEvidence, 'unavailable');
+  assert.equal(stats.lastServerPromptTokens, 29789);
+  assert.equal(stats.lastServerCachedTokens, null);
+  const rawLogs = await ctrl.getLogs();
+  const usageLog = rawLogs.find((l) => l.event === 'response.cache_usage');
+  assert.equal(usageLog?.details?.evidence, 'unavailable');
+  assert.equal(usageLog?.details?.reason, 'cached_tokens_missing');
+  assert.equal(usageLog?.details?.promptTokens, 29789);
+  assert.ok(out.length >= 2);
+});

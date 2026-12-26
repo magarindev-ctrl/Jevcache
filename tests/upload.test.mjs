@@ -773,3 +773,433 @@ test('v0.7.11: low-prefix reentrant_own_output_sealed does not trigger auto-uplo
     assert.equal(sent.length, 0, `${mode}: reentrant_own_output_sealed must never trigger auto-upload`);
   }
 });
+
+test('v0.7.19-P2: compact wire lower bound suppresses low_prefix-only upload when outbound >= 80 while keeping low_cache_hit and non-compact drops', async () => {
+  const sysPrefix = { role: 'system', content: 'P'.repeat(700) };
+  const chatTurn = { role: 'user', memo: 'u1', content: 'hi' };
+  const post1 = { role: 'user', content: 'A'.repeat(250) + '1'.repeat(50) };
+  const post2 = { role: 'user', content: 'A'.repeat(250) + '2'.repeat(50) };
+
+  const runCompactScenario = async (hitPct) => {
+    const local = new Map();
+    const plugin = new Map();
+    const wire = [];
+    const sent = [];
+    const driver = {
+      async getItem(k) {
+        return local.has(k) ? structuredClone(local.get(k)) : null;
+      },
+      async setItem(k, v) {
+        local.set(k, structuredClone(v));
+        return true;
+      },
+      async removeItem(k) {
+        local.delete(k);
+        return true;
+      },
+    };
+    const pluginStorage = {
+      async getItem(k) {
+        return plugin.has(k) ? structuredClone(plugin.get(k)) : null;
+      },
+      async setItem(k, v) {
+        plugin.set(k, structuredClone(v));
+        return true;
+      },
+    };
+    const makeCtrl = () =>
+      createJevcacheController(
+        { getFetchLogs: async () => wire, getLocalPluginStorage: async () => driver, pluginStorage },
+        {
+          fetchFn: async (url, init) => {
+            sent.push({ url, ...JSON.parse(init.body) });
+            return ok;
+          },
+        }
+      );
+    const report = async (ctrl, messages, cached) => {
+      wire.unshift({
+        url: 'https://example.org/chat',
+        body: { messages },
+        response: {
+          id: String(wire.length),
+          usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: cached } },
+        },
+      });
+      assert.equal((await ctrl.scanServerCacheNow()).matched, 1);
+      await flush();
+    };
+
+    const c1 = makeCtrl();
+    await c1.saveSettings({ autoUploadLogs: true, debugLogging: true, serverCacheTelemetry: true, tailOptimizationEnabled: false });
+    await c1.saveApiKey('local-only');
+    await c1.requestFetchLogsPermission();
+    const a1 = { role: 'assistant', memo: 'a1', content: 'ok' };
+    const u2 = { role: 'user', memo: 'u2', content: 'go' };
+    await c1.handleBeforeRequest([sysPrefix, chatTurn, post1]);
+    const out1 = await c1.handleBeforeRequest([sysPrefix, chatTurn, a1, u2, post1]);
+    await report(c1, out1, 0);
+    sent.length = 0; // isolate turn 2 upload decision
+
+    // Simulate reload so turn 2 compares against the compact persisted wire snapshot.
+    const c2 = makeCtrl();
+    await c2.requestFetchLogsPermission();
+    const out2 = await c2.handleBeforeRequest([sysPrefix, chatTurn, a1, u2, post2]);
+    await report(c2, out2, hitPct);
+    const usage = (await c2.getLogs()).find((e) => e.event === 'response.cache_usage');
+    return { sent, usage };
+  };
+
+  // 1) Healthy hit (75%) + outbound >= 80% + compact wire < 80% -> NO upload.
+  const okCase = await runCompactScenario(75);
+  assert.equal(okCase.usage.details.wireFirstDiff?.compact, true);
+  assert.ok(okCase.usage.details.wirePrefixCharPct < 80);
+  assert.equal(okCase.sent.length, 0);
+
+  // 2) Low hit (45%) + compact wire < 80% -> still uploads as low_cache_hit.
+  const lowHitCase = await runCompactScenario(45);
+  assert.equal(lowHitCase.usage.details.wireFirstDiff?.compact, true);
+  assert.equal(lowHitCase.sent.length, 1);
+  assert.equal(lowHitCase.sent[0].meta.reason, 'low_cache_hit');
+
+  // 3) Non-compact wire drop (< 80%, compact absent) + high hit -> still uploads as low_prefix.
+  const { ctrl, report, sent } = fixture();
+  await ctrl.saveSettings({ autoUploadLogs: true, serverCacheTelemetry: true });
+  await ctrl.saveApiKey('local-only');
+  await ctrl.requestFetchLogsPermission();
+  const baseOut = await ctrl.handleBeforeRequest([sysPrefix, ...first]);
+  await report(baseOut, 0);
+  const nextOut = await ctrl.handleBeforeRequest([sysPrefix, ...first]);
+  await report([{ role: 'system', content: 'extra' }, ...nextOut], 85);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].meta.reason, 'low_prefix');
+});
+
+test('v0.7.19-C3: healthy low_prefix auto-uploads are suppressed per scope for 60m until health changes', async () => {
+  let now = 1_000_000;
+  let uploadOk = true;
+  let activeChatIdx = 0;
+  const wire = [];
+  const sent = [];
+  const ctrl = createJevcacheController(
+    {
+      getFetchLogs: async () => wire,
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => activeChatIdx,
+      getChatFromIndex: async (_, idx) => ({
+        id: idx === 0 ? 'room-a' : 'room-b',
+        message: [],
+      }),
+    },
+    {
+      nowFn: () => now,
+      fetchFn: async (url, init) => {
+        sent.push({ url, ...JSON.parse(init.body) });
+        return uploadOk ? ok : { ok: false, status: 500 };
+      },
+    }
+  );
+  await ctrl.saveSettings({
+    autoUploadLogs: true,
+    debugLogging: true,
+    serverCacheTelemetry: true,
+    tailOptimizationEnabled: false,
+  });
+  await ctrl.saveApiKey('local-only');
+  await ctrl.requestFetchLogsPermission();
+
+  const reportAt = async (messages, cached, prompt = 100) => {
+    wire.unshift({
+      url: 'https://example.org/chat',
+      body: { messages },
+      response: {
+        id: `id-${wire.length}-${now}`,
+        usage:
+          cached === null
+            ? { prompt_tokens: prompt }
+            : { prompt_tokens: prompt, prompt_tokens_details: { cached_tokens: cached } },
+      },
+    });
+    assert.equal((await ctrl.scanServerCacheNow()).matched, 1);
+    await flush();
+  };
+
+  // Helper matching Cluster #7: healthy hit (>= 60%) with outbound & wire prefix both below 80%
+  // (e.g. ~70% prefix due to dynamic post tail changing each turn, zero wire drop below outbound).
+  const sysPrefix = { role: 'system', content: 'S'.repeat(120) };
+  const chatTurn = { role: 'user', memo: 'c1', content: 'C'.repeat(16) };
+  const a1 = { role: 'assistant', memo: 'a1', content: 'ok' };
+  const u2 = { role: 'user', memo: 'u2', content: 'go' };
+  const postOf = (ch) => ({ role: 'system', content: ch.repeat(60) });
+  const postOfDrop = (ch) => ({ role: 'system', content: ch.repeat(76) }); // ~64.8% prefix
+
+  // Baseline + Turn 1 on room-a (establishes prefix_kept epoch without baseline_turn_rerolled).
+  const baseA = await ctrl.handleBeforeRequest([sysPrefix, chatTurn, postOf('A')]);
+  await reportAt(baseA, 0);
+  sent.length = 0;
+
+  // 1) First upload fails -> must NOT suppress next healthy low_prefix upload.
+  uploadOk = false;
+  now += 6 * 60 * 1000;
+  const out1 = await ctrl.handleBeforeRequest([sysPrefix, chatTurn, a1, u2, postOf('B')]);
+  await reportAt(out1, 76); // outbound & wire prefix ~70%, hit 76%
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].meta.reason, 'low_prefix');
+
+  // 2) Upload succeeds -> records suppression for room-a (minPrefix ~70, hit 76).
+  uploadOk = true;
+  now += 6 * 60 * 1000;
+  const out2 = await ctrl.handleBeforeRequest([sysPrefix, chatTurn, a1, u2, postOf('C')]);
+  await reportAt(out2, 76);
+  assert.equal(sent.length, 2);
+
+  // 3) Repeated healthy low_prefix within 60m (prefix ~70 >= 65, hit 70 >= 66) -> SUPPRESSED.
+  now += 6 * 60 * 1000;
+  const out3 = await ctrl.handleBeforeRequest([sysPrefix, chatTurn, a1, u2, postOf('D')]);
+  await reportAt(out3, 70);
+  assert.equal(sent.length, 2);
+
+  // 4) Different scope (room-b) is isolated -> UPLOADS.
+  activeChatIdx = 1;
+  now += 6 * 60 * 1000;
+  const bBase = await ctrl.handleBeforeRequest([sysPrefix, chatTurn, postOf('A')]);
+  await reportAt(bBase, 0);
+  const bOut = await ctrl.handleBeforeRequest([sysPrefix, chatTurn, a1, u2, postOf('B')]);
+  await reportAt(bOut, 76);
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2].meta.reason, 'low_prefix');
+
+  // 5) Back on room-a: prefix drops >= 5pp (~64.8 < ~70 - 5) -> RESUMES upload.
+  activeChatIdx = 0;
+  now += 6 * 60 * 1000;
+  const out5 = await ctrl.handleBeforeRequest([sysPrefix, chatTurn, a1, u2, postOfDrop('E')]);
+  await reportAt(out5, 76);
+  assert.equal(sent.length, 4);
+  assert.equal(sent[3].meta.reason, 'low_prefix');
+
+  // 6) Hit drops >= 10pp (65 < 76 - 10) -> RESUMES upload.
+  now += 6 * 60 * 1000;
+  const out6 = await ctrl.handleBeforeRequest([sysPrefix, chatTurn, a1, u2, postOfDrop('F')]);
+  await reportAt(out6, 65);
+  assert.equal(sent.length, 5);
+  assert.equal(sent[4].meta.reason, 'low_prefix');
+
+  // 7) 60m expiry -> RESUMES upload.
+  now += 61 * 60 * 1000;
+  const out7 = await ctrl.handleBeforeRequest([sysPrefix, chatTurn, a1, u2, postOfDrop('G')]);
+  await reportAt(out7, 65);
+  assert.equal(sent.length, 6);
+  assert.equal(sent[5].meta.reason, 'low_prefix');
+
+  // 8) Manual reset clears suppression -> RESUMES immediately within 60m.
+  await ctrl.manualResetCurrentScope();
+  const rBase = await ctrl.handleBeforeRequest([sysPrefix, chatTurn, postOf('H')]);
+  await reportAt(rBase, 0);
+  now += 6 * 60 * 1000;
+  const out8 = await ctrl.handleBeforeRequest([sysPrefix, chatTurn, a1, u2, postOfDrop('I')]);
+  await reportAt(out8, 65);
+  assert.equal(sent.length, 7);
+  assert.equal(sent[6].meta.reason, 'low_prefix');
+
+  // 9) Low hit (< 60%) -> NOT suppressed (uploads as low_prefix_and_cache_hit).
+  now += 6 * 60 * 1000;
+  const out9 = await ctrl.handleBeforeRequest([sysPrefix, chatTurn, a1, u2, postOfDrop('J')]);
+  await reportAt(out9, 40);
+  assert.equal(sent.length, 8);
+  assert.equal(sent[7].meta.reason, 'low_prefix_and_cache_hit');
+
+  // 10) Wire drop >= 5pp below outbound -> clears suppression and RESUMES upload.
+  now += 6 * 60 * 1000;
+  const out10a = await ctrl.handleBeforeRequest([sysPrefix, chatTurn, a1, u2, postOf('K')]);
+  await reportAt(out10a, 76);
+  assert.equal(sent.length, 9);
+  assert.equal(sent[8].meta.reason, 'low_prefix');
+  now += 6 * 60 * 1000;
+  const out10b = await ctrl.handleBeforeRequest([sysPrefix, chatTurn, a1, u2, postOf('L')]);
+  await reportAt([{ role: 'system', content: 'extra' }, ...out10b], 76);
+  assert.equal(sent.length, 10);
+  assert.equal(sent[9].meta.reason, 'low_prefix');
+
+  // 11) In-flight manual reset prevents stale suppression recording when upload resolves.
+  {
+    let releaseUpload;
+    let rNow = 5_000_000;
+    const rWire = [];
+    const rSent = [];
+    const rCtrl = createJevcacheController(
+      {
+        getFetchLogs: async () => rWire,
+        getCurrentCharacterIndex: async () => 0,
+        getCurrentChatIndex: async () => 0,
+        getChatFromIndex: async () => ({ id: 'room-race', message: [] }),
+      },
+      {
+        nowFn: () => rNow,
+        fetchFn: async (url, init) => {
+          rSent.push({ url, ...JSON.parse(init.body) });
+          if (rSent.length === 1) {
+            await new Promise((r) => {
+              releaseUpload = r;
+            });
+          }
+          return ok;
+        },
+      }
+    );
+    await rCtrl.saveSettings({
+      autoUploadLogs: true,
+      debugLogging: true,
+      serverCacheTelemetry: true,
+      tailOptimizationEnabled: false,
+    });
+    await rCtrl.saveApiKey('local-only');
+    await rCtrl.requestFetchLogsPermission();
+    const rReport = async (messages, cached) => {
+      rWire.unshift({
+        url: 'https://example.org/chat',
+        body: { messages },
+        response: {
+          id: `race-${rWire.length}-${rNow}`,
+          usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: cached } },
+        },
+      });
+      assert.equal((await rCtrl.scanServerCacheNow()).matched, 1);
+      await flush();
+    };
+    const rBase = await rCtrl.handleBeforeRequest([sysPrefix, chatTurn, postOf('A')]);
+    await rReport(rBase, 0);
+    rSent.length = 0;
+    rNow += 6 * 60 * 1000;
+    const rOut1 = await rCtrl.handleBeforeRequest([sysPrefix, chatTurn, a1, u2, postOf('B')]);
+    await rReport(rOut1, 76);
+    assert.equal(rSent.length, 1);
+    assert.equal(typeof releaseUpload, 'function');
+    // Reset while upload #1 is still in flight, then let upload #1 resolve as ok.
+    await rCtrl.manualResetCurrentScope();
+    releaseUpload();
+    await flush();
+    const rBase2 = await rCtrl.handleBeforeRequest([sysPrefix, chatTurn, postOf('C')]);
+    await rReport(rBase2, 0);
+    rNow += 6 * 60 * 1000;
+    const rOut2 = await rCtrl.handleBeforeRequest([sysPrefix, chatTurn, a1, u2, postOf('D')]);
+    await rReport(rOut2, 76);
+    assert.equal(rSent.length, 2);
+  }
+
+  // 12) m3, m4, m5 regressions: exact threshold equality uploads, missing-key fail_open clears suppression,
+  //     and room B baseline clear does NOT invalidate room A's in-flight healthy upload recording.
+  {
+    const runVariant = async (variant) => {
+      let vNow = 1_000_000;
+      let vActive = 0;
+      let releaseFirst = null;
+      const vWire = [];
+      const vSent = [];
+      const vCtrl = createJevcacheController(
+        {
+          getFetchLogs: async () => vWire,
+          getCurrentCharacterIndex: async () => 0,
+          getCurrentChatIndex: async () => vActive,
+          getChatFromIndex: async (_, idx) => ({ id: idx === 0 ? 'vr-a' : 'vr-b', message: [] }),
+        },
+        {
+          nowFn: () => vNow,
+          fetchFn: async (url, init) => {
+            vSent.push({ url, ...JSON.parse(init.body) });
+            if (variant === 'm5' && vSent.length === 1) {
+              await new Promise((r) => {
+                releaseFirst = r;
+              });
+            }
+            return ok;
+          },
+        }
+      );
+      await vCtrl.saveSettings({
+        autoUploadLogs: true,
+        debugLogging: true,
+        serverCacheTelemetry: true,
+        tailOptimizationEnabled: false,
+        preChatSystemPromotion: 'off',
+      });
+      await vCtrl.saveApiKey('local-only');
+      await vCtrl.requestFetchLogsPermission();
+      const vSys = { role: 'system', content: 'S'.repeat(1384) };
+      const vChat = { role: 'user', memo: 'vc1', content: 'C'.repeat(16) };
+      const vA1 = { role: 'assistant', memo: 'va1', content: 'ok' };
+      const vU2 = { role: 'user', memo: 'vu2', content: 'go' };
+      const vPost = (ch, len = 596) => ({ role: 'system', content: ch.repeat(len) });
+      const vReport = async (messages, cached) => {
+        vWire.unshift({
+          url: 'https://example.org/chat',
+          body: { messages },
+          response: {
+            id: `v-${vWire.length}-${vNow}`,
+            usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: cached } },
+          },
+        });
+        assert.equal((await vCtrl.scanServerCacheNow()).matched, 1);
+        await flush();
+      };
+      const vBase = await vCtrl.handleBeforeRequest([vSys, vChat, vPost('A')]);
+      await vReport(vBase, 0);
+      vSent.length = 0;
+
+      vNow += 6 * 60 * 1000;
+      const vOut1 = await vCtrl.handleBeforeRequest([vSys, vChat, vA1, vU2, vPost('B')]);
+      await vReport(vOut1, 76);
+      assert.equal(vSent.length, 1);
+
+      if (variant === 'm5') {
+        assert.equal(typeof releaseFirst, 'function');
+        // Room B establishes baseline while room A upload is in flight.
+        vActive = 1;
+        const bBase = await vCtrl.handleBeforeRequest([vSys, vChat, vPost('X')]);
+        await vReport(bBase, 0);
+        // Room A upload now resolves ok -> MUST still record suppression for room A!
+        releaseFirst();
+        await flush();
+        vActive = 0;
+        vNow += 6 * 60 * 1000;
+        const vOut2 = await vCtrl.handleBeforeRequest([vSys, vChat, vA1, vU2, vPost('C')]);
+        await vReport(vOut2, 76);
+        assert.equal(vSent.length, 1, 'm5: room B baseline must not invalidate room A suppression');
+        return;
+      }
+
+      if (variant === 'm4') {
+        await vCtrl.saveApiKey('');
+        vNow += 6 * 60 * 1000;
+        const vFail = await vCtrl.handleBeforeRequest([vSys, vChat, vA1, vU2, vPost('Q')]);
+        await vReport(vFail, 75);
+        assert.equal(vSent.length, 1, 'missing_api_key fail_open must not upload');
+        await vCtrl.saveApiKey('local-only');
+        vNow += 6 * 60 * 1000;
+        const vAfter = await vCtrl.handleBeforeRequest([
+          vSys,
+          vChat,
+          vA1,
+          vU2,
+          { role: 'assistant', memo: 'va2', content: 'ok' },
+          { role: 'user', memo: 'vu3', content: 'go' },
+          vPost('R'),
+        ]);
+        await vReport(vAfter, 76);
+        assert.equal(vSent.length, 2, 'm4: suppression must be cleared by missing_api_key fail_open');
+        return;
+      }
+
+      vNow += 6 * 60 * 1000;
+      const vPost2 = variant === 'm3-prefix' ? vPost('D', 756) : vPost('D', 596);
+      const vHit2 = variant === 'm3-hit' ? 66 : 76;
+      const vOut2 = await vCtrl.handleBeforeRequest([vSys, vChat, vA1, vU2, vPost2]);
+      await vReport(vOut2, vHit2);
+      assert.equal(vSent.length, 2, `${variant}: exact threshold equality must resume upload`);
+    };
+
+    await runVariant('m3-prefix');
+    await runVariant('m3-hit');
+    await runVariant('m4');
+    await runVariant('m5');
+  }
+});

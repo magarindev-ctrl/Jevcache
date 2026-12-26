@@ -59,6 +59,11 @@ const EXPECTED_AUTO_REBASE_REASONS = new Set([
   'hook_order_stabilized',
 ]);
 
+const HEALTHY_LOW_PREFIX_SUPPRESS_MS = 60 * 60 * 1000;
+const HEALTHY_LOW_PREFIX_MAX_SCOPES = 32;
+const HEALTHY_LOW_PREFIX_PREFIX_DROP_PP = 5;
+const HEALTHY_LOW_PREFIX_HIT_DROP_PP = 10;
+
 function summarizeMessageShape(messages) {
   const list = Array.isArray(messages) ? messages : [];
   let leadSys = 0;
@@ -146,6 +151,8 @@ export function createJevcacheController(api, options = {}) {
   const recentRawCache = new Map();
   const pendingByScope = new Map();
   const emitted = new Map();
+  const healthyLowPrefixByScope = new Map();
+  const activeHealthyUploadTokens = new Set();
   const telemetry = createCacheTelemetry({
     api,
     storage,
@@ -274,7 +281,37 @@ export function createJevcacheController(api, options = {}) {
     }
   }
 
+  function pruneHealthyLowPrefix(nowMs) {
+    for (const [k, entry] of healthyLowPrefixByScope) {
+      if (!entry || nowMs - entry.at >= HEALTHY_LOW_PREFIX_SUPPRESS_MS) {
+        healthyLowPrefixByScope.delete(k);
+      }
+    }
+    while (healthyLowPrefixByScope.size > HEALTHY_LOW_PREFIX_MAX_SCOPES) {
+      const oldest = healthyLowPrefixByScope.keys().next().value;
+      if (oldest === undefined) break;
+      healthyLowPrefixByScope.delete(oldest);
+    }
+  }
+
+  function clearHealthyLowPrefix(scopeKey) {
+    if (scopeKey) healthyLowPrefixByScope.delete(scopeKey);
+    else healthyLowPrefixByScope.clear();
+    for (const tok of activeHealthyUploadTokens) {
+      if (!scopeKey || tok.scopeKey === scopeKey) tok.invalidated = true;
+    }
+  }
+
+  function recordHealthyLowPrefix(scopeKey, minPrefixPct, hitPct) {
+    if (!scopeKey || !Number.isFinite(minPrefixPct) || !Number.isFinite(hitPct)) return;
+    const nowMs = nowFn();
+    healthyLowPrefixByScope.delete(scopeKey);
+    healthyLowPrefixByScope.set(scopeKey, { at: nowMs, minPrefixPct, hitPct });
+    pruneHealthyLowPrefix(nowMs);
+  }
+
   function maybeAutoUpload({
+    scopeKey,
     autoUploadLogs,
     outcome,
     requestReason,
@@ -282,8 +319,12 @@ export function createJevcacheController(api, options = {}) {
     evidence,
     hitPct,
     wirePrefixCharPct,
+    wireFirstDiff,
     outboundPrefixCharPct,
   }) {
+    if (scopeKey && (outcome === 'baseline' || outcome === 'baseline_created')) {
+      clearHealthyLowPrefix(scopeKey);
+    }
     if (
       autoUploadLogs !== true ||
       outcome === 'baseline' ||
@@ -291,6 +332,10 @@ export function createJevcacheController(api, options = {}) {
       outcome === 'reentrant_own_output_sealed'
     ) {
       return;
+    }
+    const rebase = outcome === 'auto_rebase';
+    if (scopeKey && (rebase || outcome === 'fail_open')) {
+      clearHealthyLowPrefix(scopeKey);
     }
     if (
       outcome === 'fail_open' &&
@@ -300,17 +345,42 @@ export function createJevcacheController(api, options = {}) {
     ) {
       return;
     }
-    const rebase = outcome === 'auto_rebase';
     if (rebase && requestReason === 'implicit_ttl_expired') return;
     if (rebase && !rebasePattern && EXPECTED_AUTO_REBASE_REASONS.has(requestReason)) return;
 
-    const lowPrefix = [wirePrefixCharPct, outboundPrefixCharPct].some(
-      (pct) => Number.isFinite(pct) && pct < AUTO_UPLOAD_PREFIX_THRESHOLD
+    const wireCompactLowerBound = Boolean(wireFirstDiff?.compact);
+    const effectiveWirePrefixPct =
+      wireCompactLowerBound &&
+      Number.isFinite(outboundPrefixCharPct) &&
+      outboundPrefixCharPct >= AUTO_UPLOAD_PREFIX_THRESHOLD
+        ? null
+        : wirePrefixCharPct;
+    const prefixCandidates = [effectiveWirePrefixPct, outboundPrefixCharPct].filter((pct) =>
+      Number.isFinite(pct)
     );
+    const measuredPrefix = prefixCandidates.length > 0 ? Math.min(...prefixCandidates) : null;
+    const lowPrefix = prefixCandidates.some((pct) => pct < AUTO_UPLOAD_PREFIX_THRESHOLD);
+    const wireDroppedBelowOutbound =
+      Number.isFinite(effectiveWirePrefixPct) &&
+      Number.isFinite(outboundPrefixCharPct) &&
+      effectiveWirePrefixPct + HEALTHY_LOW_PREFIX_PREFIX_DROP_PP <= outboundPrefixCharPct;
     const lowHit =
       evidence === 'reported' &&
       Number.isFinite(hitPct) &&
       hitPct < AUTO_UPLOAD_CACHE_HIT_THRESHOLD;
+    if (scopeKey) {
+      const prefixRecovered =
+        !lowPrefix &&
+        prefixCandidates.some((pct) => pct >= AUTO_UPLOAD_PREFIX_THRESHOLD);
+      if (
+        prefixRecovered ||
+        lowHit ||
+        evidence === 'unavailable' ||
+        wireDroppedBelowOutbound
+      ) {
+        clearHealthyLowPrefix(scopeKey);
+      }
+    }
     if (
       !lowPrefix &&
       !lowHit &&
@@ -329,6 +399,33 @@ export function createJevcacheController(api, options = {}) {
     else if (lowHit) reason = 'low_cache_hit';
     else if (rebasePattern) reason = `rebase_${rebasePattern}`;
     else return;
+    const isHealthyLowPrefixOnly = Boolean(
+      scopeKey &&
+        reason === 'low_prefix' &&
+        !rebase &&
+        outcome !== 'fail_open' &&
+        !rebasePattern &&
+        evidence === 'reported' &&
+        Number.isFinite(hitPct) &&
+        hitPct >= AUTO_UPLOAD_CACHE_HIT_THRESHOLD &&
+        !wireDroppedBelowOutbound &&
+        Number.isFinite(measuredPrefix)
+    );
+    if (isHealthyLowPrefixOnly) {
+      const nowMs = nowFn();
+      pruneHealthyLowPrefix(nowMs);
+      const prev = healthyLowPrefixByScope.get(scopeKey);
+      if (
+        prev &&
+        nowMs - prev.at < HEALTHY_LOW_PREFIX_SUPPRESS_MS &&
+        measuredPrefix > prev.minPrefixPct - HEALTHY_LOW_PREFIX_PREFIX_DROP_PP &&
+        hitPct > prev.hitPct - HEALTHY_LOW_PREFIX_HIT_DROP_PP
+      ) {
+        return;
+      }
+    }
+    const pendingToken = isHealthyLowPrefixOnly ? { scopeKey, invalidated: false } : null;
+    if (pendingToken) activeHealthyUploadTokens.add(pendingToken);
     void uploadLogs({
       trigger: 'auto',
       reason,
@@ -338,14 +435,24 @@ export function createJevcacheController(api, options = {}) {
         hitPct,
         ...(rebase ? { rebaseReason: requestReason, rebasePattern } : {}),
       },
-    }).catch(() => {});
+    })
+      .then((res) => {
+        if (pendingToken && res?.ok && !pendingToken.invalidated) {
+          recordHealthyLowPrefix(scopeKey, measuredPrefix, hitPct);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (pendingToken) activeHealthyUploadTokens.delete(pendingToken);
+      });
   }
 
-  function checkOutbound(settings, { outbound, uploadInfo }) {
+  function checkOutbound(settings, { outbound, uploadInfo }, scopeKey = null) {
     if (settings.autoUploadLogs !== true || settings.debugLogging === false) return;
     if (settings.serverCacheTelemetry && telemetry.getStatus().permissionState === 'granted') return;
     maybeAutoUpload({
       ...uploadInfo,
+      scopeKey,
       autoUploadLogs: true,
       outboundPrefixCharPct: outbound?.prefixCharPct,
     });
@@ -460,7 +567,7 @@ export function createJevcacheController(api, options = {}) {
             ...(settings.debugLogging && extra ? extra : {}),
           })
           .catch(() => {});
-        if (logged && outObs) checkOutbound(settings, outObs);
+        if (logged && outObs) checkOutbound(settings, outObs, key);
         return out;
       };
 
@@ -597,7 +704,7 @@ export function createJevcacheController(api, options = {}) {
           settings,
           prevScopeState,
         });
-        checkOutbound(settings, outObs);
+        checkOutbound(settings, outObs, key);
         return replayed;
       }
 
@@ -860,7 +967,7 @@ export function createJevcacheController(api, options = {}) {
               }
             : null,
         });
-        if (logged) checkOutbound(settings, outObs);
+        if (logged) checkOutbound(settings, outObs, key);
       }
 
       if (onRequestCompleted) {
@@ -913,6 +1020,7 @@ export function createJevcacheController(api, options = {}) {
           })
           .catch(() => {});
       }
+      clearHealthyLowPrefix(scopeKey);
       telemetry.resetScope(scopeKey);
       return scope;
     });
@@ -1049,6 +1157,7 @@ export function createJevcacheController(api, options = {}) {
       await storage.clearAllScopes();
       recentRawCache.clear();
       emitted.clear();
+      clearHealthyLowPrefix();
       telemetry.resetScope();
       await storage.appendLog('warn', 'scope.clear_all', { v: VERSION });
     },

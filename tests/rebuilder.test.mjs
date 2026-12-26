@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { AUTH_ERROR_COOLDOWN_MS, DEFAULT_SETTINGS, estimateTokens, hashText } from '../src/config.js';
 import { extractPrefixDiff, findCommonPrefix } from '../src/diff.js';
 import { computeSlotKey } from '../src/profiler.js';
-import { evaluateHunksWithJev } from '../src/jev-client.js';
+import { evaluateHunksWithJev, interpretHunkDecision } from '../src/jev-client.js';
 import {
   processRequestTurn,
   escapeDeltaTagContent,
@@ -14,7 +14,7 @@ import {
   validateLedgerIntegrity,
 } from '../src/rebuilder.js';
 import {
-  CONTINUE_SENTINEL, DELTA_MSG_NAME, promotePreChatMessages,
+  CONTINUE_SENTINEL, DELTA_MSG_NAME, promotePreChatMessages, projectHistory,
   cutsVerifiedChatTurn, partitionMessages, historyTokens, validateTailPlan,
   resolveChurnKeeps,
 } from '../src/scope.js';
@@ -14256,6 +14256,1616 @@ test('v0.7.18-R3-M2: depth-2 moving [Memory] card stays at 1 copy after fresh ba
       );
     }
   }
+});
+
+test('v0.7.19-P1-2: sliding trim retiring expired preservedHiddenUsers preserves sliding window and enforces safety guards', async () => {
+  const mkTurn = (n, hidden, prev, status, opts = {}) =>
+    rpTurnIndexed(n, hidden, prev, {
+      status,
+      text: { u4: 'short hidden user prompt', ...(opts.text || {}) },
+      ...opts,
+    });
+
+  // Anchor a ledger delta on u4 (base at turn 3, delta turn at turn 4).
+  const base3 = await processRequestTurn(mkTurn(3, [], null, 'day 1'));
+  const anchored4 = await processRequestTurn(mkTurn(4, [], base3.nextScopeState, 'day 2'));
+  assert.equal(anchored4.outcome, 'relocated');
+  assert.equal(anchored4.nextScopeState.ledger.turns.at(-1).id, 'u4');
+
+  // Hide u4 on turn 5 (DB still intact) -> preservedHiddenUsers holds u4.
+  const hidden5 = await processRequestTurn(mkTurn(5, ['u4'], anchored4.nextScopeState, 'day 2'));
+  assert.equal(hidden5.outcome, 'fast_path');
+  assert.deepEqual(hidden5.nextScopeState.preservedHiddenUsers?.map((u) => u.id), ['u4']);
+
+  // Grow cleanly to turn 9 while u4 stays hidden.
+  let state = hidden5.nextScopeState;
+  for (const n of [6, 7, 8, 9]) {
+    const r = await processRequestTurn(mkTurn(n, ['u4'], state, 'day 2'));
+    assert.equal(r.outcome, 'fast_path');
+    state = r.nextScopeState;
+  }
+
+  const frontTrimTo9 = ['a1', 'a2', 'u3', 'a3', 'u4', 'a4', 'u5', 'a5', 'u6', 'a6', 'u7', 'a7', 'u8', 'a8'];
+
+  // 1) Fast-path sliding trim (unchanged status) retires u4 safely and pins u4's delta.
+  const slideFast = await processRequestTurn(mkTurn(10, frontTrimTo9, state, 'day 2'));
+  assert.equal(slideFast.outcome, 'fast_path');
+  assert.equal(slideFast.reason, 'sliding_window_prechat_match');
+  assert.equal(slideFast.prefixPreserved, true);
+  assert.ok(!slideFast.messages.some((m) => m.memo === 'u4'));
+  assert.ok(slideFast.messages.some((m) => typeof m.content === 'string' && m.content.includes('day 2')));
+  assert.equal(slideFast.nextScopeState.preservedHiddenUsers, undefined);
+  assert.deepEqual(
+    slideFast.nextScopeState.beforeLastTurn.preservedHiddenUsers?.map((u) => u.id),
+    ['u4']
+  );
+
+  // Replay on the sliding turn stays clean and keeps preservedHiddenUsers cleared.
+  const rerollFast = await processRequestTurn(
+    mkTurn(10, frontTrimTo9, slideFast.nextScopeState, 'day 2')
+  );
+  assert.equal(rerollFast.reason, 'identical_request_replay');
+  assert.equal(rerollFast.nextScopeState.preservedHiddenUsers, undefined);
+
+  // Real changed-content sliding reroll reconstructs via beforeLastTurn without leaking u4.
+  {
+    const changedRerollArgs = mkTurn(10, frontTrimTo9, slideFast.nextScopeState, 'day 2');
+    changedRerollArgs.currRawMessages.at(-1).content = 'edited current turn 10';
+    const changedReroll = await processRequestTurn(changedRerollArgs);
+    assert.equal(changedReroll.reason, 'reroll_fast_path');
+    assert.equal(changedReroll.prefixPreserved, true);
+    assert.ok(!changedReroll.messages.some((m) => m.memo === 'u4'));
+    assert.ok(
+      !changedReroll.messages.some(
+        (m) => typeof m.content === 'string' && m.content.includes('short hidden user prompt')
+      )
+    );
+    assert.equal(
+      changedReroll.messages.filter((m) => m.content === anchored4.nextScopeState.ledger.turns[0].text).length,
+      1
+    );
+    assert.equal(changedReroll.nextScopeState.preservedHiddenUsers, undefined);
+  }
+
+  // Zero-hunk sliding path (M4): post-chat instruction change clears preservedHiddenUsers so later DB edit won't reset.
+  {
+    const postArgs = mkTurn(10, frontTrimTo9, state, 'day 2');
+    postArgs.currRawMessages.push({ role: 'system', content: "Use today's weather." });
+    const zeroHunkSlide = await processRequestTurn(postArgs);
+    assert.equal(zeroHunkSlide.outcome, 'fast_path');
+    assert.equal(zeroHunkSlide.reason, 'post_chat_only_change');
+    assert.equal(zeroHunkSlide.nextScopeState.preservedHiddenUsers, undefined);
+    assert.ok(!zeroHunkSlide.messages.some((m) => m.memo === 'u4'));
+    assert.ok(zeroHunkSlide.messages.some((m) => typeof m.content === 'string' && m.content.includes('day 2')));
+
+    const followArgs = mkTurn(11, frontTrimTo9, zeroHunkSlide.nextScopeState, 'day 2');
+    followArgs.currRawMessages.push({ role: 'system', content: "Use today's weather." });
+    followArgs.chatMeta.chatIdToHash.set('u4', hashText('edited after retirement'));
+    const follow = await processRequestTurn(followArgs);
+    assert.notEqual(follow.reason, 'hidden_user_state_changed');
+    assert.equal(follow.prefixPreserved, true);
+  }
+
+  // 2) Relocated sliding trim (new status edit) retires u4 safely and pins u4's delta.
+  const slideReloc = await processRequestTurn(mkTurn(10, frontTrimTo9, state, 'day 3'));
+  assert.equal(slideReloc.outcome, 'relocated');
+  assert.equal(slideReloc.reason, 'jev_relocated_sliding_window');
+  assert.equal(slideReloc.prefixPreserved, true);
+  assert.ok(!slideReloc.messages.some((m) => m.memo === 'u4'));
+  assert.ok(slideReloc.messages.some((m) => typeof m.content === 'string' && m.content.includes('day 2')));
+  assert.ok(slideReloc.messages.some((m) => typeof m.content === 'string' && m.content.includes('day 3')));
+  assert.equal(slideReloc.nextScopeState.preservedHiddenUsers, undefined);
+
+  // 3) Negative guard: u4 deleted from DB -> past_chat_deleted with deleteDiag.
+  {
+    const args = mkTurn(10, frontTrimTo9, state, 'day 2');
+    args.chatMeta.allChatIds = new Set([...args.chatMeta.allChatIds].filter((id) => id !== 'u4'));
+    const delRes = await processRequestTurn(args);
+    assert.equal(delRes.reason, 'past_chat_deleted');
+    assert.equal(delRes.diag.deleteDiag?.source, 'preserved_hidden_user');
+  }
+
+  // 4) Negative guard: u4 edited in DB -> hidden_user_state_changed (or context_window_shifted).
+  {
+    const args = mkTurn(10, frontTrimTo9, state, 'day 2');
+    args.chatMeta.chatIdToHash.set('u4', hashText('edited hidden user prompt'));
+    const editRes = await processRequestTurn(args);
+    assert.equal(editRes.reason, 'hidden_user_state_changed');
+  }
+
+  // 5) Negative guard: retained window still includes message older than u4 (a2 < u4) -> context_window_shifted.
+  {
+    const partialSlide = await processRequestTurn(mkTurn(10, ['a1', 'u3', 'a3', 'u4'], state, 'day 2'));
+    assert.equal(partialSlide.reason, 'context_window_shifted');
+  }
+
+  // 6) Negative guard: chatIdToIndex missing or retained window lacks memo mapping -> context_window_shifted.
+  {
+    const argsNoMap = mkTurn(10, frontTrimTo9, state, 'day 2');
+    delete argsNoMap.chatMeta.chatIdToIndex;
+    const noMapRes = await processRequestTurn(argsNoMap);
+    assert.equal(noMapRes.reason, 'context_window_shifted');
+
+    const argsAnon = mkTurn(10, frontTrimTo9, state, 'day 2');
+    const firstChat = argsAnon.currRawMessages.find((m) => m.memo === 'u9');
+    delete firstChat.memo;
+    const anonRes = await processRequestTurn(argsAnon);
+    assert.equal(anonRes.reason, 'context_window_shifted');
+  }
+});
+
+test('v0.7.19-P1-3: aggregate delta-budget tightening shrinks multiple sub-remaining memory_summary blocks and keeps safety guards', async () => {
+  const fillerTop = Array.from({ length: 45 }, (_, i) => `Archive entry ${i}: quiet market day in the capital.`).join('\n');
+  const fillerBot = Array.from({ length: 45 }, (_, i) => `Archive note ${i}: harbor taxes stayed unchanged.`).join('\n');
+  const paraContext = `${'Paragraph context line A. '.repeat(12)}\n${'Paragraph context line B. '.repeat(12)}`;
+  const changedLine = (label, val) => `Current ${label}: ${val}. ${'Detail record note. '.repeat(35)}`;
+  const makeDualMem = (loc, weather) =>
+    `<memory>\nCharacter: Elara\n${fillerTop}\n\n${paraContext}\n${changedLine('location', loc)}\n\n${fillerBot}\n</memory>\n\n` +
+    `<memory>\nCharacter: Tobias\n${fillerTop}\n\n${paraContext}\n${changedLine('weather', weather)}\n\n${fillerBot}\n</memory>`;
+
+  const baseSys = { role: 'system', content: 'Narrator instructions. '.repeat(120) };
+  const c0 = { role: 'user', memo: 'c0', removable: true, content: 'Start.' };
+  const a0 = { role: 'assistant', memo: 'a0', removable: true, content: 'Started.' };
+  const c1 = { role: 'user', memo: 'c1', removable: true, content: 'Continue.' };
+  const ids0 = new Set(['c0']);
+  const ids1 = new Set(['c0', 'a0', 'c1']);
+
+  const runDual = async ({ maxDeltaTokens, sourceCategory = 'memory_summary', severeContradiction = false, mem0, mem1 }) => {
+    const cfg = {
+      ...DEFAULT_SETTINGS,
+      dynamicLorebookIsolation: false,
+      tailOptimizationEnabled: false,
+      adaptiveTailRefinement: false,
+      debugLogging: true,
+      maxDeltaTokens,
+    };
+    const jev = async ({ hunks }) => ({
+      ok: true,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.9,
+        boundaryLevel: 'L2_section',
+        boundaryConfidence: 0.9,
+        sourceCategory,
+        sourceConfidence: 0.9,
+        contradictionProb: severeContradiction ? 0.95 : 0.05,
+        strongOverrideWarning: severeContradiction,
+        severeContradiction,
+        priorityScore: 1,
+      })),
+      raw: {},
+      model: 'mock-jev',
+      provider: 'openrouter',
+      latencyMs: 5,
+      inputTokens: 100,
+      costUsd: 0,
+    });
+    const r0 = await processRequestTurn({
+      scopeKey: `v0719-p1-3-${maxDeltaTokens}-${sourceCategory}-${severeContradiction}`,
+      currRawMessages: [baseSys, { role: 'system', content: mem0 }, c0],
+      prevScopeState: null,
+      chatMessageIds: ids0,
+      chatMeta: { storeMessageCount: 1, allChatIds: ids0, disabledChatIds: new Set() },
+      settings: cfg,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: jev,
+      nowMs: 1000,
+    });
+    return processRequestTurn({
+      scopeKey: `v0719-p1-3-${maxDeltaTokens}-${sourceCategory}-${severeContradiction}`,
+      currRawMessages: [baseSys, { role: 'system', content: mem1 }, c0, a0, c1],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: ids1,
+      chatMeta: { storeMessageCount: 3, allChatIds: ids1, disabledChatIds: new Set() },
+      settings: cfg,
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: jev,
+      nowMs: 2000,
+    });
+  };
+
+  const m0 = makeDualMem('Silverwood Keep', 'rainy');
+  const m1 = makeDualMem('Ironhaven Port', 'sunny');
+
+  // Measure untightened per-block sizes so we pick a ceiling above each single block but below their sum.
+  const probe = await runDual({ maxDeltaTokens: 10000, mem0: m0, mem1: m1 });
+  const totalTok = probe.diag.projectedDeltaTok;
+  const maxBlk = probe.diag.maxBlockTok;
+  assert.ok(maxBlk >= 1000 && maxBlk < 4000, `expected sub-4000 >=1000 block, got maxBlk=${maxBlk}`);
+  assert.ok(totalTok > maxBlk, `expected sum ${totalTok} > maxBlk ${maxBlk}`);
+  const ceiling = Math.max(maxBlk + 200, totalTok - 600);
+  assert.ok(ceiling > maxBlk && ceiling < totalTok, `expected ${maxBlk} < ${ceiling} < ${totalTok}`);
+
+  // 1) Aggregate overflow tightens memory_summary blocks that individually fit within ceiling.
+  const tightened = await runDual({ maxDeltaTokens: ceiling, mem0: m0, mem1: m1 });
+  assert.equal(tightened.outcome, 'relocated');
+  assert.equal(tightened.prefixPreserved, true);
+  assert.ok(tightened.diag.budgetTightenedCount >= 1);
+  assert.ok(tightened.diag.projectedDeltaTok <= ceiling);
+  assert.ok(tightened.messages.some((m) => typeof m.content === 'string' && m.content.includes('Ironhaven Port')));
+  assert.ok(tightened.messages.some((m) => typeof m.content === 'string' && m.content.includes('sunny')));
+  assert.equal(validateLedgerIntegrity(tightened.nextScopeState.ledger, null).valid, true);
+
+  // 2) severeContradiction must NOT be tightened.
+  const sev = await runDual({ maxDeltaTokens: ceiling, severeContradiction: true, mem0: m0, mem1: m1 });
+  assert.equal(sev.outcome, 'auto_rebase');
+  assert.ok(['jev_severe_contradiction', 'delta_tokens_limit_projected'].includes(sev.reason));
+  assert.equal(sev.diag.budgetTightenedCount, undefined);
+
+  // 3) Non-memory_summary must NOT be tightened.
+  const dir = await runDual({ maxDeltaTokens: ceiling, sourceCategory: 'system_directive', mem0: m0, mem1: m1 });
+  assert.equal(dir.outcome, 'auto_rebase');
+  assert.equal(dir.reason, 'delta_tokens_limit_projected');
+  assert.equal(dir.diag.budgetTightenedCount, undefined);
+
+  // 4) Impossible aggregate excess rolls back cleanly.
+  const imp = await runDual({ maxDeltaTokens: 300, mem0: m0, mem1: m1 });
+  assert.equal(imp.outcome, 'auto_rebase');
+  assert.equal(imp.reason, 'delta_tokens_limit_projected');
+  assert.equal(imp.diag.budgetTightenedCount, undefined);
+
+  // 5) Blocks strictly under 1000 tokens must NOT be tightened.
+  const smallTop = Array.from({ length: 12 }, (_, i) => `Small archive ${i}: calm market.`).join('\n');
+  const smallBot = Array.from({ length: 12 }, (_, i) => `Small note ${i}: calm harbor.`).join('\n');
+  const mkSmall = (loc, weather) =>
+    `<memory>\nCharacter: Elara\n${smallTop}\n\nCurrent location: ${loc}.\n\n${smallBot}\n</memory>\n\n` +
+    `<memory>\nCharacter: Tobias\n${smallTop}\n\nCurrent weather: ${weather}.\n\n${smallBot}\n</memory>`;
+  const smProbe = await runDual({
+    maxDeltaTokens: 10000,
+    mem0: mkSmall('Alpha', 'cold'),
+    mem1: mkSmall('Beta', 'warm'),
+  });
+  assert.ok(smProbe.diag.maxBlockTok < 1000, `expected <1000 block, got ${smProbe.diag.maxBlockTok}`);
+  const smTight = await runDual({
+    maxDeltaTokens: smProbe.diag.projectedDeltaTok - 100,
+    mem0: mkSmall('Alpha', 'cold'),
+    mem1: mkSmall('Beta', 'warm'),
+  });
+  assert.equal(smTight.outcome, 'auto_rebase');
+  assert.equal(smTight.reason, 'delta_tokens_limit_projected');
+  assert.equal(smTight.diag.budgetTightenedCount, undefined);
+
+  // 6) M1: dual <memory> sections updating the same field preserve character attribution headers when tightened.
+  const makeSameFieldDual = (elaraLoc, tobiasLoc, withHeaders = true) =>
+    `<memory>\n${withHeaders ? 'Character: Elara\n' : ''}${fillerTop}\n\n${paraContext}\n${changedLine('location', elaraLoc)}\n\n${fillerBot}\n</memory>\n\n` +
+    `<memory>\n${withHeaders ? 'Character: Tobias\n' : ''}${fillerTop}\n\n${paraContext}\n${changedLine('location', tobiasLoc)}\n\n${fillerBot}\n</memory>`;
+
+  const attrRes = await runDual({
+    maxDeltaTokens: 1600,
+    mem0: makeSameFieldDual('Silverwood Keep', 'River Docks', true),
+    mem1: makeSameFieldDual('Ironhaven Port', 'Northgate', true),
+  });
+  assert.equal(attrRes.outcome, 'relocated');
+  assert.ok(attrRes.diag.budgetTightenedCount >= 1);
+  const attrDelta = attrRes.nextScopeState.ledger.turns.at(-1).text;
+  assert.ok(attrDelta.includes('Character: Elara'), 'must retain Elara attribution header');
+  assert.ok(attrDelta.includes('Character: Tobias'), 'must retain Tobias attribution header');
+  assert.ok(attrDelta.includes('Ironhaven Port'));
+  assert.ok(attrDelta.includes('Northgate'));
+
+  const attrItems = attrRes.nextScopeState.ledger.turns.at(-1).items;
+  assert.ok(
+    attrItems.some((it) => it.text.includes('Character: Elara') && it.text.includes('Ironhaven Port')),
+    'must pair Elara with Ironhaven Port in same emitted item'
+  );
+  assert.ok(
+    attrItems.some((it) => it.text.includes('Character: Tobias') && it.text.includes('Northgate')),
+    'must pair Tobias with Northgate in same emitted item'
+  );
+
+  // 7) M1: headerless dual <memory> sections updating the same field roll back instead of emitting ambiguous updates.
+  const ambigRes = await runDual({
+    maxDeltaTokens: 1600,
+    mem0: makeSameFieldDual('Silverwood Keep', 'River Docks', false),
+    mem1: makeSameFieldDual('Ironhaven Port', 'Northgate', false),
+  });
+  assert.equal(ambigRes.outcome, 'auto_rebase');
+  assert.equal(ambigRes.reason, 'delta_tokens_limit_projected');
+  assert.equal(ambigRes.diag.budgetTightenedCount, undefined);
+
+  // 8) MAJOR-1: full-width colon and equals-sign attribution formats preserve headers or roll back when headerless.
+  for (const [label, charSep, locSep, elara, tobias] of [
+    ['fullwidth', '인물：', '현재 위치：', 'Elara', 'Tobias'],
+    ['equals', 'Character = ', 'Current location = ', 'Elara', 'Tobias'],
+  ]) {
+    const mkFmt = (eLoc, tLoc, withHdr) =>
+      `<memory>\n${withHdr ? `${charSep}${elara}\n` : ''}${fillerTop}\n\n${paraContext}\n${locSep}${eLoc}. ${'Detail record note. '.repeat(35)}\n\n${fillerBot}\n</memory>\n\n` +
+      `<memory>\n${withHdr ? `${charSep}${tobias}\n` : ''}${fillerTop}\n\n${paraContext}\n${locSep}${tLoc}. ${'Detail record note. '.repeat(35)}\n\n${fillerBot}\n</memory>`;
+
+    const okFmt = await runDual({
+      maxDeltaTokens: 1600,
+      mem0: mkFmt('Silverwood Keep', 'River Docks', true),
+      mem1: mkFmt('Ironhaven Port', 'Northgate', true),
+    });
+    assert.equal(okFmt.outcome, 'relocated', label);
+    const items = okFmt.nextScopeState.ledger.turns.at(-1).items;
+    assert.ok(
+      items.some((it) => it.text.includes(`${charSep}${elara}`) && it.text.includes('Ironhaven Port')),
+      `${label}: must pair Elara with Ironhaven Port`
+    );
+    assert.ok(
+      items.some((it) => it.text.includes(`${charSep}${tobias}`) && it.text.includes('Northgate')),
+      `${label}: must pair Tobias with Northgate`
+    );
+
+    const badFmt = await runDual({
+      maxDeltaTokens: 1600,
+      mem0: mkFmt('Silverwood Keep', 'River Docks', false),
+      mem1: mkFmt('Ironhaven Port', 'Northgate', false),
+    });
+    assert.equal(badFmt.outcome, 'auto_rebase', `${label}: headerless must roll back`);
+    assert.equal(badFmt.reason, 'delta_tokens_limit_projected', label);
+    assert.equal(badFmt.diag.budgetTightenedCount, undefined, label);
+  }
+
+  // 9) MINOR-1: already-included distinct character header in shortened L1_paragraph passes without false rollback.
+  const mkAlreadyIncluded = (eLoc, tLoc) =>
+    `<memory>\nCharacter: Elara\n${paraContext}\n${changedLine('location', eLoc)}\n\n${fillerTop}\n${fillerBot}\n</memory>\n\n` +
+    `<memory>\nCharacter: Tobias\n${paraContext}\n${changedLine('location', tLoc)}\n\n${fillerTop}\n${fillerBot}\n</memory>`;
+  for (const cap of [1600, 900]) {
+    const incRes = await runDual({
+      maxDeltaTokens: cap,
+      mem0: mkAlreadyIncluded('Silverwood Keep', 'River Docks'),
+      mem1: mkAlreadyIncluded('Ironhaven Port', 'Northgate'),
+    });
+    assert.equal(incRes.outcome, 'relocated', `already-included cap=${cap}`);
+    const incItems = incRes.nextScopeState.ledger.turns.at(-1).items;
+    assert.ok(incItems.some((it) => it.text.includes('Character: Elara') && it.text.includes('Ironhaven Port')));
+    assert.ok(incItems.some((it) => it.text.includes('Character: Tobias') && it.text.includes('Northgate')));
+  }
+
+  // 10) Round 3 MAJOR-1: second-section-only update under L4_message (direct and low-confidence promotion)
+  // preserves enclosing Tobias attribution, never emits Elara, and rolls back when headerless or shared-header.
+  const runThreeTurnL4 = async ({ scopeKey, memFn, decideFn }) => {
+    const turns = [
+      c0,
+      a0,
+      c1,
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Arrived.' },
+      { role: 'user', memo: 'c2', removable: true, content: 'Look around.' },
+    ];
+    const cfg = {
+      ...DEFAULT_SETTINGS,
+      dynamicLorebookIsolation: false,
+      tailOptimizationEnabled: false,
+      adaptiveTailRefinement: false,
+      debugLogging: true,
+      maxDeltaTokens: 1600,
+    };
+    const jev = async ({ hunks }) => ({
+      ok: true,
+      decisions: hunks.map((h, i) => decideFn(h, i, cfg)),
+      raw: {},
+      model: 'mock-jev',
+      provider: 'openrouter',
+      latencyMs: 5,
+      inputTokens: 100,
+      costUsd: 0,
+    });
+    let prev = null;
+    for (const [turnIdx, eLoc, tLoc] of [
+      [0, 'Harbor', 'River Docks'],
+      [1, 'Silverwood Keep', 'River Docks'],
+      [2, 'Silverwood Keep', 'Northgate'],
+    ]) {
+      const chat = turns.slice(0, turnIdx * 2 + 1);
+      const ids = new Set(chat.map((m) => m.memo));
+      prev = await processRequestTurn({
+        scopeKey,
+        currRawMessages: [baseSys, { role: 'system', content: memFn(eLoc, tLoc) }, ...chat],
+        prevScopeState: prev?.nextScopeState || null,
+        chatMessageIds: ids,
+        chatMeta: { storeMessageCount: chat.length, allChatIds: ids, disabledChatIds: new Set() },
+        settings: cfg,
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: jev,
+        nowMs: (turnIdx + 1) * 1000,
+      });
+    }
+    return prev;
+  };
+
+  const krEntry = (name, loc, { withHeader = true, sharedPrefix = '' } = {}) =>
+    `<memory>\n${sharedPrefix}${withHeader ? `Character: ${name}\n` : ''}` +
+    '북부시장거리에서일어났던사건을조사하고도서관으로돌아갔다. '.repeat(16) +
+    `\n\nCurrent location: ${loc}\n\n` +
+    '다음날에는항구주변의친구들에게소식을전달하기로약속했다. '.repeat(16) +
+    '\n</memory>';
+  const krMem = (eLoc, tLoc, opts) =>
+    `${krEntry('Elara', eLoc, opts)}\n\n${krEntry('Tobias', tLoc, opts)}`;
+
+  const directL4 = (h) => ({
+    hunkId: h.id,
+    action: 'relocate_to_tail',
+    actionConfidence: 0.95,
+    boundaryLevel: 'L4_message',
+    boundaryConfidence: 0.95,
+    sourceCategory: 'memory_summary',
+    sourceConfidence: 0.95,
+    contradictionProb: 0.05,
+    strongOverrideWarning: false,
+    severeContradiction: false,
+    priorityScore: 1,
+  });
+
+  let promotedLowConf = false;
+  const promotedL4 = (h, i, cfg) => {
+    const ans = {
+      [`h${i}_action`]: { choice: 'relocate_to_tail', confidence: 0.95 },
+      [`h${i}_boundary`]: { choice: 'L2_section', confidence: 0.45 },
+      [`h${i}_source`]: { choice: 'memory_summary', confidence: 0.95 },
+    };
+    const dec = interpretHunkDecision(h, ans, i, cfg);
+    if (dec.lowBoundaryConfidencePromoted && dec.boundaryLevel === 'L4_message') {
+      promotedLowConf = true;
+    }
+    return dec;
+  };
+
+  for (const [mode, decideFn] of [
+    ['direct-L4', directL4],
+    ['low-conf-promoted-L4', promotedL4],
+  ]) {
+    const r2 = await runThreeTurnL4({
+      scopeKey: `v0719-r3-major1-${mode}`,
+      memFn: (e, t) => krMem(e, t),
+      decideFn,
+    });
+    assert.equal(r2.outcome, 'relocated', mode);
+    assert.equal(r2.diag.budgetTightenedCount, 1, mode);
+    assert.ok(r2.diag.projectedDeltaTok <= 1600, mode);
+    const items = r2.nextScopeState.ledger.turns.at(-1).items;
+    assert.ok(
+      items.some((it) => it.text.includes('Character: Tobias') && it.text.includes('Northgate')),
+      `${mode}: must attribute Northgate to Tobias`
+    );
+    assert.ok(
+      !items.some((it) => it.text.includes('Character: Elara')),
+      `${mode}: must never emit Elara header for Tobias-only update`
+    );
+    assert.equal(validateLedgerIntegrity(r2.nextScopeState.ledger, null).valid, true, mode);
+  }
+  assert.equal(promotedLowConf, true, 'expected confidence 0.45 L2_section to promote to L4_message');
+
+  // Headerless second-section-only update under L4_message -> safe rollback.
+  const rHeaderless = await runThreeTurnL4({
+    scopeKey: 'v0719-r3-major1-headerless',
+    memFn: (e, t) => krMem(e, t, { withHeader: false }),
+    decideFn: directL4,
+  });
+  assert.equal(rHeaderless.outcome, 'auto_rebase');
+  assert.equal(rHeaderless.reason, 'delta_tokens_limit_projected');
+  assert.equal(rHeaderless.diag.budgetTightenedCount, undefined);
+
+  // Shared non-unique header (### Status) at top of both <memory> sections -> safe rollback.
+  const rSharedHdr = await runThreeTurnL4({
+    scopeKey: 'v0719-r3-major1-shared-hdr',
+    memFn: (e, t) => krMem(e, t, { withHeader: true, sharedPrefix: '### Status\n' }),
+    decideFn: directL4,
+  });
+  assert.equal(rSharedHdr.outcome, 'auto_rebase');
+  assert.equal(rSharedHdr.reason, 'delta_tokens_limit_projected');
+  assert.equal(rSharedHdr.diag.budgetTightenedCount, undefined);
+
+  // 11) Round 4 MAJOR-1/2/3: nested Markdown, status-first fields, and shifted/dynamic frozen tail slots.
+  // 11a) MAJOR-1: nested Markdown (## Elara ... ### Status / ## Tobias ... ### Status) tightening from L4/L3 to L2.
+  const nestedMdEntry = (name, place, n, parentHeading = name, subHeading = 'Status') => {
+    const story = '북부 시장 거리에서 일어났던 사건을 조사하고 도서관으로 돌아갔다. '.repeat(n);
+    const others = '다음 날에는 항구 주변의 친구들에게 소식을 전달하기로 약속했다. '.repeat(n);
+    return `## ${parentHeading}\n\n${story}\n\n${others}\n\n### ${subHeading}\n\nCurrent location: ${place}\nCondition: Healthy`;
+  };
+  for (const [label, n, pickBoundary, conf] of [
+    ['md-direct-L4', 13, 'L4_message', 0.95],
+    ['md-direct-L3', 26, 'L3_parent', 0.95],
+    ['md-promoted-L3', 26, 'L2_section', 0.45],
+  ]) {
+    let sawExpected = false;
+    const res = await runThreeTurnL4({
+      scopeKey: `v0719-r4-major1-${label}`,
+      memFn: (e, t) => `${nestedMdEntry('Elara', e, n)}\n\n${nestedMdEntry('Tobias', t, n)}`,
+      decideFn: (h, i, cfg) => {
+        const dec = interpretHunkDecision(
+          h,
+          {
+            [`h${i}_action`]: { choice: 'relocate_to_tail', confidence: 0.95 },
+            [`h${i}_boundary`]: { choice: pickBoundary, confidence: conf },
+            [`h${i}_source`]: { choice: 'memory_summary', confidence: 0.95 },
+          },
+          i,
+          cfg
+        );
+        if (
+          (label === 'md-direct-L4' && dec.boundaryLevel === 'L4_message') ||
+          (label === 'md-direct-L3' && dec.boundaryLevel === 'L3_parent') ||
+          (label === 'md-promoted-L3' &&
+            dec.lowBoundaryConfidencePromoted &&
+            dec.boundaryLevel === 'L3_parent')
+        ) {
+          sawExpected = true;
+        }
+        return dec;
+      },
+    });
+    assert.equal(sawExpected, true, `${label}: expected target boundary decision`);
+    assert.equal(res.outcome, 'relocated', label);
+    assert.equal(res.diag.budgetTightenedCount, 1, label);
+    assert.ok(res.diag.projectedDeltaTok <= 1600, label);
+    const items = res.nextScopeState.ledger.turns.at(-1).items;
+    assert.ok(
+      items.some((it) => it.text.includes('## Tobias') && it.text.includes('Northgate')),
+      `${label}: must preserve ## Tobias with Northgate`
+    );
+    assert.ok(
+      !items.some((it) => it.text.includes('Elara')),
+      `${label}: must never include Elara`
+    );
+    assert.equal(validateLedgerIntegrity(res.nextScopeState.ledger, null).valid, true, label);
+  }
+  const resRepeatedParent = await runThreeTurnL4({
+    scopeKey: 'v0719-r4-major1-repeated-parent',
+    memFn: (e, t) =>
+      `${nestedMdEntry('Elara', e, 26, 'Status', 'Details')}\n\n${nestedMdEntry('Tobias', t, 26, 'Status', 'Details')}`,
+    decideFn: (h) => ({ ...directL4(h), boundaryLevel: 'L3_parent' }),
+  });
+  assert.equal(resRepeatedParent.outcome, 'auto_rebase');
+  assert.equal(resRepeatedParent.reason, 'delta_tokens_limit_projected');
+  assert.equal(resRepeatedParent.diag.budgetTightenedCount, undefined);
+
+  // 11b) MAJOR-2: status-first layout (<memory>\nCurrent location: ...\nCharacter: ...) MUST roll back safely.
+  const statusFirstEntry = (name, loc) =>
+    krEntry(name, loc, { withHeader: true })
+      .replace(`\n\nCurrent location: ${loc}`, '')
+      .replace('<memory>\n', `<memory>\nCurrent location: ${loc}\n`);
+  for (const [label, wrap, decideFn] of [
+    ['sf-direct-L4', (s) => s, directL4],
+    ['sf-promoted-L4', (s) => s, promotedL4],
+    ['sf-L3-wrapper', (s) => `<memories>\n${s}\n</memories>`, (h) => ({ ...directL4(h), boundaryLevel: 'L3_parent' })],
+  ]) {
+    const sfRes = await runThreeTurnL4({
+      scopeKey: `v0719-r4-major2-${label}`,
+      memFn: (e, t) => wrap(`${statusFirstEntry('Elara', e)}\n\n${statusFirstEntry('Tobias', t)}`),
+      decideFn,
+    });
+    assert.equal(sfRes.outcome, 'auto_rebase', label);
+    assert.equal(sfRes.reason, 'delta_tokens_limit_projected', label);
+    assert.equal(sfRes.diag.budgetTightenedCount, undefined, label);
+  }
+
+  // 11c) MAJOR-3: shifted (-2 with transient card) and dynamic (-101) frozen-tail slots.
+  const tailCard = (e, t, headerMode) => {
+    const one = (name, place) => {
+      const story = '북부 시장 거리에서 일어났던 사건을 조사하고 도서관으로 돌아갔다. '.repeat(17);
+      const recap = '항구를 떠나기 전에 오래된 성벽 근처에서 정찰을 마치고 동료들과 다음 이동 장소를 정했다. '.repeat(10);
+      const others = '다음 날에는 항구 주변의 친구들에게 소식을 전달하기로 약속했다. '.repeat(17);
+      return (
+        '<memory>\n' +
+        (headerMode === 'shared' ? '**Status**\n' : '') +
+        (headerMode !== 'absent' ? `Character: ${name}\n` : '') +
+        `${story}\n\nRecent events: ${place}. ${recap}\n\n${others}\n</memory>`
+      );
+    };
+    return { role: 'system', content: `${one('Elara', e)}\n\n${one('Tobias', t)}` };
+  };
+  const tailSys = { role: 'system', content: 'Static system rules. '.repeat(120) };
+  const tailTurns = ['u0', 'a1', 'u1', 'a2', 'u2'].map((memo, i) => ({
+    memo,
+    role: i % 2 ? 'assistant' : 'user',
+    removable: true,
+    content: memo,
+  }));
+  const tailPost1 = { role: 'user', content: 'Tiny post directive' };
+  const tailTransient = { role: 'system', content: 'The local weather is rainy today.' };
+  const tailMockLayout = async ({ candidateSlots }) => ({
+    ok: true,
+    resolvedModel: 'typesafe/jev-1.14',
+    callCount: 1,
+    usage: { inputTokens: 600, costUsd: 0.00003 },
+    decisions: candidateSlots.map((s) => ({
+      negOffset: s.negOffset,
+      action: s.estimatedTokens >= 800 ? 'freeze_base_and_diff' : 'keep_at_tail',
+      hoistRole: s.estimatedTokens >= 800 ? 'system' : 'keep_role',
+      actionConfidence: 0.92,
+      recencyProb: 0.3,
+    })),
+  });
+  const runFrozenTailCase = async ({ headerMode, shift, dynamic }) => {
+    const cfg = {
+      ...DEFAULT_SETTINGS,
+      maxDeltaTokens: 900,
+      debugLogging: true,
+      adaptiveTailRefinement: false,
+      dynamicLorebookIsolation: false,
+    };
+    const jev = async ({ hunks }) => ({
+      ok: true,
+      decisions: hunks.map((h, i) =>
+        interpretHunkDecision(
+          h,
+          {
+            [`h${i}_action`]: { choice: 'relocate_to_tail', confidence: 0.95 },
+            [`h${i}_boundary`]: { choice: 'L2_section', confidence: 0.9 },
+            [`h${i}_source`]: { choice: 'memory_summary', confidence: 0.95 },
+          },
+          i,
+          cfg
+        )
+      ),
+      model: 'mock-jev',
+      provider: 'openrouter',
+      latencyMs: 5,
+      inputTokens: 100,
+      costUsd: 0,
+      callCount: 1,
+    });
+    let prev = null;
+    for (let idx = dynamic ? 0 : 1; idx <= 2; idx += 1) {
+      const chat = tailTurns.slice(0, idx * 2 + 1);
+      const ids = new Set(chat.map((m) => m.memo));
+      const eLoc = idx === 2 && headerMode === 'unique' ? 'Northgate' : 'Silverwood Keep';
+      const tLoc = idx === 2 && headerMode !== 'unique' ? 'Northgate' : 'River Docks';
+      const currRawMessages = [
+        tailSys,
+        ...chat,
+        ...(idx > 0 ? [tailCard(eLoc, tLoc, headerMode)] : []),
+        ...(idx === 2 && shift ? [tailTransient] : []),
+        tailPost1,
+      ];
+      prev = await processRequestTurn({
+        scopeKey: `v0719-r4-major3-${headerMode}-${shift}-${dynamic}`,
+        currRawMessages,
+        prevScopeState: prev?.nextScopeState || null,
+        chatMessageIds: ids,
+        chatMeta: { storeMessageCount: chat.length, allChatIds: ids, disabledChatIds: new Set() },
+        settings: cfg,
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: jev,
+        evaluateTailLayoutFn: dynamic ? async () => ({ ok: true, decisions: [] }) : tailMockLayout,
+        nowMs: (idx + 1) * 1000,
+      });
+      if (idx === 1) {
+        const expectedNeg = dynamic ? 101 : 2;
+        assert.ok(
+          prev.nextScopeState.frozenTailSlots.some((s) => s.negOffset === expectedNeg),
+          `expected slot -${expectedNeg} for header=${headerMode} shift=${shift} dynamic=${dynamic}`
+        );
+      }
+    }
+    return prev;
+  };
+
+  for (const [headerMode, shift, dynamic] of [
+    ['unique', false, false],
+    ['unique', true, false],
+    ['unique', false, true],
+    ['shared', true, false],
+    ['shared', false, true],
+    ['absent', true, false],
+    ['absent', false, true],
+  ]) {
+    const label = `tail-${headerMode}-shift${shift}-dyn${dynamic}`;
+    const res = await runFrozenTailCase({ headerMode, shift, dynamic });
+    if (headerMode === 'unique') {
+      assert.equal(res.outcome, 'relocated', label);
+      assert.ok(res.diag.budgetTightenedCount >= 1, label);
+      const items = res.nextScopeState.ledger.turns.at(-1).items;
+      assert.ok(
+        items.some((it) => it.text.includes('Character: Elara') && it.text.includes('Northgate')),
+        `${label}: must preserve Character: Elara with Northgate`
+      );
+      assert.ok(!items.some((it) => it.text.includes('Tobias')), `${label}: must not emit Tobias`);
+      assert.equal(validateLedgerIntegrity(res.nextScopeState.ledger, null).valid, true, label);
+    } else {
+      assert.equal(res.outcome, 'auto_rebase', label);
+      assert.equal(res.reason, 'delta_tokens_limit_projected', label);
+      assert.equal(res.diag.budgetTightenedCount, undefined, label);
+    }
+  }
+});
+
+test('v0.7.19-C1: deep sliding window pulls back interior non_chat card run without explosion or duplication', async () => {
+  const sysPrefix = { role: 'system', content: 'SYSTEM RULES '.repeat(80) };
+  const makeCard = (i) => ({
+    role: 'system',
+    content: `MEMORY CARD ${String(i).padStart(2, '0')}: stable structured lore content block ${'x'.repeat(24)}`,
+  });
+  const makeChat = (i) => ({
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    memo: `chat-${i}`,
+    content: `Chat turn ${i}: discussion content ${'y'.repeat(20)}`,
+  });
+  const interiorCards = Array.from({ length: 36 }, (_, i) => makeCard(i));
+  const chats19 = Array.from({ length: 19 }, (_, i) => makeChat(i + 1));
+  const chatIds = new Set(chats19.map((m) => m.memo));
+  const makeMeta = (ids) => ({
+    storeMessageCount: ids.size,
+    allChatIds: new Set(ids),
+    disabledChatIds: new Set(),
+    recentTexts: [],
+  });
+  const cfg = { ...DEFAULT_SETTINGS, debugLogging: true, tailOptimizationEnabled: false };
+
+  // 1) Deep slide 19 -> 2 with 36 interior non_chat cards between trimmed and surviving chats.
+  const baseMsgs = [sysPrefix, ...chats19.slice(0, 17), ...interiorCards, ...chats19.slice(17)];
+  const base = await processRequestTurn({
+    scopeKey: 'c1-deep',
+    currRawMessages: baseMsgs,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    chatMeta: makeMeta(chatIds),
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  assert.equal(base.outcome, 'baseline_created');
+
+  const nextUser = { role: 'user', memo: 'chat-20', content: 'New active user turn 20' };
+  const slideChatIds = new Set([...chatIds, 'chat-20']);
+  const slideMsgs = [sysPrefix, ...interiorCards, ...chats19.slice(17), nextUser];
+  const slide = await processRequestTurn({
+    scopeKey: 'c1-deep',
+    currRawMessages: slideMsgs,
+    prevScopeState: base.nextScopeState,
+    chatMessageIds: slideChatIds,
+    chatMeta: makeMeta(slideChatIds),
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(slide.diag.slidingSplitDiag.pulledBack, 36);
+  assert.equal(slide.diag.slidingSplitDiag.matchedInterior, 36);
+  assert.equal(slide.diag.slidingSplitDiag.reconciled, true);
+  assert.notEqual(slide.outcome, 'auto_rebase');
+  assert.ok((slide.diag.changeRatio ?? 0) < 0.1, `expected low changeRatio, got ${slide.diag.changeRatio}`);
+  // Ensure every interior card appears at most once in the emitted messages.
+  for (let i = 0; i < 36; i++) {
+    const needle = `MEMORY CARD ${String(i).padStart(2, '0')}:`;
+    const count = slide.messages.filter((m) => String(m.content || '').includes(needle)).length;
+    assert.equal(count, 1, `expected exactly 1 emission of card ${i}, got ${count}`);
+  }
+
+  // 2) All-19-trimmed variant (only new chat-20 survives after the 36 interior cards).
+  const allTrimmedMsgs = [sysPrefix, ...interiorCards, nextUser];
+  const allTrimmed = await processRequestTurn({
+    scopeKey: 'c1-all-trimmed',
+    currRawMessages: allTrimmedMsgs,
+    prevScopeState: base.nextScopeState,
+    chatMessageIds: slideChatIds,
+    chatMeta: makeMeta(slideChatIds),
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2500,
+  });
+  assert.equal(allTrimmed.diag.slidingSplitDiag.pulledBack, 36);
+  assert.equal(allTrimmed.diag.slidingSplitDiag.matchedInterior, 36);
+  assert.equal(allTrimmed.diag.slidingSplitDiag.reconciled, true);
+
+  // 3) Negative guard 1: 12 brand-new preChat messages before surviving chats must NOT pull back.
+  const newPreCards = Array.from({ length: 12 }, (_, i) => ({
+    role: 'system',
+    content: `BRAND NEW PRECHAT ${i}: completely unseen lore block ${'z'.repeat(24)}`,
+  }));
+  const newPreMsgs = [sysPrefix, ...newPreCards, ...chats19.slice(17), nextUser];
+  const newPre = await processRequestTurn({
+    scopeKey: 'c1-new-pre',
+    currRawMessages: newPreMsgs,
+    prevScopeState: base.nextScopeState,
+    chatMessageIds: slideChatIds,
+    chatMeta: makeMeta(slideChatIds),
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 3000,
+  });
+  assert.equal(newPre.diag.slidingSplitDiag.pulledBack, 0);
+  assert.equal(newPre.outcome, 'auto_rebase');
+
+  // 4) Negative guard 2: frozenPreChat message between interior cards stops backward walk without duplication.
+  const frozenGuard = {
+    role: 'system',
+    content: 'FROZEN GUARD ANCHOR: this exact prechat message must never be duplicated across split.',
+  };
+  const guardBaseMsgs = [
+    sysPrefix,
+    frozenGuard,
+    ...chats19.slice(0, 17),
+    ...interiorCards,
+    ...chats19.slice(17),
+  ];
+  const guardBase = await processRequestTurn({
+    scopeKey: 'c1-frozen-guard',
+    currRawMessages: guardBaseMsgs,
+    prevScopeState: null,
+    chatMessageIds: chatIds,
+    chatMeta: makeMeta(chatIds),
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 4000,
+  });
+  const guardSlideMsgs = [
+    sysPrefix,
+    ...interiorCards.slice(0, 10),
+    frozenGuard,
+    ...interiorCards.slice(10),
+    ...chats19.slice(17),
+    nextUser,
+  ];
+  const guardSlide = await processRequestTurn({
+    scopeKey: 'c1-frozen-guard',
+    currRawMessages: guardSlideMsgs,
+    prevScopeState: guardBase.nextScopeState,
+    chatMessageIds: slideChatIds,
+    chatMeta: makeMeta(slideChatIds),
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 5000,
+  });
+  assert.equal(guardSlide.diag.slidingSplitDiag.pulledBack, 26);
+  assert.equal(guardSlide.diag.slidingSplitDiag.matchedInterior, 26);
+  const guardCount = guardSlide.messages.filter((m) =>
+    String(m.content || '').includes('FROZEN GUARD ANCHOR:')
+  ).length;
+  assert.equal(guardCount, 1, 'frozenPreChat guard must appear exactly once');
+
+  // 5) Distant matched card separated by 8 brand-new preChat messages must NOT invalidate
+  //    or widen the valid 3-card contiguous interior run right before origSplit.
+  const gapNewPre = Array.from({ length: 8 }, (_, i) => ({
+    role: 'system',
+    content: `GAP NEW PRECHAT ${i}: unseen prechat block ${'q'.repeat(24)}`,
+  }));
+  const gapSlideMsgs = [
+    sysPrefix,
+    interiorCards[0],
+    ...gapNewPre,
+    ...interiorCards.slice(33, 36),
+    ...chats19.slice(17),
+    nextUser,
+  ];
+  const gapSlide = await processRequestTurn({
+    scopeKey: 'c1-gap',
+    currRawMessages: gapSlideMsgs,
+    prevScopeState: base.nextScopeState,
+    chatMessageIds: slideChatIds,
+    chatMeta: makeMeta(slideChatIds),
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 6000,
+  });
+  assert.equal(gapSlide.diag.slidingSplitDiag.pulledBack, 3);
+  assert.equal(gapSlide.diag.slidingSplitDiag.matchedInterior, 3);
+
+  // 6) m1: Longer 12-card contiguous interior run must NOT subsidize an 8-card unseen gap to a distant card.
+  const longGapSlideMsgs = [
+    sysPrefix,
+    interiorCards[0],
+    ...gapNewPre,
+    ...interiorCards.slice(24, 36),
+    ...chats19.slice(17),
+    nextUser,
+  ];
+  const longGapSlide = await processRequestTurn({
+    scopeKey: 'c1-gap-long',
+    currRawMessages: longGapSlideMsgs,
+    prevScopeState: base.nextScopeState,
+    chatMessageIds: slideChatIds,
+    chatMeta: makeMeta(slideChatIds),
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 7000,
+  });
+  assert.equal(longGapSlide.diag.slidingSplitDiag.pulledBack, 12);
+  assert.equal(longGapSlide.diag.slidingSplitDiag.matchedInterior, 12);
+  assert.equal(
+    longGapSlide.messages.some((m) => String(m.content || '').includes('GAP NEW PRECHAT') && m.role === 'user'),
+    false,
+    'unseen preChat system messages must not be demoted into sliding chat'
+  );
+});
+
+test('v0.7.19-audit-regressions: M1 sliding Continue keeps anchored updates, M2 prevents moving-card duplication, M3 guards plain L4 attribution', async () => {
+  // M1: Sliding Continue must emit ordinary anchored ledger updates, not just pinnedToPrefix ones.
+  {
+    const prefix = (loc) => ({
+      role: 'system',
+      content: 'You narrate an adventure in the mountains. '.repeat(40) + `\n\nLocation: ${loc}\nTime: Morning`,
+    });
+    const ch = Array.from({ length: 12 }, (_, j) => ({
+      role: j % 2 ? 'assistant' : 'user',
+      memo: `c${j + 1}`,
+      removable: true,
+      content: `Chat turn ${j + 1} about the quest.`,
+    }));
+    const cards = [1, 2, 3].map((i) => ({
+      role: 'system',
+      content: `LORE CARD ${i} describes the local culture in the capital city in spring.`,
+    }));
+    const makeArgs = (currRawMessages, n, prev) => {
+      const store = ch.slice(0, n);
+      const ids = new Set(store.map((m) => m.memo));
+      return {
+        scopeKey: 'audit-m1',
+        currRawMessages,
+        chatMessageIds: ids,
+        chatMeta: {
+          allChatIds: ids,
+          disabledChatIds: new Set(),
+          storeMessageCount: n,
+          chatIdToIndex: new Map(store.map((m, i) => [m.memo, i])),
+          chatIdToHash: new Map(store.map((m) => [m.memo, hashText(m.content)])),
+        },
+        settings: { ...DEFAULT_SETTINGS, debugLogging: true, tailOptimizationEnabled: false },
+        apiKey: 'local',
+        evaluateJevFn: makeMockJev(),
+        prevScopeState: prev?.nextScopeState || null,
+        nowMs: 1000 * n,
+      };
+    };
+    const r1 = await processRequestTurn(makeArgs([prefix('River Docks'), ...ch.slice(0, 2), ...cards, ...ch.slice(2, 5)], 5));
+    const r2 = await processRequestTurn(makeArgs([prefix('Northgate'), ...ch.slice(0, 2), ...cards, ...ch.slice(2, 7)], 7, r1));
+    const cont = [prefix('Northgate'), ...cards, ...ch.slice(2, 8), { role: 'user', content: CONTINUE_SENTINEL }];
+    const r3 = await processRequestTurn(makeArgs(cont, 8, r2));
+    assert.equal(r3.reason, 'continue_prefix_preserved');
+    assert.ok(
+      r3.messages.some((m) => String(m.content || '').includes('Northgate')),
+      'sliding Continue must preserve anchored ledger update containing Northgate'
+    );
+  }
+
+  // M2: Moving interior lore card must not duplicate across consecutive slides.
+  {
+    const pre = { role: 'system', content: 'STATIC PRECHAT RULES '.repeat(40) };
+    const card = {
+      role: 'system',
+      content: 'MOVING LORE CARD: fixed-depth world note that floats between visible chat turns.',
+    };
+    const ch = Array.from({ length: 18 }, (_, j) => ({
+      role: j % 2 ? 'assistant' : 'user',
+      memo: `m2-${j + 1}`,
+      removable: true,
+      content: `Turn ${j + 1} content ${'w'.repeat(16)}`,
+    }));
+    const run = async (currRawMessages, n, prev) => {
+      const store = ch.slice(0, n);
+      const ids = new Set(store.map((m) => m.memo));
+      return processRequestTurn({
+        scopeKey: 'audit-m2',
+        currRawMessages,
+        prevScopeState: prev?.nextScopeState || null,
+        chatMessageIds: ids,
+        chatMeta: {
+          allChatIds: ids,
+          disabledChatIds: new Set(),
+          storeMessageCount: n,
+          chatIdToIndex: new Map(store.map((m, i) => [m.memo, i])),
+          chatIdToHash: new Map(store.map((m) => [m.memo, hashText(m.content)])),
+        },
+        settings: { ...DEFAULT_SETTINGS, debugLogging: true, tailOptimizationEnabled: false },
+        apiKey: 'local',
+        evaluateJevFn: makeMockJev(),
+        nowMs: 1000 * n,
+      });
+    };
+    const countCard = (res) =>
+      res.messages.filter((m) => String(m.content || '').includes('MOVING LORE CARD:')).length;
+
+    const b0 = await run([pre, ...ch.slice(0, 2), card, ...ch.slice(2, 5)], 5, null);
+    const s1 = await run([pre, card, ...ch.slice(2, 7)], 7, b0);
+    const s2 = await run([pre, ch[3], card, ...ch.slice(4, 9)], 9, s1);
+    const fp = await run([pre, ch[3], card, ...ch.slice(4, 11)], 11, s2);
+    assert.equal(countCard(b0), 1);
+    assert.equal(countCard(s1), 1);
+    assert.equal(countCard(s2), 1, 'second slide must not duplicate moving card');
+    assert.equal(countCard(fp), 1, 'following fast path must not duplicate moving card');
+
+    // M2-R2: Consecutive leading positions across multiple slides before returning to interior.
+    const r0 = await run([pre, ...ch.slice(0, 2), card, ...ch.slice(2, 7)], 7, null);
+    const r1 = await run([pre, card, ...ch.slice(4, 9)], 9, r0);
+    const r2 = await run([pre, card, ...ch.slice(6, 11)], 11, r1);
+    const r3 = await run([pre, ch[7], card, ...ch.slice(8, 13)], 13, r2);
+    const r4 = await run([pre, ch[9], card, ...ch.slice(10, 15)], 15, r3);
+    const r5 = await run([pre, ch[9], card, ...ch.slice(10, 17)], 17, r4);
+    for (const [label, res] of [['r0', r0], ['r1', r1], ['r2', r2], ['r3', r3], ['r4', r4], ['r5', r5]]) {
+      assert.equal(countCard(res), 1, `M2-R2 ${label}: moving card must appear exactly once`);
+      assert.equal(res.nextScopeState.frozenPreChat.length, 1, `M2-R2 ${label}: leading card must not be absorbed into frozenPreChat`);
+    }
+
+    // M2-R3: Editing a reconciled leading card preserves full unchanged status card content
+    // (under both relocate_to_tail/L0_line and ignore_keep_frozen timestamp edits).
+    const statusCard = (loc, stamp = '12:00') => ({
+      role: 'system',
+      content:
+        `Character: Elara\nCompanion: Tobias\nInventory: Lantern, Silver Key\nRefresh: ${stamp}\nCurrent location: ${loc}`,
+    });
+    const runWithJev = async (currRawMessages, n, prev, jevFn) => {
+      const store = ch.slice(0, n);
+      const ids = new Set(store.map((m) => m.memo));
+      return processRequestTurn({
+        scopeKey: 'audit-m2-r3',
+        currRawMessages,
+        prevScopeState: prev?.nextScopeState || null,
+        chatMessageIds: ids,
+        chatMeta: {
+          allChatIds: ids,
+          disabledChatIds: new Set(),
+          storeMessageCount: n,
+          chatIdToIndex: new Map(store.map((m, i) => [m.memo, i])),
+          chatIdToHash: new Map(store.map((m) => [m.memo, hashText(m.content)])),
+        },
+        settings: { ...DEFAULT_SETTINGS, debugLogging: true, tailOptimizationEnabled: false },
+        apiKey: 'local',
+        evaluateJevFn: jevFn,
+        nowMs: 1000 * n,
+      });
+    };
+    const l0Jev = async ({ hunks }) => ({
+      ok: true,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.95,
+        boundaryLevel: h.candidates.some((c) => c.level === 'L0_line')
+          ? 'L0_line'
+          : h.candidates[0]?.level || 'L4_message',
+        boundaryConfidence: 0.95,
+        sourceCategory: 'status_tracker',
+        sourceConfidence: 0.95,
+        contradictionProb: 0.1,
+        strongOverrideWarning: false,
+        severeContradiction: false,
+        priorityScore: 1.5,
+      })),
+      resolvedModel: 'mock',
+      usage: { inputTokens: 100, outputTokens: 20, costUsd: 0 },
+      latencyMs: 10,
+      callCount: 1,
+    });
+    const ignoreJev = makeMockJev({ action: 'ignore_keep_frozen' });
+
+    for (const [mode, jevFn, stamp2, loc2] of [
+      ['l0-edit', l0Jev, '12:00', 'Northgate'],
+      ['ignore-timestamp', ignoreJev, '12:05', 'Harbor'],
+    ]) {
+      const e0 = await runWithJev([pre, ...ch.slice(0, 2), statusCard('Harbor'), ...ch.slice(2, 7)], 7, null, jevFn);
+      const e1 = await runWithJev([pre, statusCard('Harbor'), ...ch.slice(4, 9)], 9, e0, jevFn);
+      const e2 = await runWithJev([pre, statusCard(loc2, stamp2), ...ch.slice(6, 11)], 11, e1, jevFn);
+      const e3 = await runWithJev([pre, ch[7], statusCard(loc2, stamp2), ...ch.slice(8, 13)], 13, e2, jevFn);
+      const e4 = await runWithJev([pre, ch[9], statusCard('Castle', '12:10'), ...ch.slice(10, 15)], 15, e3, jevFn);
+      for (const [step, res, expectedLoc] of [
+        ['e2', e2, loc2],
+        ['e3', e3, loc2],
+        ['e4', e4, 'Castle'],
+      ]) {
+        const joined = res.messages.map((m) => String(m.content || '')).join('\n');
+        assert.ok(joined.includes('Character: Elara'), `M2-R3 ${mode} ${step}: must preserve Character`);
+        assert.ok(joined.includes('Companion: Tobias'), `M2-R3 ${mode} ${step}: must preserve Companion`);
+        assert.ok(joined.includes('Inventory: Lantern, Silver Key'), `M2-R3 ${mode} ${step}: must preserve Inventory`);
+        assert.ok(joined.includes(`Current location: ${expectedLoc}`), `M2-R3 ${mode} ${step}: must include ${expectedLoc}`);
+        const exactCount = res.messages.filter((m) => String(m.content || '').includes(`Current location: ${expectedLoc}`)).length;
+        assert.equal(exactCount, 1, `M2-R3 ${mode} ${step}: expected 1 copy of ${expectedLoc}, got ${exactCount}`);
+      }
+      if (mode === 'l0-edit') {
+        const e4Joined = e4.messages.map((m) => String(m.content || '')).join('\n');
+        assert.ok(!e4Joined.includes('Northgate'), 'M2-R3 e4: must not emit stale Northgate update');
+      }
+    }
+
+    // M2-R3 / M4-R4 fallback: edited leading reconciled card + extra unseen preChat card safely rebases,
+    // and when the frozen card subsequently moves back into sliding chat interior, resets via prechat_cards_moved_to_chat.
+    const fb0 = await runWithJev([pre, ...ch.slice(0, 2), statusCard('Harbor'), ...ch.slice(2, 7)], 7, null, l0Jev);
+    const fb1 = await runWithJev([pre, statusCard('Harbor'), ...ch.slice(4, 9)], 9, fb0, l0Jev);
+    const extraPre = { role: 'system', content: 'UNSEEN PRECHAT INSERT: brand new system note block.' };
+    const fb2 = await runWithJev([pre, extraPre, statusCard('Northgate'), ...ch.slice(6, 11)], 11, fb1, l0Jev);
+    assert.equal(fb2.outcome, 'auto_rebase');
+    assert.equal(fb2.reason, 'context_window_shifted');
+    assert.equal(fb2.messages.filter((m) => String(m.content || '').includes('Current location: Northgate')).length, 1);
+    const fb3 = await runWithJev([pre, extraPre, ch[7], statusCard('Northgate'), ...ch.slice(8, 13)], 13, fb2, l0Jev);
+    assert.equal(fb3.outcome, 'auto_rebase');
+    assert.equal(fb3.reason, 'prechat_cards_moved_to_chat');
+    assert.equal(fb3.messages.filter((m) => String(m.content || '').includes('Current location: Northgate')).length, 1);
+    const fb4 = await runWithJev([pre, extraPre, ch[9], statusCard('Castle'), ...ch.slice(10, 15)], 15, fb3, l0Jev);
+    assert.equal(fb4.messages.filter((m) => String(m.content || '').includes('Current location: Castle')).length, 1);
+    assert.equal(fb4.messages.some((m) => String(m.content || '').includes('Northgate')), false);
+
+    // M1-R5: frozen card edited (timestamp 12:00 -> 12:05 or location change) while moving back into sliding interior.
+    for (const [label, jevFn, loc3] of [
+      ['m1r5-l0-ts', l0Jev, 'Northgate'],
+      ['m1r5-l0-loc', l0Jev, 'Castle'],
+      ['m1r5-ignore-ts', ignoreJev, 'Northgate'],
+    ]) {
+      const f3e = await runWithJev([pre, extraPre, ch[7], statusCard(loc3, '12:05'), ...ch.slice(8, 13)], 13, fb2, jevFn);
+      assert.equal(f3e.outcome, 'auto_rebase', `${label}: must detect edited moved card`);
+      assert.equal(f3e.reason, 'prechat_cards_moved_to_chat', `${label}`);
+      assert.equal(f3e.messages.filter((m) => String(m.content || '').includes('Inventory: Lantern, Silver Key')).length, 1, `${label} f3e`);
+      const f4e = await runWithJev([pre, extraPre, ch[9], statusCard('Castle', '12:10'), ...ch.slice(10, 15)], 15, f3e, jevFn);
+      assert.equal(f4e.messages.filter((m) => String(m.content || '').includes('Inventory: Lantern, Silver Key')).length, 1, `${label} f4e`);
+      assert.equal(f4e.messages.some((m) => String(m.content || '').includes('제거/비활성화됨')), false, `${label} no removal delta`);
+      if (loc3 === 'Northgate') {
+        assert.equal(f4e.messages.some((m) => String(m.content || '').includes('Northgate')), false, `${label} no stale Northgate`);
+      }
+    }
+
+    // M2-R5: editing a status card (timestamp 12:00 -> 12:05) on its FIRST leading slide.
+    for (const [label, jevFn] of [['m2r5-l0', l0Jev], ['m2r5-ignore', ignoreJev]]) {
+      const s0 = await runWithJev([pre, ...ch.slice(0, 2), statusCard('Harbor', '12:00'), ...ch.slice(2, 7)], 7, null, jevFn);
+      const s1 = await runWithJev([pre, statusCard('Harbor', '12:05'), ...ch.slice(4, 9)], 9, s0, jevFn);
+      const s2 = await runWithJev([pre, ch[5], statusCard('Harbor', '12:05'), ...ch.slice(6, 11)], 11, s1, jevFn);
+      const s3 = await runWithJev([pre, ch[7], statusCard('Castle', '12:10'), ...ch.slice(8, 13)], 13, s2, jevFn);
+      assert.equal(s1.diag?.slidingSplitDiag?.finalSplit, 1, `${label} s1 finalSplit`);
+      for (const [step, res, expectedLoc] of [['s1', s1, 'Harbor'], ['s2', s2, 'Harbor'], ['s3', s3, 'Castle']]) {
+        assert.equal(res.messages.filter((m) => String(m.content || '').includes('Inventory: Lantern, Silver Key')).length, 1, `${label} ${step}`);
+        assert.equal(res.messages.filter((m) => String(m.content || '').includes(`Current location: ${expectedLoc}`)).length, 1, `${label} ${step} loc`);
+      }
+      assert.equal(s3.messages.some((m) => String(m.content || '').includes('Harbor')), false, `${label} no stale Harbor`);
+    }
+
+    // M3-R5: inserting unrelated extraPre while unchanged Harbor card is already in currTailRawFps
+    // must NOT demote extraPre to user role or track it in reconciledInteriorFps.
+    const u3 = await runWithJev([pre, extraPre, ch[5], statusCard('Harbor'), ...ch.slice(6, 11)], 11, fb1, l0Jev);
+    assert.equal(u3.outcome, 'auto_rebase');
+    assert.equal(u3.reason, 'context_window_shifted');
+    const extraPreOut = u3.messages.filter((m) => String(m.content || '').includes('UNSEEN PRECHAT INSERT:'));
+    assert.equal(extraPreOut.length, 1);
+    assert.equal(extraPreOut[0].role, 'system', 'M3-R5: unrelated pre-chat system instruction must remain system role');
+    assert.equal(u3.messages.filter((m) => String(m.content || '').includes('Current location: Harbor')).length, 1);
+    assert.equal(u3.nextScopeState.reconciledInteriorFps, undefined);
+
+    // M1-R6: changing a reconciled leading card during non-sliding growth safely rebases
+    // so subsequent sliding edits never drop the card or its fields.
+    for (const [label, jevFn] of [['m1r6-l0', l0Jev], ['m1r6-ignore', ignoreJev]]) {
+      const g0 = await runWithJev([pre, ...ch.slice(0, 2), statusCard('Harbor', '12:00'), ...ch.slice(2, 7)], 7, null, jevFn);
+      const g1 = await runWithJev([pre, statusCard('Harbor', '12:00'), ...ch.slice(6, 9)], 9, g0, jevFn);
+      const g2 = await runWithJev([pre, statusCard('Harbor', '12:05'), ...ch.slice(6, 11)], 11, g1, jevFn);
+      assert.equal(g2.outcome, 'auto_rebase', `${label} g2 must rebase`);
+      assert.equal(g2.reason, 'context_window_shifted', `${label} g2`);
+      const g3 = await runWithJev([pre, statusCard('Harbor', '12:10'), ...ch.slice(8, 13)], 13, g2, jevFn);
+      const g4 = await runWithJev([pre, ch[9], statusCard('Harbor', '12:15'), ...ch.slice(10, 15)], 15, g3, jevFn);
+      assert.equal(g4.outcome, 'auto_rebase', `${label} g4 must detect moved card`);
+      assert.equal(g4.reason, 'prechat_cards_moved_to_chat', `${label} g4`);
+      for (const [step, res, stamp] of [
+        ['g2', g2, '12:05'],
+        ['g3', g3, label === 'm1r6-ignore' ? '12:05' : '12:10'],
+        ['g4', g4, '12:15'],
+      ]) {
+        const joined = res.messages.map((m) => String(m.content || '')).join('\n');
+        assert.ok(joined.includes('Character: Elara'), `${label} ${step}: Character preserved`);
+        assert.ok(joined.includes('Companion: Tobias'), `${label} ${step}: Companion preserved`);
+        assert.ok(joined.includes('Inventory: Lantern, Silver Key'), `${label} ${step}: Inventory preserved`);
+        assert.ok(joined.includes('Current location: Harbor'), `${label} ${step}: location preserved`);
+        assert.equal(
+          res.messages.filter((m) => String(m.content || '').includes(`Refresh: ${stamp}`)).length,
+          1,
+          `${label} ${step}: exactly 1 copy of ${stamp}`
+        );
+      }
+    }
+
+    // M2-R6: exact match consumes its previous interior card so a second similar card
+    // cannot double-match it via continuity and get demoted to role 'user'.
+    const elaraStatus = {
+      role: 'system',
+      content:
+        'Region: Silverwood Crossing\nWeather: Steady Autumn Rain\nLocal Time: 14:30\nCharacter: Elara\nActivity: Checking the north gate ledger.',
+    };
+    const tobiasStatus = {
+      role: 'system',
+      content:
+        'Region: Silverwood Crossing\nWeather: Steady Autumn Rain\nLocal Time: 14:30\nCharacter: Tobias\nActivity: Inspecting the east watchtower lanterns.',
+    };
+    // Case A: exact copy right before origSplit.
+    const r6BaseA = await runWithJev([pre, ...ch.slice(0, 2), elaraStatus, ...ch.slice(2, 7)], 7, null, l0Jev);
+    const r6CurrA = await runWithJev([pre, tobiasStatus, elaraStatus, ...ch.slice(4, 9)], 9, r6BaseA, l0Jev);
+    assert.equal(r6CurrA.diag.slidingSplitDiag.origSplit, 3);
+    assert.equal(r6CurrA.diag.slidingSplitDiag.finalSplit, 2);
+    assert.equal(r6CurrA.diag.slidingSplitDiag.pulledBack, 1);
+    assert.equal(r6CurrA.diag.slidingSplitDiag.matchedInterior, 1);
+    const tobiasOutA = r6CurrA.messages.filter((m) => String(m.content || '').includes('Character: Tobias'));
+    assert.equal(tobiasOutA.length, 1);
+    assert.equal(
+      tobiasOutA[0].role === 'system' || tobiasOutA[0].name === DELTA_MSG_NAME,
+      true,
+      'M2-R6 Case A: Tobias must not be demoted into sliding chat as a standalone user message'
+    );
+    assert.equal(r6CurrA.nextScopeState.reconciledInteriorFps?.length, 1);
+    // Case B: exact copy already inside the current sliding tail.
+    const r6CurrB = await runWithJev([pre, tobiasStatus, ch[4], elaraStatus, ...ch.slice(5, 9)], 9, r6BaseA, l0Jev);
+    assert.equal(r6CurrB.diag.slidingSplitDiag.pulledBack, 0);
+    const tobiasOutB = r6CurrB.messages.filter((m) => String(m.content || '').includes('Character: Tobias'));
+    assert.equal(tobiasOutB.length, 1);
+    assert.equal(
+      tobiasOutB[0].role === 'system' || tobiasOutB[0].name === DELTA_MSG_NAME,
+      true,
+      'M2-R6 Case B: Tobias must not be demoted into sliding chat as a standalone user message'
+    );
+
+    // M1-R7: previously relocated unabsorbed pre-chat card must not duplicate on the following slides or Continue.
+    const assertSingleDelta = (res, content, label) => {
+      const hits = res.messages.filter((m) => String(m.content || '').includes(content));
+      assert.equal(hits.length, 1, `${label}: expected exactly 1 copy`);
+      assert.equal(hits[0].name, DELTA_MSG_NAME, `${label}: expected delta emission, not standalone message`);
+    };
+    const assertSingleElara = (res, label) => {
+      assert.equal(
+        res.messages.filter((m) => String(m.content || '').includes(elaraStatus.content)).length,
+        1,
+        `${label}: expected exactly 1 copy of Elara`
+      );
+    };
+
+    // Case A follow-up slides & Continue
+    const r1A = await runWithJev([pre, tobiasStatus, elaraStatus, ...ch.slice(6, 11)], 11, r6CurrA, l0Jev);
+    assert.equal(r1A.prefixPreserved, true, 'M1-R7 Case A r1: prefix preserved');
+    assert.equal(r1A.diag.slidingSplitDiag.finalSplit, 2, 'M1-R7 Case A r1: finalSplit stays 2');
+    assertSingleDelta(r1A, tobiasStatus.content, 'M1-R7 Case A r1');
+    assertSingleElara(r1A, 'M1-R7 Case A r1');
+
+    const r2A = await runWithJev([pre, tobiasStatus, ch[7], elaraStatus, ...ch.slice(8, 13)], 13, r1A, l0Jev);
+    assert.equal(r2A.prefixPreserved, true, 'M1-R7 Case A r2: prefix preserved');
+    assertSingleDelta(r2A, tobiasStatus.content, 'M1-R7 Case A r2');
+    assertSingleElara(r2A, 'M1-R7 Case A r2');
+
+    const r2AFront = await runWithJev([pre, tobiasStatus, elaraStatus, ...ch.slice(8, 13)], 13, r1A, l0Jev);
+    assert.equal(r2AFront.prefixPreserved, true, 'M1-R7 Case A r2Front: prefix preserved');
+    assertSingleDelta(r2AFront, tobiasStatus.content, 'M1-R7 Case A r2Front');
+    assertSingleElara(r2AFront, 'M1-R7 Case A r2Front');
+
+    const contA = await runWithJev(
+      [pre, tobiasStatus, elaraStatus, ...ch.slice(6, 10), { role: 'user', content: CONTINUE_SENTINEL }],
+      10,
+      r6CurrA,
+      l0Jev
+    );
+    assert.equal(contA.reason, 'continue_prefix_preserved', 'M1-R7 Case A Continue');
+    assertSingleDelta(contA, tobiasStatus.content, 'M1-R7 Case A Continue');
+    assertSingleElara(contA, 'M1-R7 Case A Continue');
+    assert.equal(contA.nextScopeState, r6CurrA.nextScopeState, 'M1-R7 Case A Continue: state unchanged');
+
+    // Case B follow-up slides & Continue
+    const r1B = await runWithJev([pre, tobiasStatus, ch[6], elaraStatus, ...ch.slice(7, 11)], 11, r6CurrB, l0Jev);
+    assert.equal(r1B.prefixPreserved, true, 'M1-R7 Case B r1: prefix preserved');
+    assertSingleDelta(r1B, tobiasStatus.content, 'M1-R7 Case B r1');
+    assertSingleElara(r1B, 'M1-R7 Case B r1');
+
+    const r2B = await runWithJev([pre, tobiasStatus, ch[7], elaraStatus, ...ch.slice(8, 13)], 13, r1B, l0Jev);
+    assert.equal(r2B.prefixPreserved, true, 'M1-R7 Case B r2: prefix preserved');
+    assertSingleDelta(r2B, tobiasStatus.content, 'M1-R7 Case B r2');
+    assertSingleElara(r2B, 'M1-R7 Case B r2');
+
+    const r1BFront = await runWithJev([pre, tobiasStatus, elaraStatus, ...ch.slice(6, 11)], 11, r6CurrB, l0Jev);
+    assert.equal(r1BFront.prefixPreserved, true, 'M1-R7 Case B r1Front: prefix preserved');
+    assertSingleDelta(r1BFront, tobiasStatus.content, 'M1-R7 Case B r1Front');
+    assertSingleElara(r1BFront, 'M1-R7 Case B r1Front');
+
+    const contB = await runWithJev(
+      [pre, tobiasStatus, ch[6], elaraStatus, ...ch.slice(7, 10), { role: 'user', content: CONTINUE_SENTINEL }],
+      10,
+      r6CurrB,
+      l0Jev
+    );
+    assert.equal(contB.reason, 'continue_prefix_preserved', 'M1-R7 Case B Continue');
+    assertSingleDelta(contB, tobiasStatus.content, 'M1-R7 Case B Continue');
+    assertSingleElara(contB, 'M1-R7 Case B Continue');
+    assert.equal(contB.nextScopeState, r6CurrB.nextScopeState, 'M1-R7 Case B Continue: state unchanged');
+
+    // Edit, removal, and ignoreJev safety
+    const tobiasStatusV2 = {
+      role: 'system',
+      content: tobiasStatus.content.replace(
+        'Inspecting the east watchtower lanterns.',
+        'Locking the south gate vault.'
+      ),
+    };
+    for (const [label, prevRes, nextMain, nextCont] of [
+      [
+        'Case A',
+        r6CurrA,
+        [pre, tobiasStatusV2, elaraStatus, ...ch.slice(6, 11)],
+        [pre, tobiasStatusV2, elaraStatus, ...ch.slice(6, 10), { role: 'user', content: CONTINUE_SENTINEL }],
+      ],
+      [
+        'Case B',
+        r6CurrB,
+        [pre, tobiasStatusV2, ch[6], elaraStatus, ...ch.slice(7, 11)],
+        [pre, tobiasStatusV2, ch[6], elaraStatus, ...ch.slice(7, 10), { role: 'user', content: CONTINUE_SENTINEL }],
+      ],
+    ]) {
+      const editRes = await runWithJev(nextMain, 11, prevRes, l0Jev);
+      assert.equal(editRes.reason, 'context_window_shifted', `M1-R7 ${label} edit reset`);
+      assert.equal(
+        editRes.messages.filter((m) => String(m.content || '').includes(tobiasStatusV2.content)).length,
+        1,
+        `M1-R7 ${label} edit: 1 copy of V2`
+      );
+      assert.equal(
+        editRes.messages.filter((m) => String(m.content || '').includes(tobiasStatus.content)).length,
+        0,
+        `M1-R7 ${label} edit: 0 copies of V1`
+      );
+      assertSingleElara(editRes, `M1-R7 ${label} edit`);
+
+      const editCont = await runWithJev(nextCont, 10, prevRes, l0Jev);
+      assert.equal(editCont.reason, 'continue_passthrough_unchanged_state', `M1-R7 ${label} edit Continue`);
+      assert.equal(
+        editCont.messages.filter((m) => String(m.content || '').includes(tobiasStatusV2.content)).length,
+        1,
+        `M1-R7 ${label} edit Continue: 1 copy of V2`
+      );
+      assert.equal(
+        editCont.messages.filter((m) => String(m.content || '').includes(tobiasStatus.content)).length,
+        0,
+        `M1-R7 ${label} edit Continue: 0 copies of V1`
+      );
+      assert.equal(editCont.nextScopeState, prevRes.nextScopeState, `M1-R7 ${label} edit Continue: state unchanged`);
+    }
+
+    const removedB = await runWithJev([pre, ch[6], elaraStatus, ...ch.slice(7, 11)], 11, r6CurrB, l0Jev);
+    assert.equal(removedB.reason, 'context_window_shifted', 'M1-R7 Case B removed reset');
+    assert.equal(
+      removedB.messages.filter((m) => String(m.content || '').includes('Character: Tobias')).length,
+      0,
+      'M1-R7 Case B removed: 0 copies of Tobias'
+    );
+    assertSingleElara(removedB, 'M1-R7 Case B removed');
+
+    const ignBase = await runWithJev([pre, ...ch.slice(0, 2), elaraStatus, ...ch.slice(2, 7)], 7, null, ignoreJev);
+    const ignCurrA = await runWithJev([pre, tobiasStatus, elaraStatus, ...ch.slice(4, 9)], 9, ignBase, ignoreJev);
+    const ignNextA = await runWithJev([pre, tobiasStatus, elaraStatus, ...ch.slice(6, 11)], 11, ignCurrA, ignoreJev);
+    assert.equal(
+      ignNextA.messages.filter((m) => String(m.content || '').includes('Character: Tobias')).length,
+      0,
+      'M1-R7 Case A ignoreJev: 0 copies of ignored Tobias'
+    );
+    assertSingleElara(ignNextA, 'M1-R7 Case A ignoreJev');
+
+    const ignCurrB = await runWithJev([pre, tobiasStatus, ch[4], elaraStatus, ...ch.slice(5, 9)], 9, ignBase, ignoreJev);
+    const ignNextB = await runWithJev([pre, tobiasStatus, ch[6], elaraStatus, ...ch.slice(7, 11)], 11, ignCurrB, ignoreJev);
+    assert.equal(
+      ignNextB.messages.filter((m) => String(m.content || '').includes('Character: Tobias')).length,
+      0,
+      'M1-R7 Case B ignoreJev: 0 copies of ignored Tobias'
+    );
+    assertSingleElara(ignNextB, 'M1-R7 Case B ignoreJev');
+
+    // M1-R4: sliding directly to a chat-only window (currSlidingStartIdx === 0) must not throw TDZ ReferenceError.
+    const tdz0 = await runWithJev([pre, ...ch.slice(0, 2), statusCard('Harbor'), ...ch.slice(2, 7)], 7, null, l0Jev);
+    const tdz1 = await runWithJev([pre, statusCard('Harbor'), ...ch.slice(4, 9)], 9, tdz0, l0Jev);
+    const tdz2 = await runWithJev([...ch.slice(6, 11)], 11, tdz1, l0Jev);
+    assert.ok(tdz2 && Array.isArray(tdz2.messages));
+    const tdzCont = await runWithJev([...ch.slice(6, 11), { role: 'user', content: CONTINUE_SENTINEL }], 11, tdz1, l0Jev);
+    assert.ok(tdzCont && Array.isArray(tdzCont.messages));
+
+    // M2-R4: 2 leading reconciled cards where card 1 is edited and card 2 is unchanged must preserve both 1x.
+    const extraLore = { role: 'system', content: 'Travel rule: No weapons allowed inside the temple walls.' };
+    for (const [label, jevFn, stamp2, loc2] of [
+      ['m2r4-l0', l0Jev, '12:00', 'Northgate'],
+      ['m2r4-ignore', ignoreJev, '12:05', 'Harbor'],
+    ]) {
+      const m0 = await runWithJev([pre, ...ch.slice(0, 2), statusCard('Harbor'), extraLore, ...ch.slice(2, 7)], 7, null, jevFn);
+      const m1 = await runWithJev([pre, statusCard('Harbor'), extraLore, ...ch.slice(4, 9)], 9, m0, jevFn);
+      const m2 = await runWithJev([pre, statusCard(loc2, stamp2), extraLore, ...ch.slice(6, 11)], 11, m1, jevFn);
+      const m3 = await runWithJev([pre, ch[7], statusCard(loc2, stamp2), extraLore, ...ch.slice(8, 13)], 13, m2, jevFn);
+      const m4 = await runWithJev([pre, ch[9], statusCard('Castle', '12:10'), extraLore, ...ch.slice(10, 15)], 15, m3, jevFn);
+      assert.equal(m2.diag.slidingSplitDiag.finalSplit, 1, `${label} m2 finalSplit`);
+      for (const [step, res, expectedLoc] of [['m2', m2, loc2], ['m3', m3, loc2], ['m4', m4, 'Castle']]) {
+        assert.equal(
+          res.messages.filter((m) => String(m.content || '').includes(`Current location: ${expectedLoc}`)).length,
+          1,
+          `${label} ${step}: status card must appear exactly once`
+        );
+        assert.equal(
+          res.messages.filter((m) => String(m.content || '').includes('No weapons allowed')).length,
+          1,
+          `${label} ${step}: extra lore card must appear exactly once`
+        );
+      }
+      if (label === 'm2r4-l0') {
+        assert.equal(m4.messages.some((m) => String(m.content || '').includes('Northgate')), false);
+      }
+    }
+
+    // M3-R4: append-only growth between leading slides keeps reconciledInteriorFps and prevents duplication.
+    const a0 = await run([pre, ...ch.slice(0, 2), card, ...ch.slice(2, 7)], 7, null);
+    const a1 = await run([pre, card, ...ch.slice(6, 9)], 9, a0);
+    const a2 = await run([pre, card, ...ch.slice(6, 11)], 11, a1); // append-only
+    const a3 = await run([pre, card, ...ch.slice(8, 13)], 13, a2);
+    const a4 = await run([pre, ch[9], card, ...ch.slice(10, 15)], 15, a3);
+    const a5 = await run([pre, ch[11], card, ...ch.slice(12, 17)], 17, a4);
+    assert.ok(a2.nextScopeState.reconciledInteriorFps?.length >= 1, 'M3-R4: append-only must retain reconciledInteriorFps');
+    for (const [step, res] of [['a0', a0], ['a1', a1], ['a2', a2], ['a3', a3], ['a4', a4], ['a5', a5]]) {
+      assert.equal(countCard(res), 1, `M3-R4 ${step}: card must appear exactly once`);
+      assert.equal(res.nextScopeState.frozenPreChat.length, 1, `M3-R4 ${step}: frozenPreChat must stay 1`);
+    }
+
+    // m1-R3: removing the reconciled card clears reconciledInteriorFps completely (no stale carryover).
+    const c0 = await run([pre, ...ch.slice(0, 2), card, ...ch.slice(2, 7)], 7, null);
+    const c1 = await run([pre, card, ...ch.slice(4, 9)], 9, c0);
+    assert.ok(c1.nextScopeState.reconciledInteriorFps?.length >= 1);
+    const c2 = await run([pre, ...ch.slice(6, 11)], 11, c1);
+    assert.equal(c2.nextScopeState.reconciledInteriorFps, undefined, 'm1-R3: removed card must clear reconciledInteriorFps');
+    const c3 = await run([pre, ...ch.slice(6, 13)], 13, c2);
+    assert.equal(c3.nextScopeState.reconciledInteriorFps, undefined, 'm1-R3: must remain cleared on follow-up fast path');
+  }
+
+  // M3: Plain/bracketed multi-character L4 message must NOT tighten away character attribution.
+  {
+    const baseSys = { role: 'system', content: 'Base world rules '.repeat(60) };
+    const plainEntry = (name, loc) =>
+      `Character: ${name}\n` +
+      '북부시장거리에서일어났던사건을조사하고도서관으로돌아갔다. '.repeat(16) +
+      `\n\nCurrent location: ${loc}\n\n` +
+      '다음날에는항구주변의친구들에게소식을전달하기로약속했다. '.repeat(16);
+    const bracketEntry = (name, loc) =>
+      `[${name}]\n` +
+      '북부시장거리에서일어났던사건을조사하고도서관으로돌아갔다. '.repeat(16) +
+      `\n\nCurrent location: ${loc}\n\n` +
+      '다음날에는항구주변의친구들에게소식을전달하기로약속했다. '.repeat(16);
+    const turns = [
+      { role: 'user', memo: 'm3-c0', removable: true, content: 'Start' },
+      { role: 'assistant', memo: 'm3-a0', removable: true, content: 'Moved.' },
+      { role: 'user', memo: 'm3-c1', removable: true, content: 'Continue.' },
+      { role: 'assistant', memo: 'm3-a1', removable: true, content: 'Arrived.' },
+      { role: 'user', memo: 'm3-c2', removable: true, content: 'Look around.' },
+    ];
+    const cfg = {
+      ...DEFAULT_SETTINGS,
+      dynamicLorebookIsolation: false,
+      tailOptimizationEnabled: false,
+      adaptiveTailRefinement: false,
+      debugLogging: true,
+      maxDeltaTokens: 1600,
+    };
+    const directL4 = async ({ hunks }) => ({
+      ok: true,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.95,
+        boundaryLevel: h.candidates.some((c) => c.level === 'L4_message')
+          ? 'L4_message'
+          : h.candidates.some((c) => c.level === 'L2_section')
+            ? 'L2_section'
+            : h.candidates.at(-1)?.level || 'L4_message',
+        boundaryConfidence: 0.95,
+        sourceCategory: 'memory_summary',
+        sourceConfidence: 0.95,
+        contradictionProb: 0.05,
+        strongOverrideWarning: false,
+        severeContradiction: false,
+        priorityScore: 1,
+      })),
+      raw: {},
+      model: 'mock-jev',
+      provider: 'openrouter',
+      latencyMs: 5,
+      inputTokens: 100,
+      costUsd: 0,
+    });
+    const plainMultiline = (name, loc) =>
+      `Character: ${name}\n` +
+      '북부시장거리에서일어났던사건을조사하고도서관으로돌아갔다. '.repeat(16) +
+      `\n\nThey just arrived in ${loc}.\nCurrent location: ${loc}\n\n` +
+      '다음날에는항구주변의친구들에게소식을전달하기로약속했다. '.repeat(16);
+    const bracketMultiline = (name, loc) =>
+      `[${name}]\n` +
+      '북부시장거리에서일어났던사건을조사하고도서관으로돌아갔다. '.repeat(16) +
+      `\n\nThey just arrived in ${loc}.\nCurrent location: ${loc}\n\n` +
+      '다음날에는항구주변의친구들에게소식을전달하기로약속했다. '.repeat(16);
+    for (const [label, memFn] of [
+      ['plain', (eLoc, tLoc) => `${plainEntry('Elara', eLoc)}\n\n${plainEntry('Tobias', tLoc)}`],
+      ['bracket', (eLoc, tLoc) => `${bracketEntry('Elara', eLoc)}\n\n${bracketEntry('Tobias', tLoc)}`],
+      ['plain-multiline', (eLoc, tLoc) => `${plainMultiline('Elara', eLoc)}\n\n${plainMultiline('Tobias', tLoc)}`],
+      ['bracket-multiline', (eLoc, tLoc) => `${bracketMultiline('Elara', eLoc)}\n\n${bracketMultiline('Tobias', tLoc)}`],
+      ['shared-party-heading', (eLoc, tLoc) => `## Party\n${bracketMultiline('Elara', eLoc)}\n\n${bracketMultiline('Tobias', tLoc)}`],
+    ]) {
+      let prev = null;
+      for (const [turnIdx, eLoc, tLoc] of [
+        [0, 'Harbor', 'River Docks'],
+        [1, 'Silverwood Keep', 'River Docks'],
+        [2, 'Silverwood Keep', 'Northgate'],
+      ]) {
+        const chat = turns.slice(0, turnIdx * 2 + 1);
+        const ids = new Set(chat.map((m) => m.memo));
+        prev = await processRequestTurn({
+          scopeKey: `audit-m3-${label}`,
+          currRawMessages: [baseSys, { role: 'system', content: memFn(eLoc, tLoc) }, ...chat],
+          prevScopeState: prev?.nextScopeState || null,
+          chatMessageIds: ids,
+          chatMeta: { storeMessageCount: chat.length, allChatIds: ids, disabledChatIds: new Set() },
+          settings: cfg,
+          apiKey: 'sk-or-v1-test',
+          evaluateJevFn: directL4,
+          nowMs: (turnIdx + 1) * 1000,
+        });
+      }
+      assert.equal(prev.outcome, 'auto_rebase', `${label}: must safely rebase instead of dropping attribution`);
+      assert.equal(prev.reason, 'delta_tokens_limit_projected', `${label}`);
+      assert.equal(prev.diag?.budgetTightenedCount, undefined, `${label}`);
+    }
+  }
+});
+
+test('v0.7.19-C2: cutoffDiag.transition and assembledOverBudget emit accurately under debugLogging', async () => {
+  const sys = { role: 'system', content: 'SYSTEM RULES '.repeat(60) };
+  const makeMsg = (role, memo, text) => ({ role, memo, content: text });
+  const hist = [];
+  for (let i = 1; i <= 20; i++) {
+    hist.push(makeMsg(i % 2 === 1 ? 'user' : 'assistant', `m${i}`, `Message ${i}: ${'word '.repeat(500)}`));
+  }
+  const active = makeMsg('user', 'm21', 'Active question');
+  const ids = new Set([...hist.map((m) => m.memo), 'm21']);
+  const meta = {
+    storeMessageCount: ids.size,
+    allChatIds: ids,
+    disabledChatIds: new Set(),
+    recentTexts: [],
+  };
+  const msgs = [sys, ...hist, active];
+  const fullTok = historyTokens(msgs);
+
+  // 1) Activated transition when over budget (keep rawSize <= budget * 1.15 so it is not reactive_only).
+  const activeBudget = Math.floor(fullTok * 0.9);
+  const act = projectHistory(msgs, msgs, null, ids, meta, activeBudget, true, 'h1', true, 4);
+  assert.equal(act.cutoffDiag?.transition, 'activated');
+
+  // 2) Retained transition on same input with existing anchor (when cutoffDiag is emitted).
+  const ret = projectHistory(msgs, msgs, act.state, ids, meta, activeBudget, true, 'h1', true, 4);
+  if (ret.cutoffDiag) assert.equal(ret.cutoffDiag.transition, 'retained');
+
+  // 3) Cleared transition when feature is disabled with existing anchor.
+  const clr = projectHistory(msgs, msgs, act.state, ids, meta, activeBudget, false, 'h2', true, 4);
+  assert.equal(clr.cutoffDiag?.transition, 'cleared');
+
+  // 4) assembledOverBudget emitted only when debugLogging is true AND outTokens > hostContextBudget.
+  const smallBudget = Math.floor(fullTok * 0.4);
+  const cfgDebug = { ...DEFAULT_SETTINGS, debugLogging: true, historyCutoffEnabled: false };
+  const overRes = await processRequestTurn({
+    scopeKey: 'c2-over',
+    currRawMessages: msgs,
+    prevScopeState: null,
+    hostContextBudget: smallBudget,
+    chatMessageIds: ids,
+    chatMeta: meta,
+    settings: cfgDebug,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  assert.ok(overRes.diag.assembledOverBudget > 0);
+  assert.equal(overRes.diag.assembledOverBudget, historyTokens(overRes.messages) - smallBudget);
+
+  const underRes = await processRequestTurn({
+    scopeKey: 'c2-under',
+    currRawMessages: msgs,
+    prevScopeState: null,
+    hostContextBudget: fullTok + 50000,
+    chatMessageIds: ids,
+    chatMeta: meta,
+    settings: cfgDebug,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(underRes.diag.assembledOverBudget, undefined);
+
+  const noDebugRes = await processRequestTurn({
+    scopeKey: 'c2-nodebug',
+    currRawMessages: msgs,
+    prevScopeState: null,
+    hostContextBudget: smallBudget,
+    chatMessageIds: ids,
+    chatMeta: meta,
+    settings: { ...cfgDebug, debugLogging: false },
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 3000,
+  });
+  assert.equal(noDebugRes.diag?.assembledOverBudget, undefined);
 });
 
 

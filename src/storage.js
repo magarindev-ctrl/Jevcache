@@ -13,10 +13,21 @@ const MAX_WIRE_SNAPSHOTS = 16;
 const MAX_WIRE_SNAPSHOT_ENTRY_BYTES = 64 * 1024;
 const STR_POOL_KEY = '__jevStrPool';
 const STR_REF_KEY = '__jevStrRef';
+const STR_PATCH_KEY = '__jevStrPatch';
 const STR_POOL_MIN_LEN = 256;
+const STR_PATCH_MIN_LEN = 4096;
+const STR_PATCH_MIN_SAVING = 1024;
+const MAX_PATCH_BASES = 64;
 const MAX_SCOPE_BYTES = 4 * 1024 * 1024;
 const MAX_MEM_FALLBACK_SCOPES = 4;
+const MAX_MEM_FALLBACK_SCOPE_BYTES = 12 * 1024 * 1024;
+const MAX_MEM_FALLBACK_TOTAL_BYTES = 16 * 1024 * 1024;
+const MAX_STALE_DISK_CUTOFFS = MAX_SCOPES * 4;
 const EXPAND_FAIL = Symbol('expand_fail');
+
+function serializedBytes(obj) {
+  return utf8ByteLength(JSON.stringify(obj));
+}
 
 function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -67,10 +78,17 @@ function deepCloneValue(value) {
   return out;
 }
 
-function compactScopePayload(payload) {
+function compactScopePayload(payload, options = {}) {
   if (!isPlainObject(payload)) return payload;
-  if (hasOwn(payload, STR_POOL_KEY) || hasOwn(payload, STR_REF_KEY)) return payload;
+  if (
+    hasOwn(payload, STR_POOL_KEY) ||
+    hasOwn(payload, STR_REF_KEY) ||
+    hasOwn(payload, STR_PATCH_KEY)
+  ) {
+    return payload;
+  }
 
+  const enablePatch = Boolean(options?.enablePatch);
   const counts = new Map();
   let hasCollision = false;
 
@@ -91,7 +109,11 @@ function compactScopePayload(payload) {
       return;
     }
     if (!isPlainObject(node)) return;
-    if (hasOwn(node, STR_POOL_KEY) || hasOwn(node, STR_REF_KEY)) {
+    if (
+      hasOwn(node, STR_POOL_KEY) ||
+      hasOwn(node, STR_REF_KEY) ||
+      hasOwn(node, STR_PATCH_KEY)
+    ) {
       hasCollision = true;
       return;
     }
@@ -118,12 +140,87 @@ function compactScopePayload(payload) {
       pool.push(str);
     }
   }
-  if (pool.length === 0) return payload;
+
+  const patchMap = new Map();
+  if (enablePatch) {
+    const largeStrings = [];
+    for (const str of counts.keys()) {
+      if (str.length >= STR_PATCH_MIN_LEN) {
+        largeStrings.push(str);
+      }
+    }
+    largeStrings.sort((a, b) => b.length - a.length);
+
+    const candidateBases = [];
+    const candidateBaseSet = new Set();
+    for (const str of pool) {
+      if (str.length >= STR_PATCH_MIN_LEN && !candidateBaseSet.has(str)) {
+        candidateBaseSet.add(str);
+        candidateBases.push(str);
+        if (candidateBases.length >= MAX_PATCH_BASES) break;
+      }
+    }
+    if (candidateBases.length < MAX_PATCH_BASES) {
+      for (const str of largeStrings) {
+        if (!candidateBaseSet.has(str)) {
+          candidateBaseSet.add(str);
+          candidateBases.push(str);
+          if (candidateBases.length >= MAX_PATCH_BASES) break;
+        }
+      }
+    }
+
+    const patchBases = new Set();
+    for (const s of largeStrings) {
+      if (poolIndex.has(s) || patchBases.has(s)) continue;
+      const head = s.slice(0, 64);
+      const tail = s.slice(-64);
+      let best = null;
+      let bestMidLen = Infinity;
+      for (let i = 0; i < candidateBases.length; i += 1) {
+        const base = candidateBases[i];
+        if (base === s || patchMap.has(base)) continue;
+        if (base.slice(0, 64) !== head && base.slice(-64) !== tail) continue;
+        const minLen = Math.min(base.length, s.length);
+        let p = 0;
+        while (p < minLen && base.charCodeAt(p) === s.charCodeAt(p)) p += 1;
+        let q = 0;
+        const rem = minLen - p;
+        while (
+          q < rem &&
+          base.charCodeAt(base.length - 1 - q) === s.charCodeAt(s.length - 1 - q)
+        ) {
+          q += 1;
+        }
+        const midLen = s.length - p - q;
+        if (p + q < s.length * 0.5 || s.length - midLen < STR_PATCH_MIN_SAVING) continue;
+        if (midLen < bestMidLen) {
+          bestMidLen = midLen;
+          best = { base, p, q };
+        }
+      }
+      if (best) {
+        let baseIdx = poolIndex.get(best.base);
+        if (baseIdx === undefined) {
+          baseIdx = pool.length;
+          poolIndex.set(best.base, baseIdx);
+          pool.push(best.base);
+        }
+        patchBases.add(best.base);
+        patchMap.set(s, [baseIdx, best.p, best.q, s.slice(best.p, s.length - best.q)]);
+      }
+    }
+  }
+
+  if (pool.length === 0 && patchMap.size === 0) return payload;
 
   const replace = (node) => {
     if (typeof node === 'string') {
       const idx = poolIndex.get(node);
-      return idx !== undefined ? { [STR_REF_KEY]: idx } : node;
+      if (idx !== undefined) return { [STR_REF_KEY]: idx };
+      const patch = patchMap.get(node);
+      if (patch !== undefined) return { [STR_PATCH_KEY]: patch };
+      return node;
     }
     if (!node || typeof node !== 'object') return node;
     if (Array.isArray(node)) {
@@ -184,6 +281,28 @@ function expandScopePayload(data) {
         return EXPAND_FAIL;
       }
       return pool[idx];
+    }
+    if (keys.length === 1 && keys[0] === STR_PATCH_KEY) {
+      const tuple = node[STR_PATCH_KEY];
+      if (!Array.isArray(tuple) || tuple.length !== 4) {
+        return EXPAND_FAIL;
+      }
+      const [idx, p, q, mid] = tuple;
+      if (
+        !Number.isInteger(idx) ||
+        idx < 0 ||
+        idx >= pool.length ||
+        !Number.isInteger(p) ||
+        p < 0 ||
+        !Number.isInteger(q) ||
+        q < 0 ||
+        typeof mid !== 'string' ||
+        p + q > pool[idx].length
+      ) {
+        return EXPAND_FAIL;
+      }
+      const base = pool[idx];
+      return base.slice(0, p) + mid + (q > 0 ? base.slice(base.length - q) : '');
     }
     const out = {};
     for (let i = 0; i < keys.length; i += 1) {
@@ -307,6 +426,7 @@ export function createStorage(api) {
   const memPlugin = createMemoryDriver();
   const memBeforeLastTurn = new Map();
   const memScopeFallback = new Map();
+  const staleDiskCutoffByKey = new Map();
   const scopeDiagByKey = new Map();
   const skippedScopes = new Map();
   let lastSaveScopeKey = null;
@@ -346,17 +466,75 @@ export function createStorage(api) {
     }
   }
 
-  function setMemScopeFallback(scopeKey, updatedAt, payload, diskCleanupFailed = false) {
+  function setStaleDiskCutoff(scopeKey, iso) {
+    if (!scopeKey || typeof iso !== 'string' || !iso) return;
+    const prev = staleDiskCutoffByKey.get(scopeKey);
+    const next = prev && prev > iso ? prev : iso;
+    staleDiskCutoffByKey.delete(scopeKey);
+    staleDiskCutoffByKey.set(scopeKey, next);
+    while (staleDiskCutoffByKey.size > MAX_STALE_DISK_CUTOFFS) {
+      staleDiskCutoffByKey.delete(staleDiskCutoffByKey.keys().next().value);
+    }
+  }
+
+  function setMemScopeFallback(
+    scopeKey,
+    updatedAt,
+    payload,
+    diskCleanupFailed = false,
+    precompacted = null
+  ) {
+    let compactObj;
+    let bytes;
+    if (precompacted && precompacted.payload !== undefined && Number.isFinite(precompacted.bytes)) {
+      compactObj = precompacted.payload;
+      bytes = precompacted.bytes;
+    } else {
+      compactObj = compactScopePayload(payload, { enablePatch: true });
+      bytes = serializedBytes(compactObj);
+    }
+    if (bytes > MAX_MEM_FALLBACK_SCOPE_BYTES) {
+      memScopeFallback.delete(scopeKey);
+      return false;
+    }
     memScopeFallback.delete(scopeKey);
     memScopeFallback.set(scopeKey, {
       updatedAt,
-      payload: deepCloneValue(payload),
+      payload: deepCloneValue(compactObj),
       diskCleanupFailed: Boolean(diskCleanupFailed),
+      bytes,
     });
-    while (memScopeFallback.size > MAX_MEM_FALLBACK_SCOPES) {
-      const oldestKey = memScopeFallback.keys().next().value;
-      memScopeFallback.delete(oldestKey);
+    let totalBytes = 0;
+    for (const entry of memScopeFallback.values()) {
+      totalBytes += entry.bytes || 0;
     }
+    let evictedAny = false;
+    while (
+      memScopeFallback.size > MAX_MEM_FALLBACK_SCOPES ||
+      (memScopeFallback.size > 1 && totalBytes > MAX_MEM_FALLBACK_TOTAL_BYTES)
+    ) {
+      const oldestKey = memScopeFallback.keys().next().value;
+      const oldest = memScopeFallback.get(oldestKey);
+      totalBytes -= oldest?.bytes || 0;
+      memScopeFallback.delete(oldestKey);
+      if (skippedScopes.delete(oldestKey)) evictedAny = true;
+    }
+    if (evictedAny) syncScopeSkipped();
+    return true;
+  }
+
+  function readMemScopeFallback(scopeKey) {
+    const fb = memScopeFallback.get(scopeKey);
+    if (!fb) return null;
+    memScopeFallback.delete(scopeKey);
+    memScopeFallback.set(scopeKey, fb);
+    const expanded = expandScopePayload(deepCloneValue(fb.payload));
+    if (!expanded) {
+      memScopeFallback.delete(scopeKey);
+      if (skippedScopes.delete(scopeKey)) syncScopeSkipped();
+      return null;
+    }
+    return { expanded, fb };
   }
 
   function recordScopeDiag(scopeKey, patch) {
@@ -576,23 +754,24 @@ export function createStorage(api) {
       if (!scopeKey) return null;
       const preReadEntry = memBeforeLastTurn.get(scopeKey);
       const preReadFallback = memScopeFallback.get(scopeKey);
+      const preReadSkipped = skippedScopes.get(scopeKey);
       let data;
       try {
         data = await readLocalJson(scopeStorageKey(scopeKey), null);
       } catch (err) {
-        const fb = memScopeFallback.get(scopeKey);
-        if (fb) {
+        const hit = readMemScopeFallback(scopeKey);
+        if (hit) {
           recordScopeDiag(scopeKey, { read: 'read_error_mem_fallback' });
-          return deepCloneValue(fb.payload);
+          return hit.expanded;
         }
         recordScopeDiag(scopeKey, { read: 'read_error' });
         throw err;
       }
       if (data == null) {
-        const fb = memScopeFallback.get(scopeKey);
-        if (fb) {
+        const hit = readMemScopeFallback(scopeKey);
+        if (hit) {
           recordScopeDiag(scopeKey, { read: 'mem_fallback' });
-          return deepCloneValue(fb.payload);
+          return hit.expanded;
         }
         recordScopeDiag(scopeKey, { read: 'missing' });
         return null;
@@ -610,17 +789,34 @@ export function createStorage(api) {
         recordScopeDiag(scopeKey, { read: 'expand_failed' });
         return null;
       }
+      const staleCutoff = staleDiskCutoffByKey.get(scopeKey);
       const curFallback = memScopeFallback.get(scopeKey);
-      if (
-        curFallback &&
-        curFallback.diskCleanupFailed &&
-        String(expanded.updatedAt || '') < String(curFallback.updatedAt || '')
-      ) {
-        recordScopeDiag(scopeKey, { read: 'mem_fallback' });
-        return deepCloneValue(curFallback.payload);
+      const diskTooOld =
+        Boolean(staleCutoff && String(expanded.updatedAt || '') < staleCutoff) ||
+        Boolean(
+          curFallback &&
+            curFallback.diskCleanupFailed &&
+            String(expanded.updatedAt || '') < String(curFallback.updatedAt || '')
+        );
+      if (diskTooOld) {
+        const hit = readMemScopeFallback(scopeKey);
+        if (hit) {
+          recordScopeDiag(scopeKey, { read: 'mem_fallback' });
+          return hit.expanded;
+        }
+        recordScopeDiag(scopeKey, { read: 'stale_disk_ignored' });
+        return null;
       }
+      staleDiskCutoffByKey.delete(scopeKey);
       if (curFallback === preReadFallback) {
         memScopeFallback.delete(scopeKey);
+      }
+      if (
+        preReadSkipped !== undefined &&
+        skippedScopes.get(scopeKey) === preReadSkipped &&
+        skippedScopes.delete(scopeKey)
+      ) {
+        syncScopeSkipped();
       }
       recordScopeDiag(scopeKey, { read: 'disk' });
       if (expanded.beforeLastTurn == null) {
@@ -648,7 +844,8 @@ export function createStorage(api) {
         const nowIso = new Date(nowMs).toISOString();
         const origBeforeLastTurn = state.beforeLastTurn != null ? state.beforeLastTurn : null;
         let strippedBeforeLastTurn = false;
-        const logicalPayload = { ...state, scopeKey, updatedAt: nowIso };
+        const origLogicalPayload = { ...state, scopeKey, updatedAt: nowIso };
+        const logicalPayload = { ...origLogicalPayload };
         let diskSource = logicalPayload;
         let diskPayload = compactScopePayload(diskSource);
         let index;
@@ -663,26 +860,70 @@ export function createStorage(api) {
             ? { ...index.scopes }
             : {};
 
-        const tooLarge = (obj) => utf8ByteLength(JSON.stringify(obj)) > MAX_SCOPE_BYTES;
-        if (tooLarge(diskPayload)) {
-          if (logicalPayload.beforeLastTurn != null) {
+        const targetKey = scopeStorageKey(scopeKey);
+        const cleanupDiskBeforeFallback = async () => {
+          let removed = false;
+          try {
+            removed = await removeLocalKey(targetKey);
+          } catch {
+            removed = false;
+          }
+          if (removed) {
+            staleDiskCutoffByKey.delete(scopeKey);
+            delete scopes[scopeKey];
+            await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes }).catch(() => {});
+          } else {
+            setStaleDiskCutoff(scopeKey, nowIso);
+          }
+          return removed;
+        };
+
+        const handleOversizedScope = async (
+          fullCompact,
+          fullBytes,
+          strippedCompact = null,
+          strippedBytes = Infinity
+        ) => {
+          const removed = await cleanupDiskBeforeFallback();
+          memBeforeLastTurn.delete(scopeKey);
+          let chosen = null;
+          if (fullCompact && fullBytes <= MAX_MEM_FALLBACK_SCOPE_BYTES) {
+            chosen = { payload: fullCompact, bytes: fullBytes };
+          } else if (strippedCompact && strippedBytes <= MAX_MEM_FALLBACK_SCOPE_BYTES) {
+            chosen = { payload: strippedCompact, bytes: strippedBytes };
+          }
+          if (chosen && setMemScopeFallback(scopeKey, nowIso, null, !removed, chosen)) {
+            skippedScopes.set(scopeKey, 'oversized_mem_fallback');
+            syncScopeSkipped();
+            recordScopeDiag(scopeKey, { save: 'oversized_mem_fallback' });
+            return null;
+          }
+          skippedScopes.set(scopeKey, 'oversized_skip');
+          syncScopeSkipped();
+          recordScopeDiag(scopeKey, { save: 'oversized_skip' });
+          memScopeFallback.delete(scopeKey);
+          return null;
+        };
+
+        let diskBytes = serializedBytes(diskPayload);
+        if (diskBytes > MAX_SCOPE_BYTES) {
+          const fullCompact = compactScopePayload(origLogicalPayload, { enablePatch: true });
+          const fullBytes = serializedBytes(fullCompact);
+          diskPayload = fullCompact;
+          diskBytes = fullBytes;
+          let strippedCompact = null;
+          let strippedBytes = Infinity;
+          if (diskBytes > MAX_SCOPE_BYTES && origLogicalPayload.beforeLastTurn != null) {
             logicalPayload.beforeLastTurn = null;
             diskSource = logicalPayload;
             strippedBeforeLastTurn = true;
-            diskPayload = compactScopePayload(diskSource);
+            strippedCompact = compactScopePayload(diskSource, { enablePatch: true });
+            strippedBytes = serializedBytes(strippedCompact);
+            diskPayload = strippedCompact;
+            diskBytes = strippedBytes;
           }
-          if (tooLarge(diskPayload)) {
-            skippedScopes.set(scopeKey, 'oversized_skip');
-            syncScopeSkipped();
-            recordScopeDiag(scopeKey, { save: 'oversized_skip' });
-            memBeforeLastTurn.delete(scopeKey);
-            memScopeFallback.delete(scopeKey);
-            const removed = await removeLocalKey(scopeStorageKey(scopeKey));
-            if (removed) {
-              delete scopes[scopeKey];
-              await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
-            }
-            return null;
+          if (diskBytes > MAX_SCOPE_BYTES) {
+            return handleOversizedScope(fullCompact, fullBytes, strippedCompact, strippedBytes);
           }
         }
 
@@ -691,23 +932,34 @@ export function createStorage(api) {
           turnCount: Array.isArray(logicalPayload.ledger?.turns) ? logicalPayload.ledger.turns.length : 0,
         };
 
-        const targetKey = scopeStorageKey(scopeKey);
         const failSkipWithFallback = async (reason) => {
-          let removed = false;
-          try {
-            removed = await removeLocalKey(targetKey);
-          } catch {
-            removed = false;
+          const removed = await cleanupDiskBeforeFallback();
+          memBeforeLastTurn.delete(scopeKey);
+          const fullCompact = compactScopePayload(origLogicalPayload, { enablePatch: true });
+          const fullBytes = serializedBytes(fullCompact);
+          let chosen = null;
+          if (fullBytes <= MAX_MEM_FALLBACK_SCOPE_BYTES) {
+            chosen = { payload: fullCompact, bytes: fullBytes };
+          } else if (origLogicalPayload.beforeLastTurn != null) {
+            const strippedCompact = compactScopePayload(
+              { ...origLogicalPayload, beforeLastTurn: null },
+              { enablePatch: true }
+            );
+            const strippedBytes = serializedBytes(strippedCompact);
+            if (strippedBytes <= MAX_MEM_FALLBACK_SCOPE_BYTES) {
+              chosen = { payload: strippedCompact, bytes: strippedBytes };
+            }
           }
-          if (removed) {
-            delete scopes[scopeKey];
-            await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes }).catch(() => {});
+          if (!chosen || !setMemScopeFallback(scopeKey, nowIso, null, !removed, chosen)) {
+            memScopeFallback.delete(scopeKey);
+            skippedScopes.set(scopeKey, 'oversized_skip');
+            syncScopeSkipped();
+            recordScopeDiag(scopeKey, { save: 'oversized_skip' });
+            return null;
           }
           skippedScopes.set(scopeKey, `${reason}_mem_fallback`);
           syncScopeSkipped();
           recordScopeDiag(scopeKey, { save: `${reason}_mem_fallback` });
-          memBeforeLastTurn.delete(scopeKey);
-          setMemScopeFallback(scopeKey, nowIso, logicalPayload, !removed);
           return null;
         };
 
@@ -761,9 +1013,19 @@ export function createStorage(api) {
 
         let status = await attemptWrite(diskPayload);
         if (status !== 'ok' && status !== 'superseded' && diskSource.beforeLastTurn != null) {
-          diskSource = { ...logicalPayload, beforeLastTurn: null };
+          diskSource = { ...origLogicalPayload, beforeLastTurn: null };
           strippedBeforeLastTurn = true;
           diskPayload = compactScopePayload(diskSource);
+          let retryBytes = serializedBytes(diskPayload);
+          if (retryBytes > MAX_SCOPE_BYTES) {
+            diskPayload = compactScopePayload(diskSource, { enablePatch: true });
+            retryBytes = serializedBytes(diskPayload);
+          }
+          if (retryBytes > MAX_SCOPE_BYTES) {
+            const fullCompact = compactScopePayload(origLogicalPayload, { enablePatch: true });
+            const fullBytes = serializedBytes(fullCompact);
+            return handleOversizedScope(fullCompact, fullBytes, diskPayload, retryBytes);
+          }
           status = await attemptWrite(diskPayload);
         }
         if (status === 'quota') {
@@ -783,6 +1045,7 @@ export function createStorage(api) {
         }
         if (status === 'superseded') {
           memScopeFallback.delete(scopeKey);
+          staleDiskCutoffByKey.delete(scopeKey);
           memBeforeLastTurn.delete(scopeKey);
           skippedScopes.delete(scopeKey);
           syncScopeSkipped();
@@ -792,6 +1055,7 @@ export function createStorage(api) {
         if (status !== 'ok') return failSkipWithFallback(status);
 
         memScopeFallback.delete(scopeKey);
+        staleDiskCutoffByKey.delete(scopeKey);
         if (strippedBeforeLastTurn && origBeforeLastTurn != null) {
           setMemBeforeLastTurn(scopeKey, nowIso, origBeforeLastTurn);
         } else {
@@ -834,6 +1098,7 @@ export function createStorage(api) {
         }
         memBeforeLastTurn.delete(scopeKey);
         memScopeFallback.delete(scopeKey);
+        staleDiskCutoffByKey.delete(scopeKey);
         scopeDiagByKey.delete(scopeKey);
         skippedScopes.delete(scopeKey);
         syncScopeSkipped();
@@ -885,10 +1150,17 @@ export function createStorage(api) {
           }
           memBeforeLastTurn.delete(k);
           memScopeFallback.delete(k);
+          staleDiskCutoffByKey.delete(k);
           scopeDiagByKey.delete(k);
           skippedScopes.delete(k);
         }
-        for (const map of [memBeforeLastTurn, memScopeFallback, scopeDiagByKey, skippedScopes]) {
+        for (const map of [
+          memBeforeLastTurn,
+          memScopeFallback,
+          staleDiskCutoffByKey,
+          scopeDiagByKey,
+          skippedScopes,
+        ]) {
           for (const k of [...map.keys()]) {
             if (!failedKeys.has(k)) map.delete(k);
           }
@@ -1026,6 +1298,10 @@ export function createStorage(api) {
           throughUpdatedAt: entry.throughUpdatedAt,
           savedAt: Number.isFinite(entry.savedAt) ? entry.savedAt : Date.now(),
           snap: compactSnap,
+          ...(Number.isInteger(entry.emittedDiffSeg) && entry.emittedDiffSeg > 0
+            ? { emittedDiffSeg: entry.emittedDiffSeg }
+            : {}),
+          ...(entry.bridgedZero ? { bridgedZero: true } : {}),
         };
         if (utf8ByteLength(JSON.stringify(rec)) > MAX_WIRE_SNAPSHOT_ENTRY_BYTES) {
           await deleteWireSnapshotInternal(scopeKey);
