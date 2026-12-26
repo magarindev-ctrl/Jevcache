@@ -1211,7 +1211,12 @@ function evaluateMovingCardContinuity(prevText, currText) {
 // Cards immediately before the active turn can move as new chat arrives.
 // Match in order within the two gaps between partitioned chat turns.
 function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0, missDiag = null, opts = {}) {
-  const { prevLastHidden = false, hasPreservedHidden = false, chatIdToIndex = null } = opts;
+  const {
+    prevLastHidden = false,
+    hasPreservedHidden = false,
+    chatIdToIndex = null,
+    reconciledLeadingRange = null,
+  } = opts;
   const a = prev.part.chatIndices;
   const b = curr.part.chatIndices;
   const hasOmittedTurnBetween = (zone, idxA, idxB) => {
@@ -1228,7 +1233,8 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0, mis
     prev, curr, foundIdx, chatMessageIds, gap1Delta,
     (a.at(-2) ?? -1) + 1, prev.part.chatEnd,
     Math.max(foundIdx, b.at(-2) ?? -1) + 1, curr.part.chatEnd,
-    missDiag
+    missDiag,
+    reconciledLeadingRange
   );
   const betweenTurns = (zone, indices, allowAdjacentAssistants = false) => {
     const prevRole = zone.prefixMessages[indices.at(-3)]?.role;
@@ -1251,13 +1257,14 @@ function matchMovingCards(prev, curr, foundIdx, chatMessageIds, omitted = 0, mis
     pairs.push(...matchCardGap(
       prev, curr, foundIdx, chatMessageIds, gap2Delta,
       a.at(-3) + 1, a.at(-2), b.at(-3) + 1, b.at(-2),
-      missDiag
+      missDiag,
+      reconciledLeadingRange
     ));
   }
   return pairs;
 }
 
-function matchCardGap(prev, curr, foundIdx, chatMessageIds, stationaryDelta, prevStart, prevEnd, currStart, end, missDiag = null) {
+function matchCardGap(prev, curr, foundIdx, chatMessageIds, stationaryDelta, prevStart, prevEnd, currStart, end, missDiag = null, reconciledLeadingRange = null) {
   // Only treat an index inside the retained overlap (< foundIdx) as stationary.
   const stationary = (i) => {
     if (!Number.isInteger(stationaryDelta)) return null;
@@ -1388,11 +1395,19 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, stationaryDelta, pre
     const prevMsg = prev.prefixMessages[prevIdx];
     const fp = messageFingerprint(prevMsg);
     const stamp = cacheStamp(prevMsg);
+    const strictReconciledIdentity = Boolean(
+      reconciledLeadingRange &&
+        prevIdx >= reconciledLeadingRange.start &&
+        prevIdx < reconciledLeadingRange.end
+    );
     const matches = (m) =>
       m &&
       !hasDistinctLiveChatUuids(prevMsg, m, chatMessageIds) &&
       messageFingerprint(m) === fp &&
-      cacheStamp(m) === stamp;
+      cacheStamp(m) === stamp &&
+      (!strictReconciledIdentity ||
+        ((m.name ?? null) === (prevMsg.name ?? null) &&
+          (m.memo ?? null) === (prevMsg.memo ?? null)));
     if (matches(stationary(prevIdx))) {
       if (missDiag) skippedStationary.add(prevIdx);
       continue;
@@ -1467,6 +1482,74 @@ function matchCardGap(prev, curr, foundIdx, chatMessageIds, stationaryDelta, pre
       shiftedTailOffset: curr.part.chatEnd - currIdx,
       ...(precomputedRawHunks ? { precomputedRawHunks, viaContinuityFallback } : {}),
     });
+  }
+  if (reconciledLeadingRange && reconciledLeadingRange.end > reconciledLeadingRange.start) {
+    const rStart = Math.max(prevStart, reconciledLeadingRange.start);
+    const rEnd = Math.min(prevEnd, reconciledLeadingRange.end);
+    if (rEnd > rStart) {
+      const usedPrev = new Set(pairs.map((p) => p.prevIdx));
+      const usedCurr = new Set(pairs.map((p) => p.currIdx));
+      const eligibleCard = (m) =>
+        Boolean(
+          m &&
+            typeof m.content === 'string' &&
+            m.content.length >= MIN_ROLLING_CARD_CHARS &&
+            !chatMessageIds.has(m.memo) &&
+            !(m.removable === true && !isRemovableMemoryCard(m)) &&
+            !hasMultimodal(m)
+        );
+      const prevCandidates = [];
+      for (let prevIdx = rStart; prevIdx < rEnd; prevIdx++) {
+        if (usedPrev.has(prevIdx)) continue;
+        const pm = prev.prefixMessages[prevIdx];
+        if (!eligibleCard(pm)) continue;
+        if (stationary(prevIdx)?.content === pm.content) continue;
+        prevCandidates.push(prevIdx);
+      }
+      const currCandidates = [];
+      for (let currIdx = currStart; currIdx < end; currIdx++) {
+        if (usedCurr.has(currIdx)) continue;
+        const cm = curr.prefixMessages[currIdx];
+        if (!eligibleCard(cm)) continue;
+        currCandidates.push(currIdx);
+      }
+      const matchesByPrev = new Map();
+      const prevHitsByCurr = new Map();
+      for (const prevIdx of prevCandidates) {
+        const pm = prev.prefixMessages[prevIdx];
+        const pStamp = cacheStamp(pm);
+        const hits = [];
+        for (const currIdx of currCandidates) {
+          const cm = curr.prefixMessages[currIdx];
+          if (
+            cm.role !== pm.role ||
+            (cm.name ?? null) !== (pm.name ?? null) ||
+            (cm.memo ?? null) !== (pm.memo ?? null) ||
+            cacheStamp(cm) !== pStamp ||
+            hasDistinctLiveChatUuids(pm, cm, chatMessageIds)
+          ) {
+            continue;
+          }
+          const continuity = evaluateMovingCardContinuity(pm.content, cm.content);
+          if (!continuity) continue;
+          hits.push({ currIdx, cm, continuity });
+          prevHitsByCurr.set(currIdx, (prevHitsByCurr.get(currIdx) || 0) + 1);
+        }
+        if (hits.length === 1) matchesByPrev.set(prevIdx, hits[0]);
+      }
+      for (const [prevIdx, hit] of matchesByPrev.entries()) {
+        if (prevHitsByCurr.get(hit.currIdx) !== 1) continue;
+        pairs.push({
+          prevIdx,
+          currIdx: hit.currIdx,
+          prevMsg: prev.prefixMessages[prevIdx],
+          currMsg: hit.cm,
+          shiftedTailOffset: curr.part.chatEnd - hit.currIdx,
+          precomputedRawHunks: hit.continuity.rawTextHunks,
+          viaContinuityFallback: true,
+        });
+      }
+    }
   }
   if (missDiag) recordMissDiag(before, after, skippedStationary, skippedHalfPrefix);
   return pairs;
@@ -2205,6 +2288,17 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       ? options.postCountOverride
       : null;
   const isSlidingWindow = frontTrimmedIds.size > 0;
+  const reconciledLeadingRange =
+    options.reconciledLeadingRange &&
+    Number.isInteger(options.reconciledLeadingRange.start) &&
+    Number.isInteger(options.reconciledLeadingRange.end) &&
+    options.reconciledLeadingRange.end > options.reconciledLeadingRange.start
+      ? options.reconciledLeadingRange
+      : null;
+  const reconciledInteriorFpSet =
+    Array.isArray(options.reconciledInteriorFps) && options.reconciledInteriorFps.length > 0
+      ? new Set(options.reconciledInteriorFps.filter(Boolean))
+      : null;
 
   const prevZone = extractPrefixZone(
     prevRawMessages,
@@ -2349,6 +2443,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
               prevLastHidden,
               hasPreservedHidden: Boolean(options.hasPreservedHiddenUsers),
               chatIdToIndex: options.chatMeta?.chatIdToIndex || null,
+              reconciledLeadingRange,
             }
           );
           shiftedTailInPrefix = shiftedTailPairs.length;
@@ -2459,6 +2554,23 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         alignments, prevCompareEntries, currCompareEntries, prevZone.part, currZone.part, chatMessageIds
       )
     : { interiorMovedExact: 0, interiorMovedEdited: 0 };
+  let reconciledLeadingFullyPaired = false;
+  if (!isSlidingWindow && anchoredPrevLastChat && reconciledLeadingRange && !hasShiftedInsert) {
+    const movedByPrev = new Map(shiftedTailPairs.map((p) => [p.prevIdx, p]));
+    reconciledLeadingFullyPaired = true;
+    for (let idx = reconciledLeadingRange.start; idx < reconciledLeadingRange.end; idx++) {
+      const pair = movedByPrev.get(idx);
+      if (
+        !pair ||
+        (pair.prevMsg?.name ?? null) !== (pair.currMsg?.name ?? null) ||
+        (pair.prevMsg?.memo ?? null) !== (pair.currMsg?.memo ?? null)
+      ) {
+        reconciledLeadingFullyPaired = false;
+        break;
+      }
+    }
+  }
+
   const preChatMovedToChat =
     !isSlidingWindow && anchoredPrevLastChat && !hasShiftedInsert
       ? detectPreChatCardsMovedToChat({
@@ -2474,6 +2586,25 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
   const hunks = [];
   let changedChars = 0;
   let multimodalPenaltyCount = 0;
+  const reconciledPairedCurrFps = [];
+  const prevFrozenPreChatEnd =
+    Number.isInteger(options.prevFrozenPreChatEnd) && options.prevFrozenPreChatEnd >= 0
+      ? options.prevFrozenPreChatEnd
+      : prevZone.preChatMessages.length;
+  const isReconciledPrevCard = (origPrevIdx, prevMsg) => {
+    if (!prevMsg || isJevcacheSyntheticMessage(prevMsg)) return false;
+    if (
+      reconciledLeadingRange &&
+      origPrevIdx >= reconciledLeadingRange.start &&
+      origPrevIdx < reconciledLeadingRange.end
+    ) {
+      return true;
+    }
+    if (origPrevIdx < prevFrozenPreChatEnd) return false;
+    return Boolean(
+      reconciledInteriorFpSet && reconciledInteriorFpSet.has(messageFingerprint(prevMsg))
+    );
+  };
 
   for (const pair of alignments) {
     if (pair.kind === 'same') continue;
@@ -2538,9 +2669,11 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       const removedTag = findEnclosingXmlBlocks(trimmed, 0, trimmed.length)[0]?.tag || null;
       const removedHeading =
         findEnclosingMarkdownSections(trimmed, 0, trimmed.length)[0]?.heading || null;
+      const fromReconciledLeading = !isSlidingWindow && isReconciledPrevCard(origPrevIdx, msg);
       hunks.push({
         id: `msg_${origPrevIdx}_removed_${hunks.length}`,
         changeKind: 'removed',
+        ...(fromReconciledLeading ? { fromReconciledLeading: true } : {}),
         messageIndex: origPrevIdx,
         inPreChat: origPrevIdx < prevZone.preChatMessages.length,
         role: msg.role || 'system',
@@ -2571,6 +2704,10 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     const currMsg = currEntry.msg;
     const origPrevIdx = prevEntry.origIdx;
     const origCurrIdx = currEntry.origIdx;
+    const fromReconciledLeading = !isSlidingWindow && isReconciledPrevCard(origPrevIdx, prevMsg);
+    if (fromReconciledLeading && currMsg) {
+      reconciledPairedCurrFps.push(messageFingerprint(currMsg));
+    }
 
     // Account for multimodal attachment changes even when text also changed.
     const prevText = String(prevMsg?.content || '');
@@ -2672,6 +2809,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         messageIndex: origCurrIdx,
         prevMessageIndex: origPrevIdx,
         inPreChat: origCurrIdx < currZone.preChatMessages.length,
+        ...(fromReconciledLeading ? { fromReconciledLeading: true } : {}),
         role: currMsg.role || 'system',
         memo: currMsg.memo || null,
         beforeText: th.beforeText,
@@ -2706,6 +2844,10 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       ? shiftedTailPairs.filter((sp) => sp.viaContinuityFallback).length
       : 0;
   for (const sp of shiftedTailPairs) {
+    const fromReconciledLeading = !isSlidingWindow && isReconciledPrevCard(sp.prevIdx, sp.prevMsg);
+    if (fromReconciledLeading && sp.currMsg) {
+      reconciledPairedCurrFps.push(messageFingerprint(sp.currMsg));
+    }
     if (messageFingerprint(sp.prevMsg) === messageFingerprint(sp.currMsg)) continue;
     const prevText = String(sp.prevMsg?.content || '');
     const currText = String(sp.currMsg?.content || '');
@@ -2816,6 +2958,7 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
         inPreChat: false,
         isFrozenTailSlot: isLargeRolling,
         shiftedPrefixTailOffset: sp.shiftedTailOffset,
+        ...(fromReconciledLeading ? { fromReconciledLeading: true } : {}),
         bLineStart: th.bLineStart,
         role: sp.currMsg.role || 'user',
         memo: sp.currMsg.memo || null,
@@ -2864,6 +3007,8 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
     changeRatio: changedChars / totalPrevChars,
     slidingWindow: isSlidingWindow,
     shiftedTailInPrefix,
+    reconciledLeadingFullyPaired,
+    reconciledPairedCurrFps,
     continuityFallbackMatched,
     hasShiftedInsert,
     interiorMovedExact,

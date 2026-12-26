@@ -724,6 +724,7 @@ function buildInvalidatedChapterDiag(ledger, chatMeta, prevStoreCount, currStore
       : null;
   return {
     source: 'invalidated_chapter_anchor',
+    subreason: 'chapter_invalidated',
     storeDelta,
     missingCount,
     disabledCount,
@@ -746,6 +747,7 @@ function buildPreservedHiddenDeleteDiag(prevState, chatMeta) {
       : null;
   return {
     source: 'preserved_hidden_user',
+    subreason: 'hidden_user_deleted',
     storeDelta,
     missingCount,
     disabledCount,
@@ -805,6 +807,35 @@ function hasInvalidatedChapterAnchor(ledger, chatMeta) {
  * Once a turn is marked `pinnedToPrefix`, it stays at its exact chronological prefix position
  * for the rest of the Epoch so Turn 1..K deltas remain 100% byte-identical and cacheable.
  */
+function retireReconciledLeadingLedgerItems(ledger) {
+  if (!ledger || !Array.isArray(ledger.turns) || ledger.turns.length === 0) return false;
+  let changed = false;
+  const keptTurns = [];
+  for (const turn of ledger.turns) {
+    const items = Array.isArray(turn?.items) ? turn.items : [];
+    if (!items.some((it) => it?.fromReconciledLeading)) {
+      keptTurns.push(turn);
+      continue;
+    }
+    changed = true;
+    const remaining = items.filter((it) => !it?.fromReconciledLeading);
+    if (remaining.length === 0) continue;
+    const nextText = formatDeltaMarkdown(turn.label, remaining);
+    if (!nextText) continue;
+    keptTurns.push({
+      ...turn,
+      items: remaining,
+      text: nextText,
+      tokens: estimateTokens(nextText),
+    });
+  }
+  if (changed) {
+    ledger.turns = keptTurns;
+    ledger.totalDeltaTokens = keptTurns.reduce((sum, t) => sum + (Number(t?.tokens) || 0), 0);
+  }
+  return changed;
+}
+
 function partitionSlidingLedgerTurns(ledger, activeTurnIds, currentActiveUserId = null) {
   const turns = Array.isArray(ledger?.turns) ? ledger.turns : [];
   const pinnedTurns = [];
@@ -863,6 +894,7 @@ export function evaluatePreJevEpochReset({
   growingShiftBoundary = undefined,
   historyBudgetContext = null,
   unresolvedReconciledSplit = false,
+  reconcileShiftReason = null,
   slidingPreChatMovedToChat = false,
   nowMs = Date.now(),
 }) {
@@ -883,7 +915,11 @@ export function evaluatePreJevEpochReset({
     };
   }
   if (unresolvedReconciledSplit) {
-    return { shouldReset: true, reason: 'context_window_shifted' };
+    return {
+      shouldReset: true,
+      reason: 'context_window_shifted',
+      contextShiftReason: reconcileShiftReason || 'reconciled_split_unresolved',
+    };
   }
   if (slidingPreChatMovedToChat) {
     return { shouldReset: true, reason: 'prechat_cards_moved_to_chat' };
@@ -912,7 +948,11 @@ export function evaluatePreJevEpochReset({
       hiddenReason !== null ||
       !canRetirePreservedHiddenUsersOnSlide(prevScopeState, currRawMessages, currZone, chatMeta)
     ) {
-      return { shouldReset: true, reason: 'context_window_shifted' };
+      return {
+        shouldReset: true,
+        reason: 'context_window_shifted',
+        contextShiftReason: 'hidden_user_slide_blocked',
+      };
     }
   }
 
@@ -1046,7 +1086,11 @@ function extractFrozenUserBaseText(frozenSentPrefix, turn) {
       currZone.part.firstChatId &&
       ledger.firstChatId !== currZone.part.firstChatId
     ) {
-      return { shouldReset: true, reason: 'context_window_shifted' };
+      return {
+        shouldReset: true,
+        reason: 'context_window_shifted',
+        contextShiftReason: 'first_chat_id_changed',
+      };
     }
     for (const t of ledger.turns || []) {
       if (
@@ -1100,10 +1144,18 @@ function extractFrozenUserBaseText(frozenSentPrefix, turn) {
       return { shouldReset: true, reason: integrity.reason };
     }
     if (rewrittenHistory?.untrackedTailOmission) {
-      return { shouldReset: true, reason: 'context_window_shifted' };
+      return {
+        shouldReset: true,
+        reason: 'context_window_shifted',
+        contextShiftReason: 'untracked_tail_omission',
+      };
     }
     if (rewrittenHistory?.growingMarkerShift && !shiftBoundary && !diffSummary?.hasShiftedInsert) {
-      return { shouldReset: true, reason: 'context_window_shifted' };
+      return {
+        shouldReset: true,
+        reason: 'context_window_shifted',
+        contextShiftReason: 'growing_marker_shift_unresolved',
+      };
     }
   } else {
     if (hasInvalidatedChapterAnchor(ledger, chatMeta)) {
@@ -1485,6 +1537,7 @@ function observeTailChurn(previous, slotStats, frozenSlots, rawPost, matchedByNe
 
 function applyChurnKeeps(plan, rawPost, tailChurn) {
   const copy = plan ? JSON.parse(JSON.stringify(plan)) : null;
+  if (copy) delete copy.singleTurnInputHash;
   const next = { ...tailChurn };
   const { indices } = resolveChurnKeeps(rawPost, next, { includePending: true });
   const matched = new Set();
@@ -3075,20 +3128,25 @@ function isTightenedDeltaSafe(
   priorLatestByKey,
   saved = null,
   rawList = null,
-  frozenTailSlotContents = null
+  frozenTailSlotContents = null,
+  diagOut = null
 ) {
+  const fail = (reason) => {
+    if (diagOut) diagOut.reason = reason;
+    return false;
+  };
   const origCollisionSet = new Set(origDelta.keyCollisionIndices || []);
   for (const idx of candDelta.keyCollisionIndices || []) {
-    if (!origCollisionSet.has(idx)) return false;
+    if (!origCollisionSet.has(idx)) return fail('collision');
   }
   for (const idx of origDelta.emittedByEntryIdx.keys()) {
     if (!candDelta.emittedByEntryIdx.has(idx) && !candDelta.coveredByEntryIdx.has(idx)) {
-      return false;
+      return fail('coverage_dropped');
     }
   }
   for (const idx of origDelta.coveredByEntryIdx) {
     if (!candDelta.emittedByEntryIdx.has(idx) && !candDelta.coveredByEntryIdx.has(idx)) {
-      return false;
+      return fail('coverage_dropped');
     }
   }
   for (const [idx, candItem] of candDelta.emittedByEntryIdx.entries()) {
@@ -3100,8 +3158,10 @@ function isTightenedDeltaSafe(
     const prior = priorLatestByKey.get(candItem.key);
     const priorText = typeof prior?.text === 'string' ? prior.text.trim() : '';
     const beforeText = String(resolvedEntries[idx]?.hunk?.beforeText || '').trim();
-    if (!priorText || !beforeText) return false;
-    if (!priorText.includes(beforeText) && !beforeText.includes(priorText)) return false;
+    if (!priorText || !beforeText) return fail('replace_mismatch');
+    if (!priorText.includes(beforeText) && !beforeText.includes(priorText)) {
+      return fail('replace_mismatch');
+    }
   }
   if (saved && saved.size > 0) {
     const groups = new Map();
@@ -3162,7 +3222,7 @@ function isTightenedDeltaSafe(
             attr.sectionCand?.text &&
             [...changedFields].some((f) => countFieldLabelLines(attr.sectionCand.text, f) >= 2)
           ) {
-            return false;
+            return fail('multi_section_repeated_field');
           }
           const origSpannedMulti =
             a.origCand?.level === 'L4_message' || a.origCand?.level === 'L3_parent';
@@ -3177,7 +3237,9 @@ function isTightenedDeltaSafe(
               ? origSpannedMulti || hasCrossSectionSameField
               : Boolean(origSpannedMulti && hasCrossSectionSameField);
           if (needsAttribution) {
-            if (!attr.sectionCand || !attr.header || !a.text.includes(attr.header)) return false;
+            if (!attr.sectionCand || !attr.header || !a.text.includes(attr.header)) {
+              return fail('multi_section_missing_attr');
+            }
           }
         } else if (cand?.level !== a.origCand?.level) {
           const scopeText = msgContent || a.origCand?.text || '';
@@ -3198,7 +3260,7 @@ function isTightenedDeltaSafe(
               !attr.sectionCand?.text ||
               repeatedFields.some((f) => countFieldLabelLines(attr.sectionCand.text, f) >= 2)
             ) {
-              return false;
+              return fail('single_section_repeated_field');
             }
           }
         }
@@ -3238,7 +3300,7 @@ function isTightenedDeltaSafe(
             );
             const preservedDistinctHeader =
               aHasPreservedOrigHdr || (aLine !== bLine && aLine !== aChosenLine);
-            if (!preservedDistinctHeader) return false;
+            if (!preservedDistinctHeader) return fail('cross_section_field_collision');
           }
         }
       }
@@ -3460,10 +3522,17 @@ function buildTurnItemsFromResolvedEntries(
     const displayHunk = entry.labelHunk ?? hunk;
     const { fullLabel, shortLabel, plainOrigin } = buildSourceLabel(displayHunk, decision, selectedCandidate);
     const sectionOrigin = extractSectionOriginFromHunk(displayHunk, selectedCandidate);
-    const prior = priorLatestByKey.get(blockKey);
+    const fromReconciledLeading = Boolean(hunk.fromReconciledLeading);
+    const rawPrior = priorLatestByKey.get(blockKey);
+    const prior =
+      rawPrior && Boolean(rawPrior.fromReconciledLeading) === fromReconciledLeading
+        ? rawPrior
+        : null;
     const activeByHash =
       !prior && blockTokens >= MIN_EPOCH_CONTENT_REF_TOKENS && priorActiveByContentHash
-        ? priorActiveByContentHash.get(`${contentHash}\0${sectionOrigin}`)
+        ? priorActiveByContentHash.get(
+            `${contentHash}\0${sectionOrigin}\0${fromReconciledLeading ? '1' : '0'}`
+          )
         : null;
     const baseKey = blockKey.replace(MUTABLE_SUBKEY_RE, '');
     const isMutableTracked = !REMOVAL_KEY_RE.test(blockKey) && !isRollingContentKey(blockKey);
@@ -3508,6 +3577,7 @@ function buildTurnItemsFromResolvedEntries(
           sectionOrigin,
           priority: decision.priorityScore,
           strongOverrideWarning: false,
+          ...(fromReconciledLeading ? { fromReconciledLeading: true } : {}),
         });
       }
     } else if (
@@ -3544,6 +3614,7 @@ function buildTurnItemsFromResolvedEntries(
           sectionOrigin,
           priority: decision.priorityScore,
           strongOverrideWarning: false,
+          ...(fromReconciledLeading ? { fromReconciledLeading: true } : {}),
         });
       }
     } else {
@@ -3577,6 +3648,7 @@ function buildTurnItemsFromResolvedEntries(
         strongOverrideWarning: Boolean(decision.strongOverrideWarning),
         ...(unlabeledLines.length > 0 ? { unlabeledLines } : {}),
         ...(ancestorOrigins.length > 0 ? { ancestorOrigins } : {}),
+        ...(fromReconciledLeading ? { fromReconciledLeading: true } : {}),
         text: blockText,
       });
     }
@@ -3675,7 +3747,8 @@ function buildBaselineState(
   hoistToTop = DEFAULT_SETTINGS.hoistSystemPreChat,
   tailOptEnabled = DEFAULT_SETTINGS.tailOptimizationEnabled,
   preservedTailPlan = null,
-  tailChurn = null
+  tailChurn = null,
+  preservePendingChurn = false
 ) {
   detectedPostCount =
     partitionMessages(currRawMessages, chatMessageIds, chatMeta).fixedPostCount ?? detectedPostCount;
@@ -3698,8 +3771,18 @@ function buildBaselineState(
   let frozenPreChat = promoted.messages;
   let topSystemChars = promoted.topSystemChars;
   let outPostMessages = cloneMessages(zone.postMessages);
-  const applied = applyChurnKeeps(preservedTailPlan, zone.postMessages, tailChurn);
-  if (applied.plan) ctx.churnKeepIndices = resolveChurnKeeps(zone.postMessages, applied.tailChurn).indices;
+  const applied = preservePendingChurn
+    ? {
+        plan: preservedTailPlan ? JSON.parse(JSON.stringify(preservedTailPlan)) : null,
+        tailChurn: { ...(tailChurn || {}) },
+        demotedCount: 0,
+      }
+    : applyChurnKeeps(preservedTailPlan, zone.postMessages, tailChurn);
+  if (applied.plan) {
+    ctx.churnKeepIndices = resolveChurnKeeps(zone.postMessages, applied.tailChurn, {
+      includePending: !preservePendingChurn,
+    }).indices;
+  }
   let tailPlan = null;
   let frozenTailSlots = [];
 
@@ -3840,7 +3923,8 @@ function buildResetState(
       makeTailContext(currRawMessages, chatMessageIds, chatMeta)
     )
   ) {
-    carriedTailPlan = candidatePlan;
+    carriedTailPlan = JSON.parse(JSON.stringify(candidatePlan));
+    delete carriedTailPlan.singleTurnInputHash;
   }
 
   return buildBaselineState(
@@ -3866,6 +3950,37 @@ function buildResetState(
  * on Turn 0 so `#1 system` is warmed at its final layout on the very first turn — eliminating the
  * forced Turn 0 -> Turn 1 `systemInstruction` cache miss!
  */
+function computeSingleTurnTailLayoutInputHash(
+  rawList,
+  postCount,
+  analysis,
+  postBudgetTokens,
+  { promotionMode, hoistToTop, tailOptEnabled }
+) {
+  return hashText([
+    rawList.length,
+    postCount,
+    analysis.totalEstimatedTokens,
+    postBudgetTokens,
+    analysis.activeTurnNegOffset,
+    promotionMode,
+    Boolean(hoistToTop),
+    Boolean(tailOptEnabled),
+    (analysis.slots || []).map((s) => [
+      s.negOffset,
+      s.role,
+      Boolean(s.lockedKeepAtTail),
+      s.lockReason || null,
+      Boolean(s.reviewAssistant),
+      Boolean(s.churnKeep),
+      s.signature || null,
+      cacheStamp(s.currMsg) || null,
+      s.estimatedTokens,
+      !s.lockedKeepAtTail && !s.churnKeep ? messageFingerprint(s.currMsg) : null,
+    ]),
+  ]);
+}
+
 async function applyBaselineTailLayoutIfHeavy({
   baselineState,
   rawList,
@@ -3949,6 +4064,17 @@ async function applyBaselineTailLayoutIfHeavy({
     postCount,
     nowMs,
     'native_post'
+  );
+  planned.singleTurnInputHash = computeSingleTurnTailLayoutInputHash(
+    rawList,
+    postCount,
+    analysis,
+    postBudgetTokens,
+    {
+      promotionMode: baselineState.preChatPromotionMode || resolvePromotionMode(settings),
+      hoistToTop: Boolean(baselineState.hoistSystemPreChat),
+      tailOptEnabled,
+    }
   );
   const preLen = baselineState.frozenPreChat.length;
   const chatPortion = baselineState.frozenSentPrefix.slice(preLen);
@@ -4034,9 +4160,35 @@ function hasFrozenMultimodalChange(
   curr,
   prevState,
   ids,
-  slidingTrimStart = -1
+  slidingTrimStart = -1,
+  diagOut = null
 ) {
-  if (changedSlots(oldList.slice(0, prev.chatStart), newList.slice(0, curr.chatStart), multimodalFingerprint)) {
+  const preOld = oldList.slice(0, prev.chatStart);
+  const preNew = newList.slice(0, curr.chatStart);
+  if (changedSlots(preOld, preNew, multimodalFingerprint)) {
+    if (diagOut) {
+      const slotsOf = (list) =>
+        list.flatMap((m, i) => {
+          const v = multimodalFingerprint(m);
+          return v ? [[i, m.role, m.memo || '', v]] : [];
+        });
+      const aSlots = slotsOf(preOld);
+      const bSlots = slotsOf(preNew);
+      diagOut.zone = 'prechat';
+      if (aSlots.length < bSlots.length) diagOut.kind = 'added';
+      else if (aSlots.length > bSlots.length) diagOut.kind = 'removed';
+      else {
+        const diff = aSlots.findIndex(
+          (sa, idx) =>
+            sa[0] !== bSlots[idx][0] ||
+            sa[1] !== bSlots[idx][1] ||
+            sa[2] !== bSlots[idx][2] ||
+            sa[3] !== bSlots[idx][3]
+        );
+        diagOut.kind =
+          diff >= 0 && aSlots[diff][3] !== bSlots[diff][3] ? 'changed' : 'shifted';
+      }
+    }
     return true;
   }
   const growth = newList.length - oldList.length;
@@ -4073,11 +4225,25 @@ function hasFrozenMultimodalChange(
     if (!isMovedPost && slidingTrimStart >= 0 && i >= slidingTrimStart && i < start) continue;
     const prevMm = multimodalFingerprint(oldList[i]);
     if (isMovedPost) {
-      if (!prevMm && !multimodalFingerprint(newList[i + growth])) continue;
-      if (messageFingerprint(oldList[i]) !== messageFingerprint(newList[i + growth])) return true;
+      const currMm = multimodalFingerprint(newList[i + growth]);
+      if (!prevMm && !currMm) continue;
+      if (messageFingerprint(oldList[i]) !== messageFingerprint(newList[i + growth])) {
+        if (diagOut) {
+          diagOut.zone = 'moved_post';
+          diagOut.kind = !prevMm ? 'added' : !currMm ? 'removed' : 'changed';
+        }
+        return true;
+      }
     } else {
       if (!prevMm) continue;
-      if (prevMm !== multimodalFingerprint(newList[i])) return true;
+      const currMm = multimodalFingerprint(newList[i]);
+      if (prevMm !== currMm) {
+        if (diagOut) {
+          diagOut.zone = 'chat';
+          diagOut.kind = !currMm ? 'removed' : 'changed';
+        }
+        return true;
+      }
     }
   }
   return false;
@@ -4685,8 +4851,10 @@ export async function processRequestTurn(args) {
       (result.reason === 'history_cutoff' && view.cutoffDiag) ||
       view.cutoffDiag?.proj?.diffType ||
       view.cutoffDiag?.proj?.mode ||
+      view.cutoffDiag?.transition === 'retained_slide' ||
       view.cutoffDiag?.stop === 'activated' ||
-      view.cutoffDiag?.stop === 'low_saving')
+      view.cutoffDiag?.stop === 'low_saving' ||
+      view.cutoffDiag?.stop === 'budget_not_reached')
       ? { cutoffDiag: view.cutoffDiag }
       : {}),
   };
@@ -5200,6 +5368,7 @@ async function processTurnCore({
       slidingTrimStart = mmHistory.firstTrimmedPrevIdx;
     }
   }
+  const mmDiag = {};
   const multimodalChanged = hasFrozenMultimodalChange(
     old,
     rawList,
@@ -5207,7 +5376,8 @@ async function processTurnCore({
     rawCurrPart,
     prevScopeState,
     chatMessageIds,
-    slidingTrimStart
+    slidingTrimStart,
+    mmDiag
   );
   let preChatCacheBreakpointChanged = changedSlots(
     old.slice(0, prevRawPart.chatStart),
@@ -5359,20 +5529,62 @@ async function processTurnCore({
       jevResult: finalizeJevTracker(opt.jevTracker),
       diag: {
         ...(reason === 'cache_breakpoint_changed' && pinSyncFail && { pinSyncFail }),
+        ...(settings?.debugLogging && reason === 'multimodal_changed' && mmDiag.zone
+          ? { mmDiag }
+          : {}),
+        ...(settings?.debugLogging && reason === 'depth_layout_changed'
+          ? {
+              depthDiag: {
+                prevFixedPost: prevRawPart.fixedPostCount ?? null,
+                currFixedPost: fixed ?? null,
+                prevDetectedPost: prevScopeState.detectedPostCount || 0,
+              },
+            }
+          : {}),
         ...(reason === 'past_chat_deleted' && {
           deleteDiag: replacedActiveUser
-            ? {
-                source: 'replaced_active_user',
-                storeDelta:
+            ? (() => {
+                const storeDelta =
                   Number.isInteger(prevScopeState?.lastStoreMessageCount) &&
                   prevScopeState.lastStoreMessageCount > 0 &&
                   Number.isInteger(chatMeta?.storeMessageCount) &&
                   chatMeta.storeMessageCount >= 0
                     ? chatMeta.storeMessageCount - prevScopeState.lastStoreMessageCount
-                    : null,
-                prevActiveIdKind: describeIdKind(prevId),
-                activeIdKind: describeIdKind(activeUser?.id),
-              }
+                    : null;
+                const survivingOldStoreMemos = Array.isArray(old)
+                  ? old.filter(
+                      (m) => m && typeof m.memo === 'string' && m.memo && storeIds.has(m.memo)
+                    ).length
+                  : 0;
+                const oldChatRoleMemos = Array.isArray(old)
+                  ? old.filter(
+                      (m) =>
+                        m &&
+                        typeof m.memo === 'string' &&
+                        m.memo &&
+                        (m.role === 'user' || m.role === 'assistant')
+                    ).length
+                  : 0;
+                const activeWasInOld =
+                  Array.isArray(old) && old.some((m) => m?.memo === activeUser?.id);
+                const hadMultiplePrev =
+                  (prevScopeState?.lastStoreMessageCount || 0) > 1 || oldChatRoleMemos >= 2;
+                const subreason =
+                  survivingOldStoreMemos === 0 &&
+                  ((storeDelta !== null && storeDelta < 0) || hadMultiplePrev)
+                    ? 'chat_cleared'
+                    : !activeWasInOld &&
+                        (storeDelta === 0 || (storeDelta === null && survivingOldStoreMemos > 0))
+                      ? 'final_user_replaced'
+                      : 'historical_deletion';
+                return {
+                  source: 'replaced_active_user',
+                  subreason,
+                  storeDelta,
+                  prevActiveIdKind: describeIdKind(prevId),
+                  activeIdKind: describeIdKind(activeUser?.id),
+                };
+              })()
             : buildInvalidatedChapterDiag(
                 prevScopeState.ledger,
                 chatMeta,
@@ -5594,6 +5806,7 @@ async function processTurnCore({
           )
         );
         const contLedger = JSON.parse(JSON.stringify(prevScopeState.ledger || { turns: [] }));
+        retireReconciledLeadingLedgerItems(contLedger);
         const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
           contLedger,
           contActiveTurnIds,
@@ -5682,6 +5895,62 @@ async function processTurnCore({
   const reroll = detectReroll(rawList, prevScopeState, chatMessageIds, chatMeta);
   if (reroll.isReroll) {
     if (!prevScopeState.beforeLastTurn) {
+      let reusedRerollTailPlan = null;
+      const prevFixedRaw = prevRawPart.fixedPostCount ?? null;
+      const currFixedRaw = rawCurrPart.fixedPostCount ?? null;
+      const currFixedPost = currFixedRaw > 0 ? currFixedRaw : 0;
+      const prevDetectedPost = prevScopeState.detectedPostCount || 0;
+      if (
+        tailOptEnabled &&
+        prevScopeState.tailPlan?.source === 'native_post' &&
+        typeof prevScopeState.tailPlan.singleTurnInputHash === 'string' &&
+        prevScopeState.tailPlan.singleTurnInputHash.length > 0 &&
+        prevFixedRaw === currFixedRaw &&
+        currFixedPost === prevDetectedPost
+      ) {
+        const currZone = extractPrefixZone(
+          rawList,
+          chatMessageIds,
+          null,
+          chatMeta,
+          currFixedPost > 0 ? currFixedPost : null
+        );
+        const postCount = currZone.postMessages.length;
+        if (postCount > 0 && postCount === prevScopeState.tailPlan.postCount) {
+          const rerollCtx = makeTailContext(rawList, chatMessageIds, chatMeta, activeUser);
+          const analysis = analyzeSingleTurnTailSlots(rawList, postCount, rerollCtx);
+          rerollCtx.churnKeepIndices = resolveChurnKeeps(
+            currZone.postMessages,
+            prevScopeState.tailChurn
+          ).indices;
+          excludeChurnKeeps(analysis, currZone.postMessages, rerollCtx.churnKeepIndices);
+          const postBudgetTokens =
+            typeof postBudgetFor === 'function'
+              ? postBudgetFor(
+                  {
+                    epochId: prevScopeState.epochId,
+                    beforeLastTurn: null,
+                    detectedPostCount: currFixedPost,
+                  },
+                  activeUser,
+                  'baseline_turn_rerolled'
+                )
+              : DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS;
+          const currInputHash = computeSingleTurnTailLayoutInputHash(
+            rawList,
+            postCount,
+            analysis,
+            postBudgetTokens,
+            { promotionMode, hoistToTop, tailOptEnabled }
+          );
+          if (
+            currInputHash === prevScopeState.tailPlan.singleTurnInputHash &&
+            validateTailPlan(prevScopeState.tailPlan, rawList, postCount, rerollCtx)
+          ) {
+            reusedRerollTailPlan = JSON.parse(JSON.stringify(prevScopeState.tailPlan));
+          }
+        }
+      }
       const baseFresh = buildBaselineState(
         scopeKey,
         rawList,
@@ -5690,13 +5959,17 @@ async function processTurnCore({
         null,
         [],
         chatMeta,
-        0,
+        reusedRerollTailPlan ? currFixedPost : 0,
         promotionMode,
         hoistToTop,
         tailOptEnabled,
-        null
+        reusedRerollTailPlan,
+        reusedRerollTailPlan ? prevScopeState.tailChurn : null,
+        Boolean(reusedRerollTailPlan)
       );
-      if (prevScopeState.tailChurn) baseFresh.tailChurn = prevScopeState.tailChurn;
+      if (prevScopeState.tailChurn && !reusedRerollTailPlan) {
+        baseFresh.tailChurn = prevScopeState.tailChurn;
+      }
       const opt = await applyBaselineTailLayoutIfHeavy({
         baselineState: baseFresh,
         rawList,
@@ -5723,6 +5996,9 @@ async function processTurnCore({
         prefixPreserved: false,
         jevResult: finalizeJevTracker(opt.jevTracker),
         diag: {
+          ...(settings?.debugLogging && reusedRerollTailPlan
+            ? { tailPlanReusedOnReroll: true }
+            : {}),
           totalMsgs: rawList.length,
           preChatCount: fresh.frozenPreChat.length,
           storeChatIds: storeChatIdsCount,
@@ -5952,6 +6228,7 @@ async function processTurnCore({
   let slidingSplitMeta = null;
   let pulledBackInteriorFps = [];
   let unresolvedReconciledSplit = false;
+  let reconcileShiftReason = null;
   const prevInsertedTailCount = countPreChatInsertedTailSlots(workingPrev.frozenTailSlots);
   if (
     rewrittenHistory.frontTrimmedCount > 0 &&
@@ -5974,10 +6251,13 @@ async function processTurnCore({
       chatMessageIds,
       chatMeta
     );
-    unresolvedReconciledSplit = Boolean(
-      (unabsorbedRes.blockedByReconciled || unabsorbedRes.blockedByUnabsorbedPreChat) &&
-        !unabsorbedRes.reconciled
-    );
+    if (unabsorbedRes.blockedByUnabsorbedPreChat && !unabsorbedRes.reconciled) {
+      unresolvedReconciledSplit = true;
+      reconcileShiftReason = 'unabsorbed_prechat_mismatch';
+    } else if (unabsorbedRes.blockedByReconciled && !unabsorbedRes.reconciled) {
+      unresolvedReconciledSplit = true;
+      reconcileShiftReason = 'reconciled_split_unresolved';
+    }
     const interiorRes = reconcileInteriorNonChatSlidingSplit(
       workingFrozenPreChat,
       workingPrev,
@@ -6052,25 +6332,29 @@ async function processTurnCore({
     chatMeta,
     postCountOverride
   );
-  const nextReconciledInteriorFps = (() => {
-    const prevList = Array.isArray(workingPrev.reconciledInteriorFps)
-      ? workingPrev.reconciledInteriorFps
-      : [];
-    if (prevList.length === 0 && pulledBackInteriorFps.length === 0) return [];
+  const prevReconciledList = Array.isArray(workingPrev.reconciledInteriorFps)
+    ? workingPrev.reconciledInteriorFps
+    : [];
+  const currNonFrozenFps = (() => {
+    if (prevReconciledList.length === 0 && pulledBackInteriorFps.length === 0) return null;
     const rawScanStart = Math.min(
       currZone.preChatMessages.length,
       Math.max(0, workingFrozenPreChat.length - prevInsertedTailCount)
     );
     const rawScanEnd = currZone.preChatMessages.length + currZone.chatMessages.length;
-    const currNonFrozenFps = new Set();
+    const fps = new Set();
     for (let i = rawScanStart; i < rawScanEnd; i++) {
       const m = rawList[i];
       if (!m || isJevcacheSyntheticMessage(m)) continue;
-      currNonFrozenFps.add(messageFingerprint(m));
+      fps.add(messageFingerprint(m));
     }
+    return fps;
+  })();
+  const nextReconciledInteriorFps = (() => {
+    if (!currNonFrozenFps) return [];
     const kept = [];
     const seen = new Set();
-    for (const fp of [...prevList, ...pulledBackInteriorFps]) {
+    for (const fp of [...prevReconciledList, ...pulledBackInteriorFps]) {
       if (!fp || seen.has(fp) || !currNonFrozenFps.has(fp)) continue;
       seen.add(fp);
       kept.push(fp);
@@ -6115,6 +6399,50 @@ async function processTurnCore({
       }
     }
     return false;
+  })();
+  if (!reconcileShiftReason && reconciledLeadingEditedNonSliding) {
+    reconcileShiftReason = 'reconciled_leading_edited';
+  }
+  const reconciledLeadingRange = (() => {
+    if (isSlidingWindow || unresolvedReconciledSplit || !reconciledLeadingEditedNonSliding) {
+      return null;
+    }
+    const prevRecSet = new Set(
+      Array.isArray(workingPrev.reconciledInteriorFps)
+        ? workingPrev.reconciledInteriorFps.filter(Boolean)
+        : []
+    );
+    if (prevRecSet.size === 0) return null;
+    const rawFrozenEnd = Math.max(0, workingFrozenPreChat.length - prevInsertedTailCount);
+    const prevRaw = workingPrev.lastRawMessages || [];
+    const prevPreLen = Math.min(prevZone.preChatMessages.length, prevRaw.length);
+    const currPreLen = currZone.preChatMessages.length;
+    if (
+      !(currPreLen < prevPreLen && currPreLen >= rawFrozenEnd) ||
+      currZone.chatMessages.length <= prevZone.chatMessages.length
+    ) {
+      return null;
+    }
+    for (let i = rawFrozenEnd; i < currPreLen; i++) {
+      const pm = prevRaw[i];
+      const cm = rawList[i];
+      if (
+        !pm ||
+        !cm ||
+        isJevcacheSyntheticMessage(pm) ||
+        isJevcacheSyntheticMessage(cm) ||
+        messageFingerprint(pm) !== messageFingerprint(cm)
+      ) {
+        return null;
+      }
+    }
+    for (let i = currPreLen; i < prevPreLen; i++) {
+      const pm = prevRaw[i];
+      if (!pm || isJevcacheSyntheticMessage(pm) || !prevRecSet.has(messageFingerprint(pm))) {
+        return null;
+      }
+    }
+    return { start: currPreLen, end: prevPreLen };
   })();
   const slidingPreChatMovedToChat = (() => {
     if (!isSlidingWindow || unresolvedReconciledSplit) return false;
@@ -6612,6 +6940,7 @@ async function processTurnCore({
       growingShiftBoundary,
       historyBudgetContext,
       unresolvedReconciledSplit: unresolvedReconciledSplit || reconciledLeadingEditedNonSliding,
+      reconcileShiftReason,
       slidingPreChatMovedToChat,
       nowMs,
     });
@@ -6664,6 +6993,9 @@ async function processTurnCore({
           preChatCount: fresh.frozenPreChat.length,
           ...(preReset.ledgerEvict && { ledgerEvict: preReset.ledgerEvict }),
           ...(preReset.deleteDiag && { deleteDiag: preReset.deleteDiag }),
+          ...(settings?.debugLogging && preReset.contextShiftReason
+            ? { contextShiftReason: preReset.contextShiftReason }
+            : {}),
           promotedSystem: fresh.promotedSystemCount || 0,
           hoistedSystem: fresh.hoistedSystemCount || 0,
           ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
@@ -6692,6 +7024,7 @@ async function processTurnCore({
     let fastSealedTailCount = 0;
 
     if (fastPath.slidingWindow) {
+      retireReconciledLeadingLedgerItems(nextLedger);
       const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
         nextLedger,
         activeTurnIds,
@@ -6848,9 +7181,26 @@ async function processTurnCore({
     currPreChatSplitIdx,
     anonOpeningMutated: Boolean(effectiveHistory.anonOpeningMutated),
     growingShiftPrevLastIdx: growingShiftBoundary ? growingShiftBoundary.matchedLastIdx : null,
+    reconciledLeadingRange,
+    reconciledInteriorFps: workingPrev.reconciledInteriorFps,
+    prevFrozenPreChatEnd: Math.max(0, workingFrozenPreChat.length - prevInsertedTailCount),
     postCountOverride,
     debugLogging: settings?.debugLogging !== false,
   });
+  const effectiveReconciledInteriorFps = (() => {
+    const paired = Array.isArray(diffSummary.reconciledPairedCurrFps)
+      ? diffSummary.reconciledPairedCurrFps.filter(Boolean)
+      : [];
+    if (paired.length === 0 || !currNonFrozenFps) return nextReconciledInteriorFps;
+    const merged = [...nextReconciledInteriorFps];
+    const seen = new Set(merged);
+    for (const fp of paired) {
+      if (seen.has(fp) || !currNonFrozenFps.has(fp)) continue;
+      seen.add(fp);
+      merged.push(fp);
+    }
+    return merged.length > 64 ? merged.slice(-64) : merged;
+  })();
 
   let frozenTailSlotContents = null;
   if (!tailPlanJustCreated && activeFrozenTailSlots.length > 0) {
@@ -6965,7 +7315,11 @@ async function processTurnCore({
     shiftedPostInvalidated,
     growingShiftBoundary,
     historyBudgetContext: preJevBudgetContext,
-    unresolvedReconciledSplit: unresolvedReconciledSplit || reconciledLeadingEditedNonSliding,
+    unresolvedReconciledSplit:
+      unresolvedReconciledSplit ||
+      (reconciledLeadingEditedNonSliding &&
+        !(reconciledLeadingRange && diffSummary.reconciledLeadingFullyPaired === true)),
+    reconcileShiftReason,
     slidingPreChatMovedToChat,
     nowMs,
   });
@@ -7024,6 +7378,9 @@ async function processTurnCore({
         preChatCount: fresh.frozenPreChat.length,
         ...(preReset.ledgerEvict && { ledgerEvict: preReset.ledgerEvict }),
         ...(preReset.deleteDiag && { deleteDiag: preReset.deleteDiag }),
+        ...(settings?.debugLogging && preReset.contextShiftReason
+          ? { contextShiftReason: preReset.contextShiftReason }
+          : {}),
         promotedSystem: fresh.promotedSystemCount || 0,
         hoistedSystem: fresh.hoistedSystemCount || 0,
         ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
@@ -7054,6 +7411,7 @@ async function processTurnCore({
     let pinnedCount = 0;
     let zeroHunkSealedTailCount = 0;
     if (isSlidingWindow) {
+      retireReconciledLeadingLedgerItems(nextLedger);
       const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
         nextLedger,
         activeTurnIds,
@@ -7133,7 +7491,7 @@ async function processTurnCore({
       ),
       beforeLastTurn: snapshotBeforeThisTurn,
       reconciledInteriorFps:
-        nextReconciledInteriorFps.length > 0 ? nextReconciledInteriorFps : undefined,
+        effectiveReconciledInteriorFps.length > 0 ? effectiveReconciledInteriorFps : undefined,
       turnHistory: nextTurnHistory,
       blueprint: workingPrev.blueprint || createEmptyBlueprint(workingPrev.epochId),
       ledger: nextLedger,
@@ -7326,6 +7684,7 @@ async function processTurnCore({
   let slidingPinnedTurns = [];
   let slidingAnchoredTurns = [];
   if (isSlidingWindow) {
+    retireReconciledLeadingLedgerItems(nextLedger);
     const parted = partitionSlidingLedgerTurns(nextLedger, activeTurnIds, activeUser.id);
     slidingPinnedTurns = parted.pinnedTurns;
     slidingAnchoredTurns = parted.anchoredTurns;
@@ -7367,6 +7726,7 @@ async function processTurnCore({
         textTokens,
         text: resolvedText,
         order: ledgerItemOrder,
+        fromReconciledLeading: Boolean(item.fromReconciledLeading),
       });
       latestKeyOrder.set(item.key, ledgerItemOrder);
       if (
@@ -7415,7 +7775,7 @@ async function processTurnCore({
   };
   const priorActiveByContentHash = new Map();
   for (const [key, info] of priorLatestByKey.entries()) {
-    const hashSecKey = `${info.hash}\0${info.sectionOrigin || ''}`;
+    const hashSecKey = `${info.hash}\0${info.sectionOrigin || ''}\0${info.fromReconciledLeading ? '1' : '0'}`;
     if (
       info.hash &&
       info.textTokens >= MIN_EPOCH_CONTENT_REF_TOKENS &&
@@ -7663,8 +8023,17 @@ async function processTurnCore({
 
   let budgetTightenedCount = 0;
   let oversizedMinTok = 0;
+  let budgetTightenDiag = null;
   let candLimit = effectiveLimitFor(builtDelta.deltaTokens);
   if (builtDelta.deltaText && prevDeltaTok + builtDelta.deltaTokens > candLimit) {
+    const collectTightenDiag = Boolean((settings ?? DEFAULT_SETTINGS).debugLogging);
+    const origDeltaTok = builtDelta.deltaTokens;
+    const initialExcessTok = prevDeltaTok + origDeltaTok - candLimit;
+    let diagActiveEntries = 0;
+    let diagMemoryEntries = 0;
+    let diagBelowMinTok = 0;
+    let diagNoSmallerCand = 0;
+    let diagEligible = 0;
     const saved = new Map();
     const candidateTextFor = (entry, cand, origCand, origSelectedTok, multiSection) => {
       if (multiSection) {
@@ -7692,6 +8061,8 @@ async function processTurnCore({
       iter += 1;
       const excess = prevDeltaTok + candidateDelta.deltaTokens - candLimit;
       const eligible = [];
+      const countStats = collectTightenDiag && iter === 1;
+      if (countStats) diagActiveEntries = candidateDelta.activeEntryIndices.length;
       for (const entryIdx of candidateDelta.activeEntryIndices) {
         const entry = resolvedEntries[entryIdx];
         if (
@@ -7704,10 +8075,14 @@ async function processTurnCore({
         ) {
           continue;
         }
+        if (countStats) diagMemoryEntries += 1;
         const currentTok = estimateTokens(entry.blockText);
         const origRec = saved.get(entry);
         const origSelectedTok = origRec ? origRec.selectedTok : currentTok;
-        if (origSelectedTok < 1000) continue;
+        if (origSelectedTok < 1000) {
+          if (countStats) diagBelowMinTok += 1;
+          continue;
+        }
         const origCand = origRec ? origRec.selectedCandidate : entry.selectedCandidate;
         const multiSection = isMultiSectionEntry(
           entry,
@@ -7738,7 +8113,11 @@ async function processTurnCore({
             return { cand: c, text, tok: estimateTokens(text) };
           })
           .filter((item) => item.tok < currentTok);
-        if (smallerCands.length === 0) continue;
+        if (smallerCands.length === 0) {
+          if (countStats) diagNoSmallerCand += 1;
+          continue;
+        }
+        if (countStats) diagEligible += 1;
         const smallestTok = smallerCands[smallerCands.length - 1].tok;
         if (!saved.has(entry) && smallestTok > oversizedMinTok) {
           oversizedMinTok = smallestTok;
@@ -7780,6 +8159,7 @@ async function processTurnCore({
       );
       candLimit = effectiveLimitFor(candidateDelta.deltaTokens);
     }
+    const safetyDiag = collectTightenDiag ? {} : null;
     if (
       saved.size > 0 &&
       prevDeltaTok + candidateDelta.deltaTokens <= candLimit &&
@@ -7790,16 +8170,51 @@ async function processTurnCore({
         priorLatestByKey,
         saved,
         rawList,
-        frozenTailSlotContents
+        frozenTailSlotContents,
+        safetyDiag
       )
     ) {
       builtDelta = candidateDelta;
       budgetTightenedCount = saved.size;
-    } else if (saved.size > 0) {
-      for (const [entry, orig] of saved.entries()) {
-        entry.selectedCandidate = orig.selectedCandidate;
-        entry.blockText = orig.blockText;
-        entry.spanWidth = orig.spanWidth;
+      if (collectTightenDiag) {
+        budgetTightenDiag = {
+          stop: 'applied',
+          activeEntries: diagActiveEntries,
+          memoryEntries: diagMemoryEntries,
+          belowMinTok: diagBelowMinTok,
+          noSmallerCand: diagNoSmallerCand,
+          eligible: diagEligible,
+          attempted: saved.size,
+          excessTok: initialExcessTok,
+          savedTok: origDeltaTok - builtDelta.deltaTokens,
+        };
+      }
+    } else {
+      if (saved.size > 0) {
+        for (const [entry, orig] of saved.entries()) {
+          entry.selectedCandidate = orig.selectedCandidate;
+          entry.blockText = orig.blockText;
+          entry.spanWidth = orig.spanWidth;
+        }
+      }
+      if (collectTightenDiag) {
+        const stop =
+          saved.size === 0
+            ? 'no_eligible'
+            : prevDeltaTok + candidateDelta.deltaTokens > candLimit
+              ? 'insufficient_savings'
+              : 'unsafe';
+        budgetTightenDiag = {
+          stop,
+          activeEntries: diagActiveEntries,
+          memoryEntries: diagMemoryEntries,
+          belowMinTok: diagBelowMinTok,
+          noSmallerCand: diagNoSmallerCand,
+          eligible: diagEligible,
+          attempted: saved.size,
+          excessTok: initialExcessTok,
+          ...(stop === 'unsafe' && safetyDiag?.reason ? { safetyReason: safetyDiag.reason } : {}),
+        };
       }
     }
   }
@@ -7831,6 +8246,7 @@ async function processTurnCore({
       projectedDeltaTok,
       maxBlockTok,
       ...(budgetTightenedCount > 0 ? { budgetTightenedCount } : {}),
+      ...(budgetTightenDiag ? { budgetTightenDiag } : {}),
       ...(overflowFallbackCount > 0 ? { overflowFallbackCount, overflowFallbackTok } : {}),
       ...(oversizedMinTok > 0 && projectedDeltaTok > effectiveMaxDeltaTokens
         ? { oversizedMinTok }
@@ -8009,7 +8425,7 @@ async function processTurnCore({
     ),
     beforeLastTurn: snapshotBeforeThisTurn,
     reconciledInteriorFps:
-      nextReconciledInteriorFps.length > 0 ? nextReconciledInteriorFps : undefined,
+      effectiveReconciledInteriorFps.length > 0 ? effectiveReconciledInteriorFps : undefined,
     turnHistory: threeTurnProfile.nextTurnHistory,
     blueprint: nextBlueprint,
     ledger: nextLedger,

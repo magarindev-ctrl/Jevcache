@@ -1944,6 +1944,7 @@ export function freezeHeavyKeptTailSlots(
         createdAtMs: nowMs,
         slots: [],
       };
+  delete nextTailPlan.singleTurnInputHash;
   const nextFrozenTailSlots = Array.isArray(activeFrozenTailSlots)
     ? JSON.parse(JSON.stringify(activeFrozenTailSlots))
     : [];
@@ -3095,6 +3096,17 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
       ? chatMeta.storeMessageCount - options.prevStoreMessageCount
       : null;
 
+  const deleteSubreason = chatCleared
+    ? 'chat_cleared'
+    : midDeletedCount === 1 &&
+        midDeleteSamples.length === 1 &&
+        midDeleteSamples[0]?.posFromEnd === 0 &&
+        midDeleteSamples[0]?.replacedAtPos === true &&
+        midDeleteSamples[0]?.role === 'user' &&
+        storeDelta === 0
+      ? 'final_user_replaced'
+      : 'historical_deletion';
+
   return {
     rewrittenCount,
     deletedCount: midDeletedCount,
@@ -3117,6 +3129,7 @@ export function detectRewrittenHistory(prevRawMessages, currRawMessages, chatMes
       midDeletedCount > 0 || chatCleared
         ? {
             source: chatCleared ? 'chat_cleared' : 'rewritten_history',
+            subreason: deleteSubreason,
             firstSurvivingPos,
             lastSurvivingPos,
             storeDelta,
@@ -3242,7 +3255,17 @@ const looksNumbered = (m) =>
   typeof m?.content === 'string' && /^\s*<\s*[+-]?\d[^>]*>|<\/\s*[+-]?\d+\s*>\s*$/.test(m.content);
 
 function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
-  const { old, found, pinned, reject, debug, prevSourceHashes, prevCarried, mixed } = options;
+  const {
+    old,
+    found,
+    pinned,
+    reject,
+    debug,
+    prevSourceHashes,
+    prevCarried,
+    mixed,
+    isMatchingRerollCarry = false,
+  } = options;
   if (old && prevSourceHashes && meta?.allChatIds instanceof Set) {
     for (let i = 0; i < prior.length; i += 1) {
       const memo = prior[i]?.memo;
@@ -3450,7 +3473,9 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
       const sourceUnchanged = Boolean(prevHash && currHash && prevHash === currHash);
       const isPriorCarried = priorCarried.has(m.memo);
       const isRecentAging = mixed
-        ? end + 1 < curr.length && j >= end - 7 && newCarryCount < 4
+        ? (end + 1 < curr.length || (isMatchingRerollCarry && end + 1 === curr.length)) &&
+          j >= end - 7 &&
+          newCarryCount < 4
         : !isPriorCarried &&
           j >= Math.max(start, end - 3) &&
           newCarryCount < 2 &&
@@ -3541,27 +3566,29 @@ export function projectHistory(
   let live = [];
   let carried = [];
   let newCarryCount = 0;
-  const select = (anchor) => {
+  const select = (anchor, retainedSlide = false) => {
     if (!(anchor?.chapters || anchor?.mixed) || !numbered) return clean;
     // A fresh cutoff uses live projected text after verifying the overlap.
-    if (anchor !== old) {
+    if (anchor !== old && !retainedSlide) {
       for (const [idx, message] of live) numbered[idx] = message;
     }
     return numbered;
   };
   let nextShortSlides = 0;
   let proj;
-  const done = (anchor = null, dropIndices = [], cutoffDiag = null) => {
+  const done = (anchor = null, dropIndices = [], cutoffDiag = null, opts = null) => {
+    const retainedSlide = Boolean(opts?.retainedSlide);
     const shortSlides = anchor && anchor === old ? (prev?.shortSlides || 0) : nextShortSlides;
     let transition = null;
-    if (proj?.recoveredOverlap && anchor) transition = 'recovered';
+    if (retainedSlide && anchor) transition = 'retained_slide';
+    else if (proj?.recoveredOverlap && anchor) transition = 'recovered';
     else if (!old && anchor) transition = 'activated';
     else if (old && anchor === old) transition = 'retained';
     else if (old && anchor && anchor !== old) transition = 'advanced';
     else if (old && !anchor) transition = 'cleared';
     const nextCutoffDiag =
       debug && transition && cutoffDiag ? { ...cutoffDiag, transition } : cutoffDiag;
-    const nextCarried = anchor && anchor === old
+    const nextCarried = anchor && (anchor === old || retainedSlide)
       ? (hash === prev?.lastRawHash ? prev.carriedChapterMemos : carried) || []
       : [];
     if (currChapterHashes && prevSourceHashes) {
@@ -3570,7 +3597,7 @@ export function projectHistory(
       }
     }
     return {
-      clean: strip(select(anchor), dropIndices),
+      clean: strip(select(anchor, retainedSlide), dropIndices),
       original: raw,
       state: {
         ...state,
@@ -3581,7 +3608,7 @@ export function projectHistory(
         ...(anchor?.mixed || nextCarried.length || prev?.carriedChapterMemos?.length || carried.length
           ? { carriedChapterMemos: nextCarried } : {}),
       },
-      changed: anchor !== old,
+      changed: retainedSlide ? false : anchor !== old,
       removedCount: dropIndices.length,
       sourceTokens: rawSize
         ? rawSize - dropIndices.reduce((n, idx) => n + messageContentTokens(clean[idx]), 0)
@@ -3676,7 +3703,9 @@ export function projectHistory(
   const minRun = minKeep + 4;
   const shortBudget = budget || prev?.historyBudgetKey || null;
   const shortRawSize = enabled && shortBudget ? (budget ? rawSize : historyTokens(raw)) : 0;
-  let nearShortBudget = Boolean(shortBudget) && shortRawSize >= shortBudget * 0.90;
+  const shortOverhead = Math.max(0, Number(prev?.historyTokenDelta) || 0);
+  const shortProjected = shortRawSize + shortOverhead;
+  let nearShortBudget = Boolean(shortBudget) && shortProjected >= shortBudget * 0.90;
   if (
     !nearShortBudget &&
     shortBudget &&
@@ -3685,7 +3714,7 @@ export function projectHistory(
     shape === 4 &&
     run.length >= 8 &&
     run.length < minRun &&
-    shortRawSize >= shortBudget * 0.70
+    shortProjected >= shortBudget * 0.70
   ) {
     const rSizes = run.map((i) => messageContentTokens(clean[i]));
     const rTotal = rSizes.reduce((n, x) => n + x, 0);
@@ -3694,7 +3723,7 @@ export function projectHistory(
       const pairTok = rSizes[i] + (rSizes[i + 1] || 0);
       if (pairTok > maxPair) maxPair = pairTok;
     }
-    if (rTotal >= 8000 && shortRawSize * 1.15 + maxPair >= shortBudget * 0.90) {
+    if (rTotal >= 8000 && shortRawSize * 1.15 + shortOverhead + maxPair >= shortBudget * 0.90) {
       nearShortBudget = true;
     }
   }
@@ -3726,8 +3755,23 @@ export function projectHistory(
   const keep = (cutoffDiag = null) =>
     found >= 0
       ? done(old, run.slice(pinned, from),
-          proj?.diffType || mixed || cutoffDiag?.stop === 'low_saving' ? cutoffDiag : null)
+          proj?.diffType || mixed || cutoffDiag?.stop === 'low_saving' || (debug && cutoffDiag?.stop === 'budget_not_reached')
+            ? cutoffDiag
+            : null)
       : done(null, [], cutoffDiag);
+
+  const isMatchingRerollCarry = Boolean(
+    old?.mixed &&
+      found >= 0 &&
+      typeof prev?.lastActiveUserId === 'string' &&
+      prev.lastActiveUserId &&
+      activeId === prev.lastActiveUserId &&
+      !(
+        Number.isInteger(meta?.storeMessageCount) &&
+        Number.isInteger(prev?.lastStoreMessageCount) &&
+        meta.storeMessageCount > prev.lastStoreMessageCount
+      )
+  );
 
   const project = () => {
     const stats = debug && canMix ? {} : null;
@@ -3745,6 +3789,7 @@ export function projectHistory(
     const result = projectNumberedChapters(clean, run, prior, ids, meta, post, {
       old, found, pinned, reject, debug, prevSourceHashes, mixed, stats,
       prevCarried: prev?.carriedChapterMemos || null,
+      isMatchingRerollCarry,
     });
     if (!result) return;
     ({ messages: numbered, ord, step, live, carried, newCarryCount } = result);
@@ -3774,14 +3819,14 @@ export function projectHistory(
     return keep(diag('identical'));
   }
   if (old?.chapters && !chapters) return done(null, [], diag('shape_changed'));
-  if (old?.chapters && found >= 0 && !numbered && (proj?.stop === 'missing' || proj?.stop === 'disabled')) {
+  if (old?.chapters && !numbered && (proj?.stop === 'missing' || proj?.stop === 'disabled')) {
     return done(null, [], diag('projection_failed'));
   }
   if (old?.mixed && (hasStaleCarriedChapters(prev, meta) || (found >= 0 && !numbered))) {
     return done(null, [], diag('projection_failed'));
   }
   if (mixedEnd === run.length - 1) return keep(diag('reroll'));
-  if (run.length - from < minRun && (found >= 0 || !shortProbe)) return keep(diag('short_run'));
+  if (run.length - from < minRun && found >= 0) return keep(diag('short_run'));
 
   let slide = false;
   let smallSlide = false;
@@ -3898,18 +3943,53 @@ export function projectHistory(
     }
   }
 
+  const retainOrKeep = (cutoffDiag = null) => {
+    if (found >= 0) return keep(cutoffDiag);
+    if (
+      old &&
+      slide &&
+      from === pinned &&
+      pinned === (old.pinned || 0) &&
+      from < run.length &&
+      unique(keys[from]) === from &&
+      !hasStaleCarriedChapters(prev, meta) &&
+      !(old.chapters && (proj?.stop === 'missing' || proj?.stop === 'disabled'))
+    ) {
+      const slideMixed = old.mixed || (mixed && carried.length > 0 ? mixed : undefined);
+      const slideAnchor = {
+        key: keys[from],
+        pinned,
+        ...(old.chapters && { chapters: true }),
+        ...(slideMixed && { mixed: slideMixed }),
+        ...(old.carryKeep && { carryKeep: old.carryKeep }),
+        ...(ord && ord !== 'one' && { ord }),
+        ...(step && step !== 1 && { step }),
+      };
+      return done(slideAnchor, [], cutoffDiag, { retainedSlide: true });
+    }
+    return done(null, [], cutoffDiag);
+  };
+
   if (smallSlide) nextShortSlides = Math.min(3, (prev?.shortSlides || 0) + 1);
   const shortConfirmed = smallSlide && nextShortSlides >= 3;
-  if (shortProbe && !shortConfirmed) return keep(diag('short_run', slideShift, slideRewritten));
+  if (shortProbe && !shortConfirmed) return retainOrKeep(diag('short_run', slideShift, slideRewritten));
 
   if (old && found < 0 && !slide) return done(null, [], diag(slideStop || 'overlap_changed', slideShift, slideRewritten));
   if (chapters && !slide) return keep(diag(slideStop || 'no_slide', slideShift, slideRewritten));
 
   let projected = 0;
   if (!slide) {
-    const view = keep(diag(slideStop || (reactive ? 'reactive_only' : 'budget_not_reached'), slideShift, slideRewritten));
-    projected = view.sourceTokens + (prev?.historyTokenDelta || 0);
-    if (!budget || reactive || projected < budget * 0.95) return view;
+    const overhead = Number(prev?.historyTokenDelta) || 0;
+    const stopReason =
+      slideStop || (!budget ? 'no_budget' : reactive ? 'reactive_only' : 'budget_not_reached');
+    const view = keep(diag(stopReason, slideShift, slideRewritten));
+    projected = view.sourceTokens + overhead;
+    if (!budget || reactive || projected < budget * 0.95) {
+      if (debug && !reactive && budget && view.cutoffDiag?.stop === 'budget_not_reached') {
+        view.cutoffDiag = { ...view.cutoffDiag, rawSize, projected, overhead };
+      }
+      return view;
+    }
     if (prev && detectReroll(view.clean, prev, ids, meta).isReroll) {
       return keep(diag('reroll', slideShift, slideRewritten));
     }
@@ -3929,7 +4009,7 @@ export function projectHistory(
   const cutMinRun = shortConfirmed ? 8 : cutMinKeep + 4;
   const cutMinTotal = shortConfirmed ? 4000 : 8000;
   if (run.length - from < cutMinRun || total < cutMinTotal) {
-    return keep(diag(run.length - from < cutMinRun ? 'short_run' : 'small_history', slideShift, slideRewritten));
+    return retainOrKeep(diag(run.length - from < cutMinRun ? 'short_run' : 'small_history', slideShift, slideRewritten));
   }
 
   let cut = run.length;
@@ -4012,7 +4092,7 @@ export function projectHistory(
     cut -= 1;
   }
 
-  return keep(diag('no_unique_boundary', slideShift, slideRewritten));
+  return retainOrKeep(diag('no_unique_boundary', slideShift, slideRewritten));
 }
 
 function extractChatMetaFromChatObj(chatObj) {

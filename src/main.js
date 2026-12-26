@@ -648,6 +648,9 @@ export function createJevcacheController(api, options = {}) {
           extra.room = outObs.room;
           extra.attempt = outObs.attempt;
           extra.prefix = outObs.outbound;
+          if (Number.isInteger(outObs.parentAttempt) && outObs.parentAttempt !== outObs.attempt) {
+            extra.reentrantDiag.parentAttempt = outObs.parentAttempt;
+          }
         }
         return pass('reentrant_own_output_sealed', sealedOut, extra, outObs);
       }
@@ -792,10 +795,20 @@ export function createJevcacheController(api, options = {}) {
           scopeSaveOutcome = storage.getScopeDiagnostic(key).save ?? null;
         } catch (err) {
           scopeSaveOutcome = 'error';
+          const saveDiag = storage.getScopeDiagnostic?.(key);
+          const stage = saveDiag?.stage ?? err?.saveStage ?? null;
+          const payloadVerified =
+            typeof saveDiag?.payloadVerified === 'boolean'
+              ? saveDiag.payloadVerified
+              : typeof err?.payloadVerified === 'boolean'
+                ? err.payloadVerified
+                : null;
           await storage
             .appendLog('warn', 'scope.save_failed', {
               v: VERSION,
               ...(typeof telemetry?.getRoomId === 'function' ? { room: telemetry.getRoomId(key) } : {}),
+              ...(stage ? { stage } : {}),
+              ...(payloadVerified !== null ? { payloadVerified } : {}),
               error: redactString(err?.message || String(err)),
             })
             .catch(() => {});

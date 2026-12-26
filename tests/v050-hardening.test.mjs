@@ -5263,7 +5263,9 @@ test('v0.6.3-B: one native layout freezes both assistants in order across turns,
     const cut = await run(3, reroll.nextScopeState);
     assert.equal(cut.outcome, 'auto_rebase');
     assert.equal(cut.reason, 'history_cutoff');
-    assert.deepEqual(cut.nextScopeState.tailPlan, base.tailPlan);
+    const { singleTurnInputHash: baseHash, ...basePlanWithoutHash } = base.tailPlan;
+    assert.ok(typeof baseHash === 'string' && baseHash.length > 0);
+    assert.deepEqual(cut.nextScopeState.tailPlan, basePlanWithoutHash);
     check(cut);
     const after = await run(4, cut.nextScopeState);
     assert.equal(after.prefixPreserved, true);

@@ -525,6 +525,31 @@ function teleDecodePayloads(response) {
  * and Anthropic (both JSON and SSE streaming responses).
  * Never turns absent cached-token fields into 0%.
  */
+function describeUnrecognizedResponseShape(response) {
+  const type = Array.isArray(response) ? 'array' : typeof response;
+  if (typeof response !== 'string') {
+    return {
+      type,
+      len: null,
+      sseLines: 0,
+      hasDataPrefix: false,
+      hasBraces: false,
+      looksHtml: false,
+    };
+  }
+  const trimmed = response.trim();
+  const lines = trimmed ? trimmed.split(/\r?\n/) : [];
+  const sseLines = lines.filter((l) => l.trimStart().startsWith('data:')).length;
+  return {
+    type,
+    len: response.length,
+    sseLines,
+    hasDataPrefix: sseLines > 0,
+    hasBraces: trimmed.includes('{') && trimmed.includes('}'),
+    looksHtml: /^<!doctype\s+html|^<html\b/i.test(trimmed),
+  };
+}
+
 export function parseServerUsage(response) {
   if (response == null) {
     return { pending: true, evidence: 'unavailable', reason: 'empty_response' };
@@ -541,7 +566,12 @@ export function parseServerUsage(response) {
 
   const payloads = teleDecodePayloads(response);
   if (payloads.length === 0) {
-    return { pending: false, evidence: 'unavailable', reason: 'unrecognized_response' };
+    return {
+      pending: false,
+      evidence: 'unavailable',
+      reason: 'unrecognized_response',
+      respShape: describeUnrecognizedResponseShape(response),
+    };
   }
 
   let format = null;
@@ -2193,13 +2223,22 @@ export function createCacheTelemetry({
       previousOutbound.get(scopeKey) ??
       (prevScopeState?.frozenSentPrefix?.length ? assembleBaselineMessages(prevScopeState) : null);
     const outbound = compareOutboundPrefix(prev, snap);
+    const parseBadgeAttempt = (badgeId) => {
+      if (typeof badgeId !== 'string') return null;
+      const parsed = Number(badgeId.slice(badgeId.lastIndexOf(':') + 1));
+      return Number.isInteger(parsed) ? parsed : null;
+    };
+    const priorScopeAttempt =
+      latestAttemptByScope.get(scopeKey) ??
+      parseBadgeAttempt(lastOutboundByScope.get(scopeKey)?.badgeId) ??
+      null;
     const isReentrantDivergent =
       outcome === 'reentrant_own_output_sealed' &&
       outbound?.prefixCharPct != null &&
       outbound.prefixCharPct < 50;
     if (outcome === 'recent_replay' || outcome === 'reentrant_own_output_sealed') {
       if (isTelemetryActive()) {
-        const latestId = latestAttemptByScope.get(scopeKey);
+        const latestId = priorScopeAttempt;
         let reusablePending = null;
         if (isReentrantDivergent) {
           reusablePending =
@@ -2227,9 +2266,15 @@ export function createCacheTelemetry({
         }
         if (reusablePending) {
           reusablePending.startedAt = nowMs;
+          const parentAttempt =
+            reusablePending.prevScopeAttempt != null &&
+            reusablePending.prevScopeAttempt !== reusablePending.attempt
+              ? reusablePending.prevScopeAttempt
+              : null;
           return {
             room: reusablePending.room,
             attempt: reusablePending.attempt,
+            parentAttempt,
             outbound,
             uploadInfo,
           };
@@ -2239,9 +2284,13 @@ export function createCacheTelemetry({
         const localOut = lastOutboundByScope.get(scopeKey);
         if (prevSnap && localOut && !localOut.keysBound && sameAttemptSnap(prevSnap, snap)) {
           const reusedAttempt = Number(localOut.badgeId.slice(localOut.badgeId.lastIndexOf(':') + 1));
+          const attempt = Number.isFinite(reusedAttempt) ? reusedAttempt : attemptSeq;
+          const parentAttempt =
+            priorScopeAttempt != null && priorScopeAttempt !== attempt ? priorScopeAttempt : null;
           return {
             room,
-            attempt: Number.isFinite(reusedAttempt) ? reusedAttempt : attemptSeq,
+            attempt,
+            parentAttempt,
             outbound,
             uploadInfo,
           };
@@ -2275,7 +2324,7 @@ export function createCacheTelemetry({
       const attempt = {
         attempt: attemptSeq,
         reentrantDivergent: isReentrantDivergent,
-        prevScopeAttempt: latestAttemptByScope.get(scopeKey),
+        prevScopeAttempt: priorScopeAttempt,
         prevScopeUpdatedAt:
           typeof prevScopeState?.updatedAt === 'string' ? prevScopeState.updatedAt : null,
         scopeStateUpdatedAt:
@@ -2309,7 +2358,9 @@ export function createCacheTelemetry({
         latestAttemptByScope.set(scopeKey, attempt.attempt);
       }
     }
-    return { room, attempt: attemptSeq, outbound, uploadInfo };
+    const parentAttempt =
+      priorScopeAttempt != null && priorScopeAttempt !== attemptSeq ? priorScopeAttempt : null;
+    return { room, attempt: attemptSeq, parentAttempt, outbound, uploadInfo };
   }
 
   function notifyCacheUsage(att, entry) {
@@ -2815,6 +2866,9 @@ export function createCacheTelemetry({
           const badgePrefixPct = compactWireTrustedOut
             ? att.outbound.prefixCharPct
             : (wireComp.prefixCharPct ?? att.outbound?.prefixCharPct ?? null);
+          const loggedEmittedPrefixCharPct = compactWireTrustedOut
+            ? att.outbound.prefixCharPct
+            : emittedPrefixCharPct;
 
           const hasBoundIdentity = isDomBadge(att);
           const completedBadge = {
@@ -2848,7 +2902,14 @@ export function createCacheTelemetry({
             model,
             evidence: usage.evidence,
             ...(usage.reason ? { reason: usage.reason } : {}),
-            ...(usage.evidence === 'unavailable' ? { matchDiag: matchDiag(att, { includePending: false }) } : {}),
+            ...(usage.evidence === 'unavailable'
+              ? {
+                  matchDiag: {
+                    ...matchDiag(att, { includePending: false }),
+                    ...(usage.respShape ? { respShape: usage.respShape } : {}),
+                  },
+                }
+              : {}),
             promptTokens: usage.promptTokens ?? null,
             cachedTokens: usage.cachedTokens ?? null,
             cacheWriteTokens: usage.cacheWriteTokens ?? null,
@@ -2860,7 +2921,10 @@ export function createCacheTelemetry({
             wirePinCount: wireComp.pinCount,
             ...(wireComp.pinSegs ? { wirePinSegs: wireComp.pinSegs } : {}),
             wirePrefixCharPct: wireComp.prefixCharPct,
-            ...(emittedPrefixCharPct !== null ? { emittedPrefixCharPct } : {}),
+            ...(loggedEmittedPrefixCharPct !== null
+              ? { emittedPrefixCharPct: loggedEmittedPrefixCharPct }
+              : {}),
+            ...(compactWireTrustedOut ? { effectivePrefixCharPct: badgePrefixPct } : {}),
             ...(prevModelSame !== null ? { prevModelSame } : {}),
             ...(prevCacheRead !== null ? { prevCacheRead } : {}),
             ...(prevGapSec !== null ? { prevGapSec } : {}),

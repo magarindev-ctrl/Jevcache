@@ -2195,3 +2195,93 @@ test('v0.7.19-C4: stats tab displays exact server promptTokens when cachedTokens
   await find('통계').click();
   assert.ok(find('최근 모델: gemini-helium'));
 });
+
+test('v0.7.20-D3: saveScopeState records stage and payloadVerified, clears stale fields, and logs them in scope.save_failed', async () => {
+  const { createStorage } = await import('../src/storage.js');
+  const { STORAGE_KEYS, MAX_SCOPES, hashText } = await import('../src/config.js');
+  const data = new Map();
+  let failIndexRead = false;
+  let failScopeWrite = false;
+  let failEvictRemove = false;
+  let failIndexWrite = false;
+  const local = {
+    async getItem(k) {
+      if (failIndexRead && k === STORAGE_KEYS.localScopeIndex) throw new Error('idx_read_boom');
+      return data.has(k) ? data.get(k) : null;
+    },
+    async setItem(k, v) {
+      if (failScopeWrite && k.startsWith(STORAGE_KEYS.localScopePrefix)) throw new Error('scope_write_boom');
+      if (failIndexWrite && k === STORAGE_KEYS.localScopeIndex) throw new Error('idx_write_boom');
+      data.set(k, v);
+    },
+    async removeItem(k) {
+      if (failEvictRemove && k.startsWith(STORAGE_KEYS.localScopePrefix)) throw new Error('evict_boom');
+      data.delete(k);
+    },
+  };
+  const storage = createStorage({ getLocalPluginStorage: async () => local });
+
+  // 1) index_read
+  failIndexRead = true;
+  await assert.rejects(() => storage.saveScopeState('d3-s1', { ledger: { turns: [] } }), /idx_read_boom/);
+  assert.equal(storage.getScopeDiagnostic('d3-s1').stage, 'index_read');
+  assert.equal(storage.getScopeDiagnostic('d3-s1').payloadVerified, false);
+  failIndexRead = false;
+
+  // 2) scope_write
+  failScopeWrite = true;
+  await assert.rejects(() => storage.saveScopeState('d3-s1', { ledger: { turns: [] } }), /scope_write_boom/);
+  assert.equal(storage.getScopeDiagnostic('d3-s1').stage, 'scope_write');
+  assert.equal(storage.getScopeDiagnostic('d3-s1').payloadVerified, false);
+  failScopeWrite = false;
+
+  // 3) subsequent success clears stale stage & payloadVerified
+  await storage.saveScopeState('d3-s1', { ledger: { turns: [] } });
+  assert.equal(storage.getScopeDiagnostic('d3-s1').save, 'disk');
+  assert.equal(storage.getScopeDiagnostic('d3-s1').stage, undefined);
+  assert.equal(storage.getScopeDiagnostic('d3-s1').payloadVerified, undefined);
+
+  // 4) index_write (payload verified on disk!)
+  failIndexWrite = true;
+  await assert.rejects(() => storage.saveScopeState('d3-s2', { ledger: { turns: [] } }), /idx_write_boom/);
+  assert.equal(storage.getScopeDiagnostic('d3-s2').stage, 'index_write');
+  assert.equal(storage.getScopeDiagnostic('d3-s2').payloadVerified, true);
+  assert.ok(data.has(`${STORAGE_KEYS.localScopePrefix}${hashText('d3-s2')}`));
+  failIndexWrite = false;
+
+  // 5) evict_remove (payload verified on disk!)
+  for (let i = 0; i < MAX_SCOPES; i += 1) {
+    await storage.saveScopeState(`d3-fill-${i}`, { ledger: { turns: [] } });
+  }
+  failEvictRemove = true;
+  await assert.rejects(() => storage.saveScopeState('d3-overflow', { ledger: { turns: [] } }), /evict_boom/);
+  assert.equal(storage.getScopeDiagnostic('d3-overflow').stage, 'evict_remove');
+  assert.equal(storage.getScopeDiagnostic('d3-overflow').payloadVerified, true);
+  failEvictRemove = false;
+
+  // 6) main.js scope.save_failed logs stage and payloadVerified
+  const mainData = new Map();
+  let mainFailIdx = false;
+  const mainLocal = {
+    async getItem(k) { return mainData.has(k) ? mainData.get(k) : null; },
+    async setItem(k, v) {
+      if (mainFailIdx && k === STORAGE_KEYS.localScopeIndex) throw new Error('main_idx_err');
+      mainData.set(k, v);
+    },
+    async removeItem(k) { mainData.delete(k); },
+  };
+  const ctrl = createJevcacheController({
+    getCharacterIndex: async () => 0,
+    getChatIndex: async () => 0,
+    getCurrentChat: async () => ({ id: 'd3-room', message: [{ role: 'user', data: 'hi', chatId: 'u1' }] }),
+    getLocalPluginStorage: async () => mainLocal,
+  });
+  await ctrl.saveSettings({ debugLogging: true, apiKey: 'sk-test' });
+  mainFailIdx = true;
+  await ctrl.handleBeforeRequest([{ role: 'system', content: 'Sys' }, { role: 'user', memo: 'u1', content: 'hi' }], 'model');
+  const logs = await ctrl.getLogs();
+  const failLog = logs.find((l) => l.event === 'scope.save_failed');
+  assert.ok(failLog);
+  assert.equal(failLog.details.stage, 'index_write');
+  assert.equal(failLog.details.payloadVerified, true);
+});

@@ -16,7 +16,7 @@ import {
 import {
   CONTINUE_SENTINEL, DELTA_MSG_NAME, promotePreChatMessages, projectHistory,
   cutsVerifiedChatTurn, partitionMessages, historyTokens, validateTailPlan,
-  resolveChurnKeeps,
+  resolveChurnKeeps, tailChurnIndices,
 } from '../src/scope.js';
 
 function makeMockJev(overrides = {}) {
@@ -10204,6 +10204,7 @@ test('v0.7.13-P2-1: budget-aware lossless memory_summary tightening prefers L1_p
   assert.equal(rImpossible.outcome, 'auto_rebase');
   assert.equal(rImpossible.reason, 'delta_tokens_limit_projected');
   assert.equal(rImpossible.diag.budgetTightenedCount, undefined);
+  assert.equal(rImpossible.diag.budgetTightenDiag?.stop, 'insufficient_savings');
   assert.ok(rImpossible.diag.oversizedMinTok > 0);
   assert.ok(rImpossible.diag.maxBlockTok >= 4000);
 
@@ -10369,6 +10370,8 @@ test('v0.7.13-P2-1: budget-aware lossless memory_summary tightening prefers L1_p
   assert.equal(h2.outcome, 'auto_rebase');
   assert.equal(h2.reason, 'delta_tokens_limit_projected');
   assert.equal(h2.diag.budgetTightenedCount, undefined);
+  assert.equal(h2.diag.budgetTightenDiag?.stop, 'unsafe');
+  assert.equal(h2.diag.budgetTightenDiag?.safetyReason, 'replace_mismatch');
   const h2Turns = h2.nextScopeState.ledger.turns;
   const wrongSupersedes = h2Turns.some((t) =>
     (t.items || []).some(
@@ -11170,6 +11173,7 @@ test('v0.7.16: past_chat_deleted emits zero-PII deleteDiag across rewritten_hist
   assert.equal(rTailReplaced.reason, 'past_chat_deleted');
   assert.deepEqual(rTailReplaced.diag.deleteDiag, {
     source: 'rewritten_history',
+    subreason: 'final_user_replaced',
     firstSurvivingPos: 0,
     lastSurvivingPos: 3,
     storeDelta: 0,
@@ -11222,6 +11226,7 @@ test('v0.7.16: past_chat_deleted emits zero-PII deleteDiag across rewritten_hist
   assert.equal(rEarlyReplaced.reason, 'past_chat_deleted');
   assert.deepEqual(rEarlyReplaced.diag.deleteDiag, {
     source: 'replaced_active_user',
+    subreason: 'final_user_replaced',
     storeDelta: 0,
     prevActiveIdKind: 'memo',
     activeIdKind: 'memo',
@@ -11394,6 +11399,7 @@ test('v0.7.16: past_chat_deleted emits zero-PII deleteDiag across rewritten_hist
   assert.equal(rCh.reason, 'past_chat_deleted');
   assert.deepEqual(rCh.diag.deleteDiag, {
     source: 'invalidated_chapter_anchor',
+    subreason: 'chapter_invalidated',
     storeDelta: 0,
     missingCount: 1,
     disabledCount: 1,
@@ -11420,6 +11426,7 @@ test('v0.7.16: past_chat_deleted emits zero-PII deleteDiag across rewritten_hist
   assert.equal(rHidden.reason, 'past_chat_deleted');
   assert.deepEqual(rHidden.diag.deleteDiag, {
     source: 'preserved_hidden_user',
+    subreason: 'hidden_user_deleted',
     storeDelta: 0,
     missingCount: 1,
     disabledCount: 1,
@@ -11533,6 +11540,7 @@ test('v0.7.16: past_chat_deleted emits zero-PII deleteDiag across rewritten_hist
   assert.equal(directHidden.reason, 'past_chat_deleted');
   assert.deepEqual(directHidden.deleteDiag, {
     source: 'preserved_hidden_user',
+    subreason: 'hidden_user_deleted',
     storeDelta: 0,
     missingCount: 1,
     disabledCount: 1,
@@ -15866,6 +15874,774 @@ test('v0.7.19-C2: cutoffDiag.transition and assembledOverBudget emit accurately 
     nowMs: 3000,
   });
   assert.equal(noDebugRes.diag?.assembledOverBudget, undefined);
+});
+
+test('v0.7.20-F2: returning reconciled depth cards require strict 1-to-1 shiftedTailPairs coverage', async () => {
+  const pre = { role: 'system', content: 'static world rules '.repeat(3500) };
+  const tinyCard = { role: 'user', content: 'Now' };
+  const makeBigCard = (day, lineOverrides = {}) => ({
+    role: 'user',
+    content: [
+      `Day ${day}`,
+      ...Array.from({ length: 45 }, (_, i) => lineOverrides[i] ?? `lore field ${i} persistent state record value alpha beta gamma delta`),
+    ].join('\n'),
+  });
+  const ch = Array.from({ length: 12 }, (_, i) => ({
+    memo: `f2-ch${i}`,
+    role: i % 2 ? 'assistant' : 'user',
+    removable: true,
+    content: `chat turn ${i} dialogue`,
+  }));
+  const cfg = {
+    ...DEFAULT_SETTINGS,
+    debugLogging: true,
+    dynamicLorebookIsolation: false,
+    tailOptimizationEnabled: false,
+  };
+  const run = (raw, n, prev, action = 'ignore_keep_frozen') => {
+    const ids = new Set(ch.slice(0, n).map((m) => m.memo));
+    return processRequestTurn({
+      scopeKey: 'v0720-f2',
+      currRawMessages: raw,
+      prevScopeState: prev?.nextScopeState || null,
+      chatMessageIds: ids,
+      chatMeta: {
+        allChatIds: ids,
+        disabledChatIds: new Set(),
+        storeMessageCount: n,
+        chatIdToIndex: new Map(ch.slice(0, n).map((m, i) => [m.memo, i])),
+        chatIdToHash: new Map(ch.slice(0, n).map((m) => [m.memo, hashText(m.content)])),
+      },
+      settings: cfg,
+      apiKey: 'sk-test',
+      evaluateJevFn: makeMockJev({ action }),
+      nowMs: n * 1000,
+    });
+  };
+  const bigV1 = makeBigCard(1);
+  const bigV2Cont = makeBigCard(2, { 0: 'lore field 0 updated live continuity marker' }); // top changed, rest identical -> continuity matches
+  const bigV2Rewritten = { role: 'user', content: 'Completely unrelated brand new content '.repeat(80) };
+
+  const t1 = await run([pre, ...ch.slice(0, 6), tinyCard, bigV1, ch[6]], 7, null);
+  const t2 = await run([pre, tinyCard, bigV1, ch[8]], 9, t1);
+  assert.equal(t2.diag.slidingSplitDiag.pulledBack, 2);
+  assert.equal(t2.nextScopeState.reconciledInteriorFps?.length, 2);
+
+  // 1) Both exact return -> preserves prefix (no context_window_shifted), 1 copy each
+  const exactRet = await run([pre, ch[8], ch[9], tinyCard, bigV1, ch[10]], 11, t2);
+  assert.notEqual(exactRet.reason, 'context_window_shifted');
+  assert.equal(exactRet.diag.shiftedTailInPrefix, 2);
+  assert.equal(exactRet.messages.filter((m) => String(m.content || '').includes('lore field 44')).length, 1);
+
+  // 2) One exact + one edited (continuity fallback) -> preserves prefix, 0 fake removal delta
+  for (const act of ['ignore_keep_frozen', 'relocate_to_tail']) {
+    const editRet = await run([pre, ch[8], ch[9], tinyCard, bigV2Cont, ch[10]], 11, t2, act);
+    assert.notEqual(editRet.reason, 'context_window_shifted', `continuity ${act} must preserve prefix`);
+    assert.equal(editRet.diag.shiftedTailInPrefix, 2);
+    assert.equal(editRet.messages.some((m) => String(m.content || '').includes('제거/비활성화됨')), false);
+    if (act === 'relocate_to_tail') {
+      assert.equal(editRet.messages.some((m) => String(m.content || '').includes('updated live continuity marker')), true);
+    }
+  }
+
+  // 3) One exact + one completely rewritten -> MUST still reset via context_window_shifted (reconciled_leading_edited)
+  const rewRet = await run([pre, ch[8], ch[9], tinyCard, bigV2Rewritten, ch[10]], 11, t2, 'ignore_keep_frozen');
+  assert.equal(rewRet.outcome, 'auto_rebase');
+  assert.equal(rewRet.reason, 'context_window_shifted');
+  assert.equal(rewRet.diag.contextShiftReason, 'reconciled_leading_edited');
+  assert.equal(rewRet.messages.filter((m) => String(m.content || '').includes('Completely unrelated')).length, 1);
+  assert.equal(rewRet.messages.some((m) => String(m.content || '').includes('lore field 44')), false);
+
+  // 4) One deleted -> MUST still reset via context_window_shifted (reconciled_leading_edited)
+  const delRet = await run([pre, ch[8], ch[9], tinyCard, ch[10]], 11, t2, 'ignore_keep_frozen');
+  assert.equal(delRet.outcome, 'auto_rebase');
+  assert.equal(delRet.reason, 'context_window_shifted');
+  assert.equal(delRet.diag.contextShiftReason, 'reconciled_leading_edited');
+  assert.equal(delRet.messages.some((m) => String(m.content || '').includes('lore field 44')), false);
+
+  // 5) Identity mismatch (Elara/lorebookA -> Tobias/lorebookB) MUST reset and emit Tobias, never stale Elara
+  const elaraCard = { ...bigV1, name: 'Elara', memo: 'lorebookA' };
+  const tobiasBase = { ...bigV1, name: 'Tobias', memo: 'lorebookB' };
+  const id1 = await run([pre, ...ch.slice(0, 6), tinyCard, elaraCard, ch[6]], 7, null);
+  const id2 = await run([pre, tinyCard, elaraCard, ch[8]], 9, id1);
+  for (const act of ['ignore_keep_frozen', 'relocate_to_tail']) {
+    for (const tobiasCard of [tobiasBase, { ...bigV2Cont, name: 'Tobias', memo: 'lorebookB' }]) {
+      const idRet = await run([pre, ch[8], ch[9], tinyCard, tobiasCard, ch[10]], 11, id2, act);
+      assert.equal(idRet.outcome, 'auto_rebase');
+      assert.equal(idRet.reason, 'context_window_shifted');
+      assert.equal(idRet.diag.contextShiftReason, 'reconciled_leading_edited');
+      assert.ok(idRet.messages.some((m) => m.name === 'Tobias' && m.memo === 'lorebookB'));
+      assert.equal(idRet.messages.some((m) => m.name === 'Elara' || m.memo === 'lorebookA'), false);
+    }
+  }
+
+  // 6) Exact-content memo-only identity change (lorebookA->lorebookB, hypaMemory->lorebook) MUST reset and emit new memo
+  for (const [oldMemo, newMemo] of [['lorebookA', 'lorebookB'], ['hypaMemory', 'lorebook']]) {
+    const prevMemoCard = { ...bigV1, memo: oldMemo };
+    const currMemoCard = { ...bigV1, memo: newMemo };
+    const m1 = await run([pre, ...ch.slice(0, 6), tinyCard, prevMemoCard, ch[6]], 7, null);
+    const m2 = await run([pre, tinyCard, prevMemoCard, ch[8]], 9, m1);
+    for (const act of ['ignore_keep_frozen', 'relocate_to_tail']) {
+      const mRet = await run([pre, ch[8], ch[9], tinyCard, currMemoCard, ch[10]], 11, m2, act);
+      assert.equal(mRet.outcome, 'auto_rebase');
+      assert.equal(mRet.reason, 'context_window_shifted');
+      assert.equal(mRet.diag.contextShiftReason, 'reconciled_leading_edited');
+      assert.ok(mRet.messages.some((m) => m.memo === newMemo));
+      assert.equal(mRet.messages.some((m) => m.memo === oldMemo), false);
+    }
+  }
+});
+
+test('v0.7.20-F2: subsequent sliding window retires reconciled-leading ledger items without touching unrelated deltas', async () => {
+  const pre = { role: 'system', content: 'static world rules '.repeat(3500) };
+  const unrelatedPre = { role: 'system', content: 'Unrelated faction status: Neutral.' };
+  const unrelatedPreUpdated = { role: 'system', content: 'Unrelated faction status: Allied!' };
+  const tinyCard = { role: 'user', content: 'Now' };
+  const makeBigCard = (day, lineOverrides = {}) => ({
+    role: 'user',
+    content: [
+      `Day ${day}`,
+      ...Array.from({ length: 45 }, (_, i) => lineOverrides[i] ?? `lore field ${i} persistent state record value alpha beta gamma delta`),
+    ].join('\n'),
+  });
+  const ch = Array.from({ length: 16 }, (_, i) => ({
+    memo: `f2s-ch${i}`,
+    role: i % 2 ? 'assistant' : 'user',
+    removable: true,
+    content: `chat turn ${i} dialogue`,
+  }));
+  const cfg = {
+    ...DEFAULT_SETTINGS,
+    debugLogging: true,
+    dynamicLorebookIsolation: false,
+    tailOptimizationEnabled: false,
+  };
+  const run = (raw, n, prev, action = 'relocate_to_tail') => {
+    const ids = new Set(ch.slice(0, n).map((m) => m.memo));
+    return processRequestTurn({
+      scopeKey: 'v0720-f2-slide',
+      currRawMessages: raw,
+      prevScopeState: prev?.nextScopeState || null,
+      chatMessageIds: ids,
+      chatMeta: {
+        allChatIds: ids,
+        disabledChatIds: new Set(),
+        storeMessageCount: n,
+        chatIdToIndex: new Map(ch.slice(0, n).map((m, i) => [m.memo, i])),
+        chatIdToHash: new Map(ch.slice(0, n).map((m) => [m.memo, hashText(m.content)])),
+      },
+      settings: cfg,
+      apiKey: 'sk-test',
+      evaluateJevFn: makeMockJev({ action }),
+      nowMs: n * 1000,
+    });
+  };
+  const bigV1 = makeBigCard(1);
+  const bigV2 = makeBigCard(2, { 0: 'lore field 0 updated live continuity marker' });
+  const bigV2b = makeBigCard(2, {
+    0: 'lore field 0 updated live continuity marker',
+    10: 'lore field 10 intermediate turn update',
+  });
+  const bigV3 = makeBigCard(3, { 0: 'lore field 0 updated once more' });
+
+  const t1 = await run([pre, unrelatedPre, ...ch.slice(0, 6), tinyCard, bigV1, ch[6]], 7, null);
+  const t2 = await run([pre, unrelatedPre, tinyCard, bigV1, ch[8]], 9, t1);
+  const t3 = await run([pre, unrelatedPre, ch[8], ch[9], tinyCard, bigV2, ch[10]], 11, t2);
+  assert.notEqual(t3.reason, 'context_window_shifted');
+
+  // (a) Next slide with Day 3 live card retires stale Day 2 delta; Day 3 appears once
+  const t4WithV3 = await run([pre, unrelatedPre, ch[10], ch[11], tinyCard, bigV3, ch[12]], 13, t3);
+  const deltaV3 = t4WithV3.messages.filter((m) => m.name === DELTA_MSG_NAME);
+  assert.equal(deltaV3.some((m) => String(m.content || '').includes('updated live continuity marker')), false);
+  assert.equal(t4WithV3.messages.filter((m) => String(m.content || '').includes('updated once more')).length, 1);
+
+  // (a') Next slide with card removed drops stale Day 2 delta completely
+  const t4Removed = await run([pre, unrelatedPre, ch[10], ch[11], tinyCard, ch[12]], 13, t3);
+  assert.equal(t4Removed.messages.some((m) => String(m.content || '').includes('updated live continuity marker')), false);
+  assert.equal(t4Removed.messages.some((m) => String(m.content || '').includes('lore field 44')), false);
+
+  // (b) Mixed turn: unrelated pre-chat delta IS preserved while returning Day 2 delta is retired
+  const t3Mixed = await run([pre, unrelatedPreUpdated, ch[8], ch[9], tinyCard, bigV2, ch[10]], 11, t2);
+  assert.ok(t3Mixed.messages.some((m) => m.name === DELTA_MSG_NAME && String(m.content || '').includes('Allied!')));
+  assert.ok(t3Mixed.messages.some((m) => m.name === DELTA_MSG_NAME && String(m.content || '').includes('updated live continuity marker')));
+  const t4Mixed = await run([pre, unrelatedPreUpdated, ch[10], ch[11], tinyCard, bigV3, ch[12]], 13, t3Mixed);
+  const mixedDeltas = t4Mixed.messages.filter((m) => m.name === DELTA_MSG_NAME);
+  assert.equal(mixedDeltas.some((m) => String(m.content || '').includes('Allied!')), true);
+  assert.equal(mixedDeltas.some((m) => String(m.content || '').includes('updated live continuity marker')), false);
+  assert.equal(t4Mixed.messages.filter((m) => String(m.content || '').includes('updated once more')).length, 1);
+
+  // (c) Intermediate non-sliding turn update (Day 2b) is also tagged and retired on slide
+  const t3b = await run([pre, unrelatedPre, ch[8], ch[9], ch[10], ch[11], tinyCard, bigV2b, ch[12]], 13, t3);
+  assert.notEqual(t3b.reason, 'context_window_shifted');
+  assert.ok(t3b.messages.some((m) => m.name === DELTA_MSG_NAME && String(m.content || '').includes('intermediate turn update')));
+  const t4AfterMid = await run([pre, unrelatedPre, ch[10], ch[11], ch[12], ch[13], tinyCard, bigV3, ch[14]], 15, t3b);
+  const midDeltas = t4AfterMid.messages.filter((m) => m.name === DELTA_MSG_NAME);
+  assert.equal(midDeltas.some((m) => String(m.content || '').includes('updated live continuity marker')), false);
+  assert.equal(midDeltas.some((m) => String(m.content || '').includes('intermediate turn update')), false);
+  assert.equal(t4AfterMid.messages.filter((m) => String(m.content || '').includes('updated once more')).length, 1);
+});
+
+test('v0.7.20-F2: provenance isolates persistent pre-chat dedup, keeps ignored/shifted edits, and retires removal notices', async () => {
+  const pre = { role: 'system', content: 'static world rules '.repeat(3500) };
+  const unrelatedPre = { role: 'system', content: 'Unrelated faction status: Neutral.' };
+  const tinyCard = { role: 'user', content: 'Now' };
+  const makeBigCard = (day, lineOverrides = {}) => ({
+    role: 'user',
+    content: [
+      `Day ${day}`,
+      ...Array.from({ length: 45 }, (_, i) => lineOverrides[i] ?? `lore field ${i} persistent state record value alpha beta gamma delta`),
+    ].join('\n'),
+  });
+  const ch = Array.from({ length: 16 }, (_, i) => ({
+    memo: `f2p-ch${i}`,
+    role: i % 2 ? 'assistant' : 'user',
+    removable: true,
+    content: `chat turn ${i} dialogue`,
+  }));
+  const makeRun = (debugLogging) => (raw, n, prev, action = 'relocate_to_tail') => {
+    const ids = new Set(ch.slice(0, n).map((m) => m.memo));
+    return processRequestTurn({
+      scopeKey: `v0720-f2-prov-${debugLogging}`,
+      currRawMessages: raw,
+      prevScopeState: prev?.nextScopeState || null,
+      chatMessageIds: ids,
+      chatMeta: {
+        allChatIds: ids,
+        disabledChatIds: new Set(),
+        storeMessageCount: n,
+        chatIdToIndex: new Map(ch.slice(0, n).map((m, i) => [m.memo, i])),
+        chatIdToHash: new Map(ch.slice(0, n).map((m) => [m.memo, hashText(m.content)])),
+      },
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging,
+        dynamicLorebookIsolation: false,
+        tailOptimizationEnabled: false,
+      },
+      apiKey: 'sk-test',
+      evaluateJevFn: makeMockJev({ action }),
+      nowMs: n * 1000,
+    });
+  };
+  const bigV1 = makeBigCard(1);
+
+  // 1) Cross-lifetime content-hash dedup MUST NOT retire a persistent pre-chat update
+  const guildText =
+    'Current party status: Elara and Tobias have reached the northern gates. All guards were alerted after the attempted raid. Access to the upper levels is restricted to members carrying a guild permit.';
+  const guildCard = makeBigCard(1, { 0: guildText });
+  const savedSys = { role: 'system', content: guildText };
+  for (const debugLogging of [false, true]) {
+    const run = makeRun(debugLogging);
+    const r1 = await run([pre, unrelatedPre, ...ch.slice(0, 6), tinyCard, bigV1, ch[6]], 7, null);
+    const r2 = await run([pre, unrelatedPre, tinyCard, bigV1, ch[8]], 9, r1);
+    const r3 = await run([pre, unrelatedPre, ch[8], ch[9], tinyCard, guildCard, ch[10]], 11, r2);
+    const r4 = await run([pre, savedSys, ...ch.slice(8, 12), tinyCard, guildCard, ch[12]], 13, r3);
+    const r5 = await run([pre, savedSys, ...ch.slice(10, 14), tinyCard, ch[14]], 15, r4);
+    assert.equal(
+      r5.messages.some((m) => String(m.content || '').includes('guild permit')),
+      true,
+      `persistent pre-chat update must survive slide when debugLogging=${debugLogging}`
+    );
+  }
+
+  // 2) Ignored timestamp edit and offset-shifting note MUST retain provenance and retire later edits
+  const timeCard = (time, gate) => ({
+    role: 'user',
+    memo: 'lorebook',
+    content: [
+      `Updated at ${time}`,
+      ...Array.from({ length: 45 }, (_, i) =>
+        i === 10
+          ? `North gate: ${gate}`
+          : `lore field ${i} persistent state record value alpha beta gamma delta`
+      ),
+    ].join('\n'),
+  });
+  const first = timeCard('12:00', 'locked');
+  const second = timeCard('12:05', 'locked');
+  const third = timeCard('12:05', 'unlocked');
+  const current = timeCard('12:10', 'locked');
+  const runNoDebug = makeRun(false);
+  for (const [act, extra] of [
+    ['ignore_keep_frozen', []],
+    ['relocate_to_tail', [{ role: 'user', content: 'Local scene note' }]],
+  ]) {
+    const m1 = await runNoDebug([pre, ...ch.slice(0, 6), first, ch[6]], 7, null);
+    const m2 = await runNoDebug([pre, first, ch[8]], 9, m1);
+    const m3 = await runNoDebug([pre, ch[8], ch[9], second, ch[10]], 11, m2, act);
+    const m4 = await runNoDebug([pre, ...ch.slice(8, 12), third, ...extra, ch[12]], 13, m3);
+    const m5Live = await runNoDebug([pre, ...ch.slice(10, 14), current, ...extra, ch[14]], 15, m4);
+    const m5Gone = await runNoDebug([pre, ...ch.slice(10, 14), ...extra, ch[14]], 15, m4);
+    assert.equal(
+      m5Live.messages.some((m) => String(m.content || '').includes('North gate: unlocked')),
+      false,
+      `${act}: stale unlocked delta must retire when live card returns`
+    );
+    assert.equal(
+      m5Gone.messages.some((m) => String(m.content || '').includes('North gate: unlocked')),
+      false,
+      `${act}: stale unlocked delta must retire when card is removed`
+    );
+  }
+
+  // 3) Intermediate removal notice for a reconciled card MUST retire when the card returns on slide
+  const runDebug = makeRun(true);
+  const p0 = await runDebug([pre, unrelatedPre, ...ch.slice(0, 6), tinyCard, bigV1, ch[6]], 7, null);
+  const p1 = await runDebug([pre, unrelatedPre, tinyCard, bigV1, ch[8]], 9, p0);
+  const p2 = await runDebug([pre, unrelatedPre, ch[8], ch[9], tinyCard, bigV1, ch[10]], 11, p1);
+  const p3 = await runDebug([pre, unrelatedPre, ...ch.slice(8, 12), tinyCard, ch[12]], 13, p2);
+  assert.ok(
+    p3.messages.some((m) => m.name === DELTA_MSG_NAME && String(m.content || '').includes('제거/비활성화됨')),
+    'precondition: intermediate removal should emit removal notice'
+  );
+  const p4 = await runDebug([pre, unrelatedPre, ...ch.slice(10, 14), tinyCard, bigV1, ch[14]], 15, p3);
+  assert.equal(p4.messages.filter((m) => String(m.content || '').includes('lore field 44')).length, 1);
+  assert.equal(
+    p4.messages.some((m) => String(m.content || '').includes('제거/비활성화됨')),
+    false,
+    'stale removal notice must be retired when the reconciled card returns on slide'
+  );
+
+  // 4) Direct removal of a reconciled leading card on T3 (without returning to tail first)
+  //    MUST retire its removal notice on T4 while preserving unrelated persistent updates.
+  const unrelatedPreUpdated = { role: 'system', content: 'Unrelated faction status: Allied!' };
+  const directCard = {
+    ...bigV1,
+    memo: 'lorebook',
+    content: bigV1.content.replace('Day 1', 'Northern gate access rules'),
+  };
+  for (const debugLogging of [false, true]) {
+    const runDefault = (raw, n, prev, action = 'relocate_to_tail') => {
+      const ids = new Set(ch.slice(0, n).map((m) => m.memo));
+      return processRequestTurn({
+        scopeKey: `v0720-f2-direct-rem-${debugLogging}`,
+        currRawMessages: raw,
+        prevScopeState: prev?.nextScopeState || null,
+        chatMessageIds: ids,
+        chatMeta: {
+          allChatIds: ids,
+          disabledChatIds: new Set(),
+          storeMessageCount: n,
+          chatIdToIndex: new Map(ch.slice(0, n).map((m, i) => [m.memo, i])),
+          chatIdToHash: new Map(ch.slice(0, n).map((m) => [m.memo, hashText(m.content)])),
+        },
+        settings: {
+          ...DEFAULT_SETTINGS,
+          debugLogging,
+        },
+        apiKey: 'sk-test',
+        evaluateJevFn: makeMockJev({ action }),
+        nowMs: n * 1000,
+      });
+    };
+    const d1 = await runDefault([pre, unrelatedPre, ...ch.slice(0, 6), directCard, ch[6]], 7, null);
+    const d2 = await runDefault([pre, unrelatedPre, directCard, ch[8]], 9, d1);
+    for (const persistent of [unrelatedPre, unrelatedPreUpdated]) {
+      const d3 = await runDefault([pre, persistent, ch[8], ch[9], ch[10]], 11, d2);
+      assert.ok(
+        d3.messages.some((m) => m.name === DELTA_MSG_NAME && String(m.content || '').includes('제거/비활성화됨')),
+        `precondition: direct removal on T3 should emit removal notice (debugLogging=${debugLogging})`
+      );
+      const d4 = await runDefault([pre, persistent, ch[10], ch[11], directCard, ch[12]], 13, d3);
+      assert.equal(
+        d4.messages.some((m) => String(m.content || '').includes('제거/비활성화됨')),
+        false,
+        `direct removal notice must retire on T4 slide (debugLogging=${debugLogging})`
+      );
+      assert.equal(
+        d4.messages.filter((m) => String(m.content || '').includes('lore field 44')).length,
+        1,
+        `exactly one live card must remain on T4 (debugLogging=${debugLogging})`
+      );
+      assert.equal(
+        d4.messages.some((m) => String(m.content || '').includes('Allied!')),
+        persistent === unrelatedPreUpdated,
+        `unrelated persistent update must be preserved (debugLogging=${debugLogging})`
+      );
+    }
+  }
+});
+
+test('v0.7.20-F3: baseline_turn_rerolled reuses verified single-turn tailPlan and rejects stale/changed plans', async () => {
+  const sys = { role: 'system', content: 'Base system rules '.repeat(60) };
+  const active = { role: 'user', memo: 'rr-u1', removable: true, content: 'Tell me a story' };
+  const memCard = (tag) => ({
+    role: 'system',
+    content: `[Memory ${tag}] ` + 'Long world state memory details. '.repeat(260),
+  });
+  const keepNote = { role: 'user', content: 'Short style hint' };
+  let layoutCalls = 0;
+  const mockLayout = async ({ candidateSlots }) => {
+    layoutCalls += 1;
+    return {
+      ok: true,
+      decisions: candidateSlots.map((s) => ({
+        negOffset: s.negOffset,
+        action: 'freeze_base_and_diff',
+        updateMode: 'diff',
+        hoistRole: 'keep_role',
+        actionConfidence: 0.95,
+        recencyProb: 0.1,
+      })),
+      resolvedModel: 'mock-jev',
+      usage: { inputTokens: 100, outputTokens: 20, costUsd: 0 },
+      latencyMs: 5,
+      callCount: 1,
+    };
+  };
+  const cfg = {
+    ...DEFAULT_SETTINGS,
+    debugLogging: true,
+    dynamicLorebookIsolation: false,
+    tailOptimizationEnabled: true,
+  };
+  const ids = new Set(['rr-u1']);
+  const meta = { storeMessageCount: 1, allChatIds: ids, disabledChatIds: new Set() };
+  const run = (raw, prev, budget = 200_000) =>
+    processRequestTurn({
+      scopeKey: 'v0720-f3',
+      currRawMessages: raw,
+      prevScopeState: prev,
+      chatMessageIds: ids,
+      chatMeta: meta,
+      settings: cfg,
+      apiKey: 'sk-test',
+      hostContextBudget: budget,
+      evaluateJevFn: makeMockJev(),
+      evaluateTailLayoutFn: mockLayout,
+      nowMs: Date.now(),
+    });
+
+  // Baseline turn 0 runs tail_layout once and stamps singleTurnInputHash
+  const r0Raw = [sys, active, memCard('A'), keepNote];
+  const r0 = await run(r0Raw, null);
+  assert.equal(layoutCalls, 1);
+  assert.ok(typeof r0.nextScopeState.tailPlan?.singleTurnInputHash === 'string');
+
+  // 1) Identical baseline reroll (active user changed, post identical) reuses tailPlan with 0 JEV calls and preserves real pending churn 2
+  const realChurnKey = [...tailChurnIndices([memCard('A')]).keys()][0];
+  assert.ok(realChurnKey);
+  const r0WithPending = {
+    ...r0.nextScopeState,
+    tailChurn: { [realChurnKey]: 2 },
+  };
+  const r1Raw = [sys, { ...active, content: 'Tell me another story' }, memCard('A'), keepNote];
+  const r1 = await run(r1Raw, r0WithPending);
+  assert.equal(r1.reason, 'baseline_turn_rerolled');
+  assert.equal(r1.diag.jevCallsUsed, 0);
+  assert.equal(r1.diag.tailPlanReusedOnReroll, true);
+  assert.equal(layoutCalls, 1);
+  assert.equal(r1.nextScopeState.tailChurn?.[realChurnKey], 2, 'pending churn 2 must NOT be promoted on reroll');
+
+  // 1b) Active user systemized (fixedPostCount null -> 0) MUST NOT reuse tailPlan
+  const r1SysActive = await run([sys, { ...active, role: 'system', content: 'user: new input' }, memCard('A'), keepNote], r1.nextScopeState);
+  assert.equal(r1SysActive.reason, 'baseline_turn_rerolled');
+  assert.equal(r1SysActive.diag.tailPlanReusedOnReroll, undefined);
+  assert.equal(layoutCalls, 2);
+
+  // 2) Changed candidate slot (with unchanged layout fixedPostCount null -> null) -> does NOT reuse
+  const r2Raw = [sys, { ...active, content: 'Try 3' }, memCard('B'), keepNote];
+  const r2 = await run(r2Raw, r1.nextScopeState);
+  assert.equal(r2.reason, 'baseline_turn_rerolled');
+  assert.equal(r2.diag.tailPlanReusedOnReroll, undefined);
+  assert.equal(layoutCalls, 3);
+
+  // 3) Inherited plan without singleTurnInputHash -> does NOT reuse
+  const inheritedPrev = structuredClone(r2.nextScopeState);
+  delete inheritedPrev.tailPlan.singleTurnInputHash;
+  const r3 = await run([sys, { ...active, content: 'Try 4' }, memCard('B'), keepNote], inheritedPrev);
+  assert.equal(r3.diag.tailPlanReusedOnReroll, undefined);
+  assert.equal(layoutCalls, 4);
+
+  // 4) shifted_post source -> does NOT reuse
+  const shiftedPrev = structuredClone(r3.nextScopeState);
+  shiftedPrev.tailPlan.source = 'shifted_post';
+  const r4 = await run([sys, { ...active, content: 'Try 5' }, memCard('B'), keepNote], shiftedPrev);
+  assert.equal(r4.diag.tailPlanReusedOnReroll, undefined);
+  assert.equal(layoutCalls, 5);
+});
+
+test('v0.7.20-D1/D2/D4: emits contextShiftReason, budgetTightenDiag, mmDiag, and depthDiag under debugLogging', async () => {
+  const cfg = {
+    ...DEFAULT_SETTINGS,
+    debugLogging: true,
+    dynamicLorebookIsolation: false,
+    tailOptimizationEnabled: false,
+    adaptiveTailRefinement: false,
+  };
+
+  // D1: first_chat_id_changed
+  const sys = { role: 'system', content: 'World rules '.repeat(50) };
+  const t0Turns = [
+    { role: 'user', memo: 'd1-u1', removable: true, content: 'Hello 1' },
+    { role: 'assistant', memo: 'd1-a1', removable: true, content: 'Reply 1' },
+    { role: 'user', memo: 'd1-u2', removable: true, content: 'Hello 2' },
+  ];
+  const d1Base = await processRequestTurn({
+    scopeKey: 'v0720-d1',
+    currRawMessages: [sys, ...t0Turns],
+    prevScopeState: null,
+    chatMessageIds: new Set(t0Turns.map((m) => m.memo)),
+    chatMeta: { storeMessageCount: 3, allChatIds: new Set(t0Turns.map((m) => m.memo)), disabledChatIds: new Set() },
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  const d1ShiftedState = structuredClone(d1Base.nextScopeState);
+  d1ShiftedState.ledger.firstChatId = 'd1-other-first';
+  const d1Res = evaluatePreJevEpochReset({
+    prevScopeState: d1ShiftedState,
+    currRawMessages: [sys, ...t0Turns],
+    diffSummary: { hunks: [], changeRatio: 0 },
+    rewrittenHistory: { frontTrimmedCount: 0, midDeletedCount: 0, chatCleared: false },
+    chatMessageIds: new Set(t0Turns.map((m) => m.memo)),
+    chatMeta: { storeMessageCount: 3, allChatIds: new Set(t0Turns.map((m) => m.memo)), disabledChatIds: new Set() },
+    settings: cfg,
+  });
+  assert.equal(d1Res.reason, 'context_window_shifted');
+  assert.equal(d1Res.contextShiftReason, 'first_chat_id_changed');
+
+  // D2: budgetTightenDiag 'applied' and 'no_eligible'
+  const fillerTop = Array.from({ length: 130 }, (_, i) => `Archive entry ${i}: quiet market day.`).join('\n');
+  const fillerBot = Array.from({ length: 130 }, (_, i) => `Archive note ${i}: harbor taxes unchanged.`).join('\n');
+  const paraCtx = `${'Paragraph context line A. '.repeat(23)}\n${'Paragraph context line B. '.repeat(23)}`;
+  const bigMem = (loc) =>
+    `<memory>\n${fillerTop}\n\n${paraCtx}\nCurrent location: ${loc}. ${'Detail record note. '.repeat(72)}\n\n${fillerBot}\n</memory>`;
+  const bigSys = { role: 'system', content: 'World rules '.repeat(1200) };
+  const directL2 = async ({ hunks }) => ({
+    ok: true,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.95,
+      boundaryLevel: 'L2_section',
+      boundaryConfidence: 0.95,
+      sourceCategory: 'memory_summary',
+      sourceConfidence: 0.95,
+      contradictionProb: 0.05,
+      strongOverrideWarning: false,
+      severeContradiction: false,
+      priorityScore: 1,
+    })),
+    resolvedModel: 'mock-jev',
+    usage: { inputTokens: 100, outputTokens: 20, costUsd: 0 },
+    latencyMs: 5,
+    callCount: 1,
+  });
+  const d2Cfg = { ...cfg, maxDeltaTokens: 1200 };
+  const d2t0 = await processRequestTurn({
+    scopeKey: 'v0720-d2',
+    currRawMessages: [bigSys, { role: 'system', content: bigMem('Harbor') }, t0Turns[0]],
+    prevScopeState: null,
+    chatMessageIds: new Set(['d1-u1']),
+    chatMeta: { storeMessageCount: 1, allChatIds: new Set(['d1-u1']), disabledChatIds: new Set() },
+    settings: d2Cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: directL2,
+    nowMs: 1000,
+  });
+  const d2t1 = await processRequestTurn({
+    scopeKey: 'v0720-d2',
+    currRawMessages: [bigSys, { role: 'system', content: bigMem('Castle') }, ...t0Turns],
+    prevScopeState: d2t0.nextScopeState,
+    chatMessageIds: new Set(t0Turns.map((m) => m.memo)),
+    chatMeta: { storeMessageCount: 3, allChatIds: new Set(t0Turns.map((m) => m.memo)), disabledChatIds: new Set() },
+    settings: d2Cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: directL2,
+    nowMs: 2000,
+  });
+  assert.equal(d2t1.diag?.budgetTightenDiag?.stop, 'applied');
+  assert.ok(d2t1.diag?.budgetTightenDiag?.savedTok > 0);
+  assert.ok(d2t1.diag?.budgetTightenDiag?.eligible >= 1);
+
+  const d2NoElig = await processRequestTurn({
+    scopeKey: 'v0720-d2-noelig',
+    currRawMessages: [sys, { role: 'system', content: 'Tiny note alpha' }, t0Turns[0]],
+    prevScopeState: null,
+    chatMessageIds: new Set(['d1-u1']),
+    chatMeta: { storeMessageCount: 1, allChatIds: new Set(['d1-u1']), disabledChatIds: new Set() },
+    settings: { ...cfg, maxDeltaTokens: 5 },
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev({ action: 'relocate_to_tail', sourceCategory: 'other' }),
+    nowMs: 1000,
+  });
+  const d2NoElig2 = await processRequestTurn({
+    scopeKey: 'v0720-d2-noelig',
+    currRawMessages: [sys, { role: 'system', content: 'Tiny note beta updated' }, ...t0Turns],
+    prevScopeState: d2NoElig.nextScopeState,
+    chatMessageIds: new Set(t0Turns.map((m) => m.memo)),
+    chatMeta: { storeMessageCount: 3, allChatIds: new Set(t0Turns.map((m) => m.memo)), disabledChatIds: new Set() },
+    settings: { ...cfg, maxDeltaTokens: 5 },
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev({ action: 'relocate_to_tail', sourceCategory: 'other' }),
+    nowMs: 2000,
+  });
+  assert.equal(d2NoElig2.diag?.budgetTightenDiag?.stop, 'no_eligible');
+
+  // D4: mmDiag on multimodal_changed (prechat added)
+  const mmBase = await processRequestTurn({
+    scopeKey: 'v0720-mm',
+    currRawMessages: [sys, t0Turns[0]],
+    prevScopeState: null,
+    chatMessageIds: new Set(['d1-u1']),
+    chatMeta: { storeMessageCount: 1, allChatIds: new Set(['d1-u1']), disabledChatIds: new Set() },
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  const mmRes = await processRequestTurn({
+    scopeKey: 'v0720-mm',
+    currRawMessages: [
+      { role: 'system', content: [{ type: 'text', text: 'Rules' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,abc' } }] },
+      ...t0Turns,
+    ],
+    prevScopeState: mmBase.nextScopeState,
+    chatMessageIds: new Set(t0Turns.map((m) => m.memo)),
+    chatMeta: { storeMessageCount: 3, allChatIds: new Set(t0Turns.map((m) => m.memo)), disabledChatIds: new Set() },
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(mmRes.reason, 'multimodal_changed');
+  assert.deepEqual(mmRes.diag.mmDiag, { zone: 'prechat', kind: 'added' });
+
+  // D4: depthDiag on genuine systemized Depth-1 transition (unconditional assertion)
+  const depthSys = (c, extra = {}) => ({ role: 'system', content: c, ...extra });
+  const depthPre = depthSys('Lorebook rules '.repeat(600));
+  const depthNewChat = depthSys('[Start a new chat]');
+  const depthCard = { role: 'assistant', content: '[Memory Context]\nCurrent scene: harbor pier at dusk.' };
+  const depthTailMem = depthSys('[Memory Summary]\nCurrent state: resting.');
+  const depthBase = await processRequestTurn({
+    scopeKey: 'v0720-depth',
+    currRawMessages: [
+      depthPre,
+      depthNewChat,
+      depthSys('진솔: 첫 번째 입력', { removable: true }),
+      depthSys('하은: 첫 번째 응답', { removable: true }),
+      depthSys('진솔: 두 번째 입력', { removable: true }),
+      depthSys('하은: 두 번째 응답', { removable: true }),
+      depthCard,
+      depthSys('진솔: 세 번째 입력', { removable: true }),
+      depthTailMem,
+    ],
+    prevScopeState: null,
+    chatMessageIds: new Set(),
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  const depthRes = await processRequestTurn({
+    scopeKey: 'v0720-depth',
+    currRawMessages: [
+      depthPre,
+      depthNewChat,
+      depthSys('진솔: 첫 번째 입력', { removable: true }),
+      depthSys('하은: 첫 번째 응답', { removable: true }),
+      depthSys('진솔: 두 번째 입력', { removable: true }),
+      depthSys('하은: 두 번째 응답', { removable: true }),
+      depthSys('진솔: 세 번째 입력', { removable: true }),
+      depthSys('하은: 세 번째 응답', { removable: true }),
+      depthSys('진솔: 네 번째 입력', { removable: true }),
+      depthTailMem,
+    ],
+    prevScopeState: depthBase.nextScopeState,
+    chatMessageIds: new Set(),
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(depthRes.reason, 'depth_layout_changed');
+  assert.deepEqual(depthRes.diag.depthDiag, {
+    prevFixedPost: 3,
+    currFixedPost: 0,
+    prevDetectedPost: 3,
+  });
+
+  // D4: memo-only 5-message history deletions classify subreason accurately
+  const memoHist = [
+    { role: 'user', memo: 'm-u1', content: 'memo user 1' },
+    { role: 'assistant', memo: 'm-a1', content: 'memo assistant 1' },
+    { role: 'user', memo: 'm-u2', content: 'memo user 2' },
+    { role: 'assistant', memo: 'm-a2', content: 'memo assistant 2' },
+    { role: 'user', memo: 'm-u3', content: 'memo user 3' },
+  ];
+  const makeMemoMeta = (list) => {
+    const all = new Set(list.map((m) => m.memo));
+    return {
+      allChatIds: all,
+      storeMessageCount: all.size,
+      disabledChatIds: new Set(),
+      chatIdToIndex: new Map(list.map((m, i) => [m.memo, i])),
+      chatIdToHash: new Map(list.map((m) => [m.memo, hashText(m.content)])),
+    };
+  };
+  const memoBase = await processRequestTurn({
+    scopeKey: 'v0720-memo-del',
+    currRawMessages: [sys, ...memoHist],
+    prevScopeState: null,
+    chatMessageIds: new Set(memoHist.map((m) => m.memo)),
+    chatMeta: makeMemoMeta(memoHist),
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 1000,
+  });
+  const memoDelPair = memoHist.slice(0, 3);
+  const memoDelPairRes = await processRequestTurn({
+    scopeKey: 'v0720-memo-del',
+    currRawMessages: [sys, ...memoDelPair],
+    prevScopeState: memoBase.nextScopeState,
+    chatMessageIds: new Set(memoDelPair.map((m) => m.memo)),
+    chatMeta: makeMemoMeta(memoDelPair),
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(memoDelPairRes.reason, 'past_chat_deleted');
+  assert.equal(memoDelPairRes.diag.deleteDiag.source, 'replaced_active_user');
+  assert.equal(memoDelPairRes.diag.deleteDiag.subreason, 'historical_deletion');
+  assert.equal(memoDelPairRes.diag.deleteDiag.storeDelta, -2);
+
+  const memoCleared = [{ role: 'user', memo: 'm-new-1', content: 'fresh start' }];
+  const memoClearedRes = await processRequestTurn({
+    scopeKey: 'v0720-memo-del',
+    currRawMessages: [sys, ...memoCleared],
+    prevScopeState: memoBase.nextScopeState,
+    chatMessageIds: new Set(memoCleared.map((m) => m.memo)),
+    chatMeta: makeMemoMeta(memoCleared),
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(memoClearedRes.reason, 'past_chat_deleted');
+  assert.equal(memoClearedRes.diag.deleteDiag.source, 'replaced_active_user');
+  assert.equal(memoClearedRes.diag.deleteDiag.subreason, 'chat_cleared');
+  assert.equal(memoClearedRes.diag.deleteDiag.storeDelta, -4);
+
+  const memoReplacedLast = [...memoHist.slice(0, 4), { role: 'user', memo: 'm-u3-new', content: 'replaced last' }];
+  const memoReplacedRes = await processRequestTurn({
+    scopeKey: 'v0720-memo-del',
+    currRawMessages: [sys, ...memoReplacedLast],
+    prevScopeState: memoBase.nextScopeState,
+    chatMessageIds: new Set(memoReplacedLast.map((m) => m.memo)),
+    chatMeta: makeMemoMeta(memoReplacedLast),
+    settings: cfg,
+    apiKey: 'sk-test',
+    evaluateJevFn: makeMockJev(),
+    nowMs: 2000,
+  });
+  assert.equal(memoReplacedRes.reason, 'past_chat_deleted');
+  assert.equal(memoReplacedRes.diag.deleteDiag.source, 'replaced_active_user');
+  assert.equal(memoReplacedRes.diag.deleteDiag.subreason, 'final_user_replaced');
+  assert.equal(memoReplacedRes.diag.deleteDiag.storeDelta, 0);
 });
 
 

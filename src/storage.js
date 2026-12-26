@@ -540,8 +540,13 @@ export function createStorage(api) {
   function recordScopeDiag(scopeKey, patch) {
     if (!scopeKey || !patch || typeof patch !== 'object') return;
     const prev = scopeDiagByKey.get(scopeKey);
+    const next = { ...(prev || {}), ...patch };
+    if (hasOwn(patch, 'save') && patch.save !== 'error') {
+      delete next.stage;
+      delete next.payloadVerified;
+    }
     scopeDiagByKey.delete(scopeKey);
-    scopeDiagByKey.set(scopeKey, { ...(prev || {}), ...patch });
+    scopeDiagByKey.set(scopeKey, next);
     while (scopeDiagByKey.size > MAX_SCOPES) {
       const oldestKey = scopeDiagByKey.keys().next().value;
       scopeDiagByKey.delete(oldestKey);
@@ -848,12 +853,23 @@ export function createStorage(api) {
         const logicalPayload = { ...origLogicalPayload };
         let diskSource = logicalPayload;
         let diskPayload = compactScopePayload(diskSource);
+        const failStage = (err, stage, payloadVerified) => {
+          recordScopeDiag(scopeKey, { save: 'error', stage, payloadVerified });
+          if (err && typeof err === 'object') {
+            try {
+              err.saveStage = stage;
+              err.payloadVerified = payloadVerified;
+            } catch {
+              // Non-extensible error object; scopeDiagByKey still holds the metadata.
+            }
+          }
+          throw err;
+        };
         let index;
         try {
           index = await readLocalJson(STORAGE_KEYS.localScopeIndex, { scopes: {} });
         } catch (idxReadErr) {
-          recordScopeDiag(scopeKey, { save: 'error' });
-          throw idxReadErr;
+          failStage(idxReadErr, 'index_read', false);
         }
         const scopes =
           index && typeof index.scopes === 'object' && !Array.isArray(index.scopes)
@@ -1006,8 +1022,7 @@ export function createStorage(api) {
             return await tryPersistScope(diskObj);
           } catch (err) {
             if (isQuotaError(err)) return 'quota';
-            recordScopeDiag(scopeKey, { save: 'error' });
-            throw err;
+            failStage(err, 'scope_write', false);
           }
         };
 
@@ -1071,15 +1086,18 @@ export function createStorage(api) {
           memBeforeLastTurn.delete(oldKey);
           memScopeFallback.delete(oldKey);
           skippedScopes.delete(oldKey);
-          await removeLocalKey(scopeStorageKey(oldKey));
+          try {
+            await removeLocalKey(scopeStorageKey(oldKey));
+          } catch (evictErr) {
+            failStage(evictErr, 'evict_remove', true);
+          }
         }
         try {
           const idxWrote = await writeLocalJson(STORAGE_KEYS.localScopeIndex, { scopes });
           if (!idxWrote) return failSkipWithFallback('write_false');
         } catch (idxErr) {
           if (isQuotaError(idxErr)) return failSkipWithFallback('quota');
-          recordScopeDiag(scopeKey, { save: 'error' });
-          throw idxErr;
+          failStage(idxErr, 'index_write', true);
         }
         skippedScopes.delete(scopeKey);
         syncScopeSkipped();

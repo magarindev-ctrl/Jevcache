@@ -5482,3 +5482,200 @@ test('v0.7.19-C4: response badge and telemetry show exact server promptTokens wh
   assert.equal(usageLog?.details?.promptTokens, 29789);
   assert.ok(out.length >= 2);
 });
+
+test('v0.7.20-D5: unrecognized_response respShape, compact-wire effectivePrefixCharPct (<5pt gap), and non-self reentrant parentAttempt', async () => {
+  // 1) parseServerUsage primitive-only respShape on unrecognized_response (no raw text)
+  const htmlErr = parseServerUsage('<!doctype html><html><body>SECRET_TOKEN_XYZ</body></html>');
+  assert.equal(htmlErr.reason, 'unrecognized_response');
+  assert.deepEqual(htmlErr.respShape, {
+    type: 'string',
+    len: 57,
+    sseLines: 0,
+    hasDataPrefix: false,
+    hasBraces: false,
+    looksHtml: true,
+  });
+  assert.ok(!JSON.stringify(htmlErr).includes('SECRET_TOKEN_XYZ'));
+
+  const badSse = parseServerUsage('data: {broken json\ndata: also broken');
+  assert.equal(badSse.reason, 'unrecognized_response');
+  assert.deepEqual(badSse.respShape, {
+    type: 'string',
+    len: 36,
+    sseLines: 2,
+    hasDataPrefix: true,
+    hasBraces: false,
+    looksHtml: false,
+  });
+
+  // 2) compact-wire promotion with <5pt gap logs emittedPrefixCharPct and effectivePrefixCharPct independently
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+  const storage = createStorage({});
+  const wire = [];
+  let now = 1_000_000;
+  const tele = createCacheTelemetry({
+    api: { getFetchLogs: async () => wire },
+    storage,
+    nowFn: () => now,
+  });
+  tele.configure({ serverCacheTelemetry: true, showResponseBadge: true, debugLogging: true });
+  await tele.requestPermission();
+  const baseBody = 'A'.repeat(1000) + 'X' + 'B'.repeat(40);
+  const nextBody = 'A'.repeat(1000) + 'Y' + 'B'.repeat(40);
+  const obs1 = tele.observeOutbound({
+    scopeKey: 'd5-compact',
+    charIdx: 0,
+    chatIdx: 0,
+    messages: [{ role: 'system', content: baseBody }, { role: 'user', content: 'Turn 1' }],
+    outcome: 'baseline_created',
+  });
+  wire.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    body: JSON.stringify({ messages: [{ role: 'system', content: baseBody }, { role: 'user', content: 'Turn 1' }] }),
+    response: JSON.stringify({ model: 'm1', usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 0 } } }),
+    timestamp: now + 100,
+  });
+  await tele.scanNow();
+  now += 5000;
+  const obs2 = tele.observeOutbound({
+    scopeKey: 'd5-compact',
+    charIdx: 0,
+    chatIdx: 0,
+    messages: [
+      { role: 'system', content: nextBody },
+      { role: 'user', content: 'Turn 1' },
+      { role: 'assistant', content: 'Ok' },
+      { role: 'user', content: 'Turn 2' },
+    ],
+    outcome: 'relocated',
+  });
+  assert.equal(obs2.parentAttempt, obs1.attempt);
+  wire.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    body: JSON.stringify({
+      messages: [
+        { role: 'system', content: nextBody },
+        { role: 'user', content: 'Turn 1' },
+        { role: 'assistant', content: 'Ok' },
+        { role: 'user', content: 'Turn 2' },
+      ],
+    }),
+    response: '<html>gateway error</html>',
+    timestamp: now + 100,
+  });
+  await tele.scanNow();
+  const logs = await storage.getLogs();
+  const unrecLog = logs.find((l) => l.details?.reason === 'unrecognized_response');
+  assert.ok(unrecLog?.details?.matchDiag?.respShape);
+  assert.equal(unrecLog.details.matchDiag.respShape.looksHtml, true);
+  assert.ok(!JSON.stringify(unrecLog.details.matchDiag.respShape).includes('gateway'));
+
+  // 3) Reentrant passthrough preserves parentAttempt and never emits self-parent
+  const reObs = tele.observeOutbound({
+    scopeKey: 'd5-reent',
+    charIdx: 0,
+    chatIdx: 0,
+    messages: [{ role: 'system', content: 'S' }, { role: 'user', content: 'U1' }],
+    outcome: 'baseline_created',
+  });
+  const rePass = tele.observeOutbound({
+    scopeKey: 'd5-reent',
+    charIdx: 0,
+    chatIdx: 0,
+    messages: [{ role: 'system', content: 'S' }, { role: 'user', content: 'U1' }],
+    outcome: 'reentrant_own_output_sealed',
+  });
+  assert.equal(rePass.attempt, reObs.attempt);
+  assert.equal(rePass.parentAttempt, null, 'reused identical pending attempt must not self-parent');
+
+  const reDiv = tele.observeOutbound({
+    scopeKey: 'd5-reent',
+    charIdx: 0,
+    chatIdx: 0,
+    messages: [{ role: 'system', content: 'COMPLETELY DIFFERENT' }, { role: 'user', content: 'DIVERGENT' }],
+    outcome: 'reentrant_own_output_sealed',
+  });
+  assert.notEqual(reDiv.attempt, reObs.attempt);
+  assert.equal(reDiv.parentAttempt, reObs.attempt);
+
+  // 3b) Reentrant parentAttempt is also preserved when serverCacheTelemetry is disabled
+  const localTele = createCacheTelemetry({ api: { getFetchLogs: async () => [] }, storage, nowFn: () => now });
+  localTele.configure({ serverCacheTelemetry: false, debugLogging: true, showResponseBadge: true });
+  const lBase = localTele.observeOutbound({
+    scopeKey: 'd5-local-reent',
+    charIdx: 0,
+    chatIdx: 0,
+    messages: [{ role: 'system', content: 'x'.repeat(200) }, { role: 'user', content: 'new' }],
+    outcome: 'baseline_created',
+  });
+  const lSame = localTele.observeOutbound({
+    scopeKey: 'd5-local-reent',
+    charIdx: 0,
+    chatIdx: 0,
+    messages: [{ role: 'system', content: 'x'.repeat(200) }, { role: 'user', content: 'new' }],
+    outcome: 'reentrant_own_output_sealed',
+  });
+  assert.equal(lSame.attempt, lBase.attempt);
+  assert.equal(lSame.parentAttempt, null);
+  const lDiv = localTele.observeOutbound({
+    scopeKey: 'd5-local-reent',
+    charIdx: 0,
+    chatIdx: 0,
+    messages: [{ role: 'system', content: 'y'.repeat(200) }, { role: 'user', content: 'new' }],
+    outcome: 'reentrant_own_output_sealed',
+  });
+  assert.notEqual(lDiv.attempt, lBase.attempt);
+  assert.equal(lDiv.parentAttempt, lBase.attempt);
+  await localTele.dispose();
+
+  // 4) Compact wire <5pt gap promotion (persisted compact snapshot loaded after reload) emits both emittedPrefixCharPct and effectivePrefixCharPct
+  const cMap = new Map();
+  const cStorage = createStorage({ getLocalPluginStorage: async () => makeMapDriver(cMap) });
+  const cSys = { role: 'system', content: 'P'.repeat(10000) };
+  const cTail = { role: 'user', content: 'T'.repeat(50) };
+  const cUsr1 = { role: 'user', content: 'A'.repeat(250) + '1'.repeat(50) };
+  const cUsr2 = { role: 'user', content: 'A'.repeat(250) + '2'.repeat(50) };
+  const wPrev = [cSys, cUsr1, cTail];
+  const wCurr = [cSys, cUsr2, cTail];
+  const cWire = [];
+  const makeCTele = () => {
+    const t = createCacheTelemetry({ api: { getFetchLogs: async () => cWire }, storage: cStorage, nowFn: () => now });
+    t.configure({ serverCacheTelemetry: true, showResponseBadge: true, debugLogging: true });
+    return t;
+  };
+  const cs1 = await cStorage.saveScopeState('d5-gap', { marker: 1, frozenSentPrefix: wPrev });
+  const cTele1 = makeCTele();
+  await cTele1.requestPermission();
+  cTele1.observeOutbound({ scopeKey: 'd5-gap', charIdx: 0, chatIdx: 0, messages: wPrev, outcome: 'baseline_created', scopeStateUpdatedAt: cs1.updatedAt });
+  cWire.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    body: JSON.stringify({ messages: wPrev }),
+    response: JSON.stringify({ model: 'm1', usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 50 } } }),
+    timestamp: now + 200,
+  });
+  await cTele1.scanNow();
+  await cTele1.dispose();
+  now += 2000;
+  const cs2 = await cStorage.saveScopeState('d5-gap', { marker: 2 });
+  const cTele2 = makeCTele();
+  await cTele2.requestPermission();
+  cTele2.observeOutbound({ scopeKey: 'd5-gap', charIdx: 0, chatIdx: 0, messages: wCurr, outcome: 'relocated', prevScopeState: cs1, scopeStateUpdatedAt: cs2.updatedAt });
+  cWire.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    body: JSON.stringify({ messages: wCurr }),
+    response: JSON.stringify({ model: 'm1', usage: { prompt_tokens: 110, prompt_tokens_details: { cached_tokens: 50 } } }),
+    timestamp: now + 200,
+  });
+  await cTele2.scanNow();
+  const gapLogs = await cStorage.getLogs();
+  const lastUsage = gapLogs.find((l) => l.details?.promptTokens === 110)?.details;
+  assert.ok(lastUsage);
+  assert.equal(lastUsage.wireFirstDiff?.compact, true);
+  assert.equal(typeof lastUsage.emittedPrefixCharPct, 'number');
+  assert.equal(lastUsage.effectivePrefixCharPct, lastUsage.emittedPrefixCharPct);
+  assert.ok(lastUsage.effectivePrefixCharPct - lastUsage.wirePrefixCharPct < 5);
+  assert.ok(lastUsage.effectivePrefixCharPct > lastUsage.wirePrefixCharPct);
+  tele.dispose();
+  cTele2.dispose();
+});

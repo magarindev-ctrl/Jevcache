@@ -2704,3 +2704,314 @@ test('v0.7.16-B1/M1: greeting re-entry rejects deleted retained memo-only histor
     }
   }
 });
+
+test('v0.7.20-F1A/F1B/F4/D5: retained_slide preserves equivalent anchor, clears invalidated chapters, supports mixed reroll carry, counts F4 overhead once, and emits budget_not_reached diag', async () => {
+  const pre = [{ role: 'system', content: 'World rules '.repeat(240) }];
+  const mkPair = (n, bodyLen = 4000) => [
+    { role: 'user', memo: `u${n}`, content: `ask ${n}` },
+    { role: 'assistant', memo: `a${n}`, content: (`reply ${n} `).padEnd(bodyLen, 'x') },
+  ];
+
+  // 1) F1-A: host slide into short_run (run=8) retains equivalent anchor (changed: false, transition: 'retained_slide')
+  const makeMixedMsgs = (startTurn, endTurn, bodyLen = 4000) => {
+    const msgs = [...pre];
+    for (let t = startTurn; t <= endTurn; t++) msgs.push(...mkPair(t, bodyLen));
+    msgs.push({ role: 'user', memo: `u${endTurn + 1}`, content: 'active question' });
+    return msgs;
+  };
+  const allMeta = (allMsgs) => {
+    const ids = new Set(allMsgs.map((m) => m.memo).filter(Boolean));
+    return {
+      ids,
+      meta: {
+        allChatIds: ids,
+        disabledChatIds: new Set(),
+        storeMessageCount: ids.size,
+        chatIdToHash: new Map(allMsgs.filter((m) => m.memo).map((m) => [m.memo, hashText(m.content)])),
+      },
+    };
+  };
+  const prevRaw = makeMixedMsgs(1, 6, 4000);
+  const currRawShort = makeMixedMsgs(4, 7, 4000); // 8 history msgs (u4..a7), shift=2
+  const agedCurr = structuredClone(currRawShort);
+  agedCurr[1].content += ' aged';
+  const prevMeta = allMeta(prevRaw);
+  const currMeta = allMeta([...currRawShort, ...prevRaw]); // keep prevRaw DB hash for u4 (render-aged, DB unchanged)
+  const prevMixedState = {
+    lastRawMessages: prevRaw,
+    lastRawHash: rawMessagesHash(prevRaw),
+    lastStoreMessageCount: prevMeta.meta.storeMessageCount,
+    historyCutoff: { key: 'id:u1', pinned: 0, mixed: 'plain' },
+    chapterSourceHashes: Object.fromEntries(prevMeta.meta.chatIdToHash.entries()),
+    carriedChapterMemos: [],
+  };
+  const slideRet = projectHistory(agedCurr, agedCurr, prevMixedState, currMeta.ids, currMeta.meta, 50_000, true, rawMessagesHash(agedCurr), true, 8);
+  assert.equal(slideRet.changed, false);
+  assert.equal(slideRet.cutoffDiag?.stop, 'short_run');
+  assert.equal(slideRet.cutoffDiag?.transition, 'retained_slide');
+  assert.equal(slideRet.state.historyCutoff?.key, 'id:u4');
+  assert.equal(slideRet.state.historyCutoff?.mixed, 'plain');
+  assert.deepEqual(slideRet.state.carriedChapterMemos, ['u4']);
+  assert.equal(slideRet.clean[1].content, prevRaw[7].content, 'retained_slide must keep carried projected text');
+
+  // 2) F1-A: small_history on plain slide also retains equivalent anchor, advancing shortSlides until 3rd slide
+  const smallPrevRaw = makeMixedMsgs(1, 8, 900);
+  const smallCurrRaw = makeMixedMsgs(4, 9, 900); // run=12, shift=2, total < 8000 -> small_history
+  const smallMeta = allMeta([...smallPrevRaw, ...smallCurrRaw]);
+  const smallPrevState = {
+    lastRawMessages: smallPrevRaw,
+    lastRawHash: rawMessagesHash(smallPrevRaw),
+    lastStoreMessageCount: smallMeta.meta.storeMessageCount,
+    historyCutoff: { key: 'id:u1', pinned: 0 },
+  };
+  const smallRet = projectHistory(smallCurrRaw, smallCurrRaw, smallPrevState, smallMeta.ids, smallMeta.meta, 200_000, true, rawMessagesHash(smallCurrRaw), true, 8);
+  assert.equal(smallRet.changed, false);
+  assert.equal(smallRet.cutoffDiag?.stop, 'small_history');
+  assert.equal(smallRet.cutoffDiag?.transition, 'retained_slide');
+  assert.equal(smallRet.state.historyCutoff?.key, 'id:u4');
+
+  // 3) F1-A: shortProbe progression under retained_slide advances shortSlides 1 -> 2 -> 3
+  const sp0 = makeMixedMsgs(1, 5, 52_000);
+  const sp1 = makeMixedMsgs(2, 6, 52_000);
+  const sp2 = makeMixedMsgs(3, 7, 52_000);
+  const sp3 = makeMixedMsgs(4, 8, 52_000);
+  const spMeta = allMeta([...sp0, ...sp1, ...sp2, ...sp3]);
+  const spState0 = {
+    lastRawMessages: sp0,
+    lastRawHash: rawMessagesHash(sp0),
+    lastStoreMessageCount: 11,
+    historyCutoff: { key: 'id:u1', pinned: 0, mixed: 'plain' },
+    chapterSourceHashes: Object.fromEntries(spMeta.meta.chatIdToHash.entries()),
+  };
+  const s1 = projectHistory(sp1, sp1, spState0, spMeta.ids, { ...spMeta.meta, storeMessageCount: 13 }, 90_000, true, rawMessagesHash(sp1), true, 8);
+  assert.equal(s1.changed, false);
+  assert.equal(s1.cutoffDiag?.transition, 'retained_slide');
+  assert.equal(s1.state.shortSlides, 1);
+  const s2 = projectHistory(sp2, sp2, { ...spState0, ...s1.state, lastRawMessages: sp1, lastRawHash: rawMessagesHash(sp1), lastStoreMessageCount: 13 }, spMeta.ids, { ...spMeta.meta, storeMessageCount: 15 }, 90_000, true, rawMessagesHash(sp2), true, 8);
+  assert.equal(s2.changed, false);
+  assert.equal(s2.cutoffDiag?.transition, 'retained_slide');
+  assert.equal(s2.state.shortSlides, 2);
+  const s3 = projectHistory(sp3, sp3, { ...spState0, ...s2.state, lastRawMessages: sp2, lastRawHash: rawMessagesHash(sp2), lastStoreMessageCount: 15 }, spMeta.ids, { ...spMeta.meta, storeMessageCount: 17 }, 90_000, true, rawMessagesHash(sp3), true, 8);
+  assert.equal(s3.cutoffDiag?.stop, 'activated');
+  assert.equal(s3.cutoffDiag?.transition, 'advanced');
+  assert.equal(s3.state.shortSlides, 3);
+
+  // 4) F1-A M3 safety guard: old.chapters with deleted or disabled chapter MUST still clear!
+  const mkCh = (start) => [
+    { role: 'system', content: 'World rules' },
+    ...Array.from({ length: 9 }, (_, i) => ({
+      role: 'assistant',
+      memo: `ch${start + i}`,
+      removable: true,
+      content: `Chapter ${start + i}`,
+    })),
+    { role: 'user', memo: `cu${start}`, content: `Continue ${start}`, removable: true },
+  ];
+  const chPrev = mkCh(1);
+  const chCurr = mkCh(2);
+  const chPrevState = {
+    lastRawMessages: chPrev,
+    lastStoreMessageCount: 10,
+    historyCutoff: { key: 'id:ch1', pinned: 0, chapters: true },
+    chapterSourceHashes: Object.fromEntries(chPrev.slice(1, -1).map((m) => [m.memo, hashText(m.content)])),
+  };
+  for (const mode of ['missing', 'disabled']) {
+    const chIds = new Set([...chPrev, ...chCurr].map((m) => m.memo).filter(Boolean));
+    if (mode === 'missing') chIds.delete('ch1');
+    const chMeta = {
+      allChatIds: chIds,
+      disabledChatIds: new Set(mode === 'disabled' ? ['ch1'] : []),
+      storeMessageCount: chIds.size,
+      chatIdToHash: new Map([...chPrev, ...chCurr].filter((m) => chIds.has(m.memo)).map((m) => [m.memo, hashText(m.content)])),
+    };
+    const cleared = projectHistory(chCurr, chCurr, chPrevState, chIds, chMeta, 270_000, true, 'ch-h1', true);
+    assert.equal(cleared.changed, true, `old.chapters ${mode} must clear`);
+    assert.equal(cleared.state.historyCutoff, null, `old.chapters ${mode} anchor must be null`);
+    assert.equal(cleared.cutoffDiag?.transition, 'cleared', `old.chapters ${mode} transition`);
+    assert.equal(cleared.cutoffDiag?.proj?.stop, mode);
+  }
+
+  // 5) F1-B: active mixed cutoff reroll aging carry allowed only on matching activeId and no store growth
+  const rerollBase = makeMixedMsgs(1, 7, 4000);
+  const rerollCurr = structuredClone(rerollBase);
+  rerollCurr[rerollCurr.length - 2].content += ' render-aged'; // assistant before active user
+  const rerollMeta = allMeta(rerollBase);
+  const rerollPrev = {
+    lastRawMessages: rerollBase,
+    lastRawHash: rawMessagesHash(rerollBase),
+    lastActiveUserId: 'u8',
+    lastStoreMessageCount: rerollMeta.meta.storeMessageCount,
+    historyCutoff: { key: 'id:u1', pinned: 0, mixed: 'plain' },
+    chapterSourceHashes: Object.fromEntries(rerollMeta.meta.chatIdToHash.entries()),
+    carriedChapterMemos: [],
+  };
+  const rrAllowed = projectHistory(rerollCurr, rerollCurr, rerollPrev, rerollMeta.ids, rerollMeta.meta, 200_000, true, rawMessagesHash(rerollCurr), true, 8);
+  assert.equal(rrAllowed.changed, false);
+  assert.equal(rrAllowed.cutoffDiag?.stop, 'reroll');
+  assert.equal(rrAllowed.state.historyCutoff?.key, 'id:u1');
+  assert.deepEqual(rrAllowed.state.carriedChapterMemos, ['a7']);
+
+  const rrDiffUser = structuredClone(rerollCurr);
+  rrDiffUser.at(-1).memo = 'u9';
+  const rrDiffMeta = allMeta([...rerollBase, rrDiffUser.at(-1)]);
+  const rrDiffRes = projectHistory(rrDiffUser, rrDiffUser, rerollPrev, rrDiffMeta.ids, { ...rrDiffMeta.meta, storeMessageCount: rerollMeta.meta.storeMessageCount }, 200_000, true, rawMessagesHash(rrDiffUser), true, 8);
+  assert.equal(rrDiffRes.state.historyCutoff, null, 'replaced active user must NOT use reroll carry');
+  assert.equal(rrDiffRes.cutoffDiag?.proj?.stop, 'reroll');
+
+  const rrGrew = projectHistory(rerollCurr, rerollCurr, rerollPrev, rerollMeta.ids, { ...rerollMeta.meta, storeMessageCount: rerollMeta.meta.storeMessageCount + 2 }, 200_000, true, rawMessagesHash(rerollCurr), true, 8);
+  assert.equal(rrGrew.state.historyCutoff, null, 'positive store growth must NOT use reroll carry');
+  assert.equal(rrGrew.cutoffDiag?.proj?.stop, 'reroll');
+
+  // 6) F4: shortProbe counts positive historyTokenDelta once (no 1.15x multiplier on overhead)
+  const f4Prev = makeMixedMsgs(1, 5, 10_000);
+  const f4Curr = makeMixedMsgs(2, 6, 10_000);
+  const f4Meta = allMeta([...f4Prev, ...f4Curr]);
+  const f4Below = projectHistory(
+    f4Curr,
+    f4Curr,
+    {
+      lastRawMessages: f4Prev,
+      lastRawHash: rawMessagesHash(f4Prev),
+      lastStoreMessageCount: 11,
+      chapterSourceHashes: Object.fromEntries(f4Meta.meta.chatIdToHash.entries()),
+      historyTokenDelta: 2900,
+    },
+    f4Meta.ids,
+    { ...f4Meta.meta, storeMessageCount: 13 },
+    24_000,
+    true,
+    rawMessagesHash(f4Curr),
+    true,
+    8
+  );
+  assert.equal(f4Below.state.shortSlides, undefined, '2900 overhead must stay below 90% boundary');
+  const f4Res = projectHistory(
+    f4Curr,
+    f4Curr,
+    {
+      lastRawMessages: f4Prev,
+      lastRawHash: rawMessagesHash(f4Prev),
+      lastStoreMessageCount: 11,
+      chapterSourceHashes: Object.fromEntries(f4Meta.meta.chatIdToHash.entries()),
+      historyTokenDelta: 3000,
+    },
+    f4Meta.ids,
+    { ...f4Meta.meta, storeMessageCount: 13 },
+    24_000,
+    true,
+    rawMessagesHash(f4Curr),
+    true,
+    8
+  );
+  assert.equal(f4Res.state.shortSlides, 1, '3000 overhead must cross 90% boundary');
+
+  // 7) D5: budget_not_reached emits rawSize, projected, overhead under debugLogging
+  const d5Prev = makeMixedMsgs(1, 8, 2000);
+  const d5Curr = makeMixedMsgs(1, 9, 2000);
+  const d5Meta = allMeta(d5Curr);
+  const d5Res = projectHistory(
+    d5Curr,
+    d5Curr,
+    {
+      lastRawMessages: d5Prev,
+      lastRawHash: rawMessagesHash(d5Prev),
+      lastStoreMessageCount: 17,
+      historyTokenDelta: 4321,
+      historyCutoff: { key: 'id:u1', pinned: 0 },
+    },
+    d5Meta.ids,
+    d5Meta.meta,
+    300_000,
+    true,
+    rawMessagesHash(d5Curr),
+    true,
+    8
+  );
+  assert.equal(d5Res.cutoffDiag?.stop, 'budget_not_reached');
+  assert.equal(d5Res.cutoffDiag?.overhead, 4321);
+  assert.equal(typeof d5Res.cutoffDiag?.rawSize, 'number');
+  assert.equal(d5Res.cutoffDiag?.projected, d5Res.sourceTokens + 4321);
+
+  // 8) D5: null host budget MUST NOT emit budget_not_reached
+  const d5NoBudget = projectHistory(
+    d5Curr,
+    d5Curr,
+    {
+      lastRawMessages: d5Prev,
+      lastRawHash: rawMessagesHash(d5Prev),
+      lastStoreMessageCount: 17,
+      historyCutoff: { key: 'id:u1', pinned: 0 },
+    },
+    d5Meta.ids,
+    d5Meta.meta,
+    null,
+    true,
+    rawMessagesHash(d5Curr),
+    true,
+    8
+  );
+  assert.notEqual(d5NoBudget.cutoffDiag?.stop, 'budget_not_reached');
+  assert.equal(d5NoBudget.cutoffDiag?.stop, undefined);
+  const d5NullProc = await processRequestTurn({
+    scopeKey: 'v0720-no-budget',
+    currRawMessages: makeMixedMsgs(1, 8, 500),
+    prevScopeState: null,
+    chatMessageIds: allMeta(makeMixedMsgs(1, 8, 500)).ids,
+    chatMeta: allMeta(makeMixedMsgs(1, 8, 500)).meta,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false, tailOptimizationEnabled: false },
+    hostContextBudget: null,
+    apiKey: 'test',
+    nowMs: 1000,
+  });
+  assert.equal(d5NullProc.diag?.cutoffDiag?.stop, undefined);
+});
+
+test('v0.7.20-F1A: invalidated old.chapters clear immediately on large sliding window instead of reactivating', async () => {
+  const mk = (last, prev, mode = '', len = 9, pad = 6000) => {
+    const chat = Array.from({ length: last * 2 + 1 }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      memo: (i % 2 ? 'a' : 'u') + (1 + (i >> 1)),
+      removable: true,
+      content: i % 2 ? ('Chapter ' + (1 + (i >> 1))).padEnd(pad, 'x') : 'Next ' + i,
+    }));
+    const raw = [...PRE_CHAT, ...chat.filter((m) => m.role === 'assistant').slice(-len), chat.at(-1)];
+    const store = chat.filter((m) => !(mode === 'missing' && m.memo === 'a7'));
+    const ids = new Set(store.map((m) => m.memo));
+    return {
+      scopeKey: 'v0720-f1a-chapter-inv',
+      prevScopeState: prev,
+      currRawMessages: raw,
+      chatMessageIds: ids,
+      liveChatMessageIds: ids,
+      chatMeta: {
+        allChatIds: ids,
+        disabledChatIds: new Set(mode === 'disabled' ? ['a7'] : []),
+        chatIdToIndex: new Map(store.map((m, i) => [m.memo, i])),
+        chatIdToHash: new Map(store.map((m) => [m.memo, hashText(m.content)])),
+        storeMessageCount: store.length,
+      },
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging: true,
+        dynamicLorebookIsolation: false,
+        tailOptimizationEnabled: false,
+      },
+      hostContextBudget: 270000,
+      apiKey: 'test',
+      nowMs: last * 60000,
+    };
+  };
+  let prev = null;
+  for (let i = 9; i <= 15; i += 1) {
+    const r = await processRequestTurn(mk(i, prev));
+    prev = r.nextScopeState;
+  }
+  assert.ok(prev?.historyCutoff?.chapters, 'precondition: chapters cutoff must be active by turn 15');
+  for (const mode of ['missing', 'disabled']) {
+    const res = await processRequestTurn(mk(16, prev, mode));
+    assert.equal(res.nextScopeState.historyCutoff, null, `${mode} chapter must clear cutoff without reactivating`);
+    assert.equal(res.diag?.cutoffDiag?.stop, 'projection_failed');
+    assert.equal(res.diag?.cutoffDiag?.transition, 'cleared');
+    assert.equal(res.diag?.cutoffDiag?.proj?.stop, mode);
+  }
+});
