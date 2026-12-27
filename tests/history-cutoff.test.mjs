@@ -3254,3 +3254,45 @@ test('v0.7.23-B1: saturated static-base low_saving suppresses Neon post-rebase t
   assert.equal(fView.cutoffDiag.stop, 'activated', 'projected >= 1.15x budget must still cut');
   assert.ok(fView.cutoffDiag.projected >= fArgs.hostContextBudget * 1.15);
 });
+
+test('v0.7.24-P1B: C07 200K multi-turn keeps 08:35 low_saving retained and preserves 09:31 legitimate overhead-recovery cut', async () => {
+  const makeC07Turn = (last, prev = null, pairs = last) => {
+    const args = mixedTurn(last, prev, 'plain', pairs);
+    args.hostContextBudget = 200_000;
+    args.currRawMessages[0] = { role: 'system', content: '가'.repeat(240_000) };
+    for (const m of args.currRawMessages) {
+      if (m.role === 'user' || m.role === 'assistant') {
+        m.content = `${m.content}\n${'x'.repeat(6000)}`;
+      }
+    }
+    return args;
+  };
+  const base = await processRequestTurn(makeC07Turn(8, null, 8));
+  assert.ok(base.nextScopeState.historyCutoff, 'C07 fixture must establish active cutoff');
+
+  // 08:35 pattern: empty ledger, projected <= 200K, drop < 10% -> retained as low_saving
+  const holdArgs = makeC07Turn(11, base.nextScopeState, 11);
+  holdArgs.prevScopeState = {
+    ...base.nextScopeState,
+    historyTokenDelta: 0,
+    ledger: { ...base.nextScopeState.ledger, totalDeltaTokens: 0 },
+  };
+  const holdView = budgetView(holdArgs);
+  assert.equal(holdView.cutoffDiag.stop, 'low_saving');
+  assert.equal(holdView.changed, false);
+  assert.ok(holdView.cutoffDiag.projected <= 200_000);
+  assert.ok(holdView.cutoffDiag.dropTokens < 20_000);
+
+  // 09:31 pattern: positive prior delta (13,033) pushes projected > 200K with drop < 10% -> activated overhead recovery
+  const cutArgs = makeC07Turn(11, base.nextScopeState, 11);
+  cutArgs.prevScopeState = {
+    ...base.nextScopeState,
+    historyTokenDelta: 13_033,
+    ledger: { ...base.nextScopeState.ledger, totalDeltaTokens: 13_033 },
+  };
+  const cutView = budgetView(cutArgs);
+  assert.equal(cutView.cutoffDiag.stop, 'activated');
+  assert.equal(cutView.changed, true);
+  assert.ok(cutView.cutoffDiag.projected > 200_000);
+  assert.ok(cutView.cutoffDiag.dropTokens < 20_000);
+});

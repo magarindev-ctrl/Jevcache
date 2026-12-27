@@ -16852,6 +16852,828 @@ test('v0.7.23-B2: 250-token memory tightening floor, candidate-first diagnostics
   assert.ok(safeBothText.includes('Character: Mira') && safeBothText.includes('Northgate at 18:30'));
 });
 
+test('v0.7.24-P1: bounded one-shot delta grace (C07/C09), strict deltaGracePending reset, reroll overhead restore, and negative guards', async () => {
+  const makeStatic = (tok) => 'Static lorebook reference sentence for ratio stability. '.repeat(Math.ceil((tok * 4) / 50)).slice(0, Math.round(tok * 3.8));
+  const makeMemMsg = (label, bodyTok) => ({
+    role: 'system',
+    content: `<memory>\n${label}: ${bodyTok > 0 ? 'Delta status line. '.repeat(Math.ceil((bodyTok * 4) / 18)).slice(0, Math.round(bodyTok * 3.8)) : 'init'}\n</memory>`,
+  });
+  const makeChat = (n, padLen = 40) =>
+    Array.from({ length: n }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      memo: `m${i}`,
+      removable: true,
+      content: `Dialogue turn ${i} `.padEnd(padLen, 'd'),
+    }));
+  const makeMeta = (chat) => {
+    const ids = new Set(chat.map((m) => m.memo));
+    return {
+      ids,
+      meta: {
+        storeMessageCount: chat.length,
+        allChatIds: ids,
+        disabledChatIds: new Set(),
+        chatIdToIndex: new Map(chat.map((m, i) => [m.memo, i])),
+        chatIdToHash: new Map(chat.map((m) => [m.memo, hashText(m.content)])),
+      },
+    };
+  };
+  const runDelta = async ({
+    scopeKey,
+    prev = null,
+    chat,
+    staticTok,
+    mems,
+    budget,
+    maxDeltaTokens,
+    debugLogging = true,
+    jevFn = null,
+    nowMs = 1000,
+    extraSettings = {},
+    prevMutate = null,
+  }) => {
+    const mm = makeMeta(chat);
+    const pState = prevMutate && prev ? prevMutate(prev) : prev;
+    return processRequestTurn({
+      scopeKey,
+      prevScopeState: pState,
+      currRawMessages: [{ role: 'system', content: makeStatic(staticTok) }, ...mems, ...chat],
+      chatMessageIds: mm.ids,
+      chatMeta: mm.meta,
+      hostContextBudget: budget,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        tailOptimizationEnabled: false,
+        adaptiveTailRefinement: false,
+        dynamicLorebookIsolation: false,
+        maxDeltaTokens,
+        debugLogging,
+        ...extraSettings,
+      },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: jevFn || makeMockJev({ boundaryLevel: 'L2_section', sourceCategory: 'memory_summary' }),
+      nowMs,
+    });
+  };
+  // Helper: tune exact delta size using a probe turn against a generous ceiling
+  const calibrateCharLen = async ({ baseTok, targetTotalTok, prev, staticTok, memA, memBLabel, chat, budget, maxDeltaTokens, seedChars }) => {
+    let chars = seedChars;
+    for (let step = 0; step < 6; step += 1) {
+      const memB = { role: 'system', content: `<memory>\n${memBLabel}: ${'Delta status line. '.repeat(Math.ceil(chars / 18)).slice(0, chars)}\n</memory>` };
+      const probe = await runDelta({
+        scopeKey: `calib-${step}`,
+        prev,
+        chat,
+        staticTok,
+        mems: [memA, memB],
+        budget,
+        maxDeltaTokens: 60000,
+        nowMs: 5000 + step,
+      });
+      const got = probe.diag.projectedDeltaTok;
+      if (got === targetTotalTok) return chars;
+      const diffTok = targetTotalTok - got;
+      chars = Math.max(20, Math.round(chars + diffTok * 3.8));
+    }
+    return chars;
+  };
+  void baseTokOrUnused();
+  function baseTokOrUnused() {}
+
+  // (1) C07-style 200K saturated active-cutoff grace (+12 tok over 28,000 when assembled > 200K):
+  //     must grant grace once, set deltaGracePending=true, and force pre-Jev delta_tokens_limit on BOTH
+  //     unchanged fast_path and changed-prefix next turns even when effective ceiling returns to 33,600.
+  const c07Jev = makeMockJev({ boundaryLevel: 'L2_section', sourceCategory: 'memory_summary' });
+  const c07Chat0 = makeChat(16, 4200);
+  const c07Chat1 = [
+    ...c07Chat0,
+    { role: 'assistant', memo: 'm16', removable: true, content: 'a '.padEnd(4200, 'd') },
+    { role: 'user', memo: 'm17', removable: true, content: 'u '.padEnd(4200, 'd') },
+  ];
+  const c07Chat2 = [
+    ...c07Chat1.slice(8),
+    { role: 'assistant', memo: 'm18', removable: true, content: 'a '.padEnd(4200, 'd') },
+    { role: 'user', memo: 'm19', removable: true, content: 'u '.padEnd(4200, 'd') },
+  ];
+  const c07Chat3 = [
+    ...c07Chat2.slice(2),
+    { role: 'assistant', memo: 'm20', removable: true, content: 'a '.padEnd(4200, 'd') },
+    { role: 'user', memo: 'm21', removable: true, content: 'u '.padEnd(4200, 'd') },
+  ];
+  const c07T0 = await runDelta({
+    scopeKey: 'v0724-c07',
+    chat: c07Chat0,
+    staticTok: 173000,
+    mems: [makeMemMsg('Loc', 0), makeMemMsg('Arc', 0)],
+    budget: 200000,
+    maxDeltaTokens: 28000,
+    jevFn: c07Jev,
+    nowMs: 1000,
+  });
+  const c07MemA1 = makeMemMsg('Loc', 10050);
+  const c07T1 = await runDelta({
+    scopeKey: 'v0724-c07',
+    prev: c07T0.nextScopeState,
+    chat: c07Chat1,
+    staticTok: 173000,
+    mems: [c07MemA1, makeMemMsg('Arc', 0)],
+    budget: 200000,
+    maxDeltaTokens: 28000,
+    jevFn: c07Jev,
+    nowMs: 2000,
+  });
+  assert.equal(c07T1.outcome, 'relocated');
+  assert.ok(c07T1.nextScopeState.historyCutoff, 'C07 fixture must have active historyCutoff');
+  const c07PrevD = c07T1.nextScopeState.ledger.totalDeltaTokens;
+  const c07Chars = await calibrateCharLen({
+    targetTotalTok: 28012,
+    prev: c07T1.nextScopeState,
+    staticTok: 173000,
+    memA: c07MemA1,
+    memBLabel: 'Arc',
+    chat: c07Chat2,
+    budget: 200000,
+    maxDeltaTokens: 28000,
+    seedChars: Math.round((28012 - c07PrevD) * 3.8),
+  });
+  const c07MemB2 = {
+    role: 'system',
+    content: `<memory>\nArc: ${'Delta status line. '.repeat(Math.ceil(c07Chars / 18)).slice(0, c07Chars)}\n</memory>`,
+  };
+  const c07T2 = await runDelta({
+    scopeKey: 'v0724-c07',
+    prev: c07T1.nextScopeState,
+    chat: c07Chat2,
+    staticTok: 173000,
+    mems: [c07MemA1, c07MemB2],
+    budget: 200000,
+    maxDeltaTokens: 28000,
+    jevFn: c07Jev,
+    nowMs: 3000,
+  });
+  assert.equal(c07T2.outcome, 'relocated', `expected grace relocate at ~28012, got ${c07T2.outcome}/${c07T2.reason} proj=${c07T2.diag?.projectedDeltaTok} eff=${c07T2.diag?.effectiveMaxDeltaTokens}`);
+  assert.ok(c07T2.diag.deltaGraceUsedTok > 0 && c07T2.diag.deltaGraceUsedTok <= 500);
+  assert.equal(c07T2.nextScopeState.ledger.deltaGracePending, true);
+  assert.ok(historyTokens(c07T2.messages) > 200000 && historyTokens(c07T2.messages) <= 216000);
+
+  // Exact identical retry hits fast_path_replay and preserves deltaGracePending
+  const c07Replay = await runDelta({
+    scopeKey: 'v0724-c07',
+    prev: c07T2.nextScopeState,
+    chat: c07Chat2,
+    staticTok: 173000,
+    mems: [c07MemA1, c07MemB2],
+    budget: 200000,
+    maxDeltaTokens: 28000,
+    jevFn: c07Jev,
+    nowMs: 3500,
+  });
+  assert.equal(c07Replay.outcome, 'fast_path_replay');
+  assert.equal(c07Replay.nextScopeState.ledger.deltaGracePending, true);
+
+  // Next turn (unchanged prefix / fast_path) with high budget (effective ceiling 33,600 > 28,012) MUST reset pre-Jev
+  const callsBeforeFast = c07Jev.getCallCount();
+  const c07NextFast = await runDelta({
+    scopeKey: 'v0724-c07',
+    prev: c07T2.nextScopeState,
+    chat: c07Chat3,
+    staticTok: 173000,
+    mems: [c07MemA1, c07MemB2],
+    budget: 300000,
+    maxDeltaTokens: 28000,
+    jevFn: c07Jev,
+    nowMs: 4000,
+  });
+  assert.equal(c07NextFast.outcome, 'auto_rebase');
+  assert.equal(c07NextFast.reason, 'delta_tokens_limit');
+  assert.equal(c07NextFast.diag.deltaGraceReset, true);
+  assert.equal(c07Jev.getCallCount(), callsBeforeFast);
+
+  // Next turn (changed prefix) with high budget (effective ceiling 33,600 > 28,012) MUST also reset pre-Jev
+  const callsBeforeDiff = c07Jev.getCallCount();
+  const c07NextDiff = await runDelta({
+    scopeKey: 'v0724-c07',
+    prev: c07T2.nextScopeState,
+    chat: c07Chat3,
+    staticTok: 173000,
+    mems: [c07MemA1, { role: 'system', content: `${c07MemB2.content}\n<extra>Note</extra>` }],
+    budget: 300000,
+    maxDeltaTokens: 28000,
+    jevFn: c07Jev,
+    nowMs: 4000,
+  });
+  assert.equal(c07NextDiff.outcome, 'auto_rebase');
+  assert.equal(c07NextDiff.reason, 'delta_tokens_limit');
+  assert.equal(c07NextDiff.diag.deltaGraceReset, true);
+  assert.equal(c07Jev.getCallCount(), callsBeforeDiff);
+
+  // Debug disabled: deltaGracePending STILL enforces reset, debug keys omitted
+  const c07T2Quiet = await runDelta({
+    scopeKey: 'v0724-c07-quiet',
+    prev: c07T1.nextScopeState,
+    chat: c07Chat2,
+    staticTok: 173000,
+    mems: [c07MemA1, c07MemB2],
+    budget: 200000,
+    maxDeltaTokens: 28000,
+    debugLogging: false,
+    nowMs: 3000,
+  });
+  assert.equal(c07T2Quiet.outcome, 'relocated');
+  assert.equal(c07T2Quiet.diag?.deltaGraceUsedTok, undefined);
+  assert.equal(c07T2Quiet.diag?.budgetTightenDiag, undefined);
+  assert.equal(c07T2Quiet.nextScopeState.ledger.deltaGracePending, true);
+  const c07NextQuiet = await runDelta({
+    scopeKey: 'v0724-c07-quiet',
+    prev: c07T2Quiet.nextScopeState,
+    chat: c07Chat3,
+    staticTok: 173000,
+    mems: [c07MemA1, c07MemB2],
+    budget: 300000,
+    maxDeltaTokens: 28000,
+    debugLogging: false,
+    nowMs: 4000,
+  });
+  assert.equal(c07NextQuiet.outcome, 'auto_rebase');
+  assert.equal(c07NextQuiet.reason, 'delta_tokens_limit');
+  assert.equal(c07NextQuiet.diag?.deltaGraceReset, undefined);
+
+  // Saturated cutoff negative guards: inactive cutoff OR <180K budget OR >500 excess -> MUST rebase
+  const c07NoCutoff = await runDelta({
+    scopeKey: 'v0724-c07-nocut',
+    prev: c07T1.nextScopeState,
+    chat: c07Chat2,
+    staticTok: 173000,
+    mems: [c07MemA1, c07MemB2],
+    budget: 200000,
+    maxDeltaTokens: 28000,
+    prevMutate: (p) => ({ ...p, historyCutoff: null }),
+    nowMs: 3000,
+  });
+  assert.equal(c07NoCutoff.outcome, 'auto_rebase');
+  assert.equal(c07NoCutoff.reason, 'delta_tokens_limit_projected');
+  const c07Sub180 = await runDelta({
+    scopeKey: 'v0724-c07-sub180',
+    prev: c07T1.nextScopeState,
+    chat: c07Chat2,
+    staticTok: 173000,
+    mems: [c07MemA1, c07MemB2],
+    budget: 170000,
+    maxDeltaTokens: 28000,
+    nowMs: 3000,
+  });
+  assert.equal(c07Sub180.outcome, 'auto_rebase');
+  assert.equal(c07Sub180.reason, 'delta_tokens_limit_projected');
+  const c07Over500Chars = await calibrateCharLen({
+    targetTotalTok: 28501,
+    prev: c07T1.nextScopeState,
+    staticTok: 173000,
+    memA: c07MemA1,
+    memBLabel: 'Arc',
+    chat: c07Chat2,
+    budget: 200000,
+    maxDeltaTokens: 28000,
+    seedChars: c07Chars + 1900,
+  });
+  const c07Over500 = await runDelta({
+    scopeKey: 'v0724-c07-over500',
+    prev: c07T1.nextScopeState,
+    chat: c07Chat2,
+    staticTok: 173000,
+    mems: [c07MemA1, { role: 'system', content: `<memory>\nArc: ${'Delta status line. '.repeat(Math.ceil(c07Over500Chars / 18)).slice(0, c07Over500Chars)}\n</memory>` }],
+    budget: 200000,
+    maxDeltaTokens: 28000,
+    nowMs: 3000,
+  });
+  assert.equal(c07Over500.outcome, 'auto_rebase');
+  assert.equal(c07Over500.reason, 'delta_tokens_limit_projected');
+  const c07T2Assembled = historyTokens(c07T2.messages);
+  const c07Over108Budget = Math.floor(c07T2Assembled / 1.08) - 200;
+  assert.ok(c07Over108Budget >= 180000, `expected over108 budget >= 180000, got ${c07Over108Budget}`);
+  const c07Over108 = await runDelta({
+    scopeKey: 'v0724-c07-over108',
+    prev: c07T1.nextScopeState,
+    chat: c07Chat2,
+    staticTok: 173000,
+    mems: [c07MemA1, c07MemB2],
+    budget: c07Over108Budget,
+    maxDeltaTokens: 28000,
+    nowMs: 3000,
+  });
+  assert.equal(c07Over108.outcome, 'auto_rebase');
+  assert.equal(c07Over108.reason, 'delta_tokens_limit_projected');
+
+  // (2) C09 ordinary grace boundary (230K budget, maxDeltaTokens=16000, effective=19200, cap=768):
+  //     exact 19,968 (+768) accepted, 19,969 (+769) rejected
+  const c09T0 = await runDelta({
+    scopeKey: 'v0724-c09',
+    chat: makeChat(2, 40),
+    staticTok: 86000,
+    mems: [makeMemMsg('Status', 0)],
+    budget: 230000,
+    maxDeltaTokens: 16000,
+    nowMs: 1000,
+  });
+  const mkC09Mem = (chars) => ({
+    role: 'system',
+    content: `<memory>\nStatus: ${'Delta status line. '.repeat(Math.ceil(chars / 18)).slice(0, chars)}\n</memory>`,
+  });
+  const c09Seed = async (target) => {
+    let chars = Math.round(target * 3.8);
+    for (let s = 0; s < 6; s += 1) {
+      const p = await runDelta({
+        scopeKey: `c09-cal-${target}-${s}`,
+        prev: c09T0.nextScopeState,
+        chat: makeChat(4, 40),
+        staticTok: 86000,
+        mems: [mkC09Mem(chars)],
+        budget: 230000,
+        maxDeltaTokens: 60000,
+        nowMs: 2000 + s,
+      });
+      const got = p.diag.projectedDeltaTok;
+      if (got === target) return chars;
+      chars = Math.max(20, chars + Math.round((target - got) * 4));
+    }
+    return chars;
+  };
+  for (const [target, expectGrace] of [
+    [19631, true],
+    [19709, true],
+    [19777, true],
+    [19968, true],
+    [19969, false],
+  ]) {
+    const ch = await c09Seed(target);
+    const res = await runDelta({
+      scopeKey: `v0724-c09-${target}`,
+      prev: c09T0.nextScopeState,
+      chat: makeChat(4, 40),
+      staticTok: 86000,
+      mems: [mkC09Mem(ch)],
+      budget: 230000,
+      maxDeltaTokens: 16000,
+      nowMs: 2000,
+    });
+    if (expectGrace) {
+      assert.equal(res.outcome, 'relocated', `C09 target ${target} must relocate with grace`);
+      assert.equal(res.diag.effectiveMaxDeltaTokens, 19200);
+      assert.equal(res.diag.deltaGraceUsedTok, res.diag.projectedDeltaTok - 19200);
+      assert.equal(res.nextScopeState.ledger.deltaGracePending, true);
+    } else {
+      assert.equal(res.outcome, 'auto_rebase', `C09 target ${target} must rebase`);
+      assert.equal(res.reason, 'delta_tokens_limit_projected');
+    }
+  }
+
+  // (3) MAJOR-3: edited reroll after grace restores beforeLastTurn.historyTokenDelta (no ghost-overhead rebase)
+  const rrChat0 = makeChat(2, 40);
+  const rrT0 = await runDelta({
+    scopeKey: 'v0724-reroll',
+    chat: rrChat0,
+    staticTok: 82000,
+    mems: [makeMemMsg('Status', 0)],
+    budget: 128000,
+    maxDeltaTokens: 16000,
+    nowMs: 1000,
+  });
+  let rrChars = Math.round(19777 * 3.8);
+  for (let s = 0; s < 6; s += 1) {
+    const p = await runDelta({
+      scopeKey: `v0724-rr-cal-${s}`,
+      prev: rrT0.nextScopeState,
+      chat: makeChat(4, 40),
+      staticTok: 82000,
+      mems: [mkC09Mem(rrChars)],
+      budget: 128000,
+      maxDeltaTokens: 60000,
+      nowMs: 2000 + s,
+    });
+    if (p.diag.projectedDeltaTok === 19777) break;
+    rrChars = Math.max(20, rrChars + Math.round((19777 - p.diag.projectedDeltaTok) * 4));
+  }
+  const rrFirst = await runDelta({
+    scopeKey: 'v0724-reroll',
+    prev: rrT0.nextScopeState,
+    chat: makeChat(4, 40),
+    staticTok: 82000,
+    mems: [mkC09Mem(rrChars)],
+    budget: 128000,
+    maxDeltaTokens: 16000,
+    nowMs: 2000,
+  });
+  assert.equal(rrFirst.outcome, 'relocated');
+  assert.equal(rrFirst.nextScopeState.ledger.deltaGracePending, true);
+  assert.ok(Number.isFinite(rrFirst.nextScopeState.beforeLastTurn.historyTokenDelta));
+  const rrChatEdited = makeChat(4, 40);
+  rrChatEdited[3] = { ...rrChatEdited[3], content: rrChatEdited[3].content.replace('Dialogue', 'Modified') };
+  const rrRetry = await runDelta({
+    scopeKey: 'v0724-reroll',
+    prev: rrFirst.nextScopeState,
+    chat: rrChatEdited,
+    staticTok: 82000,
+    mems: [mkC09Mem(rrChars)],
+    budget: 128000,
+    maxDeltaTokens: 16000,
+    nowMs: 2500,
+  });
+  assert.equal(rrRetry.outcome, 'relocated', 'edited reroll must restore beforeLastTurn.historyTokenDelta');
+  assert.equal(rrRetry.diag.effectiveMaxDeltaTokens, 19200);
+  assert.equal(rrRetry.nextScopeState.ledger.deltaGracePending, true);
+
+  // (4) MAJOR-2 negative guards: M1-b archive-size 7000 variant, null budget (latched reactiveOnly), reactiveOnly, <100K budget
+  const m1bTurns = (n) =>
+    Array.from({ length: n }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      memo: `m${i}`,
+      removable: true,
+      content: `Dialogue turn ${i} `.padEnd(i % 2 ? 1100 : 48, 'd'),
+    }));
+  const m1bArchive = (loc, size, pad = 3930) => [
+    'Static instructions and character descriptions. '.repeat(pad),
+    '<memory>\n' + 'A long entry about a quest. '.repeat(980) + `\n\nLocation: ${loc} ` + 'Recent activity for this character. '.repeat(200) + '\n\nAdditional context line.\n</memory>',
+    '<memory>\n' + 'A recap of the previous session. '.repeat(3500).slice(0, Math.round(3.8 * size)) + '\n</memory>',
+  ];
+  const m1bEntries = ['Dragon', 'Knight', 'Castle', 'Raven'].map((tag) => ({
+    id: tag,
+    comment: tag,
+    key: tag,
+    alwaysActive: false,
+    content: (`[${tag} Lorebook Entry] The ancient guild of ${tag} guards the eastern sea routes with strict maritime treaties and lantern beacons across every cliffside tower.\n`).repeat(41).trim(),
+  }));
+  const runM1b = async (prev, n, loc, size, activateLore) => {
+    const ch = m1bTurns(n);
+    const mm = makeMeta(ch);
+    const sys = [...m1bArchive(loc, size), ...(activateLore ? m1bEntries.map((e) => e.content) : [])].map((content) => ({ role: 'system', content }));
+    return processRequestTurn({
+      scopeKey: 'v0724-m1b-7000',
+      prevScopeState: prev,
+      currRawMessages: [...sys, ...ch],
+      chatMessageIds: mm.ids,
+      chatMeta: mm.meta,
+      lorebookEntries: m1bEntries,
+      hostContextBudget: 100000,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeMockJev({ boundaryLevel: 'L2_section', sourceCategory: 'memory_summary' }),
+      nowMs: 1000 * n,
+    });
+  };
+  const m1b0 = await runM1b(null, 19, 'City', 15200, false);
+  const m1b1 = await runM1b(m1b0.nextScopeState, 21, 'Beach', 15200, false);
+  const m1b2 = await runM1b(m1b1.nextScopeState, 23, 'Beach', 7000, true);
+  assert.equal(m1b2.outcome, 'auto_rebase', 'M1-b 7000 exceeding 100K budget must NOT receive ordinary grace');
+  assert.equal(m1b2.reason, 'delta_tokens_limit_projected');
+
+  const negMem16400 = mkC09Mem(await c09Seed(16400));
+  for (const [label, bVal, reactive, expectGrace] of [
+    ['valid_100k', 100000, false, true],
+    ['sub_100k', 99000, false, false],
+    ['missing_budget', undefined, false, false],
+    ['null_budget', null, false, false],
+    ['reactive_100k', 100000, true, false],
+    ['reactive_230k', 230000, true, false],
+  ]) {
+    const negBase = await runDelta({
+      scopeKey: `v0724-neg-${label}`,
+      chat: makeChat(3, 40),
+      staticTok: 82000,
+      mems: [makeMemMsg('Status', 0)],
+      budget: bVal,
+      maxDeltaTokens: 16000,
+      nowMs: 1000,
+    });
+    const neg = await runDelta({
+      scopeKey: `v0724-neg-${label}`,
+      prev: negBase.nextScopeState,
+      chat: makeChat(5, 40),
+      staticTok: 82000,
+      mems: [negMem16400],
+      budget: bVal,
+      maxDeltaTokens: 16000,
+      prevMutate: reactive ? (p) => ({ ...p, historyBudgetReactiveOnly: true }) : null,
+      nowMs: 2000,
+    });
+    assert.equal(neg.diag.projectedDeltaTok, 16400, `${label} projectedDeltaTok`);
+    if (expectGrace) {
+      assert.equal(neg.outcome, 'relocated', `${label} must relocate with grace`);
+      assert.equal(neg.diag.deltaGraceUsedTok, 400, `${label} deltaGraceUsedTok`);
+      assert.equal(neg.nextScopeState.ledger.deltaGracePending, true, `${label} deltaGracePending`);
+    } else {
+      assert.equal(neg.outcome, 'auto_rebase', `${label} must rebase`);
+      assert.equal(neg.reason, 'delta_tokens_limit_projected', `${label} reason`);
+    }
+  }
+
+  // (5) Sliding-window protected prefix check: <80K workingFrozenPreChat MUST rebase even if sentPrefix >= 80K; >=80K allowed
+  const swChat = (start, len) =>
+    Array.from({ length: len }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      memo: `sw${start + i}`,
+      removable: true,
+      content: `SW turn ${start + i} `.padEnd(i % 2 ? 12000 : 120, 's'),
+    }));
+  for (const [label, staticTok, expectGrace] of [
+    ['below_80k', 70000, false],
+    ['above_80k', 86000, true],
+  ]) {
+    const t0 = await runDelta({
+      scopeKey: `v0724-sw-${label}`,
+      chat: swChat(0, 10),
+      staticTok,
+      mems: [makeMemMsg('Status', 0)],
+      budget: 230000,
+      maxDeltaTokens: 16000,
+      nowMs: 1000,
+    });
+    let swChars = Math.round(19600 * 3.8);
+    for (let s = 0; s < 5; s += 1) {
+      const p = await runDelta({
+        scopeKey: `v0724-sw-cal-${label}-${s}`,
+        prev: t0.nextScopeState,
+        chat: swChat(2, 10),
+        staticTok,
+        mems: [mkC09Mem(swChars)],
+        budget: 230000,
+        maxDeltaTokens: 60000,
+        nowMs: 2000 + s,
+      });
+      if (p.diag.projectedDeltaTok >= 19400 && p.diag.projectedDeltaTok <= 19800) break;
+      swChars = Math.max(20, swChars + Math.round((19600 - p.diag.projectedDeltaTok) * 4));
+    }
+    const t1 = await runDelta({
+      scopeKey: `v0724-sw-${label}`,
+      prev: t0.nextScopeState,
+      chat: swChat(2, 10),
+      staticTok,
+      mems: [mkC09Mem(swChars)],
+      budget: 230000,
+      maxDeltaTokens: 16000,
+      nowMs: 2000,
+    });
+    if (expectGrace) {
+      assert.equal(t1.outcome, 'relocated', `sliding ${label} must relocate with grace`);
+      assert.ok(t1.diag.deltaGraceUsedTok > 0);
+    } else {
+      assert.equal(t1.outcome, 'auto_rebase', `sliding ${label} must rebase`);
+      assert.equal(t1.reason, 'delta_tokens_limit_projected');
+    }
+  }
+
+  // (6) tightening failure + grace preserves original safe builtDelta and emits both diagnostics:
+  //     (6a) insufficient_savings + grace (excess ~400 > max tightening saving ~330)
+  //     (6b) unsafe (multi_section_missing_attr) rollback + grace (excess ~150 <= max tightening saving ~330)
+  const unsafeFill = Array.from({ length: 42 }, (_, i) => `Log ${i}: quiet evening in the district.`).join('\n');
+  const unsafeMem = (loc) =>
+    `<memory>\n**Status**\n${unsafeFill}\n\nShe stayed inside the inn.\n</memory>\n\n` +
+    `<memory>\n**Status**\n${unsafeFill}\n\n${loc}\n</memory>`;
+  const uT0 = await runDelta({
+    scopeKey: 'v0724-unsafe-grace',
+    chat: makeChat(2, 40),
+    staticTok: 86000,
+    mems: [
+      { role: 'system', content: unsafeMem('She was last seen at Harbor.') },
+      makeMemMsg('Pad', 0),
+    ],
+    budget: 230000,
+    maxDeltaTokens: 16000,
+    nowMs: 1000,
+  });
+  const calibrateUnsafePad = async (tag, target, lo, hi) => {
+    let padChars = Math.round((target - 1600) * 3.8);
+    for (let s = 0; s < 6; s += 1) {
+      const p = await runDelta({
+        scopeKey: `v0724-u-cal-${tag}-${s}`,
+        prev: uT0.nextScopeState,
+        chat: makeChat(4, 40),
+        staticTok: 86000,
+        mems: [
+          { role: 'system', content: unsafeMem('She was last seen at Northgate.') },
+          mkC09Mem(padChars),
+        ],
+        budget: 230000,
+        maxDeltaTokens: 60000,
+        nowMs: 2000 + s,
+      });
+      if (p.diag.projectedDeltaTok >= lo && p.diag.projectedDeltaTok <= hi) return padChars;
+      padChars = Math.max(20, padChars + Math.round((target - p.diag.projectedDeltaTok) * 4));
+    }
+    return padChars;
+  };
+
+  // (6a) insufficient_savings + grace
+  const uInsuffChars = await calibrateUnsafePad('insuff', 19600, 19500, 19750);
+  const uInsuff = await runDelta({
+    scopeKey: 'v0724-unsafe-grace-insuff',
+    prev: uT0.nextScopeState,
+    chat: makeChat(4, 40),
+    staticTok: 86000,
+    mems: [
+      { role: 'system', content: unsafeMem('She was last seen at Northgate.') },
+      mkC09Mem(uInsuffChars),
+    ],
+    budget: 230000,
+    maxDeltaTokens: 16000,
+    nowMs: 2000,
+  });
+  assert.equal(uInsuff.outcome, 'relocated');
+  assert.equal(uInsuff.diag.budgetTightenDiag?.stop, 'insufficient_savings');
+  assert.ok(uInsuff.diag.deltaGraceUsedTok > 0);
+  assert.equal(validateLedgerIntegrity(uInsuff.nextScopeState.ledger, null).valid, true);
+  assert.ok(uInsuff.nextScopeState.ledger.turns[0].text.includes('Northgate'));
+  assert.ok(uInsuff.nextScopeState.ledger.turns[0].text.includes('Log 0:'));
+
+  // (6b) unsafe (multi_section_missing_attr) rollback + grace
+  const uUnsafeChars = await calibrateUnsafePad('unsafe', 19350, 19220, 19450);
+  const uT1 = await runDelta({
+    scopeKey: 'v0724-unsafe-grace',
+    prev: uT0.nextScopeState,
+    chat: makeChat(4, 40),
+    staticTok: 86000,
+    mems: [
+      { role: 'system', content: unsafeMem('She was last seen at Northgate.') },
+      mkC09Mem(uUnsafeChars),
+    ],
+    budget: 230000,
+    maxDeltaTokens: 16000,
+    nowMs: 2000,
+  });
+  assert.equal(uT1.outcome, 'relocated');
+  assert.equal(uT1.diag.budgetTightenDiag?.stop, 'unsafe');
+  assert.equal(uT1.diag.budgetTightenDiag?.safetyReason, 'multi_section_missing_attr');
+  assert.ok(uT1.diag.deltaGraceUsedTok > 0);
+  assert.equal(validateLedgerIntegrity(uT1.nextScopeState.ledger, null).valid, true);
+  assert.ok(uT1.nextScopeState.ledger.turns[0].text.includes('Northgate'));
+  assert.ok(uT1.nextScopeState.ledger.turns[0].text.includes('Log 0:'));
+});
+
+test('v0.7.24-P2: budgetTightenDiag.noSmallerReasons partitions noSmallerCand exhaustively across all 4 reasons', async () => {
+  const sysBase = { role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) };
+  const makeMeta = (chat) => {
+    const ids = new Set(chat.map((m) => m.memo));
+    return { ids, meta: { storeMessageCount: chat.length, allChatIds: ids, disabledChatIds: new Set() } };
+  };
+  const runCase = async ({ scopeKey, mems0, mems1, maxDeltaTokens, pickLevel, debugLogging = true }) => {
+    const chat0 = [{ role: 'user', memo: 'u1', content: 'start' }];
+    const m0 = makeMeta(chat0);
+    const makeJev = async ({ hunks }) => ({
+      ok: true,
+      callCount: 1,
+      decisions: hunks.map((h, i) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.95,
+        boundaryLevel: typeof pickLevel === 'function' ? pickLevel(h, i) : pickLevel,
+        boundaryConfidence: 0.95,
+        sourceCategory: 'memory_summary',
+        sourceConfidence: 0.95,
+        contradictionProb: 0.05,
+        strongOverrideWarning: false,
+        severeContradiction: false,
+        priorityScore: 1,
+      })),
+    });
+    const r0 = await processRequestTurn({
+      scopeKey,
+      currRawMessages: [sysBase, ...mems0, ...chat0],
+      prevScopeState: null,
+      chatMessageIds: m0.ids,
+      chatMeta: m0.meta,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        dynamicLorebookIsolation: false,
+        tailOptimizationEnabled: false,
+        adaptiveTailRefinement: false,
+        debugLogging,
+        maxDeltaTokens,
+      },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeJev,
+      nowMs: 1000,
+    });
+    const chat1 = [
+      ...chat0,
+      { role: 'assistant', memo: 'a1', content: 'ok' },
+      { role: 'user', memo: 'u2', content: 'next' },
+    ];
+    const m1 = makeMeta(chat1);
+    return processRequestTurn({
+      scopeKey,
+      currRawMessages: [sysBase, ...mems1, ...chat1],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: m1.ids,
+      chatMeta: m1.meta,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        dynamicLorebookIsolation: false,
+        tailOptimizationEnabled: false,
+        adaptiveTailRefinement: false,
+        debugLogging,
+        maxDeltaTokens,
+      },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeJev,
+      nowMs: 2000,
+    });
+  };
+  const sumReasons = (r) => r.noAltLevel + r.alreadySmallest + r.ratioBlocked + r.tokNotReduced;
+
+  // (a) no_eligible with noAltLevel (added message) + alreadySmallest (L0_line) + ratioBlocked (compact paragraph slightly shorter than section)
+  const paraFill = Array.from({ length: 10 }, (_, i) => `Record ${i}: calm port.`).join('\n');
+  const aRes = await runCase({
+    scopeKey: 'v0724-p2-a',
+    mems0: [
+      { role: 'system', content: `<memory>\nCharacter: Elara\n${paraFill}\n\nLoc: Old\n</memory>` },
+      { role: 'system', content: `<memory>\nTitle: Harbor\n${'x'.repeat(240)}\n\nStatus: Calm\n</memory>` },
+    ],
+    mems1: [
+      { role: 'system', content: `<memory>\nCharacter: Elara\n${paraFill}\n\nLoc: New\n</memory>` },
+      { role: 'system', content: `<memory>\nTitle: Harbor\n${'x'.repeat(240)}\n\nStatus: Storm\n</memory>` },
+      { role: 'system', content: '<memory>\nAdded note: beacon lit.\n</memory>' },
+    ],
+    maxDeltaTokens: 50,
+    pickLevel: (h) => (h.changeKind === 'added' ? 'L4_message' : h.afterText.includes('New') ? 'L0_line' : 'L2_section'),
+  });
+  assert.equal(aRes.outcome, 'auto_rebase');
+  const btA = aRes.diag.budgetTightenDiag;
+  assert.equal(btA.stop, 'no_eligible');
+  assert.equal(btA.noSmallerCand, sumReasons(btA.noSmallerReasons));
+  assert.ok(btA.noSmallerReasons.noAltLevel >= 1, 'added L4_message must count as noAltLevel');
+  assert.ok(btA.noSmallerReasons.alreadySmallest >= 1, 'L0_line must count as alreadySmallest');
+
+  // (b) ratioBlocked: single-line content inside <memory> tag -> L1_paragraph/L0_line >= 75% of L2_section
+  const rb = (v) => `<memory>\nLong single line record alpha beta gamma delta epsilon zeta eta theta iota kappa lambda ${v}\n</memory>`;
+  const bRes = await runCase({
+    scopeKey: 'v0724-p2-b',
+    mems0: [{ role: 'system', content: rb('old') }],
+    mems1: [{ role: 'system', content: rb('new') }],
+    maxDeltaTokens: 5,
+    pickLevel: 'L2_section',
+  });
+  assert.equal(bRes.outcome, 'auto_rebase');
+  const btB = bRes.diag.budgetTightenDiag;
+  assert.equal(btB.stop, 'no_eligible');
+  assert.equal(btB.noSmallerCand, sumReasons(btB.noSmallerReasons));
+  assert.ok(btB.noSmallerReasons.ratioBlocked >= 1, `expected ratioBlocked >= 1, got ${JSON.stringify(btB.noSmallerReasons)}`);
+
+  // (c) tokNotReduced: candidate passes strict <0.75 char ratio, yet estimateTokens(cand) === estimateTokens(entry.blockText)
+  //     (compact 3-char ASCII L1_paragraph "a\nb" est=1 vs 1-char L0_line "b" est=1)
+  const cRes = await runCase({
+    scopeKey: 'v0724-p2-c',
+    mems0: [{ role: 'system', content: '<memory>\n\na\nx\n\n</memory>' }],
+    mems1: [{ role: 'system', content: '<memory>\n\na\nb\n\n</memory>' }],
+    maxDeltaTokens: 1,
+    pickLevel: 'L1_paragraph',
+  });
+  const btC = cRes.diag.budgetTightenDiag;
+  assert.equal(btC.stop, 'no_eligible');
+  assert.equal(btC.noSmallerCand, sumReasons(btC.noSmallerReasons));
+  assert.ok(btC.noSmallerReasons.tokNotReduced >= 1, `expected tokNotReduced >= 1, got ${JSON.stringify(btC.noSmallerReasons)}`);
+  assert.equal(btC.memoryEntries, btC.belowMinTok + btC.noSmallerCand + btC.eligible);
+
+  // (d) applied path + multi-iter + debugLogging:false omission
+  const appliedFill = Array.from({ length: 30 }, (_, i) => `Archive record ${i}: harbor quiet.`).join('\n');
+  const appliedDual = (loc, weather) =>
+    `<memory>\nCharacter: Elara\n${appliedFill}\n\nCurrent location: ${loc}.\n</memory>\n\n` +
+    `<memory>\nCharacter: Tobias\n${appliedFill}\n\nCurrent weather: ${weather}.\n</memory>`;
+  const dRes = await runCase({
+    scopeKey: 'v0724-p2-applied',
+    mems0: [
+      { role: 'system', content: appliedDual('Alpha', 'clear') },
+      { role: 'system', content: '<memory>\nShort: old\n</memory>' },
+    ],
+    mems1: [
+      { role: 'system', content: appliedDual('Beta', 'rainy') },
+      { role: 'system', content: '<memory>\nShort: new\n</memory>' },
+    ],
+    maxDeltaTokens: 240,
+    pickLevel: (h) => (h.afterText.includes('new') ? 'L0_line' : 'L2_section'),
+  });
+  assert.equal(dRes.outcome, 'relocated');
+  const btD = dRes.diag.budgetTightenDiag;
+  assert.equal(btD.stop, 'applied');
+  assert.ok(btD.noSmallerCand >= 1);
+  assert.equal(btD.noSmallerCand, sumReasons(btD.noSmallerReasons));
+  assert.equal(btD.memoryEntries, btD.belowMinTok + btD.noSmallerCand + btD.eligible);
+
+  const dQuiet = await runCase({
+    scopeKey: 'v0724-p2-quiet',
+    mems0: [
+      { role: 'system', content: appliedDual('Alpha', 'clear') },
+      { role: 'system', content: '<memory>\nShort: old\n</memory>' },
+    ],
+    mems1: [
+      { role: 'system', content: appliedDual('Beta', 'rainy') },
+      { role: 'system', content: '<memory>\nShort: new\n</memory>' },
+    ],
+    maxDeltaTokens: 240,
+    pickLevel: (h) => (h.afterText.includes('new') ? 'L0_line' : 'L2_section'),
+    debugLogging: false,
+  });
+  assert.equal(dQuiet.outcome, 'relocated');
+  assert.equal(dQuiet.diag?.budgetTightenDiag, undefined);
+});
+
 
 
 

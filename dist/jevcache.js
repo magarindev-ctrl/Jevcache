@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.7.23
+//@display-name Jevcache v0.7.24
 //@api 3.0
-//@version 0.7.23
+//@version 0.7.24
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.7.23';
+const VERSION = '0.7.24';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -14671,8 +14671,12 @@ function extractFrozenUserBaseText(frozenSentPrefix, turn) {
 
   // 3. Break-even thresholds: accumulated delta tokens or consecutive frozen turns exceeded
   const maxDeltaTokens = resolveEffectiveMaxDeltaTokens(settings, historyBudgetContext);
-  if (ledger.totalDeltaTokens > maxDeltaTokens && ledger.turns.length > 0) {
-    return { shouldReset: true, reason: 'delta_tokens_limit' };
+  if ((ledger.deltaGracePending || ledger.totalDeltaTokens > maxDeltaTokens) && ledger.turns.length > 0) {
+    return {
+      shouldReset: true,
+      reason: 'delta_tokens_limit',
+      ...(ledger.deltaGracePending ? { deltaGraceReset: true } : {}),
+    };
   }
 
   const maxFrozenTurns = settings?.maxFrozenTurns ?? 12;
@@ -18290,6 +18294,8 @@ async function processRequestTurn(args) {
       ? {
           historyBudget: args.hostContextBudget,
           reactiveOnly: Boolean(view.state.historyBudgetReactiveOnly),
+          historyCutoffActive: Boolean(view.state.historyCutoff),
+          sourceTokens: view.sourceTokens,
           projectedContextTokens: view.sourceTokens + (prev?.historyTokenDelta || 0),
         }
       : null;
@@ -19888,11 +19894,27 @@ async function processTurnCore({
         prevScopeState.beforeLastTurn.reconciledInteriorFps.length > 0
           ? [...prevScopeState.beforeLastTurn.reconciledInteriorFps]
           : undefined,
+      ...(Number.isFinite(prevScopeState.beforeLastTurn.historyTokenDelta)
+        ? { historyTokenDelta: prevScopeState.beforeLastTurn.historyTokenDelta }
+        : {}),
       ledger: JSON.parse(JSON.stringify(prevScopeState.beforeLastTurn.ledger)),
       beforeLastTurn: prevScopeState.beforeLastTurn,
     };
     if (!workingPrev.reconciledInteriorFps) delete workingPrev.reconciledInteriorFps;
   }
+
+  const activeBudgetContext =
+    reroll.isReroll &&
+    prevScopeState?.beforeLastTurn &&
+    Number.isFinite(prevScopeState.beforeLastTurn.historyTokenDelta) &&
+    historyBudgetContext &&
+    Number.isFinite(historyBudgetContext.sourceTokens)
+      ? {
+          ...historyBudgetContext,
+          projectedContextTokens:
+            historyBudgetContext.sourceTokens + workingPrev.historyTokenDelta,
+        }
+      : historyBudgetContext;
 
   let workingFrozenPreChat = cloneMessages(getFrozenPreChat(workingPrev, chatMessageIds));
   const snapshotBeforeThisTurn = {
@@ -19906,6 +19928,9 @@ async function processTurnCore({
     ...(Array.isArray(workingPrev.reconciledInteriorFps) &&
     workingPrev.reconciledInteriorFps.length > 0
       ? { reconciledInteriorFps: [...workingPrev.reconciledInteriorFps] }
+      : {}),
+    ...(Number.isFinite(workingPrev.historyTokenDelta)
+      ? { historyTokenDelta: workingPrev.historyTokenDelta }
       : {}),
     lorebookPool: workingPrev.lorebookPool
       ? JSON.parse(JSON.stringify(workingPrev.lorebookPool))
@@ -20795,7 +20820,7 @@ async function processTurnCore({
       postCountOverride,
       shiftedPostInvalidated,
       growingShiftBoundary,
-      historyBudgetContext,
+      historyBudgetContext: activeBudgetContext,
       unresolvedReconciledSplit: unresolvedReconciledSplit || reconciledLeadingEditedNonSliding,
       reconcileShiftReason,
       slidingPreChatMovedToChat,
@@ -20852,6 +20877,9 @@ async function processTurnCore({
           preChatCount: fresh.frozenPreChat.length,
           ...(preReset.ledgerEvict && { ledgerEvict: preReset.ledgerEvict }),
           ...(preReset.deleteDiag && { deleteDiag: preReset.deleteDiag }),
+          ...((settings ?? DEFAULT_SETTINGS).debugLogging && preReset.deltaGraceReset
+            ? { deltaGraceReset: true }
+            : {}),
           ...(settings?.debugLogging && preReset.contextShiftReason
             ? { contextShiftReason: preReset.contextShiftReason }
             : {}),
@@ -21153,11 +21181,11 @@ async function processTurnCore({
       historyTokens(diffSummary.newTailMessages || []) +
       historyTokens(workingPrev.lastPostMessages || []) +
       preJevExtraIso;
-  const preJevBudgetContext = historyBudgetContext
+  const preJevBudgetContext = activeBudgetContext
     ? {
-        ...historyBudgetContext,
+        ...activeBudgetContext,
         projectedContextTokens: Math.max(
-          historyBudgetContext.projectedContextTokens,
+          activeBudgetContext.projectedContextTokens,
           preJevAssembledEst
         ),
       }
@@ -21239,6 +21267,9 @@ async function processTurnCore({
         preChatCount: fresh.frozenPreChat.length,
         ...(preReset.ledgerEvict && { ledgerEvict: preReset.ledgerEvict }),
         ...(preReset.deleteDiag && { deleteDiag: preReset.deleteDiag }),
+        ...((settings ?? DEFAULT_SETTINGS).debugLogging && preReset.deltaGraceReset
+          ? { deltaGraceReset: true }
+          : {}),
         ...(settings?.debugLogging && preReset.contextShiftReason
           ? { contextShiftReason: preReset.contextShiftReason }
           : {}),
@@ -21770,14 +21801,14 @@ async function processTurnCore({
       historyTokens(postPart.keptPostMessages) +
       extraIsolatedTok;
   const effectiveLimitFor = (extraDeltaTokens) => {
-    if (!historyBudgetContext) return maxDeltaTokens;
+    if (!activeBudgetContext) return maxDeltaTokens;
     const deltaAdd = Number(extraDeltaTokens) || 0;
     const projected = Math.max(
-      historyBudgetContext.projectedContextTokens + deltaAdd,
+      activeBudgetContext.projectedContextTokens + deltaAdd,
       assembledBaseTok + (deltaAdd > 0 ? deltaAdd + 4 : 0)
     );
     return resolveEffectiveMaxDeltaTokens(settings, {
-      ...historyBudgetContext,
+      ...activeBudgetContext,
       projectedContextTokens: projected,
     });
   };
@@ -21895,6 +21926,10 @@ async function processTurnCore({
     let diagMemoryEntries = 0;
     let diagBelowMinTok = 0;
     let diagNoSmallerCand = 0;
+    let diagNoAltLevel = 0;
+    let diagAlreadySmallest = 0;
+    let diagRatioBlocked = 0;
+    let diagTokNotReduced = 0;
     let diagEligible = 0;
     const saved = new Map();
     const candidateTextFor = (entry, cand, origCand, origSelectedTok, multiSection) => {
@@ -21976,7 +22011,23 @@ async function processTurnCore({
           })
           .filter((item) => item.tok < currentTok);
         if (smallerCands.length === 0) {
-          if (countStats) diagNoSmallerCand += 1;
+          if (countStats) {
+            diagNoSmallerCand += 1;
+            const altCands = (Array.isArray(entry.hunk?.candidates) ? entry.hunk.candidates : [])
+              .filter((c) => c && c.text && c.level !== entry.selectedCandidate.level);
+            if (altCands.length === 0) {
+              diagNoAltLevel += 1;
+            } else {
+              const shorterCands = altCands.filter((c) => c.text.length < selectedLen);
+              if (shorterCands.length === 0) {
+                diagAlreadySmallest += 1;
+              } else if (!shorterCands.some((c) => c.text.length < selectedLen * 0.75)) {
+                diagRatioBlocked += 1;
+              } else {
+                diagTokNotReduced += 1;
+              }
+            }
+          }
           continue;
         }
         if (origSelectedTok < BUDGET_TIGHTEN_MIN_ENTRY_TOKENS) {
@@ -22088,12 +22139,53 @@ async function processTurnCore({
         };
       }
     }
+    if (collectTightenDiag && budgetTightenDiag && diagNoSmallerCand > 0) {
+      budgetTightenDiag.noSmallerReasons = {
+        noAltLevel: diagNoAltLevel,
+        alreadySmallest: diagAlreadySmallest,
+        ratioBlocked: diagRatioBlocked,
+        tokNotReduced: diagTokNotReduced,
+      };
+    }
   }
 
   const { turnItems, deltaText, deltaTokens } = builtDelta;
   advanceChurn(postPart, diffSummary.tailSlotStats, builtDelta.deltaTokByNeg);
   const projectedDeltaTok = prevDeltaTok + deltaTokens;
   const effectiveMaxDeltaTokens = effectiveLimitFor(deltaTokens);
+  const protectedPrefixTok = historyTokens(
+    isSlidingWindow ? workingFrozenPreChat : workingFrozenSentPrefix
+  );
+  const assembledWithDeltaTok =
+    assembledBaseTok + (deltaTokens > 0 ? deltaTokens + 4 : 0);
+  const deltaExcessTok = projectedDeltaTok - effectiveMaxDeltaTokens;
+  const deltaGraceCap = Math.min(1000, Math.round(effectiveMaxDeltaTokens * 0.04));
+  const graceBudget = Number(activeBudgetContext?.historyBudget);
+  const graceBudgetEligible =
+    Number.isFinite(graceBudget) &&
+    graceBudget >= 100000 &&
+    activeBudgetContext?.reactiveOnly !== true;
+  const ordinaryGraceSafe =
+    graceBudgetEligible &&
+    assembledWithDeltaTok <= graceBudget &&
+    deltaExcessTok <= deltaGraceCap;
+  // Explicitly scoped saturated active-cutoff ultra-micro tolerance (e.g. C07 200K 12-tok overflow):
+  // requires >=180K budget, active historyCutoff, >=120K protected prefix, <=1.08x budget, and <=500 tok excess.
+  const saturatedCutoffGraceSafe =
+    graceBudgetEligible &&
+    graceBudget >= 180000 &&
+    activeBudgetContext?.historyCutoffActive === true &&
+    protectedPrefixTok >= 120000 &&
+    assembledWithDeltaTok <= graceBudget * 1.08 &&
+    deltaExcessTok <= Math.min(500, deltaGraceCap);
+  const allowOneShotDeltaGrace =
+    Boolean(deltaText) &&
+    deltaExcessTok > 0 &&
+    maxDeltaTokens >= 16000 &&
+    !nextLedger.deltaGracePending &&
+    prevDeltaTok <= effectiveMaxDeltaTokens &&
+    protectedPrefixTok >= 80000 &&
+    (ordinaryGraceSafe || saturatedCutoffGraceSafe);
   const deltaDiag = {};
   if ((settings ?? DEFAULT_SETTINGS).debugLogging) {
     let maxBlockTok = 0;
@@ -22116,6 +22208,7 @@ async function processTurnCore({
       prevDeltaTok,
       projectedDeltaTok,
       maxBlockTok,
+      ...(allowOneShotDeltaGrace ? { deltaGraceUsedTok: deltaExcessTok } : {}),
       ...(budgetTightenedCount > 0 ? { budgetTightenedCount } : {}),
       ...(budgetTightenDiag ? { budgetTightenDiag } : {}),
       ...(overflowFallbackCount > 0 ? { overflowFallbackCount, overflowFallbackTok } : {}),
@@ -22127,7 +22220,7 @@ async function processTurnCore({
   const finalizedJev = finalizeJevTracker(jevTracker);
 
   // Check if adding this delta would cross the break-even token ceiling right now.
-  if (deltaText && projectedDeltaTok > effectiveMaxDeltaTokens) {
+  if (deltaText && projectedDeltaTok > effectiveMaxDeltaTokens && !allowOneShotDeltaGrace) {
     const fresh = buildResetState(
       scopeKey,
       rawList,
@@ -22246,6 +22339,7 @@ async function processTurnCore({
       pinnedToPrefix: false,
     });
     nextLedger.totalDeltaTokens += deltaTokens;
+    if (allowOneShotDeltaGrace) nextLedger.deltaGracePending = true;
   }
   nextLedger.frozenTurnCount += 1;
 
