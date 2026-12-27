@@ -59,13 +59,18 @@ const LONG_STATIC_SYSTEM =
   'Rule 4: Describe lighting, temperature, sound, and NPC reactions naturally without breaking immersion.\n' +
   'Rule 5: Always output well-structured Korean prose with clean paragraph breaks and clear dialogue formatting.\n';
 
-async function firstDelta(maxDeltaTokens, debugLogging = true, evaluateTailRefinementFn) {
+async function firstDelta(
+  maxDeltaTokens,
+  debugLogging = true,
+  evaluateTailRefinementFn,
+  sourceCategory = 'memory_summary'
+) {
   const args = {
     scopeKey: 'first-delta',
     chatMessageIds: new Set(['u1', 'a1', 'u2']),
     settings: { ...DEFAULT_SETTINGS, maxDeltaTokens, debugLogging },
     apiKey: 'sk-or-v1-test',
-    evaluateJevFn: makeMockJev({ sourceCategory: 'memory_summary', boundaryLevel: 'L2_section' }),
+    evaluateJevFn: makeMockJev({ sourceCategory, boundaryLevel: 'L2_section' }),
     evaluateTailRefinementFn,
   };
   const system = (value) => ({
@@ -91,7 +96,8 @@ async function firstDelta(maxDeltaTokens, debugLogging = true, evaluateTailRefin
 }
 
 test('first delta over budget rebases with current memory and no synthetic delta', async () => {
-  const r = await firstDelta(500);
+  // Non-memory_summary is never tightened -> rebases cleanly with current content and no synthetic delta
+  const r = await firstDelta(500, true, undefined, 'status_tracker');
   assert.equal(r.outcome, 'auto_rebase');
   assert.equal(r.reason, 'delta_tokens_limit_projected');
   assert.equal(r.nextScopeState.ledger.turns.length, 0);
@@ -100,6 +106,21 @@ test('first delta over budget rebases with current memory and no synthetic delta
   assert.equal(r.diag.maxDeltaTokens, 500);
   assert.equal(r.diag.prevDeltaTok, 0);
   assert.ok(r.diag.projectedDeltaTok > r.diag.maxBlockTok && r.diag.maxBlockTok > 500);
+
+  // v0.7.23-B2: 688-token memory_summary blocks now tighten safely to stay within 500 tokens
+  const tightened = await firstDelta(500);
+  assert.equal(tightened.outcome, 'relocated');
+  assert.equal(tightened.diag.budgetTightenedCount, 2);
+  assert.ok(tightened.diag.projectedDeltaTok <= 500);
+  const deltaText = tightened.nextScopeState.ledger.turns[0].text;
+  assert.match(deltaText, /Anew[\s\S]*Bnew/);
+
+  // Genuinely impossible cap rolls back cleanly without synthetic delta
+  const impossible = await firstDelta(10);
+  assert.equal(impossible.outcome, 'auto_rebase');
+  assert.equal(impossible.reason, 'delta_tokens_limit_projected');
+  assert.equal(impossible.nextScopeState.ledger.turns.length, 0);
+  assert.ok(!impossible.messages.some((m) => m.name === DELTA_MSG_NAME));
 });
 
 test('first delta at or below budget stays on turn 1 and diagnostics respect debugLogging', async () => {
@@ -109,7 +130,13 @@ test('first delta at or below budget stays on turn 1 and diagnostics respect deb
   assert.equal(exact.summary.turnLabel, 1);
   assert.equal(exact.diag.projectedDeltaTok, limit);
   assert.equal(exact.diag.maxBlockTok, exact.nextScopeState.ledger.turns[0].items[0].textTokens);
-  assert.equal((await firstDelta(limit - 1)).diag.projectedDeltaTok, limit);
+  const statusNormal = await firstDelta(16000, true, undefined, 'status_tracker');
+  const statusLimit = statusNormal.summary.deltaTokens;
+  assert.equal((await firstDelta(statusLimit - 1, true, undefined, 'status_tracker')).diag.projectedDeltaTok, statusLimit);
+  const tightenedLimit = await firstDelta(limit - 1);
+  assert.equal(tightenedLimit.outcome, 'relocated');
+  assert.ok(tightenedLimit.diag.projectedDeltaTok < limit);
+  assert.ok(tightenedLimit.diag.budgetTightenedCount >= 1);
   for (const cap of [500, limit]) {
     const r = await firstDelta(cap, false);
     for (const key of ['maxDeltaTokens', 'prevDeltaTok', 'projectedDeltaTok', 'maxBlockTok']) {
@@ -14513,7 +14540,7 @@ test('v0.7.19-P1-3: aggregate delta-budget tightening shrinks multiple sub-remai
   assert.equal(imp.reason, 'delta_tokens_limit_projected');
   assert.equal(imp.diag.budgetTightenedCount, undefined);
 
-  // 5) Blocks strictly under 1000 tokens must NOT be tightened.
+  // 5) Blocks strictly under 250 tokens must NOT be tightened.
   const smallTop = Array.from({ length: 12 }, (_, i) => `Small archive ${i}: calm market.`).join('\n');
   const smallBot = Array.from({ length: 12 }, (_, i) => `Small note ${i}: calm harbor.`).join('\n');
   const mkSmall = (loc, weather) =>
@@ -14524,7 +14551,7 @@ test('v0.7.19-P1-3: aggregate delta-budget tightening shrinks multiple sub-remai
     mem0: mkSmall('Alpha', 'cold'),
     mem1: mkSmall('Beta', 'warm'),
   });
-  assert.ok(smProbe.diag.maxBlockTok < 1000, `expected <1000 block, got ${smProbe.diag.maxBlockTok}`);
+  assert.ok(smProbe.diag.maxBlockTok < 250, `expected <250 block, got ${smProbe.diag.maxBlockTok}`);
   const smTight = await runDual({
     maxDeltaTokens: smProbe.diag.projectedDeltaTok - 100,
     mem0: mkSmall('Alpha', 'cold'),
@@ -14533,6 +14560,8 @@ test('v0.7.19-P1-3: aggregate delta-budget tightening shrinks multiple sub-remai
   assert.equal(smTight.outcome, 'auto_rebase');
   assert.equal(smTight.reason, 'delta_tokens_limit_projected');
   assert.equal(smTight.diag.budgetTightenedCount, undefined);
+  assert.equal(smTight.diag.budgetTightenDiag?.stop, 'no_eligible');
+  assert.equal(smTight.diag.budgetTightenDiag?.belowMinTok, 2);
 
   // 6) M1: dual <memory> sections updating the same field preserve character attribution headers when tightened.
   const makeSameFieldDual = (elaraLoc, tobiasLoc, withHeaders = true) =>
@@ -16642,6 +16671,185 @@ test('v0.7.20-D1/D2/D4: emits contextShiftReason, budgetTightenDiag, mmDiag, and
   assert.equal(memoReplacedRes.diag.deleteDiag.source, 'replaced_active_user');
   assert.equal(memoReplacedRes.diag.deleteDiag.subreason, 'final_user_replaced');
   assert.equal(memoReplacedRes.diag.deleteDiag.storeDelta, 0);
+});
+
+test('v0.7.23-B2: 250-token memory tightening floor, candidate-first diagnostics, and unattributed L2_section guard', async () => {
+  const sysBase = { role: 'system', content: LONG_STATIC_SYSTEM.repeat(12) };
+  const makeMeta = (chat) => {
+    const ids = new Set(chat.map((m) => m.memo));
+    return { ids, meta: { storeMessageCount: chat.length, allChatIds: ids, disabledChatIds: new Set() } };
+  };
+  const cfg = (maxDeltaTokens) => ({
+    ...DEFAULT_SETTINGS,
+    dynamicLorebookIsolation: false,
+    tailOptimizationEnabled: false,
+    adaptiveTailRefinement: false,
+    debugLogging: true,
+    maxDeltaTokens,
+  });
+  const makeJev = (pickLevel) => async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h, i) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.95,
+      boundaryLevel: typeof pickLevel === 'function' ? pickLevel(h, i) : pickLevel,
+      boundaryConfidence: 0.95,
+      sourceCategory: 'memory_summary',
+      sourceConfidence: 0.95,
+      contradictionProb: 0.05,
+      strongOverrideWarning: false,
+      severeContradiction: false,
+      priorityScore: 1,
+    })),
+  });
+  const runPair = async ({ scopeKey, mem0, mem1, maxDeltaTokens, pickLevel = 'L2_section' }) => {
+    const chat0 = [{ role: 'user', memo: 'u1', content: 'start' }];
+    const m0 = makeMeta(chat0);
+    const r0 = await processRequestTurn({
+      scopeKey,
+      currRawMessages: [sysBase, { role: 'system', content: mem0 }, ...chat0],
+      prevScopeState: null,
+      chatMessageIds: m0.ids,
+      chatMeta: m0.meta,
+      settings: cfg(maxDeltaTokens),
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeJev(pickLevel),
+      nowMs: 1000,
+    });
+    const chat1 = [
+      ...chat0,
+      { role: 'assistant', memo: 'a1', content: 'ok' },
+      { role: 'user', memo: 'u2', content: 'next' },
+    ];
+    const m1 = makeMeta(chat1);
+    return processRequestTurn({
+      scopeKey,
+      currRawMessages: [sysBase, { role: 'system', content: mem1 }, ...chat1],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: m1.ids,
+      chatMeta: m1.meta,
+      settings: cfg(maxDeltaTokens),
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: makeJev(pickLevel),
+      nowMs: 2000,
+    });
+  };
+
+  // (a) Multiple 300-600 token memory_summary L2_section blocks tighten together to prevent rebase
+  const medFill = Array.from({ length: 30 }, (_, i) => `Archive record ${i}: harbor quiet.`).join('\n');
+  const medDual = (loc, weather) =>
+    `<memory>\nCharacter: Elara\n${medFill}\n\nCurrent location: ${loc}.\n</memory>\n\n` +
+    `<memory>\nCharacter: Tobias\n${medFill}\n\nCurrent weather: ${weather}.\n</memory>`;
+  const aProbe = await runPair({
+    scopeKey: 'v0723-b2-med-probe',
+    mem0: medDual('Alpha', 'clear'),
+    mem1: medDual('Beta', 'rainy'),
+    maxDeltaTokens: 10000,
+  });
+  assert.ok(aProbe.diag.maxBlockTok >= 250 && aProbe.diag.maxBlockTok < 1000);
+  const aTight = await runPair({
+    scopeKey: 'v0723-b2-med-tight',
+    mem0: medDual('Alpha', 'clear'),
+    mem1: medDual('Beta', 'rainy'),
+    maxDeltaTokens: 200,
+  });
+  assert.equal(aTight.outcome, 'relocated');
+  assert.equal(aTight.diag.budgetTightenDiag?.stop, 'applied');
+  assert.equal(aTight.diag.budgetTightenedCount, 2);
+  assert.ok(aTight.diag.budgetTightenDiag?.savedTok > 0);
+  const aText = aTight.nextScopeState.ledger.turns[0].text;
+  assert.ok(aText.includes('Beta') && aText.includes('rainy'));
+
+  // (b) Candidate-first diagnostics: ~220-tok L2_section with smaller cand -> belowMinTok=1,
+  //     and L0_line-only <250-tok block -> noSmallerCand=1 (NOT belowMinTok)
+  const tinyFill = Array.from({ length: 12 }, (_, i) => `Note ${i}: calm port.`).join('\n');
+  const bMem = (loc, weather) =>
+    `<memory>\nCharacter: Elara\n${tinyFill}\n\nCurrent location: ${loc}.\n</memory>\n\n` +
+    `<memory>\nCharacter: Tobias\n${tinyFill}\n\nCurrent weather: ${weather}.\n</memory>`;
+  const bRes = await runPair({
+    scopeKey: 'v0723-b2-diag',
+    mem0: bMem('OldPort', 'foggy'),
+    mem1: bMem('NewPort', 'sunny'),
+    maxDeltaTokens: 50,
+    pickLevel: (_h, i) => (i === 0 ? 'L2_section' : 'L0_line'),
+  });
+  assert.equal(bRes.outcome, 'auto_rebase');
+  assert.equal(bRes.reason, 'delta_tokens_limit_projected');
+  const bt = bRes.diag.budgetTightenDiag;
+  assert.equal(bt?.stop, 'no_eligible');
+  assert.equal(bt?.memoryEntries, 2);
+  assert.equal(bt?.belowMinTok, 1);
+  assert.equal(bt?.noSmallerCand, 1);
+  assert.equal(bt?.eligible, 0);
+  assert.equal(bt?.memoryEntries, bt.belowMinTok + bt.noSmallerCand + bt.eligible);
+
+  // (c) Unattributed multi-section L2_section narrative change MUST be rejected with multi_section_missing_attr
+  const narrFill = Array.from({ length: 42 }, (_, i) => `Log ${i}: quiet evening in the district.`).join('\n');
+  const makeUnattrNarr = (sentence) =>
+    `<memory>\n**Status**\n${narrFill}\n\nShe stayed inside the inn.\n</memory>\n\n` +
+    `<memory>\n**Status**\n${narrFill}\n\n${sentence}\n</memory>`;
+  const cUnsafe = await runPair({
+    scopeKey: 'v0723-b2-narr-unsafe',
+    mem0: makeUnattrNarr('She was last seen at Harbor.'),
+    mem1: makeUnattrNarr('She was last seen at Northgate.'),
+    maxDeltaTokens: 200,
+  });
+  assert.equal(cUnsafe.outcome, 'auto_rebase');
+  assert.equal(cUnsafe.reason, 'delta_tokens_limit_projected');
+  assert.equal(cUnsafe.diag.budgetTightenDiag?.stop, 'unsafe');
+  assert.equal(cUnsafe.diag.budgetTightenDiag?.safetyReason, 'multi_section_missing_attr');
+
+  // With unique character attribution headers, tightening succeeds safely with header preserved
+  const makeAttrNarr = (sentence) =>
+    `<memory>\nCharacter: Elara\n**Status**\n${narrFill}\n\nShe stayed inside the inn.\n</memory>\n\n` +
+    `<memory>\nCharacter: Tobias\n**Status**\n${narrFill}\n\n${sentence}\n</memory>`;
+  const cSafe = await runPair({
+    scopeKey: 'v0723-b2-narr-safe',
+    mem0: makeAttrNarr('She was last seen at Harbor.'),
+    mem1: makeAttrNarr('She was last seen at Northgate.'),
+    maxDeltaTokens: 200,
+  });
+  assert.equal(cSafe.outcome, 'relocated');
+  assert.equal(cSafe.diag.budgetTightenDiag?.stop, 'applied');
+  const cText = cSafe.nextScopeState.ledger.turns[0].text;
+  assert.ok(cText.includes('Character: Tobias') && cText.includes('Northgate'));
+
+  // R1 MAJOR-1: incidental timestamp colon and unchanged contextual field in narrative MUST still be rejected without attribution
+  for (const [label, prefix, suffix] of [
+    ['timestamp', '', ' at 18:30'],
+    ['contextual_field', 'Weather: Rainy\n', ''],
+  ]) {
+    const makeVariant = (loc, withHeaders) =>
+      `<memory>\n${withHeaders ? 'Character: Elara\n' : ''}**Status**\nElara is a spy.\n${narrFill}\n\nShe stayed inside the inn.\n</memory>\n\n` +
+      `<memory>\n${withHeaders ? 'Character: Mira\n' : ''}**Status**\nMira is a courier.\n${narrFill}\n\n${prefix}She was last seen at ${loc}${suffix}.\n</memory>`;
+    const unsafeVar = await runPair({
+      scopeKey: `v0723-b2-r1-${label}-unsafe`,
+      mem0: makeVariant('Harbor', false),
+      mem1: makeVariant('Northgate', false),
+      maxDeltaTokens: 500,
+    });
+    assert.equal(unsafeVar.outcome, 'auto_rebase', `${label}: unattributed narrative must rebase`);
+    assert.equal(unsafeVar.reason, 'delta_tokens_limit_projected', `${label}: expected delta_tokens_limit_projected`);
+    assert.equal(unsafeVar.diag.budgetTightenDiag?.stop, 'unsafe', `${label}: must fail safety check`);
+    assert.equal(unsafeVar.diag.budgetTightenDiag?.safetyReason, 'multi_section_missing_attr', `${label}: must report multi_section_missing_attr`);
+  }
+
+  // With unique character attribution headers, narrative containing both contextual field and timestamp still tightens safely
+  const makeBothAttr = (loc) =>
+    `<memory>\nCharacter: Elara\n**Status**\nElara is a spy.\n${narrFill}\n\nShe stayed inside the inn.\n</memory>\n\n` +
+    `<memory>\nCharacter: Mira\n**Status**\nMira is a courier.\n${narrFill}\n\nWeather: Rainy\nShe was last seen at ${loc} at 18:30.\n</memory>`;
+  const safeBoth = await runPair({
+    scopeKey: 'v0723-b2-r1-both-safe',
+    mem0: makeBothAttr('Harbor'),
+    mem1: makeBothAttr('Northgate'),
+    maxDeltaTokens: 500,
+  });
+  assert.equal(safeBoth.outcome, 'relocated');
+  assert.equal(safeBoth.diag.budgetTightenDiag?.stop, 'applied');
+  const safeBothText = safeBoth.nextScopeState.ledger.turns[0].text;
+  assert.ok(safeBothText.includes('Character: Mira') && safeBothText.includes('Northgate at 18:30'));
 });
 
 

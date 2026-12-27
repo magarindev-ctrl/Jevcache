@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.7.22
+//@display-name Jevcache v0.7.23
 //@api 3.0
-//@version 0.7.22
+//@version 0.7.23
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.7.22';
+const VERSION = '0.7.23';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -7329,11 +7329,13 @@ function projectHistory(
   if (chapters && !slide) return keep(diag(slideStop || 'no_slide', slideShift, slideRewritten));
 
   let projected = 0;
+  let keptSourceTokens = rawSize;
   if (!slide) {
     const overhead = Number(prev?.historyTokenDelta) || 0;
     const stopReason =
       slideStop || (!budget ? 'no_budget' : reactive ? 'reactive_only' : 'budget_not_reached');
     const view = keep(diag(stopReason, slideShift, slideRewritten));
+    keptSourceTokens = view.sourceTokens;
     projected = view.sourceTokens + overhead;
     if (!budget || reactive || projected < budget * 0.95) {
       if (debug && !reactive && budget && view.cutoffDiag?.stop === 'budget_not_reached') {
@@ -7385,31 +7387,43 @@ function projectHistory(
     if (boundary && unique(keys[cut]) === cut) {
       const dropTokens = sizes.slice(from, cut).reduce((n, t) => n + t, 0);
       const retainedTokens = sizes.slice(cut).reduce((n, t) => n + t, 0);
-      if (!slide && projected <= budget) {
-        if (dropTokens < budget * 0.10) {
-          const chats = new Set(part.chatIndices);
-          const dominantCard = clean.some(
-            (m, i) =>
-              i > part.chatStart &&
-              i < part.chatEnd &&
-              !chats.has(i) &&
-              m?.role === 'user' &&
-              messageContentTokens(m) >= budget * 0.50
-          );
-          if (dominantCard) {
-            return keep({
-              ...diag('low_saving', slideShift, slideRewritten),
-              ...(debug && {
-                from,
-                cut,
-                rawSize,
-                projected,
-                retainedTokens,
-                dropTokens,
-                slide: false,
-              }),
-            });
-          }
+      if (!slide && dropTokens < budget * 0.10) {
+        const chats = new Set(part.chatIndices);
+        const dominantCard = clean.some(
+          (m, i) =>
+            i > part.chatStart &&
+            i < part.chatEnd &&
+            !chats.has(i) &&
+            m?.role === 'user' &&
+            messageContentTokens(m) >= budget * 0.50
+        );
+        const staticBase = Math.max(0, keptSourceTokens - (dropTokens + retainedTokens));
+        const postCutSource = Math.max(0, keptSourceTokens - dropTokens);
+        const dominantLowSaving = projected <= budget && dominantCard;
+        const saturatedLowSaving =
+          Boolean(prev) &&
+          projected < budget * 1.15 &&
+          staticBase >= budget * 0.75 &&
+          postCutSource >= budget * 0.85 &&
+          (projected <= budget ||
+            (found >= 0 &&
+              prev.ledger?.totalDeltaTokens === 0 &&
+              projected <= keptSourceTokens));
+        if (dominantLowSaving || saturatedLowSaving) {
+          return keep({
+            ...diag('low_saving', slideShift, slideRewritten),
+            ...(debug && {
+              from,
+              cut,
+              rawSize,
+              projected,
+              retainedTokens,
+              dropTokens,
+              staticBase,
+              postCutSource,
+              slide: false,
+            }),
+          });
         }
       }
       const anchor = {
@@ -16316,6 +16330,13 @@ function collectChangedLineInfo(entry) {
   return { lines, fields };
 }
 
+function isStructuredChangedFieldLine(trimmedLine) {
+  const m = /^([^:\r\n：=]+)(?:[:：](?:\s|$)|\s*=\s*)/u.exec(String(trimmedLine || '').trim());
+  if (!m) return false;
+  const label = m[1].trim();
+  return Boolean(label && label.length <= 48);
+}
+
 function isDisqualifiedAttributionHeader(hdr, changedInfo) {
   const trimmed = String(hdr || '').trim();
   if (!trimmed) return true;
@@ -16720,9 +16741,15 @@ function isTightenedDeltaSafe(
           const hasCrossSectionSameField = Boolean(
             outsideForField && [...changedFields].some((f) => hasFieldLabelLine(outsideForField, f))
           );
+          const changedInfo = collectChangedLineInfo(a.entry);
+          const hasUnlabeledChangedLine =
+            changedInfo.lines.size === 0 ||
+            [...changedInfo.lines].some((l) => !isStructuredChangedFieldLine(l));
           const needsAttribution =
             cand?.level !== 'L2_section'
-              ? origSpannedMulti || hasCrossSectionSameField
+              ? origSpannedMulti ||
+                hasCrossSectionSameField ||
+                (a.origCand?.level === 'L2_section' && hasUnlabeledChangedLine)
               : Boolean(origSpannedMulti && hasCrossSectionSameField);
           if (needsAttribution) {
             if (!attr.sectionCand || !attr.header || !a.text.includes(attr.header)) {
@@ -21889,6 +21916,7 @@ async function processTurnCore({
       }
       return cand.text;
     };
+    const BUDGET_TIGHTEN_MIN_ENTRY_TOKENS = 250;
     let candidateDelta = builtDelta;
     let iter = 0;
     const maxIters = Math.max(1, resolvedEntries.length * 4);
@@ -21914,8 +21942,7 @@ async function processTurnCore({
         const currentTok = estimateTokens(entry.blockText);
         const origRec = saved.get(entry);
         const origSelectedTok = origRec ? origRec.selectedTok : currentTok;
-        if (origSelectedTok < 1000) {
-          if (countStats) diagBelowMinTok += 1;
+        if (!countStats && origSelectedTok < BUDGET_TIGHTEN_MIN_ENTRY_TOKENS) {
           continue;
         }
         const origCand = origRec ? origRec.selectedCandidate : entry.selectedCandidate;
@@ -21952,26 +21979,35 @@ async function processTurnCore({
           if (countStats) diagNoSmallerCand += 1;
           continue;
         }
+        if (origSelectedTok < BUDGET_TIGHTEN_MIN_ENTRY_TOKENS) {
+          if (countStats) diagBelowMinTok += 1;
+          continue;
+        }
         if (countStats) diagEligible += 1;
-        const smallestTok = smallerCands[smallerCands.length - 1].tok;
+        const smallestItem = smallerCands.reduce(
+          (best, item) => (item.tok < best.tok ? item : best),
+          smallerCands[0]
+        );
+        const smallestTok = smallestItem.tok;
         if (!saved.has(entry) && smallestTok > oversizedMinTok) {
           oversizedMinTok = smallestTok;
         }
-        eligible.push({ entry, smallerCands, currentTok, smallestTok });
+        eligible.push({ entry, smallerCands, currentTok, smallestTok, smallestItem });
       }
       if (eligible.length === 0) break;
       eligible.sort(
         (a, b) => b.currentTok - b.smallestTok - (a.currentTok - a.smallestTok)
       );
-      const { entry, smallerCands, currentTok } = eligible[0];
+      const { entry, smallerCands, currentTok, smallestItem } = eligible[0];
       let chosen = null;
-      for (const item of smallerCands) {
+      const byDescTok = [...smallerCands].sort((a, b) => b.tok - a.tok);
+      for (const item of byDescTok) {
         if (currentTok - item.tok >= excess) {
           chosen = item;
           break;
         }
       }
-      if (!chosen) chosen = smallerCands[smallerCands.length - 1];
+      if (!chosen) chosen = smallestItem;
       if (!saved.has(entry)) {
         saved.set(entry, {
           selectedCandidate: entry.selectedCandidate,

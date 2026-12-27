@@ -3167,3 +3167,90 @@ test('v0.7.21-B1: mixed all-mode sequence failure emits zero-PII step, untaggedB
     assert.equal(Object.hasOwn(aQuiet.cutoffDiag?.proj || {}, 'n0'), false);
   }
 });
+
+test('v0.7.23-B1: saturated static-base low_saving suppresses Neon post-rebase thrashing while preserving overhead recovery, slides, and >=10% cuts', async () => {
+  // Helper: 200K Neon-style saturated static base (preChat >= 75% of budget)
+  const makeSatTurn = (last, prev = null, pairs = last, staticKoLen = 260_000, msgPadLen = 6000) => {
+    const args = mixedTurn(last, prev, 'plain', pairs);
+    args.hostContextBudget = 200_000;
+    args.currRawMessages[0] = { role: 'system', content: '가'.repeat(staticKoLen) };
+    for (const m of args.currRawMessages) {
+      if (m.role === 'user' || m.role === 'assistant') {
+        m.content = `${m.content}\n${'x'.repeat(msgPadLen)}`;
+      }
+    }
+    return args;
+  };
+
+  // (a) Established epoch, zero ledger delta, negative overhead (-21), keptSourceTokens > budget (< 1.15x),
+  //     staticBase >= 75%, postCutSource >= 85%, drop < 10% -> suppressed as low_saving!
+  const aBase = await processRequestTurn(makeSatTurn(8, null, 8, 260_000, 6000));
+  const aAnchor = aBase.nextScopeState.historyCutoff;
+  assert.ok(aAnchor, 'setup (a) must establish an active cutoff anchor');
+  const aArgs = makeSatTurn(11, aBase.nextScopeState, 11, 260_000, 6000);
+  aArgs.prevScopeState = {
+    ...aBase.nextScopeState,
+    historyTokenDelta: -21,
+    ledger: { ...aBase.nextScopeState.ledger, totalDeltaTokens: 0 },
+  };
+  const aView = budgetView(aArgs);
+  assert.equal(aView.cutoffDiag.stop, 'low_saving', 'saturated empty-ledger slight overshoot must hold anchor');
+  assert.equal(aView.changed, false);
+  assert.equal(aView.state.historyCutoff.key, aAnchor.key);
+  assert.equal(typeof aView.cutoffDiag.staticBase, 'number');
+  assert.equal(typeof aView.cutoffDiag.postCutSource, 'number');
+  assert.ok(aView.cutoffDiag.projected > aArgs.hostContextBudget);
+  assert.ok(aView.cutoffDiag.projected < aArgs.hostContextBudget * 1.15);
+  assert.ok(aView.cutoffDiag.staticBase >= aArgs.hostContextBudget * 0.75);
+  assert.ok(aView.cutoffDiag.postCutSource >= aArgs.hostContextBudget * 0.85);
+  assert.ok(aView.cutoffDiag.dropTokens < aArgs.hostContextBudget * 0.10);
+
+  // (b) Established epoch with projected <= budget (95%-100%), static mass purely in preChat (no inline dominantCard)
+  const bBase = await processRequestTurn(makeSatTurn(8, null, 8, 240_000, 6000));
+  assert.ok(bBase.nextScopeState.historyCutoff, 'setup (b) must establish an active cutoff anchor');
+  const bArgs = makeSatTurn(11, bBase.nextScopeState, 11, 240_000, 6000);
+  bArgs.prevScopeState = { ...bBase.nextScopeState, historyTokenDelta: 0 };
+  const bView = budgetView(bArgs);
+  assert.equal(bView.cutoffDiag.stop, 'low_saving', 'saturated preChat base <= budget with <10% drop must stay low_saving');
+  assert.ok(bView.cutoffDiag.projected <= bArgs.hostContextBudget);
+  assert.ok(bView.cutoffDiag.staticBase >= bArgs.hostContextBudget * 0.75);
+  assert.ok(bView.cutoffDiag.postCutSource >= bArgs.hostContextBudget * 0.85);
+  assert.equal(bView.changed, false);
+
+  // (c) Positive accumulated overhead pushing projected > budget (Client I 80K pattern) -> MUST still cut!
+  const cArgs = makeSatTurn(11, bBase.nextScopeState, 11, 240_000, 6000);
+  cArgs.prevScopeState = {
+    ...bBase.nextScopeState,
+    historyTokenDelta: 15_000,
+    ledger: { ...bBase.nextScopeState.ledger, totalDeltaTokens: 15_000 },
+  };
+  const cView = budgetView(cArgs);
+  assert.equal(cView.cutoffDiag.stop, 'activated', 'positive accumulated overhead over budget must still cut');
+  assert.equal(cView.changed, true);
+
+  // (d) Drop tokens >= 10% of budget -> MUST cut!
+  const dBase = await processRequestTurn(makeSatTurn(8, null, 8, 240_000, 6000));
+  const dArgs = makeSatTurn(14, dBase.nextScopeState, 14, 240_000, 6000);
+  dArgs.prevScopeState = { ...dBase.nextScopeState, historyTokenDelta: 0 };
+  const dView = budgetView(dArgs);
+  assert.equal(dView.cutoffDiag.stop, 'activated', 'dropTokens >= 10% of budget must cut normally');
+  assert.ok(dView.cutoffDiag.dropTokens >= dArgs.hostContextBudget * 0.10);
+
+  // (e) Real host slide (slide === true) -> MUST still cut!
+  const eArgs = makeSatTurn(12, bBase.nextScopeState, 7, 240_000, 6000);
+  eArgs.prevScopeState = { ...bBase.nextScopeState, historyTokenDelta: 0 };
+  const eView = budgetView(eArgs);
+  assert.equal(eView.cutoffDiag.stop, 'activated', 'real host slide must never be suppressed');
+  assert.equal(eView.cutoffDiag.slide, true);
+
+  // (f) projected >= budget * 1.15 -> MUST still cut!
+  const fArgs = makeSatTurn(11, bBase.nextScopeState, 11, 240_000, 6000);
+  fArgs.prevScopeState = {
+    ...bBase.nextScopeState,
+    historyTokenDelta: 40_000,
+    ledger: { ...bBase.nextScopeState.ledger, totalDeltaTokens: 0 },
+  };
+  const fView = budgetView(fArgs);
+  assert.equal(fView.cutoffDiag.stop, 'activated', 'projected >= 1.15x budget must still cut');
+  assert.ok(fView.cutoffDiag.projected >= fArgs.hostContextBudget * 1.15);
+});

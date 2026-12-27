@@ -4188,11 +4188,13 @@ export function projectHistory(
   if (chapters && !slide) return keep(diag(slideStop || 'no_slide', slideShift, slideRewritten));
 
   let projected = 0;
+  let keptSourceTokens = rawSize;
   if (!slide) {
     const overhead = Number(prev?.historyTokenDelta) || 0;
     const stopReason =
       slideStop || (!budget ? 'no_budget' : reactive ? 'reactive_only' : 'budget_not_reached');
     const view = keep(diag(stopReason, slideShift, slideRewritten));
+    keptSourceTokens = view.sourceTokens;
     projected = view.sourceTokens + overhead;
     if (!budget || reactive || projected < budget * 0.95) {
       if (debug && !reactive && budget && view.cutoffDiag?.stop === 'budget_not_reached') {
@@ -4244,31 +4246,43 @@ export function projectHistory(
     if (boundary && unique(keys[cut]) === cut) {
       const dropTokens = sizes.slice(from, cut).reduce((n, t) => n + t, 0);
       const retainedTokens = sizes.slice(cut).reduce((n, t) => n + t, 0);
-      if (!slide && projected <= budget) {
-        if (dropTokens < budget * 0.10) {
-          const chats = new Set(part.chatIndices);
-          const dominantCard = clean.some(
-            (m, i) =>
-              i > part.chatStart &&
-              i < part.chatEnd &&
-              !chats.has(i) &&
-              m?.role === 'user' &&
-              messageContentTokens(m) >= budget * 0.50
-          );
-          if (dominantCard) {
-            return keep({
-              ...diag('low_saving', slideShift, slideRewritten),
-              ...(debug && {
-                from,
-                cut,
-                rawSize,
-                projected,
-                retainedTokens,
-                dropTokens,
-                slide: false,
-              }),
-            });
-          }
+      if (!slide && dropTokens < budget * 0.10) {
+        const chats = new Set(part.chatIndices);
+        const dominantCard = clean.some(
+          (m, i) =>
+            i > part.chatStart &&
+            i < part.chatEnd &&
+            !chats.has(i) &&
+            m?.role === 'user' &&
+            messageContentTokens(m) >= budget * 0.50
+        );
+        const staticBase = Math.max(0, keptSourceTokens - (dropTokens + retainedTokens));
+        const postCutSource = Math.max(0, keptSourceTokens - dropTokens);
+        const dominantLowSaving = projected <= budget && dominantCard;
+        const saturatedLowSaving =
+          Boolean(prev) &&
+          projected < budget * 1.15 &&
+          staticBase >= budget * 0.75 &&
+          postCutSource >= budget * 0.85 &&
+          (projected <= budget ||
+            (found >= 0 &&
+              prev.ledger?.totalDeltaTokens === 0 &&
+              projected <= keptSourceTokens));
+        if (dominantLowSaving || saturatedLowSaving) {
+          return keep({
+            ...diag('low_saving', slideShift, slideRewritten),
+            ...(debug && {
+              from,
+              cut,
+              rawSize,
+              projected,
+              retainedTokens,
+              dropTokens,
+              staticBase,
+              postCutSource,
+              slide: false,
+            }),
+          });
         }
       }
       const anchor = {

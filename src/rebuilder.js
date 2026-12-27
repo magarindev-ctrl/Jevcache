@@ -2850,6 +2850,13 @@ function collectChangedLineInfo(entry) {
   return { lines, fields };
 }
 
+function isStructuredChangedFieldLine(trimmedLine) {
+  const m = /^([^:\r\n：=]+)(?:[:：](?:\s|$)|\s*=\s*)/u.exec(String(trimmedLine || '').trim());
+  if (!m) return false;
+  const label = m[1].trim();
+  return Boolean(label && label.length <= 48);
+}
+
 function isDisqualifiedAttributionHeader(hdr, changedInfo) {
   const trimmed = String(hdr || '').trim();
   if (!trimmed) return true;
@@ -3254,9 +3261,15 @@ function isTightenedDeltaSafe(
           const hasCrossSectionSameField = Boolean(
             outsideForField && [...changedFields].some((f) => hasFieldLabelLine(outsideForField, f))
           );
+          const changedInfo = collectChangedLineInfo(a.entry);
+          const hasUnlabeledChangedLine =
+            changedInfo.lines.size === 0 ||
+            [...changedInfo.lines].some((l) => !isStructuredChangedFieldLine(l));
           const needsAttribution =
             cand?.level !== 'L2_section'
-              ? origSpannedMulti || hasCrossSectionSameField
+              ? origSpannedMulti ||
+                hasCrossSectionSameField ||
+                (a.origCand?.level === 'L2_section' && hasUnlabeledChangedLine)
               : Boolean(origSpannedMulti && hasCrossSectionSameField);
           if (needsAttribution) {
             if (!attr.sectionCand || !attr.header || !a.text.includes(attr.header)) {
@@ -8425,6 +8438,7 @@ async function processTurnCore({
       }
       return cand.text;
     };
+    const BUDGET_TIGHTEN_MIN_ENTRY_TOKENS = 250;
     let candidateDelta = builtDelta;
     let iter = 0;
     const maxIters = Math.max(1, resolvedEntries.length * 4);
@@ -8450,8 +8464,7 @@ async function processTurnCore({
         const currentTok = estimateTokens(entry.blockText);
         const origRec = saved.get(entry);
         const origSelectedTok = origRec ? origRec.selectedTok : currentTok;
-        if (origSelectedTok < 1000) {
-          if (countStats) diagBelowMinTok += 1;
+        if (!countStats && origSelectedTok < BUDGET_TIGHTEN_MIN_ENTRY_TOKENS) {
           continue;
         }
         const origCand = origRec ? origRec.selectedCandidate : entry.selectedCandidate;
@@ -8488,26 +8501,35 @@ async function processTurnCore({
           if (countStats) diagNoSmallerCand += 1;
           continue;
         }
+        if (origSelectedTok < BUDGET_TIGHTEN_MIN_ENTRY_TOKENS) {
+          if (countStats) diagBelowMinTok += 1;
+          continue;
+        }
         if (countStats) diagEligible += 1;
-        const smallestTok = smallerCands[smallerCands.length - 1].tok;
+        const smallestItem = smallerCands.reduce(
+          (best, item) => (item.tok < best.tok ? item : best),
+          smallerCands[0]
+        );
+        const smallestTok = smallestItem.tok;
         if (!saved.has(entry) && smallestTok > oversizedMinTok) {
           oversizedMinTok = smallestTok;
         }
-        eligible.push({ entry, smallerCands, currentTok, smallestTok });
+        eligible.push({ entry, smallerCands, currentTok, smallestTok, smallestItem });
       }
       if (eligible.length === 0) break;
       eligible.sort(
         (a, b) => b.currentTok - b.smallestTok - (a.currentTok - a.smallestTok)
       );
-      const { entry, smallerCands, currentTok } = eligible[0];
+      const { entry, smallerCands, currentTok, smallestItem } = eligible[0];
       let chosen = null;
-      for (const item of smallerCands) {
+      const byDescTok = [...smallerCands].sort((a, b) => b.tok - a.tok);
+      for (const item of byDescTok) {
         if (currentTok - item.tok >= excess) {
           chosen = item;
           break;
         }
       }
-      if (!chosen) chosen = smallerCands[smallerCands.length - 1];
+      if (!chosen) chosen = smallestItem;
       if (!saved.has(entry)) {
         saved.set(entry, {
           selectedCandidate: entry.selectedCandidate,
