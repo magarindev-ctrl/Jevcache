@@ -2285,3 +2285,126 @@ test('v0.7.20-D3: saveScopeState records stage and payloadVerified, clears stale
   assert.equal(failLog.details.stage, 'index_write');
   assert.equal(failLog.details.payloadVerified, true);
 });
+
+test('v0.7.25-B2 (MINOR-1): 연결 테스트 preserves unsaved timeoutMs draft across re-render and reminds to save', async (t) => {
+  const data = new Map();
+  const api = {
+    pluginStorage: {
+      async getItem(k) { return data.has(k) ? data.get(k) : null; },
+      async setItem(k, v) { data.set(k, v); return true; },
+    },
+  };
+  const timers = [];
+  const origSetTimeout = globalThis.setTimeout;
+  t.after(() => {
+    globalThis.setTimeout = origSetTimeout;
+  });
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    if ([4000, 10000, 12500, 14000, 15000].includes(ms)) timers.push(ms);
+    const id = origSetTimeout(fn, ms, ...rest);
+    return id;
+  };
+  const fetchFn = async () => ({
+    ok: true,
+    status: 200,
+    async text() {
+      return JSON.stringify({
+        model: 'typesafe/jev-1.16-20261216',
+        answers: { ready: { choice: 'true', confidence: 0.99 } },
+        usage: { input_tokens: 10, cost: 0.0001 },
+      });
+    },
+  });
+  const { ctrl, body, find } = panel(t, api, { fetchFn });
+  const walk = (n) => [n, ...n.children.flatMap(walk)];
+  const findTimeoutInput = () =>
+    walk(body).find((n) => n.tag === 'input' && n.type === 'number' && String(n.min) === '1000' && String(n.max) === '30000');
+  const findKeyInput = () =>
+    walk(body).find((n) => n.tag === 'input' && (n.type === 'password' || n.type === 'text') && n.placeholder?.includes('sk-or-'));
+  const clickBtn = (label) =>
+    walk(body).find((n) => n.tag === 'button' && n.textContent === label).click();
+  const statusText = () => (find('연결 성공') || find('연결 실패'))?.textContent || '';
+
+  await ctrl.saveSettings({ settingsVersion: 4, timeoutMs: 4000 });
+  await ctrl.saveApiKey('sk-or-v1-saved-timeout', 'openrouter');
+  await ctrl.openPanel();
+  const inp = findTimeoutInput();
+  assert.ok(inp, 'timeout input must render');
+  assert.equal(String(inp.value), '4000');
+
+  // 1) Saved-key fallback (explicitly cleared key field) + unsaved timeout 12500 -> directs to 설정 저장 + empty-key deletion warning
+  const ki1 = findKeyInput();
+  ki1.value = '';
+  ki1.input({ target: { value: '' } });
+  inp.value = '12500';
+  inp.input({ target: { value: '12500' } });
+  timers.length = 0;
+  await clickBtn('연결 테스트');
+  assert.ok(find('연결 성공'));
+  assert.ok(statusText().includes('설정 저장'), `must direct to 설정 저장: ${statusText()}`);
+  assert.ok(statusText().includes('저장된 키가 삭제됩니다'), `must warn about empty 키 저장: ${statusText()}`);
+  assert.equal(statusText().includes("'키 저장' 버튼을 눌러야"), false, `must not instruct 키 저장: ${statusText()}`);
+  assert.ok(timers.includes(12500), `expected 12500ms timer, got ${JSON.stringify(timers)}`);
+  assert.equal(String(findTimeoutInput().value), '12500', 'timeoutMs draft must survive re-render after 연결 테스트');
+  await clickBtn('설정 저장');
+  assert.equal((await ctrl.getSettings()).timeoutMs, 12500);
+  assert.equal(await ctrl.getApiKey('openrouter'), 'sk-or-v1-saved-timeout');
+
+  // 2) Populated matching key field + unsaved timeout 15000 -> directs to 설정 저장 without empty-key deletion warning
+  const ki2 = findKeyInput();
+  ki2.value = 'sk-or-v1-saved-timeout';
+  ki2.input({ target: { value: 'sk-or-v1-saved-timeout' } });
+  const t2 = findTimeoutInput();
+  t2.value = '15000';
+  t2.input({ target: { value: '15000' } });
+  timers.length = 0;
+  await clickBtn('연결 테스트');
+  assert.ok(find('연결 성공'));
+  assert.ok(statusText().includes('설정 저장'), `must direct to 설정 저장: ${statusText()}`);
+  assert.equal(statusText().includes('저장된 키가 삭제됩니다'), false, `must not warn on populated key: ${statusText()}`);
+  assert.ok(timers.includes(15000));
+
+  // 3) Saved 12500 + cleared timeout field ('') -> tests 10000, warns unsaved & directs to 설정 저장; saving 10000 + re-testing clears reminder
+  const t3 = findTimeoutInput();
+  t3.value = '';
+  t3.input({ target: { value: '' } });
+  timers.length = 0;
+  await clickBtn('연결 테스트');
+  assert.ok(find('연결 성공'));
+  assert.ok(timers.includes(10000), `cleared timeout must use 10000ms timer, got ${JSON.stringify(timers)}`);
+  assert.ok(statusText().includes('아직 저장되지 않았습니다'), `clearing 12500->10000 must remind: ${statusText()}`);
+  assert.ok(statusText().includes('설정 저장'), `clearing reminder must direct to 설정 저장: ${statusText()}`);
+  await clickBtn('설정 저장');
+  assert.equal((await ctrl.getSettings()).timeoutMs, 10000);
+  const t3b = findTimeoutInput();
+  t3b.value = '';
+  t3b.input({ target: { value: '' } });
+  await clickBtn('연결 테스트');
+  assert.ok(find('연결 성공'));
+  assert.equal(statusText().includes('아직 저장되지 않았습니다'), false, `clearing when saved is 10000 must NOT remind: ${statusText()}`);
+
+  // 4) Saved 10000 + explicit 4000 -> MUST remind (verifies settingsVersion avoids legacy v<4 4000->10000 migration)
+  const t4 = findTimeoutInput();
+  t4.value = '4000';
+  t4.input({ target: { value: '4000' } });
+  timers.length = 0;
+  await clickBtn('연결 테스트');
+  assert.ok(find('연결 성공'));
+  assert.ok(timers.includes(4000));
+  assert.ok(statusText().includes('아직 저장되지 않았습니다'), `10000->4000 must remind: ${statusText()}`);
+  assert.ok(statusText().includes('설정 저장'));
+
+  // 5) BOTH new unsaved key AND unsaved timeout 14000 -> names BOTH 키 저장 and 설정 저장
+  const ki5 = findKeyInput();
+  ki5.value = 'sk-or-v1-new-key';
+  ki5.input({ target: { value: 'sk-or-v1-new-key' } });
+  const t5 = findTimeoutInput();
+  t5.value = '14000';
+  t5.input({ target: { value: '14000' } });
+  timers.length = 0;
+  await clickBtn('연결 테스트');
+  assert.ok(find('연결 성공'));
+  assert.ok(timers.includes(14000));
+  assert.ok(statusText().includes('키 저장'), `combined reminder must name 키 저장: ${statusText()}`);
+  assert.ok(statusText().includes('설정 저장'), `combined reminder must name 설정 저장: ${statusText()}`);
+});

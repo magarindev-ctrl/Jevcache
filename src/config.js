@@ -1,4 +1,4 @@
-export const VERSION = '0.7.24';
+export const VERSION = '0.7.25';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 
@@ -108,7 +108,7 @@ export const SOURCE_CATEGORY_LABELS = Object.freeze({
 });
 
 export const DEFAULT_SETTINGS = Object.freeze({
-  settingsVersion: 3,
+  settingsVersion: 4,
   enabled: true,
   historyCutoffEnabled: true,
   historyCutoffMinKeepMessages: HISTORY_CUTOFF_MIN_KEEP_MESSAGES,
@@ -117,7 +117,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   pinnedModel: '',
   customApiUrl: '',
   customModel: '',
-  timeoutMs: 4000,
+  timeoutMs: 10000,
   insertPosition: 'before_last_user',
   preChatSystemPromotion: 'smart',
   hoistSystemPreChat: true,
@@ -149,7 +149,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
 
 // Recommended tuning preset for large-context sessions (300K input / 60K output).
 export const RECOMMENDED_300K_SETTINGS = Object.freeze({
-  timeoutMs: 4000,
+  timeoutMs: 10000,
   insertPosition: 'before_last_user',
   preChatSystemPromotion: 'smart',
   hoistSystemPreChat: true,
@@ -245,6 +245,12 @@ export function normalizeSettings(raw) {
     version < 2 && Number(input.implicitTtlSeconds) === 600
       ? DEFAULT_SETTINGS.implicitTtlSeconds
       : input.implicitTtlSeconds;
+  const rawTimeout =
+    input.timeoutMs == null || input.timeoutMs === '' ? undefined : input.timeoutMs;
+  const legacyTimeoutMigrated =
+    version < 4 && Number(rawTimeout) === 4000
+      ? DEFAULT_SETTINGS.timeoutMs
+      : rawTimeout;
   let pool = input;
   if (version < 3 && Number(input.lorebookPoolMinTokens) === 400) {
     const tokens = Number(input.maxLorebookPoolTokens);
@@ -271,7 +277,7 @@ export function normalizeSettings(raw) {
     pinnedModel,
     customApiUrl,
     customModel,
-    timeoutMs: clampNumber(input.timeoutMs, DEFAULT_SETTINGS.timeoutMs, 1000, 30000, true),
+    timeoutMs: clampNumber(legacyTimeoutMigrated, DEFAULT_SETTINGS.timeoutMs, 1000, 30000, true),
     insertPosition,
     preChatSystemPromotion,
     hoistSystemPreChat: input.hoistSystemPreChat !== false,

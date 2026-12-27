@@ -3,14 +3,17 @@ import assert from 'node:assert/strict';
 
 import {
   DEFAULT_SETTINGS,
+  RECOMMENDED_300K_SETTINGS,
   LOREBOOK_ISOLATION_VERSION,
   HISTORY_CUTOFF_KEEP_RATIO,
   HISTORY_CUTOFF_MIN_KEEP_MESSAGES,
   HISTORY_CUTOFF_MIN_KEEP_MIN,
   HISTORY_CUTOFF_MIN_KEEP_MAX,
   normalizeSettings,
+  estimateTokens,
   hashText,
 } from '../src/config.js';
+import { createStorage } from '../src/storage.js';
 import { extractDynamicLorebooksFromPreChat } from '../src/lorebook.js';
 import { processRequestTurn } from '../src/rebuilder.js';
 import { findCommonPrefix } from '../src/diff.js';
@@ -1510,9 +1513,20 @@ test('v0.6.15: reject changed sources, malformed tags and overlap tag switches',
 });
 
 function budgetView(args) {
-  const { currRawMessages: raw, prevScopeState, chatMessageIds, chatMeta, hostContextBudget } = args;
-  return projectHistory(raw, raw, prevScopeState, chatMessageIds, chatMeta,
-    hostContextBudget, true, rawMessagesHash(raw), true);
+  const { currRawMessages: raw, prevScopeState, chatMessageIds, chatMeta, hostContextBudget, settings } = args;
+  return projectHistory(
+    raw,
+    raw,
+    prevScopeState,
+    chatMessageIds,
+    chatMeta,
+    hostContextBudget,
+    true,
+    rawMessagesHash(raw),
+    true,
+    settings?.historyCutoffMinKeepMessages,
+    settings?.maxDeltaTokens ?? DEFAULT_SETTINGS.maxDeltaTokens
+  );
 }
 
 function cardTurn(last = 8, pairs = last) {
@@ -3255,7 +3269,7 @@ test('v0.7.23-B1: saturated static-base low_saving suppresses Neon post-rebase t
   assert.ok(fView.cutoffDiag.projected >= fArgs.hostContextBudget * 1.15);
 });
 
-test('v0.7.24-P1B: C07 200K multi-turn keeps 08:35 low_saving retained and preserves 09:31 legitimate overhead-recovery cut', async () => {
+test('v0.7.24-P1B: C07 200K multi-turn keeps empty-ledger <=200K low_saving retained and preserves empty-ledger overhead-recovery cut', async () => {
   const makeC07Turn = (last, prev = null, pairs = last) => {
     const args = mixedTurn(last, prev, 'plain', pairs);
     args.hostContextBudget = 200_000;
@@ -3270,7 +3284,7 @@ test('v0.7.24-P1B: C07 200K multi-turn keeps 08:35 low_saving retained and prese
   const base = await processRequestTurn(makeC07Turn(8, null, 8));
   assert.ok(base.nextScopeState.historyCutoff, 'C07 fixture must establish active cutoff');
 
-  // 08:35 pattern: empty ledger, projected <= 200K, drop < 10% -> retained as low_saving
+  // Empty-ledger <=200K case: projected <= 200K, drop < 10% -> retained as low_saving
   const holdArgs = makeC07Turn(11, base.nextScopeState, 11);
   holdArgs.prevScopeState = {
     ...base.nextScopeState,
@@ -3283,7 +3297,9 @@ test('v0.7.24-P1B: C07 200K multi-turn keeps 08:35 low_saving retained and prese
   assert.ok(holdView.cutoffDiag.projected <= 200_000);
   assert.ok(holdView.cutoffDiag.dropTokens < 20_000);
 
-  // 09:31 pattern: positive prior delta (13,033) pushes projected > 200K with drop < 10% -> activated overhead recovery
+  // Conservative empty-ledger (ledger.turns.length === 0) overhead-recovery case:
+  // positive historyTokenDelta (13,033) pushes projected > 200K with drop < 10% -> still cuts.
+  // (The real 1-turn populated-ledger att=10/16/21 cases are tested in v0.7.25-B1 below.)
   const cutArgs = makeC07Turn(11, base.nextScopeState, 11);
   cutArgs.prevScopeState = {
     ...base.nextScopeState,
@@ -3291,8 +3307,725 @@ test('v0.7.24-P1B: C07 200K multi-turn keeps 08:35 low_saving retained and prese
     ledger: { ...base.nextScopeState.ledger, totalDeltaTokens: 13_033 },
   };
   const cutView = budgetView(cutArgs);
+  assert.equal(cutArgs.prevScopeState.ledger.turns.length, 0);
   assert.equal(cutView.cutoffDiag.stop, 'activated');
   assert.equal(cutView.changed, true);
   assert.ok(cutView.cutoffDiag.projected > 200_000);
   assert.ok(cutView.cutoffDiag.dropTokens < 20_000);
+});
+
+test('v0.7.25-B1: saturatedOverheadHold resolves 200K Neon att=10/16/21 sawtooth with bounded 1-turn hysteresis and provisional cutoff fallback', async () => {
+  const fillTok = (msg, targetTok, tag = msg.memo || 'Static') => {
+    let len = Math.max(tag.length, Math.floor(targetTok * 3.8));
+    while (estimateTokens(tag.padEnd(len, 'x')) < targetTok) len += 1;
+    while (len > tag.length && estimateTokens(tag.padEnd(len, 'x')) > targetTok) len -= 1;
+    msg.content = tag.padEnd(len, 'x');
+    assert.equal(estimateTokens(msg.content), targetTok, `token fill mismatch for ${tag}`);
+  };
+
+  // Exact reconstructed traces from 104818908..121555404 (200K budget, maxDeltaTokens=28000):
+  // [att, rawSize, projected, oldCutTok, dropTok, retainedTok, overhead, ledgerDeltaTok, ledgerTurns, expectStop]
+  const traces = [
+    [8, 199434, 211956, 0, 20190, 24805, 12522, 13910, 1, 'activated'],
+    [10, 211401, 201472, 20190, 13728, 25467, 10261, 13033, 1, 'low_saving'],
+    [14, 198786, 220152, 0, 19758, 26041, 21366, 25456, 1, 'activated'],
+    [16, 202798, 200057, 19758, 12572, 24956, 17017, 12958, 1, 'low_saving'],
+    [19, 190461, 214432, 0, 12121, 24743, 23971, 25455, 2, 'activated'],
+    [21, 209466, 207385, 12121, 13020, 24032, 10040, 12089, 1, 'low_saving'],
+  ];
+
+  const makeTrace = ([att, rs, , oldTok, dr, ret, o, ld, n], overrides = {}) => {
+    const x = ({ 8: 0, 10: 3, 14: 0, 16: 3, 19: 0, 21: 2 })[att];
+    const y = [8, 14].includes(att) ? 3 : 2;
+    const z = 4;
+    const last = x + y + z;
+    const args = mixedTurn(last, null, 'plain', last);
+    const raw = args.currRawMessages;
+    const chat = raw.slice(2);
+    let cursor = 0;
+    for (const [pairs, total] of [[x, oldTok], [y, dr], [z, ret]]) {
+      for (let j = 0; j < pairs; j += 1) {
+        fillTok(chat[cursor], 200);
+        cursor += 1;
+        const partTok = Math.floor((total * (j + 1)) / pairs) - Math.floor((total * j) / pairs) - 200;
+        fillTok(chat[cursor], partTok);
+        cursor += 1;
+      }
+    }
+    fillTok(chat.at(-1), 120);
+    fillTok(raw[0], rs - historyTokens(raw.slice(1)));
+    const prevRaw = raw.slice(0, 2).concat(chat.slice(x * 2, -2));
+    const hashes = new Map(chat.map((m) => [m.memo, hashText(m.content)]));
+    args.chatMeta.chatIdToHash = hashes;
+    args.prevScopeState = {
+      historyCutoff: { key: 'id:' + chat[x * 2].memo, pinned: 0, mixed: 'plain' },
+      lastRawMessages: prevRaw,
+      chapterSourceHashes: Object.fromEntries(hashes),
+      lastRawHash: rawMessagesHash(raw.slice(0, -2)),
+      lastActiveUserId: chat.at(-3).memo,
+      lastStoreMessageCount: chat.length - 2,
+      historyTokenDelta: overrides.overhead ?? o,
+      ledger: {
+        turns: Array.from({ length: overrides.turns ?? n }, (_, i) => ({ id: chat.at(-3 - i * 2).memo })),
+        totalDeltaTokens: overrides.ledgerDeltaTok ?? ld,
+        ...(overrides.deltaGracePending ? { deltaGracePending: true } : {}),
+      },
+    };
+    args.hostContextBudget = overrides.budget ?? 200_000;
+    args.settings = {
+      ...args.settings,
+      maxDeltaTokens: overrides.maxDeltaTokens ?? 28_000,
+    };
+    return args;
+  };
+
+  for (const row of traces) {
+    const args = makeTrace(row);
+    const v = projectHistory(
+      args.currRawMessages,
+      args.currRawMessages,
+      args.prevScopeState,
+      args.chatMessageIds,
+      args.chatMeta,
+      args.hostContextBudget,
+      true,
+      rawMessagesHash(args.currRawMessages),
+      true,
+      8,
+      args.settings.maxDeltaTokens
+    );
+    const expectStop = row[9];
+    assert.equal(v.cutoffDiag.stop, expectStop, `att=${row[0]} stop`);
+    assert.equal(v.cutoffDiag.rawSize, row[1], `att=${row[0]} rawSize`);
+    assert.equal(v.cutoffDiag.projected, row[2], `att=${row[0]} projected`);
+    assert.equal(v.cutoffDiag.dropTokens, row[4], `att=${row[0]} dropTokens`);
+    assert.equal(v.cutoffDiag.retainedTokens, row[5], `att=${row[0]} retainedTokens`);
+    if (expectStop === 'low_saving') {
+      assert.equal(v.cutoffDiag.holdKind, 'saturated_overhead', `att=${row[0]} holdKind`);
+      assert.equal(v.saturatedOverheadHold, true, `att=${row[0]} saturatedOverheadHold`);
+      assert.equal(typeof v.resolveProvisionalCutoff, 'function');
+      assert.equal(v.changed, false);
+    } else {
+      assert.equal(v.saturatedOverheadHold, undefined, `att=${row[0]} must not hold`);
+      assert.equal(v.changed, true);
+    }
+  }
+
+  // Negative guards on att=16 / att=10 shape (all populated 1-turn ledgers -> MUST cut)
+  const att16Row = traces[3];
+  const runView = (args, cap = args.settings.maxDeltaTokens) =>
+    projectHistory(
+      args.currRawMessages,
+      args.currRawMessages,
+      args.prevScopeState,
+      args.chatMessageIds,
+      args.chatMeta,
+      args.hostContextBudget,
+      true,
+      rawMessagesHash(args.currRawMessages),
+      true,
+      8,
+      cap
+    );
+
+  // Omitted delta cap (11th arg omitted or null) -> MUST cut
+  {
+    const omittedArgs = makeTrace(att16Row);
+    const omittedView = projectHistory(
+      omittedArgs.currRawMessages,
+      omittedArgs.currRawMessages,
+      omittedArgs.prevScopeState,
+      omittedArgs.chatMessageIds,
+      omittedArgs.chatMeta,
+      omittedArgs.hostContextBudget,
+      true,
+      rawMessagesHash(omittedArgs.currRawMessages),
+      true,
+      8
+    );
+    assert.equal(omittedView.cutoffDiag.stop, 'activated');
+  }
+  assert.equal(runView(makeTrace(att16Row), null).cutoffDiag.stop, 'activated');
+  // Default 16,000 cap with 12,958 (> 65% = 10,400) -> MUST cut
+  assert.equal(runView(makeTrace(att16Row, { maxDeltaTokens: 16_000 })).cutoffDiag.stop, 'activated');
+  // Budget < 180,000 (80K and 170K, all other hold conditions satisfied!) -> MUST cut
+  for (const [b, dr, ret, st, ov] of [
+    [170_000, 10_000, 20_000, 135_000, 6_000],
+    [80_000, 5_000, 10_000, 62_000, 4_000],
+  ]) {
+    const a = makeTrace([8, st + dr + ret + 120, st + dr + ret + 120 + ov, 0, dr, ret, ov, ov, 1, 'activated']);
+    a.hostContextBudget = b;
+    a.settings.maxDeltaTokens = 28_000;
+    const v = runView(a);
+    assert.equal(v.cutoffDiag.stop, 'activated', `budget=${b} must still cut`);
+  }
+  // overhead > budget * 0.09 (18,001 > 18,000) -> MUST cut
+  assert.equal(runView(makeTrace(att16Row, { overhead: 18_001 })).cutoffDiag.stop, 'activated');
+  // ledgerDeltaTok > budget * 0.08 (16,001 > 16,000) -> MUST cut
+  assert.equal(runView(makeTrace(att16Row, { ledgerDeltaTok: 16_001 })).cutoffDiag.stop, 'activated');
+  // projected > budget * 1.05 (keptSourceTokens=197,345 on att=21 + overhead=12,656 => 210,001) -> MUST cut
+  assert.equal(runView(makeTrace(traces[5], { overhead: 12_656 })).cutoffDiag.stop, 'activated');
+  // deltaGracePending: true -> MUST cut
+  assert.equal(runView(makeTrace(att16Row, { deltaGracePending: true })).cutoffDiag.stop, 'activated');
+  // turns === 2 -> MUST cut
+  assert.equal(runView(makeTrace(att16Row, { turns: 2 })).cutoffDiag.stop, 'activated');
+  // keptSourceTokens > budget -> MUST cut
+  {
+    const overKept = makeTrace(traces[5]);
+    fillTok(overKept.currRawMessages[0], 163_500);
+    overKept.prevScopeState.historyTokenDelta = 500;
+    assert.equal(runView(overKept).cutoffDiag.stop, 'activated');
+  }
+  // staticBase < 0.72 * budget -> MUST cut (shift tokens from static preChat into chat history)
+  {
+    const lowStatic = makeTrace(traces[5]);
+    fillTok(lowStatic.currRawMessages[0], 140_000);
+    const addToChat = 20_293;
+    fillTok(lowStatic.currRawMessages.at(-2), estimateTokens(lowStatic.currRawMessages.at(-2).content) + addToChat);
+    assert.equal(runView(lowStatic).cutoffDiag.stop, 'activated');
+  }
+  // postCutSource < 0.85 * budget -> MUST cut (isolated boundary at 18,000 overhead on 200K fixture)
+  {
+    const mkPostCut = (staticTok) => {
+      const a = makeTrace(traces[5], { overhead: 18_000 });
+      fillTok(a.currRawMessages[0], staticTok);
+      return a;
+    };
+    const cutView = runView(mkPostCut(145_842));
+    assert.equal(cutView.cutoffDiag.stop, 'activated');
+    assert.equal(cutView.cutoffDiag.projected - 18_000 - cutView.cutoffDiag.dropTokens, 169_999);
+    const holdView = runView(mkPostCut(145_843));
+    assert.equal(holdView.cutoffDiag.postCutSource, 170_000);
+    assert.equal(holdView.cutoffDiag.stop, 'low_saving');
+    assert.equal(holdView.saturatedOverheadHold, true);
+  }
+
+  // End-to-end processRequestTurn scenarios (200K Neon-style saturated epoch with dynamic memory delta)
+  const makeMockRelocateJev = () => {
+    let calls = 0;
+    const fn = async ({ hunks }) => {
+      calls += 1;
+      return {
+        ok: true,
+        callCount: 1,
+        decisions: hunks.map((h) => {
+          const l2 = h.candidates.find((c) => c.level === 'L2_section') || h.candidates[0];
+          return {
+            hunkId: h.id,
+            action: 'relocate_to_tail',
+            actionConfidence: 0.95,
+            boundaryLevel: l2.level,
+            sourceCategory: 'memory_summary',
+            contradictionProbability: 0.05,
+          };
+        }),
+        usage: { inputTokens: 100, outputTokens: 20, costUsd: 0.001 },
+        latencyMs: 5,
+      };
+    };
+    fn.getCallCount = () => calls;
+    return fn;
+  };
+
+  const buildE2eArgs = ({ scopeKey, prev, last, memLabel, memBodyTok, staticTok, budget = 200_000, maxDeltaTokens = 28_000, debugLogging = true, jevFn, nowMs, pairTok = 6000 }) => {
+    const chatCount = last * 2 + 1;
+    const chat = Array.from({ length: chatCount }, (_, i) => {
+      const m = {
+        role: i % 2 ? 'assistant' : 'user',
+        memo: (i % 2 ? 'a' : 'u') + (1 + (i >> 1)),
+        content: '',
+      };
+      fillTok(m, i === chatCount - 1 ? 120 : (i % 2 ? pairTok - 200 : 200), m.memo + ' ');
+      return m;
+    });
+    const sysStatic = { role: 'system', content: '' };
+    fillTok(sysStatic, staticTok, 'Static rules ');
+    const memMsg = { role: 'system', content: '' };
+    if (memBodyTok > 0) {
+      let bodyLen = Math.max(10, Math.floor(memBodyTok * 3.8));
+      const mk = (n) => `<memory>\n${memLabel}: ${'Delta status line. '.repeat(Math.ceil(n / 18)).slice(0, n)}\n</memory>`;
+      while (estimateTokens(mk(bodyLen)) < memBodyTok) bodyLen += 1;
+      while (bodyLen > 10 && estimateTokens(mk(bodyLen)) > memBodyTok) bodyLen -= 1;
+      memMsg.content = mk(bodyLen);
+    } else {
+      memMsg.content = `<memory>\n${memLabel}: init\n</memory>`;
+    }
+    const ids = new Set(chat.map((m) => m.memo));
+    return {
+      scopeKey,
+      prevScopeState: prev,
+      currRawMessages: [sysStatic, memMsg, ...chat],
+      chatMessageIds: ids,
+      chatMeta: {
+        allChatIds: ids,
+        storeMessageCount: ids.size,
+        disabledChatIds: new Set(),
+        chatIdToIndex: new Map(chat.map((m, i) => [m.memo, i])),
+        chatIdToHash: new Map(chat.map((m) => [m.memo, hashText(m.content)])),
+      },
+      hostContextBudget: budget,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging,
+        dynamicLorebookIsolation: false,
+        tailOptimizationEnabled: false,
+        adaptiveTailRefinement: false,
+        maxDeltaTokens,
+      },
+      apiKey: 'sk-or-v1-test',
+      evaluateJevFn: jevFn,
+      nowMs,
+    };
+  };
+
+  // Helper to attach a stable pre-chat memory card that mutates without inflating rawSize
+  const makeMutableLog = (tag, tok, variant) => {
+    const m = { role: 'system', content: '' };
+    const prefix = `<memory>\n${tag}: ${variant} `;
+    let len = Math.max(20, Math.floor(tok * 3.8));
+    const build = (n) => `${prefix}${(variant === 'A' ? 'Alpha calm record. ' : 'Bravo changed note. ').repeat(Math.ceil(n / 19)).slice(0, n)}\n</memory>`;
+    while (estimateTokens(build(len)) < tok) len += 1;
+    while (len > 20 && estimateTokens(build(len)) > tok) len -= 1;
+    m.content = build(len);
+    return m;
+  };
+  const makeE2eWithMem = ({ scopeKey, prev, last, staticTok, memMsg, extraMem = null, maxDeltaTokens = 28_000, debugLogging = true, jevFn, nowMs }) => {
+    const a = buildE2eArgs({ scopeKey, prev, last, memLabel: 'Arc', memBodyTok: 0, staticTok, maxDeltaTokens, debugLogging, jevFn, nowMs });
+    a.currRawMessages[1] = memMsg;
+    if (extraMem) a.currRawMessages.splice(2, 0, extraMem);
+    return a;
+  };
+
+  // E2E (1): Hold -> 2nd relocation (turns === 2) -> next turn normal cutoff + storage omits transient fields
+  {
+    const jev = makeMockRelocateJev();
+    const s = createStorage(null);
+    const arcA = makeMutableLog('Arc', 12_500, 'A');
+    const arcB = makeMutableLog('Arc', 12_500, 'B');
+    const logExtra = { role: 'system', content: `<memory>\nLog: ${'Quiet camp. '.repeat(300)}\n</memory>` };
+    const t0 = await processRequestTurn(makeE2eWithMem({ scopeKey: 'b1-e2e-1', prev: null, last: 7, staticTok: 139_500, memMsg: arcA, jevFn: jev, nowMs: 1000 }));
+    assert.ok(t0.nextScopeState.historyCutoff, 'e2e-1 t0 establishes cutoff');
+    const t1 = await processRequestTurn(makeE2eWithMem({ scopeKey: 'b1-e2e-1', prev: t0.nextScopeState, last: 8, staticTok: 139_500, memMsg: arcB, jevFn: jev, nowMs: 2000 }));
+    assert.equal(t1.outcome, 'relocated');
+    assert.equal(t1.nextScopeState.ledger.turns.length, 1);
+    const t2 = await processRequestTurn(makeE2eWithMem({ scopeKey: 'b1-e2e-1', prev: t1.nextScopeState, last: 9, staticTok: 139_500, memMsg: arcB, extraMem: logExtra, jevFn: jev, nowMs: 3000 }));
+    assert.equal(t2.outcome, 'relocated', `e2e-1 t2 expected hold relocate, got ${t2.outcome}/${t2.reason}`);
+    assert.equal(t2.diag.cutoffDiag?.holdKind, 'saturated_overhead');
+    assert.equal(t2.nextScopeState.ledger.turns.length, 2);
+    assert.equal(Object.hasOwn(t2.nextScopeState, 'saturatedOverheadHold'), false);
+    assert.equal(Object.hasOwn(t2.nextScopeState, 'resolveProvisionalCutoff'), false);
+    await s.saveScopeState('b1-e2e-1', t2.nextScopeState);
+    const persisted = await s.getScopeState('b1-e2e-1');
+    assert.equal(Object.hasOwn(persisted, 'saturatedOverheadHold'), false);
+    assert.equal(Object.hasOwn(persisted, 'resolveProvisionalCutoff'), false);
+    assert.equal(persisted.ledger.turns.length, 2);
+    // Next turn has turns === 2 -> normal history_cutoff rebase fires!
+    const t3 = await processRequestTurn(makeE2eWithMem({ scopeKey: 'b1-e2e-1', prev: persisted, last: 10, staticTok: 139_500, memMsg: arcB, extraMem: logExtra, jevFn: jev, nowMs: 4000 }));
+    assert.equal(t3.outcome, 'auto_rebase');
+    assert.equal(t3.reason, 'history_cutoff');
+  }
+
+  // E2E (2): Provisional fallback on delta_tokens_limit_projected -> ONE single history_cutoff rebase (no consecutive rebases)
+  {
+    const jev = makeMockRelocateJev();
+    const arcA = makeMutableLog('Arc', 12_500, 'A');
+    const arcB = makeMutableLog('Arc', 12_500, 'B');
+    const logA = makeMutableLog('HugeLog', 19_000, 'A');
+    const logB = makeMutableLog('HugeLog', 19_000, 'B');
+    const t0 = await processRequestTurn(makeE2eWithMem({ scopeKey: 'b1-e2e-2', prev: null, last: 7, staticTok: 121_500, memMsg: arcA, extraMem: logA, jevFn: jev, nowMs: 1000 }));
+    assert.ok(t0.nextScopeState.historyCutoff, 'e2e-2 t0 establishes cutoff');
+    const t1 = await processRequestTurn(makeE2eWithMem({ scopeKey: 'b1-e2e-2', prev: t0.nextScopeState, last: 8, staticTok: 121_500, memMsg: arcB, extraMem: logA, jevFn: jev, nowMs: 2000 }));
+    assert.equal(t1.outcome, 'relocated');
+    const callsBefore = jev.getCallCount();
+    const t2 = await processRequestTurn(makeE2eWithMem({ scopeKey: 'b1-e2e-2', prev: t1.nextScopeState, last: 9, staticTok: 121_500, memMsg: arcB, extraMem: logB, jevFn: jev, nowMs: 3000 }));
+    assert.equal(t2.outcome, 'auto_rebase');
+    assert.equal(t2.reason, 'history_cutoff', 'must upgrade delta_tokens_limit_projected to provisional history_cutoff');
+    assert.ok(jev.getCallCount() > callsBefore, 'must have evaluated Jev before fallback');
+    assert.equal(t2.diag.jevCallsUsed, jev.getCallCount() - callsBefore, 'must preserve Jev call accounting');
+    assert.equal(t2.diag.cutoffDiag?.stop, 'activated');
+    // Immediately following turn relocates cleanly (ZERO consecutive rebases)
+    const t3 = await processRequestTurn(makeE2eWithMem({ scopeKey: 'b1-e2e-2', prev: t2.nextScopeState, last: 10, staticTok: 121_500, memMsg: arcB, extraMem: logB, jevFn: jev, nowMs: 4000 }));
+    assert.equal(t3.outcome, 'relocated', `expected clean relocate after provisional cutoff, got ${t3.outcome}/${t3.reason}`);
+  }
+
+  // E2E (3): 110% assembled ceiling (> 220,000) falls back to provisional history_cutoff regardless of debugLogging
+  for (const debugLogging of [true, false]) {
+    const jev = makeMockRelocateJev();
+    const arcA = makeMutableLog('Arc', 12_500, 'A');
+    const arcB = makeMutableLog('Arc', 12_500, 'B');
+    const sceneA = makeMutableLog('SceneLog', 14_500, 'A');
+    const sceneB = makeMutableLog('SceneLog', 14_500, 'B');
+    const t0 = await processRequestTurn(makeE2eWithMem({ scopeKey: `b1-e2e-3-${debugLogging}`, prev: null, last: 7, staticTok: 132_500, memMsg: arcA, extraMem: sceneA, debugLogging, jevFn: jev, nowMs: 1000 }));
+    assert.ok(t0.nextScopeState.historyCutoff, `e2e-3-${debugLogging} t0 establishes cutoff`);
+    const t1 = await processRequestTurn(makeE2eWithMem({ scopeKey: `b1-e2e-3-${debugLogging}`, prev: t0.nextScopeState, last: 8, staticTok: 132_500, memMsg: arcB, extraMem: sceneA, debugLogging, jevFn: jev, nowMs: 2000 }));
+    assert.equal(t1.outcome, 'relocated');
+    const t2 = await processRequestTurn(makeE2eWithMem({ scopeKey: `b1-e2e-3-${debugLogging}`, prev: t1.nextScopeState, last: 9, staticTok: 132_500, memMsg: arcB, extraMem: sceneB, debugLogging, jevFn: jev, nowMs: 3000 }));
+    assert.equal(t2.outcome, 'auto_rebase');
+    assert.equal(t2.reason, 'history_cutoff', `debugLogging=${debugLogging} must enforce 110% ceiling`);
+    assert.equal(t2.diag.deltaGraceUsedTok, undefined, 'saturatedHoldTooLarge must never emit deltaGraceUsedTok');
+    const t3 = await processRequestTurn(makeE2eWithMem({ scopeKey: `b1-e2e-3-${debugLogging}`, prev: t2.nextScopeState, last: 10, staticTok: 132_500, memMsg: arcB, extraMem: sceneB, debugLogging, jevFn: jev, nowMs: 4000 }));
+    assert.equal(t3.outcome, 'relocated');
+  }
+
+  // E2E (4): Interaction with v0.7.24 P1 grace (28,012 tok <= 1.08x) survives replay + storage round-trip and resets next turn
+  {
+    const jev = makeMockRelocateJev();
+    const s = createStorage(null);
+    const arcA = makeMutableLog('Arc', 12_600, 'A');
+    const arcB = makeMutableLog('Arc', 12_600, 'B');
+    const gBaseTok = 16_000;
+    const makeGracePair = (mutTok) => {
+      const staticPart = gBaseTok - mutTok;
+      const head = `GraceLog: A ${'Alpha calm record. '.repeat(Math.ceil((staticPart * 3.8) / 19)).slice(0, Math.max(20, Math.round(staticPart * 3.8)))}`;
+      const tailA = `Section: ${'Alpha detail note. '.repeat(Math.ceil((mutTok * 3.8) / 19)).slice(0, Math.max(20, Math.round(mutTok * 3.8)))}`;
+      const tailB = `Section: ${'Bravo changed line. '.repeat(Math.ceil((mutTok * 3.8) / 20)).slice(0, Math.max(20, Math.round(mutTok * 3.8)))}`;
+      return {
+        before: { role: 'system', content: `<memory>\n${head}\n</memory>\n\n<memory>\n${tailA}\n</memory>` },
+        after: { role: 'system', content: `<memory>\n${head}\n</memory>\n\n<memory>\n${tailB}\n</memory>` },
+      };
+    };
+    let mutTok = 14_700;
+    let gMem = null;
+    for (let step = 0; step < 6; step += 1) {
+      const pair = makeGracePair(mutTok);
+      const t0Cal = await processRequestTurn(makeE2eWithMem({ scopeKey: `b1-e2e-4-cal-${step}`, prev: null, last: 7, staticTok: 123_000, memMsg: arcA, extraMem: pair.before, maxDeltaTokens: 60_000, jevFn: jev, nowMs: 1000 }));
+      const t1Cal = await processRequestTurn(makeE2eWithMem({ scopeKey: `b1-e2e-4-cal-${step}`, prev: t0Cal.nextScopeState, last: 8, staticTok: 123_000, memMsg: arcB, extraMem: pair.before, maxDeltaTokens: 60_000, jevFn: jev, nowMs: 2000 }));
+      const probe = await processRequestTurn(makeE2eWithMem({ scopeKey: `b1-e2e-4-cal-${step}`, prev: t1Cal.nextScopeState, last: 9, staticTok: 123_000, memMsg: arcB, extraMem: pair.after, maxDeltaTokens: 60_000, jevFn: jev, nowMs: 2500 + step }));
+      const got = probe.diag.projectedDeltaTok;
+      gMem = pair;
+      if (got === 28_012) break;
+      mutTok = Math.max(500, Math.min(gBaseTok - 500, mutTok + (28_012 - got)));
+    }
+    const t0 = await processRequestTurn(makeE2eWithMem({ scopeKey: 'b1-e2e-4', prev: null, last: 7, staticTok: 123_000, memMsg: arcA, extraMem: gMem.before, jevFn: jev, nowMs: 1000 }));
+    assert.ok(t0.nextScopeState.historyCutoff, 'e2e-4 t0 establishes cutoff');
+    const t1 = await processRequestTurn(makeE2eWithMem({ scopeKey: 'b1-e2e-4', prev: t0.nextScopeState, last: 8, staticTok: 123_000, memMsg: arcB, extraMem: gMem.before, jevFn: jev, nowMs: 2000 }));
+    assert.equal(t1.outcome, 'relocated');
+    const t2 = await processRequestTurn(makeE2eWithMem({ scopeKey: 'b1-e2e-4', prev: t1.nextScopeState, last: 9, staticTok: 123_000, memMsg: arcB, extraMem: gMem.after, jevFn: jev, nowMs: 3000 }));
+    assert.equal(t2.outcome, 'relocated', `expected P1 grace on held turn, got ${t2.outcome}/${t2.reason} proj=${t2.diag?.projectedDeltaTok} overB=${t2.diag?.assembledOverBudget}`);
+    assert.equal(t2.diag.deltaGraceUsedTok, 12);
+    assert.equal(t2.nextScopeState.ledger.deltaGracePending, true);
+    // Exact identical replay preserves pending grace
+    const replay = await processRequestTurn(makeE2eWithMem({ scopeKey: 'b1-e2e-4', prev: t2.nextScopeState, last: 9, staticTok: 123_000, memMsg: arcB, extraMem: gMem.after, jevFn: jev, nowMs: 3200 }));
+    assert.equal(replay.outcome, 'fast_path_replay');
+    assert.equal(replay.nextScopeState.ledger.deltaGracePending, true);
+    await s.saveScopeState('b1-e2e-4', replay.nextScopeState);
+    const reloaded = await s.getScopeState('b1-e2e-4');
+    assert.equal(reloaded.ledger.deltaGracePending, true);
+    // Next turn MUST reset (never grant a second hold or grace)
+    const t3 = await processRequestTurn(makeE2eWithMem({ scopeKey: 'b1-e2e-4', prev: reloaded, last: 10, staticTok: 123_000, memMsg: arcB, extraMem: gMem.after, jevFn: jev, nowMs: 4000 }));
+    assert.equal(t3.outcome, 'auto_rebase');
+    assert.ok(['history_cutoff', 'delta_tokens_limit'].includes(t3.reason), `unexpected reset reason ${t3.reason}`);
+    assert.equal(t3.nextScopeState.ledger.deltaGracePending, undefined);
+  }
+
+  // E2E (5) (MAJOR-1): Fast-path / lorebook pool pin restoration pushing > 110% ceiling must trigger provisional history_cutoff
+  for (const debugLogging of [true, false]) {
+    const jev = makeMockRelocateJev();
+    const arcA = makeMutableLog('Arc', 12_500, 'A');
+    const arcB = makeMutableLog('Arc', 12_500, 'B');
+    const poolEntries = Array.from({ length: 6 }, (_, i) => {
+      const body = `LoreEntry_${i}: ${`Ancient charter clause ${i}. `.repeat(345)}`;
+      return {
+        id: `lb-pool-${i}`,
+        key: `lore_key_${i}`,
+        content: body,
+        alwaysActive: false,
+      };
+    });
+    const poolMsgs = poolEntries.map((e) => ({ role: 'system', content: e.content }));
+    const makePoolTurn = ({ prev, last, memMsg, includeLore, nowMs }) => {
+      const chatCount = last * 2 + 1;
+      const chat = Array.from({ length: chatCount }, (_, i) => {
+        const m = {
+          role: i % 2 ? 'assistant' : 'user',
+          memo: (i % 2 ? 'a' : 'u') + (1 + (i >> 1)),
+          content: '',
+        };
+        fillTok(m, i % 2 ? 5800 : 120, m.memo + ' ');
+        return m;
+      });
+      const sysStatic = { role: 'system', content: '' };
+      fillTok(sysStatic, 146_000, 'Static rules ');
+      const ids = new Set(chat.map((m) => m.memo));
+      return {
+        scopeKey: `b1-e2e-5-${debugLogging}`,
+        prevScopeState: prev,
+        currRawMessages: [
+          sysStatic,
+          memMsg,
+          ...(includeLore ? poolMsgs.map((m) => ({ ...m })) : []),
+          ...chat,
+        ],
+        lorebookEntries: poolEntries,
+        chatMessageIds: ids,
+        chatMeta: {
+          allChatIds: ids,
+          storeMessageCount: ids.size,
+          disabledChatIds: new Set(),
+          chatIdToIndex: new Map(chat.map((m, i) => [m.memo, i])),
+          chatIdToHash: new Map(chat.map((m) => [m.memo, hashText(m.content)])),
+        },
+        hostContextBudget: 200_000,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          ...RECOMMENDED_300K_SETTINGS,
+          debugLogging,
+          dynamicLorebookIsolation: true,
+          tailOptimizationEnabled: false,
+          adaptiveTailRefinement: false,
+          maxDeltaTokens: 28_000,
+        },
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: jev,
+        nowMs,
+      };
+    };
+    const t0 = await processRequestTurn(makePoolTurn({ prev: null, last: 7, memMsg: arcA, includeLore: true, nowMs: 1000 }));
+    assert.ok(t0.nextScopeState.historyCutoff, `e2e-5-${debugLogging} t0 establishes cutoff`);
+    assert.equal(t0.nextScopeState.lorebookIsolatedBaseline, true);
+    const t1 = await processRequestTurn(makePoolTurn({ prev: t0.nextScopeState, last: 8, memMsg: arcB, includeLore: true, nowMs: 2000 }));
+    assert.equal(t1.outcome, 'relocated');
+    assert.ok(t1.nextScopeState.lorebookPool?.totalPoolTokens >= 14_000, 'pool must accumulate all 6 entries');
+    // Turn 2: dynamic lorebooks disappear from raw while pooled pins stay restored -> fast_path would exceed 220K without guard
+    const t2 = await processRequestTurn(makePoolTurn({ prev: t1.nextScopeState, last: 9, memMsg: arcB, includeLore: false, nowMs: 3000 }));
+    assert.equal(t2.outcome, 'auto_rebase', `debugLogging=${debugLogging} expected auto_rebase on >110% fast_path`);
+    assert.equal(t2.reason, 'history_cutoff');
+    assert.equal(t2.diag.jevCallsUsed, 0, 'fast_path ceiling fallback must not invoke Jev');
+    assert.ok(historyTokens(t2.messages) <= 220_000, `debugLogging=${debugLogging} output ${historyTokens(t2.messages)} must be <= 220000`);
+    if (debugLogging) {
+      assert.equal(t2.diag.cutoffDiag?.stop, 'activated');
+    }
+    const t3 = await processRequestTurn(makePoolTurn({ prev: t2.nextScopeState, last: 10, memMsg: arcB, includeLore: false, nowMs: 4000 }));
+    assert.equal(t3.outcome, 'fast_path', `expected clean next turn after cutoff rebase, got ${t3.outcome}/${t3.reason}`);
+  }
+
+  // E2E (6) (MAJOR-2): Edited reroll on a provisionally held turn must re-evaluate hold & enforce 110% ceiling
+  for (const debugLogging of [true, false]) {
+    const jev = makeMockRelocateJev();
+    const s = createStorage(null);
+    const arcA = makeMutableLog('Arc', 12_500, 'A');
+    const arcB = makeMutableLog('Arc', 12_500, 'B');
+    const sceneA = makeMutableLog('SceneLog', 14_500, 'A');
+    const sceneB = makeMutableLog('SceneLog', 14_500, 'B');
+    const scopeKey = `b1-e2e-6-${debugLogging}`;
+    const t0 = await processRequestTurn(makeE2eWithMem({ scopeKey, prev: null, last: 7, staticTok: 132_500, memMsg: arcA, extraMem: sceneA, debugLogging, jevFn: jev, nowMs: 1000 }));
+    assert.ok(t0.nextScopeState.historyCutoff, `e2e-6-${debugLogging} t0 establishes cutoff`);
+    const t1 = await processRequestTurn(makeE2eWithMem({ scopeKey, prev: t0.nextScopeState, last: 8, staticTok: 132_500, memMsg: arcB, extraMem: sceneA, debugLogging, jevFn: jev, nowMs: 2000 }));
+    assert.equal(t1.outcome, 'relocated');
+    const t2Args = makeE2eWithMem({ scopeKey, prev: t1.nextScopeState, last: 9, staticTok: 132_500, memMsg: arcB, extraMem: sceneA, debugLogging, jevFn: jev, nowMs: 3000 });
+    const t2Held = await processRequestTurn(t2Args);
+    assert.ok(historyTokens(t2Held.messages) <= 220_000, `held sceneA output ${historyTokens(t2Held.messages)} must be <= 220000`);
+    assert.equal(t2Held.nextScopeState.beforeLastTurn?.provisionalCutoffHold, true);
+    // Identical replay of sceneA must hit fast_path_replay
+    const replay = await processRequestTurn({ ...t2Args, prevScopeState: t2Held.nextScopeState, nowMs: 3200 });
+    assert.equal(replay.outcome, 'fast_path_replay');
+    // Edited reroll (sceneA -> sceneB on same turn) pushing > 220K must trigger provisional history_cutoff
+    const rerollArgs = makeE2eWithMem({ scopeKey, prev: replay.nextScopeState, last: 9, staticTok: 132_500, memMsg: arcB, extraMem: sceneB, debugLogging, jevFn: jev, nowMs: 3500 });
+    const reroll = await processRequestTurn(rerollArgs);
+    assert.equal(reroll.outcome, 'auto_rebase', `debugLogging=${debugLogging} reroll must rebase`);
+    assert.equal(reroll.reason, 'history_cutoff');
+    assert.ok(historyTokens(reroll.messages) <= 220_000, `debugLogging=${debugLogging} reroll output ${historyTokens(reroll.messages)} must be <= 220000`);
+    await s.saveScopeState(scopeKey, reroll.nextScopeState);
+    const persistedJson = JSON.stringify(await s.getScopeState(scopeKey));
+    assert.equal(persistedJson.includes('saturatedOverheadHold'), false);
+    assert.equal(persistedJson.includes('resolveProvisionalCutoff'), false);
+    const t3 = await processRequestTurn(makeE2eWithMem({ scopeKey, prev: reroll.nextScopeState, last: 10, staticTok: 132_500, memMsg: arcB, extraMem: sceneB, debugLogging, jevFn: jev, nowMs: 4000 }));
+    assert.equal(t3.outcome, 'relocated', `debugLogging=${debugLogging} t3 expected relocated, got ${t3.outcome}/${t3.reason}`);
+  }
+
+  // E2E (7) (R2 MAJOR-1 Case A): Lorebook deactivation during an edited reroll whose re-projection returns ordinary low_saving
+  for (const debugLogging of [true, false]) {
+    const jev = makeMockRelocateJev();
+    const s = createStorage(null);
+    const arcA = makeMutableLog('Arc', 12_500, 'A');
+    const arcB = makeMutableLog('Arc', 12_500, 'B');
+    const sceneA = makeMutableLog('SceneLog', 14_500, 'A');
+    const sceneB = makeMutableLog('SceneLog', 14_500, 'B');
+    const entries = Array.from({ length: 4 }, (_, idx) => ({
+      id: `r2-lb-${idx}`,
+      key: `knights_${idx}`,
+      comment: `Northern province ${idx}`,
+      content: `[Northern Province ${idx}] ${'Royal paladins stationed at the northern citadel. '.repeat(190)}`.slice(
+        0,
+        Math.floor(2250 * 3.8)
+      ),
+      alwaysActive: false,
+    }));
+    const scopeKey = `b1-e2e-7-${debugLogging}`;
+    const mkTurn = ({ prev, last, memMsg, extraMem, activeLore, nowMs }) => {
+      const a = makeE2eWithMem({
+        scopeKey,
+        prev,
+        last,
+        staticTok: 123_500,
+        memMsg,
+        extraMem,
+        debugLogging,
+        jevFn: jev,
+        nowMs,
+      });
+      if (activeLore) {
+        a.currRawMessages.splice(3, 0, ...entries.map((e) => ({ role: 'system', content: e.content })));
+      }
+      a.lorebookEntries = entries;
+      a.lorebookCatalogLoaded = true;
+      a.settings = {
+        ...DEFAULT_SETTINGS,
+        ...RECOMMENDED_300K_SETTINGS,
+        debugLogging,
+        dynamicLorebookIsolation: true,
+        tailOptimizationEnabled: false,
+        adaptiveTailRefinement: false,
+        maxDeltaTokens: 28_000,
+      };
+      return a;
+    };
+    const t0 = await processRequestTurn(mkTurn({ prev: null, last: 7, memMsg: arcA, extraMem: sceneA, activeLore: true, nowMs: 1000 }));
+    assert.ok(t0.nextScopeState.historyCutoff, `e2e-7-${debugLogging} t0 establishes cutoff`);
+    const t1 = await processRequestTurn(mkTurn({ prev: t0.nextScopeState, last: 8, memMsg: arcB, extraMem: sceneA, activeLore: true, nowMs: 2000 }));
+    assert.equal(t1.outcome, 'relocated');
+    const t2a = await processRequestTurn(mkTurn({ prev: t1.nextScopeState, last: 9, memMsg: arcB, extraMem: sceneA, activeLore: true, nowMs: 3000 }));
+    assert.ok(historyTokens(t2a.messages) <= 220_000, `t2a held output ${historyTokens(t2a.messages)} must be <= 220000`);
+    assert.equal(t2a.nextScopeState.beforeLastTurn?.provisionalCutoffHold, true);
+    // Edited reroll: sceneA -> sceneB AND all 4 pooled dynamic lorebooks disappear
+    const t2b = await processRequestTurn(mkTurn({ prev: t2a.nextScopeState, last: 9, memMsg: arcB, extraMem: sceneB, activeLore: false, nowMs: 3500 }));
+    assert.equal(t2b.outcome, 'auto_rebase', `debugLogging=${debugLogging} e2e-7 reroll must rebase`);
+    assert.equal(t2b.reason, 'history_cutoff');
+    assert.ok(historyTokens(t2b.messages) <= 220_000, `debugLogging=${debugLogging} e2e-7 reroll output ${historyTokens(t2b.messages)} must be <= 220000`);
+    await s.saveScopeState(scopeKey, t2b.nextScopeState);
+    const persistedJson = JSON.stringify(await s.getScopeState(scopeKey));
+    assert.equal(persistedJson.includes('saturatedOverheadHold'), false);
+    assert.equal(persistedJson.includes('resolveProvisionalCutoff'), false);
+    const t3 = await processRequestTurn(mkTurn({ prev: t2b.nextScopeState, last: 10, memMsg: arcB, extraMem: sceneB, activeLore: false, nowMs: 4000 }));
+    assert.notEqual(t3.outcome, 'auto_rebase', `debugLogging=${debugLogging} e2e-7 t3 expected non-rebase, got ${t3.outcome}/${t3.reason}`);
+  }
+
+  // E2E (8) (R2 MAJOR-1 Case B): Consecutive edited rerolls (Held -> shorter scene -> replay -> sceneB) must preserve ceiling
+  for (const debugLogging of [true, false]) {
+    const jev = makeMockRelocateJev();
+    const s = createStorage(null);
+    const arcA = makeMutableLog('Arc', 12_500, 'A');
+    const arcB = makeMutableLog('Arc', 12_500, 'B');
+    const sceneA = makeMutableLog('SceneLog', 14_500, 'A');
+    const sceneShort = makeMutableLog('SceneLog', 5_500, 'A');
+    const sceneB = makeMutableLog('SceneLog', 14_500, 'B');
+    const scopeKey = `b1-e2e-8-${debugLogging}`;
+    const t0 = await processRequestTurn(makeE2eWithMem({ scopeKey, prev: null, last: 7, staticTok: 132_500, memMsg: arcA, extraMem: sceneA, debugLogging, jevFn: jev, nowMs: 1000 }));
+    const t1 = await processRequestTurn(makeE2eWithMem({ scopeKey, prev: t0.nextScopeState, last: 8, staticTok: 132_500, memMsg: arcB, extraMem: sceneA, debugLogging, jevFn: jev, nowMs: 2000 }));
+    const t2Held = await processRequestTurn(makeE2eWithMem({ scopeKey, prev: t1.nextScopeState, last: 9, staticTok: 132_500, memMsg: arcB, extraMem: sceneA, debugLogging, jevFn: jev, nowMs: 3000 }));
+    assert.ok(historyTokens(t2Held.messages) <= 220_000);
+    assert.equal(t2Held.nextScopeState.beforeLastTurn?.provisionalCutoffHold, true);
+    const directB = await processRequestTurn(makeE2eWithMem({ scopeKey, prev: t2Held.nextScopeState, last: 9, staticTok: 132_500, memMsg: arcB, extraMem: sceneB, debugLogging, jevFn: jev, nowMs: 3100 }));
+    assert.equal(directB.reason, 'history_cutoff');
+    const shortArgs = makeE2eWithMem({ scopeKey, prev: t2Held.nextScopeState, last: 9, staticTok: 132_500, memMsg: arcB, extraMem: sceneShort, debugLogging, jevFn: jev, nowMs: 3200 });
+    const t2Short = await processRequestTurn(shortArgs);
+    assert.ok(historyTokens(t2Short.messages) <= 220_000, `intermediate shorter reroll ${historyTokens(t2Short.messages)} must be <= 220000`);
+    assert.equal(t2Short.nextScopeState.beforeLastTurn?.provisionalCutoffHold, true, 'intermediate reroll must preserve provisionalCutoffHold');
+    await s.saveScopeState(scopeKey, t2Short.nextScopeState);
+    const reloadedShort = await s.getScopeState(scopeKey);
+    const shortReplay = await processRequestTurn({ ...shortArgs, prevScopeState: reloadedShort, nowMs: 3300 });
+    assert.equal(shortReplay.outcome, 'fast_path_replay');
+    assert.equal(shortReplay.nextScopeState.beforeLastTurn?.provisionalCutoffHold, true);
+    const t2c = await processRequestTurn(makeE2eWithMem({ scopeKey, prev: shortReplay.nextScopeState, last: 9, staticTok: 132_500, memMsg: arcB, extraMem: sceneB, debugLogging, jevFn: jev, nowMs: 3500 }));
+    assert.equal(t2c.outcome, 'auto_rebase', `debugLogging=${debugLogging} e2e-8 final reroll must rebase`);
+    assert.equal(t2c.reason, 'history_cutoff');
+    assert.equal(historyTokens(t2c.messages), historyTokens(directB.messages), 'must match direct Held -> sceneB output');
+    assert.ok(historyTokens(t2c.messages) <= 220_000);
+    const t3 = await processRequestTurn(makeE2eWithMem({ scopeKey, prev: t2c.nextScopeState, last: 10, staticTok: 132_500, memMsg: arcB, extraMem: sceneB, debugLogging, jevFn: jev, nowMs: 4000 }));
+    assert.notEqual(t3.outcome, 'auto_rebase', `debugLogging=${debugLogging} e2e-8 t3 expected non-rebase, got ${t3.outcome}/${t3.reason}`);
+  }
+
+  // E2E (9) (R3 MAJOR-1): Late ceiling fallback when forced projection returns null (reactive-only safeguard)
+  for (const debugLogging of [true, false]) {
+    const jev = makeMockRelocateJev();
+    const s = createStorage(null);
+    const arcA = makeMutableLog('Arc', 12_500, 'A');
+    const arcB = makeMutableLog('Arc', 12_500, 'B');
+    const sceneA = makeMutableLog('SceneLog', 14_500, 'A');
+    const entries = Array.from({ length: 5 }, (_, idx) => ({
+      id: `r3-lb-${idx}`,
+      key: `citadel_${idx}`,
+      comment: `Northern province ${idx}`,
+      content: `[Northern Province ${idx}] ${'Royal paladins stationed at the northern citadel of Eldoria. '.repeat(200)}`.slice(
+        0,
+        Math.floor(2500 * 3.8)
+      ),
+      alwaysActive: false,
+    }));
+    const scopeKey = `b1-e2e-9-${debugLogging}`;
+    const mkTurn = ({ prev, last, memMsg, activeLore, nowMs }) => {
+      const chatCount = last * 2 + 1;
+      const chat = Array.from({ length: chatCount }, (_, i) => {
+        const m = {
+          role: i % 2 ? 'assistant' : 'user',
+          memo: (i % 2 ? 'a' : 'u') + (1 + (i >> 1)),
+          content: '',
+        };
+        fillTok(m, i % 2 ? 7800 : 200, m.memo + ' ');
+        return m;
+      });
+      const sysStatic = { role: 'system', content: '' };
+      fillTok(sysStatic, 120_600, 'Static rules ');
+      const ids = new Set(chat.map((m) => m.memo));
+      return {
+        scopeKey,
+        prevScopeState: prev,
+        currRawMessages: [
+          sysStatic,
+          memMsg,
+          sceneA,
+          ...activeLore.map((e) => ({ role: 'system', content: e.content })),
+          ...chat,
+        ],
+        lorebookEntries: entries,
+        lorebookCatalogLoaded: true,
+        chatMessageIds: ids,
+        chatMeta: {
+          allChatIds: ids,
+          storeMessageCount: ids.size,
+          disabledChatIds: new Set(),
+          chatIdToIndex: new Map(chat.map((m, i) => [m.memo, i])),
+          chatIdToHash: new Map(chat.map((m) => [m.memo, hashText(m.content)])),
+        },
+        hostContextBudget: 200_000,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          ...RECOMMENDED_300K_SETTINGS,
+          debugLogging,
+          dynamicLorebookIsolation: true,
+          tailOptimizationEnabled: false,
+          adaptiveTailRefinement: false,
+          maxDeltaTokens: 28_000,
+        },
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: jev,
+        nowMs,
+      };
+    };
+    const t0 = await processRequestTurn(mkTurn({ prev: null, last: 8, memMsg: arcA, activeLore: entries.slice(0, 4), nowMs: 1000 }));
+    assert.ok(t0.nextScopeState.historyCutoff, `e2e-9-${debugLogging} t0 establishes cutoff`);
+    const t1 = await processRequestTurn(mkTurn({ prev: t0.nextScopeState, last: 9, memMsg: arcB, activeLore: entries.slice(0, 4), nowMs: 2000 }));
+    assert.equal(t1.outcome, 'relocated');
+    const t2a = await processRequestTurn(mkTurn({ prev: t1.nextScopeState, last: 10, memMsg: arcB, activeLore: [], nowMs: 3000 }));
+    assert.ok(historyTokens(t2a.messages) <= 220_000, `t2a held output ${historyTokens(t2a.messages)} must be <= 220000`);
+    assert.equal(t2a.nextScopeState.beforeLastTurn?.provisionalCutoffHold, true);
+    const t2bArgs = mkTurn({ prev: t2a.nextScopeState, last: 10, memMsg: arcB, activeLore: entries.slice(4), nowMs: 3500 });
+    assert.ok(historyTokens(t2bArgs.currRawMessages) > 230_000, 't2b raw must exceed reactive-only threshold (230K)');
+    const t2b = await processRequestTurn(t2bArgs);
+    assert.equal(t2b.outcome, 'auto_rebase', `debugLogging=${debugLogging} e2e-9 must rebase`);
+    assert.equal(t2b.reason, 'saturated_hold_assembled_limit');
+    assert.ok(historyTokens(t2b.messages) <= 220_000, `debugLogging=${debugLogging} e2e-9 output ${historyTokens(t2b.messages)} must be <= 220000`);
+    assert.equal(t2b.nextScopeState.historyCutoff?.key, t2a.nextScopeState.historyCutoff?.key);
+    assert.equal(t2b.nextScopeState.beforeLastTurn, null);
+    assert.equal(t2b.messages.filter((m) => m.memo === 'u11').length, 1);
+    await s.saveScopeState(scopeKey, t2b.nextScopeState);
+    const reloaded = await s.getScopeState(scopeKey);
+    const persistedJson = JSON.stringify(reloaded);
+    assert.equal(persistedJson.includes('saturatedOverheadHold'), false);
+    assert.equal(persistedJson.includes('resolveProvisionalCutoff'), false);
+    const replay = await processRequestTurn({ ...t2bArgs, prevScopeState: reloaded, nowMs: 3800 });
+    assert.equal(replay.outcome, 'fast_path_replay');
+    assert.deepEqual(replay.messages, t2b.messages);
+    assert.ok(historyTokens(replay.messages) <= 220_000);
+  }
 });

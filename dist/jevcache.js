@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.7.24
+//@display-name Jevcache v0.7.25
 //@api 3.0
-//@version 0.7.24
+//@version 0.7.25
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.7.24';
+const VERSION = '0.7.25';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -108,7 +108,7 @@ const SOURCE_CATEGORY_LABELS = Object.freeze({
   other_dynamic: '동적 자료',
 });
 const DEFAULT_SETTINGS = Object.freeze({
-  settingsVersion: 3,
+  settingsVersion: 4,
   enabled: true,
   historyCutoffEnabled: true,
   historyCutoffMinKeepMessages: HISTORY_CUTOFF_MIN_KEEP_MESSAGES,
@@ -117,7 +117,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   pinnedModel: '',
   customApiUrl: '',
   customModel: '',
-  timeoutMs: 4000,
+  timeoutMs: 10000,
   insertPosition: 'before_last_user',
   preChatSystemPromotion: 'smart',
   hoistSystemPreChat: true,
@@ -149,7 +149,7 @@ const DEFAULT_SETTINGS = Object.freeze({
 
 // Recommended tuning preset for large-context sessions (300K input / 60K output).
 const RECOMMENDED_300K_SETTINGS = Object.freeze({
-  timeoutMs: 4000,
+  timeoutMs: 10000,
   insertPosition: 'before_last_user',
   preChatSystemPromotion: 'smart',
   hoistSystemPreChat: true,
@@ -240,6 +240,12 @@ function normalizeSettings(raw) {
     version < 2 && Number(input.implicitTtlSeconds) === 600
       ? DEFAULT_SETTINGS.implicitTtlSeconds
       : input.implicitTtlSeconds;
+  const rawTimeout =
+    input.timeoutMs == null || input.timeoutMs === '' ? undefined : input.timeoutMs;
+  const legacyTimeoutMigrated =
+    version < 4 && Number(rawTimeout) === 4000
+      ? DEFAULT_SETTINGS.timeoutMs
+      : rawTimeout;
   let pool = input;
   if (version < 3 && Number(input.lorebookPoolMinTokens) === 400) {
     const tokens = Number(input.maxLorebookPoolTokens);
@@ -266,7 +272,7 @@ function normalizeSettings(raw) {
     pinnedModel,
     customApiUrl,
     customModel,
-    timeoutMs: clampNumber(input.timeoutMs, DEFAULT_SETTINGS.timeoutMs, 1000, 30000, true),
+    timeoutMs: clampNumber(legacyTimeoutMigrated, DEFAULT_SETTINGS.timeoutMs, 1000, 30000, true),
     insertPosition,
     preChatSystemPromotion,
     hoistSystemPreChat: input.hoistSystemPreChat !== false,
@@ -2090,7 +2096,7 @@ async function callJevDecisions({
   model,
   state,
   questions,
-  timeoutMs = 4000,
+  timeoutMs = DEFAULT_SETTINGS.timeoutMs,
   fetchFn = null,
   api = null,
 }) {
@@ -2494,7 +2500,7 @@ async function evaluateHunksWithJev({
       model: payload.model,
       state: payload.state,
       questions: payload.questions,
-      timeoutMs: settings?.timeoutMs ?? 4000,
+      timeoutMs: settings?.timeoutMs ?? DEFAULT_SETTINGS.timeoutMs,
       fetchFn,
       api,
     }).then((res) => ({ batch, res }));
@@ -2863,7 +2869,7 @@ async function evaluateTailLayoutWithJev({
     model: payload.model,
     state: payload.state,
     questions: payload.questions,
-    timeoutMs: settings?.timeoutMs ?? 4000,
+    timeoutMs: settings?.timeoutMs ?? DEFAULT_SETTINGS.timeoutMs,
     fetchFn,
     api,
   });
@@ -3116,7 +3122,7 @@ async function evaluateTailRefinementWithJev({
     model: payload.model,
     state: payload.state,
     questions: payload.questions,
-    timeoutMs: settings?.timeoutMs ?? 4000,
+    timeoutMs: settings?.timeoutMs ?? DEFAULT_SETTINGS.timeoutMs,
     fetchFn,
     api,
   });
@@ -3164,10 +3170,11 @@ async function testJevConnection({ apiKey, settings, fetchFn = null, api = null 
       : provider === 'custom'
         ? 'Jevcache Custom System One API connectivity check'
         : 'Jevcache OpenRouter connectivity check';
+  const baseTimeout = settings?.timeoutMs || DEFAULT_SETTINGS.timeoutMs;
   const defaultTimeout =
     provider === 'custom'
-      ? Math.min(15000, Math.max(5000, settings?.timeoutMs || 4000))
-      : Math.min(8000, Math.max(3000, settings?.timeoutMs || 4000));
+      ? Math.min(15000, Math.max(5000, baseTimeout))
+      : Math.min(15000, Math.max(3000, baseTimeout));
   return callJevDecisions({
     apiKey,
     provider,
@@ -6885,7 +6892,9 @@ function projectHistory(
   enabled,
   hash,
   debug = false,
-  minKeepMessages = HISTORY_CUTOFF_MIN_KEEP_MESSAGES
+  minKeepMessages = HISTORY_CUTOFF_MIN_KEEP_MESSAGES,
+  maxDeltaTokens = null,
+  forceCutoff = false
 ) {
   const old = prev?.historyCutoff ?? null;
   const prior = prev?.lastRawMessages || [];
@@ -7329,21 +7338,22 @@ function projectHistory(
   if (chapters && !slide) return keep(diag(slideStop || 'no_slide', slideShift, slideRewritten));
 
   let projected = 0;
+  let overhead = 0;
   let keptSourceTokens = rawSize;
   if (!slide) {
-    const overhead = Number(prev?.historyTokenDelta) || 0;
+    overhead = Number(prev?.historyTokenDelta) || 0;
     const stopReason =
       slideStop || (!budget ? 'no_budget' : reactive ? 'reactive_only' : 'budget_not_reached');
     const view = keep(diag(stopReason, slideShift, slideRewritten));
     keptSourceTokens = view.sourceTokens;
     projected = view.sourceTokens + overhead;
-    if (!budget || reactive || projected < budget * 0.95) {
+    if (!budget || reactive || (!forceCutoff && projected < budget * 0.95)) {
       if (debug && !reactive && budget && view.cutoffDiag?.stop === 'budget_not_reached') {
         view.cutoffDiag = { ...view.cutoffDiag, rawSize, projected, overhead };
       }
       return view;
     }
-    if (prev && detectReroll(view.clean, prev, ids, meta).isReroll) {
+    if (!forceCutoff && prev && detectReroll(view.clean, prev, ids, meta).isReroll) {
       return keep(diag('reroll', slideShift, slideRewritten));
     }
     if (found < 0) {
@@ -7387,6 +7397,35 @@ function projectHistory(
     if (boundary && unique(keys[cut]) === cut) {
       const dropTokens = sizes.slice(from, cut).reduce((n, t) => n + t, 0);
       const retainedTokens = sizes.slice(cut).reduce((n, t) => n + t, 0);
+      const buildActivatedView = () => {
+        const anchor = {
+          key: keys[cut],
+          pinned,
+          ...(chapters && { chapters }),
+          ...(mixed && { mixed }),
+          ...(mixedCarryFloor > minKeep && { carryKeep: mixedCarryFloor }),
+        };
+        if (ord && ord !== 'one') anchor.ord = ord;
+        if (step && step !== 1) anchor.step = step;
+        return done(
+          anchor,
+          run.slice(pinned, cut),
+          debug
+            ? {
+                ...diag('activated', slideShift, slideRewritten),
+                from,
+                cut,
+                minKeep: cutMinKeep,
+                cfgMinKeep: baseMinKeep,
+                rawSize,
+                projected: slide ? null : projected,
+                retainedTokens,
+                dropTokens,
+                slide,
+              }
+            : null
+        );
+      };
       if (!slide && dropTokens < budget * 0.10) {
         const chats = new Set(part.chatIndices);
         const dominantCard = clean.some(
@@ -7409,8 +7448,28 @@ function projectHistory(
             (found >= 0 &&
               prev.ledger?.totalDeltaTokens === 0 &&
               projected <= keptSourceTokens));
-        if (dominantLowSaving || saturatedLowSaving) {
-          return keep({
+        const ledgerTurns = Array.isArray(prev?.ledger?.turns) ? prev.ledger.turns.length : 0;
+        const ledgerDeltaTok = Math.max(0, Number(prev?.ledger?.totalDeltaTokens) || 0);
+        const maxDeltaCap =
+          Number.isFinite(maxDeltaTokens) && maxDeltaTokens > 0 ? maxDeltaTokens : null;
+        const saturatedOverheadHold =
+          Boolean(prev) &&
+          found >= 0 &&
+          budget >= 180000 &&
+          keptSourceTokens <= budget &&
+          projected > budget &&
+          projected <= budget * 1.05 &&
+          staticBase >= budget * 0.72 &&
+          postCutSource >= budget * 0.85 &&
+          !prev.ledger?.deltaGracePending &&
+          ledgerTurns === 1 &&
+          ledgerDeltaTok > 0 &&
+          ledgerDeltaTok <= budget * 0.08 &&
+          overhead <= budget * 0.09 &&
+          maxDeltaCap != null &&
+          ledgerDeltaTok <= maxDeltaCap * 0.65;
+        if (!forceCutoff && (dominantLowSaving || saturatedLowSaving || saturatedOverheadHold)) {
+          const heldView = keep({
             ...diag('low_saving', slideShift, slideRewritten),
             ...(debug && {
               from,
@@ -7422,37 +7481,20 @@ function projectHistory(
               staticBase,
               postCutSource,
               slide: false,
+              ...(saturatedOverheadHold && { holdKind: 'saturated_overhead' }),
             }),
           });
+          if (saturatedOverheadHold) {
+            return {
+              ...heldView,
+              saturatedOverheadHold: true,
+              resolveProvisionalCutoff: buildActivatedView,
+            };
+          }
+          return heldView;
         }
       }
-      const anchor = {
-        key: keys[cut],
-        pinned,
-        ...(chapters && { chapters }),
-        ...(mixed && { mixed }),
-        ...(mixedCarryFloor > minKeep && { carryKeep: mixedCarryFloor }),
-      };
-      if (ord && ord !== 'one') anchor.ord = ord;
-      if (step && step !== 1) anchor.step = step;
-      return done(
-        anchor,
-        run.slice(pinned, cut),
-        debug
-          ? {
-              ...diag('activated', slideShift, slideRewritten),
-              from,
-              cut,
-              minKeep: cutMinKeep,
-              cfgMinKeep: baseMinKeep,
-              rawSize,
-              projected: slide ? null : projected,
-              retainedTokens,
-              dropTokens,
-              slide,
-            }
-          : null
-      );
+      return buildActivatedView();
     }
     cut -= 1;
   }
@@ -14906,6 +14948,7 @@ const ROUTINE_RESET_REASONS = new Set([
   'delta_tokens_limit',
   'frozen_turns_limit',
   'delta_tokens_limit_projected',
+  'saturated_hold_assembled_limit',
   'promotion_mode_changed',
   'tail_optimization_toggled',
   'hook_order_stabilized',
@@ -18048,7 +18091,7 @@ async function processRequestTurn(args) {
     scanDiag: catalogDiag,
   });
   const originalHash = rawMessagesHash(raw);
-  const view = projectHistory(
+  let view = projectHistory(
     ext.strippedMessages,
     raw,
     prev,
@@ -18058,9 +18101,76 @@ async function processRequestTurn(args) {
     ready && cfg.historyCutoffEnabled !== false,
     originalHash,
     Boolean(cfg.debugLogging),
-    cfg.historyCutoffMinKeepMessages
+    cfg.historyCutoffMinKeepMessages,
+    cfg.maxDeltaTokens ?? DEFAULT_SETTINGS.maxDeltaTokens
   );
-  const { clean } = view;
+  if (
+    prev &&
+    originalHash !== prev.lastRawHash &&
+    view.state.historyCutoff &&
+    !view.changed &&
+    !view.saturatedOverheadHold &&
+    prev.beforeLastTurn?.provisionalCutoffHold === true &&
+    prev.beforeLastTurn.ledger &&
+    detectReroll(view.clean, prev, chatMessageIds, chatMeta).isReroll
+  ) {
+    const blt = prev.beforeLastTurn;
+    const rerollPrev = {
+      ...prev,
+      historyTokenDelta: blt.historyTokenDelta,
+      ledger: blt.ledger,
+      lastRawMessages: blt.lastRawMessages,
+      lastRawHash: blt.lastRawHash,
+      lastActiveUserId: blt.lastActiveUserId,
+      lastActiveUserHash: blt.lastActiveUserHash,
+      lastStoreMessageCount: blt.lastStoreMessageCount,
+      detectedPostCount: blt.detectedPostCount,
+      preservedHiddenUsers: blt.preservedHiddenUsers,
+    };
+    const rerollView = projectHistory(
+      ext.strippedMessages,
+      raw,
+      rerollPrev,
+      chatMessageIds,
+      chatMeta,
+      args.hostContextBudget,
+      ready && cfg.historyCutoffEnabled !== false,
+      originalHash,
+      Boolean(cfg.debugLogging),
+      cfg.historyCutoffMinKeepMessages,
+      cfg.maxDeltaTokens ?? DEFAULT_SETTINGS.maxDeltaTokens
+    );
+    if (rerollView.changed) {
+      view = rerollView;
+    } else if (rerollView.state.historyCutoff) {
+      const rerollResolver =
+        typeof rerollView.resolveProvisionalCutoff === 'function'
+          ? rerollView.resolveProvisionalCutoff
+          : () => {
+              const forced = projectHistory(
+                ext.strippedMessages,
+                raw,
+                rerollPrev,
+                chatMessageIds,
+                chatMeta,
+                args.hostContextBudget,
+                ready && cfg.historyCutoffEnabled !== false,
+                originalHash,
+                Boolean(cfg.debugLogging),
+                cfg.historyCutoffMinKeepMessages,
+                cfg.maxDeltaTokens ?? DEFAULT_SETTINGS.maxDeltaTokens,
+                true
+              );
+              return forced.changed ? forced : null;
+            };
+      view = {
+        ...view,
+        saturatedOverheadHold: true,
+        resolveProvisionalCutoff: rerollResolver,
+      };
+    }
+  }
+  let { clean } = view;
   const position = cfg.insertPosition || DEFAULT_SETTINGS.insertPosition;
   const pool = prev?.lorebookPool;
   const lbPool = cfg.debugLogging && isolated ? {} : null;
@@ -18295,6 +18405,7 @@ async function processRequestTurn(args) {
           historyBudget: args.hostContextBudget,
           reactiveOnly: Boolean(view.state.historyBudgetReactiveOnly),
           historyCutoffActive: Boolean(view.state.historyCutoff),
+          saturatedOverheadHold: Boolean(view.saturatedOverheadHold),
           sourceTokens: view.sourceTokens,
           projectedContextTokens: view.sourceTokens + (prev?.historyTokenDelta || 0),
         }
@@ -18321,6 +18432,20 @@ async function processRequestTurn(args) {
 
   if (result.outcome === 'pool_limit_early_exit') {
     result = await reset('lorebook_pool_limit');
+  }
+  if (
+    view.saturatedOverheadHold &&
+    typeof view.resolveProvisionalCutoff === 'function' &&
+    result.outcome === 'auto_rebase' &&
+    (result.reason === 'delta_tokens_limit_projected' ||
+      result.reason === 'saturated_hold_assembled_limit')
+  ) {
+    const resolved = view.resolveProvisionalCutoff();
+    if (resolved?.changed) {
+      view = resolved;
+      clean = view.clean;
+      result = await reset('history_cutoff', result);
+    }
   }
 
   if (
@@ -18424,9 +18549,9 @@ async function processRequestTurn(args) {
   }
 
   let state = result.nextScopeState;
-  const cleanPart = partitionMessages(clean, chatMessageIds, chatMeta);
+  let cleanPart = partitionMessages(clean, chatMessageIds, chatMeta);
   const tailSources = cfg.debugLogging ? new Map() : null;
-  const cutoffDiag = {
+  const buildCutoffDiag = () => ({
     ...(args.hostContextBudget ? { historyBudget: args.hostContextBudget } : {}),
     ...(view.state.historyBudgetReactiveOnly ? { historyBudgetReactiveOnly: true } : {}),
     ...(view.state.historyCutoff ? { historyCutoffActive: true } : {}),
@@ -18445,6 +18570,35 @@ async function processRequestTurn(args) {
       view.cutoffDiag?.stop === 'budget_not_reached')
       ? { cutoffDiag: view.cutoffDiag }
       : {}),
+  });
+  let cutoffDiag = buildCutoffDiag();
+  const exceedsSaturatedHoldCeiling = () =>
+    Boolean(
+      view.saturatedOverheadHold &&
+        typeof view.resolveProvisionalCutoff === 'function' &&
+        result.outcome !== 'auto_rebase' &&
+        result.outcome !== 'fail_open' &&
+        Number.isFinite(args.hostContextBudget) &&
+        args.hostContextBudget > 0 &&
+        historyTokens(assembleBaselineMessages(state)) > args.hostContextBudget * 1.1
+    );
+  const triggerProvisionalCutoffReset = async () => {
+    const resolved = view.resolveProvisionalCutoff();
+    const advanced = Boolean(resolved?.changed);
+    if (advanced) {
+      view = resolved;
+      clean = view.clean;
+    }
+    pending = null;
+    if (lbPool) {
+      for (const k of Object.keys(lbPool)) delete lbPool[k];
+    }
+    if (tailSources) tailSources.clear();
+    result = await reset(advanced ? 'history_cutoff' : 'saturated_hold_assembled_limit', result);
+    state = result.nextScopeState;
+    cleanPart = partitionMessages(clean, chatMessageIds, chatMeta);
+    cutoffDiag = buildCutoffDiag();
+    return true;
   };
   const finish = () => {
     if (state.churnDemotedSlots) {
@@ -18641,6 +18795,9 @@ async function processRequestTurn(args) {
       }
       return result;
     }
+    if (exceedsSaturatedHoldCeiling()) {
+      await triggerProvisionalCutoffReset();
+    }
     state.lorebookIsolatedBaseline = false;
     state.lastUserDbHashes = collectVisibleUserDbHashes(clean, chatMeta);
     state.lastVisibleChatIds = collectVisibleChatDbIds(clean, chatMeta);
@@ -18680,64 +18837,71 @@ async function processRequestTurn(args) {
     );
     return pending;
   }
-  let tr = transition(state, result.reason);
-  if (tr.poolLimitExceeded) {
-    result = await reset('lorebook_pool_limit', result);
-    state = result.nextScopeState;
-    tr = transition(state, result.reason);
-  }
-
-  const prefix = state.frozenSentPrefix;
-  const preLen = state.frozenPreChat.length;
-  const oldPool = state.beforeLastTurn?.lorebookPool;
-  const pins = collectPinnedLorebookPoolMessages(oldPool, prefix);
-  if (pins.length > 0) {
-    prefix.splice(preLen, 0, ...pins);
-    if (cfg.debugLogging) {
-      cutoffDiag.poolRestoredCount = pins.length;
-      cutoffDiag.poolRestoredTok = historyTokens(pins);
+  const applyIsolatedState = async () => {
+    let tr = transition(state, result.reason);
+    if (tr.poolLimitExceeded) {
+      result = await reset('lorebook_pool_limit', result);
+      state = result.nextScopeState;
+      tr = transition(state, result.reason);
     }
-  }
 
-  const deferred = [];
-  if (tr.activeLorebookMsg) {
-    const target = findActiveTurn(clean, chatMessageIds, chatMeta)?.message;
-    if (canDefer(target, state)) {
-      const idx = prefix.findLastIndex(
-        (m, i) =>
-          i >= preLen &&
-          !isJevcacheSyntheticMessage(m) &&
-          m.memo === target.memo &&
-          m.content === target.content
-      );
-      if (idx >= preLen) deferred.push(...prefix.splice(idx, 1));
+    const prefix = state.frozenSentPrefix;
+    const preLen = state.frozenPreChat.length;
+    const oldPool = state.beforeLastTurn?.lorebookPool;
+    const pins = collectPinnedLorebookPoolMessages(oldPool, prefix);
+    if (pins.length > 0) {
+      prefix.splice(preLen, 0, ...pins);
+      if (cfg.debugLogging) {
+        cutoffDiag.poolRestoredCount = pins.length;
+        cutoffDiag.poolRestoredTok = historyTokens(pins);
+      }
     }
-  }
-  if (tr.newlyPooledMsg) {
-    const index = isDeltaMessage(prefix.at(-1)) ? prefix.length - 1 : prefix.length;
-    prefix.splice(index, 0, tr.newlyPooledMsg);
-  }
 
-  state.lastUserDbHashes = collectVisibleUserDbHashes(clean, chatMeta);
-  state.lastVisibleChatIds = collectVisibleChatDbIds(clean, chatMeta);
-  syncRetainedChatCacheBreakpoints(
-    prefix,
-    preLen,
-    clean,
-    cleanPart,
-    tailSources,
-    preservedHiddenIdSet(state)
-  );
+    const deferred = [];
+    if (tr.activeLorebookMsg) {
+      const target = findActiveTurn(clean, chatMessageIds, chatMeta)?.message;
+      if (canDefer(target, state)) {
+        const idx = prefix.findLastIndex(
+          (m, i) =>
+            i >= preLen &&
+            !isJevcacheSyntheticMessage(m) &&
+            m.memo === target.memo &&
+            m.content === target.content
+        );
+        if (idx >= preLen) deferred.push(...prefix.splice(idx, 1));
+      }
+    }
+    if (tr.newlyPooledMsg) {
+      const index = isDeltaMessage(prefix.at(-1)) ? prefix.length - 1 : prefix.length;
+      prefix.splice(index, 0, tr.newlyPooledMsg);
+    }
 
-  Object.assign(state, {
-    lastLorebookSignature: signature,
-    insertPosition: position,
-    lorebookIsolatedBaseline: true,
-    lorebookIsolationVersion: LOREBOOK_ISOLATION_VERSION,
-    lorebookPool: tr.nextPool,
-    lastActiveLorebookMsg: tr.activeLorebookMsg,
-    lastDeferredTailMessages: deferred,
-  });
+    state.lastUserDbHashes = collectVisibleUserDbHashes(clean, chatMeta);
+    state.lastVisibleChatIds = collectVisibleChatDbIds(clean, chatMeta);
+    syncRetainedChatCacheBreakpoints(
+      prefix,
+      preLen,
+      clean,
+      cleanPart,
+      tailSources,
+      preservedHiddenIdSet(state)
+    );
+
+    Object.assign(state, {
+      lastLorebookSignature: signature,
+      insertPosition: position,
+      lorebookIsolatedBaseline: true,
+      lorebookIsolationVersion: LOREBOOK_ISOLATION_VERSION,
+      lorebookPool: tr.nextPool,
+      lastActiveLorebookMsg: tr.activeLorebookMsg,
+      lastDeferredTailMessages: deferred,
+    });
+    return tr;
+  };
+  let tr = await applyIsolatedState();
+  if (exceedsSaturatedHoldCeiling() && (await triggerProvisionalCutoffReset())) {
+    tr = await applyIsolatedState();
+  }
 
   const finished = finish();
   return {
@@ -19932,6 +20096,7 @@ async function processTurnCore({
     ...(Number.isFinite(workingPrev.historyTokenDelta)
       ? { historyTokenDelta: workingPrev.historyTokenDelta }
       : {}),
+    ...(historyBudgetContext?.saturatedOverheadHold ? { provisionalCutoffHold: true } : {}),
     lorebookPool: workingPrev.lorebookPool
       ? JSON.parse(JSON.stringify(workingPrev.lorebookPool))
       : null,
@@ -22178,8 +22343,14 @@ async function processTurnCore({
     protectedPrefixTok >= 120000 &&
     assembledWithDeltaTok <= graceBudget * 1.08 &&
     deltaExcessTok <= Math.min(500, deltaGraceCap);
+  const saturatedHoldTooLarge =
+    activeBudgetContext?.saturatedOverheadHold === true &&
+    Number.isFinite(graceBudget) &&
+    graceBudget > 0 &&
+    assembledWithDeltaTok > graceBudget * 1.10;
   const allowOneShotDeltaGrace =
     Boolean(deltaText) &&
+    !saturatedHoldTooLarge &&
     deltaExcessTok > 0 &&
     maxDeltaTokens >= 16000 &&
     !nextLedger.deltaGracePending &&
@@ -22220,13 +22391,20 @@ async function processTurnCore({
   const finalizedJev = finalizeJevTracker(jevTracker);
 
   // Check if adding this delta would cross the break-even token ceiling right now.
-  if (deltaText && projectedDeltaTok > effectiveMaxDeltaTokens && !allowOneShotDeltaGrace) {
+  if (
+    saturatedHoldTooLarge ||
+    (deltaText && projectedDeltaTok > effectiveMaxDeltaTokens && !allowOneShotDeltaGrace)
+  ) {
+    const rebaseReason =
+      deltaText && projectedDeltaTok > effectiveMaxDeltaTokens && !allowOneShotDeltaGrace
+        ? 'delta_tokens_limit_projected'
+        : 'saturated_hold_assembled_limit';
     const fresh = buildResetState(
       scopeKey,
       rawList,
       chatMessageIds,
       nowMs,
-      'delta_tokens_limit_projected',
+      rebaseReason,
       workingPrev,
       nextBlueprint,
       chatMeta,
@@ -22242,7 +22420,7 @@ async function processTurnCore({
     delete diag.newlyDynamicFrozen;
     return {
       outcome: 'auto_rebase',
-      reason: 'delta_tokens_limit_projected',
+      reason: rebaseReason,
       messages: assembleBaselineMessages(fresh),
       nextScopeState: fresh,
       prefixPreserved: false,
@@ -25923,6 +26101,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
   let uiProvider = null;
   let uiCustomUrlDraft = null;
   let uiCustomModelDraft = null;
+  let uiTimeoutDraft = null;
   const uiKeyDrafts = {};
 
   function ensureStyles() {
@@ -26370,6 +26549,12 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
       apiProvider: selectedProvider,
       customApiUrl: uiCustomUrlDraft !== null ? uiCustomUrlDraft : settings.customApiUrl || '',
       customModel: uiCustomModelDraft !== null ? uiCustomModelDraft : settings.customModel || '',
+      timeoutMs:
+        uiTimeoutDraft === null
+          ? settings.timeoutMs
+          : uiTimeoutDraft === ''
+            ? undefined
+            : uiTimeoutDraft,
     };
     const getKeyValue = (provider) =>
       Object.prototype.hasOwnProperty.call(uiKeyDrafts, provider)
@@ -26669,6 +26854,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
               const enteredKey = keyInput.value.trim();
               const testedCustomUrl = String(draft.customApiUrl || '').trim();
               const testedCustomModel = String(draft.customModel || '').trim();
+              const testedTimeoutMs = draft.timeoutMs;
               const startSaveEpoch = saveMutationEpoch;
               uiKeyDrafts[targetProvider] = keyInput.value;
               uiProvider = targetProvider;
@@ -26676,6 +26862,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 uiCustomUrlDraft = draft.customApiUrl;
                 uiCustomModelDraft = draft.customModel;
               }
+              uiTimeoutDraft = testedTimeoutMs === undefined ? '' : testedTimeoutMs;
               testingConnection = true;
               setStatus('', `${meta.label} 연결을 확인하고 있습니다…`);
               await render();
@@ -26689,6 +26876,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                   pinnedModel: draft.pinnedModel,
                   customApiUrl: draft.customApiUrl,
                   customModel: draft.customModel,
+                  timeoutMs: testedTimeoutMs,
                 });
                 if (res.ok) {
                   const [latestSettings, latestSavedKeyRaw] = await Promise.all([
@@ -26711,15 +26899,33 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                     targetProvider === 'custom' &&
                     (testedCustomUrl !== String(latestSettings.customApiUrl || '').trim() ||
                       testedCustomModel !== String(latestSettings.customModel || '').trim());
-                  const hasUnsavedConfig = isProviderUnsaved || isKeyUnsaved || isCustomUnsaved;
+                  const effectiveTestedTimeoutMs = normalizeSettings({
+                    settingsVersion: DEFAULT_SETTINGS.settingsVersion,
+                    timeoutMs: testedTimeoutMs,
+                  }).timeoutMs;
+                  const latestSavedTimeoutMs = normalizeSettings({
+                    settingsVersion: DEFAULT_SETTINGS.settingsVersion,
+                    timeoutMs: latestSettings.timeoutMs,
+                  }).timeoutMs;
+                  const isTimeoutUnsaved = effectiveTestedTimeoutMs !== latestSavedTimeoutMs;
+                  const hasUnsavedConfig =
+                    isProviderUnsaved || isKeyUnsaved || isCustomUnsaved || isTimeoutUnsaved;
                   if (saveMutationEpoch !== startSaveEpoch && hasUnsavedConfig) {
                     return;
                   }
                   const saveReminder = !hasUnsavedConfig
                     ? ''
-                    : usedSavedKeyFallback && isProviderUnsaved && !isKeyUnsaved
-                      ? ` · 저장된 키로 연결되었으나 공급자 선택은 아직 저장되지 않았습니다 — 아래 '설정 저장' 버튼을 눌러 적용하세요 (빈 입력창에서 '${meta.saveButtonText}'을 누르면 저장된 키가 삭제됩니다).`
-                      : ` · 아직 저장되지 않았습니다 — '${meta.saveButtonText}' 버튼을 눌러야 실제 요청에 적용됩니다.`;
+                    : isKeyUnsaved && isTimeoutUnsaved
+                      ? ` · 아직 저장되지 않았습니다 — '${meta.saveButtonText}'과 아래 '설정 저장' 버튼을 모두 눌러야 API 키와 타임아웃이 실제 요청에 적용됩니다.`
+                      : !isKeyUnsaved && isTimeoutUnsaved
+                        ? usedSavedKeyFallback
+                          ? isProviderUnsaved
+                            ? ` · 저장된 키로 연결되었으나 공급자 선택과 타임아웃은 아직 저장되지 않았습니다 — 아래 '설정 저장' 버튼을 눌러 적용하세요 (빈 입력창에서 '${meta.saveButtonText}'을 누르면 저장된 키가 삭제됩니다).`
+                            : ` · 저장된 키로 연결되었으나 타임아웃 변경은 아직 저장되지 않았습니다 — 아래 '설정 저장' 버튼을 눌러 적용하세요 (빈 입력창에서 '${meta.saveButtonText}'을 누르면 저장된 키가 삭제됩니다).`
+                          : ` · 타임아웃 등 설정 변경이 아직 저장되지 않았습니다 — 아래 '설정 저장' 버튼을 눌러야 실제 요청에 적용됩니다.`
+                        : usedSavedKeyFallback && isProviderUnsaved && !isKeyUnsaved
+                          ? ` · 저장된 키로 연결되었으나 공급자 선택은 아직 저장되지 않았습니다 — 아래 '설정 저장' 버튼을 눌러 적용하세요 (빈 입력창에서 '${meta.saveButtonText}'을 누르면 저장된 키가 삭제됩니다).`
+                          : ` · 아직 저장되지 않았습니다 — '${meta.saveButtonText}' 버튼을 눌러야 실제 요청에 적용됩니다.`;
                   const costOrTok =
                     targetProvider === 'custom' && !(res.usage?.costUsd > 0)
                       ? `입력 ${res.usage?.inputTokens || 0} tok`
@@ -27084,16 +27290,18 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
         el('summary', { text: '고급 설정 (판단 모델 타임아웃 및 신뢰도 임계값)' }),
         el('div', { className: 'jc-grid', style: 'margin-top: 10px;' }, [
           el('div', { className: 'jc-field' }, [
-            el('label', { text: '요청 타임아웃 (ms · 로컬 Ollama/커스텀 프로바이더는 6000~10000 권장)' }),
+            el('label', { text: '요청 타임아웃 (ms · 기본 10000, 로컬/커스텀 프로바이더 안정성 확보)' }),
             el('input', {
               className: 'jc-input',
               type: 'number',
               min: 1000,
               max: 30000,
               step: 500,
-              value: draft.timeoutMs,
+              value: draft.timeoutMs ?? '',
               onInput: (e) => {
-                draft.timeoutMs = parseOptNum(e.target.value);
+                const rawVal = String(e.target.value ?? '');
+                draft.timeoutMs = parseOptNum(rawVal);
+                uiTimeoutDraft = rawVal.trim() === '' ? '' : draft.timeoutMs;
               },
             }),
           ]),
@@ -27187,6 +27395,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 uiProvider = resolveApiProvider(draft);
                 uiCustomUrlDraft = null;
                 uiCustomModelDraft = null;
+                uiTimeoutDraft = null;
                 saveMutationEpoch += 1;
                 setStatus('ok', '설정을 저장했습니다.');
               }
@@ -27232,6 +27441,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 uiProvider = apiProvider;
                 uiCustomUrlDraft = null;
                 uiCustomModelDraft = null;
+                uiTimeoutDraft = null;
                 setStatus(
                   'ok',
                   '300K 입력 · 60K 출력 추천 설정으로 초기화했습니다. (TTL 1시간 · 델타 28k · 최대 24턴 · 로어북 풀 64k, API 키·프로바이더 유지)'
@@ -27252,6 +27462,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 uiProvider = DEFAULT_SETTINGS.apiProvider;
                 uiCustomUrlDraft = null;
                 uiCustomModelDraft = null;
+                uiTimeoutDraft = null;
                 setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
               }
               await render();
@@ -27569,6 +27780,7 @@ const EXPECTED_AUTO_REBASE_REASONS = new Set([
   'history_cutoff',
   'delta_tokens_limit',
   'delta_tokens_limit_projected',
+  'saturated_hold_assembled_limit',
   'frozen_turns_limit',
   'lorebook_pool_limit',
   'past_chat_deleted',

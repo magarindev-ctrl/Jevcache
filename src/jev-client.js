@@ -1,4 +1,5 @@
 import {
+  DEFAULT_SETTINGS,
   DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS,
   OPENROUTER_DECISIONS_URL,
   TYPESAFE_SYSTEMONE_URL,
@@ -267,7 +268,7 @@ export async function callJevDecisions({
   model,
   state,
   questions,
-  timeoutMs = 4000,
+  timeoutMs = DEFAULT_SETTINGS.timeoutMs,
   fetchFn = null,
   api = null,
 }) {
@@ -673,7 +674,7 @@ export async function evaluateHunksWithJev({
       model: payload.model,
       state: payload.state,
       questions: payload.questions,
-      timeoutMs: settings?.timeoutMs ?? 4000,
+      timeoutMs: settings?.timeoutMs ?? DEFAULT_SETTINGS.timeoutMs,
       fetchFn,
       api,
     }).then((res) => ({ batch, res }));
@@ -1045,7 +1046,7 @@ export async function evaluateTailLayoutWithJev({
     model: payload.model,
     state: payload.state,
     questions: payload.questions,
-    timeoutMs: settings?.timeoutMs ?? 4000,
+    timeoutMs: settings?.timeoutMs ?? DEFAULT_SETTINGS.timeoutMs,
     fetchFn,
     api,
   });
@@ -1302,7 +1303,7 @@ export async function evaluateTailRefinementWithJev({
     model: payload.model,
     state: payload.state,
     questions: payload.questions,
-    timeoutMs: settings?.timeoutMs ?? 4000,
+    timeoutMs: settings?.timeoutMs ?? DEFAULT_SETTINGS.timeoutMs,
     fetchFn,
     api,
   });
@@ -1351,10 +1352,11 @@ export async function testJevConnection({ apiKey, settings, fetchFn = null, api 
       : provider === 'custom'
         ? 'Jevcache Custom System One API connectivity check'
         : 'Jevcache OpenRouter connectivity check';
+  const baseTimeout = settings?.timeoutMs || DEFAULT_SETTINGS.timeoutMs;
   const defaultTimeout =
     provider === 'custom'
-      ? Math.min(15000, Math.max(5000, settings?.timeoutMs || 4000))
-      : Math.min(8000, Math.max(3000, settings?.timeoutMs || 4000));
+      ? Math.min(15000, Math.max(5000, baseTimeout))
+      : Math.min(15000, Math.max(3000, baseTimeout));
   return callJevDecisions({
     apiKey,
     provider,

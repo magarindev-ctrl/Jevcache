@@ -1480,5 +1480,125 @@ test('v0.7.6-P2-3: evaluateTailLayoutWithJev and evaluateTailRefinementWithJev f
   assert.equal(refFail.batchQuestions, expectedRefQuestions);
 });
 
+test('v0.7.25-B2: all Jev client entry points default to 10000ms and testJevConnection clamps cleanly', async (t) => {
+  const realSetTimeout = globalThis.setTimeout;
+  const recordedTimeouts = [];
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    recordedTimeouts.push(ms);
+    const tId = realSetTimeout(fn, 60_000, ...args);
+    tId?.unref?.();
+    return tId;
+  };
+  t.after(() => {
+    globalThis.setTimeout = realSetTimeout;
+  });
+
+  const okFetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-type': 'application/json' }),
+    json: async () => ({ answers: { ready: { type: 'noul', noul: 'true' } }, usage: { prompt_tokens: 1, completion_tokens: 1 } }),
+    text: async () => JSON.stringify({ answers: { ready: { type: 'noul', noul: 'true' } }, usage: { prompt_tokens: 1, completion_tokens: 1 } }),
+  });
+
+  // 1) callJevDecisions default timeoutMs = 10000
+  recordedTimeouts.length = 0;
+  await callJevDecisions({
+    apiKey: 'sk-or-v1-test',
+    provider: 'openrouter',
+    model: DEFAULT_JEV_MODEL,
+    state: { s: 'ok' },
+    questions: { ready: { type: 'noul', instructions: 'ok?', criteria: { true: 'y', false: 'n' } } },
+    fetchFn: okFetch,
+  });
+  assert.deepEqual(recordedTimeouts, [10000]);
+
+  // 2) evaluateHunksWithJev default timeoutMs = 10000
+  recordedTimeouts.length = 0;
+  await evaluateHunksWithJev({
+    apiKey: 'sk-or-v1-test',
+    settings: { apiProvider: 'openrouter' },
+    hunks: [
+      {
+        id: 'h0',
+        changeKind: 'modified',
+        messageIndex: 0,
+        role: 'system',
+        beforeText: 'HP: 100',
+        afterText: 'HP: 90',
+        contextBefore: '',
+        contextAfter: '',
+        prefixShare: 0.1,
+        candidates: [{ level: 'L0_line', text: 'HP: 90', description: 'line' }],
+      },
+    ],
+    fetchFn: okFetch,
+  });
+  assert.deepEqual(recordedTimeouts, [10000]);
+
+  // 3) evaluateTailLayoutWithJev default timeoutMs = 10000
+  recordedTimeouts.length = 0;
+  await evaluateTailLayoutWithJev({
+    apiKey: 'sk-or-v1-test',
+    settings: { apiProvider: 'openrouter' },
+    candidateSlots: [
+      {
+        negOffset: 1,
+        slotIdx: 0,
+        role: 'system',
+        isStatic: true,
+        estimatedTokens: 1200,
+        preview: 'Status block',
+      },
+    ],
+    contextInfo: { totalMessages: 10, preChatCount: 2 },
+    fetchFn: okFetch,
+  });
+  assert.deepEqual(recordedTimeouts, [10000]);
+
+  // 4) evaluateTailRefinementWithJev default timeoutMs = 10000
+  recordedTimeouts.length = 0;
+  await evaluateTailRefinementWithJev({
+    apiKey: 'sk-or-v1-test',
+    settings: { apiProvider: 'openrouter' },
+    candidates: [
+      {
+        id: 'r0',
+        hunkId: 'h0',
+        sourceCategory: 'memory_summary',
+        tokens: 600,
+        preview: 'Summary update',
+      },
+    ],
+    tailContext: { keptTailTokens: 2000, deltaTokens: 1000 },
+    fetchFn: okFetch,
+  });
+  assert.deepEqual(recordedTimeouts, [10000]);
+
+  // 5) testJevConnection default = 10000 across all 3 providers, upper clamp = 15000, custom floor = 5000
+  for (const [provider, timeoutMs, expected] of [
+    ['openrouter', undefined, 10000],
+    ['typesafe', undefined, 10000],
+    ['custom', undefined, 10000],
+    ['openrouter', 20000, 15000],
+    ['typesafe', 20000, 15000],
+    ['custom', 20000, 15000],
+    ['custom', 2000, 5000],
+    ['openrouter', 2000, 3000],
+  ]) {
+    recordedTimeouts.length = 0;
+    await testJevConnection({
+      apiKey: 'sk-test',
+      settings: {
+        apiProvider: provider,
+        ...(provider === 'custom' ? { customApiUrl: 'http://localhost:11434', customModel: 'clef' } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      },
+      fetchFn: okFetch,
+    });
+    assert.deepEqual(recordedTimeouts, [expected], `provider=${provider} timeoutMs=${timeoutMs}`);
+  }
+});
+
 
 

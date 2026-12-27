@@ -46,6 +46,7 @@ const EXPECTED_AUTO_REBASE_REASONS = new Set([
   'history_cutoff',
   'delta_tokens_limit',
   'delta_tokens_limit_projected',
+  'saturated_hold_assembled_limit',
   'frozen_turns_limit',
   'lorebook_pool_limit',
   'past_chat_deleted',

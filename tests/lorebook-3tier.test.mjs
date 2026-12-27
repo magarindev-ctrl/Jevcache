@@ -4,9 +4,11 @@ import {
   ACTIVE_LOREBOOK_MSG_NAME,
   DEFAULT_SETTINGS,
   LOREBOOK_POOL_MSG_NAME,
+  RECOMMENDED_300K_SETTINGS,
   estimateTokens,
   normalizeSettings,
 } from '../src/config.js';
+import { createStorage } from '../src/storage.js';
 import {
   normalizeLorebookEntry,
   collectDynamicLorebookCatalog,
@@ -2820,7 +2822,7 @@ test('v0.6.12: migrate only legacy pool defaults and 300K presets', () => {
       maxLorebookPoolTokens: tokens,
       maxLorebookPoolEntries: entries,
     });
-    assert.equal(cfg.settingsVersion, 3);
+    assert.equal(cfg.settingsVersion, 4);
     assert.equal(cfg.lorebookPoolEnabled, false);
     assert.equal(cfg.implicitTtlSeconds, 600);
     assert.deepEqual(
@@ -3265,4 +3267,60 @@ test('Stage 1-B: debugLogging emits poolRestoredCount and poolRestoredTok when p
   assert.equal(r3.outcome, 'fast_path');
   assert.equal(r3.diag.poolRestoredCount, 1);
   assert.ok(r3.diag.poolRestoredTok > 0);
+});
+
+test('v0.7.25-B2: settingsVersion 4 migrates legacy default 4000ms timeout to 10000ms while preserving custom and v4 values', async () => {
+  assert.equal(DEFAULT_SETTINGS.settingsVersion, 4);
+  assert.equal(DEFAULT_SETTINGS.timeoutMs, 10000);
+  assert.equal(RECOMMENDED_300K_SETTINGS.timeoutMs, 10000);
+
+  const cases = [
+    // [version, inputTimeoutMs, expectedTimeoutMs]
+    [undefined, undefined, 10000],
+    [undefined, 4000, 10000],
+    [undefined, '4000', 10000],
+    [undefined, 6500, 6500],
+    [undefined, null, 10000],
+    [undefined, '', 10000],
+    [undefined, 0, 1000],
+    [undefined, 31000, 30000],
+    [3, undefined, 10000],
+    [3, 4000, 10000],
+    [3, '4000', 10000],
+    [3, 6500, 6500],
+    [3, null, 10000],
+    [3, '', 10000],
+    [3, 0, 1000],
+    [3, 31000, 30000],
+    [4, undefined, 10000],
+    [4, 4000, 4000],
+    [4, '4000', 4000],
+    [4, null, 10000],
+    [4, '', 10000],
+    [4, 0, 1000],
+    [4, 31000, 30000],
+    [5, 4000, 4000],
+  ];
+  for (const [version, timeoutMs, expected] of cases) {
+    const raw = {
+      ...(version !== undefined ? { settingsVersion: version } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    };
+    const cfg = normalizeSettings(raw);
+    assert.equal(cfg.settingsVersion, 4);
+    assert.equal(cfg.timeoutMs, expected, `version=${version} timeoutMs=${String(timeoutMs)}`);
+    assert.deepEqual(normalizeSettings(cfg), cfg, 'normalizeSettings must be idempotent');
+  }
+
+  // Persistence round-trip: legacy load migrates to 10000; explicit v4 4000 survives save/reload
+  const storage = createStorage(null);
+  await storage.saveSettings({ settingsVersion: 3, timeoutMs: 4000 });
+  const reloadedMigrated = await storage.getSettings();
+  assert.equal(reloadedMigrated.settingsVersion, 4);
+  assert.equal(reloadedMigrated.timeoutMs, 10000);
+
+  await storage.saveSettings({ settingsVersion: 4, timeoutMs: 4000 });
+  const reloadedExplicit = await storage.getSettings();
+  assert.equal(reloadedExplicit.settingsVersion, 4);
+  assert.equal(reloadedExplicit.timeoutMs, 4000);
 });

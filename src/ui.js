@@ -11,6 +11,7 @@ import {
   HISTORY_CUTOFF_MIN_KEEP_MAX,
   getDefaultModelForProvider,
   normalizeCustomApiUrl,
+  normalizeSettings,
   resolveApiProvider,
   resolveModelSlug,
 } from './config.js';
@@ -191,6 +192,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
   let uiProvider = null;
   let uiCustomUrlDraft = null;
   let uiCustomModelDraft = null;
+  let uiTimeoutDraft = null;
   const uiKeyDrafts = {};
 
   function ensureStyles() {
@@ -638,6 +640,12 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
       apiProvider: selectedProvider,
       customApiUrl: uiCustomUrlDraft !== null ? uiCustomUrlDraft : settings.customApiUrl || '',
       customModel: uiCustomModelDraft !== null ? uiCustomModelDraft : settings.customModel || '',
+      timeoutMs:
+        uiTimeoutDraft === null
+          ? settings.timeoutMs
+          : uiTimeoutDraft === ''
+            ? undefined
+            : uiTimeoutDraft,
     };
     const getKeyValue = (provider) =>
       Object.prototype.hasOwnProperty.call(uiKeyDrafts, provider)
@@ -937,6 +945,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
               const enteredKey = keyInput.value.trim();
               const testedCustomUrl = String(draft.customApiUrl || '').trim();
               const testedCustomModel = String(draft.customModel || '').trim();
+              const testedTimeoutMs = draft.timeoutMs;
               const startSaveEpoch = saveMutationEpoch;
               uiKeyDrafts[targetProvider] = keyInput.value;
               uiProvider = targetProvider;
@@ -944,6 +953,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 uiCustomUrlDraft = draft.customApiUrl;
                 uiCustomModelDraft = draft.customModel;
               }
+              uiTimeoutDraft = testedTimeoutMs === undefined ? '' : testedTimeoutMs;
               testingConnection = true;
               setStatus('', `${meta.label} 연결을 확인하고 있습니다…`);
               await render();
@@ -957,6 +967,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                   pinnedModel: draft.pinnedModel,
                   customApiUrl: draft.customApiUrl,
                   customModel: draft.customModel,
+                  timeoutMs: testedTimeoutMs,
                 });
                 if (res.ok) {
                   const [latestSettings, latestSavedKeyRaw] = await Promise.all([
@@ -979,15 +990,33 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                     targetProvider === 'custom' &&
                     (testedCustomUrl !== String(latestSettings.customApiUrl || '').trim() ||
                       testedCustomModel !== String(latestSettings.customModel || '').trim());
-                  const hasUnsavedConfig = isProviderUnsaved || isKeyUnsaved || isCustomUnsaved;
+                  const effectiveTestedTimeoutMs = normalizeSettings({
+                    settingsVersion: DEFAULT_SETTINGS.settingsVersion,
+                    timeoutMs: testedTimeoutMs,
+                  }).timeoutMs;
+                  const latestSavedTimeoutMs = normalizeSettings({
+                    settingsVersion: DEFAULT_SETTINGS.settingsVersion,
+                    timeoutMs: latestSettings.timeoutMs,
+                  }).timeoutMs;
+                  const isTimeoutUnsaved = effectiveTestedTimeoutMs !== latestSavedTimeoutMs;
+                  const hasUnsavedConfig =
+                    isProviderUnsaved || isKeyUnsaved || isCustomUnsaved || isTimeoutUnsaved;
                   if (saveMutationEpoch !== startSaveEpoch && hasUnsavedConfig) {
                     return;
                   }
                   const saveReminder = !hasUnsavedConfig
                     ? ''
-                    : usedSavedKeyFallback && isProviderUnsaved && !isKeyUnsaved
-                      ? ` · 저장된 키로 연결되었으나 공급자 선택은 아직 저장되지 않았습니다 — 아래 '설정 저장' 버튼을 눌러 적용하세요 (빈 입력창에서 '${meta.saveButtonText}'을 누르면 저장된 키가 삭제됩니다).`
-                      : ` · 아직 저장되지 않았습니다 — '${meta.saveButtonText}' 버튼을 눌러야 실제 요청에 적용됩니다.`;
+                    : isKeyUnsaved && isTimeoutUnsaved
+                      ? ` · 아직 저장되지 않았습니다 — '${meta.saveButtonText}'과 아래 '설정 저장' 버튼을 모두 눌러야 API 키와 타임아웃이 실제 요청에 적용됩니다.`
+                      : !isKeyUnsaved && isTimeoutUnsaved
+                        ? usedSavedKeyFallback
+                          ? isProviderUnsaved
+                            ? ` · 저장된 키로 연결되었으나 공급자 선택과 타임아웃은 아직 저장되지 않았습니다 — 아래 '설정 저장' 버튼을 눌러 적용하세요 (빈 입력창에서 '${meta.saveButtonText}'을 누르면 저장된 키가 삭제됩니다).`
+                            : ` · 저장된 키로 연결되었으나 타임아웃 변경은 아직 저장되지 않았습니다 — 아래 '설정 저장' 버튼을 눌러 적용하세요 (빈 입력창에서 '${meta.saveButtonText}'을 누르면 저장된 키가 삭제됩니다).`
+                          : ` · 타임아웃 등 설정 변경이 아직 저장되지 않았습니다 — 아래 '설정 저장' 버튼을 눌러야 실제 요청에 적용됩니다.`
+                        : usedSavedKeyFallback && isProviderUnsaved && !isKeyUnsaved
+                          ? ` · 저장된 키로 연결되었으나 공급자 선택은 아직 저장되지 않았습니다 — 아래 '설정 저장' 버튼을 눌러 적용하세요 (빈 입력창에서 '${meta.saveButtonText}'을 누르면 저장된 키가 삭제됩니다).`
+                          : ` · 아직 저장되지 않았습니다 — '${meta.saveButtonText}' 버튼을 눌러야 실제 요청에 적용됩니다.`;
                   const costOrTok =
                     targetProvider === 'custom' && !(res.usage?.costUsd > 0)
                       ? `입력 ${res.usage?.inputTokens || 0} tok`
@@ -1352,16 +1381,18 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
         el('summary', { text: '고급 설정 (판단 모델 타임아웃 및 신뢰도 임계값)' }),
         el('div', { className: 'jc-grid', style: 'margin-top: 10px;' }, [
           el('div', { className: 'jc-field' }, [
-            el('label', { text: '요청 타임아웃 (ms · 로컬 Ollama/커스텀 프로바이더는 6000~10000 권장)' }),
+            el('label', { text: '요청 타임아웃 (ms · 기본 10000, 로컬/커스텀 프로바이더 안정성 확보)' }),
             el('input', {
               className: 'jc-input',
               type: 'number',
               min: 1000,
               max: 30000,
               step: 500,
-              value: draft.timeoutMs,
+              value: draft.timeoutMs ?? '',
               onInput: (e) => {
-                draft.timeoutMs = parseOptNum(e.target.value);
+                const rawVal = String(e.target.value ?? '');
+                draft.timeoutMs = parseOptNum(rawVal);
+                uiTimeoutDraft = rawVal.trim() === '' ? '' : draft.timeoutMs;
               },
             }),
           ]),
@@ -1455,6 +1486,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 uiProvider = resolveApiProvider(draft);
                 uiCustomUrlDraft = null;
                 uiCustomModelDraft = null;
+                uiTimeoutDraft = null;
                 saveMutationEpoch += 1;
                 setStatus('ok', '설정을 저장했습니다.');
               }
@@ -1500,6 +1532,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 uiProvider = apiProvider;
                 uiCustomUrlDraft = null;
                 uiCustomModelDraft = null;
+                uiTimeoutDraft = null;
                 setStatus(
                   'ok',
                   '300K 입력 · 60K 출력 추천 설정으로 초기화했습니다. (TTL 1시간 · 델타 28k · 최대 24턴 · 로어북 풀 64k, API 키·프로바이더 유지)'
@@ -1520,6 +1553,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                 uiProvider = DEFAULT_SETTINGS.apiProvider;
                 uiCustomUrlDraft = null;
                 uiCustomModelDraft = null;
+                uiTimeoutDraft = null;
                 setStatus('warn', '설정을 기본값으로 복원했습니다. (API 키는 유지됩니다)');
               }
               await render();

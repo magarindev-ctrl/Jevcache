@@ -1426,6 +1426,7 @@ const ROUTINE_RESET_REASONS = new Set([
   'delta_tokens_limit',
   'frozen_turns_limit',
   'delta_tokens_limit_projected',
+  'saturated_hold_assembled_limit',
   'promotion_mode_changed',
   'tail_optimization_toggled',
   'hook_order_stabilized',
@@ -4570,7 +4571,7 @@ export async function processRequestTurn(args) {
     scanDiag: catalogDiag,
   });
   const originalHash = rawMessagesHash(raw);
-  const view = projectHistory(
+  let view = projectHistory(
     ext.strippedMessages,
     raw,
     prev,
@@ -4580,9 +4581,76 @@ export async function processRequestTurn(args) {
     ready && cfg.historyCutoffEnabled !== false,
     originalHash,
     Boolean(cfg.debugLogging),
-    cfg.historyCutoffMinKeepMessages
+    cfg.historyCutoffMinKeepMessages,
+    cfg.maxDeltaTokens ?? DEFAULT_SETTINGS.maxDeltaTokens
   );
-  const { clean } = view;
+  if (
+    prev &&
+    originalHash !== prev.lastRawHash &&
+    view.state.historyCutoff &&
+    !view.changed &&
+    !view.saturatedOverheadHold &&
+    prev.beforeLastTurn?.provisionalCutoffHold === true &&
+    prev.beforeLastTurn.ledger &&
+    detectReroll(view.clean, prev, chatMessageIds, chatMeta).isReroll
+  ) {
+    const blt = prev.beforeLastTurn;
+    const rerollPrev = {
+      ...prev,
+      historyTokenDelta: blt.historyTokenDelta,
+      ledger: blt.ledger,
+      lastRawMessages: blt.lastRawMessages,
+      lastRawHash: blt.lastRawHash,
+      lastActiveUserId: blt.lastActiveUserId,
+      lastActiveUserHash: blt.lastActiveUserHash,
+      lastStoreMessageCount: blt.lastStoreMessageCount,
+      detectedPostCount: blt.detectedPostCount,
+      preservedHiddenUsers: blt.preservedHiddenUsers,
+    };
+    const rerollView = projectHistory(
+      ext.strippedMessages,
+      raw,
+      rerollPrev,
+      chatMessageIds,
+      chatMeta,
+      args.hostContextBudget,
+      ready && cfg.historyCutoffEnabled !== false,
+      originalHash,
+      Boolean(cfg.debugLogging),
+      cfg.historyCutoffMinKeepMessages,
+      cfg.maxDeltaTokens ?? DEFAULT_SETTINGS.maxDeltaTokens
+    );
+    if (rerollView.changed) {
+      view = rerollView;
+    } else if (rerollView.state.historyCutoff) {
+      const rerollResolver =
+        typeof rerollView.resolveProvisionalCutoff === 'function'
+          ? rerollView.resolveProvisionalCutoff
+          : () => {
+              const forced = projectHistory(
+                ext.strippedMessages,
+                raw,
+                rerollPrev,
+                chatMessageIds,
+                chatMeta,
+                args.hostContextBudget,
+                ready && cfg.historyCutoffEnabled !== false,
+                originalHash,
+                Boolean(cfg.debugLogging),
+                cfg.historyCutoffMinKeepMessages,
+                cfg.maxDeltaTokens ?? DEFAULT_SETTINGS.maxDeltaTokens,
+                true
+              );
+              return forced.changed ? forced : null;
+            };
+      view = {
+        ...view,
+        saturatedOverheadHold: true,
+        resolveProvisionalCutoff: rerollResolver,
+      };
+    }
+  }
+  let { clean } = view;
   const position = cfg.insertPosition || DEFAULT_SETTINGS.insertPosition;
   const pool = prev?.lorebookPool;
   const lbPool = cfg.debugLogging && isolated ? {} : null;
@@ -4817,6 +4885,7 @@ export async function processRequestTurn(args) {
           historyBudget: args.hostContextBudget,
           reactiveOnly: Boolean(view.state.historyBudgetReactiveOnly),
           historyCutoffActive: Boolean(view.state.historyCutoff),
+          saturatedOverheadHold: Boolean(view.saturatedOverheadHold),
           sourceTokens: view.sourceTokens,
           projectedContextTokens: view.sourceTokens + (prev?.historyTokenDelta || 0),
         }
@@ -4843,6 +4912,20 @@ export async function processRequestTurn(args) {
 
   if (result.outcome === 'pool_limit_early_exit') {
     result = await reset('lorebook_pool_limit');
+  }
+  if (
+    view.saturatedOverheadHold &&
+    typeof view.resolveProvisionalCutoff === 'function' &&
+    result.outcome === 'auto_rebase' &&
+    (result.reason === 'delta_tokens_limit_projected' ||
+      result.reason === 'saturated_hold_assembled_limit')
+  ) {
+    const resolved = view.resolveProvisionalCutoff();
+    if (resolved?.changed) {
+      view = resolved;
+      clean = view.clean;
+      result = await reset('history_cutoff', result);
+    }
   }
 
   if (
@@ -4946,9 +5029,9 @@ export async function processRequestTurn(args) {
   }
 
   let state = result.nextScopeState;
-  const cleanPart = partitionMessages(clean, chatMessageIds, chatMeta);
+  let cleanPart = partitionMessages(clean, chatMessageIds, chatMeta);
   const tailSources = cfg.debugLogging ? new Map() : null;
-  const cutoffDiag = {
+  const buildCutoffDiag = () => ({
     ...(args.hostContextBudget ? { historyBudget: args.hostContextBudget } : {}),
     ...(view.state.historyBudgetReactiveOnly ? { historyBudgetReactiveOnly: true } : {}),
     ...(view.state.historyCutoff ? { historyCutoffActive: true } : {}),
@@ -4967,6 +5050,35 @@ export async function processRequestTurn(args) {
       view.cutoffDiag?.stop === 'budget_not_reached')
       ? { cutoffDiag: view.cutoffDiag }
       : {}),
+  });
+  let cutoffDiag = buildCutoffDiag();
+  const exceedsSaturatedHoldCeiling = () =>
+    Boolean(
+      view.saturatedOverheadHold &&
+        typeof view.resolveProvisionalCutoff === 'function' &&
+        result.outcome !== 'auto_rebase' &&
+        result.outcome !== 'fail_open' &&
+        Number.isFinite(args.hostContextBudget) &&
+        args.hostContextBudget > 0 &&
+        historyTokens(assembleBaselineMessages(state)) > args.hostContextBudget * 1.1
+    );
+  const triggerProvisionalCutoffReset = async () => {
+    const resolved = view.resolveProvisionalCutoff();
+    const advanced = Boolean(resolved?.changed);
+    if (advanced) {
+      view = resolved;
+      clean = view.clean;
+    }
+    pending = null;
+    if (lbPool) {
+      for (const k of Object.keys(lbPool)) delete lbPool[k];
+    }
+    if (tailSources) tailSources.clear();
+    result = await reset(advanced ? 'history_cutoff' : 'saturated_hold_assembled_limit', result);
+    state = result.nextScopeState;
+    cleanPart = partitionMessages(clean, chatMessageIds, chatMeta);
+    cutoffDiag = buildCutoffDiag();
+    return true;
   };
   const finish = () => {
     if (state.churnDemotedSlots) {
@@ -5163,6 +5275,9 @@ export async function processRequestTurn(args) {
       }
       return result;
     }
+    if (exceedsSaturatedHoldCeiling()) {
+      await triggerProvisionalCutoffReset();
+    }
     state.lorebookIsolatedBaseline = false;
     state.lastUserDbHashes = collectVisibleUserDbHashes(clean, chatMeta);
     state.lastVisibleChatIds = collectVisibleChatDbIds(clean, chatMeta);
@@ -5202,64 +5317,71 @@ export async function processRequestTurn(args) {
     );
     return pending;
   }
-  let tr = transition(state, result.reason);
-  if (tr.poolLimitExceeded) {
-    result = await reset('lorebook_pool_limit', result);
-    state = result.nextScopeState;
-    tr = transition(state, result.reason);
-  }
-
-  const prefix = state.frozenSentPrefix;
-  const preLen = state.frozenPreChat.length;
-  const oldPool = state.beforeLastTurn?.lorebookPool;
-  const pins = collectPinnedLorebookPoolMessages(oldPool, prefix);
-  if (pins.length > 0) {
-    prefix.splice(preLen, 0, ...pins);
-    if (cfg.debugLogging) {
-      cutoffDiag.poolRestoredCount = pins.length;
-      cutoffDiag.poolRestoredTok = historyTokens(pins);
+  const applyIsolatedState = async () => {
+    let tr = transition(state, result.reason);
+    if (tr.poolLimitExceeded) {
+      result = await reset('lorebook_pool_limit', result);
+      state = result.nextScopeState;
+      tr = transition(state, result.reason);
     }
-  }
 
-  const deferred = [];
-  if (tr.activeLorebookMsg) {
-    const target = findActiveTurn(clean, chatMessageIds, chatMeta)?.message;
-    if (canDefer(target, state)) {
-      const idx = prefix.findLastIndex(
-        (m, i) =>
-          i >= preLen &&
-          !isJevcacheSyntheticMessage(m) &&
-          m.memo === target.memo &&
-          m.content === target.content
-      );
-      if (idx >= preLen) deferred.push(...prefix.splice(idx, 1));
+    const prefix = state.frozenSentPrefix;
+    const preLen = state.frozenPreChat.length;
+    const oldPool = state.beforeLastTurn?.lorebookPool;
+    const pins = collectPinnedLorebookPoolMessages(oldPool, prefix);
+    if (pins.length > 0) {
+      prefix.splice(preLen, 0, ...pins);
+      if (cfg.debugLogging) {
+        cutoffDiag.poolRestoredCount = pins.length;
+        cutoffDiag.poolRestoredTok = historyTokens(pins);
+      }
     }
-  }
-  if (tr.newlyPooledMsg) {
-    const index = isDeltaMessage(prefix.at(-1)) ? prefix.length - 1 : prefix.length;
-    prefix.splice(index, 0, tr.newlyPooledMsg);
-  }
 
-  state.lastUserDbHashes = collectVisibleUserDbHashes(clean, chatMeta);
-  state.lastVisibleChatIds = collectVisibleChatDbIds(clean, chatMeta);
-  syncRetainedChatCacheBreakpoints(
-    prefix,
-    preLen,
-    clean,
-    cleanPart,
-    tailSources,
-    preservedHiddenIdSet(state)
-  );
+    const deferred = [];
+    if (tr.activeLorebookMsg) {
+      const target = findActiveTurn(clean, chatMessageIds, chatMeta)?.message;
+      if (canDefer(target, state)) {
+        const idx = prefix.findLastIndex(
+          (m, i) =>
+            i >= preLen &&
+            !isJevcacheSyntheticMessage(m) &&
+            m.memo === target.memo &&
+            m.content === target.content
+        );
+        if (idx >= preLen) deferred.push(...prefix.splice(idx, 1));
+      }
+    }
+    if (tr.newlyPooledMsg) {
+      const index = isDeltaMessage(prefix.at(-1)) ? prefix.length - 1 : prefix.length;
+      prefix.splice(index, 0, tr.newlyPooledMsg);
+    }
 
-  Object.assign(state, {
-    lastLorebookSignature: signature,
-    insertPosition: position,
-    lorebookIsolatedBaseline: true,
-    lorebookIsolationVersion: LOREBOOK_ISOLATION_VERSION,
-    lorebookPool: tr.nextPool,
-    lastActiveLorebookMsg: tr.activeLorebookMsg,
-    lastDeferredTailMessages: deferred,
-  });
+    state.lastUserDbHashes = collectVisibleUserDbHashes(clean, chatMeta);
+    state.lastVisibleChatIds = collectVisibleChatDbIds(clean, chatMeta);
+    syncRetainedChatCacheBreakpoints(
+      prefix,
+      preLen,
+      clean,
+      cleanPart,
+      tailSources,
+      preservedHiddenIdSet(state)
+    );
+
+    Object.assign(state, {
+      lastLorebookSignature: signature,
+      insertPosition: position,
+      lorebookIsolatedBaseline: true,
+      lorebookIsolationVersion: LOREBOOK_ISOLATION_VERSION,
+      lorebookPool: tr.nextPool,
+      lastActiveLorebookMsg: tr.activeLorebookMsg,
+      lastDeferredTailMessages: deferred,
+    });
+    return tr;
+  };
+  let tr = await applyIsolatedState();
+  if (exceedsSaturatedHoldCeiling() && (await triggerProvisionalCutoffReset())) {
+    tr = await applyIsolatedState();
+  }
 
   const finished = finish();
   return {
@@ -6454,6 +6576,7 @@ async function processTurnCore({
     ...(Number.isFinite(workingPrev.historyTokenDelta)
       ? { historyTokenDelta: workingPrev.historyTokenDelta }
       : {}),
+    ...(historyBudgetContext?.saturatedOverheadHold ? { provisionalCutoffHold: true } : {}),
     lorebookPool: workingPrev.lorebookPool
       ? JSON.parse(JSON.stringify(workingPrev.lorebookPool))
       : null,
@@ -8700,8 +8823,14 @@ async function processTurnCore({
     protectedPrefixTok >= 120000 &&
     assembledWithDeltaTok <= graceBudget * 1.08 &&
     deltaExcessTok <= Math.min(500, deltaGraceCap);
+  const saturatedHoldTooLarge =
+    activeBudgetContext?.saturatedOverheadHold === true &&
+    Number.isFinite(graceBudget) &&
+    graceBudget > 0 &&
+    assembledWithDeltaTok > graceBudget * 1.10;
   const allowOneShotDeltaGrace =
     Boolean(deltaText) &&
+    !saturatedHoldTooLarge &&
     deltaExcessTok > 0 &&
     maxDeltaTokens >= 16000 &&
     !nextLedger.deltaGracePending &&
@@ -8742,13 +8871,20 @@ async function processTurnCore({
   const finalizedJev = finalizeJevTracker(jevTracker);
 
   // Check if adding this delta would cross the break-even token ceiling right now.
-  if (deltaText && projectedDeltaTok > effectiveMaxDeltaTokens && !allowOneShotDeltaGrace) {
+  if (
+    saturatedHoldTooLarge ||
+    (deltaText && projectedDeltaTok > effectiveMaxDeltaTokens && !allowOneShotDeltaGrace)
+  ) {
+    const rebaseReason =
+      deltaText && projectedDeltaTok > effectiveMaxDeltaTokens && !allowOneShotDeltaGrace
+        ? 'delta_tokens_limit_projected'
+        : 'saturated_hold_assembled_limit';
     const fresh = buildResetState(
       scopeKey,
       rawList,
       chatMessageIds,
       nowMs,
-      'delta_tokens_limit_projected',
+      rebaseReason,
       workingPrev,
       nextBlueprint,
       chatMeta,
@@ -8764,7 +8900,7 @@ async function processTurnCore({
     delete diag.newlyDynamicFrozen;
     return {
       outcome: 'auto_rebase',
-      reason: 'delta_tokens_limit_projected',
+      reason: rebaseReason,
       messages: assembleBaselineMessages(fresh),
       nextScopeState: fresh,
       prefixPreserved: false,

@@ -3744,7 +3744,9 @@ export function projectHistory(
   enabled,
   hash,
   debug = false,
-  minKeepMessages = HISTORY_CUTOFF_MIN_KEEP_MESSAGES
+  minKeepMessages = HISTORY_CUTOFF_MIN_KEEP_MESSAGES,
+  maxDeltaTokens = null,
+  forceCutoff = false
 ) {
   const old = prev?.historyCutoff ?? null;
   const prior = prev?.lastRawMessages || [];
@@ -4188,21 +4190,22 @@ export function projectHistory(
   if (chapters && !slide) return keep(diag(slideStop || 'no_slide', slideShift, slideRewritten));
 
   let projected = 0;
+  let overhead = 0;
   let keptSourceTokens = rawSize;
   if (!slide) {
-    const overhead = Number(prev?.historyTokenDelta) || 0;
+    overhead = Number(prev?.historyTokenDelta) || 0;
     const stopReason =
       slideStop || (!budget ? 'no_budget' : reactive ? 'reactive_only' : 'budget_not_reached');
     const view = keep(diag(stopReason, slideShift, slideRewritten));
     keptSourceTokens = view.sourceTokens;
     projected = view.sourceTokens + overhead;
-    if (!budget || reactive || projected < budget * 0.95) {
+    if (!budget || reactive || (!forceCutoff && projected < budget * 0.95)) {
       if (debug && !reactive && budget && view.cutoffDiag?.stop === 'budget_not_reached') {
         view.cutoffDiag = { ...view.cutoffDiag, rawSize, projected, overhead };
       }
       return view;
     }
-    if (prev && detectReroll(view.clean, prev, ids, meta).isReroll) {
+    if (!forceCutoff && prev && detectReroll(view.clean, prev, ids, meta).isReroll) {
       return keep(diag('reroll', slideShift, slideRewritten));
     }
     if (found < 0) {
@@ -4246,6 +4249,35 @@ export function projectHistory(
     if (boundary && unique(keys[cut]) === cut) {
       const dropTokens = sizes.slice(from, cut).reduce((n, t) => n + t, 0);
       const retainedTokens = sizes.slice(cut).reduce((n, t) => n + t, 0);
+      const buildActivatedView = () => {
+        const anchor = {
+          key: keys[cut],
+          pinned,
+          ...(chapters && { chapters }),
+          ...(mixed && { mixed }),
+          ...(mixedCarryFloor > minKeep && { carryKeep: mixedCarryFloor }),
+        };
+        if (ord && ord !== 'one') anchor.ord = ord;
+        if (step && step !== 1) anchor.step = step;
+        return done(
+          anchor,
+          run.slice(pinned, cut),
+          debug
+            ? {
+                ...diag('activated', slideShift, slideRewritten),
+                from,
+                cut,
+                minKeep: cutMinKeep,
+                cfgMinKeep: baseMinKeep,
+                rawSize,
+                projected: slide ? null : projected,
+                retainedTokens,
+                dropTokens,
+                slide,
+              }
+            : null
+        );
+      };
       if (!slide && dropTokens < budget * 0.10) {
         const chats = new Set(part.chatIndices);
         const dominantCard = clean.some(
@@ -4268,8 +4300,28 @@ export function projectHistory(
             (found >= 0 &&
               prev.ledger?.totalDeltaTokens === 0 &&
               projected <= keptSourceTokens));
-        if (dominantLowSaving || saturatedLowSaving) {
-          return keep({
+        const ledgerTurns = Array.isArray(prev?.ledger?.turns) ? prev.ledger.turns.length : 0;
+        const ledgerDeltaTok = Math.max(0, Number(prev?.ledger?.totalDeltaTokens) || 0);
+        const maxDeltaCap =
+          Number.isFinite(maxDeltaTokens) && maxDeltaTokens > 0 ? maxDeltaTokens : null;
+        const saturatedOverheadHold =
+          Boolean(prev) &&
+          found >= 0 &&
+          budget >= 180000 &&
+          keptSourceTokens <= budget &&
+          projected > budget &&
+          projected <= budget * 1.05 &&
+          staticBase >= budget * 0.72 &&
+          postCutSource >= budget * 0.85 &&
+          !prev.ledger?.deltaGracePending &&
+          ledgerTurns === 1 &&
+          ledgerDeltaTok > 0 &&
+          ledgerDeltaTok <= budget * 0.08 &&
+          overhead <= budget * 0.09 &&
+          maxDeltaCap != null &&
+          ledgerDeltaTok <= maxDeltaCap * 0.65;
+        if (!forceCutoff && (dominantLowSaving || saturatedLowSaving || saturatedOverheadHold)) {
+          const heldView = keep({
             ...diag('low_saving', slideShift, slideRewritten),
             ...(debug && {
               from,
@@ -4281,37 +4333,20 @@ export function projectHistory(
               staticBase,
               postCutSource,
               slide: false,
+              ...(saturatedOverheadHold && { holdKind: 'saturated_overhead' }),
             }),
           });
+          if (saturatedOverheadHold) {
+            return {
+              ...heldView,
+              saturatedOverheadHold: true,
+              resolveProvisionalCutoff: buildActivatedView,
+            };
+          }
+          return heldView;
         }
       }
-      const anchor = {
-        key: keys[cut],
-        pinned,
-        ...(chapters && { chapters }),
-        ...(mixed && { mixed }),
-        ...(mixedCarryFloor > minKeep && { carryKeep: mixedCarryFloor }),
-      };
-      if (ord && ord !== 'one') anchor.ord = ord;
-      if (step && step !== 1) anchor.step = step;
-      return done(
-        anchor,
-        run.slice(pinned, cut),
-        debug
-          ? {
-              ...diag('activated', slideShift, slideRewritten),
-              from,
-              cut,
-              minKeep: cutMinKeep,
-              cfgMinKeep: baseMinKeep,
-              rawSize,
-              projected: slide ? null : projected,
-              retainedTokens,
-              dropTokens,
-              slide,
-            }
-          : null
-      );
+      return buildActivatedView();
     }
     cut -= 1;
   }
