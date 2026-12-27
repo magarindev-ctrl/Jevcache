@@ -1085,6 +1085,88 @@ export function scoreTailSlotSignature(signature, msg) {
   return score;
 }
 
+function findTrailingAssistantRescueIndex(
+  rawPost,
+  keptIndices,
+  priorEndsWithAssistant = false,
+  sealSystemToUser = false
+) {
+  if (!Array.isArray(rawPost) || rawPost.length === 0) return -1;
+  const lastRaw = rawPost[rawPost.length - 1];
+  if (!lastRaw || lastRaw.role === 'assistant') return -1;
+
+  let lastKeptAsstIdx = -1;
+  for (let i = keptIndices.length - 1; i >= 0; i -= 1) {
+    const idx = keptIndices[i];
+    if (rawPost[idx]?.role === 'assistant') {
+      lastKeptAsstIdx = idx;
+      break;
+    }
+  }
+  if (lastKeptAsstIdx < 0 && !priorEndsWithAssistant) return -1;
+
+  const anchorIdx = lastKeptAsstIdx;
+  const startSearch = anchorIdx + 1;
+  if (startSearch >= rawPost.length) return -1;
+
+  const isEffectiveNonAssistantTail = (m) =>
+    Boolean(
+      m &&
+        m.role !== 'assistant' &&
+        (m.role !== 'system' || (sealSystemToUser && !isNewChatMarker(m)))
+    );
+
+  let lastNonSysIdx = -1;
+  for (let i = rawPost.length - 1; i >= startSearch; i -= 1) {
+    if (isEffectiveNonAssistantTail(rawPost[i])) {
+      lastNonSysIdx = i;
+      break;
+    }
+  }
+  if (lastNonSysIdx >= 0) {
+    const hasKeptNonSys = keptIndices.some(
+      (idx) => idx > anchorIdx && isEffectiveNonAssistantTail(rawPost[idx])
+    );
+    return hasKeptNonSys ? -1 : lastNonSysIdx;
+  }
+
+  const hasAnyKeptAfter = keptIndices.some((idx) => idx > anchorIdx);
+  return hasAnyKeptAfter ? -1 : rawPost.length - 1;
+}
+
+function applyTrailingNonAssistantGuard(
+  curr,
+  count,
+  slots,
+  candidateSlots,
+  { sealSystemToUser = false, hasActiveLorebookBeforePost = false } = {}
+) {
+  if (!Array.isArray(slots) || slots.length === 0 || count <= 0) return 0;
+  const rawPost = slots.map((s) => s.currMsg);
+  const priorBeforePostIsAssistant =
+    !hasActiveLorebookBeforePost && curr[curr.length - count - 1]?.role === 'assistant';
+  const lockedIndices = [];
+  for (let i = 0; i < slots.length; i += 1) {
+    if (slots[i]?.lockedKeepAtTail) {
+      lockedIndices.push(i);
+    }
+  }
+  const rescueIdx = findTrailingAssistantRescueIndex(
+    rawPost,
+    lockedIndices,
+    priorBeforePostIsAssistant,
+    sealSystemToUser
+  );
+  if (rescueIdx < 0) return 0;
+  const target = slots[rescueIdx];
+  if (!target || target.lockedKeepAtTail) return 0;
+  target.lockedKeepAtTail = true;
+  target.lockReason = 'trailing_non_assistant_guard';
+  const candIdx = candidateSlots.indexOf(target);
+  if (candIdx >= 0) candidateSlots.splice(candIdx, 1);
+  return target.estimatedTokens || 0;
+}
+
 /**
  * Inspect each slot of a detected shifted or native trailing post-chat suffix (`postCount` messages
  * at the end of `prevRawMessages` and `currRawMessages`) to deterministically lock active user turns,
@@ -1096,7 +1178,13 @@ export function analyzeShiftedTailSlots(
   currRawMessages,
   postCount,
   newTailMessages = [],
-  { chatMessageIds = null, chatMeta = null, activeTurnIndex = -1 } = {}
+  {
+    chatMessageIds = null,
+    chatMeta = null,
+    activeTurnIndex = -1,
+    hoistToTop = false,
+    hasActiveLorebookBeforePost = false,
+  } = {}
 ) {
   const prev = Array.isArray(prevRawMessages) ? prevRawMessages : [];
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
@@ -1185,6 +1273,14 @@ export function analyzeShiftedTailSlots(
     }
   }
 
+  const guardedShiftedTok = applyTrailingNonAssistantGuard(curr, count, slots, candidateSlots, {
+    sealSystemToUser: Boolean(hoistToTop),
+    hasActiveLorebookBeforePost: Boolean(hasActiveLorebookBeforePost),
+  });
+  if (guardedShiftedTok > 0) {
+    candidateEstimatedTokens = Math.max(0, candidateEstimatedTokens - guardedShiftedTok);
+  }
+
   return {
     slots,
     candidateSlots,
@@ -1254,7 +1350,14 @@ function isInteriorAssistant(list, start, i, meta) {
 export function analyzeSingleTurnTailSlots(
   currRawMessages,
   postCount,
-  { chatMessageIds = null, chatMeta = null, activeTurnIndex = -1, chatCount = 0 } = {}
+  {
+    chatMessageIds = null,
+    chatMeta = null,
+    activeTurnIndex = -1,
+    chatCount = 0,
+    hoistToTop = false,
+    hasActiveLorebookBeforePost = false,
+  } = {}
 ) {
   const curr = Array.isArray(currRawMessages) ? currRawMessages : [];
   const count = Number(postCount) || 0;
@@ -1339,6 +1442,14 @@ export function analyzeSingleTurnTailSlots(
       candidateSlots.push(slot);
       candidateEstimatedTokens += estimatedTokens;
     }
+  }
+
+  const guardedSingleTok = applyTrailingNonAssistantGuard(curr, count, slots, candidateSlots, {
+    sealSystemToUser: Boolean(hoistToTop),
+    hasActiveLorebookBeforePost: Boolean(hasActiveLorebookBeforePost),
+  });
+  if (guardedSingleTok > 0) {
+    candidateEstimatedTokens = Math.max(0, candidateEstimatedTokens - guardedSingleTok);
   }
 
   return {
@@ -1662,7 +1773,7 @@ export function matchTailSlotsInPostMessages(tailPlan, postMessages, ctx = null)
 export function partitionPostMessagesByTailPlan(
   postMessages,
   tailPlan,
-  { hasPriorNonSystem = false, ctx = null } = {}
+  { hasPriorNonSystem = false, priorEndsWithAssistant = false, hoistToTop = false, ctx = null } = {}
 ) {
   const list = Array.isArray(postMessages) ? postMessages : [];
   if (
@@ -1734,6 +1845,25 @@ export function partitionPostMessagesByTailPlan(
     }
   }
 
+  const trailingRescueIdx = findTrailingAssistantRescueIndex(
+    list,
+    keptIndices,
+    priorEndsWithAssistant,
+    Boolean(hoistToTop)
+  );
+  if (trailingRescueIdx >= 0) {
+    strippedPostIndices.delete(trailingRescueIdx);
+    const rescuedNeg = negByPostIdx.get(trailingRescueIdx);
+    if (rescuedNeg !== undefined) {
+      matchInfo.matchesByNegOffset.delete(rescuedNeg);
+      negByPostIdx.delete(trailingRescueIdx);
+    }
+    keptIndices = [];
+    for (let i = 0; i < count; i++) {
+      if (!strippedPostIndices.has(i)) keptIndices.push(i);
+    }
+  }
+
   const keptPostMessages = keptIndices.map((idx) => cloneMessage(list[idx]));
   const strippedNegOffsets = [];
   for (let i = 0; i < count; i++) {
@@ -1776,6 +1906,7 @@ export function freezeHeavyKeptTailSlots(
     churnKeepIndices = null,
     churnKeepTokens = 0,
     hasPriorNonSystem = false,
+    priorEndsWithAssistant = false,
     chatMessageIds = null,
     chatMeta = null,
     activeTurnIndexInPost = -1,
@@ -1903,6 +2034,7 @@ export function freezeHeavyKeptTailSlots(
   ).length;
   let remainingTokens = Math.max(0, keptEstimatedTokens - churnKeepTokens);
   const chosen = [];
+  const chosenIdxSet = new Set();
 
   for (const cand of candidates) {
     if (remainingTokens <= deadzoneBudgetTokens) break;
@@ -1910,7 +2042,19 @@ export function freezeHeavyKeptTailSlots(
     if (!hasPriorNonSystem && hadNonSystemInKept && isNonSys && remainingNonSystemCount <= 1) {
       continue;
     }
+    const nextKept = keptIndices.filter((idx) => idx !== cand.kIdx && !chosenIdxSet.has(idx));
+    if (
+      findTrailingAssistantRescueIndex(
+        rawList,
+        nextKept,
+        priorEndsWithAssistant,
+        Boolean(hoistToTop)
+      ) >= 0
+    ) {
+      continue;
+    }
     chosen.push(cand);
+    chosenIdxSet.add(cand.kIdx);
     remainingTokens = Math.max(0, remainingTokens - cand.tok);
     if (isNonSys) remainingNonSystemCount -= 1;
   }
@@ -2079,11 +2223,47 @@ export function validateTailPlan(tailPlan, currRawMessages, postCount, ctx = nul
         return fail('legacy_slot_mismatch');
       }
     }
+    if (!ctx?.hasTrailingContinueSentinel) {
+      const legacyPost = curr.slice(-postCount);
+      const legacyStripped = new Set(activeSlots.map((s) => postCount - s.negOffset));
+      const legacyKept = [];
+      for (let i = 0; i < legacyPost.length; i += 1) {
+        if (!legacyStripped.has(i)) legacyKept.push(i);
+      }
+      if (
+        findTrailingAssistantRescueIndex(
+          legacyPost,
+          legacyKept,
+          !ctx?.hasActiveLorebookBeforePost &&
+            curr[curr.length - postCount - 1]?.role === 'assistant',
+          Boolean(ctx?.hoistToTop)
+        ) >= 0
+      ) {
+        return fail('trailing_assistant_exposed');
+      }
+    }
     return true;
   }
 
   const postSlice = curr.slice(-postCount);
   const matchInfo = matchTailSlotsInPostMessages(tailPlan, postSlice, ctx);
+  if (!ctx?.hasTrailingContinueSentinel) {
+    const keptPostIndices = [];
+    for (let i = 0; i < postSlice.length; i += 1) {
+      if (!matchInfo.matchedPostIndices.has(i)) keptPostIndices.push(i);
+    }
+    if (
+      findTrailingAssistantRescueIndex(
+        postSlice,
+        keptPostIndices,
+        !ctx?.hasActiveLorebookBeforePost &&
+          curr[curr.length - postCount - 1]?.role === 'assistant',
+        Boolean(ctx?.hoistToTop)
+      ) >= 0
+    ) {
+      return fail('trailing_assistant_exposed');
+    }
+  }
 
   // If a previously frozen slot is still present in `postSlice` but newly carries a cache
   // breakpoint (`cachePoint`/`cache_control`), invalidate the plan so it rebases cleanly

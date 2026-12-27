@@ -1653,7 +1653,14 @@ function hasNonSystem(list, seal = false) {
 function buildFrozenTailSlotsFromPlan(
   tailPlan,
   currRawMessages,
-  { rawPostMessages = null, hasPriorNonSystem = false, ctx = null, dynamicAppend = false } = {}
+  {
+    rawPostMessages = null,
+    hasPriorNonSystem = false,
+    priorEndsWithAssistant = false,
+    hoistToTop = false,
+    ctx = null,
+    dynamicAppend = false,
+  } = {}
 ) {
   const list = Array.isArray(currRawMessages) ? currRawMessages : [];
   const rawPost = Array.isArray(rawPostMessages)
@@ -1666,7 +1673,12 @@ function buildFrozenTailSlotsFromPlan(
       keptEstimatedTokens: 0,
     };
   }
-  const part = partitionPostMessagesByTailPlan(rawPost, tailPlan, { hasPriorNonSystem, ctx });
+  const part = partitionPostMessagesByTailPlan(rawPost, tailPlan, {
+    hasPriorNonSystem,
+    priorEndsWithAssistant,
+    hoistToTop,
+    ctx,
+  });
   const strippedSet = new Set(part.strippedNegOffsets);
   const matchedByNeg = part.matchedByNegOffset || new Map();
   const frozenTailSlots = [];
@@ -3758,7 +3770,9 @@ function buildBaselineState(
   tailOptEnabled = DEFAULT_SETTINGS.tailOptimizationEnabled,
   preservedTailPlan = null,
   tailChurn = null,
-  preservePendingChurn = false
+  preservePendingChurn = false,
+  hasActiveLorebookBeforePost = false,
+  epochIdOverride = null
 ) {
   detectedPostCount =
     partitionMessages(currRawMessages, chatMessageIds, chatMeta).fixedPostCount ?? detectedPostCount;
@@ -3799,6 +3813,8 @@ function buildBaselineState(
   const baselineTailPostCount = postOverride || zone.postMessages.length;
   const hasPriorNonSystemChat =
     hasNonSystem(frozenPreChat) || hasNonSystem(zone.chatMessages, effectiveHoist);
+  ctx.hoistToTop = effectiveHoist;
+  if (hasActiveLorebookBeforePost) ctx.hasActiveLorebookBeforePost = true;
   if (
     tailOptEnabled &&
     baselineTailPostCount > 0 &&
@@ -3806,9 +3822,14 @@ function buildBaselineState(
     validateTailPlan(applied.plan, currRawMessages, baselineTailPostCount, ctx)
   ) {
     tailPlan = applied.plan;
+    const priorEndsWithAssistant =
+      !hasActiveLorebookBeforePost &&
+      (zone.chatMessages.at(-1) ?? frozenPreChat.at(-1))?.role === 'assistant';
     const built = buildFrozenTailSlotsFromPlan(tailPlan, currRawMessages, {
       rawPostMessages: zone.postMessages,
       hasPriorNonSystem: hasPriorNonSystemChat,
+      priorEndsWithAssistant,
+      hoistToTop: effectiveHoist,
       ctx,
     });
     frozenTailSlots = built.frozenTailSlots;
@@ -3831,7 +3852,7 @@ function buildBaselineState(
 
   const frozenSentPrefix = [...cloneMessages(frozenPreChat), ...sealedChat.messages];
   const staticHash = hashText(frozenPreChat.map(messageFingerprint).join('|'));
-  const epochId = createEpochId(nowMs);
+  const epochId = epochIdOverride || createEpochId(nowMs);
   const baseHistory = Array.isArray(prevTurnHistory) ? prevTurnHistory : [];
   const entry = createTurnHistoryEntry({
     currRawMessages,
@@ -3893,7 +3914,8 @@ function buildResetState(
   promotionMode = DEFAULT_SETTINGS.preChatSystemPromotion,
   hoistToTop = DEFAULT_SETTINGS.hoistSystemPreChat,
   tailOptEnabled = DEFAULT_SETTINGS.tailOptimizationEnabled,
-  tailPlanOverride = null
+  tailPlanOverride = null,
+  hasActiveLorebookBeforePostFor = null
 ) {
   const keepBlueprint =
     ROUTINE_RESET_REASONS.has(reason) && Boolean(blueprintOverride || prevState?.blueprint);
@@ -3921,6 +3943,27 @@ function buildResetState(
     carriedPostCount > 0
       ? carriedPostCount
       : extractPrefixZone(currRawMessages, chatMessageIds, null, chatMeta, null).postMessages.length;
+  const effectiveHoist = promotionMode !== 'off' && Boolean(hoistToTop);
+  const resetEpochId = createEpochId(nowMs);
+  const resolvedDetectedPostCount =
+    partitionMessages(currRawMessages, chatMessageIds, chatMeta).fixedPostCount ?? carriedPostCount;
+  const hasActiveLb = Boolean(
+    tailOptEnabled &&
+      reason !== 'tail_optimization_toggled' &&
+      planPostCount > 0 &&
+      candidatePlan &&
+      hasActiveLorebookBeforePostFor?.(
+        {
+          epochId: resetEpochId,
+          beforeLastTurn: null,
+          detectedPostCount: resolvedDetectedPostCount > 0 ? resolvedDetectedPostCount : 0,
+        },
+        reason
+      )
+  );
+  const resetCtx = makeTailContext(currRawMessages, chatMessageIds, chatMeta);
+  resetCtx.hoistToTop = effectiveHoist;
+  if (hasActiveLb) resetCtx.hasActiveLorebookBeforePost = true;
   if (
     tailOptEnabled &&
     reason !== 'tail_optimization_toggled' &&
@@ -3930,7 +3973,7 @@ function buildResetState(
       candidatePlan,
       currRawMessages,
       planPostCount,
-      makeTailContext(currRawMessages, chatMessageIds, chatMeta)
+      resetCtx
     )
   ) {
     carriedTailPlan = JSON.parse(JSON.stringify(candidatePlan));
@@ -3950,7 +3993,10 @@ function buildResetState(
     hoistToTop,
     tailOptEnabled,
     carriedTailPlan,
-    tailOptEnabled && reason !== 'tail_optimization_toggled' ? prevState?.tailChurn : null
+    tailOptEnabled && reason !== 'tail_optimization_toggled' ? prevState?.tailChurn : null,
+    false,
+    hasActiveLb,
+    resetEpochId
   );
 }
 
@@ -4005,6 +4051,7 @@ async function applyBaselineTailLayoutIfHeavy({
   jevTracker = null,
   jevCallsUsed = 0,
   postBudgetFor = null,
+  hasActiveLorebookBeforePostFor = null,
   resetReason = null,
   authCooldownActive = false,
   nowMs = Date.now(),
@@ -4026,18 +4073,30 @@ async function applyBaselineTailLayoutIfHeavy({
 
   const postCount = baselineState.lastPostMessages.length;
   const ctx = makeTailContext(rawList, chatMessageIds, chatMeta, activeUser);
-  const analysis = analyzeSingleTurnTailSlots(rawList, postCount, ctx);
+  const effectiveHoist = Boolean(baselineState.hoistSystemPreChat);
+  const hasActiveLb = Boolean(hasActiveLorebookBeforePostFor?.(baselineState, resetReason));
+  const analysis = analyzeSingleTurnTailSlots(rawList, postCount, {
+    ...ctx,
+    hoistToTop: effectiveHoist,
+    hasActiveLorebookBeforePost: hasActiveLb,
+  });
   const rawPost = rawList.slice(-postCount);
   ctx.churnKeepIndices = resolveChurnKeeps(rawPost, baselineState.tailChurn).indices;
   excludeChurnKeeps(analysis, rawPost, ctx.churnKeepIndices);
-  if (!analysis.candidateSlots.length && ctx.churnKeepIndices.size) {
-    const tailPlan = buildTailPlanFromDecisions(analysis, [], postCount, nowMs);
-    return { state: { ...baselineState, tailPlan }, jevTracker, jevCallsUsed, keptTailTokens: historyTokens(rawPost) };
-  }
   const postBudgetTokens =
     typeof postBudgetFor === 'function'
       ? postBudgetFor(baselineState, activeUser, resetReason)
       : DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS;
+  if (
+    !analysis.candidateSlots.length &&
+    (ctx.churnKeepIndices.size ||
+      ((resetReason === 'tail_plan_invalidated' ||
+        analysis.totalEstimatedTokens > postBudgetTokens) &&
+        analysis.slots.some((s) => s.lockReason === 'trailing_non_assistant_guard')))
+  ) {
+    const tailPlan = buildTailPlanFromDecisions(analysis, [], postCount, nowMs);
+    return { state: { ...baselineState, tailPlan }, jevTracker, jevCallsUsed, keptTailTokens: historyTokens(rawPost) };
+  }
 
   if (
     analysis.candidateSlots.length === 0 ||
@@ -4089,10 +4148,14 @@ async function applyBaselineTailLayoutIfHeavy({
   const preLen = baselineState.frozenPreChat.length;
   const chatPortion = baselineState.frozenSentPrefix.slice(preLen);
   const hasPriorNonSystem = hasNonSystem(baselineState.frozenSentPrefix);
+  const priorEndsWithAssistant =
+    !hasActiveLb && baselineState.frozenSentPrefix.at(-1)?.role === 'assistant';
   // Use untouched `rawList.slice(-postCount)` so original `role: 'system'` slots match `tailPlan`!
   const built = buildFrozenTailSlotsFromPlan(planned, rawList, {
     rawPostMessages: rawPost,
     hasPriorNonSystem,
+    priorEndsWithAssistant,
+    hoistToTop: effectiveHoist,
     ctx,
   });
   const sealedKeptPost = sealPostPreChatSystemRoles(
@@ -4549,6 +4612,20 @@ export async function processRequestTurn(args) {
     );
     return historyTokens([tr.activeLorebookMsg, tr.newlyPooledMsg].filter(Boolean));
   };
+  const hasActiveLorebookBeforePostFor = (stateObj, resetReason = null) => {
+    if (!isolated || !stateObj) return false;
+    const tr = transition(
+      resetReason
+        ? stateObj
+        : {
+            epochId: stateObj.epochId,
+            beforeLastTurn: stateObj,
+            detectedPostCount: stateObj.detectedPostCount,
+          },
+      resetReason
+    );
+    return Boolean(tr?.activeLorebookMsg && tr.activeLorebookMsg.role !== 'assistant');
+  };
   const reset = async (reason, previous = null) => {
     const mode = resolvePromotionMode(cfg);
     const fresh = buildResetState(
@@ -4563,7 +4640,9 @@ export async function processRequestTurn(args) {
       null,
       mode,
       mode !== 'off' && resolveHoistToTop(cfg),
-      resolveTailOptEnabled(cfg)
+      resolveTailOptEnabled(cfg),
+      null,
+      hasActiveLorebookBeforePostFor
     );
     const priorDemotions = previous?.nextScopeState?.churnDemotedSlots;
     if (priorDemotions) fresh.churnDemotedSlots = (fresh.churnDemotedSlots || 0) + priorDemotions;
@@ -4592,6 +4671,7 @@ export async function processRequestTurn(args) {
       jevTracker: tracker,
       jevCallsUsed: previous?.diag?.jevCallsUsed ?? jev?.callCount ?? 0,
       postBudgetFor,
+      hasActiveLorebookBeforePostFor,
       resetReason: reason,
       authCooldownActive: effectiveAuthCooldown,
       nowMs,
@@ -4735,6 +4815,7 @@ export async function processRequestTurn(args) {
         extractedEntries: ext.extractedEntries,
         originalMessages: view.original,
         postBudgetFor,
+        hasActiveLorebookBeforePostFor,
         checkPoolLimitExceeded,
         lorebookExtraTokFor,
         historyBudgetContext,
@@ -4891,8 +4972,14 @@ export async function processRequestTurn(args) {
         ctx.churnKeepIndices = keeps.indices;
         const hasPriorNonSystem =
           hasNonSystem(state.frozenPreChat) || hasNonSystem(chatMessages, state.hoistSystemPreChat);
+        const priorEndsWithAssistant =
+          !state.lastDeferredTailMessages?.length &&
+          !state.lastActiveLorebookMsg &&
+          (chatMessages.at(-1) ?? state.frozenPreChat.at(-1))?.role === 'assistant';
         const part = partitionPostMessagesByTailPlan(postMessages, state.tailPlan, {
           hasPriorNonSystem,
+          priorEndsWithAssistant,
+          hoistToTop: Boolean(state.hoistSystemPreChat),
           ctx,
         });
         const dyn = freezeHeavyKeptTailSlots(postMessages, part, {
@@ -4903,6 +4990,7 @@ export async function processRequestTurn(args) {
           chatMessageIds,
           chatMeta,
           hasPriorNonSystem,
+          priorEndsWithAssistant,
           nowMs,
           activeTurnIndexInPost: postMessages.length - ctx.activeNeg,
           hoistToTop: state.hoistSystemPreChat,
@@ -5178,6 +5266,7 @@ async function processTurnCore({
   originalMessages = null,
   hookOrderShifted = false,
   postBudgetFor = null,
+  hasActiveLorebookBeforePostFor = null,
   checkPoolLimitExceeded = null,
   lorebookExtraTokFor = null,
   historyBudgetContext = null,
@@ -5215,6 +5304,15 @@ async function processTurnCore({
   const currRawHash = originalHash ?? rawMessagesHash(rawList);
   const activeUser = findActiveTurn(rawList, chatMessageIds, chatMeta);
   const ctx = makeTailContext(rawList, chatMessageIds, chatMeta, activeUser);
+  ctx.hoistToTop = hoistToTop;
+  const tailValidateCtxFor = (stateObj, baseCtx = ctx) => {
+    const hasActiveLb = Boolean(hasActiveLorebookBeforePostFor?.(stateObj));
+    return {
+      ...baseCtx,
+      hoistToTop,
+      ...(hasActiveLb ? { hasActiveLorebookBeforePost: true } : {}),
+    };
+  };
   const storeIds = chatMeta?.allChatIds ?? liveChatMessageIds;
   const storeChatIdsCount = storeIds?.size ?? 0;
   const currStoreCount = Number(chatMeta?.storeMessageCount || storeChatIdsCount || 0);
@@ -5273,6 +5371,7 @@ async function processTurnCore({
           evaluateTailLayoutFn,
           maxJevCalls,
           postBudgetFor,
+          hasActiveLorebookBeforePostFor,
           authCooldownActive,
           nowMs,
         })
@@ -5555,7 +5654,8 @@ async function processTurnCore({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      null
+      null,
+      hasActiveLorebookBeforePostFor
     );
     const opt = activeUser
       ? await applyBaselineTailLayoutIfHeavy({
@@ -5570,6 +5670,7 @@ async function processTurnCore({
           evaluateTailLayoutFn,
           maxJevCalls,
           postBudgetFor,
+          hasActiveLorebookBeforePostFor,
           resetReason: reason,
           authCooldownActive,
           nowMs,
@@ -5679,17 +5780,89 @@ async function processTurnCore({
     prevScopeState.lastRawHash === currRawHash &&
     (!isolated || prevScopeState.lastLorebookSignature === signature)
   ) {
-    const replayed = [
-      ...cloneMessages(prevScopeState.frozenSentPrefix),
-      ...cloneMessages(prevScopeState.lastPostMessages || []),
-    ];
+    const replayAssembled = assembleBaselineMessages(prevScopeState);
+    const rawLastRole = rawList.at(-1)?.role;
+    const replayExposesTrailingAssistant =
+      Boolean(rawLastRole && rawLastRole !== 'assistant') &&
+      replayAssembled.at(-1)?.role === 'assistant';
+    if (!replayExposesTrailingAssistant) {
+      const replayed = [
+        ...cloneMessages(prevScopeState.frozenSentPrefix),
+        ...cloneMessages(prevScopeState.lastPostMessages || []),
+      ];
+      return {
+        outcome: 'fast_path_replay',
+        reason: 'identical_request_replay',
+        messages: replayed,
+        nextScopeState: { ...prevScopeState, lastRequestAtMs: nowMs },
+        prefixPreserved: true,
+        jevResult: null,
+      };
+    }
+    const baseFresh = buildResetState(
+      scopeKey,
+      rawList,
+      chatMessageIds,
+      nowMs,
+      'tail_plan_invalidated',
+      prevScopeState,
+      null,
+      chatMeta,
+      fixed ?? (prevScopeState.detectedPostCount || 0),
+      promotionMode,
+      hoistToTop,
+      tailOptEnabled,
+      null,
+      hasActiveLorebookBeforePostFor
+    );
+    const opt = activeUser
+      ? await applyBaselineTailLayoutIfHeavy({
+          baselineState: baseFresh,
+          rawList,
+          chatMessageIds,
+          chatMeta,
+          activeUser,
+          tailOptEnabled,
+          apiKey,
+          settings,
+          evaluateTailLayoutFn,
+          maxJevCalls,
+          postBudgetFor,
+          hasActiveLorebookBeforePostFor,
+          resetReason: 'tail_plan_invalidated',
+          authCooldownActive,
+          nowMs,
+        })
+      : { state: baseFresh, jevTracker: null, jevCallsUsed: 0, keptTailTokens: null };
+    const fresh = opt.state;
+    const { hoistedTailSlots, frozenMemorySlots } = countTailSlotKinds(fresh.frozenTailSlots);
     return {
-      outcome: 'fast_path_replay',
-      reason: 'identical_request_replay',
-      messages: replayed,
-      nextScopeState: { ...prevScopeState, lastRequestAtMs: nowMs },
-      prefixPreserved: true,
-      jevResult: null,
+      outcome: 'auto_rebase',
+      reason: 'tail_plan_invalidated',
+      messages: assembleBaselineMessages(fresh),
+      nextScopeState: fresh,
+      prefixPreserved: false,
+      jevResult: finalizeJevTracker(opt.jevTracker),
+      diag: {
+        tailInvalidReason: 'trailing_assistant_exposed',
+        totalMsgs: rawList.length,
+        preChatCount: fresh.frozenPreChat.length,
+        storeChatIds: storeChatIdsCount,
+        activeIdKind: describeIdKind(activeUser?.id),
+        activeRole: activeUser?.role || null,
+        shiftedPost: fresh.detectedPostCount || 0,
+        promotedSystem: fresh.promotedSystemCount || 0,
+        hoistedSystem: fresh.hoistedSystemCount || 0,
+        ...(fresh.sealedTailSystemCount > 0 ? { sealedTailSystem: fresh.sealedTailSystemCount } : {}),
+        topSystemChars: fresh.topSystemChars || 0,
+        hoistedTailSlots,
+        frozenMemorySlots,
+        ...(opt.keptTailTokens !== null ? { keptTailTokens: opt.keptTailTokens } : {}),
+        jevCallsUsed: opt.jevCallsUsed,
+        ...(opt.jevTracker?.stages?.length
+          ? { jevStages: opt.jevTracker.stages.map((s) => s.stage) }
+          : {}),
+      },
     };
   }
 
@@ -5802,10 +5975,16 @@ async function processTurnCore({
         ? fast.postMessages.length
         : contNaturalPostCount || (useTrimmedSentinel ? prevScopeState.tailPlan?.postCount || 0 : 0));
     const contValidateTarget = useTrimmedSentinel ? rawList.slice(0, -1) : rawList;
-    const contValidateCtx =
+    const contValidateCtx = tailValidateCtxFor(
+      prevScopeState,
       useTrimmedSentinel && ctx
-        ? { ...ctx, activeNeg: ctx.activeNeg > 1 ? ctx.activeNeg - 1 : -1 }
-        : ctx;
+        ? {
+            ...ctx,
+            activeNeg: ctx.activeNeg > 1 ? ctx.activeNeg - 1 : -1,
+            hasTrailingContinueSentinel: true,
+          }
+        : ctx
+    );
     if (
       tailOptEnabled &&
       prevScopeState.tailPlan &&
@@ -5830,7 +6009,12 @@ async function processTurnCore({
         tailOptEnabled &&
         contTailPostCount > 0 &&
         prevScopeState.tailPlan &&
-        validateTailPlan(prevScopeState.tailPlan, rawList, contTailPostCount, ctx)
+        validateTailPlan(
+          prevScopeState.tailPlan,
+          rawList,
+          contTailPostCount,
+          tailValidateCtxFor(prevScopeState)
+        )
           ? prevScopeState.tailPlan
           : null;
       const contHasPriorNonSystem =
@@ -5840,8 +6024,14 @@ async function processTurnCore({
           Boolean(prevScopeState.frozenTailSlots?.some(
             (s) => s.dynamicAppend && s.baseMessage && (s.baseMessage.role !== 'system' || hoistToTop)
           )));
+      const contPostLen = Array.isArray(fast.postMessages) ? fast.postMessages.length : 0;
+      const contPriorEndsWithAssistant =
+        !hasActiveLorebookBeforePostFor?.(prevScopeState) &&
+        rawList[rawList.length - contPostLen - 1]?.role === 'assistant';
       const rawContPost = partitionPostMessagesByTailPlan(fast.postMessages, contPlan, {
         hasPriorNonSystem: contHasPriorNonSystem,
+        priorEndsWithAssistant: contPriorEndsWithAssistant,
+        hoistToTop,
         ctx,
       }).keptPostMessages;
       const contTailSealed = (() => {
@@ -5929,11 +6119,68 @@ async function processTurnCore({
         jevResult: null,
       };
     }
+    const prevTailPostLen = prevContDetectedPost || prevContNaturalPost;
+    const trimmedFollowsPrevPost = (() => {
+      if (
+        !useTrimmedSentinel ||
+        prevTailPostLen <= 0 ||
+        rawList.length <= 1 ||
+        !Array.isArray(prevScopeState.lastRawMessages) ||
+        prevScopeState.lastRawMessages.length < prevTailPostLen
+      ) {
+        return false;
+      }
+      const prevPostSlice = prevScopeState.lastRawMessages.slice(-prevTailPostLen);
+      const matchesPrevPost = (region) => {
+        if (!Array.isArray(region) || region.length === 0) return false;
+        let matched = 0;
+        let searchFrom = 0;
+        for (let i = 0; i < prevTailPostLen; i += 1) {
+          const pm = prevPostSlice[i];
+          if (!pm) continue;
+          for (let j = searchFrom; j < region.length; j += 1) {
+            const cm = region[j];
+            if (!cm || pm.role !== cm.role) continue;
+            if (
+              messageFingerprint(pm) === messageFingerprint(cm) ||
+              scoreTailSlotSignature(extractTailSlotSignature(pm), cm) >= 0.45
+            ) {
+              matched += 1;
+              searchFrom = j + 1;
+              break;
+            }
+          }
+        }
+        return matched >= Math.ceil(prevTailPostLen * 0.5);
+      };
+      const trimmed = rawList.slice(0, -1);
+      const trimmedPart = partitionMessages(trimmed, chatMessageIds, chatMeta);
+      const trimmedNaturalPost =
+        trimmedPart.chatEnd >= 0 && trimmedPart.postChatStart < trimmed.length
+          ? trimmed.slice(trimmedPart.postChatStart)
+          : [];
+      if (matchesPrevPost(trimmedNaturalPost)) return true;
+      if (trimmedNaturalPost.length < prevTailPostLen) {
+        let tailStart = trimmed.length;
+        const minStart = Math.max(0, trimmed.length - (prevTailPostLen + 2));
+        while (tailStart > minStart) {
+          const candidate = trimmed[tailStart - 1];
+          const memo = typeof candidate?.memo === 'string' ? candidate.memo.trim() : '';
+          if (memo && chatMessageIds?.has(memo)) break;
+          tailStart -= 1;
+        }
+        if (tailStart < trimmed.length) {
+          return matchesPrevPost(trimmed.slice(tailStart));
+        }
+      }
+      return false;
+    })();
     if (
       contHistory.anonOpeningMutated ||
       isolated ||
       prevScopeState.preservedHiddenUsers?.length ||
       prevScopeState.historyCutoff?.mixed ||
+      trimmedFollowsPrevPost ||
       (useTrimmedSentinel &&
         tailOptEnabled &&
         prevScopeState.tailPlan &&
@@ -5960,6 +6207,18 @@ async function processTurnCore({
       const currFixedRaw = rawCurrPart.fixedPostCount ?? null;
       const currFixedPost = currFixedRaw > 0 ? currFixedRaw : 0;
       const prevDetectedPost = prevScopeState.detectedPostCount || 0;
+      const rerollEpochId = createEpochId(nowMs);
+      const hasActiveLbReroll = Boolean(
+        tailOptEnabled &&
+          hasActiveLorebookBeforePostFor?.(
+            {
+              epochId: rerollEpochId,
+              beforeLastTurn: null,
+              detectedPostCount: currFixedPost,
+            },
+            'baseline_turn_rerolled'
+          )
+      );
       if (
         tailOptEnabled &&
         prevScopeState.tailPlan?.source === 'native_post' &&
@@ -5977,7 +6236,11 @@ async function processTurnCore({
         );
         const postCount = currZone.postMessages.length;
         if (postCount > 0 && postCount === prevScopeState.tailPlan.postCount) {
-          const rerollCtx = makeTailContext(rawList, chatMessageIds, chatMeta, activeUser);
+          const rerollCtx = {
+            ...makeTailContext(rawList, chatMessageIds, chatMeta, activeUser),
+            hoistToTop,
+            ...(hasActiveLbReroll ? { hasActiveLorebookBeforePost: true } : {}),
+          };
           const analysis = analyzeSingleTurnTailSlots(rawList, postCount, rerollCtx);
           rerollCtx.churnKeepIndices = resolveChurnKeeps(
             currZone.postMessages,
@@ -5988,7 +6251,7 @@ async function processTurnCore({
             typeof postBudgetFor === 'function'
               ? postBudgetFor(
                   {
-                    epochId: prevScopeState.epochId,
+                    epochId: rerollEpochId,
                     beforeLastTurn: null,
                     detectedPostCount: currFixedPost,
                   },
@@ -6025,7 +6288,9 @@ async function processTurnCore({
         tailOptEnabled,
         reusedRerollTailPlan,
         reusedRerollTailPlan ? prevScopeState.tailChurn : null,
-        Boolean(reusedRerollTailPlan)
+        Boolean(reusedRerollTailPlan),
+        hasActiveLbReroll,
+        rerollEpochId
       );
       if (prevScopeState.tailChurn && !reusedRerollTailPlan) {
         baseFresh.tailChurn = prevScopeState.tailChurn;
@@ -6042,6 +6307,7 @@ async function processTurnCore({
         evaluateTailLayoutFn,
         maxJevCalls,
         postBudgetFor,
+        hasActiveLorebookBeforePostFor,
         resetReason: 'baseline_turn_rerolled',
         authCooldownActive,
         nowMs,
@@ -6203,11 +6469,16 @@ async function processTurnCore({
   const nativeTailPlanValidNatural =
     hasExistingNativeTailPlan &&
     naturalPostCount > 0 &&
-    validateTailPlan(workingPrev.tailPlan, rawList, naturalPostCount, ctx);
+    validateTailPlan(workingPrev.tailPlan, rawList, naturalPostCount, tailValidateCtxFor(workingPrev));
   const nativeTailPlanValidFallback =
     hasExistingNativeTailPlan &&
     !nativeTailPlanValidNatural &&
-    validateTailPlan(workingPrev.tailPlan, rawList, workingPrev.tailPlan.postCount, ctx);
+    validateTailPlan(
+      workingPrev.tailPlan,
+      rawList,
+      workingPrev.tailPlan.postCount,
+      tailValidateCtxFor(workingPrev)
+    );
   const hasActiveNativeTailPlan = nativeTailPlanValidNatural || nativeTailPlanValidFallback;
 
   // Detect or validate a shifted trailing post-chat suffix ONLY when no active `native_post`
@@ -6244,7 +6515,14 @@ async function processTurnCore({
     workingPrev.tailPlan.postCount > 0
   ) {
     if (workingPrev.tailPlan.source === 'shifted_post') {
-      if (validateTailPlan(workingPrev.tailPlan, rawList, workingPrev.tailPlan.postCount, ctx)) {
+      if (
+        validateTailPlan(
+          workingPrev.tailPlan,
+          rawList,
+          workingPrev.tailPlan.postCount,
+          tailValidateCtxFor(workingPrev)
+        )
+      ) {
         lockedTailPlanPostCount = workingPrev.tailPlan.postCount;
       }
     } else if (
@@ -6641,7 +6919,13 @@ async function processTurnCore({
     if (
       workingPrev.tailPlan &&
       (!hasActiveSlots || !currTailCheckCount ||
-        validateTailPlan(workingPrev.tailPlan, rawList, currTailCheckCount, ctx, tailInvalidDiag))
+        validateTailPlan(
+          workingPrev.tailPlan,
+          rawList,
+          currTailCheckCount,
+          tailValidateCtxFor(workingPrev),
+          tailInvalidDiag
+        ))
     ) {
       // Reuse existing validated Epoch tail layout (0 Jev calls!)
       activeTailPlan = workingPrev.tailPlan;
@@ -6664,7 +6948,8 @@ async function processTurnCore({
         promotionMode,
         hoistToTop,
         tailOptEnabled,
-        null
+        null,
+        hasActiveLorebookBeforePostFor
       );
       const opt = await applyBaselineTailLayoutIfHeavy({
         baselineState: baseFresh,
@@ -6680,6 +6965,8 @@ async function processTurnCore({
         jevTracker,
         jevCallsUsed,
         postBudgetFor,
+        hasActiveLorebookBeforePostFor,
+        resetReason: 'tail_plan_invalidated',
         authCooldownActive,
         nowMs,
       });
@@ -6735,7 +7022,7 @@ async function processTurnCore({
         rawList,
         tailPlanPostCount,
         tentativeNewTail,
-        ctx
+        tailValidateCtxFor(workingPrev)
       );
 
       excludeChurnKeeps(analysis, currZone.postMessages, keeps.indices);
@@ -6768,10 +7055,19 @@ async function processTurnCore({
           const hasPriorNonSystemChat =
             hasNonSystem(isSlidingWindow ? workingFrozenPreChat : workingFrozenSentPrefix) ||
             hasNonSystem(currZone.chatMessages, hoistToTop);
+          const hasActiveLbChat = Boolean(hasActiveLorebookBeforePostFor?.(workingPrev));
+          const priorEndsWithAssistantChat =
+            !hasActiveLbChat &&
+            (
+              currZone.chatMessages.at(-1) ??
+              (isSlidingWindow ? workingFrozenPreChat : workingFrozenSentPrefix).at(-1)
+            )?.role === 'assistant';
           plannedPost = buildFrozenTailSlotsFromPlan(planned, rawList, {
             dynamicAppend: true,
             rawPostMessages: currZone.postMessages,
             hasPriorNonSystem: hasPriorNonSystemChat,
+            priorEndsWithAssistant: priorEndsWithAssistantChat,
+            hoistToTop,
             ctx,
           });
           activeTailPlan = planned;
@@ -6796,9 +7092,18 @@ async function processTurnCore({
         Boolean(activeFrozenTailSlots?.some(
           (s) => s.dynamicAppend && s.baseMessage && (s.baseMessage.role !== 'system' || hoistToTop)
         )));
+    const hasActiveLb = Boolean(hasActiveLorebookBeforePostFor?.(workingPrev));
+    const priorEndsWithAssistant =
+      !hasActiveLb &&
+      (
+        currZone.chatMessages.at(-1) ??
+        (isSlidingWindow ? workingFrozenPreChat : workingFrozenSentPrefix).at(-1)
+      )?.role === 'assistant';
     // Keep Call #1's exact partition so the budget pass sees only remaining cards.
     const parted = plannedPost ?? partitionPostMessagesByTailPlan(rawPost, activeTailPlan, {
       hasPriorNonSystem,
+      priorEndsWithAssistant,
+      hoistToTop,
       ctx,
     });
     const postStartInRaw = rawList.length - (Array.isArray(rawPost) ? rawPost.length : 0);
@@ -6822,6 +7127,7 @@ async function processTurnCore({
         churnKeepTokens: keeps.tokens,
         activeFrozenTailSlots,
         hasPriorNonSystem,
+        priorEndsWithAssistant,
         chatMessageIds,
         chatMeta,
         activeTurnIndexInPost: activeIdxInPost,
@@ -7018,7 +7324,8 @@ async function processTurnCore({
         promotionMode,
         hoistToTop,
         tailOptEnabled,
-        activeTailPlan
+        activeTailPlan,
+        hasActiveLorebookBeforePostFor
       );
       const opt = await applyBaselineTailLayoutIfHeavy({
         baselineState: baseFresh,
@@ -7034,6 +7341,7 @@ async function processTurnCore({
         jevTracker,
         jevCallsUsed,
         postBudgetFor,
+        hasActiveLorebookBeforePostFor,
         resetReason: preReset.reason,
         authCooldownActive,
         nowMs,
@@ -7398,7 +7706,8 @@ async function processTurnCore({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      activeTailPlan
+      activeTailPlan,
+      hasActiveLorebookBeforePostFor
     );
     const opt = await applyBaselineTailLayoutIfHeavy({
       baselineState: baseFresh,
@@ -7414,6 +7723,7 @@ async function processTurnCore({
       jevTracker,
       jevCallsUsed,
       postBudgetFor,
+      hasActiveLorebookBeforePostFor,
       resetReason: preReset.reason,
       authCooldownActive,
       nowMs,
@@ -7696,7 +8006,8 @@ async function processTurnCore({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      activeTailPlan
+      activeTailPlan,
+      hasActiveLorebookBeforePostFor
     );
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
     return {
@@ -8330,7 +8641,8 @@ async function processTurnCore({
       promotionMode,
       hoistToTop,
       tailOptEnabled,
-      activeTailPlan
+      activeTailPlan,
+      hasActiveLorebookBeforePostFor
     );
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
     const diag = buildDiag(diffSummary, postPart, slidingPinnedTurns.length);

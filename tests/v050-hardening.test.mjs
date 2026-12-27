@@ -21,6 +21,7 @@ import {
 import { createJevcacheController, initJevcachePlugin } from '../src/main.js';
 import { evaluatePostJevEpochReset, processRequestTurn } from '../src/rebuilder.js';
 import {
+  analyzeShiftedTailSlots,
   analyzeSingleTurnTailSlots,
   CONTINUE_SENTINEL,
   detectReroll,
@@ -39,6 +40,7 @@ import {
   resolveChurnKeeps,
   tailChurnKey,
   resolveChatScope,
+  validateTailPlan,
 } from '../src/scope.js';
 
 function makeMapDriver(map, { failWrite = false } = {}) {
@@ -5858,4 +5860,789 @@ test('v0.7.21-B5: cache_breakpoint_changed emits zero-PII pinDiag under debugLog
   assert.equal(rRole.reason, 'cache_breakpoint_changed');
   assert.equal(rRole.diag.pinDiag.failPinRole, 'other');
   assert.ok(!JSON.stringify(rRole.diag.pinDiag).includes('ExampleCharacter'));
+});
+
+test('v0.7.22: trailing_non_assistant_guard prevents emitted prompt from ending with assistant role', async () => {
+  const sysMsg = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const usrMsg = (content, extra = {}) => ({ role: 'user', content, ...extra });
+  const botMsg = (content, extra = {}) => ({ role: 'assistant', content, ...extra });
+  const marker = { role: 'system', content: '[Start a new chat]', memo: 'NewChat' };
+  const makeCard = (label, tok) =>
+    `${label}\n${'X'.repeat(Math.max(10, Math.floor(tok * 3.8) - label.length - 1))}`;
+
+  const hist = (n) =>
+    Array.from({ length: 2 * n + 1 }, (_, i) =>
+      (i % 2 ? botMsg : usrMsg)(`turn ${i}`, { memo: `c${i}`, removable: true })
+    );
+  const makeCtx = (raw, h) => {
+    const ids = new Set(h.map((m) => m.memo));
+    return {
+      chatMessageIds: ids,
+      chatMeta: { allChatIds: ids, storeMessageCount: ids.size },
+      activeTurnIndex: raw.indexOf(h.at(-1)),
+      chatCount: h.length,
+    };
+  };
+
+  // 1) Exact production layout: [..., a:81 (assistant_tail_card), u:782]
+  const sBig = sysMsg(makeCard('PostSys', 1300));
+  const a81 = botMsg(makeCard('AsstTail', 81));
+  const u782 = usrMsg(makeCard('UserFooter', 782));
+  const h0 = hist(1);
+  const raw0 = [sysMsg(makeCard('Root', 200)), marker, ...h0, sBig, a81, u782];
+  const ctx0 = makeCtx(raw0, h0);
+  const single = analyzeSingleTurnTailSlots(raw0, 3, ctx0);
+  assert.equal(single.slots[2].lockedKeepAtTail, true);
+  assert.equal(single.slots[2].lockReason, 'trailing_non_assistant_guard');
+  assert.equal(single.candidateSlots.some((s) => s.currMsg === u782), false);
+  assert.equal(single.candidateSlots.some((s) => s.currMsg === sBig), true);
+
+  const h1 = hist(2);
+  const raw1 = [sysMsg(makeCard('Root', 200)), marker, ...h1, sBig, a81, u782];
+  const shifted = analyzeShiftedTailSlots(raw0, raw1, 3, [], makeCtx(raw1, h1));
+  assert.equal(shifted.slots[2].lockedKeepAtTail, true);
+  assert.equal(shifted.slots[2].lockReason, 'trailing_non_assistant_guard');
+  assert.equal(shifted.candidateSlots.some((s) => s.currMsg === u782), false);
+
+  const freezeAllLayout = async ({ candidateSlots }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: candidateSlots.map((s) => ({
+      negOffset: s.negOffset,
+      action: 'freeze_base_and_diff',
+      hoistRole: s.role === 'system' ? 'system' : 'keep_role',
+      actionConfidence: 0.99,
+      recencyProb: 0.05,
+    })),
+  });
+  const t0 = await processRequestTurn({
+    scopeKey: 'v0722-prod',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: ctx0.chatMessageIds,
+    chatMeta: ctx0.chatMeta,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-test',
+    evaluateTailLayoutFn: freezeAllLayout,
+    nowMs: 1000,
+  });
+  assert.equal(t0.messages.at(-1).role, 'user');
+  assert.equal(t0.messages.at(-1).content, u782.content);
+  assert.equal(t0.messages.filter((m) => m.content === u782.content).length, 1);
+  const t1 = await processRequestTurn({
+    scopeKey: 'v0722-prod',
+    currRawMessages: raw1,
+    prevScopeState: t0.nextScopeState,
+    chatMessageIds: makeCtx(raw1, h1).chatMessageIds,
+    chatMeta: makeCtx(raw1, h1).chatMeta,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-test',
+    evaluateTailLayoutFn: freezeAllLayout,
+    nowMs: 5000,
+  });
+  assert.equal(t1.messages.at(-1).role, 'user');
+  assert.equal(t1.messages.at(-1).content, u782.content);
+  assert.equal(t1.messages.filter((m) => m.content === u782.content).length, 1);
+
+  // 2) Large user card before locked tiny user card stays optimizable
+  const u2000 = usrMsg(makeCard('BigUser', 2000));
+  const u20 = usrMsg('tiny footer');
+  const rawTiny = [sysMsg('Root'), marker, ...h0, a81, u2000, u20];
+  const singleTiny = analyzeSingleTurnTailSlots(rawTiny, 3, makeCtx(rawTiny, h0));
+  assert.equal(singleTiny.slots[1].lockedKeepAtTail, false);
+  assert.equal(singleTiny.candidateSlots.some((s) => s.currMsg === u2000), true);
+
+  // 3) User card followed by tiny system card: u782 stays guarded even with hoistSystemPreChat=false
+  const sTiny = sysMsg('tiny sys');
+  const rawSysTail = [sysMsg('Root'), marker, ...h0, a81, u782, sTiny];
+  const singleSysTail = analyzeSingleTurnTailSlots(rawSysTail, 3, makeCtx(rawSysTail, h0));
+  assert.equal(singleSysTail.slots[1].lockedKeepAtTail, true);
+  assert.equal(singleSysTail.slots[1].lockReason, 'trailing_non_assistant_guard');
+
+  // 4) Chat ending with assistant + post [u2200] (priorEndsWithAssistant=true) blocks dynamic freeze
+  const hAsst = [...hist(1), botMsg('last assistant turn', { memo: 'a_last', removable: true })];
+  const u2200 = usrMsg(makeCard('HeavyUserPost', 2200));
+  const dynAsst = freezeHeavyKeptTailSlots(
+    [u2200],
+    { keptPostMessages: [u2200], keptOriginalIndices: [0], keptEstimatedTokens: 2200 },
+    {
+      hasPriorNonSystem: true,
+      priorEndsWithAssistant: true,
+      chatMessageIds: new Set(hAsst.map((m) => m.memo)),
+      chatMeta: { allChatIds: new Set(hAsst.map((m) => m.memo)) },
+      hoistToTop: true,
+    }
+  );
+  assert.equal(dynAsst.changed, false);
+  assert.equal(dynAsst.keptPostMessages.at(-1).role, 'user');
+
+  // 5) Dynamic freeze refuses to freeze u2200 after a:81 even when keptEstimatedTokens > 1500
+  const dynPost = freezeHeavyKeptTailSlots(
+    [a81, u2200],
+    { keptPostMessages: [a81, u2200], keptOriginalIndices: [0, 1], keptEstimatedTokens: 2281 },
+    {
+      hasPriorNonSystem: true,
+      priorEndsWithAssistant: false,
+      chatMessageIds: ctx0.chatMessageIds,
+      chatMeta: ctx0.chatMeta,
+      hoistToTop: true,
+    }
+  );
+  assert.equal(dynPost.changed, false);
+  assert.equal(dynPost.keptPostMessages.at(-1).role, 'user');
+
+  // 6) Persisted legacy broken tailPlan auto-heals via trailing_assistant_exposed
+  const legacyPlan = {
+    version: 1,
+    source: 'native_post',
+    postCount: 3,
+    activeTurnNegOffset: null,
+    createdAtMs: 500,
+    slots: [
+      { slotIdx: 0, negOffset: 3, role: 'system', action: 'freeze_base_and_diff', hoistRole: 'system', locked: false, signature: extractTailSlotSignature(sBig) },
+      { slotIdx: 1, negOffset: 2, role: 'assistant', action: 'keep_at_tail', hoistRole: 'keep_role', locked: true, lockReason: 'assistant_tail_card', signature: extractTailSlotSignature(a81) },
+      { slotIdx: 2, negOffset: 1, role: 'user', action: 'freeze_base_and_diff', hoistRole: 'keep_role', locked: false, signature: extractTailSlotSignature(u782) },
+    ],
+  };
+  const diagOut = {};
+  assert.equal(validateTailPlan(legacyPlan, raw0, 3, ctx0, diagOut), false);
+  assert.equal(diagOut.reason, 'trailing_assistant_exposed');
+
+  const brokenState = {
+    ...t0.nextScopeState,
+    frozenPreChat: [sysMsg(makeCard('Root', 200)), sBig, u782, marker],
+    frozenSentPrefix: [sysMsg(makeCard('Root', 200)), sBig, u782, marker, ...h0],
+    lastPostMessages: [a81],
+    tailPlan: legacyPlan,
+    frozenTailSlots: [
+      { slotIdx: 0, negOffset: 3, role: 'system', action: 'freeze_base_and_diff', hoistRole: 'system', signature: extractTailSlotSignature(sBig), baseMessage: sBig },
+      { slotIdx: 2, negOffset: 1, role: 'user', action: 'freeze_base_and_diff', hoistRole: 'keep_role', signature: extractTailSlotSignature(u782), baseMessage: u782 },
+    ],
+  };
+  const healed = await processRequestTurn({
+    scopeKey: 'v0722-prod',
+    currRawMessages: raw1,
+    prevScopeState: brokenState,
+    chatMessageIds: makeCtx(raw1, h1).chatMessageIds,
+    chatMeta: makeCtx(raw1, h1).chatMeta,
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true, dynamicLorebookIsolation: false },
+    apiKey: 'sk-or-v1-test',
+    evaluateTailLayoutFn: freezeAllLayout,
+    nowMs: 9000,
+  });
+  assert.equal(healed.outcome, 'auto_rebase');
+  assert.equal(healed.reason, 'tail_plan_invalidated');
+  assert.equal(healed.messages.at(-1).role, 'user');
+  assert.equal(healed.messages.at(-1).content, u782.content);
+  assert.equal(healed.messages.filter((m) => m.content === u782.content).length, 1);
+
+  // 7) Deliberate assistant prefill (raw ends with assistant) is untouched
+  const rawPrefill = [sysMsg('Root'), marker, ...h0, sBig, a81];
+  const partPrefill = partitionPostMessagesByTailPlan(
+    [sBig, a81],
+    {
+      version: 1,
+      postCount: 2,
+      slots: [
+        { slotIdx: 0, negOffset: 2, role: 'system', action: 'freeze_base_and_diff', signature: extractTailSlotSignature(sBig) },
+        { slotIdx: 1, negOffset: 1, role: 'assistant', action: 'keep_at_tail', signature: extractTailSlotSignature(a81) },
+      ],
+    },
+    { hasPriorNonSystem: true, priorEndsWithAssistant: true, ctx: makeCtx(rawPrefill, h0) }
+  );
+  assert.deepEqual(partPrefill.keptPostMessages, [a81]);
+
+  // 8) Continue fast-path with trailing sentinel does not falsely trigger trailing_assistant_exposed
+  const contPlan = {
+    version: 1,
+    source: 'native_post',
+    postCount: 1,
+    slots: [
+      { slotIdx: 0, negOffset: 1, role: 'system', action: 'freeze_base_and_diff', hoistRole: 'system', signature: extractTailSlotSignature(sBig) },
+    ],
+  };
+  const contDiag = {};
+  assert.equal(
+    validateTailPlan(
+      contPlan,
+      [sysMsg('Root'), marker, ...hAsst, sBig],
+      1,
+      { ...makeCtx([sysMsg('Root'), marker, ...hAsst, sBig], hAsst), hasTrailingContinueSentinel: true },
+      contDiag
+    ),
+    true
+  );
+  assert.equal(contDiag.reason, undefined);
+});
+
+test('v0.7.22-R1: fixes identical replay, Continue passthrough, sealed system footer, active lorebook, keep-only convergence, and paired review', async () => {
+  const sysMsg = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const usrMsg = (content, extra = {}) => ({ role: 'user', content, ...extra });
+  const botMsg = (content, extra = {}) => ({ role: 'assistant', content, ...extra });
+  const marker = { role: 'system', content: '[Start a new chat]', memo: 'NewChat' };
+  const makeCard = (label, tok) =>
+    `${label}\n${'X'.repeat(Math.max(10, Math.floor(tok * 3.8) - label.length - 1))}`;
+  const hist = (n, endAsst = false) =>
+    Array.from({ length: 2 * n + 1 + Number(endAsst) }, (_, i) =>
+      (i % 2 ? botMsg : usrMsg)(`turn ${i}`, { memo: `r${i}`, removable: true })
+    );
+  const makeMeta = (h) => {
+    const ids = new Set(h.map((m) => m.memo));
+    return {
+      ids,
+      meta: {
+        allChatIds: ids,
+        storeMessageCount: ids.size,
+        storeTurnFingerprints: new Set(h.map((m) => `${m.role}\0${m.content.trim()}`)),
+      },
+    };
+  };
+  const freezeAll = async ({ candidateSlots }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: candidateSlots.map((s) => ({
+      negOffset: s.negOffset,
+      action: 'freeze_base_and_diff',
+      hoistRole: s.role === 'system' ? 'system' : 'keep_role',
+      actionConfidence: 0.99,
+      recencyProb: 0.05,
+    })),
+  });
+  const baseSettings = (overrides = {}) => ({
+    ...DEFAULT_SETTINGS,
+    debugLogging: true,
+    dynamicLorebookIsolation: false,
+    ...overrides,
+  });
+
+  const sBig = sysMsg(makeCard('PostSys', 1300));
+  const a81 = botMsg(makeCard('AsstTail', 81));
+  const u782 = usrMsg(makeCard('UserFooter', 782));
+  const u2000 = usrMsg(makeCard('BigUserFooter', 2000));
+  const u20 = usrMsg('tiny footer');
+  const s5 = sysMsg('tiny sys');
+
+  // 1) BLOCKER: Identical retry of persisted broken legacy state ending with assistant MUST rebuild once, then replay cleanly
+  const h1 = hist(1);
+  const m1 = makeMeta(h1);
+  const raw0 = [sysMsg(makeCard('Root', 200)), marker, ...h1, sBig, a81, u782];
+  const validBase = await processRequestTurn({
+    scopeKey: 'v0722-r1-replay',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: m1.ids,
+    chatMeta: m1.meta,
+    settings: baseSettings(),
+    apiKey: 'sk-or-v1-test',
+    evaluateTailLayoutFn: freezeAll,
+    nowMs: 1000,
+  });
+  const brokenState = {
+    ...validBase.nextScopeState,
+    frozenPreChat: [sysMsg(makeCard('Root', 200)), sBig, u782, marker],
+    frozenSentPrefix: [sysMsg(makeCard('Root', 200)), sBig, u782, marker, ...h1],
+    lastPostMessages: [a81],
+    tailPlan: {
+      version: 1,
+      source: 'native_post',
+      postCount: 3,
+      activeTurnNegOffset: null,
+      createdAtMs: 500,
+      slots: [
+        { slotIdx: 0, negOffset: 3, role: 'system', action: 'freeze_base_and_diff', hoistRole: 'system', locked: false, signature: extractTailSlotSignature(sBig) },
+        { slotIdx: 1, negOffset: 2, role: 'assistant', action: 'keep_at_tail', hoistRole: 'keep_role', locked: true, lockReason: 'assistant_tail_card', signature: extractTailSlotSignature(a81) },
+        { slotIdx: 2, negOffset: 1, role: 'user', action: 'freeze_base_and_diff', hoistRole: 'keep_role', locked: false, signature: extractTailSlotSignature(u782) },
+      ],
+    },
+    frozenTailSlots: [
+      { slotIdx: 0, negOffset: 3, role: 'system', action: 'freeze_base_and_diff', hoistRole: 'system', signature: extractTailSlotSignature(sBig), baseMessage: sBig },
+      { slotIdx: 2, negOffset: 1, role: 'user', action: 'freeze_base_and_diff', hoistRole: 'keep_role', signature: extractTailSlotSignature(u782), baseMessage: u782 },
+    ],
+  };
+  const retry1 = await processRequestTurn({
+    scopeKey: 'v0722-r1-replay',
+    currRawMessages: raw0,
+    prevScopeState: brokenState,
+    chatMessageIds: m1.ids,
+    chatMeta: m1.meta,
+    settings: baseSettings(),
+    apiKey: 'sk-or-v1-test',
+    evaluateTailLayoutFn: freezeAll,
+    nowMs: 91000,
+  });
+  assert.equal(retry1.outcome, 'auto_rebase');
+  assert.equal(retry1.reason, 'tail_plan_invalidated');
+  assert.equal(retry1.diag?.tailInvalidReason, 'trailing_assistant_exposed');
+  assert.equal(retry1.messages.at(-1).role, 'user');
+  assert.equal(retry1.messages.filter((m) => m.content === u782.content).length, 1);
+  const retry2 = await processRequestTurn({
+    scopeKey: 'v0722-r1-replay',
+    currRawMessages: raw0,
+    prevScopeState: retry1.nextScopeState,
+    chatMessageIds: m1.ids,
+    chatMeta: m1.meta,
+    settings: baseSettings(),
+    apiKey: 'sk-or-v1-test',
+    evaluateTailLayoutFn: freezeAll,
+    nowMs: 181000,
+  });
+  assert.equal(retry2.outcome, 'fast_path_replay');
+  assert.equal(retry2.messages.at(-1).role, 'user');
+
+  // 2) MAJOR-1: Continue with guard-suppressed tailPlan=null must stay transient and NEVER duplicate post cards
+  const s500 = sysMsg(makeCard('MidSys', 500));
+  const contPost = [s500, a81, u782];
+  const cBase = await processRequestTurn({
+    scopeKey: 'v0722-r1-cont',
+    currRawMessages: [sysMsg(makeCard('Root', 200)), marker, ...h1, ...contPost],
+    prevScopeState: null,
+    chatMessageIds: m1.ids,
+    chatMeta: m1.meta,
+    settings: baseSettings(),
+    apiKey: 'sk-or-v1-test',
+    evaluateTailLayoutFn: freezeAll,
+    nowMs: 1000,
+  });
+  assert.equal(cBase.nextScopeState.tailPlan, null);
+  const h1Asst = hist(1, true);
+  const m1Asst = makeMeta(h1Asst);
+  const cCont = await processRequestTurn({
+    scopeKey: 'v0722-r1-cont',
+    currRawMessages: [sysMsg(makeCard('Root', 200)), marker, ...h1Asst, ...contPost, usrMsg(CONTINUE_SENTINEL)],
+    prevScopeState: cBase.nextScopeState,
+    chatMessageIds: m1Asst.ids,
+    chatMeta: m1Asst.meta,
+    settings: baseSettings(),
+    apiKey: 'sk-or-v1-test',
+    evaluateTailLayoutFn: freezeAll,
+    nowMs: 6000,
+  });
+  assert.equal(cCont.outcome, 'continue_transient');
+  assert.equal(cCont.nextScopeState, cBase.nextScopeState);
+  const h2 = hist(2);
+  const m2 = makeMeta(h2);
+  const cNext = await processRequestTurn({
+    scopeKey: 'v0722-r1-cont',
+    currRawMessages: [sysMsg(makeCard('Root', 200)), marker, ...h2, ...contPost],
+    prevScopeState: cCont.nextScopeState,
+    chatMessageIds: m2.ids,
+    chatMeta: m2.meta,
+    settings: baseSettings(),
+    apiKey: 'sk-or-v1-test',
+    evaluateTailLayoutFn: freezeAll,
+    evaluateJevFn: async ({ hunks }) => ({
+      ok: true,
+      callCount: 1,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.95,
+        boundaryLevel: h.candidates[0]?.level || 'L0_line',
+        sourceCategory: 'status_tracker',
+      })),
+    }),
+    nowMs: 12000,
+  });
+  for (const card of contPost) {
+    assert.equal(cNext.messages.filter((m) => m.content === card.content).length, 1);
+  }
+
+  // 3) MAJOR-2: Sealed system footer (hoistSystemPreChat: true) prevents false invalidation on alternating u:20
+  let sState = null;
+  for (let i = 0; i < 6; i += 1) {
+    const h = hist(i + 2);
+    const m = makeMeta(h);
+    const post = i % 2 === 0 ? [a81, u2000, u20, s5] : [a81, u2000, s5];
+    const r = await processRequestTurn({
+      scopeKey: 'v0722-r1-sealed-sys',
+      currRawMessages: [sysMsg(makeCard('Root', 200)), marker, ...h, ...post],
+      prevScopeState: sState,
+      chatMessageIds: m.ids,
+      chatMeta: m.meta,
+      settings: baseSettings({ hoistSystemPreChat: true }),
+      apiKey: 'sk-or-v1-test',
+      evaluateTailLayoutFn: freezeAll,
+      nowMs: 20000 + i * 5000,
+    });
+    assert.notEqual(r.reason, 'tail_plan_invalidated', `turn ${i} must not falsely invalidate with sealed system footer`);
+    assert.equal(r.messages.at(-1).role, 'user');
+    sState = r.nextScopeState;
+  }
+  const rawUnsealed = [sysMsg('Root'), marker, ...h1, a81, u782, s5];
+  const unsealedCheck = analyzeSingleTurnTailSlots(rawUnsealed, 3, {
+    chatMessageIds: m1.ids,
+    chatMeta: m1.meta,
+    activeTurnIndex: rawUnsealed.indexOf(h1.at(-1)),
+    chatCount: h1.length,
+    hoistToTop: false,
+  });
+  assert.equal(unsealedCheck.slots[1].lockReason, 'trailing_non_assistant_guard');
+
+  // 4) MAJOR-3: Active lorebook message (before_last_user) satisfies effective non-assistant role before post
+  const lbText = makeCard('ActiveLore', 300);
+  const lbPre = sysMsg(lbText);
+  let lbState = null;
+  for (let i = 0; i < 5; i += 1) {
+    const isAsstAdvance = i % 2 === 1;
+    const h = hist(i + 2, isAsstAdvance);
+    const m = makeMeta(h);
+    const post = [u2000];
+    const r = await processRequestTurn({
+      scopeKey: 'v0722-r1-lb',
+      currRawMessages: [sysMsg(makeCard('Root', 200)), lbPre, marker, ...h, ...post],
+      prevScopeState: lbState,
+      chatMessageIds: m.ids,
+      chatMeta: m.meta,
+      lorebookEntries: [{ id: 'lb1', comment: 'Active Lore', content: lbText, alwaysActive: false }],
+      settings: baseSettings({
+        dynamicLorebookIsolation: true,
+        insertPosition: 'before_last_user',
+        lorebookPoolEnabled: false,
+      }),
+      apiKey: 'sk-or-v1-test',
+      evaluateTailLayoutFn: freezeAll,
+      nowMs: 50000 + i * 5000,
+    });
+    assert.notEqual(r.reason, 'tail_plan_invalidated', `lorebook turn ${i} must not falsely invalidate`);
+    assert.equal(r.messages.at(-1).role, 'user');
+    lbState = r.nextScopeState;
+  }
+
+  // 5) MAJOR-4: Disappearing conditional user footer converges via keep-only tailPlan (no rebase loop)
+  let cState = null;
+  const outcomes = [];
+  for (let i = 0; i < 6; i += 1) {
+    const h = hist(i + 2);
+    const m = makeMeta(h);
+    const post = i % 2 === 0 ? [a81, u2000, u20] : [a81, u2000];
+    const r = await processRequestTurn({
+      scopeKey: 'v0722-r1-converge',
+      currRawMessages: [sysMsg(makeCard('Root', 200)), marker, ...h, ...post],
+      prevScopeState: cState,
+      chatMessageIds: m.ids,
+      chatMeta: m.meta,
+      settings: baseSettings(),
+      apiKey: 'sk-or-v1-test',
+      evaluateTailLayoutFn: freezeAll,
+      nowMs: 90000 + i * 5000,
+    });
+    outcomes.push(r.reason);
+    assert.equal(r.messages.at(-1).role, 'user');
+    cState = r.nextScopeState;
+  }
+  assert.equal(outcomes[1], 'tail_plan_invalidated');
+  assert.equal(outcomes.slice(2).includes('tail_plan_invalidated'), false, `expected convergence after turn 1, got ${outcomes.join(', ')}`);
+
+  // 6) MINOR-1: Paired reviewAssistant does not unnecessarily lock a 2,200-tok user footer
+  const rRules = sysMsg(makeCard('PairRules', 1400));
+  const rFirst = botMsg(makeCard('GuideA', 1400));
+  const rCue = usrMsg(makeCard('Cue', 33));
+  const rSecond = botMsg(makeCard('GuideB', 1400));
+  const rFooter = usrMsg(makeCard('BigFooter', 2200));
+  const rawPair = [sysMsg('Root'), marker, ...h1, rRules, rFirst, rCue, rSecond, rFooter];
+  const pairAnalysis = analyzeSingleTurnTailSlots(rawPair, 5, {
+    chatMessageIds: m1.ids,
+    chatMeta: m1.meta,
+    activeTurnIndex: rawPair.indexOf(h1.at(-1)),
+    chatCount: h1.length,
+  });
+  assert.equal(pairAnalysis.slots[4].lockedKeepAtTail, false);
+  assert.equal(pairAnalysis.candidateSlots.some((s) => s.currMsg === rFooter), true);
+  // If JEV keeps rSecond at tail, partition rescue STILL protects rFooter so output ends in 'user'
+  const partKeepAsst = partitionPostMessagesByTailPlan(
+    [rRules, rFirst, rCue, rSecond, rFooter],
+    {
+      version: 1,
+      postCount: 5,
+      slots: [
+        { slotIdx: 0, negOffset: 5, role: 'system', action: 'freeze_base_and_diff', signature: extractTailSlotSignature(rRules) },
+        { slotIdx: 1, negOffset: 4, role: 'assistant', action: 'freeze_base_and_diff', reviewAssistant: true, signature: extractTailSlotSignature(rFirst) },
+        { slotIdx: 3, negOffset: 2, role: 'assistant', action: 'keep_at_tail', signature: extractTailSlotSignature(rSecond) },
+        { slotIdx: 4, negOffset: 1, role: 'user', action: 'freeze_base_and_diff', signature: extractTailSlotSignature(rFooter) },
+      ],
+    },
+    { hasPriorNonSystem: true, priorEndsWithAssistant: false, ctx: { chatMessageIds: m1.ids, chatMeta: m1.meta } }
+  );
+  assert.equal(partKeepAsst.keptPostMessages.at(-1).role, 'user');
+  assert.equal(partKeepAsst.keptPostMessages.at(-1).content, rFooter.content);
+});
+
+test('v0.7.22-R2: Continue conditional footer dedup + routine reset preserves sealed and lorebook-protected tailPlans', async () => {
+  const { DEFAULT_SETTINGS } = await import('../src/config.js');
+  const { processRequestTurn } = await import('../src/rebuilder.js');
+  const makeCard = (label, tokens) =>
+    `${label}\n${'X'.repeat(Math.max(10, Math.floor(tokens * 3.8) - label.length - 1))}`;
+  const sysMsg = (content, extra = {}) => ({ role: 'system', content, ...extra });
+  const usrMsg = (content, extra = {}) => ({ role: 'user', content, ...extra });
+  const botMsg = (content, extra = {}) => ({ role: 'assistant', content, ...extra });
+  const marker = sysMsg('[Start a new chat]', { memo: 'NewChat' });
+  const hist = (n, endAsst = false) =>
+    Array.from({ length: n * 2 + 1 + Number(endAsst) }, (_, i) =>
+      (i % 2 === 0 ? usrMsg : botMsg)(`turn ${i}`, { memo: `c${i}`, removable: true })
+    );
+  const makeMeta = (h) => ({
+    ids: new Set(h.map((m) => m.memo)),
+    meta: {
+      allChatIds: new Set(h.map((m) => m.memo)),
+      storeMessageCount: h.length,
+      storeTurnFingerprints: new Set(h.map((m) => `${m.role}\0${m.content.trim()}`)),
+    },
+  });
+  const baseSettings = (overrides = {}) => ({
+    ...DEFAULT_SETTINGS,
+    debugLogging: true,
+    dynamicLorebookIsolation: false,
+    ...overrides,
+  });
+  const relocateAll = async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      actionConfidence: 0.95,
+      boundaryLevel: h.candidates[0]?.level || 'L0_line',
+      sourceCategory: 'memory_summary',
+      contradictionProb: 0.05,
+      priorityScore: 1,
+    })),
+  });
+  const rebaseResetAll = async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'rebase_reset',
+      actionConfidence: 0.95,
+      boundaryLevel: h.candidates[0]?.level || 'L0_line',
+      sourceCategory: 'memory_summary',
+      contradictionProb: 0.05,
+      priorityScore: 1,
+    })),
+  });
+  const freezeAll = async ({ candidateSlots }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: candidateSlots.map((s) => ({
+      negOffset: s.negOffset,
+      action: 'freeze_base_and_diff',
+      hoistRole: s.role === 'system' ? 'system' : 'keep_role',
+      actionConfidence: 0.99,
+      recencyProb: 0.05,
+    })),
+  });
+
+  const s500 = sysMsg(makeCard('MidSys', 500));
+  const a81 = botMsg(makeCard('AsstTail', 81));
+  const u782 = usrMsg(makeCard('UserFooter', 782));
+  const u2000 = usrMsg(makeCard('HeavyMem', 2000));
+  const s5 = sysMsg(makeCard('SysCue', 5));
+  const u20 = usrMsg(makeCard('UserCue', 20));
+  const root16k = sysMsg(makeCard('MainPreset', 16000));
+
+  // 1) MAJOR: Continue with conditional s:5 footer AND conditional short u:20 footer
+  for (const [label, conditionalCard] of [
+    ['sys_footer', s5],
+    ['user_footer', u20],
+  ]) {
+    const h1 = hist(4);
+    const m1 = makeMeta(h1);
+    const contPost = [s500, a81, u782];
+    const base = await processRequestTurn({
+      scopeKey: `v0722-r2-cont-${label}`,
+      currRawMessages: [root16k, marker, ...h1, ...contPost],
+      prevScopeState: null,
+      chatMessageIds: m1.ids,
+      chatMeta: m1.meta,
+      settings: baseSettings(),
+      apiKey: 'sk-or-v1-test',
+      evaluateTailLayoutFn: freezeAll,
+      nowMs: 1000,
+    });
+    assert.equal(base.nextScopeState.tailPlan, null, `${label}: baseline guard should leave tailPlan null`);
+
+    const h1Asst = hist(4, true);
+    const m1Asst = makeMeta(h1Asst);
+    const cont = await processRequestTurn({
+      scopeKey: `v0722-r2-cont-${label}`,
+      currRawMessages: [root16k, marker, ...h1Asst, ...contPost, conditionalCard, usrMsg(CONTINUE_SENTINEL)],
+      prevScopeState: base.nextScopeState,
+      chatMessageIds: m1Asst.ids,
+      chatMeta: m1Asst.meta,
+      settings: baseSettings(),
+      apiKey: 'sk-or-v1-test',
+      evaluateTailLayoutFn: freezeAll,
+      nowMs: 6000,
+    });
+    assert.equal(cont.outcome, 'continue_transient', `${label}: continue must stay transient`);
+    assert.equal(cont.reason, 'continue_passthrough_unchanged_state', `${label}: continue must pass through unchanged`);
+    assert.equal(cont.nextScopeState, base.nextScopeState, `${label}: continue must not mutate scope state`);
+
+    const h2 = hist(5);
+    const m2 = makeMeta(h2);
+    const next = await processRequestTurn({
+      scopeKey: `v0722-r2-cont-${label}`,
+      currRawMessages: [root16k, marker, ...h2, ...contPost],
+      prevScopeState: cont.nextScopeState,
+      chatMessageIds: m2.ids,
+      chatMeta: m2.meta,
+      settings: baseSettings(),
+      apiKey: 'sk-or-v1-test',
+      evaluateTailLayoutFn: freezeAll,
+      evaluateJevFn: relocateAll,
+      nowMs: 12000,
+    });
+    for (const card of contPost) {
+      assert.equal(
+        next.messages.filter((m) => m.content === card.content).length,
+        1,
+        `${label}: original post card must appear exactly once`
+      );
+    }
+    assert.equal(
+      next.messages.filter((m) => m.content === conditionalCard.content).length,
+      0,
+      `${label}: removed conditional footer must not survive`
+    );
+    assert.equal(next.messages.at(-1).role, 'user', `${label}: final role must remain user`);
+  }
+
+  // 2) MINOR: Routine resets (TTL expiry + Jev rebase_reset) preserve sealed system footer tailPlan
+  for (const mode of ['ttl', 'jev_reset']) {
+    let layoutCalls = 0;
+    const countingFreeze = async (args) => {
+      layoutCalls += 1;
+      return freezeAll(args);
+    };
+    const settings = baseSettings({ hoistSystemPreChat: true, implicitTtlSeconds: 60 });
+    const h0 = hist(4);
+    const m0 = makeMeta(h0);
+    const r0 = await processRequestTurn({
+      scopeKey: `v0722-r2-reset-sealed-${mode}`,
+      currRawMessages: [root16k, marker, ...h0, a81, u2000, s5],
+      prevScopeState: null,
+      chatMessageIds: m0.ids,
+      chatMeta: m0.meta,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateTailLayoutFn: countingFreeze,
+      nowMs: 1000,
+    });
+    assert.equal(layoutCalls, 1, `sealed/${mode}: baseline calls tail_layout once`);
+    assert.ok(r0.nextScopeState.frozenTailSlots.length > 0);
+
+    const h1 = hist(5);
+    const m1 = makeMeta(h1);
+    const mem1 = usrMsg(`${u2000.content}\nThe captain found the missing key.`);
+    const r1 = await processRequestTurn({
+      scopeKey: `v0722-r2-reset-sealed-${mode}`,
+      currRawMessages: [root16k, marker, ...h1, a81, mem1, s5],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: m1.ids,
+      chatMeta: m1.meta,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateTailLayoutFn: countingFreeze,
+      evaluateJevFn: mode === 'jev_reset' ? rebaseResetAll : relocateAll,
+      nowMs: 12000,
+    });
+    const rReset = mode === 'ttl'
+      ? await processRequestTurn({
+          scopeKey: `v0722-r2-reset-sealed-${mode}`,
+          currRawMessages: [root16k, marker, ...hist(6), a81, mem1, s5],
+          prevScopeState: r1.nextScopeState,
+          chatMessageIds: makeMeta(hist(6)).ids,
+          chatMeta: makeMeta(hist(6)).meta,
+          settings,
+          apiKey: 'sk-or-v1-test',
+          evaluateTailLayoutFn: countingFreeze,
+          evaluateJevFn: relocateAll,
+          nowMs: 102000,
+        })
+      : r1;
+    assert.equal(rReset.outcome, 'auto_rebase', `sealed/${mode}: expected reset rebase`);
+    assert.equal(layoutCalls, 1, `sealed/${mode}: reset must reuse tailPlan with 0 extra tail_layout calls`);
+    assert.ok(rReset.nextScopeState.frozenTailSlots.length > 0, `sealed/${mode}: frozen tail slots must persist`);
+    assert.equal(
+      rReset.nextScopeState.lastPostMessages.some((m) => m.content.includes(u2000.content)),
+      false,
+      `sealed/${mode}: heavy memory card must remain frozen out of post`
+    );
+    assert.equal(rReset.messages.at(-1).role, 'user', `sealed/${mode}: output must end with user role`);
+  }
+
+  // 3) MINOR: Routine resets (TTL expiry + Jev rebase_reset) preserve lorebook-protected tailPlan
+  const lbText = makeCard('[Rescued Room Lore]', 300);
+  const lbPre = sysMsg(lbText, { removable: true, memo: 'lorebook' });
+  for (const mode of ['ttl', 'jev_reset']) {
+    let layoutCalls = 0;
+    const countingFreeze = async (args) => {
+      layoutCalls += 1;
+      return freezeAll(args);
+    };
+    const settings = baseSettings({
+      dynamicLorebookIsolation: true,
+      lorebookPoolEnabled: false,
+      insertPosition: 'before_last_user',
+      implicitTtlSeconds: 60,
+    });
+    const lorebookEntries = [
+      { id: 'lore-rescued', key: 'rescued', comment: 'Rescued Lore', content: lbText, alwaysActive: false },
+    ];
+    const h0 = hist(4, true);
+    const m0 = makeMeta(h0);
+    const r0 = await processRequestTurn({
+      scopeKey: `v0722-r2-reset-lb-${mode}`,
+      currRawMessages: [root16k, lbPre, marker, ...h0, u2000],
+      prevScopeState: null,
+      chatMessageIds: m0.ids,
+      chatMeta: m0.meta,
+      lorebookEntries,
+      lorebookCatalogLoaded: true,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateTailLayoutFn: countingFreeze,
+      nowMs: 1000,
+    });
+    assert.equal(layoutCalls, 1, `lb/${mode}: baseline calls tail_layout once`);
+    assert.ok(r0.nextScopeState.frozenTailSlots.length > 0);
+
+    const h1 = hist(5, true);
+    const m1 = makeMeta(h1);
+    const mem1 = usrMsg(`${u2000.content}\nThe captain found the missing key.`);
+    const r1 = await processRequestTurn({
+      scopeKey: `v0722-r2-reset-lb-${mode}`,
+      currRawMessages: [root16k, lbPre, marker, ...h1, mem1],
+      prevScopeState: r0.nextScopeState,
+      chatMessageIds: m1.ids,
+      chatMeta: m1.meta,
+      lorebookEntries,
+      lorebookCatalogLoaded: true,
+      settings,
+      apiKey: 'sk-or-v1-test',
+      evaluateTailLayoutFn: countingFreeze,
+      evaluateJevFn: mode === 'jev_reset' ? rebaseResetAll : relocateAll,
+      nowMs: 12000,
+    });
+    const rReset = mode === 'ttl'
+      ? await processRequestTurn({
+          scopeKey: `v0722-r2-reset-lb-${mode}`,
+          currRawMessages: [root16k, lbPre, marker, ...hist(6, true), mem1],
+          prevScopeState: r1.nextScopeState,
+          chatMessageIds: makeMeta(hist(6, true)).ids,
+          chatMeta: makeMeta(hist(6, true)).meta,
+          lorebookEntries,
+          lorebookCatalogLoaded: true,
+          settings,
+          apiKey: 'sk-or-v1-test',
+          evaluateTailLayoutFn: countingFreeze,
+          evaluateJevFn: relocateAll,
+          nowMs: 102000,
+        })
+      : r1;
+    assert.equal(rReset.outcome, 'auto_rebase', `lb/${mode}: expected reset rebase`);
+    assert.equal(layoutCalls, 1, `lb/${mode}: reset must reuse lorebook-protected tailPlan with 0 extra tail_layout calls`);
+    assert.ok(rReset.nextScopeState.frozenTailSlots.length > 0, `lb/${mode}: frozen tail slots must persist`);
+    assert.equal(rReset.messages.at(-1).role, 'user', `lb/${mode}: output must end with user role`);
+  }
 });
