@@ -5679,3 +5679,165 @@ test('v0.7.20-D5: unrecognized_response respShape, compact-wire effectivePrefixC
   tele.dispose();
   cTele2.dispose();
 });
+
+test('v0.7.21-A1: stale fetch log is never replayed after >120 completed wire entries without timestamps', async (t) => {
+  const { logs, tele, latest, storage } = await matchFixture(t);
+  const sharedSys = [
+    sys('Shared system block alpha ' + 'A'.repeat(160)),
+    sys('Shared system block beta ' + 'B'.repeat(160)),
+    sys('Shared system block gamma ' + 'C'.repeat(160)),
+  ];
+  const sharedTail = [
+    usr('Shared anchor user 1 ' + 'U'.repeat(120)),
+    bot('Shared anchor assistant 1 ' + 'R'.repeat(120)),
+    usr('Shared anchor user 2 ' + 'V'.repeat(120)),
+  ];
+  const req1Msgs = [...sharedSys, usr('Unique turn 1 payload ' + '1'.repeat(180)), ...sharedTail];
+  const makeWire = (msgs, promptTokens, cachedTokens) => ({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    body: JSON.stringify({ model: 'google/gemini-4-carbon', messages: msgs }),
+    response: JSON.stringify({
+      model: 'google/gemini-4-carbon',
+      usage: {
+        prompt_tokens: promptTokens,
+        completion_tokens: 1027,
+        prompt_tokens_details: { cached_tokens: cachedTokens },
+      },
+    }),
+    // Deliberately omit numeric `timestamp` to match real RisuAI fetchLogs shape
+  });
+
+  // Attempt 1 matches wire #1 (42,649 / 13,306)
+  tele.observeOutbound({ scopeKey: 'a1-room', messages: req1Msgs });
+  logs.push(makeWire(req1Msgs, 42649, 13306));
+  const r1 = await tele.scanNow();
+  assert.equal(r1.matched, 1);
+  assert.equal((await latest()).promptTokens, 42649);
+  assert.equal((await latest()).cachedTokens, 13306);
+
+  // Interpose 150 distinct completed wire entries (exceeds old MAX_SEEN_RESPONSES = 120)
+  for (let i = 0; i < 150; i += 1) {
+    logs.push(
+      makeWire(
+        [...sharedSys, usr(`Auxiliary filler ${i} ` + 'X'.repeat(140)), ...sharedTail],
+        12000 + i,
+        0
+      )
+    );
+  }
+  await tele.scanNow();
+
+  // Later attempt shares 5/6 template anchors with wire #1
+  const reqLaterMsgs = [
+    ...sharedSys,
+    usr('Unique turn 72 payload ' + '7'.repeat(240)),
+    ...sharedTail,
+  ];
+  tele.observeOutbound({ scopeKey: 'a1-room', messages: reqLaterMsgs });
+
+  // Case A: new response not yet present -> MUST NOT replay wire #1
+  const rA = await tele.scanNow();
+  assert.equal(rA.matched, 0, 'stale wire #1 must never be re-attributed after >120 intervening entries');
+  const stAfterA = await storage.getStats();
+  assert.equal(stAfterA.serverUsageCount, 1);
+  assert.equal(stAfterA.serverPromptTokens, 42649);
+  assert.equal(stAfterA.serverCachedTokens, 13306);
+
+  // Case B: new response arrives -> matches cleanly (not ambiguous, not wire #1)
+  const reqLaterEdited = [
+    ...sharedSys,
+    usr('Unique turn 72 payload ' + '7'.repeat(240) + ' (edited)'),
+    ...sharedTail,
+  ];
+  logs.push(makeWire(reqLaterEdited, 55713, 51214));
+  const rB = await tele.scanNow();
+  assert.equal(rB.matched, 1);
+  assert.equal((await latest()).promptTokens, 55713);
+  assert.equal((await latest()).cachedTokens, 51214);
+  assert.equal((await storage.getStats()).serverUsageCount, 2);
+});
+
+test('v0.7.21-A1: consumedResponses resists >1024 auxiliary flood and snapshotWatermark skips non-wire/HTTP>=400', async (t) => {
+  const { createStorage } = await import('../src/storage.js');
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const logs = [];
+  const driver = makeMapDriver(new Map());
+  const storage = createStorage({ getLocalPluginStorage: async () => driver });
+  const tele = createCacheTelemetry({
+    api: { getFetchLogs: async () => logs },
+    storage,
+    nowFn: () => 1_700_000_000_000,
+  });
+  t.after(() => tele.dispose());
+  tele.configure({ serverCacheTelemetry: true, showResponseBadge: true, debugLogging: true });
+
+  const makeEntry = (idx, { status = 200, body, prompt = 1000 + idx, cached = 0 } = {}) => ({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status,
+    body: body ?? JSON.stringify({ model: 'm', messages: [usr(`wm-${idx}`), bot(`rep-${idx}`)] }),
+    response: JSON.stringify({
+      model: 'm',
+      usage: { prompt_tokens: prompt, prompt_tokens_details: { cached_tokens: cached } },
+    }),
+  });
+
+  // Pre-seed >120 live completed wire entries + non-wire & HTTP>=400 noise before requestPermission()
+  for (let i = 0; i < 150; i += 1) logs.push(makeEntry(i));
+  logs.push(makeEntry(9991, { status: 500 }));
+  logs.push(makeEntry(9992, { body: JSON.stringify({ prompt_chat: true }) }));
+  logs.push(makeEntry(9993, { body: '' }));
+  await tele.requestPermission();
+
+  // Attempt matching one of the pre-existing 150 watermark entries must NOT match it
+  const oldTarget = [usr('wm-0'), bot('rep-0')];
+  tele.observeOutbound({ scopeKey: 'wm-room', messages: oldTarget });
+  assert.equal((await tele.scanNow()).matched, 0, 'snapshotWatermark must retain >120 live completed wire entries');
+
+  // Now attribute a main-chat response, then flood >1024 auxiliary entries (exceeding MAX_SEEN_RESPONSES)
+  const mainSys = [sys('Flood main system ' + 'S'.repeat(160)), sys('Flood main rules ' + 'M'.repeat(160))];
+  const mainTail = [usr('Flood anchor 1 ' + 'A'.repeat(120)), bot('Flood anchor 2 ' + 'B'.repeat(120))];
+  const mainMsgs = [...mainSys, usr('Flood main unique ' + 'Q'.repeat(160)), ...mainTail];
+  tele.observeOutbound({ scopeKey: 'flood-room', messages: mainMsgs });
+  logs.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: JSON.stringify({ model: 'm', messages: mainMsgs }),
+    response: JSON.stringify({
+      model: 'm',
+      usage: { prompt_tokens: 40000, prompt_tokens_details: { cached_tokens: 30000 } },
+    }),
+  });
+  assert.equal((await tele.scanNow()).matched, 1);
+
+  for (let i = 0; i < 1100; i += 1) {
+    logs.push({
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      status: 200,
+      body: JSON.stringify({
+        model: 'm',
+        messages: [...mainSys, usr(`Flood aux ${i}`), ...mainTail],
+      }),
+      response: JSON.stringify({
+        model: 'm',
+        usage: { prompt_tokens: 5000 + i, prompt_tokens_details: { cached_tokens: 0 } },
+      }),
+    });
+  }
+  await tele.scanNow();
+
+  // Consumed main response is STILL visible in host fetchLogs and must remain un-replayable
+  tele.observeOutbound({
+    scopeKey: 'flood-room',
+    messages: [...mainSys, usr('Flood main retry unique ' + 'Z'.repeat(160)), ...mainTail],
+  });
+  const afterFlood = await tele.scanNow();
+  assert.equal(afterFlood.matched, 0, 'consumed main response must survive >1024 auxiliary flood');
+  assert.equal((await storage.getStats()).serverUsageCount, 1);
+
+  // Rotate auxiliary entries out of host logs and scan again to exercise pruneSeenMap
+  logs.splice(150, 1100);
+  const afterRotate = await tele.scanNow();
+  assert.equal(afterRotate.matched, 0);
+  assert.equal((await storage.getStats()).serverUsageCount, 1);
+  await tele.dispose();
+});

@@ -3015,3 +3015,155 @@ test('v0.7.20-F1A: invalidated old.chapters clear immediately on large sliding w
     assert.equal(res.diag?.cutoffDiag?.proj?.stop, mode);
   }
 });
+
+test('v0.7.21-B1: mixed all-mode sequence failure emits zero-PII step, untaggedBetween, and role diagnostics only under debug', async () => {
+  const sysMsg = { role: 'system', content: 'System rules for mixed numbering' };
+  const tagged = (role, n, memo, body) => ({
+    role,
+    memo,
+    removable: true,
+    content: `<${n}>${body}</${n}>`,
+  });
+  const plainUser = (memo, body) => ({ role: 'user', memo, removable: true, content: body });
+  const prevRaw = [
+    sysMsg,
+    tagged('user', 1, 'u1', 'private one'),
+    tagged('assistant', 2, 'a1', 'private two'),
+    plainUser('pu1', 'private plain user note'),
+    tagged('assistant', 4, 'a2', 'private four after gap'),
+    tagged('user', 5, 'u2', 'private five'),
+  ];
+  const currRaw = [
+    sysMsg,
+    tagged('user', 1, 'u1', 'private one'),
+    tagged('assistant', 2, 'a1', 'private two'),
+    plainUser('pu1', 'private plain user note'),
+    tagged('assistant', 4, 'a2', 'private four after gap'),
+    tagged('user', 5, 'u2', 'private five'),
+    plainUser('u3', 'latest active turn'),
+  ];
+  const all = [...currRaw.slice(1)];
+  const ids = new Set(all.map((m) => m.memo));
+  const meta = {
+    allChatIds: ids,
+    disabledChatIds: new Set(),
+    chatIdToIndex: new Map(all.map((m, i) => [m.memo, i])),
+    chatIdToHash: new Map(all.map((m) => [m.memo, hashText(m.content)])),
+    storeMessageCount: all.length,
+  };
+  const prevState = {
+    historyCutoff: { key: 'id:u1', pinned: 0, mixed: 'all' },
+    lastRawMessages: prevRaw,
+    lastRawHash: rawMessagesHash(prevRaw),
+    lastStoreMessageCount: prevRaw.length - 1,
+    chapterSourceHashes: Object.fromEntries(prevRaw.slice(1).map((m) => [m.memo, hashText(m.content)])),
+  };
+
+  const dbgView = projectHistory(
+    currRaw,
+    currRaw,
+    prevState,
+    ids,
+    meta,
+    270_000,
+    true,
+    rawMessagesHash(currRaw),
+    true
+  );
+  assert.equal(dbgView.state.historyCutoff, null);
+  assert.equal(dbgView.cutoffDiag?.stop, 'projection_failed');
+  assert.deepEqual(dbgView.cutoffDiag?.proj, {
+    stop: 'sequence',
+    ch: 3,
+    mode: 'all',
+    side: 'prev',
+    n0: 1,
+    n1: 2,
+    nPrev: 2,
+    n: 4,
+    step: 1,
+    observedStep: 2,
+    untaggedBetween: 1,
+    prevRole: 'assistant',
+    currRole: 'assistant',
+    pinned: 0,
+    taggedUsers: [1, 2],
+    plainUsers: [1, 1],
+    taggedAssistants: [2, 2],
+  });
+  assert.ok(!JSON.stringify(dbgView.cutoffDiag?.proj).includes('private'));
+
+  const quietView = projectHistory(
+    currRaw,
+    currRaw,
+    prevState,
+    ids,
+    meta,
+    270_000,
+    true,
+    rawMessagesHash(currRaw),
+    false
+  );
+  assert.equal(quietView.state.historyCutoff, null);
+  assert.equal(quietView.cutoffDiag?.proj?.stop, 'sequence');
+  assert.equal(quietView.cutoffDiag?.proj?.mode, 'all');
+  assert.equal(Object.hasOwn(quietView.cutoffDiag?.proj || {}, 'side'), false);
+  assert.equal(Object.hasOwn(quietView.cutoffDiag?.proj || {}, 'n0'), false);
+  assert.equal(Object.hasOwn(quietView.cutoffDiag?.proj || {}, 'observedStep'), false);
+  assert.equal(Object.hasOwn(quietView.cutoffDiag?.proj || {}, 'untaggedBetween'), false);
+  assert.equal(Object.hasOwn(quietView.cutoffDiag?.proj || {}, 'prevRole'), false);
+  assert.equal(Object.hasOwn(quietView.cutoffDiag?.proj || {}, 'currRole'), false);
+
+  // R1 MINOR-1: mixed 'assistant' mode counts untagged user messages between assistant tags on both sides
+  const makeAsstSeq = (broken, live) => [
+    sysMsg,
+    plainUser('au0', 'plain before first'),
+    tagged('assistant', 1, 'aa1', 'asst one'),
+    plainUser('au1', 'plain between 1 and 2'),
+    tagged('assistant', 2, 'aa2', 'asst two'),
+    plainUser('au2', 'plain between 2 and 4'),
+    tagged('assistant', broken ? 4 : 3, 'aa3', 'asst three'),
+    plainUser('au3', live ? 'latest active turn' : 'prev active turn'),
+  ];
+  for (const side of ['prev', 'curr']) {
+    const aPrev = makeAsstSeq(side === 'prev', false);
+    const aCurr = makeAsstSeq(side === 'curr', true);
+    const aAll = aCurr.slice(1);
+    const aIds = new Set(aAll.map((m) => m.memo));
+    const aMeta = {
+      allChatIds: aIds,
+      disabledChatIds: new Set(),
+      chatIdToIndex: new Map(aAll.map((m, i) => [m.memo, i])),
+      chatIdToHash: new Map(aAll.map((m) => [m.memo, hashText(m.content)])),
+      storeMessageCount: aAll.length,
+    };
+    const aPrevState = {
+      historyCutoff: { key: 'id:au0', pinned: 0, mixed: 'assistant' },
+      lastRawMessages: aPrev,
+      lastRawHash: rawMessagesHash(aPrev),
+      lastStoreMessageCount: aPrev.length - 1,
+      chapterSourceHashes: Object.fromEntries(aPrev.slice(1).map((m) => [m.memo, hashText(m.content)])),
+    };
+    const aDbg = projectHistory(aCurr, aCurr, aPrevState, aIds, aMeta, 270_000, true, rawMessagesHash(aCurr), true);
+    assert.equal(aDbg.cutoffDiag?.proj?.stop, 'sequence');
+    assert.equal(aDbg.cutoffDiag?.proj?.mode, 'assistant');
+    assert.equal(aDbg.cutoffDiag?.proj?.side, side);
+    assert.equal(aDbg.cutoffDiag?.proj?.n0, 1);
+    assert.equal(aDbg.cutoffDiag?.proj?.n1, 2);
+    assert.equal(aDbg.cutoffDiag?.proj?.nPrev, 2);
+    assert.equal(aDbg.cutoffDiag?.proj?.n, 4);
+    assert.equal(aDbg.cutoffDiag?.proj?.step, 1);
+    assert.equal(aDbg.cutoffDiag?.proj?.observedStep, 2);
+    assert.equal(aDbg.cutoffDiag?.proj?.untaggedBetween, 1);
+    assert.equal(aDbg.cutoffDiag?.proj?.prevRole, 'assistant');
+    assert.equal(aDbg.cutoffDiag?.proj?.currRole, 'assistant');
+
+    const aQuiet = projectHistory(aCurr, aCurr, aPrevState, aIds, aMeta, 270_000, true, rawMessagesHash(aCurr), false);
+    assert.equal(aQuiet.cutoffDiag?.proj?.stop, 'sequence');
+    assert.equal(aQuiet.cutoffDiag?.proj?.mode, 'assistant');
+    assert.equal(Object.hasOwn(aQuiet.cutoffDiag?.proj || {}, 'untaggedBetween'), false);
+    assert.equal(Object.hasOwn(aQuiet.cutoffDiag?.proj || {}, 'observedStep'), false);
+    assert.equal(Object.hasOwn(aQuiet.cutoffDiag?.proj || {}, 'side'), false);
+    assert.equal(Object.hasOwn(aQuiet.cutoffDiag?.proj || {}, 'n0'), false);
+  }
+});

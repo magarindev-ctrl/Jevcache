@@ -1203,3 +1203,65 @@ test('v0.7.19-C3: healthy low_prefix auto-uploads are suppressed per scope for 6
     await runVariant('m5');
   }
 });
+
+test('v0.7.21: upload preserves pinDiag and mixed cutoffDiag.proj while stripping private fields', async () => {
+  const pinDiag = {
+    prevChatStart: 3,
+    currChatStart: 2,
+    frozenPreLen: 2,
+    frozenPrefixLen: 4,
+    prevPrePins: 1,
+    currPrePins: 0,
+    prevChatPins: 0,
+    currChatPins: 1,
+    failPinRole: 'system',
+    failPinIdKind: 'memo',
+    inPrevPreMatches: 1,
+    inCurrPreMatches: 0,
+    inPrevChatMatches: 0,
+    inCurrChatMatches: 1,
+    inCurrChatPinMatches: 1,
+    inFrozenPrefixMatches: 1,
+  };
+  const proj = {
+    stop: 'sequence',
+    ch: 3,
+    mode: 'all',
+    side: 'prev',
+    n0: 1,
+    n1: 2,
+    nPrev: 2,
+    n: 4,
+    step: 1,
+    observedStep: 2,
+    untaggedBetween: 1,
+    prevRole: 'assistant',
+    currRole: 'assistant',
+  };
+  const details = {
+    scopeKey: 'private-scope',
+    chatId: 'private-chat',
+    diag: {
+      pinSyncFail: 'current_missing',
+      pinDiag: { ...pinDiag, content: 'private-content' },
+      cutoffDiag: { stop: 'projection_failed', proj: { ...proj, text: 'private-text' } },
+    },
+  };
+  const sent = [];
+  const logs = [{ event: 'request.auto_rebase', details }];
+  const ctrl = createJevcacheController({
+    pluginStorage: { getItem: (k) => (k === STORAGE_KEYS.logs ? logs : null), setItem: () => true },
+    nativeFetch: (_, init) => {
+      sent.push(JSON.parse(init.body));
+      return ok;
+    },
+  });
+  assert.equal((await ctrl.uploadLogs()).ok, true);
+  assert.deepEqual(sent[0].logs[0].details, {
+    diag: {
+      pinSyncFail: 'current_missing',
+      pinDiag,
+      cutoffDiag: { stop: 'projection_failed', proj },
+    },
+  });
+});

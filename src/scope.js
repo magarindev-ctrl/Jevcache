@@ -3331,7 +3331,18 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
   const byMessage = new Map();
 
   const fail = (stop, tags, i, extra) => {
-    if (mixed) return reject(stop, i + 1, { side: tags === before ? 'prev' : 'curr' });
+    if (mixed) {
+      if (!debug) return reject(stop, i + 1, { side: tags === before ? 'prev' : 'curr' });
+      const tag = tags[i] ?? tags.at(-1);
+      return reject(stop, i + 1, {
+        side: tags === before ? 'prev' : 'curr',
+        ...(tags[0] ? { n0: tags[0].n } : {}),
+        ...(tags[1] ? { n1: tags[1].n } : {}),
+        ...(tag ? { n: tag.n } : {}),
+        ...(tags[1] && tags[0] ? { step: tags[1].n - tags[0].n } : {}),
+        ...extra,
+      });
+    }
     if (!debug) return reject(stop, stop === 'alignment' ? undefined : i + 1);
     const tag = tags[i] ?? tags.at(-1);
     return reject(stop, i + 1, {
@@ -3346,6 +3357,8 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
 
   const prevIds = new Set();
   for (const [list, tags, seen] of [[prev, before, prevIds], [curr, after, new Set()]]) {
+    let untaggedSincePrevTag = 0;
+    let prevTagRole = null;
     for (let i = 0; i < list.length; i += 1) {
       const { role, memo } = list[i];
       // A dropped greeting may have no DB row. Never use it as overlap evidence.
@@ -3375,10 +3388,12 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
         if (i < opening) continue;
         if (mixed === 'all' && role === 'user' && !tag && !looksNumbered(list[i])) {
           relaxed = true;
+          if (tags.length > 0) untaggedSincePrevTag += 1;
           continue;
         }
         if (mixed === 'plain' || (mixed === 'assistant' && role === 'user')) {
           if (looksNumbered(list[i])) return reject('open', i + 1, { side, role });
+          if (mixed === 'assistant' && tags.length > 0) untaggedSincePrevTag += 1;
           continue;
         }
         if (!tag) return reject('open', i + 1, { side, role });
@@ -3394,9 +3409,24 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
       if (k > 0) {
         const step = tags[1].n - tags[0].n;
         if (!Number.isSafeInteger(step) || step === 0 || n - tags[k - 1].n !== step) {
-          return fail('sequence', tags, k);
+          return fail(
+            'sequence',
+            tags,
+            k,
+            mixed && debug
+              ? {
+                  nPrev: tags[k - 1].n,
+                  observedStep: n - tags[k - 1].n,
+                  untaggedBetween: untaggedSincePrevTag,
+                  prevRole: prevTagRole,
+                  currRole: role,
+                }
+              : undefined
+          );
         }
       }
+      untaggedSincePrevTag = 0;
+      prevTagRole = role;
     }
   }
 

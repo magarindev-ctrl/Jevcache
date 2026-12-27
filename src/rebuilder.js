@@ -1457,6 +1457,16 @@ const SAFE_DIAG_MEMOS = new Set([
   'firstmsg',
 ]);
 
+const ALLOWED_PIN_DIAG_ROLES = new Set([
+  'system',
+  'user',
+  'assistant',
+  'model',
+  'developer',
+  'tool',
+  'function',
+]);
+
 function describeIdKind(id) {
   if (!id) return 'none';
   if (id.startsWith('anon:')) return 'anon';
@@ -5385,10 +5395,59 @@ async function processTurnCore({
     cacheStamp
   );
   let pinSyncFail;
+  let pinDiag = null;
   if (preChatCacheBreakpointChanged) {
+    const before = old.slice(0, prevRawPart.chatStart);
+    const after = rawList.slice(0, rawCurrPart.chatStart);
     const syncPins = (st) => {
-      const fail = (reason) => {
-        if (st === prevScopeState) pinSyncFail ??= reason;
+      const fail = (reason, failingPin = null) => {
+        if (st === prevScopeState) {
+          pinSyncFail ??= reason;
+          if (settings?.debugLogging && !pinDiag) {
+            const prevChat = old.slice(prevRawPart.chatStart);
+            const currChat = rawList.slice(rawCurrPart.chatStart);
+            const diag = {
+              prevChatStart: prevRawPart.chatStart,
+              currChatStart: rawCurrPart.chatStart,
+              frozenPreLen: Array.isArray(st?.frozenPreChat) ? st.frozenPreChat.length : null,
+              frozenPrefixLen: Array.isArray(st?.frozenSentPrefix)
+                ? st.frozenSentPrefix.length
+                : null,
+              prevPrePins: before.filter(cacheStamp).length,
+              currPrePins: after.filter(cacheStamp).length,
+              prevChatPins: prevChat.filter(cacheStamp).length,
+              currChatPins: currChat.filter(cacheStamp).length,
+            };
+            if (failingPin) {
+              const key = messageFingerprint(failingPin);
+              const exactMatch = (m) =>
+                m && m.memo === failingPin.memo && messageFingerprint(m) === key;
+              const roleFlexMatch = (m) => m && exactMatch({ ...m, role: failingPin.role });
+              const currChatMatches = currChat.filter(exactMatch);
+              diag.failPinRole =
+                typeof failingPin.role === 'string' && ALLOWED_PIN_DIAG_ROLES.has(failingPin.role)
+                  ? failingPin.role
+                  : failingPin.role != null && failingPin.role !== ''
+                    ? 'other'
+                    : null;
+              diag.failPinIdKind =
+                typeof failingPin.memo === 'string'
+                  ? describeIdKind(failingPin.memo)
+                  : failingPin.memo == null
+                    ? 'none'
+                    : 'other';
+              diag.inPrevPreMatches = before.filter(exactMatch).length;
+              diag.inCurrPreMatches = after.filter(exactMatch).length;
+              diag.inPrevChatMatches = prevChat.filter(exactMatch).length;
+              diag.inCurrChatMatches = currChatMatches.length;
+              diag.inCurrChatPinMatches = currChatMatches.filter(cacheStamp).length;
+              if (Array.isArray(st?.frozenSentPrefix)) {
+                diag.inFrozenPrefixMatches = st.frozenSentPrefix.filter(roleFlexMatch).length;
+              }
+            }
+            pinDiag = diag;
+          }
+        }
         return null;
       };
       if (!st || !Array.isArray(st.frozenPreChat) || !Array.isArray(st.frozenSentPrefix)) {
@@ -5396,17 +5455,15 @@ async function processTurnCore({
       }
       const pre = st.frozenPreChat.slice();
       const prefix = st.frozenSentPrefix.slice();
-      const before = old.slice(0, prevRawPart.chatStart);
-      const after = rawList.slice(0, rawCurrPart.chatStart);
       const pins = [...before, ...after].filter(cacheStamp);
       const synced = pins.every((pin) => {
         const key = messageFingerprint(pin);
         const matches = (m) => m && m.memo === pin.memo && messageFingerprint(m) === key;
         const src = after.find(matches);
         const idx = pre.findIndex((m) => m && matches({ ...m, role: pin.role }));
-        if (!src) return fail('current_missing');
-        if (idx < 0) return fail('frozen_missing');
-        if (!before.some(matches)) return fail('previous_missing');
+        if (!src) return fail('current_missing', pin);
+        if (idx < 0) return fail('frozen_missing', pin);
+        if (!before.some(matches)) return fail('previous_missing', pin);
         pre[idx] = cloneMessage(pre[idx]);
         applyCacheMetaFromSource(pre[idx], src);
         prefix[idx] = cloneMessage(pre[idx]);
@@ -5529,6 +5586,9 @@ async function processTurnCore({
       jevResult: finalizeJevTracker(opt.jevTracker),
       diag: {
         ...(reason === 'cache_breakpoint_changed' && pinSyncFail && { pinSyncFail }),
+        ...(settings?.debugLogging && reason === 'cache_breakpoint_changed' && pinDiag
+          ? { pinDiag }
+          : {}),
         ...(settings?.debugLogging && reason === 'multimodal_changed' && mmDiag.zone
           ? { mmDiag }
           : {}),

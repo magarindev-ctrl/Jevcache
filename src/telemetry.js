@@ -16,7 +16,10 @@ const REBASE_HISTORY_SKIPS = new Set([
 
 const MAX_SNAPSHOT_ROOMS = 4;
 const MAX_PENDING_ATTEMPTS = 16;
-const MAX_SEEN_RESPONSES = 120;
+const MAX_SEEN_RESPONSES = 1024;
+const MAX_SEEN_HARD_CAP = 8192;
+const MAX_CONSUMED_RESPONSES = 2048;
+const MAX_CONSUMED_HARD_CAP = 8192;
 const MAX_BADGE_ENTRIES = 30;
 const ATTEMPT_TTL_MS = 10 * 60_000;
 const DEFERRED_SCAN_DELAYS_MS = [0, 300, 1200, 3000];
@@ -1169,6 +1172,7 @@ export function createCacheTelemetry({
   const lastOutboundByScope = new Map();
   const lastCompletedByScope = new Map();
   const seenResponses = new Map();
+  const consumedResponses = new Map();
   const timers = new Set();
   const timerByKey = new Map();
   const domBadgeState = new Map();
@@ -1206,6 +1210,27 @@ export function createCacheTelemetry({
     map.delete(key);
     map.set(key, value);
     while (map.size > max) {
+      map.delete(map.keys().next().value);
+    }
+  };
+
+  const markSeenKey = (map, key, hardMax) => {
+    map.delete(key);
+    map.set(key, true);
+    while (map.size > hardMax) {
+      map.delete(map.keys().next().value);
+    }
+  };
+
+  const pruneSeenMap = (map, activeKeys, softMax, hardMax) => {
+    if (map.size <= softMax) return;
+    if (activeKeys && activeKeys.size > 0) {
+      for (const k of map.keys()) {
+        if (map.size <= softMax) break;
+        if (!activeKeys.has(k)) map.delete(k);
+      }
+    }
+    while (map.size > hardMax) {
       map.delete(map.keys().next().value);
     }
   };
@@ -2115,13 +2140,24 @@ export function createCacheTelemetry({
     try {
       const logs = Array.isArray(prefetchedLogs) ? prefetchedLogs : await api.getFetchLogs();
       if (!Array.isArray(logs)) return;
-      for (const entry of logs) {
+      const activeCompletedKeys = new Set();
+      for (let idx = logs.length - 1; idx >= 0; idx -= 1) {
+        const entry = logs[idx];
         if (!entry || typeof entry !== 'object') continue;
         if (teleIsOwnSystemOneUrl(entry.url, customEndpoint)) continue;
+        if (typeof entry.status === 'number' && entry.status >= 400) continue;
+        const obj = teleSafeJsonParse(entry.body);
+        const wire = extractWireMessages(obj);
+        if (!wire?.messages.length) continue;
         const parsed = parseServerUsage(entry.response);
         if (parsed.pending) continue;
-        setBounded(seenResponses, entryKey(entry, parsed), true, MAX_SEEN_RESPONSES);
+        const key = entryKey(entry, parsed);
+        activeCompletedKeys.add(key);
+        if (!consumedResponses.has(key)) {
+          markSeenKey(seenResponses, key, MAX_SEEN_HARD_CAP);
+        }
       }
+      pruneSeenMap(seenResponses, activeCompletedKeys, MAX_SEEN_RESPONSES, MAX_SEEN_HARD_CAP);
     } catch {
       // Non-fatal
     }
@@ -2541,6 +2577,7 @@ export function createCacheTelemetry({
         const wireEntries = [];
         const pendingWireEntries = [];
         const scanKeys = new Set();
+        const activeCompletedKeys = new Set();
         const reservedPendingAttempts = new Set();
         for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
           const entry = entries[idx];
@@ -2610,7 +2647,8 @@ export function createCacheTelemetry({
           }
 
           const key = entryKey(entry, usage);
-          if (seenResponses.has(key) || scanKeys.has(key)) {
+          activeCompletedKeys.add(key);
+          if (consumedResponses.has(key) || seenResponses.has(key) || scanKeys.has(key)) {
             scan.skippedSeen += 1;
             continue;
           }
@@ -2756,7 +2794,7 @@ export function createCacheTelemetry({
         // can never be stolen by a subsequent turn.
         for (let i = 0; i < wireEntries.length; i += 1) {
           if (!resolution.assigned.has(i) && !resolution.ambiguousEntries.has(i)) {
-            setBounded(seenResponses, wireEntries[i].key, true, MAX_SEEN_RESPONSES);
+            markSeenKey(seenResponses, wireEntries[i].key, MAX_SEEN_HARD_CAP);
           }
         }
 
@@ -2805,7 +2843,8 @@ export function createCacheTelemetry({
             }
           }
 
-          setBounded(seenResponses, key, true, MAX_SEEN_RESPONSES);
+          seenResponses.delete(key);
+          markSeenKey(consumedResponses, key, MAX_CONSUMED_HARD_CAP);
           pendingAttempts.delete(att.attempt);
           matchedCount += 1;
 
@@ -2981,6 +3020,9 @@ export function createCacheTelemetry({
             notifyCacheUsage(att, logged);
           }
         }
+
+        pruneSeenMap(seenResponses, activeCompletedKeys, MAX_SEEN_RESPONSES, MAX_SEEN_HARD_CAP);
+        pruneSeenMap(consumedResponses, activeCompletedKeys, MAX_CONSUMED_RESPONSES, MAX_CONSUMED_HARD_CAP);
 
         const pending = pendingMatchedAttempts.size > 0;
         const fetchBodyUnavailable = isFetchBodyUnavailableDiag(scan);
@@ -3252,6 +3294,8 @@ export function createCacheTelemetry({
     latestAttemptByScope.clear();
     lastOutboundByScope.clear();
     lastCompletedByScope.clear();
+    seenResponses.clear();
+    consumedResponses.clear();
     return Promise.allSettled([stopDomObserver(), clearDomBadges(docToClear)]);
   }
 

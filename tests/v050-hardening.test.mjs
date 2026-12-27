@@ -5737,3 +5737,125 @@ test('Stage 2-B: projectHistory recovers overlap_changed via verified plain-slid
   assert.equal(rej.cutoffDiag?.stop, 'overlap_changed');
   assert.equal(rej.cutoffDiag?.proj?.stop, 'source');
 });
+
+test('v0.7.21-B5: cache_breakpoint_changed emits zero-PII pinDiag under debugLogging only', async () => {
+  const pin = sys('Pinned rules private text', { cachePoint: true });
+  const preRule = sys('Static base rules');
+  const send = (rawMsgs, prev, debugLogging = true) =>
+    planTurn(prev ? 1 : 0, [], prev, {
+      currRawMessages: rawMsgs,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging,
+        dynamicLorebookIsolation: false,
+        tailOptimizationEnabled: false,
+      },
+    });
+
+  // Case 1: frozen_missing (cachePoint toggled off on curr so syncPins runs, but pin is absent from frozenPreChat)
+  const plainPin = sys(pin.content);
+  const base1 = (
+    await send([preRule, pin, NEW_CHAT, usr('Begin', { memo: 'm0' })], null)
+  ).nextScopeState;
+  const rFrozen = await send(
+    [preRule, plainPin, NEW_CHAT, usr('Begin', { memo: 'm0' }), bot('OK', { memo: 'm1' }), usr('Next', { memo: 'm2' })],
+    { ...base1, frozenPreChat: [preRule] }
+  );
+  assert.equal(rFrozen.reason, 'cache_breakpoint_changed');
+  assert.equal(rFrozen.diag.pinSyncFail, 'frozen_missing');
+  assert.deepEqual(rFrozen.diag.pinDiag, {
+    prevChatStart: 3,
+    currChatStart: 3,
+    frozenPreLen: 1,
+    frozenPrefixLen: base1.frozenSentPrefix.length,
+    prevPrePins: 1,
+    currPrePins: 0,
+    prevChatPins: 0,
+    currChatPins: 0,
+    failPinRole: 'system',
+    failPinIdKind: 'none',
+    inPrevPreMatches: 1,
+    inCurrPreMatches: 1,
+    inPrevChatMatches: 0,
+    inCurrChatMatches: 0,
+    inCurrChatPinMatches: 0,
+    inFrozenPrefixMatches: 1,
+  });
+  assert.ok(!JSON.stringify(rFrozen.diag.pinDiag).includes('private'));
+
+  // Case 2: current_missing where the exact pinned message moved into currChat with cachePoint preserved
+  const movedChatPin = { role: 'system', content: 'Moved pinned card private', memo: 'card1', cachePoint: true };
+  const base2 = (
+    await send([preRule, movedChatPin, NEW_CHAT, usr('Begin', { memo: 'm0' })], null)
+  ).nextScopeState;
+  const rMoved = await send(
+    [preRule, NEW_CHAT, usr('Begin', { memo: 'm0' }), movedChatPin, bot('OK', { memo: 'm1' }), usr('Next', { memo: 'm2' })],
+    base2
+  );
+  assert.equal(rMoved.reason, 'cache_breakpoint_changed');
+  assert.equal(rMoved.diag.pinSyncFail, 'current_missing');
+  assert.equal(rMoved.diag.pinDiag.prevChatStart, 3);
+  assert.equal(rMoved.diag.pinDiag.currChatStart, 2);
+  assert.equal(rMoved.diag.pinDiag.prevPrePins, 1);
+  assert.equal(rMoved.diag.pinDiag.currPrePins, 0);
+  assert.equal(rMoved.diag.pinDiag.prevChatPins, 0);
+  assert.equal(rMoved.diag.pinDiag.currChatPins, 1);
+  assert.equal(rMoved.diag.pinDiag.failPinRole, 'system');
+  assert.equal(rMoved.diag.pinDiag.failPinIdKind, 'memo');
+  assert.equal(rMoved.diag.pinDiag.inPrevPreMatches, 1);
+  assert.equal(rMoved.diag.pinDiag.inCurrPreMatches, 0);
+  assert.equal(rMoved.diag.pinDiag.inPrevChatMatches, 0);
+  assert.equal(rMoved.diag.pinDiag.inCurrChatMatches, 1);
+  assert.equal(rMoved.diag.pinDiag.inCurrChatPinMatches, 1);
+  assert.equal(rMoved.diag.pinDiag.inFrozenPrefixMatches, 1);
+
+  // Case 3: debugLogging = false omits pinDiag
+  const rQuiet = await send(
+    [preRule, NEW_CHAT, usr('Begin', { memo: 'm0' }), movedChatPin, bot('OK', { memo: 'm1' }), usr('Next', { memo: 'm2' })],
+    base2,
+    false
+  );
+  assert.equal(rQuiet.reason, 'cache_breakpoint_changed');
+  assert.equal(rQuiet.diag.pinSyncFail, 'current_missing');
+  assert.equal(Object.hasOwn(rQuiet.diag, 'pinDiag'), false);
+
+  // Case 4: successful syncPins omits both pinSyncFail and pinDiag
+  const rSynced = await send(
+    [preRule, sys(pin.content), NEW_CHAT, usr('Begin', { memo: 'm0' }), bot('OK', { memo: 'm1' }), usr('Next', { memo: 'm2' })],
+    base1,
+    true
+  );
+  assert.notEqual(rSynced.reason, 'cache_breakpoint_changed');
+  assert.equal(Object.hasOwn(rSynced.diag, 'pinSyncFail'), false);
+  assert.equal(Object.hasOwn(rSynced.diag, 'pinDiag'), false);
+
+  // Case 5 (R1 MAJOR-1): non-string memo on pinned pre-chat message must NOT throw or fail_open under debugLogging
+  const numMemoPin = { role: 'system', content: 'Numeric memo pin private', memo: 42, cachePoint: true };
+  const baseNum = (
+    await send([preRule, numMemoPin, NEW_CHAT, usr('Begin', { memo: 'm0' })], null, true)
+  ).nextScopeState;
+  const rNum = await send(
+    [preRule, NEW_CHAT, usr('Begin', { memo: 'm0' }), bot('OK', { memo: 'm1' }), usr('Next', { memo: 'm2' })],
+    baseNum,
+    true
+  );
+  assert.equal(rNum.outcome, 'auto_rebase');
+  assert.equal(rNum.reason, 'cache_breakpoint_changed');
+  assert.equal(rNum.diag.pinSyncFail, 'current_missing');
+  assert.equal(rNum.diag.pinDiag.failPinIdKind, 'other');
+
+  // Case 6 (R1 MAJOR-2): non-standard role label on pinned pre-chat message is sanitized to 'other'
+  const customRolePin = { role: 'ExampleCharacter', content: 'Custom role pin private', memo: 'cr1', cachePoint: true };
+  const baseRole = (
+    await send([preRule, customRolePin, NEW_CHAT, usr('Begin', { memo: 'm0' })], null, true)
+  ).nextScopeState;
+  const rRole = await send(
+    [preRule, NEW_CHAT, usr('Begin', { memo: 'm0' }), bot('OK', { memo: 'm1' }), usr('Next', { memo: 'm2' })],
+    baseRole,
+    true
+  );
+  assert.equal(rRole.outcome, 'auto_rebase');
+  assert.equal(rRole.reason, 'cache_breakpoint_changed');
+  assert.equal(rRole.diag.pinDiag.failPinRole, 'other');
+  assert.ok(!JSON.stringify(rRole.diag.pinDiag).includes('ExampleCharacter'));
+});

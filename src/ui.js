@@ -1352,7 +1352,7 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
         el('summary', { text: '고급 설정 (판단 모델 타임아웃 및 신뢰도 임계값)' }),
         el('div', { className: 'jc-grid', style: 'margin-top: 10px;' }, [
           el('div', { className: 'jc-field' }, [
-            el('label', { text: '요청 타임아웃 (ms · 로컬 Ollama는 6000~10000 권장)' }),
+            el('label', { text: '요청 타임아웃 (ms · 로컬 Ollama/커스텀 프로바이더는 6000~10000 권장)' }),
             el('input', {
               className: 'jc-input',
               type: 'number',

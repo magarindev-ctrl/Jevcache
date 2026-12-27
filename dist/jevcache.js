@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.7.20
+//@display-name Jevcache v0.7.21
 //@api 3.0
-//@version 0.7.20
+//@version 0.7.21
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.7.20';
+const VERSION = '0.7.21';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -6473,7 +6473,18 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
   const byMessage = new Map();
 
   const fail = (stop, tags, i, extra) => {
-    if (mixed) return reject(stop, i + 1, { side: tags === before ? 'prev' : 'curr' });
+    if (mixed) {
+      if (!debug) return reject(stop, i + 1, { side: tags === before ? 'prev' : 'curr' });
+      const tag = tags[i] ?? tags.at(-1);
+      return reject(stop, i + 1, {
+        side: tags === before ? 'prev' : 'curr',
+        ...(tags[0] ? { n0: tags[0].n } : {}),
+        ...(tags[1] ? { n1: tags[1].n } : {}),
+        ...(tag ? { n: tag.n } : {}),
+        ...(tags[1] && tags[0] ? { step: tags[1].n - tags[0].n } : {}),
+        ...extra,
+      });
+    }
     if (!debug) return reject(stop, stop === 'alignment' ? undefined : i + 1);
     const tag = tags[i] ?? tags.at(-1);
     return reject(stop, i + 1, {
@@ -6488,6 +6499,8 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
 
   const prevIds = new Set();
   for (const [list, tags, seen] of [[prev, before, prevIds], [curr, after, new Set()]]) {
+    let untaggedSincePrevTag = 0;
+    let prevTagRole = null;
     for (let i = 0; i < list.length; i += 1) {
       const { role, memo } = list[i];
       // A dropped greeting may have no DB row. Never use it as overlap evidence.
@@ -6517,10 +6530,12 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
         if (i < opening) continue;
         if (mixed === 'all' && role === 'user' && !tag && !looksNumbered(list[i])) {
           relaxed = true;
+          if (tags.length > 0) untaggedSincePrevTag += 1;
           continue;
         }
         if (mixed === 'plain' || (mixed === 'assistant' && role === 'user')) {
           if (looksNumbered(list[i])) return reject('open', i + 1, { side, role });
+          if (mixed === 'assistant' && tags.length > 0) untaggedSincePrevTag += 1;
           continue;
         }
         if (!tag) return reject('open', i + 1, { side, role });
@@ -6536,9 +6551,24 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
       if (k > 0) {
         const step = tags[1].n - tags[0].n;
         if (!Number.isSafeInteger(step) || step === 0 || n - tags[k - 1].n !== step) {
-          return fail('sequence', tags, k);
+          return fail(
+            'sequence',
+            tags,
+            k,
+            mixed && debug
+              ? {
+                  nPrev: tags[k - 1].n,
+                  observedStep: n - tags[k - 1].n,
+                  untaggedBetween: untaggedSincePrevTag,
+                  prevRole: prevTagRole,
+                  currRole: role,
+                }
+              : undefined
+          );
         }
       }
+      untaggedSincePrevTag = 0;
+      prevTagRole = role;
     }
   }
 
@@ -14713,6 +14743,16 @@ const SAFE_DIAG_MEMOS = new Set([
   'firstmsg',
 ]);
 
+const ALLOWED_PIN_DIAG_ROLES = new Set([
+  'system',
+  'user',
+  'assistant',
+  'model',
+  'developer',
+  'tool',
+  'function',
+]);
+
 function describeIdKind(id) {
   if (!id) return 'none';
   if (id.startsWith('anon:')) return 'anon';
@@ -18639,10 +18679,59 @@ async function processTurnCore({
     cacheStamp
   );
   let pinSyncFail;
+  let pinDiag = null;
   if (preChatCacheBreakpointChanged) {
+    const before = old.slice(0, prevRawPart.chatStart);
+    const after = rawList.slice(0, rawCurrPart.chatStart);
     const syncPins = (st) => {
-      const fail = (reason) => {
-        if (st === prevScopeState) pinSyncFail ??= reason;
+      const fail = (reason, failingPin = null) => {
+        if (st === prevScopeState) {
+          pinSyncFail ??= reason;
+          if (settings?.debugLogging && !pinDiag) {
+            const prevChat = old.slice(prevRawPart.chatStart);
+            const currChat = rawList.slice(rawCurrPart.chatStart);
+            const diag = {
+              prevChatStart: prevRawPart.chatStart,
+              currChatStart: rawCurrPart.chatStart,
+              frozenPreLen: Array.isArray(st?.frozenPreChat) ? st.frozenPreChat.length : null,
+              frozenPrefixLen: Array.isArray(st?.frozenSentPrefix)
+                ? st.frozenSentPrefix.length
+                : null,
+              prevPrePins: before.filter(cacheStamp).length,
+              currPrePins: after.filter(cacheStamp).length,
+              prevChatPins: prevChat.filter(cacheStamp).length,
+              currChatPins: currChat.filter(cacheStamp).length,
+            };
+            if (failingPin) {
+              const key = messageFingerprint(failingPin);
+              const exactMatch = (m) =>
+                m && m.memo === failingPin.memo && messageFingerprint(m) === key;
+              const roleFlexMatch = (m) => m && exactMatch({ ...m, role: failingPin.role });
+              const currChatMatches = currChat.filter(exactMatch);
+              diag.failPinRole =
+                typeof failingPin.role === 'string' && ALLOWED_PIN_DIAG_ROLES.has(failingPin.role)
+                  ? failingPin.role
+                  : failingPin.role != null && failingPin.role !== ''
+                    ? 'other'
+                    : null;
+              diag.failPinIdKind =
+                typeof failingPin.memo === 'string'
+                  ? describeIdKind(failingPin.memo)
+                  : failingPin.memo == null
+                    ? 'none'
+                    : 'other';
+              diag.inPrevPreMatches = before.filter(exactMatch).length;
+              diag.inCurrPreMatches = after.filter(exactMatch).length;
+              diag.inPrevChatMatches = prevChat.filter(exactMatch).length;
+              diag.inCurrChatMatches = currChatMatches.length;
+              diag.inCurrChatPinMatches = currChatMatches.filter(cacheStamp).length;
+              if (Array.isArray(st?.frozenSentPrefix)) {
+                diag.inFrozenPrefixMatches = st.frozenSentPrefix.filter(roleFlexMatch).length;
+              }
+            }
+            pinDiag = diag;
+          }
+        }
         return null;
       };
       if (!st || !Array.isArray(st.frozenPreChat) || !Array.isArray(st.frozenSentPrefix)) {
@@ -18650,17 +18739,15 @@ async function processTurnCore({
       }
       const pre = st.frozenPreChat.slice();
       const prefix = st.frozenSentPrefix.slice();
-      const before = old.slice(0, prevRawPart.chatStart);
-      const after = rawList.slice(0, rawCurrPart.chatStart);
       const pins = [...before, ...after].filter(cacheStamp);
       const synced = pins.every((pin) => {
         const key = messageFingerprint(pin);
         const matches = (m) => m && m.memo === pin.memo && messageFingerprint(m) === key;
         const src = after.find(matches);
         const idx = pre.findIndex((m) => m && matches({ ...m, role: pin.role }));
-        if (!src) return fail('current_missing');
-        if (idx < 0) return fail('frozen_missing');
-        if (!before.some(matches)) return fail('previous_missing');
+        if (!src) return fail('current_missing', pin);
+        if (idx < 0) return fail('frozen_missing', pin);
+        if (!before.some(matches)) return fail('previous_missing', pin);
         pre[idx] = cloneMessage(pre[idx]);
         applyCacheMetaFromSource(pre[idx], src);
         prefix[idx] = cloneMessage(pre[idx]);
@@ -18783,6 +18870,9 @@ async function processTurnCore({
       jevResult: finalizeJevTracker(opt.jevTracker),
       diag: {
         ...(reason === 'cache_breakpoint_changed' && pinSyncFail && { pinSyncFail }),
+        ...(settings?.debugLogging && reason === 'cache_breakpoint_changed' && pinDiag
+          ? { pinDiag }
+          : {}),
         ...(settings?.debugLogging && reason === 'multimodal_changed' && mmDiag.zone
           ? { mmDiag }
           : {}),
@@ -21740,7 +21830,10 @@ const REBASE_HISTORY_SKIPS = new Set([
 
 const MAX_SNAPSHOT_ROOMS = 4;
 const MAX_PENDING_ATTEMPTS = 16;
-const MAX_SEEN_RESPONSES = 120;
+const MAX_SEEN_RESPONSES = 1024;
+const MAX_SEEN_HARD_CAP = 8192;
+const MAX_CONSUMED_RESPONSES = 2048;
+const MAX_CONSUMED_HARD_CAP = 8192;
 const MAX_BADGE_ENTRIES = 30;
 const ATTEMPT_TTL_MS = 10 * 60_000;
 const DEFERRED_SCAN_DELAYS_MS = [0, 300, 1200, 3000];
@@ -22890,6 +22983,7 @@ function createCacheTelemetry({
   const lastOutboundByScope = new Map();
   const lastCompletedByScope = new Map();
   const seenResponses = new Map();
+  const consumedResponses = new Map();
   const timers = new Set();
   const timerByKey = new Map();
   const domBadgeState = new Map();
@@ -22927,6 +23021,27 @@ function createCacheTelemetry({
     map.delete(key);
     map.set(key, value);
     while (map.size > max) {
+      map.delete(map.keys().next().value);
+    }
+  };
+
+  const markSeenKey = (map, key, hardMax) => {
+    map.delete(key);
+    map.set(key, true);
+    while (map.size > hardMax) {
+      map.delete(map.keys().next().value);
+    }
+  };
+
+  const pruneSeenMap = (map, activeKeys, softMax, hardMax) => {
+    if (map.size <= softMax) return;
+    if (activeKeys && activeKeys.size > 0) {
+      for (const k of map.keys()) {
+        if (map.size <= softMax) break;
+        if (!activeKeys.has(k)) map.delete(k);
+      }
+    }
+    while (map.size > hardMax) {
       map.delete(map.keys().next().value);
     }
   };
@@ -23836,13 +23951,24 @@ function createCacheTelemetry({
     try {
       const logs = Array.isArray(prefetchedLogs) ? prefetchedLogs : await api.getFetchLogs();
       if (!Array.isArray(logs)) return;
-      for (const entry of logs) {
+      const activeCompletedKeys = new Set();
+      for (let idx = logs.length - 1; idx >= 0; idx -= 1) {
+        const entry = logs[idx];
         if (!entry || typeof entry !== 'object') continue;
         if (teleIsOwnSystemOneUrl(entry.url, customEndpoint)) continue;
+        if (typeof entry.status === 'number' && entry.status >= 400) continue;
+        const obj = teleSafeJsonParse(entry.body);
+        const wire = extractWireMessages(obj);
+        if (!wire?.messages.length) continue;
         const parsed = parseServerUsage(entry.response);
         if (parsed.pending) continue;
-        setBounded(seenResponses, entryKey(entry, parsed), true, MAX_SEEN_RESPONSES);
+        const key = entryKey(entry, parsed);
+        activeCompletedKeys.add(key);
+        if (!consumedResponses.has(key)) {
+          markSeenKey(seenResponses, key, MAX_SEEN_HARD_CAP);
+        }
       }
+      pruneSeenMap(seenResponses, activeCompletedKeys, MAX_SEEN_RESPONSES, MAX_SEEN_HARD_CAP);
     } catch {
       // Non-fatal
     }
@@ -24262,6 +24388,7 @@ function createCacheTelemetry({
         const wireEntries = [];
         const pendingWireEntries = [];
         const scanKeys = new Set();
+        const activeCompletedKeys = new Set();
         const reservedPendingAttempts = new Set();
         for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
           const entry = entries[idx];
@@ -24331,7 +24458,8 @@ function createCacheTelemetry({
           }
 
           const key = entryKey(entry, usage);
-          if (seenResponses.has(key) || scanKeys.has(key)) {
+          activeCompletedKeys.add(key);
+          if (consumedResponses.has(key) || seenResponses.has(key) || scanKeys.has(key)) {
             scan.skippedSeen += 1;
             continue;
           }
@@ -24477,7 +24605,7 @@ function createCacheTelemetry({
         // can never be stolen by a subsequent turn.
         for (let i = 0; i < wireEntries.length; i += 1) {
           if (!resolution.assigned.has(i) && !resolution.ambiguousEntries.has(i)) {
-            setBounded(seenResponses, wireEntries[i].key, true, MAX_SEEN_RESPONSES);
+            markSeenKey(seenResponses, wireEntries[i].key, MAX_SEEN_HARD_CAP);
           }
         }
 
@@ -24526,7 +24654,8 @@ function createCacheTelemetry({
             }
           }
 
-          setBounded(seenResponses, key, true, MAX_SEEN_RESPONSES);
+          seenResponses.delete(key);
+          markSeenKey(consumedResponses, key, MAX_CONSUMED_HARD_CAP);
           pendingAttempts.delete(att.attempt);
           matchedCount += 1;
 
@@ -24702,6 +24831,9 @@ function createCacheTelemetry({
             notifyCacheUsage(att, logged);
           }
         }
+
+        pruneSeenMap(seenResponses, activeCompletedKeys, MAX_SEEN_RESPONSES, MAX_SEEN_HARD_CAP);
+        pruneSeenMap(consumedResponses, activeCompletedKeys, MAX_CONSUMED_RESPONSES, MAX_CONSUMED_HARD_CAP);
 
         const pending = pendingMatchedAttempts.size > 0;
         const fetchBodyUnavailable = isFetchBodyUnavailableDiag(scan);
@@ -24973,6 +25105,8 @@ function createCacheTelemetry({
     latestAttemptByScope.clear();
     lastOutboundByScope.clear();
     lastCompletedByScope.clear();
+    seenResponses.clear();
+    consumedResponses.clear();
     return Promise.allSettled([stopDomObserver(), clearDomBadges(docToClear)]);
   }
 
@@ -26328,7 +26462,7 @@ function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
         el('summary', { text: '고급 설정 (판단 모델 타임아웃 및 신뢰도 임계값)' }),
         el('div', { className: 'jc-grid', style: 'margin-top: 10px;' }, [
           el('div', { className: 'jc-field' }, [
-            el('label', { text: '요청 타임아웃 (ms · 로컬 Ollama는 6000~10000 권장)' }),
+            el('label', { text: '요청 타임아웃 (ms · 로컬 Ollama/커스텀 프로바이더는 6000~10000 권장)' }),
             el('input', {
               className: 'jc-input',
               type: 'number',
