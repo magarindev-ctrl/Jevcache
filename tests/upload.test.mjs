@@ -1265,3 +1265,42 @@ test('v0.7.21: upload preserves pinDiag and mixed cutoffDiag.proj while strippin
     },
   });
 });
+
+test('v0.7.26-P2: optional missHint metric survives auto-upload redaction without changing eligibility', async () => {
+  const sent = [];
+  const logs = [{ event: 'response.cache_usage', details: { hitPct: 14.5, missHint: 'server_ttl_likely_expired' } }];
+  const pluginMap = new Map([
+    [STORAGE_KEYS.logs, logs],
+    [STORAGE_KEYS.settings, { autoUploadLogs: true, debugLogging: true }],
+  ]);
+  const api = {
+    pluginStorage: {
+      getItem: async (k) => (pluginMap.has(k) ? pluginMap.get(k) : null),
+      setItem: async (k, v) => { pluginMap.set(k, v); return true; },
+    },
+    getFetchLogs: async () => [
+      {
+        url: 'https://openrouter.ai/api/v1/chat/completions',
+        status: 200,
+        body: JSON.stringify({ model: 'google/gemini-4-carbon', messages: [{ role: 'user', content: 'hi' }] }),
+        response: JSON.stringify({
+          model: 'google/gemini-4-carbon',
+          usage: { prompt_tokens: 10000, prompt_tokens_details: { cached_tokens: 1000 } },
+        }),
+      },
+    ],
+    nativeFetch: async (_, init) => {
+      sent.push(JSON.parse(init.body));
+      return { ok: true, status: 200 };
+    },
+  };
+  const ctrl = createJevcacheController(api);
+  const res = await ctrl.uploadLogs({
+    trigger: 'auto',
+    reason: 'low_cache_hit',
+    metrics: { outboundPrefixCharPct: 94.7, wirePrefixCharPct: 94.7, hitPct: 14.5, missHint: 'server_ttl_likely_expired' },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(sent[0].meta.metrics.missHint, 'server_ttl_likely_expired');
+  assert.equal(sent[0].logs[0].details.missHint, 'server_ttl_likely_expired');
+});

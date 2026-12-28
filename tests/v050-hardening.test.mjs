@@ -6646,3 +6646,968 @@ test('v0.7.22-R2: Continue conditional footer dedup + routine reset preserves se
     assert.equal(rReset.messages.at(-1).role, 'user', `lb/${mode}: output must end with user role`);
   }
 });
+
+test('v0.7.26-P1: tailChurn calm-streak auto-recovery preserves replace_state, shrinking shifted_post, dynamic 101, reroll consistency, non-system guards, and debug observability', async () => {
+  const { DELTA_MSG_NAME, isActiveChurnKeepValue } = await import('../src/scope.js');
+  const { createStorage } = await import('../src/storage.js');
+
+  assert.equal(isActiveChurnKeepValue('keep'), true);
+  assert.equal(isActiveChurnKeepValue('k1'), true);
+  assert.equal(isActiveChurnKeepValue('k2'), true);
+  assert.equal(isActiveChurnKeepValue(2), false);
+  assert.equal(isActiveChurnKeepValue(undefined), false);
+
+  const relocateAll = async ({ hunks }) => ({
+    ok: true,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      boundaryLevel: 'L0_line',
+      sourceCategory: 'status_tracker',
+    })),
+  });
+
+  // 1) BLOCKER 1: replace_state inventory card -> churn demotion -> 3 calm turns -> refreeze -> deletion delta preserved
+  {
+    const baseInv = `${tailCardText('[Inventory]', 1800)}\n- 지도\n- 은색 열쇠\n- 횃불`;
+    const invKey = tailChurnKey('system', extractTailSlotSignature(sys(baseInv)));
+    const mkInvTurn = (n, invText, prev, extra = {}) =>
+      planTurn(n, [sys(invText)], prev, {
+        scopeKey: 'v0726-b1',
+        settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+        evaluateJevFn: relocateAll,
+        evaluateTailLayoutFn: async ({ candidateSlots }) => ({
+          ok: true,
+          decisions: candidateSlots.map(({ negOffset }) => ({
+            negOffset,
+            action: 'freeze_base_and_diff',
+            hoistRole: 'system',
+            updateMode: 'replace_state',
+          })),
+        }),
+        ...extra,
+      });
+
+    const t0 = await mkInvTurn(0, baseInv, null);
+    assert.equal(t0.nextScopeState.tailPlan.slots[0].updateMode, 'replace_state');
+    // Demote via natural rebase with pending churn 2 -> 'keep'
+    const demoted = await mkInvTurn(1, baseInv, {
+      ...t0.nextScopeState,
+      tailChurn: { [invKey]: 2 },
+      historyCutoffPending: true,
+    });
+    assert.equal(demoted.nextScopeState.tailChurn[invKey], 'keep');
+    assert.equal(demoted.nextScopeState.tailPlan.slots[0].updateMode, 'replace_state');
+    assert.equal(demoted.nextScopeState.frozenTailSlots.length, 0);
+
+    // 3 calm turns: keep -> k1 -> k2 -> recovered (deleted from tailChurn)
+    const c1 = await mkInvTurn(2, baseInv, demoted.nextScopeState);
+    assert.equal(c1.nextScopeState.tailChurn[invKey], 'k1');
+    assert.equal(c1.diag.keptTailDiag.churnKeepMaxChangePct, 0);
+    assert.equal(c1.diag.keptTailDiag.churnKeepCalmStreak, 1);
+
+    // Storage round-trip for k1/k2
+    const storage = createStorage(null);
+    await storage.saveScopeState('v0726-b1', c1.nextScopeState);
+    const reloaded = await storage.getScopeState('v0726-b1');
+    assert.equal(reloaded.tailChurn[invKey], 'k1');
+
+    const c2 = await mkInvTurn(3, baseInv, reloaded);
+    assert.equal(c2.nextScopeState.tailChurn[invKey], 'k2');
+    assert.equal(c2.diag.keptTailDiag.churnKeepCalmStreak, 2);
+
+    const c3 = await mkInvTurn(4, baseInv, c2.nextScopeState);
+    assert.equal(c3.nextScopeState.tailChurn, undefined);
+    assert.equal(c3.diag.churnRecoveredSlots, 1);
+    assert.equal(c3.diag.keptTailDiag.churnKeepCalmStreak, 3);
+    assert.equal(c3.nextScopeState.tailPlan.slots[0].unevaluated, true);
+    assert.equal(c3.nextScopeState.tailPlan.slots[0].updateMode, 'replace_state');
+
+    // Turn 5 dynamically refreezes and preserves replace_state WITHOUT redundant placeholder
+    const refrozen = await mkInvTurn(5, baseInv, c3.nextScopeState);
+    assert.equal(refrozen.reason, 'dynamic_tail_frozen');
+    assert.equal(refrozen.nextScopeState.tailPlan.slots.length, 1);
+    assert.equal(refrozen.nextScopeState.tailPlan.slots[0].updateMode, 'replace_state');
+    assert.equal(refrozen.nextScopeState.frozenTailSlots.length, 1);
+    assert.equal(refrozen.nextScopeState.frozenTailSlots[0].updateMode, 'replace_state');
+
+    // Turn 6 deletes an inventory item -> MUST emit removal delta hunk!
+    const afterDelete = await mkInvTurn(6, baseInv.replace('- 은색 열쇠\n', ''), refrozen.nextScopeState);
+    assert.equal(afterDelete.diag.tailSlotDiff[0].hunks, 1);
+    const deltaMsg = afterDelete.messages.find((m) => m.name === DELTA_MSG_NAME);
+    assert.ok(deltaMsg && /제거\/비활성화됨: .*\)\n- 은색 열쇠/.test(deltaMsg.content));
+  }
+
+  // 2) BLOCKER 2: shrinking all-keep plan (native_post & shifted_post) through recovery, refreeze & 2 advancing turns
+  for (const source of ['native_post', 'shifted_post']) {
+    const post = [rolling, neighbor];
+    const base = (await planTurn(0, post)).nextScopeState;
+    const tailChurn = Object.fromEntries(post.map((m) => [cardKey(m), 2]));
+    const reset = await planTurn(1, post, { ...base, tailChurn, historyCutoffPending: true });
+    let prev = { ...reset.nextScopeState, tailPlan: { ...reset.nextScopeState.tailPlan, source } };
+    // neighbor disappears; rolling stays calm for 3 turns -> recovers -> refreezes -> 2 advancing turns
+    for (const n of [2, 3, 4, 5, 6, 7]) {
+      const r = await planTurn(n, [rolling], prev, {
+        scopeKey: `v0726-b2-${source}`,
+        evaluateTailLayoutFn: assert.fail,
+      });
+      const expectedChatMemos = Array.from({ length: 2 * n + 1 }, (_, i) => `m${i}`);
+      const seenPositions = [];
+      for (const memo of expectedChatMemos) {
+        const matches = r.messages
+          .map((m, idx) => (m.memo === memo ? idx : -1))
+          .filter((idx) => idx >= 0);
+        assert.equal(matches.length, 1, `${source} n=${n} memo ${memo} count=${matches.length}`);
+        seenPositions.push(matches[0]);
+      }
+      for (let i = 1; i < seenPositions.length; i++) {
+        assert.ok(seenPositions[i] > seenPositions[i - 1], `${source} n=${n} chat ordering violated`);
+      }
+      if (n === 5) {
+        assert.equal(r.reason, 'dynamic_tail_frozen', `${source} must refreeze after recovery`);
+        assert.equal(r.nextScopeState.tailPlan.postCount, 1, `${source} must reconcile stale postCount 2->1`);
+      }
+      prev = r.nextScopeState;
+    }
+  }
+
+  // 3) MAJOR 1: dynamic offset 101 card (originally locked: undefined) recovers & refreezes
+  {
+    const base = (await planTurn(0, [neighbor])).nextScopeState;
+    const added = (await planTurn(1, [neighbor, rolling], base)).nextScopeState;
+    assert.equal(added.frozenTailSlots.at(-1).negOffset, 101);
+    const dynPlanSlot = added.tailPlan.slots.find((s) => s.negOffset === 101);
+    assert.equal(dynPlanSlot.locked, undefined);
+    const demoted = await planTurn(2, [neighbor, rolling], {
+      ...added,
+      tailChurn: { [rollingKey]: 2 },
+      historyCutoffPending: true,
+    });
+    let st = demoted.nextScopeState;
+    for (const n of [3, 4, 5]) {
+      st = (await planTurn(n, [neighbor, rolling], st)).nextScopeState;
+    }
+    assert.equal(st.tailChurn, undefined);
+    const refrozen = await planTurn(6, [neighbor, rolling], st);
+    assert.equal(refrozen.reason, 'dynamic_tail_frozen');
+    assert.equal(refrozen.diag.keptTailTokens, 0);
+  }
+
+  // 4) MAJOR 2: changed recovery-turn reroll preserves recovery-turn exclusions & reconciles tailPlan
+  {
+    const base = (await planTurn(0, [rolling])).nextScopeState;
+    const demoted = await planTurn(1, [rolling], {
+      ...base,
+      tailChurn: { [rollingKey]: 2 },
+      historyCutoffPending: true,
+    });
+    let st = demoted.nextScopeState;
+    st = (await planTurn(2, [rolling], st)).nextScopeState;
+    st = (await planTurn(3, [rolling], st)).nextScopeState;
+    const recovered = await planTurn(4, [rolling], st);
+    assert.equal(recovered.nextScopeState.tailChurn, undefined);
+    assert.equal(recovered.nextScopeState.tailPlan.slots[0].unevaluated, true);
+    // Changed reroll on turn 4 (same memo m8, different user text) must NOT freeze on reroll
+    const rerollChat = Array.from({ length: 9 }, (_, i) =>
+      (i % 2 ? bot : usr)(i === 8 ? 'Turn 8 edited' : 'Turn ' + i, { memo: 'm' + i })
+    );
+    const rerolled = await processRequestTurn({
+      scopeKey: 'churn',
+      apiKey: 'test',
+      nowMs: 1005,
+      settings: DEFAULT_SETTINGS,
+      chatMessageIds: new Set(rerollChat.map((m) => m.memo)),
+      prevScopeState: recovered.nextScopeState,
+      currRawMessages: [sys('World rules'), NEW_CHAT, ...rerollChat, rolling],
+      evaluateJevFn: relocateAll,
+      evaluateTailLayoutFn: assert.fail,
+    });
+    assert.equal(rerolled.nextScopeState.frozenTailSlots.length, 0, 'reroll must preserve recovery-turn exclusion');
+    assert.equal(rerolled.nextScopeState.tailPlan.slots[0].churnKeep, undefined, 'persisted tailPlan must be reconciled');
+    assert.equal(rerolled.nextScopeState.tailPlan.slots[0].unevaluated, true);
+    // Turn 5 (preserving edited m8) freezes cleanly; turn 6 hits fast_path (no redundant jev_ref_only)
+    const chatFor = (n) =>
+      Array.from({ length: 2 * n + 1 }, (_, i) =>
+        (i % 2 ? bot : usr)(i === 8 ? 'Turn 8 edited' : 'Turn ' + i, { memo: 'm' + i })
+      );
+    const t5Chat = chatFor(5);
+    const t5 = await processRequestTurn({
+      scopeKey: 'churn',
+      apiKey: 'test',
+      nowMs: 1006,
+      settings: DEFAULT_SETTINGS,
+      chatMessageIds: new Set(t5Chat.map((m) => m.memo)),
+      prevScopeState: rerolled.nextScopeState,
+      currRawMessages: [sys('World rules'), NEW_CHAT, ...t5Chat, rolling],
+      evaluateJevFn: relocateAll,
+      evaluateTailLayoutFn: assert.fail,
+    });
+    assert.equal(t5.reason, 'dynamic_tail_frozen');
+    const t6Chat = chatFor(6);
+    const t6 = await processRequestTurn({
+      scopeKey: 'churn',
+      apiKey: 'test',
+      nowMs: 1007,
+      settings: DEFAULT_SETTINGS,
+      chatMessageIds: new Set(t6Chat.map((m) => m.memo)),
+      prevScopeState: t5.nextScopeState,
+      currRawMessages: [sys('World rules'), NEW_CHAT, ...t6Chat, rolling],
+      evaluateJevFn: relocateAll,
+      evaluateTailLayoutFn: assert.fail,
+    });
+    assert.equal(t6.outcome, 'fast_path');
+  }
+
+  // 5) MAJOR 3: calm user/assistant churn-kept cards do NOT auto-recover or leak tokens to freeze small neighbor
+  {
+    const userRolling = usr(tailCardText('Rolling user memory', 3000));
+    const userKey = cardKey(userRolling);
+    const smallSys = sys(tailCardText('Small static rule', 700).replaceAll('x', 's'));
+    const keepSmallOpts = {
+      evaluateTailLayoutFn: async ({ candidateSlots }) => ({
+        ok: true,
+        decisions: candidateSlots.map(({ negOffset }) => ({
+          negOffset,
+          action: negOffset === 2 ? 'freeze_base_and_diff' : 'keep_at_tail',
+          hoistRole: negOffset === 2 ? 'keep_role' : 'system',
+        })),
+      }),
+    };
+    const base = (await planTurn(0, [userRolling, smallSys], null, keepSmallOpts)).nextScopeState;
+    const demoted = await planTurn(1, [userRolling, smallSys], {
+      ...base,
+      tailChurn: { [userKey]: 2 },
+      historyCutoffPending: true,
+    }, keepSmallOpts);
+    assert.equal(demoted.nextScopeState.frozenTailSlots.length, 0);
+    let st = demoted.nextScopeState;
+    for (const n of [2, 3, 4, 5]) {
+      const r = await planTurn(n, [userRolling, smallSys], st);
+      st = r.nextScopeState;
+      assert.equal(st.tailChurn[userKey], 'keep', 'non-system card must stay excluded from auto-recovery');
+      assert.equal(st.frozenTailSlots.length, 0, 'must not leak non-system tokens to freeze neighbor');
+    }
+  }
+
+  // 6) MINOR 1 & MINOR 2 & SUGGESTION 1: missing/ambiguous card preserves streak; noisy turn resets k2->keep; projected rebase does NOT commit recovery; debugLogging gate
+  {
+    const base = (await planTurn(0, [rolling])).nextScopeState;
+    const demoted = await planTurn(1, [rolling], {
+      ...base,
+      tailChurn: { [rollingKey]: 2 },
+      historyCutoffPending: true,
+    });
+    // Missing card keeps 'keep' unchanged
+    const missing = await planTurn(2, [], demoted.nextScopeState);
+    assert.equal(missing.nextScopeState.tailChurn[rollingKey], 'keep');
+    // Ambiguous duplicate cards keep 'keep' unchanged (and the transition turn from ambiguous prevRawPost also preserves 'keep')
+    const ambig = await planTurn(3, [rolling, sys(rolling.content + '\ndup')], missing.nextScopeState);
+    assert.equal(ambig.nextScopeState.tailChurn[rollingKey], 'keep');
+    const afterAmbig = await planTurn(4, [rolling], ambig.nextScopeState);
+    assert.equal(afterAmbig.nextScopeState.tailChurn[rollingKey], 'keep');
+    // Unambiguous single card -> k1 -> k2
+    const k1 = await planTurn(5, [rolling], afterAmbig.nextScopeState, { settings: { ...DEFAULT_SETTINGS, debugLogging: false } });
+    assert.equal(k1.nextScopeState.tailChurn[rollingKey], 'k1');
+    assert.equal(k1.diag.keptTailDiag, undefined, 'debugLogging:false must omit keptTailDiag');
+    const k2 = await planTurn(6, [rolling], k1.nextScopeState);
+    assert.equal(k2.nextScopeState.tailChurn[rollingKey], 'k2');
+    // Noisy single-line change (>900 afterTok) resets k2 -> keep
+    const noisy = sys(tailCardText('Rolling card', 5000).replaceAll('x', 'n'));
+    const reset = await planTurn(7, [noisy], k2.nextScopeState, {
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+    });
+    assert.equal(reset.nextScopeState.tailChurn[rollingKey], 'keep');
+    assert.equal(reset.diag.keptTailDiag.churnKeepCalmStreak, 0);
+    assert.ok(reset.diag.keptTailDiag.churnKeepMaxChangePct >= 90);
+    // Projected auto_rebase (delta_tokens_limit_projected) does NOT commit calm recovery
+    const preRoll = (await planTurn(8, [noisy], reset.nextScopeState)).nextScopeState;
+    const preRoll2 = (await planTurn(9, [noisy], preRoll)).nextScopeState;
+    assert.equal(preRoll2.tailChurn[rollingKey], 'k2');
+    const stableWorld = sys('World rules\n' + 'Static guide. '.repeat(2200));
+    const hugeWorld = sys(
+      stableWorld.content + '\n<status>\n' + 'New world status information. '.repeat(235) + '\n</status>'
+    );
+    const projCard = (variant) =>
+      sys(`[Inventory]\nWeapon stats and current status ${variant.repeat(6500)}\n- 지도\n- 횃불`);
+    const projKey = cardKey(projCard('A'));
+    let projPrev = null;
+    for (let n = 0; n <= 5; n++) {
+      const chat = Array.from({ length: 2 * n + 1 }, (_, i) => (i % 2 ? bot : usr)('Turn ' + i, { memo: 'm' + i }));
+      const r = await processRequestTurn({
+        scopeKey: 'churn-proj',
+        apiKey: 'test',
+        nowMs: (n >= 3 ? 4000000 : 1000) + n * 1000,
+        settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+        chatMessageIds: new Set(chat.map((m) => m.memo)),
+        prevScopeState: projPrev,
+        currRawMessages: [stableWorld, NEW_CHAT, ...chat, projCard('ABC'[Math.min(2, n)])],
+        evaluateJevFn: relocateAll,
+        evaluateTailLayoutFn: async ({ candidateSlots }) => ({
+          ok: true,
+          decisions: candidateSlots.map(({ negOffset }) => ({ negOffset, action: 'freeze_base_and_diff', hoistRole: 'system' })),
+        }),
+      });
+      projPrev = r.nextScopeState;
+    }
+    assert.equal(projPrev.tailChurn?.[projKey], 'k2');
+    const projChat = Array.from({ length: 13 }, (_, i) => (i % 2 ? bot : usr)('Turn ' + i, { memo: 'm' + i }));
+    const projRebase = await processRequestTurn({
+      scopeKey: 'churn-proj',
+      apiKey: 'test',
+      nowMs: 4006000,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true, maxDeltaTokens: 1500 },
+      chatMessageIds: new Set(projChat.map((m) => m.memo)),
+      prevScopeState: projPrev,
+      currRawMessages: [hugeWorld, NEW_CHAT, ...projChat, projCard('C')],
+      evaluateJevFn: relocateAll,
+      evaluateTailLayoutFn: async ({ candidateSlots }) => ({
+        ok: true,
+        decisions: candidateSlots.map(({ negOffset }) => ({ negOffset, action: 'keep_at_tail' })),
+      }),
+    });
+    assert.equal(projRebase.outcome, 'auto_rebase');
+    assert.equal(projRebase.reason, 'delta_tokens_limit_projected');
+    assert.equal(projRebase.nextScopeState.tailChurn?.[projKey], 'k2');
+    assert.equal(projRebase.diag?.churnRecoveredSlots, undefined);
+  }
+});
+
+test('v0.7.26-R1: BLOCKER 1 preserves replace_state across post shrink, demotion, and sibling invalidation', async () => {
+  const world = sys('World rules\n' + 'Static guide. '.repeat(2200));
+  const briefRule = sys('[Upcoming event]\nMarket day is tomorrow.');
+  const invCard = (variant, { removeKey = false } = {}) =>
+    sys(
+      `[Inventory]\nWeapon stats and current status ${variant.repeat(6500)}\n- 지도\n${
+        removeKey ? '' : '- 은색 열쇠\n'
+      }- 횃불`
+    );
+  const invKey = cardKey(invCard('A'));
+  const invOpts = {
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+    evaluateJevFn: async ({ hunks }) => ({
+      ok: true,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        boundaryLevel: 'L0_line',
+        sourceCategory: 'status_tracker',
+      })),
+    }),
+    evaluateTailLayoutFn: async ({ candidateSlots }) => ({
+      ok: true,
+      decisions: candidateSlots.map(({ negOffset }) => ({
+        negOffset,
+        action: 'freeze_base_and_diff',
+        hoistRole: 'system',
+        updateMode: 'replace_state',
+      })),
+    }),
+  };
+  const runTurn = (scopeKey, n, prev, post, extra = {}) => {
+    const chat = Array.from({ length: 2 * n + 1 }, (_, i) => (i % 2 ? bot : usr)('Turn ' + i, { memo: 'm' + i }));
+    return processRequestTurn({
+      scopeKey,
+      apiKey: 'test',
+      nowMs: (extra.afterTtl ? 4000000 : 1000) + n * 1000,
+      chatMessageIds: new Set(chat.map((m) => m.memo)),
+      prevScopeState: prev,
+      currRawMessages: [world, NEW_CHAT, ...chat, ...post],
+      ...invOpts,
+      ...extra,
+    });
+  };
+
+  // (a) Footer disappears on TTL rebase turn during demotion (post shrinks 2 -> 1)
+  {
+    let prev = null;
+    for (let n = 0; n <= 8; n++) {
+      const card = invCard('ABC'[Math.min(2, n)], { removeKey: n === 8 });
+      const post = n < 3 ? [card, briefRule] : [card];
+      const r = await runTurn('blocker1-a', n, prev, post, { afterTtl: n >= 3 });
+      prev = r.nextScopeState;
+      if (n === 3) {
+        assert.equal(prev.tailChurn?.[invKey], 'keep');
+        assert.equal(prev.tailPlan?.slots?.[0]?.updateMode, 'replace_state');
+      }
+      if (n === 6) {
+        assert.equal(prev.tailChurn?.[invKey], undefined);
+      }
+      if (n === 7) {
+        assert.equal(prev.frozenTailSlots.length, 1);
+        assert.equal(prev.tailPlan?.slots?.[0]?.updateMode, 'replace_state');
+      }
+      if (n === 8) {
+        assert.ok(
+          r.messages.some((m) => m.content.includes('제거/비활성화됨')),
+          'deleting an inventory item must emit a removal hunk after recovery'
+        );
+      }
+    }
+  }
+
+  // (b) Footer disappears on a later rebase after demotion (all-keep plan shrinks 2 -> 1 in buildResetState)
+  {
+    let prev = null;
+    for (let n = 0; n <= 9; n++) {
+      const card = invCard('ABC'[Math.min(2, n)], { removeKey: n === 9 });
+      const post = n < 4 ? [card, briefRule] : [card];
+      const prevForTurn = n === 4 ? { ...prev, historyCutoffPending: true } : prev;
+      const r = await runTurn('blocker1-b', n, prevForTurn, post, { afterTtl: n >= 3 });
+      prev = r.nextScopeState;
+      if (n === 4) {
+        assert.equal(r.outcome, 'auto_rebase');
+        assert.equal(prev.tailPlan?.postCount, 1);
+        assert.equal(prev.tailPlan?.slots?.[0]?.updateMode, 'replace_state');
+        assert.equal(prev.tailChurn?.[invKey], 'keep');
+      }
+      if (n === 5) assert.equal(prev.tailChurn?.[invKey], 'k1');
+      if (n === 6) assert.equal(prev.tailChurn?.[invKey], 'k2');
+      if (n === 7) assert.equal(prev.tailChurn?.[invKey], undefined);
+      if (n === 8) {
+        assert.equal(prev.frozenTailSlots.length, 1);
+        assert.equal(
+          prev.tailPlan?.slots?.find((s) => s.action === 'freeze_base_and_diff')?.updateMode,
+          'replace_state'
+        );
+      }
+      if (n === 9) {
+        assert.ok(
+          r.messages.some((m) => m.content.includes('제거/비활성화됨')),
+          'late all-keep shrink must still preserve replace_state removal hunk'
+        );
+      }
+    }
+  }
+
+  // (c) Sibling cache_breakpoint invalidates tailPlan while inventory card is churn-kept
+  {
+    const sibling = sys('[Rules]\n' + 'Stable sibling rule. '.repeat(200));
+    let prev = null;
+    for (let n = 0; n <= 3; n++) {
+      const card = invCard('ABC'[Math.min(2, n)]);
+      const post = n === 3 ? [card, { ...sibling, cachePoint: true }] : [card, sibling];
+      const r = await runTurn('blocker1-c', n, prev, post);
+      prev = r.nextScopeState;
+      if (n === 3) {
+        assert.equal(r.reason, 'tail_plan_invalidated');
+        assert.equal(prev.tailChurn?.[invKey], 'keep');
+        const invSlot = prev.tailPlan?.slots?.find((s) => s.role === 'system' && s.churnKeep);
+        assert.equal(invSlot?.updateMode, 'replace_state');
+      }
+    }
+  }
+});
+
+test('v0.7.26-R1: MAJOR 1 defers provisional churn recovery across late history_cutoff ceiling fallback', async () => {
+  const fillTokLocal = (msg, targetTok, prefix) => {
+    const unit = 'alpha beta gamma delta ';
+    let len = Math.max(20, Math.floor(targetTok * 3.8));
+    const build = (n) => prefix + unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+    msg.content = build(len);
+    while (historyTokens([msg]) < targetTok) {
+      len += 80;
+      msg.content = build(len);
+    }
+    while (len > 40 && historyTokens([msg]) > targetTok) {
+      len -= 40;
+      msg.content = build(len);
+    }
+  };
+  const makeMutableLogLocal = (tag, tok, variant) => {
+    const m = { role: 'system', content: '' };
+    const prefix = `<memory>\n${tag}: ${variant} `;
+    let len = Math.max(20, Math.floor(tok * 3.8));
+    const unit = variant === 'A' ? 'Alpha calm record. ' : 'Bravo changed note. ';
+    const build = (n) => `${prefix}${unit.repeat(Math.ceil(n / unit.length)).slice(0, n)}\n</memory>`;
+    m.content = build(len);
+    while (historyTokens([m]) < tok) {
+      len += 80;
+      m.content = build(len);
+    }
+    while (len > 40 && historyTokens([m]) > tok) {
+      len -= 40;
+      m.content = build(len);
+    }
+    return m;
+  };
+  const makeChurnCard = (variant, label = 'Rolling card') => {
+    const p = { role: 'system', content: '' };
+    const header = `${label}\n`;
+    fillTokLocal(p, 2000, header);
+    p.content = header + p.content.slice(header.length).replaceAll('a', variant);
+    return p;
+  };
+  const rollingA = makeChurnCard('a');
+  const rollingKeyLocal = cardKey(rollingA);
+
+  for (const debugLogging of [true, false]) {
+    const arcA = makeMutableLogLocal('Arc', 12_500, 'A');
+    const arcB = makeMutableLogLocal('Arc', 12_500, 'B');
+    const poolEntries = Array.from({ length: 6 }, (_, i) => ({
+      id: `lb-pool-${i}`,
+      key: `lore_key_${i}`,
+      content: `LoreEntry_${i}: ${`Ancient charter clause ${i}. `.repeat(345)}`,
+      alwaysActive: false,
+    }));
+    const poolMsgs = poolEntries.map((e) => ({ role: 'system', content: e.content }));
+    const sysStatic = { role: 'system', content: '' };
+    fillTokLocal(sysStatic, 144_000, 'Static rules ');
+
+    const run = async (n, prev, { memMsg, includeLore, card, extraPost = [], nowMs }) => {
+      const chatCount = n * 2 + 1;
+      const chat = Array.from({ length: chatCount }, (_, i) => {
+        const m = {
+          role: i % 2 ? 'assistant' : 'user',
+          memo: (i % 2 ? 'a' : 'u') + (1 + (i >> 1)),
+          content: '',
+        };
+        fillTokLocal(m, i % 2 ? 5800 : 120, m.memo + ' ');
+        return m;
+      });
+      const ids = new Set(chat.map((m) => m.memo));
+      return processRequestTurn({
+        scopeKey: `major1-${debugLogging}`,
+        prevScopeState: prev,
+        currRawMessages: [
+          sysStatic,
+          memMsg,
+          ...(includeLore ? poolMsgs.map((m) => ({ ...m })) : []),
+          ...chat,
+          card,
+          ...extraPost,
+        ],
+        lorebookEntries: poolEntries,
+        chatMessageIds: ids,
+        chatMeta: {
+          allChatIds: ids,
+          storeMessageCount: ids.size,
+          disabledChatIds: new Set(),
+          chatIdToIndex: new Map(chat.map((m, i) => [m.memo, i])),
+          chatIdToHash: new Map(chat.map((m) => [m.memo, hashText(m.content)])),
+        },
+        hostContextBudget: 200_000,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          ...RECOMMENDED_300K_SETTINGS,
+          debugLogging,
+          dynamicLorebookIsolation: true,
+          tailOptimizationEnabled: true,
+          adaptiveTailRefinement: false,
+          maxDeltaTokens: 28_000,
+        },
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: async ({ hunks }) => ({
+          ok: true,
+          callCount: 1,
+          decisions: hunks.map((h) => {
+            const l2 = h.candidates.find((c) => c.level === 'L2_section') || h.candidates[0];
+            return {
+              hunkId: h.id,
+              action: 'relocate_to_tail',
+              actionConfidence: 0.95,
+              boundaryLevel: l2.level,
+              sourceCategory: 'memory_summary',
+              contradictionProbability: 0.05,
+            };
+          }),
+          usage: { inputTokens: 100, outputTokens: 20, costUsd: 0.001 },
+          latencyMs: 5,
+        }),
+        evaluateTailLayoutFn: async ({ candidateSlots }) => ({
+          ok: true,
+          decisions: candidateSlots.map((s) => ({
+            negOffset: s.negOffset,
+            action: 'freeze_base_and_diff',
+            hoistRole: 'system',
+            updateMode: 'replace_state',
+          })),
+        }),
+        nowMs,
+      });
+    };
+
+    const cardFor = (n) => makeChurnCard(n === 2 ? 'u' : n === 3 ? 'v' : 'a');
+    let prev = null;
+    let lastRes = null;
+    for (let n = 2; n <= 9; n++) {
+      lastRes = await run(n, prev, {
+        memMsg: n < 8 ? arcA : arcB,
+        includeLore: n === 7 || n === 8,
+        card: cardFor(n),
+        nowMs: (n >= 5 ? 4000000 : 0) + n * 1000,
+      });
+      prev = lastRes.nextScopeState;
+      assert.equal(Object.prototype.hasOwnProperty.call(lastRes, '_preRecoveryTailChurn'), false);
+      if (n === 8) {
+        assert.equal(prev.tailChurn?.[rollingKeyLocal], 'k2', `debugLogging=${debugLogging} expected k2 before late cutoff`);
+      }
+    }
+    assert.equal(lastRes.outcome, 'auto_rebase', `debugLogging=${debugLogging}`);
+    assert.equal(lastRes.reason, 'history_cutoff', `debugLogging=${debugLogging}`);
+    assert.equal(prev.tailChurn?.[rollingKeyLocal], 'k2', `debugLogging=${debugLogging} late cutoff must revert provisional recovery`);
+    assert.equal(prev.frozenTailSlots.length, 0, `debugLogging=${debugLogging} must not refreeze on fallback rebase`);
+    assert.equal(lastRes.diag?.churnRecoveredSlots, undefined, `debugLogging=${debugLogging}`);
+  }
+
+  // Also verify a legitimate churn hit on a second frozen card on the same turn survives the fallback
+  {
+    const arcA = makeMutableLogLocal('Arc', 12_500, 'A');
+    const arcB = makeMutableLogLocal('Arc', 12_500, 'B');
+    const poolEntries = Array.from({ length: 6 }, (_, i) => ({
+      id: `lb-pool2-${i}`,
+      key: `lore_key_${i}`,
+      content: `LoreEntry_${i}: ${`Ancient charter clause ${i}. `.repeat(345)}`,
+      alwaysActive: false,
+    }));
+    const poolMsgs = poolEntries.map((e) => ({ role: 'system', content: e.content }));
+    const sysStatic = { role: 'system', content: '' };
+    fillTokLocal(sysStatic, 144_000, 'Static rules ');
+    const cardBBase = makeChurnCard('a', 'Second rolling card');
+    const cardBMut = makeChurnCard('q', 'Second rolling card');
+    const cardBKey = cardKey(cardBBase);
+
+    const run2 = async (n, prev, { memMsg, includeLore, card, cardB, nowMs }) => {
+      const chatCount = n * 2 + 1;
+      const chat = Array.from({ length: chatCount }, (_, i) => {
+        const m = {
+          role: i % 2 ? 'assistant' : 'user',
+          memo: (i % 2 ? 'a' : 'u') + (1 + (i >> 1)),
+          content: '',
+        };
+        fillTokLocal(m, i % 2 ? 5800 : 120, m.memo + ' ');
+        return m;
+      });
+      const ids = new Set(chat.map((m) => m.memo));
+      return processRequestTurn({
+        scopeKey: 'major1-legit-hit',
+        prevScopeState: prev,
+        currRawMessages: [
+          sysStatic,
+          memMsg,
+          ...(includeLore ? poolMsgs.map((m) => ({ ...m })) : []),
+          ...chat,
+          card,
+          cardB,
+        ],
+        lorebookEntries: poolEntries,
+        chatMessageIds: ids,
+        chatMeta: {
+          allChatIds: ids,
+          storeMessageCount: ids.size,
+          disabledChatIds: new Set(),
+          chatIdToIndex: new Map(chat.map((m, i) => [m.memo, i])),
+          chatIdToHash: new Map(chat.map((m) => [m.memo, hashText(m.content)])),
+        },
+        hostContextBudget: 200_000,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          ...RECOMMENDED_300K_SETTINGS,
+          debugLogging: true,
+          dynamicLorebookIsolation: true,
+          tailOptimizationEnabled: true,
+          adaptiveTailRefinement: false,
+          maxDeltaTokens: 28_000,
+        },
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: async ({ hunks }) => ({
+          ok: true,
+          callCount: 1,
+          decisions: hunks.map((h) => {
+            const l2 = h.candidates.find((c) => c.level === 'L2_section') || h.candidates[0];
+            return {
+              hunkId: h.id,
+              action: 'relocate_to_tail',
+              actionConfidence: 0.95,
+              boundaryLevel: l2.level,
+              sourceCategory: 'memory_summary',
+              contradictionProbability: 0.05,
+            };
+          }),
+          usage: { inputTokens: 100, outputTokens: 20, costUsd: 0.001 },
+          latencyMs: 5,
+        }),
+        evaluateTailLayoutFn: async ({ candidateSlots }) => ({
+          ok: true,
+          decisions: candidateSlots.map((s) => ({
+            negOffset: s.negOffset,
+            action: 'freeze_base_and_diff',
+            hoistRole: 'system',
+            updateMode: 'replace_state',
+          })),
+        }),
+        nowMs,
+      });
+    };
+
+    let prev = null;
+    let lastRes = null;
+    for (let n = 2; n <= 9; n++) {
+      lastRes = await run2(n, prev, {
+        memMsg: n < 8 ? arcA : arcB,
+        includeLore: n === 7 || n === 8,
+        card: makeChurnCard(n === 2 ? 'u' : n === 3 ? 'v' : 'a'),
+        cardB: n === 9 ? cardBMut : cardBBase,
+        nowMs: (n >= 5 ? 4000000 : 0) + n * 1000,
+      });
+      prev = lastRes.nextScopeState;
+    }
+    assert.equal(lastRes.outcome, 'auto_rebase');
+    assert.equal(lastRes.reason, 'history_cutoff');
+    assert.equal(prev.tailChurn?.[rollingKeyLocal], 'k2', 'calm card recovery must be reverted');
+    assert.equal(prev.tailChurn?.[cardBKey], 1, 'legitimate churn hit on second frozen card must survive fallback');
+  }
+});
+
+test('v0.7.26-R2: BLOCKER 1 preserves replace_state across temporary cache pin, temporary absence on TTL reset, and v0.7.25 upgrade', async () => {
+  const world = sys('World rules\n' + 'Static guide. '.repeat(2200));
+  const briefRule = sys('[Upcoming event]\nMarket day is tomorrow.');
+  const invCard = (variant, { removeKey = false } = {}) =>
+    sys(
+      `[Inventory]\nWeapon stats and current status ${variant.repeat(6500)}\n- 지도\n${
+        removeKey ? '' : '- 은색 열쇠\n'
+      }- 횃불`
+    );
+  const invKey = cardKey(invCard('A'));
+  const invOpts = {
+    settings: { ...DEFAULT_SETTINGS, debugLogging: true },
+    evaluateJevFn: async ({ hunks }) => ({
+      ok: true,
+      decisions: hunks.map((h) => ({
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        boundaryLevel: 'L0_line',
+        sourceCategory: 'status_tracker',
+      })),
+    }),
+    evaluateTailLayoutFn: async ({ candidateSlots }) => ({
+      ok: true,
+      decisions: candidateSlots.map(({ negOffset }) => ({
+        negOffset,
+        action: 'freeze_base_and_diff',
+        hoistRole: 'system',
+        updateMode: 'replace_state',
+      })),
+    }),
+  };
+  const runTurn = (scopeKey, n, prev, post, extra = {}) => {
+    const chat = Array.from({ length: 2 * n + 1 }, (_, i) => (i % 2 ? bot : usr)('Turn ' + i, { memo: 'm' + i }));
+    return processRequestTurn({
+      scopeKey,
+      apiKey: 'test',
+      nowMs: extra.nowMs ?? (1000 + n * 1000),
+      chatMessageIds: new Set(chat.map((m) => m.memo)),
+      prevScopeState: prev,
+      currRawMessages: [world, NEW_CHAT, ...chat, ...post],
+      ...invOpts,
+      ...extra,
+    });
+  };
+
+  // Sub-case A: temporary cache_control and cachePoint moving onto inventory card
+  for (const pin of [{ cache_control: { type: 'ephemeral' } }, { cachePoint: true }]) {
+    const pinLabel = pin.cachePoint ? 'cachePoint' : 'cache_control';
+    let prev = null;
+    for (let n = 0; n <= 8; n++) {
+      const basePost = n === 3 ? [invCard('ABC'[Math.min(2, n)])] : [invCard('ABC'[Math.min(2, n)], { removeKey: n === 8 }), briefRule];
+      basePost[basePost.length - 1] = { ...basePost.at(-1), ...pin };
+      const r = await runTurn(`r2-pin-${pinLabel}`, n, prev, basePost);
+      prev = JSON.parse(JSON.stringify(r.nextScopeState));
+      assert.equal(Object.hasOwn(prev.beforeLastTurn || {}, 'tailChurnModes'), false);
+      if (n === 3) {
+        assert.equal(r.reason, 'tail_plan_invalidated', `${pinLabel} must trigger invalidation`);
+        assert.equal(prev.tailChurn?.[invKey], 'keep');
+        assert.equal(prev.tailChurnModes?.[invKey], 'replace_state');
+      }
+      if (n === 6) {
+        assert.equal(prev.tailChurn?.[invKey], undefined, `${pinLabel} must recover after 3 calm turns`);
+        assert.equal(prev.tailPlan?.slots?.some((s) => s.churnKeep && s.lockReason === 'cache_breakpoint'), false);
+      }
+      if (n === 7) {
+        assert.equal(prev.frozenTailSlots.length, 1, `${pinLabel} must refreeze after recovery`);
+        assert.equal(prev.frozenTailSlots[0]?.updateMode, 'replace_state', `${pinLabel} must preserve replace_state`);
+      }
+      if (n === 8) {
+        assert.ok(
+          r.messages.some((m) => m.name === '__jevcache_delta__' && m.content.includes('제거/비활성화됨') && m.content.includes('- 은색 열쇠')),
+          `${pinLabel}: deleting inventory item after recovery must emit removal hunk`
+        );
+      }
+    }
+  }
+
+  // Sub-case B: inventory card temporarily disappears during a later TTL reset at k1
+  {
+    let prev = null;
+    for (let n = 0; n <= 10; n++) {
+      const dynamicWorld = n < 4 ? world : sys(world.content + '\n<status>\nLast chapter has ended.\n</status>');
+      const chat = Array.from({ length: 2 * n + 1 }, (_, i) => (i % 2 ? bot : usr)('Turn ' + i, { memo: 'm' + i }));
+      const post = n === 5 ? [briefRule] : [invCard('ABC'[Math.min(2, n)], { removeKey: n === 10 }), briefRule];
+      const r = await processRequestTurn({
+        scopeKey: 'r2-absent-ttl',
+        apiKey: 'test',
+        nowMs: (n >= 5 ? 8000000 : n >= 3 ? 4000000 : 1000) + n * 1000,
+        chatMessageIds: new Set(chat.map((m) => m.memo)),
+        prevScopeState: prev,
+        currRawMessages: [dynamicWorld, NEW_CHAT, ...chat, ...post],
+        ...invOpts,
+      });
+      prev = JSON.parse(JSON.stringify(r.nextScopeState));
+      assert.equal(Object.hasOwn(prev.beforeLastTurn || {}, 'tailChurnModes'), false);
+      if (n === 4) assert.equal(prev.tailChurn?.[invKey], 'k1');
+      if (n === 5) {
+        assert.equal(r.reason, 'implicit_ttl_expired');
+        assert.equal(prev.tailChurn?.[invKey], 'k1');
+        assert.equal(prev.tailChurnModes?.[invKey], 'replace_state');
+      }
+      if (n === 9) {
+        assert.equal(prev.frozenTailSlots.length, 1);
+        assert.equal(prev.frozenTailSlots[0]?.updateMode, 'replace_state');
+      }
+      if (n === 10) {
+        assert.ok(
+          r.messages.some((m) => m.name === '__jevcache_delta__' && m.content.includes('제거/비활성화됨') && m.content.includes('- 은색 열쇠')),
+          'deleting inventory item after temporary TTL absence must emit removal hunk'
+        );
+      }
+    }
+  }
+
+  // Sub-case C: tailOptimizationEnabled:false clears tailChurnModes, and persisted v0.7.25 state upgrades seamlessly
+  {
+    const base = (await runTurn('r2-upgrade', 0, null, [invCard('A'), briefRule])).nextScopeState;
+    const demoted = (await runTurn('r2-upgrade', 1, { ...base, tailChurn: { [invKey]: 2 }, historyCutoffPending: true }, [invCard('A'), briefRule])).nextScopeState;
+    const toggledOff = await runTurn('r2-upgrade', 2, demoted, [invCard('A'), briefRule], {
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true, tailOptimizationEnabled: false },
+    });
+    assert.equal(toggledOff.nextScopeState.tailChurnModes, undefined);
+
+    // Simulate a persisted v0.7.25 state (no tailChurnModes field) with churnKeep slot carrying replace_state
+    const legacyState = JSON.parse(JSON.stringify(demoted));
+    delete legacyState.tailChurnModes;
+    assert.equal(legacyState.tailChurn?.[invKey], 'keep');
+    assert.equal(legacyState.tailPlan?.slots?.[0]?.updateMode, 'replace_state');
+
+    let prev = legacyState;
+    const upgradedWorld = sys(world.content + '\n<status>\nChapter upgraded.\n</status>');
+    for (let n = 2; n <= 8; n++) {
+      const chat = Array.from({ length: 2 * n + 1 }, (_, i) => (i % 2 ? bot : usr)('Turn ' + i, { memo: 'm' + i }));
+      const post = n === 3 ? [briefRule] : [invCard('A', { removeKey: n === 8 }), briefRule];
+      const r = await processRequestTurn({
+        scopeKey: 'r2-upgrade',
+        apiKey: 'test',
+        nowMs: (n >= 3 ? 8000000 : 1000) + n * 1000,
+        chatMessageIds: new Set(chat.map((m) => m.memo)),
+        prevScopeState: prev,
+        currRawMessages: [upgradedWorld, NEW_CHAT, ...chat, ...post],
+        ...invOpts,
+      });
+      prev = JSON.parse(JSON.stringify(r.nextScopeState));
+      if (n === 2) {
+        assert.equal(prev.tailChurnModes?.[invKey], 'replace_state', 'v0.7.25 state must backfill tailChurnModes before recovery');
+      }
+      if (n === 3) {
+        assert.equal(r.reason, 'implicit_ttl_expired');
+        assert.equal(prev.tailChurn?.[invKey], 'k1');
+        assert.equal(prev.tailChurnModes?.[invKey], 'replace_state');
+      }
+      if (n === 7) {
+        assert.equal(prev.frozenTailSlots.length, 1);
+        assert.equal(prev.frozenTailSlots[0]?.updateMode, 'replace_state');
+      }
+      if (n === 8) {
+        assert.ok(
+          r.messages.some((m) => m.name === '__jevcache_delta__' && m.content.includes('제거/비활성화됨') && m.content.includes('- 은색 열쇠')),
+          'upgraded v0.7.25 state must emit removal hunk after temporary absence and recovery'
+        );
+      }
+    }
+  }
+
+  // Sub-case D (R3 MAJOR 1): legacy v0.7.25 state whose first upgraded request fails open (network_error or cooldown) still preserves replace_state
+  {
+    const base = (await runTurn('r3-failopen', 0, null, [invCard('A'), briefRule])).nextScopeState;
+    const demoted = (await runTurn('r3-failopen', 1, { ...base, tailChurn: { [invKey]: 2 }, historyCutoffPending: true }, [invCard('A'), briefRule])).nextScopeState;
+    const legacyFailState = JSON.parse(JSON.stringify(demoted));
+    delete legacyFailState.tailChurnModes;
+    assert.equal(legacyFailState.tailChurn?.[invKey], 'keep');
+    assert.equal(legacyFailState.tailPlan?.slots?.[0]?.updateMode, 'replace_state');
+
+    const failWorld = sys(world.content + '\n<status>\nLast chapter has ended.\n</status>');
+    let prev = legacyFailState;
+    for (let n = 2; n <= 8; n++) {
+      const chat = Array.from({ length: 2 * n + 1 }, (_, i) => (i % 2 ? bot : usr)('Turn ' + i, { memo: 'm' + i }));
+      const post = [invCard('A', { removeKey: n === 8 }), briefRule];
+      const r = await processRequestTurn({
+        scopeKey: 'r3-failopen',
+        apiKey: 'test',
+        nowMs: (n >= 2 ? 40000000 : 1000) + n * 1000,
+        chatMessageIds: new Set(chat.map((m) => m.memo)),
+        prevScopeState: prev,
+        currRawMessages: [failWorld, NEW_CHAT, ...chat, ...post],
+        ...invOpts,
+        ...(n === 2
+          ? { evaluateJevFn: async () => ({ ok: false, reason: 'network_error', error: 'Jev API unavailable' }) }
+          : {}),
+      });
+      prev = JSON.parse(JSON.stringify(r.nextScopeState));
+      if (n === 2) {
+        assert.equal(r.outcome, 'fail_open');
+        assert.equal(prev.tailChurn?.[invKey], 'keep');
+        assert.equal(prev.tailChurnModes?.[invKey], 'replace_state', 'first upgraded fail_open must derive tailChurnModes');
+      }
+      if (n === 3) assert.equal(r.reason, 'promotion_mode_changed');
+      if (n === 7) {
+        assert.equal(prev.frozenTailSlots.length, 1);
+        assert.equal(prev.frozenTailSlots[0]?.updateMode, 'replace_state');
+      }
+      if (n === 8) {
+        assert.ok(
+          r.messages.some((m) => m.name === '__jevcache_delta__' && m.content.includes('제거/비활성화됨') && m.content.includes('- 은색 열쇠')),
+          'legacy state recovering after first-turn fail_open must emit removal hunk'
+        );
+      }
+    }
+
+    // Cooldown auth_error deferral preserves legacy mode; tailOptimizationEnabled:false drops it on fail_open
+    const cooldownRes = await processRequestTurn({
+      scopeKey: 'r3-cooldown',
+      apiKey: 'test',
+      nowMs: 50000,
+      authCooldownActive: true,
+      authCooldownUntilMs: 90000,
+      chatMessageIds: new Set(['m0', 'm1', 'm2', 'm3', 'm4']),
+      prevScopeState: { ...legacyFailState, historyCutoffPending: true },
+      currRawMessages: [
+        failWorld,
+        NEW_CHAT,
+        ...Array.from({ length: 5 }, (_, i) => (i % 2 ? bot : usr)('Turn ' + i, { memo: 'm' + i })),
+        invCard('A'),
+        briefRule,
+      ],
+      ...invOpts,
+    });
+    assert.equal(cooldownRes.outcome, 'fail_open');
+    assert.equal(cooldownRes.reason, 'auth_error');
+    assert.equal(cooldownRes.nextScopeState.tailChurnModes?.[invKey], 'replace_state');
+
+    const offFailRes = await processRequestTurn({
+      scopeKey: 'r3-off-failopen',
+      apiKey: 'test',
+      nowMs: 50000,
+      chatMessageIds: new Set(['m0', 'm1', 'm2', 'm3', 'm4']),
+      prevScopeState: { ...legacyFailState, tailOptimizationEnabled: false },
+      currRawMessages: [
+        failWorld,
+        NEW_CHAT,
+        ...Array.from({ length: 5 }, (_, i) => (i % 2 ? bot : usr)('Turn ' + i, { memo: 'm' + i })),
+        invCard('A'),
+        briefRule,
+      ],
+      ...invOpts,
+      settings: { ...DEFAULT_SETTINGS, debugLogging: true, tailOptimizationEnabled: false },
+      evaluateJevFn: async () => ({ ok: false, reason: 'network_error', error: 'Jev API unavailable' }),
+    });
+    assert.equal(offFailRes.outcome, 'fail_open');
+    assert.equal(offFailRes.nextScopeState.tailChurnModes, undefined);
+  }
+});

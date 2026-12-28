@@ -978,6 +978,62 @@ export function extractWireMessages(body) {
   return extractWireMessagesInner(body, 0);
 }
 
+const MISS_HINT_BADGE_LABELS = {
+  server_ttl_likely_expired: '긴공백',
+  pinned_seg_changed: '핀구간변경',
+  cold_gap_miss: '미적중공백',
+};
+
+/**
+ * Classify a high-prefix, low-hit reported cache response into an observational diagnostic hint.
+ */
+export function classifyCacheMissHint({
+  evidence,
+  hitPct,
+  wirePrefixCharPct,
+  prevModelSame,
+  prevGapSec,
+  prevCacheRead,
+  wirePinSegs,
+  wirePinMoved,
+  wireFirstDiff,
+  emittedToWireFirstDiff,
+} = {}) {
+  if (
+    evidence !== 'reported' ||
+    !Number.isFinite(hitPct) ||
+    hitPct >= 30 ||
+    !Number.isFinite(wirePrefixCharPct) ||
+    wirePrefixCharPct < 85 ||
+    prevModelSame !== true
+  ) {
+    return null;
+  }
+  if (Number.isFinite(prevGapSec) && prevGapSec >= 1200) {
+    return 'server_ttl_likely_expired';
+  }
+  if (
+    !wireFirstDiff?.compact &&
+    wireFirstDiff?.diffKind === 'content_diff' &&
+    wirePinMoved === false &&
+    Array.isArray(wirePinSegs) &&
+    wirePinSegs.length > 0 &&
+    Number.isInteger(wireFirstDiff?.seg) &&
+    wirePinSegs.includes(wireFirstDiff.seg) &&
+    !(
+      emittedToWireFirstDiff &&
+      Number.isInteger(emittedToWireFirstDiff.seg) &&
+      emittedToWireFirstDiff.seg <= wireFirstDiff.seg
+    )
+  ) {
+    return 'pinned_seg_changed';
+  }
+  if (Number.isFinite(prevGapSec) && prevGapSec >= 300 && prevCacheRead === false) {
+    return 'cold_gap_miss';
+  }
+  return null;
+}
+
 /**
  * Format the plain-text `[JC]` cache summary line using strictly formatted numeric values.
  */
@@ -1006,7 +1062,12 @@ export function formatResponseBadgeLabel(badge) {
           ? `캐시토큰 -/총토큰 ~${badge.estTokens.toLocaleString('en-US')}t`
           : '캐시토큰 -/총토큰 -';
 
-  return `[JC] 캐싱율 ${hitText} , 프리픽스 ${prefixText}, ${tokText}`;
+  const hintLabel =
+    badge.evidence === 'reported' && typeof badge.missHint === 'string'
+      ? MISS_HINT_BADGE_LABELS[badge.missHint] || ''
+      : '';
+
+  return `[JC] 캐싱율 ${hitText} , 프리픽스 ${prefixText}, ${tokText}${hintLabel ? ` (${hintLabel})` : ''}`;
 }
 
 function badgeTone(badge) {
@@ -1881,6 +1942,12 @@ export function createCacheTelemetry({
     }
   }
 
+  const parseSessionBadgeAttempt = (badgeId) => {
+    if (typeof badgeId !== 'string' || !badgeId.startsWith(`${sessionNonce}:`)) return null;
+    const n = Number(badgeId.slice(sessionNonce.length + 1));
+    return Number.isInteger(n) && n > 0 ? n : null;
+  };
+
   const upsertBadge = (entry, { peekMobile = false } = {}) => {
     if (!isBadgeActive() || !isDomBadge(entry)) return;
     const idx = badges.findIndex((b) => {
@@ -1888,9 +1955,18 @@ export function createCacheTelemetry({
       return entry.badgeId && entry.badgeId === b.badgeId;
     });
     if (idx >= 0) {
-      badges[idx] = { ...badges[idx], ...entry };
+      const existingAtt = parseSessionBadgeAttempt(badges[idx]?.badgeId);
+      const incomingAtt = parseSessionBadgeAttempt(entry?.badgeId);
+      if (existingAtt !== null && incomingAtt !== null && incomingAtt < existingAtt) {
+        return;
+      }
+      const merged = { ...badges[idx], ...entry };
+      if (!merged.missHint) delete merged.missHint;
+      badges[idx] = merged;
     } else {
-      badges.unshift(entry);
+      const cleanEntry = { ...entry };
+      if (!cleanEntry.missHint) delete cleanEntry.missHint;
+      badges.unshift(cleanEntry);
       if (badges.length > MAX_BADGE_ENTRIES) badges.length = MAX_BADGE_ENTRIES;
     }
     persistBadges();
@@ -2909,6 +2985,18 @@ export function createCacheTelemetry({
             ? att.outbound.prefixCharPct
             : emittedPrefixCharPct;
 
+          const missHint = classifyCacheMissHint({
+            evidence: usage.evidence,
+            hitPct: usage.hitPct ?? null,
+            wirePrefixCharPct: wireComp.prefixCharPct,
+            prevModelSame,
+            prevGapSec,
+            prevCacheRead,
+            wirePinSegs: wireComp.pinSegs ?? null,
+            wirePinMoved: wireComp.pinMoved,
+            wireFirstDiff: wireComp.firstDiff,
+            emittedToWireFirstDiff,
+          });
           const hasBoundIdentity = isDomBadge(att);
           const completedBadge = {
             badgeId: att.badgeId,
@@ -2922,6 +3010,7 @@ export function createCacheTelemetry({
             cachedTokens: usage.cachedTokens ?? null,
             promptTokens: usage.promptTokens ?? null,
             estTokens: att.outbound?.estTokens ?? null,
+            ...(missHint ? { missHint } : {}),
             keysBound: hasBoundIdentity,
           };
           // Publish completed badge synchronously right alongside pendingAttempts.delete()
@@ -2930,7 +3019,10 @@ export function createCacheTelemetry({
           if (hasBoundIdentity && isBadgeActive() && epoch === configEpoch) {
             // Refresh an active preview without reopening a pill closed by a tap or timeout.
             const state = domBadgeState.get(getBadgeIdentity(completedBadge));
-            upsertBadge(completedBadge, { peekMobile: state?.expanded !== false });
+            upsertBadge(
+              { ...completedBadge, missHint: missHint || null },
+              { peekMobile: state?.expanded !== false }
+            );
           }
 
           const payload = {
@@ -2955,6 +3047,7 @@ export function createCacheTelemetry({
             completionTokens: usage.completionTokens ?? null,
             reasoningTokens: usage.reasoningTokens ?? null,
             hitPct: usage.hitPct ?? null,
+            ...(missHint ? { missHint } : {}),
             costUsd: usage.costUsd ?? null,
             wireSegs: wireComp.segCount,
             wirePinCount: wireComp.pinCount,
@@ -3109,7 +3202,10 @@ export function createCacheTelemetry({
       const localOut = lastOutboundByScope.get(preferredScopeKey);
       if (!target && completed && !completed.keysBound) {
         completed.keysBound = true;
-        upsertBadge({ ...completed, ...identity }, { peekMobile: true });
+        upsertBadge(
+          { ...completed, ...identity, missHint: completed.missHint || null },
+          { peekMobile: true }
+        );
       } else if (target || (localOut && !localOut.keysBound && localOut.badgeId !== completed?.badgeId)) {
         const source = target || localOut;
         if (target) {
@@ -3129,6 +3225,7 @@ export function createCacheTelemetry({
             cachedTokens: null,
             promptTokens: null,
             estTokens: source.outbound?.estTokens ?? null,
+            missHint: null,
           },
           { peekMobile: true }
         );

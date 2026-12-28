@@ -1000,10 +1000,14 @@ export function tailChurnIndices(rawPost) {
   return byKey;
 }
 
+export function isActiveChurnKeepValue(v) {
+  return v === 'keep' || v === 'k1' || v === 'k2';
+}
+
 export function resolveChurnKeeps(rawPost, tailChurn, { includePending = false } = {}) {
   const indices = new Set();
   let tokens = 0;
-  const keep = (v) => v === 'keep' || (includePending && v === 2);
+  const keep = (v) => isActiveChurnKeepValue(v) || (includePending && v === 2);
   if (tailChurn && Object.values(tailChurn).some(keep)) {
     for (const [key, i] of tailChurnIndices(rawPost)) {
       if (i < 0 || !keep(tailChurn[key])) continue;
@@ -1911,6 +1915,7 @@ export function freezeHeavyKeptTailSlots(
     chatMeta = null,
     activeTurnIndexInPost = -1,
     hoistToTop = true,
+    churnModes = null,
     nowMs = Date.now(),
     deadzoneBudgetTokens = DYNAMIC_TAIL_DEADZONE_BUDGET_TOKENS,
     minSlotTokens = DYNAMIC_TAIL_MIN_SLOT_TOKENS,
@@ -1945,6 +1950,33 @@ export function freezeHeavyKeptTailSlots(
   const explicitKeepSlots = Array.isArray(activeTailPlan?.slots)
     ? activeTailPlan.slots.filter((s) => s && !s.churnKeep && s.action === 'keep_at_tail')
     : [];
+  const isUnevaluatedKeepSlot = (ks) =>
+    Boolean(
+      ks &&
+        ks.locked !== true &&
+        (ks.unevaluated ?? (ks.lockReason == null && ks.actionConfidence === undefined))
+    );
+  const unevaluatedKeepSlots = explicitKeepSlots.filter(isUnevaluatedKeepSlot);
+  const hasChurnModes = Boolean(churnModes && typeof churnModes === 'object' && Object.keys(churnModes).length > 0);
+  const currChurnByKey = unevaluatedKeepSlots.length > 0 || hasChurnModes ? tailChurnIndices(rawList) : null;
+
+  const findUniqueUnevaluatedSlot = (rawMsg, kIdx) => {
+    if (!unevaluatedKeepSlots.length || rawMsg?.role !== 'system') return null;
+    const key = tailChurnKey(rawMsg.role, extractTailSlotSignature(rawMsg));
+    if (key && currChurnByKey?.get(key) === kIdx) {
+      const keyMatches = unevaluatedKeepSlots.filter(
+        (ks) => ks.role === 'system' && tailChurnKey(ks.role, ks.signature) === key
+      );
+      if (keyMatches.length === 1) return keyMatches[0];
+    }
+    const sigMatches = unevaluatedKeepSlots.filter(
+      (ks) =>
+        ks.role === 'system' &&
+        ks.signature?.headText &&
+        scoreTailSlotSignature(ks.signature, rawMsg) >= 0.85
+    );
+    return sigMatches.length === 1 ? sigMatches[0] : null;
+  };
 
   const matchesExplicitKeepWithoutBalloon = (rawMsg, kIdx, tok, approved) => {
     if (explicitKeepSlots.length === 0) return false;
@@ -1954,11 +1986,7 @@ export function freezeHeavyKeptTailSlots(
       if (ks === approved) continue;
       if (ks.lockReason === 'active_turn_slot' && isRemovableMemoryCard(rawMsg, chatMeta)) continue;
       if (ks.role && rawMsg.role !== ks.role) continue;
-      if (
-        rawMsg.role === 'system' &&
-        ks.locked === false &&
-        (ks.unevaluated ?? (ks.lockReason === null && ks.actionConfidence === undefined))
-      ) {
+      if (rawMsg.role === 'system' && isUnevaluatedKeepSlot(ks)) {
         continue;
       }
       let matched = false;
@@ -2009,7 +2037,24 @@ export function freezeHeavyKeptTailSlots(
       continue;
     }
     if (matchesExplicitKeepWithoutBalloon(rawMsg, kIdx, tok, approved)) continue;
-    candidates.push({ pos, kIdx, rawMsg, tok, updateMode: approved?.updateMode ?? null });
+    const recoveredSlot = findUniqueUnevaluatedSlot(rawMsg, kIdx);
+    const rawKey =
+      rawMsg.role === 'system' ? tailChurnKey(rawMsg.role, extractTailSlotSignature(rawMsg)) : '';
+    const churnMode =
+      rawKey && currChurnByKey?.get(rawKey) === kIdx && churnModes?.[rawKey] != null
+        ? churnModes[rawKey]
+        : null;
+    const replacedPlaceholderIdx = recoveredSlot
+      ? (activeTailPlan?.slots || []).indexOf(recoveredSlot)
+      : -1;
+    candidates.push({
+      pos,
+      kIdx,
+      rawMsg,
+      tok,
+      updateMode: approved?.updateMode ?? recoveredSlot?.updateMode ?? churnMode ?? null,
+      replacedPlaceholderIdx,
+    });
   }
 
   if (candidates.length === 0) {
@@ -2089,6 +2134,16 @@ export function freezeHeavyKeptTailSlots(
         slots: [],
       };
   delete nextTailPlan.singleTurnInputHash;
+  const hadActiveSlots = Boolean(
+    activeTailPlan?.slots?.some(
+      (s) => s && (s.action === 'freeze_base_and_diff' || s.action === 'hoist_static_to_prefix')
+    )
+  );
+  if (activeTailPlan && !hadActiveSlots && nextTailPlan.postCount > rawList.length) {
+    nextTailPlan.postCount = rawList.length;
+    nextTailPlan.activeTurnNegOffset =
+      activeTurnIndexInPost >= 0 ? rawList.length - activeTurnIndexInPost : null;
+  }
   const nextFrozenTailSlots = Array.isArray(activeFrozenTailSlots)
     ? JSON.parse(JSON.stringify(activeFrozenTailSlots))
     : [];
@@ -2099,6 +2154,15 @@ export function freezeHeavyKeptTailSlots(
   }
   for (const s of nextFrozenTailSlots) {
     if (Number.isInteger(s?.negOffset) && s.negOffset > maxSlotId) maxSlotId = s.negOffset;
+  }
+
+  const replacedPlaceholderIndices = new Set(
+    chosen
+      .map((c) => c.replacedPlaceholderIdx)
+      .filter((idx) => Number.isInteger(idx) && idx >= 0)
+  );
+  if (replacedPlaceholderIndices.size > 0 && Array.isArray(nextTailPlan.slots)) {
+    nextTailPlan.slots = nextTailPlan.slots.filter((_, idx) => !replacedPlaceholderIndices.has(idx));
   }
 
   const newlyFrozenSlots = [];

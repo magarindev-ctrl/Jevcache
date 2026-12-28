@@ -5841,3 +5841,294 @@ test('v0.7.21-A1: consumedResponses resists >1024 auxiliary flood and snapshotWa
   assert.equal((await storage.getStats()).serverUsageCount, 1);
   await tele.dispose();
 });
+
+test('v0.7.26-P2: classifyCacheMissHint, formatResponseBadgeLabel, and stale badge hint clearing', async () => {
+  const { classifyCacheMissHint, createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+
+  // 1) Unit classification cases
+  assert.equal(
+    classifyCacheMissHint({
+      evidence: 'reported',
+      hitPct: 14.5,
+      wirePrefixCharPct: 94.7,
+      prevModelSame: true,
+      prevGapSec: 2425,
+      prevCacheRead: true,
+      wirePinSegs: [5],
+      wirePinMoved: true,
+      wireFirstDiff: { seg: 5, diffKind: 'content_diff' },
+    }),
+    'server_ttl_likely_expired'
+  );
+  assert.equal(
+    classifyCacheMissHint({
+      evidence: 'reported',
+      hitPct: 0,
+      wirePrefixCharPct: 94.9,
+      prevModelSame: true,
+      prevGapSec: 538,
+      prevCacheRead: false,
+      wirePinSegs: [5],
+      wirePinMoved: false,
+      wireFirstDiff: { seg: 5, diffKind: 'content_diff' },
+      emittedToWireFirstDiff: null,
+    }),
+    'pinned_seg_changed'
+  );
+  assert.equal(
+    classifyCacheMissHint({
+      evidence: 'reported',
+      hitPct: 0,
+      wirePrefixCharPct: 94.9,
+      prevModelSame: true,
+      prevGapSec: 538,
+      prevCacheRead: false,
+      wirePinSegs: [5],
+      wirePinMoved: true,
+      wireFirstDiff: { seg: 5, diffKind: 'content_diff' },
+    }),
+    'cold_gap_miss'
+  );
+  // Negative guards: healthy hit, compact lower bound, model unknown/changed, inserted pin, competing downstream diff
+  assert.equal(
+    classifyCacheMissHint({
+      evidence: 'reported',
+      hitPct: 98.1,
+      wirePrefixCharPct: 99.6,
+      prevModelSame: true,
+      prevGapSec: 2500,
+    }),
+    null
+  );
+  assert.equal(
+    classifyCacheMissHint({
+      evidence: 'reported',
+      hitPct: 0,
+      wirePrefixCharPct: 94.9,
+      prevModelSame: true,
+      prevGapSec: 120,
+      wirePinSegs: [5],
+      wirePinMoved: false,
+      wireFirstDiff: { seg: 5, diffKind: 'content_diff', compact: true },
+    }),
+    null
+  );
+  for (const prevModelSame of [null, false]) {
+    assert.equal(
+      classifyCacheMissHint({
+        evidence: 'reported',
+        hitPct: 0,
+        wirePrefixCharPct: 95,
+        prevModelSame,
+        prevGapSec: 2425,
+      }),
+      null
+    );
+  }
+  assert.equal(
+    classifyCacheMissHint({
+      evidence: 'reported',
+      hitPct: 0,
+      wirePrefixCharPct: 95,
+      prevModelSame: true,
+      prevGapSec: 60,
+      wirePinSegs: [5],
+      wirePinMoved: false,
+      wireFirstDiff: { seg: 5, diffKind: 'inserted' },
+    }),
+    null
+  );
+  assert.equal(
+    classifyCacheMissHint({
+      evidence: 'reported',
+      hitPct: 0,
+      wirePrefixCharPct: 95,
+      prevModelSame: true,
+      prevGapSec: 60,
+      wirePinSegs: [5],
+      wirePinMoved: false,
+      wireFirstDiff: { seg: 5, diffKind: 'content_diff' },
+      emittedToWireFirstDiff: { seg: 5 },
+    }),
+    null
+  );
+
+  // 2) formatResponseBadgeLabel exact strings
+  const baseBadge = {
+    evidence: 'reported',
+    hitPct: 14.5,
+    prefixPct: 94.7,
+    cachedTokens: 21088,
+    promptTokens: 145100,
+  };
+  assert.equal(
+    formatResponseBadgeLabel(baseBadge),
+    '[JC] 캐싱율 14.5% , 프리픽스 94.7%, 캐시토큰 21,088t/총토큰 145,100t'
+  );
+  assert.equal(
+    formatResponseBadgeLabel({ ...baseBadge, missHint: 'server_ttl_likely_expired' }),
+    '[JC] 캐싱율 14.5% , 프리픽스 94.7%, 캐시토큰 21,088t/총토큰 145,100t (긴공백)'
+  );
+  assert.equal(
+    formatResponseBadgeLabel({ ...baseBadge, missHint: 'pinned_seg_changed' }),
+    '[JC] 캐싱율 14.5% , 프리픽스 94.7%, 캐시토큰 21,088t/총토큰 145,100t (핀구간변경)'
+  );
+  assert.equal(
+    formatResponseBadgeLabel({ ...baseBadge, missHint: 'cold_gap_miss' }),
+    '[JC] 캐싱율 14.5% , 프리픽스 94.7%, 캐시토큰 21,088t/총토큰 145,100t (미적중공백)'
+  );
+  assert.equal(
+    formatResponseBadgeLabel({ ...baseBadge, missHint: 'unknown_hint' }),
+    formatResponseBadgeLabel(baseBadge)
+  );
+  assert.equal(
+    formatResponseBadgeLabel({ ...baseBadge, evidence: 'unavailable', missHint: 'server_ttl_likely_expired' }),
+    '[JC] 캐싱율 미측정 , 프리픽스 94.7%, 캐시토큰 -/총토큰 145,100t'
+  );
+
+  // 3) MINOR 3: persisted hinted badge -> unavailable preview -> 95% hit MUST clear stale hint
+  const local = new Map();
+  const plugin = new Map();
+  const logs = [];
+  let now = 1_000_000;
+  const api = {
+    pluginStorage: makeMapDriver(plugin),
+    getLocalPluginStorage: async () => makeMapDriver(local),
+    getFetchLogs: async () => logs,
+    requestPluginPermission: async () => true,
+  };
+  const storage = createStorage(api);
+  const tele = createCacheTelemetry({ api, storage, nowFn: () => now });
+  await tele.configure({ ...DEFAULT_SETTINGS, serverCacheTelemetry: true, showResponseBadge: true });
+  await tele.requestPermission();
+
+  const sysMsg = { role: 'system', content: 'System prefix '.repeat(80) };
+  const makeReq = (tailText) => [sysMsg, { role: 'user', content: tailText }];
+  const scopeKey = 'char:c1:chat:hint-chat';
+  const outputEvt = {
+    char: { chaId: 'c1' },
+    chat: { id: 'hint-chat', message: [{ role: 'char', chatId: 'reply-hint-1', data: 'Assistant reply' }] },
+    characterIndex: 0,
+    chatIndex: 0,
+    messageIndex: 0,
+  };
+  const flushBadges = async () => {
+    await tele.waitForIdle();
+    await new Promise(setImmediate);
+    return storage.getResponseBadges();
+  };
+
+  // Turn 0 baseline
+  const r0 = makeReq('Initial turn ' + 'A'.repeat(120));
+  tele.observeOutbound({ scopeKey, messages: r0 });
+  logs.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: JSON.stringify({ model: 'google/gemini-4-carbon', messages: r0 }),
+    response: JSON.stringify({
+      model: 'google/gemini-4-carbon',
+      usage: { prompt_tokens: 10000, prompt_tokens_details: { cached_tokens: 0 } },
+    }),
+  });
+  await tele.scanNow();
+
+  // Turn 1 after 40m gap with low hit -> sets missHint: 'server_ttl_likely_expired'
+  now += 2_425_000;
+  const r1 = makeReq('After gap turn ' + 'B'.repeat(120));
+  tele.observeOutbound({ scopeKey, messages: r1 });
+  tele.signalOutput(outputEvt);
+  logs.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: JSON.stringify({ model: 'google/gemini-4-carbon', messages: r1 }),
+    response: JSON.stringify({
+      model: 'google/gemini-4-carbon',
+      usage: { prompt_tokens: 10200, prompt_tokens_details: { cached_tokens: 1000 } },
+    }),
+  });
+  await tele.scanNow();
+  let savedBadges = await flushBadges();
+  assert.equal(savedBadges[0]?.missHint, 'server_ttl_likely_expired');
+
+  // Pending/unavailable update on same message clears stale hint immediately
+  now += 5_000;
+  const r1b = makeReq('After gap turn retry ' + 'C'.repeat(120));
+  tele.observeOutbound({ scopeKey, messages: r1b });
+  tele.signalOutput(outputEvt);
+  savedBadges = await flushBadges();
+  assert.equal(savedBadges[0]?.missHint, undefined);
+
+  // Subsequent 95% hit on same message must NOT resurrect stale hint
+  logs.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: JSON.stringify({ model: 'google/gemini-4-carbon', messages: r1b }),
+    response: JSON.stringify({
+      model: 'google/gemini-4-carbon',
+      usage: { prompt_tokens: 10300, prompt_tokens_details: { cached_tokens: 9800 } },
+    }),
+  });
+  await tele.scanNow();
+  savedBadges = await flushBadges();
+  assert.equal(savedBadges[0]?.hitPct, 95.1);
+  assert.equal(savedBadges[0]?.missHint, undefined);
+
+  // 4) MINOR 1: delayed older attempt completion must NOT overwrite newer badge bound to same message
+  now += 2_425_000;
+  const r2 = makeReq('Delayed attempt two ' + 'D'.repeat(120));
+  tele.observeOutbound({ scopeKey, messages: r2 });
+  tele.signalOutput(outputEvt);
+  const badgeBeforeRetry = (await flushBadges())[0];
+  assert.ok(badgeBeforeRetry?.badgeId);
+
+  now += 5_000;
+  const r3 = makeReq('Newer retry attempt three ' + 'E'.repeat(120));
+  tele.observeOutbound({ scopeKey, messages: r3 });
+  tele.signalOutput(outputEvt);
+  const retryBadge = (await flushBadges())[0];
+  assert.notEqual(retryBadge?.badgeId, badgeBeforeRetry.badgeId);
+  assert.equal(retryBadge?.missHint, undefined);
+
+  // Older attempt (r2) completes late with 9.8% / server_ttl_likely_expired
+  logs.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: JSON.stringify({ model: 'google/gemini-4-carbon', messages: r2 }),
+    response: JSON.stringify({
+      model: 'google/gemini-4-carbon',
+      usage: { prompt_tokens: 10200, prompt_tokens_details: { cached_tokens: 1000 } },
+    }),
+  });
+  const scanOld = await tele.scanNow();
+  assert.equal(scanOld.matched, 1, 'older delayed attempt must match and reach upsertBadge');
+  const usageLogsAfterOld = (await storage.getLogs()).filter((l) => l.event === 'response.cache_usage');
+  assert.equal(usageLogsAfterOld[0]?.details?.missHint, 'server_ttl_likely_expired');
+  savedBadges = await flushBadges();
+  assert.equal(savedBadges[0]?.badgeId, retryBadge.badgeId, 'delayed older attempt must not replace newer badgeId');
+  assert.equal(savedBadges[0]?.missHint, undefined, 'delayed older attempt must not resurrect stale missHint');
+  assert.notEqual(savedBadges[0]?.hitPct, 9.8, 'delayed older attempt must not overwrite newer hitPct');
+
+  await new Promise((resolve) => setTimeout(resolve, 3350));
+  savedBadges = await flushBadges();
+  assert.equal(savedBadges[0]?.badgeId, retryBadge.badgeId);
+  assert.equal(savedBadges[0]?.missHint, undefined);
+  assert.equal(savedBadges[0]?.evidence, 'unavailable');
+
+  // Completing r3 cleanly with 95.1% updates the badge normally
+  logs.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: JSON.stringify({ model: 'google/gemini-4-carbon', messages: r3 }),
+    response: JSON.stringify({
+      model: 'google/gemini-4-carbon',
+      usage: { prompt_tokens: 10300, prompt_tokens_details: { cached_tokens: 9800 } },
+    }),
+  });
+  await tele.scanNow();
+  savedBadges = await flushBadges();
+  assert.equal(savedBadges[0]?.badgeId, retryBadge.badgeId);
+  assert.equal(savedBadges[0]?.hitPct, 95.1);
+  assert.equal(savedBadges[0]?.missHint, undefined);
+  await tele.dispose();
+});

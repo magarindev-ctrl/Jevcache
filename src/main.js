@@ -319,6 +319,7 @@ export function createJevcacheController(api, options = {}) {
     rebasePattern,
     evidence,
     hitPct,
+    missHint,
     wirePrefixCharPct,
     wireFirstDiff,
     outboundPrefixCharPct,
@@ -434,6 +435,7 @@ export function createJevcacheController(api, options = {}) {
         outboundPrefixCharPct,
         wirePrefixCharPct,
         hitPct,
+        ...(missHint ? { missHint } : {}),
         ...(rebase ? { rebaseReason: requestReason, rebasePattern } : {}),
       },
     })
