@@ -6132,3 +6132,294 @@ test('v0.7.26-P2: classifyCacheMissHint, formatResponseBadgeLabel, and stale bad
   assert.equal(savedBadges[0]?.missHint, undefined);
   await tele.dispose();
 });
+
+test('fetch_body_unavailable UX lifecycle: badge suffix, bound-before/after finalization, late reported upgrade, retry clearing, and stats reason', async () => {
+  assert.equal(
+    formatResponseBadgeLabel({
+      evidence: 'unavailable',
+      permission: 'granted',
+      hitPct: null,
+      prefixPct: 95,
+      cachedTokens: null,
+      promptTokens: null,
+      estTokens: 12000,
+      unavailableReason: 'fetch_body_unavailable',
+    }),
+    '[JC] 캐싱율 미측정 , 프리픽스 95%, 캐시토큰 -/총토큰 ~12,000t (본문미노출)'
+  );
+  assert.equal(
+    formatResponseBadgeLabel({
+      evidence: 'unavailable',
+      permission: 'granted',
+      hitPct: null,
+      prefixPct: 95,
+      cachedTokens: null,
+      promptTokens: null,
+      estTokens: 12000,
+      unavailableReason: 'no_matching_fetch_log',
+    }),
+    '[JC] 캐싱율 미측정 , 프리픽스 95%, 캐시토큰 -/총토큰 ~12,000t'
+  );
+
+  const local = new Map();
+  const plugin = new Map();
+  const logs = [];
+  let now = 2_000_000;
+  const api = {
+    pluginStorage: makeMapDriver(plugin),
+    getLocalPluginStorage: async () => makeMapDriver(local),
+    getFetchLogs: async () => logs,
+    requestPluginPermission: async () => true,
+  };
+  const { createStorage: createTeleStorage } = await import('../src/storage.js');
+  const { createCacheTelemetry: createTele } = await import('../src/telemetry.js');
+  const storage = createTeleStorage(api);
+  const tele = createTele({ api, storage, nowFn: () => now });
+  await tele.configure({ ...DEFAULT_SETTINGS, serverCacheTelemetry: true, showResponseBadge: true });
+  await tele.requestPermission();
+
+  const scopeKey = 'char:c1:chat:empty-body';
+  const makeReq = (txt) => [{ role: 'system', content: 'Sys '.repeat(50) }, { role: 'user', content: txt }];
+  const makeOutEvt = (chatId) => ({
+    char: { chaId: 'c1' },
+    chat: { id: 'empty-body', message: [{ role: 'char', chatId, data: 'Reply' }] },
+    characterIndex: 0,
+    chatIndex: 0,
+    messageIndex: 0,
+  });
+  const flush = async () => {
+    await tele.waitForIdle();
+    await new Promise(setImmediate);
+    return storage.getResponseBadges();
+  };
+
+  // All fetch logs have empty request bodies
+  logs.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: '',
+    response: JSON.stringify({ model: 'google/gemini-4-carbon', usage: { prompt_tokens: 1000 } }),
+  });
+
+  // 1) Bound BEFORE finalization: provisional badge updates to unavailableReason='fetch_body_unavailable'
+  const r1 = makeReq('Attempt one ' + 'A'.repeat(100));
+  tele.observeOutbound({ scopeKey, messages: r1 });
+  tele.signalOutput(makeOutEvt('reply-u1'));
+  await new Promise((resolve) => setTimeout(resolve, 3350));
+  let saved = await flush();
+  assert.equal(saved[0]?.unavailableReason, 'fetch_body_unavailable');
+  assert.ok(formatResponseBadgeLabel(saved[0]).endsWith('(본문미노출)'));
+  let st = await storage.getStats();
+  assert.equal(st.lastServerEvidence, 'unavailable');
+  assert.equal(st.lastServerUnavailableReason, 'fetch_body_unavailable');
+
+  // 2) Late exact reported response upgrades the finalized attempt and clears unavailableReason
+  logs.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: JSON.stringify({ model: 'google/gemini-4-carbon', messages: r1 }),
+    response: JSON.stringify({
+      model: 'google/gemini-4-carbon',
+      usage: { prompt_tokens: 10000, prompt_tokens_details: { cached_tokens: 9200 } },
+    }),
+  });
+  const up = await tele.scanNow();
+  assert.equal(up.matched, 1);
+  saved = await flush();
+  assert.equal(saved[0]?.evidence, 'reported');
+  assert.equal(saved[0]?.hitPct, 92);
+  assert.equal(saved[0]?.unavailableReason, undefined);
+  st = await storage.getStats();
+  assert.equal(st.lastServerEvidence, 'reported');
+  assert.equal(st.lastServerUnavailableReason, null);
+
+  // 3) Bound AFTER finalization (unscoped after-request finalizes before chat output binds chatId)
+  logs.length = 0;
+  logs.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: '',
+    response: JSON.stringify({ model: 'google/gemini-4-carbon', usage: { prompt_tokens: 1000 } }),
+  });
+  now += 10_000;
+  const r2 = makeReq('Attempt two ' + 'B'.repeat(100));
+  tele.observeOutbound({ scopeKey, messages: r2 });
+  tele.signalOutput(null, 0, { trigger: 'after_request' });
+  await new Promise((resolve) => setTimeout(resolve, 3350));
+  await tele.waitForIdle();
+  tele.signalOutput(makeOutEvt('reply-u2'));
+  saved = await flush();
+  assert.equal(saved[0]?.chatId, 'reply-u2');
+  assert.equal(saved[0]?.unavailableReason, 'fetch_body_unavailable');
+  assert.ok(formatResponseBadgeLabel(saved[0]).endsWith('(본문미노출)'));
+
+  // 4) Newer retry on same message clears stale unavailableReason; older delayed response cannot overwrite it
+  now += 5_000;
+  const r3 = makeReq('Attempt three retry ' + 'C'.repeat(100));
+  tele.observeOutbound({ scopeKey, messages: r3 });
+  tele.signalOutput(makeOutEvt('reply-u2'));
+  saved = await flush();
+  assert.equal(saved[0]?.unavailableReason, undefined, 'fresh retry provisional badge must clear stale unavailableReason');
+  const r3BadgeId = saved[0]?.badgeId;
+  // Old r2 completes late with fetch_body_unavailable or reported low hit -> must NOT overwrite r3
+  logs.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: JSON.stringify({ model: 'google/gemini-4-carbon', messages: r2 }),
+    response: JSON.stringify({
+      model: 'google/gemini-4-carbon',
+      usage: { prompt_tokens: 9000, prompt_tokens_details: { cached_tokens: 100 } },
+    }),
+  });
+  await tele.scanNow();
+  saved = await flush();
+  assert.equal(saved[0]?.badgeId, r3BadgeId);
+  assert.equal(saved[0]?.hitPct, null);
+  assert.equal(saved[0]?.unavailableReason, undefined);
+
+  await tele.dispose();
+});
+
+test('R2 m3: late older telemetry does not overwrite newer lastServer* stats while preserving cumulative totals and same-attempt upgrades', async () => {
+  let now = 1_760_100_000_000;
+  const local = new Map();
+  const plugin = new Map();
+  const logs = [];
+  const api = {
+    pluginStorage: makeMapDriver(plugin),
+    getLocalPluginStorage: async () => makeMapDriver(local),
+    getFetchLogs: async () => logs,
+    requestPluginPermission: async () => true,
+  };
+  const { createStorage: createTeleStorage } = await import('../src/storage.js');
+  const { createCacheTelemetry: createTele } = await import('../src/telemetry.js');
+  const storage = createTeleStorage(api);
+  const tele = createTele({ api, storage, nowFn: () => now });
+  await tele.configure({
+    ...DEFAULT_SETTINGS,
+    enabled: true,
+    debugLogging: true,
+    serverCacheTelemetry: true,
+    showResponseBadge: false,
+  });
+  await tele.requestPermission();
+  const scopeKey = 'char:m3:chat:1';
+  const makeReq = (tag) => [
+    { role: 'system', content: 'System prompt '.repeat(40) },
+    { role: 'user', content: tag },
+  ];
+
+  // (a) Newer attempt r2 finalizes as fetch_body_unavailable; late older r1 reports 1% ->
+  // cumulative stats increment, but lastServer* stays r2's fetch_body_unavailable.
+  logs.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: '',
+    response: JSON.stringify({ model: 'google/gemini-4-carbon', usage: { prompt_tokens: 1000 } }),
+  });
+  const r1 = makeReq('M3 older one ' + '1'.repeat(100));
+  tele.observeOutbound({ scopeKey, messages: r1 });
+  now += 5_000;
+  const r2 = makeReq('M3 newer two ' + '2'.repeat(100));
+  tele.observeOutbound({ scopeKey, messages: r2 });
+  tele.signalOutput(null, 0, { trigger: 'after_request' });
+  await new Promise((resolve) => setTimeout(resolve, 3350));
+  await tele.waitForIdle();
+  let st = await storage.getStats();
+  assert.equal(st.lastServerEvidence, 'unavailable');
+  assert.equal(st.lastServerUnavailableReason, 'fetch_body_unavailable');
+  assert.equal(st.serverUsageCount || 0, 0);
+
+  logs.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: JSON.stringify({ model: 'google/gemini-4-carbon', messages: r1 }),
+    response: JSON.stringify({
+      model: 'google/gemini-4-carbon',
+      usage: { prompt_tokens: 10000, prompt_tokens_details: { cached_tokens: 100 } },
+    }),
+  });
+  await tele.scanNow();
+  await tele.waitForIdle();
+  st = await storage.getStats();
+  assert.equal(st.serverUsageCount, 1, 'cumulative count must still increment for late older reported usage');
+  assert.equal(st.serverPromptTokens, 10000);
+  assert.equal(st.serverCachedTokens, 100);
+  assert.equal(st.lastServerEvidence, 'unavailable', 'late older r1 must NOT overwrite newer r2 lastServerEvidence');
+  assert.equal(st.lastServerUnavailableReason, 'fetch_body_unavailable');
+  assert.equal(st.lastServerHitPct, null);
+
+  // (b) Same-attempt late upgrade on r2 updates lastServer* cleanly to 80%
+  logs.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: JSON.stringify({ model: 'google/gemini-4-carbon', messages: r2 }),
+    response: JSON.stringify({
+      model: 'google/gemini-4-carbon',
+      usage: { prompt_tokens: 10000, prompt_tokens_details: { cached_tokens: 8000 } },
+    }),
+  });
+  await tele.scanNow();
+  await tele.waitForIdle();
+  st = await storage.getStats();
+  assert.equal(st.serverUsageCount, 2);
+  assert.equal(st.lastServerEvidence, 'reported');
+  assert.equal(st.lastServerUnavailableReason, null);
+  assert.equal(st.lastServerHitPct, 80);
+
+  // (c) Newer attempt r4 completes at 92%; late older r3 finalizing unavailable must NOT overwrite r4
+  logs.splice(0, logs.length, {
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: '',
+    response: JSON.stringify({ model: 'google/gemini-4-carbon', usage: { prompt_tokens: 1000 } }),
+  });
+  now += 5_000;
+  const r3 = makeReq('M3 older three ' + '3'.repeat(100));
+  tele.observeOutbound({ scopeKey, messages: r3 });
+  tele.signalOutput(null, 0, { trigger: 'after_request' });
+  await tele.waitForIdle();
+  now += 500;
+  const r4 = makeReq('M3 newer four ' + '4'.repeat(100));
+  tele.observeOutbound({ scopeKey, messages: r4 });
+  logs.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: JSON.stringify({ model: 'google/gemini-4-carbon', messages: r4 }),
+    response: JSON.stringify({
+      model: 'google/gemini-4-carbon',
+      usage: { prompt_tokens: 10000, prompt_tokens_details: { cached_tokens: 9200 } },
+    }),
+  });
+  await tele.scanNow();
+  await tele.waitForIdle();
+  st = await storage.getStats();
+  assert.equal(st.lastServerEvidence, 'reported');
+  assert.equal(st.lastServerHitPct, 92);
+  assert.equal(st.lastServerUnavailableReason, null);
+
+  // Remove r4 log so r3's armed finalization timer settles as fetch_body_unavailable
+  logs.splice(0, logs.length, {
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: '',
+    response: JSON.stringify({ model: 'google/gemini-4-carbon', usage: { prompt_tokens: 1000 } }),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 3350));
+  await tele.waitForIdle();
+  const allLogs = await storage.getLogs();
+  const r3Unavail = allLogs.find(
+    (entry) =>
+      entry.event === 'response.cache_usage' &&
+      entry.details?.attempt === 3 &&
+      entry.details?.evidence === 'unavailable' &&
+      entry.details?.reason === 'fetch_body_unavailable'
+  );
+  assert.ok(r3Unavail, 'r3 must actually finalize as unavailable (fetch_body_unavailable)');
+  st = await storage.getStats();
+  assert.equal(st.lastServerEvidence, 'reported', 'late older r3 unavailable must NOT overwrite newer r4 reported');
+  assert.equal(st.lastServerHitPct, 92);
+  assert.equal(st.lastServerUnavailableReason, null);
+
+  await tele.dispose();
+});

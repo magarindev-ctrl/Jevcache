@@ -1,4 +1,4 @@
-export const VERSION = '0.7.26';
+export const VERSION = '0.7.27';
 export const PLUGIN_NAME = 'jevcache';
 export const DISPLAY_NAME = 'Jevcache';
 

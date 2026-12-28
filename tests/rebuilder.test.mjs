@@ -17674,6 +17674,1102 @@ test('v0.7.24-P2: budgetTightenDiag.noSmallerReasons partitions noSmallerCand ex
   assert.equal(dQuiet.diag?.budgetTightenDiag, undefined);
 });
 
+test('B1: C008 cross-boundary sliding pin reconciliation preserves pins across flush, replay, reroll, Continue, growth, routine resets, and >64 cards', async () => {
+  const sys = (c, extra = {}) => ({ role: 'system', content: c, ...extra });
+  const usr = (c, extra = {}) => ({ role: 'user', content: c, ...extra });
+  const bot = (c, extra = {}) => ({ role: 'assistant', content: c, ...extra });
+  const stampOf = (m) => {
+    if (!m || typeof m !== 'object') return '';
+    const pts = [];
+    if (m.cachePoint !== undefined) pts.push(`cp:${m.cachePoint}`);
+    if (m.cache_control) pts.push(`cc:${JSON.stringify(m.cache_control)}`);
+    if (Array.isArray(m.content)) {
+      m.content.forEach((p, idx) => {
+        if (p && typeof p === 'object' && p.cache_control) {
+          pts.push(`p${idx}:${JSON.stringify(p.cache_control)}`);
+        }
+      });
+    }
+    return pts.join('|');
+  };
+  const countStamped = (msgs) => (msgs || []).filter((m) => Boolean(stampOf(m))).length;
+  const mkChatMeta = (ids, activeData = 'Active turn') => ({
+    allChatIds: new Set(ids),
+    disabledChatIds: new Set(),
+    chatIdToIndex: new Map(ids.map((id, i) => [id, i])),
+    storeMessageCount: ids.length,
+    lastActiveUserData: activeData,
+    lastActiveUserChatId: ids[ids.length - 1],
+  });
+  const baseSettings = {
+    ...DEFAULT_SETTINGS,
+    enabled: true,
+    debugLogging: true,
+    preChatSystemPromotion: 'smart',
+    hoistSystemPreChat: true,
+    tailOptimizationEnabled: true,
+    apiProvider: 'openrouter',
+    implicitTtlSeconds: 3600,
+    maxDeltaTokens: 28000,
+  };
+  const apiKey = 'sk-or-v1-b1testkey1234567890';
+  const jevRelocate = async (arg) => ({
+    ok: true,
+    decisions: (arg.hunks || []).map((h) => ({
+      id: h.id,
+      action: 'relocate_to_tail',
+      actionConf: 0.9,
+      boundary: 'L4_message',
+      source: 'memory_summary',
+      contradiction: 0.1,
+    })),
+    usage: { inputTokens: 100, costUsd: 0 },
+    latencyMs: 30,
+    calls: 1,
+  });
+  const jevTailLayout = async ({ candidateSlots }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: (candidateSlots || []).map((s, idx) => ({
+      negOffset: s.negOffset,
+      action: idx < 5 ? 'hoist_static_to_prefix' : 'keep_at_tail',
+      hoistRole: 'system',
+      updateMode: 'static_reference',
+      actionConfidence: 0.92,
+      recency: 0.1,
+    })),
+    usage: { inputTokens: 80, costUsd: 0 },
+    latencyMs: 25,
+  });
+
+  // Build production-shaped C008 layout: 13 raw pre-chat (including NewChat), 58 interior non-chat cards
+  // with 2 pinned user cards (cachePoint: true), and 5 hoisted tail slots -> frozenPreChat.length === 18.
+  const pre = [
+    sys('World & rules '.repeat(300)),
+    sys('Summary v1 '.repeat(180)),
+    ...Array.from({ length: 10 }, (_, i) => sys(`Lore ${i} ` + 'x'.repeat(150))),
+    sys('[Start a new chat]', { memo: 'NewChat' }),
+  ];
+  const makeInteriorCards = (n = 58, pinFactory = null) =>
+    Array.from({ length: n }, (_, i) => {
+      if (i === 0) return pinFactory ? pinFactory(0) : usr('Pinned context card A ' + 'a'.repeat(120), { cachePoint: true });
+      if (i === 1) return pinFactory ? pinFactory(1) : usr('Pinned context card B ' + 'b'.repeat(120), { cachePoint: true });
+      return usr(`Non-chat lore card ${i}\nStable body line A ${i}\nStable body line B ${i}\nStatus: active ` + 'n'.repeat(40));
+    });
+  const interior = makeInteriorCards(58);
+  const hoistedTail = Array.from({ length: 5 }, (_, i) =>
+    sys(`Static hoisted rule card ${i} ` + 'h'.repeat(1600))
+  );
+  const postFooter = [usr('Active footer rule ' + 'f'.repeat(40))];
+  const post = [...hoistedTail, ...postFooter];
+
+  // 1) Production-shaped flush (T0 -> T1 delta -> T2 flush -> replay -> T2b reroll -> Continue -> T3 -> T4)
+  const ids0 = ['m1', 'm2', 'm3'];
+  const raw0 = [
+    ...pre,
+    usr('Turn 1 user', { memo: 'm1' }),
+    bot('Turn 1 bot', { memo: 'm2' }),
+    ...interior,
+    usr('Turn 2 user', { memo: 'm3' }),
+    ...post,
+  ];
+  const t0 = await processRequestTurn({
+    scopeKey: 'b1-main',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: new Set(ids0),
+    chatMeta: mkChatMeta(ids0, 'Turn 2 user'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 10_000,
+  });
+  assert.equal(t0.outcome, 'baseline_created');
+  const frozenLenBase = t0.nextScopeState.frozenPreChat.length;
+  assert.equal(frozenLenBase, 18, 'expected 13 raw pre-chat + 5 hoisted tail slots = 18');
+
+  const pre1 = [...pre];
+  pre1[1] = sys('Summary v1 '.repeat(180) + '\nSummary delta v2 '.repeat(120));
+  const ids1 = [...ids0, 'm3b', 'm4'];
+  const raw1 = [
+    ...pre1,
+    usr('Turn 1 user', { memo: 'm1' }),
+    bot('Turn 1 bot', { memo: 'm2' }),
+    ...interior,
+    usr('Turn 2 user', { memo: 'm3' }),
+    bot('Turn 2 bot', { memo: 'm3b' }),
+    usr('Turn 3 user', { memo: 'm4' }),
+    ...post,
+  ];
+  const t1 = await processRequestTurn({
+    scopeKey: 'b1-main',
+    currRawMessages: raw1,
+    prevScopeState: t0.nextScopeState,
+    chatMessageIds: new Set(ids1),
+    chatMeta: mkChatMeta(ids1, 'Turn 3 user'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 20_000,
+  });
+  assert.equal(t1.outcome, 'relocated');
+  assert.equal(countStamped(t1.messages), 2);
+  assert.equal(countStamped(t1.nextScopeState.frozenSentPrefix), 2);
+
+  // T2 flush: m1..m4 evicted, summary updated in pre[1], only m5 remains AFTER the 58 interior cards (chatStart jumps 13 -> 71)
+  const pre2 = [...pre1];
+  pre2[1] = sys('Summary v1 '.repeat(180) + '\nSummary delta v2 '.repeat(120) + '\nSummary flush v3 '.repeat(8));
+  const ids2 = [...ids1, 'm4b', 'm5'];
+  const raw2 = [...pre2, ...interior, usr('Turn 4 active after flush', { memo: 'm5' }), ...post];
+  const t2 = await processRequestTurn({
+    scopeKey: 'b1-main',
+    currRawMessages: raw2,
+    prevScopeState: t1.nextScopeState,
+    chatMessageIds: new Set(ids2),
+    chatMeta: mkChatMeta(ids2, 'Turn 4 active after flush'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 30_000,
+  });
+  assert.notEqual(t2.reason, 'cache_breakpoint_changed', 'T2 flush must NOT trigger cache_breakpoint_changed');
+  assert.equal(t2.outcome, 'relocated');
+  assert.equal(t2.nextScopeState.frozenPreChat.length, 18);
+  assert.equal(t2.nextScopeState.reconciledRawPreChatEnd, 13);
+  assert.equal(countStamped(t2.messages), 2, 'T2 returned messages must retain BOTH reconciled interior pins');
+  assert.equal(countStamped(t2.nextScopeState.frozenSentPrefix), 2, 'T2 frozenSentPrefix must retain BOTH pins');
+  assert.equal(
+    t2.messages.filter((m) => m.content === interior[0].content).length,
+    1,
+    'pinned card A must appear exactly once'
+  );
+
+  // Identical replay immediately after T2 flush
+  const t2Replay = await processRequestTurn({
+    scopeKey: 'b1-main',
+    currRawMessages: raw2,
+    prevScopeState: t2.nextScopeState,
+    chatMessageIds: new Set(ids2),
+    chatMeta: mkChatMeta(ids2, 'Turn 4 active after flush'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 35_000,
+  });
+  assert.equal(t2Replay.reason, 'identical_request_replay');
+  assert.equal(countStamped(t2Replay.messages), 2);
+
+  // T2b changed-post reroll with an edited ordinary card in the interior (unchanged pins)
+  const interiorReroll = interior.map((m, i) =>
+    i === 10 ? usr('Non-chat lore card 10 edited on reroll ' + 'r'.repeat(80)) : m
+  );
+  const raw2b = [
+    ...pre2,
+    ...interiorReroll,
+    usr('Turn 4 active after flush', { memo: 'm5' }),
+    ...hoistedTail,
+    usr('Active footer rule rerolled ' + 'f'.repeat(40)),
+  ];
+  const t2b = await processRequestTurn({
+    scopeKey: 'b1-main',
+    currRawMessages: raw2b,
+    prevScopeState: t2.nextScopeState,
+    chatMessageIds: new Set(ids2),
+    chatMeta: mkChatMeta(ids2, 'Turn 4 active after flush'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 40_000,
+  });
+  assert.notEqual(t2b.reason, 'cache_breakpoint_changed', 'T2b reroll with edited ordinary card must NOT rebase');
+  assert.equal(t2b.nextScopeState.frozenPreChat.length, 18);
+  assert.equal(countStamped(t2b.messages), 2);
+
+  // Non-sliding Continue immediately after reconciled flush (1-card postFooter so CONTINUE_SENTINEL sits in last 3 msgs)
+  const contIds = [...ids2, 'm5_partial'];
+  const cBase0 = await processRequestTurn({
+    scopeKey: 'b1-cont',
+    currRawMessages: [
+      ...pre,
+      usr('Turn 1 user', { memo: 'm1' }),
+      bot('Turn 1 bot', { memo: 'm2' }),
+      ...interior,
+      usr('Turn 2 user', { memo: 'm3' }),
+      ...postFooter,
+    ],
+    prevScopeState: null,
+    chatMessageIds: new Set(ids0),
+    chatMeta: mkChatMeta(ids0, 'Turn 2 user'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 41_000,
+  });
+  const cFlush = await processRequestTurn({
+    scopeKey: 'b1-cont',
+    currRawMessages: [
+      ...pre,
+      ...interior,
+      usr('Turn 4 active after flush', { memo: 'm5' }),
+      ...postFooter,
+    ],
+    prevScopeState: cBase0.nextScopeState,
+    chatMessageIds: new Set(ids2),
+    chatMeta: mkChatMeta(ids2, 'Turn 4 active after flush'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 42_000,
+  });
+  assert.notEqual(cFlush.reason, 'cache_breakpoint_changed');
+  assert.equal(cFlush.nextScopeState.reconciledRawPreChatEnd, 13);
+
+  const rawCont = [
+    ...pre,
+    ...interior,
+    usr('Turn 4 active after flush', { memo: 'm5' }),
+    bot('Partial reply to continue', { memo: 'm5_partial' }),
+    usr(CONTINUE_SENTINEL),
+    ...postFooter,
+  ];
+  const t2Cont = await processRequestTurn({
+    scopeKey: 'b1-cont',
+    currRawMessages: rawCont,
+    prevScopeState: cFlush.nextScopeState,
+    chatMessageIds: new Set(contIds),
+    chatMeta: mkChatMeta(contIds, 'Turn 4 active after flush'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 45_000,
+  });
+  assert.equal(t2Cont.outcome, 'continue_transient', 'genuine CONTINUE_SENTINEL must hit continue_transient');
+  assert.equal(t2Cont.reason, 'continue_prefix_preserved');
+  assert.equal(countStamped(t2Cont.messages), 2, 'Continue after reconciled flush must retain BOTH pins');
+  assert.equal(
+    t2Cont.messages.some((m) => m.content === interior[0].content && m.cachePoint === true),
+    true,
+    'Continue must retain pin on interior card A'
+  );
+  assert.equal(
+    t2Cont.messages.some((m) => m.content === interior[1].content && m.cachePoint === true),
+    true,
+    'Continue must retain pin on interior card B'
+  );
+  assert.equal(
+    t2Cont.nextScopeState.reconciledRawPreChatEnd,
+    13,
+    'Continue must preserve reconciledRawPreChatEnd unchanged'
+  );
+
+  // T3 return to interior (chatStart jumps 71 -> 13) + T4 exact prefix match
+  const ids3 = [...ids2, 'm5b', 'm6'];
+  const raw3 = [
+    ...pre2,
+    usr('Turn 4 active after flush', { memo: 'm5' }),
+    bot('Turn 4 reply', { memo: 'm5b' }),
+    ...interior,
+    usr('Turn 5 user', { memo: 'm6' }),
+    ...post,
+  ];
+  const t3 = await processRequestTurn({
+    scopeKey: 'b1-main',
+    currRawMessages: raw3,
+    prevScopeState: t2.nextScopeState,
+    chatMessageIds: new Set(ids3),
+    chatMeta: mkChatMeta(ids3, 'Turn 5 user'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 50_000,
+  });
+  assert.notEqual(t3.reason, 'cache_breakpoint_changed', 'T3 return to interior must NOT rebase');
+  assert.equal(t3.nextScopeState.frozenPreChat.length, 18);
+  assert.equal(t3.nextScopeState.reconciledRawPreChatEnd, undefined);
+  assert.equal(countStamped(t3.messages), 2);
+  assert.equal(t3.messages.filter((m) => m.content === interior[0].content).length, 1);
+
+  const ids4 = [...ids3, 'm6b', 'm7'];
+  const raw4 = [
+    ...pre2,
+    usr('Turn 4 active after flush', { memo: 'm5' }),
+    bot('Turn 4 reply', { memo: 'm5b' }),
+    ...interior,
+    usr('Turn 5 user', { memo: 'm6' }),
+    bot('Turn 5 reply', { memo: 'm6b' }),
+    usr('Turn 6 user', { memo: 'm7' }),
+    ...post,
+  ];
+  const t4 = await processRequestTurn({
+    scopeKey: 'b1-main',
+    currRawMessages: raw4,
+    prevScopeState: t3.nextScopeState,
+    chatMessageIds: new Set(ids4),
+    chatMeta: mkChatMeta(ids4, 'Turn 6 user'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 60_000,
+  });
+  assert.equal(t4.outcome, 'fast_path');
+  assert.equal(t4.reason, 'exact_prefix_match');
+  assert.equal(countStamped(t4.messages), 2);
+
+  // 2) Append-only growth while cards stay leading + >64 distinct cards (66 cards) -> return to interior
+  const interior66 = makeInteriorCards(66);
+  const g0Ids = ['g1', 'g2', 'g3'];
+  const g0Raw = [...pre, usr('G1', { memo: 'g1' }), bot('G1b', { memo: 'g2' }), ...interior66, usr('G2', { memo: 'g3' }), ...post];
+  const g0 = await processRequestTurn({
+    scopeKey: 'b1-66',
+    currRawMessages: g0Raw,
+    prevScopeState: null,
+    chatMessageIds: new Set(g0Ids),
+    chatMeta: mkChatMeta(g0Ids, 'G2'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 100_000,
+  });
+  const g1Ids = [...g0Ids, 'g3b', 'g4'];
+  const g1Raw = [...pre, ...interior66, usr('G3 leading', { memo: 'g4' }), ...post];
+  const g1 = await processRequestTurn({
+    scopeKey: 'b1-66',
+    currRawMessages: g1Raw,
+    prevScopeState: g0.nextScopeState,
+    chatMessageIds: new Set(g1Ids),
+    chatMeta: mkChatMeta(g1Ids, 'G3 leading'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 110_000,
+  });
+  assert.notEqual(g1.reason, 'cache_breakpoint_changed');
+  assert.equal(g1.nextScopeState.reconciledRawPreChatEnd, 13);
+  assert.equal(countStamped(g1.messages), 2);
+  // Non-sliding append while 66 cards stay leading
+  const g2Ids = [...g1Ids, 'g4b', 'g5'];
+  const g2Raw = [...pre, ...interior66, usr('G3 leading', { memo: 'g4' }), bot('G3b', { memo: 'g4b' }), usr('G4', { memo: 'g5' }), ...post];
+  const g2 = await processRequestTurn({
+    scopeKey: 'b1-66',
+    currRawMessages: g2Raw,
+    prevScopeState: g1.nextScopeState,
+    chatMessageIds: new Set(g2Ids),
+    chatMeta: mkChatMeta(g2Ids, 'G4'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 120_000,
+  });
+  assert.notEqual(g2.reason, 'cache_breakpoint_changed');
+  assert.equal(g2.nextScopeState.reconciledRawPreChatEnd, 13, 'reconciledRawPreChatEnd must persist across append-only growth >64 cards');
+  assert.equal(countStamped(g2.messages), 2);
+  // Consecutive slide with one ordinary card edited
+  const interior66Edit = interior66.map((m, i) =>
+    i === 20
+      ? usr(`Non-chat lore card ${i}\nStable body line A ${i}\nStable body line B ${i}\nStatus: updated ` + 'e'.repeat(40))
+      : m
+  );
+  const g3Ids = [...g2Ids, 'g5b', 'g6'];
+  const g3Raw = [...pre, ...interior66Edit, usr('G5 after slide', { memo: 'g6' }), ...post];
+  const g3 = await processRequestTurn({
+    scopeKey: 'b1-66',
+    currRawMessages: g3Raw,
+    prevScopeState: g2.nextScopeState,
+    chatMessageIds: new Set(g3Ids),
+    chatMeta: mkChatMeta(g3Ids, 'G5 after slide'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 130_000,
+  });
+  assert.notEqual(g3.reason, 'cache_breakpoint_changed');
+  assert.equal(countStamped(g3.messages), 2);
+  // Return to interior
+  const g4Ids = [...g3Ids, 'g6b', 'g7'];
+  const g4Raw = [...pre, usr('G5 after slide', { memo: 'g6' }), bot('G5b', { memo: 'g6b' }), ...interior66Edit, usr('G6', { memo: 'g7' }), ...post];
+  const g4 = await processRequestTurn({
+    scopeKey: 'b1-66',
+    currRawMessages: g4Raw,
+    prevScopeState: g3.nextScopeState,
+    chatMessageIds: new Set(g4Ids),
+    chatMeta: mkChatMeta(g4Ids, 'G6'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 140_000,
+  });
+  assert.notEqual(g4.reason, 'cache_breakpoint_changed');
+  assert.notEqual(g4.outcome, 'auto_rebase', 'G4 return-to-interior with >64 cards must not auto_rebase');
+  assert.equal(g4.nextScopeState.epochId, g3.nextScopeState.epochId, 'G4 must keep same epochId');
+  assert.equal(countStamped(g4.messages), 2);
+  // G4 reroll with changed footer must not trigger context_window_shifted rebase
+  const g4RerollRaw = [...g4Raw.slice(0, -1), usr('G6 rerolled footer ' + 'r'.repeat(40))];
+  const g4Reroll = await processRequestTurn({
+    scopeKey: 'b1-66',
+    currRawMessages: g4RerollRaw,
+    prevScopeState: g4.nextScopeState,
+    chatMessageIds: new Set(g4Ids),
+    chatMeta: mkChatMeta(g4Ids, 'G6'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 145_000,
+  });
+  assert.notEqual(g4Reroll.outcome, 'auto_rebase', 'G4 reroll must not auto_rebase');
+  assert.notEqual(g4Reroll.reason, 'context_window_shifted', 'G4 reroll must not trigger context_window_shifted');
+  assert.equal(g4Reroll.nextScopeState.epochId, g4.nextScopeState.epochId, 'G4 reroll must keep same epochId');
+  assert.equal(countStamped(g4Reroll.messages), 2);
+
+  // 3) Routine implicit_ttl_expired and delta_tokens_limit resets preserve reconciledPreChatEnd === 18
+  for (const [label, nowDelta, customSettings] of [
+    ['ttl', 7_200_000, baseSettings],
+    ['delta', 10_000, { ...baseSettings, maxDeltaTokens: 500 }],
+  ]) {
+    const rT2 = await processRequestTurn({
+      scopeKey: `b1-reset-${label}`,
+      currRawMessages: raw2,
+      prevScopeState: t1.nextScopeState,
+      chatMessageIds: new Set(ids2),
+      chatMeta: mkChatMeta(ids2, 'Turn 4 active after flush'),
+      settings: customSettings,
+      apiKey,
+      evaluateJevFn: jevRelocate,
+      evaluateTailLayoutFn: jevTailLayout,
+      nowMs: 20_000 + nowDelta,
+    });
+    assert.equal(rT2.outcome, 'auto_rebase', `${label} should trigger routine rebase`);
+    assert.notEqual(rT2.reason, 'cache_breakpoint_changed');
+    assert.equal(rT2.nextScopeState.frozenPreChat.length, 18, `${label} reset must keep frozenPreChat.length === 18`);
+    assert.equal(rT2.nextScopeState.reconciledRawPreChatEnd, 13);
+    assert.equal(countStamped(rT2.messages), 2);
+
+    const rT3 = await processRequestTurn({
+      scopeKey: `b1-reset-${label}`,
+      currRawMessages: raw3,
+      prevScopeState: rT2.nextScopeState,
+      chatMessageIds: new Set(ids3),
+      chatMeta: mkChatMeta(ids3, 'Turn 5 user'),
+      settings: baseSettings,
+      apiKey,
+      evaluateJevFn: jevRelocate,
+      evaluateTailLayoutFn: jevTailLayout,
+      nowMs: 30_000 + nowDelta,
+    });
+    assert.notEqual(rT3.reason, 'cache_breakpoint_changed', `${label} T3 return must NOT trigger secondary rebase`);
+    assert.equal(countStamped(rT3.messages), 2);
+  }
+
+  // 4) Message-level & content-part cache_control, duplicate tail reservation, and changed pin stamp
+  const ccInterior = makeInteriorCards(58, (idx) =>
+    idx === 0
+      ? usr('Msg CC card A ' + 'a'.repeat(120), { cache_control: { type: 'ephemeral' } })
+      : {
+          role: 'user',
+          content: [{ type: 'text', text: 'Part CC card B ' + 'b'.repeat(120), cache_control: { type: 'ephemeral' } }],
+        }
+  );
+  const cc0 = await processRequestTurn({
+    scopeKey: 'b1-cc',
+    currRawMessages: [...pre, usr('C1', { memo: 'm1' }), bot('C1b', { memo: 'm2' }), ...ccInterior, usr('C2', { memo: 'm3' }), ...post],
+    prevScopeState: null,
+    chatMessageIds: new Set(ids0),
+    chatMeta: mkChatMeta(ids0, 'C2'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 200_000,
+  });
+  const ccFlush = await processRequestTurn({
+    scopeKey: 'b1-cc',
+    currRawMessages: [...pre, ...ccInterior, usr('C3', { memo: 'm5' }), ...post],
+    prevScopeState: cc0.nextScopeState,
+    chatMessageIds: new Set(ids2),
+    chatMeta: mkChatMeta(ids2, 'C3'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 210_000,
+  });
+  assert.notEqual(ccFlush.reason, 'cache_breakpoint_changed');
+  assert.equal(countStamped(ccFlush.messages), 2);
+
+  // Changed pin stamp MUST still trigger cache_breakpoint_changed
+  const ccChanged = ccInterior.map((m, i) =>
+    i === 0 ? usr('Msg CC card A ' + 'a'.repeat(120), { cache_control: { type: 'ephemeral', ttl: '1h' } }) : m
+  );
+  const ccRebase = await processRequestTurn({
+    scopeKey: 'b1-cc',
+    currRawMessages: [...pre, ...ccChanged, usr('C3', { memo: 'm5' }), ...post],
+    prevScopeState: cc0.nextScopeState,
+    chatMessageIds: new Set(ids2),
+    chatMeta: mkChatMeta(ids2, 'C3'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 210_000,
+  });
+  assert.equal(ccRebase.reason, 'cache_breakpoint_changed', 'changed cache_control stamp must still rebase');
+
+  // Duplicate leading pin reusing an occurrence still inside sliding tail MUST be rejected
+  const dupCard = usr('Dup pinned card ' + 'd'.repeat(120), { cachePoint: true });
+  const dupInterior = [dupCard, ...Array.from({ length: 10 }, (_, i) => usr(`Filler ${i} ` + 'z'.repeat(80)))];
+  const d0 = await processRequestTurn({
+    scopeKey: 'b1-dup',
+    currRawMessages: [...pre, usr('D1', { memo: 'm1' }), bot('D1b', { memo: 'm2' }), ...dupInterior, usr('D2', { memo: 'm3' }), ...post],
+    prevScopeState: null,
+    chatMessageIds: new Set(ids0),
+    chatMeta: mkChatMeta(ids0, 'D2'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 220_000,
+  });
+  const dDup = await processRequestTurn({
+    scopeKey: 'b1-dup',
+    currRawMessages: [...pre, ...dupInterior, usr('D3a', { memo: 'm4' }), dupCard, usr('D3', { memo: 'm5' }), ...post],
+    prevScopeState: d0.nextScopeState,
+    chatMessageIds: new Set(ids2),
+    chatMeta: mkChatMeta(ids2, 'D3'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 230_000,
+  });
+  assert.equal(dDup.reason, 'cache_breakpoint_changed', 'duplicate leading pin reusing tail occurrence must rebase');
+
+  // 5) Negative control: 211829968-shaped contraction with missing pin still rebases with consistent raw pinDiag
+  const negPre = [sys('S0'), sys('S1'), sys('S2')];
+  const negPin = usr('Vanishing pin card ' + 'v'.repeat(100), { cachePoint: true });
+  const neg0Ids = ['n1', 'n2'];
+  const neg0 = await processRequestTurn({
+    scopeKey: 'b1-neg',
+    currRawMessages: [...negPre, negPin, usr('N1', { memo: 'n1' }), bot('N1b', { memo: 'n2' }), ...post],
+    prevScopeState: null,
+    chatMessageIds: new Set(neg0Ids),
+    chatMeta: mkChatMeta(neg0Ids, 'N1'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 300_000,
+  });
+  const neg1Ids = ['n1', 'n2', 'n3'];
+  const neg1 = await processRequestTurn({
+    scopeKey: 'b1-neg',
+    currRawMessages: [...negPre, usr('N1', { memo: 'n1' }), bot('N1b', { memo: 'n2' }), usr('N2', { memo: 'n3' }), ...post],
+    prevScopeState: neg0.nextScopeState,
+    chatMessageIds: new Set(neg1Ids),
+    chatMeta: mkChatMeta(neg1Ids, 'N2'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 310_000,
+  });
+  assert.equal(neg1.reason, 'cache_breakpoint_changed');
+  assert.equal(neg1.diag.pinSyncFail, 'current_missing');
+  assert.equal(neg1.diag.pinDiag.inCurrPreMatches, 0);
+  assert.equal(neg1.diag.pinDiag.inCurrChatMatches, 0);
+  // Concurrent real pre-chat pin removal (content changed) during valid interior pullback keeps raw pinDiag consistent
+  const preRemovedPin = [...pre];
+  preRemovedPin[0] = sys('World & rules REPLACED '.repeat(300)); // pin target removed/changed
+  const preWithPin = [...pre];
+  preWithPin[0] = sys('World & rules '.repeat(300), { cachePoint: true });
+  const c0 = await processRequestTurn({
+    scopeKey: 'b1-pindiag',
+    currRawMessages: [...preWithPin, usr('P1', { memo: 'm1' }), bot('P1b', { memo: 'm2' }), ...interior, usr('P2', { memo: 'm3' }), ...post],
+    prevScopeState: null,
+    chatMessageIds: new Set(ids0),
+    chatMeta: mkChatMeta(ids0, 'P2'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 400_000,
+  });
+  const c1 = await processRequestTurn({
+    scopeKey: 'b1-pindiag',
+    currRawMessages: [...preRemovedPin, ...interior, usr('P3', { memo: 'm5' }), ...post],
+    prevScopeState: c0.nextScopeState,
+    chatMessageIds: new Set(ids2),
+    chatMeta: mkChatMeta(ids2, 'P3'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 410_000,
+  });
+  assert.equal(c1.reason, 'cache_breakpoint_changed');
+  assert.equal(c1.diag.pinDiag.currChatStart, 71);
+  assert.equal(c1.diag.pinDiag.currPrePins, 2, 'raw pinDiag must count interior pins in currPrePins consistently with currChatStart');
+  assert.equal(c1.diag.pinDiag.effectiveCurrChatStart, 13);
+
+  // 6) R2 regression M1: pre-chat grows by +1 ordinary card on T2 flush (reconciledRawPreChatEnd=14 > rawFrozenEnd=13)
+  const pre2Grown = [
+    ...pre2.slice(0, -1),
+    sys('Extra pre-chat ordinary card inserted on T2 ' + 'g'.repeat(80)),
+    pre2.at(-1),
+  ];
+  const raw2Grown = [...pre2Grown, ...interior, usr('Turn 4 active grown', { memo: 'm5' }), ...post];
+  const m1T2 = await processRequestTurn({
+    scopeKey: 'b1-m1',
+    currRawMessages: raw2Grown,
+    prevScopeState: t1.nextScopeState,
+    chatMessageIds: new Set(ids2),
+    chatMeta: mkChatMeta(ids2, 'Turn 4 active grown'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 500_000,
+  });
+  assert.notEqual(m1T2.reason, 'cache_breakpoint_changed');
+  assert.equal(m1T2.nextScopeState.reconciledRawPreChatEnd, 14);
+  assert.equal(countStamped(m1T2.messages), 2);
+
+  // Subsequent append with grown pre-chat keeps reconciledRawPreChatEnd=14 and exact 2 pins
+  const m1Ids3 = [...ids2, 'm5b', 'm6'];
+  const m1Raw3 = [
+    ...pre2Grown,
+    ...interior,
+    usr('Turn 4 active grown', { memo: 'm5' }),
+    bot('Turn 4 reply grown', { memo: 'm5b' }),
+    usr('Turn 5 user grown', { memo: 'm6' }),
+    ...post,
+  ];
+  const m1T3 = await processRequestTurn({
+    scopeKey: 'b1-m1',
+    currRawMessages: m1Raw3,
+    prevScopeState: m1T2.nextScopeState,
+    chatMessageIds: new Set(m1Ids3),
+    chatMeta: mkChatMeta(m1Ids3, 'Turn 5 user grown'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 510_000,
+  });
+  assert.notEqual(m1T3.reason, 'cache_breakpoint_changed');
+  assert.equal(m1T3.nextScopeState.reconciledRawPreChatEnd, 14);
+  assert.equal(countStamped(m1T3.messages), 2);
+  assert.equal(
+    m1T3.messages.some((m) => m.content === interior[0].content && m.cachePoint === true),
+    true
+  );
+  assert.equal(
+    m1T3.messages.some((m) => m.content === interior[1].content && m.cachePoint === true),
+    true
+  );
+
+  // R2 M1 reroll regression: append with +1 pre-chat card from t2 -> reroll changed footer -> replay
+  const nextGrown = [
+    ...pre2Grown,
+    ...interior,
+    usr('Turn 4 active after flush', { memo: 'm5' }),
+    bot('Turn 4 reply', { memo: 'm5b' }),
+    usr('Turn 5 user', { memo: 'm6' }),
+    ...post,
+  ];
+  const grown = await processRequestTurn({
+    scopeKey: 'b1-m1-reroll-after-grow',
+    currRawMessages: nextGrown,
+    prevScopeState: structuredClone(t2.nextScopeState),
+    chatMessageIds: new Set(ids3),
+    chatMeta: mkChatMeta(ids3, 'Turn 5 user'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 505_000,
+  });
+  assert.equal(grown.nextScopeState.reconciledRawPreChatEnd, 14);
+  assert.equal(countStamped(grown.messages), 2);
+
+  const grownRerollRaw = [
+    ...nextGrown.slice(0, -1),
+    usr('A changed post instruction '.repeat(3)),
+  ];
+  const grownReroll = await processRequestTurn({
+    scopeKey: 'b1-m1-reroll-after-grow',
+    currRawMessages: grownRerollRaw,
+    prevScopeState: grown.nextScopeState,
+    chatMessageIds: new Set(ids3),
+    chatMeta: mkChatMeta(ids3, 'Turn 5 user'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 506_000,
+  });
+  assert.equal(
+    grownReroll.nextScopeState.reconciledRawPreChatEnd,
+    14,
+    'reroll after pre-chat growth must keep reconciledRawPreChatEnd=14'
+  );
+  assert.equal(countStamped(grownReroll.messages), 2, 'reroll after pre-chat growth must retain both outgoing pins');
+  assert.equal(
+    countStamped(grownReroll.nextScopeState.frozenSentPrefix),
+    2,
+    'reroll after pre-chat growth must retain both frozenSentPrefix pins'
+  );
+  assert.equal(
+    grownReroll.messages.some((m) => m.content === interior[0].content && m.cachePoint === true),
+    true
+  );
+  assert.equal(
+    grownReroll.messages.some((m) => m.content === interior[1].content && m.cachePoint === true),
+    true
+  );
+
+  const grownReplay = await processRequestTurn({
+    scopeKey: 'b1-m1-reroll-after-grow',
+    currRawMessages: grownRerollRaw,
+    prevScopeState: grownReroll.nextScopeState,
+    chatMessageIds: new Set(ids3),
+    chatMeta: mkChatMeta(ids3, 'Turn 5 user'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 507_000,
+  });
+  assert.equal(grownReplay.reason, 'identical_request_replay');
+  assert.equal(countStamped(grownReplay.messages), 2);
+
+  // Real CONTINUE_SENTINEL immediately after grown-pre-chat flush keeps exact 2 pins (1-card postFooter)
+  const m1ContIds = [...ids2, 'm5_part'];
+  const m1cBase0 = await processRequestTurn({
+    scopeKey: 'b1-m1-cont',
+    currRawMessages: [
+      ...pre2,
+      usr('Turn 1 user', { memo: 'm1' }),
+      bot('Turn 1 bot', { memo: 'm2' }),
+      ...interior,
+      usr('Turn 2 user', { memo: 'm3' }),
+      ...postFooter,
+    ],
+    prevScopeState: null,
+    chatMessageIds: new Set(ids0),
+    chatMeta: mkChatMeta(ids0, 'Turn 2 user'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 511_000,
+  });
+  const m1cFlush = await processRequestTurn({
+    scopeKey: 'b1-m1-cont',
+    currRawMessages: [
+      ...pre2Grown,
+      ...interior,
+      usr('Turn 4 active grown', { memo: 'm5' }),
+      ...postFooter,
+    ],
+    prevScopeState: m1cBase0.nextScopeState,
+    chatMessageIds: new Set(ids2),
+    chatMeta: mkChatMeta(ids2, 'Turn 4 active grown'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 512_000,
+  });
+  assert.notEqual(m1cFlush.reason, 'cache_breakpoint_changed');
+  assert.equal(m1cFlush.nextScopeState.reconciledRawPreChatEnd, 14);
+
+  const m1ContRaw = [
+    ...pre2Grown,
+    ...interior,
+    usr('Turn 4 active grown', { memo: 'm5' }),
+    bot('Partial grown reply', { memo: 'm5_part' }),
+    usr(CONTINUE_SENTINEL),
+    ...postFooter,
+  ];
+  const m1Cont = await processRequestTurn({
+    scopeKey: 'b1-m1-cont',
+    currRawMessages: m1ContRaw,
+    prevScopeState: m1cFlush.nextScopeState,
+    chatMessageIds: new Set(m1ContIds),
+    chatMeta: mkChatMeta(m1ContIds, 'Turn 4 active grown'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 515_000,
+  });
+  assert.equal(m1Cont.outcome, 'continue_transient');
+  assert.equal(m1Cont.reason, 'continue_prefix_preserved');
+  assert.equal(countStamped(m1Cont.messages), 2);
+  assert.equal(
+    m1Cont.messages.some((m) => m.content === interior[0].content && m.cachePoint === true),
+    true
+  );
+  assert.equal(
+    m1Cont.messages.some((m) => m.content === interior[1].content && m.cachePoint === true),
+    true
+  );
+  assert.equal(m1Cont.nextScopeState.reconciledRawPreChatEnd, 14);
+
+  // 7) R2 regression M2: shared memo='lorebook' cards reordered or new leading card inserted
+  const lbA = usr('Shared lorebook card ALPHA ' + 'a'.repeat(120), { memo: 'lorebook', cachePoint: true });
+  const lbB = usr('Shared lorebook card BETA ' + 'b'.repeat(120), { memo: 'lorebook' });
+  const lbC = usr('Shared lorebook card GAMMA ' + 'c'.repeat(120), { memo: 'lorebook' });
+  const lbX = usr('Shared lorebook card NEW_X ' + 'x'.repeat(120), { memo: 'lorebook' });
+  const lbInterior = [lbA, lbB, lbC, ...Array.from({ length: 10 }, (_, i) => usr(`LB filler ${i} ` + 'l'.repeat(80)))];
+  const m2Base = await processRequestTurn({
+    scopeKey: 'b1-m2',
+    currRawMessages: [...pre, usr('L1', { memo: 'm1' }), bot('L1b', { memo: 'm2' }), ...lbInterior, usr('L2', { memo: 'm3' }), ...post],
+    prevScopeState: null,
+    chatMessageIds: new Set(ids0),
+    chatMeta: mkChatMeta(ids0, 'L2'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 520_000,
+  });
+  assert.equal(countStamped(m2Base.messages), 1);
+  // First perform an unchanged flush so subsequent turns are non-sliding with reconciled leading cards
+  const m2Flush = await processRequestTurn({
+    scopeKey: 'b1-m2',
+    currRawMessages: [...pre, ...lbInterior, usr('L3', { memo: 'm5' }), ...post],
+    prevScopeState: m2Base.nextScopeState,
+    chatMessageIds: new Set(ids2),
+    chatMeta: mkChatMeta(ids2, 'L3'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 525_000,
+  });
+  assert.notEqual(m2Flush.reason, 'cache_breakpoint_changed');
+  assert.equal(m2Flush.nextScopeState.reconciledRawPreChatEnd, 13);
+  assert.equal(
+    m2Flush.messages.some((m) => m.content === lbA.content && m.cachePoint === true),
+    true,
+    'unchanged flush must keep cachePoint on ALPHA'
+  );
+  const m2AppendSeq = [
+    usr('L3', { memo: 'm5' }),
+    bot('L3b', { memo: 'm5b' }),
+    usr('L4', { memo: 'm6' }),
+    ...post,
+  ];
+  // (a) Non-sliding reorder after unchanged flush: [lbB, lbA(stamped), lbC]
+  const m2Reordered = await processRequestTurn({
+    scopeKey: 'b1-m2',
+    currRawMessages: [...pre, lbB, lbA, lbC, ...lbInterior.slice(3), ...m2AppendSeq],
+    prevScopeState: structuredClone(m2Flush.nextScopeState),
+    chatMessageIds: new Set(ids3),
+    chatMeta: mkChatMeta(ids3, 'L4'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 530_000,
+  });
+  assert.notEqual(m2Reordered.reason, 'cache_breakpoint_changed');
+  assert.equal(countStamped(m2Reordered.messages), 1);
+  assert.equal(
+    m2Reordered.messages.some((m) => m.content === lbA.content && m.cachePoint === true),
+    true,
+    'non-sliding reordered shared-memo card ALPHA must keep its cachePoint'
+  );
+  assert.equal(
+    m2Reordered.messages.some((m) => m.content === lbB.content && m.cachePoint === true),
+    false,
+    'unstamped shared-memo card BETA must NOT steal cachePoint'
+  );
+  // (b) Non-sliding newly inserted leading shared-memo card after unchanged flush: [lbX, lbA(stamped), lbB, lbC]
+  const m2Inserted = await processRequestTurn({
+    scopeKey: 'b1-m2',
+    currRawMessages: [...pre, lbX, lbA, lbB, lbC, ...lbInterior.slice(3), ...m2AppendSeq],
+    prevScopeState: structuredClone(m2Flush.nextScopeState),
+    chatMessageIds: new Set(ids3),
+    chatMeta: mkChatMeta(ids3, 'L4'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 540_000,
+  });
+  assert.notEqual(m2Inserted.reason, 'cache_breakpoint_changed');
+  assert.equal(countStamped(m2Inserted.messages), 1);
+  assert.equal(
+    m2Inserted.messages.some((m) => m.content === lbA.content && m.cachePoint === true),
+    true,
+    'shared-memo card ALPHA must keep its cachePoint when lbX is inserted ahead'
+  );
+  assert.equal(
+    m2Inserted.messages.some((m) => m.content === lbX.content && m.cachePoint === true),
+    false,
+    'newly inserted shared-memo card lbX must NOT steal cachePoint'
+  );
+
+  // 8) R2 regression M3: TTL reset + 2 new genuine pre-chat system cards keeps Lore 9 as role='system'
+  const lore9A = sys('Lore 9 extra card A ' + 'q'.repeat(120));
+  const lore9B = sys('Lore 9 extra card B ' + 'w'.repeat(120));
+  const prePlus2 = [...pre2.slice(0, -1), lore9A, lore9B, pre2.at(-1)];
+  const rawM3 = [...prePlus2, ...interior, usr('Turn 4 active after flush', { memo: 'm5' }), ...post];
+  const m3Res = await processRequestTurn({
+    scopeKey: 'b1-m3',
+    currRawMessages: rawM3,
+    prevScopeState: t2.nextScopeState,
+    chatMessageIds: new Set(ids2),
+    chatMeta: mkChatMeta(ids2, 'Turn 4 active after flush'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 30_000 + 7_200_000,
+  });
+  assert.equal(m3Res.outcome, 'auto_rebase');
+  assert.equal(m3Res.reason, 'implicit_ttl_expired');
+  assert.equal(m3Res.nextScopeState.reconciledRawPreChatEnd, 15);
+  assert.equal(
+    m3Res.nextScopeState.frozenPreChat.some((m) => m.content.includes('Lore 9 extra card A') && m.role === 'system'),
+    true,
+    'Lore 9 extra card A must remain in frozenPreChat with role=system'
+  );
+  assert.equal(
+    m3Res.nextScopeState.frozenPreChat.some((m) => m.content.includes('Lore 9 extra card B') && m.role === 'system'),
+    true,
+    'Lore 9 extra card B must remain in frozenPreChat with role=system'
+  );
+  assert.equal(countStamped(m3Res.messages), 2);
+
+  // 9) R2 regression m1: early routine resets & TTL -> changed-footer baseline_turn_rerolled preserve split & pins
+  const isoLorebook = [
+    {
+      key: 'location',
+      comment: 'Location',
+      content: 'A neighboring district not active in the current scene. '.repeat(4),
+      alwaysActive: false,
+    },
+  ];
+  const iso0 = await processRequestTurn({
+    scopeKey: 'b1-m1-iso',
+    currRawMessages: raw0,
+    prevScopeState: null,
+    chatMessageIds: new Set(ids0),
+    chatMeta: mkChatMeta(ids0, 'Turn 2 user'),
+    lorebookEntries: isoLorebook,
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 600_000,
+  });
+  const iso1 = await processRequestTurn({
+    scopeKey: 'b1-m1-iso',
+    currRawMessages: raw1,
+    prevScopeState: iso0.nextScopeState,
+    chatMessageIds: new Set(ids1),
+    chatMeta: mkChatMeta(ids1, 'Turn 3 user'),
+    lorebookEntries: isoLorebook,
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 610_000,
+  });
+  const iso2 = await processRequestTurn({
+    scopeKey: 'b1-m1-iso',
+    currRawMessages: raw2,
+    prevScopeState: iso1.nextScopeState,
+    chatMessageIds: new Set(ids2),
+    chatMeta: mkChatMeta(ids2, 'Turn 4 active after flush'),
+    lorebookEntries: isoLorebook,
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 620_000,
+  });
+  assert.equal(iso2.nextScopeState.reconciledRawPreChatEnd, 13);
+
+  for (const [label, overrideSettings, expectedReason] of [
+    ['tail_opt_off', { ...baseSettings, tailOptimizationEnabled: false }, 'tail_optimization_toggled'],
+    ['promo_off', { ...baseSettings, preChatSystemPromotion: 'off', hoistSystemPreChat: false }, 'promotion_mode_changed'],
+    ['insert_pos', { ...baseSettings, insertPosition: 'after_last_user' }, 'insert_position_changed'],
+    ['dyn_lb_toggle', { ...baseSettings, dynamicLorebookIsolation: false }, 'dynamic_lorebook_toggled'],
+  ]) {
+    const rEarly = await processRequestTurn({
+      scopeKey: `b1-m1-early-${label}`,
+      currRawMessages: raw2,
+      prevScopeState: structuredClone(iso2.nextScopeState),
+      chatMessageIds: new Set(ids2),
+      chatMeta: mkChatMeta(ids2, 'Turn 4 active after flush'),
+      lorebookEntries: isoLorebook,
+      settings: overrideSettings,
+      apiKey,
+      evaluateJevFn: jevRelocate,
+      evaluateTailLayoutFn: jevTailLayout,
+      nowMs: 630_000,
+    });
+    assert.equal(rEarly.outcome, 'auto_rebase', `${label} must trigger auto_rebase`);
+    assert.equal(rEarly.reason, expectedReason, `${label} must hit ${expectedReason}`);
+    assert.equal(rEarly.nextScopeState.reconciledRawPreChatEnd, 13, `${label} must preserve reconciledRawPreChatEnd=13`);
+    assert.equal(countStamped(rEarly.messages), 2, `${label} must preserve both interior pins`);
+  }
+
+  // TTL reset -> immediately followed by baseline_turn_rerolled (changed footer)
+  const ttlBaseline = await processRequestTurn({
+    scopeKey: 'b1-m1-reroll',
+    currRawMessages: raw2,
+    prevScopeState: t1.nextScopeState,
+    chatMessageIds: new Set(ids2),
+    chatMeta: mkChatMeta(ids2, 'Turn 4 active after flush'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 20_000 + 7_200_000,
+  });
+  assert.equal(ttlBaseline.outcome, 'auto_rebase');
+  assert.equal(ttlBaseline.nextScopeState.reconciledRawPreChatEnd, 13);
+  const raw2RerollFooter = [
+    ...raw2.slice(0, -1),
+    usr('Active footer rule changed for baseline reroll ' + 'z'.repeat(40)),
+  ];
+  const baseReroll = await processRequestTurn({
+    scopeKey: 'b1-m1-reroll',
+    currRawMessages: raw2RerollFooter,
+    prevScopeState: ttlBaseline.nextScopeState,
+    chatMessageIds: new Set(ids2),
+    chatMeta: mkChatMeta(ids2, 'Turn 4 active after flush'),
+    settings: baseSettings,
+    apiKey,
+    evaluateJevFn: jevRelocate,
+    evaluateTailLayoutFn: jevTailLayout,
+    nowMs: 25_000 + 7_200_000,
+  });
+  assert.equal(baseReroll.reason, 'baseline_turn_rerolled');
+  assert.equal(baseReroll.nextScopeState.reconciledRawPreChatEnd, 13);
+  assert.equal(countStamped(baseReroll.messages), 2);
+});
+
 
 
 

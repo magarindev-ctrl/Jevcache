@@ -389,6 +389,7 @@ export function createDefaultStats() {
     lastServerCachedTokens: null,
     lastServerCostUsd: null,
     lastServerEvidence: null,
+    lastServerUnavailableReason: null,
     lastUpdatedAt: null,
   };
 }

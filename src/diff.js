@@ -2601,6 +2601,12 @@ export function extractPrefixDiff(prevRawMessages, currRawMessages, options = {}
       return true;
     }
     if (origPrevIdx < prevFrozenPreChatEnd) return false;
+    if (
+      options.hasExplicitPrevReconciledBoundary &&
+      origPrevIdx < prevZone.preChatMessages.length
+    ) {
+      return true;
+    }
     return Boolean(
       reconciledInteriorFpSet && reconciledInteriorFpSet.has(messageFingerprint(prevMsg))
     );

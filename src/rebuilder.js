@@ -1442,6 +1442,204 @@ const ROUTINE_RESET_REASONS = new Set([
   'history_cutoff',
 ]);
 
+function resolvePrevReconciledRawPreChatEnd(prevState, prevRawPart, chatMessageIds) {
+  const prevRaw = Array.isArray(prevState?.lastRawMessages) ? prevState.lastRawMessages : [];
+  const prevChatStart = prevRawPart?.chatStart ?? 0;
+  if (prevChatStart <= 0 || prevRaw.length < prevChatStart) return null;
+
+  if (
+    Number.isInteger(prevState?.reconciledRawPreChatEnd) &&
+    prevState.reconciledRawPreChatEnd > 0 &&
+    prevState.reconciledRawPreChatEnd < prevChatStart
+  ) {
+    const explicitEnd = prevState.reconciledRawPreChatEnd;
+    let hasNewChat = false;
+    for (let i = explicitEnd; i < prevChatStart; i++) {
+      if (isNewChatMarker(prevRaw[i])) {
+        hasNewChat = true;
+        break;
+      }
+    }
+    if (!hasNewChat) return explicitEnd;
+  }
+
+  if (
+    prevState?.reconciledRawPreChatEnd == null &&
+    Array.isArray(prevState?.reconciledInteriorFps) &&
+    prevState.reconciledInteriorFps.length > 0
+  ) {
+    const prevRawFrozenEnd = Math.max(
+      0,
+      getFrozenPreChat(prevState, chatMessageIds).length -
+        countPreChatInsertedTailSlots(prevState?.frozenTailSlots)
+    );
+    if (prevRawFrozenEnd > 0 && prevRawFrozenEnd < prevChatStart) {
+      const recSet = new Set(prevState.reconciledInteriorFps.filter(Boolean));
+      const leadPrev = prevRaw.slice(prevRawFrozenEnd, prevChatStart);
+      if (
+        leadPrev.every(
+          (m) =>
+            !m ||
+            isJevcacheSyntheticMessage(m) ||
+            (!isNewChatMarker(m) && recSet.has(messageFingerprint(m)))
+        )
+      ) {
+        return prevRawFrozenEnd;
+      }
+    }
+  }
+
+  return null;
+}
+
+function reestablishLeadingReconciledEnd(
+  prevState,
+  prevRawPart,
+  currRawMessages,
+  currRawPart,
+  chatMessageIds
+) {
+  const prevEnd = resolvePrevReconciledRawPreChatEnd(prevState, prevRawPart, chatMessageIds);
+  if (
+    prevEnd == null ||
+    !Array.isArray(currRawMessages) ||
+    !currRawPart ||
+    currRawPart.chatStart <= 0
+  ) {
+    return null;
+  }
+  const prevRaw = prevState.lastRawMessages || [];
+  const prevLead = prevRaw.slice(prevEnd, prevRawPart.chatStart);
+  const L = prevLead.length;
+  if (L <= 0) return null;
+
+  const hasNoNewChat = (slice) => slice.every((m) => !isNewChatMarker(m));
+  const matchesPositional = (a, b) => {
+    if (a.length !== b.length) return false;
+    let exactCount = 0;
+    for (let k = 0; k < a.length; k++) {
+      const pm = a[k];
+      const cm = b[k];
+      if (!pm && !cm) continue;
+      if (!pm || !cm) return false;
+      if (messageFingerprint(pm) === messageFingerprint(cm)) {
+        exactCount += 1;
+        continue;
+      }
+      if (
+        pm.role === cm.role &&
+        (pm.memo ?? null) === (cm.memo ?? null) &&
+        hasMovingCardContinuity(pm, cm)
+      ) {
+        continue;
+      }
+      return false;
+    }
+    return { ok: true, exactCount };
+  };
+  const matchesExactMultisetSubset = (currSlice, prevSlice) => {
+    const counts = new Map();
+    for (const pm of prevSlice) {
+      if (!pm || isJevcacheSyntheticMessage(pm)) continue;
+      const fp = messageFingerprint(pm);
+      counts.set(fp, (counts.get(fp) || 0) + 1);
+    }
+    for (const cm of currSlice) {
+      if (!cm || isJevcacheSyntheticMessage(cm)) continue;
+      const fp = messageFingerprint(cm);
+      const left = counts.get(fp) || 0;
+      if (left <= 0) return false;
+      counts.set(fp, left - 1);
+    }
+    return true;
+  };
+
+  // Branch A: Full prevLead tail-aligned match (unchanged, grown, shifted, shrunk, reordered, or ordinary-card edit)
+  const cand = currRawPart.chatStart - L;
+  if (cand > 0) {
+    const currSlice = currRawMessages.slice(cand, currRawPart.chatStart);
+    if (hasNoNewChat(currSlice)) {
+      const bothNewChatAnchored =
+        prevEnd > 0 &&
+        isNewChatMarker(prevRaw[prevEnd - 1]) &&
+        isNewChatMarker(currRawMessages[cand - 1]);
+      const pos = matchesPositional(prevLead, currSlice);
+      if (pos && pos.ok) {
+        if (cand === prevEnd || pos.exactCount > 0 || bothNewChatAnchored) return cand;
+      } else if (
+        currSlice.length === prevLead.length &&
+        matchesExactMultisetSubset(currSlice, prevLead)
+      ) {
+        return cand;
+      } else if (currSlice.length === prevLead.length) {
+        let posExactCount = 0;
+        for (let k = 0; k < prevLead.length; k++) {
+          const pm = prevLead[k];
+          const cm = currSlice[k];
+          if (pm && cm && messageFingerprint(pm) === messageFingerprint(cm)) {
+            posExactCount += 1;
+          }
+        }
+        const half = Math.max(1, Math.ceil(prevLead.length * 0.5));
+        if (
+          (bothNewChatAnchored && posExactCount >= half) ||
+          (cand === prevEnd && prevLead.length >= 2 && posExactCount >= half)
+        ) {
+          return cand;
+        }
+      }
+    }
+  }
+
+  // Branch B: Partial return-to-interior (prefix-retained when currLead is a subset of prevLead)
+  if (prevEnd < currRawPart.chatStart) {
+    const currLead = currRawMessages.slice(prevEnd, currRawPart.chatStart);
+    if (
+      currLead.length > 0 &&
+      currLead.length < L &&
+      hasNoNewChat(currLead) &&
+      matchesExactMultisetSubset(currLead, prevLead)
+    ) {
+      return prevEnd;
+    }
+  }
+
+  return null;
+}
+
+function resolveRoutineReconciledSplit(
+  prevState,
+  currRawMessages,
+  chatMessageIds,
+  chatMeta,
+  reason,
+  fallbackFps = null
+) {
+  if (!prevState || !ROUTINE_RESET_REASONS.has(reason) || reason === 'history_cutoff') {
+    return null;
+  }
+  const prevRawPart = partitionMessages(prevState.lastRawMessages || [], chatMessageIds, chatMeta);
+  const currRawPart = partitionMessages(currRawMessages, chatMessageIds, chatMeta);
+  const currEnd = reestablishLeadingReconciledEnd(
+    prevState,
+    prevRawPart,
+    currRawMessages,
+    currRawPart,
+    chatMessageIds
+  );
+  if (!Number.isInteger(currEnd) || currEnd <= 0 || currEnd >= currRawPart.chatStart) {
+    return null;
+  }
+  return {
+    preChatSplitIdx: currEnd,
+    reconciledInteriorFps: Array.isArray(fallbackFps)
+      ? fallbackFps
+      : Array.isArray(prevState.reconciledInteriorFps)
+        ? prevState.reconciledInteriorFps
+        : [],
+  };
+}
+
 const SAFE_DIAG_MEMOS = new Set([
   'NewChat',
   'NewChatExample',
@@ -2222,6 +2420,21 @@ function resolveUnabsorbedSlidingSplit(
   );
   const blockedRawFps = new Set(currTailRawFps);
   for (const fp of reconciledFps) blockedRawFps.add(fp);
+  if (
+    Number.isInteger(prevState?.reconciledRawPreChatEnd) &&
+    prevState.reconciledRawPreChatEnd > 0 &&
+    Array.isArray(prevState?.lastRawMessages) &&
+    Number.isInteger(history?.firstTrimmedPrevIdx) &&
+    prevState.reconciledRawPreChatEnd < history.firstTrimmedPrevIdx
+  ) {
+    const end = Math.min(history.firstTrimmedPrevIdx, prevState.lastRawMessages.length);
+    for (let i = prevState.reconciledRawPreChatEnd; i < end; i++) {
+      const pm = prevState.lastRawMessages[i];
+      if (pm && !isJevcacheSyntheticMessage(pm)) {
+        blockedRawFps.add(messageFingerprint(pm));
+      }
+    }
+  }
   extendSlidingPreChat(
     basePre,
     prevState,
@@ -2315,7 +2528,11 @@ function resolveUnabsorbedSlidingSplit(
   if (!Number.isInteger(history.currSlidingStartIdx) || history.currSlidingStartIdx <= 0) {
     return { effectiveHistory: history, unabsorbed: true, reconciled: false, blockedByReconciled };
   }
-  if (reconciledFps.size > 0 && effectivePreEnd < history.firstTrimmedPrevIdx) {
+  const hasExplicitReconciledBoundary =
+    Number.isInteger(prevState?.reconciledRawPreChatEnd) &&
+    prevState.reconciledRawPreChatEnd === effectivePreEnd &&
+    effectivePreEnd < history.firstTrimmedPrevIdx;
+  if ((reconciledFps.size > 0 || hasExplicitReconciledBoundary) && effectivePreEnd < history.firstTrimmedPrevIdx) {
     let allPrevReconciled = true;
     for (let i = effectivePreEnd; i < history.firstTrimmedPrevIdx; i++) {
       const pm = prevState.lastRawMessages[i];
@@ -2323,7 +2540,7 @@ function resolveUnabsorbedSlidingSplit(
         !pm ||
         isJevcacheSyntheticMessage(pm) ||
         prevChatSet.has(i) ||
-        !reconciledFps.has(messageFingerprint(pm))
+        (!hasExplicitReconciledBoundary && !reconciledFps.has(messageFingerprint(pm)))
       ) {
         allPrevReconciled = false;
         break;
@@ -4086,13 +4303,26 @@ function buildBaselineState(
   preservePendingChurn = false,
   hasActiveLorebookBeforePost = false,
   epochIdOverride = null,
-  tailChurnModes = null
+  tailChurnModes = null,
+  reconciledSplit = null
 ) {
-  detectedPostCount =
-    partitionMessages(currRawMessages, chatMessageIds, chatMeta).fixedPostCount ?? detectedPostCount;
+  const rawPart = partitionMessages(currRawMessages, chatMessageIds, chatMeta);
+  detectedPostCount = rawPart.fixedPostCount ?? detectedPostCount;
   const postOverride =
     Number.isInteger(detectedPostCount) && detectedPostCount > 0 ? detectedPostCount : null;
-  const zone = extractPrefixZone(currRawMessages, chatMessageIds, null, chatMeta, postOverride);
+  const splitOverride =
+    Number.isInteger(reconciledSplit?.preChatSplitIdx) &&
+    reconciledSplit.preChatSplitIdx > 0 &&
+    reconciledSplit.preChatSplitIdx < rawPart.chatStart
+      ? reconciledSplit.preChatSplitIdx
+      : null;
+  const zone = extractPrefixZone(
+    currRawMessages,
+    chatMessageIds,
+    splitOverride,
+    chatMeta,
+    postOverride
+  );
   const activeTurn = findActiveTurn(currRawMessages, chatMessageIds, chatMeta);
   const ctx = makeTailContext(currRawMessages, chatMessageIds, chatMeta, activeTurn);
   const hasLaterNonSystem = [...zone.chatMessages, ...zone.postMessages].some(
@@ -4181,6 +4411,7 @@ function buildBaselineState(
     chatMessageIds,
     diffSummary: null,
     slidingWindow: false,
+    preChatSplitIdx: splitOverride,
     postCountOverride: postOverride,
     turnSeq: nextTurnSeq(baseHistory),
     nowMs,
@@ -4192,6 +4423,28 @@ function buildBaselineState(
   const mergedChurnModes = tailOptEnabled
     ? collectTailChurnModes(tailChurnModes, applied.tailChurn, preservedTailPlan?.slots)
     : undefined;
+
+  let baseReconciledFps = [];
+  if (splitOverride != null) {
+    const seen = new Set();
+    const seeded = Array.isArray(reconciledSplit?.reconciledInteriorFps)
+      ? reconciledSplit.reconciledInteriorFps
+      : [];
+    for (const fp of seeded) {
+      if (!fp || seen.has(fp)) continue;
+      seen.add(fp);
+      baseReconciledFps.push(fp);
+    }
+    for (let i = splitOverride; i < rawPart.chatStart; i++) {
+      const m = currRawMessages[i];
+      if (!m || isJevcacheSyntheticMessage(m)) continue;
+      const fp = messageFingerprint(m);
+      if (!fp || seen.has(fp)) continue;
+      seen.add(fp);
+      baseReconciledFps.push(fp);
+    }
+    if (baseReconciledFps.length > 64) baseReconciledFps = baseReconciledFps.slice(-64);
+  }
 
   return {
     scopeKey,
@@ -4221,6 +4474,8 @@ function buildBaselineState(
     lastRequestAtMs: nowMs,
     growingShiftHistoryStart: null,
     knownTurnFingerprints: collectKnownTurnFingerprints(currRawMessages, chatMessageIds, chatMeta, null),
+    ...(splitOverride != null ? { reconciledRawPreChatEnd: splitOverride } : {}),
+    ...(baseReconciledFps.length > 0 ? { reconciledInteriorFps: baseReconciledFps } : {}),
     beforeLastTurn: null,
     turnHistory: appendTurnHistory(baseHistory, entry),
     blueprint,
@@ -4242,7 +4497,8 @@ function buildResetState(
   hoistToTop = DEFAULT_SETTINGS.hoistSystemPreChat,
   tailOptEnabled = DEFAULT_SETTINGS.tailOptimizationEnabled,
   tailPlanOverride = null,
-  hasActiveLorebookBeforePostFor = null
+  hasActiveLorebookBeforePostFor = null,
+  reconciledSplit = null
 ) {
   const keepBlueprint =
     ROUTINE_RESET_REASONS.has(reason) && Boolean(blueprintOverride || prevState?.blueprint);
@@ -4349,7 +4605,8 @@ function buildResetState(
     false,
     hasActiveLb,
     resetEpochId,
-    carriedChurnModes
+    carriedChurnModes,
+    reconciledSplit
   );
 }
 
@@ -4762,13 +5019,16 @@ function syncRetainedChatCacheBreakpoints(
   currRawMessages,
   part,
   tailSources,
-  hiddenIds = null
+  hiddenIds = null,
+  rawSourceStart = part.chatStart
 ) {
   if (!Array.isArray(prefix) || prefix.length <= preLen || !Array.isArray(currRawMessages)) {
     return false;
   }
+  const byMemoAndContent = new Map();
   const byMemo = new Map();
   const byContent = new Map();
+  const currMemoCount = new Map();
   const pushQ = (map, k, v) => {
     let q = map.get(k);
     if (!q) {
@@ -4794,12 +5054,33 @@ function syncRetainedChatCacheBreakpoints(
     return JSON.stringify(m.content ?? '');
   };
 
-  for (let i = part.chatStart; i < currRawMessages.length; i++) {
+  const sourceStart =
+    Number.isInteger(rawSourceStart) && rawSourceStart >= 0
+      ? Math.min(rawSourceStart, part.chatStart)
+      : part.chatStart;
+  for (let i = sourceStart; i < currRawMessages.length; i++) {
     const cm = currRawMessages[i];
     if (!cm || isJevcacheSyntheticMessage(cm)) continue;
     const memo = typeof cm.memo === 'string' ? cm.memo.trim() : '';
-    if (memo) pushQ(byMemo, memo, cm);
-    pushQ(byContent, contentKey(cm), cm);
+    const ck = contentKey(cm);
+    if (memo) {
+      pushQ(byMemoAndContent, `${memo}\0${ck}`, cm);
+      pushQ(byMemo, memo, cm);
+      currMemoCount.set(memo, (currMemoCount.get(memo) || 0) + 1);
+    }
+    pushQ(byContent, ck, cm);
+  }
+
+  const targets = [];
+  const targetMemoCount = new Map();
+  for (let i = Math.max(0, preLen); i < prefix.length; i++) {
+    const pm = prefix[i];
+    if (!pm || isJevcacheSyntheticMessage(pm)) continue;
+    const memo = typeof pm.memo === 'string' ? pm.memo.trim() : '';
+    if (memo && hiddenIds?.has(memo)) continue;
+    const ck = contentKey(pm);
+    if (memo) targetMemoCount.set(memo, (targetMemoCount.get(memo) || 0) + 1);
+    targets.push({ i, pm, memo, ck });
   }
 
   const used = new Set();
@@ -4814,13 +5095,32 @@ function syncRetainedChatCacheBreakpoints(
     return null;
   };
 
+  const matched = new Map();
+  // Pass 1: reserve exact (memo + content) matches, or exact content for memo-less messages.
+  for (const t of targets) {
+    const exact = t.memo
+      ? takeUnused(byMemoAndContent.get(`${t.memo}\0${t.ck}`))
+      : takeUnused(byContent.get(t.ck));
+    if (exact) matched.set(t.i, exact);
+  }
+  // Pass 2: safe fallback for remaining unmatched targets (content match, or unique-memo match).
+  for (const t of targets) {
+    if (matched.has(t.i)) continue;
+    let src = takeUnused(byContent.get(t.ck));
+    if (
+      !src &&
+      t.memo &&
+      currMemoCount.get(t.memo) === 1 &&
+      targetMemoCount.get(t.memo) === 1
+    ) {
+      src = takeUnused(byMemo.get(t.memo));
+    }
+    matched.set(t.i, src || null);
+  }
+
   let changed = false;
-  for (let i = Math.max(0, preLen); i < prefix.length; i++) {
-    const pm = prefix[i];
-    if (!pm || isJevcacheSyntheticMessage(pm)) continue;
-    const memo = typeof pm.memo === 'string' ? pm.memo.trim() : '';
-    if (memo && hiddenIds?.has(memo)) continue;
-    const src = (memo ? takeUnused(byMemo.get(memo)) : null) || takeUnused(byContent.get(contentKey(pm)));
+  for (const { i, pm } of targets) {
+    const src = matched.get(i) || null;
     if (tailSources && i >= prefix.length - CHAT_TAIL_LIMIT) {
       // An inline delta changes anonymous text. Keep this fallback local to diagnostics.
       let source = src;
@@ -5096,7 +5396,8 @@ export async function processRequestTurn(args) {
       mode !== 'off' && resolveHoistToTop(cfg),
       resolveTailOptEnabled(cfg),
       null,
-      hasActiveLorebookBeforePostFor
+      hasActiveLorebookBeforePostFor,
+      resolveRoutineReconciledSplit(resetPrev, clean, chatMessageIds, chatMeta, reason)
     );
     const priorDemotions = previous?.nextScopeState?.churnDemotedSlots;
     if (priorDemotions) fresh.churnDemotedSlots = (fresh.churnDemotedSlots || 0) + priorDemotions;
@@ -5684,7 +5985,10 @@ export async function processRequestTurn(args) {
       clean,
       cleanPart,
       tailSources,
-      preservedHiddenIdSet(state)
+      preservedHiddenIdSet(state),
+      Number.isInteger(state?.reconciledRawPreChatEnd)
+        ? state.reconciledRawPreChatEnd
+        : cleanPart.chatStart
     );
     return finish();
   }
@@ -5761,7 +6065,10 @@ export async function processRequestTurn(args) {
       clean,
       cleanPart,
       tailSources,
-      preservedHiddenIdSet(state)
+      preservedHiddenIdSet(state),
+      Number.isInteger(state?.reconciledRawPreChatEnd)
+        ? state.reconciledRawPreChatEnd
+        : cleanPart.chatStart
     );
 
     Object.assign(state, {
@@ -6037,41 +6344,244 @@ async function processTurnCore({
     slidingTrimStart,
     mmDiag
   );
+  const rawPrevPre = old.slice(0, prevRawPart.chatStart);
+  const rawCurrPre = rawList.slice(0, rawCurrPart.chatStart);
+  const rawPrevChat = old.slice(prevRawPart.chatStart);
+  const rawCurrChat = rawList.slice(rawCurrPart.chatStart);
+
+  const prevReconciledPinEnd = resolvePrevReconciledRawPreChatEnd(
+    prevScopeState,
+    prevRawPart,
+    chatMessageIds
+  );
+  const prevPinPreEnd = prevReconciledPinEnd ?? prevRawPart.chatStart;
+
+  let currPinPreEnd = rawCurrPart.chatStart;
   let preChatCacheBreakpointChanged = changedSlots(
-    old.slice(0, prevRawPart.chatStart),
-    rawList.slice(0, rawCurrPart.chatStart),
+    old.slice(0, prevPinPreEnd),
+    rawList.slice(0, currPinPreEnd),
     cacheStamp
   );
+  if (
+    preChatCacheBreakpointChanged &&
+    (currPinPreEnd > prevPinPreEnd || prevPinPreEnd < prevRawPart.chatStart)
+  ) {
+    const pinNormMemo = (m) => (typeof m?.memo === 'string' ? m.memo.trim() : '');
+    const pinPostOverride =
+      fixed > 0
+        ? fixed
+        : validateDetectedPostCount(
+            old,
+            rawList,
+            prevScopeState.detectedPostCount || 0,
+            chatMessageIds
+          ) || null;
+    const prevPinPostOverride =
+      prevRawPart.fixedPostCount > 0
+        ? prevRawPart.fixedPostCount
+        : Math.max(0, Number(prevScopeState.detectedPostCount) || 0);
+    const prevPinDefaultEnd = prevRawPart.chatEnd >= 0 ? prevRawPart.chatEnd + 1 : old.length;
+    const prevPinEnd =
+      prevPinPostOverride > 0 && old.length - prevPinPostOverride >= 1
+        ? Math.min(prevPinDefaultEnd, old.length - prevPinPostOverride)
+        : prevPinDefaultEnd;
+    const currPinDefaultEnd = rawCurrPart.chatEnd >= 0 ? rawCurrPart.chatEnd + 1 : rawList.length;
+    const currPinEnd =
+      pinPostOverride > 0 && rawList.length - pinPostOverride >= 1
+        ? Math.min(currPinDefaultEnd, rawList.length - pinPostOverride)
+        : currPinDefaultEnd;
+    const prevChatSetForPins = new Set(prevRawPart.chatIndices);
+    const currChatSetForPins = new Set(rawCurrPart.chatIndices);
+    const verifyPulledInteriorPinsMatch = (reconciledCurrEnd) => {
+      if (
+        !Number.isInteger(reconciledCurrEnd) ||
+        reconciledCurrEnd < 0 ||
+        reconciledCurrEnd >= rawCurrPart.chatStart
+      ) {
+        return false;
+      }
+      const pool = [];
+      for (let i = Math.max(0, prevPinPreEnd); i < prevPinEnd; i++) {
+        const pm = old[i];
+        if (!pm || isJevcacheSyntheticMessage(pm) || prevChatSetForPins.has(i)) continue;
+        pool.push({
+          fp: messageFingerprint(pm),
+          memo: pinNormMemo(pm),
+          stamp: cacheStamp(pm) || '',
+          used: false,
+        });
+      }
+      // Reserve current sliding-tail occurrences first (matching reconcileInteriorNonChatSlidingSplit).
+      for (let k = rawCurrPart.chatStart; k < currPinEnd; k++) {
+        const cm = rawList[k];
+        if (!cm || isJevcacheSyntheticMessage(cm) || currChatSetForPins.has(k)) continue;
+        const fp = messageFingerprint(cm);
+        const memo = pinNormMemo(cm);
+        const stamp = cacheStamp(cm) || '';
+        const match = pool.find(
+          (e) => !e.used && e.fp === fp && e.memo === memo && e.stamp === stamp
+        );
+        if (match) match.used = true;
+      }
+      for (let j = reconciledCurrEnd; j < rawCurrPart.chatStart; j++) {
+        const cm = rawList[j];
+        if (!cm || isJevcacheSyntheticMessage(cm)) continue;
+        const stamp = cacheStamp(cm);
+        if (!stamp) continue;
+        const fp = messageFingerprint(cm);
+        const memo = pinNormMemo(cm);
+        const match = pool.find(
+          (e) => !e.used && e.fp === fp && e.memo === memo && e.stamp === stamp
+        );
+        if (!match) return false;
+        match.used = true;
+      }
+      return true;
+    };
+
+    const rawPinsUnchanged = !changedSlots(rawPrevPre, rawCurrPre, cacheStamp);
+    let pinHistory = null;
+    const ensurePinHistory = () => {
+      pinHistory ??= detectSlidingHistory(prevScopeState, pinPostOverride);
+      return pinHistory;
+    };
+
+    // Case A: reroll / consecutive leading-cards turn when prev already carried a reconciled split.
+    const currReestablishedPinEnd = reestablishLeadingReconciledEnd(
+      prevScopeState,
+      prevRawPart,
+      rawList,
+      rawCurrPart,
+      chatMessageIds
+    );
+    if (
+      prevPinPreEnd < prevRawPart.chatStart &&
+      currReestablishedPinEnd != null &&
+      verifyPulledInteriorPinsMatch(currReestablishedPinEnd)
+    ) {
+      if (rawPinsUnchanged && currReestablishedPinEnd === prevPinPreEnd) {
+        currPinPreEnd = currReestablishedPinEnd;
+      } else {
+        const hA = ensurePinHistory();
+        if (hA.midDeletedCount === 0 && !hA.chatCleared) {
+          const oldLeadPins = [];
+          for (let i = Math.max(0, prevPinPreEnd); i < prevRawPart.chatStart; i++) {
+            const pm = old[i];
+            if (!pm || isJevcacheSyntheticMessage(pm)) continue;
+            const stamp = cacheStamp(pm);
+            if (!stamp) continue;
+            oldLeadPins.push({
+              fp: messageFingerprint(pm),
+              memo: pinNormMemo(pm),
+              stamp,
+              used: false,
+            });
+          }
+          let allInOldLead = true;
+          for (let j = currReestablishedPinEnd; j < rawCurrPart.chatStart; j++) {
+            const cm = rawList[j];
+            if (!cm || isJevcacheSyntheticMessage(cm)) continue;
+            const stamp = cacheStamp(cm);
+            if (!stamp) continue;
+            const fp = messageFingerprint(cm);
+            const memo = pinNormMemo(cm);
+            const hit = oldLeadPins.find(
+              (e) => !e.used && e.fp === fp && e.memo === memo && e.stamp === stamp
+            );
+            if (!hit) {
+              allInOldLead = false;
+              break;
+            }
+            hit.used = true;
+          }
+          if (allInOldLead) {
+            currPinPreEnd = currReestablishedPinEnd;
+          }
+        }
+      }
+    }
+
+    // Case B: sliding-window flush or consecutive slide (accept split pulled back by either helper).
+    if (currPinPreEnd === rawCurrPart.chatStart) {
+      const hB = ensurePinHistory();
+      if (hB.frontTrimmedCount > 0 && hB.midDeletedCount === 0 && !hB.chatCleared) {
+        const pinBasePre = cloneMessages(getFrozenPreChat(prevScopeState, chatMessageIds));
+        const evictedAt = pinBasePre.findIndex(
+          (m) => typeof m?.memo === 'string' && hB.frontTrimmedIds.has(m.memo.trim())
+        );
+        if (evictedAt >= 0) pinBasePre.length = evictedAt;
+        const unabsorbedRes = resolveUnabsorbedSlidingSplit(
+          pinBasePre,
+          prevScopeState,
+          rawList,
+          rawCurrPart,
+          hB,
+          hoistToTop,
+          countPreChatInsertedTailSlots(prevScopeState.frozenTailSlots),
+          chatMessageIds,
+          chatMeta
+        );
+        const interiorRes = reconcileInteriorNonChatSlidingSplit(
+          pinBasePre,
+          prevScopeState,
+          rawList,
+          rawCurrPart,
+          unabsorbedRes.effectiveHistory,
+          chatMessageIds,
+          chatMeta,
+          pinPostOverride
+        );
+        const reconciledEnd = interiorRes.effectiveHistory?.currSlidingStartIdx;
+        if (
+          !unabsorbedRes.blockedByUnabsorbedPreChat &&
+          !unabsorbedRes.blockedByReconciled &&
+          Number.isInteger(reconciledEnd) &&
+          reconciledEnd >= 0 &&
+          reconciledEnd < rawCurrPart.chatStart &&
+          verifyPulledInteriorPinsMatch(reconciledEnd)
+        ) {
+          currPinPreEnd = reconciledEnd;
+        }
+      }
+    }
+
+    preChatCacheBreakpointChanged = changedSlots(
+      old.slice(0, prevPinPreEnd),
+      rawList.slice(0, currPinPreEnd),
+      cacheStamp
+    );
+  }
   let pinSyncFail;
   let pinDiag = null;
   if (preChatCacheBreakpointChanged) {
-    const before = old.slice(0, prevRawPart.chatStart);
-    const after = rawList.slice(0, rawCurrPart.chatStart);
+    const before = old.slice(0, prevPinPreEnd);
+    const after = rawList.slice(0, currPinPreEnd);
     const syncPins = (st) => {
       const fail = (reason, failingPin = null) => {
         if (st === prevScopeState) {
           pinSyncFail ??= reason;
           if (settings?.debugLogging && !pinDiag) {
-            const prevChat = old.slice(prevRawPart.chatStart);
-            const currChat = rawList.slice(rawCurrPart.chatStart);
             const diag = {
               prevChatStart: prevRawPart.chatStart,
               currChatStart: rawCurrPart.chatStart,
+              ...(prevPinPreEnd !== prevRawPart.chatStart || currPinPreEnd !== rawCurrPart.chatStart
+                ? { effectivePrevChatStart: prevPinPreEnd, effectiveCurrChatStart: currPinPreEnd }
+                : {}),
               frozenPreLen: Array.isArray(st?.frozenPreChat) ? st.frozenPreChat.length : null,
               frozenPrefixLen: Array.isArray(st?.frozenSentPrefix)
                 ? st.frozenSentPrefix.length
                 : null,
-              prevPrePins: before.filter(cacheStamp).length,
-              currPrePins: after.filter(cacheStamp).length,
-              prevChatPins: prevChat.filter(cacheStamp).length,
-              currChatPins: currChat.filter(cacheStamp).length,
+              prevPrePins: rawPrevPre.filter(cacheStamp).length,
+              currPrePins: rawCurrPre.filter(cacheStamp).length,
+              prevChatPins: rawPrevChat.filter(cacheStamp).length,
+              currChatPins: rawCurrChat.filter(cacheStamp).length,
             };
             if (failingPin) {
               const key = messageFingerprint(failingPin);
               const exactMatch = (m) =>
                 m && m.memo === failingPin.memo && messageFingerprint(m) === key;
               const roleFlexMatch = (m) => m && exactMatch({ ...m, role: failingPin.role });
-              const currChatMatches = currChat.filter(exactMatch);
+              const currChatMatches = rawCurrChat.filter(exactMatch);
               diag.failPinRole =
                 typeof failingPin.role === 'string' && ALLOWED_PIN_DIAG_ROLES.has(failingPin.role)
                   ? failingPin.role
@@ -6084,9 +6594,9 @@ async function processTurnCore({
                   : failingPin.memo == null
                     ? 'none'
                     : 'other';
-              diag.inPrevPreMatches = before.filter(exactMatch).length;
-              diag.inCurrPreMatches = after.filter(exactMatch).length;
-              diag.inPrevChatMatches = prevChat.filter(exactMatch).length;
+              diag.inPrevPreMatches = rawPrevPre.filter(exactMatch).length;
+              diag.inCurrPreMatches = rawCurrPre.filter(exactMatch).length;
+              diag.inPrevChatMatches = rawPrevChat.filter(exactMatch).length;
               diag.inCurrChatMatches = currChatMatches.length;
               diag.inCurrChatPinMatches = currChatMatches.filter(cacheStamp).length;
               if (Array.isArray(st?.frozenSentPrefix)) {
@@ -6204,7 +6714,8 @@ async function processTurnCore({
       hoistToTop,
       tailOptEnabled,
       null,
-      hasActiveLorebookBeforePostFor
+      hasActiveLorebookBeforePostFor,
+      resolveRoutineReconciledSplit(prevScopeState, rawList, chatMessageIds, chatMeta, reason)
     );
     const opt = activeUser
       ? await applyBaselineTailLayoutIfHeavy({
@@ -6644,13 +7155,22 @@ async function processTurnCore({
         contTailSealed.splice(contTailSealed.length - Number(beforeUser), 0, contLore);
       }
       if (!fast.slidingWindow) {
+        const contSourceStart =
+          reestablishLeadingReconciledEnd(
+            prevScopeState,
+            prevRawPart,
+            rawList,
+            rawCurrPart,
+            chatMessageIds
+          ) ?? rawCurrPart.chatStart;
         syncRetainedChatCacheBreakpoints(
           basePrefix,
           prevScopeState.frozenPreChat?.length || 0,
           rawList,
           rawCurrPart,
           null,
-          preservedHiddenIdSet(prevScopeState)
+          preservedHiddenIdSet(prevScopeState),
+          contSourceStart
         );
       }
       const out = [
@@ -6833,6 +7353,22 @@ async function processTurnCore({
             prevScopeState?.frozenTailSlots
           )
         : null;
+      const rerollReconciledEnd = reestablishLeadingReconciledEnd(
+        prevScopeState,
+        prevRawPart,
+        rawList,
+        rawCurrPart,
+        chatMessageIds
+      );
+      const rerollReconciledSplit =
+        rerollReconciledEnd != null
+          ? {
+              preChatSplitIdx: rerollReconciledEnd,
+              reconciledInteriorFps: Array.isArray(prevScopeState?.reconciledInteriorFps)
+                ? prevScopeState.reconciledInteriorFps
+                : [],
+            }
+          : null;
       const baseFresh = buildBaselineState(
         scopeKey,
         rawList,
@@ -6850,7 +7386,8 @@ async function processTurnCore({
         Boolean(reusedRerollTailPlan),
         hasActiveLbReroll,
         rerollEpochId,
-        reusedRerollTailPlan ? rerollPrevModes : null
+        reusedRerollTailPlan ? rerollPrevModes : null,
+        rerollReconciledSplit
       );
       if (prevScopeState.tailChurn && !reusedRerollTailPlan) {
         baseFresh.tailChurn = prevScopeState.tailChurn;
@@ -6961,6 +7498,9 @@ async function processTurnCore({
         prevScopeState.beforeLastTurn.reconciledInteriorFps.length > 0
           ? [...prevScopeState.beforeLastTurn.reconciledInteriorFps]
           : undefined,
+      reconciledRawPreChatEnd: Number.isInteger(prevScopeState.beforeLastTurn.reconciledRawPreChatEnd)
+        ? prevScopeState.beforeLastTurn.reconciledRawPreChatEnd
+        : undefined,
       ...(Number.isFinite(prevScopeState.beforeLastTurn.historyTokenDelta)
         ? { historyTokenDelta: prevScopeState.beforeLastTurn.historyTokenDelta }
         : {}),
@@ -6968,6 +7508,7 @@ async function processTurnCore({
       beforeLastTurn: prevScopeState.beforeLastTurn,
     };
     if (!workingPrev.reconciledInteriorFps) delete workingPrev.reconciledInteriorFps;
+    if (!workingPrev.reconciledRawPreChatEnd) delete workingPrev.reconciledRawPreChatEnd;
   }
 
   const activeBudgetContext =
@@ -6995,6 +7536,9 @@ async function processTurnCore({
     ...(Array.isArray(workingPrev.reconciledInteriorFps) &&
     workingPrev.reconciledInteriorFps.length > 0
       ? { reconciledInteriorFps: [...workingPrev.reconciledInteriorFps] }
+      : {}),
+    ...(Number.isInteger(workingPrev.reconciledRawPreChatEnd)
+      ? { reconciledRawPreChatEnd: workingPrev.reconciledRawPreChatEnd }
       : {}),
     ...(Number.isFinite(workingPrev.historyTokenDelta)
       ? { historyTokenDelta: workingPrev.historyTokenDelta }
@@ -7284,26 +7828,70 @@ async function processTurnCore({
     }
     return kept.length > 64 ? kept.slice(-64) : kept;
   })();
+  const prevReconciledEnd = resolvePrevReconciledRawPreChatEnd(
+    workingPrev,
+    prevPartForBoundary,
+    chatMessageIds
+  );
+  const reestablishedCurrReconciledEnd =
+    !isSlidingWindow && !unresolvedReconciledSplit
+      ? reestablishLeadingReconciledEnd(
+          workingPrev,
+          prevPartForBoundary,
+          rawList,
+          rawCurrPart,
+          chatMessageIds
+        )
+      : null;
+  const nextReconciledRawPreChatEnd =
+    Number.isInteger(currPreChatSplitIdx) &&
+    currPreChatSplitIdx > 0 &&
+    currPreChatSplitIdx < rawCurrPart.chatStart
+      ? currPreChatSplitIdx
+      : Number.isInteger(reestablishedCurrReconciledEnd) &&
+          reestablishedCurrReconciledEnd > 0 &&
+          reestablishedCurrReconciledEnd < rawCurrPart.chatStart
+        ? reestablishedCurrReconciledEnd
+        : undefined;
+  const routineReconciledSplitFor = (reason, fps = nextReconciledInteriorFps) => {
+    if (
+      !ROUTINE_RESET_REASONS.has(reason) ||
+      reason === 'history_cutoff' ||
+      unresolvedReconciledSplit ||
+      !Number.isInteger(nextReconciledRawPreChatEnd) ||
+      nextReconciledRawPreChatEnd <= 0 ||
+      nextReconciledRawPreChatEnd >= rawCurrPart.chatStart
+    ) {
+      return null;
+    }
+    return {
+      preChatSplitIdx: nextReconciledRawPreChatEnd,
+      reconciledInteriorFps: fps,
+    };
+  };
   const reconciledLeadingEditedNonSliding = (() => {
     if (isSlidingWindow || unresolvedReconciledSplit) return false;
     const prevReconciled = Array.isArray(workingPrev.reconciledInteriorFps)
       ? workingPrev.reconciledInteriorFps.filter(Boolean)
       : [];
-    if (prevReconciled.length === 0) return false;
+    const hasExplicitPrevBoundary = prevReconciledEnd != null;
+    if (!hasExplicitPrevBoundary && prevReconciled.length === 0) return false;
     const prevRecSet = new Set(prevReconciled);
     const rawFrozenEnd = Math.max(0, workingFrozenPreChat.length - prevInsertedTailCount);
+    const prevLeadStart = hasExplicitPrevBoundary ? prevReconciledEnd : rawFrozenEnd;
     const prevLeadReconciled = [];
     const prevRaw = workingPrev.lastRawMessages || [];
-    for (let i = rawFrozenEnd; i < Math.min(prevZone.preChatMessages.length, prevRaw.length); i++) {
+    for (let i = prevLeadStart; i < Math.min(prevZone.preChatMessages.length, prevRaw.length); i++) {
       const pm = prevRaw[i];
       if (!pm || isJevcacheSyntheticMessage(pm)) continue;
       const fp = messageFingerprint(pm);
-      if (prevRecSet.has(fp)) prevLeadReconciled.push({ msg: pm, fp });
+      if (hasExplicitPrevBoundary || prevRecSet.has(fp)) prevLeadReconciled.push({ msg: pm, fp });
     }
     if (prevLeadReconciled.length === 0) return false;
+    const currLeadStart = reestablishedCurrReconciledEnd ?? prevLeadStart;
     const currLeadFps = new Set();
     const currLeadMsgs = [];
-    for (let i = rawFrozenEnd; i < currZone.preChatMessages.length; i++) {
+    for (let i = currLeadStart; i < currZone.preChatMessages.length; i++) {
       const cm = rawList[i];
       if (!cm || isJevcacheSyntheticMessage(cm)) continue;
       currLeadFps.add(messageFingerprint(cm));
@@ -7335,18 +7923,20 @@ async function processTurnCore({
         ? workingPrev.reconciledInteriorFps.filter(Boolean)
         : []
     );
-    if (prevRecSet.size === 0) return null;
+    const hasExplicitPrevBoundary = prevReconciledEnd != null;
+    if (!hasExplicitPrevBoundary && prevRecSet.size === 0) return null;
     const rawFrozenEnd = Math.max(0, workingFrozenPreChat.length - prevInsertedTailCount);
+    const prevLeadStart = hasExplicitPrevBoundary ? prevReconciledEnd : rawFrozenEnd;
     const prevRaw = workingPrev.lastRawMessages || [];
     const prevPreLen = Math.min(prevZone.preChatMessages.length, prevRaw.length);
     const currPreLen = currZone.preChatMessages.length;
     if (
-      !(currPreLen < prevPreLen && currPreLen >= rawFrozenEnd) ||
+      !(currPreLen < prevPreLen && currPreLen >= prevLeadStart) ||
       currZone.chatMessages.length <= prevZone.chatMessages.length
     ) {
       return null;
     }
-    for (let i = rawFrozenEnd; i < currPreLen; i++) {
+    for (let i = prevLeadStart; i < currPreLen; i++) {
       const pm = prevRaw[i];
       const cm = rawList[i];
       if (
@@ -7361,7 +7951,11 @@ async function processTurnCore({
     }
     for (let i = currPreLen; i < prevPreLen; i++) {
       const pm = prevRaw[i];
-      if (!pm || isJevcacheSyntheticMessage(pm) || !prevRecSet.has(messageFingerprint(pm))) {
+      if (
+        !pm ||
+        isJevcacheSyntheticMessage(pm) ||
+        (!hasExplicitPrevBoundary && !prevRecSet.has(messageFingerprint(pm)))
+      ) {
         return null;
       }
     }
@@ -8007,7 +8601,8 @@ async function processTurnCore({
         hoistToTop,
         tailOptEnabled,
         activeTailPlan,
-        hasActiveLorebookBeforePostFor
+        hasActiveLorebookBeforePostFor,
+        routineReconciledSplitFor(preReset.reason)
       );
       const opt = await applyBaselineTailLayoutIfHeavy({
         baselineState: baseFresh,
@@ -8131,7 +8726,7 @@ async function processTurnCore({
         chatMessageIds,
         diffSummary: null,
         slidingWindow: Boolean(fastPath.slidingWindow),
-        preChatSplitIdx: currPreChatSplitIdx,
+        preChatSplitIdx: currPreChatSplitIdx ?? nextReconciledRawPreChatEnd ?? null,
         postCountOverride,
         turnSeq: nextTurnSeq(workingPrev.turnHistory),
         nowMs,
@@ -8170,11 +8765,13 @@ async function processTurnCore({
       beforeLastTurn: snapshotBeforeThisTurn,
       reconciledInteriorFps:
         nextReconciledInteriorFps.length > 0 ? nextReconciledInteriorFps : undefined,
+      reconciledRawPreChatEnd: nextReconciledRawPreChatEnd,
       turnHistory: nextTurnHistory,
       blueprint: workingPrev.blueprint || createEmptyBlueprint(workingPrev.epochId),
       ledger: nextLedger,
     };
     if (!nextScopeState.reconciledInteriorFps) delete nextScopeState.reconciledInteriorFps;
+    if (!nextScopeState.reconciledRawPreChatEnd) delete nextScopeState.reconciledRawPreChatEnd;
     if (fastPath.slidingWindow && nextScopeState.preservedHiddenUsers) {
       delete nextScopeState.preservedHiddenUsers;
     }
@@ -8238,7 +8835,9 @@ async function processTurnCore({
     growingShiftPrevLastIdx: growingShiftBoundary ? growingShiftBoundary.matchedLastIdx : null,
     reconciledLeadingRange,
     reconciledInteriorFps: workingPrev.reconciledInteriorFps,
-    prevFrozenPreChatEnd: Math.max(0, workingFrozenPreChat.length - prevInsertedTailCount),
+    prevFrozenPreChatEnd:
+      prevReconciledEnd ?? Math.max(0, workingFrozenPreChat.length - prevInsertedTailCount),
+    hasExplicitPrevReconciledBoundary: prevReconciledEnd != null,
     postCountOverride,
     debugLogging: settings?.debugLogging !== false,
   });
@@ -8394,7 +8993,8 @@ async function processTurnCore({
       hoistToTop,
       tailOptEnabled,
       activeTailPlan,
-      hasActiveLorebookBeforePostFor
+      hasActiveLorebookBeforePostFor,
+      routineReconciledSplitFor(preReset.reason, effectiveReconciledInteriorFps)
     );
     const opt = await applyBaselineTailLayoutIfHeavy({
       baselineState: baseFresh,
@@ -8519,7 +9119,7 @@ async function processTurnCore({
         chatMessageIds,
         diffSummary: null,
         slidingWindow: isSlidingWindow,
-        preChatSplitIdx: currPreChatSplitIdx,
+        preChatSplitIdx: currPreChatSplitIdx ?? nextReconciledRawPreChatEnd ?? null,
         postCountOverride,
         turnSeq: nextTurnSeq(workingPrev.turnHistory),
         nowMs,
@@ -8553,11 +9153,13 @@ async function processTurnCore({
       beforeLastTurn: snapshotBeforeThisTurn,
       reconciledInteriorFps:
         effectiveReconciledInteriorFps.length > 0 ? effectiveReconciledInteriorFps : undefined,
+      reconciledRawPreChatEnd: nextReconciledRawPreChatEnd,
       turnHistory: nextTurnHistory,
       blueprint: workingPrev.blueprint || createEmptyBlueprint(workingPrev.epochId),
       ledger: nextLedger,
     };
     if (!nextScopeState.reconciledInteriorFps) delete nextScopeState.reconciledInteriorFps;
+    if (!nextScopeState.reconciledRawPreChatEnd) delete nextScopeState.reconciledRawPreChatEnd;
     if (isSlidingWindow && nextScopeState.preservedHiddenUsers) {
       delete nextScopeState.preservedHiddenUsers;
     }
@@ -8584,7 +9186,7 @@ async function processTurnCore({
     chatMessageIds,
     diffSummary,
     slidingWindow: isSlidingWindow,
-    preChatSplitIdx: currPreChatSplitIdx,
+    preChatSplitIdx: currPreChatSplitIdx ?? nextReconciledRawPreChatEnd ?? null,
     postCountOverride,
     nowMs,
   });
@@ -8699,7 +9301,8 @@ async function processTurnCore({
       hoistToTop,
       tailOptEnabled,
       activeTailPlan,
-      hasActiveLorebookBeforePostFor
+      hasActiveLorebookBeforePostFor,
+      routineReconciledSplitFor(postReset.reason, effectiveReconciledInteriorFps)
     );
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
     return {
@@ -9418,7 +10021,8 @@ async function processTurnCore({
       hoistToTop,
       tailOptEnabled,
       activeTailPlan,
-      hasActiveLorebookBeforePostFor
+      hasActiveLorebookBeforePostFor,
+      routineReconciledSplitFor(rebaseReason, effectiveReconciledInteriorFps)
     );
     const freshTailKinds = countTailSlotKinds(fresh.frozenTailSlots);
     const diag = buildDiag(diffSummary, postPart, slidingPinnedTurns.length);
@@ -9577,11 +10181,13 @@ async function processTurnCore({
     beforeLastTurn: snapshotBeforeThisTurn,
     reconciledInteriorFps:
       effectiveReconciledInteriorFps.length > 0 ? effectiveReconciledInteriorFps : undefined,
+    reconciledRawPreChatEnd: nextReconciledRawPreChatEnd,
     turnHistory: threeTurnProfile.nextTurnHistory,
     blueprint: nextBlueprint,
     ledger: nextLedger,
   };
   if (!nextScopeState.reconciledInteriorFps) delete nextScopeState.reconciledInteriorFps;
+  if (!nextScopeState.reconciledRawPreChatEnd) delete nextScopeState.reconciledRawPreChatEnd;
   if (isSlidingWindow && nextScopeState.preservedHiddenUsers) {
     delete nextScopeState.preservedHiddenUsers;
   }

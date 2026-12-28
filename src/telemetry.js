@@ -1066,8 +1066,13 @@ export function formatResponseBadgeLabel(badge) {
     badge.evidence === 'reported' && typeof badge.missHint === 'string'
       ? MISS_HINT_BADGE_LABELS[badge.missHint] || ''
       : '';
+  const unavailableLabel =
+    badge.evidence === 'unavailable' && badge.unavailableReason === 'fetch_body_unavailable'
+      ? '본문미노출'
+      : '';
+  const suffix = hintLabel || unavailableLabel;
 
-  return `[JC] 캐싱율 ${hitText} , 프리픽스 ${prefixText}, ${tokText}${hintLabel ? ` (${hintLabel})` : ''}`;
+  return `[JC] 캐싱율 ${hitText} , 프리픽스 ${prefixText}, ${tokText}${suffix ? ` (${suffix})` : ''}`;
 }
 
 function badgeTone(badge) {
@@ -1221,6 +1226,7 @@ export function createCacheTelemetry({
   let scanInFlight = null;
   let lastScanReason = null;
   let attemptSeq = 0;
+  let lastStatsAttempt = 0;
   let roomSeq = 0;
   const sessionNonce = hashText(`${nowFn()}:${Math.random()}`);
 
@@ -1962,10 +1968,12 @@ export function createCacheTelemetry({
       }
       const merged = { ...badges[idx], ...entry };
       if (!merged.missHint) delete merged.missHint;
+      if (!merged.unavailableReason) delete merged.unavailableReason;
       badges[idx] = merged;
     } else {
       const cleanEntry = { ...entry };
       if (!cleanEntry.missHint) delete cleanEntry.missHint;
+      if (!cleanEntry.unavailableReason) delete cleanEntry.unavailableReason;
       badges.unshift(cleanEntry);
       if (badges.length > MAX_BADGE_ENTRIES) badges.length = MAX_BADGE_ENTRIES;
     }
@@ -2557,6 +2565,7 @@ export function createCacheTelemetry({
         ? 'no_matching_fetch_log'
         : noMatchReason;
     const reason = pendingMatchedAttempts.has(target.attempt) ? 'stream_pending' : effectiveNoMatchReason;
+    target.unavailableReason = reason || null;
     const matchDiagToLog =
       reason === 'stream_pending' && target.matchDiag?.pendingDiag
         ? (({ pendingDiag: _pd, ...rest }) => rest)(target.matchDiag)
@@ -2578,14 +2587,42 @@ export function createCacheTelemetry({
       if (!sawAmbiguous && !target.reentrantDivergent && isTelemetryActive() && epoch === configEpoch) {
         await storage
           .updateStats((st) => {
-            st.lastServerEvidence = 'unavailable';
-            st.lastServerModel = null;
-            st.lastServerHitPct = null;
-            st.lastServerPromptTokens = null;
-            st.lastServerCachedTokens = null;
-            st.lastServerCostUsd = null;
+            if (target.attempt >= lastStatsAttempt) {
+              lastStatsAttempt = target.attempt;
+              st.lastServerEvidence = 'unavailable';
+              st.lastServerUnavailableReason = reason || null;
+              st.lastServerModel = null;
+              st.lastServerHitPct = null;
+              st.lastServerPromptTokens = null;
+              st.lastServerCachedTokens = null;
+              st.lastServerCostUsd = null;
+            }
           })
           .catch(() => {});
+      }
+      if (
+        !target.reentrantDivergent &&
+        isDomBadge(target) &&
+        isBadgeActive() &&
+        epoch === configEpoch
+      ) {
+        const badgeRef = {
+          badgeId: target.badgeId,
+          chatId: target.chatId,
+          msgKey: target.msgKey,
+          scopeHash: hashText(target.scopeKey),
+          evidence: 'unavailable',
+          permission: permissionState,
+          hitPct: null,
+          prefixPct: target.outbound?.prefixCharPct ?? null,
+          cachedTokens: null,
+          promptTokens: null,
+          estTokens: target.outbound?.estTokens ?? null,
+          missHint: null,
+          unavailableReason: reason || null,
+        };
+        const state = domBadgeState.get(getBadgeIdentity(badgeRef));
+        upsertBadge(badgeRef, { peekMobile: state?.expanded !== false });
       }
       if (!target.reentrantDivergent && storage && typeof storage.deleteWireSnapshot === 'function') {
         await storage.deleteWireSnapshot(target.scopeKey).catch(() => {});
@@ -2997,6 +3034,8 @@ export function createCacheTelemetry({
             wireFirstDiff: wireComp.firstDiff,
             emittedToWireFirstDiff,
           });
+          const unavailableReason =
+            usage.evidence === 'reported' ? null : usage.reason || null;
           const hasBoundIdentity = isDomBadge(att);
           const completedBadge = {
             badgeId: att.badgeId,
@@ -3011,6 +3050,7 @@ export function createCacheTelemetry({
             promptTokens: usage.promptTokens ?? null,
             estTokens: att.outbound?.estTokens ?? null,
             ...(missHint ? { missHint } : {}),
+            ...(unavailableReason ? { unavailableReason } : {}),
             keysBound: hasBoundIdentity,
           };
           // Publish completed badge synchronously right alongside pendingAttempts.delete()
@@ -3020,7 +3060,7 @@ export function createCacheTelemetry({
             // Refresh an active preview without reopening a pill closed by a tap or timeout.
             const state = domBadgeState.get(getBadgeIdentity(completedBadge));
             upsertBadge(
-              { ...completedBadge, missHint: missHint || null },
+              { ...completedBadge, missHint: missHint || null, unavailableReason },
               { peekMobile: state?.expanded !== false }
             );
           }
@@ -3072,8 +3112,13 @@ export function createCacheTelemetry({
             if (!att.reentrantDivergent) {
               await storage
                 .updateStats((st) => {
-                  st.lastServerEvidence = usage.evidence;
-                  st.lastServerModel = model;
+                  const updateLatest = att.attempt >= lastStatsAttempt;
+                  if (updateLatest) {
+                    lastStatsAttempt = att.attempt;
+                    st.lastServerEvidence = usage.evidence;
+                    st.lastServerUnavailableReason = unavailableReason;
+                    st.lastServerModel = model;
+                  }
                   if (usage.evidence === 'reported') {
                     st.serverUsageCount = (st.serverUsageCount || 0) + 1;
                     st.serverPromptTokens = (st.serverPromptTokens || 0) + usage.promptTokens;
@@ -3082,11 +3127,13 @@ export function createCacheTelemetry({
                       st.serverCacheWriteTokens =
                         (st.serverCacheWriteTokens || 0) + usage.cacheWriteTokens;
                     }
-                    st.lastServerHitPct = usage.hitPct;
-                    st.lastServerPromptTokens = usage.promptTokens;
-                    st.lastServerCachedTokens = usage.cachedTokens;
-                    st.lastServerCostUsd = usage.costUsd ?? null;
-                  } else {
+                    if (updateLatest) {
+                      st.lastServerHitPct = usage.hitPct;
+                      st.lastServerPromptTokens = usage.promptTokens;
+                      st.lastServerCachedTokens = usage.cachedTokens;
+                      st.lastServerCostUsd = usage.costUsd ?? null;
+                    }
+                  } else if (updateLatest) {
                     st.lastServerHitPct = null;
                     st.lastServerPromptTokens = usage.promptTokens ?? null;
                     st.lastServerCachedTokens = null;
@@ -3203,7 +3250,12 @@ export function createCacheTelemetry({
       if (!target && completed && !completed.keysBound) {
         completed.keysBound = true;
         upsertBadge(
-          { ...completed, ...identity, missHint: completed.missHint || null },
+          {
+            ...completed,
+            ...identity,
+            missHint: completed.missHint || null,
+            unavailableReason: completed.unavailableReason || null,
+          },
           { peekMobile: true }
         );
       } else if (target || (localOut && !localOut.keysBound && localOut.badgeId !== completed?.badgeId)) {
@@ -3226,6 +3278,7 @@ export function createCacheTelemetry({
             promptTokens: null,
             estTokens: source.outbound?.estTokens ?? null,
             missHint: null,
+            unavailableReason: target?.unavailableReason || null,
           },
           { peekMobile: true }
         );
@@ -3379,6 +3432,7 @@ export function createCacheTelemetry({
   function dispose() {
     disposed = true;
     activeScope = null;
+    lastStatsAttempt = 0;
     configEpoch += 1;
     clearAllTimers();
     const docToClear = rootDoc;

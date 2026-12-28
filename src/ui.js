@@ -1596,6 +1596,16 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
       stats.lastServerEvidence === 'reported' && Number.isFinite(stats.lastServerHitPct)
         ? `${stats.lastServerHitPct.toFixed(1)}%`
         : '미측정';
+    const isLastTurnFetchBodyUnavailable =
+      stats.lastServerEvidence === 'unavailable' &&
+      stats.lastServerUnavailableReason === 'fetch_body_unavailable';
+    const showFetchBodyUnavailableNotice =
+      isLastTurnFetchBodyUnavailable ||
+      Boolean(
+        teleStatus.enabled &&
+          teleStatus.permissionState === 'granted' &&
+          teleStatus.lastScanReason === 'fetch_body_unavailable'
+      );
     const lastTokSub =
       stats.lastServerEvidence === 'reported' &&
       Number.isSafeInteger(stats.lastServerCachedTokens) &&
@@ -1605,7 +1615,9 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
           ? `캐시토큰 - / 총토큰 ${stats.lastServerPromptTokens.toLocaleString()}t${stats.lastServerModel ? ` · ${stats.lastServerModel}` : ''}`
           : stats.lastServerModel
             ? `최근 모델: ${stats.lastServerModel}`
-            : '실측 이력 없음';
+            : isLastTurnFetchBodyUnavailable
+              ? '요청 본문 미노출 환경 (실측 불가)'
+              : '실측 이력 없음';
     const domPermLabel =
       teleStatus.domPermissionState === 'granted'
         ? '채팅 배지(mainDom) 실시간 표시 활성'
@@ -1665,6 +1677,8 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
                     const res = await controller.scanServerCacheNow?.();
                     if (res?.matched > 0) {
                       setStatus('ok', `실측 서버 캐시 응답 ${res.matched}건을 기록했습니다.`);
+                    } else if (res?.reason === 'fetch_body_unavailable') {
+                      setStatus('warn', '요청 본문이 노출되지 않아 서버 캐시 사용량을 실측할 수 없습니다.');
                     } else {
                       setStatus('warn', `새로 기록할 서버 캐시 응답이 없습니다 (${res?.reason || 'none'}).`);
                     }
@@ -1678,6 +1692,12 @@ export function createSettingsUI(controller, { uiLoadTimeoutMs = 8000 } = {}) {
           className: `jc-help ${teleStatus.permissionState === 'granted' ? 'ok' : 'warn'}`,
           text: permLabel,
         }),
+        showFetchBodyUnavailableNotice
+          ? el('p', {
+              className: 'jc-help warn',
+              text: '호스트 또는 플러그인 환경에서 요청 본문이 제공되지 않아 서버 캐시 사용량을 실측할 수 없습니다. 캐시 실패를 의미하지 않으며, 로컬 프리픽스 진단은 계속 동작합니다.',
+            })
+          : null,
         el('div', { className: 'jc-kpi-grid' }, [
           el('div', { className: 'jc-kpi' }, [
             el('span', { className: 'jc-kpi-label', text: '누적 실측 캐싱율' }),

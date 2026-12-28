@@ -2408,3 +2408,81 @@ test('v0.7.25-B2 (MINOR-1): 연결 테스트 preserves unsaved timeoutMs draft a
   assert.ok(statusText().includes('키 저장'), `combined reminder must name 키 저장: ${statusText()}`);
   assert.ok(statusText().includes('설정 저장'), `combined reminder must name 설정 저장: ${statusText()}`);
 });
+
+test('fetch_body_unavailable UI stats tab separates lastTokSub from environmental notice and localizes scan toast', async (t) => {
+  const data = new Map();
+  const logs = [];
+  const api = {
+    pluginStorage: {
+      async getItem(k) { return data.has(k) ? data.get(k) : null; },
+      async setItem(k, v) { data.set(k, v); return true; },
+    },
+    getFetchLogs: async () => logs,
+    requestPluginPermission: async () => true,
+  };
+  const { ctrl, body, find } = panel(t, api);
+  const walk = (n) => [n, ...n.children.flatMap(walk)];
+  const NOTICE_TEXT = '호스트 또는 플러그인 환경에서 요청 본문이 제공되지 않아 서버 캐시 사용량을 실측할 수 없습니다.';
+  const TOAST_TEXT = '요청 본문이 노출되지 않아 서버 캐시 사용량을 실측할 수 없습니다.';
+
+  await ctrl.saveSettings({ serverCacheTelemetry: true, showResponseBadge: true });
+  await ctrl.requestFetchLogsPermission();
+  const { createStorage } = await import('../src/storage.js');
+  const storage = createStorage(api);
+
+  // Case (a): unavailable + fetch_body_unavailable -> shows both notice AND lastTokSub
+  await storage.updateStats((st) => {
+    st.lastServerEvidence = 'unavailable';
+    st.lastServerUnavailableReason = 'fetch_body_unavailable';
+    st.lastServerModel = null;
+    st.lastServerPromptTokens = null;
+    st.lastServerCachedTokens = null;
+    st.lastServerHitPct = null;
+  });
+  await ctrl.openPanel();
+  await find('통계').click();
+  assert.ok(find(NOTICE_TEXT), 'expected environmental notice for fetch_body_unavailable');
+  assert.ok(find('요청 본문 미노출 환경 (실측 불가)'), 'expected lastTokSub explanation');
+
+  // Case (b): valid prior reported 92% + later empty manual scan -> keeps 92% & token counts without contradiction, shows notice + localized toast
+  logs.push({
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    status: 200,
+    body: '',
+    response: JSON.stringify({ model: 'google/gemini-4-carbon', usage: { prompt_tokens: 1000 } }),
+  });
+  await storage.updateStats((st) => {
+    st.lastServerEvidence = 'reported';
+    st.lastServerUnavailableReason = null;
+    st.lastServerHitPct = 92;
+    st.lastServerPromptTokens = 10000;
+    st.lastServerCachedTokens = 9200;
+    st.lastServerModel = 'google/gemini-4-carbon';
+  });
+  await ctrl.openPanel();
+  await find('통계').click();
+  const scanBtn = walk(body).find((n) => n.tag === 'button' && n.textContent === '지금 스캔');
+  assert.ok(scanBtn, 'expected 지금 스캔 button');
+  await scanBtn.click();
+  assert.ok(find(TOAST_TEXT), 'manual scan toast must localize fetch_body_unavailable');
+  assert.ok(find('92.0%'), 'must preserve valid 92.0% reported hitPct');
+  assert.ok(find('캐시토큰 9,200t / 총토큰 10,000t'), 'must NOT overwrite valid token counts in lastTokSub');
+  assert.equal(find('요청 본문 미노출 환경 (실측 불가)'), undefined, 'must NOT contradict valid reported stats');
+  assert.ok(find(NOTICE_TEXT), 'environmental notice may show when enabled+granted+lastScanReason===fetch_body_unavailable');
+
+  // Case (c): unavailable with a DIFFERENT reason (no_matching_fetch_log) and clean scan -> no fetch_body_unavailable notice
+  logs.length = 0;
+  await ctrl.scanServerCacheNow(); // resets lastScanReason to empty_logs
+  await storage.updateStats((st) => {
+    st.lastServerEvidence = 'unavailable';
+    st.lastServerUnavailableReason = 'no_matching_fetch_log';
+    st.lastServerHitPct = null;
+    st.lastServerPromptTokens = null;
+    st.lastServerCachedTokens = null;
+    st.lastServerModel = null;
+  });
+  await ctrl.openPanel();
+  await find('통계').click();
+  assert.equal(find(NOTICE_TEXT), undefined, 'must NOT show fetch_body_unavailable notice for other reasons');
+  assert.equal(find('요청 본문 미노출 환경 (실측 불가)'), undefined);
+});
