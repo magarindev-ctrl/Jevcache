@@ -33,6 +33,7 @@ import {
   isContinueMessage,
   isNewChatMarker,
   getTurnMessageId,
+  buildDisambiguatedEntries,
   partitionMessages,
   cutsVerifiedChatTurn,
   findActiveTurn,
@@ -839,24 +840,88 @@ function retireReconciledLeadingLedgerItems(ledger) {
   return changed;
 }
 
-function partitionSlidingLedgerTurns(ledger, activeTurnIds, currentActiveUserId = null) {
+function partitionSlidingLedgerTurns(
+  ledger,
+  activeTurnIds,
+  currentActiveUserId = null,
+  activeOrder = null
+) {
   const turns = Array.isArray(ledger?.turns) ? ledger.turns : [];
   const pinnedTurns = [];
   const anchoredTurns = [];
+  const anonBaseOf = (id) =>
+    typeof id === 'string' && id.startsWith('anon:') ? id.replace(/#\d+$/, '') : null;
 
+  const activeAnonBaseCounts = new Map();
+  if (activeTurnIds) {
+    for (const id of activeTurnIds) {
+      const base = anonBaseOf(id);
+      if (base) activeAnonBaseCounts.set(base, (activeAnonBaseCounts.get(base) || 0) + 1);
+    }
+  }
+  const ledgerAnonBaseCounts = new Map();
   for (const t of turns) {
     if (!t || !t.text) continue;
-    if (t.chapterId && !t.pinnedToPrefix && !activeTurnIds.has(t.id) && activeTurnIds.has(t.chapterId)) {
-      anchoredTurns.push({ ...t, id: t.chapterId });
-      continue;
+    const base = anonBaseOf(t.id);
+    if (base) ledgerAnonBaseCounts.set(base, (ledgerAnonBaseCounts.get(base) || 0) + 1);
+  }
+  const currentActiveAnonBase = anonBaseOf(currentActiveUserId);
+  const isAmbiguousAnon = (resolvedId) => {
+    const base = anonBaseOf(resolvedId);
+    if (!base) return false;
+    return (
+      /#\d+$/.test(resolvedId) ||
+      (activeAnonBaseCounts.get(base) || 0) > 1 ||
+      (ledgerAnonBaseCounts.get(base) || 0) > 1 ||
+      currentActiveAnonBase === base
+    );
+  };
+
+  const entries = [];
+  for (const t of turns) {
+    if (!t || !t.text) continue;
+    const chapterFallback = Boolean(
+      t.chapterId && !t.pinnedToPrefix && !activeTurnIds.has(t.id) && activeTurnIds.has(t.chapterId)
+    );
+    const resolvedId = chapterFallback ? t.chapterId : t.id;
+    const collidesWithCurrent = Boolean(currentActiveUserId && resolvedId === currentActiveUserId);
+    const stillActive = Boolean(resolvedId && activeTurnIds && activeTurnIds.has(resolvedId));
+    const wantsPin = Boolean(
+      t.pinnedToPrefix || !stillActive || collidesWithCurrent || isAmbiguousAnon(resolvedId)
+    );
+    const pos =
+      activeOrder instanceof Map && activeOrder.has(resolvedId) ? activeOrder.get(resolvedId) : -1;
+    entries.push({ turn: t, chapterFallback, wantsPin, pos });
+  }
+
+  let lastPinnedIdx = -1;
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i].wantsPin) lastPinnedIdx = i;
+  }
+  if (activeOrder instanceof Map) {
+    let minFuturePos =
+      currentActiveUserId && activeOrder.has(currentActiveUserId)
+        ? activeOrder.get(currentActiveUserId)
+        : Infinity;
+    for (let i = entries.length - 1; i > lastPinnedIdx; i--) {
+      const pos = entries[i].pos;
+      if (pos >= 0 && pos > minFuturePos) {
+        lastPinnedIdx = i;
+      } else if (pos >= 0) {
+        minFuturePos = Math.min(minFuturePos, pos);
+      }
     }
-    const collidesWithCurrent = Boolean(currentActiveUserId && t.id === currentActiveUserId);
-    const stillActive = Boolean(t.id && activeTurnIds && activeTurnIds.has(t.id));
-    if (t.pinnedToPrefix || !stillActive || collidesWithCurrent) {
-      t.pinnedToPrefix = true;
-      pinnedTurns.push(t);
+  }
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (i <= lastPinnedIdx) {
+      entry.turn.pinnedToPrefix = true;
+      pinnedTurns.push(entry.turn);
     } else {
-      anchoredTurns.push(t);
+      anchoredTurns.push(
+        entry.chapterFallback ? { ...entry.turn, id: entry.turn.chapterId } : entry.turn
+      );
     }
   }
 
@@ -1352,6 +1417,23 @@ function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasSh
  *    right after `workingFrozenPreChat` so prior deltas stay 100% byte-identical and cacheable.
  * 2. Re-attaching still-in-window ledger deltas and placing the current turn's delta according to `insertPosition`.
  */
+function buildSlidingTurnIdentityMap(rawMessages, zone) {
+  const entries = buildDisambiguatedEntries(rawMessages, zone.part);
+  const idByRawIdx = new Map();
+  const activeIds = new Set();
+  const activeOrder = new Map();
+  const chatStart = zone.preChatMessages.length;
+  const chatEnd = chatStart + zone.chatMessages.length;
+  for (const e of entries) {
+    idByRawIdx.set(e.index, e.id);
+    if (e.index >= chatStart && e.index < chatEnd) {
+      activeIds.add(e.id);
+      activeOrder.set(e.id, e.index - chatStart);
+    }
+  }
+  return { idByRawIdx, activeIds, activeOrder };
+}
+
 function assembleSlidingChatWithDeltas(
   currChatMessages,
   chatStartOffset,
@@ -1359,7 +1441,8 @@ function assembleSlidingChatWithDeltas(
   anchoredTurns,
   activeUserId,
   currentDeltaText,
-  insertPosition
+  insertPosition,
+  turnIdByRawIdx = null
 ) {
   const out = [];
 
@@ -1387,14 +1470,20 @@ function assembleSlidingChatWithDeltas(
     addDelta(activeUserId, currentDeltaText);
   }
 
+  let currentDeltaEmitted = false;
   for (let i = 0; i < currChatMessages.length; i++) {
     const msg = cloneMessage(currChatMessages[i]);
-    const id = getTurnMessageId(msg, chatStartOffset + i);
+    const rawIdx = chatStartOffset + i;
+    const id = turnIdByRawIdx?.get(rawIdx) || getTurnMessageId(msg, rawIdx);
     const deltaTexts = deltasByTurnId.get(id);
 
     if (!deltaTexts) {
       out.push(msg);
       continue;
+    }
+    deltasByTurnId.delete(id);
+    if (activeUserId && currentDeltaText && id === activeUserId) {
+      currentDeltaEmitted = true;
     }
 
     const deltaMsgs = deltaTexts.map((content) => ({
@@ -1413,7 +1502,7 @@ function assembleSlidingChatWithDeltas(
   }
 
   // If currentDeltaText wasn't anchored (no matching turn ID), append safely at end.
-  if (currentDeltaText && (!activeUserId || !currChatMessages.some((m, i) => getTurnMessageId(m, chatStartOffset + i) === activeUserId))) {
+  if (currentDeltaText && !currentDeltaEmitted) {
     out.push({
       role: 'user',
       name: DELTA_MSG_NAME,
@@ -7112,17 +7201,18 @@ async function processTurnCore({
           chatMeta,
           contPostCount || null
         );
-        const contActiveTurnIds = new Set(
-          contZone.part.chatIndices.map(
-            (i) => contZone.part.rescuedAnchors.get(i) || getTurnMessageId(rawList[i], i)
-          )
-        );
+        const {
+          idByRawIdx: contIdByRawIdx,
+          activeIds: contActiveTurnIds,
+          activeOrder: contActiveOrder,
+        } = buildSlidingTurnIdentityMap(rawList, contZone);
         const contLedger = JSON.parse(JSON.stringify(prevScopeState.ledger || { turns: [] }));
         retireReconciledLeadingLedgerItems(contLedger);
         const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
           contLedger,
           contActiveTurnIds,
-          null
+          null,
+          contActiveOrder
         );
         const contSlidingChat = assembleSlidingChatWithDeltas(
           contZone.chatMessages,
@@ -7131,7 +7221,8 @@ async function processTurnCore({
           anchoredTurns,
           null,
           '',
-          settings?.insertPosition || 'before_last_user'
+          settings?.insertPosition || 'before_last_user',
+          contIdByRawIdx
         );
         return sealPostPreChatSystemRoles(contSlidingChat, hoistToTop).messages;
       })();
@@ -8028,11 +8119,11 @@ async function processTurnCore({
           chatMeta
         )
       : null;
-  const activeTurnIds = new Set(
-    currZone.part.chatIndices.map(
-      (i) => currZone.part.rescuedAnchors.get(i) || getTurnMessageId(rawList[i], i)
-    )
-  );
+  const {
+    idByRawIdx: currTurnIdByRawIdx,
+    activeIds: activeTurnIds,
+    activeOrder: activeTurnOrder,
+  } = buildSlidingTurnIdentityMap(rawList, currZone);
   const nativePostCount =
     detectedShiftedPostCount === 0 &&
     prevZone.postMessages.length > 0 &&
@@ -8677,7 +8768,8 @@ async function processTurnCore({
       const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
         nextLedger,
         activeTurnIds,
-        activeUser.id
+        activeUser.id,
+        activeTurnOrder
       );
       pinnedCount = pinnedTurns.length;
       nextLedger.firstChatId = currZone.part.firstChatId;
@@ -8689,7 +8781,8 @@ async function processTurnCore({
         anchoredTurns,
         activeUser.id,
         '',
-        settings?.insertPosition || 'before_last_user'
+        settings?.insertPosition || 'before_last_user',
+        currTurnIdByRawIdx
       );
       const pinnedDyn = collectPinnedDynamicTailMessages(
         activeFrozenTailSlots,
@@ -9076,7 +9169,8 @@ async function processTurnCore({
       const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
         nextLedger,
         activeTurnIds,
-        activeUser.id
+        activeUser.id,
+        activeTurnOrder
       );
       pinnedCount = pinnedTurns.length;
       nextLedger.firstChatId = currZone.part.firstChatId;
@@ -9087,7 +9181,8 @@ async function processTurnCore({
         anchoredTurns,
         activeUser.id,
         '',
-        settings?.insertPosition || 'before_last_user'
+        settings?.insertPosition || 'before_last_user',
+        currTurnIdByRawIdx
       );
       const pinnedDyn = collectPinnedDynamicTailMessages(
         activeFrozenTailSlots,
@@ -9351,7 +9446,12 @@ async function processTurnCore({
   let slidingAnchoredTurns = [];
   if (isSlidingWindow) {
     retireReconciledLeadingLedgerItems(nextLedger);
-    const parted = partitionSlidingLedgerTurns(nextLedger, activeTurnIds, activeUser.id);
+    const parted = partitionSlidingLedgerTurns(
+      nextLedger,
+      activeTurnIds,
+      activeUser.id,
+      activeTurnOrder
+    );
     slidingPinnedTurns = parted.pinnedTurns;
     slidingAnchoredTurns = parted.anchoredTurns;
     nextLedger.firstChatId = currZone.part.firstChatId;
@@ -10069,7 +10169,8 @@ async function processTurnCore({
       slidingAnchoredTurns,
       currentDeltaAnchorId,
       deltaText,
-      insertPos
+      insertPos,
+      currTurnIdByRawIdx
     );
     const pinnedDyn = collectPinnedDynamicTailMessages(
       activeFrozenTailSlots,

@@ -299,6 +299,11 @@ export function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
   const maxChangeRatio = settings?.maxChangeRatio ?? 0.3;
   const reusedDecisionsByIndex = new Map();
   const hunksNeedingJev = [];
+  const slotKeyCounts = new Map();
+  for (let i = 0; i < list.length; i++) {
+    const sk = computeSlotKey(list[i]);
+    slotKeyCounts.set(sk, (slotKeyCounts.get(sk) || 0) + 1);
+  }
 
   for (let i = 0; i < list.length; i++) {
     const hunk = list[i];
@@ -310,7 +315,10 @@ export function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
       !rule ||
       rule.action === 'rebase_reset' ||
       (rule.isRemoved !== undefined && Boolean(rule.isRemoved) !== hunkIsRemoved) ||
-      (rule.isRemoved === undefined && rule.action === 'ignore_keep_frozen' && !hunkIsRemoved)
+      (rule.isRemoved === undefined && rule.action === 'ignore_keep_frozen' && !hunkIsRemoved) ||
+      (rule.action === 'ignore_keep_frozen' && (slotKeyCounts.get(slotKey) || 0) > 1) ||
+      (rule.action === 'ignore_keep_frozen' &&
+        Boolean(blueprint.invalidatedSlots?.[slotKey]?.blockIgnoreReuse))
     ) {
       hunksNeedingJev.push({ hunk, origIndex: i });
       continue;
@@ -327,7 +335,10 @@ export function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
     // Safety anomaly guard: if a known slot suddenly explodes in delta size, re-verify with Jev.
     const deltaChars = Math.max((hunk.beforeText || '').length, (hunk.afterText || '').length);
     const baselineChars = Math.max(64, Number(rule.typicalDeltaChars || 0));
-    const sizeExploded = deltaChars > baselineChars * 4 && (hunk.prefixShare || 0) >= maxChangeRatio * 0.45;
+    const sizeExploded =
+      deltaChars > baselineChars * 4 &&
+      ((hunk.prefixShare || 0) >= maxChangeRatio * 0.45 ||
+        (rule.action === 'ignore_keep_frozen' && deltaChars >= 1200));
     if (sizeExploded) {
       hunksNeedingJev.push({ hunk, origIndex: i });
       continue;
@@ -389,55 +400,168 @@ export function updateBlueprint({
   next.updatedAtMs = nowMs;
   if (resolvedModel) next.resolvedModel = resolvedModel;
   if (!next.slots || typeof next.slots !== 'object') next.slots = {};
+  const markSlotInvalidated = (slotKey, blockIgnoreReuse = false) => {
+    if (!next.invalidatedSlots || typeof next.invalidatedSlots !== 'object') {
+      next.invalidatedSlots = {};
+    }
+    const prevGuard = next.invalidatedSlots[slotKey];
+    next.invalidatedSlots[slotKey] = {
+      at: nowMs,
+      blockIgnoreReuse: Boolean(prevGuard?.blockIgnoreReuse || blockIgnoreReuse),
+    };
+  };
 
+  // Group decisions by slotKey so mixed/conflicting multi-hunk slots never silently overwrite each other.
+  const groups = new Map();
   for (let i = 0; i < hunks.length; i++) {
     const hunk = hunks[i];
     const dec = decisions[i];
-    if (!hunk || !dec || dec.action === 'rebase_reset') continue;
-
+    if (!hunk || !dec) continue;
     const slotKey = computeSlotKey(hunk);
-    const existing = next.slots[slotKey];
     const deltaChars = Math.max((hunk.beforeText || '').length, (hunk.afterText || '').length);
+    const isRemoved = hunk.changeKind === 'removed';
+    let list = groups.get(slotKey);
+    if (!list) {
+      list = [];
+      groups.set(slotKey, list);
+    }
+    list.push({ hunk, dec, deltaChars, isRemoved });
+  }
 
-    if (dec.fromBlueprint && existing) {
-      existing.hitCount = (existing.hitCount || 0) + 1;
-      existing.lastSeenAtMs = nowMs;
-      existing.typicalDeltaChars = Math.round(
-        (Number(existing.typicalDeltaChars || deltaChars) * 2 + deltaChars) / 3
+  for (const [slotKey, items] of groups) {
+    if (items.some((x) => x.dec.action === 'rebase_reset')) {
+      delete next.slots[slotKey];
+      markSlotInvalidated(slotKey, false);
+      continue;
+    }
+
+    const existing = next.slots[slotKey];
+    const freshItems = items.filter((x) => !x.dec.fromBlueprint);
+    const maxDeltaChars = Math.max(...items.map((x) => x.deltaChars));
+
+    if (freshItems.length === 0) {
+      if (existing) {
+        existing.hitCount = (existing.hitCount || 0) + items.length;
+        existing.lastSeenAtMs = nowMs;
+        const baseline = Math.max(64, Number(existing.typicalDeltaChars || 0));
+        if (maxDeltaChars <= baseline * 2) {
+          existing.typicalDeltaChars = Math.round(
+            (Number(existing.typicalDeltaChars || maxDeltaChars) * 2 + maxDeltaChars) / 3
+          );
+        }
+      }
+      continue;
+    }
+
+    const hasOverflow = items.some((x) => Boolean(x.dec.overflowFallback));
+    if (hasOverflow) {
+      const mixedWithReal = freshItems.some((x) => !x.dec.overflowFallback);
+      const conflictsExisting = Boolean(existing && existing.action !== items[0].dec.action);
+      if (mixedWithReal || conflictsExisting) {
+        delete next.slots[slotKey];
+        markSlotInvalidated(
+          slotKey,
+          Boolean(
+            existing?.action === 'relocate_to_tail' ||
+              items.some((x) => x.dec.action === 'relocate_to_tail')
+          )
+        );
+      }
+      continue;
+    }
+
+    const actions = new Set(items.map((x) => x.dec.action));
+    const removedKinds = new Set(items.map((x) => x.isRemoved));
+    if (actions.size > 1 || removedKinds.size > 1) {
+      delete next.slots[slotKey];
+      markSlotInvalidated(
+        slotKey,
+        Boolean(actions.has('relocate_to_tail') || existing?.action === 'relocate_to_tail')
       );
       continue;
     }
 
-    // Count each turn once, even when several hunks share the slot.
-    const previous =
-      prevBlueprint?.version === BLUEPRINT_VERSION
-        ? prevBlueprint.slots?.[slotKey]?.learnedFromTurns
-        : undefined;
-    const priorTurns = Number(
-      previous ?? (windowTurns === 2 && hunk.changeKind === 'modified' ? 1 : 0)
-    );
-    const observations = Number(hunkTrajectories?.[hunk.id]?.observedInRecentTurns || 0);
+    const action = items[0].dec.action;
+    const isRemoved = items[0].isRemoved;
+    const boundaryLevel = items[0].dec.boundaryLevel;
+    const sourceCategory = items[0].dec.sourceCategory;
+    if (action === 'relocate_to_tail') {
+      const boundaries = new Set(items.map((x) => x.dec.boundaryLevel));
+      const sources = new Set(items.map((x) => x.dec.sourceCategory));
+      if (boundaries.size > 1 || sources.size > 1) {
+        delete next.slots[slotKey];
+        markSlotInvalidated(slotKey, false);
+        continue;
+      }
+    }
 
-    // Record / upgrade slot rule with Jev's latest decision
+    const prevSlot =
+      prevBlueprint?.version === BLUEPRINT_VERSION ? prevBlueprint.slots?.[slotKey] : null;
+    const samePriorRule = Boolean(
+      prevSlot &&
+        prevSlot.action === action &&
+        (prevSlot.isRemoved === undefined || Boolean(prevSlot.isRemoved) === isRemoved) &&
+        (action !== 'relocate_to_tail' ||
+          (prevSlot.boundaryLevel === boundaryLevel && prevSlot.sourceCategory === sourceCategory))
+    );
+    if (prevSlot && !samePriorRule) {
+      const flippedRelocateIgnore =
+        (prevSlot.action === 'relocate_to_tail' && action === 'ignore_keep_frozen') ||
+        (prevSlot.action === 'ignore_keep_frozen' && action === 'relocate_to_tail');
+      markSlotInvalidated(slotKey, flippedRelocateIgnore);
+    }
+    const slotGuard = next.invalidatedSlots?.[slotKey] || null;
+    const priorTurns = samePriorRule
+      ? Number(prevSlot.learnedFromTurns || 0)
+      : !slotGuard && windowTurns === 2 && freshItems.every((x) => x.hunk.changeKind === 'modified')
+        ? 1
+        : 0;
+    const observations = Math.max(
+      0,
+      ...freshItems.map((x) => Number(hunkTrajectories?.[x.hunk.id]?.observedInRecentTurns || 0))
+    );
+    let learnedFromTurns =
+      !samePriorRule && prevSlot
+        ? 1
+        : slotGuard
+          ? samePriorRule
+            ? Math.min(3, priorTurns + 1)
+            : 1
+          : priorTurns >= 3
+            ? priorTurns
+            : Math.min(3, Math.max(observations, priorTurns + 1));
+    if (slotGuard?.blockIgnoreReuse && action === 'ignore_keep_frozen') {
+      learnedFromTurns = Math.min(2, learnedFromTurns);
+    }
+    if (slotGuard && !slotGuard.blockIgnoreReuse && learnedFromTurns >= 3) {
+      delete next.invalidatedSlots[slotKey];
+    }
+
+    const repHunk = freshItems[0].hunk;
     next.slots[slotKey] = {
       slotKey,
-      positionLabel: hunk.hints?.positionLabel || `${hunk.role} #${(hunk.messageIndex ?? 0) + 1}`,
-      action: dec.action,
-      boundaryLevel: dec.boundaryLevel,
-      sourceCategory: dec.sourceCategory,
-      priorityScore: dec.priorityScore,
-      strongOverrideWarning: Boolean(dec.strongOverrideWarning),
-      contradictionProb: dec.contradictionProb ?? 0,
-      confidence: dec.actionConfidence ?? 0,
-      boundaryConfidence: dec.boundaryConfidence ?? 0,
-      sourceConfidence: dec.sourceConfidence ?? 0,
-      isRemoved: hunk.changeKind === 'removed',
-      learnedFromTurns:
-        priorTurns >= 3 ? priorTurns : Math.min(3, Math.max(observations, priorTurns + 1)),
-      typicalDeltaChars: existing
-        ? Math.round((Number(existing.typicalDeltaChars || deltaChars) + deltaChars) / 2)
-        : deltaChars,
-      hitCount: existing?.hitCount || 0,
+      positionLabel:
+        repHunk.hints?.positionLabel || `${repHunk.role} #${(repHunk.messageIndex ?? 0) + 1}`,
+      action,
+      boundaryLevel,
+      sourceCategory,
+      priorityScore: Math.max(...freshItems.map((x) => x.dec.priorityScore ?? 1)),
+      strongOverrideWarning: freshItems.some((x) => Boolean(x.dec.strongOverrideWarning)),
+      contradictionProb: Math.max(...freshItems.map((x) => x.dec.contradictionProb ?? 0)),
+      confidence: Math.min(...freshItems.map((x) => x.dec.actionConfidence ?? 0)),
+      boundaryConfidence: Math.min(
+        ...freshItems.map((x) => x.dec.boundaryConfidence ?? x.dec.actionConfidence ?? 0)
+      ),
+      sourceConfidence: Math.min(
+        ...freshItems.map((x) => x.dec.sourceConfidence ?? x.dec.actionConfidence ?? 0)
+      ),
+      isRemoved,
+      learnedFromTurns,
+      typicalDeltaChars:
+        samePriorRule && existing
+          ? Math.round((Number(existing.typicalDeltaChars || maxDeltaChars) + maxDeltaChars) / 2)
+          : maxDeltaChars,
+      hitCount: samePriorRule ? existing?.hitCount || 0 : 0,
       lastSeenAtMs: nowMs,
     };
   }
@@ -447,6 +571,16 @@ export function updateBlueprint({
   if (entries.length > 24) {
     entries.sort((a, b) => (b[1]?.lastSeenAtMs || 0) - (a[1]?.lastSeenAtMs || 0));
     next.slots = Object.fromEntries(entries.slice(0, 24));
+  }
+
+  if (next.invalidatedSlots && typeof next.invalidatedSlots === 'object') {
+    const guardEntries = Object.entries(next.invalidatedSlots);
+    if (guardEntries.length === 0) {
+      delete next.invalidatedSlots;
+    } else if (guardEntries.length > 24) {
+      guardEntries.sort((a, b) => (b[1]?.at || 0) - (a[1]?.at || 0));
+      next.invalidatedSlots = Object.fromEntries(guardEntries.slice(0, 24));
+    }
   }
 
   return next;

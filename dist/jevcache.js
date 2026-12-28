@@ -176,6 +176,9 @@ const RECOMMENDED_300K_SETTINGS = Object.freeze({
 });
 
 function clampNumber(value, fallback, min, max, integer = false) {
+  if (value == null || (typeof value === 'string' && value.trim() === '')) {
+    return fallback;
+  }
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
   const clamped = Math.min(max, Math.max(min, n));
@@ -1901,30 +1904,58 @@ function classifyApiErrorCode(apiMsg) {
 
 function truncatePreview(text, maxChars) {
   const s = sanitizeSurrogates(text);
-  if (s.length <= maxChars) return s;
-  let head = Math.max(40, Math.floor(maxChars * 0.65));
+  const limit = Math.max(0, Math.floor(Number(maxChars) || 0));
+  if (s.length <= limit) return s;
+  const marker = limit >= 36 ? '\n...[truncated]...\n' : '...';
+  if (limit <= marker.length + 2) {
+    let end = limit;
+    if (end > 0 && end <= s.length) {
+      const lastCode = s.charCodeAt(end - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+    }
+    return s.slice(0, end);
+  }
+  const available = limit - marker.length;
+  let head =
+    limit >= 120
+      ? Math.max(40, Math.floor(available * 0.65))
+      : Math.max(1, Math.floor(available * 0.65));
+  if (head > available - 1) head = available - 1;
   if (head > 0 && head <= s.length) {
     const lastHeadCode = s.charCodeAt(head - 1);
     if (lastHeadCode >= 0xd800 && lastHeadCode <= 0xdbff) head -= 1;
   }
-  const tailLen = Math.max(20, maxChars - head - 18);
+  const tailLen = Math.max(1, available - head);
   let tailStart = Math.max(head, s.length - tailLen);
   if (tailStart > 0 && tailStart < s.length) {
     const firstTailCode = s.charCodeAt(tailStart);
     if (firstTailCode >= 0xdc00 && firstTailCode <= 0xdfff) tailStart += 1;
   }
-  return `${s.slice(0, head)}\n...[truncated]...\n${s.slice(tailStart)}`;
+  return `${s.slice(0, head)}${marker}${s.slice(tailStart)}`;
 }
 
-function serializeHunkForState(hunk, previewBudget, trajectory = null) {
+function serializeHunkForState(hunk, previewBudget, trajectory = null, opts = null) {
   const candidatesObj = {};
   const list = Array.isArray(hunk.candidates) ? hunk.candidates : [];
-  const candBudget = Math.max(160, Math.floor(previewBudget * 0.8));
+  const compactCandidates = Boolean(opts?.compactCandidates);
+  const dedupSameAsAfter = Boolean(opts?.dedupSameAsAfter || previewBudget < 200);
+  const candBudget =
+    previewBudget >= 200 && !compactCandidates
+      ? Math.max(160, Math.floor(previewBudget * 0.8))
+      : Math.max(48, Math.floor(previewBudget * 0.65));
+  const afterStr = hunk.afterText || '';
   for (const c of list) {
-    candidatesObj[c.level] = {
-      chars: c.text.length,
-      preview: truncatePreview(c.text, candBudget),
-    };
+    if (dedupSameAsAfter && afterStr.length > 0 && c.text === afterStr) {
+      candidatesObj[c.level] = {
+        chars: c.text.length,
+        sameAsAfter: true,
+      };
+    } else {
+      candidatesObj[c.level] = {
+        chars: c.text.length,
+        preview: truncatePreview(c.text, candBudget),
+      };
+    }
   }
   const historyObj = trajectory
     ? {
@@ -1964,7 +1995,7 @@ function serializeHunkForState(hunk, previewBudget, trajectory = null) {
 }
 function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = null) {
   const model = resolveModelSlug(settings);
-  const maxBytes = settings?.maxStateBytes || 28000;
+  const maxBytes = settings?.maxStateBytes || DEFAULT_SETTINGS.maxStateBytes;
 
   let previewBudget = 680;
   let state = null;
@@ -2039,18 +2070,46 @@ function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = null) {
   const payload = { model, state, questions };
   const fits = () => utf8ByteLength(JSON.stringify(payload)) <= maxBytes;
 
-  // Keep the decision schema and changed text before spending bytes on context.
+  // Progressive degradation: keep changed text, hints and compact candidate excerpts as long as possible.
   delete state.promptStability3Turns;
   for (const h of state.hunks) {
     delete h.threeTurnHistory;
+  }
+  if (fits()) return payload;
+
+  for (const h of state.hunks) {
     delete h.contextBefore;
     delete h.contextAfter;
+  }
+  if (fits()) return payload;
+
+  // Stage 3: compact candidate excerpts (64 chars) + sameAsAfter dedup while retaining hints.
+  for (let i = 0; i < state.hunks.length; i++) {
+    const rawHunk = hunks[i];
+    const sHunk = state.hunks[i];
+    const list = Array.isArray(rawHunk?.candidates) ? rawHunk.candidates : [];
+    const afterStr = rawHunk?.afterText || '';
+    const compactCands = {};
+    for (const c of list) {
+      if (afterStr.length > 0 && c.text === afterStr) {
+        compactCands[c.level] = { chars: c.text.length, sameAsAfter: true };
+      } else {
+        compactCands[c.level] = { chars: c.text.length, preview: truncatePreview(c.text, 64) };
+      }
+    }
+    sHunk.candidates = compactCands;
+  }
+  if (fits()) return payload;
+
+  // Stage 4: drop hints.
+  for (const h of state.hunks) {
     delete h.hints;
   }
-  if (!fits()) {
-    for (const h of state.hunks) {
-      for (const c of Object.values(h.candidates)) delete c.preview;
-    }
+  if (fits()) return payload;
+
+  // Stage 5: drop candidate previews completely.
+  for (const h of state.hunks) {
+    for (const c of Object.values(h.candidates)) delete c.preview;
   }
   while (!fits()) {
     if (state.hunks.length <= 1) return null;
@@ -5741,7 +5800,6 @@ function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta = null)
 
   return { isReroll: false, sameUserContent: false };
 }
-
 function buildDisambiguatedEntries(rawMessages, part) {
   const seenCounts = new Map();
   return part.chatIndices.map((idx) => {
@@ -13528,6 +13586,11 @@ function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
   const maxChangeRatio = settings?.maxChangeRatio ?? 0.3;
   const reusedDecisionsByIndex = new Map();
   const hunksNeedingJev = [];
+  const slotKeyCounts = new Map();
+  for (let i = 0; i < list.length; i++) {
+    const sk = computeSlotKey(list[i]);
+    slotKeyCounts.set(sk, (slotKeyCounts.get(sk) || 0) + 1);
+  }
 
   for (let i = 0; i < list.length; i++) {
     const hunk = list[i];
@@ -13539,7 +13602,10 @@ function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
       !rule ||
       rule.action === 'rebase_reset' ||
       (rule.isRemoved !== undefined && Boolean(rule.isRemoved) !== hunkIsRemoved) ||
-      (rule.isRemoved === undefined && rule.action === 'ignore_keep_frozen' && !hunkIsRemoved)
+      (rule.isRemoved === undefined && rule.action === 'ignore_keep_frozen' && !hunkIsRemoved) ||
+      (rule.action === 'ignore_keep_frozen' && (slotKeyCounts.get(slotKey) || 0) > 1) ||
+      (rule.action === 'ignore_keep_frozen' &&
+        Boolean(blueprint.invalidatedSlots?.[slotKey]?.blockIgnoreReuse))
     ) {
       hunksNeedingJev.push({ hunk, origIndex: i });
       continue;
@@ -13556,7 +13622,10 @@ function matchHunksAgainstBlueprint(hunks, blueprint, settings) {
     // Safety anomaly guard: if a known slot suddenly explodes in delta size, re-verify with Jev.
     const deltaChars = Math.max((hunk.beforeText || '').length, (hunk.afterText || '').length);
     const baselineChars = Math.max(64, Number(rule.typicalDeltaChars || 0));
-    const sizeExploded = deltaChars > baselineChars * 4 && (hunk.prefixShare || 0) >= maxChangeRatio * 0.45;
+    const sizeExploded =
+      deltaChars > baselineChars * 4 &&
+      ((hunk.prefixShare || 0) >= maxChangeRatio * 0.45 ||
+        (rule.action === 'ignore_keep_frozen' && deltaChars >= 1200));
     if (sizeExploded) {
       hunksNeedingJev.push({ hunk, origIndex: i });
       continue;
@@ -13618,55 +13687,168 @@ function updateBlueprint({
   next.updatedAtMs = nowMs;
   if (resolvedModel) next.resolvedModel = resolvedModel;
   if (!next.slots || typeof next.slots !== 'object') next.slots = {};
+  const markSlotInvalidated = (slotKey, blockIgnoreReuse = false) => {
+    if (!next.invalidatedSlots || typeof next.invalidatedSlots !== 'object') {
+      next.invalidatedSlots = {};
+    }
+    const prevGuard = next.invalidatedSlots[slotKey];
+    next.invalidatedSlots[slotKey] = {
+      at: nowMs,
+      blockIgnoreReuse: Boolean(prevGuard?.blockIgnoreReuse || blockIgnoreReuse),
+    };
+  };
 
+  // Group decisions by slotKey so mixed/conflicting multi-hunk slots never silently overwrite each other.
+  const groups = new Map();
   for (let i = 0; i < hunks.length; i++) {
     const hunk = hunks[i];
     const dec = decisions[i];
-    if (!hunk || !dec || dec.action === 'rebase_reset') continue;
-
+    if (!hunk || !dec) continue;
     const slotKey = computeSlotKey(hunk);
-    const existing = next.slots[slotKey];
     const deltaChars = Math.max((hunk.beforeText || '').length, (hunk.afterText || '').length);
+    const isRemoved = hunk.changeKind === 'removed';
+    let list = groups.get(slotKey);
+    if (!list) {
+      list = [];
+      groups.set(slotKey, list);
+    }
+    list.push({ hunk, dec, deltaChars, isRemoved });
+  }
 
-    if (dec.fromBlueprint && existing) {
-      existing.hitCount = (existing.hitCount || 0) + 1;
-      existing.lastSeenAtMs = nowMs;
-      existing.typicalDeltaChars = Math.round(
-        (Number(existing.typicalDeltaChars || deltaChars) * 2 + deltaChars) / 3
+  for (const [slotKey, items] of groups) {
+    if (items.some((x) => x.dec.action === 'rebase_reset')) {
+      delete next.slots[slotKey];
+      markSlotInvalidated(slotKey, false);
+      continue;
+    }
+
+    const existing = next.slots[slotKey];
+    const freshItems = items.filter((x) => !x.dec.fromBlueprint);
+    const maxDeltaChars = Math.max(...items.map((x) => x.deltaChars));
+
+    if (freshItems.length === 0) {
+      if (existing) {
+        existing.hitCount = (existing.hitCount || 0) + items.length;
+        existing.lastSeenAtMs = nowMs;
+        const baseline = Math.max(64, Number(existing.typicalDeltaChars || 0));
+        if (maxDeltaChars <= baseline * 2) {
+          existing.typicalDeltaChars = Math.round(
+            (Number(existing.typicalDeltaChars || maxDeltaChars) * 2 + maxDeltaChars) / 3
+          );
+        }
+      }
+      continue;
+    }
+
+    const hasOverflow = items.some((x) => Boolean(x.dec.overflowFallback));
+    if (hasOverflow) {
+      const mixedWithReal = freshItems.some((x) => !x.dec.overflowFallback);
+      const conflictsExisting = Boolean(existing && existing.action !== items[0].dec.action);
+      if (mixedWithReal || conflictsExisting) {
+        delete next.slots[slotKey];
+        markSlotInvalidated(
+          slotKey,
+          Boolean(
+            existing?.action === 'relocate_to_tail' ||
+              items.some((x) => x.dec.action === 'relocate_to_tail')
+          )
+        );
+      }
+      continue;
+    }
+
+    const actions = new Set(items.map((x) => x.dec.action));
+    const removedKinds = new Set(items.map((x) => x.isRemoved));
+    if (actions.size > 1 || removedKinds.size > 1) {
+      delete next.slots[slotKey];
+      markSlotInvalidated(
+        slotKey,
+        Boolean(actions.has('relocate_to_tail') || existing?.action === 'relocate_to_tail')
       );
       continue;
     }
 
-    // Count each turn once, even when several hunks share the slot.
-    const previous =
-      prevBlueprint?.version === BLUEPRINT_VERSION
-        ? prevBlueprint.slots?.[slotKey]?.learnedFromTurns
-        : undefined;
-    const priorTurns = Number(
-      previous ?? (windowTurns === 2 && hunk.changeKind === 'modified' ? 1 : 0)
-    );
-    const observations = Number(hunkTrajectories?.[hunk.id]?.observedInRecentTurns || 0);
+    const action = items[0].dec.action;
+    const isRemoved = items[0].isRemoved;
+    const boundaryLevel = items[0].dec.boundaryLevel;
+    const sourceCategory = items[0].dec.sourceCategory;
+    if (action === 'relocate_to_tail') {
+      const boundaries = new Set(items.map((x) => x.dec.boundaryLevel));
+      const sources = new Set(items.map((x) => x.dec.sourceCategory));
+      if (boundaries.size > 1 || sources.size > 1) {
+        delete next.slots[slotKey];
+        markSlotInvalidated(slotKey, false);
+        continue;
+      }
+    }
 
-    // Record / upgrade slot rule with Jev's latest decision
+    const prevSlot =
+      prevBlueprint?.version === BLUEPRINT_VERSION ? prevBlueprint.slots?.[slotKey] : null;
+    const samePriorRule = Boolean(
+      prevSlot &&
+        prevSlot.action === action &&
+        (prevSlot.isRemoved === undefined || Boolean(prevSlot.isRemoved) === isRemoved) &&
+        (action !== 'relocate_to_tail' ||
+          (prevSlot.boundaryLevel === boundaryLevel && prevSlot.sourceCategory === sourceCategory))
+    );
+    if (prevSlot && !samePriorRule) {
+      const flippedRelocateIgnore =
+        (prevSlot.action === 'relocate_to_tail' && action === 'ignore_keep_frozen') ||
+        (prevSlot.action === 'ignore_keep_frozen' && action === 'relocate_to_tail');
+      markSlotInvalidated(slotKey, flippedRelocateIgnore);
+    }
+    const slotGuard = next.invalidatedSlots?.[slotKey] || null;
+    const priorTurns = samePriorRule
+      ? Number(prevSlot.learnedFromTurns || 0)
+      : !slotGuard && windowTurns === 2 && freshItems.every((x) => x.hunk.changeKind === 'modified')
+        ? 1
+        : 0;
+    const observations = Math.max(
+      0,
+      ...freshItems.map((x) => Number(hunkTrajectories?.[x.hunk.id]?.observedInRecentTurns || 0))
+    );
+    let learnedFromTurns =
+      !samePriorRule && prevSlot
+        ? 1
+        : slotGuard
+          ? samePriorRule
+            ? Math.min(3, priorTurns + 1)
+            : 1
+          : priorTurns >= 3
+            ? priorTurns
+            : Math.min(3, Math.max(observations, priorTurns + 1));
+    if (slotGuard?.blockIgnoreReuse && action === 'ignore_keep_frozen') {
+      learnedFromTurns = Math.min(2, learnedFromTurns);
+    }
+    if (slotGuard && !slotGuard.blockIgnoreReuse && learnedFromTurns >= 3) {
+      delete next.invalidatedSlots[slotKey];
+    }
+
+    const repHunk = freshItems[0].hunk;
     next.slots[slotKey] = {
       slotKey,
-      positionLabel: hunk.hints?.positionLabel || `${hunk.role} #${(hunk.messageIndex ?? 0) + 1}`,
-      action: dec.action,
-      boundaryLevel: dec.boundaryLevel,
-      sourceCategory: dec.sourceCategory,
-      priorityScore: dec.priorityScore,
-      strongOverrideWarning: Boolean(dec.strongOverrideWarning),
-      contradictionProb: dec.contradictionProb ?? 0,
-      confidence: dec.actionConfidence ?? 0,
-      boundaryConfidence: dec.boundaryConfidence ?? 0,
-      sourceConfidence: dec.sourceConfidence ?? 0,
-      isRemoved: hunk.changeKind === 'removed',
-      learnedFromTurns:
-        priorTurns >= 3 ? priorTurns : Math.min(3, Math.max(observations, priorTurns + 1)),
-      typicalDeltaChars: existing
-        ? Math.round((Number(existing.typicalDeltaChars || deltaChars) + deltaChars) / 2)
-        : deltaChars,
-      hitCount: existing?.hitCount || 0,
+      positionLabel:
+        repHunk.hints?.positionLabel || `${repHunk.role} #${(repHunk.messageIndex ?? 0) + 1}`,
+      action,
+      boundaryLevel,
+      sourceCategory,
+      priorityScore: Math.max(...freshItems.map((x) => x.dec.priorityScore ?? 1)),
+      strongOverrideWarning: freshItems.some((x) => Boolean(x.dec.strongOverrideWarning)),
+      contradictionProb: Math.max(...freshItems.map((x) => x.dec.contradictionProb ?? 0)),
+      confidence: Math.min(...freshItems.map((x) => x.dec.actionConfidence ?? 0)),
+      boundaryConfidence: Math.min(
+        ...freshItems.map((x) => x.dec.boundaryConfidence ?? x.dec.actionConfidence ?? 0)
+      ),
+      sourceConfidence: Math.min(
+        ...freshItems.map((x) => x.dec.sourceConfidence ?? x.dec.actionConfidence ?? 0)
+      ),
+      isRemoved,
+      learnedFromTurns,
+      typicalDeltaChars:
+        samePriorRule && existing
+          ? Math.round((Number(existing.typicalDeltaChars || maxDeltaChars) + maxDeltaChars) / 2)
+          : maxDeltaChars,
+      hitCount: samePriorRule ? existing?.hitCount || 0 : 0,
       lastSeenAtMs: nowMs,
     };
   }
@@ -13676,6 +13858,16 @@ function updateBlueprint({
   if (entries.length > 24) {
     entries.sort((a, b) => (b[1]?.lastSeenAtMs || 0) - (a[1]?.lastSeenAtMs || 0));
     next.slots = Object.fromEntries(entries.slice(0, 24));
+  }
+
+  if (next.invalidatedSlots && typeof next.invalidatedSlots === 'object') {
+    const guardEntries = Object.entries(next.invalidatedSlots);
+    if (guardEntries.length === 0) {
+      delete next.invalidatedSlots;
+    } else if (guardEntries.length > 24) {
+      guardEntries.sort((a, b) => (b[1]?.at || 0) - (a[1]?.at || 0));
+      next.invalidatedSlots = Object.fromEntries(guardEntries.slice(0, 24));
+    }
   }
 
   return next;
@@ -14429,24 +14621,88 @@ function retireReconciledLeadingLedgerItems(ledger) {
   return changed;
 }
 
-function partitionSlidingLedgerTurns(ledger, activeTurnIds, currentActiveUserId = null) {
+function partitionSlidingLedgerTurns(
+  ledger,
+  activeTurnIds,
+  currentActiveUserId = null,
+  activeOrder = null
+) {
   const turns = Array.isArray(ledger?.turns) ? ledger.turns : [];
   const pinnedTurns = [];
   const anchoredTurns = [];
+  const anonBaseOf = (id) =>
+    typeof id === 'string' && id.startsWith('anon:') ? id.replace(/#\d+$/, '') : null;
 
+  const activeAnonBaseCounts = new Map();
+  if (activeTurnIds) {
+    for (const id of activeTurnIds) {
+      const base = anonBaseOf(id);
+      if (base) activeAnonBaseCounts.set(base, (activeAnonBaseCounts.get(base) || 0) + 1);
+    }
+  }
+  const ledgerAnonBaseCounts = new Map();
   for (const t of turns) {
     if (!t || !t.text) continue;
-    if (t.chapterId && !t.pinnedToPrefix && !activeTurnIds.has(t.id) && activeTurnIds.has(t.chapterId)) {
-      anchoredTurns.push({ ...t, id: t.chapterId });
-      continue;
+    const base = anonBaseOf(t.id);
+    if (base) ledgerAnonBaseCounts.set(base, (ledgerAnonBaseCounts.get(base) || 0) + 1);
+  }
+  const currentActiveAnonBase = anonBaseOf(currentActiveUserId);
+  const isAmbiguousAnon = (resolvedId) => {
+    const base = anonBaseOf(resolvedId);
+    if (!base) return false;
+    return (
+      /#\d+$/.test(resolvedId) ||
+      (activeAnonBaseCounts.get(base) || 0) > 1 ||
+      (ledgerAnonBaseCounts.get(base) || 0) > 1 ||
+      currentActiveAnonBase === base
+    );
+  };
+
+  const entries = [];
+  for (const t of turns) {
+    if (!t || !t.text) continue;
+    const chapterFallback = Boolean(
+      t.chapterId && !t.pinnedToPrefix && !activeTurnIds.has(t.id) && activeTurnIds.has(t.chapterId)
+    );
+    const resolvedId = chapterFallback ? t.chapterId : t.id;
+    const collidesWithCurrent = Boolean(currentActiveUserId && resolvedId === currentActiveUserId);
+    const stillActive = Boolean(resolvedId && activeTurnIds && activeTurnIds.has(resolvedId));
+    const wantsPin = Boolean(
+      t.pinnedToPrefix || !stillActive || collidesWithCurrent || isAmbiguousAnon(resolvedId)
+    );
+    const pos =
+      activeOrder instanceof Map && activeOrder.has(resolvedId) ? activeOrder.get(resolvedId) : -1;
+    entries.push({ turn: t, chapterFallback, wantsPin, pos });
+  }
+
+  let lastPinnedIdx = -1;
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i].wantsPin) lastPinnedIdx = i;
+  }
+  if (activeOrder instanceof Map) {
+    let minFuturePos =
+      currentActiveUserId && activeOrder.has(currentActiveUserId)
+        ? activeOrder.get(currentActiveUserId)
+        : Infinity;
+    for (let i = entries.length - 1; i > lastPinnedIdx; i--) {
+      const pos = entries[i].pos;
+      if (pos >= 0 && pos > minFuturePos) {
+        lastPinnedIdx = i;
+      } else if (pos >= 0) {
+        minFuturePos = Math.min(minFuturePos, pos);
+      }
     }
-    const collidesWithCurrent = Boolean(currentActiveUserId && t.id === currentActiveUserId);
-    const stillActive = Boolean(t.id && activeTurnIds && activeTurnIds.has(t.id));
-    if (t.pinnedToPrefix || !stillActive || collidesWithCurrent) {
-      t.pinnedToPrefix = true;
-      pinnedTurns.push(t);
+  }
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (i <= lastPinnedIdx) {
+      entry.turn.pinnedToPrefix = true;
+      pinnedTurns.push(entry.turn);
     } else {
-      anchoredTurns.push(t);
+      anchoredTurns.push(
+        entry.chapterFallback ? { ...entry.turn, id: entry.turn.chapterId } : entry.turn
+      );
     }
   }
 
@@ -14941,6 +15197,23 @@ function assembleTailWithDelta(newTailMessages, deltaText, insertPosition, hasSh
  *    right after `workingFrozenPreChat` so prior deltas stay 100% byte-identical and cacheable.
  * 2. Re-attaching still-in-window ledger deltas and placing the current turn's delta according to `insertPosition`.
  */
+function buildSlidingTurnIdentityMap(rawMessages, zone) {
+  const entries = buildDisambiguatedEntries(rawMessages, zone.part);
+  const idByRawIdx = new Map();
+  const activeIds = new Set();
+  const activeOrder = new Map();
+  const chatStart = zone.preChatMessages.length;
+  const chatEnd = chatStart + zone.chatMessages.length;
+  for (const e of entries) {
+    idByRawIdx.set(e.index, e.id);
+    if (e.index >= chatStart && e.index < chatEnd) {
+      activeIds.add(e.id);
+      activeOrder.set(e.id, e.index - chatStart);
+    }
+  }
+  return { idByRawIdx, activeIds, activeOrder };
+}
+
 function assembleSlidingChatWithDeltas(
   currChatMessages,
   chatStartOffset,
@@ -14948,7 +15221,8 @@ function assembleSlidingChatWithDeltas(
   anchoredTurns,
   activeUserId,
   currentDeltaText,
-  insertPosition
+  insertPosition,
+  turnIdByRawIdx = null
 ) {
   const out = [];
 
@@ -14976,14 +15250,20 @@ function assembleSlidingChatWithDeltas(
     addDelta(activeUserId, currentDeltaText);
   }
 
+  let currentDeltaEmitted = false;
   for (let i = 0; i < currChatMessages.length; i++) {
     const msg = cloneMessage(currChatMessages[i]);
-    const id = getTurnMessageId(msg, chatStartOffset + i);
+    const rawIdx = chatStartOffset + i;
+    const id = turnIdByRawIdx?.get(rawIdx) || getTurnMessageId(msg, rawIdx);
     const deltaTexts = deltasByTurnId.get(id);
 
     if (!deltaTexts) {
       out.push(msg);
       continue;
+    }
+    deltasByTurnId.delete(id);
+    if (activeUserId && currentDeltaText && id === activeUserId) {
+      currentDeltaEmitted = true;
     }
 
     const deltaMsgs = deltaTexts.map((content) => ({
@@ -15002,7 +15282,7 @@ function assembleSlidingChatWithDeltas(
   }
 
   // If currentDeltaText wasn't anchored (no matching turn ID), append safely at end.
-  if (currentDeltaText && (!activeUserId || !currChatMessages.some((m, i) => getTurnMessageId(m, chatStartOffset + i) === activeUserId))) {
+  if (currentDeltaText && !currentDeltaEmitted) {
     out.push({
       role: 'user',
       name: DELTA_MSG_NAME,
@@ -20699,17 +20979,18 @@ async function processTurnCore({
           chatMeta,
           contPostCount || null
         );
-        const contActiveTurnIds = new Set(
-          contZone.part.chatIndices.map(
-            (i) => contZone.part.rescuedAnchors.get(i) || getTurnMessageId(rawList[i], i)
-          )
-        );
+        const {
+          idByRawIdx: contIdByRawIdx,
+          activeIds: contActiveTurnIds,
+          activeOrder: contActiveOrder,
+        } = buildSlidingTurnIdentityMap(rawList, contZone);
         const contLedger = JSON.parse(JSON.stringify(prevScopeState.ledger || { turns: [] }));
         retireReconciledLeadingLedgerItems(contLedger);
         const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
           contLedger,
           contActiveTurnIds,
-          null
+          null,
+          contActiveOrder
         );
         const contSlidingChat = assembleSlidingChatWithDeltas(
           contZone.chatMessages,
@@ -20718,7 +20999,8 @@ async function processTurnCore({
           anchoredTurns,
           null,
           '',
-          settings?.insertPosition || 'before_last_user'
+          settings?.insertPosition || 'before_last_user',
+          contIdByRawIdx
         );
         return sealPostPreChatSystemRoles(contSlidingChat, hoistToTop).messages;
       })();
@@ -21615,11 +21897,11 @@ async function processTurnCore({
           chatMeta
         )
       : null;
-  const activeTurnIds = new Set(
-    currZone.part.chatIndices.map(
-      (i) => currZone.part.rescuedAnchors.get(i) || getTurnMessageId(rawList[i], i)
-    )
-  );
+  const {
+    idByRawIdx: currTurnIdByRawIdx,
+    activeIds: activeTurnIds,
+    activeOrder: activeTurnOrder,
+  } = buildSlidingTurnIdentityMap(rawList, currZone);
   const nativePostCount =
     detectedShiftedPostCount === 0 &&
     prevZone.postMessages.length > 0 &&
@@ -22264,7 +22546,8 @@ async function processTurnCore({
       const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
         nextLedger,
         activeTurnIds,
-        activeUser.id
+        activeUser.id,
+        activeTurnOrder
       );
       pinnedCount = pinnedTurns.length;
       nextLedger.firstChatId = currZone.part.firstChatId;
@@ -22276,7 +22559,8 @@ async function processTurnCore({
         anchoredTurns,
         activeUser.id,
         '',
-        settings?.insertPosition || 'before_last_user'
+        settings?.insertPosition || 'before_last_user',
+        currTurnIdByRawIdx
       );
       const pinnedDyn = collectPinnedDynamicTailMessages(
         activeFrozenTailSlots,
@@ -22663,7 +22947,8 @@ async function processTurnCore({
       const { pinnedTurns, anchoredTurns } = partitionSlidingLedgerTurns(
         nextLedger,
         activeTurnIds,
-        activeUser.id
+        activeUser.id,
+        activeTurnOrder
       );
       pinnedCount = pinnedTurns.length;
       nextLedger.firstChatId = currZone.part.firstChatId;
@@ -22674,7 +22959,8 @@ async function processTurnCore({
         anchoredTurns,
         activeUser.id,
         '',
-        settings?.insertPosition || 'before_last_user'
+        settings?.insertPosition || 'before_last_user',
+        currTurnIdByRawIdx
       );
       const pinnedDyn = collectPinnedDynamicTailMessages(
         activeFrozenTailSlots,
@@ -22938,7 +23224,12 @@ async function processTurnCore({
   let slidingAnchoredTurns = [];
   if (isSlidingWindow) {
     retireReconciledLeadingLedgerItems(nextLedger);
-    const parted = partitionSlidingLedgerTurns(nextLedger, activeTurnIds, activeUser.id);
+    const parted = partitionSlidingLedgerTurns(
+      nextLedger,
+      activeTurnIds,
+      activeUser.id,
+      activeTurnOrder
+    );
     slidingPinnedTurns = parted.pinnedTurns;
     slidingAnchoredTurns = parted.anchoredTurns;
     nextLedger.firstChatId = currZone.part.firstChatId;
@@ -23656,7 +23947,8 @@ async function processTurnCore({
       slidingAnchoredTurns,
       currentDeltaAnchorId,
       deltaText,
-      insertPos
+      insertPos,
+      currTurnIdByRawIdx
     );
     const pinnedDyn = collectPinnedDynamicTailMessages(
       activeFrozenTailSlots,
@@ -24419,13 +24711,49 @@ function parseServerUsage(response) {
     if (typeof itemResponseId === 'string' && !responseId) responseId = itemResponseId;
 
     if (src.usageMetadata && typeof src.usageMetadata === 'object') {
-      gemUsage = src.usageMetadata;
-      format = 'gemini';
-      if (typeof src.modelVersion === 'string') {
-        model = teleSanitizeModel(src.modelVersion) || model;
+      const nextGem = {};
+      let hasGemField = false;
+      for (const k of [
+        'promptTokenCount',
+        'cachedContentTokenCount',
+        'candidatesTokenCount',
+        'thoughtsTokenCount',
+        'totalTokenCount',
+      ]) {
+        const val = teleNonNegInt(src.usageMetadata[k]);
+        if (val !== null) {
+          nextGem[k] = val;
+          hasGemField = true;
+        }
+      }
+      if (hasGemField) {
+        gemUsage = { ...(gemUsage || {}), ...nextGem };
+        format = 'gemini';
+        if (typeof src.modelVersion === 'string') {
+          model = teleSanitizeModel(src.modelVersion) || model;
+        }
+      } else if (gemUsage === null && format === null && Object.keys(src.usageMetadata).length > 0) {
+        gemUsage = src.usageMetadata;
+        format = 'gemini';
+        if (typeof src.modelVersion === 'string') {
+          model = teleSanitizeModel(src.modelVersion) || model;
+        }
       }
       continue;
     }
+
+    const mergeAnthropicUsage = (u) => {
+      if (!u || typeof u !== 'object') return;
+      for (const k of [
+        'input_tokens',
+        'cache_read_input_tokens',
+        'cache_creation_input_tokens',
+        'output_tokens',
+      ]) {
+        const val = teleNonNegInt(u[k]);
+        if (val !== null) anthUsage[k] = val;
+      }
+    };
 
     if (
       item.type === 'message_start' &&
@@ -24438,23 +24766,21 @@ function parseServerUsage(response) {
         model = teleSanitizeModel(item.message.model) || model;
       }
       if (typeof item.message.id === 'string') responseId = item.message.id;
-      if (item.message.usage && typeof item.message.usage === 'object') {
-        Object.assign(anthUsage, item.message.usage);
-      }
+      mergeAnthropicUsage(item.message.usage);
       continue;
     }
 
     if (item.type === 'message_delta' && item.usage && typeof item.usage === 'object') {
       anthSeen = true;
       format = 'anthropic';
-      Object.assign(anthUsage, item.usage);
+      mergeAnthropicUsage(item.usage);
       continue;
     }
 
     if (item.type === 'message' && item.usage && typeof item.usage === 'object') {
       anthSeen = true;
       format = 'anthropic';
-      Object.assign(anthUsage, item.usage);
+      mergeAnthropicUsage(item.usage);
       continue;
     }
 
@@ -24465,34 +24791,106 @@ function parseServerUsage(response) {
           ? metaObj.usage
           : null;
     if (usageObj) {
+      const hasCamelAnthropicField =
+        usageObj.inputTokens !== undefined ||
+        usageObj.cacheReadInputTokens !== undefined ||
+        usageObj.cacheWriteInputTokens !== undefined ||
+        usageObj.outputTokens !== undefined;
       if (
-        usageObj.inputTokens !== undefined &&
+        hasCamelAnthropicField &&
         usageObj.prompt_tokens === undefined &&
-        usageObj.input_tokens === undefined
+        usageObj.input_tokens === undefined &&
+        usageObj.completion_tokens === undefined &&
+        usageObj.output_tokens === undefined
       ) {
         anthSeen = true;
         format = 'anthropic';
-        if (usageObj.inputTokens !== undefined) anthUsage.input_tokens = usageObj.inputTokens;
-        if (usageObj.cacheReadInputTokens !== undefined) {
-          anthUsage.cache_read_input_tokens = usageObj.cacheReadInputTokens;
-        }
-        if (usageObj.cacheWriteInputTokens !== undefined) {
-          anthUsage.cache_creation_input_tokens = usageObj.cacheWriteInputTokens;
-        }
-        if (usageObj.outputTokens !== undefined) anthUsage.output_tokens = usageObj.outputTokens;
+        const vIn = teleNonNegInt(usageObj.inputTokens);
+        if (vIn !== null) anthUsage.input_tokens = vIn;
+        const vRead = teleNonNegInt(usageObj.cacheReadInputTokens);
+        if (vRead !== null) anthUsage.cache_read_input_tokens = vRead;
+        const vWrite = teleNonNegInt(usageObj.cacheWriteInputTokens);
+        if (vWrite !== null) anthUsage.cache_creation_input_tokens = vWrite;
+        const vOut = teleNonNegInt(usageObj.outputTokens);
+        if (vOut !== null) anthUsage.output_tokens = vOut;
       } else if (
-        usageObj.input_tokens !== undefined &&
+        !oaiUsage &&
+        usageObj.completion_tokens === undefined &&
+        (usageObj.input_tokens !== undefined ||
+          usageObj.cache_read_input_tokens !== undefined ||
+          usageObj.cache_creation_input_tokens !== undefined ||
+          (anthSeen && usageObj.output_tokens !== undefined)) &&
         usageObj.prompt_tokens === undefined &&
-        (usageObj.cache_read_input_tokens !== undefined ||
+        (anthSeen ||
+          usageObj.cache_read_input_tokens !== undefined ||
           usageObj.cache_creation_input_tokens !== undefined ||
           src.stop_reason !== undefined)
       ) {
         anthSeen = true;
         format = 'anthropic';
-        Object.assign(anthUsage, usageObj);
+        mergeAnthropicUsage(usageObj);
       } else {
-        oaiUsage = usageObj;
-        format = 'openai';
+        const mergeOai = (target, u) => {
+          let merged = false;
+          for (const k of [
+            'prompt_tokens',
+            'input_tokens',
+            'cached_tokens',
+            'cache_read_input_tokens',
+            'cache_write_tokens',
+            'cache_creation_input_tokens',
+            'completion_tokens',
+            'output_tokens',
+            'reasoning_tokens',
+          ]) {
+            const val = teleNonNegInt(u[k]);
+            if (val !== null) {
+              target[k] = val;
+              merged = true;
+            }
+          }
+          if (typeof u.cost === 'number' && Number.isFinite(u.cost) && u.cost >= 0) {
+            target.cost = u.cost;
+            merged = true;
+          }
+          const pDet =
+            u.prompt_tokens_details && typeof u.prompt_tokens_details === 'object'
+              ? u.prompt_tokens_details
+              : u.input_tokens_details && typeof u.input_tokens_details === 'object'
+                ? u.input_tokens_details
+                : null;
+          if (pDet) {
+            for (const k of ['cached_tokens', 'cache_write_tokens']) {
+              const val = teleNonNegInt(pDet[k]);
+              if (val !== null) {
+                target.prompt_tokens_details = target.prompt_tokens_details || {};
+                target.prompt_tokens_details[k] = val;
+                merged = true;
+              }
+            }
+          }
+          const cDet =
+            u.completion_tokens_details && typeof u.completion_tokens_details === 'object'
+              ? u.completion_tokens_details
+              : u.output_tokens_details && typeof u.output_tokens_details === 'object'
+                ? u.output_tokens_details
+                : null;
+          if (cDet) {
+            const val = teleNonNegInt(cDet.reasoning_tokens);
+            if (val !== null) {
+              target.completion_tokens_details = target.completion_tokens_details || {};
+              target.completion_tokens_details.reasoning_tokens = val;
+              merged = true;
+            }
+          }
+          return merged;
+        };
+        const temp = {};
+        if (mergeOai(temp, usageObj)) {
+          oaiUsage = oaiUsage || {};
+          mergeOai(oaiUsage, usageObj);
+          format = 'openai';
+        }
       }
     }
   }
@@ -25042,11 +25440,13 @@ function createCacheTelemetry({
   let roomSeq = 0;
   const sessionNonce = hashText(`${nowFn()}:${Math.random()}`);
 
+  const PAIRED_HOOK_WINDOW_MS = 5000;
   const roomIds = new Map();
   const previousOutbound = new Map();
   const previousWire = new Map();
   const rebaseHistory = new Map();
   const pendingAttempts = new Map();
+  const recentResolvedScopes = new Map();
   const latestAttemptByScope = new Map();
   const lastOutboundByScope = new Map();
   const lastCompletedByScope = new Map();
@@ -26278,6 +26678,7 @@ function createCacheTelemetry({
         chatId: null,
         msgKey: null,
         loggedUnavailable: false,
+        coexistedConcurrentScope: false,
       };
       for (const form of teleOpenAIForms(snap, mergedSnap)) {
         const hash = teleSeqHash(form);
@@ -26286,6 +26687,13 @@ function createCacheTelemetry({
         }
       }
       setBounded(pendingAttempts, attempt.attempt, attempt, MAX_PENDING_ATTEMPTS);
+      if (countIndependentPendingScopes() > 1) {
+        for (const att of pendingAttempts.values()) {
+          if (!att.loggedUnavailable && !att.reentrantDivergent) {
+            att.coexistedConcurrentScope = true;
+          }
+        }
+      }
       if (!isReentrantDivergent) {
         latestAttemptByScope.set(scopeKey, attempt.attempt);
       }
@@ -26319,6 +26727,29 @@ function createCacheTelemetry({
   }
 
   let inFlightFinalizers = null;
+
+  function countIndependentPendingScopes() {
+    const scopes = new Set();
+    for (const att of pendingAttempts.values()) {
+      if (!att.loggedUnavailable && !att.reentrantDivergent) {
+        scopes.add(att.scopeKey);
+      }
+    }
+    return scopes.size;
+  }
+
+  function hasRecentOtherScopeResolution(targetScopeKey, signalTrigger, nowMs) {
+    for (const [scopeKey, info] of recentResolvedScopes.entries()) {
+      if (nowMs - info.atMs > PAIRED_HOOK_WINDOW_MS) {
+        recentResolvedScopes.delete(scopeKey);
+        continue;
+      }
+      if (scopeKey !== targetScopeKey && info.trigger !== signalTrigger) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   function pickFallbackPendingAttempt() {
     let newest = null;
@@ -26771,6 +27202,9 @@ function createCacheTelemetry({
           seenResponses.delete(key);
           markSeenKey(consumedResponses, key, MAX_CONSUMED_HARD_CAP);
           pendingAttempts.delete(att.attempt);
+          if (!att.reentrantDivergent) {
+            setBounded(recentResolvedScopes, att.scopeKey, { atMs: nowMs, trigger }, MAX_SCOPES);
+          }
           matchedCount += 1;
 
           const model = usage.model || wire.model || null;
@@ -27107,7 +27541,30 @@ function createCacheTelemetry({
       return;
     }
 
-    const timerKey = preferredScopeKey || (target ? target.scopeKey : 'global');
+    const signalTrigger = ['chat_output', 'after_request', 'script_output'].includes(opts?.trigger)
+      ? opts.trigger
+      : event
+        ? 'chat_output'
+        : initialDelayMs > 0
+          ? 'script_output'
+          : 'after_request';
+    const nowMs = nowFn();
+    const pendingScopeCount = countIndependentPendingScopes();
+    const fallbackCandidate =
+      !preferredScopeKey && pendingScopeCount === 1
+        ? target || pickFallbackPendingAttempt()
+        : null;
+    const ambiguousUnscoped =
+      !preferredScopeKey &&
+      (pendingScopeCount > 1 ||
+        Boolean(fallbackCandidate?.coexistedConcurrentScope) ||
+        Boolean(
+          fallbackCandidate &&
+            hasRecentOtherScopeResolution(fallbackCandidate.scopeKey, signalTrigger, nowMs)
+        ));
+    const allowFinalizeUnavailable = !ambiguousUnscoped;
+    const timerKey =
+      preferredScopeKey || (allowFinalizeUnavailable && target ? target.scopeKey : 'global');
     clearTimerForKey(timerKey);
     const delays =
       initialDelayMs > 0
@@ -27115,30 +27572,36 @@ function createCacheTelemetry({
         : DEFERRED_SCAN_DELAYS_MS;
 
     const epoch = configEpoch;
-    const watchedAttemptId =
-      target?.attempt ??
-      (!preferredScopeKey && pendingAttempts.size > 0
-        ? pickFallbackPendingAttempt()?.attempt ?? null
-        : null);
+    const watchedAttemptId = preferredScopeKey
+      ? target?.attempt ?? null
+      : allowFinalizeUnavailable
+        ? target?.attempt ??
+          (pendingAttempts.size > 0 ? pickFallbackPendingAttempt()?.attempt ?? null : null)
+        : null;
+    const trackedAttemptIds =
+      watchedAttemptId == null
+        ? [...pendingAttempts.values()]
+            .filter((att) => !att.loggedUnavailable)
+            .map((att) => att.attempt)
+        : null;
     const runStep = async (stepIdx) => {
       if (!isTelemetryActive() || epoch !== configEpoch) return;
       const isLast = stepIdx >= delays.length - 1;
       const res = await runScan({
         preferredScopeKey,
-        finalizeUnavailable: isLast,
+        finalizeUnavailable: isLast && allowFinalizeUnavailable,
         targetAttemptId: watchedAttemptId,
-        trigger: ['chat_output', 'after_request', 'script_output'].includes(opts?.trigger)
-          ? opts.trigger
-          : event
-            ? 'chat_output'
-            : initialDelayMs > 0
-              ? 'script_output'
-              : 'after_request',
+        trigger: signalTrigger,
       });
       const targetResolved =
         watchedAttemptId != null
           ? !pendingAttempts.has(watchedAttemptId)
-          : res.matched > 0 || pendingAttempts.size === 0;
+          : trackedAttemptIds
+            ? trackedAttemptIds.every((id) => {
+                const att = pendingAttempts.get(id);
+                return !att || att.loggedUnavailable;
+              })
+            : res.matched > 0 || pendingAttempts.size === 0;
       if (
         !isTelemetryActive() ||
         epoch !== configEpoch ||
@@ -27174,6 +27637,7 @@ function createCacheTelemetry({
       if (!masterEnabled) clearAllTimers();
       else clearScanTimers();
       pendingAttempts.clear();
+      recentResolvedScopes.clear();
       latestAttemptByScope.clear();
       previousWire.clear();
       lastCompletedByScope.clear();
@@ -27209,12 +27673,14 @@ function createCacheTelemetry({
       for (const [id, att] of pendingAttempts.entries()) {
         if (att.scopeKey === scopeKey) pendingAttempts.delete(id);
       }
+      recentResolvedScopes.delete(scopeKey);
       void storage?.deleteWireSnapshot?.(scopeKey).catch(() => {});
     } else {
       previousOutbound.clear();
       previousWire.clear();
       rebaseHistory.clear();
       pendingAttempts.clear();
+      recentResolvedScopes.clear();
       latestAttemptByScope.clear();
       lastOutboundByScope.clear();
       lastCompletedByScope.clear();
@@ -27251,6 +27717,7 @@ function createCacheTelemetry({
     rootDoc = null;
     domBadgeState.clear();
     pendingAttempts.clear();
+    recentResolvedScopes.clear();
     previousOutbound.clear();
     previousWire.clear();
     rebaseHistory.clear();

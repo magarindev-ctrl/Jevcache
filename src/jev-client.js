@@ -69,30 +69,58 @@ function classifyApiErrorCode(apiMsg) {
 
 function truncatePreview(text, maxChars) {
   const s = sanitizeSurrogates(text);
-  if (s.length <= maxChars) return s;
-  let head = Math.max(40, Math.floor(maxChars * 0.65));
+  const limit = Math.max(0, Math.floor(Number(maxChars) || 0));
+  if (s.length <= limit) return s;
+  const marker = limit >= 36 ? '\n...[truncated]...\n' : '...';
+  if (limit <= marker.length + 2) {
+    let end = limit;
+    if (end > 0 && end <= s.length) {
+      const lastCode = s.charCodeAt(end - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+    }
+    return s.slice(0, end);
+  }
+  const available = limit - marker.length;
+  let head =
+    limit >= 120
+      ? Math.max(40, Math.floor(available * 0.65))
+      : Math.max(1, Math.floor(available * 0.65));
+  if (head > available - 1) head = available - 1;
   if (head > 0 && head <= s.length) {
     const lastHeadCode = s.charCodeAt(head - 1);
     if (lastHeadCode >= 0xd800 && lastHeadCode <= 0xdbff) head -= 1;
   }
-  const tailLen = Math.max(20, maxChars - head - 18);
+  const tailLen = Math.max(1, available - head);
   let tailStart = Math.max(head, s.length - tailLen);
   if (tailStart > 0 && tailStart < s.length) {
     const firstTailCode = s.charCodeAt(tailStart);
     if (firstTailCode >= 0xdc00 && firstTailCode <= 0xdfff) tailStart += 1;
   }
-  return `${s.slice(0, head)}\n...[truncated]...\n${s.slice(tailStart)}`;
+  return `${s.slice(0, head)}${marker}${s.slice(tailStart)}`;
 }
 
-function serializeHunkForState(hunk, previewBudget, trajectory = null) {
+function serializeHunkForState(hunk, previewBudget, trajectory = null, opts = null) {
   const candidatesObj = {};
   const list = Array.isArray(hunk.candidates) ? hunk.candidates : [];
-  const candBudget = Math.max(160, Math.floor(previewBudget * 0.8));
+  const compactCandidates = Boolean(opts?.compactCandidates);
+  const dedupSameAsAfter = Boolean(opts?.dedupSameAsAfter || previewBudget < 200);
+  const candBudget =
+    previewBudget >= 200 && !compactCandidates
+      ? Math.max(160, Math.floor(previewBudget * 0.8))
+      : Math.max(48, Math.floor(previewBudget * 0.65));
+  const afterStr = hunk.afterText || '';
   for (const c of list) {
-    candidatesObj[c.level] = {
-      chars: c.text.length,
-      preview: truncatePreview(c.text, candBudget),
-    };
+    if (dedupSameAsAfter && afterStr.length > 0 && c.text === afterStr) {
+      candidatesObj[c.level] = {
+        chars: c.text.length,
+        sameAsAfter: true,
+      };
+    } else {
+      candidatesObj[c.level] = {
+        chars: c.text.length,
+        preview: truncatePreview(c.text, candBudget),
+      };
+    }
   }
   const historyObj = trajectory
     ? {
@@ -133,7 +161,7 @@ function serializeHunkForState(hunk, previewBudget, trajectory = null) {
 
 export function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = null) {
   const model = resolveModelSlug(settings);
-  const maxBytes = settings?.maxStateBytes || 28000;
+  const maxBytes = settings?.maxStateBytes || DEFAULT_SETTINGS.maxStateBytes;
 
   let previewBudget = 680;
   let state = null;
@@ -208,18 +236,46 @@ export function buildDecisionBatchPayload(hunks, settings, threeTurnProfile = nu
   const payload = { model, state, questions };
   const fits = () => utf8ByteLength(JSON.stringify(payload)) <= maxBytes;
 
-  // Keep the decision schema and changed text before spending bytes on context.
+  // Progressive degradation: keep changed text, hints and compact candidate excerpts as long as possible.
   delete state.promptStability3Turns;
   for (const h of state.hunks) {
     delete h.threeTurnHistory;
+  }
+  if (fits()) return payload;
+
+  for (const h of state.hunks) {
     delete h.contextBefore;
     delete h.contextAfter;
+  }
+  if (fits()) return payload;
+
+  // Stage 3: compact candidate excerpts (64 chars) + sameAsAfter dedup while retaining hints.
+  for (let i = 0; i < state.hunks.length; i++) {
+    const rawHunk = hunks[i];
+    const sHunk = state.hunks[i];
+    const list = Array.isArray(rawHunk?.candidates) ? rawHunk.candidates : [];
+    const afterStr = rawHunk?.afterText || '';
+    const compactCands = {};
+    for (const c of list) {
+      if (afterStr.length > 0 && c.text === afterStr) {
+        compactCands[c.level] = { chars: c.text.length, sameAsAfter: true };
+      } else {
+        compactCands[c.level] = { chars: c.text.length, preview: truncatePreview(c.text, 64) };
+      }
+    }
+    sHunk.candidates = compactCands;
+  }
+  if (fits()) return payload;
+
+  // Stage 4: drop hints.
+  for (const h of state.hunks) {
     delete h.hints;
   }
-  if (!fits()) {
-    for (const h of state.hunks) {
-      for (const c of Object.values(h.candidates)) delete c.preview;
-    }
+  if (fits()) return payload;
+
+  // Stage 5: drop candidate previews completely.
+  for (const h of state.hunks) {
+    for (const c of Object.values(h.candidates)) delete c.preview;
   }
   while (!fits()) {
     if (state.hunks.length <= 1) return null;

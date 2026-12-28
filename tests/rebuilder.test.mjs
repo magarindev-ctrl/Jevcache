@@ -18770,6 +18770,242 @@ test('B1: C008 cross-boundary sliding pin reconciliation preserves pins across f
   assert.equal(countStamped(baseReroll.messages), 2);
 });
 
+test('A3(a) e2e: mixed relocate+ignore under same <Inventory> tag preserves live gold balance through Turn 4 and Turn 5', async () => {
+  const sequences = [
+    { name: 'seq1', pairs: [[100, 1], [200, 2], [300, 3], [300, 4], [400, 4]], expectMixedTurns: [2, 3] },
+    { name: 'seq2', pairs: [[100, 1], [200, 1], [200, 2], [200, 3], [400, 3]], expectMixedTurns: [] },
+  ];
+
+  for (const { name, pairs, expectMixedTurns } of sequences) {
+    let state = null;
+    for (let turn = 1; turn <= pairs.length; turn++) {
+      const [gold, refresh] = pairs[turn - 1];
+      const ids = new Set(Array.from({ length: turn }, (_, i) => `m${i + 1}`));
+      const raw = [
+        { role: 'system', content: 'World rules and lore. '.repeat(120) },
+        {
+          role: 'system',
+          content: `<Inventory>\nGold: ${gold}\nCompass: equipped\nRefresh: 12:0${refresh}\n</Inventory>`,
+        },
+        ...Array.from({ length: turn - 1 }, (_, i) => [
+          { role: 'user', content: `Turn ${i + 1}`, memo: `m${i + 1}` },
+          { role: 'assistant', content: `Reply ${i + 1}`, memo: `a${i + 1}` },
+        ]).flat(),
+        { role: 'user', content: `Turn ${turn}`, memo: `m${turn}` },
+      ];
+      for (let i = 1; i < turn; i++) ids.add(`a${i}`);
+      const seenHunkCounts = [];
+      const jev = async ({ hunks }) => {
+        seenHunkCounts.push(hunks.length);
+        return {
+          ok: true,
+          callCount: 1,
+          decisions: hunks.map((h) => ({
+            hunkId: h.id,
+            action: (h.afterText || '').includes('Gold:') ? 'relocate_to_tail' : 'ignore_keep_frozen',
+            boundaryLevel: 'L0_line',
+            sourceCategory: 'status_tracker',
+            actionConfidence: 0.92,
+            boundaryConfidence: 0.92,
+            sourceConfidence: 0.92,
+            contradictionProb: 0.1,
+          })),
+          usage: { inputTokens: 50, costUsd: 0 },
+          latencyMs: 20,
+        };
+      };
+      const res = await processRequestTurn({
+        scopeKey: `a3-e2e-${name}`,
+        currRawMessages: raw,
+        prevScopeState: state,
+        chatMessageIds: ids,
+        settings: { ...DEFAULT_SETTINGS, enabled: true, blueprintReuseEnabled: true, apiProvider: 'openrouter' },
+        apiKey: 'sk-or-v1-a3e2ekey1234567890',
+        evaluateJevFn: jev,
+        nowMs: turn * 10_000,
+      });
+      state = res.nextScopeState;
+      if (expectMixedTurns.includes(turn)) {
+        assert.deepEqual(seenHunkCounts, [2], `${name} turn ${turn} must evaluate 2 separate hunks`);
+      }
+      if (turn === 5) {
+        const joined = res.messages.map((m) => String(m.content || '')).join('\n');
+        assert.ok(joined.includes(`Gold: ${gold}`), `${name} Turn 5 must still include live Gold: ${gold}`);
+      }
+    }
+  }
+});
+
+test('A4: sliding-window assembly preserves rescued and disambiguated anon#N anchor positions across insert modes', async () => {
+  const ids = new Set(Array.from({ length: 12 }, (_, i) => `m${i}`));
+  const jev = async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+      sourceCategory: 'status_tracker',
+      actionConfidence: 0.92,
+      boundaryConfidence: 0.92,
+      sourceConfidence: 0.92,
+    })),
+    usage: { inputTokens: 30, costUsd: 0 },
+    latencyMs: 15,
+  });
+  const m = (n, anon = false) => ({
+    role: n % 2 ? 'assistant' : 'user',
+    ...(anon ? { removable: true } : { memo: `m${n}` }),
+    content: n % 2 ? `assistant ${n}` : 'go next',
+  });
+  const pre = (t) => [
+    { role: 'system', content: 'World setting. '.repeat(150) },
+    { role: 'system', content: `<TurnMeta>\nDay: ${t}\n</TurnMeta>` },
+  ];
+
+  for (const insertPosition of ['before_last_user', 'append_last_user', 'after_last_user']) {
+    for (const kind of ['rescued', 'repeated']) {
+      const anon = kind === 'repeated';
+      const chatMeta = { lastActiveUserData: 'go next', lastActiveUserChatId: 'm6' };
+      const settings = {
+        ...DEFAULT_SETTINGS,
+        enabled: true,
+        apiProvider: 'openrouter',
+        insertPosition,
+      };
+      const r1 = await processRequestTurn({
+        scopeKey: `a4-${insertPosition}-${kind}`,
+        currRawMessages: [...pre(1), m(1), m(2, anon), m(3), m(4, anon)],
+        prevScopeState: null,
+        chatMessageIds: ids,
+        chatMeta: null,
+        settings,
+        apiKey: 'sk-or-v1-a4testkey1234567890',
+        evaluateJevFn: jev,
+        nowMs: 1000,
+      });
+      const activeUserMsg =
+        kind === 'rescued'
+          ? { role: 'user', content: 'go next' }
+          : m(6, true);
+      const curr = [...pre(2), m(3), m(4, anon), m(5), activeUserMsg];
+      const r2 = await processRequestTurn({
+        scopeKey: `a4-${insertPosition}-${kind}`,
+        currRawMessages: curr,
+        prevScopeState: r1.nextScopeState,
+        chatMessageIds: ids,
+        chatMeta,
+        settings,
+        apiKey: 'sk-or-v1-a4testkey1234567890',
+        evaluateJevFn: jev,
+        nowMs: 2000,
+      });
+      assert.equal(r2.reason, 'jev_relocated_sliding_window');
+      const deltaIndices = r2.messages
+        .map((msg, idx) => (msg.name === DELTA_MSG_NAME ? idx : -1))
+        .filter((idx) => idx >= 0);
+      const lastUserIdx = r2.messages.map((msg) => msg.role).lastIndexOf('user');
+      if (insertPosition === 'before_last_user') {
+        assert.equal(deltaIndices.length, 1, `${kind}/${insertPosition}: expected single delta`);
+        assert.equal(r2.messages.at(-1).content, 'go next', `${kind}/before_last_user: active user must stay last`);
+        assert.equal(deltaIndices[0], lastUserIdx - 1, `${kind}/before_last_user: delta must sit immediately before active user`);
+      } else if (insertPosition === 'append_last_user') {
+        assert.equal(deltaIndices.length, 0, `${kind}/append_last_user: delta must merge into active user`);
+        assert.ok(String(r2.messages[lastUserIdx].content).includes('Day: 2'), `${kind}/append_last_user: merged delta expected`);
+      } else {
+        assert.equal(deltaIndices.length, 1, `${kind}/after_last_user: expected single delta`);
+        assert.equal(deltaIndices[0], r2.messages.length - 1, `${kind}/after_last_user: delta must sit after active user`);
+      }
+    }
+  }
+});
+
+test('A4-M2: sliding repeated anon user turns preserve chronological delta order (Day 2 -> Day 3) across all insert modes', async () => {
+  const ids = new Set(Array.from({ length: 20 }, (_, i) => `m${i}`));
+  const jev = async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h) => ({
+      hunkId: h.id,
+      action: 'relocate_to_tail',
+      boundaryLevel: h.candidates?.[0]?.level || 'L0_line',
+      sourceCategory: 'status_tracker',
+      actionConfidence: 0.92,
+      boundaryConfidence: 0.92,
+      sourceConfidence: 0.92,
+    })),
+    usage: { inputTokens: 30, costUsd: 0 },
+    latencyMs: 15,
+  });
+  const m = (n) => ({
+    role: n % 2 ? 'assistant' : 'user',
+    ...(n % 2 ? { memo: `m${n}` } : { removable: true }),
+    content: n % 2 ? `assistant ${n}` : 'go next',
+  });
+  const pre = (day) => [
+    { role: 'system', content: 'World setting. '.repeat(150) },
+    { role: 'system', content: `<TurnMeta>\nDay: ${day}\n</TurnMeta>` },
+  ];
+
+  for (const insertPosition of ['before_last_user', 'append_last_user', 'after_last_user']) {
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      apiProvider: 'openrouter',
+      insertPosition,
+    };
+    const r1 = await processRequestTurn({
+      scopeKey: `a4-m2-${insertPosition}`,
+      currRawMessages: [...pre(1), m(1), m(2)],
+      prevScopeState: null,
+      chatMessageIds: ids,
+      settings,
+      apiKey: 'sk-or-v1-a4m2key1234567890',
+      evaluateJevFn: jev,
+      nowMs: 1000,
+    });
+    const r2 = await processRequestTurn({
+      scopeKey: `a4-m2-${insertPosition}`,
+      currRawMessages: [...pre(2), m(1), m(2), m(3), m(4)],
+      prevScopeState: r1.nextScopeState,
+      chatMessageIds: ids,
+      settings,
+      apiKey: 'sk-or-v1-a4m2key1234567890',
+      evaluateJevFn: jev,
+      nowMs: 2000,
+    });
+    assert.equal(r2.outcome, 'relocated', insertPosition);
+    const r3 = await processRequestTurn({
+      scopeKey: `a4-m2-${insertPosition}`,
+      currRawMessages: [...pre(3), m(1), m(2), m(3), m(4), m(5), m(6)],
+      prevScopeState: r2.nextScopeState,
+      chatMessageIds: ids,
+      settings,
+      apiKey: 'sk-or-v1-a4m2key1234567890',
+      evaluateJevFn: jev,
+      nowMs: 3000,
+    });
+    assert.equal(r3.outcome, 'relocated', insertPosition);
+    const r4 = await processRequestTurn({
+      scopeKey: `a4-m2-${insertPosition}`,
+      currRawMessages: [...pre(3), m(3), m(4), m(5), m(6), m(7), m(8)],
+      prevScopeState: r3.nextScopeState,
+      chatMessageIds: ids,
+      settings,
+      apiKey: 'sk-or-v1-a4m2key1234567890',
+      evaluateJevFn: jev,
+      nowMs: 4000,
+    });
+    assert.equal(r4.reason, 'sliding_window_prechat_match', insertPosition);
+    const joined = r4.messages.map((msg) => String(msg.content || '')).join('\n');
+    const idx2 = joined.indexOf('Day: 2');
+    const idx3 = joined.indexOf('Day: 3');
+    assert.ok(idx2 >= 0, `${insertPosition}: Day 2 must remain emitted`);
+    assert.ok(idx3 >= 0, `${insertPosition}: Day 3 must remain emitted`);
+    assert.ok(idx2 < idx3, `${insertPosition}: Day 2 must precede Day 3 (got ${idx2} vs ${idx3})`);
+  }
+});
+
 
 
 

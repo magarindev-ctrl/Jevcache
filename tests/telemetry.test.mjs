@@ -2746,16 +2746,16 @@ test('v0.7.0-B1: signalOutput pins targetAttemptId, shares scanInFlight finalize
     afterCD.some((e) => e.event === 'response.cache_usage' && e.details.attempt === attC.attempt && e.details.evidence === 'unavailable')
   );
 
-  // Unscoped multi-pending pins .at(-1) at schedule time so a newer send is NOT finalized.
+  // Unscoped multi-pending with independent concurrent rooms must NOT prematurely finalize newest room F or newer room G.
   const msgsE = [sys('Room E sys'), usr('Hello from Room E')];
   const msgsF = [sys('Room F sys'), usr('Hello from Room F')];
   const msgsG = [sys('Room G sys'), usr('Hello from Room G')];
-  tele.observeOutbound({ scopeKey: 'char:e:chat:1', messages: msgsE });
+  const attE = tele.observeOutbound({ scopeKey: 'char:e:chat:1', messages: msgsE });
   const attF = tele.observeOutbound({ scopeKey: 'char:f:chat:1', messages: msgsF });
   scheduled.length = 0;
-  // Unscoped output fires when E and F are pending -> pins F (.at(-1)).
+  // Unscoped output fires when E and F are both pending -> ambiguous, must not declare either unavailable.
   tele.signalOutput(null, 600, { trigger: 'script_output' });
-  // Newer request G starts before F's scan timer runs.
+  // Newer request G starts before timer runs.
   const attG = tele.observeOutbound({ scopeKey: 'char:g:chat:1', messages: msgsG });
   while (scheduled.length > 0) {
     const next = scheduled.shift();
@@ -2765,8 +2765,12 @@ test('v0.7.0-B1: signalOutput pins targetAttemptId, shares scanInFlight finalize
   await tele.waitForIdle();
   const afterEFG = await storage.getLogs();
   assert.ok(
-    afterEFG.some((e) => e.event === 'response.cache_usage' && e.details.attempt === attF.attempt && e.details.evidence === 'unavailable'),
-    'pinned .at(-1) attempt F must be finalized'
+    !afterEFG.some((e) => e.event === 'response.cache_usage' && e.details.attempt === attE.attempt && e.details.evidence === 'unavailable'),
+    'ambiguous unscoped output must not finalize pending room E'
+  );
+  assert.ok(
+    !afterEFG.some((e) => e.event === 'response.cache_usage' && e.details.attempt === attF.attempt && e.details.evidence === 'unavailable'),
+    'ambiguous unscoped output must not prematurely finalize concurrent room F'
   );
   assert.ok(
     !afterEFG.some((e) => e.event === 'response.cache_usage' && e.details.attempt === attG.attempt),
@@ -3131,24 +3135,23 @@ test('v0.7.1: pendingDiag records zero-PII counts, shapes, claimed/ambiguous, an
   // 1. Ambiguous 2-msg OpenAI exact match still counts exact and ambiguous; out-of-window adds shape only.
   {
     const { logs, tele, messages, latest } = await matchFixture(t);
-    tele.observeOutbound({ scopeKey: 'char:c:chat:other-room', messages });
     logs.push(
       { body: { messages }, timestamp: 50000, response: 'Streamed Fetch' },
-      { body: { messages: [sys('stale-sys'.repeat(4)), usr('stale-usr'.repeat(4))] }, timestamp: 40000, response: 'Streamed Fetch' },
-      { body: { messages: [sys('s3'.repeat(12)), usr('u3'.repeat(12)), bot('a3'.repeat(12))] }, timestamp: 50000, response: 'Streamed Fetch' },
+      { body: { messages }, timestamp: 50000, response: 'Streamed Fetch' },
+      { body: { messages: [sys('s3'.repeat(12)), usr('u3'.repeat(12)), bot('a3'.repeat(12))] }, timestamp: 40000, response: 'Streamed Fetch' },
       { body: { messages: [usr('extra-fourth-shape'.repeat(3))] }, timestamp: 40000, response: 'Streamed Fetch' }
     );
     const scan = await tele.scanNow();
     assert.equal(scan.matched, 0);
-    // Finalize attempt 2 (other-room) with no preferred scope so ambiguity persists.
+    // Single pending room with two identical pending responses preserves ambiguity and finalizes cleanly.
     tele.signalOutput(null, 0, { trigger: 'after_request' });
     const d = await latest();
     assert.equal(d.reason, 'no_matching_fetch_log');
     assert.deepEqual(d.matchDiag.pendingDiag, {
       timePass: 2,
-      exact: 1,
+      exact: 2,
       maxOverlap: 2,
-      ambiguous: 1,
+      ambiguous: 2,
       shapes: [
         ['openai', 2, 1],
         ['openai', 2, 1],
@@ -3210,7 +3213,7 @@ test('v0.7.1: pendingDiag records zero-PII counts, shapes, claimed/ambiguous, an
     tele.signalOutput({ char: { chaId: 'c' }, chat: { id: 'room-b' } });
     await latest();
     logs[0] = { body: { messages: [usr('unrelated-after-claim'.repeat(2))] }, timestamp: 40000, response: 'Streamed Fetch' };
-    tele.signalOutput(null, 0, { trigger: 'after_request' });
+    tele.signalOutput({ char: { chaId: 'c' }, chat: { id: 'room-a' } });
     const d = await latest();
     assert.equal(d.attempt, a.attempt);
     assert.equal(d.reason, 'no_matching_fetch_log');
@@ -6422,4 +6425,313 @@ test('R2 m3: late older telemetry does not overwrite newer lastServer* stats whi
   assert.equal(st.lastServerUnavailableReason, null);
 
   await tele.dispose();
+});
+
+test('A5: parseServerUsage merges streaming chunks without clobbering valid counters with null or empty {}', () => {
+  // Anthropic message_start (30 + 70 cached) + message_delta (null cached, output 20)
+  const anthSse = [
+    { type: 'message_start', message: { model: 'claude-sonnet-4-5', usage: { input_tokens: 30, cache_read_input_tokens: 70 } } },
+    { type: 'message_delta', usage: { output_tokens: 20, cache_read_input_tokens: null, input_tokens: null } },
+  ]
+    .map((x) => `data: ${JSON.stringify(x)}\n\n`)
+    .join('');
+  const anth = parseServerUsage(anthSse);
+  assert.equal(anth.evidence, 'reported');
+  assert.equal(anth.promptTokens, 100);
+  assert.equal(anth.cachedTokens, 70);
+  assert.equal(anth.completionTokens, 20);
+
+  // OpenAI valid chunk + trailing empty {} + trailing completion-only chunk
+  const oaiSse = [
+    { model: 'google/gemini-4-carbon', usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 70 } } },
+    { model: 'google/gemini-4-carbon', usage: {} },
+    { model: 'google/gemini-4-carbon', usage: { completion_tokens: 25, prompt_tokens_details: { cached_tokens: null } } },
+  ]
+    .map((x) => `data: ${JSON.stringify(x)}\n\n`)
+    .join('');
+  const oai = parseServerUsage(oaiSse);
+  assert.equal(oai.evidence, 'reported');
+  assert.equal(oai.promptTokens, 100);
+  assert.equal(oai.cachedTokens, 70);
+  assert.equal(oai.completionTokens, 25);
+
+  // Gemini valid usageMetadata + trailing empty {}
+  const gemSse = [
+    { modelVersion: 'gemini-4-carbon', usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 70 } },
+    { usageMetadata: {} },
+  ]
+    .map((x) => `data: ${JSON.stringify(x)}\n\n`)
+    .join('');
+  const gem = parseServerUsage(gemSse);
+  assert.equal(gem.evidence, 'reported');
+  assert.equal(gem.promptTokens, 100);
+  assert.equal(gem.cachedTokens, 70);
+
+  // Explicit 0 cached tokens is preserved; absent cached tokens stays unavailable (cached_tokens_missing)
+  const zeroSse = [
+    { type: 'message_start', message: { usage: { input_tokens: 100, cache_read_input_tokens: 0 } } },
+    { type: 'message_delta', usage: { output_tokens: 10, cache_read_input_tokens: null } },
+  ]
+    .map((x) => `data: ${JSON.stringify(x)}\n\n`)
+    .join('');
+  const zero = parseServerUsage(zeroSse);
+  assert.equal(zero.evidence, 'reported');
+  assert.equal(zero.cachedTokens, 0);
+
+  const absent = parseServerUsage(JSON.stringify({ usage: { prompt_tokens: 100, completion_tokens: 10 } }));
+  assert.equal(absent.evidence, 'unavailable');
+  assert.equal(absent.reason, 'cached_tokens_missing');
+
+  // Partial camelCase metadata.usage chunks merge independently in either order
+  const camelForward = [
+    { metadata: { usage: { inputTokens: 30 } } },
+    { metadata: { usage: { cacheReadInputTokens: 70, outputTokens: 20 } } },
+  ]
+    .map((x) => `data: ${JSON.stringify(x)}\n\n`)
+    .join('');
+  const cf = parseServerUsage(camelForward);
+  assert.equal(cf.evidence, 'reported');
+  assert.equal(cf.promptTokens, 100);
+  assert.equal(cf.cachedTokens, 70);
+  assert.equal(cf.hitPct, 70);
+  assert.equal(cf.completionTokens, 20);
+
+  const camelReverse = [
+    { metadata: { usage: { outputTokens: 20 } } },
+    { metadata: { usage: { inputTokens: 30, cacheReadInputTokens: 70 } } },
+  ]
+    .map((x) => `data: ${JSON.stringify(x)}\n\n`)
+    .join('');
+  const cr = parseServerUsage(camelReverse);
+  assert.equal(cr.evidence, 'reported');
+  assert.equal(cr.promptTokens, 100);
+  assert.equal(cr.cachedTokens, 70);
+  assert.equal(cr.hitPct, 70);
+  assert.equal(cr.completionTokens, 20);
+
+  // OpenAI-compatible partial usage chunks carrying cache_read_input_tokens alias stay openai
+  const oaiAlias1 = [
+    { usage: { prompt_tokens: 100, cache_read_input_tokens: 70 } },
+    { usage: { completion_tokens: 20, cache_read_input_tokens: null } },
+  ]
+    .map((x) => `data: ${JSON.stringify(x)}\n\n`)
+    .join('');
+  const oa1 = parseServerUsage(oaiAlias1);
+  assert.equal(oa1.format, 'openai');
+  assert.equal(oa1.evidence, 'reported');
+  assert.equal(oa1.hitPct, 70);
+  assert.equal(oa1.completionTokens, 20);
+
+  const oaiAlias2 = [
+    { usage: { prompt_tokens: 100 } },
+    { usage: { completion_tokens: 20, cache_read_input_tokens: 70 } },
+  ]
+    .map((x) => `data: ${JSON.stringify(x)}\n\n`)
+    .join('');
+  const oa2 = parseServerUsage(oaiAlias2);
+  assert.equal(oa2.format, 'openai');
+  assert.equal(oa2.evidence, 'reported');
+  assert.equal(oa2.hitPct, 70);
+  assert.equal(oa2.completionTokens, 20);
+});
+
+test('A6: paired hooks and coalesced unscoped callbacks preserve Room B snapshot and auto-collect Room B', async () => {
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  const { createStorage } = await import('../src/storage.js');
+
+  const msgs = (tag) => [
+    { role: 'system', content: `Room ${tag} settings` },
+    { role: 'user', content: `Hello from room ${tag}` },
+  ];
+  const makeRecord = (tag, pending = false) => ({
+    status: 200,
+    timestamp: 50000,
+    body: JSON.stringify({ messages: msgs(tag) }),
+    response: pending
+      ? 'Streamed Fetch'
+      : JSON.stringify({
+          id: tag,
+          usage: {
+            prompt_tokens: 100,
+            prompt_tokens_details: { cached_tokens: tag === 'A' ? 70 : 90 },
+          },
+        }),
+  });
+
+  const makeHarness = async () => {
+    const logs = [];
+    const deletedSnapshots = [];
+    const queued = new Map();
+    const storage = createStorage({});
+    const origDelete = storage.deleteWireSnapshot.bind(storage);
+    storage.deleteWireSnapshot = async (key) => {
+      deletedSnapshots.push(key);
+      await origDelete(key);
+    };
+    await storage.saveWireSnapshot('room-B', {
+      throughUpdatedAt: '2026-12-27T08:30:00.000Z',
+      snap: [{ role: 'system', fp: 'test', tok: 30, len: 100 }],
+    });
+    let now = 50000;
+    let id = 0;
+    const tele = createCacheTelemetry({
+      api: { getFetchLogs: async () => logs },
+      storage,
+      nowFn: () => now,
+      scheduleFn: (fn, ms) => {
+        queued.set(++id, { fn, ms });
+        return id;
+      },
+      clearTimerFn: (key) => queued.delete(key),
+    });
+    await tele.requestPermission();
+    const idle = async () => {
+      await tele.waitForIdle();
+      await new Promise((r) => setImmediate(r));
+    };
+    const drain = async () => {
+      while (queued.size > 0) {
+        const [key, { fn, ms }] = queued.entries().next().value;
+        queued.delete(key);
+        now += ms;
+        await fn();
+        await idle();
+      }
+    };
+    const attA = tele.observeOutbound({
+      scopeKey: 'room-A',
+      messages: msgs('A'),
+      scopeStateUpdatedAt: '2026-12-27T08:31:00.000Z',
+    });
+    const attB = tele.observeOutbound({
+      scopeKey: 'room-B',
+      messages: msgs('B'),
+      scopeStateUpdatedAt: '2026-12-27T08:31:00.000Z',
+    });
+    logs.push(makeRecord('B', true), makeRecord('A', false));
+    return {
+      logs,
+      deletedSnapshots,
+      storage,
+      tele,
+      attA,
+      attB,
+      advance: (ms) => {
+        now += ms;
+      },
+      idle,
+      drain,
+    };
+  };
+
+  // 1) Paired hooks: unscoped after_request matches A -> trailing unscoped script_output must NOT finalize B
+  {
+    const h = await makeHarness();
+    h.tele.signalOutput(null, 0, { trigger: 'after_request' });
+    await h.idle();
+    h.advance(100);
+    h.tele.signalOutput(null, 600, { trigger: 'script_output' });
+    await h.drain();
+    const entries = await h.storage.getLogs();
+    assert.ok(
+      entries.some((l) => l.event === 'response.cache_usage' && l.details.attempt === h.attA.attempt && l.details.evidence === 'reported')
+    );
+    assert.ok(
+      !entries.some((l) => l.event === 'response.cache_usage' && l.details.attempt === h.attB.attempt && l.details.evidence === 'unavailable')
+    );
+    assert.equal(h.deletedSnapshots.includes('room-B'), false);
+    assert.ok((await h.storage.getWireSnapshot('room-B')) !== null);
+    assert.equal((await h.storage.getStats()).lastServerEvidence, 'reported');
+    await h.tele.dispose();
+  }
+
+  // 2) Paired hooks: scoped chat_output matches A -> trailing unscoped after_request must NOT finalize B
+  {
+    const logs = [];
+    const deletedSnapshots = [];
+    const queued = new Map();
+    const storage = createStorage({});
+    const origDelete = storage.deleteWireSnapshot.bind(storage);
+    storage.deleteWireSnapshot = async (key) => {
+      deletedSnapshots.push(key);
+      await origDelete(key);
+    };
+    await storage.saveWireSnapshot('char:b:chat:1', {
+      throughUpdatedAt: '2026-12-27T08:30:00.000Z',
+      snap: [{ role: 'system', fp: 'test', tok: 30, len: 100 }],
+    });
+    let now = 50000;
+    let id = 0;
+    const tele = createCacheTelemetry({
+      api: { getFetchLogs: async () => logs },
+      storage,
+      nowFn: () => now,
+      scheduleFn: (fn, ms) => {
+        queued.set(++id, { fn, ms });
+        return id;
+      },
+      clearTimerFn: (key) => queued.delete(key),
+    });
+    await tele.requestPermission();
+    const idle = async () => {
+      await tele.waitForIdle();
+      await new Promise((r) => setImmediate(r));
+    };
+    const drain = async () => {
+      while (queued.size > 0) {
+        const [key, { fn, ms }] = queued.entries().next().value;
+        queued.delete(key);
+        now += ms;
+        await fn();
+        await idle();
+      }
+    };
+    const attA = tele.observeOutbound({
+      scopeKey: 'char:a:chat:1',
+      messages: msgs('A'),
+      scopeStateUpdatedAt: '2026-12-27T08:31:00.000Z',
+    });
+    const attB = tele.observeOutbound({
+      scopeKey: 'char:b:chat:1',
+      messages: msgs('B'),
+      scopeStateUpdatedAt: '2026-12-27T08:31:00.000Z',
+    });
+    logs.push(makeRecord('B', true), makeRecord('A', false));
+    tele.signalOutput({ char: { chaId: 'a' }, chat: { id: '1' } }, 0, { trigger: 'chat_output' });
+    await idle();
+    now += 50;
+    tele.signalOutput(null, 0, { trigger: 'after_request' });
+    await drain();
+    const entries = await storage.getLogs();
+    assert.ok(
+      entries.some((l) => l.event === 'response.cache_usage' && l.details.attempt === attA.attempt && l.details.evidence === 'reported')
+    );
+    assert.ok(
+      !entries.some((l) => l.event === 'response.cache_usage' && l.details.attempt === attB.attempt && l.details.evidence === 'unavailable')
+    );
+    assert.equal(deletedSnapshots.includes('char:b:chat:1'), false);
+    assert.ok((await storage.getWireSnapshot('char:b:chat:1')) !== null);
+    await tele.dispose();
+  }
+
+  // 3) Coalesced overlapping unscoped callbacks (m1): A matches immediately, B completes 200ms later via timer (no manual scanNow!)
+  {
+    const h = await makeHarness();
+    h.tele.signalOutput(null, 0, { trigger: 'after_request' });
+    h.tele.signalOutput(null, 0, { trigger: 'after_request' });
+    await h.idle();
+    h.advance(200);
+    h.logs[0] = makeRecord('B', false);
+    await h.drain();
+    const entries = await h.storage.getLogs();
+    assert.ok(
+      entries.some((l) => l.event === 'response.cache_usage' && l.details.attempt === h.attA.attempt && l.details.hitPct === 70),
+      'Room A must report 70%'
+    );
+    assert.ok(
+      entries.some((l) => l.event === 'response.cache_usage' && l.details.attempt === h.attB.attempt && l.details.hitPct === 90),
+      'Room B must be auto-collected with 90% by scheduled retry timer'
+    );
+    await h.tele.dispose();
+  }
 });

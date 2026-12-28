@@ -2586,7 +2586,7 @@ export function detectReroll(messages, prevScopeState, chatMessageIds, chatMeta 
   return { isReroll: false, sameUserContent: false };
 }
 
-function buildDisambiguatedEntries(rawMessages, part) {
+export function buildDisambiguatedEntries(rawMessages, part) {
   const seenCounts = new Map();
   return part.chatIndices.map((idx) => {
     const m = rawMessages[idx];

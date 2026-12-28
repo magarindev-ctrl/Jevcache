@@ -385,3 +385,227 @@ test('v0.7.0-H5+H6: computeSlotKey uses shifted-<offset> and :removed suffix, an
   assert.equal(mLegacyRemoved.reusedDecisionsByIndex.size, 1);
   assert.equal(mLegacyRemoved.hunksNeedingJev.length, 0);
 });
+
+test('A3: same-slot multi-hunk aggregation prevents ignore overwrites, invalidates conflicts, and guards ignore size drift', () => {
+  const mkHunk = (id, delta = 'Gold: 100', overrides = {}) => ({
+    id,
+    changeKind: 'modified',
+    messageIndex: 1,
+    role: 'system',
+    hints: { enclosingTag: 'Inventory' },
+    prefixShare: 0.002,
+    beforeText: 'old',
+    afterText: delta,
+    candidates: [{ level: 'L0_line', text: delta }],
+    ...overrides,
+  });
+  const h1 = mkHunk('inv_0', 'Gold: 200');
+  const h2 = mkHunk('inv_1', 'Refreshed: 12:01');
+  const trajs = {
+    inv_0: { observedInRecentTurns: 3 },
+    inv_1: { observedInRecentTurns: 3 },
+  };
+  const slotKey = computeSlotKey(h1);
+  assert.equal(slotKey, computeSlotKey(h2));
+
+  // Mixed [relocate_to_tail, ignore_keep_frozen] in both orders must NOT persist ignore or relocate
+  for (const decs of [
+    [
+      { action: 'relocate_to_tail', boundaryLevel: 'L0_line', sourceCategory: 'status_tracker', actionConfidence: 0.92 },
+      { action: 'ignore_keep_frozen', boundaryLevel: 'L0_line', sourceCategory: 'status_tracker', actionConfidence: 0.95 },
+    ],
+    [
+      { action: 'ignore_keep_frozen', boundaryLevel: 'L0_line', sourceCategory: 'status_tracker', actionConfidence: 0.95 },
+      { action: 'relocate_to_tail', boundaryLevel: 'L0_line', sourceCategory: 'status_tracker', actionConfidence: 0.92 },
+    ],
+  ]) {
+    const bp = updateBlueprint({
+      prevBlueprint: createEmptyBlueprint('a3-mix'),
+      epochId: 'a3-mix',
+      hunks: [h1, h2],
+      decisions: decs,
+      windowTurns: 3,
+      hunkTrajectories: trajs,
+    });
+    assert.equal(bp.slots[slotKey], undefined, 'mixed same-slot decisions must not persist a rule');
+  }
+
+  // Conflicting mixed evidence invalidates an existing confirmed ignore rule
+  const confirmedIgnoreBp = createEmptyBlueprint('a3-inv');
+  confirmedIgnoreBp.slots[slotKey] = {
+    slotKey,
+    action: 'ignore_keep_frozen',
+    boundaryLevel: 'L0_line',
+    sourceCategory: 'status_tracker',
+    confidence: 0.95,
+    learnedFromTurns: 3,
+    isRemoved: false,
+    typicalDeltaChars: 40,
+    hitCount: 2,
+    lastSeenAtMs: 1000,
+  };
+  // Legacy persisted ignore rule with >1 current-turn hunks in same slot must force Jev re-eval
+  const legacyMatch = matchHunksAgainstBlueprint([h1, h2], confirmedIgnoreBp, DEFAULT_SETTINGS);
+  assert.equal(legacyMatch.reusedDecisionsByIndex.size, 0);
+  assert.equal(legacyMatch.hunksNeedingJev.length, 2);
+
+  const invalidated = updateBlueprint({
+    prevBlueprint: confirmedIgnoreBp,
+    epochId: 'a3-inv',
+    hunks: [h1, h2],
+    decisions: [
+      { action: 'relocate_to_tail', boundaryLevel: 'L0_line', sourceCategory: 'status_tracker', actionConfidence: 0.9 },
+      { action: 'ignore_keep_frozen', boundaryLevel: 'L0_line', sourceCategory: 'status_tracker', actionConfidence: 0.95 },
+    ],
+    windowTurns: 3,
+    hunkTrajectories: trajs,
+  });
+  assert.equal(invalidated.slots[slotKey], undefined);
+
+  // Unanimous multi-hunk group learns once per turn with min confidence and max contradiction
+  const unanimous = updateBlueprint({
+    prevBlueprint: createEmptyBlueprint('a3-uni'),
+    epochId: 'a3-uni',
+    hunks: [h1, h2],
+    decisions: [
+      { action: 'relocate_to_tail', boundaryLevel: 'L0_line', sourceCategory: 'status_tracker', actionConfidence: 0.95, contradictionProb: 0.1 },
+      { action: 'relocate_to_tail', boundaryLevel: 'L0_line', sourceCategory: 'status_tracker', actionConfidence: 0.72, contradictionProb: 0.4 },
+    ],
+    windowTurns: 2,
+    hunkTrajectories: { inv_0: { observedInRecentTurns: 2 }, inv_1: { observedInRecentTurns: 2 } },
+  });
+  assert.equal(unanimous.slots[slotKey].action, 'relocate_to_tail');
+  assert.equal(unanimous.slots[slotKey].confidence, 0.72);
+  assert.equal(unanimous.slots[slotKey].contradictionProb, 0.4);
+  assert.equal(unanimous.slots[slotKey].learnedFromTurns, 2);
+
+  // Overflow fallback mixed with real Jev must not confirm a rule
+  const overflowMixed = updateBlueprint({
+    prevBlueprint: createEmptyBlueprint('a3-ovf'),
+    epochId: 'a3-ovf',
+    hunks: [h1, h2],
+    decisions: [
+      { action: 'relocate_to_tail', boundaryLevel: 'L0_line', sourceCategory: 'status_tracker', actionConfidence: 0.9 },
+      { action: 'relocate_to_tail', boundaryLevel: 'L0_line', sourceCategory: 'other_dynamic', actionConfidence: 0.5, overflowFallback: true },
+    ],
+    windowTurns: 3,
+    hunkTrajectories: trajs,
+  });
+  assert.equal(overflowMixed.slots[slotKey], undefined);
+
+  // A3(b): ignore_keep_frozen re-verifies on deltaChars > baseline*4 && deltaChars >= 1200,
+  // and anomalous reuse does not drift typicalDeltaChars upward
+  const bigIgnoreHunk = mkHunk('inv_big', 'x'.repeat(1300), { prefixShare: 0.008 });
+  const bigIgnoreMatch = matchHunksAgainstBlueprint([bigIgnoreHunk], confirmedIgnoreBp, DEFAULT_SETTINGS);
+  assert.equal(bigIgnoreMatch.reusedDecisionsByIndex.size, 0);
+  assert.equal(bigIgnoreMatch.hunksNeedingJev.length, 1);
+
+  const reuseBp = createEmptyBlueprint('a3-drift');
+  reuseBp.slots[slotKey] = {
+    slotKey,
+    action: 'relocate_to_tail',
+    boundaryLevel: 'L0_line',
+    sourceCategory: 'status_tracker',
+    confidence: 0.95,
+    learnedFromTurns: 3,
+    isRemoved: false,
+    typicalDeltaChars: 100,
+    hitCount: 0,
+    lastSeenAtMs: 1000,
+  };
+  const afterDrift = updateBlueprint({
+    prevBlueprint: reuseBp,
+    epochId: 'a3-drift',
+    hunks: [mkHunk('inv_d', 'y'.repeat(1500))],
+    decisions: [{ action: 'relocate_to_tail', boundaryLevel: 'L0_line', sourceCategory: 'status_tracker', actionConfidence: 0.95, fromBlueprint: true }],
+    windowTurns: 4,
+    nowMs: 2000,
+  });
+  assert.equal(afterDrift.slots[slotKey].typicalDeltaChars, 100, 'anomalous reuse must not drift typicalDeltaChars upward');
+  assert.equal(afterDrift.slots[slotKey].hitCount, 1);
+
+  // M1: mixed invalidation blocks stale observations from accelerating ignore_keep_frozen confirmation
+  const afterMixedIgnore1 = updateBlueprint({
+    prevBlueprint: invalidated,
+    epochId: 'a3-inv',
+    hunks: [h2],
+    decisions: [
+      { action: 'ignore_keep_frozen', boundaryLevel: 'L0_line', sourceCategory: 'status_tracker', actionConfidence: 0.95 },
+    ],
+    windowTurns: 3,
+    hunkTrajectories: { inv_1: { observedInRecentTurns: 3 } },
+    nowMs: 3000,
+  });
+  assert.equal(afterMixedIgnore1.slots[slotKey].learnedFromTurns, 1);
+  assert.equal(afterMixedIgnore1.invalidatedSlots?.[slotKey]?.blockIgnoreReuse, true);
+  assert.equal(matchHunksAgainstBlueprint([h2], afterMixedIgnore1, DEFAULT_SETTINGS).reusedDecisionsByIndex.size, 0);
+
+  let afterMixedIgnore = afterMixedIgnore1;
+  for (let i = 0; i < 3; i++) {
+    afterMixedIgnore = updateBlueprint({
+      prevBlueprint: afterMixedIgnore,
+      epochId: 'a3-inv',
+      hunks: [h2],
+      decisions: [
+        { action: 'ignore_keep_frozen', boundaryLevel: 'L0_line', sourceCategory: 'status_tracker', actionConfidence: 0.95 },
+      ],
+      windowTurns: 3,
+      hunkTrajectories: { inv_1: { observedInRecentTurns: 3 } },
+      nowMs: 4000 + i * 1000,
+    });
+  }
+  assert.ok(afterMixedIgnore.slots[slotKey].learnedFromTurns <= 2);
+  assert.equal(matchHunksAgainstBlueprint([h2], afterMixedIgnore, DEFAULT_SETTINGS).reusedDecisionsByIndex.size, 0);
+
+  // M1: rule flip relocate_to_tail -> ignore_keep_frozen stays unconfirmed even with observedInRecentTurns=3
+  const flippedToIgnore1 = updateBlueprint({
+    prevBlueprint: reuseBp,
+    epochId: 'a3-drift',
+    hunks: [h2],
+    decisions: [
+      { action: 'ignore_keep_frozen', boundaryLevel: 'L0_line', sourceCategory: 'status_tracker', actionConfidence: 0.95 },
+    ],
+    windowTurns: 3,
+    hunkTrajectories: { inv_1: { observedInRecentTurns: 3 } },
+    nowMs: 3000,
+  });
+  assert.equal(flippedToIgnore1.slots[slotKey].learnedFromTurns, 1);
+  const flippedToIgnore2 = updateBlueprint({
+    prevBlueprint: flippedToIgnore1,
+    epochId: 'a3-drift',
+    hunks: [h2],
+    decisions: [
+      { action: 'ignore_keep_frozen', boundaryLevel: 'L0_line', sourceCategory: 'status_tracker', actionConfidence: 0.95 },
+    ],
+    windowTurns: 3,
+    hunkTrajectories: { inv_1: { observedInRecentTurns: 3 } },
+    nowMs: 4000,
+  });
+  assert.ok(flippedToIgnore2.slots[slotKey].learnedFromTurns <= 2);
+  assert.equal(matchHunksAgainstBlueprint([h2], flippedToIgnore2, DEFAULT_SETTINGS).reusedDecisionsByIndex.size, 0);
+
+  // M1: rule flip within relocate_to_tail (L0_line -> L2_section) re-learns strictly 1 -> 2 -> 3 and clears guard
+  const flipBoundaryHunk = mkHunk('inv_b', 'Gold: 300', {
+    candidates: [
+      { level: 'L0_line', text: 'Gold: 300' },
+      { level: 'L2_section', text: '<Inventory>\nGold: 300\n</Inventory>' },
+    ],
+  });
+  let flipBoundaryBp = reuseBp;
+  for (const expectedTurns of [1, 2, 3]) {
+    flipBoundaryBp = updateBlueprint({
+      prevBlueprint: flipBoundaryBp,
+      epochId: 'a3-drift',
+      hunks: [flipBoundaryHunk],
+      decisions: [
+        { action: 'relocate_to_tail', boundaryLevel: 'L2_section', sourceCategory: 'status_tracker', actionConfidence: 0.95 },
+      ],
+      windowTurns: 3,
+      hunkTrajectories: { inv_b: { observedInRecentTurns: 3 } },
+      nowMs: 5000 + expectedTurns * 1000,
+    });
+    assert.equal(flipBoundaryBp.slots[slotKey].learnedFromTurns, expectedTurns);
+  }
+  assert.equal(flipBoundaryBp.invalidatedSlots, undefined);
+  assert.equal(matchHunksAgainstBlueprint([flipBoundaryHunk], flipBoundaryBp, DEFAULT_SETTINGS).reusedDecisionsByIndex.size, 1);
+});

@@ -7,6 +7,7 @@ import {
   TYPESAFE_SYSTEMONE_URL,
   hasUsableProviderConfig,
   normalizeCustomApiUrl,
+  normalizeSettings,
   resolveApiEndpoint,
   resolveModelSlug,
   utf8ByteLength,
@@ -1598,6 +1599,107 @@ test('v0.7.25-B2: all Jev client entry points default to 10000ms and testJevConn
     });
     assert.deepEqual(recordedTimeouts, [expected], `provider=${provider} timeoutMs=${timeoutMs}`);
   }
+});
+
+test('A2: Korean 10-hunk 24KB batch degrades progressively, retaining hints and compact previews', () => {
+  const beforeText = '마을의 지형과 현재 자원 수량, 탐사단원 체력과 장비 정보. '.repeat(10);
+  const afterText = beforeText.replace('마을', '왕국');
+  const hunks = Array.from({ length: 10 }, (_, i) => ({
+    id: `msg_0_hunk_${i}`,
+    messageIndex: 0,
+    role: 'system',
+    changeKind: 'modified',
+    prefixShare: 0.002,
+    beforeText,
+    afterText,
+    contextBefore: beforeText,
+    contextAfter: afterText,
+    hints: { enclosingHeading: '상태창' },
+    candidates: ['L0_line', 'L1_paragraph', 'L2_section'].map((level, j) => ({
+      level,
+      text: afterText.repeat(j + 1),
+    })),
+  }));
+  const profile = {
+    windowTurns: 3,
+    stabilityMap: [],
+    hunkTrajectories: Object.fromEntries(
+      hunks.map((h) => [
+        h.id,
+        { slotKey: `system:0:##상태창`, observedInRecentTurns: 3, recentTransitions: [{ before: beforeText, after: afterText }] },
+      ])
+    ),
+  };
+  const payload = buildDecisionBatchPayload(hunks, { ...DEFAULT_SETTINGS }, profile);
+  const bytes = utf8ByteLength(JSON.stringify(payload));
+  assert.ok(bytes <= DEFAULT_SETTINGS.maxStateBytes, `expected <= 24000 bytes, got ${bytes}`);
+  assert.equal(payload.state.hunks.length, 10);
+  const h0 = payload.state.hunks[0];
+  assert.ok(h0.hints?.enclosingHeading === '상태창', 'Stage 3 should retain hints before stripping them');
+  assert.equal(h0.candidates.L0_line.sameAsAfter, true, 'identical L0 candidate should deduplicate via sameAsAfter');
+  assert.ok(typeof h0.candidates.L1_paragraph.preview === 'string' && h0.candidates.L1_paragraph.preview.length > 0, 'compact candidate preview must be retained');
+  assert.ok(typeof h0.candidates.L2_section.preview === 'string' && h0.candidates.L2_section.preview.length > 0);
+  assert.equal(payload.state.promptStability3Turns, undefined);
+  assert.equal(h0.threeTurnHistory, undefined);
+
+  // Incomplete settings without maxStateBytes must default to DEFAULT_SETTINGS.maxStateBytes (24000)
+  const payloadIncomplete = buildDecisionBatchPayload(hunks, { apiProvider: 'openrouter' }, profile);
+  assert.ok(utf8ByteLength(JSON.stringify(payloadIncomplete)) <= 24000);
+
+  // Widened 12-hunk Korean batch directly exercises Stage 3 with true <= 64-char compact previews
+  const hunks12 = Array.from({ length: 12 }, (_, i) => ({
+    ...hunks[0],
+    id: `msg_0_hunk_${i}`,
+  }));
+  const profile12 = {
+    windowTurns: 3,
+    stabilityMap: [],
+    hunkTrajectories: Object.fromEntries(
+      hunks12.map((h) => [
+        h.id,
+        { slotKey: `system:0:##상태창`, observedInRecentTurns: 3, recentTransitions: [{ before: beforeText, after: afterText }] },
+      ])
+    ),
+  };
+  const payload12 = buildDecisionBatchPayload(hunks12, { ...DEFAULT_SETTINGS }, profile12);
+  const bytes12 = utf8ByteLength(JSON.stringify(payload12));
+  assert.ok(bytes12 <= 24000, `expected 12-hunk payload <= 24000 bytes, got ${bytes12}`);
+  assert.equal(payload12.state.hunks.length, 12);
+  const h12 = payload12.state.hunks[0];
+  assert.equal(h12.candidates.L0_line.sameAsAfter, true);
+  assert.ok(
+    typeof h12.candidates.L1_paragraph.preview === 'string' &&
+      h12.candidates.L1_paragraph.preview.length > 0 &&
+      h12.candidates.L1_paragraph.preview.length <= 64,
+    `Stage 3 L1 preview must be 1..64 chars, got ${h12.candidates.L1_paragraph.preview?.length}`
+  );
+  assert.ok(
+    typeof h12.candidates.L2_section.preview === 'string' &&
+      h12.candidates.L2_section.preview.length > 0 &&
+      h12.candidates.L2_section.preview.length <= 64,
+    `Stage 3 L2 preview must be 1..64 chars, got ${h12.candidates.L2_section.preview?.length}`
+  );
+});
+
+test('A9: normalizeSettings recovers defaults on null/blank numeric fields while preserving explicit 0', () => {
+  for (const blank of [null, '', '   ']) {
+    const out = normalizeSettings({
+      maxDeltaTokens: blank,
+      maxFrozenTurns: blank,
+      implicitTtlSeconds: blank,
+      maxChangeRatio: blank,
+      actionConfidenceThreshold: blank,
+      maxStateBytes: blank,
+    });
+    assert.equal(out.maxDeltaTokens, DEFAULT_SETTINGS.maxDeltaTokens);
+    assert.equal(out.maxFrozenTurns, DEFAULT_SETTINGS.maxFrozenTurns);
+    assert.equal(out.implicitTtlSeconds, DEFAULT_SETTINGS.implicitTtlSeconds);
+    assert.equal(out.maxChangeRatio, DEFAULT_SETTINGS.maxChangeRatio);
+    assert.equal(out.actionConfidenceThreshold, DEFAULT_SETTINGS.actionConfidenceThreshold);
+    assert.equal(out.maxStateBytes, DEFAULT_SETTINGS.maxStateBytes);
+  }
+  assert.equal(normalizeSettings({ implicitTtlSeconds: 0 }).implicitTtlSeconds, 0);
+  assert.equal(normalizeSettings({ implicitTtlSeconds: '0' }).implicitTtlSeconds, 0);
 });
 
 

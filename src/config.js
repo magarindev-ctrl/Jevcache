@@ -176,6 +176,9 @@ export const RECOMMENDED_300K_SETTINGS = Object.freeze({
 });
 
 function clampNumber(value, fallback, min, max, integer = false) {
+  if (value == null || (typeof value === 'string' && value.trim() === '')) {
+    return fallback;
+  }
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
   const clamped = Math.min(max, Math.max(min, n));
