@@ -860,7 +860,11 @@ export function createJevcacheController(api, options = {}) {
         ) {
           st.fastPathSkips += 1;
         }
-        if (result.summary?.blueprintReusedCount > 0 && result.summary?.jevEvaluatedCount === 0) {
+        if (
+          calls === 0 &&
+          result.summary?.blueprintReusedCount > 0 &&
+          result.summary?.jevEvaluatedCount === 0
+        ) {
           st.blueprintReuseHits = (st.blueprintReuseHits || 0) + 1;
         }
         if (result.prefixPreserved) {

@@ -6735,3 +6735,296 @@ test('A6: paired hooks and coalesced unscoped callbacks preserve Room B snapshot
     await h.tele.dispose();
   }
 });
+
+test('C1: completed ambiguous response watermark prevents stale cascade and misattribution while preserving original contenders', async (t) => {
+  const { createStorage } = await import('../src/storage.js');
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+
+  const tail = Array.from({ length: 6 }, (_, i) =>
+    (i % 2 === 0 ? bot : usr)(`Shared anchor turn ${i} wording preserved across retries.`)
+  );
+  const mainPrompt = [sys('Base room prompt. '.repeat(200)), ...tail];
+  const makeGeminiWire = (id, cached, { editFirstTail = true, sysOverride = null } = {}) => {
+    const bodyTail = tail.map((m, i) =>
+      i === 0 && editFirstTail ? { ...m, content: `Edited: ${m.content}` } : m
+    );
+    return {
+      body: {
+        systemInstruction: { parts: [{ text: sysOverride ?? mainPrompt[0].content }] },
+        contents: [usr('start'), ...bodyTail].map((m) => ({
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: m.content }],
+        })),
+      },
+      // Intentionally omit timestamp to reproduce retained fetch entries without usable timestamps.
+      response: {
+        responseId: `wm-res-${id}`,
+        modelVersion: 'gemini-helium',
+        usageMetadata: { promptTokenCount: 5000, cachedContentTokenCount: cached },
+      },
+    };
+  };
+  const makeVariant = (extra) => [sys(`${extra} ${mainPrompt[0].content}`), ...tail];
+
+  const makeHarness = async () => {
+    let time = Date.parse('2026-12-28T09:10:00.000Z');
+    const logs = [];
+    const queued = [];
+    const storage = createStorage({ getLocalPluginStorage: async () => makeMapDriver(new Map()) });
+    const tele = createCacheTelemetry({
+      api: { getFetchLogs: async () => logs },
+      storage,
+      nowFn: () => time,
+      scheduleFn: (fn) => {
+        queued.push(fn);
+        return queued.length;
+      },
+      clearTimerFn: () => {},
+    });
+    t.after(() => tele.dispose());
+    tele.configure({ serverCacheTelemetry: true, showResponseBadge: true, debugLogging: true });
+    await tele.requestPermission();
+    const scanFinalize = async () => {
+      tele.signalOutput(null, 0, { trigger: 'after_request' });
+      await tele.waitForIdle();
+      await new Promise((r) => setImmediate(r));
+      while (queued.length) {
+        await queued.shift()();
+        await tele.waitForIdle();
+        await new Promise((r) => setImmediate(r));
+      }
+    };
+    const usageLogs = async () =>
+      (await storage.getLogs()).filter((l) => l.event === 'response.cache_usage').map((l) => l.details);
+    return {
+      logs,
+      tele,
+      storage,
+      scanFinalize,
+      usageLogs,
+      setTime: (iso) => {
+        time = Date.parse(iso);
+      },
+    };
+  };
+
+  // Case 1: Fresh response for subsequent retry matches cleanly instead of cascading ambiguous
+  // once the earlier divergent sibling expires past ATTEMPT_TTL_MS.
+  {
+    const h = await makeHarness();
+    h.setTime('2026-12-28T09:10:18.000Z');
+    h.tele.observeOutbound({ scopeKey: 'wm-r1', messages: mainPrompt, outcome: 'fast_path_replay' });
+    h.setTime('2026-12-28T09:10:20.000Z');
+    h.tele.observeOutbound({ scopeKey: 'wm-r1', messages: makeVariant('Extra context '.repeat(35)), outcome: 'reentrant_own_output_sealed' });
+    h.setTime('2026-12-28T09:10:57.000Z');
+    const att65 = h.tele.observeOutbound({ scopeKey: 'wm-r1', messages: mainPrompt, outcome: 'fast_path_replay' }).attempt;
+    h.setTime('2026-12-28T09:12:03.000Z');
+    h.logs.unshift(makeGeminiWire(65, 1065));
+    await h.scanFinalize();
+
+    // Advance past the divergent sibling's 10-min TTL; stale ambiguous wire 65 must not block att68's fresh wire.
+    h.setTime('2026-12-28T09:20:30.000Z');
+    const att68 = h.tele.observeOutbound({ scopeKey: 'wm-r1', messages: mainPrompt, outcome: 'fast_path_replay' }).attempt;
+    h.setTime('2026-12-28T09:21:15.000Z');
+    h.logs.unshift(makeGeminiWire(68, 1068));
+    await h.scanFinalize();
+
+    const u = await h.usageLogs();
+    const u65 = u.find((d) => d.attempt === att65);
+    const u68 = u.find((d) => d.attempt === att68);
+    assert.equal(u65.reason, 'ambiguous');
+    assert.equal(u68.evidence, 'reported');
+    assert.equal(u68.cachedTokens, 1068);
+  }
+
+  // Case 2: Original contenders age out; stale ambiguous response must NOT misattribute or appear in timePass.
+  {
+    const h = await makeHarness();
+    h.setTime('2026-12-28T09:10:00.000Z');
+    h.tele.observeOutbound({ scopeKey: 'wm-r2', messages: mainPrompt, outcome: 'relocated' });
+    h.setTime('2026-12-28T09:10:03.000Z');
+    h.tele.observeOutbound({ scopeKey: 'wm-r2', messages: makeVariant('Variant A '.repeat(35)), outcome: 'reentrant_own_output_sealed' });
+    h.setTime('2026-12-28T09:11:00.000Z');
+    h.logs.unshift(makeGeminiWire(1, 2222));
+    assert.equal((await h.tele.scanNow()).reason, 'ambiguous');
+
+    // Advance past ATTEMPT_TTL_MS so original contenders expire, then issue a new retry with no fresh wire.
+    h.setTime('2026-12-28T09:25:00.000Z');
+    const attLater = h.tele.observeOutbound({ scopeKey: 'wm-r2', messages: mainPrompt, outcome: 'fast_path_replay' }).attempt;
+    h.setTime('2026-12-28T09:26:00.000Z');
+    await h.scanFinalize();
+
+    const u = await h.usageLogs();
+    const later = u.find((d) => d.attempt === attLater);
+    assert.equal(later.evidence, 'unavailable');
+    assert.equal(later.reason, 'no_matching_fetch_log');
+    assert.equal(later.matchDiag.timePass, 0);
+    assert.equal((await h.storage.getStats()).serverUsageCount, 0);
+  }
+
+  // Case 3: Original contender retains late exact match resolution even after watermark is recorded.
+  {
+    const h = await makeHarness();
+    h.setTime('2026-12-28T09:10:00.000Z');
+    const origA = h.tele.observeOutbound({ scopeKey: 'wm-r3', messages: mainPrompt, outcome: 'relocated' }).attempt;
+    h.setTime('2026-12-28T09:10:02.000Z');
+    h.tele.observeOutbound({ scopeKey: 'wm-r3', messages: makeVariant('Variant B '.repeat(35)), outcome: 'reentrant_own_output_sealed' });
+    h.setTime('2026-12-28T09:10:30.000Z');
+    h.logs.unshift(makeGeminiWire(10, 3333, { editFirstTail: false, sysOverride: mainPrompt[0].content }));
+    // Create an ambiguous 5-anchor entry first alongside exact competition:
+    h.logs.unshift(makeGeminiWire(11, 4444, { editFirstTail: true }));
+    const scan1 = await h.tele.scanNow();
+    assert.equal(scan1.matched, 1, 'exact match resolves origA');
+    const u = await h.usageLogs();
+    assert.equal(u.find((d) => d.attempt === origA)?.cachedTokens, 3333);
+
+    // Late exact response for an original contender that stayed unresolved under watermark still resolves.
+    const h2 = await makeHarness();
+    h2.setTime('2026-12-28T09:10:00.000Z');
+    h2.tele.observeOutbound({ scopeKey: 'wm-r4', messages: mainPrompt, outcome: 'relocated' });
+    h2.setTime('2026-12-28T09:10:02.000Z');
+    const varAtt = h2.tele.observeOutbound({ scopeKey: 'wm-r4', messages: makeVariant('Variant C '.repeat(35)), outcome: 'reentrant_own_output_sealed' }).attempt;
+    h2.setTime('2026-12-28T09:10:30.000Z');
+    h2.logs.unshift(makeGeminiWire(20, 5555));
+    assert.equal((await h2.tele.scanNow()).reason, 'ambiguous');
+    // Original contender varAtt's exact match arrives later and clears cleanly.
+    h2.logs.unshift(makeGeminiWire(21, 6666, { editFirstTail: false, sysOverride: makeVariant('Variant C '.repeat(35))[0].content }));
+    assert.equal((await h2.tele.scanNow()).matched, 1);
+    assert.equal((await h2.usageLogs()).find((d) => d.attempt === varAtt)?.cachedTokens, 6666);
+  }
+});
+
+test('C2: scan-wide ambiguity does not contaminate unrelated continuation attempt or suppress its latest unavailable stat', async (t) => {
+  const { createStorage } = await import('../src/storage.js');
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+
+  const tail = Array.from({ length: 6 }, (_, i) =>
+    (i % 2 === 0 ? bot : usr)(`Anchor line ${i} shared between competing attempts.`)
+  );
+  const sysMsg = sys('System instructions for room C2. '.repeat(200));
+  const mainPrompt = [sysMsg, ...tail];
+  const variant = [sys(`Different prefix. ${'X'.repeat(300)} ${sysMsg.content}`), ...tail];
+  const wire = {
+    body: {
+      systemInstruction: { parts: [{ text: sysMsg.content }] },
+      contents: [usr('start'), ...tail.map((m, i) => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: i === 0 ? `Prefaced: ${m.content}` : m.content }],
+      }))],
+    },
+    response: {
+      responseId: 'c2-ambig-res',
+      modelVersion: 'gemini-helium',
+      usageMetadata: { promptTokenCount: 4000, cachedContentTokenCount: 2500 },
+    },
+  };
+
+  let time = 100_000;
+  const logs = [];
+  const queued = [];
+  const storage = createStorage({ getLocalPluginStorage: async () => makeMapDriver(new Map()) });
+  const tele = createCacheTelemetry({
+    api: { getFetchLogs: async () => logs },
+    storage,
+    nowFn: () => time,
+    scheduleFn: (fn) => {
+      queued.push(fn);
+      return queued.length;
+    },
+    clearTimerFn: () => {},
+  });
+  t.after(() => tele.dispose());
+  tele.configure({ serverCacheTelemetry: true, showResponseBadge: true, debugLogging: true });
+  await tele.requestPermission();
+
+  const scanFinalize = async () => {
+    tele.signalOutput(null, 0, { trigger: 'after_request' });
+    await tele.waitForIdle();
+    await new Promise((r) => setImmediate(r));
+    while (queued.length) {
+      await queued.shift()();
+      await tele.waitForIdle();
+      await new Promise((r) => setImmediate(r));
+    }
+  };
+
+  tele.observeOutbound({ scopeKey: 'c2-room', messages: mainPrompt, outcome: 'baseline_created' });
+  time += 2_000;
+  tele.observeOutbound({ scopeKey: 'c2-room', messages: variant, outcome: 'reentrant_own_output_sealed' });
+
+  // Unrelated continuation shares only 1 anchor (< 2 required for fallback) during the same scan
+  // in which the earlier pair ties on `wire`.
+  time += 30_000;
+  const contAtt = tele.observeOutbound({
+    scopeKey: 'c2-room',
+    messages: [
+      sysMsg,
+      ...tail.map((m, i) => (i === 5 ? m : { ...m, content: `Unique continuation segment ${i}` })),
+    ],
+    outcome: 'continue_transient',
+  }).attempt;
+  time += 30_000;
+  logs.unshift(wire);
+  assert.equal((await tele.scanNow()).reason, 'ambiguous');
+  await scanFinalize();
+
+  const usage = (await storage.getLogs()).filter((l) => l.event === 'response.cache_usage').map((l) => l.details);
+  const contLog = usage.find((d) => d.attempt === contAtt);
+  assert.equal(contLog.evidence, 'unavailable');
+  assert.equal(contLog.reason, 'no_matching_fetch_log');
+  assert.equal(contLog.matchDiag.maxOverlap, 1);
+
+  const stats = await storage.getStats();
+  assert.equal(stats.lastServerEvidence, 'unavailable');
+  assert.equal(stats.lastServerUnavailableReason, 'no_matching_fetch_log');
+});
+
+test('C4: near-all-empty fetch windows (19/20 with 1 other) classify as fetch_body_unavailable while mixed windows stay no_matching_fetch_log', async (t) => {
+  const mkEmpty = (n) =>
+    Array.from({ length: n }, (_, i) => ({
+      url: `https://generativelanguage.googleapis.com/v1beta/models/gemini:streamGenerateContent?i=${i}`,
+      body: '',
+      response: 'Streamed Fetch',
+    }));
+  const mkOther = (n) =>
+    Array.from({ length: n }, (_, i) => ({
+      url: `https://proxy.example/aux/${i}`,
+      body: JSON.stringify({ ping: i }),
+      response: '{}',
+    }));
+  const mkInput = (n) =>
+    Array.from({ length: n }, (_, i) => ({
+      url: `https://proxy.example/v1/responses/${i}`,
+      body: { input: `plain-${i}` },
+    }));
+
+  // 1) 19 empty (url + response) + 1 other (total 20, parsedWire 0) -> fetch_body_unavailable
+  {
+    const { logs, tele, latest } = await matchFixture(t);
+    logs.push(...mkEmpty(19), ...mkOther(1));
+    assert.equal((await tele.scanNow()).reason, 'fetch_body_unavailable');
+    tele.signalOutput(null, 0, { trigger: 'after_request' });
+    const d = await latest();
+    assert.equal(d.reason, 'fetch_body_unavailable');
+    assert.equal(d.matchDiag.unparsed.empty, 19);
+    assert.equal(d.matchDiag.unparsed.other, 1);
+    assert.equal(d.matchDiag.unparsed.total, 20);
+  }
+
+  // 2) Mixed windows stay no_matching_fetch_log: 13 empty + 4 input + 1 other; 6 empty + 11 other + 1 input; 19 empty missing response
+  for (const entries of [
+    [...mkEmpty(13), ...mkInput(4), ...mkOther(1)],
+    [...mkEmpty(6), ...mkOther(11), ...mkInput(1)],
+    [
+      ...mkEmpty(18),
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini:generateContent', body: '' },
+      ...mkOther(1),
+    ],
+  ]) {
+    const { logs, tele, latest } = await matchFixture(t);
+    logs.push(...entries);
+    assert.equal((await tele.scanNow()).reason, 'no_matching_fetch_log');
+    tele.signalOutput(null, 0, { trigger: 'after_request' });
+    assert.equal((await latest()).reason, 'no_matching_fetch_log');
+  }
+});

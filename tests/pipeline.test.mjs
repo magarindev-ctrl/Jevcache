@@ -1349,4 +1349,139 @@ test('v0.7.5-P1: controller shares 401 cooldown across rooms with original deadl
   assert.equal(uploadCalls, uploadsBeforeCustom, 'low-prefix missing_custom_config must NOT trigger auto-upload');
 });
 
+test('C5: blueprintReuseHits does not increment when blueprint reuse still runs a tail_refinement Jev call', async () => {
+  let jevHttpCalls = 0;
+  let refinementCalls = 0;
+  const mockFetch = async (_url, opts) => {
+    jevHttpCalls += 1;
+    const payload = JSON.parse(opts.body);
+    const questionKeys = Object.keys(payload.questions || {});
+    const isRefinement = questionKeys.some((k) => k.endsWith('_refine'));
+    if (isRefinement) {
+      refinementCalls += 1;
+      const answers = {};
+      for (const k of questionKeys) {
+        if (k.endsWith('_refine')) {
+          answers[k] = { type: 'choice', choice: 'keep_selected', confidence: 0.9 };
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            id: `gen-ref-${jevHttpCalls}`,
+            model: 'typesafe/jev-1.14-20261201',
+            answers,
+            usage: { input_tokens: 400, output_tokens: 20, cost: 0.00001 },
+          });
+        },
+      };
+    }
+
+    const answers = {};
+    for (const k of questionKeys) {
+      if (k.endsWith('_action')) answers[k] = { type: 'choice', choice: 'relocate_to_tail', confidence: 0.96 };
+      else if (k.endsWith('_boundary')) answers[k] = { type: 'choice', choice: 'L2_section', confidence: 0.93 };
+      else if (k.endsWith('_source')) answers[k] = { type: 'choice', choice: 'status_tracker', confidence: 0.95 };
+      else if (k.endsWith('_contradiction')) answers[k] = { type: 'noul', noul: 0.1 };
+      else if (k.endsWith('_priority')) answers[k] = { type: 'score', score: 1.8 };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          id: `gen-dec-c5-${jevHttpCalls}`,
+          model: 'typesafe/jev-1.14-20261201',
+          answers,
+          usage: { input_tokens: 700, output_tokens: 40, cost: 0.0000294 },
+        });
+      },
+    };
+  };
+
+  const api = createMockRisuApi({ nativeFetch: mockFetch });
+  api.getCharacter = async () => ({
+    chaId: 'char-c5',
+    name: 'C5Bot',
+    chats: [
+      {
+        id: 'chat-c5',
+        message: [
+          { chatId: 'u1', role: 'user', data: '1' },
+          { chatId: 'a1', role: 'char', data: '1r' },
+          { chatId: 'u2', role: 'user', data: '2' },
+          { chatId: 'a2', role: 'char', data: '2r' },
+          { chatId: 'u3', role: 'user', data: '3' },
+          { chatId: 'a3', role: 'char', data: '3r' },
+          { chatId: 'u4', role: 'user', data: '4' },
+        ],
+      },
+    ],
+  });
+
+  let clock = 10_000;
+  const ctrl = createJevcacheController(api, { nowFn: () => clock });
+  await ctrl.saveApiKey('sk-or-v1-c5testsecret999');
+  const curSettings = await ctrl.getSettings();
+  await ctrl.saveSettings({
+    ...curSettings,
+    adaptiveTailRefinement: true,
+    maxDeltaTokens: 1500,
+    debugLogging: true,
+  });
+
+  const sysBase = 'You are C5Bot. Keep story coherent across turns.\n'.repeat(20);
+  const tracker = (hp, q) =>
+    `<Status>\nHP: ${hp}\n${'Status detail line '.repeat(25)}\n</Status>\n<Quest>\nStep: ${q}\n${'Quest detail line '.repeat(25)}\n</Quest>`;
+
+  const turn1 = [
+    { role: 'system', content: `${sysBase}${tracker(100, 1)}` },
+    { role: 'user', memo: 'u1', content: '1' },
+  ];
+  await ctrl.handleBeforeRequest(turn1, 'model');
+
+  clock += 5000;
+  const turn2 = [
+    { role: 'system', content: `${sysBase}${tracker(90, 2)}` },
+    { role: 'user', memo: 'u1', content: '1' },
+    { role: 'assistant', memo: 'a1', content: '1r' },
+    { role: 'user', memo: 'u2', content: '2' },
+  ];
+  await ctrl.handleBeforeRequest(turn2, 'model');
+
+  clock += 5000;
+  const turn3 = [
+    { role: 'system', content: `${sysBase}${tracker(80, 3)}` },
+    ...turn2.slice(1),
+    { role: 'assistant', memo: 'a2', content: '2r' },
+    { role: 'user', memo: 'u3', content: '3' },
+  ];
+  await ctrl.handleBeforeRequest(turn3, 'model');
+
+  const refBefore = refinementCalls;
+  const statsBefore = await ctrl.getStats();
+  clock += 5000;
+  const turn4 = [
+    { role: 'system', content: `${sysBase}${tracker(70, 4)}` },
+    ...turn3.slice(1),
+    { role: 'assistant', memo: 'a3', content: '3r' },
+    { role: 'user', memo: 'u4', content: '4' },
+  ];
+  await ctrl.handleBeforeRequest(turn4, 'model');
+
+  const logs = await ctrl.getLogs();
+  const lastLog = logs.find((l) => l.event === 'request.relocated');
+  assert.ok(lastLog?.details?.summary?.blueprintReusedCount > 0, 'turn 4 should reuse learned blueprint slots');
+  assert.equal(lastLog?.details?.summary?.jevEvaluatedCount, 0, 'turn 4 should skip diff evaluation');
+  assert.ok(refinementCalls > refBefore, 'turn 4 should trigger tail_refinement');
+  const statsAfter = await ctrl.getStats();
+  assert.equal(
+    statsAfter.blueprintReuseHits,
+    statsBefore.blueprintReuseHits,
+    'blueprintReuseHits must NOT increment when tail_refinement made a Jev call'
+  );
+});
+
 

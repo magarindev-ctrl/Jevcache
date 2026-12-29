@@ -1348,6 +1348,7 @@ export function createCacheTelemetry({
   const lastCompletedByScope = new Map();
   const seenResponses = new Map();
   const consumedResponses = new Map();
+  const ambiguousWatermarks = new Map();
   const timers = new Set();
   const timerByKey = new Map();
   const domBadgeState = new Map();
@@ -2118,6 +2119,12 @@ export function createCacheTelemetry({
   const withinAttemptTime = (att, ts) =>
     ts === null || (ts >= att.startedAt - 5_000 && ts <= att.startedAt + ATTEMPT_TTL_MS);
 
+  const withinAmbiguousWatermark = (att, key) => {
+    if (!key) return true;
+    const maxAttempt = ambiguousWatermarks.get(key);
+    return maxAttempt === undefined || att.attempt <= maxAttempt;
+  };
+
   const matchesExact = (att, format, wireSeqHash, wireMergedHash) =>
     att.seqHash === wireSeqHash ||
     att.mergedSeqHash === wireMergedHash ||
@@ -2128,6 +2135,7 @@ export function createCacheTelemetry({
     const remainingAttempts = new Map(pendingAttempts);
     const assigned = new Map();
     const ambiguousEntries = new Set();
+    const ambiguousAttemptIds = new Set();
     let sawAmbiguous = false;
 
     // Pass 1: exact / collapsed-exact matches ALWAYS beat anchored fallbacks.
@@ -2136,6 +2144,7 @@ export function createCacheTelemetry({
       const cand = wireEntries[i];
       const matches = [...remainingAttempts.values()].filter(
         (att) =>
+          withinAmbiguousWatermark(att, cand.key) &&
           withinAttemptTime(att, cand.ts) &&
           matchesExact(att, cand.wire.format, cand.wireSeqHash, cand.wireMergedHash)
       );
@@ -2153,7 +2162,10 @@ export function createCacheTelemetry({
         if (!chosen) {
           sawAmbiguous = true;
           ambiguousEntries.add(i);
-          for (const m of matches) remainingAttempts.delete(m.attempt);
+          for (const m of matches) {
+            ambiguousAttemptIds.add(m.attempt);
+            remainingAttempts.delete(m.attempt);
+          }
           continue;
         }
         // Keep retries visible to competing exact responses until Pass 1 finishes.
@@ -2175,6 +2187,7 @@ export function createCacheTelemetry({
         assigned.set(list[0].idx, list[0].att);
       } else {
         sawAmbiguous = true;
+        ambiguousAttemptIds.add(attId);
         for (const item of list) ambiguousEntries.add(item.idx);
       }
     }
@@ -2208,6 +2221,7 @@ export function createCacheTelemetry({
 
       const scored = [];
       for (const att of remainingAttempts.values()) {
+        if (!withinAmbiguousWatermark(att, cand.key)) continue;
         if (!withinAttemptTime(att, cand.ts)) continue;
         const overlap = teleAnchorOverlap(att, cand);
         if (overlap >= 2) {
@@ -2265,6 +2279,7 @@ export function createCacheTelemetry({
             if (sameRoom && cand.key) {
               for (const { att } of tied) (att.tiedResponseKeys ??= new Set()).add(cand.key);
             }
+            for (const { att } of tied) ambiguousAttemptIds.add(att.attempt);
             sawAmbiguous = true;
             ambiguousEntries.add(i);
             continue;
@@ -2314,6 +2329,7 @@ export function createCacheTelemetry({
             }
           }
           sawAmbiguous = true;
+          ambiguousAttemptIds.add(attId);
           for (const item of list) ambiguousEntries.add(item.idx);
         }
       }
@@ -2324,7 +2340,7 @@ export function createCacheTelemetry({
       if (!assigned.has(idx)) scaleMismatchCount += 1;
     }
 
-    return { assigned, ambiguousEntries, sawAmbiguous, scaleMismatchCount };
+    return { assigned, ambiguousEntries, ambiguousAttemptIds, sawAmbiguous, scaleMismatchCount };
   };
 
   async function snapshotWatermark(prefetchedLogs = null) {
@@ -2667,20 +2683,27 @@ export function createCacheTelemetry({
     return newest;
   }
 
-  const isFetchBodyUnavailableDiag = (diag) =>
-    Boolean(
-      diag &&
-        diag.parsedWire === 0 &&
-        diag.unparsed?.empty > 0 &&
-        diag.unparsed.empty === diag.unparsed.total
+  const isFetchBodyUnavailableDiag = (diag) => {
+    const u = diag?.unparsed;
+    if (!diag || diag.parsedWire !== 0 || !u || !(u.empty > 0)) return false;
+    if (u.empty === u.total) return true;
+    return (
+      u.empty >= 3 &&
+      u.empty * 10 >= u.total * 9 &&
+      u.other === 1 &&
+      (u.input || 0) === 0 &&
+      (u.prompt_chat || 0) === 0 &&
+      u.emptyHasUrl === u.empty &&
+      u.emptyWithResponse === u.empty
     );
+  };
 
   async function finalizeTargetUnavailable({
     targetAttemptId,
     preferredScopeKey,
     pendingMatchedAttempts,
-    noMatchReason,
-    sawAmbiguous,
+    baseNoMatchReason,
+    ambiguousAttemptIds,
     epoch,
   }) {
     if (pendingAttempts.size === 0) return;
@@ -2697,12 +2720,14 @@ export function createCacheTelemetry({
       if (!target || target.loggedUnavailable) return;
     }
     target.loggedUnavailable = true;
+    const targetAmbiguous = Boolean(ambiguousAttemptIds?.has(target.attempt));
+    const targetNoMatchReason = targetAmbiguous ? 'ambiguous' : baseNoMatchReason;
     const effectiveNoMatchReason =
-      noMatchReason === 'fetch_body_unavailable' &&
+      targetNoMatchReason === 'fetch_body_unavailable' &&
       target.matchDiag &&
       !isFetchBodyUnavailableDiag(target.matchDiag)
         ? 'no_matching_fetch_log'
-        : noMatchReason;
+        : targetNoMatchReason;
     const reason = pendingMatchedAttempts.has(target.attempt) ? 'stream_pending' : effectiveNoMatchReason;
     target.unavailableReason = reason || null;
     const matchDiagToLog =
@@ -2723,7 +2748,7 @@ export function createCacheTelemetry({
           cachedTokens: null,
         })
         .catch(() => {});
-      if (!sawAmbiguous && !target.reentrantDivergent && isTelemetryActive() && epoch === configEpoch) {
+      if (!targetAmbiguous && !target.reentrantDivergent && isTelemetryActive() && epoch === configEpoch) {
         await storage
           .updateStats((st) => {
             if (target.attempt >= lastStatsAttempt) {
@@ -2808,6 +2833,7 @@ export function createCacheTelemetry({
 
         const nowMs = nowFn();
         pruneAttempts(nowMs);
+        const scanAttemptSeq = attemptSeq;
 
         const entries = Array.isArray(rawLogs) ? rawLogs : [];
         const scan = {
@@ -2937,7 +2963,8 @@ export function createCacheTelemetry({
           for (let i = wireEntries.length - 1; i >= 0; i -= 1) {
             const owner = resolution.assigned.get(i);
             if (owner && owner !== att) continue;
-            const { wire, wireSnap, ts } = wireEntries[i];
+            const { wire, wireSnap, ts, key } = wireEntries[i];
+            if (!owner && !withinAmbiguousWatermark(att, key)) continue;
             if (!owner && diag.wireShapes.length < 3) {
               diag.wireShapes.push([wire.format, wireSnap.length, teleLeadSystemCount(wireSnap)]);
             }
@@ -3047,6 +3074,11 @@ export function createCacheTelemetry({
         for (let i = 0; i < wireEntries.length; i += 1) {
           if (!resolution.assigned.has(i) && !resolution.ambiguousEntries.has(i)) {
             markSeenKey(seenResponses, wireEntries[i].key, MAX_SEEN_HARD_CAP);
+          } else if (resolution.ambiguousEntries.has(i)) {
+            const key = wireEntries[i].key;
+            if (key && !ambiguousWatermarks.has(key)) {
+              setBounded(ambiguousWatermarks, key, scanAttemptSeq, MAX_SEEN_HARD_CAP);
+            }
           }
         }
 
@@ -3096,6 +3128,7 @@ export function createCacheTelemetry({
           }
 
           seenResponses.delete(key);
+          ambiguousWatermarks.delete(key);
           markSeenKey(consumedResponses, key, MAX_CONSUMED_HARD_CAP);
           pendingAttempts.delete(att.attempt);
           if (!att.reentrantDivergent) {
@@ -3304,17 +3337,18 @@ export function createCacheTelemetry({
         }
 
         pruneSeenMap(seenResponses, activeCompletedKeys, MAX_SEEN_RESPONSES, MAX_SEEN_HARD_CAP);
+        pruneSeenMap(ambiguousWatermarks, activeCompletedKeys, MAX_SEEN_RESPONSES, MAX_SEEN_HARD_CAP);
         pruneSeenMap(consumedResponses, activeCompletedKeys, MAX_CONSUMED_RESPONSES, MAX_CONSUMED_HARD_CAP);
 
         const pending = pendingMatchedAttempts.size > 0;
         const fetchBodyUnavailable = isFetchBodyUnavailableDiag(scan);
-        const noMatchReason = sawAmbiguous
-          ? 'ambiguous'
-          : entries.length === 0
+        const baseNoMatchReason =
+          entries.length === 0
             ? 'empty_logs'
             : fetchBodyUnavailable
               ? 'fetch_body_unavailable'
               : 'no_matching_fetch_log';
+        const noMatchReason = sawAmbiguous ? 'ambiguous' : baseNoMatchReason;
         lastScanReason = matchedCount > 0 ? 'ok' : pending ? 'stream_pending' : noMatchReason;
 
         while (finalizers.length > 0) {
@@ -3325,8 +3359,8 @@ export function createCacheTelemetry({
             targetAttemptId: req.targetAttemptId,
             preferredScopeKey: req.preferredScopeKey,
             pendingMatchedAttempts,
-            noMatchReason,
-            sawAmbiguous,
+            baseNoMatchReason,
+            ambiguousAttemptIds: resolution.ambiguousAttemptIds,
             epoch: req.epoch,
           });
         }
@@ -3621,6 +3655,7 @@ export function createCacheTelemetry({
     lastOutboundByScope.clear();
     lastCompletedByScope.clear();
     seenResponses.clear();
+    ambiguousWatermarks.clear();
     consumedResponses.clear();
     return Promise.allSettled([stopDomObserver(), clearDomBadges(docToClear)]);
   }
