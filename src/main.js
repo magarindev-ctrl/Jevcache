@@ -65,6 +65,41 @@ const HEALTHY_LOW_PREFIX_MAX_SCOPES = 32;
 const HEALTHY_LOW_PREFIX_PREFIX_DROP_PP = 5;
 const HEALTHY_LOW_PREFIX_HIT_DROP_PP = 10;
 
+const SAFE_ERROR_NAMES = new Set([
+  'Error',
+  'TypeError',
+  'RangeError',
+  'ReferenceError',
+  'SyntaxError',
+  'URIError',
+  'EvalError',
+  'AggregateError',
+  'DOMException',
+  'AbortError',
+  'TimeoutError',
+  'QuotaExceededError',
+  'DataCloneError',
+  'InvalidStateError',
+  'SecurityError',
+  'NetworkError',
+  'NotFoundError',
+  'NotAllowedError',
+  'ConstraintError',
+  'TransactionInactiveError',
+  'ReadOnlyError',
+  'VersionError',
+  'UnknownError',
+]);
+
+function classifySafeErrorName(err) {
+  if (err && typeof err === 'object' && typeof err.name === 'string') {
+    const name = err.name.trim();
+    if (SAFE_ERROR_NAMES.has(name)) return name;
+  }
+  if (err instanceof Error) return 'CustomError';
+  return typeof err === 'string' ? 'StringThrow' : 'NonError';
+}
+
 function summarizeMessageShape(messages) {
   const list = Array.isArray(messages) ? messages : [];
   let leadSys = 0;
@@ -531,6 +566,7 @@ export function createJevcacheController(api, options = {}) {
       }
     }
     let releaseScope = null;
+    let requestStage = 'settings';
     try {
       const settings = await storage.getSettings();
       if (!settings.enabled) {
@@ -542,6 +578,7 @@ export function createJevcacheController(api, options = {}) {
         provider === 'custom'
           ? `${provider}:${resolveApiEndpoint(settings)}:${resolveModelSlug(settings)}`
           : `${provider}:${resolveModelSlug(settings)}`;
+      requestStage = 'scope';
       const scope = await resolveChatScope(api, messages, settings);
       const key = scope.scopeKey;
       const prior = pendingByScope.get(key);
@@ -574,6 +611,7 @@ export function createJevcacheController(api, options = {}) {
         return out;
       };
 
+      requestStage = 'load_state';
       const [prevScopeState, apiKey, authStateMap] = await Promise.all([
         storage.getScopeState(key),
         storage.getApiKey(provider),
@@ -592,6 +630,7 @@ export function createJevcacheController(api, options = {}) {
       const authVerifiedForCred = Boolean(authEntry && authEntry.status === 'verified');
 
       if (ready && isOwnEmittedOutput(last, messages, rawLeadSys, scope.storeMessageCount, nowMs)) {
+        requestStage = 'reentrant';
         const seal =
           last?.seal ??
           (settings.preChatSystemPromotion !== 'off' && settings.hoistSystemPreChat !== false);
@@ -714,6 +753,7 @@ export function createJevcacheController(api, options = {}) {
         return replayed;
       }
 
+      requestStage = 'process_turn';
       const result = await processRequestTurn({
         scopeKey: key,
         currRawMessages: messages,
@@ -766,6 +806,7 @@ export function createJevcacheController(api, options = {}) {
           }),
       });
 
+      requestStage = 'save_state';
       const jevStages = result.jevResult?.stages;
       if (authCredHash && Array.isArray(jevStages)) {
         if (jevStages.some((s) => s?.ok === false && s.reason === 'auth_error')) {
@@ -850,6 +891,7 @@ export function createJevcacheController(api, options = {}) {
       }
 
       // Update usage.cost and cache stats
+      requestStage = 'stats';
       await storage.updateStats((st) => {
         st.totalRequests += 1;
         const jev = result.jevResult;
@@ -890,6 +932,7 @@ export function createJevcacheController(api, options = {}) {
         }
       });
 
+      requestStage = 'telemetry';
       const outObs = telemetry.observeOutbound({
         scopeKey: key,
         charIdx: scope.charIdx,
@@ -902,6 +945,7 @@ export function createJevcacheController(api, options = {}) {
         scopeStateUpdatedAt: savedScopeState?.updatedAt ?? null,
       });
 
+      requestStage = 'log';
       if (settings.debugLogging) {
         const severity = result.outcome === 'fail_open' ? 'warn' : 'info';
         const localKind = await storage.getLocalStorageKind();
@@ -1008,6 +1052,8 @@ export function createJevcacheController(api, options = {}) {
         });
         await storage.appendLog('error', 'request.unhandled_fail_open', {
           v: VERSION,
+          errorName: classifySafeErrorName(err),
+          errorStage: requestStage,
           error: redactString(err?.message || String(err)),
         });
       } catch {

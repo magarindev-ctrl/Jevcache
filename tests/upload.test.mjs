@@ -1304,3 +1304,111 @@ test('v0.7.26-P2: optional missHint metric survives auto-upload redaction withou
   assert.equal(sent[0].meta.metrics.missHint, 'server_ttl_likely_expired');
   assert.equal(sent[0].logs[0].details.missHint, 'server_ttl_likely_expired');
 });
+
+test('v0.8.0: request.unhandled_fail_open logs zero-PII errorName and errorStage while stripping error on upload', async () => {
+  const store = new Map();
+  const sent = [];
+  const ctrl = createJevcacheController({
+    pluginStorage: {
+      getItem: async (k) => (store.has(k) ? store.get(k) : null),
+      setItem: async (k, v) => {
+        store.set(k, v);
+        return true;
+      },
+    },
+    nativeFetch: async (_, init) => {
+      sent.push(JSON.parse(init.body));
+      return ok;
+    },
+  });
+
+  const poisonMsg = { role: 'user' };
+  Object.defineProperty(poisonMsg, 'content', {
+    enumerable: true,
+    get() {
+      throw new TypeError('secret prompt text sk-or-1234567890abcdef');
+    },
+  });
+  const input = [poisonMsg];
+  const out = await ctrl.handleBeforeRequest(input, 'model');
+  assert.equal(out, input);
+
+  const localLogs = await ctrl.getLogs();
+  const errLog = localLogs.find((e) => e.event === 'request.unhandled_fail_open');
+  assert.ok(errLog);
+  assert.equal(errLog.details.v, VERSION);
+  assert.equal(errLog.details.errorName, 'TypeError');
+  assert.equal(errLog.details.errorStage, 'scope');
+  assert.match(errLog.details.error, /sk-or-\[REDACTED\]/);
+  assert.doesNotMatch(errLog.details.error, /1234567890abcdef/);
+
+  const uploadRes = await ctrl.uploadLogs();
+  assert.equal(uploadRes.ok, true);
+  const uploaded = sent[0].logs.find((e) => e.event === 'request.unhandled_fail_open');
+  assert.deepEqual(uploaded.details, {
+    v: VERSION,
+    errorName: 'TypeError',
+    errorStage: 'scope',
+  });
+  assert.doesNotMatch(JSON.stringify(sent[0]), /secret prompt text|1234567890abcdef/);
+});
+
+test('v0.8.0: request.unhandled_fail_open clamps arbitrary error names and string throws to closed enum', async () => {
+  const store = new Map();
+  const sent = [];
+  const ctrl = createJevcacheController({
+    pluginStorage: {
+      getItem: async (k) => (store.has(k) ? store.get(k) : null),
+      setItem: async (k, v) => {
+        store.set(k, v);
+        return true;
+      },
+    },
+    nativeFetch: async (_, init) => {
+      sent.push(JSON.parse(init.body));
+      return ok;
+    },
+  });
+
+  const cases = [
+    {
+      thrown: Object.assign(new Error('secret custom body'), {
+        name: 'SecretPromptLeak: hello world',
+      }),
+      expectedName: 'CustomError',
+    },
+    {
+      thrown: 'secret prompt string throw',
+      expectedName: 'StringThrow',
+    },
+  ];
+
+  for (const { thrown, expectedName } of cases) {
+    store.set(STORAGE_KEYS.logs, []);
+    sent.length = 0;
+    const poisonMsg = { role: 'user' };
+    Object.defineProperty(poisonMsg, 'content', {
+      enumerable: true,
+      get() {
+        throw thrown;
+      },
+    });
+    const input = [poisonMsg];
+    assert.equal(await ctrl.handleBeforeRequest(input, 'model'), input);
+
+    const localLogs = await ctrl.getLogs();
+    const errLog = localLogs.find((e) => e.event === 'request.unhandled_fail_open');
+    assert.ok(errLog);
+    assert.equal(errLog.details.errorName, expectedName);
+    assert.equal(errLog.details.errorStage, 'scope');
+
+    assert.equal((await ctrl.uploadLogs()).ok, true);
+    const uploaded = sent[0].logs.find((e) => e.event === 'request.unhandled_fail_open');
+    assert.deepEqual(uploaded.details, {
+      v: VERSION,
+      errorName: expectedName,
+      errorStage: 'scope',
+    });
+    assert.doesNotMatch(JSON.stringify(sent[0]), /SecretPromptLeak|secret custom body|secret prompt string throw/);
+  }
+});
