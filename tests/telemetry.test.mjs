@@ -7028,3 +7028,360 @@ test('C4: near-all-empty fetch windows (19/20 with 1 other) classify as fetch_bo
     assert.equal((await latest()).reason, 'no_matching_fetch_log');
   }
 });
+
+test('Google Interactions API: parseServerUsage handles total_*_tokens, camelCase, SSE interaction.complete, and deferred pending statuses', () => {
+  // 1) Completed Interactions response with total_input_tokens / total_cached_tokens
+  const completed = parseServerUsage(
+    JSON.stringify({
+      id: 'v1_inter_1',
+      model: 'gemini-2.5-flash',
+      status: 'completed',
+      outputs: [{ type: 'text', text: 'Done.' }],
+      usage: {
+        total_input_tokens: 20000,
+        total_cached_tokens: 18000,
+        total_output_tokens: 320,
+        total_thought_tokens: 95,
+        total_tokens: 20415,
+      },
+    })
+  );
+  assert.equal(completed.pending, false);
+  assert.equal(completed.evidence, 'reported');
+  assert.equal(completed.format, 'gemini');
+  assert.equal(completed.model, 'gemini-2.5-flash');
+  assert.equal(completed.responseId, 'v1_inter_1');
+  assert.equal(completed.promptTokens, 20000);
+  assert.equal(completed.cachedTokens, 18000);
+  assert.equal(completed.completionTokens, 320);
+  assert.equal(completed.reasoningTokens, 95);
+  assert.equal(completed.hitPct, 90);
+
+  // 2) Explicit 0 cached tokens is reported as 0%
+  const zeroCached = parseServerUsage({
+    id: 'v1_inter_zero',
+    model: 'gemini-2.5-pro',
+    status: 'completed',
+    usage: { total_input_tokens: 10000, total_cached_tokens: 0, total_output_tokens: 100 },
+  });
+  assert.equal(zeroCached.evidence, 'reported');
+  assert.equal(zeroCached.hitPct, 0);
+
+  // 3) Omitted total_cached_tokens stays unavailable (never fabricated as 0%)
+  const missingCached = parseServerUsage({
+    id: 'v1_inter_nocache',
+    model: 'gemini-2.5-pro',
+    status: 'completed',
+    usage: { total_input_tokens: 10000, total_output_tokens: 100 },
+  });
+  assert.equal(missingCached.evidence, 'unavailable');
+  assert.equal(missingCached.reason, 'cached_tokens_missing');
+
+  // 4) Deferred queued / in_progress without usage is pending
+  for (const status of ['queued', 'in_progress']) {
+    const pend = parseServerUsage(
+      JSON.stringify({ id: `v1_pend_${status}`, model: 'gemini-2.5-flash', status })
+    );
+    assert.equal(pend.pending, true);
+    assert.equal(pend.responseId, `v1_pend_${status}`);
+    assert.equal(pend.interactionStatus, status);
+  }
+
+  // 5) SSE interaction.complete with nested interaction + camelCase usage
+  const sse = parseServerUsage(
+    'event: interaction.complete\ndata: {"event_type":"interaction.complete","interaction":{"id":"v1_sse_1","model":"gemini-2.5-flash","status":"completed","usage":{"totalInputTokens":8000,"totalCachedTokens":6000,"totalOutputTokens":250}}}\n\n'
+  );
+  assert.equal(sse.pending, false);
+  assert.equal(sse.evidence, 'reported');
+  assert.equal(sse.format, 'gemini');
+  assert.equal(sse.responseId, 'v1_sse_1');
+  assert.equal(sse.promptTokens, 8000);
+  assert.equal(sse.cachedTokens, 6000);
+  assert.equal(sse.hitPct, 75);
+});
+
+test('Google Interactions API: extractWireMessages normalizes system_instruction, model role, and format=gemini while preserving OpenAI Responses API', () => {
+  const inter = extractWireMessages({
+    model: 'gemini-2.5-flash',
+    service_tier: 'deferred',
+    background: true,
+    store: true,
+    system_instruction: 'Static world lorebook instructions.',
+    input: [
+      { role: 'user', content: 'Hello from turn 1.' },
+      { role: 'model', content: [{ type: 'text', text: 'Reply from model turn 1.' }] },
+      { role: 'user', content: 'Follow up turn 2.' },
+    ],
+  });
+  assert.ok(inter);
+  assert.equal(inter.format, 'gemini');
+  assert.equal(inter.model, 'gemini-2.5-flash');
+  assert.deepEqual(
+    inter.messages.map((m) => m.role),
+    ['system', 'user', 'assistant', 'user']
+  );
+  assert.equal(inter.messages[0].content, 'Static world lorebook instructions.');
+
+  // Single-string input with deferred/system_instruction
+  const single = extractWireMessages({
+    model: 'gemini-2.5-pro',
+    service_tier: 'deferred',
+    background: true,
+    system_instruction: 'System rule.',
+    input: 'Single prompt body.',
+  });
+  assert.ok(single);
+  assert.equal(single.format, 'gemini');
+  assert.deepEqual(single.messages, [
+    { role: 'system', content: 'System rule.' },
+    { role: 'user', content: 'Single prompt body.' },
+  ]);
+
+  // Typed input blocks (user_input / system_input / model_input)
+  const typed = extractWireMessages({
+    model: 'gemini-2.5-pro',
+    service_tier: 'deferred',
+    background: true,
+    input: [
+      { type: 'system_input', content: [{ type: 'text', text: 'System block.' }] },
+      { type: 'user_input', content: [{ type: 'text', text: 'User turn.' }] },
+      { type: 'model_input', content: [{ type: 'text', text: 'Model turn.' }] },
+    ],
+  });
+  assert.ok(typed);
+  assert.equal(typed.format, 'gemini');
+  assert.deepEqual(
+    typed.messages.map((m) => m.role),
+    ['system', 'user', 'assistant']
+  );
+
+  // Parts-based input turns & flat text content block array
+  const partsInput = extractWireMessages({
+    model: 'gemini-2.5-flash',
+    system_instruction: 'Sys rule.',
+    input: [
+      { role: 'user', parts: [{ text: 'Hello parts.' }] },
+      { role: 'model', parts: [{ text: 'Hi parts.' }] },
+    ],
+  });
+  assert.ok(partsInput);
+  assert.equal(partsInput.format, 'gemini');
+  assert.deepEqual(
+    partsInput.messages.map((m) => [m.role, m.content]),
+    [
+      ['system', 'Sys rule.'],
+      ['user', 'Hello parts.'],
+      ['assistant', 'Hi parts.'],
+    ]
+  );
+
+  const flatBlocks = extractWireMessages({
+    model: 'gemini-2.5-flash',
+    service_tier: 'deferred',
+    system_instruction: 'Sys rule.',
+    input: [{ type: 'text', text: 'Flat text block.' }],
+  });
+  assert.ok(flatBlocks);
+  assert.equal(flatBlocks.format, 'gemini');
+  assert.deepEqual(
+    flatBlocks.messages.map((m) => [m.role, m.content]),
+    [
+      ['system', 'Sys rule.'],
+      ['user', 'Flat text block.'],
+    ]
+  );
+
+  // OpenAI Responses API stays format='openai'
+  const oai = extractWireMessages({
+    model: 'gpt-4.1',
+    instructions: 'OpenAI system prompt.',
+    input: [{ role: 'user', content: 'Hi OpenAI.' }],
+  });
+  assert.ok(oai);
+  assert.equal(oai.format, 'openai');
+});
+
+test('Vertex Google Interactions deferred tier: correlates POST queued + GET polling completed across turns and ring-buffer POST eviction', async (t) => {
+  const { createStorage } = await import('../src/storage.js');
+  const { createCacheTelemetry } = await import('../src/telemetry.js');
+  let now = 2_000_000;
+  const logs = [];
+  const storage = createStorage({});
+  const tele = createCacheTelemetry({
+    api: { getFetchLogs: async () => logs },
+    storage,
+    nowFn: () => now,
+  });
+  t.after(() => tele.dispose());
+  await tele.requestPermission();
+
+  const baseUrl =
+    'https://aiplatform.googleapis.com/v1beta1/projects/demo/locations/global/interactions';
+  const sys1 = 'Long immutable world setting and character instructions block for caching test.';
+  const sys2 = 'Secondary stable formatting rules for roleplay consistency.';
+  const u1 = 'First user message in deferred interactions session.';
+  const a1 = 'First assistant reply returned after deferred polling finished.';
+  const u2 = 'Second user message verifying prefix match and cache hit measurement.';
+
+  // Turn 1: POST queued -> intermediate GET in_progress -> final GET completed
+  const turn1Msgs = [
+    { role: 'system', content: sys1 },
+    { role: 'system', content: sys2 },
+    { role: 'user', content: u1 },
+  ];
+  tele.observeOutbound({ scopeKey: 'room:vertex-deferred', messages: turn1Msgs, outcome: 'baseline' });
+
+  const post1 = {
+    url: baseUrl,
+    status: 200,
+    timestamp: now + 50,
+    body: JSON.stringify({
+      model: 'gemini-2.5-pro',
+      service_tier: 'deferred',
+      background: true,
+      store: true,
+      system_instruction: `${sys1}\n\n${sys2}`,
+      input: [{ role: 'user', content: u1 }],
+    }),
+    response: JSON.stringify({
+      id: 'v1_def_turn1',
+      model: 'gemini-2.5-pro',
+      status: 'queued',
+    }),
+  };
+  const poll1a = {
+    url: `${baseUrl}/v1_def_turn1`,
+    status: 200,
+    timestamp: now + 2000,
+    body: '',
+    response: JSON.stringify({ id: 'v1_def_turn1', status: 'in_progress' }),
+  };
+  // RisuAI fetchLogs stores newest first
+  logs.unshift(post1);
+  logs.unshift(poll1a);
+
+  // Scan while still in_progress: must treat as pending, NOT log usage_missing!
+  const midScan = await tele.scanNow();
+  assert.equal(midScan.matched, 0);
+  assert.equal(midScan.pending, true);
+  assert.equal(
+    (await storage.getLogs()).filter((l) => l.event === 'response.cache_usage').length,
+    0,
+    'in_progress deferred interaction must not finalize as unavailable'
+  );
+
+  // Now simulate POST evicted from fetchLogs ring buffer by many polls, then final GET completed arrives!
+  now += 25_000;
+  logs.length = 0;
+  logs.unshift({
+    url: `${baseUrl}/v1_def_turn1`,
+    status: 200,
+    timestamp: now,
+    body: '',
+    response: JSON.stringify({
+      id: 'v1_def_turn1',
+      model: 'gemini-2.5-pro',
+      status: 'completed',
+      outputs: [{ type: 'text', text: a1 }],
+      usage: {
+        total_input_tokens: 15000,
+        total_cached_tokens: 0,
+        total_output_tokens: 210,
+        total_thought_tokens: 40,
+      },
+    }),
+  });
+
+  const t1Scan = await tele.scanNow();
+  assert.equal(t1Scan.matched, 1);
+  const t1Log = (await storage.getLogs()).find((l) => l.event === 'response.cache_usage');
+  assert.ok(t1Log);
+  assert.equal(t1Log.details.evidence, 'reported');
+  assert.equal(t1Log.details.format, 'gemini');
+  assert.equal(t1Log.details.model, 'gemini-2.5-pro');
+  assert.equal(t1Log.details.promptTokens, 15000);
+  assert.equal(t1Log.details.cachedTokens, 0);
+  assert.equal(t1Log.details.hitPct, 0);
+
+  // Turn 2: POST queued + GET in_progress + GET completed all present together in fetchLogs
+  now += 15_000;
+  const turn2Msgs = [
+    ...turn1Msgs,
+    { role: 'assistant', content: a1 },
+    { role: 'user', content: u2 },
+  ];
+  tele.observeOutbound({ scopeKey: 'room:vertex-deferred', messages: turn2Msgs, outcome: 'fast_path' });
+
+  logs.unshift({
+    url: baseUrl,
+    status: 200,
+    timestamp: now + 40,
+    body: JSON.stringify({
+      model: 'gemini-2.5-pro',
+      service_tier: 'deferred',
+      background: true,
+      store: true,
+      system_instruction: `${sys1}\n\n${sys2}`,
+      input: [
+        { role: 'user', content: u1 },
+        { role: 'model', content: [{ type: 'text', text: a1 }] },
+        { role: 'user', content: u2 },
+      ],
+    }),
+    response: JSON.stringify({
+      id: 'v1_def_turn2',
+      model: 'gemini-2.5-pro',
+      status: 'queued',
+    }),
+  });
+  logs.unshift({
+    url: `${baseUrl}/v1_def_turn2`,
+    status: 200,
+    timestamp: now + 3000,
+    body: '',
+    response: JSON.stringify({ id: 'v1_def_turn2', status: 'in_progress' }),
+  });
+  logs.unshift({
+    url: `${baseUrl}/v1_def_turn2`,
+    status: 200,
+    timestamp: now + 12_000,
+    body: '',
+    response: JSON.stringify({
+      id: 'v1_def_turn2',
+      model: 'gemini-2.5-pro',
+      status: 'completed',
+      outputs: [{ type: 'text', text: 'Second reply.' }],
+      usage: {
+        total_input_tokens: 16000,
+        total_cached_tokens: 14400,
+        total_output_tokens: 180,
+        total_thought_tokens: 60,
+      },
+    }),
+  });
+
+  const t2Scan = await tele.scanNow();
+  assert.equal(t2Scan.matched, 1);
+  const usageLogs = (await storage.getLogs()).filter((l) => l.event === 'response.cache_usage');
+  const t2Log = usageLogs[0];
+  assert.equal(t2Log.details.evidence, 'reported');
+  assert.equal(t2Log.details.format, 'gemini');
+  assert.equal(t2Log.details.promptTokens, 16000);
+  assert.equal(t2Log.details.cachedTokens, 14400);
+  assert.equal(t2Log.details.completionTokens, 180);
+  assert.equal(t2Log.details.reasoningTokens, 60);
+  assert.equal(t2Log.details.hitPct, 90);
+  assert.ok(
+    Number.isFinite(t2Log.details.wirePrefixCharPct) && t2Log.details.wirePrefixCharPct > 50,
+    `expected Turn 2 wirePrefixCharPct > 50, got ${t2Log.details.wirePrefixCharPct}`
+  );
+
+  // Rescan must not double-count the already consumed deferred interaction
+  const rescan = await tele.scanNow();
+  assert.equal(rescan.matched, 0);
+  const stats = await storage.getStats();
+  assert.equal(stats.serverUsageCount, 2);
+  assert.equal(stats.serverPromptTokens, 31000);
+  assert.equal(stats.serverCachedTokens, 14400);
+  assert.equal(stats.lastServerHitPct, 90);
+});
