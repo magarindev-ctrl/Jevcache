@@ -16,6 +16,7 @@ const REBASE_HISTORY_SKIPS = new Set([
 
 const MAX_SNAPSHOT_ROOMS = 4;
 const MAX_PENDING_ATTEMPTS = 16;
+const MAX_DEFERRED_INTERACTIONS = 32;
 const MAX_SEEN_RESPONSES = 1024;
 const MAX_SEEN_HARD_CAP = 8192;
 const MAX_CONSUMED_RESPONSES = 2048;
@@ -47,6 +48,72 @@ const JEVCACHE_SYNTHETIC_NAMES = new Set([
   '__jevcache_lorebook_pool__',
 ]);
 const PLACEHOLDER_RESPONSE_RE = /^(?:streamed\s+fetch|streaming)$/i;
+const INTERACTION_POLL_URL_RE = /\/interactions\/([^/?#]+)(?:[?#]|$)/i;
+const INTERACTION_ENDPOINT_URL_RE = /\/interactions(?:[/?#]|$)/i;
+const INTERACTION_PENDING_STATUSES = new Set(['queued', 'in_progress']);
+const INTERACTION_KNOWN_STATUSES = new Set([
+  'queued',
+  'in_progress',
+  'completed',
+  'failed',
+  'cancelled',
+  'incomplete',
+  'requires_action',
+  'requires_continuation',
+]);
+
+function teleExtractInteractionIdFromUrl(url) {
+  if (typeof url !== 'string' || !url) return null;
+  const m = INTERACTION_POLL_URL_RE.exec(url);
+  if (!m || !m[1]) return null;
+  try {
+    return decodeURIComponent(m[1]).trim() || null;
+  } catch {
+    return m[1].trim() || null;
+  }
+}
+
+function teleHasGoogleInteractionUsageFields(u) {
+  if (!u || typeof u !== 'object') return false;
+  return (
+    u.total_input_tokens !== undefined ||
+    u.total_cached_tokens !== undefined ||
+    u.total_output_tokens !== undefined ||
+    u.total_thought_tokens !== undefined ||
+    u.totalInputTokens !== undefined ||
+    u.totalCachedTokens !== undefined ||
+    u.totalOutputTokens !== undefined ||
+    u.totalThoughtTokens !== undefined
+  );
+}
+
+function teleIsInteractionPollCandidate(entry, parsed) {
+  if (teleExtractInteractionIdFromUrl(entry?.url)) return true;
+  if (parsed?.interactionStatus && INTERACTION_KNOWN_STATUSES.has(parsed.interactionStatus)) {
+    return Boolean(parsed.responseId);
+  }
+  if (parsed?.format === 'gemini' && parsed?.responseId) {
+    const raw = teleSafeJsonParse(entry?.response);
+    const src = raw?.interaction && typeof raw.interaction === 'object' ? raw.interaction : raw;
+    if (src && teleHasGoogleInteractionUsageFields(src.usage)) return true;
+  }
+  return false;
+}
+
+function teleIsInteractionRequest(entry, obj, parsed) {
+  if (typeof entry?.url === 'string' && INTERACTION_ENDPOINT_URL_RE.test(entry.url)) return true;
+  if (
+    obj &&
+    typeof obj === 'object' &&
+    (obj.service_tier === 'deferred' ||
+      obj.background === true ||
+      obj.system_instruction !== undefined ||
+      obj.previous_interaction_id !== undefined)
+  ) {
+    return true;
+  }
+  return Boolean(parsed?.interactionStatus && INTERACTION_KNOWN_STATUSES.has(parsed.interactionStatus));
+}
 
 function teleRound1(n) {
   return Math.round(Number(n) * 10) / 10;
@@ -580,6 +647,7 @@ export function parseServerUsage(response) {
   let format = null;
   let model = null;
   let responseId = null;
+  let interactionStatus = null;
 
   // OpenAI / OpenRouter latest usage
   let oaiUsage = null;
@@ -592,17 +660,34 @@ export function parseServerUsage(response) {
   for (const item of payloads) {
     if (!item || typeof item !== 'object') continue;
     const respObj = item.response && typeof item.response === 'object' ? item.response : null;
+    const interObj = item.interaction && typeof item.interaction === 'object' ? item.interaction : null;
     const metaObj = item.metadata && typeof item.metadata === 'object' ? item.metadata : null;
-    const src = respObj && (respObj.usageMetadata || respObj.usage) ? respObj : item;
+    const src =
+      respObj && (respObj.usageMetadata || respObj.usage)
+        ? respObj
+        : interObj && (interObj.usageMetadata || interObj.usage || interObj.status || interObj.id)
+          ? interObj
+          : item;
 
-    const itemModel = src.model ?? respObj?.model ?? item.model;
+    const itemModel = src.model ?? respObj?.model ?? interObj?.model ?? item.model;
     if (typeof itemModel === 'string' && !model) model = teleSanitizeModel(itemModel);
-    const itemModelVersion = src.modelVersion ?? respObj?.modelVersion ?? item.modelVersion;
+    const itemModelVersion =
+      src.modelVersion ?? respObj?.modelVersion ?? interObj?.modelVersion ?? item.modelVersion;
     if (typeof itemModelVersion === 'string' && !model) model = teleSanitizeModel(itemModelVersion);
-    const itemId = src.id ?? respObj?.id ?? item.id;
+    const itemId = src.id ?? respObj?.id ?? interObj?.id ?? item.id;
     if (typeof itemId === 'string' && !responseId) responseId = itemId;
-    const itemResponseId = src.responseId ?? respObj?.responseId ?? item.responseId;
+    const itemResponseId =
+      src.responseId ?? respObj?.responseId ?? interObj?.responseId ?? item.responseId;
     if (typeof itemResponseId === 'string' && !responseId) responseId = itemResponseId;
+    const rawStatus =
+      typeof src.status === 'string'
+        ? src.status.trim().toLowerCase()
+        : typeof item.status === 'string'
+          ? item.status.trim().toLowerCase()
+          : null;
+    if (rawStatus && INTERACTION_KNOWN_STATUSES.has(rawStatus)) {
+      interactionStatus = rawStatus;
+    }
 
     if (src.usageMetadata && typeof src.usageMetadata === 'object') {
       const nextGem = {};
@@ -685,12 +770,54 @@ export function parseServerUsage(response) {
           ? metaObj.usage
           : null;
     if (usageObj) {
+      const hasGoogleInteractionUsage =
+        teleHasGoogleInteractionUsageFields(usageObj) &&
+        usageObj.prompt_tokens === undefined &&
+        usageObj.cache_read_input_tokens === undefined;
       const hasCamelAnthropicField =
         usageObj.inputTokens !== undefined ||
         usageObj.cacheReadInputTokens !== undefined ||
         usageObj.cacheWriteInputTokens !== undefined ||
         usageObj.outputTokens !== undefined;
-      if (
+      if (hasGoogleInteractionUsage) {
+        const nextGem = {};
+        let hasGemField = false;
+        const gIn =
+          teleNonNegInt(usageObj.total_input_tokens) ?? teleNonNegInt(usageObj.totalInputTokens);
+        if (gIn !== null) {
+          nextGem.promptTokenCount = gIn;
+          hasGemField = true;
+        }
+        const gCached =
+          teleNonNegInt(usageObj.total_cached_tokens) ?? teleNonNegInt(usageObj.totalCachedTokens);
+        if (gCached !== null) {
+          nextGem.cachedContentTokenCount = gCached;
+          hasGemField = true;
+        }
+        const gOut =
+          teleNonNegInt(usageObj.total_output_tokens) ?? teleNonNegInt(usageObj.totalOutputTokens);
+        if (gOut !== null) {
+          nextGem.candidatesTokenCount = gOut;
+          hasGemField = true;
+        }
+        const gThought =
+          teleNonNegInt(usageObj.total_thought_tokens) ??
+          teleNonNegInt(usageObj.totalThoughtTokens);
+        if (gThought !== null) {
+          nextGem.thoughtsTokenCount = gThought;
+          hasGemField = true;
+        }
+        const gTotal =
+          teleNonNegInt(usageObj.total_tokens) ?? teleNonNegInt(usageObj.totalTokens);
+        if (gTotal !== null) {
+          nextGem.totalTokenCount = gTotal;
+          hasGemField = true;
+        }
+        if (hasGemField) {
+          gemUsage = { ...(gemUsage || {}), ...nextGem };
+          format = 'gemini';
+        }
+      } else if (
         hasCamelAnthropicField &&
         usageObj.prompt_tokens === undefined &&
         usageObj.input_tokens === undefined &&
@@ -789,6 +916,24 @@ export function parseServerUsage(response) {
     }
   }
 
+  if (
+    interactionStatus &&
+    INTERACTION_PENDING_STATUSES.has(interactionStatus) &&
+    !(gemUsage && teleNonNegInt(gemUsage.promptTokenCount) > 0) &&
+    !anthSeen &&
+    !oaiUsage
+  ) {
+    return {
+      pending: true,
+      evidence: 'unavailable',
+      reason: 'stream_pending',
+      format: format || 'gemini',
+      model,
+      responseId,
+      interactionStatus,
+    };
+  }
+
   let promptTokens = null;
   let cachedTokens = null;
   let cacheWriteTokens = null;
@@ -844,7 +989,15 @@ export function parseServerUsage(response) {
       costUsd = Number(oaiUsage.cost.toFixed(6));
     }
   } else {
-    return { pending: false, evidence: 'unavailable', reason: 'usage_missing', format, model };
+    return {
+      pending: false,
+      evidence: 'unavailable',
+      reason: 'usage_missing',
+      format,
+      model,
+      ...(responseId ? { responseId } : {}),
+      ...(interactionStatus ? { interactionStatus } : {}),
+    };
   }
 
   const measured =
@@ -867,6 +1020,7 @@ export function parseServerUsage(response) {
     format: format || 'openai',
     model,
     responseId,
+    ...(interactionStatus ? { interactionStatus } : {}),
     promptTokens,
     cachedTokens,
     cacheWriteTokens,
@@ -1036,20 +1190,74 @@ function extractWireMessagesInner(body, depth) {
     return { format: isAnthropic ? 'anthropic' : 'openai', model, messages };
   }
 
+  const extractSysInst = (sysInst, out) => {
+    if (!sysInst) return;
+    if (typeof sysInst === 'string' && sysInst.length > 0) {
+      out.push({ role: 'system', content: sysInst });
+    } else if (Array.isArray(sysInst.parts)) {
+      out.push({ role: 'system', ...teleNormalizeGeminiParts(sysInst.parts) });
+    } else if (Array.isArray(sysInst)) {
+      out.push({ role: 'system', ...teleNormalizeGeminiParts(sysInst) });
+    }
+  };
+
   if (
     Array.isArray(obj.input) &&
     obj.input.some(
-      (item) => item && typeof item === 'object' && typeof item.role === 'string' && item.content != null
+      (item) =>
+        item &&
+        typeof item === 'object' &&
+        ((typeof item.role === 'string' && (item.content != null || Array.isArray(item.parts))) ||
+          (typeof item.type === 'string' &&
+            /^(?:user|system|model|assistant)_input$/i.test(item.type) &&
+            item.content != null))
     )
   ) {
+    const isGoogleInteractions =
+      obj.system_instruction !== undefined ||
+      obj.systemInstruction !== undefined ||
+      obj.generation_config !== undefined ||
+      obj.generationConfig !== undefined ||
+      obj.service_tier === 'deferred' ||
+      obj.previous_interaction_id !== undefined ||
+      obj.input.some(
+        (item) =>
+          item &&
+          typeof item === 'object' &&
+          (item.role === 'model' ||
+            Array.isArray(item.parts) ||
+            (typeof item.type === 'string' &&
+              /^(?:user|system|model|assistant)_input$/i.test(item.type)))
+      ) ||
+      (typeof model === 'string' &&
+        /^(?:models\/|google\/)?gemini/i.test(model) &&
+        obj.instructions === undefined);
     const messages = [];
     if (typeof obj.instructions === 'string' && obj.instructions.length > 0) {
       messages.push({ role: 'system', content: obj.instructions });
     }
+    extractSysInst(obj.system_instruction ?? obj.systemInstruction, messages);
     for (const item of obj.input) {
-      if (!item || typeof item !== 'object' || typeof item.role !== 'string' || item.content == null) {
+      if (!item || typeof item !== 'object') continue;
+      let rawRole = typeof item.role === 'string' ? item.role : null;
+      if (!rawRole && typeof item.type === 'string') {
+        const lowerType = item.type.toLowerCase();
+        if (lowerType === 'system_input') rawRole = 'system';
+        else if (lowerType === 'model_input' || lowerType === 'assistant_input') rawRole = 'assistant';
+        else if (lowerType === 'user_input') rawRole = 'user';
+      }
+      if (!rawRole) continue;
+      const role =
+        rawRole === 'developer'
+          ? 'system'
+          : rawRole === 'model'
+            ? 'assistant'
+            : String(rawRole);
+      if (item.content == null && Array.isArray(item.parts)) {
+        messages.push({ role, ...teleNormalizeGeminiParts(item.parts) });
         continue;
       }
+      if (item.content == null) continue;
       let content = item.content;
       let cachePoint = item.cachePoint;
       if (item.prompt_cache_breakpoint) cachePoint = true;
@@ -1068,13 +1276,47 @@ function extractWireMessagesInner(body, depth) {
         });
       }
       messages.push({
-        role: item.role === 'developer' ? 'system' : String(item.role),
+        role,
         content,
         ...(item.cache_control ? { cache_control: item.cache_control } : {}),
         ...(cachePoint !== undefined ? { cachePoint } : {}),
       });
     }
-    return { format: 'openai', model, messages };
+    return { format: isGoogleInteractions ? 'gemini' : 'openai', model, messages };
+  }
+
+  if (
+    Array.isArray(obj.input) &&
+    obj.input.some((item) => item && typeof item === 'object' && typeof item.text === 'string') &&
+    (obj.system_instruction !== undefined ||
+      obj.systemInstruction !== undefined ||
+      obj.generation_config !== undefined ||
+      obj.generationConfig !== undefined ||
+      obj.service_tier === 'deferred' ||
+      obj.background === true ||
+      obj.previous_interaction_id !== undefined)
+  ) {
+    const messages = [];
+    extractSysInst(obj.system_instruction ?? obj.systemInstruction, messages);
+    messages.push({ role: 'user', ...teleNormalizeGeminiParts(obj.input) });
+    return { format: 'gemini', model, messages };
+  }
+
+  if (
+    typeof obj.input === 'string' &&
+    obj.input.length > 0 &&
+    (obj.system_instruction !== undefined ||
+      obj.systemInstruction !== undefined ||
+      obj.generation_config !== undefined ||
+      obj.generationConfig !== undefined ||
+      obj.service_tier === 'deferred' ||
+      obj.background === true ||
+      obj.previous_interaction_id !== undefined)
+  ) {
+    const messages = [];
+    extractSysInst(obj.system_instruction ?? obj.systemInstruction, messages);
+    messages.push({ role: 'user', content: obj.input });
+    return { format: 'gemini', model, messages };
   }
 
   return null;
@@ -1342,6 +1584,7 @@ export function createCacheTelemetry({
   const previousWire = new Map();
   const rebaseHistory = new Map();
   const pendingAttempts = new Map();
+  const deferredInteractions = new Map();
   const recentResolvedScopes = new Map();
   const latestAttemptByScope = new Map();
   const lastOutboundByScope = new Map();
@@ -1350,6 +1593,7 @@ export function createCacheTelemetry({
   const consumedResponses = new Map();
   const ambiguousWatermarks = new Map();
   const timers = new Set();
+  const harvestTimers = new Set();
   const timerByKey = new Map();
   const domBadgeState = new Map();
   const domPillRegistry = new Map();
@@ -1422,7 +1666,15 @@ export function createCacheTelemetry({
     }
   };
 
+  const clearHarvestTimers = () => {
+    for (const t of harvestTimers) {
+      clearTimeout(t);
+    }
+    harvestTimers.clear();
+  };
+
   const clearScanTimers = () => {
+    clearHarvestTimers();
     for (const [key, handle] of timerByKey.entries()) {
       if (key.startsWith('peek:') || key === 'dom:reconcile') continue;
       timerByKey.delete(key);
@@ -1433,6 +1685,7 @@ export function createCacheTelemetry({
   };
 
   const clearAllTimers = () => {
+    clearHarvestTimers();
     for (const t of timers) {
       if (clearTimerFn) clearTimerFn(t);
       else clearTimeout(t);
@@ -2343,11 +2596,114 @@ export function createCacheTelemetry({
     return { assigned, ambiguousEntries, ambiguousAttemptIds, sawAmbiguous, scaleMismatchCount };
   };
 
+  const collectInteractionPolls = (entries) => {
+    const pollsById = new Map();
+    const pollIndices = new Set();
+    for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
+      const entry = entries[idx];
+      if (!entry || typeof entry !== 'object') continue;
+      if (teleIsOwnSystemOneUrl(entry.url, customEndpoint)) continue;
+      if (typeof entry.status === 'number' && entry.status >= 400) continue;
+      const hasBody =
+        entry.body != null &&
+        (typeof entry.body === 'object' || (typeof entry.body === 'string' && entry.body.trim().length > 0));
+      if (hasBody) {
+        const obj = teleSafeJsonParse(entry.body);
+        if (extractWireMessages(obj)?.messages.length) continue;
+      }
+      const parsed = parseServerUsage(entry.response);
+      if (!teleIsInteractionPollCandidate(entry, parsed)) continue;
+      const id = parsed.responseId || teleExtractInteractionIdFromUrl(entry.url);
+      if (!id) continue;
+      pollIndices.add(idx);
+      const slot = pollsById.get(id) || { completed: null, pending: false, latestEntry: null };
+      slot.latestEntry = entry;
+      if (parsed.pending) {
+        slot.pending = true;
+      } else {
+        const normalizedUsage = parsed.responseId ? parsed : { ...parsed, responseId: id };
+        const prev = slot.completed;
+        if (
+          !prev ||
+          normalizedUsage.evidence === 'reported' ||
+          prev.usage.evidence !== 'reported'
+        ) {
+          slot.completed = { entry, usage: normalizedUsage };
+        }
+      }
+      pollsById.set(id, slot);
+    }
+    return { pollsById, pollIndices };
+  };
+
+  async function harvestDeferredInteractions() {
+    if (!isTelemetryActive() || permissionState !== 'granted' || pendingAttempts.size === 0) return;
+    if (!api || typeof api.getFetchLogs !== 'function') return;
+    try {
+      const logs = await api.getFetchLogs();
+      if (!Array.isArray(logs) || !isTelemetryActive()) return;
+      for (let idx = logs.length - 1; idx >= 0; idx -= 1) {
+        const entry = logs[idx];
+        if (!entry || typeof entry !== 'object') continue;
+        if (teleIsOwnSystemOneUrl(entry.url, customEndpoint)) continue;
+        if (typeof entry.status === 'number' && entry.status >= 400) continue;
+        const obj = teleSafeJsonParse(entry.body);
+        const wire = extractWireMessages(obj);
+        if (!wire?.messages.length) continue;
+        const usage = parseServerUsage(entry.response);
+        const interId = usage.responseId || teleExtractInteractionIdFromUrl(entry.url);
+        if (
+          !interId ||
+          deferredInteractions.has(interId) ||
+          !(
+            usage.pending ||
+            (usage.evidence !== 'reported' && teleIsInteractionRequest(entry, obj, usage))
+          )
+        ) {
+          continue;
+        }
+        const wireSnap = teleSnapshotMessages(wire.messages);
+        setBounded(
+          deferredInteractions,
+          interId,
+          {
+            wire,
+            wireSnap,
+            wireSeqHash: teleSeqHash(wireSnap),
+            wireMergedHash: teleSeqHash(teleCollapseLeadSystemSnap(wireSnap)),
+            wireAnchors: teleBuildAttemptAnchors(wireSnap),
+            postTs: Number.isFinite(entry?.timestamp) ? entry.timestamp : null,
+            entry,
+          },
+          MAX_DEFERRED_INTERACTIONS
+        );
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  function scheduleDeferredHarvest() {
+    if (scheduleFn || disposed || !isTelemetryActive() || permissionState !== 'granted') return;
+    clearHarvestTimers();
+    for (const delayMs of [4000, 12000]) {
+      const h = setTimeout(() => {
+        harvestTimers.delete(h);
+        void harvestDeferredInteractions();
+      }, delayMs);
+      if (h && typeof h === 'object' && typeof h.unref === 'function') {
+        h.unref();
+      }
+      harvestTimers.add(h);
+    }
+  }
+
   async function snapshotWatermark(prefetchedLogs = null) {
     if (!api || typeof api.getFetchLogs !== 'function') return;
     try {
       const logs = Array.isArray(prefetchedLogs) ? prefetchedLogs : await api.getFetchLogs();
       if (!Array.isArray(logs)) return;
+      const { pollsById } = collectInteractionPolls(logs);
       const activeCompletedKeys = new Set();
       for (let idx = logs.length - 1; idx >= 0; idx -= 1) {
         const entry = logs[idx];
@@ -2357,7 +2713,35 @@ export function createCacheTelemetry({
         const obj = teleSafeJsonParse(entry.body);
         const wire = extractWireMessages(obj);
         if (!wire?.messages.length) continue;
-        const parsed = parseServerUsage(entry.response);
+        let parsed = parseServerUsage(entry.response);
+        const interId = parsed.responseId || teleExtractInteractionIdFromUrl(entry.url);
+        if (
+          interId &&
+          (parsed.pending ||
+            (parsed.evidence !== 'reported' && teleIsInteractionRequest(entry, obj, parsed)))
+        ) {
+          const poll = pollsById.get(interId);
+          if (poll?.completed) {
+            parsed = poll.completed.usage;
+          } else if (parsed.pending || poll?.pending) {
+            const wireSnap = teleSnapshotMessages(wire.messages);
+            setBounded(
+              deferredInteractions,
+              interId,
+              {
+                wire,
+                wireSnap,
+                wireSeqHash: teleSeqHash(wireSnap),
+                wireMergedHash: teleSeqHash(teleCollapseLeadSystemSnap(wireSnap)),
+                wireAnchors: teleBuildAttemptAnchors(wireSnap),
+                postTs: Number.isFinite(entry?.timestamp) ? entry.timestamp : null,
+                entry,
+              },
+              MAX_DEFERRED_INTERACTIONS
+            );
+            continue;
+          }
+        }
         if (parsed.pending) continue;
         const key = entryKey(entry, parsed);
         activeCompletedKeys.add(key);
@@ -2609,6 +2993,7 @@ export function createCacheTelemetry({
       if (!isReentrantDivergent) {
         latestAttemptByScope.set(scopeKey, attempt.attempt);
       }
+      scheduleDeferredHarvest();
     }
     const parentAttempt =
       priorScopeAttempt != null && priorScopeAttempt !== attemptSeq ? priorScopeAttempt : null;
@@ -2852,6 +3237,11 @@ export function createCacheTelemetry({
         // Collect all unseen completed wire candidates oldest-to-newest,
         // deduplicating identical response keys within this scan and reserving
         // attempts whose exact wire request is still streaming.
+        const { pollsById, pollIndices } = collectInteractionPolls(entries);
+        if (pollsById.size > 0) scan.deferredPolls = pollsById.size;
+        if (deferredInteractions.size > 0) scan.deferredCached = deferredInteractions.size;
+        const pairedInteractionIds = new Set();
+        const knownInteractionIdsInScan = new Set();
         const wireEntries = [];
         const pendingWireEntries = [];
         const scanKeys = new Set();
@@ -2872,6 +3262,45 @@ export function createCacheTelemetry({
           const obj = teleSafeJsonParse(entry.body);
           const wire = extractWireMessages(obj);
           if (!wire?.messages.length) {
+            if (pollIndices.has(idx)) {
+              const pollParsed = parseServerUsage(entry.response);
+              const pollId = pollParsed.responseId || teleExtractInteractionIdFromUrl(entry.url);
+              if (pollId && (knownInteractionIdsInScan.has(pollId) || deferredInteractions.has(pollId))) {
+                const cached = deferredInteractions.get(pollId);
+                const pollSlot = pollsById.get(pollId);
+                if (
+                  cached &&
+                  pollSlot?.completed &&
+                  pollSlot.completed.entry === entry &&
+                  !pairedInteractionIds.has(pollId)
+                ) {
+                  pairedInteractionIds.add(pollId);
+                  scan.parsedWire += 1;
+                  const resolvedUsage = pollSlot.completed.usage;
+                  const ts =
+                    cached.postTs ?? (Number.isFinite(entry?.timestamp) ? entry.timestamp : null);
+                  const key = entryKey(entry, resolvedUsage);
+                  activeCompletedKeys.add(key);
+                  if (consumedResponses.has(key) || seenResponses.has(key) || scanKeys.has(key)) {
+                    scan.skippedSeen += 1;
+                    continue;
+                  }
+                  scanKeys.add(key);
+                  wireEntries.push({
+                    entry,
+                    wire: cached.wire,
+                    usage: resolvedUsage,
+                    key,
+                    wireSnap: cached.wireSnap,
+                    wireSeqHash: cached.wireSeqHash,
+                    wireMergedHash: cached.wireMergedHash,
+                    wireAnchors: cached.wireAnchors,
+                    ts,
+                  });
+                }
+                continue;
+              }
+            }
             if (isOwnSystemOnePayload(obj)) {
               scan.skippedOwn += 1;
               scan.skippedOwnPayload = (scan.skippedOwnPayload || 0) + 1;
@@ -2904,14 +3333,39 @@ export function createCacheTelemetry({
           const wireSnap = teleSnapshotMessages(wire.messages);
           const wireSeqHash = teleSeqHash(wireSnap);
           const wireMergedHash = teleSeqHash(teleCollapseLeadSystemSnap(wireSnap));
+          const wireAnchors = teleBuildAttemptAnchors(wireSnap);
           const ts = Number.isFinite(entry?.timestamp) ? entry.timestamp : null;
 
-          const usage = parseServerUsage(entry.response);
+          let usage = parseServerUsage(entry.response);
+          let effectiveEntry = entry;
+          const interId = usage.responseId || teleExtractInteractionIdFromUrl(entry.url);
+          if (
+            interId &&
+            (usage.pending ||
+              (usage.evidence !== 'reported' && teleIsInteractionRequest(entry, obj, usage)))
+          ) {
+            knownInteractionIdsInScan.add(interId);
+            setBounded(
+              deferredInteractions,
+              interId,
+              { wire, wireSnap, wireSeqHash, wireMergedHash, wireAnchors, postTs: ts, entry },
+              MAX_DEFERRED_INTERACTIONS
+            );
+            const pollSlot = pollsById.get(interId);
+            if (pollSlot?.completed) {
+              usage = pollSlot.completed.usage;
+              effectiveEntry = pollSlot.completed.entry;
+              pairedInteractionIds.add(interId);
+            } else if (pollSlot?.pending && !usage.pending) {
+              usage = { ...usage, pending: true, reason: 'stream_pending' };
+            }
+          }
+
           if (usage.pending) {
             scan.skippedPending += 1;
             pendingWireEntries.push({
               wire, wireSnap, wireSeqHash, wireMergedHash, ts,
-              wireAnchors: teleBuildAttemptAnchors(wireSnap),
+              wireAnchors,
             });
             for (const att of pendingAttempts.values()) {
               if (
@@ -2924,7 +3378,7 @@ export function createCacheTelemetry({
             continue;
           }
 
-          const key = entryKey(entry, usage);
+          const key = entryKey(effectiveEntry, usage);
           activeCompletedKeys.add(key);
           if (consumedResponses.has(key) || seenResponses.has(key) || scanKeys.has(key)) {
             scan.skippedSeen += 1;
@@ -2933,14 +3387,14 @@ export function createCacheTelemetry({
           scanKeys.add(key);
 
           wireEntries.push({
-            entry,
+            entry: effectiveEntry,
             wire,
             usage,
             key,
             wireSnap,
             wireSeqHash,
             wireMergedHash,
-            wireAnchors: teleBuildAttemptAnchors(wireSnap),
+            wireAnchors,
             ts,
           });
         }
@@ -3567,6 +4021,7 @@ export function createCacheTelemetry({
       if (!masterEnabled) clearAllTimers();
       else clearScanTimers();
       pendingAttempts.clear();
+      deferredInteractions.clear();
       recentResolvedScopes.clear();
       latestAttemptByScope.clear();
       previousWire.clear();
@@ -3610,6 +4065,7 @@ export function createCacheTelemetry({
       previousWire.clear();
       rebaseHistory.clear();
       pendingAttempts.clear();
+      deferredInteractions.clear();
       recentResolvedScopes.clear();
       latestAttemptByScope.clear();
       lastOutboundByScope.clear();
@@ -3647,6 +4103,7 @@ export function createCacheTelemetry({
     rootDoc = null;
     domBadgeState.clear();
     pendingAttempts.clear();
+    deferredInteractions.clear();
     recentResolvedScopes.clear();
     previousOutbound.clear();
     previousWire.clear();
