@@ -5326,6 +5326,7 @@ export async function processRequestTurn(args) {
     originalHash !== prev.lastRawHash &&
     view.state.historyCutoff &&
     !view.changed &&
+    !view.transient &&
     !view.saturatedOverheadHold &&
     prev.beforeLastTurn?.provisionalCutoffHold === true &&
     prev.beforeLastTurn.ledger &&
@@ -5570,6 +5571,22 @@ export async function processRequestTurn(args) {
     pool?.totalPoolEntries > cfg.maxLorebookPoolEntries
   ) {
     reason = 'lorebook_pool_limit';
+  }
+  if (
+    ready &&
+    !reason &&
+    prev?.historyCutoffPending &&
+    view.transient &&
+    findActiveTurn(clean, chatMessageIds, chatMeta)?.role === 'assistant'
+  ) {
+    return {
+      outcome: 'continue_transient',
+      reason: 'continue_passthrough_unchanged_state',
+      messages: cloneMessages(view.original),
+      nextScopeState: prev,
+      prefixPreserved: false,
+      jevResult: null,
+    };
   }
   if (ready && prev && (view.changed || prev.historyCutoffPending)) reason ??= 'history_cutoff';
 
@@ -6736,7 +6753,7 @@ async function processTurnCore({
   const prevId = prevScopeState.lastActiveUserId;
   const replacedActiveUser =
     !isContinue &&
-    activeUser?.role === 'user' &&
+    (activeUser?.role === 'user' || activeUser?.role === 'assistant') &&
     storeIds?.has(activeUser.id) &&
     describeIdKind(prevId) === 'memo' &&
     !storeIds.has(prevId) &&
@@ -7342,6 +7359,7 @@ async function processTurnCore({
       isolated ||
       prevScopeState.preservedHiddenUsers?.length ||
       prevScopeState.historyCutoff?.mixed ||
+      (activeUser?.role === 'assistant' && prevScopeState.beforeLastTurn?.provisionalCutoffHold === true) ||
       trimmedFollowsPrevPost ||
       (useTrimmedSentinel &&
         tailOptEnabled &&

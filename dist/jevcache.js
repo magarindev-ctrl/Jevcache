@@ -1,7 +1,7 @@
 //@name jevcache
-//@display-name Jevcache v0.8.0
+//@display-name Jevcache v0.8.1
 //@api 3.0
-//@version 0.8.0
+//@version 0.8.1
 //@link https://github.com/magarindev-ctrl/Jevcache GitHub
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Jevcache/main/dist/jevcache.js
 
@@ -9,7 +9,7 @@
   'use strict';
 
   // ===== src/config.js =====
-const VERSION = '0.8.0';
+const VERSION = '0.8.1';
 const PLUGIN_NAME = 'jevcache';
 const DISPLAY_NAME = 'Jevcache';
 const API_PROVIDERS = Object.freeze(['openrouter', 'typesafe', 'custom']);
@@ -6716,6 +6716,7 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     prevCarried,
     mixed,
     isMatchingRerollCarry = false,
+    activeAssistantIndex = -1,
   } = options;
   if (old && prevSourceHashes && meta?.allChatIds instanceof Set) {
     for (let i = 0; i < prior.length; i += 1) {
@@ -6961,7 +6962,11 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
           j >= Math.max(start, end - 3) &&
           newCarryCount < 2 &&
           (end - start < 2 || exactMatchCount > 0);
-      if (sourceUnchanged && (isPriorCarried || isRecentAging)) {
+      if (
+        run[j] !== activeAssistantIndex &&
+        sourceUnchanged &&
+        (isPriorCarried || isRecentAging)
+      ) {
         live.push([run[j], projected]);
         carried.push(m.memo);
         if (!isPriorCarried) newCarryCount += 1;
@@ -7225,8 +7230,14 @@ function projectHistory(
   }
 
   initKeys();
+  const assistantActive = part.chatStart > 0 && active?.role === 'assistant';
+  const mixShape = assistantActive ? (shape & ~16) : shape;
+  const hasActiveConflict = () =>
+    meta.disabledChatIds?.has(activeId) ||
+    run.some((i) => !(assistantActive && i === part.chatEnd) && clean[i].memo === activeId);
+  const activeAssistantIndex = assistantActive ? part.chatEnd : -1;
   const canMix =
-    (shape === 4 || (old?.mixed && found >= 0 && (shape & ~8) === 4 && !hasMissingKeptHistMemo)) &&
+    (mixShape === 4 || (old?.mixed && found >= 0 && (mixShape & ~8) === 4 && !hasMissingKeptHistMemo)) &&
     meta?.chatIdToHash instanceof Map &&
     !prev?.preservedHiddenUsers?.length &&
     (!old || old.mixed) &&
@@ -7266,12 +7277,13 @@ function projectHistory(
       const tagged = run.filter((i, pos) => !isDroppedGreetingAt(clean[i], pos) && looksNumbered(clean[i]));
       mixed = !tagged.length ? 'plain' : tagged.some((i) => clean[i].role === 'user') ? 'all' : 'assistant';
       if (old && old.mixed !== mixed) return reject('mode');
-      if (meta.disabledChatIds?.has(activeId) || run.some((i) => clean[i].memo === activeId)) return reject('active');
+      if (hasActiveConflict()) return reject('active');
     }
     const result = projectNumberedChapters(clean, run, prior, ids, meta, post, {
       old, found, pinned, reject, debug, prevSourceHashes, mixed, stats,
       prevCarried: prev?.carriedChapterMemos || null,
       isMatchingRerollCarry,
+      activeAssistantIndex,
     });
     if (!result) return;
     ({ messages: numbered, ord, step, live, carried, newCarryCount } = result);
@@ -7286,7 +7298,11 @@ function projectHistory(
     project();
   }
 
-  if (detectContinueRequest(clean, prior, ids, meta)) {
+  const recoveringPending =
+    assistantActive &&
+    prev?.historyCutoffPending === true &&
+    hash === prev.lastRawHash;
+  if (!recoveringPending && detectContinueRequest(clean, prior, ids, meta)) {
     if (old?.mixed && hasStaleCarriedChapters(prev, meta)) {
       return { ...done(null, [], diag('stale_carry')), transient: true };
     }
@@ -7359,14 +7375,13 @@ function projectHistory(
           found < 0 &&
           h.frontTrimmedCount > 0 &&
           !detectReroll(clean, prev, ids, meta).isReroll &&
-          shape === 4 &&
+          mixShape === 4 &&
           meta?.chatIdToHash instanceof Map &&
           !prev?.preservedHiddenUsers?.length &&
           run.some((i) => clean[i].role === 'user') &&
           run.some((i) => clean[i].role === 'assistant') &&
           !run.some((i) => looksNumbered(clean[i])) &&
-          !meta.disabledChatIds?.has(activeId) &&
-          !run.some((i) => clean[i].memo === activeId)
+          !hasActiveConflict()
         ) {
           const recResult = projectNumberedChapters(clean, run, prior, ids, meta, post, {
             old,
@@ -7381,6 +7396,7 @@ function projectHistory(
             mixed: 'plain',
             stats: null,
             prevCarried: prev?.carriedChapterMemos || null,
+            activeAssistantIndex,
           });
           if (recResult) {
             const candFp = run.map((i) => messageFingerprint(recResult.messages[i]));
@@ -19104,6 +19120,7 @@ async function processRequestTurn(args) {
     originalHash !== prev.lastRawHash &&
     view.state.historyCutoff &&
     !view.changed &&
+    !view.transient &&
     !view.saturatedOverheadHold &&
     prev.beforeLastTurn?.provisionalCutoffHold === true &&
     prev.beforeLastTurn.ledger &&
@@ -19348,6 +19365,22 @@ async function processRequestTurn(args) {
     pool?.totalPoolEntries > cfg.maxLorebookPoolEntries
   ) {
     reason = 'lorebook_pool_limit';
+  }
+  if (
+    ready &&
+    !reason &&
+    prev?.historyCutoffPending &&
+    view.transient &&
+    findActiveTurn(clean, chatMessageIds, chatMeta)?.role === 'assistant'
+  ) {
+    return {
+      outcome: 'continue_transient',
+      reason: 'continue_passthrough_unchanged_state',
+      messages: cloneMessages(view.original),
+      nextScopeState: prev,
+      prefixPreserved: false,
+      jevResult: null,
+    };
   }
   if (ready && prev && (view.changed || prev.historyCutoffPending)) reason ??= 'history_cutoff';
 
@@ -20514,7 +20547,7 @@ async function processTurnCore({
   const prevId = prevScopeState.lastActiveUserId;
   const replacedActiveUser =
     !isContinue &&
-    activeUser?.role === 'user' &&
+    (activeUser?.role === 'user' || activeUser?.role === 'assistant') &&
     storeIds?.has(activeUser.id) &&
     describeIdKind(prevId) === 'memo' &&
     !storeIds.has(prevId) &&
@@ -21120,6 +21153,7 @@ async function processTurnCore({
       isolated ||
       prevScopeState.preservedHiddenUsers?.length ||
       prevScopeState.historyCutoff?.mixed ||
+      (activeUser?.role === 'assistant' && prevScopeState.beforeLastTurn?.provisionalCutoffHold === true) ||
       trimmedFollowsPrevPost ||
       (useTrimmedSentinel &&
         tailOptEnabled &&

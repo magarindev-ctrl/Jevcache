@@ -3509,6 +3509,7 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
     prevCarried,
     mixed,
     isMatchingRerollCarry = false,
+    activeAssistantIndex = -1,
   } = options;
   if (old && prevSourceHashes && meta?.allChatIds instanceof Set) {
     for (let i = 0; i < prior.length; i += 1) {
@@ -3754,7 +3755,11 @@ function projectNumberedChapters(clean, run, prior, ids, meta, post, options) {
           j >= Math.max(start, end - 3) &&
           newCarryCount < 2 &&
           (end - start < 2 || exactMatchCount > 0);
-      if (sourceUnchanged && (isPriorCarried || isRecentAging)) {
+      if (
+        run[j] !== activeAssistantIndex &&
+        sourceUnchanged &&
+        (isPriorCarried || isRecentAging)
+      ) {
         live.push([run[j], projected]);
         carried.push(m.memo);
         if (!isPriorCarried) newCarryCount += 1;
@@ -4019,8 +4024,14 @@ export function projectHistory(
   }
 
   initKeys();
+  const assistantActive = part.chatStart > 0 && active?.role === 'assistant';
+  const mixShape = assistantActive ? (shape & ~16) : shape;
+  const hasActiveConflict = () =>
+    meta.disabledChatIds?.has(activeId) ||
+    run.some((i) => !(assistantActive && i === part.chatEnd) && clean[i].memo === activeId);
+  const activeAssistantIndex = assistantActive ? part.chatEnd : -1;
   const canMix =
-    (shape === 4 || (old?.mixed && found >= 0 && (shape & ~8) === 4 && !hasMissingKeptHistMemo)) &&
+    (mixShape === 4 || (old?.mixed && found >= 0 && (mixShape & ~8) === 4 && !hasMissingKeptHistMemo)) &&
     meta?.chatIdToHash instanceof Map &&
     !prev?.preservedHiddenUsers?.length &&
     (!old || old.mixed) &&
@@ -4060,12 +4071,13 @@ export function projectHistory(
       const tagged = run.filter((i, pos) => !isDroppedGreetingAt(clean[i], pos) && looksNumbered(clean[i]));
       mixed = !tagged.length ? 'plain' : tagged.some((i) => clean[i].role === 'user') ? 'all' : 'assistant';
       if (old && old.mixed !== mixed) return reject('mode');
-      if (meta.disabledChatIds?.has(activeId) || run.some((i) => clean[i].memo === activeId)) return reject('active');
+      if (hasActiveConflict()) return reject('active');
     }
     const result = projectNumberedChapters(clean, run, prior, ids, meta, post, {
       old, found, pinned, reject, debug, prevSourceHashes, mixed, stats,
       prevCarried: prev?.carriedChapterMemos || null,
       isMatchingRerollCarry,
+      activeAssistantIndex,
     });
     if (!result) return;
     ({ messages: numbered, ord, step, live, carried, newCarryCount } = result);
@@ -4080,7 +4092,11 @@ export function projectHistory(
     project();
   }
 
-  if (detectContinueRequest(clean, prior, ids, meta)) {
+  const recoveringPending =
+    assistantActive &&
+    prev?.historyCutoffPending === true &&
+    hash === prev.lastRawHash;
+  if (!recoveringPending && detectContinueRequest(clean, prior, ids, meta)) {
     if (old?.mixed && hasStaleCarriedChapters(prev, meta)) {
       return { ...done(null, [], diag('stale_carry')), transient: true };
     }
@@ -4153,14 +4169,13 @@ export function projectHistory(
           found < 0 &&
           h.frontTrimmedCount > 0 &&
           !detectReroll(clean, prev, ids, meta).isReroll &&
-          shape === 4 &&
+          mixShape === 4 &&
           meta?.chatIdToHash instanceof Map &&
           !prev?.preservedHiddenUsers?.length &&
           run.some((i) => clean[i].role === 'user') &&
           run.some((i) => clean[i].role === 'assistant') &&
           !run.some((i) => looksNumbered(clean[i])) &&
-          !meta.disabledChatIds?.has(activeId) &&
-          !run.some((i) => clean[i].memo === activeId)
+          !hasActiveConflict()
         ) {
           const recResult = projectNumberedChapters(clean, run, prior, ids, meta, post, {
             old,
@@ -4175,6 +4190,7 @@ export function projectHistory(
             mixed: 'plain',
             stats: null,
             prevCarried: prev?.carriedChapterMemos || null,
+            activeAssistantIndex,
           });
           if (recResult) {
             const candFp = run.map((i) => messageFingerprint(recResult.messages[i]));

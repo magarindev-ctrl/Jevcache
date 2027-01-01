@@ -4029,3 +4029,503 @@ test('v0.7.25-B1: saturatedOverheadHold resolves 200K Neon att=10/16/21 sawtooth
     assert.ok(historyTokens(replay.messages) <= 220_000);
   }
 });
+
+test('LIVE-1: assistant-active mixed history_cutoff preserves anchor, slides safely, and enforces B1/M1/m1/m2 guards', async () => {
+  const makeRelocateJev = () => async ({ hunks }) => ({
+    ok: true,
+    callCount: 1,
+    decisions: hunks.map((h) => {
+      const l2 = h.candidates.find((c) => c.level === 'L2_section') || h.candidates[0];
+      return {
+        hunkId: h.id,
+        action: 'relocate_to_tail',
+        actionConfidence: 0.95,
+        boundaryLevel: l2.level,
+        sourceCategory: 'memory_summary',
+        contradictionProbability: 0.05,
+      };
+    }),
+    usage: { inputTokens: 100, outputTokens: 20, costUsd: 0.001 },
+    latencyMs: 5,
+  });
+
+  const makeTurn = (chat, prev, opts = {}) => {
+    const {
+      start = 0,
+      mode = 'plain',
+      step = 1,
+      db = chat,
+      post = [],
+      budget = 270_000,
+      rem = false,
+      age = [],
+      settings = {},
+      prefix = PRE_CHAT,
+      extraRaw = null,
+      disabledIds = [],
+      evaluateJevFn = makeRelocateJev(),
+      nowMs = 1000,
+    } = opts;
+    const ids = new Set(db.map((m) => m.memo));
+    const lastU = db.findLast((m) => m.role === 'user');
+    let entries = chat.slice(start).map((m) => ({ ...m, ...(rem ? { removable: true } : {}) }));
+    const tags = entries.filter(
+      (m) =>
+        (mode === 'all' || (mode === 'assistant' && m.role === 'assistant')) &&
+        !(m === entries.at(-1) && m.role === 'user')
+    );
+    for (const m of entries) {
+      if (age.includes(m.memo)) m.content += ' aged';
+      if (!tags.includes(m)) continue;
+      const n = (1 + tags.indexOf(m)) * step;
+      m.content = `<${n} date="day">${m.content}</${n}>`;
+    }
+    if (extraRaw) entries = extraRaw(entries);
+    return {
+      scopeKey: 'live1-test',
+      currRawMessages: [...prefix, ...entries, ...post],
+      prevScopeState: prev,
+      chatMessageIds: ids,
+      chatMeta: {
+        allChatIds: ids,
+        storeMessageCount: db.length,
+        disabledChatIds: new Set(disabledIds),
+        chatIdToHash: new Map(db.map((m) => [m.memo, hashText(m.content)])),
+        chatIdToIndex: new Map(db.map((m, i) => [m.memo, i])),
+        lastActiveUserData: lastU?.content,
+        lastActiveUserChatId: lastU?.memo,
+      },
+      settings: {
+        ...DEFAULT_SETTINGS,
+        debugLogging: true,
+        dynamicLorebookIsolation: false,
+        tailOptimizationEnabled: false,
+        ...settings,
+      },
+      apiKey: 'test',
+      hostContextBudget: budget,
+      evaluateJevFn,
+      nowMs,
+    };
+  };
+
+  const runView = (args) =>
+    projectHistory(
+      args.currRawMessages,
+      args.currRawMessages,
+      args.prevScopeState,
+      args.chatMessageIds,
+      args.chatMeta,
+      args.hostContextBudget,
+      true,
+      rawMessagesHash(args.currRawMessages),
+      true,
+      args.settings.historyCutoffMinKeepMessages,
+      args.settings.maxDeltaTokens
+    );
+
+  const history = mixedTurn(13, null, 'plain', 13).currRawMessages.slice(2);
+  const mkMsg = (memo, text) => ({
+    role: memo[0] === 'a' ? 'assistant' : 'user',
+    memo,
+    content: text ?? `new ${memo}`,
+  });
+  const a14 = mkMsg('a14', 'reply a14 '.padEnd(4100, 'x'));
+  const a15 = mkMsg('a15', 'reply a15 '.padEnd(4100, 'x'));
+  const u15 = mkMsg('u15', 'next user u15');
+  const h2 = [...history, a14];
+  const h3a = [...h2, a15];
+  const h3u = [...h3a, u15];
+  const postCards = [
+    { role: 'user', content: 'post card u1' },
+    { role: 'assistant', content: 'post card a1' },
+    { role: 'user', content: 'post card u2' },
+  ];
+
+  // 1) Retention (shape: 20), retained-slide (shape: 20), and consecutive assistant -> user transitions
+  {
+    const p0 = (await processRequestTurn(makeTurn(history.slice(0, -2), null))).nextScopeState;
+    const baseArgs = makeTurn(history, p0, { start: 2, post: postCards });
+    const baseRes = await processRequestTurn(baseArgs);
+    assert.equal(baseRes.reason, 'history_cutoff');
+    const anchor = baseRes.nextScopeState.historyCutoff;
+    assert.equal(anchor?.mixed, 'plain');
+
+    // U -> A (anchor found, shape 20) retains cutoff without rebase
+    const t2Args = makeTurn(h2, baseRes.nextScopeState, { start: 4, post: postCards });
+    const t2View = runView(t2Args);
+    assert.equal(t2View.cutoffDiag.shape, 20);
+    assert.equal(t2View.cutoffDiag.transition, 'retained');
+    assert.equal(t2View.changed, false);
+    assert.equal(t2View.state.historyCutoff?.key, anchor.key);
+    assert.ok(t2View.state.chapterSourceHashes?.a14);
+    const t2Res = await processRequestTurn(t2Args);
+    assert.notEqual(t2Res.reason, 'history_cutoff');
+    assert.equal(t2Res.prefixPreserved, true);
+    assert.equal(t2Res.nextScopeState.historyCutoff?.key, anchor.key);
+    assert.equal(t2Res.messages.at(-1)?.role, 'user', 'post cards preserve non-assistant tail');
+
+    // Consecutive A1 -> A2 -> U2 keeps anchor and stores both assistant source hashes
+    const t3aArgs = makeTurn(h3a, t2Res.nextScopeState, { start: 4, post: postCards });
+    const t3aView = runView(t3aArgs);
+    assert.equal(t3aView.cutoffDiag.shape, 20);
+    assert.equal(t3aView.cutoffDiag.transition, 'retained');
+    assert.equal(t3aView.changed, false);
+    assert.ok(t3aView.state.chapterSourceHashes?.a14);
+    assert.ok(t3aView.state.chapterSourceHashes?.a15);
+    const t3aRes = await processRequestTurn(t3aArgs);
+    assert.equal(t3aRes.nextScopeState.historyCutoff?.key, anchor.key);
+
+    const t4uArgs = makeTurn(h3u, t3aRes.nextScopeState, { start: 4, post: postCards });
+    const t4uView = runView(t4uArgs);
+    assert.equal(t4uView.cutoffDiag.transition, 'retained');
+    assert.equal(t4uView.state.historyCutoff?.key, anchor.key);
+
+    // U -> A with anchor evicted by front-slide (shape 20) yields retained_slide on short run
+    const slideStart = h2.findIndex((m) => `id:${m.memo}` === anchor.key) + 1;
+    assert.ok(slideStart > 4, 'precondition: anchor must exist inside h2');
+    const slideArgs = makeTurn(h2, baseRes.nextScopeState, { start: slideStart, post: postCards });
+    const slideView = runView(slideArgs);
+    assert.equal(slideView.cutoffDiag.shape, 20);
+    assert.equal(slideView.cutoffDiag.transition, 'retained_slide');
+    assert.equal(slideView.changed, false);
+  }
+
+  // 2) Fresh activation & advancement across all 3 mixed modes + plain non-mixed overlap_changed recovery
+  const longHist = mixedTurn(40, null, 'plain', 40).currRawMessages.slice(2);
+  const longH2 = [...longHist, mkMsg('a41', 'reply a41 '.padEnd(4100, 'x'))];
+  const longH3u = [...longH2, mkMsg('u42', 'next user u42')];
+  for (const mode of ['plain', 'assistant', 'all']) {
+    const p0 = (await processRequestTurn(makeTurn(history.slice(0, -2), null, { mode }))).nextScopeState;
+    const u1Args = makeTurn(history, p0, { mode, start: 2 });
+    const u1Res = await processRequestTurn(u1Args);
+    assert.equal(u1Res.nextScopeState.historyCutoff?.mixed, mode);
+
+    // Fresh activation on assistant-active front-slide (no prior anchor)
+    const freshSlideArgs = makeTurn(h2, p0, { mode, start: 4 });
+    const freshView = runView(freshSlideArgs);
+    assert.equal(freshView.cutoffDiag.shape, 20);
+    assert.equal(freshView.cutoffDiag.transition, 'activated');
+    assert.equal(freshView.state.historyCutoff?.mixed, mode);
+    assert.ok(freshView.clean.some((m) => m.memo === 'a14'), `${mode} fresh activation must retain active assistant`);
+    assert.ok(freshView.state.chapterSourceHashes?.a14, `${mode} fresh activation stores active assistant hash`);
+
+    // Advancement on assistant-active front-slide preserves live ordinals on following user turn
+    const p0Long = (await processRequestTurn(makeTurn(longHist.slice(0, -2), null, { mode }))).nextScopeState;
+    const u1LongRes = await processRequestTurn(makeTurn(longHist, p0Long, { mode, start: 2 }));
+    assert.equal(u1LongRes.nextScopeState.historyCutoff?.mixed, mode);
+    const advStart = longH2.findIndex((m) => `id:${m.memo}` === u1LongRes.nextScopeState.historyCutoff.key) + 2;
+    assert.ok(advStart > 2, 'precondition: cutoff anchor must exist inside longH2');
+    const advArgs = makeTurn(longH2, u1LongRes.nextScopeState, { mode, start: advStart });
+    const advView = runView(advArgs);
+    assert.equal(advView.cutoffDiag.shape, 20);
+    assert.equal(advView.cutoffDiag.transition, 'advanced');
+    assert.equal(advView.state.historyCutoff?.mixed, mode);
+    assert.ok(advView.clean.some((m) => m.memo === 'a41'), `${mode} advance must retain active assistant`);
+    assert.ok(advView.state.chapterSourceHashes?.a41, `${mode} advance stores active assistant hash`);
+    const advRes = await processRequestTurn(advArgs);
+    const nextUserArgs = makeTurn(longH3u, advRes.nextScopeState, { mode, start: advStart });
+    const nextUserView = runView(nextUserArgs);
+    assert.equal(nextUserView.cutoffDiag.transition, 'retained');
+    assert.equal(nextUserView.changed, false);
+  }
+  {
+    // Non-mixed plain cutoff encountering overlap_changed front-slide on assistant-active turn recovers
+    const baseChat = history.slice(0, -2);
+    const pPlain = makeTurn(baseChat, null);
+    const nonMixedAnchor = { key: 'id:u2', pinned: 0 };
+    const prevPlain = {
+      lastRawMessages: pPlain.currRawMessages,
+      lastRawHash: rawMessagesHash(pPlain.currRawMessages),
+      lastStoreMessageCount: baseChat.length,
+      historyCutoff: nonMixedAnchor,
+      chapterSourceHashes: Object.fromEntries(baseChat.map((m) => [m.memo, hashText(m.content)])),
+    };
+    const agedCurr = makeTurn(h2, prevPlain, { start: 4, age: ['a10'] });
+    const recView = runView(agedCurr);
+    assert.equal(recView.cutoffDiag.shape, 20);
+    assert.equal(recView.cutoffDiag.transition, 'recovered');
+    assert.equal(recView.state.historyCutoff?.mixed, 'plain');
+    assert.equal(recView.cutoffDiag.proj?.recoveredOverlap, true);
+  }
+
+  // 3) B1 regression: deleted pending user (memo-only AND removable:true, with and without post cards)
+  for (const rem of [false, true]) {
+    for (const post of [[], postCards]) {
+      const p0 = (await processRequestTurn(makeTurn(history.slice(0, -2), null, { rem, post }))).nextScopeState;
+      const t1Res = await processRequestTurn(makeTurn(history, p0, { rem, post, start: 2 }));
+      assert.equal(t1Res.nextScopeState.historyCutoff?.mixed, 'plain');
+      const deletedMemo = history.at(-1).memo; // u14
+      const dbWithoutU14 = h2.filter((m) => m.memo !== deletedMemo);
+      const t2Args = makeTurn(dbWithoutU14, t1Res.nextScopeState, { rem, post, start: 4, db: dbWithoutU14 });
+      const t2Res = await processRequestTurn(t2Args);
+      assert.equal(t2Res.outcome, 'auto_rebase', `B1 rem=${rem} post=${post.length} must rebase`);
+      assert.equal(t2Res.reason, 'past_chat_deleted', `B1 rem=${rem} post=${post.length} reason`);
+      assert.equal(t2Res.messages.some((m) => m.memo === deletedMemo), false, 'deleted u14 must not appear in T2');
+      const hNext = [...dbWithoutU14, a15];
+      const t3Res = await processRequestTurn(
+        makeTurn(hNext, t2Res.nextScopeState, { rem, post, start: 4, db: hNext })
+      );
+      assert.equal(t3Res.messages.some((m) => m.memo === deletedMemo), false, 'deleted u14 must not reappear in T3');
+    }
+  }
+
+  // 4) M1 regression: same-ID active assistant render aging vs genuine DB edit
+  {
+    const p0 = (await processRequestTurn(makeTurn(history.slice(0, -2), null))).nextScopeState;
+    const t1Res = await processRequestTurn(makeTurn(history, p0, { start: 2 }));
+    const t2Res = await processRequestTurn(makeTurn(h2, t1Res.nextScopeState, { start: 4 }));
+
+    // Render aging with unchanged DB hash must preserve live rendered text
+    const agedArgs = makeTurn(h2, t2Res.nextScopeState, { start: 4, age: ['a14'] });
+    const agedView = runView(agedArgs);
+    assert.equal(agedView.transient, true);
+    assert.equal(agedView.cutoffDiag.stop, 'continue');
+    assert.equal(agedView.cutoffDiag.proj?.stop, 'reroll');
+    assert.equal(
+      agedView.clean.find((m) => m.memo === 'a14')?.content.endsWith(' aged'),
+      true,
+      'M1 must keep live rendered active assistant text'
+    );
+    assert.equal(
+      Boolean(agedView.state.carriedChapterMemos?.includes('a14')),
+      false,
+      'M1 must never carry active assistant'
+    );
+    const agedRes = await processRequestTurn(agedArgs);
+    assert.equal(agedRes.outcome, 'continue_transient');
+    assert.equal(agedRes.reason, 'continue_passthrough_unchanged_state');
+    assert.equal(agedRes.messages.find((m) => m.memo === 'a14')?.content.endsWith(' aged'), true);
+
+    // Genuine DB edit on same-ID active assistant rejects with 'source' and preserves live text
+    const editedH2 = [...history, mkMsg('a14', 'user edited a14 body '.padEnd(4100, 'y'))];
+    const editArgs = makeTurn(editedH2, t2Res.nextScopeState, { start: 4 });
+    const editView = runView(editArgs);
+    assert.equal(editView.transient, true);
+    assert.equal(editView.cutoffDiag.stop, 'continue');
+    assert.equal(editView.cutoffDiag.proj?.stop, 'source');
+    assert.equal(
+      editView.clean.find((m) => m.memo === 'a14')?.content.startsWith('user edited a14 body'),
+      true
+    );
+    const editRes = await processRequestTurn(editArgs);
+    assert.equal(editRes.outcome, 'continue_transient');
+    assert.equal(editRes.reason, 'continue_passthrough_unchanged_state');
+    assert.equal(
+      editRes.messages.find((m) => m.memo === 'a14')?.content.startsWith('user edited a14 body'),
+      true
+    );
+  }
+
+  // 5) m1 regression: identical retry after mixed assistant fail_open recovers once then replays
+  {
+    const mutatedPrefix = [
+      { role: 'system', content: `${PRE_CHAT[0].content}\n\n## Live Update\nchanged pre-chat memory block` },
+      PRE_CHAT[1],
+    ];
+    const p0 = (await processRequestTurn(makeTurn(history.slice(0, -2), null))).nextScopeState;
+    const t1Res = await processRequestTurn(makeTurn(history, p0, { start: 2 }));
+    const failJev = async () => ({
+      ok: false,
+      reason: 'http_error',
+      httpStatus: 503,
+      callCount: 1,
+      error: 'transient 503',
+    });
+    const t2FailArgs = makeTurn(h2, t1Res.nextScopeState, {
+      start: 4,
+      prefix: mutatedPrefix,
+      evaluateJevFn: failJev,
+      nowMs: 2000,
+    });
+    const t2Fail = await processRequestTurn(t2FailArgs);
+    assert.equal(t2Fail.outcome, 'fail_open');
+    assert.equal(t2Fail.nextScopeState.historyCutoffPending, true);
+
+    const changedPrefix = [
+      { role: 'system', content: `${PRE_CHAT[0].content}\n\n## Live Update\nchanged pre-chat memory block 16:01` },
+      PRE_CHAT[1],
+    ];
+    let changedContCalls = 0;
+    const changedCont = await processRequestTurn(
+      makeTurn(h2, t2Fail.nextScopeState, {
+        start: 4,
+        prefix: changedPrefix,
+        evaluateJevFn: async () => {
+          changedContCalls += 1;
+          return failJev();
+        },
+        nowMs: 2500,
+      })
+    );
+    assert.equal(changedCont.outcome, 'continue_transient');
+    assert.equal(changedCont.reason, 'continue_passthrough_unchanged_state');
+    assert.equal(changedContCalls, 0);
+    assert.equal(changedCont.nextScopeState, t2Fail.nextScopeState);
+    assert.equal(changedCont.nextScopeState.historyCutoffPending, true);
+
+    const t2Retry1 = await processRequestTurn(
+      makeTurn(h2, t2Fail.nextScopeState, { start: 4, prefix: mutatedPrefix, nowMs: 3000 })
+    );
+    assert.equal(t2Retry1.outcome, 'auto_rebase');
+    assert.equal(t2Retry1.reason, 'history_cutoff');
+    assert.equal(Boolean(t2Retry1.nextScopeState.historyCutoffPending), false);
+
+    const t2Retry2 = await processRequestTurn(
+      makeTurn(h2, t2Retry1.nextScopeState, { start: 4, prefix: mutatedPrefix, nowMs: 4000 })
+    );
+    assert.equal(t2Retry2.outcome, 'fast_path_replay');
+  }
+
+  // 6) m2 regression: transient same-ID assistant Continue skips provisional reroll recovery
+  {
+    const fillTok = (msg, targetTok, tag = msg.memo || 'Static') => {
+      let len = Math.max(tag.length, Math.floor(targetTok * 3.8));
+      while (estimateTokens(tag.padEnd(len, 'x')) < targetTok) len += 1;
+      while (len > tag.length && estimateTokens(tag.padEnd(len, 'x')) > targetTok) len -= 1;
+      msg.content = tag.padEnd(len, 'x');
+      assert.equal(estimateTokens(msg.content), targetTok, `token fill mismatch for ${tag}`);
+    };
+    const makeMutableLog = (tag, tok, variant) => {
+      const m = { role: 'system', content: '' };
+      const prefix = `<memory>\n${tag}: ${variant} `;
+      let len = Math.max(20, Math.floor(tok * 3.8));
+      const build = (n) =>
+        `${prefix}${(variant === 'A' ? 'Alpha calm record. ' : 'Bravo changed note. ').repeat(Math.ceil(n / 19)).slice(0, n)}\n</memory>`;
+      while (estimateTokens(build(len)) < tok) len += 1;
+      while (len > 20 && estimateTokens(build(len)) > tok) len -= 1;
+      m.content = build(len);
+      return m;
+    };
+    const makeM2Args = ({ prev, last, memMsg, extraMem, staticTok, asAssistant = false, nowMs }) => {
+      const chatLen = last * 2 + (asAssistant ? 0 : 1);
+      const chat = Array.from({ length: chatLen }, (_, i) => {
+        const m = {
+          role: i % 2 ? 'assistant' : 'user',
+          memo: (i % 2 ? 'a' : 'u') + (1 + (i >> 1)),
+          content: '',
+        };
+        fillTok(m, i % 2 ? 5800 : 200, `${m.memo} `);
+        return m;
+      });
+      const ids = new Set(chat.map((m) => m.memo));
+      const sysStatic = { role: 'system', content: '' };
+      fillTok(sysStatic, staticTok, 'Static rules ');
+      return {
+        scopeKey: 'live1-m2',
+        currRawMessages: [sysStatic, memMsg, ...(extraMem ? [extraMem] : []), ...chat],
+        prevScopeState: prev,
+        chatMessageIds: ids,
+        chatMeta: {
+          allChatIds: ids,
+          storeMessageCount: ids.size,
+          disabledChatIds: new Set(),
+          chatIdToHash: new Map(chat.map((m) => [m.memo, hashText(m.content)])),
+          chatIdToIndex: new Map(chat.map((m, i) => [m.memo, i])),
+        },
+        hostContextBudget: 200_000,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          debugLogging: true,
+          dynamicLorebookIsolation: false,
+          tailOptimizationEnabled: false,
+          adaptiveTailRefinement: false,
+          maxDeltaTokens: 28_000,
+        },
+        apiKey: 'sk-or-v1-test',
+        evaluateJevFn: makeRelocateJev(),
+        nowMs,
+      };
+    };
+    const arcA = makeMutableLog('Arc', 12_500, 'A');
+    const arcB = makeMutableLog('Arc', 12_500, 'B');
+    const sceneA = makeMutableLog('Scene', 14_500, 'A');
+    const sceneB = makeMutableLog('Scene', 14_500, 'B');
+    const t0 = await processRequestTurn(makeM2Args({ prev: null, last: 7, memMsg: arcA, extraMem: sceneA, staticTok: 132_500, nowMs: 1000 }));
+    assert.ok(t0.nextScopeState.historyCutoff);
+    const t1 = await processRequestTurn(makeM2Args({ prev: t0.nextScopeState, last: 8, memMsg: arcB, extraMem: sceneA, staticTok: 132_500, nowMs: 2000 }));
+    assert.equal(t1.outcome, 'relocated');
+    const t2 = await processRequestTurn(makeM2Args({ prev: t1.nextScopeState, last: 9, memMsg: arcB, extraMem: sceneA, staticTok: 132_500, asAssistant: true, nowMs: 3000 }));
+    assert.equal(t2.nextScopeState.beforeLastTurn?.provisionalCutoffHold, true);
+    const contArgs = makeM2Args({ prev: t2.nextScopeState, last: 9, memMsg: arcB, extraMem: sceneB, staticTok: 132_500, asAssistant: true, nowMs: 3500 });
+    const contView = runView(contArgs);
+    assert.equal(contView.transient, true, 'same-ID assistant request must be classified transient');
+    const fail503 = async () => ({
+      ok: false,
+      reason: 'http_error',
+      httpStatus: 503,
+      callCount: 1,
+      error: 'transient 503',
+    });
+    for (const [label, fn] of [['ok', contArgs.evaluateJevFn], ['http_503', fail503]]) {
+      let contJevCalls = 0;
+      const contRes = await processRequestTurn({
+        ...contArgs,
+        evaluateJevFn: async (input) => {
+          contJevCalls += 1;
+          return fn(input);
+        },
+      });
+      assert.equal(contRes.outcome, 'continue_transient', `m2 ${label} outcome`);
+      assert.equal(contRes.reason, 'continue_passthrough_unchanged_state', `m2 ${label} reason`);
+      assert.equal(contJevCalls, 0, `m2 ${label} must invoke 0 Jev calls`);
+      assert.equal(contRes.nextScopeState, t2.nextScopeState, `m2 ${label} must keep prev state read-only`);
+      assert.ok(historyTokens(contRes.messages) <= 220_000, `m2 ${label} transient Continue must stay within 110% ceiling`);
+    }
+  }
+
+  // 7) Guard invariants: duplicate active ID, disabled active ID, and old.chapters shape_changed
+  {
+    const p0 = (await processRequestTurn(makeTurn(history.slice(0, -2), null))).nextScopeState;
+    const t1Res = await processRequestTurn(makeTurn(history, p0, { start: 2 }));
+
+    const disView = runView(makeTurn(h2, t1Res.nextScopeState, { start: 4, disabledIds: ['a14'] }));
+    assert.equal(disView.cutoffDiag.proj?.stop, 'active');
+    assert.equal(disView.state.historyCutoff, null);
+
+    const dupView = runView(
+      makeTurn(h2, t1Res.nextScopeState, {
+        start: 4,
+        extraRaw: (entries) => [{ role: 'assistant', memo: 'a14', content: 'dup earlier' }, ...entries],
+      })
+    );
+    assert.equal(dupView.cutoffDiag.proj?.stop, 'active');
+    assert.equal(dupView.state.historyCutoff, null);
+
+    const chPrev = [
+      { role: 'system', content: 'sys' },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        role: 'assistant',
+        memo: `ch${i + 1}`,
+        content: `<${i + 1}>chapter ${i + 1}</${i + 1}>`,
+      })),
+      { role: 'user', memo: 'cu1', content: 'go' },
+    ];
+    const chCurr = [...chPrev, { role: 'assistant', memo: 'ch11', content: '<11>chapter 11</11>' }];
+    const chIds = new Set(chCurr.map((m) => m.memo).filter(Boolean));
+    const chState = {
+      lastRawMessages: chPrev,
+      lastRawHash: rawMessagesHash(chPrev),
+      historyCutoff: { key: 'id:ch1', pinned: 0, chapters: true },
+      chapterSourceHashes: Object.fromEntries(chPrev.slice(1, -1).map((m) => [m.memo, hashText(m.content)])),
+    };
+    const chRes = projectHistory(
+      chCurr,
+      chCurr,
+      chState,
+      chIds,
+      {
+        allChatIds: chIds,
+        disabledChatIds: new Set(),
+        storeMessageCount: chIds.size,
+        chatIdToHash: new Map(chCurr.filter((m) => m.memo).map((m) => [m.memo, hashText(m.content)])),
+      },
+      270_000,
+      true,
+      rawMessagesHash(chCurr),
+      true
+    );
+    assert.equal(chRes.state.historyCutoff, null);
+    assert.equal(chRes.cutoffDiag.stop, 'shape_changed');
+  }
+});
